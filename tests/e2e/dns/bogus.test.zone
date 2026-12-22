@@ -4,3 +4,7 @@ $TTL 300
 @    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
 @    NS   ns.test.
 www  A    192.0.2.30
+; The records a Hosted domain of the server `mail.test` needs.
+@    MX   10 mail.test.
+autoconfig A    192.0.2.50
+mta-sts    A    192.0.2.50

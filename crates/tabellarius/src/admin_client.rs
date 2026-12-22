@@ -10,19 +10,19 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tabellarius_admin::{
-    ALERTS_PATH, API_PREFIX, AUDIT_VERIFY_PATH, AlertList, AuditVerification, SETTINGS_PATH,
-    STATUS_PATH, SettingChange, SettingChanged, SettingView, Status, WriterState,
+    AFTER_PARAMETER, ALERTS_PATH, API_PREFIX, AUDIT_VERIFY_PATH, AlertList, AuditVerification,
+    CheckOutcome, CheckSubject, DOMAINS_PATH, DnssecState, DomainPage, DomainVerification,
+    DomainView, HOST_NAMES_SEGMENT, NameAddition, NameView, Removal, SETTINGS_PATH, STATUS_PATH,
+    SettingChange, SettingChanged, SettingView, Status, VERIFICATION_SEGMENT, WriterState,
 };
-use tabellarius_types::limits::ADMIN_REQUEST_TIMEOUT;
+use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
 use tokio::net::UnixStream;
 
 use crate::dns_status::{DNS_STATUS_PATH, DnsStatus, DnsValidation};
 use crate::utc::Utc;
-
-/// The largest reply read.
-const REPLY_MAX_BYTES: usize = 1 << 20;
 
 /// What the server knows this client as: the audit log keeps it.
 const USER_AGENT: &str = concat!("tabellarius/", env!("CARGO_PKG_VERSION"));
@@ -97,9 +97,8 @@ impl AdminClient {
             value: value.to_owned(),
             reason: reason.map(str::to_owned),
         };
-        let body = serde_json::to_string(&change).map_err(|_| ClientError::Unreadable)?;
         let path = format!("{SETTINGS_PATH}/{}", path_segment(key));
-        self.call(Method::PUT, &path, body)
+        self.send(Method::PUT, &path, &change)
     }
 
     /// Has the server verify its audit log.
@@ -115,6 +114,100 @@ impl AdminClient {
     /// How the server resolves names.
     pub(crate) fn dns_status(&self) -> Result<DnsStatus, ClientError> {
         self.call(Method::GET, DNS_STATUS_PATH, String::new())
+    }
+
+    /// The Hosted domains, page after page. [`DomainPage`] says what a
+    /// change made meanwhile does to the list.
+    pub(crate) fn domains(&self) -> Result<Vec<DomainView>, ClientError> {
+        let mut domains = Vec::new();
+        let mut path = DOMAINS_PATH.to_owned();
+        loop {
+            let page: DomainPage = self.call(Method::GET, &path, String::new())?;
+            domains.extend(page.domains);
+            let Some(next) = page.next else {
+                return Ok(domains);
+            };
+            path = format!("{DOMAINS_PATH}?{AFTER_PARAMETER}={next}");
+        }
+    }
+
+    /// Adds the Hosted domain `domain` for `reason`.
+    pub(crate) fn add_domain(
+        &self,
+        domain: &str,
+        reason: Option<&str>,
+    ) -> Result<NameView, ClientError> {
+        self.add_name(DOMAINS_PATH, domain, reason)
+    }
+
+    /// Removes the Hosted domain `domain` for `reason`.
+    pub(crate) fn remove_domain(
+        &self,
+        domain: &str,
+        reason: Option<&str>,
+    ) -> Result<NameView, ClientError> {
+        self.remove_name(&domain_path(domain), reason)
+    }
+
+    /// Has the server verify the DNS records of the Hosted domain `domain`.
+    pub(crate) fn verify_domain(&self, domain: &str) -> Result<DomainVerification, ClientError> {
+        let path = format!("{}/{VERIFICATION_SEGMENT}", domain_path(domain));
+        self.call(Method::GET, &path, String::new())
+    }
+
+    /// Adds `host_name` to the client host names of `domain` for `reason`.
+    pub(crate) fn add_host_name(
+        &self,
+        domain: &str,
+        host_name: &str,
+        reason: Option<&str>,
+    ) -> Result<NameView, ClientError> {
+        let path = format!("{}/{HOST_NAMES_SEGMENT}", domain_path(domain));
+        self.add_name(&path, host_name, reason)
+    }
+
+    /// Removes `host_name` from the client host names of `domain` for
+    /// `reason`.
+    pub(crate) fn remove_host_name(
+        &self,
+        domain: &str,
+        host_name: &str,
+        reason: Option<&str>,
+    ) -> Result<NameView, ClientError> {
+        let host_name = path_segment(host_name);
+        let path = format!("{}/{HOST_NAMES_SEGMENT}/{host_name}", domain_path(domain));
+        self.remove_name(&path, reason)
+    }
+
+    fn add_name(
+        &self,
+        path: &str,
+        name: &str,
+        reason: Option<&str>,
+    ) -> Result<NameView, ClientError> {
+        let addition = NameAddition {
+            name: name.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, path, &addition)
+    }
+
+    fn remove_name(&self, path: &str, reason: Option<&str>) -> Result<NameView, ClientError> {
+        let removal = Removal {
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::DELETE, path, &removal)
+    }
+
+    /// [`AdminClient::call`] with `body` as JSON.
+    fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ClientError> {
+        let body = serde_json::to_string(body).map_err(|_| ClientError::Unreadable)?;
+        self.call(method, path, body)
     }
 
     /// Sends one request with the JSON `body` and reads the answer.
@@ -138,6 +231,11 @@ impl AdminClient {
         })?;
         serde_json::from_slice(&answer).map_err(|_| ClientError::Unreadable)
     }
+}
+
+/// The path of the Hosted domain `domain`.
+fn domain_path(domain: &str) -> String {
+    format!("{DOMAINS_PATH}/{}", path_segment(domain))
 }
 
 /// `text` as one segment of a URL path: a key somebody mistyped reaches the
@@ -192,7 +290,7 @@ async fn exchange(
             .await
             .map_err(ClientError::Closed)?;
         let status = response.status();
-        let body = to_bytes(Body::new(response.into_body()), REPLY_MAX_BYTES)
+        let body = to_bytes(Body::new(response.into_body()), ADMIN_REPLY_MAX_BYTES)
             .await
             .map_err(|_| ClientError::Unreadable)?;
         if status.is_success() {
@@ -261,6 +359,96 @@ impl fmt::Display for DnsReport<'_> {
             Some(at) => writeln!(formatter, "last check         {}", Utc(at)),
             None => writeln!(formatter, "last check         none yet"),
         }
+    }
+}
+
+/// A domain or host name as the commands print it: the form the DNS holds,
+/// then the Unicode one when it is another.
+pub(crate) struct Name<'a>(pub(crate) &'a NameView);
+
+impl fmt::Display for Name<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0.name)?;
+        match &self.0.unicode {
+            Some(unicode) => write!(formatter, " ({unicode})"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The Hosted domain just added, and what is left to do for it.
+pub(crate) struct DomainAdded<'a>(pub(crate) &'a NameView);
+
+impl fmt::Display for DomainAdded<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(formatter, "Hosted domain {} added", Name(self.0))?;
+        writeln!(
+            formatter,
+            "`tabellarius admin domain verify {}` checks its MX record and the addresses of its host names",
+            self.0.name
+        )
+    }
+}
+
+/// The Hosted domains as the command lists them, each with its client host
+/// names.
+pub(crate) struct Domains<'a>(pub(crate) &'a [DomainView]);
+
+impl fmt::Display for Domains<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return writeln!(formatter, "no Hosted domains");
+        }
+        for DomainView { domain, host_names } in self.0 {
+            writeln!(formatter, "{}", Name(domain))?;
+            for host_name in host_names {
+                writeln!(formatter, "    client host name {}", Name(host_name))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The verification of a Hosted domain as the command prints it.
+pub(crate) struct VerificationReport<'a>(pub(crate) &'a DomainVerification);
+
+impl fmt::Display for VerificationReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(formatter, "{}", Name(&self.0.domain))?;
+        for check in &self.0.checks {
+            let about = match check.subject {
+                CheckSubject::MailExchanger => "MX of",
+                CheckSubject::MailHost => "addresses of the mail host",
+                CheckSubject::Address => "addresses of",
+            };
+            let (result, details) = match &check.outcome {
+                CheckOutcome::Passed { found } => ("passed", vec![("found", found)]),
+                CheckOutcome::Failed { found, publish } => {
+                    ("failed", vec![("found", found), ("publish", publish)])
+                }
+                CheckOutcome::NotKnown { reason } => ("not known", vec![("reason", reason)]),
+            };
+            writeln!(formatter, "{result:<9}  {about} {}", check.name)?;
+            for (what, text) in details {
+                writeln!(formatter, "           {what:<7}  {}", OneLine(text))?;
+            }
+            let dnssec = match check.dnssec {
+                DnssecState::Secure => "secure",
+                DnssecState::Insecure => "insecure",
+                DnssecState::NotKnown => "not known",
+                DnssecState::Bogus => "bogus",
+            };
+            writeln!(formatter, "           DNSSEC   {dnssec}")?;
+        }
+        writeln!(
+            formatter,
+            "The host names are compared with the addresses of the mail host: confirm that these are the public addresses of this server."
+        )?;
+        writeln!(
+            formatter,
+            "not verified by this version, a later one does: {}",
+            self.0.not_verified.join(", ")
+        )
     }
 }
 
@@ -410,7 +598,7 @@ impl fmt::Display for Uptime {
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_admin::{Alert, DatabaseStatus, SettingSource};
+    use tabellarius_admin::{Alert, DatabaseStatus, DomainCheck, SettingSource};
 
     use super::*;
 
@@ -556,6 +744,110 @@ mod tests {
             DnsReport(&available).to_string(),
             "DNSSEC validation  available\n\
              last check         2026-12-06 00:00:00 UTC\n"
+        );
+    }
+
+    fn name(name: &str, unicode: Option<&str>) -> NameView {
+        NameView {
+            name: name.to_owned(),
+            unicode: unicode.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn domains_are_listed_in_both_their_forms() {
+        let domains = [
+            DomainView {
+                domain: name("example.org", None),
+                host_names: vec![name("imap.example.org", None)],
+            },
+            DomainView {
+                domain: name("xn--bcher-kva.example", Some("b\u{fc}cher.example")),
+                host_names: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            Domains(&domains).to_string(),
+            "example.org\n\
+             \x20   client host name imap.example.org\n\
+             xn--bcher-kva.example (b\u{fc}cher.example)\n"
+        );
+        assert_eq!(Domains(&[]).to_string(), "no Hosted domains\n");
+        assert_eq!(
+            DomainAdded(&domains[1].domain).to_string(),
+            "Hosted domain xn--bcher-kva.example (b\u{fc}cher.example) added\n\
+             `tabellarius admin domain verify xn--bcher-kva.example` checks its MX record and \
+             the addresses of its host names\n"
+        );
+    }
+
+    #[test]
+    fn a_verification_shows_each_check_and_what_it_did_not_look_at() {
+        let check = |subject, name: &str, dnssec, outcome| DomainCheck {
+            subject,
+            name: name.to_owned(),
+            dnssec,
+            outcome,
+        };
+        let verification = DomainVerification {
+            domain: name("example.org", None),
+            passed: false,
+            checks: vec![
+                check(
+                    CheckSubject::MailExchanger,
+                    "example.org",
+                    DnssecState::Secure,
+                    CheckOutcome::Passed {
+                        found: "MX 10 mail.example.com.".to_owned(),
+                    },
+                ),
+                check(
+                    CheckSubject::MailHost,
+                    "mail.example.com",
+                    DnssecState::Bogus,
+                    CheckOutcome::Failed {
+                        found: "a\nb".to_owned(),
+                        publish: "that".to_owned(),
+                    },
+                ),
+                check(
+                    CheckSubject::Address,
+                    "mta-sts.example.org",
+                    DnssecState::NotKnown,
+                    CheckOutcome::NotKnown {
+                        reason: "why".to_owned(),
+                    },
+                ),
+                check(
+                    CheckSubject::Address,
+                    "autoconfig.example.org",
+                    DnssecState::Insecure,
+                    CheckOutcome::Passed {
+                        found: "192.0.2.1".to_owned(),
+                    },
+                ),
+            ],
+            not_verified: vec!["ONE".to_owned(), "TWO".to_owned()],
+        };
+        assert_eq!(
+            VerificationReport(&verification).to_string(),
+            "example.org\n\
+             passed     MX of example.org\n\
+             \x20          found    MX 10 mail.example.com.\n\
+             \x20          DNSSEC   secure\n\
+             failed     addresses of the mail host mail.example.com\n\
+             \x20          found    a\\nb\n\
+             \x20          publish  that\n\
+             \x20          DNSSEC   bogus\n\
+             not known  addresses of mta-sts.example.org\n\
+             \x20          reason   why\n\
+             \x20          DNSSEC   not known\n\
+             passed     addresses of autoconfig.example.org\n\
+             \x20          found    192.0.2.1\n\
+             \x20          DNSSEC   insecure\n\
+             The host names are compared with the addresses of the mail host: confirm that these \
+             are the public addresses of this server.\n\
+             not verified by this version, a later one does: ONE, TWO\n"
         );
     }
 

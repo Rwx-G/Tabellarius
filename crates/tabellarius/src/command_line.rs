@@ -73,6 +73,90 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: DnsCommand,
     },
+    /// Read, change and verify the domains the server receives mail for.
+    Domain {
+        #[command(subcommand)]
+        command: DomainCommand,
+    },
+}
+
+/// Why a change is made.
+#[derive(Debug, Args)]
+pub(crate) struct Reason {
+    /// Why, for the audit log.
+    #[arg(long = "reason", value_name = "TEXT", value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) text: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DomainCommand {
+    /// Receive mail for a domain. The change goes to the audit log.
+    Add {
+        /// The domain, in its Unicode form or in the one the DNS holds.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
+    /// List the domains with their client host names.
+    List,
+    /// Receive no more mail for a domain, which nothing may use any more.
+    /// Its client host names go with it. The change goes to the audit log.
+    Remove {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
+    /// Check that the MX record of a domain names the mail host, and that its
+    /// host names lead to the addresses of the mail host. The output shows
+    /// those addresses: confirm that they are the ones of this server.
+    #[command(after_help = domain_verify_statuses())]
+    Verify {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+    },
+    /// Change the names mail clients of a domain connect to.
+    HostName {
+        #[command(subcommand)]
+        command: HostNameCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HostNameCommand {
+    /// Add a host name inside a domain. The change goes to the audit log.
+    Add {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        /// The complete host name, such as `imap.example.org`.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        host_name: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
+    /// Remove a host name. The change goes to the audit log.
+    Remove {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        /// The host name, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        host_name: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
+}
+
+fn domain_verify_statuses() -> String {
+    format!(
+        "Exit status: {} when every check passed, {} when one failed or the DNS did not answer, another one when the server could not be asked or does not host the domain.",
+        exit_status::SUCCESS,
+        exit_status::DOMAIN_NOT_VERIFIED
+    )
 }
 
 #[derive(Debug, Subcommand)]
@@ -165,6 +249,7 @@ mod tests {
             &["admin", "status", "--socket", "/tmp/a.sock"],
             &["admin", "alerts", "list", "--socket", "/tmp/a.sock"],
             &["admin", "dns", "status", "--socket", "/tmp/a.sock"],
+            &["admin", "domain", "list", "--socket", "/tmp/a.sock"],
         ] {
             let Ok(Command::Admin(options)) = parse(arguments) else {
                 panic!("{arguments:?} is not admin");
@@ -216,6 +301,67 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_and_its_host_names_are_changed_with_a_reason() {
+        let changed = |line: &[&str]| -> (Vec<String>, Option<String>) {
+            let Ok(Command::Admin(AdminOptions {
+                command: AdminCommand::Domain { command },
+                ..
+            })) = parse(&[&["admin", "domain"], line].concat())
+            else {
+                panic!("{line:?} is not about a domain");
+            };
+            match command {
+                DomainCommand::Add { domain, reason }
+                | DomainCommand::Remove { domain, reason } => (vec![domain], reason.text),
+                DomainCommand::HostName {
+                    command:
+                        HostNameCommand::Add {
+                            domain,
+                            host_name,
+                            reason,
+                        }
+                        | HostNameCommand::Remove {
+                            domain,
+                            host_name,
+                            reason,
+                        },
+                } => (vec![domain, host_name], reason.text),
+                other => panic!("{other:?} changes nothing"),
+            }
+        };
+        for (line, names) in [
+            (&["add", "a.example"][..], &["a.example"][..]),
+            (&["remove", "a.example"], &["a.example"]),
+            (
+                &["host-name", "add", "a.example", "imap.a.example"],
+                &["a.example", "imap.a.example"],
+            ),
+            (
+                &["host-name", "remove", "a.example", "imap.a.example"],
+                &["a.example", "imap.a.example"],
+            ),
+        ] {
+            let names: Vec<String> = names.iter().map(|&name| name.to_owned()).collect();
+            assert_eq!(changed(line), (names.clone(), None));
+            let line = [line, &["--reason", "a test"]].concat();
+            assert_eq!(changed(&line), (names, Some("a test".to_owned())));
+        }
+    }
+
+    #[test]
+    fn the_help_of_the_verification_of_a_domain_tells_its_statuses() {
+        let help = parse(&["admin", "domain", "verify", "--help"])
+            .expect_err("the help")
+            .to_string();
+        let not_verified = exit_status::DOMAIN_NOT_VERIFIED;
+        assert!(
+            help.contains(&format!("{not_verified} when one failed")),
+            "{help}"
+        );
+        assert!(help.contains("does not host the domain"), "{help}");
+    }
+
+    #[test]
     fn a_command_is_required_and_a_mistyped_one_is_refused() {
         for arguments in [
             &[][..],
@@ -230,6 +376,20 @@ mod tests {
             &["admin", "audit"],
             &["admin", "alerts"],
             &["admin", "dns"],
+            &["admin", "domain"],
+            &["admin", "domain", "add"],
+            &["admin", "domain", "add", ""],
+            &["admin", "domain", "verify"],
+            &[
+                "admin",
+                "domain",
+                "verify",
+                "a.example",
+                "--reason",
+                "a test",
+            ],
+            &["admin", "domain", "host-name"],
+            &["admin", "domain", "host-name", "add", "a.example"],
         ] {
             assert_ne!(parse(arguments).expect_err("refused").exit_code(), 0);
         }

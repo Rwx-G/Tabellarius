@@ -11,6 +11,7 @@ mod harness;
 
 use std::ffi::OsString;
 use std::future::poll_fn;
+use std::io::{BufRead, BufReader, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -30,10 +31,13 @@ use axum::middleware::{Next, from_fn};
 use axum::response::Response;
 use axum::routing::{get, post};
 use rustix::process::Signal;
-use tabellarius_admin::{ALERTS_PATH, API_PREFIX, SETTINGS_PATH, STATUS_PATH, Status};
+use tabellarius_admin::{
+    ALERTS_PATH, API_PREFIX, DOMAINS_PATH, SETTINGS_PATH, STATUS_PATH, Status, VERIFICATION_SEGMENT,
+};
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, Setting, Settings, SettingsBuilder};
 use tabellarius_crypto::CREDENTIAL_NAME;
+use tabellarius_directory::Directory;
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
     Zeta, create_test_account, test_master_keys,
@@ -44,10 +48,11 @@ use tabellarius_store::{
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
-    DRAIN_DEADLINE_MIN, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
+    ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT,
+    DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -314,10 +319,10 @@ fn breakable(
 /// What the log says once a change waits for the writer.
 const CHANGE_WAITS: &str = "a change waits";
 
-/// Logs [`CHANGE_WAITS`] when a `PUT` whose body is there already does not
-/// answer at once: what is left to wait for is its commit.
+/// Logs [`CHANGE_WAITS`] when a change the API makes, whose body is there
+/// already, does not answer at once: what is left to wait for is its commit.
 async fn tell_a_waiting_change(request: Request, next: Next) -> Response {
-    if request.method() != Method::PUT {
+    if request.method() == Method::GET || !request.uri().path().starts_with(API_PREFIX) {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
@@ -613,18 +618,32 @@ fn a_bad_bootstrap_file_stops_the_start_and_names_the_key() {
         ),
     ] {
         site.configure(more);
-        let server = site.serve();
-        let (status, log) = server.wait_exit();
-        assert_eq!(
-            status.code(),
-            Some(i32::from(exit_status::FAILURE)),
-            "{log}"
-        );
-        assert!(log.contains(&site.config().display().to_string()), "{log}");
-        assert!(log.contains(&format!("`{key}`")), "{log}");
-        assert_eq!(site.data_files(), Vec::<std::path::PathBuf>::new());
-        assert!(!site.socket().exists());
+        assert_file_refused(&site, key);
     }
+    let long = format!("{}com", "a.".repeat(125));
+    for name in ["mail", "a_b.example", &long] {
+        site.configure("");
+        let text = std::fs::read_to_string(site.config()).expect("read");
+        site.write_config(&text.replace("mail.example.com", name));
+        assert_file_refused(&site, "host_name");
+    }
+}
+
+/// The server of `site` does not start, and names the key `key` of its
+/// bootstrap file.
+#[track_caller]
+fn assert_file_refused(site: &Site, key: &str) {
+    let server = site.serve();
+    let (status, log) = server.wait_exit();
+    assert_eq!(
+        status.code(),
+        Some(i32::from(exit_status::FAILURE)),
+        "{log}"
+    );
+    assert!(log.contains(&site.config().display().to_string()), "{log}");
+    assert!(log.contains(&format!("`{key}`")), "{log}");
+    assert_eq!(site.data_files(), Vec::<std::path::PathBuf>::new());
+    assert!(!site.socket().exists());
 }
 
 #[test]
@@ -776,8 +795,9 @@ fn another_user_is_kept_out_by_the_file_mode_then_by_its_uid() {
 }
 
 /// The startup gate (NFR-7), on the reference number of accounts. It gives
-/// each its keys and its database, and stores a setting, with its audit
-/// entry; what later stories store joins the data set with them.
+/// each its keys, its database and a Hosted domain, and stores a setting,
+/// each change with its audit entry; what later stories store joins the data
+/// set with them.
 #[test]
 #[ignore = "timed on a release build: sh scripts/check.sh startup"]
 fn the_server_accepts_in_time_on_the_reference_data_set() {
@@ -797,6 +817,18 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
             .await
             .expect("set");
         settings.finish().await;
+        let hosts = Bootstrap::load(&site.config()).expect("valid").hosts;
+        let directory = Directory::load(hosts, Vec::new(), &store)
+            .await
+            .expect("loaded");
+        for number in 1..=REFERENCE_ACCOUNTS {
+            let domain = DomainName::parse(&format!("d{number}.example")).expect("a name");
+            directory
+                .create_domain(&store, Actor::new(Principal::System), 0, domain)
+                .await
+                .expect("added");
+        }
+        directory.finish().await;
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
     });
@@ -1025,22 +1057,38 @@ fn an_altered_end_of_the_audit_log_is_told_at_the_start_and_to_who_changes_somet
     server.stop();
 }
 
-/// The change waits behind a commit the writer holds, and nobody waits for
-/// the change any more: the stop does.
-#[test]
-fn a_change_whose_client_left_is_stored_before_the_store_closes() {
-    let site = Site::new();
+/// What `sql` reads as one text in the `global.db` of `site`, whose server
+/// ended.
+fn stored(site: &Site, sql: &'static str) -> String {
+    let copy = copy_of(site);
+    current_thread().block_on(async {
+        let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
+        let stored = store
+            .read(DatabaseName::Global, |reader| {
+                reader.query_row(sql, [], |row| row.get(0))
+            })
+            .await
+            .expect("read");
+        store.close().await.expect("closed");
+        stored
+    })
+}
+
+/// Has the server of `site` stop while the change that `method` on `path`
+/// asks for waits behind a commit the writer holds, and nobody waits for the
+/// change any more: the stop does.
+#[track_caller]
+fn stop_with_a_change_nobody_waits_for(site: &Site, method: &str, path: &str, body: &str) {
     // The end of a connection is a debug line.
     site.configure("log_level = \"debug\"\n");
-    let server = breakable_server(&site, None);
+    let server = breakable_server(site, None);
     let mut holding = server.connect();
     holding.send("POST", "/commit-held");
     server.wait_for_log("holding the commit");
 
-    let body = r#"{"value":"3s"}"#;
     let mut client = server.connect();
     client.send_text(&format!(
-        "PUT {API_PREFIX}{SETTINGS_PATH}/{DRAIN} HTTP/1.1\r\nHost: localhost\r\n\
+        "{method} {API_PREFIX}{path} HTTP/1.1\r\nHost: localhost\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     ));
@@ -1058,20 +1106,14 @@ fn a_change_whose_client_left_is_stored_before_the_store_closes() {
     for wrong in ["did not close", "drain deadline"] {
         assert!(!log.contains(wrong), "{log}");
     }
+}
 
-    let copy = copy_of(&site);
-    let stored: String = current_thread().block_on(async {
-        let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
-        let stored = store
-            .read(DatabaseName::Global, |reader| {
-                reader.query_row("SELECT value FROM settings", [], |row| row.get(0))
-            })
-            .await
-            .expect("read");
-        store.close().await.expect("closed");
-        stored
-    });
-    assert_eq!(stored, "3s");
+#[test]
+fn a_change_whose_client_left_is_stored_before_the_store_closes() {
+    let site = Site::new();
+    let path = format!("{SETTINGS_PATH}/{DRAIN}");
+    stop_with_a_change_nobody_waits_for(&site, "PUT", &path, r#"{"value":"3s"}"#);
+    assert_eq!(stored(&site, "SELECT value FROM settings"), "3s");
 }
 
 #[test]
@@ -1151,6 +1193,231 @@ fn a_stored_value_this_build_refuses_is_logged_and_shown() {
     for part in ["refused", "45s", "default"] {
         assert!(line.contains(part), "{line}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hosted domains
+
+const DOMAIN: &str = "example.org";
+const UNICODE_DOMAIN: &str = "b\u{fc}cher.example";
+/// [`UNICODE_DOMAIN`] as the commands print it.
+const SHOWN_DOMAIN: &str = "xn--bcher-kva.example (b\u{fc}cher.example)";
+
+#[test]
+fn domains_are_administered_from_the_command_line_and_outlive_a_kill() {
+    let site = Site::new();
+    let mut killed = site.serve();
+    killed.wait_ready();
+    let domain = |arguments: &[&str]| site.administer(&[&["domain"], arguments].concat());
+    let refused = |arguments: &[&str]| site.administer_refused(&[&["domain"], arguments].concat());
+    assert_eq!(domain(&["list"]), "no Hosted domains\n");
+
+    let printed = domain(&["add", "Example.ORG.", "--reason", "it is added"]);
+    assert!(
+        printed.contains("Hosted domain example.org added"),
+        "{printed}"
+    );
+    let printed = domain(&["add", UNICODE_DOMAIN]);
+    assert!(printed.contains(SHOWN_DOMAIN), "{printed}");
+    let host_name = ["host-name", "add", DOMAIN, "imap.example.org"];
+    let printed = domain(&[&host_name[..], &["--reason", "for phones"]].concat());
+    assert_eq!(printed, "client host name imap.example.org added\n");
+    for (arguments, named) in [
+        (&["add", DOMAIN][..], "already"),
+        (&["add", "192.0.2.1"], "the last label of a name"),
+        (&["add", "a_b.example"], "a label holds"),
+        (&["remove", "a/b.example"], "a label holds"),
+        (&["remove", "example.net"], "not a Hosted domain"),
+        (&["verify", "example.net"], "not a Hosted domain"),
+        (&["host-name", "add", DOMAIN, "imap.example.net"], "inside"),
+        (
+            &["host-name", "remove", DOMAIN, "smtp.example.org"],
+            "not a client host name",
+        ),
+    ] {
+        let complaint = refused(arguments);
+        assert!(complaint.contains(named), "{named}: {complaint}");
+    }
+    killed.signal(Signal::KILL);
+    killed.wait_exit();
+
+    let mut server = site.serve();
+    server.wait_ready();
+    let listed = format!("example.org\n    client host name imap.example.org\n{SHOWN_DOMAIN}\n");
+    assert_eq!(domain(&["list"]), listed);
+    let host_name = ["host-name", "remove", DOMAIN, "imap.example.org"];
+    let printed = domain(&[&host_name[..], &["--reason", "no phones"]].concat());
+    assert_eq!(printed, "client host name imap.example.org removed\n");
+    let printed = domain(&["remove", UNICODE_DOMAIN, "--reason", "it moved"]);
+    assert_eq!(printed, format!("Hosted domain {SHOWN_DOMAIN} removed\n"));
+    assert_eq!(domain(&["list"]), "example.org\n");
+    assert!(site.administer(VERIFY).contains("intact: 5 entries"));
+    server.stop();
+    let reasons = stored(
+        &site,
+        "SELECT group_concat(action || ': ' || coalesce(reason, 'none'), '; ' ORDER BY position)
+         FROM audit_entries",
+    );
+    assert_eq!(
+        reasons,
+        "domain.create: it is added; domain.create: none; \
+         domain.host_name.add: for phones; domain.host_name.remove: no phones; \
+         domain.remove: it moved"
+    );
+}
+
+/// More domains than two pages of the API hold.
+#[test]
+fn a_long_list_of_domains_is_shown_whole() {
+    let site = Site::new();
+    site.configure("");
+    let names: Vec<String> = (0..=2 * DOMAINS_PER_PAGE_MAX)
+        .map(|number| format!("d{number:03}.example.org"))
+        .collect();
+    current_thread().block_on(async {
+        let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let store = Arc::new(store);
+        let hosts = Bootstrap::load(&site.config()).expect("valid").hosts;
+        let directory = Directory::load(hosts, Vec::new(), &store)
+            .await
+            .expect("loaded");
+        for name in &names {
+            let domain = DomainName::parse(name).expect("a name");
+            directory
+                .create_domain(&store, Actor::new(Principal::System), 0, domain)
+                .await
+                .expect("added");
+        }
+        directory.finish().await;
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+    let mut server = site.serve();
+    server.wait_ready();
+    let listed = site.administer(&["domain", "list"]);
+    assert_eq!(listed.lines().collect::<Vec<_>>(), names);
+    server.stop();
+}
+
+#[test]
+fn a_stored_domain_this_build_refuses_stops_the_start_and_is_named() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    server.stop();
+    let refused = tampered(&site, "UPDATE domains SET name = 'example..org'");
+    let mut server = refused.serve();
+    let (status, log) = server.wait_end();
+    assert_eq!(
+        status.code(),
+        Some(i32::from(exit_status::FAILURE)),
+        "{log}"
+    );
+    let line = log
+        .lines()
+        .find(|line| line.contains("not started"))
+        .unwrap_or_else(|| panic!("not logged: {log}"));
+    assert!(line.contains("`example..org`"), "{line}");
+    assert!(server.notified(Duration::from_millis(1)).is_none());
+    assert!(!refused.socket().exists(), "no listener was opened");
+}
+
+#[test]
+fn a_domain_whose_client_left_is_stored_before_the_store_closes() {
+    let site = Site::new();
+    let body = format!(r#"{{"name":"{DOMAIN}"}}"#);
+    stop_with_a_change_nobody_waits_for(&site, "POST", DOMAINS_PATH, &body);
+    assert_eq!(stored(&site, "SELECT name FROM domains"), DOMAIN);
+}
+
+/// What `tabellarius admin domain verify` does with the `verification` of
+/// a server that answers on the socket of `site`.
+fn verified(site: &Site, verification: &serde_json::Value) -> std::process::Output {
+    let socket = UnixListener::bind(site.socket()).expect("bound");
+    site.hand_over();
+    let body = verification.to_string();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = socket.accept().expect("a client");
+        let mut client = BufReader::new(stream);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            assert_ne!(client.read_line(&mut request).expect("a request"), 0);
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let stream = client.get_mut();
+        stream.write_all((head + &body).as_bytes()).expect("sent");
+        request
+    });
+    let output = site.admin(SERVICE_UID, &["domain", "verify", DOMAIN]);
+    let request = server.join().expect("served");
+    let path = format!("GET {API_PREFIX}{DOMAINS_PATH}/{DOMAIN}/{VERIFICATION_SEGMENT} ");
+    assert!(request.starts_with(&path), "{request}");
+    output
+}
+
+#[test]
+fn the_exit_status_of_a_verification_tells_whether_it_passed() {
+    for (passed, status) in [
+        (true, exit_status::SUCCESS),
+        (false, exit_status::DOMAIN_NOT_VERIFIED),
+    ] {
+        let outcome = if passed {
+            serde_json::json!({"outcome": "passed", "found": "this"})
+        } else {
+            serde_json::json!({"outcome": "failed", "found": "this", "publish": "that"})
+        };
+        let mut check = serde_json::json!({
+            "subject": "mail_exchanger", "name": DOMAIN, "dnssec": "secure",
+        });
+        let fields = check.as_object_mut().expect("an object");
+        fields.extend(outcome.as_object().expect("an object").clone());
+        let verification = serde_json::json!({
+            "domain": {"name": DOMAIN, "unicode": null},
+            "passed": passed,
+            "checks": [check],
+            "not_verified": ["ONE"],
+        });
+        let output = verified(&Site::new(), &verification);
+        assert_eq!(output.status.code(), Some(i32::from(status)), "{output:?}");
+        let printed = String::from_utf8(output.stdout).expect("text");
+        assert!(printed.contains("MX of example.org"), "{printed}");
+        assert_eq!(output.stderr.is_empty(), passed);
+    }
+}
+
+#[test]
+fn a_domain_is_not_verified_when_no_nameserver_answers() {
+    let site = Site::new();
+    let server = breakable_server(&site, None);
+    let add = site.admin(SERVICE_UID, &["domain", "add", DOMAIN]);
+    assert!(add.status.success(), "{add:?}");
+    let output = site.admin(SERVICE_UID, &["domain", "verify", DOMAIN]);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(exit_status::DOMAIN_NOT_VERIFIED)),
+        "{output:?}"
+    );
+    let printed = String::from_utf8(output.stdout).expect("text");
+    for name in ["example.org", "mail.example.com", "mta-sts.example.org"] {
+        assert!(
+            printed
+                .lines()
+                .any(|line| line.starts_with("not known") && line.ends_with(name)),
+            "{name}: {printed}"
+        );
+    }
+    for wrong in ["passed", "failed"] {
+        assert!(!printed.contains(wrong), "{printed}");
+    }
+    for record in tabellarius_dnscheck::RECORDS_NOT_VERIFIED {
+        assert!(printed.contains(record), "{record}: {printed}");
+    }
+    server.stop();
 }
 
 // ---------------------------------------------------------------------------

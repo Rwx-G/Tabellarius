@@ -15,15 +15,16 @@ use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::rr::{Name, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::BinEncodable;
-use tabellarius_types::limits::{DNS_CACHE_BYTES, DNS_CACHE_BYTES_PER_QUESTION};
+use tabellarius_types::limits::DNS_CACHE_BYTES_PER_QUESTION;
 
 /// An answered record is held twice: in the answer, and in the entry of the
 /// signature verified over it.
 const COPIES: u64 = 2;
 
 /// The questions one resolver was asked, and the bytes it may hold for them.
-#[derive(Default)]
 pub(crate) struct Usage {
+    /// The most bytes it may hold.
+    budget: u64,
     counted: Mutex<Counted>,
 }
 
@@ -35,12 +36,29 @@ struct Counted {
 }
 
 impl Usage {
+    pub(crate) fn new(budget: u64) -> Self {
+        Self {
+            budget,
+            counted: Mutex::default(),
+        }
+    }
+
+    pub(crate) const fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// Whether more is counted than the budget allows: the size of an answer
+    /// is known only once it came.
+    pub(crate) fn is_over(&self) -> bool {
+        self.bytes() > self.budget
+    }
+
     /// Counts the flat charge of a question about to be asked, unless it was
     /// asked before; false when the budget has no room for it.
     pub(crate) fn admit(&self, name: &Name, record_type: RecordType) -> bool {
         let mut counted = self.counted();
         let known = counted.questions.contains_key(&(name.clone(), record_type));
-        if !known && counted.bytes.saturating_add(DNS_CACHE_BYTES_PER_QUESTION) > DNS_CACHE_BYTES {
+        if !known && counted.bytes.saturating_add(DNS_CACHE_BYTES_PER_QUESTION) > self.budget {
             return false;
         }
         counted.ask(name, record_type);
@@ -139,7 +157,7 @@ mod tests {
     use hickory_resolver::proto::op::Query;
     use hickory_resolver::proto::rr::RData;
     use hickory_resolver::proto::rr::rdata::A;
-    use tabellarius_types::limits::DNS_CACHED_QUESTIONS_MAX;
+    use tabellarius_types::limits::{DNS_CACHE_BYTES, DNS_CACHED_QUESTIONS_MAX};
 
     use super::*;
 
@@ -159,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_question_has_its_place_before_it_is_asked() {
-        let usage = Usage::default();
+        let usage = Usage::new(DNS_CACHE_BYTES);
         let admitted = (0..DNS_CACHED_QUESTIONS_MAX * 2)
             .filter(|number| usage.admit(&name(*number), RecordType::A))
             .count();
@@ -174,7 +192,7 @@ mod tests {
 
     #[test]
     fn records_count_once_and_again_when_they_change() {
-        let usage = Usage::default();
+        let usage = Usage::new(DNS_CACHE_BYTES);
         let name = name(0);
         let count = |result| {
             usage.ask(&name, RecordType::A);

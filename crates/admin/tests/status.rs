@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use common::{Scratch, load, open_store, uri};
+use common::{Scratch, admin, open_store, uri};
 use tabellarius_admin::{
     ALERTS_PATH, Admin, AlertList, STATUS_PATH, Status, WriterState, for_local_peer, router,
 };
@@ -42,14 +42,9 @@ async fn the_status_names_what_runs() {
     let scratch = Scratch::new("status");
     let clock = Arc::new(ManualClock::new(1_796_515_200_000));
     let store = open_store(&scratch, Arc::clone(&clock)).await;
-    let started = Duration::ZERO;
     let api = router(Admin {
-        store: Arc::clone(&store),
-        settings: load(SettingsBuilder::default(), &store).await,
-        clock: Arc::clone(&clock) as _,
-        started,
-        version: "1.2.3",
         internal_failures: Box::new(|| 7),
+        ..admin(SettingsBuilder::default(), &store, Arc::clone(&clock)).await
     });
     clock.elapse(UPTIME);
 
@@ -124,14 +119,7 @@ async fn the_alerts_come_open_ones_first_with_their_times() {
         .await
         .expect("committed");
 
-    let api = router(Admin {
-        settings: load(SettingsBuilder::default(), &store).await,
-        store,
-        clock,
-        started: Duration::ZERO,
-        version: "1.2.3",
-        internal_failures: Box::new(|| 0),
-    });
+    let api = router(admin(SettingsBuilder::default(), &store, clock).await);
     let (code, _, body) = call(for_local_peer(api, 0), Method::GET, ALERTS_PATH).await;
     assert_eq!(code, StatusCode::OK);
     let list: AlertList = serde_json::from_slice(&body).expect("the alerts");
@@ -191,14 +179,7 @@ async fn the_status_counts_what_is_open_and_shows_a_stopped_writer() {
         .stop_writer(DatabaseName::Queue, "the test stops it")
         .expect("stopped");
 
-    let api = router(Admin {
-        store: Arc::clone(&store),
-        settings: load(SettingsBuilder::default(), &store).await,
-        clock,
-        started: Duration::ZERO,
-        version: "1.2.3",
-        internal_failures: Box::new(|| 0),
-    });
+    let api = router(admin(SettingsBuilder::default(), &store, clock).await);
     let (code, _, body) = call(for_local_peer(api, 0), Method::GET, STATUS_PATH).await;
     assert_eq!(code, StatusCode::OK);
     let status: Status = serde_json::from_slice(&body).expect("a status");

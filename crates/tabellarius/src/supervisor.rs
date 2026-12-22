@@ -3,9 +3,10 @@
 //!
 //! The start goes from what costs nothing to refuse to what other processes
 //! see: the bootstrap file, the user, the Master key, the store under its
-//! lock, the listeners and the admin socket, and only then `READY=1`. Any
-//! failure ends the process with a non-zero status; a signal while the store
-//! opens ends it like a kill, with status 0.
+//! lock, the settings and the Hosted domains it holds, the listeners and the
+//! admin socket, and only then `READY=1`. Any failure ends the process with a
+//! non-zero status; a signal while the store opens ends it like a kill, with
+//! status 0.
 //!
 //! One cancellation token stops everything: the admin socket stops
 //! accepting and says goodbye, the background tasks end, and the store
@@ -26,7 +27,9 @@ use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
+use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
+use tabellarius_dnscheck::Verifier;
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_types::alert::AlertSink;
 use tabellarius_types::limits::{
@@ -182,6 +185,7 @@ struct Running {
     /// How long the stop may take, set before `stop` is cancelled.
     drain_deadline: Arc<OnceLock<Duration>>,
     settings: Arc<Settings>,
+    directory: Arc<Directory>,
     socket: JoinSet<()>,
     background: JoinSet<()>,
     refused_listeners: usize,
@@ -230,12 +234,17 @@ impl Server {
             let alerts = Alerts::load(&store, Arc::clone(&self.clock))
                 .await
                 .map_err(|error| format!("cannot read the alerts: {}", describe(&error)))?;
-            Ok::<_, String>((settings, Arc::new(alerts)))
+            // No other crate has rows that use a domain.
+            let usage = Vec::new();
+            let directory = Directory::load(self.bootstrap.hosts.clone(), usage, &store)
+                .await
+                .map_err(|error| format!("cannot load the Hosted domains: {}", describe(&error)))?;
+            Ok::<_, String>((settings, Arc::new(alerts), Arc::new(directory)))
         };
         let started = match loaded.await {
-            Ok((settings, alerts)) => {
+            Ok((settings, alerts, directory)) => {
                 log_broken_audit_end(&store).await;
-                self.start(&store, settings, &alerts, extend)
+                self.start(&store, settings, &alerts, directory, extend)
             }
             Err(reason) => Err(reason),
         };
@@ -265,21 +274,13 @@ impl Server {
         store: &Arc<Store>,
         settings: Arc<Settings>,
         alerts: &Arc<Alerts>,
+        directory: Arc<Directory>,
         extend: impl Extend,
     ) -> Result<Running, String> {
         let refused_listeners = listeners::refuse_unserved(&self.bootstrap.listeners);
         let admin_socket =
             AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
 
-        let metrics = Arc::clone(&self.metrics);
-        let api = tabellarius_admin::router(Admin {
-            store: Arc::clone(store),
-            settings: Arc::clone(&settings),
-            clock: Arc::clone(&self.clock),
-            started: self.started,
-            version: env!("CARGO_PKG_VERSION"),
-            internal_failures: Box::new(move || metrics.internal_failures.get()),
-        });
         let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
             resolv_conf: self.resolv_conf.clone(),
             trust_anchor: TrustAnchor::root(),
@@ -287,6 +288,17 @@ impl Server {
             clock: Arc::clone(&self.clock),
             cache_usage: self.metrics.dns_cache_usage(),
         }));
+        let metrics = Arc::clone(&self.metrics);
+        let api = tabellarius_admin::router(Admin {
+            store: Arc::clone(store),
+            settings: Arc::clone(&settings),
+            directory: Arc::clone(&directory),
+            verifier: Verifier::of(Arc::clone(&dns)),
+            clock: Arc::clone(&self.clock),
+            started: self.started,
+            version: env!("CARGO_PKG_VERSION"),
+            internal_failures: Box::new(move || metrics.internal_failures.get()),
+        });
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();
         let service = Service {
@@ -318,6 +330,7 @@ impl Server {
             stop,
             drain_deadline,
             settings,
+            directory,
             socket,
             background,
             refused_listeners,
@@ -332,7 +345,7 @@ impl Server {
         })?;
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
-            host_name = %self.bootstrap.host_name,
+            host_name = %self.bootstrap.hosts.mail_host(),
             refused_listeners = running.refused_listeners,
             "ready"
         );
@@ -363,6 +376,7 @@ impl Server {
                 while running.socket.join_next().await.is_some() {}
                 while running.background.join_next().await.is_some() {}
                 running.settings.finish().await;
+                running.directory.finish().await;
             }
             self.pseudonyms.forget_store();
             match Arc::into_inner(store) {

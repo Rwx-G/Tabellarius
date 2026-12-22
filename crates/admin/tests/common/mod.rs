@@ -3,18 +3,22 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
-use tabellarius_admin::API_PREFIX;
+use tabellarius_admin::{API_PREFIX, Admin};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
+use tabellarius_directory::{Directory, DirectoryFamily, UsageHook};
+use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
 use tabellarius_store::test_families::{Alpha, Beta, GlobalNotes, test_master_keys};
 use tabellarius_store::{IntentRegistry, KeyringFamily, Registry, SequenceFamily, Store};
 use tabellarius_types::ManualClock;
+use tabellarius_types::host::{DomainName, HostSet};
 use tower::ServiceExt;
 
 pub struct Scratch(PathBuf);
@@ -42,6 +46,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<AuditFamily>()
         .family::<SettingsFamily>()
         .family::<AlertFamily>()
+        .family::<DirectoryFamily>()
         .family::<Alpha>()
         .family::<Beta>()
         .build()
@@ -57,11 +62,46 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
     Arc::new(store)
 }
 
-/// The settings `settings` registers, as `store` holds them.
-pub async fn load(settings: SettingsBuilder, store: &Store) -> Arc<Settings> {
+/// A DNS that does not answer.
+pub struct Down;
+
+impl Lookup for Down {
+    fn lookup<'a>(&'a self, _: &'a str, _: RecordType) -> Answering<'a> {
+        Box::pin(async {
+            Answer::Unavailable {
+                reason: "no nameserver answers".to_owned(),
+            }
+        })
+    }
+}
+
+/// The directory of `store`, on the server `mail.example.com`.
+pub async fn directory(usage: Vec<UsageHook>, store: &Store) -> Arc<Directory> {
+    let mail_host = DomainName::parse("mail.example.com").expect("a name");
+    let server = HostSet::new(mail_host).expect("short enough");
+    let directory = Directory::load(server, usage, store).await.expect("loaded");
+    Arc::new(directory)
+}
+
+/// What the API acts on: `store`, with the settings `settings` registers as
+/// it holds them, no use of a Hosted domain and a DNS that is [`Down`].
+pub async fn admin(
+    settings: SettingsBuilder,
+    store: &Arc<Store>,
+    clock: Arc<ManualClock>,
+) -> Admin {
     let registry = settings.build().expect("valid");
     let (settings, _) = Settings::load(registry, store).await.expect("loaded");
-    Arc::new(settings)
+    Admin {
+        store: Arc::clone(store),
+        settings: Arc::new(settings),
+        directory: directory(Vec::new(), store).await,
+        verifier: Verifier::new(|| Arc::new(Down)),
+        clock,
+        started: Duration::ZERO,
+        version: "1.2.3",
+        internal_failures: Box::new(|| 0),
+    }
 }
 
 /// The answer of `router` to a request: its status, content type and body.

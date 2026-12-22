@@ -12,10 +12,11 @@
 //! know exits with its own status, which the systemd unit must not
 //! restart on (`exit_status::UNKNOWN_OP`); a command line that does not
 //! parse exits with the parser's; `tabellarius admin audit verify` has a
-//! status for an altered log (`exit_status::AUDIT_LOG_ALTERED`); every
-//! other failure exits with `exit_status::FAILURE`, as does a build that
-//! carries a test-only feature of the store (fault injection, pause seams),
-//! which never runs.
+//! status for an altered log (`exit_status::AUDIT_LOG_ALTERED`) and
+//! `tabellarius admin domain verify` one for a domain whose checks did not
+//! all pass (`exit_status::DOMAIN_NOT_VERIFIED`); every other failure exits
+//! with `exit_status::FAILURE`, as does a build that carries a test-only
+//! feature of the store (fault injection, pause seams), which never runs.
 
 #![forbid(unsafe_code)]
 
@@ -53,7 +54,7 @@ use tabellarius_admin::AuditVerification;
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
     AdminCommand, AdminOptions, AlertsCommand, AuditCommand, Command, CommandLine, ConfigCommand,
-    DnsCommand,
+    DnsCommand, DomainCommand, HostNameCommand,
 };
 use crate::registry::{InvalidRegistry, Registries};
 
@@ -167,6 +168,56 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Dns {
             command: DnsCommand::Status,
         } => print(admin_client::DnsReport(&server.dns_status()?)),
+        AdminCommand::Domain { command } => administer_domains(&server, command),
+    }
+}
+
+fn administer_domains(server: &AdminClient, command: &DomainCommand) -> Result<(), Failed> {
+    match command {
+        DomainCommand::Add { domain, reason } => {
+            let added = server.add_domain(domain, reason.text.as_deref())?;
+            print(admin_client::DomainAdded(&added))
+        }
+        DomainCommand::List => print(admin_client::Domains(&server.domains()?)),
+        DomainCommand::Remove { domain, reason } => {
+            let removed = server.remove_domain(domain, reason.text.as_deref())?;
+            let removed = admin_client::Name(&removed);
+            print(format_args!("Hosted domain {removed} removed\n"))
+        }
+        DomainCommand::Verify { domain } => {
+            let verification = server.verify_domain(domain)?;
+            print(admin_client::VerificationReport(&verification))?;
+            if verification.passed {
+                return Ok(());
+            }
+            Err(Failed {
+                status: exit_status::DOMAIN_NOT_VERIFIED,
+                problem: format!(
+                    "the DNS records of {} did not all pass",
+                    admin_client::Name(&verification.domain)
+                ),
+            })
+        }
+        DomainCommand::HostName { command } => match command {
+            HostNameCommand::Add {
+                domain,
+                host_name,
+                reason,
+            } => {
+                let added = server.add_host_name(domain, host_name, reason.text.as_deref())?;
+                let added = admin_client::Name(&added);
+                print(format_args!("client host name {added} added\n"))
+            }
+            HostNameCommand::Remove {
+                domain,
+                host_name,
+                reason,
+            } => {
+                let removed = server.remove_host_name(domain, host_name, reason.text.as_deref())?;
+                let removed = admin_client::Name(&removed);
+                print(format_args!("client host name {removed} removed\n"))
+            }
+        },
     }
 }
 

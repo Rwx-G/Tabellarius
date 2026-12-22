@@ -1372,7 +1372,9 @@ dependencies = [
  "tabellarius-audit",
  "tabellarius-config",
  "tabellarius-crypto",
+ "tabellarius-directory",
  "tabellarius-dns",
+ "tabellarius-dnscheck",
  "tabellarius-http",
  "tabellarius-store",
  "tabellarius-types",
@@ -1394,6 +1396,8 @@ dependencies = [
  "tabellarius-alert",
  "tabellarius-audit",
  "tabellarius-config",
+ "tabellarius-directory",
+ "tabellarius-dnscheck",
  "tabellarius-http",
  "tabellarius-store",
  "tabellarius-types",
@@ -1450,6 +1454,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabellarius-directory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabellarius-audit",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tabellarius-dns"
 version = "0.1.0"
 dependencies = [
@@ -1460,6 +1478,15 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "tabellarius-dnscheck"
+version = "0.1.0"
+dependencies = [
+ "tabellarius-dns",
+ "tabellarius-types",
+ "tokio",
 ]
 
 [[package]]
@@ -1494,6 +1521,7 @@ dependencies = [
 name = "tabellarius-types"
 version = "0.1.0"
 dependencies = [
+ "idna",
  "serde",
  "thiserror",
 ]

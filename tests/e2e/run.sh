@@ -12,8 +12,9 @@
 # Commands:
 #   smoke   every service answers; the server under test printed its
 #           version and is still running.
-#   dns     the crate `dns` tells the zones of the knot service apart, and
-#           a server without any network starts and says that DNSSEC
+#   dns     the crate `dns` tells the zones of the knot service apart, the
+#           crate `dnscheck` verifies the Hosted domains they hold, and a
+#           server without any network starts and says that DNSSEC
 #           validation is unavailable.
 #   online  the server, with a route out and the nameserver of that IP
 #           address, authenticates the root zone, the only one it asks

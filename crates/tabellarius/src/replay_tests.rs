@@ -18,12 +18,14 @@ use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAler
 use tabellarius_audit::{Action, AuditFamily, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys};
+use tabellarius_directory::Directory;
 use tabellarius_store::test_families::{TEST_KEK_HEX, create_test_account};
 use tabellarius_store::{
     Batch, DatabaseKind, DatabaseName, KeyringFamily, KeyringOp, RetireAccountDek, SequenceFamily,
     SequenceOp, Store,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::{Clock, ManualClock};
 
@@ -127,6 +129,7 @@ struct Run<'a> {
     generator: &'a mut Generator,
     store: Arc<Store>,
     settings: Settings,
+    directory: Directory,
     /// The newest DEK generation of each account but [`HOME`] and those a
     /// retirement was recorded of, whose database no longer opens.
     accounts: &'a mut BTreeMap<u64, u32>,
@@ -217,6 +220,30 @@ impl Run<'_> {
         }
     }
 
+    /// Adds a Hosted domain and returns its name.
+    async fn new_domain(&mut self) -> DomainName {
+        let domain = format!("d{:x}.example", self.generator.next());
+        let domain = DomainName::parse(&domain).expect("a name");
+        let actor = self.actor();
+        self.directory
+            .create_domain(&self.store, actor, AT, domain.clone())
+            .await
+            .expect("added");
+        domain
+    }
+
+    /// Adds a Hosted domain with a client host name and returns both.
+    async fn new_host_name(&mut self) -> (DomainName, DomainName) {
+        let domain = self.new_domain().await;
+        let host_name = DomainName::parse(&format!("imap.{domain}")).expect("a name");
+        let actor = self.actor();
+        self.directory
+            .add_host_name(&self.store, actor, AT, domain.clone(), host_name.clone())
+            .await
+            .expect("added");
+        (domain, host_name)
+    }
+
     /// Commits a random op of the variant `name` of `family`.
     async fn submit(&mut self, family: &str, name: &str) {
         match (family, name) {
@@ -295,6 +322,28 @@ impl Run<'_> {
                     .await
                     .expect("set");
             }
+            ("directory", "CreateDomain") => {
+                self.new_domain().await;
+            }
+            ("directory", "RemoveDomain") => {
+                let (domain, _) = self.new_host_name().await;
+                let actor = self.actor();
+                self.directory
+                    .remove_domain(&self.store, actor, AT, domain)
+                    .await
+                    .expect("removed");
+            }
+            ("directory", "AddHostName") => {
+                self.new_host_name().await;
+            }
+            ("directory", "RemoveHostName") => {
+                let (domain, host_name) = self.new_host_name().await;
+                let actor = self.actor();
+                self.directory
+                    .remove_host_name(&self.store, actor, AT, domain, host_name)
+                    .await
+                    .expect("removed");
+            }
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);
@@ -356,10 +405,16 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     let (loaded, _) = Settings::load(sections.registry, &store)
         .await
         .expect("loaded");
+    let mail_host = DomainName::parse("mail.example.com").expect("a name");
+    let server = HostSet::new(mail_host).expect("short enough");
+    let directory = Directory::load(server, Vec::new(), &store)
+        .await
+        .expect("loaded");
     let mut run = Run {
         generator,
         store: Arc::clone(&store),
         settings: loaded,
+        directory,
         accounts: &mut accounts,
         next_account: &mut next_account,
     };
@@ -372,6 +427,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         run.submit(family, name).await;
     }
     run.settings.finish().await;
+    run.directory.finish().await;
     drop(run);
 
     let replayed = open(&scratch.join("replayed"), master_keys(scratch, 2)).await;

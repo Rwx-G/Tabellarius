@@ -202,6 +202,46 @@ async fn a_check_asks_the_nameservers_and_keeps_the_answers_cached() {
 }
 
 #[tokio::test]
+async fn own_caches_see_what_changed_and_leave_the_others_alone() {
+    const ASKED: &str = "www.insecure.test";
+    let server = Nameserver::start().await;
+    let latest = Arc::new(AtomicU64::new(0));
+    let (dns, _, _) = server.resolver_reporting(Box::new({
+        let latest = Arc::clone(&latest);
+        move |bytes| latest.store(bytes, Ordering::Relaxed)
+    }));
+    let dns = Arc::new(dns);
+    let nothing = dns.with_own_caches().lookup(ASKED, RecordType::A).await;
+    assert!(is_unavailable(&nothing), "no check ended: {nothing:?}");
+    dns.check().await;
+    let before = Answer::Insecure(address(2));
+    assert_eq!(addresses_of(&dns, ASKED).await, before);
+    let held = latest.load(Ordering::Relaxed);
+
+    let first = dns.with_own_caches();
+    assert_eq!(first.lookup(ASKED, RecordType::A).await, before);
+    server.move_to(ASKED, Ipv4Addr::new(192, 0, 2, 7));
+    let asked = server.times_asked(ASKED, RecordType::A);
+    assert_eq!(first.lookup(ASKED, RecordType::A).await, before);
+    assert_eq!(
+        server.times_asked(ASKED, RecordType::A),
+        asked,
+        "it has some"
+    );
+
+    let second = dns.with_own_caches();
+    let after = Answer::Insecure(address(7));
+    assert_eq!(second.lookup(ASKED, RecordType::A).await, after);
+    assert_eq!(
+        second.lookup("secure.test", RecordType::A).await,
+        Answer::Secure(address(1)),
+        "it validates as well"
+    );
+    assert_eq!(latest.load(Ordering::Relaxed), held, "not counted there");
+    assert_eq!(addresses_of(&dns, ASKED).await, before, "still cached");
+}
+
+#[tokio::test]
 async fn the_caches_stay_within_their_budget() {
     let server = Nameserver::start().await;
     let highest = Arc::new(AtomicU64::new(0));
@@ -506,6 +546,36 @@ async fn a_name_under_a_signed_dname_is_where_it_says() {
             "{name} {record_type}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_alias_answered_alone_counts_when_its_target_is_known_already() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    server.set(Mode::LinkByLink);
+    let known = Answer::Secure(address(1));
+    assert_eq!(addresses_of(&dns, "secure.test").await, known);
+    // The second time, the answer is held too.
+    for _ in 0..2 {
+        assert_eq!(addresses_of(&dns, "alias.test").await, known);
+        assert_eq!(
+            addresses_of(&dns, "alias.insecure.test").await,
+            Answer::Insecure(address(1))
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_alias_its_nameserver_does_not_confirm_is_no_answer() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    server.set(Mode::Contradicting);
+    let known = Answer::Secure(address(1));
+    assert_eq!(addresses_of(&dns, "secure.test").await, known);
+    let answer = addresses_of(&dns, "alias.insecure.test").await;
+    assert!(is_unavailable(&answer), "{answer:?}");
 }
 
 #[tokio::test]

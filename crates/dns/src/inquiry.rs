@@ -3,9 +3,10 @@
 //! `hickory-resolver` follows the aliases of a name by itself, but checks
 //! the proof of an absence against the name asked. So an absence behind an
 //! alias is a broken signature for it, however well signed, and so is a name
-//! under a DNAME, whose alias is made up on the way and never signed. When it
-//! says so, each alias is looked at by itself here, then its target: the
-//! answer is as authenticated as the weakest step.
+//! under a DNAME, whose alias is made up on the way and never signed. It also
+//! loses an alias answered alone whose target it holds. Then each alias is
+//! looked at by itself here, then its target: the answer is as authenticated
+//! as the weakest step.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::BinDecodable;
 use tabellarius_types::limits::{DNS_ALIASES_MAX, DNS_QUESTIONS_PER_LOOKUP_MAX};
 
-use crate::answer::{Absence, Answer, Found, Reading};
+use crate::answer::{Absence, Answer, Found, Reading, unlinked};
 use crate::service::{Dns, Serving};
 
 /// Where an alias leads.
@@ -87,14 +88,11 @@ impl<'a> Inquiry<'a> {
         let mut all_secure = true;
         for _ in 0..=DNS_ALIASES_MAX {
             let result = self.ask(&name, record_type).await?;
-            let alone = match Reading::new(&name, record_type, &result)? {
-                Reading::Found { found, secure } => {
-                    return Ok(Answer::found(found, all_secure && secure));
-                }
-                Reading::Broken => None,
-                Reading::Unproven(absence) => Some(absence),
-            };
-            match (self.alias(&name).await?, alone) {
+            let reading = Reading::new(&name, record_type, &result)?;
+            if let Reading::Found { found, secure } = reading {
+                return Ok(Answer::found(found, all_secure && secure));
+            }
+            match (self.alias(&name).await?, reading) {
                 (Place::Alias(alias), _) => {
                     if record_type == RecordType::CNAME {
                         let alias_record = RData::CNAME(CNAME(alias.target));
@@ -105,12 +103,13 @@ impl<'a> Inquiry<'a> {
                     name = alias.target;
                 }
                 // The name is absent, or its zone unsigned.
-                (Place::Nothing { absence, secure }, Some(alone))
+                (Place::Nothing { absence, secure }, Reading::Unproven(alone))
                     if absence == Absence::Name || !secure =>
                 {
                     let absence = if secure { absence } else { alone };
                     return Ok(Answer::found(Found::Absent(absence), all_secure && secure));
                 }
+                (Place::Nothing { .. }, Reading::Unlinked) => return Err(unlinked()),
                 _ => return Ok(Answer::Bogus),
             }
         }
@@ -137,6 +136,7 @@ impl<'a> Inquiry<'a> {
                 absence,
                 secure: false,
             }),
+            Reading::Unlinked => Err(unlinked()),
             Reading::Broken => {
                 // Nothing further holds without its keys either.
                 self.fetch_links(name, RecordType::CNAME).await?;
@@ -172,11 +172,12 @@ impl<'a> Inquiry<'a> {
                     .map(Some)
                     .map_err(|error| format!("{name} moved to a name too long: {error}"));
             }
-            // Nothing moves a name that an authenticated proof speaks about.
-            if let Reading::Found { secure: true, .. } =
-                Reading::new(&above, RecordType::DNAME, &result)?
-            {
-                break;
+            match Reading::new(&above, RecordType::DNAME, &result)? {
+                // Nothing moves a name that an authenticated proof speaks
+                // about.
+                Reading::Found { secure: true, .. } => break,
+                Reading::Unlinked => return Err(unlinked()),
+                _ => {}
             }
         }
         Ok(None)

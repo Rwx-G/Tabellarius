@@ -1344,6 +1344,11 @@ So that addresses in a Hosted domain resolve to accounts with their own encrypte
 **And** the account creation intent is the first production intent kind: this story adds the `directory` range to `IntentKind::RANGES` in `types` (AD-27 Binds) and registers the kind with its handler in the binary's intent registry
 **And** its intent handler returns quickly and never blocks: handlers run synchronously with no timeout, during the store open among other places (from story 1.16)
 
+**Given** a Hosted domain (from story 2.4, which refuses `postmaster` and `abuse` for now)
+**When** the Administrator names an account with `tabellarius admin domain add --postmaster-account` or `domain set-postmaster`
+**Then** `postmaster` and `abuse` of the domain resolve to that account, which may be in another Hosted domain; without a choice it is the first account created in the domain, and until then they keep refusing temporarily (rule set in story 2.4)
+**And** the accounts of a domain, closed ones included, its Send-as addresses and that account count among its uses, so `domain remove` is refused and lists them, within a bound
+
 ### Story 2.6: Resolve Aliases, Catch-all and plus-addresses
 
 As an Administrator,
@@ -1358,6 +1363,7 @@ So that every address the server accepts maps predictably to the right accounts.
 **When** the Administrator runs `tabellarius admin alias create team@example.org --to alice@example.org --to bob@example.org`
 **Then** a `CreateAlias` op and its audit entry commit together, and `team@example.org` resolves to both accounts
 **And** an Alias whose address is already an account or an Alias, or whose target is not a Mailbox account, is refused
+**And** the Aliases and the Catch-all of a domain count among its uses, so `domain remove` is refused and lists them (story 2.4)
 
 **Given** an Alias target that is an external address
 **When** the Administrator creates it

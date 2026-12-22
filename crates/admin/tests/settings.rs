@@ -5,15 +5,14 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use common::{Scratch, call, load, open_store, uri};
+use common::{Scratch, admin, call, open_store, uri};
 use serde_json::{Value, json};
 use tabellarius_admin::{
-    AUDIT_VERIFY_PATH, Admin, AuditVerification, SETTINGS_PATH, SettingChanged, SettingSource,
+    AUDIT_VERIFY_PATH, AuditVerification, SETTINGS_PATH, SettingChanged, SettingSource,
     SettingView, for_local_peer, router,
 };
 use tabellarius_config::{Handle, MaxBytes, Range, Setting, SettingsBuilder};
@@ -53,14 +52,7 @@ async fn api(scratch: &Scratch) -> (Router, Arc<Store>, Handle<i64>) {
     let mut builder = SettingsBuilder::default();
     let size = builder.register(SIZE);
     builder.register(NAME);
-    let api = router(Admin {
-        store: Arc::clone(&store),
-        settings: load(builder, &store).await,
-        clock,
-        started: Duration::ZERO,
-        version: "1.2.3",
-        internal_failures: Box::new(|| 0),
-    });
+    let api = router(admin(builder, &store, clock).await);
     (api, store, size)
 }
 
