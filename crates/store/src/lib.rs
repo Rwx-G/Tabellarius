@@ -38,7 +38,8 @@
 //!    refused when the other records it further on than it is
 //!    ([`StoreError::StaleCopy`], see Stale copies).
 //! 5. The missing directories of the AD-4 tree are created with mode
-//!    0700.
+//!    0700, and what a stopped process left in the spool is removed (see
+//!    Spool).
 //! 6. `global.db` and `queue.db` open through `vfs` with the database
 //!    scopes `global` and `queue` under the server DEK, each with one
 //!    write connection and a read pool of
@@ -638,6 +639,24 @@
 //! meanwhile is dropped, and under the lock the collection deletes with,
 //! so a blob collected meanwhile is not brought back.
 //!
+//! # Spool
+//!
+//! A message on its way in belongs to no database yet. It waits in the
+//! [`Spool`] from its first byte until it is stored for good or refused: in
+//! memory, up to
+//! [`SPOOL_MEMORY_PER_MESSAGE_BYTES`](tabellarius_types::limits::SPOOL_MEMORY_PER_MESSAGE_BYTES)
+//! and as long as all of them hold no more than
+//! [`SPOOL_MEMORY_BYTES`](tabellarius_types::limits::SPOOL_MEMORY_BYTES),
+//! then in a file of `spool/`, as long as all the files hold no more than
+//! [`SPOOL_FILES_BYTES`](tabellarius_types::limits::SPOOL_FILES_BYTES): past
+//! it the message is lost as on a full disk ([`StoreError::is_disk_full`]).
+//! A file is sealed under a key made when the store opens and written nowhere
+//! ([`SpoolKey`]). It goes with the message, whatever became of it
+//! ([`Spooled::discard`], or the last handle on it); it is never synced, since
+//! nothing in it was acknowledged. The next open removes what a stopped process left, before
+//! any caller has the store. What it cannot remove it logs, and opens: nobody
+//! has the key of it.
+//!
 //! # Maintenance
 //!
 //! The store runs no timer: the server's tick calls [`Store::maintain`],
@@ -749,6 +768,7 @@ pub const TEST_ONLY_FEATURES_ENABLED: bool =
 pub const SERVER_KEYS_FILE: &str = tree::SERVER_KEYS;
 mod sequence;
 mod server_keys;
+mod spool;
 mod tree;
 mod tx;
 mod wall_clock;
@@ -765,7 +785,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use tabellarius_crypto::{KeyGeneration, Keyring, MacKey, MasterKeys};
+use tabellarius_crypto::{KeyGeneration, Keyring, MacKey, MasterKeys, SpoolKey};
 use tabellarius_types::Clock;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::STORE_BLOCKING_THREADS;
@@ -804,6 +824,7 @@ pub use ops::{
 pub use registry::{GoldenProblem, Registry, RegistryBuilder, RegistryError};
 pub use retention::Retained;
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
+pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
 pub use tx::{Denial, DerivedTx, JournalTx, Prepare, Tx, TxError};
 pub use wall_clock::WallClockAnomaly;
 pub use writer::{Batch, Committed, OpFailure, Step};
@@ -999,6 +1020,7 @@ pub struct Store {
     released: Option<oneshot::Receiver<()>>,
     lookup_key: MacKey,
     data_directory: PathBuf,
+    spool: Spool,
     intent_sweep: IntentSweep,
 }
 
@@ -1143,6 +1165,9 @@ impl Store {
         accepted: Vec<DatabaseName>,
     ) -> Result<Self, StoreError> {
         let data_directory = data_directory.into();
+        // First: an error past the open of the databases would close them on
+        // the thread of the caller.
+        let spool_key = SpoolKey::generate().map_err(StoreError::SpoolKey)?;
         let pool = BlockingPool::new(BLOCKING_THREADS);
         let directory = data_directory.clone();
         let opened = pool
@@ -1158,8 +1183,15 @@ impl Store {
                 )
             })
             .await?;
+        let spool = Spool::new(
+            data_directory.join(tree::SPOOL),
+            opened.state.user,
+            pool.handle().clone(),
+            spool_key,
+        );
         Ok(Self {
             pool,
+            spool,
             state: Some(Arc::new(opened.state)),
             released: Some(opened.released),
             lookup_key: opened.lookup_key,
@@ -1171,6 +1203,13 @@ impl Store {
     /// The data directory.
     pub fn data_directory(&self) -> &Path {
         &self.data_directory
+    }
+
+    /// Where a message waits while it is received. A message still in a
+    /// clone of it when the store closes is good for nothing: end the
+    /// sessions first.
+    pub fn spool(&self) -> &Spool {
+        &self.spool
     }
 
     /// The server lookup key: the MAC handle of permanent lookup records
@@ -1490,6 +1529,7 @@ fn open_data_directory(
     let global_recorded = queue.freshness.about(DatabaseName::Global);
     let queue_recorded = global.freshness.about(DatabaseName::Queue);
     tree::ensure_directories(on_pool, data_directory, user)?;
+    spool::sweep(on_pool, &data_directory.join(tree::SPOOL))?;
     let opened_at = now(clock.as_ref());
     let lock = Arc::new(lock);
     let journal_failures = Arc::new(JournalFailureLog::default());

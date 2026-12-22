@@ -31,6 +31,10 @@ const MIB: u64 = 1024 * KIB;
 /// says 256 MB; the decimal reading is the stricter one.
 pub const IDLE_ANON_MEMORY_CEILING_BYTES: u64 = 256_000_000;
 
+/// NFR-2: the memory of the server at its busiest, an inbound burst
+/// included.
+pub const PEAK_MEMORY_CEILING_BYTES: u64 = 1_000_000_000;
+
 /// NFR-1 reference load: Mailbox accounts open, one `account.db` each.
 pub const REFERENCE_ACCOUNTS: u64 = 50;
 
@@ -603,6 +607,158 @@ pub const SYSTEMD_CREDS_DEADLINE: Duration = Duration::from_secs(60);
 /// `systemd-creds` complains about: many times what a Master key takes.
 pub const SYSTEMD_CREDS_OUTPUT_MAX_BYTES: usize = 64 * KIB as usize;
 
+/// The connections port 25 serves at once (NFR-9). An initial value: a
+/// burst of 50 messages a second (NFR-2) has fewer under way.
+pub const SMTP_CONNECTIONS_MAX: usize = 256;
+
+/// The connections port 25 serves at once from one address (NFR-9).
+pub const SMTP_CONNECTIONS_PER_ADDRESS_MAX: usize = 20;
+
+/// How long a peer may take to send its next command, from the reply to the
+/// one before (NFR-9; RFC 5321, section 4.5.3.2.7), and to read a reply.
+pub const SMTP_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long a peer may send nothing in the middle of a message (RFC 5321,
+/// section 4.5.3.2.5).
+pub const SMTP_DATA_READ_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
+/// How long a session may go on without a message stored, from its start or
+/// from the last one: a peer that sends a command or a byte now and then
+/// gives its connection up. The commands and the messages refused in between
+/// count too, so a message has what they leave of it.
+pub const SMTP_SESSION_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// The slowest link the largest message is sure to come in time over, in
+/// bits a second.
+const SMTP_SLOWEST_LINK_BITS: u64 = 500_000;
+
+const _: () = assert!(
+    SMTP_MESSAGE_SIZE_MAX_BYTES as u64 * 8 / SMTP_SLOWEST_LINK_BITS
+        <= SMTP_SESSION_TIMEOUT.as_secs() * 3 / 4,
+    "a slow sender has no time for the largest message, with a quarter of it for the rest"
+);
+
+/// How long a peer has to read the last replies once the server closes a
+/// session or stops, and how long the server then reads what the peer still
+/// sends: a socket closed with bytes unread drops the last reply.
+pub const SMTP_LINGER: Duration = Duration::from_secs(2);
+
+/// The longest command line, its CRLF included, before what each extension
+/// offered adds to it (RFC 5321, section 4.5.3.1.4).
+pub const SMTP_COMMAND_LINE_BYTES: usize = 512;
+
+/// The longest line of a message, its CRLF included. RFC 5321 (section
+/// 4.5.3.1.6) lets a sender count on 1000, and ordinary mail goes past it:
+/// a page of HTML on one line. The server holds no line, so a refusal would
+/// save nothing.
+pub const SMTP_TEXT_LINE_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// The recipients of one message: what RFC 5321 (section 4.5.3.1.8) has a
+/// server take at least.
+pub const SMTP_RECIPIENTS_MAX: usize = 100;
+
+/// The recipients one session may name that are refused for good, before it
+/// is closed: whoever guesses addresses pays a connection for so many. A
+/// sender with a stale list has a final answer for as many at each try, so
+/// it comes to the end of it.
+pub const SMTP_RECIPIENTS_REFUSED_MAX: usize = 20;
+
+/// The `RCPT` commands of one transaction, those past
+/// [`SMTP_RECIPIENTS_MAX`] included, before the session is closed.
+pub const SMTP_RECIPIENT_COMMANDS_MAX: usize = 1_000;
+
+/// The commands of a session since its start, or since the last message it
+/// brought, that brought nothing. A recipient of a transaction has the limit
+/// [`SMTP_RECIPIENT_COMMANDS_MAX`], and a chunk with something in it those of
+/// its message, refused or not; every other one counts here, but `QUIT`. Past
+/// it the session is closed.
+pub const SMTP_IDLE_COMMANDS_MAX: usize = 100;
+
+/// The `Received` headers of a message. More of them are a loop (RFC 5321,
+/// section 6.3, asks for 100 at least).
+pub const SMTP_RECEIVED_HEADERS_MAX: usize = 100;
+
+/// The least an Operator may set the largest message to.
+pub const SMTP_MESSAGE_SIZE_MIN_BYTES: usize = 1_000_000;
+
+/// The most an Operator may set the largest message to: what the memory of
+/// one delivery allows, by the assertion on
+/// [`PEAK_MEMORY_CEILING_BYTES`] below.
+pub const SMTP_MESSAGE_SIZE_MAX_BYTES: usize = 150_000_000;
+
+/// What is read of a message past the largest one, so that its sender gets
+/// the refusal at the end of it. Past this too, the server answers and
+/// closes.
+pub const SMTP_EXCESS_BYTES_MAX: usize = 64 * MIB as usize;
+
+const _: () = assert!(
+    SMTP_MESSAGE_SIZE_MAX_BYTES / 3 < SMTP_EXCESS_BYTES_MAX,
+    "a message of lines that are one dot, which the peer doubles, must reach its end"
+);
+
+/// The memory one session may hold, the text of its message excluded, which
+/// counts in [`SPOOL_MEMORY_BYTES`]: its buffers, the longest command, the
+/// envelope of [`SMTP_RECIPIENTS_MAX`] recipients with their DSN parameters,
+/// the chunk of a spool file, and room for the TLS session of
+/// [`TLS_SESSION_BYTES`]. `crates/smtp/tests/memory.rs` measures it.
+pub const SMTP_SESSION_BYTES: u64 = 320 * KIB;
+
+/// The messages held in memory while they are received, all sessions
+/// together; a message that finds no room goes to a file of the spool
+/// (AD-15). The rest of [`IN_FLIGHT_BYTES`] is for what the store has in its
+/// queues.
+pub const SPOOL_MEMORY_BYTES: usize = 4 * MIB as usize;
+
+/// The part of [`SPOOL_MEMORY_BYTES`] one message may hold; a longer one
+/// goes to a file. Three times the average message of the NFR-2 burst.
+pub const SPOOL_MEMORY_PER_MESSAGE_BYTES: usize = 256 * KIB as usize;
+
+/// What a message takes of [`SPOOL_MEMORY_BYTES`] at a time.
+pub const SPOOL_PIECE_BYTES: usize = 16 * KIB as usize;
+
+const _: () = assert!(
+    (SPOOL_MEMORY_BYTES as u64) < IN_FLIGHT_BYTES
+        && SPOOL_MEMORY_PER_MESSAGE_BYTES < SPOOL_MEMORY_BYTES
+        && SPOOL_MEMORY_PER_MESSAGE_BYTES.is_multiple_of(SPOOL_PIECE_BYTES)
+        && SPOOL_PIECE_BYTES > 0,
+    "the spool holds more in memory than its share"
+);
+
+/// The messages held in files while they are received, all sessions together:
+/// a message past it is refused for now, as if the disk were full, which the
+/// rest of the server needs too. An initial value, not measured.
+pub const SPOOL_FILES_BYTES: usize = 4 * 1024 * MIB as usize;
+
+const _: () = assert!(
+    SMTP_CONNECTIONS_PER_ADDRESS_MAX * SMTP_MESSAGE_SIZE_MAX_BYTES < SPOOL_FILES_BYTES,
+    "one address fills the spool with the largest messages"
+);
+
+/// The memory of every session port 25 serves at once. No line of
+/// [`MEMORY_BUDGET`]: an idle server has none.
+pub const SMTP_SESSIONS_BYTES: u64 = SMTP_CONNECTIONS_MAX as u64 * SMTP_SESSION_BYTES;
+
+const _: () = assert!(
+    IDLE_ANON_MEMORY_CEILING_BYTES
+        + SMTP_SESSIONS_BYTES
+        // The delivery of the largest message, which is read whole: its
+        // bytes, what reading any message may take, and what the parts of
+        // the bytes past the default size may decode to.
+        + SMTP_MESSAGE_SIZE_MAX_BYTES as u64
+        + MIME_READ_MEMORY_MAX_BYTES as u64
+        + (MIME_DECODED_SIZE_FACTOR
+            * (SMTP_MESSAGE_SIZE_MAX_BYTES - MESSAGE_SIZE_MAX_DEFAULT_BYTES)) as u64
+        <= PEAK_MEMORY_CEILING_BYTES,
+    "receiving and delivering the largest message takes the server over the NFR-2 ceiling"
+);
+
+const _: () = assert!(
+    SMTP_MESSAGE_SIZE_MIN_BYTES < MESSAGE_SIZE_MAX_DEFAULT_BYTES
+        && MESSAGE_SIZE_MAX_DEFAULT_BYTES <= SMTP_MESSAGE_SIZE_MAX_BYTES
+        && SMTP_MESSAGE_SIZE_MAX_BYTES + SMTP_EXCESS_BYTES_MAX <= MIME_SOURCE_MAX_BYTES,
+    "the bounds of the largest message do not hold together"
+);
+
 /// NFR-7: from the start of the process to the first connection accepted,
 /// on the reference load.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(3);
@@ -933,6 +1089,9 @@ const _: () = assert!(
 /// once per interval, not once per call. A value chosen here, not
 /// measured.
 pub const RETIREMENT_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// FR-24: the largest message taken unless an Operator says otherwise.
+pub const MESSAGE_SIZE_MAX_DEFAULT_BYTES: usize = 50_000_000;
 
 /// AD-15: how many parts deep a message is read, the part at the top
 /// included. Measured by spike S6 (story 1.8,

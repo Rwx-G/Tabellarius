@@ -60,7 +60,8 @@ use tabellarius_types::limits::{
     ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, ALIAS_TARGETS_MAX,
     ALIASES_PER_PAGE_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
     DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT, PREFLIGHT_OPTIONS_MAX, REFERENCE_ACCOUNTS,
-    STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
+    SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_MESSAGE_SIZE_MIN_BYTES, STARTUP_DEADLINE,
+    WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1419,6 +1420,36 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
     });
 }
 
+/// The memory of a delivery is reserved for a message of the upper bound.
+#[test]
+fn the_largest_message_is_set_between_its_bounds_alone() {
+    let site = Site::new();
+    site.take_over_data();
+    current_thread().block_on(async {
+        let sections = settings::assemble().expect("settings");
+        let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let store = Arc::new(store);
+        let (settings, _) = Settings::load(sections.registry, &store)
+            .await
+            .expect("loaded");
+        for (size, is_taken) in [
+            (SMTP_MESSAGE_SIZE_MIN_BYTES - 1, false),
+            (SMTP_MESSAGE_SIZE_MIN_BYTES, true),
+            (SMTP_MESSAGE_SIZE_MAX_BYTES, true),
+            (SMTP_MESSAGE_SIZE_MAX_BYTES + 1, false),
+        ] {
+            let actor = Actor::new(Principal::System);
+            let key = "smtp.inbound.max_message_size";
+            let value = size.to_string();
+            let set = settings.set(&store, actor, 0, key, &value).await;
+            assert_eq!(set.is_ok(), is_taken, "{size}: {set:?}");
+        }
+        settings.finish().await;
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+    });
+}
+
 #[test]
 fn a_second_server_on_a_data_directory_is_refused_and_the_first_keeps_serving() {
     let site = Site::new();
@@ -1455,6 +1486,38 @@ fn a_second_server_on_a_runtime_directory_is_refused_and_the_first_keeps_serving
     assert!(line.contains("admin.sock is in use"), "{line}");
     status_of(first.request("GET", &status_path()));
     first.stop();
+}
+
+/// Here a directory of root, which the service user cannot empty.
+#[test]
+fn a_server_starts_with_a_spool_it_cannot_empty_and_says_so() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    let log = server.stop();
+    assert!(!log.contains("cannot be removed"), "{log}");
+
+    let spool = site.data().join("spool");
+    let kept = spool.join("not-to-be-named");
+    std::fs::create_dir(&kept).expect("made");
+    std::fs::write(kept.join("file"), "left").expect("written");
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).expect("mode");
+    // On both sides of it, whatever the order the directory is read in.
+    for name in 0..100 {
+        std::fs::write(spool.join(name.to_string()), "left").expect("written");
+    }
+    let mut server = site.serve();
+    server.wait_ready();
+    let left: Vec<_> = std::fs::read_dir(&spool)
+        .expect("listed")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert_eq!(left, [kept], "the rest goes");
+    let log = server.stop();
+    let line = log.lines().find(|line| line.contains("cannot be removed"));
+    let line = line.expect("a line in the log");
+    assert!(line.contains("left=1"), "{line}");
+    assert!(!line.contains("not-to-be-named"), "{line}");
 }
 
 #[test]

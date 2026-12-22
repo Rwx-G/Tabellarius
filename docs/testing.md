@@ -189,6 +189,7 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 | `smtp_commands` | An SMTP session (`smtp-proto-tab`): command lines, and the message data and chunks they announce. The result is the same however the stream is cut into reads; the lines, the messages, the chunks, `DATA` and `BDAT` are those of the strict reader of the fork's own tests; an address is what stands between the brackets of its own line. That the parameters mean what the client wrote is for the unit tests |
 | `smtp_data` | Message data (`smtp-proto-tab`), after `DATA`, then in chunks after `BDAT`, compared in the same two ways |
 | `smtp_replies` | The replies of an SMTP server (`smtp-proto-tab`), the same however they are cut into reads and once written again, and so is what an `EHLO` reply offers |
+| `smtp_session` | A whole session of port 25 (`smtp`), read whole and cut into reads: the replies and the messages stored are the same, a message is acknowledged when it is stored and only then, no line of it ends with anything but CRLF, and it went to the account its recipients lead to |
 | `mime_message` | A message as anyone may send it (`mime`), any bytes: its tree of parts, its texts and its ranges hold what the tests of the crate check |
 | `server_keys` | `server.keys` (`store`), decoded as `Store::open` decodes it |
 | `op_envelope` | The postcard op envelope (`store`), as replay reads it; one that decodes re-encodes to a canonical form that decodes to itself |

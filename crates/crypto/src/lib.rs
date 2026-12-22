@@ -157,6 +157,15 @@
 //! reveals anything else about the content, and ids of different accounts
 //! are unrelated.
 //!
+//! # Spool files
+//!
+//! A message on its way in waits in a file that only this process can read
+//! ([`SpoolKey`]): the key of the spool is random, made at the start, and
+//! has no wrapped form. The key of a file is HKDF-SHA-256 of it with the
+//! random id of the file, so the chunks of a file are numbered by a counter,
+//! as those of a blob. The format is no format of this server's data: no
+//! other process ever reads one.
+//!
 //! # Page keys
 //!
 //! Database pages (`vfs`, spike S2) are sealed through a [`PageKey`]:
@@ -226,6 +235,7 @@ mod master_key;
 mod new_master_key;
 mod page_key;
 mod signing;
+mod spool;
 mod working;
 mod wrapped;
 
@@ -248,6 +258,7 @@ pub use master_key::{
 pub use new_master_key::NewMasterKey;
 pub use page_key::{NONCE_POOL_BATCH, NoncePool, PageKey, PageSeal, SealCeiling};
 pub use signing::{SigningKey, SigningKeyType};
+pub use spool::{SpoolKey, SpoolOpener, SpoolSealer};
 pub use working::{Dek, MacLabel, SealLabel};
 pub use wrapped::{KEY_GENERATION_BYTES, KeyGeneration, KeyKind, WRAPPED_KEY_LEN, WrappedKey};
 

@@ -12,8 +12,9 @@ use tabellarius_config::{
 use tabellarius_directory::Directory;
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
 use tabellarius_types::limits::{
-    DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT,
-    MTA_STS_MAX_AGE_MAX,
+    DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
+    MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES,
+    SMTP_MESSAGE_SIZE_MIN_BYTES,
 };
 
 const DRAIN_DEADLINE: Setting<Duration> = Setting {
@@ -227,6 +228,38 @@ impl MtaStsSettings {
     }
 }
 
+const SMTP_INBOUND_MAX_MESSAGE_SIZE: Setting<i64> = Setting {
+    key: "smtp.inbound.max_message_size",
+    reason: "the largest message taken from another mail server, in bytes: a larger one is refused for good, and each one takes that much memory while it is delivered",
+    default: MESSAGE_SIZE_MAX_DEFAULT_BYTES as i64,
+    bounds: Range {
+        min: SMTP_MESSAGE_SIZE_MIN_BYTES as i64,
+        max: SMTP_MESSAGE_SIZE_MAX_BYTES as i64,
+    },
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
+/// The `smtp.inbound` section: the mail that comes from other servers.
+pub(crate) struct SmtpInboundSettings {
+    /// Read at each `MAIL`.
+    #[expect(
+        dead_code,
+        reason = "read by the listener of port 25, which is not served yet"
+    )]
+    pub(crate) max_message_size: Handle<i64>,
+}
+
+impl SmtpInboundSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            max_message_size: settings.register(SMTP_INBOUND_MAX_MESSAGE_SIZE),
+        }
+    }
+}
+
 /// The `server` section: the settings of the process itself.
 pub(crate) struct ServerSettings {
     /// How long a stop may take, the close of the store included, read when
@@ -249,6 +282,8 @@ pub(crate) struct Sections {
     pub(crate) tls: TlsSettings,
     pub(crate) acme: AcmeSettings,
     pub(crate) mta_sts: MtaStsSettings,
+    #[expect(dead_code, reason = "as its field")]
+    pub(crate) smtp_inbound: SmtpInboundSettings,
 }
 
 impl Sections {
@@ -261,6 +296,7 @@ impl Sections {
         let tls = TlsSettings::register(&mut settings);
         let acme = AcmeSettings::register(&mut settings);
         let mta_sts = MtaStsSettings::register(&mut settings);
+        let smtp_inbound = SmtpInboundSettings::register(&mut settings);
         more(&mut settings);
         Ok(Self {
             registry: settings.build()?,
@@ -268,6 +304,7 @@ impl Sections {
             tls,
             acme,
             mta_sts,
+            smtp_inbound,
         })
     }
 }

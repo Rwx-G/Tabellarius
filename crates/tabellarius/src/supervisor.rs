@@ -117,6 +117,8 @@ pub(crate) fn serve(
                 tls,
                 acme,
                 mta_sts,
+                // For the listener of port 25, which is not served yet.
+                smtp_inbound: _,
             },
     } = registries;
     let server = Server {

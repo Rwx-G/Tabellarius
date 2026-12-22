@@ -7,6 +7,7 @@
 //! waits instead of failing.
 
 use std::collections::VecDeque;
+use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -39,6 +40,16 @@ struct Shared {
     state: Mutex<PoolState>,
     work_ready: Condvar,
     max_threads: usize,
+    start_thread: StartThread,
+}
+
+type StartThread = fn(Arc<Shared>) -> io::Result<()>;
+
+fn start_thread(shared: Arc<Shared>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("store-blocking".to_owned())
+        .spawn(move || run_jobs(&shared))
+        .map(drop)
 }
 
 /// A bounded pool of threads for blocking work.
@@ -60,6 +71,10 @@ fn lock(state: &Mutex<PoolState>) -> MutexGuard<'_, PoolState> {
 impl BlockingPool {
     /// A pool of at most `max_threads` threads, none started yet.
     pub(crate) fn new(max_threads: NonZeroUsize) -> Self {
+        Self::with_threads(max_threads, start_thread)
+    }
+
+    fn with_threads(max_threads: NonZeroUsize, start_thread: StartThread) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(PoolState {
                 queue: VecDeque::new(),
@@ -69,6 +84,7 @@ impl BlockingPool {
             }),
             work_ready: Condvar::new(),
             max_threads: max_threads.get(),
+            start_thread,
         });
         Self {
             handle: PoolHandle { shared },
@@ -85,6 +101,17 @@ impl BlockingPool {
         self.handle.submit(job)
     }
 
+    /// Runs `work` on the pool (see [`PoolHandle::run`]).
+    pub(crate) async fn run<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&OnPool) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.handle.run(work).await
+    }
+}
+
+impl PoolHandle {
     /// Runs `work` on the pool and waits for its result without blocking
     /// the calling task's thread. When the caller stops waiting, the result
     /// is dropped on the pool thread, so a result that owns files or
@@ -102,23 +129,21 @@ impl BlockingPool {
         }))?;
         outcome.await.map_err(|_| StoreError::BlockingJobPanicked)?
     }
-}
 
-impl PoolHandle {
     /// Queues `job`, starting a thread when every running one is busy and
     /// the bound allows it.
     pub(crate) fn submit(&self, job: Job) -> Result<(), StoreError> {
         let mut state = lock(&self.shared.state);
         state.queue.push_back(job);
         if state.queue.len() > state.idle && state.threads < self.shared.max_threads {
-            let shared = Arc::clone(&self.shared);
-            let spawned = thread::Builder::new()
-                .name("store-blocking".to_owned())
-                .spawn(move || run_jobs(&shared));
-            match spawned {
-                Ok(_) => state.threads += 1,
+            match (self.shared.start_thread)(Arc::clone(&self.shared)) {
+                Ok(()) => state.threads += 1,
                 Err(source) if state.threads == 0 => {
-                    state.queue.pop_back();
+                    let job = state.queue.pop_back();
+                    // Before the job, which may own what submits another one
+                    // when it is dropped.
+                    drop(state);
+                    drop(job);
                     return Err(StoreError::BlockingPoolSpawn(source));
                 }
                 // The threads already running drain the queue.
@@ -199,6 +224,40 @@ mod tests {
             .block_on(pool.run(|_| -> Result<(), StoreError> { panic!("a job that panics") }));
         assert!(matches!(panicked, Err(StoreError::BlockingJobPanicked)));
         assert_eq!(runtime.block_on(pool.run(|_| Ok(1))).expect("served"), 1);
+    }
+
+    /// Submits a job when it is dropped, as a file of the spool does.
+    struct SubmitsAtDrop {
+        pool: PoolHandle,
+        submitted: std::sync::mpsc::Sender<bool>,
+    }
+
+    impl Drop for SubmitsAtDrop {
+        fn drop(&mut self) {
+            let submitted = self.pool.submit(Box::new(|_| {}));
+            let _ = self.submitted.send(submitted.is_ok());
+        }
+    }
+
+    #[test]
+    fn a_job_that_no_thread_can_run_may_submit_another_when_it_is_dropped() {
+        // For a test that fails: it would wait for itself for ever.
+        const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+        let pool = BlockingPool::with_threads(NonZeroUsize::MIN, |_| {
+            Err(io::ErrorKind::OutOfMemory.into())
+        });
+        let (submitted, at_drop) = std::sync::mpsc::channel();
+        let owned = SubmitsAtDrop {
+            pool: pool.handle().clone(),
+            submitted,
+        };
+        let (report, reports) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let refused = pool.submit(Box::new(move |_| drop(owned)));
+            let _ = report.send(matches!(refused, Err(StoreError::BlockingPoolSpawn(_))));
+        });
+        assert_eq!(reports.recv_timeout(LONG), Ok(true));
+        assert_eq!(at_drop.recv_timeout(LONG), Ok(false));
     }
 
     #[test]
