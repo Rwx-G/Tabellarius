@@ -4,17 +4,23 @@
 # against the zones of the harness instead.
 ARG CI_IMAGE
 
+# The cache of builds is the same for every copy of the repository on a
+# machine, and cargo tells by its date alone whether a file changed. So the
+# files are made newer than whatever was built from another copy, and one
+# build at a time uses the cache.
 FROM ${CI_IMAGE} AS build
 WORKDIR /work
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/work/target \
+    --mount=type=cache,target=/work/target,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch {} + && \
     cargo build --release --locked --bin tabellarius \
     && cp target/release/tabellarius /usr/local/bin/tabellarius
 
 FROM build AS build-signed-zone
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/work/target \
+    --mount=type=cache,target=/work/target,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch {} +; \
     for package in dns dnscheck; do \
       cargo test --release --locked -p "tabellarius-$package" --test signed_zone --no-run \
         --message-format=json > /tmp/messages.json \
