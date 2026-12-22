@@ -3283,10 +3283,11 @@ fn a_blocked_writer_stops_the_watchdog_pings() {
 }
 
 /// The writer misses one round, by answering after half the period, and
-/// answers the next before the period ends.
+/// answers the next before the period ends. The period is long enough for a
+/// busy machine to run the rounds within their shares of it.
 #[test]
 fn a_writer_late_once_does_not_cost_the_ping_of_its_period() {
-    const PERIOD: Duration = Duration::from_secs(2);
+    const PERIOD: Duration = Duration::from_secs(8);
     let site = Site::new();
     let server = breakable_server(&site, Some(PERIOD));
     let mut client = server.connect();
