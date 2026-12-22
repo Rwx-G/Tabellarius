@@ -16,7 +16,7 @@ repository = "https://github.com/Rwx-G/Tabellarius"
 [workspace.dependencies]
 # Only the aws-lc-sys backend: the default ring-io and ring-sig-verify
 # features pull `untrusted`, which nothing uses.
-aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 # The JSON API and its router: no default feature, so no form, query,
 # multipart or tracing code, and no listener of its own.
 axum = { version = "0.8.9", default-features = false, features = ["json"] }
@@ -51,7 +51,7 @@ tabellarius-types = { path = "crates/types" }
 tabellarius-vfs = { path = "crates/vfs" }
 thiserror = "2.0.21"
 # No default features: each crate turns on the ones it uses.
-tokio = { version = "1.54.1", default-features = false }
+tokio = { version = "1.55.0", default-features = false }
 # The cancellation token only.
 tokio-util = { version = "0.7.20", default-features = false }
 toml = "1.2.3"
