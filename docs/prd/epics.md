@@ -1560,6 +1560,7 @@ So that real MTAs deliver to Hosted domains and no acknowledged message can be l
 **Given** a message sent with `DATA` or with `BDAT` chunks ending in `BDAT LAST`
 **When** the data is complete
 **Then** the message is handed to `delivery::deliver`, and `250` is sent only after the account commit of story 2.9; with `BDAT`, chunk sizes are honored exactly and a `DATA` command after `BDAT` in the same transaction is refused
+**And** the chunk of a `BDAT` the server refuses is still read to its end, `BODY=BINARYMIME` is neither offered nor accepted since every chunk is checked as text, and an aborted transaction leaves nothing to the next one
 
 **Given** a message using `SMTPUTF8` or 8-bit content
 **When** it is received
@@ -1625,6 +1626,7 @@ So that mail arrives encrypted whenever the peer can, SMTP smuggling cannot inje
 **Given** a command line or message data containing a bare LF or a bare CR
 **When** the server parses it
 **Then** it is rejected with a permanent reply and nothing is stored; only `CRLF.CRLF` ends `DATA`
+**And** the connection is closed after that reply, and after a `BDAT` line that is refused, since what follows could be read as commands; the server does not wait for the end of a message it refuses already, which a malformed end would keep from coming
 
 **Given** the published SMTP smuggling vectors
 **When** the e2e Docker harness sends each one through a peer MTA and directly
@@ -1633,6 +1635,7 @@ So that mail arrives encrypted whenever the peer can, SMTP smuggling cannot inje
 **Given** the SMTP command parser and the DATA framing code
 **When** CI runs
 **Then** their fuzz targets run as a PR smoke test and longer nightly, and command lines and text lines beyond the `types::limits` lengths are refused (NFR-17)
+**And** the longest command line leaves room for what the offered extensions add to `MAIL` and `RCPT` (RFC 3461, RFC 6531), and one line refused for its length or characters leaves the other recipients of the transaction valid
 
 **Given** the NFR-9 defaults (20 concurrent connections per address, a global cap, a 5-minute command timeout)
 **When** a peer exceeds a cap or idles past the timeout
@@ -3931,6 +3934,7 @@ So that my mail leaves through my own server under addresses I am allowed to use
 **When** the client connects on 465 (implicit TLS) or on 587 and issues `STARTTLS`, then `AUTH PLAIN` or `AUTH LOGIN`
 **Then** authentication goes through `auth::authenticate` with the TLS transport proof and succeeds
 **And** on 587, `AUTH` is neither advertised nor accepted before `STARTTLS` (FR-25)
+**And** the answers to an `AUTH` challenge are read by a receiver this story adds to the `smtp-proto-tab` fork, under the framing rules and the longest line of its command receiver
 
 **Given** the AD-12 acceptance matrix
 **When** a client authenticates on submission with an App password scoped only `imap`, with the account password while 2FA is on, or as an Administrator account
