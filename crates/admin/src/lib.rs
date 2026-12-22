@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alerts;
 mod audit;
 mod failure;
 mod principal;
@@ -28,6 +29,7 @@ use tabellarius_http::problem;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
 
+pub use alerts::{Alert, AlertList};
 pub use audit::AuditVerification;
 pub use principal::{LocalPeer, for_local_peer};
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
@@ -45,6 +47,9 @@ pub const SETTINGS_PATH: &str = "/settings";
 
 /// The path of the [`AuditVerification`], under [`API_PREFIX`].
 pub const AUDIT_VERIFY_PATH: &str = "/audit/verify";
+
+/// The path of the [`AlertList`], under [`API_PREFIX`].
+pub const ALERTS_PATH: &str = "/alerts";
 
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
@@ -70,6 +75,7 @@ pub fn router(admin: Admin) -> Router {
         .route(SETTINGS_PATH, get(settings::list))
         .route(&format!("{SETTINGS_PATH}/{{key}}"), put(settings::change))
         .route(AUDIT_VERIFY_PATH, get(audit::verify))
+        .route(ALERTS_PATH, get(alerts::alerts))
         .with_state(Arc::new(admin));
     Router::new()
         .nest(API_PREFIX, api)

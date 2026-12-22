@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use arbitrary::{Arbitrary, Unstructured};
 use tabellarius::bootstrap::{Bootstrap, BootstrapProblem};
+use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{Kind, SettingsFamily, Value};
 use tabellarius_crypto::{
@@ -413,6 +414,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<SequenceFamily>(PayloadFamily::Sequence, &mut wanted);
     payload_seeds_of::<AuditFamily>(PayloadFamily::Audit, &mut wanted);
     payload_seeds_of::<SettingsFamily>(PayloadFamily::Settings, &mut wanted);
+    payload_seeds_of::<AlertFamily>(PayloadFamily::Alert, &mut wanted);
     wanted
 }
 

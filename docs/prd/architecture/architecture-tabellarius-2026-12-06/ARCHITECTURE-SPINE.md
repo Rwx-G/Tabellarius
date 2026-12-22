@@ -381,7 +381,7 @@ Other file kinds register category, retention and deletion hook without a class:
 
 - **Binds:** FR-4 to FR-7, FR-26, FR-36, FR-41; `dns`
 - **Prevents:** several caches against the memory budget, several DNSSEC policies, a blocklist refusal read as "listed".
-- **Rule:** `dns` owns the only resolver (`hickory-resolver` with `dnssec-aws-lc-rs`), its cache cap and the validation state. Answers are typed `Secure`, `Insecure`, `Bogus` or `Unavailable`; DANE accepts only `Secure`, and when validation is unavailable DANE is disabled with an alert (FR-7). DNSBL lookups map undocumented codes to `Unavailable`. `mail-auth` and every other crate resolve through `dns`; constructing another resolver is a `clippy::disallowed_methods` error.
+- **Rule:** `dns` owns the only resolver (`hickory-resolver` with `dnssec-aws-lc-rs`), its cache cap and the validation state. Answers are typed `Secure`, `Insecure`, `Bogus` or `Unavailable`; an absence is an answer, itself `Secure` or `Insecure`, never `Unavailable`. A self-check, in the background at start and then periodically, resolves the root zone: until it gets a `Secure` answer validation is unavailable and nothing is `Secure`. DANE accepts only `Secure`, and when validation is unavailable DANE is disabled with an alert (FR-7). Validation runs in process over the nameservers of the host; there is no fallback to public resolvers. DNSBL lookups map undocumented codes to `Unavailable`. `mail-auth` and every other crate resolve through `dns`; constructing another resolver is a `clippy::disallowed_methods` error.
 
 ### AD-30: Process lifecycle and the command line
 
@@ -409,7 +409,7 @@ Other file kinds register category, retention and deletion hook without a class:
 
 - **Binds:** FR-5 to FR-7, FR-10, FR-15, FR-21, FR-39, FR-64, FR-90, NFR-25; `alert`, `notify`
 - **Prevents:** producers each inventing a notification channel, alerts lost when outbound mail is down, User notifications with no path, silent failure when the server store is unavailable.
-- **Rule:** producers raise alerts through `alert::raise(event)`, a typed event enum with deduplication, recorded as `global.db` ops; crates without an `alert` edge receive an injected `AlertSink`. An event targets the Administrator channels or, optionally, one User (FR-10, FR-15, FR-21). `notify` consumes alerts behind its watermark and dispatches: local Mailbox and User notifications through `delivery::deliver` with origin `Notification` (never the queue), webhook through `fetch`, external address through `delivery::send_system`. Audit checkpoints (AD-18) travel the same way. When the `global.db` writer is unavailable (disk hard floor), `notify` dispatches a fixed set of fatal alerts from memory to the webhook and the journal.
+- **Rule:** producers raise and clear alerts through `AlertSink`, which `alert` implements and which never blocks nor fails its caller; crates without an `alert` edge receive it injected. Events are a typed enum in `types::alert`, each with a deduplication key: one alert is open while its condition holds. They are recorded as `global.db` ops. An event targets the Administrator channels or, optionally, one User (FR-10, FR-15, FR-21). `notify` consumes alerts behind its watermark and dispatches: local Mailbox and User notifications through `delivery::deliver` with origin `Notification` (never the queue), webhook through `fetch`, external address through `delivery::send_system`. Audit checkpoints (AD-18) travel the same way. When the `global.db` writer is unavailable (disk hard floor), `notify` dispatches a fixed set of fatal alerts from memory to the webhook and the journal.
 
 ## Consistency Conventions
 
@@ -466,7 +466,8 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | tokio-rustls | 0.26.6 |
 | aws-lc-rs (sole crypto provider) | 1.20.0 |
 | instant-acme (`aws-lc-rs` feature) | 0.8.6 |
-| hickory-resolver (`dnssec-aws-lc-rs`) | 0.26.4 |
+| hickory-resolver (`default-features = false`; `dnssec-aws-lc-rs`, `tokio`) | 0.26.4 |
+| once_cell (`std`, in the graph of hickory-resolver, which links only with that feature on) | 1.21.4 |
 | rusqlite (bundled, FTS5) | 0.43.0 |
 | libsqlite3-sys (SQLite 3.54.1) | 0.40.0 |
 | postcard (op payload codec, exact pin `=1.2.0`; 2.0 re-checked against the golden fixtures at its final release) | 1.2.0 |

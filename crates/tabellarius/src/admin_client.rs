@@ -12,11 +12,14 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
 use tabellarius_admin::{
-    API_PREFIX, AUDIT_VERIFY_PATH, AuditVerification, SETTINGS_PATH, STATUS_PATH, SettingChange,
-    SettingChanged, SettingView, Status, WriterState,
+    ALERTS_PATH, API_PREFIX, AUDIT_VERIFY_PATH, AlertList, AuditVerification, SETTINGS_PATH,
+    STATUS_PATH, SettingChange, SettingChanged, SettingView, Status, WriterState,
 };
 use tabellarius_types::limits::ADMIN_REQUEST_TIMEOUT;
 use tokio::net::UnixStream;
+
+use crate::dns_status::{DNS_STATUS_PATH, DnsStatus, DnsValidation};
+use crate::utc::Utc;
 
 /// The largest reply read.
 const REPLY_MAX_BYTES: usize = 1 << 20;
@@ -102,6 +105,16 @@ impl AdminClient {
     /// Has the server verify its audit log.
     pub(crate) fn verify_audit_log(&self) -> Result<AuditVerification, ClientError> {
         self.call(Method::GET, AUDIT_VERIFY_PATH, String::new())
+    }
+
+    /// The alerts of the server.
+    pub(crate) fn alerts(&self) -> Result<AlertList, ClientError> {
+        self.call(Method::GET, ALERTS_PATH, String::new())
+    }
+
+    /// How the server resolves names.
+    pub(crate) fn dns_status(&self) -> Result<DnsStatus, ClientError> {
+        self.call(Method::GET, DNS_STATUS_PATH, String::new())
     }
 
     /// Sends one request with the JSON `body` and reads the answer.
@@ -195,6 +208,77 @@ async fn exchange(
     // of its failure too.
     let (answer, _) = tokio::join!(answered, connection);
     answer
+}
+
+/// The alerts as the command prints them: a line of dates, then what each
+/// says.
+pub(crate) struct AlertReport<'a>(pub(crate) &'a AlertList);
+
+impl fmt::Display for AlertReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.alerts.is_empty() {
+            return writeln!(formatter, "no alerts");
+        }
+        for alert in &self.0.alerts {
+            let raised = Utc(alert.raised_at_unix_ms);
+            match alert.cleared_at_unix_ms {
+                None => writeln!(formatter, "open     raised {raised}")?,
+                Some(cleared) => writeln!(
+                    formatter,
+                    "cleared  raised {raised}  cleared {}",
+                    Utc(cleared)
+                )?,
+            }
+            writeln!(formatter, "         {}", OneLine(&alert.text))?;
+        }
+        if self.0.omitted > 0 {
+            writeln!(
+                formatter,
+                "{} older cleared alerts not shown",
+                self.0.omitted
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The state of DNS as the command prints it.
+pub(crate) struct DnsReport<'a>(pub(crate) &'a DnsStatus);
+
+impl fmt::Display for DnsReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0.validation {
+            DnsValidation::Available => writeln!(formatter, "DNSSEC validation  available")?,
+            DnsValidation::Unavailable { reason } => {
+                writeln!(
+                    formatter,
+                    "DNSSEC validation  unavailable, DANE is disabled"
+                )?;
+                writeln!(formatter, "reason             {}", OneLine(reason))?;
+            }
+        }
+        match self.0.checked_at_unix_ms {
+            Some(at) => writeln!(formatter, "last check         {}", Utc(at)),
+            None => writeln!(formatter, "last check         none yet"),
+        }
+    }
+}
+
+/// Text from outside on one line of a terminal, its control characters
+/// escaped.
+struct OneLine<'a>(&'a str);
+
+impl fmt::Display for OneLine<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for character in self.0.chars() {
+            if character.is_control() {
+                write!(formatter, "{}", character.escape_default())?;
+            } else {
+                write!(formatter, "{character}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A status as the command prints it.
@@ -326,7 +410,7 @@ impl fmt::Display for Uptime {
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_admin::{DatabaseStatus, SettingSource};
+    use tabellarius_admin::{Alert, DatabaseStatus, SettingSource};
 
     use super::*;
 
@@ -416,6 +500,62 @@ mod tests {
         assert_eq!(
             shown(unchanged(true)),
             "a.key is unchanged: 2\nit applies at the next start of the server\n"
+        );
+    }
+
+    #[test]
+    fn alerts_are_printed_with_their_times() {
+        let alert = |text: &str, cleared_at_unix_ms| Alert {
+            kind: "op-log-growth".to_owned(),
+            subject: "global.db".to_owned(),
+            text: text.to_owned(),
+            raised_at_unix_ms: 1_796_515_200_000,
+            cleared_at_unix_ms,
+        };
+        let list = AlertList {
+            alerts: vec![
+                alert("it lasts\nopen", None),
+                alert("it ended", Some(1_796_518_861_000)),
+            ],
+            omitted: 3,
+        };
+        assert_eq!(
+            AlertReport(&list).to_string(),
+            "open     raised 2026-12-06 00:00:00 UTC\n\
+             \x20        it lasts\\nopen\n\
+             cleared  raised 2026-12-06 00:00:00 UTC  cleared 2026-12-06 01:01:01 UTC\n\
+             \x20        it ended\n\
+             3 older cleared alerts not shown\n"
+        );
+        let none = AlertList {
+            alerts: Vec::new(),
+            omitted: 0,
+        };
+        assert_eq!(AlertReport(&none).to_string(), "no alerts\n");
+    }
+
+    #[test]
+    fn the_dns_report_says_why_validation_is_unavailable() {
+        let unavailable = DnsStatus {
+            validation: DnsValidation::Unavailable {
+                reason: "no nameserver".to_owned(),
+            },
+            checked_at_unix_ms: None,
+        };
+        assert_eq!(
+            DnsReport(&unavailable).to_string(),
+            "DNSSEC validation  unavailable, DANE is disabled\n\
+             reason             no nameserver\n\
+             last check         none yet\n"
+        );
+        let available = DnsStatus {
+            validation: DnsValidation::Available,
+            checked_at_unix_ms: Some(1_796_515_200_000),
+        };
+        assert_eq!(
+            DnsReport(&available).to_string(),
+            "DNSSEC validation  available\n\
+             last check         2026-12-06 00:00:00 UTC\n"
         );
     }
 

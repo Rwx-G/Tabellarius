@@ -1,0 +1,552 @@
+//! The resolver in service: which one answers, whether its validation was
+//! proven, and the check that proves it.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{ResolverConfig, ResolverOpts};
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::net::NetError;
+use hickory_resolver::proto::rr::{Name, RecordType};
+use tabellarius_types::Clock;
+use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
+use tabellarius_types::limits::{
+    DNS_BOGUS_REMEMBERED, DNS_CACHE_BYTES, DNS_CHECK_INTERVAL, DNS_CHECK_RETRY_INTERVAL,
+    DNS_KEY_COUNT_DEADLINE, DNS_LOOKUP_DEADLINE,
+};
+
+use crate::answer::{Absence, Answer, Found};
+use crate::cache::Usage;
+use crate::inquiry::Inquiry;
+use crate::resolver::{Host, TrustAnchor, build};
+
+/// What a [`Dns`] is made of.
+pub struct Settings {
+    /// The `resolv.conf` naming the nameservers of the host.
+    pub resolv_conf: PathBuf,
+    /// The keys validation starts from.
+    pub trust_anchor: TrustAnchor,
+    /// Where its alerts go.
+    pub alerts: Arc<dyn AlertSink>,
+    /// The clock dating its checks.
+    pub clock: Arc<dyn Clock>,
+    /// Told the bytes the caches hold, whenever that changes.
+    pub cache_usage: Box<dyn Fn(u64) + Send + Sync>,
+}
+
+/// Whether answers can be authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Validation {
+    /// The last check proved it.
+    Available,
+    /// No answer is `Secure` for now.
+    Unavailable {
+        /// What the last check found.
+        reason: String,
+    },
+}
+
+/// The state of validation, for the Administrator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// Whether answers can be authenticated.
+    pub validation: Validation,
+    /// When the last check ended, UTC Unix milliseconds; `None` before the
+    /// first one did.
+    pub checked_at_unix_ms: Option<i64>,
+}
+
+/// The resolver of the server.
+pub struct Dns {
+    resolv_conf: PathBuf,
+    trust_anchor: TrustAnchor,
+    pub(crate) alerts: Arc<dyn AlertSink>,
+    pub(crate) clock: Arc<dyn Clock>,
+    cache_usage: Box<dyn Fn(u64) + Send + Sync>,
+    state: Mutex<State>,
+    /// Per blocklist, since when it gave documented answers only.
+    quiet_lists: Mutex<HashMap<String, Duration>>,
+}
+
+struct State {
+    status: Status,
+    /// What answers; `None` while the host names no nameserver.
+    serving: Option<Arc<Serving>>,
+    /// The last `resolv.conf` whose dropped lines were logged.
+    logged_host: Vec<u8>,
+}
+
+/// A resolver with what it was built from.
+pub(crate) struct Serving {
+    /// The `resolv.conf` it was built from.
+    host_text: Vec<u8>,
+    config: ResolverConfig,
+    options: ResolverOpts,
+    /// The keys it validates from, if it does.
+    anchor: Option<TrustAnchor>,
+    resolver: TokioResolver,
+    pub(crate) usage: Usage,
+    /// The questions found to have no valid answer, each with that answer and
+    /// when it was found. Every one is counted by `usage`, which bounds them.
+    refuted: Mutex<HashMap<(Name, RecordType), (Answer, Duration)>>,
+}
+
+impl Serving {
+    fn new(
+        host_text: Vec<u8>,
+        config: ResolverConfig,
+        options: ResolverOpts,
+        anchor: Option<TrustAnchor>,
+    ) -> Result<Self, NetError> {
+        Ok(Self {
+            resolver: build(config.clone(), options.clone(), anchor.as_ref())?,
+            host_text,
+            config,
+            options,
+            anchor,
+            usage: Usage::default(),
+            refuted: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Another one with empty caches, validating from `anchor`.
+    pub(crate) fn fresh(&self, anchor: Option<TrustAnchor>) -> Result<Self, NetError> {
+        Self::new(
+            self.host_text.clone(),
+            self.config.clone(),
+            self.options.clone(),
+            anchor,
+        )
+    }
+
+    pub(crate) async fn lookup(
+        &self,
+        name: &Name,
+        record_type: RecordType,
+    ) -> Result<Lookup, NetError> {
+        self.resolver.lookup(name.clone(), record_type).await
+    }
+
+    fn refuted(&self) -> MutexGuard<'_, HashMap<(Name, RecordType), (Answer, Duration)>> {
+        self.refuted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Why validation is not proven, with the resolver that answers without it.
+struct Unproven {
+    serving: Option<Arc<Serving>>,
+    reason: String,
+}
+
+impl Dns {
+    /// The resolver `settings` describe. It answers nothing until
+    /// [`Dns::watch`] runs.
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            resolv_conf: settings.resolv_conf,
+            trust_anchor: settings.trust_anchor,
+            alerts: settings.alerts,
+            clock: settings.clock,
+            cache_usage: settings.cache_usage,
+            state: Mutex::new(State {
+                status: Status {
+                    validation: Validation::Unavailable {
+                        reason: "the first check has not ended yet".to_owned(),
+                    },
+                    checked_at_unix_ms: None,
+                },
+                serving: None,
+                logged_host: Vec::new(),
+            }),
+            quiet_lists: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The state of validation.
+    pub fn status(&self) -> Status {
+        self.state().status.clone()
+    }
+
+    /// Checks validation again and again, for as long as it is polled.
+    pub async fn watch(&self) {
+        loop {
+            let interval = match self.check().await {
+                Validation::Available => DNS_CHECK_INTERVAL,
+                Validation::Unavailable { .. } => DNS_CHECK_RETRY_INTERVAL,
+            };
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    /// Reads the `resolv.conf` of the host and finds out whether its
+    /// nameservers let answers be authenticated; returns the new state. While
+    /// validation works, one failure is not believed: a lost packet would end
+    /// it, and open an alert.
+    pub async fn check(&self) -> Validation {
+        let mut proof = self.prove().await;
+        if proof.is_err() && self.status().validation == Validation::Available {
+            proof = self.prove().await;
+        }
+        let (serving, validation) = match proof {
+            Ok(serving) => (Some(serving), Validation::Available),
+            Err(Unproven { serving, reason }) => (serving, Validation::Unavailable { reason }),
+        };
+        self.serve(
+            serving,
+            Status {
+                validation: validation.clone(),
+                checked_at_unix_ms: Some(self.clock.now_unix_ms()),
+            },
+        );
+        match &validation {
+            Validation::Available => self.alerts.clear(&AlertKey::dns_validation()),
+            Validation::Unavailable { reason } => {
+                self.alerts.raise(Alert::DnsValidationUnavailable {
+                    reason: reason.clone(),
+                });
+            }
+        }
+        validation
+    }
+
+    /// A resolver for the nameservers of the host that proved its
+    /// validation.
+    async fn prove(&self) -> Result<Arc<Serving>, Unproven> {
+        let path = self.resolv_conf.display();
+        let unusable = |reason: String| Unproven {
+            serving: None,
+            reason,
+        };
+        let text = tokio::fs::read(&self.resolv_conf)
+            .await
+            .map_err(|error| unusable(format!("cannot read {path}: {error}")))?;
+        let host = Host::read(&text);
+        self.log_dropped(&text, &host.dropped);
+        if host.config.name_servers().is_empty() {
+            let dropped: String = host
+                .dropped
+                .iter()
+                .map(|line| format!("; {line}"))
+                .collect();
+            return Err(unusable(format!(
+                "{path} names no usable nameserver{dropped}"
+            )));
+        }
+        let unbuilt = |error: NetError| unusable(format!("the resolver cannot be built: {error}"));
+        let anchor = Some(self.trust_anchor.clone());
+        // Its caches are empty, so the check asks the nameservers.
+        let candidate = Serving::new(text, host.config, host.options, anchor).map_err(unbuilt)?;
+        let plain = Arc::new(candidate.fresh(None).map_err(unbuilt)?);
+        // Names are resolved before the first check ends.
+        {
+            let mut state = self.state();
+            if state.serving.is_none() {
+                state.serving = Some(Arc::clone(&plain));
+            }
+        }
+        let candidate = Arc::new(candidate);
+        let asked = self.check_apex(&candidate);
+        let reason = match tokio::time::timeout(DNS_LOOKUP_DEADLINE, asked).await {
+            Ok(Ok(true)) => return Ok(candidate),
+            Ok(Ok(false)) => format!(
+                "the nameservers of {path} give no valid signature for the zone {}, so they drop DNSSEC records or the clock of the host is wrong",
+                self.trust_anchor.zone()
+            ),
+            Ok(Err(reason)) => format!("the zone {}: {reason}", self.trust_anchor.zone()),
+            Err(_) => format!(
+                "no answer about the zone {} in time",
+                self.trust_anchor.zone()
+            ),
+        };
+        Err(Unproven {
+            serving: Some(plain),
+            reason,
+        })
+    }
+
+    /// Whether `candidate` authenticates what the zone of the trust anchor
+    /// has at its apex, and what it has not: some nameservers pass on
+    /// signatures but no proof of absence.
+    async fn check_apex(&self, candidate: &Arc<Serving>) -> Result<bool, String> {
+        let zone = self.trust_anchor.zone();
+        let mut inquiry = Inquiry::new(self, candidate, zone);
+        let present = inquiry.answer(zone, RecordType::SOA).await?;
+        // An apex never has an alias.
+        let absent = inquiry.answer(zone, RecordType::CNAME).await?;
+        Ok(matches!(present, Answer::Secure(Found::Records(_)))
+            && absent == Answer::Secure(Found::Absent(Absence::Records)))
+    }
+
+    /// Logs the lines of the `resolv.conf` `text` that are not used, once
+    /// for as long as the file stays the same.
+    fn log_dropped(&self, text: &[u8], dropped: &[String]) {
+        let mut state = self.state();
+        if state.logged_host == text {
+            return;
+        }
+        state.logged_host = text.to_vec();
+        drop(state);
+        for line in dropped {
+            tracing::warn!("{}: {line}", self.resolv_conf.display());
+        }
+    }
+
+    /// The `record_type` records of `name`, a complete name in ASCII form.
+    pub async fn lookup(&self, name: &str, record_type: RecordType) -> Answer {
+        let name = match Name::from_ascii(name) {
+            Ok(mut name) => {
+                name.set_fqdn(true);
+                name
+            }
+            Err(error) => return Answer::unavailable(format!("not a name: {error}")),
+        };
+        let serving = match self.with_room(&name, record_type) {
+            Ok(serving) => serving,
+            Err(reason) => return Answer::unavailable(reason),
+        };
+        let mut inquiry = Inquiry::new(self, &serving, self.trust_anchor.zone());
+        let found = self.find(&mut inquiry, &name, record_type);
+        let answer = tokio::time::timeout(DNS_LOOKUP_DEADLINE, found)
+            .await
+            .unwrap_or_else(|_| Answer::unavailable("no answer in time"));
+        if matches!(answer, Answer::Secure(_) | Answer::Insecure(_)) {
+            // What it cannot count in time has its flat charge.
+            let _ = tokio::time::timeout(DNS_KEY_COUNT_DEADLINE, inquiry.count_keys()).await;
+        }
+        match answer {
+            // A check may have failed since the question was asked.
+            Answer::Secure(found) if self.status().validation != Validation::Available => {
+                Answer::Insecure(found)
+            }
+            answer => answer,
+        }
+    }
+
+    /// The answer to `inquiry` about the `record_type` records of `name`. A
+    /// bogus one is checked before it is said, and then remembered.
+    async fn find(
+        &self,
+        inquiry: &mut Inquiry<'_>,
+        name: &Name,
+        record_type: RecordType,
+    ) -> Answer {
+        let serving = inquiry.serving();
+        let question = (name.clone(), record_type);
+        if let Some((answer, since)) = serving.refuted().get(&question)
+            && self.clock.monotonic().saturating_sub(*since) < DNS_BOGUS_REMEMBERED
+        {
+            return answer.clone();
+        }
+        let answer = match inquiry.answer(name, record_type).await {
+            Ok(Answer::Bogus) => self.confirm(inquiry, name, record_type).await,
+            Ok(answer) => return answer,
+            Err(reason) => Err(reason),
+        }
+        .unwrap_or_else(Answer::unavailable);
+        if answer == Answer::Bogus || inquiry.is_exhausted() {
+            let found = (answer.clone(), self.clock.monotonic());
+            serving.refuted().insert(question, found);
+        }
+        answer
+    }
+
+    /// Asks once more, with empty caches, for what was bogus and has nothing
+    /// missing: what is missing now may have come since, and what comes now
+    /// may have been missing.
+    async fn confirm(
+        &self,
+        inquiry: &mut Inquiry<'_>,
+        name: &Name,
+        record_type: RecordType,
+    ) -> Result<Answer, String> {
+        inquiry.fetch_links(name, record_type).await?;
+        let serving = inquiry.serving();
+        let again = serving
+            .fresh(serving.anchor.clone())
+            .map_err(|error| error.to_string())?;
+        let again = Arc::new(again);
+        Inquiry::new(self, &again, self.trust_anchor.zone())
+            .answer(name, record_type)
+            .await
+    }
+
+    /// The resolver in service, with the question counted: replaced first by
+    /// one with empty caches if its own have no room for it.
+    fn with_room(&self, name: &Name, record_type: RecordType) -> Result<Arc<Serving>, String> {
+        loop {
+            let serving = self
+                .serving()
+                .ok_or_else(|| match self.status().validation {
+                    Validation::Unavailable { reason } => reason,
+                    Validation::Available => "the nameservers just changed".to_owned(),
+                })?;
+            if serving.usage.admit(name, record_type) {
+                return Ok(serving);
+            }
+            self.replace(&serving);
+        }
+    }
+
+    /// Counts what `result` left in the caches of `serving`, and replaces it
+    /// if that passes the budget.
+    pub(crate) fn count(
+        &self,
+        serving: &Arc<Serving>,
+        name: &Name,
+        record_type: RecordType,
+        result: &Result<Lookup, NetError>,
+    ) {
+        serving.usage.count(name, record_type, result);
+        let bytes = serving.usage.bytes();
+        if bytes > DNS_CACHE_BYTES {
+            self.replace(serving);
+        } else if self.is_serving(serving) {
+            (self.cache_usage)(bytes);
+        }
+    }
+
+    /// Puts one with empty caches in the place of `full`, unless another is
+    /// in service by now: a check may have withdrawn it.
+    fn replace(&self, full: &Arc<Serving>) {
+        // It was built once from the same: a failure leaves none in service
+        // until the next check says why.
+        let fresh = full.fresh(full.anchor.clone()).ok().map(Arc::new);
+        let mut state = self.state();
+        if !state
+            .serving
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, full))
+        {
+            return;
+        }
+        state.serving = fresh;
+        drop(state);
+        (self.cache_usage)(0);
+    }
+
+    fn is_serving(&self, serving: &Arc<Serving>) -> bool {
+        self.serving()
+            .is_some_and(|current| Arc::ptr_eq(&current, serving))
+    }
+
+    fn serving(&self) -> Option<Arc<Serving>> {
+        self.state().serving.clone()
+    }
+
+    /// Records `status` and puts `next` in service, unless the resolver in
+    /// service is the same but for its caches, which are worth keeping.
+    fn serve(&self, next: Option<Arc<Serving>>, status: Status) {
+        let mut state = self.state();
+        state.status = status;
+        if let (Some(current), Some(next)) = (&state.serving, &next)
+            && current.anchor.is_some() == next.anchor.is_some()
+            && current.host_text == next.host_text
+        {
+            return;
+        }
+        state.serving = next;
+        drop(state);
+        (self.cache_usage)(0);
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn quiet_lists(&self) -> MutexGuard<'_, HashMap<String, Duration>> {
+        self.quiet_lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use tabellarius_types::ManualClock;
+    use tabellarius_types::alert::NoAlerts;
+
+    use super::*;
+    use crate::resolver::Host;
+
+    fn serving(anchor: Option<TrustAnchor>) -> Arc<Serving> {
+        let text = b"nameserver 192.0.2.53\n";
+        let host = Host::read(text);
+        let serving = Serving::new(text.to_vec(), host.config, host.options, anchor);
+        Arc::new(serving.expect("built"))
+    }
+
+    fn dns(resolv_conf: PathBuf) -> Dns {
+        Dns::new(Settings {
+            resolv_conf,
+            trust_anchor: TrustAnchor::root(),
+            alerts: Arc::new(NoAlerts),
+            clock: Arc::new(ManualClock::new(0)),
+            cache_usage: Box::new(|_| {}),
+        })
+    }
+
+    /// Keeps what is logged on the thread of a test.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("sound").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_line_is_logged_once_for_each_content_of_the_file() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+        let file = std::env::temp_dir().join(format!("tabellarius-dns-{}", std::process::id()));
+        let dns = dns(file.clone());
+        let times = |address: &str| {
+            let log = log.0.lock().expect("sound");
+            String::from_utf8_lossy(&log).matches(address).count()
+        };
+        for (address, expected) in [("fe80::1", 1), ("fe80::1", 1), ("fe80::2", 1)] {
+            std::fs::write(&file, format!("nameserver {address}%eth0\n")).expect("written");
+            dns.check().await;
+            assert_eq!(times(address), expected, "{address}");
+        }
+        std::fs::remove_file(&file).expect("removed");
+    }
+
+    #[tokio::test]
+    async fn a_full_resolver_is_replaced_only_while_it_is_in_service() {
+        let dns = dns(PathBuf::from("resolv.conf"));
+        let full = serving(Some(TrustAnchor::root()));
+        dns.state().serving = Some(Arc::clone(&full));
+        dns.replace(&full);
+        let fresh = dns.serving().expect("another one");
+        assert!(!Arc::ptr_eq(&fresh, &full));
+        assert!(fresh.anchor.is_some(), "it validates as well");
+
+        // A check put another one in service meanwhile.
+        let plain = serving(None);
+        dns.state().serving = Some(Arc::clone(&plain));
+        dns.replace(&full);
+        assert!(dns.is_serving(&plain));
+
+        // Or withdrew it without one.
+        dns.state().serving = None;
+        dns.replace(&full);
+        assert!(dns.serving().is_none());
+    }
+}

@@ -398,6 +398,12 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the registry this store opened with has the durable consumer
+    /// `id`.
+    pub fn registers_consumer(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self.state()?.registry.consumer(id).is_some())
+    }
+
     /// The watermark `target` holds for `consumer` reading `source`: the
     /// position of the last source entry whose effects `target` holds, or
     /// `None` before the first.

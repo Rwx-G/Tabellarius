@@ -71,6 +71,9 @@ pub enum LifecycleEvent {
     /// [`INTENT_RETENTION`](crate::limits::INTENT_RETENTION) passes
     /// (AD-27): an intent that never completes is kept until then.
     IntentSettled,
+    /// The condition an alert is about ends, and
+    /// [`ALERT_RETENTION`](crate::limits::ALERT_RETENTION) passes (AD-32).
+    AlertCleared,
 }
 
 /// How long an entry keeps what it holds.

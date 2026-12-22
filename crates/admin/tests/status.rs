@@ -1,4 +1,4 @@
-//! The status route over a real store, and who may call it.
+//! The routes over a real store, and who may call them.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::{Scratch, load, open_store, uri};
-use tabellarius_admin::{Admin, STATUS_PATH, Status, WriterState, for_local_peer, router};
+use tabellarius_admin::{
+    ALERTS_PATH, Admin, AlertList, STATUS_PATH, Status, WriterState, for_local_peer, router,
+};
+use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, RaiseAlert};
 use tabellarius_config::SettingsBuilder;
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, CreateWidget, GlobalNotes, NoteFanOut, create_test_account,
@@ -70,6 +73,7 @@ async fn the_status_names_what_runs() {
     // Without a principal no handler runs; what does not exist is a problem.
     for (router, method, path, expected) in [
         (api.clone(), Method::GET, STATUS_PATH, StatusCode::FORBIDDEN),
+        (api.clone(), Method::GET, ALERTS_PATH, StatusCode::FORBIDDEN),
         (
             for_local_peer(api.clone(), 1000),
             Method::GET,
@@ -93,6 +97,66 @@ async fn the_status_names_what_runs() {
     drop(api);
     let store = Arc::into_inner(store).expect("the router let the store go");
     store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn the_alerts_come_open_ones_first_with_their_times() {
+    let scratch = Scratch::new("alerts");
+    let clock = Arc::new(ManualClock::new(0));
+    let store = open_store(&scratch, Arc::clone(&clock)).await;
+    let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 0);
+    for (subject, at_unix_ms) in [("ended", 10), ("lasts", 5)] {
+        batch.push::<AlertFamily>(AlertOp::RaiseAlert(RaiseAlert {
+            id: None,
+            kind: "op-log-growth".to_owned(),
+            subject: subject.to_owned(),
+            text: format!("it {subject}"),
+            at_unix_ms,
+        }));
+    }
+    batch.push::<AlertFamily>(AlertOp::ClearAlert(ClearAlert {
+        kind: "op-log-growth".to_owned(),
+        subject: "ended".to_owned(),
+        at_unix_ms: 20,
+    }));
+    store
+        .submit(DatabaseName::Global, batch)
+        .await
+        .expect("committed");
+
+    let api = router(Admin {
+        settings: load(SettingsBuilder::default(), &store).await,
+        store,
+        clock,
+        started: Duration::ZERO,
+        version: "1.2.3",
+        internal_failures: Box::new(|| 0),
+    });
+    let (code, _, body) = call(for_local_peer(api, 0), Method::GET, ALERTS_PATH).await;
+    assert_eq!(code, StatusCode::OK);
+    let list: AlertList = serde_json::from_slice(&body).expect("the alerts");
+    let shown: Vec<_> = list
+        .alerts
+        .iter()
+        .map(|alert| {
+            (
+                alert.kind.as_str(),
+                alert.subject.as_str(),
+                alert.text.as_str(),
+                alert.raised_at_unix_ms,
+                alert.cleared_at_unix_ms,
+            )
+        })
+        .collect();
+    let kind = "op-log-growth";
+    assert_eq!(
+        shown,
+        [
+            (kind, "lasts", "it lasts", 5, None),
+            (kind, "ended", "it ended", 10, Some(20))
+        ]
+    );
+    assert_eq!(list.omitted, 0);
 }
 
 #[tokio::test]

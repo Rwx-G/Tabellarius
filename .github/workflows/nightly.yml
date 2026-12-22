@@ -1,9 +1,10 @@
 # Nightly tier (architecture spine, Test tiers). Today it holds the e2e
-# harness smoke test, Miri on the pure tests of vfs, the forced-kill loop
-# with the recovery time of a 5 GB account (NFR-11), the longer fuzzing of
-# every fuzz target, the startup time of the server (NFR-7) and the line
-# coverage of the workspace tests; the other resource gates and the
-# conformance suites join with the stories that create their subjects.
+# harness smoke test, the DNSSEC states against the signed zones of that
+# harness, DNSSEC validation from the root keys over the Internet, Miri on the pure tests of vfs, the forced-kill loop with the
+# recovery time of a 5 GB account (NFR-11), the longer fuzzing of every
+# fuzz target, the startup time of the server (NFR-7) and the line coverage
+# of the workspace tests; the other resource gates and the conformance
+# suites join with the stories that create their subjects.
 # Every job runs in this repository only: a fork's schedule would spend its
 # owner's minutes.
 #
@@ -40,6 +41,36 @@ jobs:
       - name: tests/e2e/run.sh smoke
         run: sh tests/e2e/run.sh smoke
 
+  e2e-dns:
+    name: DNSSEC states against the signed zones
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh dns
+        run: sh tests/e2e/run.sh dns
+
+  # The one job that asks a nameserver of the Internet, about the root zone:
+  # it shows that the keys built into the server are those of the root.
+  e2e-online:
+    name: DNSSEC validation from the root keys
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh online
+        run: sh tests/e2e/run.sh online 1.1.1.1
+
   miri-vfs:
     name: Miri on the pure tests of vfs
     if: github.repository == 'Rwx-G/Tabellarius'
@@ -64,11 +95,10 @@ jobs:
           TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
         run: sh scripts/check.sh miri
 
-  # Estimate for a hosted runner: about 20 minutes for the CI image and the
-  # build, up to 90 for the 5 GB account (the test's own wait; about 7 on a
-  # development machine), and about 25 for 1,000 kills (8 on a development
-  # machine). The timeout sits above their sum; the first run's actual
-  # timing and the runner's free disk are a deferred item of story 1.15.
+  # The first run on a hosted runner (2026-12-22) took 25 minutes: 21 for
+  # 1,000 kills and 2 for the 5 GB account, for which the runner's disk has
+  # the room. The timeout leaves the test its own wait of up to 90 minutes
+  # for that account, and a cold cache.
   forced-kills:
     name: Forced-kill loop and recovery time
     if: github.repository == 'Rwx-G/Tabellarius'

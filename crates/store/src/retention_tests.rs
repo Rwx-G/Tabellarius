@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use tabellarius_types::alert::{Alert, NoAlerts, RecordingAlerts};
+use tabellarius_types::alert::{Alert, AlertKey, NoAlerts, RecordingAlerts};
 use tabellarius_types::limits::RETENTION_ENTRIES_PER_TRANSACTION;
 
 use crate::consumers::Consumer;
@@ -104,6 +104,9 @@ fn without_a_verified_snapshot_nothing_is_truncated_and_growth_alerts() {
         Vec::new(),
         "the threshold itself is not past"
     );
+    let growth = AlertKey::op_log_growth(&GLOBAL.to_string());
+    assert!(!alerts.cleared().contains(&growth));
+    assert!(quiet.cleared().contains(&growth));
     fixture.close(store);
 }
 
@@ -215,6 +218,11 @@ fn a_lagging_consumer_raises_an_alert_naming_the_target_that_lags() {
             threshold: 3,
         }]
     );
+    let lag = |target: DatabaseName| {
+        AlertKey::consumer_lag(GLOBAL_FEEDER.id, &GLOBAL.to_string(), &target.to_string())
+    };
+    assert!(alerts.cleared().contains(&lag(GLOBAL)));
+    assert!(!alerts.cleared().contains(&lag(QUEUE)));
     fixture.close(store);
 }
 

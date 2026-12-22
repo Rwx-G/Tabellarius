@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket and its audit log. Each protocol epic will add its own sections: SMTP, IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; "Administration socket", "Audit log" and "Logs" are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log and its DNS resolver. Each protocol epic will add its own sections: SMTP, IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; "Administration socket", "Audit log", "Logs" and "DNS answers" are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -111,11 +111,28 @@ The attacker is someone who reads the journal, or a copy of it, without access t
 
 Not protected: a day's pseudonym can be recomputed for a guessed name by whoever holds the server data key.
 
+## DNS answers
+
+The attacker is on the path to the nameservers of the host, or runs one of them, or controls a zone the server asks about.
+
+- **What `Secure` rests on.** The server verifies the signatures itself, from the keys of the root zone down to the record. It never believes the word of a nameserver, such as the AD bit. `Secure` therefore rests on:
+  - the root keys compiled into `hickory-resolver`: a new root key arrives with an update of that crate, and nothing follows a rollover by itself;
+  - the operators of the root and of each zone above the name, any of whom can sign another delegation;
+  - the clock of the host: with a wrong one, valid signatures read as expired, or expired ones as valid;
+  - the validation code of `hickory-resolver`, which has had bypass advisories; `cargo audit` runs daily.
+- **What an attacker on the path can do.** Withhold answers, or spoil them so that they become `Bogus` or `Unavailable`; both carry no record. A forged answer for a name under a signed zone does not become `Secure`, nor `Insecure` while validation works: a missing DS record needs a signed proof. An absence whose proof rests on an NSEC3 record with opt-out is `Insecure`, since an unsigned delegation may hide there.
+- **When validation does not work.** Some nameservers drop the signatures. The self-check, which needs a signed record and a signed proof of absence, then finds out, an alert opens, nothing is `Secure` and DANE stays disabled. Lookups go on without validation, so an answer that would have been `Bogus` comes back as `Insecure`: `Insecure` is never evidence of authenticity. The nameservers can bring this state about at will, and only the alert tells.
+- **What is disclosed.** The nameservers of the host see every name asked. The self-check asks about the root zone only. There is no fallback to a public resolver.
+- **Bounds.** Lookups have a deadline, a number of questions and of aliases, and the caches a budget (`crates/types/src/limits.rs`). A name whose signatures do not hold costs the most work, so its verdict is remembered for a minute. The library's own messages quote answers from outside, so they reach the log at the `debug` level and below only. Text from outside is printed on a terminal with its control characters escaped.
+
+Not protected: unsigned zones, where an attacker on the path can answer anything.
+
 ## Where the details live
 
 - `crates/crypto/src/lib.rs`: key hierarchy, sealing format, what zeroization covers, what blob ids reveal.
 - `crates/vfs/src/lib.rs`: page and WAL sealing, "What is not protected".
+- `crates/dns/src/lib.rs`: what each kind of answer means.
 - `crates/store/src/lib.rs`: stale copies, restore epoch contract, blob collection, intents, maintenance and wall-clock handling.
 - `crates/audit/src/lib.rs`: what an entry covers, the chain and its end, pseudonyms.
-- `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-15, AD-18, AD-27.
+- `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-15, AD-18, AD-27, AD-29.
 - `SECURITY.md`: how to report a vulnerability.

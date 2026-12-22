@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-06-2026 23:30
-last_updated: 12-22-2026 13:27
+last_updated: 12-22-2026 15:00
 project: Tabellarius
 project_key: NOKEY
 tracking_system: file-system
@@ -62,7 +62,7 @@ development_status:
   epic-2: in-progress
   2-1-run-the-server-as-one-supervised-process-with-an-admin-socke: review
   2-2-change-settings-from-the-cli-with-an-audit-trail: review
-  2-3-resolve-dns-through-one-dnssec-validating-resolver: backlog
+  2-3-resolve-dns-through-one-dnssec-validating-resolver: review
   2-4-add-verify-and-remove-hosted-domains-from-the-cli: backlog
   2-5-manage-mailbox-accounts-from-the-cli: backlog
   2-6-resolve-aliases-catch-all-and-plus-addresses: backlog

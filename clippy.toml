@@ -3,9 +3,9 @@
 # `#[expect(clippy::disallowed_methods, reason = "...")]`.
 #
 # `allow-invalid = true` marks an entry clippy cannot resolve yet: its crate
-# is not in the dependency graph, or the crate gates the path's module behind
-# a feature of the same name that nothing enables (`tokio::time` needs
-# `time`). The story that brings the path in removes the flag and adds a
+# is not in the dependency graph, or the crate gates the path behind a
+# feature that nothing enables (`tokio::time` needs `time`,
+# `Resolver::builder` needs `system-config`). The story that brings the path in removes the flag and adds a
 # fixture call proving the entry fires: `tests/fixtures/clock-gate` must call
 # every entry without the flag, and the policy test fails on a flag whose
 # path is resolvable.
@@ -32,7 +32,11 @@ disallowed-methods = [
 
     { path = "hickory_resolver::Resolver::builder", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
     { path = "hickory_resolver::Resolver::builder_tokio", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
-    { path = "hickory_resolver::Resolver::builder_with_config", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
+    { path = "hickory_resolver::Resolver::builder_with_config", reason = "the dns crate owns the only resolver (AD-29)" },
+    { path = "hickory_resolver::NameServerPool::from_config", reason = "the dns crate owns the only resolver (AD-29)" },
+    { path = "hickory_resolver::NameServerPool::from_nameservers", reason = "the dns crate owns the only resolver (AD-29)" },
     { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "resolves names outside the dns crate, which owns the only resolver (AD-29)" },
     { path = "tokio::net::lookup_host", reason = "resolves names outside the dns crate, which owns the only resolver (AD-29)" },
+    { path = "std::net::TcpStream::connect", reason = "resolves a name given to it outside the dns crate (AD-29); connect to a SocketAddr with connect_timeout" },
+    { path = "tokio::net::TcpStream::connect", reason = "resolves a name given to it outside the dns crate (AD-29); connect to a SocketAddr with tokio::net::TcpSocket" },
 ]

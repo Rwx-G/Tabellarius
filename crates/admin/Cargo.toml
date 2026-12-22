@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 axum.workspace = true
 serde.workspace = true
+tabellarius-alert.workspace = true
 tabellarius-audit.workspace = true
 tabellarius-config.workspace = true
 tabellarius-http.workspace = true

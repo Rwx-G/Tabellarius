@@ -1,0 +1,24 @@
+[package]
+name = "tabellarius-alert"
+description = "Alerts of Tabellarius: recorded once per condition, listed and pruned"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The test KEK, the pause seams and a writer to stop.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tracing-subscriber.workspace = true

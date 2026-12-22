@@ -24,6 +24,7 @@ pub mod bootstrap;
 mod admin_client;
 mod admin_socket;
 mod command_line;
+mod dns_status;
 mod exit_status;
 mod listeners;
 mod logging;
@@ -33,6 +34,7 @@ mod pseudonyms;
 mod registry;
 mod settings;
 mod supervisor;
+mod utc;
 mod watchdog;
 
 #[cfg(test)]
@@ -42,6 +44,7 @@ mod replay_tests;
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -49,9 +52,13 @@ use tabellarius_admin::AuditVerification;
 
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
-    AdminCommand, AdminOptions, AuditCommand, Command, CommandLine, ConfigCommand,
+    AdminCommand, AdminOptions, AlertsCommand, AuditCommand, Command, CommandLine, ConfigCommand,
+    DnsCommand,
 };
 use crate::registry::{InvalidRegistry, Registries};
+
+/// Where the host names its nameservers (`resolv.conf(5)`).
+const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// Refuses a build that carries a test-only feature, `enabled`.
 fn refuse_test_only_build(enabled: bool) -> Result<(), &'static str> {
@@ -93,7 +100,12 @@ fn run(
         }
     };
     match command {
-        Command::Serve(options) => supervisor::serve(&options.config, registries, |api, _, _| api),
+        Command::Serve(options) => supervisor::serve(
+            &options.config,
+            Path::new(RESOLV_CONF),
+            registries,
+            |api, _, _, _| api,
+        ),
         Command::Admin(options) => match administer(&options) {
             Ok(()) => exit_status::SUCCESS,
             Err(Failed { status, problem }) => {
@@ -149,6 +161,12 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
                 problem: format!("the audit log does not verify: {failure}"),
             }),
         },
+        AdminCommand::Alerts {
+            command: AlertsCommand::List,
+        } => print(admin_client::AlertReport(&server.alerts()?)),
+        AdminCommand::Dns {
+            command: DnsCommand::Status,
+        } => print(admin_client::DnsReport(&server.dns_status()?)),
     }
 }
 

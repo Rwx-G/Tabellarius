@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension};
-use tabellarius_types::alert::{Alert, AlertSink};
+use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::limits::{
     CONSUMER_LAG_ALERT_ENTRIES, OPLOG_ENTRIES_WITHOUT_SNAPSHOT_ALERT,
     RETENTION_ENTRIES_PER_TRANSACTION,
@@ -172,10 +172,11 @@ impl Store {
     /// database each writes to), and raises through `alerts` a log grown
     /// past [`OPLOG_ENTRIES_WITHOUT_SNAPSHOT_ALERT`] entries above its
     /// snapshot and each consumer more than [`CONSUMER_LAG_ALERT_ENTRIES`]
-    /// entries behind. Nothing is truncated without a verified snapshot, or
-    /// while a consumer has no watermark yet. Watermarks and the snapshot
-    /// only move forward, so reading them before the deletion can only keep
-    /// more than needed. The deletion runs in transactions of
+    /// entries behind, and clears those alerts for what is not. Nothing is
+    /// truncated without a verified snapshot, or while a consumer has no
+    /// watermark yet. Watermarks and the snapshot only move forward, so
+    /// reading them before the deletion can only keep more than needed. The
+    /// deletion runs in transactions of
     /// [`RETENTION_ENTRIES_PER_TRANSACTION`] entries, each a step of the
     /// database's writer, and each records the floor as the position below
     /// which the `oplog` was truncated. An account database opens for the
@@ -292,6 +293,8 @@ impl Store {
                 entries: growth,
                 threshold: thresholds.growth,
             });
+        } else {
+            alerts.clear(&AlertKey::op_log_growth(&name.to_string()));
         }
         for (held, entries_behind) in watermarks.iter().zip(lags) {
             if entries_behind > thresholds.lag {
@@ -302,6 +305,12 @@ impl Store {
                     entries_behind,
                     threshold: thresholds.lag,
                 });
+            } else {
+                alerts.clear(&AlertKey::consumer_lag(
+                    held.consumer,
+                    &name.to_string(),
+                    &held.holder.to_string(),
+                ));
             }
         }
         Ok(retained)

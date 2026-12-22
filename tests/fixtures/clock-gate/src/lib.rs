@@ -2,8 +2,12 @@
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, SystemTimeError, UNIX_EPOCH};
 
+use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::{NameServerPool, PoolContext, Resolver, ResolverBuilder};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::rt::{Read, Write};
@@ -36,10 +40,33 @@ pub fn resolve_later(host: &str) -> impl Future<Output = io::Result<()>> {
     async move { tokio::net::lookup_host((host, 25)).await.map(drop) }
 }
 
+pub fn resolve_and_connect(host: &str) -> io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect((host, 25))
+}
+
+pub fn resolve_and_connect_later(host: &str) -> impl Future<Output = io::Result<()>> {
+    async move { tokio::net::TcpStream::connect((host, 25)).await.map(drop) }
+}
+
 pub fn call_a_server(stream: impl Read + Write + Unpin) -> impl Future<Output = hyper::Result<()>> {
     async move { http1::handshake::<_, Incoming>(stream).await.map(drop) }
 }
 
 pub fn prepare_to_call_a_server() -> http1::Builder {
     http1::Builder::new()
+}
+
+pub fn build_a_resolver_of(config: ResolverConfig) -> ResolverBuilder<TokioRuntimeProvider> {
+    Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+}
+
+pub fn ask_nameservers(
+    nameservers: Vec<NameServerConfig>,
+    context: Arc<PoolContext>,
+) -> NameServerPool<TokioRuntimeProvider> {
+    NameServerPool::from_config(nameservers, context, TokioRuntimeProvider::default())
+}
+
+pub fn ask_no_nameserver(context: Arc<PoolContext>) -> NameServerPool<TokioRuntimeProvider> {
+    NameServerPool::from_nameservers(Vec::new(), context)
 }

@@ -696,6 +696,13 @@ struct DisallowedMethod {
     allow_invalid: bool,
 }
 
+/// The banned functions their crate gates one by one, with the feature: the
+/// path does not name it, as it does for a module.
+const GATED_FUNCTIONS: [(&str, &str); 2] = [
+    ("hickory_resolver::Resolver::builder", "system-config"),
+    ("hickory_resolver::Resolver::builder_tokio", "system-config"),
+];
+
 impl DisallowedMethod {
     /// The first path segment, spelled as a package name with `-`.
     fn package(&self) -> String {
@@ -706,34 +713,39 @@ impl DisallowedMethod {
             .replace('_', "-")
     }
 
-    /// The second path segment: the module, for a path into a crate.
-    fn module(&self) -> Option<&str> {
-        self.path.split("::").nth(1)
+    /// The feature that may gate the path: the one of [`GATED_FUNCTIONS`],
+    /// or the second path segment, the module for a path into a crate.
+    fn gate(&self) -> Option<&str> {
+        GATED_FUNCTIONS
+            .iter()
+            .find(|(path, _)| *path == self.path)
+            .map(|(_, feature)| *feature)
+            .or_else(|| self.path.split("::").nth(1))
     }
 
     /// Whether clippy can resolve the path in `metadata`'s graph: its crate
     /// is there and, when the crate gates the path's module behind a
-    /// feature of the same name (`tokio::time` behind `time`), that feature
-    /// is enabled.
+    /// feature of the same name (`tokio::time` behind `time`) or the
+    /// function behind one of [`GATED_FUNCTIONS`], that feature is enabled.
     fn resolvable_in(&self, metadata: &Metadata) -> bool {
         let package = self.package();
         metadata
             .packages
             .iter()
             .filter(|p| p.name.replace('_', "-") == package)
-            .any(|p| match self.module() {
-                Some(module) if p.features.contains_key(module) => metadata
+            .any(|p| match self.gate() {
+                Some(feature) if p.features.contains_key(feature) => metadata
                     .resolve
                     .nodes
                     .iter()
-                    .any(|node| node.id == p.id && node.features.iter().any(|f| f == module)),
+                    .any(|node| node.id == p.id && node.features.iter().any(|f| f == feature)),
                 _ => true,
             })
     }
 }
 
 /// `allow-invalid` is for a path clippy cannot resolve yet, because its
-/// crate, or the feature gating its module, is not in the graph; once it
+/// crate, or the feature gating it, is not in the graph; once it
 /// is, the flag would hide a mistyped, inert path.
 fn check_allow_invalid(conf: &ClippyConf, metadata: &Metadata) -> Vec<String> {
     conf.disallowed_methods
@@ -742,7 +754,7 @@ fn check_allow_invalid(conf: &ClippyConf, metadata: &Metadata) -> Vec<String> {
         .filter(|entry| entry.resolvable_in(metadata))
         .map(|entry| {
             format!(
-                "clippy.toml entry `{}` keeps `allow-invalid` although `{}` is in the dependency graph with its module",
+                "clippy.toml entry `{}` keeps `allow-invalid` although `{}` is in the dependency graph with what gates it",
                 entry.path,
                 entry.package()
             )
@@ -1345,6 +1357,38 @@ fn allow_invalid_follows_the_feature_gating_a_module() {
     assert_names(
         &problems,
         "clippy.toml entry `gated::time::now` keeps `allow-invalid`",
+    );
+}
+
+/// So does a function gated by itself: enabling its feature makes the flag
+/// fail, and the ban has to be proven by the fixture again.
+#[test]
+fn allow_invalid_follows_the_feature_gating_a_function() {
+    let (path, feature) = GATED_FUNCTIONS[0];
+    let conf: ClippyConf = toml::from_str(&format!(
+        r#"disallowed-methods = [{{ path = "{path}", allow-invalid = true }}]"#
+    ))
+    .expect("clippy configuration parses");
+    let metadata = |enabled: &[&str]| {
+        Metadata::parse(
+            &serde_json::json!({
+                "workspace_root": "/ws",
+                "workspace_members": [],
+                "packages": [{
+                    "id": "gated", "name": "hickory-resolver", "source": null,
+                    "manifest_path": "/registry/gated/Cargo.toml",
+                    "features": { feature: [] }
+                }],
+                "resolve": { "nodes": [{ "id": "gated", "deps": [], "features": enabled }] }
+            })
+            .to_string(),
+        )
+    };
+    let problems = check_allow_invalid(&conf, &metadata(&[]));
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert_names(
+        &check_allow_invalid(&conf, &metadata(&[feature])),
+        &format!("clippy.toml entry `{path}` keeps `allow-invalid`"),
     );
 }
 

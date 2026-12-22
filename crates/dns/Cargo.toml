@@ -1,0 +1,25 @@
+[package]
+name = "tabellarius-dns"
+description = "The one DNS resolver of Tabellarius: DNSSEC validation, typed answers, blocklist lookups"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hickory-resolver.workspace = true
+# Not used here: `hickory-proto` asks it for the lock of a target without
+# `std`, which nothing provides, and `std` takes that lock's place.
+once_cell.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The server the tests ask, on loopback.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util"] }
+tracing-subscriber.workspace = true

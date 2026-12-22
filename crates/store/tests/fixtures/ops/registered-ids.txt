@@ -20,3 +20,6 @@
 3 audit 1 RecordEntry grows
 3 audit 2 DeletePseudonym does-not-grow
 4 settings 1 StoreSetting grows
+5 alert 1 RaiseAlert grows
+5 alert 2 ClearAlert grows
+5 alert 3 PruneAlerts does-not-grow

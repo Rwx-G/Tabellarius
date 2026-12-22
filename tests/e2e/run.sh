@@ -2,7 +2,8 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke
+#   sh tests/e2e/run.sh smoke|dns
+#   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
 # the services, runs the command in the runner container, and on every
@@ -11,17 +12,26 @@
 # Commands:
 #   smoke   every service answers; the server under test printed its
 #           version and is still running.
+#   dns     the crate `dns` tells the zones of the knot service apart, and
+#           a server without any network starts and says that DNSSEC
+#           validation is unavailable.
+#   online  the server, with a route out and the nameserver of that IP
+#           address, authenticates the root zone, the only one it asks
+#           about, from its built-in root keys. Starts no other service.
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|online <nameserver>" >&2
   exit 2
 }
 
-[ $# -eq 1 ] || usage
-COMMAND=$1
+COMMAND=${1:-}
 case $COMMAND in
-  smoke) ;;
+  smoke | dns) [ $# -eq 1 ] || usage ;;
+  online)
+    [ $# -eq 2 ] || usage
+    export TABELLARIUS_E2E_NAMESERVER="$2"
+    ;;
   *) usage ;;
 esac
 
@@ -50,9 +60,14 @@ export TABELLARIUS_CI_IMAGE
 trap teardown EXIT
 trap 'exit 130' INT TERM
 
-compose --profile runner build
 # A run killed before its trap ran leaves its project behind.
 compose --profile runner down --volumes --remove-orphans --timeout 5
+if [ "$COMMAND" = online ]; then
+  compose build online
+  compose run --rm online sh /sut/online.sh
+  exit 0
+fi
+compose --profile runner build
 compose up --detach --wait --wait-timeout 120
 
 case $COMMAND in
@@ -67,5 +82,15 @@ case $COMMAND in
       exit 1
     }
     echo "ok: the server under test printed its version and is running"
+    ;;
+  dns)
+    compose run --rm signed-zone
+    LIMIT=$(sed -n 's/^pub const STARTUP_DEADLINE: Duration = Duration::from_secs(\([0-9]*\));$/\1/p' \
+      "$ROOT/crates/types/src/limits.rs")
+    [ "$LIMIT" ] || {
+      echo "FAIL: no STARTUP_DEADLINE in crates/types/src/limits.rs" >&2
+      exit 1
+    }
+    compose run --rm offline sh /sut/offline.sh "$LIMIT"
     ;;
 esac

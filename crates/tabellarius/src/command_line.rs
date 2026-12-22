@@ -63,6 +63,28 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Show the conditions that need attention.
+    Alerts {
+        #[command(subcommand)]
+        command: AlertsCommand,
+    },
+    /// Show how the server resolves names.
+    Dns {
+        #[command(subcommand)]
+        command: DnsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AlertsCommand {
+    /// List the alerts, the open ones first.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DnsCommand {
+    /// Show whether DNS answers can be authenticated, and why not.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -139,8 +161,10 @@ mod tests {
     #[test]
     fn the_socket_is_an_option_of_every_admin_command() {
         for arguments in [
-            &["admin", "--socket", "/tmp/a.sock", "status"],
+            &["admin", "--socket", "/tmp/a.sock", "status"][..],
             &["admin", "status", "--socket", "/tmp/a.sock"],
+            &["admin", "alerts", "list", "--socket", "/tmp/a.sock"],
+            &["admin", "dns", "status", "--socket", "/tmp/a.sock"],
         ] {
             let Ok(Command::Admin(options)) = parse(arguments) else {
                 panic!("{arguments:?} is not admin");
@@ -204,6 +228,8 @@ mod tests {
             &["admin", "config", "set", "a.key"],
             &["admin", "config", "set", "a.key", "x", "--reason", ""],
             &["admin", "audit"],
+            &["admin", "alerts"],
+            &["admin", "dns"],
         ] {
             assert_ne!(parse(arguments).expect_err("refused").exit_code(), 0);
         }
