@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use tabellarius_store::{DatabaseName, Store};
+use tabellarius_types::limits::SPOOL_MEMORY_PER_MESSAGE_BYTES;
 
 use common::Fixture;
 
@@ -75,6 +76,19 @@ fn the_store_never_blocks_its_current_thread_runtime() {
                     .expect("read");
                 assert!(tables > 0);
                 store.page_key_state(name).expect("state");
+            }
+            // One message in memory, and one in a file.
+            for size in [1, 3 * SPOOL_MEMORY_PER_MESSAGE_BYTES] {
+                let mut writer = store.spool().receive();
+                for part in vec![b'x'; size].chunks(8 * 1024) {
+                    writer.append(part).await.expect("taken");
+                }
+                let message = writer.finish().await.expect("received");
+                assert_eq!(message.size(), size);
+                message.discard().await.expect("removed");
+                drop(message);
+                let mut given_up = store.spool().receive();
+                given_up.append(&vec![b'x'; size]).await.expect("taken");
             }
             store.close().await.expect("closed");
         }

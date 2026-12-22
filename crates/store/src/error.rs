@@ -369,6 +369,19 @@ pub enum StoreError {
     #[error("the store is closed")]
     Closed,
 
+    /// A key of the spool could not be made, or used.
+    #[error("sealing a message of the spool failed: {0}")]
+    SpoolKey(#[source] CryptoError),
+
+    /// A message of the spool that an earlier error, or a caller that
+    /// stopped waiting, had given up.
+    #[error("the message was given up before its end")]
+    SpoolMessageLost,
+
+    /// The files of the spool take all the disk they may, together.
+    #[error("the messages being received take all the disk the spool may")]
+    SpoolFull,
+
     /// The store holds, or a build that opened it could have written, an
     /// op this build cannot read: its family or variant is not registered,
     /// or its version is newer than the one this build emits. Found in the
@@ -1157,6 +1170,24 @@ impl StoreError {
                 | StoreError::IntentHandlerMismatch { .. }
                 | StoreError::IntentStartedAlready { .. }
                 | StoreError::IntentPayloadMismatch { .. }
+        )
+    }
+
+    /// Whether a file could not grow because the disk, or the share of it
+    /// this user or the spool has, is full.
+    pub fn is_disk_full(&self) -> bool {
+        let source = match self {
+            StoreError::Io { source, .. }
+            | StoreError::Blob {
+                source: BlobError::Io(source),
+                ..
+            } => source,
+            StoreError::SpoolFull => return true,
+            _ => return false,
+        };
+        matches!(
+            source.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
         )
     }
 

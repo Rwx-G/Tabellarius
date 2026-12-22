@@ -21,6 +21,7 @@ thiserror.workspace = true
 # `sync` only: the blocking pool answers through oneshot channels and the
 # read pool hands out connections behind a semaphore.
 tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 
 [features]
 # The test op families (`test_families`) and their family ids, for the

@@ -25,6 +25,10 @@ use tabellarius_types::id::QueueBlobId;
 #[path = "../../third_party/smtp-proto-tab/tests/strict_reader/mod.rs"]
 pub mod strict_reader;
 
+/// The peer and the server the tests of `tabellarius-smtp` use.
+#[path = "../../crates/smtp/tests/support/mod.rs"]
+pub mod smtp_stage;
+
 /// The Master key credential of every target: two KEK generations, so a
 /// wrapped key naming the older one still has a key to open under. Test
 /// material, never a key of a real server.
@@ -834,9 +838,11 @@ pub mod recipients {
     }
 }
 
-/// A current-thread runtime for the store's async API.
+/// A current-thread runtime for the store's async API and the timers of a
+/// session.
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .expect("a current-thread runtime")
 }

@@ -27,6 +27,39 @@ impl fmt::Display for Utc {
     }
 }
 
+/// A time in UTC Unix milliseconds, printed to the second as a header of a
+/// message has it (RFC 5322, section 3.3).
+///
+/// ```
+/// use tabellarius_types::utc::Rfc5322;
+///
+/// assert_eq!(Rfc5322(0).to_string(), "Thu, 01 Jan 1970 00:00:00 +0000");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rfc5322(pub i64);
+
+impl fmt::Display for Rfc5322 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// From the day of 1970-01-01.
+        const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let seconds = self.0.div_euclid(1_000);
+        let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+        let (year, month, day) = civil(days);
+        write!(
+            formatter,
+            "{}, {day:02} {} {year:04} {:02}:{:02}:{:02} +0000",
+            DAYS[days.rem_euclid(7) as usize],
+            MONTHS[(month - 1) as usize],
+            second / 3_600,
+            second / 60 % 60,
+            second % 60
+        )
+    }
+}
+
 /// The date `days` after 1970-01-01, in the Gregorian calendar. Years are
 /// counted from March, so that a leap day ends one.
 fn civil(days: i64) -> (i64, i64, i64) {
@@ -60,6 +93,18 @@ mod tests {
             (4_107_542_400_000, "2100-03-01 00:00:00 UTC"),
         ] {
             assert_eq!(Utc(unix_ms).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn known_times_are_printed_for_a_header() {
+        for (unix_ms, expected) in [
+            (-1, "Wed, 31 Dec 1969 23:59:59 +0000"),
+            (951_827_696_000, "Tue, 29 Feb 2000 12:34:56 +0000"),
+            (1_796_515_200_000, "Sun, 06 Dec 2026 00:00:00 +0000"),
+            (4_107_542_400_000, "Mon, 01 Mar 2100 00:00:00 +0000"),
+        ] {
+            assert_eq!(Rfc5322(unix_ms).to_string(), expected);
         }
     }
 

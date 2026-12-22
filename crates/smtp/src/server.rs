@@ -1,0 +1,312 @@
+//! What a session needs from the server it runs in, and what it gives.
+
+use std::fmt;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use tabellarius_directory::{Resolution, Snapshot};
+use tabellarius_store::{Spool, Spooled};
+use tabellarius_types::Clock;
+use tabellarius_types::host::DomainName;
+use tabellarius_types::id::AccountId;
+
+/// What the sessions of a server share.
+pub struct Server {
+    /// The names, the recipients and the settings, asked for each time.
+    pub site: Arc<dyn Site>,
+    /// Takes each message received whole.
+    pub delivery: Arc<dyn Deliver>,
+    /// Where a message waits until then.
+    pub spool: Spool,
+    /// Dates the messages.
+    pub clock: Arc<dyn Clock>,
+}
+
+/// What a session asks of the server it runs in. It keeps no answer: a
+/// change is seen by the next command. No method may block.
+pub trait Site: Send + Sync {
+    /// The name the server gives itself.
+    fn mail_host(&self) -> DomainName;
+
+    /// What the address `local_part@domain` leads to, both parts as the peer
+    /// wrote them. Without a domain it is the `postmaster` that RFC 5321
+    /// (section 4.5.1) has every server know. The function [`resolve`]
+    /// answers from the directory in use.
+    fn resolve(&self, local_part: &str, domain: Option<&str>) -> Resolution;
+
+    /// The largest message taken now, in bytes.
+    fn max_message_size(&self) -> usize;
+
+    /// The name of a peer in the logs.
+    fn peer_pseudonym(&self, peer: IpAddr) -> String;
+
+    /// The name of an account in the logs.
+    fn account_pseudonym(&self, account: AccountId) -> String;
+
+    /// Counts what happened in a session.
+    fn count(&self, event: Event);
+}
+
+/// What the recipient `local_part@domain` leads to in `snapshot`, for
+/// [`Site::resolve`]. Without a domain it is the `postmaster` of the server:
+/// that of [`postmaster_domain`], or none now when there is no Hosted domain.
+pub fn resolve(snapshot: &Snapshot, local_part: &str, domain: Option<&str>) -> Resolution {
+    if let Some(domain) = domain {
+        return snapshot.resolve(local_part, domain);
+    }
+    let mail_host = snapshot.hosts().mail_host();
+    postmaster_domain(mail_host, snapshot.domains().keys())
+        .map_or(Resolution::NoPostmaster, |domain| {
+            snapshot.resolve(local_part, domain.as_str())
+        })
+}
+
+/// The Hosted domain whose postmaster is that of the whole server: the one
+/// the name of the server is in, the longest if there are several, else the
+/// first of `hosted`.
+///
+/// ```
+/// use tabellarius_smtp::postmaster_domain;
+/// use tabellarius_types::host::DomainName;
+///
+/// let name = |text| DomainName::parse(text).expect("a domain name");
+/// let hosted = [name("a.example"), name("example.org")];
+/// let of = |mail_host| postmaster_domain(&name(mail_host), &hosted);
+/// assert_eq!(of("mail.example.org"), Some(&hosted[1]));
+/// assert_eq!(of("mail.example.net"), Some(&hosted[0]));
+/// ```
+pub fn postmaster_domain<'hosted>(
+    mail_host: &DomainName,
+    hosted: impl IntoIterator<Item = &'hosted DomainName>,
+) -> Option<&'hosted DomainName> {
+    let mut hosted = hosted.into_iter();
+    let first = hosted.next()?;
+    let holds = |domain: &DomainName| domain == mail_host || mail_host.is_below(domain);
+    std::iter::once(first)
+        .chain(hosted)
+        .filter(|domain| holds(domain))
+        .max_by_key(|domain| domain.as_str().len())
+        .or(Some(first))
+}
+
+/// What happened in a session, to be counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Event {
+    /// A message was acknowledged.
+    MessageStored,
+    /// A message was refused for good.
+    MessageRefused,
+    /// A message was refused for now.
+    MessageDeferred,
+    /// A recipient was refused for good.
+    RecipientRefused,
+    /// A recipient was refused for now.
+    RecipientDeferred,
+    /// A session ended because the code failed.
+    SessionPanicked,
+    /// A session was closed for what its peer did: a limit passed, or lines
+    /// nobody can read.
+    SessionClosed,
+}
+
+/// Takes the messages received whole.
+///
+/// Every session may call it at once, and none of them reads its peer until
+/// it has the answer. So an implementation:
+///
+/// - answers well within the ten minutes a sender waits after the end of a
+///   message (RFC 5321, section 4.5.3.2.6): past them the sender leaves and
+///   sends the message again, one that was stored too. A delivery that takes
+///   longer is [`Outcome::Temporary`], and must not be stored afterwards;
+/// - bounds the memory its deliveries hold together, whatever the number of
+///   sessions: the text of a message may be in a file for being too large;
+/// - answers [`Outcome::Temporary`] when the text cannot be read to its end,
+///   and stores nothing of it: a file of the spool that changed says so in
+///   the middle ([`Spooled::reader`]).
+///
+/// The session waits for the answer as long as it takes: the time limit is the
+/// implementation's. Whoever drops the session drops the future with it, and
+/// the message is then stored whole or not at all.
+pub trait Deliver: Send + Sync {
+    /// Stores `message` for its account and says what became of it. The
+    /// peer is told only then: [`Outcome::Stored`] means that the message is
+    /// on stable storage.
+    fn deliver(&self, message: Message) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>>;
+}
+
+/// What became of a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It is on stable storage.
+    Stored,
+    /// The account takes no mail any more.
+    Refused,
+    /// It is not stored, for a reason that may pass or that is no fault of
+    /// its sender: the sender keeps it and tries again.
+    Temporary,
+}
+
+/// A message received whole, with its envelope.
+///
+/// `Debug` shows nothing of what the peer said, here and in every part of the
+/// [`Envelope`]: the logs name nobody.
+pub struct Message {
+    /// Names the message in the reply, in its `Received` header and in the
+    /// logs. No other message has it.
+    pub id: String,
+    /// When its end was read, in UTC Unix milliseconds.
+    pub received_at_unix_ms: i64,
+    /// The lines of the value of the `Received` header to put above it: one
+    /// line of printable ASCII each, whatever the peer said.
+    pub received: [String; 3],
+    /// What the peer said of it.
+    pub envelope: Envelope,
+    /// The message as it came.
+    pub text: Spooled,
+}
+
+/// What the commands before a message said of it: plain values, each no
+/// longer than what a command line holds, and as many recipients as
+/// [`SMTP_RECIPIENTS_MAX`](tabellarius_types::limits::SMTP_RECIPIENTS_MAX) at
+/// most.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Envelope {
+    /// The address the peer came from.
+    pub peer: IpAddr,
+    /// The name the peer gave itself, as it stands in the `Received` header.
+    pub hello: String,
+    /// The sender, as the peer wrote it between the angle brackets; `None`
+    /// for the null reverse path, that of a message nobody wants a report
+    /// about.
+    pub sender: Option<String>,
+    /// Whether the peer said `SMTPUTF8`: who sends the message on has to say
+    /// it too (RFC 6531, section 3.6).
+    pub smtputf8: bool,
+    /// How much of the message a report returns (RFC 3461, section 4.3).
+    pub returned: Option<Returned>,
+    /// What a report calls the message (RFC 3461, section 4.4), decoded.
+    pub id: Option<String>,
+    /// The account all of the recipients lead to: it gets one copy.
+    pub account: AccountId,
+    /// The recipients taken, at least one, in the order they were named.
+    pub recipients: Vec<Recipient>,
+}
+
+/// How much of a message a report about it returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Returned {
+    /// All of it.
+    Full,
+    /// Its headers.
+    Headers,
+}
+
+/// A recipient taken.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Recipient {
+    /// The address, as the peer wrote it.
+    pub address: String,
+    /// The tag of a plus-address.
+    pub tag: Option<String>,
+    /// When the sender wants a report (RFC 3461, section 4.1), if it said.
+    pub notify: Option<Notify>,
+    /// The recipient as the first sender wrote it (RFC 3461, section 4.2).
+    pub original: Option<OriginalRecipient>,
+}
+
+/// When a report is wanted; never when all are `false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notify {
+    /// Once the message is delivered.
+    pub success: bool,
+    /// Once it cannot be.
+    pub failure: bool,
+    /// While it is late.
+    pub delay: bool,
+}
+
+/// The value of `ORCPT`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OriginalRecipient {
+    /// The type of the address, as the peer wrote it.
+    pub kind: String,
+    /// The address, decoded.
+    pub address: String,
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Message")
+            .field("size", &self.text.size())
+            .field("envelope", &self.envelope)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Envelope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Envelope")
+            .field("has_sender", &self.sender.is_some())
+            .field("smtputf8", &self.smtputf8)
+            .field("returned", &self.returned)
+            .field("has_id", &self.id.is_some())
+            .field("recipients", &self.recipients.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Recipient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Recipient")
+            .field("has_tag", &self.tag.is_some())
+            .field("notify", &self.notify)
+            .field("has_original", &self.original.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for OriginalRecipient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OriginalRecipient")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_postmaster_of_the_server_is_that_of_one_domain() {
+        let name = |text: &str| DomainName::parse(text).expect("a domain name");
+        for (mail_host, hosted, expected) in [
+            ("mail.example.org", vec![], None),
+            ("mail.example.org", vec!["a.example"], Some("a.example")),
+            (
+                "mail.example.org",
+                vec!["a.example", "example.org", "mail.example.org"],
+                Some("mail.example.org"),
+            ),
+            (
+                "mx.mail.example.org",
+                vec!["example.org", "mail.example.org"],
+                Some("mail.example.org"),
+            ),
+            (
+                "mailexample.org",
+                vec!["b.example", "example.org"],
+                Some("b.example"),
+            ),
+        ] {
+            let hosted: Vec<_> = hosted.into_iter().map(name).collect();
+            let found = postmaster_domain(&name(mail_host), &hosted);
+            assert_eq!(found.map(DomainName::as_str), expected);
+        }
+    }
+}

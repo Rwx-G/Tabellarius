@@ -1,0 +1,28 @@
+[package]
+name = "tabellarius-smtp"
+description = "The SMTP server of Tabellarius: the session of port 25"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+smtp-proto-tab.workspace = true
+tabellarius-crypto.workspace = true
+tabellarius-directory.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# A family the directory writes with.
+tabellarius-audit.workspace = true
+# The keys of a store opened by a test.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["rt", "sync", "test-util"] }
+tracing-subscriber.workspace = true

@@ -45,7 +45,7 @@ use tabellarius_fuzz::{
     PayloadFamily, PayloadInput, QUEUE_BLOB_ID, RECEIVED_AT_UNIX_MS, SERVER_DEK_CONTEXT,
     SIGNING_KEY, SIGNING_KEY_CONTEXT, SMTP_LIMITS, SealInput, SealedKind, SettingInput,
     StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime,
-    scratch_dir, seeds_dir, wrapped, write_file,
+    scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
 };
 use tabellarius_queue::QueueFamily;
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
@@ -864,6 +864,14 @@ fn smtp_data_seeds() -> BTreeMap<String, Vec<u8>> {
     ])
 }
 
+/// Whole sessions: those the tests of `tabellarius-smtp` cut everywhere.
+fn smtp_session_seeds() -> BTreeMap<String, Vec<u8>> {
+    let seeds = smtp_stage::DIALOGUES
+        .iter()
+        .map(|(name, stream)| ((*name).to_owned(), stream_seed(stream.as_bytes())));
+    seeds.collect()
+}
+
 /// Replies, with whether the first is whole.
 fn smtp_reply_seeds() -> BTreeMap<String, Vec<u8>> {
     let mut wanted = BTreeMap::new();
@@ -1018,6 +1026,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("smtp_commands", &smtp_command_seeds());
     derived_seeds("smtp_data", &smtp_data_seeds());
     derived_seeds("smtp_replies", &smtp_reply_seeds());
+    derived_seeds("smtp_session", &smtp_session_seeds());
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());

@@ -47,13 +47,16 @@ tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-directory = { path = "../crates/directory" }
 tabellarius-mime = { path = "../crates/mime" }
 tabellarius-queue = { path = "../crates/queue" }
+tabellarius-smtp = { path = "../crates/smtp" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
 tabellarius-tls = { path = "../crates/tls" }
 tabellarius-types = { path = "../crates/types" }
 tabellarius-vfs = { path = "../crates/vfs" }
 # The store's API is async; the targets drive it from a current-thread
 # runtime.
-tokio = { version = "1.55.0", default-features = false, features = ["rt"] }
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"] }
+# The token a session of SMTP is told to stop with.
+tokio-util = { version = "0.7.20", default-features = false }
 
 [dev-dependencies]
 # Issues the certificate of the `ca_reply` seed.
@@ -195,6 +198,13 @@ bench = false
 [[bin]]
 name = "smtp_replies"
 path = "fuzz_targets/smtp_replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp_session"
+path = "fuzz_targets/smtp_session.rs"
 test = false
 doc = false
 bench = false
