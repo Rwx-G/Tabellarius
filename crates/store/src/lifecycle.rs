@@ -764,12 +764,12 @@ const ACCOUNT_DATABASE: Lifecycle = Lifecycle {
 /// registered so one appearing on disk is still accounted for.
 const WAL_INDEX: Lifecycle = Lifecycle::NO_PERSONAL_DATA;
 
-/// A queue blob: kept while a row references it, then collected after the
-/// grace period (AD-8).
+/// A queue blob: kept while a row references it, then deleted at once by its
+/// owner, or collected after the grace period (AD-8).
 const QUEUE_BLOB: Lifecycle = Lifecycle {
     personal_data: PersonalData::Content,
     retention: Retention::UntilEvent(LifecycleEvent::LastReferenceRemoved),
-    deletion: &[DeletionHook::BlobCollection],
+    deletion: &[DeletionHook::OwningOp, DeletionHook::BlobCollection],
 };
 
 /// An account blob: collected like a queue blob, and destroyed with its
@@ -885,7 +885,7 @@ const FILE_KINDS: &[FileKind] = &[
         path: "queue/blobs/<blob>",
         class: None,
         lifecycle: QUEUE_BLOB,
-        note: "a queued or in-transit body, sealed under the server DEK",
+        note: "a queued or in-transit body, sealed under the server DEK; deleted right after the commit that releases it, or by the blob collection when a crash prevents that",
     },
     FileKind {
         path: "queue/blobs/tmp-<temporary>",

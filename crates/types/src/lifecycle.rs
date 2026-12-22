@@ -62,7 +62,8 @@ pub enum LifecycleEvent {
     /// store, or refused.
     InboundTransactionEnds,
     /// The last row referencing a blob is removed, and the blob
-    /// collection's grace period passes (AD-8).
+    /// collection's grace period passes, unless its owner deletes it at once
+    /// (AD-8).
     LastReferenceRemoved,
     /// `server.keys` is replaced again, which removes a temporary file a
     /// stopped replacement left.
@@ -78,6 +79,10 @@ pub enum LifecycleEvent {
     SettingChanged,
     /// An Administrator deletes the Alias.
     AliasDeleted,
+    /// The last account of an inbound record has its outcome, and
+    /// [`INBOUND_RECORD_RETENTION`](crate::limits::INBOUND_RECORD_RETENTION)
+    /// passes (AD-8). The envelope and the body go at once.
+    InboundRecordClosed,
 }
 
 /// How long an entry keeps what it holds.

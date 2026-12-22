@@ -12,7 +12,7 @@ mod harness;
 use std::ffi::OsString;
 use std::future::poll_fn;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -41,6 +41,7 @@ use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, Setting, Settings};
 use tabellarius_crypto::{CREDENTIAL_NAME, SigningKey, SigningKeyType};
 use tabellarius_directory::{Directory, MtaStsMode};
+use tabellarius_queue::{Envelope, InboundMessage, Outcome, Recipient, Target as InboundTarget};
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
     Zeta, create_test_account, test_master_keys,
@@ -1620,10 +1621,58 @@ fn another_user_is_kept_out_by_the_file_mode_then_by_its_uid() {
     assert!(!line.contains(&FOREIGN_UID.to_string()), "{line}");
 }
 
+/// The inbound records of the reference data set, one in
+/// [`REFERENCE_OPEN_EVERY`] of them open.
+const REFERENCE_INBOUND_RECORDS: u64 = 2_000;
+const REFERENCE_OPEN_EVERY: u64 = 20;
+
+/// Accepts a message for two accounts, whose copies are delivered at once if
+/// it `is_closed`.
+async fn store_inbound_record(store: &Store, is_closed: bool) {
+    let system = || Actor::new(Principal::System);
+    let accounts = [1, 2].map(|number| {
+        let number = NonZeroU64::new(number).expect("not zero");
+        AccountId::from_allocated(number)
+    });
+    let at = SystemClock.now_unix_ms();
+    let message = InboundMessage {
+        envelope: Envelope {
+            peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            hello: "mx.example.net".to_owned(),
+            received_id: "a2b3c4d5e6f7".to_owned(),
+            sender: Some("user03@example.net".to_owned()),
+            smtputf8: false,
+            returned: None,
+            id: None,
+            recipients: vec![Recipient {
+                address: "team@example.org".to_owned(),
+                notify: None,
+                original: None,
+            }],
+        },
+        targets: accounts
+            .iter()
+            .map(|&account| InboundTarget { account, tag: None })
+            .collect(),
+        accepted_at_unix_ms: at,
+        body: || std::io::Cursor::new([b'x'; 1_000]),
+    };
+    let (record, _) = tabellarius_queue::accept(store, system(), message, |_, batch| {
+        store.submit(DatabaseName::Queue, batch)
+    })
+    .await
+    .expect("accepted");
+    if is_closed {
+        let outcomes = accounts.map(|account| (account, Outcome::Delivered));
+        let closed = tabellarius_queue::set_outcomes(store, system(), at, record, outcomes).await;
+        assert!(closed.expect("set"));
+    }
+}
+
 /// The startup gate (NFR-7), on the reference number of accounts. It gives
 /// each its keys, its database and a Hosted domain, and stores a setting,
-/// each change with its audit entry; what later stories store joins the data
-/// set with them.
+/// each change with its audit entry, and inbound records; what later stories
+/// store joins the data set with them.
 #[test]
 #[ignore = "timed on a release build: sh scripts/check.sh startup"]
 fn the_server_accepts_in_time_on_the_reference_data_set() {
@@ -1657,6 +1706,9 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
             assert!(created.store_ready);
         }
         directory.finish().await;
+        for number in 0..REFERENCE_INBOUND_RECORDS {
+            store_inbound_record(&store, number % REFERENCE_OPEN_EVERY != 0).await;
+        }
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
     });

@@ -31,6 +31,7 @@ tabellarius-directory.workspace = true
 tabellarius-dns.workspace = true
 tabellarius-dnscheck.workspace = true
 tabellarius-http.workspace = true
+tabellarius-queue.workspace = true
 tabellarius-store.workspace = true
 tabellarius-tls.workspace = true
 tabellarius-types.workspace = true

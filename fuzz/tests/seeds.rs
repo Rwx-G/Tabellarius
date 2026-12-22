@@ -47,6 +47,7 @@ use tabellarius_fuzz::{
     StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime,
     scratch_dir, seeds_dir, wrapped, write_file,
 };
+use tabellarius_queue::QueueFamily;
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{
     IntentId, KeyringFamily, MailboxFamily, OpFamily, Registry, SequenceFamily, Store,
@@ -540,6 +541,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<DirectoryFamily>(PayloadFamily::Directory, &mut wanted);
     payload_seeds_of::<AcmeFamily>(PayloadFamily::Acme, &mut wanted);
     payload_seeds_of::<MailboxFamily>(PayloadFamily::Mailbox, &mut wanted);
+    payload_seeds_of::<QueueFamily>(PayloadFamily::Queue, &mut wanted);
     wanted
 }
 

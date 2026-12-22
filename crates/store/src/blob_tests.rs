@@ -9,7 +9,8 @@ use std::io::{self, Cursor, Read, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::Poll;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -18,11 +19,14 @@ use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, QueueBlobId};
 use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
-use tabellarius_types::limits::{BLOB_COLLECTION_GRACE, BLOB_COLLECTION_MIN_INTERVAL};
+use tabellarius_types::limits::{
+    BLOB_COLLECTION_GRACE, BLOB_COLLECTION_MIN_INTERVAL, STORE_BLOCKING_THREADS,
+};
 use tabellarius_types::{Clock, ManualClock};
 
 use crate::blobs::{
-    CollectedBlobs, CollectionSettings, TEMPORARY_PREFIX, account_blob_relative, marked_since,
+    CollectedBlobs, CollectionSettings, TEMPORARY_PREFIX, account_blob_relative, blob_generation,
+    marked_since, publish_lock,
 };
 use crate::lifecycle::TableLifecycle;
 use crate::ops::{
@@ -1009,6 +1013,152 @@ fn queue_blobs_and_temporary_files_are_collected_after_the_grace() {
             database: DatabaseName::Global
         })
     ));
+}
+
+#[test]
+fn a_queue_blob_goes_at_once_when_no_row_names_it() {
+    let fixture = Fixture::new("queue-delete");
+    let queued = fixture.queue_blob(b"queued").id;
+    let other = fixture.queue_blob(b"not asked for").id;
+    let path = fixture.queue_root().join(queued.to_string());
+    let delete = || {
+        fixture
+            .run(fixture.store().delete_queue_blob(queued))
+            .expect("answered")
+    };
+    let submit = |op| fixture.submit(DatabaseName::Queue, op);
+
+    submit(BlobOp::KeepQueueBlob(named(queued))).expect("queued");
+    assert!(!delete(), "a row names it");
+    assert!(path.exists());
+
+    submit(BlobOp::DropQueueBlob(named(queued))).expect("dequeued");
+    assert_eq!(fixture.collect(DatabaseName::Queue).marked, 2);
+    assert!(delete());
+    assert!(!path.exists());
+    assert_eq!(
+        fixture.mark(DatabaseName::Queue, &queued.to_string()),
+        None,
+        "no mark outlives its file"
+    );
+    assert!(delete(), "gone already");
+    assert!(
+        fixture.queue_root().join(other.to_string()).exists(),
+        "the others wait for the collection"
+    );
+
+    let refused = submit(BlobOp::KeepQueueBlob(named(queued)));
+    assert!(
+        matches!(refused, Err(StoreError::BlobRefused { .. })),
+        "{refused:?}"
+    );
+}
+
+/// How long a test waits for what must not block, before it fails.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Holds the mutex `of` leads to on a thread of its own, until the returned
+/// sender is dropped.
+fn hold<T: Send + Sync + 'static, U: 'static>(
+    owner: Arc<T>,
+    of: impl FnOnce(&T) -> &Mutex<U> + Send + 'static,
+) -> mpsc::Sender<()> {
+    let (release, released) = mpsc::channel::<()>();
+    let (holding, held) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _guard = of(&owner).lock().expect("held");
+        holding.send(()).expect("told");
+        let _ = released.recv();
+    });
+    held.recv().expect("held");
+    release
+}
+
+/// The deletion waits for the writer on a thread of the pool, one at a time:
+/// more of them than the pool has threads leave the reads theirs.
+#[test]
+fn queue_blobs_waiting_to_be_deleted_do_not_stop_the_reads() {
+    let fixture = Fixture::new("queue-delete-many");
+    let count = STORE_BLOCKING_THREADS + 1;
+    let blobs: Vec<QueueBlobId> = (0..count)
+        .map(|_| fixture.queue_blob(b"released").id)
+        .collect();
+    let store = fixture.store();
+    let queue = Arc::clone(&store.state().expect("open").queue);
+    let writer = hold(queue, |queue| &queue.writer);
+    let mut deletions: Vec<_> = blobs
+        .iter()
+        .map(|id| Box::pin(store.delete_queue_blob(*id)))
+        .collect();
+    fixture.run(async {
+        // Each deletion goes as far as it can.
+        std::future::poll_fn(|context| {
+            for deletion in &mut deletions {
+                assert!(deletion.as_mut().poll(context).is_pending());
+            }
+            Poll::Ready(())
+        })
+        .await;
+        let read = store.read(DatabaseName::Queue, |connection| {
+            connection.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+        });
+        let read = tokio::time::timeout(PATIENCE, read).await;
+        drop(writer);
+        assert_eq!(read.expect("a thread was free").expect("read"), 1);
+        for deletion in deletions {
+            assert!(deletion.await.expect("deleted"));
+        }
+    });
+    assert_eq!(
+        fs::read_dir(fixture.queue_root()).expect("listed").count(),
+        0
+    );
+}
+
+/// A publication holds that lock across its syncs, and the deletion holds the
+/// writer.
+#[test]
+fn queue_blobs_are_deleted_without_the_publishing_lock() {
+    let fixture = Fixture::new("queue-delete-lock");
+    let released = fixture.queue_blob(b"released").id;
+    fixture.queue_blob(b"for the collection");
+    let state = fixture.store().state().expect("open");
+    let root = publish_lock(state, &fixture.queue_root());
+    let publishing = hold(root, |lock| lock);
+    let settings = CollectionSettings {
+        grace: Duration::ZERO,
+        min_interval: Duration::ZERO,
+        ..CollectionSettings::DEFAULT
+    };
+    let work = async {
+        let deleted = fixture.store().delete_queue_blob(released).await;
+        let mut collected = 0;
+        for _ in 0..2 {
+            let pass = fixture
+                .store()
+                .collect_blobs_with(DatabaseName::Queue, settings)
+                .await;
+            collected += pass.expect("collected").deleted_blobs;
+        }
+        (deleted.expect("deleted"), collected)
+    };
+    // Made inside the runtime, whose timer it needs.
+    let finished = fixture.run(async { tokio::time::timeout(PATIENCE, work).await });
+    drop(publishing);
+    assert_eq!(finished.expect("neither waits for the lock"), (true, 1));
+}
+
+#[test]
+fn a_blob_deleted_since_it_was_listed_keeps_no_generation() {
+    let fixture = Fixture::new("generation-gone");
+    let id = fixture.queue_blob(b"queued").id;
+    let path = fixture.queue_root().join(id.to_string());
+    let generation = || blob_generation(&path, KeyKind::ServerDek).expect("read");
+    assert!(generation().is_some());
+    fixture
+        .run(fixture.store().delete_queue_blob(id))
+        .expect("deleted");
+    assert_eq!(generation(), None);
 }
 
 #[test]

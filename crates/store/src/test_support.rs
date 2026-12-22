@@ -76,6 +76,7 @@ pub(crate) fn master_keys(scratch: &Path, generations: &[u32]) -> MasterKeys {
 
 pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .expect("current-thread runtime")
 }

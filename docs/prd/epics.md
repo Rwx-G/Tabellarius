@@ -5433,6 +5433,11 @@ So that a lost host or a bad upgrade never loses my mail.
 **When** an incremental backup runs
 **Then** it copies the op-log tails since the previous manifest, the blobs not yet in the target and the current `server.keys`, outside the server-DEK seal as in a full set
 
+**Given** a set being made and a message in transit whose body its manifest names
+**When** the record of the message closes, which deletes its body at once (story 2.12)
+**Then** the set still gets the body: while a set is made, the deletions of queue blobs are held, or left to the blob collection and its grace
+**And** a test closes a record between the manifest and the copy of the blobs, and no manifest names a body that its set lacks
+
 **Given** a server DEK rotation between a full backup and an incremental one
 **When** the chain is restored
 **Then** the `server.keys` copy of the incremental set holds every server DEK generation that the chain's sets are sealed under, and a server DEK rotation never runs during a backup barrier

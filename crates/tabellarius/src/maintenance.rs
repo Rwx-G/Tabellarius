@@ -18,8 +18,8 @@ use crate::logging::{Scrubber, describe};
 
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
-/// prunes the alerts past their retention. `scrubber` makes what the alerts
-/// quote fit to be stored and shown.
+/// prunes the alerts and the closed inbound records past their retention.
+/// `scrubber` makes what the alerts quote fit to be stored and shown.
 pub(crate) async fn run(
     store: Arc<Store>,
     alerts: Arc<Alerts>,
@@ -46,11 +46,19 @@ pub(crate) async fn run(
             let reason = describe(&error);
             problems.push(format!("the open intents cannot be read: {reason}").into());
         }
-        if let Some(now) = report.wall_clock_high_water_unix_ms
-            && let Err(error) = tabellarius_alert::prune(&store, now).await
-        {
-            let reason = describe(&error);
-            problems.push(format!("the old alerts cannot be pruned: {reason}").into());
+        if let Some(now) = report.wall_clock_high_water_unix_ms {
+            for (what, pruned) in [
+                ("alerts", tabellarius_alert::prune(&store, now).await),
+                (
+                    "inbound records",
+                    tabellarius_queue::prune(&store, now).await,
+                ),
+            ] {
+                if let Err(error) = pruned {
+                    let reason = describe(&error);
+                    problems.push(format!("the old {what} cannot be pruned: {reason}").into());
+                }
+            }
         }
         for text in failures.new_ones(problems) {
             tracing::error!("store maintenance: {text}");
@@ -216,11 +224,12 @@ impl Repeats {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::net::Ipv4Addr;
+    use std::io::{self, Cursor};
+    use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
 
     use tabellarius_alert::{AlertFamily, StoredAlert};
+    use tabellarius_queue::{Envelope, InboundId, InboundMessage, Outcome, QueueFamily, Target};
     use tabellarius_store::test_families::{
         Alpha, AlphaOp, Beta, CreateWidget, GlobalNotes, NoteFanOut, test_master_keys,
     };
@@ -230,7 +239,7 @@ mod tests {
     };
     use tabellarius_types::actor::{Actor, Origin, Principal};
     use tabellarius_types::id::{AccountId, AllocatedId};
-    use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_OPEN_MAX};
+    use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_OPEN_MAX, INBOUND_RECORD_RETENTION};
     use tabellarius_types::{Clock, ManualClock};
 
     use super::*;
@@ -366,6 +375,7 @@ mod tests {
                 .family::<KeyringFamily>()
                 .family::<SequenceFamily>()
                 .family::<AlertFamily>()
+                .family::<QueueFamily>()
                 .family::<Alpha>()
                 .family::<Beta>();
             let handlers = IntentRegistry::builder().handler(GlobalNotes);
@@ -410,6 +420,37 @@ mod tests {
                 .await
                 .expect("started");
             id
+        }
+
+        /// Accepts a message for one account, whose copy is delivered at the
+        /// time `at`.
+        async fn closed_record(&self, at: i64) -> InboundId {
+            let account = AccountId::from_allocated(std::num::NonZeroU64::MIN);
+            let message = InboundMessage {
+                envelope: Envelope {
+                    peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                    hello: String::new(),
+                    received_id: String::new(),
+                    sender: None,
+                    smtputf8: false,
+                    returned: None,
+                    id: None,
+                    recipients: Vec::new(),
+                },
+                targets: vec![Target { account, tag: None }],
+                accepted_at_unix_ms: 0,
+                body: || Cursor::new(b"x"),
+            };
+            let system = || Actor::new(Principal::System);
+            let accepted = tabellarius_queue::accept(&self.store, system(), message, |_, batch| {
+                self.store.submit(DatabaseName::Queue, batch)
+            });
+            let (record, _) = accepted.await.expect("accepted");
+            let outcomes = [(account, Outcome::Delivered)];
+            tabellarius_queue::set_outcomes(&self.store, system(), at, record, outcomes)
+                .await
+                .expect("closed");
+            record
         }
 
         /// Waits until the store holds alerts that are as `expected` says.
@@ -555,19 +596,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_round_follows_the_store_the_intents_and_the_old_alerts() {
+    async fn a_round_follows_the_store_the_intents_and_what_is_old() {
         let site = Site::open("round").await;
         let alerts = site.alerts().await;
         alerts.raise(list_alert("ended.example"));
         alerts.clear(&AlertKey::blocklist_code("ended.example"));
         site.store.alert_past(0).expect("open");
+        let elapsed = ALERT_RETENTION.max(INBOUND_RECORD_RETENTION) + Duration::from_millis(1);
+        let old = site.closed_record(0).await;
+        let now = i64::try_from(elapsed.as_millis()).expect("small");
+        let recent = site.closed_record(now).await;
 
         let recording = alerts.record(Arc::clone(&site.store));
         let rounds = async {
             site.wait_for(|alerts| alerts.iter().any(|alert| !lasts(alert)))
                 .await;
-            site.clock
-                .elapse(ALERT_RETENTION + Duration::from_millis(1));
+            site.clock.elapse(elapsed);
             // An intent has a limited time to complete: this one starts now.
             site.start_flow().await;
             alerts.raise(flow_alert());
@@ -581,16 +625,61 @@ mod tests {
         };
         // The first round completes the intent, so the next one clears its
         // alert.
-        let done = site.wait_for(|alerts| {
-            let of = |kind: &str| alerts.iter().find(|alert| alert.kind == kind);
-            of("op-log-growth").is_some_and(lasts)
-                && of("intent-open").is_some_and(|alert| !lasts(alert))
-                && of("blocklist-code").is_none()
-        });
+        let done = async {
+            site.wait_for(|alerts| {
+                let of = |kind: &str| alerts.iter().find(|alert| alert.kind == kind);
+                of("op-log-growth").is_some_and(lasts)
+                    && of("intent-open").is_some_and(|alert| !lasts(alert))
+                    && of("blocklist-code").is_none()
+            })
+            .await;
+            let is_there = async |record| {
+                let found = tabellarius_queue::record(&site.store, record).await;
+                found.expect("read").is_some()
+            };
+            while is_there(old).await {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(is_there(recent).await, "its time has not passed");
+        };
         tokio::select! {
             () = recording => unreachable!("it never ends"),
             () = rounds => unreachable!("the store stays open"),
             done = tokio::time::timeout(PATIENCE, done) => done.expect("in time"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prune_that_fails_is_logged() {
+        let site = Site::open("prune-fails").await;
+        let alerts = site.alerts().await;
+        site.clock.elapse(INBOUND_RECORD_RETENTION * 2);
+        let broken = "DROP TABLE inbound_targets".to_owned();
+        let broken = site.store.tamper(DatabaseName::Queue, broken).await;
+        broken.expect("dropped");
+
+        let captured = Captured::default();
+        let output = captured.clone();
+        let subscriber =
+            crate::logging::subscriber(LogLevel::Info, scrubber(), false, move || output.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let rounds = run(
+            Arc::clone(&site.store),
+            alerts,
+            scrubber(),
+            Duration::from_millis(1),
+        );
+        let logged = async {
+            while !captured
+                .text()
+                .contains("the old inbound records cannot be pruned: ")
+            {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, logged) => done.expect("in time"),
         }
     }
 }

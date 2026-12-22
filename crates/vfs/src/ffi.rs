@@ -426,6 +426,10 @@ unsafe extern "C" fn x_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int
     // SAFETY: a file x_open opened.
     let state = unsafe { state_of(file) };
     match state.flush_pending_header() {
+        #[cfg(feature = "fault-injection")]
+        Ok(()) if state.role() == FileRole::Wal && state.database().takes_wal_sync_failure() => {
+            ffi::SQLITE_IOERR_FSYNC
+        }
         Ok(()) => state.inner().sync(flags),
         Err(code) => code,
     }

@@ -1134,6 +1134,32 @@ fn family_label(code: u16) -> String {
 }
 
 impl StoreError {
+    /// Whether this error of a submission says for sure that nothing of its
+    /// batch persists: it was refused before it ran, or rolled back.
+    ///
+    /// `false` when that is not known. A commit whose last sync failed is
+    /// undone in this process, but its transaction may be whole in the WAL,
+    /// and the next open then finds it committed. A store that closed, or a
+    /// writer that stopped, may have done so on either side of the commit.
+    pub fn nothing_persists(&self) -> bool {
+        matches!(
+            self,
+            StoreError::OpFailed { .. }
+                | StoreError::DerivedFailed { .. }
+                | StoreError::BlobRefused { .. }
+                | StoreError::WriteTooLarge { .. }
+                | StoreError::WritesStopped { .. }
+                | StoreError::EmptyBatch
+                | StoreError::ActorTextTooLong
+                | StoreError::OpNotRegistered { .. }
+                | StoreError::WrongDatabase { .. }
+                | StoreError::NoIntentHandler { .. }
+                | StoreError::IntentHandlerMismatch { .. }
+                | StoreError::IntentStartedAlready { .. }
+                | StoreError::IntentPayloadMismatch { .. }
+        )
+    }
+
     /// A file operation error naming `path`.
     pub(crate) fn io(
         action: &'static str,

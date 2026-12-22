@@ -41,6 +41,9 @@ pub(crate) struct DatabaseState {
     rewritten: Mutex<BTreeSet<u32>>,
     /// The path of the database's WAL.
     wal: PathBuf,
+    /// Set by [`EncryptedDatabase::fail_next_wal_sync`].
+    #[cfg(feature = "fault-injection")]
+    wal_sync_fails: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -56,7 +59,16 @@ impl DatabaseState {
             first_connection_done: Mutex::new(false),
             rewritten: Mutex::new(BTreeSet::new()),
             wal,
+            #[cfg(feature = "fault-injection")]
+            wal_sync_fails: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether this sync of the WAL is the one that must fail.
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn takes_wal_sync_failure(&self) -> bool {
+        self.wal_sync_fails
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the first frame of the WAL file opens under these keys,
@@ -353,6 +365,16 @@ impl EncryptedDatabase {
             path,
             state: Arc::new(DatabaseState::new(keys, PathBuf::from(wal))),
         })
+    }
+
+    /// Makes the next sync of the WAL fail, once its frames are in the file:
+    /// the commit that asks for it fails, and an open that finds the file as
+    /// it is then reads the transaction as committed. For tests only.
+    #[cfg(feature = "fault-injection")]
+    pub fn fail_next_wal_sync(&self) {
+        self.state
+            .wal_sync_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The database file's path.

@@ -11,6 +11,7 @@ use tabellarius_audit::AuditFamily;
 use tabellarius_config::SettingsFamily;
 use tabellarius_directory::DirectoryFamily;
 use tabellarius_fuzz::{PayloadFamily, PayloadInput};
+use tabellarius_queue::QueueFamily;
 use tabellarius_store::{KeyringFamily, MailboxFamily, OpFamily, SequenceFamily};
 
 fn round_trip<F: OpFamily>(input: &PayloadInput<'_>)
@@ -41,5 +42,6 @@ fuzz_target!(|input: PayloadInput<'_>| {
         PayloadFamily::Directory => round_trip::<DirectoryFamily>(&input),
         PayloadFamily::Acme => round_trip::<AcmeFamily>(&input),
         PayloadFamily::Mailbox => round_trip::<MailboxFamily>(&input),
+        PayloadFamily::Queue => round_trip::<QueueFamily>(&input),
     }
 });

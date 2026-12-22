@@ -607,9 +607,18 @@
 //! that op: the caller writes the blob again and submits the op again. The
 //! collection runs from [`Store::maintain`] (see Maintenance).
 //!
+//! A queue blob does not have to wait for it. Its id is drawn at random and
+//! never again, so once the last row naming it is gone nothing can name it
+//! any more, and [`Store::delete_queue_blob`] deletes its file right after
+//! that commit. The collection deletes what a crash in between leaves. The
+//! blob of a commit that failed goes at once only when
+//! [`StoreError::nothing_persists`]: the next open may find the other ones
+//! committed.
+//!
 //! A durable consumer (AD-11) reads ops after they commit, possibly much
-//! later: a blob the op named may have been collected since, once a later
-//! op removed the last row naming it and the grace passed. Such a consumer
+//! later: a blob the op named may be gone since, once a later op removed the
+//! last row naming it, a queue blob at once and an account blob after the
+//! grace. Such a consumer
 //! treats a blob it cannot open as gone (the message or body it belonged
 //! to no longer exists), never as an error to retry.
 //!
@@ -881,6 +890,10 @@ struct OpenState {
     /// final path and renames into it, so two writes of one account blob
     /// never both rename; writes to other directories do not wait.
     blob_publish: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
+    /// Held by the deletion of a released queue blob while its job is on the
+    /// pool, where it may wait for the writer of `queue.db`: the others wait
+    /// for it without a thread, so they never take the pool from the reads.
+    queue_blob_deletion: Arc<tokio::sync::Mutex<()>>,
     /// The blob directories whose entry, and their parents', a blob write
     /// of this open store has synced.
     synced_blob_roots: Mutex<BTreeSet<PathBuf>>,
@@ -1509,6 +1522,7 @@ fn open_data_directory(
             queue_retiring: Mutex::new(BTreeSet::new()),
             account_blob_writes: RwLock::new(()),
             blob_publish: Mutex::new(BTreeMap::new()),
+            queue_blob_deletion: Arc::default(),
             blob_writes_in_flight: Mutex::new(BTreeSet::new()),
             synced_blob_roots: Mutex::new(BTreeSet::new()),
             registry,

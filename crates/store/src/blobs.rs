@@ -573,7 +573,7 @@ fn create_temporary<'state>(
 }
 
 /// The publishing lock of the blob directory `root`.
-fn publish_lock(state: &OpenState, root: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn publish_lock(state: &OpenState, root: &Path) -> Arc<Mutex<()>> {
     Arc::clone(
         lock(&state.blob_publish)
             .entry(root.to_path_buf())
@@ -603,7 +603,7 @@ fn publish(
             )));
         }
         // Not rewritten; synced again in case the write that stored it
-        // stopped before its own syncs. The collection deletes under this
+        // stopped before its own syncs. An account blob is deleted under this
         // lock, so it is gone only if removed from outside the store: the
         // new file then takes its place.
         match File::open(&target).and_then(|file| file.sync_all()) {
@@ -788,23 +788,18 @@ pub(crate) fn queue_blob_generations(
         if temporary || !stored_file(on_pool, &path).map_err(StoreError::io("inspect", &path))? {
             continue;
         }
-        let mut header = Vec::with_capacity(BLOB_HEADER_LEN);
-        File::open(&path)
-            .and_then(|file| file.take(BLOB_HEADER_LEN as u64).read_to_end(&mut header))
-            .map_err(StoreError::io("read", &path))?;
-        if let Ok(header) = BlobHeader::parse(&header)
-            && header.key_kind() == KeyKind::ServerDek
-        {
-            generations.insert(header.key_generation());
-        }
+        generations.extend(blob_generation(&path, KeyKind::ServerDek)?);
     }
     Ok(generations)
 }
 
-/// The account DEK generation the account blob at `path` is sealed under,
-/// read from its header; `None` for a file that is not a sealed account
-/// blob.
-fn account_blob_generation(path: &Path) -> Result<Option<KeyGeneration>, StoreError> {
+/// The generation of the key of `kind` the blob at `path` is sealed under,
+/// read from its header; `None` for a file that is not a blob sealed under
+/// such a key, or that was deleted since it was listed.
+pub(crate) fn blob_generation(
+    path: &Path,
+    kind: KeyKind,
+) -> Result<Option<KeyGeneration>, StoreError> {
     let mut header = Vec::with_capacity(BLOB_HEADER_LEN);
     match File::open(path)
         .and_then(|file| file.take(BLOB_HEADER_LEN as u64).read_to_end(&mut header))
@@ -815,7 +810,7 @@ fn account_blob_generation(path: &Path) -> Result<Option<KeyGeneration>, StoreEr
     }
     Ok(BlobHeader::parse(&header)
         .ok()
-        .filter(|header| header.key_kind() == KeyKind::AccountDek)
+        .filter(|header| header.key_kind() == kind)
         .map(|header| header.key_generation()))
 }
 
@@ -864,7 +859,7 @@ pub(crate) fn account_blob_generations(
     for first in fan_out_directories(root)? {
         for second in fan_out_directories(&root.join(&first))? {
             for (_, relative) in account_blobs_in(root, &first, &second)? {
-                generations.extend(account_blob_generation(&root.join(relative))?);
+                generations.extend(blob_generation(&root.join(relative), KeyKind::AccountDek)?);
             }
         }
     }
@@ -1036,7 +1031,7 @@ pub(crate) fn reseal_walk_step(
                 }
                 for (id, relative) in account_blobs_in(root, &first, &second)? {
                     examined += 1;
-                    let generation = account_blob_generation(&root.join(&relative))?;
+                    let generation = blob_generation(&root.join(&relative), KeyKind::AccountDek)?;
                     if generation.is_none_or(|generation| generation == newest) {
                         continue;
                     }
@@ -1149,6 +1144,31 @@ fn list_blob_directory(
     Ok(listed)
 }
 
+/// Asks whether a row names the blob `?1` in the column `reference`.
+fn names_blob_sql(reference: &BlobReference) -> String {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE {} = ?1)",
+        quoted(reference.table),
+        quoted(reference.column)
+    )
+}
+
+/// Lists the blobs the rows name in the column `reference`.
+fn named_blobs_sql(reference: &BlobReference) -> String {
+    let column = quoted(reference.column);
+    format!(
+        "SELECT DISTINCT {column} FROM {} WHERE {column} IS NOT NULL",
+        quoted(reference.table)
+    )
+}
+
+/// The statements the deletion and the collection run on the column
+/// `reference`, for its family to test that an index answers them.
+#[cfg(any(test, feature = "test-families"))]
+pub fn blob_reference_statements(reference: &BlobReference) -> [String; 2] {
+    [names_blob_sql(reference), named_blobs_sql(reference)]
+}
+
 /// Whether a column of `registry` naming blobs of `kind` holds `id`.
 fn referenced(
     transaction: &Transaction<'_>,
@@ -1157,16 +1177,64 @@ fn referenced(
     id: &str,
 ) -> rusqlite::Result<bool> {
     for reference in registry.blob_references(kind) {
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM {} WHERE {} = ?1)",
-            quoted(reference.table),
-            quoted(reference.column)
-        );
+        let sql = names_blob_sql(reference);
         if transaction.query_row(&sql, [id], |row| row.get::<_, bool>(0))? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Deletes the queue blob `id` of `root`, unless a row of `database` names
+/// it; returns whether it is gone. The rows are read in the write
+/// transaction, so none can begin to name it meanwhile.
+fn delete_released_queue_blob(
+    on_pool: &OnPool,
+    database: &Database,
+    state: &OpenState,
+    root: &Path,
+    id: &QueueBlobId,
+) -> Result<bool, StoreError> {
+    let name = id.to_string();
+    let path = root.join(&name);
+    database.write(on_pool, |transaction| {
+        if referenced(transaction, &state.registry, BlobKind::Queue, &name)
+            .map_err(StoreError::sql(database.path()))?
+        {
+            return Ok(false);
+        }
+        delete_blob_file(state, BlobKind::Queue, root, &path)?;
+        clear_marks(on_pool, transaction, &[name]).map_err(StoreError::sql(database.path()))?;
+        Ok(true)
+    })
+}
+
+/// Deletes the file at `path` of the blob directory `root`, which holds
+/// blobs of `kind`; one that is gone already is no error.
+///
+/// For an account blob it holds the publishing lock: a blob re-sealed in
+/// place checks that it is still there and renames over it under the same
+/// lock, so it never brings back a blob deleted here. A queue blob is written
+/// once, under an id of its own, and never re-sealed: nothing brings one
+/// back, and the write transaction this runs in does not wait for the syncs
+/// of the blobs being published.
+fn delete_blob_file(
+    state: &OpenState,
+    kind: BlobKind,
+    root: &Path,
+    path: &Path,
+) -> Result<(), StoreError> {
+    let root_lock = match kind {
+        BlobKind::Account => Some(publish_lock(state, root)),
+        BlobKind::Queue => None,
+    };
+    let _publishing = root_lock.as_deref().map(lock);
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(StoreError::io("delete", path)(error))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// How a collection pass decides, and how many files one of its writer
@@ -1224,11 +1292,7 @@ fn referenced_and_marked(
 ) -> rusqlite::Result<(BTreeSet<String>, BTreeSet<String>)> {
     let mut referenced = BTreeSet::new();
     for reference in registry.blob_references(kind) {
-        let column = quoted(reference.column);
-        let mut statement = connection.prepare(&format!(
-            "SELECT DISTINCT {column} FROM {} WHERE {column} IS NOT NULL",
-            quoted(reference.table)
-        ))?;
+        let mut statement = connection.prepare(&named_blobs_sql(reference))?;
         for value in statement.query_map([], |row| row.get::<_, rusqlite::types::Value>(0))? {
             if let rusqlite::types::Value::Text(id) = value? {
                 referenced.insert(id);
@@ -1390,21 +1454,7 @@ fn collect(
                         let seen_before =
                             seen_in < pass && now.saturating_sub(seen_at) >= settings.min_interval;
                         if past_grace && seen_before {
-                            // Under the publishing lock: a blob re-sealed
-                            // in place checks that it is still there and
-                            // renames over it under the same lock, so it
-                            // never brings back a blob deleted here.
-                            let root_lock = publish_lock(state, root);
-                            let removed = {
-                                let _publishing = lock(&root_lock);
-                                fs::remove_file(&path)
-                            };
-                            match removed {
-                                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                                    return Err(StoreError::io("delete", &path)(error));
-                                }
-                                _ => {}
-                            }
+                            delete_blob_file(state, kind, root, &path)?;
                             unmark(relative).map_err(StoreError::sql(database.path()))?;
                             sightings.first_seen.remove(relative);
                             match entry {
@@ -1525,6 +1575,33 @@ impl Store {
                 let length =
                     open_queue_blob(&keyring, &id, file, &mut output).map_err(blob_error(&path))?;
                 Ok((length, output))
+            })
+            .await
+    }
+
+    /// Deletes the queue blob `id` at once, without the grace of the
+    /// collection, unless a row of `queue.db` names it; returns whether it is
+    /// gone.
+    ///
+    /// Only for a blob that nothing will name: once the batch that removed
+    /// its last reference committed, or the one that was to name it failed.
+    /// Its id is never drawn again, so nothing else can. An op that names it
+    /// all the same is refused ([`BlobRefusal::Missing`]).
+    ///
+    /// It does not list the directory. A blob whose deletion a crash
+    /// prevents, or undoes, is left to the collection. Deletions run one at a
+    /// time, and those that wait hold no thread of the pool.
+    pub async fn delete_queue_blob(&self, id: QueueBlobId) -> Result<bool, StoreError> {
+        let database = self.database(DatabaseName::Queue).await?;
+        let state = Arc::clone(self.state()?);
+        let root = state.data_directory.join(tree::QUEUE_BLOBS);
+        let turn = Arc::clone(&state.queue_blob_deletion).lock_owned().await;
+        self.pool
+            .run(move |on_pool| {
+                let deleted = delete_released_queue_blob(on_pool, &database, &state, &root, &id);
+                // Kept by the job, which goes on when its caller is dropped.
+                drop(turn);
+                deleted
             })
             .await
     }

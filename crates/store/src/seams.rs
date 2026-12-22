@@ -167,6 +167,16 @@ impl Store {
         Ok(())
     }
 
+    /// Makes the next commit of the open database `name` fail at the sync of
+    /// its WAL, which holds the whole transaction by then: a later open may
+    /// find it committed. For the tests only.
+    #[cfg(feature = "test-families")]
+    pub fn fail_next_commit(&self, name: DatabaseName) -> Result<(), StoreError> {
+        let database = self.state()?.open_database_counted(name, false)?;
+        database.encrypted.fail_next_wal_sync();
+        Ok(())
+    }
+
     /// Runs the statements `sql` in the open database `name` under none of
     /// the rules an op obeys, as someone holding the data directory and its
     /// keys could. For the tests only.
