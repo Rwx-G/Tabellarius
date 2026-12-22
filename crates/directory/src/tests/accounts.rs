@@ -14,13 +14,15 @@ use tabellarius_types::limits::{
 use super::*;
 use crate::accounts::Asked;
 use crate::ops::{Change, DirectoryError, DirectoryOp, Rules};
-use crate::{Account, AccountChange, AccountState, Changed, NewAccount};
+use crate::{
+    Account, AccountChange, AccountState, Alias, Changed, NewAccount, Recipient, Recipients, Step,
+};
 
-fn address(text: &str) -> Address {
+pub(super) fn address(text: &str) -> Address {
     Address::parse_typed(text).unwrap_or_else(|error| panic!("{text}: {error}"))
 }
 
-async fn create(
+pub(super) async fn create(
     directory: &Directory,
     store: &Arc<Store>,
     text: &str,
@@ -31,13 +33,13 @@ async fn create(
 }
 
 /// Creates the account of `text`, which must work, and gives its id.
-async fn created(directory: &Directory, store: &Arc<Store>, text: &str) -> AccountId {
+pub(super) async fn created(directory: &Directory, store: &Arc<Store>, text: &str) -> AccountId {
     let account = create(directory, store, text).await.expect("created");
     assert!(account.store_ready, "{text}");
     account.id
 }
 
-async fn change(
+pub(super) async fn change(
     directory: &Directory,
     store: &Arc<Store>,
     text: &str,
@@ -46,9 +48,10 @@ async fn change(
     directory
         .change_account(store, peer(), AT, address(text), change)
         .await
+        .map(|account| account.changed)
 }
 
-async fn serve(
+pub(super) async fn serve(
     directory: &Directory,
     store: &Arc<Store>,
     domain: &str,
@@ -60,13 +63,13 @@ async fn serve(
 }
 
 #[track_caller]
-fn refused<T: std::fmt::Debug>(outcome: Result<T, ChangeError>) -> Refusal {
+pub(super) fn refused<T: std::fmt::Debug>(outcome: Result<T, ChangeError>) -> Refusal {
     refusal(outcome.map(|made| panic!("not refused: {made:?}")))
 }
 
 /// Whether the writer refused a change decided on what is no longer so.
 #[track_caller]
-fn assert_outdated(error: &StoreError) {
+pub(super) fn assert_outdated(error: &StoreError) {
     let StoreError::OpFailed {
         source: OpFailure::Prepare(source),
         ..
@@ -81,7 +84,7 @@ fn assert_outdated(error: &StoreError) {
 }
 
 #[track_caller]
-fn outdated<T: std::fmt::Debug>(outcome: Result<T, ChangeError>) -> String {
+pub(super) fn outdated<T: std::fmt::Debug>(outcome: Result<T, ChangeError>) -> String {
     let error = outcome.expect_err("not stored");
     let ChangeError::Store(source) = &error else {
         panic!("{error:?}")
@@ -90,24 +93,48 @@ fn outdated<T: std::fmt::Debug>(outcome: Result<T, ChangeError>) -> String {
     error.to_string()
 }
 
-fn resolved(directory: &Directory, text: &str) -> Resolution {
-    let address = address(text);
-    directory
-        .snapshot()
-        .resolve(address.local_part(), address.domain())
+/// What `text`, as a peer writes it, leads to.
+pub(super) fn resolved(directory: &Directory, text: &str) -> Resolution {
+    let (local_part, domain) = text.rsplit_once('@').expect("an address");
+    directory.snapshot().resolve(local_part, domain)
+}
+
+/// The resolution of the primary address of the account `id`.
+fn account_found(id: AccountId, state: AccountState) -> Resolution {
+    Resolution::Found(Recipients {
+        step: Step::Account,
+        tag: None,
+        accounts: vec![Recipient { id, state }],
+    })
+}
+
+/// The account whose primary address is `text`.
+#[track_caller]
+fn account_of(directory: &Directory, text: &str) -> AccountId {
+    match resolved(directory, text) {
+        Resolution::Found(Recipients {
+            step: Step::Account,
+            accounts,
+            ..
+        }) => accounts[0].id,
+        other => panic!("{text}: {other:?}"),
+    }
 }
 
 /// The account the reserved addresses of `domain` lead to.
-fn postmaster_of(directory: &Directory, domain: &str) -> Option<AccountId> {
+pub(super) fn postmaster_of(directory: &Directory, domain: &str) -> Option<AccountId> {
     let snapshot = directory.snapshot();
     let targets = RESERVED_LOCAL_PARTS
         .iter()
-        .map(
-            |local_part| match snapshot.resolve(local_part, &name(domain)) {
-                Resolution::Reserved { target } => target,
-                other => panic!("{other:?}"),
-            },
-        )
+        .map(|local_part| match snapshot.resolve(local_part, domain) {
+            Resolution::NoPostmaster => None,
+            Resolution::Found(Recipients {
+                step: Step::Reserved,
+                accounts,
+                ..
+            }) => Some(accounts[0].id),
+            other => panic!("{other:?}"),
+        })
         .collect::<Vec<_>>();
     assert!(targets.windows(2).all(|two| two[0] == two[1]));
     targets[0]
@@ -147,33 +174,40 @@ fn accounts_directory(site: &Site) -> std::path::PathBuf {
 
 /// Everything the directory says, to compare two of them.
 #[derive(Debug, PartialEq)]
-struct Everything {
+pub(super) struct Everything {
     domains: Vec<(String, Vec<String>)>,
     accounts: Vec<(AccountId, Account)>,
     postmasters: Vec<Option<AccountId>>,
+    aliases: Vec<Alias>,
+    catch_alls: Vec<Option<AccountId>>,
+    modes: Vec<Option<MtaStsMode>>,
 }
 
-fn all(directory: &Directory) -> Everything {
+pub(super) fn all(directory: &Directory) -> Everything {
     let snapshot = directory.snapshot();
-    let accounts = snapshot
-        .addresses()
-        .values()
-        .map(|&id| (id, snapshot.account(id).expect("listed").clone()))
-        .collect();
+    let accounts = snapshot.accounts().iter();
+    let accounts = accounts.map(|(id, account)| (*id, account.clone()));
     let postmasters = snapshot
         .domains()
         .keys()
         .map(|domain| postmaster_of(directory, domain.as_str()))
         .collect();
+    let catch_alls = snapshot.domains().keys();
+    let catch_alls = catch_alls.map(|domain| Some(snapshot.catch_all(domain)?.0));
+    let modes = snapshot.domains().keys();
+    let modes = modes.map(|domain| snapshot.mta_sts_mode(domain));
     Everything {
         domains: listed(&snapshot),
-        accounts,
+        accounts: accounts.collect(),
         postmasters,
+        aliases: snapshot.aliases().values().cloned().collect(),
+        catch_alls: catch_alls.collect(),
+        modes: modes.collect(),
     }
 }
 
 /// Every entry: action, target kind, target, old and new value.
-async fn entries(store: &Store) -> Vec<[Option<String>; 5]> {
+pub(super) async fn entries(store: &Store) -> Vec<[Option<String>; 5]> {
     store
         .read(GLOBAL, |connection| {
             connection
@@ -197,7 +231,10 @@ async fn entries(store: &Store) -> Vec<[Option<String>; 5]> {
 }
 
 /// The action and the values of the entries after the first `skipped`.
-async fn actions(store: &Store, skipped: usize) -> Vec<(String, Option<String>, Option<String>)> {
+pub(super) async fn actions(
+    store: &Store,
+    skipped: usize,
+) -> Vec<(String, Option<String>, Option<String>)> {
     entries(store)
         .await
         .into_iter()
@@ -222,7 +259,7 @@ async fn named(store: &Store, shown: &Option<String>) -> (AccountId, String) {
     (account_number(account.cast_unsigned()), address)
 }
 
-async fn with_domains(site: &Site, domains: &[&str]) -> (Arc<Store>, Directory) {
+pub(super) async fn with_domains(site: &Site, domains: &[&str]) -> (Arc<Store>, Directory) {
     let (store, directory) = site.start().await;
     for domain in domains {
         add(&directory, &store, domain).await.expect("added");
@@ -240,10 +277,7 @@ async fn an_account_is_created_with_its_store_and_its_mailboxes() {
     assert_eq!(account_directories(&site), 1);
     assert_eq!(
         resolved(&directory, "USER01@example.org"),
-        Resolution::Account {
-            id,
-            state: AccountState::Active
-        }
+        account_found(id, AccountState::Active)
     );
     assert_eq!(
         resolved(&directory, "user02@example.org"),
@@ -529,7 +563,7 @@ fn unblock(place: &Path) {
     std::fs::remove_file(place).expect("removed");
 }
 
-fn account_number(number: u64) -> AccountId {
+pub(super) fn account_number(number: u64) -> AccountId {
     AccountId::from_allocated(std::num::NonZeroU64::new(number).expect("not zero"))
 }
 
@@ -556,10 +590,7 @@ async fn create_blocked(
         }
     );
     assert_eq!(store.open_intents().await.expect("read"), 1);
-    assert!(matches!(
-        resolved(directory, "user01@example.org"),
-        Resolution::Account { .. }
-    ));
+    assert_eq!(account_of(directory, "user01@example.org"), id);
     (id, place)
 }
 
@@ -707,9 +738,7 @@ async fn a_store_being_created_holds_nothing_else_back() {
         let early = tokio::time::timeout(Duration::from_millis(1), creation.as_mut()).await;
         assert!(early.is_err(), "answered before its store is there");
     }
-    let Resolution::Account { id, .. } = resolved(&directory, "user01@example.org") else {
-        panic!("not published")
-    };
+    let id = account_of(&directory, "user01@example.org");
     let suspend = change(
         &directory,
         &store,
@@ -793,9 +822,7 @@ async fn a_creation_whose_caller_left_goes_to_its_end() {
     }
     store.release_pause(POINT).expect("released");
     directory.finish().await;
-    let Resolution::Account { id, .. } = resolved(&directory, "user01@example.org") else {
-        panic!("not published")
-    };
+    let id = account_of(&directory, "user01@example.org");
     assert_whole(&store, id).await;
     stop(store, directory).await;
 }
@@ -836,7 +863,7 @@ async fn a_state_takes_the_changes_that_make_sense_in_it() {
                 assert_eq!(outcome.expect("made"), Changed::Made, "{shown}");
                 assert_eq!(
                     resolved(&directory, text),
-                    Resolution::Account { id, state },
+                    account_found(id, state),
                     "{shown}"
                 );
                 let snapshot = directory.snapshot();
@@ -1002,10 +1029,7 @@ async fn a_renamed_account_is_the_same_account() {
         resolved(&directory, "user01@example.org"),
         Resolution::Unknown
     );
-    assert!(matches!(
-        resolved(&directory, "moved@example.net"),
-        Resolution::Account { id: found, .. } if found == id
-    ));
+    assert_eq!(account_of(&directory, "moved@example.net"), id);
     assert_eq!(
         postmaster_of(&directory, "example.org"),
         Some(id),
@@ -1340,14 +1364,23 @@ async fn the_uses_of_a_domain_are_counted_and_a_few_listed() {
              INSERT INTO accounts (id, domain, local_part, suspended)
              SELECT n, 1, 'b' || n, 0 FROM more;
              INSERT INTO account_send_as (account, domain, local_part)
-             SELECT 1, 1, local_part FROM accounts WHERE id > 1",
+             SELECT 1, 1, local_part FROM accounts WHERE id > 1;
+             INSERT INTO aliases (id, domain, local_part) VALUES (1, 1, 'team');
+             INSERT INTO alias_targets (alias, account) VALUES (1, 1)",
         )
         .await
         .expect("written");
     let used = refusal(remove(&directory, &store, "example.org").await).to_string();
-    let more = 501 + 500 - DOMAIN_USES_LISTED_MAX;
-    assert!(used.ends_with(&format!("and {more} more")), "{used}");
-    assert_eq!(used.matches("the account ").count(), DOMAIN_USES_LISTED_MAX);
+    let accounts = used.matches("the account ").count();
+    let grants = used.matches("the Send-as grant ").count();
+    let shown = |more, next| format!(" and {more} more, {next}");
+    let after_accounts = shown(501 - accounts, "the Send-as grant ");
+    assert!(used.contains(&after_accounts), "{after_accounts}: {used}");
+    // However many the others are, the one Alias shows.
+    let after_grants = shown(500 - grants, "the Alias team@example.org");
+    assert!(used.ends_with(&after_grants), "{after_grants}: {used}");
+    assert_eq!(accounts + grants + 1, DOMAIN_USES_LISTED_MAX);
+    assert!(accounts.abs_diff(grants) <= 1, "{accounts} {grants}");
     stop(store, directory).await;
 }
 

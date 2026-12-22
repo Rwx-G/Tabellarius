@@ -53,12 +53,13 @@ use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
-use tabellarius_types::host::DomainName;
+use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DOMAINS_PER_PAGE_MAX,
-    DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT,
-    REFERENCE_ACCOUNTS, STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
+    ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, ALIAS_TARGETS_MAX,
+    ALIASES_PER_PAGE_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
+    DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
+    WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2323,11 +2324,285 @@ fn accounts_are_administered_from_the_command_line_and_outlive_a_kill() {
     assert_eq!(roles, MailboxRole::ALL.map(MailboxRole::as_str));
 }
 
-/// More accounts than two pages of the API hold, which follow each other in
-/// the order the accounts were created in.
+/// An Alias and a Catch-all from their creation to their end, over a kill.
+/// The log of each server is scanned for addresses and ids once it stops.
 #[test]
-fn a_long_list_of_accounts_is_shown_whole_by_address() {
-    const ACCOUNTS: usize = 2 * ACCOUNTS_PER_PAGE_MAX + 1;
+fn aliases_are_administered_from_the_command_line_and_outlive_a_kill() {
+    let site = Site::new();
+    let mut killed = site.serve();
+    killed.wait_ready();
+    let run = |arguments: &[&str]| site.administer(arguments);
+    let (team, other) = ("team@example.org", "other@example.net");
+    assert_eq!(run(&["alias", "list"]), "no Aliases\n");
+    for domain in [DOMAIN, "example.net"] {
+        run(&["domain", "add", domain]);
+    }
+    run(&["account", "create", USER]);
+    run(&["account", "create", other]);
+    for (arguments, printed) in [
+        (
+            &[
+                "alias",
+                "create",
+                "Team@Example.org",
+                USER,
+                "--reason",
+                "they share",
+            ][..],
+            "Alias team@example.org created\n",
+        ),
+        (
+            &["alias", "add-target", team, other],
+            "Alias team@example.org leads to other@example.net\n",
+        ),
+        (
+            &["domain", "set-catch-all", DOMAIN, other],
+            "other@example.net is the Catch-all of example.org\n",
+        ),
+        (
+            &["domain", "set-catch-all", DOMAIN, other],
+            "other@example.net is the Catch-all of example.org already\n",
+        ),
+    ] {
+        assert_eq!(run(arguments), printed, "{arguments:?}");
+    }
+    killed.signal(Signal::KILL);
+    killed.wait_exit();
+
+    let mut server = site.serve();
+    server.wait_ready();
+    assert_eq!(run(&["alias", "list"]), "team@example.org  2 accounts\n");
+    assert_eq!(
+        run(&["alias", "show", team]),
+        "address  team@example.org\n\
+         target   active     user01@example.org\n\
+         target   active     other@example.net\n"
+    );
+    assert!(run(&["domain", "list"]).contains("    Catch-all other@example.net\n"));
+    for (arguments, named) in [
+        (&["account", "create", team][..], "of an Alias already"),
+        (&["account", "rename", USER, team], "of an Alias already"),
+        (&["alias", "create", USER, USER], "an account already"),
+        (
+            &["alias", "create", "abuse@example.org", USER],
+            "is reserved",
+        ),
+        (
+            &["alias", "create", "x@example.org", "x@example.com"],
+            "Forwarding and SRS",
+        ),
+        (
+            &["alias", "create", "x@example.org", team],
+            "led to accounts only",
+        ),
+        (&["alias", "show", USER], "no Alias has"),
+        (&["domain", "remove", DOMAIN], "the Alias team@example.org"),
+        (
+            &["domain", "remove", "example.net"],
+            "the Catch-all other@example.net of example.org",
+        ),
+    ] {
+        let complaint = site.administer_refused(arguments);
+        assert!(complaint.contains(named), "{named}: {complaint}");
+    }
+    let leading = "    the postmaster and abuse addresses of example.net\n    \
+                   the Alias team@example.org\n    the Catch-all of example.org\n";
+    for (arguments, printed) in [
+        (
+            &["account", "delete", other][..],
+            format!(
+                "other@example.net is closed\n\
+                 no longer leading to it while it is closed:\n{leading}"
+            ),
+        ),
+        (
+            &["alias", "list"],
+            "team@example.org  2 accounts, 1 closed\n".to_owned(),
+        ),
+        (
+            &["account", "undelete", other],
+            format!(
+                "other@example.net has the state it had when it was closed\n\
+                 now leading to it:\n{leading}"
+            ),
+        ),
+        (
+            &["domain", "clear-catch-all", DOMAIN],
+            "example.org has no Catch-all any more\n".to_owned(),
+        ),
+        (
+            &["domain", "clear-catch-all", DOMAIN],
+            "example.org had no Catch-all\n".to_owned(),
+        ),
+        (
+            &["alias", "remove-target", team, other],
+            "Alias team@example.org no longer leads to other@example.net\n".to_owned(),
+        ),
+    ] {
+        assert_eq!(run(arguments), printed, "{arguments:?}");
+    }
+    let last = site.administer_refused(&["alias", "remove-target", team, USER]);
+    assert!(last.contains("admin alias delete"), "{last}");
+    assert_eq!(
+        run(&["alias", "delete", team, "--reason", "it is over"]),
+        "Alias team@example.org deleted\n"
+    );
+    assert_eq!(run(&["alias", "list"]), "no Aliases\n");
+    assert!(run(VERIFY).contains("intact"));
+    server.stop();
+
+    let entries = stored(
+        &site,
+        "SELECT group_concat(concat_ws(' ', action, reason, target, old_value, new_value), ';')
+         FROM audit_entries",
+    );
+    assert!(entries.contains("alias.create they share"), "{entries}");
+    assert!(entries.contains("alias.delete it is over"), "{entries}");
+    for secret in ["@", "team", "user01", "other"] {
+        assert!(!entries.contains(secret), "{secret}: {entries}");
+    }
+}
+
+/// What a change leaves refused or held back is said by the command that
+/// made it.
+#[test]
+fn a_command_says_which_addresses_its_change_leaves_without_an_account() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    let run = |arguments: &[&str]| site.administer(arguments);
+    let (team, other) = ("team@example.org", "other@example.net");
+    for domain in [DOMAIN, "example.net"] {
+        run(&["domain", "add", domain]);
+    }
+    run(&["account", "create", USER]);
+    run(&["account", "create", other]);
+    run(&["alias", "create", team, USER, other]);
+    let reserved = "    the postmaster and abuse addresses of example.net\n";
+    for (arguments, printed) in [
+        (
+            &["account", "delete", other][..],
+            format!(
+                "other@example.net is closed\n\
+                 no longer leading to it while it is closed:\n{reserved}    \
+                 the Alias team@example.org\n"
+            ),
+        ),
+        (
+            &["alias", "remove-target", team, USER],
+            "Alias team@example.org no longer leads to user01@example.org\n\
+             every target is closed: mail to it is refused\n"
+                .to_owned(),
+        ),
+        (
+            &["account", "undelete", other],
+            format!(
+                "other@example.net has the state it had when it was closed\n\
+                 now leading to it:\n{reserved}    the Alias team@example.org\n"
+            ),
+        ),
+        (
+            &["account", "delete", other],
+            format!(
+                "other@example.net is closed\n\
+                 no longer leading to it while it is closed:\n{reserved}    \
+                 the Alias team@example.org: every target is closed, \
+                 mail to it is refused\n"
+            ),
+        ),
+        (
+            &["account", "grant-send-as", USER, team],
+            "user01@example.org may send as team@example.org\n".to_owned(),
+        ),
+        (
+            &["alias", "delete", team],
+            "Alias team@example.org deleted\n\
+             nobody gets its address while an account may send as it, which \
+             `tabellarius admin account revoke-send-as` takes back:\n    \
+             user01@example.org\n"
+                .to_owned(),
+        ),
+    ] {
+        assert_eq!(run(arguments), printed, "{arguments:?}");
+    }
+    let held = site.administer_refused(&["account", "create", team]);
+    assert!(held.contains("revoke that first"), "{held}");
+    server.stop();
+}
+
+/// Every command that puts an address in a path, with one made of what a path
+/// gives a meaning to, and the reason of every one that takes it.
+#[test]
+fn an_address_and_a_reason_reach_the_server_as_they_were_typed() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    let (alias, first, second) = (
+        "a/b?c%@example.org",
+        "d/e?f%@example.org",
+        "g#h&%2F@example.org",
+    );
+    site.administer(&["domain", "add", DOMAIN]);
+    for account in [first, second] {
+        site.administer(&["account", "create", account]);
+    }
+    for (group, arguments, action) in [
+        ("alias", &["create", alias, first][..], "alias.create"),
+        ("alias", &["add-target", alias, second], "alias.target.add"),
+        (
+            "alias",
+            &["remove-target", alias, second],
+            "alias.target.remove",
+        ),
+        ("alias", &["delete", alias], "alias.delete"),
+        (
+            "domain",
+            &["set-catch-all", DOMAIN, second],
+            "domain.catch_all.set",
+        ),
+        (
+            "domain",
+            &["clear-catch-all", DOMAIN],
+            "domain.catch_all.clear",
+        ),
+        ("account", &["suspend", second], "account.suspend"),
+        ("account", &["resume", second], "account.resume"),
+        ("account", &["delete", second], "account.delete"),
+        ("account", &["undelete", second], "account.undelete"),
+        ("account", &["set-quota", second, "9"], "account.quota.set"),
+        (
+            "account",
+            &["grant-send-as", second, alias],
+            "account.send_as.grant",
+        ),
+        (
+            "account",
+            &["revoke-send-as", second, alias],
+            "account.send_as.revoke",
+        ),
+        ("account", &["rename", second, alias], "account.rename"),
+    ] {
+        let given = [&[group], arguments, &["--reason", action]].concat();
+        let printed = site.administer(&given);
+        assert!(!printed.is_empty(), "{given:?}");
+        if action == "alias.create" {
+            let shown = site.administer(&["alias", "show", alias]);
+            assert!(shown.starts_with(&format!("address  {alias}\n")), "{shown}");
+            assert!(shown.contains(first), "{shown}");
+        }
+    }
+    let shown = site.administer(&["account", "show", alias]);
+    assert!(shown.starts_with(&format!("address  {alias}\n")), "{shown}");
+    server.stop();
+    let reasons = "SELECT count(*) || ' of ' || sum(reason = action) FROM audit_entries
+                   WHERE reason IS NOT NULL";
+    assert_eq!(stored(&site, reasons), "14 of 14");
+}
+
+/// A site whose store holds `rows` beside the Hosted domain [`DOMAIN`]. They
+/// are written by hand: an account takes a store of its own, which would take
+/// long for many.
+fn site_with(rows: Vec<String>) -> Site {
     let site = Site::new();
     site.configure("");
     current_thread().block_on(async {
@@ -2343,21 +2618,118 @@ fn a_long_list_of_accounts_is_shown_whole_by_address() {
             .await
             .expect("added");
         directory.finish().await;
-        // By hand: a store for each would take long.
-        let rows = format!(
-            "WITH RECURSIVE more(n) AS
-                 (SELECT 1 UNION ALL SELECT n + 1 FROM more WHERE n < {ACCOUNTS})
-             INSERT INTO accounts (id, domain, local_part, suspended)
-             SELECT n, 1, format('u%04d', {ACCOUNTS} - n), 0 FROM more"
-        );
-        store
-            .tamper(DatabaseName::Global, rows)
-            .await
-            .expect("written");
+        for rows in rows {
+            store
+                .tamper(DatabaseName::Global, rows)
+                .await
+                .expect("written");
+        }
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
     });
     site.hand_over();
+    site
+}
+
+/// The rows of accounts or Aliases 1 to `last`, whose addresses are in the
+/// other order than their ids.
+fn many_rows(table: &str, last: usize) -> String {
+    let (more, none) = match table {
+        "accounts" => (", suspended", ", 0"),
+        _ => ("", ""),
+    };
+    format!(
+        "WITH RECURSIVE more(n) AS
+             (SELECT 1 UNION ALL SELECT n + 1 FROM more WHERE n < {last})
+         INSERT INTO {table} (id, domain, local_part{more})
+         SELECT n, 1, format('{}%04d', {last} - n){none} FROM more",
+        &table[..2]
+    )
+}
+
+/// More Aliases than two pages of the API hold.
+#[test]
+fn a_long_list_of_aliases_is_shown_whole_by_address() {
+    const ALIASES: usize = 2 * ALIASES_PER_PAGE_MAX + 1;
+    let site = site_with(vec![
+        many_rows("accounts", 1),
+        many_rows("aliases", ALIASES),
+        "INSERT INTO alias_targets (alias, account) SELECT id, 1 FROM aliases".to_owned(),
+    ]);
+    let mut server = site.serve();
+    server.wait_ready();
+    let listed = site.administer(&["alias", "list"]);
+    server.stop();
+    let expected: String = (0..ALIASES)
+        .map(|index| format!("al{index:04}@{DOMAIN}  1 account\n"))
+        .collect();
+    assert_eq!(listed, expected);
+}
+
+/// The longest domain that leaves room for the names the server derives from
+/// it, in letters that take the most bytes, as typed and as stored.
+fn longest_domain() -> (String, DomainName) {
+    let hosted = |typed: &str| {
+        let name = DomainName::parse_typed(typed).ok()?;
+        HostSet::derived(&name).ok().map(|_| name)
+    };
+    let mut typed = "example".to_owned();
+    // Each label as long as the rest of the name allows.
+    while let Some(longer) = (1..=DomainName::MAX_LEN)
+        .map(|letters| format!("{}.{typed}", "\u{20000}".repeat(letters)))
+        .take_while(|longer| hosted(longer).is_some())
+        .last()
+    {
+        typed = longer;
+    }
+    let name = hosted(&typed).expect("a name");
+    (typed, name)
+}
+
+/// Every address is as long as one can be, and typed in Unicode: as typed,
+/// they would not fit in a request.
+#[test]
+fn an_alias_is_created_with_every_target_it_can_have() {
+    let (typed, domain) = longest_domain();
+    let room = Address::MAX_LEN - domain.as_str().len() - 1;
+    let local_part = |number: usize| format!("{number:0room$}");
+    let site = site_with(vec![
+        format!("UPDATE domains SET name = '{domain}'"),
+        format!(
+            "WITH RECURSIVE more(n) AS
+                 (SELECT 1 UNION ALL SELECT n + 1 FROM more WHERE n < {ALIAS_TARGETS_MAX})
+             INSERT INTO accounts (id, domain, local_part, suspended)
+             SELECT n, 1, format('%0{room}d', n), 0 FROM more"
+        ),
+    ]);
+    let mut server = site.serve();
+    server.wait_ready();
+    let addresses: Vec<String> = (0..=ALIAS_TARGETS_MAX)
+        .map(|number| format!("{}@{typed}", local_part(number)))
+        .collect();
+    assert!(addresses.concat().len() > ADMIN_BODY_MAX_BYTES);
+    let mut arguments = vec!["alias", "create"];
+    arguments.extend(addresses.iter().map(String::as_str));
+    site.administer(&arguments);
+    let shown = site.administer(&["alias", "show", &addresses[0]]);
+    server.stop();
+    let stored = |number| format!("{}@{domain}", local_part(number));
+    assert_eq!(stored(0).len(), Address::MAX_LEN);
+    let mut lines = shown.lines();
+    assert!(lines.next().is_some_and(|line| line.contains(&stored(0))));
+    for number in 1..=ALIAS_TARGETS_MAX {
+        let line = lines.next().expect("a target");
+        assert!(line.contains(&stored(number)), "{number}: {line}");
+    }
+    assert_eq!(lines.next(), None);
+}
+
+/// More accounts than two pages of the API hold, which follow each other in
+/// the order the accounts were created in.
+#[test]
+fn a_long_list_of_accounts_is_shown_whole_by_address() {
+    const ACCOUNTS: usize = 2 * ACCOUNTS_PER_PAGE_MAX + 1;
+    let site = site_with(vec![many_rows("accounts", ACCOUNTS)]);
     let mut server = site.serve();
     server.wait_ready();
     let listed = site.administer(&["account", "list"]);
@@ -2366,7 +2738,7 @@ fn a_long_list_of_accounts_is_shown_whole_by_address() {
         .map(|index| {
             let id = u64::try_from(ACCOUNTS - index).expect("small");
             let id = AccountId::from_allocated(NonZeroU64::new(id).expect("not zero"));
-            format!("{id}  active     u{index:04}@{DOMAIN}\n")
+            format!("{id}  active     ac{index:04}@{DOMAIN}\n")
         })
         .collect();
     assert_eq!(listed, expected);
@@ -2533,30 +2905,42 @@ fn a_start_completes_the_store_of_an_account_once() {
 }
 
 #[test]
-fn a_stored_account_this_build_refuses_stops_the_start_and_is_a_pseudonym() {
+fn a_stored_row_this_build_refuses_stops_the_start_and_is_a_pseudonym() {
     let site = Site::new();
     let mut server = site.serve();
     server.wait_ready();
     site.administer(&["domain", "add", DOMAIN]);
     site.administer(&["account", "create", USER]);
+    site.administer(&["alias", "create", "team@example.org", USER]);
     server.stop();
-    let refused = tampered(&site, "UPDATE accounts SET local_part = 'User01'");
-    let mut server = refused.serve();
-    // Its log is scanned there for the address and the id.
-    let (status, log) = server.wait_end();
-    assert_eq!(
-        status.code(),
-        Some(i32::from(exit_status::FAILURE)),
-        "{log}"
-    );
-    let line = log
-        .lines()
-        .find(|line| line.contains("not started"))
-        .unwrap_or_else(|| panic!("not logged: {log}"));
-    assert!(line.contains("the stored account account-"), "{line}");
-    assert!(line.contains("local part"), "{line}");
-    assert!(server.notified(Duration::from_millis(1)).is_none());
-    assert!(!refused.socket().exists(), "no listener was opened");
+    for (sql, what) in [
+        (
+            "UPDATE accounts SET local_part = 'User01'",
+            "the stored account account-",
+        ),
+        (
+            "UPDATE aliases SET local_part = 'User01'",
+            "the stored Alias alias-",
+        ),
+    ] {
+        let refused = tampered(&site, sql);
+        let mut server = refused.serve();
+        // Its log is scanned there for the address and the id.
+        let (status, log) = server.wait_end();
+        assert_eq!(
+            status.code(),
+            Some(i32::from(exit_status::FAILURE)),
+            "{log}"
+        );
+        let line = log
+            .lines()
+            .find(|line| line.contains("not started"))
+            .unwrap_or_else(|| panic!("not logged: {log}"));
+        assert!(line.contains(what), "{line}");
+        assert!(line.contains("local part"), "{line}");
+        assert!(server.notified(Duration::from_millis(1)).is_none());
+        assert!(!refused.socket().exists(), "no listener was opened");
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ use tabellarius_types::limits::AUDIT_VERIFY_PAGE_ENTRIES;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 
 use super::*;
-use crate::family::{ADDRESSES, END, ENTRIES, PSEUDONYMS};
+use crate::family::{ADDRESSES, ALIASES, END, ENTRIES, PSEUDONYMS};
 
 const AT: i64 = 1_796_515_200_000;
 const GLOBAL: DatabaseName = DatabaseName::Global;
@@ -688,6 +688,168 @@ async fn an_address_has_a_pseudonym_for_each_account_that_goes_with_the_account(
     );
     assert_eq!(verified(&store).await, Verification::Intact { entries: 6 });
     store.close().await.expect("closed");
+}
+
+/// The Alias and the account of one entry have the same number here, and
+/// different pseudonyms.
+#[tokio::test]
+async fn an_alias_has_a_pseudonym_that_goes_with_the_alias() {
+    let (_site, store) = Site::new("aliases").await;
+    let alias = |number| AliasId::from_allocated(NonZeroU64::new(number).expect("not zero"));
+    let (first, second) = (alias(41), alias(42));
+    let accounts = vec![account(41), account(42), account(43)];
+    let submit = async |ops: Vec<AuditOp>| {
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::Administrator, AT);
+        for op in ops {
+            batch.push::<AuditFamily>(op);
+        }
+        store.submit(GLOBAL, batch).await.expect("committed");
+    };
+    let create = |alias| {
+        let accounts = accounts.clone();
+        entry(Action::AliasCreate { accounts }, Target::Alias(alias))
+    };
+    let pseudonyms = async |table: &str, of: &str| -> Vec<(i64, String)> {
+        let sql = format!("SELECT {of}, pseudonym FROM {table} ORDER BY {of}");
+        store
+            .read(GLOBAL, move |connection| {
+                connection
+                    .prepare(&sql)?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .await
+            .expect("read")
+    };
+    let rows = async || pseudonyms(ALIASES, "alias").await;
+    submit(vec![create(first)]).await;
+    submit(vec![create(second)]).await;
+    let removal = Action::AliasTargetRemove {
+        account: account(42),
+    };
+    submit(vec![entry(removal, Target::Alias(first))]).await;
+    let addition = Action::AliasTargetAdd {
+        account: account(43),
+    };
+    submit(vec![entry(addition, Target::Alias(first))]).await;
+    let named = rows().await;
+    assert_eq!(named.iter().map(|row| row.0).collect::<Vec<_>>(), [41, 42]);
+    let of = |row: usize| Some(named[row].1.clone());
+    assert_eq!(column(&store, "target").await, [of(0), of(1), of(0), of(0)]);
+    assert!(
+        column(&store, "target_kind")
+            .await
+            .iter()
+            .all(|kind| kind.as_deref() == Some("alias"))
+    );
+
+    let of_accounts = pseudonyms(PSEUDONYMS, "account").await;
+    let ids: Vec<i64> = of_accounts.iter().map(|row| row.0).collect();
+    assert_eq!(ids, [41, 42, 43]);
+    let distinct: std::collections::BTreeSet<_> =
+        of_accounts.iter().chain(&named).map(|row| &row.1).collect();
+    assert_eq!(distinct.len(), 5, "{of_accounts:?} {named:?}");
+    let led_to: Vec<&str> = of_accounts.iter().map(|row| row.1.as_str()).collect();
+    let all = Some(led_to.join(", "));
+    let one = |row: usize| Some(led_to[row].to_owned());
+    assert_eq!(
+        column(&store, "new_value").await,
+        [all.clone(), all.clone(), None, one(2)]
+    );
+    assert_eq!(
+        column(&store, "old_value").await,
+        [None, None, one(1), None]
+    );
+
+    // The entry of the deletion still names it, by the pseudonym that goes.
+    let deletion = Action::AliasDelete {
+        accounts: accounts.clone(),
+    };
+    submit(vec![
+        entry(deletion, Target::Alias(first)),
+        delete_alias_pseudonym(first),
+    ])
+    .await;
+    assert_eq!(rows().await, named[1..]);
+    assert_eq!(column(&store, "target").await[4], of(0));
+    assert_eq!(column(&store, "old_value").await[4], all);
+    assert_eq!(column(&store, "new_value").await[4], None);
+    submit(vec![create(first)]).await;
+    assert_ne!(rows().await[0], named[0]);
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 6 });
+    store.close().await.expect("closed");
+}
+
+/// The entries of an older build, as an op log keeps them, are the entries
+/// they were. A version added since writes one more table.
+#[tokio::test]
+async fn an_entry_of_each_version_replays_to_what_it_held() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../store/tests/fixtures/ops/audit");
+    let pseudonym = "00112233445566778899aabbccddeeff";
+    let of_address = "ffeeddccbbaa99887766554433221100";
+    let of_alias = "0123456789abcdef0123456789abcdef";
+    let tables = [
+        (PSEUDONYMS, "account, pseudonym", format!("1 {pseudonym}")),
+        (
+            ADDRESSES,
+            "account, address, pseudonym",
+            format!("1 user01@example.org {of_address}"),
+        ),
+        (ALIASES, "alias, pseudonym", format!("1 {of_alias}")),
+    ];
+    for version in 1..=tables.len() {
+        let (_site, store) = Site::new(&format!("version-{version}")).await;
+        let fixture = fixtures.join(format!("RecordEntry.v{version}.hex"));
+        let fixture = std::fs::read_to_string(fixture).expect("committed");
+        let envelope: Vec<u8> = fixture
+            .trim()
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).expect("ASCII");
+                u8::from_str_radix(pair, 16).expect("hex")
+            })
+            .collect();
+        store
+            .replay(GLOBAL, vec![envelope])
+            .await
+            .expect("replayed");
+        for (name, expected) in [
+            ("position", Some("2")),
+            ("key_generation", Some("1")),
+            ("at_unix_ms", Some("1796515200000")),
+            ("actor_kind", Some("account")),
+            ("actor", Some(pseudonym)),
+            ("reason", Some("golden fixture")),
+            ("client", Some("tabellarius tests")),
+            ("action", Some("setting.change")),
+            ("target_kind", Some("account")),
+            ("target", Some(pseudonym)),
+            ("old_value", Some("1500ms")),
+            ("new_value", Some("3s")),
+            ("weakens_security", Some("1")),
+            ("hex(mac)", Some(&*"5A".repeat(32))),
+        ] {
+            let found = column(&store, name).await;
+            assert_eq!(found, [expected.map(str::to_owned)], "{version}: {name}");
+        }
+        for (index, (table, columns, row)) in tables.iter().enumerate() {
+            let sql = format!("SELECT concat_ws(' ', {columns}) FROM {table}");
+            let found: Vec<String> = store
+                .read(GLOBAL, move |connection| {
+                    connection
+                        .prepare(&sql)?
+                        .query_map([], |row| row.get(0))?
+                        .collect()
+                })
+                .await
+                .expect("read");
+            let expected: Vec<_> = (index < version).then(|| row.clone()).into_iter().collect();
+            assert_eq!(found, expected, "{version}: {table}");
+        }
+        store.close().await.expect("closed");
+    }
 }
 
 /// Without the server DEK nobody can compute which account a pseudonym

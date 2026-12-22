@@ -76,6 +76,8 @@ pub enum LifecycleEvent {
     AlertCleared,
     /// An Operator gives the setting another value.
     SettingChanged,
+    /// An Administrator deletes the Alias.
+    AliasDeleted,
 }
 
 /// How long an entry keeps what it holds.

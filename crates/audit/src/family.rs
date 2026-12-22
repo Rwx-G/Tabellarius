@@ -8,9 +8,10 @@ use tabellarius_store::{
 };
 use tabellarius_types::actor::Principal;
 use tabellarius_types::family::FamilyId;
-use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::id::{AccountId, AliasId, AllocatedId};
 use tabellarius_types::lifecycle::{
-    DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
+    DeletionHook, Lifecycle, LifecycleClass, LifecycleEvent, OpLogResidue, PersonalData,
+    ResidueBound, Retention,
 };
 
 use crate::chain::{FORMAT, Fields, GENESIS, Mac, encode_end};
@@ -26,6 +27,9 @@ pub(crate) const PSEUDONYMS: &str = "audit_pseudonyms";
 
 /// Which address each pseudonym of one stands for.
 pub(crate) const ADDRESSES: &str = "audit_address_pseudonyms";
+
+/// Which Alias each pseudonym of one stands for.
+pub(crate) const ALIASES: &str = "audit_alias_pseudonyms";
 
 /// The bytes of the MAC a pseudonym shows. It names an account for as long
 /// as its entries are kept, so no two may ever meet.
@@ -63,13 +67,40 @@ enum Stage {
     Prepared(Box<Prepared>),
 }
 
-/// What an entry writes: the payload of its op since version 2.
+/// What an entry writes: the payload of its op since version 3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Prepared {
+    /// The payload of version 2, whole.
+    named: PreparedNamed,
+    /// The pseudonyms of Aliases this entry is the first to use.
+    new_aliases: Vec<AliasPseudonym>,
+}
+
+/// The payload of version 2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PreparedNamed {
     /// The payload of version 1, whole.
     entry: PreparedEntry,
     /// The pseudonyms of addresses this entry is the first to use.
     new_addresses: Vec<AddressPseudonym>,
+}
+
+impl From<PreparedEntry> for PreparedNamed {
+    fn from(entry: PreparedEntry) -> Self {
+        Self {
+            entry,
+            new_addresses: Vec::new(),
+        }
+    }
+}
+
+impl From<PreparedNamed> for Prepared {
+    fn from(named: PreparedNamed) -> Self {
+        Self {
+            named,
+            new_aliases: Vec::new(),
+        }
+    }
 }
 
 /// An entry as stored, with the other rows it writes.
@@ -110,6 +141,20 @@ struct AddressPseudonym {
     pseudonym: String,
 }
 
+/// The pseudonym of an Alias.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AliasPseudonym {
+    alias: AliasId,
+    pseudonym: String,
+}
+
+/// Forgets which Alias a pseudonym stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteAliasPseudonym {
+    /// The Alias.
+    pub alias: AliasId,
+}
+
 /// Forgets which account a pseudonym stands for, and which addresses those
 /// recorded about it do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +170,8 @@ pub enum AuditOp {
     RecordEntry(RecordEntry),
     /// Variant 2.
     DeletePseudonym(DeletePseudonym),
+    /// Variant 3.
+    DeleteAliasPseudonym(DeleteAliasPseudonym),
 }
 
 impl Serialize for RecordEntry {
@@ -167,6 +214,7 @@ impl RecordEntry {
             position,
             new: Vec::new(),
             new_addresses: Vec::new(),
+            new_aliases: Vec::new(),
         };
         let actor = prepare.actor();
         let (actor_kind, actor_name) = match actor.principal {
@@ -178,6 +226,7 @@ impl RecordEntry {
             Target::Setting(key) => ("setting", key),
             Target::Account(account) => ("account", names.of(account)?),
             Target::Domain(name) => ("domain", name),
+            Target::Alias(alias) => ("alias", names.of_alias(alias)?),
         };
         let name = action.name().to_owned();
         let (old_value, new_value, weakens_security) = match action {
@@ -193,10 +242,11 @@ impl RecordEntry {
             }
             Action::DomainHostNameAdd { host_name } => (None, Some(host_name), false),
             Action::DomainHostNameRemove { host_name } => (Some(host_name), None, false),
-            Action::DomainPostmasterSet { old, new } => {
+            Action::DomainPostmasterSet { old, new } | Action::DomainCatchAllSet { old, new } => {
                 let old = old.map(|account| names.of(account)).transpose()?;
                 (old, Some(names.of(new)?), false)
             }
+            Action::DomainCatchAllClear { old } => (Some(names.of(old)?), None, false),
             Action::AccountCreate
             | Action::AccountSuspend
             | Action::AccountResume
@@ -218,6 +268,10 @@ impl RecordEntry {
                 new,
                 weakens_security,
             } => (Some(old), Some(new), weakens_security),
+            Action::AliasCreate { accounts } => (None, Some(names.of_all(&accounts)?), false),
+            Action::AliasTargetAdd { account } => (None, Some(names.of(account)?), false),
+            Action::AliasTargetRemove { account } => (Some(names.of(account)?), None, false),
+            Action::AliasDelete { accounts } => (Some(names.of_all(&accounts)?), None, false),
         };
 
         let mut entry = PreparedEntry {
@@ -240,8 +294,11 @@ impl RecordEntry {
         };
         entry.seal(&key, &previous);
         Ok(Self::prepared(Prepared {
-            entry,
-            new_addresses: names.new_addresses,
+            named: PreparedNamed {
+                entry,
+                new_addresses: names.new_addresses,
+            },
+            new_aliases: names.new_aliases,
         }))
     }
 }
@@ -319,19 +376,25 @@ impl PreparedEntry {
 
 impl Prepared {
     fn apply(&self, tx: &Tx<'_>) -> Result<(), AuditError> {
-        for new in &self.new_addresses {
+        for new in &self.new_aliases {
+            tx.execute(
+                "INSERT INTO audit_alias_pseudonyms (alias, pseudonym) VALUES (?1, ?2)",
+                (number(new.alias), &new.pseudonym),
+            )?;
+        }
+        for new in &self.named.new_addresses {
             tx.execute(
                 "INSERT INTO audit_address_pseudonyms (account, address, pseudonym)
                  VALUES (?1, ?2, ?3)",
                 (number(new.account), &new.address, &new.pseudonym),
             )?;
         }
-        self.entry.apply(tx)
+        self.named.entry.apply(tx)
     }
 }
 
-fn number(account: AccountId) -> i64 {
-    account.allocated().get().cast_signed()
+fn number(id: impl AllocatedId) -> i64 {
+    id.allocated().get().cast_signed()
 }
 
 /// A quota as an entry holds it.
@@ -366,13 +429,20 @@ fn next_place(prepare: &Prepare<'_>) -> Result<(i64, Mac), AuditError> {
     end.next_place(key.as_ref()).ok_or(AuditError::EndAltered)
 }
 
-/// Gives the accounts and the addresses of one entry their pseudonyms.
+/// What stands after the position in what a pseudonym of an Alias is made
+/// from: an account and an Alias can have the same number. No address is it,
+/// having an `@`.
+const OF_ALIAS: &str = "alias";
+
+/// Gives the accounts, the addresses and the Aliases of one entry their
+/// pseudonyms.
 struct Names<'p, 'a> {
     prepare: &'p Prepare<'a>,
     generation: KeyGeneration,
     position: i64,
     new: Vec<Pseudonym>,
     new_addresses: Vec<AddressPseudonym>,
+    new_aliases: Vec<AliasPseudonym>,
 }
 
 impl Names<'_, '_> {
@@ -388,9 +458,33 @@ impl Names<'_, '_> {
         if let Some(pseudonym) = known {
             return Ok(pseudonym);
         }
-        let pseudonym = self.made(account, "")?;
+        let pseudonym = self.made(number(account), "")?;
         self.new.push(Pseudonym {
             account,
+            pseudonym: pseudonym.clone(),
+        });
+        Ok(pseudonym)
+    }
+
+    /// Those of `accounts`, in one value.
+    fn of_all(&mut self, accounts: &[AccountId]) -> Result<String, AuditError> {
+        let pseudonyms: Result<Vec<_>, _> = accounts.iter().map(|&one| self.of(one)).collect();
+        Ok(pseudonyms?.join(", "))
+    }
+
+    /// An entry names one Alias at most: its target.
+    fn of_alias(&mut self, alias: AliasId) -> Result<String, AuditError> {
+        let known = self.prepare.query_optional(
+            "SELECT pseudonym FROM audit_alias_pseudonyms WHERE alias = ?1",
+            [number(alias)],
+            |row| row.get::<_, String>(0),
+        )?;
+        if let Some(pseudonym) = known {
+            return Ok(pseudonym);
+        }
+        let pseudonym = self.made(number(alias), OF_ALIAS)?;
+        self.new_aliases.push(AliasPseudonym {
+            alias,
             pseudonym: pseudonym.clone(),
         });
         Ok(pseudonym)
@@ -411,7 +505,7 @@ impl Names<'_, '_> {
         if let Some(pseudonym) = known {
             return Ok(pseudonym);
         }
-        let pseudonym = self.made(account, &address)?;
+        let pseudonym = self.made(number(account), &address)?;
         self.new_addresses.push(AddressPseudonym {
             account,
             address,
@@ -420,15 +514,16 @@ impl Names<'_, '_> {
         Ok(pseudonym)
     }
 
-    /// The pseudonym of `account`, or of `address` for it, which is never
-    /// empty.
-    fn made(&self, account: AccountId, address: &str) -> Result<String, AuditError> {
+    /// The pseudonym of what has the number `number`: an account when `kind`
+    /// is empty, an address for that account when it is that address, an
+    /// Alias when it is [`OF_ALIAS`].
+    fn made(&self, number: i64, kind: &str) -> Result<String, AuditError> {
         let key = self
             .prepare
             .server_mac_key(self.generation, MacLabel::AuditPseudonym, b"")?;
-        let mut named = number(account).to_be_bytes().to_vec();
+        let mut named = number.to_be_bytes().to_vec();
         named.extend_from_slice(&self.position.to_be_bytes());
-        named.extend_from_slice(address.as_bytes());
+        named.extend_from_slice(kind.as_bytes());
         Ok(key.sign(&named)[..PSEUDONYM_BYTES]
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -445,7 +540,7 @@ impl OpFamily for AuditFamily {
         Variant {
             number: 1,
             name: "RecordEntry",
-            version: 2,
+            version: 3,
             database: DatabaseKind::Global,
             storage: StorageEffect::Grows,
             derived: &[],
@@ -453,6 +548,14 @@ impl OpFamily for AuditFamily {
         Variant {
             number: 2,
             name: "DeletePseudonym",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
+        Variant {
+            number: 3,
+            name: "DeleteAliasPseudonym",
             version: 1,
             database: DatabaseKind::Global,
             storage: StorageEffect::DoesNotGrow,
@@ -524,6 +627,15 @@ impl OpFamily for AuditFamily {
                      ) STRICT, WITHOUT ROWID;",
             keyed_hash: None,
         },
+        Table {
+            name: ALIASES,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE audit_alias_pseudonyms (
+                         alias INTEGER PRIMARY KEY,
+                         pseudonym TEXT NOT NULL UNIQUE
+                     ) STRICT;",
+            keyed_hash: None,
+        },
     ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         TableLifecycle {
@@ -575,6 +687,21 @@ impl OpFamily for AuditFamily {
                 bounded_by: &ResidueBound::REQUIRED,
             }),
         },
+        // The id of an Alias leads to its address while the Alias is there.
+        TableLifecycle {
+            table: ALIASES,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Identity,
+                retention: Retention::UntilEvent(LifecycleEvent::AliasDeleted),
+                deletion: &[DeletionHook::OwningOp],
+            },
+            residue: Some(OpLogResidue {
+                what: "the op of the entry that first named a deleted Alias, with its id and its pseudonym, and the op that deleted the pseudonym, with the id",
+                bounded_by: &ResidueBound::REQUIRED,
+            }),
+        },
     ];
 
     type Op = AuditOp;
@@ -584,6 +711,7 @@ impl OpFamily for AuditFamily {
         match op {
             AuditOp::RecordEntry(_) => 1,
             AuditOp::DeletePseudonym(_) => 2,
+            AuditOp::DeleteAliasPseudonym(_) => 3,
         }
     }
 
@@ -591,19 +719,19 @@ impl OpFamily for AuditFamily {
         match op {
             AuditOp::RecordEntry(payload) => encode_payload(payload),
             AuditOp::DeletePseudonym(payload) => encode_payload(payload),
+            AuditOp::DeleteAliasPseudonym(payload) => encode_payload(payload),
         }
     }
 
     fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<AuditOp, CodecError> {
+        let recorded =
+            |named: PreparedNamed| AuditOp::RecordEntry(RecordEntry::prepared(named.into()));
         match (variant, version) {
-            (1, 1) => decode_payload(payload).map(|entry| {
-                AuditOp::RecordEntry(RecordEntry::prepared(Prepared {
-                    entry,
-                    new_addresses: Vec::new(),
-                }))
-            }),
-            (1, 2) => decode_payload(payload).map(AuditOp::RecordEntry),
+            (1, 1) => decode_payload::<PreparedEntry>(payload).map(|entry| recorded(entry.into())),
+            (1, 2) => decode_payload(payload).map(recorded),
+            (1, 3) => decode_payload(payload).map(AuditOp::RecordEntry),
             (2, 1) => decode_payload(payload).map(AuditOp::DeletePseudonym),
+            (3, 1) => decode_payload(payload).map(AuditOp::DeleteAliasPseudonym),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -611,7 +739,7 @@ impl OpFamily for AuditFamily {
     fn prepare(op: AuditOp, prepare: &mut Prepare<'_>) -> Result<AuditOp, AuditError> {
         match op {
             AuditOp::RecordEntry(entry) => entry.prepare(prepare).map(AuditOp::RecordEntry),
-            op @ AuditOp::DeletePseudonym(_) => Ok(op),
+            op @ (AuditOp::DeletePseudonym(_) | AuditOp::DeleteAliasPseudonym(_)) => Ok(op),
         }
     }
 
@@ -630,22 +758,37 @@ impl OpFamily for AuditFamily {
                 )?;
                 Ok(())
             }
+            AuditOp::DeleteAliasPseudonym(DeleteAliasPseudonym { alias }) => {
+                tx.execute(
+                    "DELETE FROM audit_alias_pseudonyms WHERE alias = ?1",
+                    [number(*alias)],
+                )?;
+                Ok(())
+            }
         }
     }
 
     fn golden_samples() -> Vec<AuditOp> {
         let account = AccountId::from_allocated(std::num::NonZeroU64::MIN);
+        let alias = AliasId::from_allocated(std::num::NonZeroU64::MIN);
         let sample = Prepared {
-            entry: golden_entry(account),
-            new_addresses: vec![AddressPseudonym {
-                account,
-                address: "user01@example.org".to_owned(),
-                pseudonym: "ffeeddccbbaa99887766554433221100".to_owned(),
+            named: PreparedNamed {
+                entry: golden_entry(account),
+                new_addresses: vec![AddressPseudonym {
+                    account,
+                    address: "user01@example.org".to_owned(),
+                    pseudonym: "ffeeddccbbaa99887766554433221100".to_owned(),
+                }],
+            },
+            new_aliases: vec![AliasPseudonym {
+                alias,
+                pseudonym: "0123456789abcdef0123456789abcdef".to_owned(),
             }],
         };
         vec![
             AuditOp::RecordEntry(RecordEntry::prepared(sample)),
             AuditOp::DeletePseudonym(DeletePseudonym { account }),
+            AuditOp::DeleteAliasPseudonym(DeleteAliasPseudonym { alias }),
         ]
     }
 }

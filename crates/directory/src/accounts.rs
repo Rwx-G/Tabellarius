@@ -18,6 +18,7 @@ use tabellarius_types::limits::{
     ACCOUNT_QUOTA_MAX_BYTES, DOMAIN_USES_LISTED_MAX, SEND_AS_GRANTS_MAX,
 };
 
+use crate::aliases;
 use crate::ops::{DirectoryError, Refusal, Uses, hosted_or_refused, number};
 use crate::snapshot::is_reserved;
 
@@ -78,7 +79,8 @@ pub enum AccountChange {
     Delete,
     /// Gives a closed account the state it had when it was closed.
     Undelete,
-    /// Gives it another address; the one before becomes free.
+    /// Gives it another address. The one before goes to a new holder once no
+    /// account may send as it.
     Rename(Address),
     /// Gives it a quota in bytes, or none.
     SetQuota(Option<u64>),
@@ -271,7 +273,7 @@ pub(crate) struct SetPostmaster {
     account: AccountId,
 }
 
-fn account_number(id: AccountId) -> i64 {
+pub(crate) fn account_number(id: AccountId) -> i64 {
     id.allocated().get().cast_signed()
 }
 
@@ -291,6 +293,10 @@ pub(crate) struct Next {
     /// None once the last UIDVALIDITY there is was given.
     pub(crate) first_uid_validity: Option<u32>,
 }
+
+/// The last id given to a row of the table `?1`, which never gives one twice.
+pub(crate) const LAST_ALLOCATED: &str =
+    "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = ?1";
 
 const LAST_UID_VALIDITY: &str = "SELECT last FROM account_uid_validity";
 
@@ -315,11 +321,7 @@ fn last_uid_validity(first: u32) -> Option<u32> {
 pub(crate) async fn next_account(store: &Store, at_unix_ms: i64) -> Result<Next, StoreError> {
     let (last, last_uid_validity) = store
         .read(DatabaseName::Global, |connection| {
-            let last: i64 = connection.query_row(
-                "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = ?1",
-                [ACCOUNTS],
-                |row| row.get(0),
-            )?;
+            let last: i64 = connection.query_row(LAST_ALLOCATED, [ACCOUNTS], |row| row.get(0))?;
             let last_uid_validity: Option<u32> =
                 connection.query_row(&format!("SELECT ({LAST_UID_VALIDITY})"), [], |row| {
                     row.get(0)
@@ -351,7 +353,7 @@ fn holder(
 
 /// The state of the account whose address is `address`, which must be
 /// `account`.
-fn state_of(
+pub(crate) fn state_of(
     prepare: &Prepare<'_>,
     account: AccountId,
     address: &Address,
@@ -364,6 +366,26 @@ fn state_of(
         Some((id, state)) if id == account_number(account) => Ok(state),
         Some(_) => Err(DirectoryError::Outdated),
     }
+}
+
+/// Refuses `account`, whose address must be `address`, when it is closed: it
+/// is then nothing that mail is led to, such as `refused_as`.
+pub(crate) fn check_open(
+    prepare: &Prepare<'_>,
+    account: AccountId,
+    address: &Address,
+    refused_as: &'static str,
+) -> Result<(), DirectoryError> {
+    let state = state_of(prepare, account, address)?;
+    if state != AccountState::Closed {
+        return Ok(());
+    }
+    Err(Refusal::NotInState {
+        address: address.clone(),
+        state,
+        refused_as,
+    }
+    .into())
 }
 
 /// Refuses `address` while an account may send as it: the grant would go on
@@ -401,9 +423,9 @@ fn check_not_granted(
     .into())
 }
 
-/// The id of the domain of `address`, refused when no account can get that
-/// address.
-fn free(prepare: &Prepare<'_>, address: &Address) -> Result<DomainId, DirectoryError> {
+/// The id of the domain of `address`, refused when no account nor Alias can
+/// get that address.
+pub(crate) fn free(prepare: &Prepare<'_>, address: &Address) -> Result<DomainId, DirectoryError> {
     if is_reserved(address.local_part()) {
         let address = address.clone();
         return Err(Refusal::ReservedAddress { address }.into());
@@ -412,6 +434,10 @@ fn free(prepare: &Prepare<'_>, address: &Address) -> Result<DomainId, DirectoryE
     if let Some((_, state)) = holder(prepare, address)? {
         let address = address.clone();
         return Err(Refusal::AddressTaken { address, state }.into());
+    }
+    if aliases::holder(prepare, address)?.is_some() {
+        let address = address.clone();
+        return Err(Refusal::AddressOfAlias { address }.into());
     }
     check_not_granted(prepare, domain, address)?;
     Ok(domain)
@@ -617,25 +643,17 @@ pub(crate) fn prepare(asked: Asked, prepare: &mut Prepare<'_>) -> Result<Logged,
             address,
         } => {
             let domain = hosted_or_refused(prepare, &domain)?;
-            let state = state_of(prepare, account, &address)?;
-            if state == AccountState::Closed {
-                return Err(Refusal::NotInState {
-                    address,
-                    state,
-                    refused_as: "a postmaster account",
-                }
-                .into());
-            }
+            check_open(prepare, account, &address, "a postmaster account")?;
             Ok(Logged::SetPostmaster(SetPostmaster { domain, account }))
         }
     }
 }
 
 /// The rows a query lists at most.
-const LISTED: i64 = DOMAIN_USES_LISTED_MAX as i64;
+pub(crate) const LISTED: i64 = DOMAIN_USES_LISTED_MAX as i64;
 
 /// The `count` rows a query found, `texts` telling the first [`LISTED`].
-fn counted(count: Option<i64>, texts: Vec<String>) -> Uses {
+pub(crate) fn counted(count: Option<i64>, texts: Vec<String>) -> Uses {
     Uses::new(count.map_or(0, i64::cast_unsigned), texts)
 }
 

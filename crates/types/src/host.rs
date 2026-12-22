@@ -4,6 +4,7 @@
 //! A set is a value: whoever derives it publishes a new one, and a holder
 //! compares it with the one it had.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -81,24 +82,30 @@ impl DomainName {
     /// assert!(DomainName::parse_typed("xn--a.example").is_err());
     /// ```
     pub fn parse_typed(text: &str) -> Result<Self, InvalidDomainName> {
-        if text.is_ascii() && !has_a_label(text) {
-            return Self::parse(text);
+        Self::of_dns_form(&dns_form(text)?)
+    }
+
+    /// Reads `text` as the domain of an address in an SMTP envelope: like
+    /// [`DomainName::parse_typed`], but for a final dot, which RFC 5321,
+    /// section 4.1.2 leaves no place for. It is refused in every form
+    /// `parse_typed` reads one in.
+    ///
+    /// ```
+    /// use tabellarius_types::host::DomainName;
+    ///
+    /// assert!(DomainName::parse_envelope("B\u{fc}cher.example").is_ok());
+    /// assert!(DomainName::parse_envelope("example.org.").is_err());
+    /// ```
+    pub fn parse_envelope(text: &str) -> Result<Self, InvalidDomainName> {
+        let ascii = dns_form(text)?;
+        if ascii.ends_with('.') {
+            return Err(InvalidDomainName::LabelLength);
         }
-        if text.chars().count() > TYPED_MAX_CHARS {
-            return Err(InvalidDomainName::TooLong);
-        }
-        // `parse` checks the lengths, and names the rule. It takes hyphens in
-        // the third and fourth place of a label, as registries do, so this
-        // does too.
-        let ascii = Uts46::new()
-            .to_ascii(
-                text.as_bytes(),
-                AsciiDenyList::STD3,
-                Hyphens::CheckFirstLast,
-                DnsLength::Ignore,
-            )
-            .map_err(|_| InvalidDomainName::Internationalized)?;
-        let name = Self::parse(&ascii)?;
+        Self::of_dns_form(&ascii)
+    }
+
+    fn of_dns_form(ascii: &str) -> Result<Self, InvalidDomainName> {
+        let name = Self::parse(ascii)?;
         if has_a_label(&name.0) && name.to_unicode().is_none() {
             return Err(InvalidDomainName::Internationalized);
         }
@@ -158,6 +165,27 @@ impl DomainName {
     fn child(&self, label: &str) -> Result<Self, InvalidDomainName> {
         Self::parse(&format!("{label}.{self}"))
     }
+}
+
+/// `text` with its Unicode labels as the DNS holds them, its final dot kept.
+fn dns_form(text: &str) -> Result<Cow<'_, str>, InvalidDomainName> {
+    if text.is_ascii() && !has_a_label(text) {
+        return Ok(Cow::Borrowed(text));
+    }
+    if text.chars().count() > TYPED_MAX_CHARS {
+        return Err(InvalidDomainName::TooLong);
+    }
+    // `DomainName::parse` checks the lengths, and names the rule. It takes
+    // hyphens in the third and fourth place of a label, as registries do, so
+    // this does too.
+    Uts46::new()
+        .to_ascii(
+            text.as_bytes(),
+            AsciiDenyList::STD3,
+            Hyphens::CheckFirstLast,
+            DnsLength::Ignore,
+        )
+        .map_err(|_| InvalidDomainName::Internationalized)
 }
 
 /// Whether a label of `text` starts as the encoding of a Unicode one does.
@@ -416,6 +444,27 @@ mod tests {
         // What the other reader takes, since it does not decode.
         assert_eq!(name("xn--a.example").to_unicode(), None);
         assert_eq!(name("xn--xn---3ra.example").to_unicode(), None);
+    }
+
+    #[test]
+    fn the_domain_of_an_envelope_has_no_final_dot() {
+        for text in [
+            "Example.org",
+            "b\u{fc}cher.example",
+            "XN--bcher-kva.example",
+        ] {
+            let read = DomainName::parse_envelope(text);
+            assert_eq!(read, DomainName::parse_typed(text), "{text}");
+            assert!(read.is_ok(), "{text}");
+            // A dot, one that is mapped to it, and one before what is mapped
+            // to nothing.
+            for end in [".", "\u{3002}", ".\u{ad}"] {
+                let text = format!("{text}{end}");
+                assert!(DomainName::parse_typed(&text).is_ok(), "{text}");
+                let refused = DomainName::parse_envelope(&text);
+                assert_eq!(refused, Err(InvalidDomainName::LabelLength), "{text}");
+            }
+        }
     }
 
     #[test]

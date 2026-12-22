@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use tabellarius_store::{DatabaseName, Store, StoreError};
 use tabellarius_types::address::{Address, InvalidAddress};
 use tabellarius_types::host::{DomainName, InvalidDomainName};
-use tabellarius_types::id::AccountId;
+use tabellarius_types::id::{AccountId, AliasId};
 use tabellarius_types::limits::ACCOUNT_QUOTA_MAX_BYTES;
 
 use crate::accounts::account_id;
+use crate::aliases::alias_id;
 use crate::mta_sts::MtaStsMode;
-use crate::snapshot::{Account, Contents, Domains, MtaStsModes, is_reserved};
+use crate::snapshot::{Account, Alias, Contents, Domains, MtaStsModes, is_reserved};
 
 /// The directory cannot be loaded, so the server must not start.
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +38,16 @@ pub enum LoadError {
         what: &'static str,
         /// The id of the account.
         account: String,
+        /// What is wrong with it.
+        problem: RowProblem,
+    },
+    /// This build refuses a row about an Alias, named like an account.
+    #[error("the stored {what} {alias} is refused: {problem}")]
+    AliasRow {
+        /// What the row is about.
+        what: &'static str,
+        /// The id of the Alias.
+        alias: String,
         /// What is wrong with it.
         problem: RowProblem,
     },
@@ -78,12 +89,30 @@ pub enum RowProblem {
     /// Its number is not one the server gives an account.
     #[error("its number is not the id of an account")]
     Id,
+    /// Its number is not one the server gives an Alias.
+    #[error("its number is not the id of an Alias")]
+    AliasId,
+    /// Its address is the one of an account.
+    #[error("its address is the one of an account")]
+    AddressOfAccount,
+    /// It is about no Alias.
+    #[error("its Alias is not stored")]
+    NoAlias,
+    /// It leads nowhere.
+    #[error("it has no target")]
+    NoTarget,
+    /// It leads to another server, which this build cannot forward to.
+    #[error("it leads outside the server, which this version cannot forward to")]
+    ExternalTarget,
 }
 
 const DOMAIN_ROW: &str = "Hosted domain";
 const HOST_NAME_ROW: &str = "client host name";
 const MTA_STS_ROW: &str = "MTA-STS mode";
 const POSTMASTER_ROW: &str = "choice of a postmaster account for the Hosted domain";
+const CATCH_ALL_ROW: &str = "Catch-all of the Hosted domain";
+const ALIAS_ROW: &str = "Alias";
+const TARGET_ROW: &str = "target of the Alias";
 const ACCOUNT_ROW: &str = "account";
 const SEND_AS_ROW: &str = "Send-as grant of the account";
 
@@ -108,6 +137,13 @@ struct SendAsRow {
     domain: i64,
 }
 
+/// A row of `aliases`.
+struct AliasRow {
+    id: i64,
+    local_part: Vec<u8>,
+    domain: i64,
+}
+
 struct Stored {
     domains: Rows,
     host_names: Rows,
@@ -116,6 +152,11 @@ struct Stored {
     mta_sts: Rows,
     /// Domain and account.
     postmasters: Vec<(i64, i64)>,
+    aliases: Vec<AliasRow>,
+    /// Alias and account, which an external target has none of.
+    targets: Vec<(i64, Option<i64>)>,
+    /// Domain and account.
+    catch_alls: Vec<(i64, i64)>,
 }
 
 /// The name `bytes` hold, which must be as this crate stores one.
@@ -185,6 +226,94 @@ fn refused_account(what: &'static str, number: i64, problem: RowProblem) -> Load
     }
 }
 
+/// The refusal of a row about the Alias numbered `number`.
+fn refused_alias(what: &'static str, number: i64, problem: RowProblem) -> LoadError {
+    let alias = alias_id(number).map_or_else(|| number.to_string(), |id| id.to_string());
+    LoadError::AliasRow {
+        what,
+        alias,
+        problem,
+    }
+}
+
+/// The Alias of `row`, without its targets.
+fn stored_alias(
+    row: &AliasRow,
+    domains: &BTreeMap<i64, DomainName>,
+    of_accounts: &BTreeSet<&Address>,
+) -> Result<(AliasId, Alias), RowProblem> {
+    let id = alias_id(row.id).ok_or(RowProblem::AliasId)?;
+    let address = stored_address(&row.local_part, row.domain, domains)?;
+    if is_reserved(address.local_part()) {
+        return Err(RowProblem::Reserved);
+    }
+    if of_accounts.contains(&address) {
+        return Err(RowProblem::AddressOfAccount);
+    }
+    let alias = Alias {
+        address,
+        targets: BTreeSet::new(),
+    };
+    Ok((id, alias))
+}
+
+/// Every Alias of `stored`, each target of which must be one of `accounts`.
+fn stored_aliases(
+    stored: &[AliasRow],
+    targets: &[(i64, Option<i64>)],
+    domains: &BTreeMap<i64, DomainName>,
+    accounts: &BTreeMap<AccountId, Account>,
+) -> Result<BTreeMap<AliasId, Alias>, LoadError> {
+    let of_accounts = accounts.values().map(|account| &account.address).collect();
+    let mut aliases = BTreeMap::new();
+    for row in stored {
+        let (id, alias) = stored_alias(row, domains, &of_accounts)
+            .map_err(|problem| refused_alias(ALIAS_ROW, row.id, problem))?;
+        aliases.insert(id, alias);
+    }
+    for &(number, account) in targets {
+        let refused = |problem| refused_alias(TARGET_ROW, number, problem);
+        let alias = alias_id(number).and_then(|id| aliases.get_mut(&id));
+        let alias = alias.ok_or_else(|| refused(RowProblem::NoAlias))?;
+        let account = account.ok_or_else(|| refused(RowProblem::ExternalTarget))?;
+        let account = account_id(account).filter(|id| accounts.contains_key(id));
+        alias
+            .targets
+            .insert(account.ok_or_else(|| refused(RowProblem::NoAccount))?);
+    }
+    for row in stored {
+        let alias = alias_id(row.id).and_then(|id| aliases.get(&id));
+        if alias.is_none_or(|alias| alias.targets.is_empty()) {
+            return Err(refused_alias(ALIAS_ROW, row.id, RowProblem::NoTarget));
+        }
+    }
+    Ok(aliases)
+}
+
+/// The account `rows` choose for each domain, `what` naming that choice.
+fn chosen(
+    what: &'static str,
+    rows: Vec<(i64, i64)>,
+    domains: &BTreeMap<i64, DomainName>,
+    accounts: &BTreeMap<AccountId, Account>,
+) -> Result<BTreeMap<DomainName, AccountId>, LoadError> {
+    let mut chosen = BTreeMap::new();
+    for (domain, account) in rows {
+        let name = domains.get(&domain);
+        let refused = |problem| LoadError::Row {
+            what,
+            text: name.map_or_else(|| domain.to_string(), DomainName::to_string),
+            problem,
+        };
+        let name = name.ok_or_else(|| refused(RowProblem::NoDomain))?;
+        let account = account_id(account)
+            .filter(|id| accounts.contains_key(id))
+            .ok_or_else(|| refused(RowProblem::NoAccount))?;
+        chosen.insert(name.clone(), account);
+    }
+    Ok(chosen)
+}
+
 async fn read(store: &Store) -> Result<Stored, StoreError> {
     store
         .read(DatabaseName::Global, |connection| {
@@ -234,6 +363,26 @@ async fn read(store: &Store) -> Result<Stored, StoreError> {
                 )?,
                 postmasters: connection
                     .prepare("SELECT domain, account FROM domain_postmasters ORDER BY domain")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?,
+                aliases: connection
+                    .prepare(
+                        "SELECT id, CAST(local_part AS BLOB), domain FROM aliases ORDER BY id",
+                    )?
+                    .query_map([], |row| {
+                        Ok(AliasRow {
+                            id: row.get(0)?,
+                            local_part: row.get(1)?,
+                            domain: row.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?,
+                targets: connection
+                    .prepare("SELECT alias, account FROM alias_targets ORDER BY alias, account")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?,
+                catch_alls: connection
+                    .prepare("SELECT domain, account FROM domain_catch_alls ORDER BY domain")?
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                     .collect::<Result<_, _>>()?,
             })
@@ -294,23 +443,11 @@ pub(crate) async fn contents(store: &Store) -> Result<Contents, LoadError> {
         let domain = domain.ok_or_else(|| refused(RowProblem::NoDomain))?;
         mta_sts.insert(domain.clone(), mode);
     }
-    let mut postmasters = BTreeMap::new();
-    for (domain, account) in stored.postmasters {
-        let name = names.get(&domain);
-        let refused = |problem| LoadError::Row {
-            what: POSTMASTER_ROW,
-            text: name.map_or_else(|| domain.to_string(), DomainName::to_string),
-            problem,
-        };
-        let name = name.ok_or_else(|| refused(RowProblem::NoDomain))?;
-        let account = account_id(account)
-            .filter(|id| accounts.contains_key(id))
-            .ok_or_else(|| refused(RowProblem::NoAccount))?;
-        postmasters.insert(name.clone(), account);
-    }
     Ok(Contents {
         domains,
-        postmasters,
+        postmasters: chosen(POSTMASTER_ROW, stored.postmasters, &names, &accounts)?,
+        aliases: stored_aliases(&stored.aliases, &stored.targets, &names, &accounts)?,
+        catch_alls: chosen(CATCH_ALL_ROW, stored.catch_alls, &names, &accounts)?,
         accounts,
         mta_sts,
     })

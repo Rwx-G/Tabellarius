@@ -171,6 +171,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "recipient"
+path = "fuzz_targets/recipient.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "smtp_commands"
 path = "fuzz_targets/smtp_commands.rs"
 test = false

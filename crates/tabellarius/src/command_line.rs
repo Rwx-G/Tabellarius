@@ -85,6 +85,11 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: AccountCommand,
     },
+    /// Read and change the Aliases: addresses that lead to accounts.
+    Alias {
+        #[command(subcommand)]
+        command: AliasCommand,
+    },
     /// The certificates of the server.
     Certificates {
         #[command(subcommand)]
@@ -127,12 +132,34 @@ pub(crate) enum DomainCommand {
         #[command(flatten)]
         reason: Reason,
     },
+    /// Choose the account that gets the mail for the addresses of a domain
+    /// that lead nowhere else, in place of the one chosen before. The change
+    /// goes to the audit log.
+    SetCatchAll {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        /// The address of the account, in any domain of the server.
+        #[arg(value_name = "ADDRESS", value_parser = NonEmptyStringValueParser::new())]
+        account: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
+    /// Refuse the mail for the addresses of a domain that lead nowhere. The
+    /// change goes to the audit log.
+    ClearCatchAll {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
     /// List the domains with the mode of their MTA-STS policy, their client
-    /// host names and their postmaster account.
+    /// host names, their postmaster account and their Catch-all.
     List,
     /// Receive no more mail for a domain, which nothing may use any more.
-    /// Its client host names and its certificate go with it. The change goes
-    /// to the audit log.
+    /// Its client host names, the mode of its MTA-STS policy, its Catch-all
+    /// and its certificate go with it. The change goes to the audit log.
     Remove {
         /// The domain, as `list` shows it.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
@@ -227,7 +254,8 @@ pub(crate) enum AccountCommand {
     Suspend(OfAccount),
     /// Make a suspended account active again.
     Resume(OfAccount),
-    /// Give an account another address. The one it had becomes free.
+    /// Give an account another address. The one it had goes to a new holder
+    /// once no account may send as it.
     Rename {
         #[command(flatten)]
         account: OfAccount,
@@ -236,7 +264,8 @@ pub(crate) enum AccountCommand {
         new_address: String,
     },
     /// Close an account: it receives no more mail, and its address stays
-    /// taken. `undelete` opens it again.
+    /// taken. What led to it beside its address is shown. `undelete` opens it
+    /// again.
     Delete(OfAccount),
     /// Give a closed account the state it had when it was closed.
     Undelete(OfAccount),
@@ -265,6 +294,67 @@ pub(crate) enum AccountCommand {
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         send_as: String,
     },
+}
+
+/// The Alias a change is about.
+#[derive(Debug, Args)]
+pub(crate) struct OfAlias {
+    /// The address of the Alias.
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) address: String,
+    #[command(flatten)]
+    pub(crate) reason: Reason,
+}
+
+/// Every change goes to the audit log, which names the Alias and the accounts
+/// by pseudonyms.
+#[derive(Debug, Subcommand)]
+pub(crate) enum AliasCommand {
+    /// Create an Alias.
+    Create {
+        #[command(flatten)]
+        alias: OfAlias,
+        /// The addresses of the accounts it leads to, in any domain of the
+        /// server.
+        #[arg(
+            value_name = "ACCOUNT",
+            required = true,
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        targets: Vec<String>,
+    },
+    /// List the Aliases and how many accounts each leads to.
+    List,
+    /// Show the accounts an Alias leads to.
+    Show {
+        /// The address of the Alias.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        address: String,
+    },
+    /// Make an Alias lead to one more account.
+    AddTarget {
+        #[command(flatten)]
+        alias: OfAlias,
+        /// The address of the account.
+        #[arg(value_name = "ACCOUNT", value_parser = NonEmptyStringValueParser::new())]
+        target: String,
+    },
+    /// Make an Alias lead to an account no longer. The last one stays: delete
+    /// the Alias instead. While all the others are closed, mail to the Alias
+    /// is refused, which is said.
+    RemoveTarget {
+        #[command(flatten)]
+        alias: OfAlias,
+        /// The address of the account.
+        #[arg(value_name = "ACCOUNT", value_parser = NonEmptyStringValueParser::new())]
+        target: String,
+    },
+    /// Delete an Alias. Its address goes to a new holder once no account may
+    /// send as it: those that may are shown. From then on the entries of the
+    /// audit log about the Alias do not tell which address it had; the
+    /// operation log keeps it until it is truncated, and nothing truncates it
+    /// yet.
+    Delete(OfAlias),
 }
 
 /// A quota as it is typed.
@@ -392,6 +482,7 @@ mod tests {
             &["admin", "dns", "status", "--socket", "/tmp/a.sock"],
             &["admin", "domain", "list", "--socket", "/tmp/a.sock"],
             &["admin", "certificates", "list", "--socket", "/tmp/a.sock"],
+            &["admin", "alias", "list", "--socket", "/tmp/a.sock"],
         ] {
             let Ok(Command::Admin(options)) = parse(arguments) else {
                 panic!("{arguments:?} is not admin");
@@ -461,8 +552,14 @@ mod tests {
                     let names = std::iter::once(domain).chain(postmaster_account);
                     (names.collect(), reason.text)
                 }
-                DomainCommand::Remove { domain, reason } => (vec![domain], reason.text),
+                DomainCommand::Remove { domain, reason }
+                | DomainCommand::ClearCatchAll { domain, reason } => (vec![domain], reason.text),
                 DomainCommand::SetPostmaster {
+                    domain,
+                    account,
+                    reason,
+                }
+                | DomainCommand::SetCatchAll {
                     domain,
                     account,
                     reason,
@@ -503,6 +600,11 @@ mod tests {
                 &["set-mta-sts", "a.example", "enforce"],
                 &["a.example", "enforce"],
             ),
+            (
+                &["set-catch-all", "a.example", "u@b.example"],
+                &["a.example", "u@b.example"],
+            ),
+            (&["clear-catch-all", "a.example"], &["a.example"]),
             (
                 &["host-name", "add", "a.example", "imap.a.example"],
                 &["a.example", "imap.a.example"],
@@ -582,6 +684,42 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_is_changed_with_a_reason() {
+        let changed = |line: &[&str]| -> (Vec<String>, Option<String>) {
+            let Ok(Command::Admin(AdminOptions {
+                command: AdminCommand::Alias { command },
+                ..
+            })) = parse(&[&["admin", "alias"], line].concat())
+            else {
+                panic!("{line:?} is not about an Alias");
+            };
+            let (alias, more) = match command {
+                AliasCommand::Create { alias, targets } => (alias, targets),
+                AliasCommand::AddTarget { alias, target }
+                | AliasCommand::RemoveTarget { alias, target } => (alias, vec![target]),
+                AliasCommand::Delete(alias) => (alias, Vec::new()),
+                other => panic!("{other:?} changes nothing"),
+            };
+            let given = std::iter::once(alias.address).chain(more);
+            (given.collect(), alias.reason.text)
+        };
+        let (alias, one, two) = ("a@a.example", "u@a.example", "v@b.example");
+        for (command, given) in [
+            ("create", &[alias, one][..]),
+            ("create", &[alias, one, two]),
+            ("add-target", &[alias, two]),
+            ("remove-target", &[alias, two]),
+            ("delete", &[alias]),
+        ] {
+            let line = [&[command], given].concat();
+            let given: Vec<String> = given.iter().map(|&text| text.to_owned()).collect();
+            assert_eq!(changed(&line), (given.clone(), None), "{line:?}");
+            let line = [&line[..], &["--reason", "a test"]].concat();
+            assert_eq!(changed(&line), (given, Some("a test".to_owned())));
+        }
+    }
+
+    #[test]
     fn the_help_of_the_verification_of_a_domain_tells_its_statuses() {
         let help = parse(&["admin", "domain", "verify", "--help"])
             .expect_err("the help")
@@ -623,6 +761,15 @@ mod tests {
             ],
             &["admin", "domain", "add", "a.example", "u@b.example"],
             &["admin", "domain", "set-postmaster", "a.example"],
+            &["admin", "domain", "set-catch-all", "a.example"],
+            &["admin", "domain", "clear-catch-all"],
+            &["admin", "alias"],
+            &["admin", "alias", "create", "a@a.example"],
+            &["admin", "alias", "create", "a@a.example", ""],
+            &["admin", "alias", "add-target", "a@a.example"],
+            &["admin", "alias", "remove-target", "a@a.example"],
+            &["admin", "alias", "delete"],
+            &["admin", "alias", "delete", "a@a.example", "u@a.example"],
             &["admin", "account"],
             &["admin", "account", "create"],
             &["admin", "account", "create", ""],

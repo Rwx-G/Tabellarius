@@ -15,11 +15,12 @@ use tabellarius_types::host::{DomainName, HostSet, InvalidDomainName};
 use tabellarius_types::id::{AllocatedId, DomainId};
 use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
 use tabellarius_types::limits::{
-    ACCOUNT_QUOTA_MAX_BYTES, CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX, SEND_AS_GRANTS_MAX,
+    ACCOUNT_QUOTA_MAX_BYTES, ALIAS_TARGETS_MAX, CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX,
+    SEND_AS_GRANTS_MAX,
 };
 
 use crate::accounts::{self, AccountState};
-
+use crate::aliases;
 use crate::mta_sts::MtaStsMode;
 
 const DOMAINS: &str = "domains";
@@ -33,47 +34,77 @@ const MTA_STS_MODES: &str = "domain_mta_sts";
 pub type UsageHook = fn(&Prepare<'_>, DomainId, &DomainName) -> Result<Uses, TxError>;
 
 /// What holds a change back, such as the uses of a Hosted domain that is to
-/// be removed: how many, and a few of them in words. There may be as many as
-/// the server has accounts, and the writer waits for the list.
+/// be removed: of each kind how many, and a few of them in words. There may be
+/// as many as the server has accounts, and the writer waits for the list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Uses {
+    /// In the order they are told in, none of them empty.
+    kinds: Vec<UsesOfKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UsesOfKind {
     listed: Vec<String>,
     total: u64,
 }
 
 impl Uses {
-    /// `total` uses, some of which `texts` describes to an Administrator. No
-    /// more than [`DOMAIN_USES_LISTED_MAX`] are taken from it, whatever it
-    /// holds: a hook counts its rows in SQL and reads no more than that.
+    /// `total` uses of one kind, some of which `texts` describes to an
+    /// Administrator. No more than [`DOMAIN_USES_LISTED_MAX`] are taken from
+    /// it, whatever it holds: a hook counts its rows in SQL and reads no more
+    /// than that.
     pub fn new(total: u64, texts: impl IntoIterator<Item = String>) -> Self {
         let listed: Vec<String> = texts.into_iter().take(DOMAIN_USES_LISTED_MAX).collect();
+        let total = total.max(listed.len() as u64);
+        let kind = (total > 0).then_some(UsesOfKind { listed, total });
         Self {
-            total: total.max(listed.len() as u64),
-            listed,
+            kinds: kind.into_iter().collect(),
         }
     }
 
     /// Whether nothing uses the domain.
     pub const fn is_none(&self) -> bool {
-        self.total == 0
+        self.kinds.is_empty()
     }
 
-    /// Counts `more` too.
+    /// Counts `more` too, as other kinds than those so far.
     pub(crate) fn add(&mut self, more: Self) {
-        let total = self.total.saturating_add(more.total);
-        let listed = std::mem::take(&mut self.listed);
-        *self = Self::new(total, listed.into_iter().chain(more.listed));
+        self.kinds.extend(more.kinds);
+    }
+
+    /// How many of each kind to show: one of each, then one more of each in
+    /// turn while fewer than [`DOMAIN_USES_LISTED_MAX`] are shown.
+    fn shown(&self) -> Vec<usize> {
+        let mut shown: Vec<usize> = self.kinds.iter().map(|_| 0).collect();
+        let mut left = DOMAIN_USES_LISTED_MAX.max(self.kinds.len());
+        for turn in 0..DOMAIN_USES_LISTED_MAX {
+            for (shown, kind) in shown.iter_mut().zip(&self.kinds) {
+                if left > 0 && turn < kind.listed.len() {
+                    *shown += 1;
+                    left -= 1;
+                }
+            }
+        }
+        shown
     }
 }
 
 impl fmt::Display for Uses {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let more = self.total.saturating_sub(self.listed.len() as u64);
-        match (self.listed.is_empty(), more) {
-            (true, _) => write!(formatter, "{more} that are not listed"),
-            (false, 0) => formatter.write_str(&self.listed.join(", ")),
-            (false, _) => write!(formatter, "{} and {more} more", self.listed.join(", ")),
+        for (index, (kind, shown)) in self.kinds.iter().zip(self.shown()).enumerate() {
+            if index > 0 {
+                formatter.write_str(", ")?;
+            }
+            let listed = kind.listed.iter().take(shown).map(String::as_str);
+            formatter.write_str(&listed.collect::<Vec<_>>().join(", "))?;
+            let more = kind.total.saturating_sub(shown as u64);
+            match (shown, more) {
+                (0, _) => write!(formatter, "{more} that are not listed")?,
+                (_, 0) => {}
+                (_, _) => write!(formatter, " and {more} more")?,
+            }
         }
+        Ok(())
     }
 }
 
@@ -245,6 +276,70 @@ pub enum Refusal {
         /// The account.
         address: Address,
     },
+    /// The address belongs to an Alias.
+    #[error("{address} is the address of an Alias already")]
+    AddressOfAlias {
+        /// It.
+        address: Address,
+    },
+    /// No Alias has the address.
+    #[error("no Alias has the address {address}")]
+    NoSuchAlias {
+        /// It.
+        address: Address,
+    },
+    /// The target of the Alias would be an address of another server.
+    #[error(
+        "{address} is in no Hosted domain: an Alias with a target outside the server comes with Forwarding and SRS, which this version does not have"
+    )]
+    ExternalTarget {
+        /// The target.
+        address: Address,
+    },
+    /// The address to lead mail to is the one of an Alias.
+    #[error("{address} is an Alias, and mail is led to accounts only")]
+    NotAnAccount {
+        /// It.
+        address: Address,
+    },
+    /// The Alias would have no target.
+    #[error("an Alias has at least one target")]
+    NoTarget,
+    /// The Alias would have more targets than it can.
+    #[error("an Alias has at most {ALIAS_TARGETS_MAX} targets")]
+    TooManyTargets,
+    /// The Alias would have one target twice.
+    #[error("{target} is named twice: an Alias has each of its targets once")]
+    TargetNamedTwice {
+        /// The target.
+        target: Address,
+    },
+    /// The Alias has the target already.
+    #[error("{target} is a target of the Alias {address} already")]
+    AlreadyTarget {
+        /// The Alias.
+        address: Address,
+        /// The target.
+        target: Address,
+    },
+    /// The Alias has no such target.
+    #[error("{target} is not a target of the Alias {address}")]
+    NotTarget {
+        /// The Alias.
+        address: Address,
+        /// The target.
+        target: Address,
+    },
+    /// The Alias would be left without a target.
+    #[error(
+        "{target} is the only target of the Alias {address}: delete the Alias with `tabellarius admin alias delete`"
+    )]
+    LastTarget {
+        /// The Alias.
+        address: Address,
+        /// The target.
+        target: Address,
+    },
 }
 
 /// Why an op of the directory failed.
@@ -286,6 +381,7 @@ pub(crate) enum Change {
         domain: DomainName,
         mode: MtaStsMode,
     },
+    Alias(aliases::Asked),
 }
 
 /// What a change is checked against beside the tables.
@@ -324,6 +420,7 @@ enum Prepared {
     RemoveHostName(RemoveHostName),
     Account(accounts::Logged),
     SetMtaStsMode(SetMtaStsMode),
+    Alias(aliases::Logged),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,7 +430,7 @@ struct CreateDomain {
 }
 
 /// Removes a domain, its client host names, the choice of its postmaster
-/// account and the mode of its MTA-STS policy.
+/// account, the mode of its MTA-STS policy and its Catch-all.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RemoveDomain {
     id: DomainId,
@@ -451,6 +548,7 @@ fn remove_domain(
 ) -> Result<RemoveDomain, DirectoryError> {
     let id = hosted_or_refused(prepare, &name)?;
     let mut uses = accounts::uses(prepare, id)?;
+    uses.add(aliases::uses(prepare, id)?);
     for hook in &rules.usage {
         uses.add(hook(prepare, id, &name)?);
     }
@@ -655,6 +753,54 @@ impl OpFamily for DirectoryFamily {
             storage: StorageEffect::Grows,
             derived: &[],
         },
+        Variant {
+            number: 20,
+            name: "CreateAlias",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 21,
+            name: "AddAliasTarget",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 22,
+            name: "RemoveAliasTarget",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
+        Variant {
+            number: 23,
+            name: "DeleteAlias",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
+        Variant {
+            number: 24,
+            name: "SetCatchAll",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 25,
+            name: "ClearCatchAll",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -690,9 +836,12 @@ impl OpFamily for DirectoryFamily {
                      ) STRICT;",
             keyed_hash: None,
         },
+        aliases::ALIASES_TABLE,
+        aliases::TARGETS_TABLE,
+        aliases::CATCH_ALLS_TABLE,
     ];
     // The names a server serves, which the DNS publishes, are not about a
-    // person; the accounts are.
+    // person; the accounts and the Aliases are.
     const LIFECYCLE: &'static [TableLifecycle] = &[
         TableLifecycle {
             table: DOMAINS,
@@ -719,6 +868,9 @@ impl OpFamily for DirectoryFamily {
             lifecycle: Lifecycle::NO_PERSONAL_DATA,
             residue: None,
         },
+        aliases::ALIASES_LIFECYCLE,
+        aliases::TARGETS_LIFECYCLE,
+        aliases::CATCH_ALLS_LIFECYCLE,
     ];
 
     type Op = DirectoryOp;
@@ -733,6 +885,7 @@ impl OpFamily for DirectoryFamily {
                 Change::RemoveHostName { .. } => 4,
                 Change::Account(asked) => asked.variant(),
                 Change::SetMtaStsMode { .. } => 15,
+                Change::Alias(asked) => asked.variant(),
             },
             Stage::Prepared(prepared) => match prepared {
                 Prepared::CreateDomain(_) => 1,
@@ -741,6 +894,7 @@ impl OpFamily for DirectoryFamily {
                 Prepared::RemoveHostName(_) => 4,
                 Prepared::Account(logged) => logged.variant(),
                 Prepared::SetMtaStsMode(_) => 15,
+                Prepared::Alias(logged) => logged.variant(),
             },
         }
     }
@@ -755,6 +909,7 @@ impl OpFamily for DirectoryFamily {
                 Prepared::RemoveHostName(payload) => encode_payload(payload),
                 Prepared::Account(logged) => logged.encode(),
                 Prepared::SetMtaStsMode(payload) => encode_payload(payload),
+                Prepared::Alias(logged) => logged.encode(),
             },
         }
     }
@@ -766,6 +921,7 @@ impl OpFamily for DirectoryFamily {
             (3, 1) => decode_payload(payload).map(Prepared::AddHostName),
             (4, 1) => decode_payload(payload).map(Prepared::RemoveHostName),
             (15, 1) => decode_payload(payload).map(Prepared::SetMtaStsMode),
+            (20.., _) => aliases::Logged::decode(variant, version, payload).map(Prepared::Alias),
             _ => accounts::Logged::decode(variant, version, payload).map(Prepared::Account),
         };
         prepared.map(|prepared| DirectoryOp(Stage::Prepared(prepared)))
@@ -793,6 +949,7 @@ impl OpFamily for DirectoryFamily {
                 domain: hosted_or_refused(prepare, &domain)?,
                 mode: mode.name().to_owned(),
             }),
+            Change::Alias(asked) => Prepared::Alias(aliases::prepare(asked, prepare)?),
         };
         Ok(DirectoryOp(Stage::Prepared(prepared)))
     }
@@ -818,6 +975,7 @@ impl OpFamily for DirectoryFamily {
                     "DELETE FROM domain_mta_sts WHERE domain = ?1",
                     [number(*id)],
                 )?;
+                aliases::forget_catch_all(tx, *id)?;
                 tx.execute("DELETE FROM domains WHERE id = ?1", [number(*id)])?;
             }
             Prepared::AddHostName(AddHostName { domain, name }) => {
@@ -837,6 +995,7 @@ impl OpFamily for DirectoryFamily {
                     (number(*domain), mode),
                 )?;
             }
+            Prepared::Alias(logged) => logged.apply(tx)?,
         }
         Ok(())
     }
@@ -867,6 +1026,7 @@ impl OpFamily for DirectoryFamily {
                 .into_iter()
                 .map(Prepared::Account),
         )
+        .chain(aliases::Logged::samples().into_iter().map(Prepared::Alias))
         .map(|prepared| DirectoryOp(Stage::Prepared(prepared)))
         .collect()
     }
