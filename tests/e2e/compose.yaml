@@ -27,7 +27,7 @@ services:
   # `insecure.test` is delegated without a DS, `bogus.test` is signed but
   # its parent publishes a DS that matches no key.
   knot:
-    image: cznic/knot:3.5@sha256:e0a345a681c71aef0b680db4139ad56882ef21303ce7df0f1cac12d157301cfe
+    image: cznic/knot:3.6@sha256:6cba878086fbf555ab19cfd3eed4991caf2521373c23fee495e33550e7ffb775
     entrypoint: ["/bin/sh", "/dns/start.sh"]
     init: true
     volumes:
