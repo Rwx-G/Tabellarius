@@ -14,7 +14,7 @@ disallowed-methods = [
     { path = "std::time::Instant::now", reason = "read time through the injected types::Clock (Time convention)" },
     { path = "std::time::SystemTime::elapsed", reason = "reads the system clock; read time through the injected types::Clock (Time convention)" },
     { path = "std::time::Instant::elapsed", reason = "reads the monotonic clock; read time through the injected types::Clock (Time convention)" },
-    { path = "tokio::time::Instant::now", reason = "read time through the injected types::Clock (Time convention)", allow-invalid = true },
+    { path = "tokio::time::Instant::now", reason = "read time through the injected types::Clock (Time convention)" },
 
     { path = "rustls::ServerConfig::builder", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
     { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
@@ -25,6 +25,8 @@ disallowed-methods = [
     { path = "rustls::ClientConfig::builder_with_provider", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
     { path = "rustls::ClientConfig::builder_with_details", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
 
+    { path = "hyper::client::conn::http1::handshake", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
+    { path = "hyper::client::conn::http1::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
     { path = "hyper_util::client::legacy::Client::builder", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
     { path = "hyper_util::client::legacy::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
 
@@ -32,5 +34,5 @@ disallowed-methods = [
     { path = "hickory_resolver::Resolver::builder_tokio", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
     { path = "hickory_resolver::Resolver::builder_with_config", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
     { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "resolves names outside the dns crate, which owns the only resolver (AD-29)" },
-    { path = "tokio::net::lookup_host", reason = "resolves names outside the dns crate, which owns the only resolver (AD-29)", allow-invalid = true },
+    { path = "tokio::net::lookup_host", reason = "resolves names outside the dns crate, which owns the only resolver (AD-29)" },
 ]

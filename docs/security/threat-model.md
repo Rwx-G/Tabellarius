@@ -1,8 +1,8 @@
-# Threat model: data at rest
+# Threat model
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`). Each protocol epic will add its own sections: SMTP, IMAP, JMAP, the web interfaces and administration. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs and its local administration socket. Each protocol epic will add its own sections: SMTP, IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; "Administration socket" and "Logs" are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -12,7 +12,7 @@ This document covers what exists today: the encrypted store of epic 1 (crates `c
 
 ## Key hierarchy
 
-- **Master key.** It has generations and is read only from the systemd credential `tabellarius-master-key`. It is never written to the data directory, the logs or the backups.
+- **Master key.** It has generations and is read only from a systemd credential, `tabellarius-master-key` unless the bootstrap file names another. It is never written to the data directory, the logs or the backups.
 - **Data keys.** Server and account DEKs exist on disk only wrapped under the Master key: the server DEK in `server.keys`, account DEKs in the keyring of `global.db`.
 - **Working keys.** Page keys, blob keys, lookup keys and others are derived from a DEK by label. They are opaque handles that are never printed or copied and are erased when dropped. The `crypto` crate docs, section "What zeroization covers", state the limits of that erasure: compiler copies in registers and on the stack are not covered.
 
@@ -65,6 +65,29 @@ The Recovery bundle and Master key rotation (epic 7) bound the damage of a lost 
 
   Within one account, equal blob ids mean equal plaintexts, because ids are keyed and deterministic so that a blob is stored once. Ids of different accounts are unrelated. The `vfs` and `crypto` crate docs list these precisely, including the WAL checksum mask property.
 - **Keys in memory.** A process memory dump, swap without encryption, or a core dump can expose key material. Hardening against that (no core dumps, locked memory, a sandboxed service unit) comes with the systemd unit and packaging stories.
+
+## Administration socket
+
+`tabellarius serve` answers the administration API on a Unix socket, `admin.sock` in its runtime directory, and nowhere else. The attacker is another local user of the host.
+
+- **Who gets in.** Root and the user the server runs as. The socket file is readable and writable by its owner only. Independently of that mode, the server reads the user on the other end from the socket credentials the kernel fills in, and closes the connection of anyone else before it reads a byte. Such a connection is counted and logged.
+- **What a caller is.** A connection that passes acts as the local operator. There is no password on this socket: whoever is root or the service user already controls the process and its data.
+- **Bounds.** Connections, header and body sizes, idle time and request time are capped (`crates/types/src/limits.rs`), so one local caller cannot exhaust the server.
+- **The server never runs as root.** It refuses to start as uid 0, before it touches the data directory.
+- **The bootstrap file** is written by the administrator and trusted. A refusal names the file and the key, never the value.
+
+Not protected: root, or anyone who can run code as the service user.
+
+## Logs
+
+The attacker is someone who reads the journal, or a copy of it, without access to the store.
+
+- **Pseudonyms.** Peers, accounts and addresses appear as an HMAC under a key derived from the server data key for each day. The lines of one day can be linked to each other; without the server data key they cannot be linked to a person or to another day. A rotation of that key followed by a restart starts new pseudonyms within the day.
+- **A second barrier.** Each line passes through a filter, at every level, that replaces an address or an account id that reached it inside another text. It recognizes forms: an address without `@`, a name on its own or a bare IP address would pass, so what is logged is still chosen where it is written. The text around an address can change what the filter takes for it, so a pseudonym the filter makes is not promised to be the same on two lines.
+- **Panics.** The place of a panic is logged, never its message: the same filter cuts a line after the word that reports one.
+- **Retention** is the journal's: the package will set it (story 2.14). Until then the host's journal settings apply.
+
+Not protected: a day's pseudonym can be recomputed for a guessed name by whoever holds the server data key.
 
 ## Where the details live
 

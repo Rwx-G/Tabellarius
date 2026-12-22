@@ -5,21 +5,64 @@
 //! fixtures beside that list.
 //!
 //! The lifecycle registry (AD-17) and the intent registry (AD-27) are
-//! assembled next to it, and `main` checks all three at every start. The
-//! intent registry has one handler per intent kind, and every kind of
+//! assembled next to it ([`Registries`]), and all three are checked at every
+//! start. The intent registry has one handler per intent kind, and every kind of
 //! `IntentKind::REGISTERED` must have one: an owning crate adds its
 //! handler here in the change that registers its kind. This build has no
 //! intent kind yet. The lifecycle registry covers the store's own tables
 //! and file kinds, each family's table registrations (a family table
-//! without one refuses the start), and the log streams of this binary.
-//! This build registers no log stream yet: the logging story registers its
-//! streams here. The PR-tier test below also opens fresh stores of every
-//! kind and fails naming any table nobody registered.
+//! without one refuses the start), and the log streams of this binary, which
+//! join [`LOG_STREAMS`]. The PR-tier test below also opens fresh stores of
+//! every kind and fails naming any table nobody registered.
 
 use tabellarius_store::{
     IntentRegistry, IntentRegistryBuilder, IntentRegistryError, KeyringFamily, LifecycleError,
-    LifecycleRegistry, Registry, RegistryBuilder, RegistryError, SequenceFamily,
+    LifecycleRegistry, LogStream, Registry, RegistryBuilder, RegistryError, SequenceFamily,
 };
+
+use crate::logging;
+
+/// Every log stream of this binary.
+const LOG_STREAMS: &[LogStream] = &[logging::SERVICE_LOG];
+
+/// Why the process does not start.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InvalidRegistry {
+    #[error("the op registry is invalid: {0}")]
+    Op(#[from] RegistryError),
+    #[error("the lifecycle registry is invalid: {0}")]
+    Lifecycle(#[from] LifecycleError),
+    #[error("the intent registry is invalid: {0}")]
+    Intent(#[from] IntentRegistryError),
+}
+
+/// The registries a store opens with, all valid.
+pub(crate) struct Registries {
+    pub(crate) ops: Registry,
+    pub(crate) intents: IntentRegistry,
+}
+
+impl Registries {
+    /// The registries of this build.
+    pub(crate) fn assemble() -> Result<Self, InvalidRegistry> {
+        Self::checked(assemble(), lifecycle, intents())
+    }
+
+    /// `ops` and `intents`, with the lifecycle registry `lifecycle` makes
+    /// for `ops`, each refused when it is invalid.
+    pub(crate) fn checked(
+        ops: Result<Registry, RegistryError>,
+        lifecycle: impl FnOnce(&Registry) -> Result<LifecycleRegistry, LifecycleError>,
+        intents: Result<IntentRegistry, IntentRegistryError>,
+    ) -> Result<Self, InvalidRegistry> {
+        let ops = ops?;
+        lifecycle(&ops)?;
+        Ok(Self {
+            ops,
+            intents: intents?,
+        })
+    }
+}
 
 /// Adds every op family of this build to `builder`.
 fn families(builder: RegistryBuilder) -> RegistryBuilder {
@@ -46,9 +89,14 @@ pub(crate) fn intents() -> Result<IntentRegistry, IntentRegistryError> {
 }
 
 /// The lifecycle of every table, file kind and log stream of this build,
-/// for the op registry `registry`; no log stream is registered yet.
+/// for the op registry `registry`.
 pub(crate) fn lifecycle(registry: &Registry) -> Result<LifecycleRegistry, LifecycleError> {
-    LifecycleRegistry::builder(registry).build()
+    LOG_STREAMS
+        .iter()
+        .fold(LifecycleRegistry::builder(registry), |builder, stream| {
+            builder.log_stream(*stream)
+        })
+        .build()
 }
 
 #[cfg(test)]

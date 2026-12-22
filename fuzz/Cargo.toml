@@ -34,6 +34,8 @@ libfuzzer-sys = "=0.4.13"
 # `vfs_pages` turns off the defensive flag to write `sqlite_dbpage`, as the
 # VFS sweep does; the policy tests hold it to the root lock's version.
 rusqlite = { version = "=0.43.0", default-features = false }
+# The parser of the bootstrap file.
+tabellarius = { path = "../crates/tabellarius" }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
 tabellarius-types = { path = "../crates/types" }
@@ -115,6 +117,13 @@ bench = false
 [[bin]]
 name = "vfs_pages"
 path = "fuzz_targets/vfs_pages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bootstrap"
+path = "fuzz_targets/bootstrap.rs"
 test = false
 doc = false
 bench = false

@@ -1,13 +1,5 @@
 //! How a store failure maps to the process exit status.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "`serve` opens the stores and exits through this (story 2.14)"
-    )
-)]
-
 use tabellarius_store::StoreError;
 
 /// The status for a store whose `oplog` holds an op this build does not
@@ -16,6 +8,10 @@ use tabellarius_store::StoreError;
 /// `RestartPreventExitStatus=` (story 2.14) instead of restarting into the
 /// same refusal.
 pub(crate) const UNKNOWN_OP: u8 = 65;
+
+/// The status of a command that did what it was asked, and of a server that
+/// was told to stop.
+pub(crate) const SUCCESS: u8 = 0;
 
 /// The status for every failure a restart may cure.
 pub(crate) const FAILURE: u8 = 1;

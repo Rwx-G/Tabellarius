@@ -31,7 +31,11 @@ fn keyring(directory: &std::path::Path) -> Keyring {
     let credentials = directory.join("credentials");
     std::fs::create_dir_all(&credentials).expect("credentials directory");
     std::fs::write(credentials.join("tabellarius-master-key"), kek_line()).expect("credential");
-    let master_keys = MasterKeys::load(Some(&credentials)).expect("load the test KEK");
+    let master_keys = MasterKeys::load(
+        Some(&credentials),
+        &tabellarius_crypto::CredentialName::default(),
+    )
+    .expect("load the test KEK");
     let generation = KeyGeneration::new(1).expect("generation");
     let wrapped = master_keys
         .create_key(KeyKind::AccountDek, generation, b"unit")

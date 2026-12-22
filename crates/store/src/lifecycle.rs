@@ -6,7 +6,7 @@
 //! [`Registry`]: the store's own bookkeeping tables and the file kinds of
 //! the data directory (registered here), each family's
 //! [`OpFamily::LIFECYCLE`](crate::OpFamily::LIFECYCLE), and the log
-//! streams it adds (it adds none yet: the logging story registers them).
+//! streams it adds.
 //! Building it refuses ([`LifecycleError`]):
 //!
 //! - a duplicate entry;

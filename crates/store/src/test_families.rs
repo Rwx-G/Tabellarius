@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tabellarius_crypto::{CREDENTIAL_NAME, CredentialError, KeyGeneration, MasterKeys};
+use tabellarius_crypto::{
+    CREDENTIAL_NAME, CredentialError, CredentialName, KeyGeneration, MasterKeys,
+};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId};
@@ -1247,7 +1249,35 @@ pub enum FreshStoreCheckFailed {
 }
 
 /// A test KEK, in credential form.
-const TEST_KEK_HEX: &str = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
+pub const TEST_KEK_HEX: &str = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
+
+fn scratch_error(path: &Path) -> impl FnOnce(std::io::Error) -> FreshStoreCheckFailed {
+    let path = path.to_path_buf();
+    move |source| FreshStoreCheckFailed::Scratch { path, source }
+}
+
+/// Writes the credential holding [`TEST_KEK_HEX`] into `directory`, created
+/// when missing, and loads it.
+pub fn test_master_keys(directory: &Path) -> Result<Arc<MasterKeys>, FreshStoreCheckFailed> {
+    std::fs::create_dir_all(directory).map_err(scratch_error(directory))?;
+    let credential = directory.join(CREDENTIAL_NAME);
+    std::fs::write(&credential, format!("1 {TEST_KEK_HEX}\n"))
+        .map_err(scratch_error(&credential))?;
+    Ok(Arc::new(MasterKeys::load(
+        Some(directory),
+        &CredentialName::default(),
+    )?))
+}
+
+/// Records the keys of the new account `account` in `store`, whose registry
+/// must hold [`KeyringFamily`], and opens its database.
+pub async fn create_test_account(store: &Store, account: AccountId) -> Result<(), StoreError> {
+    let mut batch = check_batch();
+    batch.push::<KeyringFamily>(store.new_account_keys(account)?);
+    store.submit(DatabaseName::Global, batch).await?;
+    store.blob_id_key(account).await?;
+    Ok(())
+}
 
 /// Opens a fresh store in `scratch` (an empty directory of the caller's,
 /// absolute) with `registry`, which must hold [`KeyringFamily`] so an
@@ -1260,18 +1290,9 @@ pub fn fresh_store_lifecycle_gaps(
     lifecycle: &LifecycleRegistry,
     scratch: &Path,
 ) -> Result<Vec<LifecycleGap>, FreshStoreCheckFailed> {
-    let scratch_error = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| FreshStoreCheckFailed::Scratch { path, source }
-    };
-    let credentials = scratch.join("credentials");
-    std::fs::create_dir_all(&credentials).map_err(scratch_error(&credentials))?;
-    let credential = credentials.join(CREDENTIAL_NAME);
-    std::fs::write(&credential, format!("1 {TEST_KEK_HEX}\n"))
-        .map_err(scratch_error(&credential))?;
+    let master_keys = test_master_keys(&scratch.join("credentials"))?;
     let data = scratch.join("data");
     std::fs::create_dir_all(&data).map_err(scratch_error(&data))?;
-    let master_keys = Arc::new(MasterKeys::load(Some(&credentials))?);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(scratch_error(scratch))?;
@@ -1279,11 +1300,7 @@ pub fn fresh_store_lifecycle_gaps(
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let store = Store::open(&data, master_keys, registry, clock).await?;
         let gaps = async {
-            let account = AccountId::from_allocated(NonZeroU64::MIN);
-            let mut batch = check_batch();
-            batch.push::<KeyringFamily>(store.new_account_keys(account)?);
-            store.submit(DatabaseName::Global, batch).await?;
-            store.blob_id_key(account).await?;
+            create_test_account(&store, AccountId::from_allocated(NonZeroU64::MIN)).await?;
             store.lifecycle_gaps(lifecycle).await
         }
         .await;

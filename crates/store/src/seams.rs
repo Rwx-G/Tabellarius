@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::database::lock;
-use crate::{Store, StoreError};
+use crate::{DatabaseName, Store, StoreError, writer};
 
 /// Where a job of the store can be held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -33,6 +33,9 @@ pub enum PausePoint {
     /// A DEK retirement of a database whose checkpoint is done, its write
     /// connection released, before it counts the pages of the file.
     RetirementCounting,
+    /// A submission a writer took from its queue, before it begins the
+    /// transaction.
+    WriterCommit,
 }
 
 /// Where an armed point stands.
@@ -138,6 +141,15 @@ impl Store {
         self.state()?.seams.release(&point);
         Ok(())
     }
+
+    /// Stops the writer of the open database `name` for good with `reason`,
+    /// as a rollback that fails does. For the tests only.
+    pub fn stop_writer(&self, name: DatabaseName, reason: &str) -> Result<(), StoreError> {
+        let state = self.state()?;
+        let database = state.open_database_counted(name, false)?;
+        writer::writer_died(state, &database, reason.to_owned());
+        Ok(())
+    }
 }
 
 /// The armed pauses of [`Store::open`] between its two inspections of the
@@ -155,16 +167,14 @@ pub(crate) fn pause_between_inspections(data_directory: &Path) {
 /// A pause armed for the next open of a data directory: dropped, it
 /// releases the open stopped there or disarms the pause, so a test that
 /// fails before its release leaks no pause into another.
-#[cfg(test)]
-pub(crate) struct OpenPause {
+pub struct OpenPause {
     data_directory: PathBuf,
 }
 
-#[cfg(test)]
 impl OpenPause {
     /// Arms a pause of the next [`Store::open`] of `data_directory`, once
     /// it holds the lock and before it inspects the directory again.
-    pub(crate) fn arm(data_directory: &Path) -> Self {
+    pub fn arm(data_directory: &Path) -> Self {
         OPENING.arm(data_directory.to_path_buf());
         Self {
             data_directory: data_directory.to_path_buf(),
@@ -173,17 +183,17 @@ impl OpenPause {
 
     /// Waits, blocking the calling thread, until the open stopped at the
     /// pause or `timeout` passed; returns whether it stopped.
-    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+    pub fn wait(&self, timeout: Duration) -> bool {
         OPENING.wait_paused(&self.data_directory, timeout)
     }
 
     /// Whether a pause is armed or reached for `data_directory`.
+    #[cfg(test)]
     pub(crate) fn armed(data_directory: &Path) -> bool {
         OPENING.armed(&data_directory.to_path_buf())
     }
 }
 
-#[cfg(test)]
 impl Drop for OpenPause {
     fn drop(&mut self) {
         OPENING.release(&self.data_directory);

@@ -194,7 +194,61 @@ pub const GLIBC_MALLOC_ARENAS: u64 = 2;
 /// accounts was filled; the slack line scales with the arena cap.
 pub const ALLOCATOR_SLACK_BYTES_PER_ARENA: u64 = 12 * MIB;
 
+/// The bootstrap file read at the start (AD-23): a handful of keys and one
+/// table per listener, so a larger file is not one.
+pub const BOOTSTRAP_FILE_MAX_BYTES: u64 = 64 * KIB;
+
+/// Connections the admin socket serves at once; the next one waits in the
+/// kernel's queue. Its callers are local commands, one request each.
+pub const ADMIN_CONNECTIONS_MAX: usize = 8;
+
+/// The request line and headers of one admin request, and the size of each
+/// of its connection's two buffers (AD-15).
+pub const ADMIN_HEADER_MAX_BYTES: usize = 16 * KIB as usize;
+
+/// The header fields of one admin request (AD-15).
+pub const ADMIN_HEADERS_MAX: usize = 32;
+
+/// The body of one admin request (AD-15): JSON a command writes, never a
+/// message.
+pub const ADMIN_BODY_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// How long an admin connection may take to send the headers of its next
+/// request, and how long it may leave a response unread (AD-15).
+pub const ADMIN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long one admin request may take, its body and its handler (AD-15).
+pub const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the server drains when it is told to stop, the store's close
+/// included (AD-30, FR-87): with the [`STARTUP_DEADLINE`] it bounds the
+/// interruption of a restart. A constant until the settings registry
+/// (story 2.2) takes it over.
+pub const DRAIN_DEADLINE: Duration = Duration::from_millis(1500);
+
+/// The part of [`DRAIN_DEADLINE`] kept for the store's close: connections
+/// still open when only this much is left are cut, unacknowledged.
+pub const DRAIN_STORE_RESERVE: Duration = Duration::from_millis(500);
+
+/// The part of [`DRAIN_DEADLINE`] kept for the process to exit once the
+/// drain was cut.
+pub const DRAIN_EXIT_RESERVE: Duration = Duration::from_millis(100);
+
+/// NFR-7: from the start of the process to the first connection accepted,
+/// on the reference load.
+pub const STARTUP_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How often the server runs the store's maintenance call. It commits the
+/// journal rows a quiet database still buffers, so it is seconds, and it
+/// bounds how late a page key past [`PAGE_KEY_ROTATION_SEALS`] rotates. An
+/// initial value, not measured.
+pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
+
 const DAY_SECONDS: u64 = 24 * 60 * 60;
+
+/// How long the service log keeps a line: the journal deletes it, under the
+/// retention the package gives the service's namespace (story 2.14).
+pub const SERVICE_LOG_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
 
 /// NFR-23 default: Delivery history entries.
 pub const DELIVERY_HISTORY_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
@@ -478,6 +532,9 @@ pub const TLS_SESSION_BYTES: u64 = TLS_SESSION_IDLE_BYTES
 pub const CHANNELS_BYTES_PER_ACCOUNT: u64 = WRITER_TASK_BYTES
     + (STORE_SUBMISSION_CHANNEL_DEPTH + ACCOUNT_EVENT_CHANNEL_DEPTH) * CHANNEL_SLOT_BYTES;
 
+/// One admin connection at full capacity: both buffers and a request body.
+pub const ADMIN_CONNECTION_BYTES: u64 = (2 * ADMIN_HEADER_MAX_BYTES + ADMIN_BODY_MAX_BYTES) as u64;
+
 /// The per-component memory budget of the NFR-1 reference load, each line
 /// derived from the constants above.
 pub const MEMORY_BUDGET: &[BudgetLine] = &[
@@ -488,6 +545,10 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     line(
         "runtime thread stacks",
         RUNTIME_THREADS_MAX * THREAD_STACK_TOUCHED_BYTES,
+    ),
+    line(
+        "admin socket connections",
+        ADMIN_CONNECTIONS_MAX as u64 * ADMIN_CONNECTION_BYTES,
     ),
     line("TLS sessions", REFERENCE_SESSIONS * TLS_SESSION_BYTES),
     line(
@@ -552,6 +613,12 @@ pub const fn memory_budget_total() -> u64 {
     }
     total
 }
+
+const _: () = assert!(
+    DRAIN_STORE_RESERVE.as_millis() < DRAIN_DEADLINE.as_millis()
+        && DRAIN_EXIT_RESERVE.as_millis() < DRAIN_STORE_RESERVE.as_millis(),
+    "the drain leaves no time for the connections or for the store"
+);
 
 const _: () = assert!(
     memory_budget_total() <= IDLE_ANON_MEMORY_CEILING_BYTES,

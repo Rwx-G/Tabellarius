@@ -1517,6 +1517,7 @@ So that every message the server accepts survives and later appears in my mail c
 **When** it runs on 2 cores
 **Then** the pipeline as it exists sustains 10 messages per second without backlog growth, and the same benchmark is re-run as later epics add their steps (NFR-4)
 **And** a delivery whose account blob write found the blob stored already, then failed with `StoreError::BlobRefused` (`BlobRefusal::Missing`) because collection deleted that blob before the op committed, writes the blob again and submits the op again (from story 1.15)
+**And** the data set of the nightly startup gate, whose 50 accounts story 2.1 leaves empty, holds messages written through `deliver` at the per-account count of the reference load, and the gate still passes (NFR-7) `[ASSUMPTION: 10,000 messages in most accounts and 50,000 in one, built once per run]`
 
 ### Story 2.10: Accept mail on port 25 and acknowledge it only once stored
 

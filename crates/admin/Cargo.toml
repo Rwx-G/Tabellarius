@@ -1,0 +1,25 @@
+[package]
+name = "tabellarius-admin"
+description = "Administration API of Tabellarius: the handlers of /api/v1/admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+tabellarius-http.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+# The test KEK.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower.workspace = true

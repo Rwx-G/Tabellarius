@@ -179,10 +179,10 @@
 //! # Example
 //!
 //! ```no_run
-//! use tabellarius_crypto::{KeyGeneration, KeyKind, Keyring, MasterKeys, WrappedKey};
+//! use tabellarius_crypto::{CredentialName, KeyGeneration, KeyKind, Keyring, MasterKeys, WrappedKey};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let master_keys = MasterKeys::load_from_environment()?;
+//! let master_keys = MasterKeys::load_from_environment(&CredentialName::default())?;
 //! let dek_context = b"account 42 DEK";
 //! let wrapped = master_keys.create_key(KeyKind::AccountDek, KeyGeneration::new(1)?, dek_context)?;
 //! let stored: Vec<u8> = wrapped.to_bytes().to_vec();
@@ -224,11 +224,15 @@ pub use blob::{
 };
 pub use blob_id::{BLOB_ID_LEN, BlobId};
 pub use error::{
-    BlobError, BlobIdError, CredentialError, CryptoError, IntegrityError, MalformedLine,
+    BlobError, BlobIdError, CredentialError, CryptoError, IntegrityError, InvalidCredentialName,
+    MalformedLine,
 };
 pub use handle::{IncrementalMac, MAC_TAG_LEN, MacKey, NONCE_LEN, SealAlgorithm, SealKey, TAG_LEN};
 pub use keyring::Keyring;
-pub use master_key::{CREDENTIAL_NAME, KekGeneration, MAX_CREDENTIAL_LEN, MasterKeys};
+pub use master_key::{
+    CREDENTIAL_NAME, CredentialName, KekGeneration, MAX_CREDENTIAL_LEN, MAX_CREDENTIAL_NAME_LEN,
+    MasterKeys,
+};
 pub use page_key::{NONCE_POOL_BATCH, NoncePool, PageKey, PageSeal, SealCeiling};
 pub use working::{Dek, MacLabel, SealLabel};
 pub use wrapped::{KEY_GENERATION_BYTES, KeyGeneration, KeyKind, WRAPPED_KEY_LEN, WrappedKey};

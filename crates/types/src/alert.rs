@@ -64,7 +64,8 @@ impl AlertSink for NoAlerts {
     fn raise(&self, _alert: Alert) {}
 }
 
-/// A sink that keeps every alert it receives, in order, for tests.
+/// A sink that keeps every alert it receives, in order, for a caller that
+/// reads them once the call it gave the sink to returned.
 #[derive(Debug, Default)]
 pub struct RecordingAlerts {
     raised: Mutex<Vec<Alert>>,

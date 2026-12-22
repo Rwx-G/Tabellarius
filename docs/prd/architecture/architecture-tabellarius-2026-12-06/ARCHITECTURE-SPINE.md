@@ -457,7 +457,7 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | tokio | 1.54.1 |
 | tokio-util (cancellation) | 0.7.20 |
 | hyper | 1.13.0 |
-| hyper-util (client behind `fetch`) | 0.1.21 |
+| hyper-util (Tokio adapters; client behind `fetch`) | 0.1.21 |
 | axum | 0.8.9 |
 | serde | 1.0.230 (1.0.229 yanked, moved 2026-12-20) |
 | serde_json | 1.0.157 |
@@ -489,6 +489,7 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | arc-swap | 1.9.5 |
 | moka | 0.12.16 |
 | governor | 0.10.4 |
+| clap (command line, owner decision of 2026-12-22; `derive`, `default-features = false`) | 4.6.10 |
 | thiserror | 2.0.21 |
 | toml | 1.2.3 |
 | sd-notify | 0.5.0 |

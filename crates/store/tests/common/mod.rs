@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use tabellarius_crypto::{CREDENTIAL_NAME, MasterKeys};
+use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys};
 use tabellarius_store::{Registry, Store, StoreError};
 use tabellarius_types::{Clock, SystemClock};
 
@@ -83,7 +83,13 @@ impl Fixture {
     }
 
     pub fn keys(&self, generations: &[u32]) -> Arc<MasterKeys> {
-        Arc::new(MasterKeys::load(Some(&self.credentials(generations))).expect("test KEKs load"))
+        Arc::new(
+            MasterKeys::load(
+                Some(&self.credentials(generations)),
+                &CredentialName::default(),
+            )
+            .expect("test KEKs load"),
+        )
     }
 
     pub fn open_with(&self, generations: &[u32]) -> Result<Store, StoreError> {
@@ -152,7 +158,8 @@ pub fn child_setup() -> (PathBuf, Arc<MasterKeys>) {
     let data = PathBuf::from(std::env::var_os(CHILD_DATA).expect("child data directory"));
     let credentials =
         PathBuf::from(std::env::var_os(CHILD_CREDENTIALS).expect("child credentials"));
-    let keys = MasterKeys::load(Some(&credentials)).expect("child KEKs load");
+    let keys =
+        MasterKeys::load(Some(&credentials), &CredentialName::default()).expect("child KEKs load");
     (data, Arc::new(keys))
 }
 

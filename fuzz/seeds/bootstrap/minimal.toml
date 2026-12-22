@@ -1,0 +1,2 @@
+data_directory = "/var/lib/tabellarius"
+host_name = "mail.example.com"

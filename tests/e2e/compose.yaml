@@ -75,8 +75,8 @@ services:
     networks:
       - e2e
 
-  # Server under test: the release binary on the CI image. Until the
-  # binary has a serve mode it prints its version and stays up idle.
+  # Server under test: the release binary on the CI image. Until a
+  # test needs it to serve, it prints its version and stays up idle.
   sut:
     build:
       context: ../..
