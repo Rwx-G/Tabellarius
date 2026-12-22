@@ -1,0 +1,78 @@
+# Dependency update proposals, weekly and grouped per ecosystem. The
+# supply-chain policy test (crates/tabellarius/tests/supply_chain.rs)
+# checks that every lock file, Dockerfile and Compose file is covered and
+# that the cargo ignore list is the set of exact pins of Cargo.toml.
+#
+# Every ecosystem waits out a cooldown: a release younger than it is not
+# proposed, since a compromised version is usually yanked within days.
+#
+# Commit prefixes follow the commit scopes of CONTRIBUTING.md: chore(deps) for
+# crates and images, chore(ci) for the actions the workflows pin by SHA.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directories:
+      - "/"
+      - "/fuzz"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      crates:
+        patterns: ["*"]
+    # Exact pins move only with the spine Stack table and their golden
+    # fixtures (AD-24 Pins, AD-5), never by a routine update.
+    ignore:
+      - dependency-name: "imap-codec"
+      - dependency-name: "imap-types"
+      - dependency-name: "libsqlite3-sys"
+      - dependency-name: "mail-auth"
+      - dependency-name: "mail-builder"
+      - dependency-name: "mail-parser"
+      - dependency-name: "postcard"
+      - dependency-name: "rusqlite"
+
+  - package-ecosystem: docker
+    directories:
+      - "/docker"
+      - "/tests/e2e/peer-mta"
+      - "/tests/e2e/runner"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      images:
+        patterns: ["*"]
+    # The Rust image moves with rust-toolchain.toml, in one change.
+    ignore:
+      - dependency-name: "rust"
+
+  - package-ecosystem: docker-compose
+    directory: "/tests/e2e"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      images:
+        patterns: ["*"]

@@ -1,0 +1,61 @@
+# typos (crate-ci/typos), run by the PR tier of scripts/check.sh over every
+# file git does not ignore, hidden ones included (.github, .cargo,
+# .gitattributes). Each entry below silences a word typos misreads and says
+# why; a misspelling is fixed, never listed here.
+
+[files]
+ignore-hidden = false
+extend-exclude = [
+    # git's own store: hidden files are read, and its compressed objects
+    # are not text.
+    ".git/",
+    # Captured output of external tools (cargo deny, test runs, packet
+    # captures), kept as the spikes recorded it.
+    "spikes/*/results/",
+    # Story keys are slugs cut at a fixed length (`...-for-every-protoco`).
+    "docs/stories/sprint-status.yaml",
+    # Sealed bytes: blobs, keys, database pages and WAL frames.
+    "fuzz/seeds/",
+    "fuzz/fixtures/",
+]
+
+[default]
+extend-ignore-re = [
+    # The plural of an uppercase protocol word (REPORTs, NDRs, SELECTs,
+    # APPENDs), which typos splits at the case change.
+    "\\b[A-Z]{2,}s\\b",
+    # The RFC 4648 test vector "fo".
+    "b?\"fo\"",
+    # A DMARC record split across two TXT strings ("p=rej" "ect; ...").
+    "\"ect; rua=",
+    # "caf\u{e9}", a word written with a Rust escape.
+    "caf\\\\u\\{e9\\}",
+    # A context cut one byte short on purpose, so it must not open.
+    "subjec\"",
+    # A person's name in a UX mockup.
+    "Ines's",
+    # Crate names: include-flate, probly-search.
+    "include-flate",
+    "probly-search",
+    # The prefix in "mis-decrypt".
+    "\\bmis-",
+    # The `pn` (pane) class of a UX mockup's stylesheet.
+    "\\.pn\\b",
+    "class=\"pn\"",
+    # "Nd left", N days left, in a UX extract of Lorica's dashboard.
+    "\\bNd left\\b",
+]
+
+[default.extend-words]
+# The SMTP greeting command (RFC 5321).
+helo = "helo"
+# Unbound's Extended DNS Errors option.
+ede = "ede"
+# CVE Numbering Authority.
+cna = "cna"
+# The citation key of the brief addendum in the planning documents.
+ba = "ba"
+# An accepted spelling of "unparsable".
+unparseable = "unparseable"
+# Capitalis, the Roman square capitals, a lettering the UX logos study.
+capitalis = "capitalis"

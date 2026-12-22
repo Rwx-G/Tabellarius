@@ -1,0 +1,19 @@
+name: fixture
+on: push
+jobs:
+  unpinned:
+    runs-on: ubuntu-24.04
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/setup-node@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7
+      - uses: docker://alpine:3
+  pinned:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/local
+      - uses: docker://alpine:3.20@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e

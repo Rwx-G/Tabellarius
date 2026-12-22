@@ -1,0 +1,45 @@
+# Third-party code and data
+
+Author: Romain G.
+
+Every fork, every copied file and every data set compiled into the binary has a row here (AD-24 of the architecture). Crates pulled from crates.io are not listed: `deny.toml` governs their licenses and sources, and `Cargo.lock` records their versions and checksums.
+
+The supply-chain policy test (`crates/tabellarius/tests/supply_chain.rs`) checks these tables against the tree, so a row and the files it describes change in the same commit.
+
+## Forks
+
+A fork lives in `third_party/<name>` with the upstream license file and a provenance header, and is used only by the crates its `layers.toml` row lists. A `pending` row is a fork the architecture plans and nobody has vendored yet; the story that vendors it creates the directory and marks the row `vendored`.
+
+Checked: every directory under `third_party/` has a row and a license file; a `vendored` row has its directory and a `pending` row has none; the rows are the forks of `layers.toml`; the license is allowed by `deny.toml`; the version is the one AD-24 records.
+
+| Fork | Upstream | Version | License | Status |
+| --- | --- | --- | --- | --- |
+| `smtp-proto-tab` | `smtp-proto` | 0.2.5 | Apache-2.0 OR MIT | pending |
+| `calcard-tab` | `calcard` | 0.3.14 | Apache-2.0 OR MIT | pending |
+| `jmap-tools-tab` | `jmap-tools` | 0.1.8 | Apache-2.0 OR MIT | pending |
+| `mail-auth-reports-tab` | `mail-auth` (report module) | 0.13.3 | Apache-2.0 OR MIT | pending |
+
+The upstream projects moved these crates under the AGPL after the versions above; those are the last permissive releases.
+
+## Copied code
+
+A file copied from another repository starts with a provenance header: one line per column of its row (`Copied from:`, `Path:`, `Commit:`, the copyright line, `License:`), then a `Changed for Tabellarius:` line saying what differs. Only files under their author's sole copyright are copied; code carrying another copyright is rewritten. The one exception is third-party documentation under CC BY 4.0 (`CC-BY-4.0`), such as the Contributor Covenant, which is copied with its attribution and only into a Markdown file, never into code. From Lorica, code is copied, not shared, and ported to aws-lc-rs where it touches cryptography.
+
+Checked: the file exists, its header carries every value of its row, its license is allowed by `deny.toml` (or is `CC-BY-4.0` on a Markdown file), and every file whose header starts a `Copied from:` line has a row.
+
+| File | Copied from | Path | Commit | Copyright | License |
+| --- | --- | --- | --- | --- | --- |
+| `.editorconfig` | github.com/Rwx-G/Lorica | .editorconfig | 79da8e635ba2158754f5a50fcee103d7f0818bc3 | Copyright 2026 Romain G. | Apache-2.0 |
+| `.github/PULL_REQUEST_TEMPLATE.md` | github.com/Rwx-G/Lorica | .github/PULL_REQUEST_TEMPLATE.md | 79da8e635ba2158754f5a50fcee103d7f0818bc3 | Copyright 2026 Romain G. | Apache-2.0 |
+| `.github/ISSUE_TEMPLATE/bug_report.md` | github.com/Rwx-G/Lorica | .github/ISSUE_TEMPLATE/bug_report.md | 79da8e635ba2158754f5a50fcee103d7f0818bc3 | Copyright 2026 Romain G. | Apache-2.0 |
+| `.github/ISSUE_TEMPLATE/feature_request.md` | github.com/Rwx-G/Lorica | .github/ISSUE_TEMPLATE/feature_request.md | 79da8e635ba2158754f5a50fcee103d7f0818bc3 | Copyright 2026 Romain G. | Apache-2.0 |
+| `CODE_OF_CONDUCT.md` | github.com/EthicalSource/contributor_covenant | content/version/2/1/code_of_conduct.md | 8a3be1350b07f38b53bbc7073f765a48c4c53ce1 | Copyright Contributor Covenant contributors | CC-BY-4.0 |
+
+## Embedded data
+
+A data set compiled into the binary is vendored in the repository from a pinned source and verified by digest, so no build step reaches the network. Its license is on the `deny.toml` allow list, or its row records in `Statement` that the source sets no licensing terms (`License` is then `none`). It also has an SBOM entry and a `types::limits` row.
+
+Checked: the file exists, its SHA-256 is the recorded one, and its license is allowed by `deny.toml` or `none` with a statement.
+
+| Data set | File | Source | Version | SHA-256 | License | Statement |
+| --- | --- | --- | --- | --- | --- | --- |

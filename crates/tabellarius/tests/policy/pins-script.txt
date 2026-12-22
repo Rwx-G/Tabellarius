@@ -1,0 +1,13 @@
+#!/bin/sh
+# docker run comment:not-an-image is never read.
+PINNED=ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+UNPINNED=rhysd/actionlint:1.7.12
+LOCAL=tabellarius-ci:local
+CONF=/dns/knot.conf
+IMAGE=$(sh scripts/ci-image.sh)
+docker run --rm -v "$ROOT:/work" -w /work "$PINNED" --offline .github
+docker run --rm --platform linux/amd64 \
+  -e X=1 alpine:3 echo hi
+docker pull debian:bookworm-slim
+docker pull debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+docker run --rm tabellarius-ci:local true

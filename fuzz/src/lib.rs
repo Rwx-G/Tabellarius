@@ -1,0 +1,448 @@
+//! Set-up shared by the fuzz targets and by `tests/seeds.rs`.
+//!
+//! Every key comes from fixed material under `fixtures/`: the Master key
+//! credential below and keys wrapped under it once, so a sealed seed opens
+//! on every run and a crash input replays exactly. Targets that reach a
+//! parser through the file system work in a scratch directory of their
+//! own process.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use tabellarius_crypto::{CREDENTIAL_NAME, KeyKind, Keyring, MacKey, MasterKeys, WrappedKey};
+use tabellarius_types::id::QueueBlobId;
+
+/// The Master key credential of every target: two KEK generations, so a
+/// wrapped key naming the older one still has a key to open under. Test
+/// material, never a key of a real server.
+pub const CREDENTIAL: &str = "1 5e1f0e3d2c4b6a79881726354453627180a9b8c7d6e5f4031225364758697a8b\n\
+                              2 a17b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff0\n";
+
+/// The context the account DEK of `fixtures/account-dek.key` is wrapped in.
+pub const ACCOUNT_DEK_CONTEXT: &[u8] = b"fuzz account DEK";
+/// The context the blob-id key of `fixtures/blob-id.key` is wrapped in.
+pub const BLOB_ID_KEY_CONTEXT: &[u8] = b"fuzz blob-id key";
+/// The context the server DEK of `fixtures/server-dek.key` is wrapped in.
+pub const SERVER_DEK_CONTEXT: &[u8] = b"fuzz server DEK";
+/// The context the lookup key of `fixtures/lookup.key` is wrapped in.
+pub const LOOKUP_KEY_CONTEXT: &[u8] = b"fuzz lookup key";
+/// The context items are sealed in.
+pub const ITEM_CONTEXT: &[u8] = b"fuzz item";
+/// The id queue blobs are sealed under.
+pub const QUEUE_BLOB_ID: QueueBlobId = QueueBlobId::from_bytes([0x5a; 32]);
+/// The plaintext of the sealed blob seeds; the blob id `blob_open` expects
+/// is computed from it.
+pub const BLOB_PLAINTEXT: &[u8] = b"Subject: fuzz\r\n\r\nA sealed blob seed.\r\n";
+/// The database scope of the `vfs` targets.
+pub const DATABASE_SCOPE: &str = "account/fuzz";
+
+/// The wrapped key files of `fixtures/`, with the kind and context each
+/// was wrapped for.
+pub const WRAPPED_KEYS: &[(&str, KeyKind, &[u8])] = &[
+    ("account-dek.key", KeyKind::AccountDek, ACCOUNT_DEK_CONTEXT),
+    ("blob-id.key", KeyKind::BlobIdKey, BLOB_ID_KEY_CONTEXT),
+    ("server-dek.key", KeyKind::ServerDek, SERVER_DEK_CONTEXT),
+    ("lookup.key", KeyKind::ServerLookupKey, LOOKUP_KEY_CONTEXT),
+];
+
+/// The database the `vfs_wal` seeds are the WAL of.
+pub const WAL_BASE_DATABASE: &str = "wal-base.db";
+
+/// `fuzz/fixtures`.
+pub fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}
+
+/// `fuzz/seeds/<target>`.
+pub fn seeds_dir(target: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("seeds")
+        .join(target)
+}
+
+/// The bytes of `fixtures/<name>`.
+pub fn fixture(name: &str) -> Vec<u8> {
+    let path = fixtures_dir().join(name);
+    fs::read(&path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+}
+
+/// A directory of this process under the system temporary directory,
+/// emptied on first use.
+pub fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+        .join(format!("tabellarius-fuzz-{}", std::process::id()))
+        .join(name);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).expect("the scratch directory is removable");
+    }
+    fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+    dir
+}
+
+/// Writes `bytes` to `path`, replacing it.
+pub fn write_file(path: &Path, bytes: &[u8]) {
+    let mut file = fs::File::create(path)
+        .unwrap_or_else(|error| panic!("cannot create {}: {error}", path.display()));
+    file.write_all(bytes)
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+}
+
+/// The Master keys of [`CREDENTIAL`], loaded through the credential
+/// directory the service reads.
+pub fn master_keys() -> MasterKeys {
+    let dir = scratch_dir("credential");
+    write_file(&dir.join(CREDENTIAL_NAME), CREDENTIAL.as_bytes());
+    MasterKeys::load(Some(&dir)).expect("the fixed credential loads")
+}
+
+/// The keys the sealed seeds were made with.
+pub struct Keys {
+    pub master: MasterKeys,
+    pub account: Keyring,
+    pub server: Keyring,
+    pub blob_id: MacKey,
+}
+
+fn wrapped(name: &str) -> WrappedKey {
+    WrappedKey::from_bytes(&fixture(name)).expect("a fixture wrapped key decodes")
+}
+
+impl Keys {
+    /// Unwraps the keys of `fixtures/`.
+    pub fn load() -> Self {
+        let master = master_keys();
+        let mut account = Keyring::new(KeyKind::AccountDek).expect("an account keyring");
+        account
+            .insert(
+                master
+                    .unwrap_dek(&wrapped("account-dek.key"), ACCOUNT_DEK_CONTEXT)
+                    .expect("the account DEK unwraps"),
+            )
+            .expect("the account DEK joins its keyring");
+        let mut server = Keyring::new(KeyKind::ServerDek).expect("a server keyring");
+        server
+            .insert(
+                master
+                    .unwrap_dek(&wrapped("server-dek.key"), SERVER_DEK_CONTEXT)
+                    .expect("the server DEK unwraps"),
+            )
+            .expect("the server DEK joins its keyring");
+        let blob_id = master
+            .unwrap_blob_id_key(&wrapped("blob-id.key"), BLOB_ID_KEY_CONTEXT)
+            .expect("the blob-id key unwraps");
+        Self {
+            master,
+            account,
+            server,
+            blob_id,
+        }
+    }
+
+    /// The keys of this process, loaded once.
+    pub fn get() -> &'static Self {
+        static KEYS: OnceLock<Keys> = OnceLock::new();
+        KEYS.get_or_init(Self::load)
+    }
+}
+
+/// The op family an `op_payload` input is decoded by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, arbitrary::Arbitrary)]
+pub enum PayloadFamily {
+    Keyring,
+    Sequence,
+}
+
+/// One `op_payload` input: a family, the variant and version its decoder
+/// is asked for, and the payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq, arbitrary::Arbitrary)]
+pub struct PayloadInput<'a> {
+    pub family: PayloadFamily,
+    pub variant: u16,
+    pub version: u16,
+    pub payload: &'a [u8],
+}
+
+/// The little-endian `u32` that makes `arbitrary` choose the variant at
+/// `index` of an enum of `count` variants: it picks in proportion to the
+/// value, `(value * count) >> 32`, so the smallest such value is used.
+fn enum_seed(index: usize, count: usize) -> [u8; 4] {
+    let wanted = (index as u64) << 32;
+    let value = wanted.div_ceil(count as u64);
+    u32::try_from(value)
+        .expect("a variant index below the count")
+        .to_le_bytes()
+}
+
+impl PayloadInput<'_> {
+    /// The fuzz input `arbitrary` reads back as `self`: the enum variant
+    /// ([`enum_seed`]), the two little-endian `u16`, then the payload as the
+    /// rest of the input. `tests/seeds.rs` checks the inverse.
+    pub fn to_seed(&self) -> Vec<u8> {
+        let family = match self.family {
+            PayloadFamily::Keyring => 0,
+            PayloadFamily::Sequence => 1,
+        };
+        let mut seed = enum_seed(family, 2).to_vec();
+        seed.extend_from_slice(&self.variant.to_le_bytes());
+        seed.extend_from_slice(&self.version.to_le_bytes());
+        seed.extend_from_slice(self.payload);
+        seed
+    }
+}
+
+/// What a `blob_seal` input seals and opens again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, arbitrary::Arbitrary)]
+pub enum SealedKind {
+    /// A blob under the account keyring, opened under its blob id.
+    Blob,
+    /// An item under the account keyring and [`ITEM_CONTEXT`].
+    Item,
+    /// A queue blob under the server keyring and [`QUEUE_BLOB_ID`].
+    QueueBlob,
+}
+
+impl SealedKind {
+    const ALL: [Self; 3] = [Self::Blob, Self::Item, Self::QueueBlob];
+}
+
+/// The most chunks a `blob_seal` input adds to its plaintext: enough to
+/// cross a chunk boundary twice, small enough that an input stays fast.
+pub const MAX_EXTRA_CHUNKS: u8 = 2;
+
+/// One `blob_seal` input: what to seal, how many whole chunks of filler to
+/// add after the plaintext (modulo [`MAX_EXTRA_CHUNKS`] plus one), and the
+/// plaintext.
+#[derive(Debug, Clone, PartialEq, Eq, arbitrary::Arbitrary)]
+pub struct SealInput<'a> {
+    pub kind: SealedKind,
+    pub extra_chunks: u8,
+    pub plaintext: &'a [u8],
+}
+
+impl SealInput<'_> {
+    /// The plaintext sealed: the input's bytes, then the extra chunks of
+    /// filler, the input's bytes repeated (zeros when it has none).
+    pub fn sealed_plaintext(&self) -> Vec<u8> {
+        let extra =
+            usize::from(self.extra_chunks % (MAX_EXTRA_CHUNKS + 1)) * tabellarius_crypto::CHUNK_LEN;
+        let mut plaintext = self.plaintext.to_vec();
+        if self.plaintext.is_empty() {
+            plaintext.resize(extra, 0);
+        } else {
+            plaintext.extend(self.plaintext.iter().cycle().take(extra));
+        }
+        plaintext
+    }
+
+    /// The fuzz input `arbitrary` reads back as `self`: the enum variant
+    /// ([`enum_seed`]), the extra chunk count, then the plaintext as the
+    /// rest of the input. `tests/seeds.rs` checks the inverse.
+    pub fn to_seed(&self) -> Vec<u8> {
+        let kind = SealedKind::ALL
+            .iter()
+            .position(|kind| *kind == self.kind)
+            .expect("every kind is listed");
+        let mut seed = enum_seed(kind, SealedKind::ALL.len()).to_vec();
+        seed.push(self.extra_chunks);
+        seed.extend_from_slice(self.plaintext);
+        seed
+    }
+}
+
+/// One `vfs_pages` input: whether the page is left in the WAL or
+/// checkpointed into the database file, which page of the base database
+/// it replaces (modulo its page count), and the page's plaintext (cut or
+/// padded with zeros to the page size).
+#[derive(Debug, Clone, PartialEq, Eq, arbitrary::Arbitrary)]
+pub struct PageInput<'a> {
+    pub in_wal: bool,
+    pub page: u8,
+    pub bytes: &'a [u8],
+}
+
+impl PageInput<'_> {
+    /// The fuzz input `arbitrary` reads back as `self`: one byte whose
+    /// lowest bit is the flag, the page byte, then the plaintext as the
+    /// rest of the input. `tests/seeds.rs` checks the inverse.
+    pub fn to_seed(&self) -> Vec<u8> {
+        let mut seed = vec![u8::from(self.in_wal), self.page];
+        seed.extend_from_slice(self.bytes);
+        seed
+    }
+}
+
+/// Database files for the `vfs` targets.
+pub mod vfs {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rusqlite::config::DbConfig;
+    use tabellarius_vfs::{EncryptedDatabase, OpenOptions, take_page_failure};
+
+    use crate::{DATABASE_SCOPE, Keys, PageInput, scratch_dir, write_file};
+
+    /// The rows of the `notes` table of [`notes_database`].
+    pub const NOTES_ROWS: i64 = 3;
+
+    /// A database file and its optional WAL, under a name no earlier input
+    /// used (the VFS keeps a WAL's index in memory per file), removed on
+    /// drop.
+    pub struct DatabaseFiles {
+        database: PathBuf,
+        wal: PathBuf,
+    }
+
+    impl DatabaseFiles {
+        /// Writes `database`, and `wal` beside it as its WAL.
+        pub fn write(database: &[u8], wal: Option<&[u8]>) -> Self {
+            static DIR: OnceLock<PathBuf> = OnceLock::new();
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = DIR.get_or_init(|| scratch_dir("vfs"));
+            let path = dir.join(format!("{}.db", NEXT.fetch_add(1, Ordering::Relaxed)));
+            let mut wal_path = path.clone().into_os_string();
+            wal_path.push("-wal");
+            let files = Self {
+                database: path,
+                wal: PathBuf::from(wal_path),
+            };
+            write_file(&files.database, database);
+            if let Some(wal) = wal {
+                write_file(&files.wal, wal);
+            }
+            files
+        }
+
+        /// The database under the account keyring of the fixtures.
+        pub fn open(&self) -> EncryptedDatabase {
+            EncryptedDatabase::open(
+                &self.database,
+                DATABASE_SCOPE,
+                &Keys::get().account,
+                &OpenOptions::new(),
+            )
+            .expect("a database path that is not a URI opens")
+        }
+    }
+
+    impl Drop for DatabaseFiles {
+        fn drop(&mut self) {
+            for path in [&self.database, &self.wal] {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// A database of the fixture keys holding a `notes` table of
+    /// [`NOTES_ROWS`] rows, its files read while the connection that wrote
+    /// them is still open: the database file as the first checkpoint left
+    /// it and the WAL of the writes after it.
+    pub fn notes_database() -> (Vec<u8>, Vec<u8>) {
+        let dir = scratch_dir("notes-database");
+        let path = dir.join("notes.db");
+        let database = EncryptedDatabase::open(
+            &path,
+            DATABASE_SCOPE,
+            &Keys::get().account,
+            &OpenOptions::new(),
+        )
+        .expect("the database opens");
+        let connection = database.connect().expect("a connection");
+        connection
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .expect("automatic checkpoints are off");
+        connection
+            .execute_batch("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+            .expect("the notes table is created");
+        for row in 1..=NOTES_ROWS {
+            connection
+                .execute(
+                    "INSERT INTO notes(body) VALUES (?1)",
+                    [format!("note {row}")],
+                )
+                .expect("a note is written");
+        }
+        let base = fs::read(&path).expect("the database file is readable");
+        let wal = fs::read(dir.join("notes.db-wal")).expect("the WAL is readable");
+        drop(connection);
+        (base, wal)
+    }
+
+    /// The database after a full checkpoint: every page in the database
+    /// file.
+    pub fn checkpointed(base: &[u8], wal: &[u8]) -> Vec<u8> {
+        let files = DatabaseFiles::write(base, Some(wal));
+        let database = files.open();
+        let connection = database.connect().expect("a connection");
+        connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("the WAL checkpoints");
+        drop(connection);
+        fs::read(database.path()).expect("the database file is readable")
+    }
+
+    /// Writes the plaintext page of `input` over a page of `base` through
+    /// `sqlite_dbpage`, so the VFS seals it under the fixture keys, and
+    /// returns the files holding it: the database file alone after a
+    /// checkpoint, or the database file and the WAL the page was written
+    /// to. An error is SQLite refusing the write.
+    pub fn sealed_page(base: &[u8], input: &PageInput<'_>) -> rusqlite::Result<DatabaseFiles> {
+        let files = DatabaseFiles::write(base, None);
+        let database = files.open();
+        let connection = database.connect().expect("the base database connects");
+        connection.execute_batch("PRAGMA wal_autocheckpoint = 0;")?;
+        // The VFS's own sweep writes sqlite_dbpage the same way.
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)?;
+        let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let page_count: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let page_number = 1 + i64::from(input.page) % page_count;
+        let mut page = input.bytes.to_vec();
+        page.resize(usize::try_from(page_size).expect("a page size fits"), 0);
+        connection.execute(
+            "UPDATE sqlite_dbpage SET data = ?2 WHERE pgno = ?1",
+            rusqlite::params![page_number, page],
+        )?;
+        if input.in_wal {
+            let wal = fs::read(&files.wal).expect("the WAL is readable");
+            let database_file = fs::read(&files.database).expect("the database is readable");
+            drop(connection);
+            return Ok(DatabaseFiles::write(&database_file, Some(&wal)));
+        }
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        drop(connection);
+        let database_file = fs::read(&files.database).expect("the database is readable");
+        Ok(DatabaseFiles::write(&database_file, None))
+    }
+
+    /// Reads the schema and every page of `database` through a read-only
+    /// connection; any failure is a refusal the VFS reports, not a crash.
+    pub fn read_everything(database: &EncryptedDatabase) {
+        if let Ok(connection) = database.inspect() {
+            let _ = connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            if let Ok(mut statement) = connection.prepare("PRAGMA integrity_check") {
+                let _ = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map(|rows| rows.count());
+            }
+        }
+        let _ = take_page_failure();
+    }
+}
+
+/// A current-thread runtime for the store's async API.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a current-thread runtime")
+}

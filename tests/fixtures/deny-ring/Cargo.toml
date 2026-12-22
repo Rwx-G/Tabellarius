@@ -1,0 +1,14 @@
+# Not a workspace member: a crate depending on ring, so the policy test
+# can prove the deny.toml crypto ban refuses it.
+[workspace]
+
+[package]
+name = "deny-ring"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+ring = "=0.17.14"

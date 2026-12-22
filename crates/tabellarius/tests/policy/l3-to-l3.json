@@ -1,0 +1,14 @@
+{
+  "workspace_root": "/ws",
+  "workspace_members": ["tabellarius-jmap", "tabellarius-smtp"],
+  "packages": [
+    { "id": "tabellarius-jmap", "name": "tabellarius-jmap", "source": null, "manifest_path": "/ws/crates/jmap/Cargo.toml" },
+    { "id": "tabellarius-smtp", "name": "tabellarius-smtp", "source": null, "manifest_path": "/ws/crates/smtp/Cargo.toml" }
+  ],
+  "resolve": {
+    "nodes": [
+      { "id": "tabellarius-jmap", "deps": [{ "pkg": "tabellarius-smtp", "dep_kinds": [{ "kind": null }] }] },
+      { "id": "tabellarius-smtp", "deps": [] }
+    ]
+  }
+}

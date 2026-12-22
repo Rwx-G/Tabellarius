@@ -1,0 +1,19 @@
+# Every op variant this build has ever registered (AD-5): one
+# `code family number Name effect` line per variant, as Registry::id_list
+# writes them. A line is added with its variant and never removed, and its
+# code, family, number and name are never edited: a variant number is never
+# renumbered and never reused, so this list is what a later build checks its
+# registry against. The effect is whether the variant grows storage (AD-8
+# Disk reserve), `grows` or `does-not-grow`; a variant whose declared effect
+# changes has it changed here in the same change, where review sees it. The
+# binary's tests compare this list with the registry it assembles, and each
+# variant's golden envelope lives beside it at <family>/<Name>.v<version>.hex,
+# written once from the hex the failing test prints and never regenerated.
+1 keyring 1 CreateAccountKeys grows
+1 keyring 2 AddAccountDek grows
+1 keyring 3 AddShadowDek grows
+1 keyring 4 RewrapKeys grows
+1 keyring 5 RetireAccountDek grows
+2 sequence 1 RaiseGlobalSequence does-not-grow
+2 sequence 2 RaiseQueueSequence does-not-grow
+2 sequence 3 RaiseAccountSequence does-not-grow

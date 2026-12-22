@@ -1,0 +1,95 @@
+# End-to-end harness (architecture spine, Tests and Test tiers). Every
+# service sits on one internal network with no route out; run.sh starts
+# them, runs a command from the runner and always tears everything down,
+# volumes included. Later stories add their services and commands here,
+# never a second harness.
+#
+# Images pulled from a registry are pinned by tag and digest; the others
+# are built from Dockerfiles in this directory, whose bases are pinned the
+# same way. The supply-chain policy test
+# (crates/tabellarius/tests/supply_chain.rs) checks both.
+name: tabellarius-e2e
+
+networks:
+  e2e:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.253.53.0/24
+
+volumes:
+  # The DS records of the signed `test.` zone, written by knot and read by
+  # the resolver as its trust anchor.
+  anchors: {}
+
+services:
+  # Authoritative server for the `test.` zones: `secure.test` is signed,
+  # `insecure.test` is delegated without a DS, `bogus.test` is signed but
+  # its parent publishes a DS that matches no key.
+  knot:
+    image: cznic/knot:3.5@sha256:e0a345a681c71aef0b680db4139ad56882ef21303ce7df0f1cac12d157301cfe
+    entrypoint: ["/bin/sh", "/dns/start.sh"]
+    init: true
+    volumes:
+      - ./dns:/dns:ro
+      - anchors:/anchors
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.53
+    healthcheck:
+      test: ["CMD", "test", "-s", "/anchors/test.ds"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  # Validating resolver with the `test.` trust anchor.
+  resolver:
+    image: klutchell/unbound:1.26.2@sha256:8443262fa41fd22c18c6d98c25b350076fec05eb57bd1583f0f3bb7098419e47
+    volumes:
+      - ./resolver:/etc/unbound/custom.conf.d:ro
+      - anchors:/anchors:ro
+    depends_on:
+      knot:
+        condition: service_healthy
+    networks:
+      - e2e
+
+  # ACME test CA, resolving through the harness resolver.
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command: ["-config", "/pebble/pebble-config.json", "-dnsserver", "resolver:53", "-strict"]
+    environment:
+      # No random validation delay: later ACME tests poll with tight budgets.
+      PEBBLE_VA_NOSLEEP: "1"
+    volumes:
+      - ./pebble:/pebble:ro
+    depends_on:
+      - resolver
+    networks:
+      - e2e
+
+  # Peer MTA: Postfix, the other side of SMTP tests.
+  peer-mta:
+    build: ./peer-mta
+    hostname: peer
+    networks:
+      - e2e
+
+  # Server under test: the release binary on the CI image. Until the
+  # binary has a serve mode it prints its version and stays up idle.
+  sut:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    networks:
+      - e2e
+
+  # Test runner: run.sh executes its commands here, never on the host.
+  runner:
+    build: ./runner
+    profiles: ["runner"]
+    networks:
+      - e2e

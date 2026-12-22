@@ -1,0 +1,221 @@
+# Crate layer allow-list (AD-2). This file is the authoritative list; the
+# AD-2 table of the architecture spine documents it and changes in the same
+# commit as any edge. `crates/tabellarius/tests/workspace_policy.rs` checks
+# it against `cargo metadata`, the crate roots and the spine table.
+#
+# Schema
+#
+# [rules]
+#   implicit             crates every crate may depend on without listing
+#                        them; they are not rows of the spine table.
+#   no_same_layer_edges  layers whose crates may not depend on a crate of
+#                        the same layer, even when the row lists it.
+#   pure_layers          layers whose crates may not reach any package of
+#                        `impure_packages` through normal dependencies,
+#                        directly or transitively.
+#   impure_packages      registry package names that bring I/O, a runtime,
+#                        a clock or randomness.
+#
+# [crates.<name>]        one row per workspace crate. `<name>` is the
+#                        directory under `crates/`; the package is
+#                        `tabellarius-<name>`, except the binary, whose
+#                        package is `tabellarius`.
+#   layer                0 to 5. A crate never depends on a higher layer.
+#   may_depend_on        crates (never forks) this crate may depend on.
+#   may_depend_on_every_crate
+#                        true when the row may depend on every crate; forks
+#                        still follow their own `used_by`.
+#   unsafe_code          "forbid" (default) or "deny": the lint level every
+#                        crate root must set for `unsafe_code`.
+#   table_owner          true on the one crate above L2 that owns tables
+#                        (AD-3); a mark, nothing checks it against metadata.
+#
+# [forks.<name>]         one row per fork in `third_party/<name>`; `<name>`
+#                        is also its package name.
+#   layer                as for crates.
+#   used_by              the crate rows allowed to depend on this fork.
+#
+# Every kind of dependency (normal, build, dev) between workspace crates and
+# forks is an edge for the allow-list, the layer rules and the cycle check.
+
+[rules]
+implicit = ["types"]
+no_same_layer_edges = [3]
+pure_layers = [1]
+impure_packages = ["tokio", "mio", "socket2", "async-std", "smol", "rand", "getrandom", "fastrand"]
+
+# L5 binary
+
+[crates.tabellarius]
+layer = 5
+may_depend_on_every_crate = true
+
+# L4 applications
+
+[crates.admin]
+layer = 4
+may_depend_on = ["http", "delivery", "queue", "identity", "auth", "directory", "filters", "pim", "spam", "search", "content", "dnscheck", "acme", "tls", "audit", "alert", "config", "store", "mime"]
+
+[crates.webmail]
+layer = 4
+may_depend_on = ["http"]
+
+[crates.migrate]
+layer = 4
+may_depend_on = ["delivery", "directory", "auth", "identity", "filters", "pim", "spam", "audit", "alert", "store", "mime", "sieve", "dav-proto"]
+table_owner = true
+
+# L3 front-ends
+
+[crates.smtp]
+layer = 3
+may_depend_on = ["delivery", "queue", "identity", "auth", "directory", "spam", "tls", "dns", "fetch", "audit", "store", "crypto", "mime"]
+
+[crates.imap]
+layer = 3
+may_depend_on = ["store", "search", "auth", "directory", "query", "mime"]
+
+[crates.jmap]
+layer = 3
+may_depend_on = ["delivery", "queue", "identity", "directory", "store", "search", "filters", "pim", "auth", "content", "fetch", "query", "jmap-proto", "mime"]
+
+[crates.dav]
+layer = 3
+may_depend_on = ["pim", "auth", "dav-proto"]
+
+[crates.http]
+layer = 3
+may_depend_on = ["auth", "content", "identity", "directory", "tls", "acme"]
+
+# L2 services
+
+[crates.delivery]
+layer = 2
+may_depend_on = ["queue", "identity", "directory", "filters", "pim", "spam", "search", "audit", "store", "mime", "sieve"]
+
+[crates.queue]
+layer = 2
+may_depend_on = ["identity", "spam", "directory", "audit", "store", "crypto", "mime"]
+
+[crates.identity]
+layer = 2
+may_depend_on = ["auth", "directory", "audit", "store", "crypto"]
+
+[crates.auth]
+layer = 2
+may_depend_on = ["directory", "audit", "store", "crypto"]
+
+[crates.directory]
+layer = 2
+may_depend_on = ["audit", "store"]
+
+[crates.filters]
+layer = 2
+may_depend_on = ["directory", "audit", "store", "sieve"]
+
+[crates.pim]
+layer = 2
+may_depend_on = ["store", "dav-proto"]
+
+[crates.spam]
+layer = 2
+may_depend_on = ["pim", "sandbox", "dns", "fetch", "alert", "store", "mime"]
+
+[crates.search]
+layer = 2
+may_depend_on = ["store", "query", "mime"]
+
+[crates.content]
+layer = 2
+may_depend_on = ["spam", "audit", "fetch", "store", "crypto", "mime"]
+
+[crates.notify]
+layer = 2
+may_depend_on = ["delivery", "fetch", "alert", "store"]
+
+[crates.dnscheck]
+layer = 2
+may_depend_on = ["identity", "directory", "acme", "dns", "alert", "store"]
+
+[crates.acme]
+layer = 2
+may_depend_on = ["tls", "dns", "alert", "store", "crypto"]
+
+[crates.fetch]
+layer = 2
+may_depend_on = ["tls", "dns"]
+
+[crates.tls]
+layer = 2
+may_depend_on = ["dns", "crypto"]
+
+[crates.dns]
+layer = 2
+may_depend_on = ["crypto"]
+
+[crates.audit]
+layer = 2
+may_depend_on = ["alert", "store", "crypto"]
+
+[crates.alert]
+layer = 2
+may_depend_on = ["store"]
+
+[crates.config]
+layer = 2
+may_depend_on = ["audit", "store"]
+
+[crates.store]
+layer = 2
+may_depend_on = ["vfs", "crypto"]
+
+[crates.vfs]
+layer = 2
+may_depend_on = ["crypto"]
+unsafe_code = "deny"
+
+[crates.sandbox]
+layer = 2
+
+[crates.crypto]
+layer = 2
+
+# L1 pure codecs
+
+[crates.mime]
+layer = 1
+
+[crates.sieve]
+layer = 1
+
+[crates.query]
+layer = 1
+
+[crates.jmap-proto]
+layer = 1
+
+[crates.dav-proto]
+layer = 1
+
+# L0 foundations
+
+[crates.types]
+layer = 0
+
+# Forks (AD-24)
+
+[forks.smtp-proto-tab]
+layer = 1
+used_by = ["smtp"]
+
+[forks.mail-auth-reports-tab]
+layer = 1
+used_by = ["smtp"]
+
+[forks.jmap-tools-tab]
+layer = 1
+used_by = ["jmap-proto"]
+
+[forks.calcard-tab]
+layer = 1
+used_by = ["dav-proto"]

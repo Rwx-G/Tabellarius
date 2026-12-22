@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Direction 1: Lorica sibling - Tabellarius visual directions</title>
+<style>
+/*
+  Direction 1: lorica-sibling
+  Every color value used in this file, with its role.
+
+  LIGHT THEME (Lorica app.css tokens, kept as-is)
+  #f8fafc  --bg              app page background
+  #ffffff  --card            cards, tables, sidebar, modal, reading pane
+  #f1f5f9  --input           inputs, search field, secondary button, gray badge, code blocks
+  #f3f5f8  --hover           row hover and selected-but-read row (solid equivalent of rgba(0,0,0,.04))
+  #334155  --text            body text
+  #5a697e  --muted           labels, hints, table headers, inactive nav, snippets (AA 5.3:1 on --bg)
+  #0f172a  --heading         h1 to h3, KPI values, unread sender and subject
+  #2563eb  --primary         links, focus ring, active nav text and border, primary button fill, unread dot
+  #1d4ed8  --primary-hover   primary button hover
+  #eef3fd  --primary-subtle  active nav background, selected conversation, blue badge background (8 percent blue on white)
+  #1e40af  --primary-text    text on --primary-subtle
+  #e2e8f0  --border          card, table, input borders
+  #eef2f6  --row             row separators (solid equivalent of rgba(0,0,0,.06))
+  #16a34a  --green           healthy dot, left border of healthy KPI, gauge under 70 percent
+  #ecf8f1  --green-subtle    healthy badge background
+  #166534  --green-text      text on --green-subtle (AA)
+  #d97706  --orange          warning dot, left border, starred icon
+  #fcf4eb  --orange-subtle   warning badge and banner background
+  #92400e  --orange-text     text on --orange-subtle (AA)
+  #dc2626  --red             failing dot, left border, destructive fill
+  #fceeee  --red-subtle      failing badge and banner background
+  #991b1b  --red-text        text on --red-subtle (AA)
+  #b91c1c  --red-fill-hover  destructive button hover
+  #ffffff  --on-fill         text on solid fills
+
+  DARK THEME (Lorica dark block)
+  #0b1120  --bg              app page background
+  #151e2e  --card            cards
+  #0f1729  --nav             sidebar
+  #1e293b  --input / --border  inputs and borders
+  #cbd5e1  --text            body text
+  #94a3b8  --muted           labels
+  #f1f5f9  --heading         headings, KPI values
+  #3b82f6  --primary         links, active nav
+  #192842  --primary-subtle  active nav background (10 percent blue on card)
+  #93c5fd  --primary-text    text on --primary-subtle
+  #34d399  --green / --green-text   healthy
+  #183039  --green-subtle    healthy badge background
+  #fbbf24  --orange / --orange-text warning
+  #2c2e2d  --orange-subtle   warning badge background
+  #f87171  --red             failing
+  #fca5a5  --red-text        failing text
+  #2c2635  --red-subtle      failing badge background
+
+  PRESENTATION ONLY (not product tokens)
+  #e5e7eb  --canvas          page behind the browser frames
+  #d9dee6  --chrome          browser title bar
+  #b8c0cc  --chrome-dot      browser window dots
+  rgba(15,23,42,.6)          modal backdrop (#0f172a at 60 percent)
+*/
+:root{
+  --bg:#f8fafc;--card:#ffffff;--input:#f1f5f9;--nav:#ffffff;--hover:#f3f5f8;
+  --text:#334155;--muted:#5a697e;--heading:#0f172a;
+  --primary:#2563eb;--primary-hover:#1d4ed8;--primary-subtle:#eef3fd;--primary-text:#1e40af;
+  --border:#e2e8f0;--row:#eef2f6;
+  --green:#16a34a;--green-subtle:#ecf8f1;--green-text:#166534;
+  --orange:#d97706;--orange-subtle:#fcf4eb;--orange-text:#92400e;
+  --red:#dc2626;--red-subtle:#fceeee;--red-text:#991b1b;--red-fill-hover:#b91c1c;
+  --on-fill:#ffffff;
+  --canvas:#e5e7eb;--chrome:#d9dee6;--chrome-dot:#b8c0cc;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace;
+}
+.theme-dark{
+  --bg:#0b1120;--card:#151e2e;--input:#1e293b;--nav:#0f1729;--hover:#1e293b;
+  --text:#cbd5e1;--muted:#94a3b8;--heading:#f1f5f9;
+  --primary:#3b82f6;--primary-subtle:#192842;--primary-text:#93c5fd;
+  --border:#1e293b;--row:#1e293b;
+  --green:#34d399;--green-subtle:#183039;--green-text:#34d399;
+  --orange:#fbbf24;--orange-subtle:#2c2e2d;--orange-text:#fbbf24;
+  --red:#f87171;--red-subtle:#2c2635;--red-text:#fca5a5;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.5;font-variant-numeric:tabular-nums}
+.doc{max-width:1320px;margin:0 auto;padding:32px 24px 64px}
+.doc>header h1{margin:0 0 8px;font-size:24px;color:var(--heading);letter-spacing:-.01em}
+.rationale{max-width:900px;margin:0 0 28px;font-size:15px}
+.doc-h{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:36px 0 10px;font-weight:600}
+.ic{width:18px;height:18px;flex:none}
+.ic-sm{width:14px;height:14px;flex:none}
+
+/* browser frame */
+.browser{border-radius:10px;overflow:hidden;box-shadow:0 8px 24px rgba(15,23,42,.12);border:1px solid var(--chrome)}
+.chrome{background:var(--chrome);display:flex;align-items:center;gap:12px;padding:8px 12px}
+.dots{display:flex;gap:6px}.dots i{width:11px;height:11px;border-radius:50%;background:var(--chrome-dot);display:block}
+.url{flex:1;max-width:560px;background:var(--card);border-radius:6px;padding:3px 10px;font-size:12px;color:var(--muted);font-family:var(--mono)}
+
+/* admin shell */
+.app{display:flex;background:var(--bg);min-height:640px}
+.sidebar{width:230px;flex:none;background:var(--nav);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:16px 12px}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 16px}
+.brand .logo{width:28px;height:28px;border-radius:6px;background:var(--primary);color:var(--on-fill);display:grid;place-items:center}
+.brand b{font-size:18px;color:var(--heading)}
+.brand small{margin-left:auto;font-size:11px;color:var(--muted)}
+.nav-label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:600;padding:14px 10px 4px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:6px 10px;border-radius:6px;color:var(--muted);font-size:13px;border-left:3px solid transparent;text-decoration:none}
+.nav-item.active{background:var(--primary-subtle);color:var(--primary-text);border-left-color:var(--primary);font-weight:600}
+.nav-item .count{margin-left:auto;font-size:11px;background:var(--input);border-radius:999px;padding:0 7px;color:var(--text)}
+.side-foot{margin-top:auto;border-top:1px solid var(--border);padding:12px 10px 0;font-size:12px;color:var(--muted)}
+.side-foot b{color:var(--text);font-weight:600;display:block}
+.content{flex:1;padding:28px 36px;min-width:0}
+.page-header{display:flex;align-items:flex-start;gap:16px;margin-bottom:20px}
+.page-header h1{margin:0;font-size:24px;color:var(--heading);letter-spacing:-.01em;font-weight:600}
+.page-header .sub{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}
+.page-header .actions{margin-left:auto;display:flex;gap:8px}
+.btn{font:inherit;font-size:13px;font-weight:500;border-radius:6px;padding:7px 14px;border:1px solid transparent;display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.btn-primary{background:var(--primary);color:var(--on-fill)}
+.btn-secondary{background:var(--input);color:var(--text);border-color:var(--border)}
+.btn-cancel{background:var(--card);color:var(--text);border-color:var(--border)}
+.btn-danger-solid{background:var(--red);color:var(--on-fill)}
+.focus{outline:2px solid var(--primary);outline-offset:2px}
+h2.sec{font-size:16px;color:var(--heading);margin:22px 0 10px;display:flex;align-items:baseline;gap:10px;font-weight:600}
+h2.sec a{font-size:12px;font-weight:500;color:var(--primary);text-decoration:none}
+.banner{display:flex;gap:10px;align-items:flex-start;border-radius:8px;padding:10px 14px;font-size:13px;border:1px solid}
+.banner.warn{background:var(--orange-subtle);color:var(--orange-text);border-color:var(--orange)}
+.banner.fail{background:var(--red-subtle);color:var(--red-text);border-color:var(--red)}
+.grid{display:grid;gap:12px}
+.g4{grid-template-columns:repeat(4,1fr)}
+.g2{grid-template-columns:1fr 1fr}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
+.kpi{border-left:3px solid var(--green)}
+.kpi.warn{border-left-color:var(--orange)}.kpi.fail{border-left-color:var(--red)}
+.kpi-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.kpi-title{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600}
+.kpi-val{font-family:var(--mono);font-size:26px;font-weight:700;color:var(--heading);line-height:1.2}
+.kpi-val small{font-family:var(--sans);font-size:12px;font-weight:400;color:var(--muted);margin-left:4px}
+.kpi-det{font-size:12px;color:var(--muted);margin-top:4px}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;border-radius:999px;padding:1px 9px}
+.badge::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
+.b-green{background:var(--green-subtle);color:var(--green-text)}
+.b-orange{background:var(--orange-subtle);color:var(--orange-text)}
+.b-red{background:var(--red-subtle);color:var(--red-text)}
+.b-blue{background:var(--primary-subtle);color:var(--primary-text)}
+.b-blue::before,.b-plain::before{display:none}
+.gauge{height:6px;background:var(--input);border-radius:999px;overflow:hidden;margin-top:8px}
+.gauge i{display:block;height:100%;background:var(--green);border-radius:999px}
+.gauge.blue i{background:var(--primary)}
+.dns{display:grid;grid-template-columns:1.4fr 1fr;gap:16px}
+.cause{font-size:13px;color:var(--text);margin:6px 0}
+.fix{font-size:13px;margin:8px 0 6px;color:var(--heading);font-weight:600}
+code,.code{font-family:var(--mono);font-size:12px}
+.code{display:block;background:var(--input);border:1px solid var(--border);border-radius:6px;padding:8px 10px;color:var(--heading);word-break:break-all}
+.checks{list-style:none;margin:0;padding:0;font-size:12px}
+.checks li{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--row)}
+.checks li:last-child{border-bottom:0}
+.ok{color:var(--green-text)}.bad{color:var(--red-text);font-weight:600}
+.progress-row{display:flex;justify-content:space-between;font-size:13px;margin-top:10px}
+.progress-row b{font-family:var(--mono);color:var(--heading)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+.table-wrapper{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+th{text-align:left;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600;padding:9px 14px;border-bottom:1px solid var(--border)}
+td{padding:9px 14px;border-bottom:1px solid var(--row)}
+tr:last-child td{border-bottom:0}
+td.mono{font-family:var(--mono);font-size:12px}
+.tfoot{font-size:12px;color:var(--muted);padding:9px 14px;border-top:1px solid var(--border);display:flex;gap:16px}
+
+/* dark strip */
+.strip{background:var(--bg);padding:20px 28px;color:var(--text)}
+
+/* webmail */
+.mail{display:grid;grid-template-columns:230px 470px 1fr;grid-template-rows:auto 1fr;background:var(--bg);min-height:600px}
+.mail-top{grid-column:1/-1;display:flex;align-items:center;gap:16px;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--border)}
+.mail-top .brand{padding:0;width:198px}
+.search{flex:1;max-width:640px;display:flex;align-items:center;gap:8px;background:var(--input);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--muted);font-size:13px}
+.search kbd{margin-left:auto}
+kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;padding:0 5px;background:var(--card);color:var(--text)}
+.avatar{width:30px;height:30px;border-radius:50%;background:var(--primary-subtle);color:var(--primary-text);display:grid;place-items:center;font-size:12px;font-weight:600}
+.mboxes{background:var(--nav);border-right:1px solid var(--border);padding:14px 12px;display:flex;flex-direction:column}
+.compose{width:100%;justify-content:center;margin-bottom:12px}
+.quota{margin-top:auto;font-size:12px;color:var(--muted);padding:12px 10px 0}
+.clist{background:var(--card);border-right:1px solid var(--border)}
+.toolbar{display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted)}
+.toolbar .tb{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--card);color:var(--text)}
+.toolbar .range{margin-left:auto}
+.conv{display:grid;grid-template-columns:18px 1fr auto;gap:2px 10px;padding:10px 14px;border-bottom:1px solid var(--row);font-size:13px;border-left:3px solid transparent}
+.conv .star{color:var(--muted);grid-row:1/3;padding-top:2px}
+.conv .star.on{color:var(--orange)}
+.conv .from{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv .date{font-size:12px;color:var(--muted);text-align:right;white-space:nowrap}
+.conv .line2{grid-column:2/4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+.conv .line2 .subj{color:var(--text)}
+.conv.unread .from,.conv.unread .subj{color:var(--heading);font-weight:700}
+.conv.unread .date{color:var(--primary-text);font-weight:600}
+.conv.selected{background:var(--primary-subtle);border-left-color:var(--primary)}
+.conv .meta{grid-column:2/4;display:flex;gap:6px;align-items:center;margin-top:2px}
+.n{color:var(--muted);font-weight:400}
+.junk{font-size:11px;font-weight:600;border-radius:4px;padding:1px 7px;background:var(--orange-subtle);color:var(--orange-text);border:1px solid var(--orange)}
+.pane{padding:18px 24px;min-width:0}
+.pane h3{margin:0 0 4px;font-size:18px;color:var(--heading)}
+.pane .acts{display:flex;gap:6px;margin:10px 0 14px}
+.collapsed{display:flex;gap:10px;align-items:center;padding:9px 12px;background:var(--card);border:1px solid var(--border);border-radius:8px;margin-bottom:6px;font-size:13px}
+.collapsed .who{font-weight:600;color:var(--heading);width:110px}
+.collapsed .snip{color:var(--muted);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.collapsed .when{font-size:12px;color:var(--muted)}
+.msg{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
+.msg-head{display:flex;gap:10px;align-items:flex-start}
+.msg-head .who{font-weight:600;color:var(--heading)}
+.msg-head .addr{color:var(--muted);font-size:12px}
+.msg-head .when{margin-left:auto;font-size:12px;color:var(--muted)}
+.verdict{font-size:12px;color:var(--muted);margin:8px 0 0;display:flex;gap:8px;align-items:center}
+.body{font-size:14px;color:var(--text);margin:14px 0}
+.body p{margin:0 0 10px}
+.att{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-size:13px;background:var(--bg)}
+.reply-box{margin-top:12px;border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--muted);font-size:13px;background:var(--card);display:flex;gap:14px}
+.hint{font-size:12px;color:var(--muted);padding:8px 14px}
+
+/* dialog state */
+.dialog-stage{position:relative;background:var(--bg);min-height:420px;padding:24px 32px}
+.dialog-stage .dim{opacity:1}
+.backdrop{position:absolute;inset:0;background:rgba(15,23,42,.6);display:grid;place-items:center}
+.modal{width:480px;background:var(--card);border-radius:12px;padding:22px 24px;box-shadow:0 8px 24px rgba(15,23,42,.3)}
+.modal h3{margin:0 0 8px;font-size:17px;color:var(--heading)}
+.modal p{margin:0 0 12px;font-size:13px}
+.modal ul{margin:0 0 14px;padding:0;list-style:none;font-size:12px;border:1px solid var(--border);border-radius:8px}
+.modal li{padding:6px 10px;border-bottom:1px solid var(--row);display:flex;gap:10px}
+.modal li:last-child{border-bottom:0}
+.modal li span:last-child{margin-left:auto;color:var(--muted)}
+.modal .foot{display:flex;justify-content:flex-end;gap:8px}
+.modal .alt{margin-right:auto;font-size:12px;color:var(--primary);align-self:center}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></symbol>
+    <symbol id="i-at" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2M16 7l3 3M18 5l2 2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 8l10 5 10-5-10-5zM2 16l10 5 10-5M2 12l10 5 10-5"/></symbol>
+    <symbol id="i-ban" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3z"/></symbol>
+    <symbol id="i-octagon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="M12 8v5M12 16h.01"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></symbol>
+    <symbol id="i-checklist" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h11M10 12h11M10 18h11M3 6l1.5 1.5L7 5M3 12l1.5 1.5L7 11M3 18l1.5 1.5L7 17"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13L22 12v7H2v-7z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/></symbol>
+    <symbol id="i-star-on" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4"/><path d="M5 8v12h14V8M10 12h4"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 15h10l1-15"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h6l2 2h10v11H3z"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11l-9 9a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L20 8l-4-4L4 16z"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></symbol>
+  </defs>
+</svg>
+
+<div class="doc">
+<header>
+  <h1>Direction 1: Lorica sibling</h1>
+  <p class="rationale">Tabellarius reuses Lorica's dashboard almost unchanged: slate neutrals, blue-600 primary, the 230px sidebar grouped by uppercase section labels, KPI cards with monospaced values and a colored left border, 12px card radius. An operator who runs both products reads one family, and the shared <code>ui</code> package can start from Lorica's contrast-tested tokens. The cost is identity: the Webmail inherits a sober admin look that is familiar but says little about Tabellarius itself.</p>
+</header>
+
+<h2 class="doc-h">A. Hero screen: Admin console, Overview (light theme)</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/#/overview</div></div>
+  <div class="app">
+    <nav class="sidebar" aria-label="Main">
+      <div class="brand"><span class="logo"><svg class="ic-sm"><use href="#i-mail"/></svg></span><b>Tabellarius</b><small>v0.1.0</small></div>
+      <a class="nav-item active" aria-current="page"><svg class="ic"><use href="#i-grid"/></svg>Overview</a>
+      <div class="nav-label">Mail</div>
+      <a class="nav-item"><svg class="ic"><use href="#i-globe"/></svg>Domains</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-user"/></svg>Accounts</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-at"/></svg>Aliases</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-key"/></svg>Sending identities</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-clock"/></svg>Delivery history</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-layers"/></svg>Queue<span class="count">14</span></a>
+      <a class="nav-item"><svg class="ic"><use href="#i-ban"/></svg>Suppression lists</a>
+      <div class="nav-label">Security</div>
+      <a class="nav-item"><svg class="ic"><use href="#i-shield"/></svg>DNS and certificates</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-octagon"/></svg>Rejection log</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-chart"/></svg>Spam metric</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-eye"/></svg>Shadow mode</a>
+      <div class="nav-label">Migration</div>
+      <a class="nav-item"><svg class="ic"><use href="#i-download"/></svg>Import reports</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-checklist"/></svg>Cutover checklist</a>
+      <div class="nav-label">System</div>
+      <a class="nav-item"><svg class="ic"><use href="#i-lock"/></svg>Administrator accounts</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-sliders"/></svg>Settings</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-list"/></svg>Audit log</a>
+      <div class="side-foot"><b>admin</b>Change password &middot; Sign out</div>
+    </nav>
+    <main class="content">
+      <div class="page-header">
+        <div>
+          <h1>Overview</h1>
+          <div class="sub">mail.example.org &middot; Personal install &middot; Last update 14:06:12</div>
+        </div>
+        <div class="actions"><button class="btn btn-secondary"><svg class="ic-sm"><use href="#i-refresh"/></svg>Run DNS check</button></div>
+      </div>
+
+      <div class="banner warn" role="note"><svg class="ic"><use href="#i-octagon"/></svg><div><b>1 Preflight check overridden.</b> Reverse DNS for 2001:db8::25 is generic. Outbound IPv6 stays off until your provider sets a PTR record for mail.example.org. Overridden by admin on 2026-11-20.</div></div>
+
+      <h2 class="sec">Services <a href="#">View details</a></h2>
+      <div class="grid g4">
+        <div class="card kpi"><div class="kpi-top"><span class="kpi-title">SMTP</span><span class="badge b-green">Healthy</span></div><div class="kpi-val">1,284<small>accepted today</small></div><div class="kpi-det">Listening on 25, 465, 587. 41 rejected at SMTP time.</div></div>
+        <div class="card kpi"><div class="kpi-top"><span class="kpi-title">IMAP</span><span class="badge b-green">Healthy</span></div><div class="kpi-val">38<small>open sessions</small></div><div class="kpi-det">Listening on 993. 31 in IDLE.</div></div>
+        <div class="card kpi"><div class="kpi-top"><span class="kpi-title">DAV</span><span class="badge b-green">Healthy</span></div><div class="kpi-val">12<small>sessions</small></div><div class="kpi-det">CalDAV and CardDAV on 443.</div></div>
+        <div class="card kpi"><div class="kpi-top"><span class="kpi-title">Outbound queue</span><span class="badge b-green">Healthy</span></div><div class="kpi-val">14<small>queued</small></div><div class="kpi-det">11 active, 3 deferred to example.net, 0 held. Oldest 2h 14m.</div></div>
+        <div class="card kpi"><div class="kpi-top"><span class="kpi-title">Disk space</span><span class="badge b-green">Healthy</span></div><div class="kpi-val">62%<small>used</small></div><div class="gauge"><i style="width:62%"></i></div><div class="kpi-det">148 GB free of 400 GB on /var/lib/tabellarius.</div></div>
+        <div class="card kpi warn"><div class="kpi-top"><span class="kpi-title">Certificates</span><span class="badge b-orange">Expiring</span></div><div class="kpi-val">9<small>days left</small></div><div class="kpi-det">mail.example.net expires 2026-12-15. Renewal failed: the HTTP-01 challenge got 404. Check that port 80 reaches this host, then retry.</div></div>
+        <div class="card kpi fail" style="grid-column:span 2">
+          <div class="kpi-top"><span class="kpi-title">DNS checks</span><span class="badge b-red">1 failing</span></div>
+          <div class="dns">
+            <div>
+              <div class="cause"><b class="bad">example.net: DKIM record missing.</b> Selector <code>tab2026</code> has no TXT record, so receivers treat mail from example.net as unsigned and Gmail may refuse it.</div>
+              <div class="fix">Fix: publish this TXT record at your DNS provider, then run the check again.</div>
+              <span class="code">tab2026._domainkey.example.net TXT "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="</span>
+            </div>
+            <ul class="checks">
+              <li><span>MX example.org, example.net</span><span class="ok">Pass</span></li>
+              <li><span>SPF</span><span class="ok">Pass</span></li>
+              <li><span>DKIM example.org</span><span class="ok">Pass</span></li>
+              <li><span>DKIM example.net</span><span class="bad">Missing</span></li>
+              <li><span>DMARC</span><span class="ok">Pass, p=none</span></li>
+              <li><span>MTA-STS, TLS-RPT</span><span class="ok">Pass</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <h2 class="sec">Spam filter and key protection</h2>
+      <div class="grid g2">
+        <div class="card">
+          <div class="kpi-top"><span class="kpi-title">Shadow mode</span><span class="badge b-blue">Day 11 of 14 minimum</span></div>
+          <div class="progress-row"><span>Messages labeled</span><b>212 / 300</b></div>
+          <div class="gauge blue"><i style="width:70.7%"></i></div>
+          <div class="progress-row"><span>Spam among them</span><b>38 / 50</b></div>
+          <div class="gauge blue"><i style="width:76%"></i></div>
+          <div class="kpi-det" style="margin-top:10px">This week: 3 missed spam, 0 false positives. Cutover needs 300 labeled with at least 50 spam. <a href="#" style="color:var(--primary)">Continue labeling</a></div>
+        </div>
+        <div class="card">
+          <div class="kpi-top"><span class="kpi-title">Master key protection</span><span class="badge b-green">Sealed by TPM</span></div>
+          <p class="cause" style="margin-top:8px">The Master key is sealed to this host's TPM. A copied disk or a stolen backup does not reveal mail without this TPM or your Recovery bundle.</p>
+          <div class="kpi-det">Recovery bundle last proven on 2026-11-28. Root on this host can still read mail while the server runs.</div>
+        </div>
+      </div>
+
+      <h2 class="sec">Recent audit entries <a href="#">Open audit log</a></h2>
+      <div class="table-wrapper">
+        <table>
+          <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">14:02:31</td><td>admin</td><td>Created account</td><td>alice.martin@example.org</td></tr>
+            <tr><td class="mono">13:47:09</td><td>admin</td><td>Rotated DKIM key</td><td>example.org, selector tab2026</td></tr>
+            <tr><td class="mono">12:10:44</td><td>system</td><td><span class="badge b-orange">Certificate renewal failed</span></td><td>mail.example.net</td></tr>
+            <tr><td class="mono">09:31:02</td><td>admin</td><td>Changed setting</td><td><code>smtp.max_message_size</code> 25 MB to 50 MB</td></tr>
+            <tr><td class="mono">08:00:12</td><td>system</td><td>Backup completed</td><td>Off-host target, 2.1 GB</td></tr>
+          </tbody>
+        </table>
+        <div class="tfoot"><span>Chain verified at 14:00.</span><span>Last checkpoint anchored off host 2026-12-06 08:00.</span></div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<h2 class="doc-h">A2. Same header and tiles, dark theme</h2>
+<div class="browser">
+  <div class="strip theme-dark">
+    <div class="page-header">
+      <div><h1>Overview</h1><div class="sub">mail.example.org &middot; Personal install &middot; Last update 14:06:12</div></div>
+      <div class="actions"><button class="btn btn-secondary"><svg class="ic-sm"><use href="#i-refresh"/></svg>Run DNS check</button></div>
+    </div>
+    <div class="grid g4">
+      <div class="card kpi"><div class="kpi-top"><span class="kpi-title">SMTP</span><span class="badge b-green">Healthy</span></div><div class="kpi-val">1,284<small>accepted today</small></div></div>
+      <div class="card kpi"><div class="kpi-top"><span class="kpi-title">Outbound queue</span><span class="badge b-green">Healthy</span></div><div class="kpi-val">14<small>queued</small></div></div>
+      <div class="card kpi warn"><div class="kpi-top"><span class="kpi-title">Certificates</span><span class="badge b-orange">Expiring</span></div><div class="kpi-val">9<small>days left</small></div></div>
+      <div class="card kpi fail"><div class="kpi-top"><span class="kpi-title">DNS checks</span><span class="badge b-red">1 failing</span></div><div class="kpi-val">11/12<small>records match</small></div></div>
+    </div>
+  </div>
+</div>
+
+<h2 class="doc-h">B. Secondary screen: Webmail, Conversation list with reading pane</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://mail.example.org/mail/inbox</div></div>
+  <div class="mail">
+    <div class="mail-top">
+      <div class="brand"><span class="logo"><svg class="ic-sm"><use href="#i-mail"/></svg></span><b>Tabellarius</b></div>
+      <div class="search"><svg class="ic-sm"><use href="#i-search"/></svg>Search mail, for example from:bank has:attachment newer_than:30d<kbd>/</kbd></div>
+      <div class="avatar" style="margin-left:auto" aria-label="Signed in as user01">U1</div>
+    </div>
+    <nav class="mboxes" aria-label="Mailboxes">
+      <button class="btn btn-primary compose"><svg class="ic-sm"><use href="#i-pencil"/></svg>Compose <kbd style="margin-left:6px">c</kbd></button>
+      <a class="nav-item active" aria-current="page"><svg class="ic"><use href="#i-inbox"/></svg>Inbox<span class="count">3</span></a>
+      <a class="nav-item"><svg class="ic"><use href="#i-star"/></svg>Starred</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-send"/></svg>Sent</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-file"/></svg>Drafts<span class="count">1</span></a>
+      <a class="nav-item"><svg class="ic"><use href="#i-clock"/></svg>Scheduled</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-archive"/></svg>Archive</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-octagon"/></svg>Junk<span class="count">2</span></a>
+      <a class="nav-item"><svg class="ic"><use href="#i-trash"/></svg>Trash</a>
+      <div class="nav-label">Mailboxes</div>
+      <a class="nav-item"><svg class="ic"><use href="#i-folder"/></svg>Projects</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-folder"/></svg>Receipts</a>
+      <a class="nav-item"><svg class="ic"><use href="#i-folder"/></svg>Family</a>
+      <div class="quota">2.4 GB of 10 GB used<div class="gauge"><i style="width:24%"></i></div></div>
+    </nav>
+    <section class="clist" aria-label="Conversations">
+      <div class="toolbar"><span class="tb"><svg class="ic-sm"><use href="#i-archive"/></svg>Archive <kbd>e</kbd></span><span class="tb"><svg class="ic-sm"><use href="#i-octagon"/></svg>Spam <kbd>!</kbd></span><span class="tb"><svg class="ic-sm"><use href="#i-trash"/></svg><kbd>#</kbd></span><span class="range">1-50 of 1,212</span></div>
+      <div class="conv unread selected"><span class="star on"><svg class="ic-sm"><use href="#i-star-on"/></svg></span><span class="from">Alice Martin <span class="n">(3)</span></span><span class="date">10:42</span><span class="line2"><span class="subj">Quarterly figures for the board</span> - Here is the revised table with the December forecast</span><span class="meta"><svg class="ic-sm"><use href="#i-clip"/></svg><span style="font-size:12px;color:var(--muted)">Q4-figures.xlsx</span></span></div>
+      <div class="conv unread"><span class="star"><svg class="ic-sm"><use href="#i-star"/></svg></span><span class="from">Bob Durand</span><span class="date">09:15</span><span class="line2"><span class="subj">Saturday hike: meeting point</span> - North car park at 8:30, bring water and a jacket</span></div>
+      <div class="conv unread"><span class="star"><svg class="ic-sm"><use href="#i-star"/></svg></span><span class="from">Prize Desk</span><span class="date">08:51</span><span class="line2"><span class="subj">You have been selected for a reward</span> - Confirm your details within 24 hours to receive</span><span class="meta"><span class="junk" title="Spam score 4.6, threshold 5.0">Likely junk: DMARC failed, first contact</span></span></div>
+      <div class="conv"><span class="star on"><svg class="ic-sm"><use href="#i-star-on"/></svg></span><span class="from">Claire Petit, me <span class="n">(2)</span></span><span class="date">Yesterday</span><span class="line2"><span class="subj">Draft contract for review</span> - I marked the two clauses we discussed on Tuesday</span><span class="meta"><svg class="ic-sm"><use href="#i-clip"/></svg><span style="font-size:12px;color:var(--muted)">contract-v2.pdf</span></span></div>
+      <div class="conv"><span class="star"><svg class="ic-sm"><use href="#i-star"/></svg></span><span class="from">Example Bank</span><span class="date">Dec 4</span><span class="line2"><span class="subj">Your November statement is ready</span> - Sign in to your account to view the statement</span></div>
+      <div class="conv"><span class="star"><svg class="ic-sm"><use href="#i-star"/></svg></span><span class="from">The Weekly Digest</span><span class="date">Dec 3</span><span class="line2"><span class="subj">Five ways to keep a quieter inbox</span> - This week: filters, rules and the art of archiving</span></div>
+      <div class="conv"><span class="star"><svg class="ic-sm"><use href="#i-star"/></svg></span><span class="from">Hugo Bernard</span><span class="date">Dec 2</span><span class="line2"><span class="subj">Photos from Lyon</span> - The shared album is ready, 48 photos from the weekend</span></div>
+      <div class="hint">Press <kbd>?</kbd> for keyboard shortcuts. <kbd>j</kbd> <kbd>k</kbd> move, <kbd>o</kbd> opens.</div>
+    </section>
+    <article class="pane" aria-label="Conversation">
+      <h3>Quarterly figures for the board</h3>
+      <div style="font-size:12px;color:var(--muted)">3 messages &middot; Inbox</div>
+      <div class="acts"><button class="btn btn-secondary"><svg class="ic-sm"><use href="#i-reply"/></svg>Reply <kbd>r</kbd></button><button class="btn btn-secondary"><svg class="ic-sm"><use href="#i-archive"/></svg>Archive <kbd>e</kbd></button><button class="btn btn-secondary">Mark unread <kbd>u</kbd></button></div>
+      <div class="collapsed"><span class="who">Alice Martin</span><span class="snip">Draft attached, the numbers are still moving on two lines.</span><span class="when">Dec 4</span></div>
+      <div class="collapsed"><span class="who">me</span><span class="snip">Thanks, I added two comments on the revenue forecast.</span><span class="when">Dec 5</span></div>
+      <div class="msg">
+        <div class="msg-head"><div class="avatar">AM</div><div><div class="who">Alice Martin</div><div class="addr">alice.martin@example.org to me</div></div><span class="when">10:42 (3 hours ago)</span></div>
+        <div class="verdict"><span class="badge b-green">Verified sender</span>Inbox, spam score 0.4. SPF, DKIM and DMARC pass.</div>
+        <div class="body"><p>Hi,</p><p>Here is the revised table with the December forecast. Both of your comments are answered in the notes column.</p><p>Could you confirm by Thursday so I can send it to the board?</p><p>Thanks,<br>Alice</p></div>
+        <span class="att"><svg class="ic"><use href="#i-file"/></svg>Q4-figures.xlsx <span style="color:var(--muted)">84 KB</span></span>
+      </div>
+      <div class="reply-box"><span>Reply <kbd>r</kbd></span><span>Reply all <kbd>a</kbd></span><span>Forward <kbd>f</kbd></span></div>
+    </article>
+  </div>
+</div>
+
+<h2 class="doc-h">C. State variant: destructive action confirmation (Outbound queue)</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/#/queue?domain=example.net</div></div>
+  <div class="dialog-stage">
+    <div class="page-header"><div><h1>Outbound queue</h1><div class="sub">example.net &middot; 3 deferred &middot; 3 selected</div></div></div>
+    <div class="table-wrapper">
+      <table><thead><tr><th>Recipient</th><th>Sender</th><th>Last answer</th><th>Next retry</th></tr></thead>
+      <tbody><tr><td>orders@example.net</td><td>billing@example.org</td><td>421 Try again later</td><td class="mono">14:20</td></tr><tr><td>support@example.net</td><td>alice.martin@example.org</td><td>421 Try again later</td><td class="mono">14:22</td></tr><tr><td>hr@example.net</td><td>noreply@example.org</td><td>421 Try again later</td><td class="mono">14:25</td></tr></tbody></table>
+    </div>
+    <div class="backdrop">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dlg1">
+        <h3 id="dlg1">Delete 3 queued messages without NDR?</h3>
+        <p>These messages to example.net leave the queue for good. Their senders get no non-delivery report, so they will believe the messages were delivered. This cannot be undone and is recorded in the audit log.</p>
+        <ul>
+          <li><span>billing@example.org</span><span>to orders@example.net</span></li>
+          <li><span>alice.martin@example.org</span><span>to support@example.net</span></li>
+          <li><span>noreply@example.org</span><span>to hr@example.net</span></li>
+        </ul>
+        <div class="foot"><a class="alt" href="#">Delete and send NDR instead</a><button class="btn btn-cancel focus">Cancel</button><button class="btn btn-danger-solid">Delete without NDR</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+</body>
+</html>

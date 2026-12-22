@@ -1,0 +1,34 @@
+//! Op payloads (`store`, AD-5): each family's postcard decoder, for any
+//! variant and version, as replay and consumers read them. A payload that
+//! decodes must survive a second encode and decode unchanged.
+
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use tabellarius_fuzz::{PayloadFamily, PayloadInput};
+use tabellarius_store::{KeyringFamily, OpFamily, SequenceFamily};
+
+fn round_trip<F: OpFamily>(input: &PayloadInput<'_>)
+where
+    F::Op: PartialEq + std::fmt::Debug,
+{
+    let Ok(op) = F::decode(input.variant, input.version, input.payload) else {
+        return;
+    };
+    let variant = F::variant(&op);
+    let encoded = F::encode(&op).expect("a decoded op encodes");
+    let version = F::VARIANTS
+        .iter()
+        .find(|known| known.number == variant)
+        .map(|known| known.version)
+        .expect("a decoded op is of a registered variant");
+    let decoded = F::decode(variant, version, &encoded).expect("an encoded op decodes");
+    assert_eq!(decoded, op);
+}
+
+fuzz_target!(|input: PayloadInput<'_>| {
+    match input.family {
+        PayloadFamily::Keyring => round_trip::<KeyringFamily>(&input),
+        PayloadFamily::Sequence => round_trip::<SequenceFamily>(&input),
+    }
+});

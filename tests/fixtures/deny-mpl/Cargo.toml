@@ -1,0 +1,15 @@
+# Not a workspace member: a crate depending on option-ext, licensed
+# MPL-2.0, so the policy test can prove the deny.toml license check
+# refuses it.
+[workspace]
+
+[package]
+name = "deny-mpl"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+option-ext = "=0.2.0"

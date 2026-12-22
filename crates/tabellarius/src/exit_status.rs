@@ -1,0 +1,67 @@
+//! How a store failure maps to the process exit status.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "`serve` opens the stores and exits through this (story 2.14)"
+    )
+)]
+
+use tabellarius_store::StoreError;
+
+/// The status for a store whose `oplog` holds an op this build does not
+/// know (AD-5 Evolution), BSD `EX_DATAERR`: only a build that knows the op
+/// can open the store, so the systemd unit lists this status in
+/// `RestartPreventExitStatus=` (story 2.14) instead of restarting into the
+/// same refusal.
+pub(crate) const UNKNOWN_OP: u8 = 65;
+
+/// The status for every failure a restart may cure.
+pub(crate) const FAILURE: u8 = 1;
+
+/// The exit status for a store that failed to open or stopped with
+/// `error`.
+pub(crate) fn for_store_error(error: &StoreError) -> u8 {
+    match error {
+        StoreError::UnknownOp { .. } | StoreError::UnknownActor { .. } => UNKNOWN_OP,
+        _ => FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn an_unknown_op_exits_with_the_status_that_prevents_a_restart() {
+        let error = StoreError::UnknownOp {
+            database: PathBuf::from("/var/lib/tabellarius/global.db"),
+            family: 0xfffe,
+            variant: 1,
+            version: 1,
+        };
+        assert_eq!(for_store_error(&error), UNKNOWN_OP);
+        assert_ne!(UNKNOWN_OP, FAILURE);
+        let unknown_origin = StoreError::UnknownActor {
+            database: PathBuf::from("/var/lib/tabellarius/global.db"),
+            what: "origin",
+            code: 0xff,
+        };
+        assert_eq!(for_store_error(&unknown_origin), UNKNOWN_OP);
+    }
+
+    #[test]
+    fn other_store_failures_exit_with_the_restartable_status() {
+        assert_eq!(for_store_error(&StoreError::Closed), FAILURE);
+        assert_eq!(
+            for_store_error(&StoreError::WriterStopped {
+                database: PathBuf::from("/var/lib/tabellarius/queue.db"),
+                reason: "a rollback failed".to_owned(),
+            }),
+            FAILURE
+        );
+    }
+}

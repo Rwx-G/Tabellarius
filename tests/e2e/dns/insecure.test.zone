@@ -1,0 +1,6 @@
+; Unsigned child of `test.`, delegated without a DS.
+$ORIGIN insecure.test.
+$TTL 300
+@    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@    NS   ns.test.
+www  A    192.0.2.20

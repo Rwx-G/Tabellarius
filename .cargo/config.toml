@@ -1,0 +1,15 @@
+# Build settings for the whole workspace.
+
+[env]
+# SQLite compile-time options appended by libsqlite3-sys to its bundled
+# build (crates/vfs documents why each one is needed):
+# - SQLITE_TEMP_STORE=3: temporary tables, sorts and statement journals
+#   always stay in memory, so no temporary file ever reaches the disk
+#   unencrypted, whatever `PRAGMA temp_store` says.
+# - SQLITE_ENABLE_DBPAGE_VTAB: the `sqlite_dbpage` table the re-seal sweep
+#   rewrites old-generation pages through.
+# - SQLITE_DQS=0: a double-quoted word is always an identifier, never a
+#   string, so a misspelled table or column name in a statement fails
+#   instead of comparing against a string (the store's blob reference
+#   columns rely on it).
+LIBSQLITE3_FLAGS = { value = "-DSQLITE_TEMP_STORE=3 -DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_DQS=0", force = true }

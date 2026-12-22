@@ -1,0 +1,185 @@
+# Nightly tier (architecture spine, Test tiers). Today it holds the e2e
+# harness smoke test, Miri on the pure tests of vfs, the forced-kill loop
+# with the recovery time of a 5 GB account (NFR-11), the longer fuzzing of
+# every fuzz target and the line coverage of the workspace tests; resource
+# gates and conformance suites join with the stories that create their
+# subjects. Every job runs in this repository only: a fork's schedule would
+# spend its owner's minutes.
+#
+# Caches (design in pr.yml): the jobs that build restore the registry and,
+# for the jobs whose build the PR gates share, the target cache that main's
+# gates saved; none saves them. The fuzz job carries its corpus from one
+# night to the next: it restores the newest corpus and saves a new one
+# under this run's key, from main or the schedule only.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  e2e-smoke:
+    name: e2e harness smoke test
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh smoke
+        run: sh tests/e2e/run.sh smoke
+
+  miri-vfs:
+    name: Miri on the pure tests of vfs
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: cargo-registry-
+      - name: scripts/check.sh miri
+        env:
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh miri
+
+  # Estimate for a hosted runner: about 20 minutes for the CI image and the
+  # build, up to 90 for the 5 GB account (the test's own wait; about 7 on a
+  # development machine), and about 25 for 1,000 kills (8 on a development
+  # machine). The timeout sits above their sum; the first run's actual
+  # timing and the runner's free disk are a deferred item of story 1.15.
+  forced-kills:
+    name: Forced-kill loop and recovery time
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: cargo-registry-
+      - name: scripts/check.sh kills
+        env:
+          TABELLARIUS_KILLS: "1000"
+          TABELLARIUS_RECOVERY_BYTES: "5000000000"
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh kills
+
+  # Each target runs TABELLARIUS_FUZZ_SECONDS one after the other, after a
+  # build of up to 20 minutes on a cold cache; a crash fails the job once
+  # every target ran, and the failing inputs are kept as an artifact.
+  fuzz:
+    name: Fuzz every target
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchains
+        id: toolchains
+        run: echo "nightly=$(sed -n 's/^MIRI_TOOLCHAIN=//p' scripts/check.sh)" >> "$GITHUB_OUTPUT"
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: cargo-registry-
+      - name: Restore the build output of main's gates
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tabellarius-cache/target
+          key: target-${{ steps.toolchains.outputs.nightly }}-${{ hashFiles('rust-toolchain.toml', 'docker/ci.Dockerfile') }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: target-${{ steps.toolchains.outputs.nightly }}-${{ hashFiles('rust-toolchain.toml', 'docker/ci.Dockerfile') }}-
+      - name: Restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: scripts/check.sh fuzz
+        env:
+          TABELLARIUS_FUZZ_SECONDS: "600"
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh fuzz
+      - name: Keep the fuzzing inputs that failed
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Save the corpus
+        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.event_name == 'schedule') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+
+  # Reported, not gated: no threshold until a baseline is agreed.
+  coverage:
+    name: Line coverage of the workspace tests
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: cargo-registry-
+      - name: scripts/check.sh cov
+        env:
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh cov
+      - name: Coverage summary
+        run: cat target/coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the lcov report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-lcov
+          path: target/coverage/lcov.info
+          retention-days: 30

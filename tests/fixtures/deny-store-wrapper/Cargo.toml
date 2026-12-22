@@ -1,0 +1,14 @@
+# Not a workspace member: a package named tabellarius-store depending on
+# rusqlite, so the policy test can prove a deny.toml wrapper is accepted.
+[workspace]
+
+[package]
+name = "tabellarius-store"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+rusqlite = "=0.43.0"

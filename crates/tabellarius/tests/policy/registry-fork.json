@@ -1,0 +1,14 @@
+{
+  "workspace_root": "/ws",
+  "workspace_members": ["tabellarius-imap"],
+  "packages": [
+    { "id": "tabellarius-imap", "name": "tabellarius-imap", "source": null, "manifest_path": "/ws/crates/imap/Cargo.toml" },
+    { "id": "smtp-proto-tab", "name": "smtp-proto-tab", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/registry/smtp-proto-tab-0.2.5/Cargo.toml" }
+  ],
+  "resolve": {
+    "nodes": [
+      { "id": "tabellarius-imap", "deps": [{ "pkg": "smtp-proto-tab", "dep_kinds": [{ "kind": null }] }] },
+      { "id": "smtp-proto-tab", "deps": [] }
+    ]
+  }
+}

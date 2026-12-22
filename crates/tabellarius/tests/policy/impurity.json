@@ -1,0 +1,24 @@
+{
+  "workspace_root": "/ws",
+  "workspace_members": ["tabellarius-mime"],
+  "packages": [
+    { "id": "tabellarius-mime", "name": "tabellarius-mime", "source": null, "manifest_path": "/ws/crates/mime/Cargo.toml" },
+    { "id": "codec-helper", "name": "codec-helper", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/registry/codec-helper/Cargo.toml" },
+    { "id": "tokio", "name": "tokio", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/registry/tokio/Cargo.toml" },
+    { "id": "rand", "name": "rand", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/registry/rand/Cargo.toml" }
+  ],
+  "resolve": {
+    "nodes": [
+      {
+        "id": "tabellarius-mime",
+        "deps": [
+          { "pkg": "codec-helper", "dep_kinds": [{ "kind": null }] },
+          { "pkg": "rand", "dep_kinds": [{ "kind": "dev" }] }
+        ]
+      },
+      { "id": "codec-helper", "deps": [{ "pkg": "tokio", "dep_kinds": [{ "kind": null }] }] },
+      { "id": "tokio", "deps": [] },
+      { "id": "rand", "deps": [] }
+    ]
+  }
+}

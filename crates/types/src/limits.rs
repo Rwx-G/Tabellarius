@@ -1,0 +1,599 @@
+//! The memory budget of the server (spine conventions, Memory budget) and
+//! the pool, buffer and channel sizes it rests on (AD-1, AD-3). A crate
+//! sizes its caches, pools and channels only from these constants and
+//! exports its usage as a metric. The AD-15 hostile-input limits (sizes,
+//! depths and counts per request) arrive with the crates that enforce
+//! them.
+//!
+//! The initial values come from spike S4 (story 1.6,
+//! `spikes/s4-memory/VERDICT.md`): a skeleton of `tabellarius serve` on the
+//! AD-1 runtime, with every listener, the NFR-1 reference sessions and the
+//! reference accounts open on the S1 engine with encryption on, its
+//! anonymous resident memory (`RssAnon`) sampled every second. Each
+//! constant says whether its value is measured by S4, a capacity derived
+//! from other constants, or a share of the headroom S4 could not measure
+//! (the skeleton has no such component).
+//!
+//! [`MEMORY_BUDGET`] adds the components up for the NFR-1 reference load;
+//! a compile-time assertion keeps the total under
+//! [`IDLE_ANON_MEMORY_CEILING_BYTES`].
+//!
+//! The NFR-23 retention defaults live here too, so the stories owning
+//! each kind of data reference one constant.
+
+use std::time::Duration;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+
+/// NFR-1: anonymous resident memory of the process tree on the reference
+/// load, sandbox children included (AD-19 counts them with NFR-1). NFR-1
+/// says 256 MB; the decimal reading is the stricter one.
+pub const IDLE_ANON_MEMORY_CEILING_BYTES: u64 = 256_000_000;
+
+/// NFR-1 reference load: Mailbox accounts open, one `account.db` each.
+pub const REFERENCE_ACCOUNTS: u64 = 50;
+
+/// NFR-1 reference load: open IDLE or push sessions, each over TLS.
+pub const REFERENCE_SESSIONS: u64 = 150;
+
+/// NFR-1 reference load: messages of the largest account, so of the
+/// largest mailbox a session can select.
+pub const REFERENCE_LARGEST_MAILBOX_MESSAGES: u64 = 50_000;
+
+/// Server-wide databases the `store` crate keeps open beside the account
+/// databases: `global.db` and `queue.db`.
+pub const SERVER_DATABASES: u64 = 2;
+
+/// AD-1: the runtime has `min(cores, RUNTIME_WORKER_THREADS_MAX)` worker
+/// threads. S4 measured the skeleton with 4 workers (24 cores seen) at
+/// 0.4 MiB of anonymous memory for the runtime and every listener.
+pub const RUNTIME_WORKER_THREADS_MAX: usize = 4;
+
+/// AD-1: threads of the one bounded blocking pool, where every SQLite,
+/// fsync and blob call runs. S4 kept the AD-1 value: idle blocking threads
+/// exit after Tokio's keep-alive, so the idle skeleton held none of them
+/// (only the main thread and the workers were alive).
+pub const STORE_BLOCKING_THREADS: usize = 16;
+
+/// Stack bytes one runtime thread touches. `RssAnon` counts only the
+/// touched pages of Tokio's default stack. A share, not measured by S4
+/// (its idle skeleton held no blocking thread).
+pub const THREAD_STACK_TOUCHED_BYTES: u64 = 512 * KIB;
+
+/// AD-1: password hashes running at once, behind a semaphore on the
+/// blocking pool. S4 kept the AD-1 value.
+pub const CONCURRENT_PASSWORD_HASHES: usize = 2;
+
+/// Memory of one argon2id hash: the FR-17 baseline (m = 19 MiB, story
+/// 3.1). `auth` takes its memory parameter from here, so the budget line
+/// moves with it. A capacity, not measured by S4.
+pub const PASSWORD_HASH_MEMORY_BYTES: u64 = 19 * MIB;
+
+/// AD-3: read connections of one database's read pool, beside its one
+/// write connection. S4 measured one read connection of an account in
+/// ordinary use at 0.6 MiB with
+/// [`SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION`] (the cache full after one
+/// list, one resync and one search).
+pub const STORE_READ_POOL_CONNECTIONS: usize = 2;
+
+/// AD-3: write connections of one database.
+pub const STORE_WRITE_CONNECTIONS: usize = 1;
+
+/// `PRAGMA cache_size` of every SQLite connection, in bytes. S4 measured
+/// the warm p99 of the S1 canonical reads on the 50,000-message account
+/// (one connection, the store in the OS page cache, a 24-core host)
+/// nearly unchanged from 4 MiB (the S1 size) down to 256 KiB, every one
+/// far under NFR-6, while 4 MiB per connection put the reference load at
+/// 628 MiB once every cache was full. The nightly NFR-6 gate on the
+/// target host confirms the size.
+pub const SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION: u64 = 512 * KIB;
+
+/// Anonymous memory of one open SQLite connection besides its page cache
+/// (schema, prepared statements). S4 measured 70 KiB: the bytes glibc had
+/// in use with every page cache of the reference accounts full, less the
+/// caches, the sessions, the selected mailboxes and the channels, divided
+/// by the connections. That figure also holds the WAL index, budgeted
+/// apart below; the rest is margin for the real schema's statements.
+pub const SQLITE_CONNECTION_OVERHEAD_BYTES: u64 = 80 * KIB;
+
+/// The WAL index the S2 VFS keeps in process memory, per database: two of
+/// SQLite's 32 KiB wal-index blocks. The first indexes more frames than
+/// the default autocheckpoint leaves in the WAL; the second is margin. A
+/// capacity, measured by S4 only inside the connection overhead.
+pub const WAL_INDEX_BYTES_PER_DATABASE: u64 = 64 * KIB;
+
+/// SQLite temporary storage, held in memory (`SQLITE_TEMP_STORE=3`), for
+/// every statement running at once. A share, not measured by S4 apart
+/// from its totals.
+pub const SQLITE_TEMP_STORE_BYTES: u64 = 4 * MIB;
+
+/// Read buffer of every client session.
+pub const SESSION_READ_BUFFER_BYTES: u64 = 8 * KIB;
+
+/// Write buffer of every client session.
+pub const SESSION_WRITE_BUFFER_BYTES: u64 = 8 * KIB;
+
+/// The largest TLS record rustls buffers in each direction: 16 KiB of
+/// plaintext plus the TLS 1.2 ciphertext expansion limit.
+pub const TLS_RECORD_BUFFER_BYTES: u64 = 16 * KIB + 2 * KIB;
+
+/// Measured anonymous memory of one idle TLS session: the rustls
+/// connection, the task and the touched pages of its buffers. S4 measured
+/// 26.8 KiB per session (the reference sessions idle on the S3
+/// configuration, half of them after STARTTLS), rounded up. The budget
+/// adds every buffer at full capacity on top (see [`MEMORY_BUDGET`]).
+pub const TLS_SESSION_IDLE_BYTES: u64 = 27 * KIB;
+
+/// Bytes per message of the UID map an IMAP session keeps for its
+/// selected mailbox (S4: a `u32` per message, 3.4 MiB for the INBOXes of
+/// the reference accounts).
+pub const SELECTED_MAILBOX_BYTES_PER_MESSAGE: u64 = 4;
+
+/// Submissions queued for one store writer before senders wait.
+pub const STORE_SUBMISSION_CHANNEL_DEPTH: u64 = 32;
+
+/// Longest `reason` and `client` of an [`Actor`](crate::actor::Actor), in
+/// UTF-8 bytes: every logged op stores them. A reason is the caller's own
+/// text and is refused past it; a client identification comes from the
+/// peer (an IMAP `ID`, a user agent) and is truncated to it.
+pub const ACTOR_TEXT_MAX_BYTES: usize = 256;
+
+/// Journal writes (AD-17) one database buffers between two group commits;
+/// past it, a new one is refused until the next commit. It counts the
+/// caller's closures, each with its captures, not the rows a closure
+/// writes nor their bytes; their memory is part of
+/// [`IN_FLIGHT_BYTES`]. A capacity, not measured by S4.
+pub const JOURNAL_PENDING_ROWS_MAX: usize = 4096;
+
+/// Commit notifications buffered per account for IDLE and push sessions;
+/// a slower session skips to the latest state.
+pub const ACCOUNT_EVENT_CHANNEL_DEPTH: u64 = 64;
+
+/// One queued submission or notification: a handle, its payload counted
+/// in [`IN_FLIGHT_BYTES`]. A capacity, not measured by S4.
+pub const CHANNEL_SLOT_BYTES: u64 = 128;
+
+/// One account's writer task and empty channels. S4 measured 0.7 MiB and
+/// 1.5 MiB for the reference accounts with their sessions subscribed, in
+/// two runs whose spread is the scenario's run-to-run noise (up to 30 KiB
+/// per account), rounded up. The budget adds every channel slot full.
+pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
+
+/// The process without sessions or accounts: runtime, listeners, TLS
+/// configuration, and what the skeleton lacks (logging, metrics registry,
+/// settings handles, directory and spam tables). S4 measured the skeleton
+/// at 0.4 MiB; the rest is a share for the real binary.
+pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB;
+
+/// All `moka` caches together. A share, not measured by S4 (none).
+pub const MOKA_CACHES_BYTES: u64 = 8 * MIB;
+
+/// Message bytes held in memory across sessions before they spill to the
+/// spool (AD-15). A share, not measured by S4 (none in flight).
+pub const IN_FLIGHT_BYTES: u64 = 6 * MIB;
+
+/// Sandbox children alive at once (AD-19; S4 has none).
+pub const SANDBOX_CHILDREN_MAX: u64 = 1;
+
+/// Anonymous memory one sandbox child may use (AD-19), enforced by the
+/// child's own limits. A share, not measured by S4.
+pub const SANDBOX_CHILD_ANON_BYTES: u64 = 8 * MIB;
+
+/// glibc malloc arenas the server runs under (`MALLOC_ARENA_MAX`). S4 kept
+/// the system allocator: with every page cache of the reference accounts
+/// full and the server idle, glibc held 162 MiB of anonymous memory with
+/// its default arena count (78 MiB of it free in its arenas) and 116 MiB
+/// with the arenas capped at this value; jemalloc held 121 MiB and
+/// mimalloc 237 MiB. Not measured under load.
+pub const GLIBC_MALLOC_ARENAS: u64 = 2;
+
+/// Free memory one glibc arena holds beyond what is in use (fragmentation
+/// and free lists). S4 measured 22.2 MiB free across
+/// [`GLIBC_MALLOC_ARENAS`] arenas after every page cache of the reference
+/// accounts was filled; the slack line scales with the arena cap.
+pub const ALLOCATOR_SLACK_BYTES_PER_ARENA: u64 = 12 * MIB;
+
+const DAY_SECONDS: u64 = 24 * 60 * 60;
+
+/// NFR-23 default: Delivery history entries.
+pub const DELIVERY_HISTORY_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// NFR-23 default: change log entries and deletion (vanished) records.
+pub const CHANGE_LOG_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// NFR-23 default: authentication and security events, six months
+/// counted as 183 days.
+pub const SECURITY_EVENTS_RETENTION: Duration = Duration::from_secs(183 * DAY_SECONDS);
+
+/// NFR-23 default: authentication and security events keep the client IP
+/// address this long, then hold it pseudonymized.
+pub const SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// NFR-23 default: rejection log entries.
+pub const REJECTION_LOG_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// NFR-23 default: sender reputation.
+pub const SENDER_REPUTATION_RETENTION: Duration = Duration::from_secs(180 * DAY_SECONDS);
+
+/// NFR-23 default: Suppression list entries.
+pub const SUPPRESSION_LIST_RETENTION: Duration = Duration::from_secs(180 * DAY_SECONDS);
+
+/// NFR-23 default: daily backup copies kept.
+pub const BACKUP_DAILY_COPIES: u32 = 14;
+
+/// AD-5 Retention: the op log entries a database may hold above its latest
+/// verified backup snapshot (all of its entries when none was verified)
+/// before a retention pass raises
+/// [`Alert::OpLogGrowthWithoutSnapshot`](crate::alert::Alert::OpLogGrowthWithoutSnapshot).
+/// An initial value chosen by story 1.14, not measured: a daily backup
+/// leaves about a day of ops above the snapshot, and the busiest reference
+/// account is expected to stay far below this in a day, so passing it
+/// means backups stopped being verified. The backup story revisits it.
+pub const OPLOG_ENTRIES_WITHOUT_SNAPSHOT_ALERT: u64 = 1_000_000;
+
+/// AD-11: the op log entries a durable consumer may be behind a source
+/// database, in one database it writes to, before a retention pass raises
+/// [`Alert::ConsumerLagging`](crate::alert::Alert::ConsumerLagging); a
+/// lagging consumer also holds the log back from truncation. An initial
+/// value chosen by story 1.14, not measured: a consumer that keeps up stays
+/// within the entries of a few seconds, and this many means it stalled.
+pub const CONSUMER_LAG_ALERT_ENTRIES: u64 = 100_000;
+
+/// Op log entries a replay applies and logs in one transaction before it
+/// commits and starts the next, so the seal reservation of the database
+/// (`store`) covers each transaction. A capacity chosen by story 1.14,
+/// not measured.
+pub const REPLAY_ENTRIES_PER_TRANSACTION: usize = 1024;
+
+/// Op log entries a retention pass deletes in one transaction before it
+/// commits and starts the next, so a pass over a large backlog neither
+/// holds the writer for long nor outgrows the seal reservation of one
+/// transaction. A capacity chosen by story 1.14, not measured.
+pub const RETENTION_ENTRIES_PER_TRANSACTION: usize = 1024;
+
+/// How long a blob file stays after the collection that first finds it
+/// unreferenced, and how long a temporary file of a blob write stays
+/// (AD-8, story 1.15). It covers a write whose blob is on disk while its
+/// op is still on its way to the writer: such a write either commits
+/// within the grace and clears the mark, or it never will.
+pub const BLOB_COLLECTION_GRACE: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// How long, by the monotonic clock, a blob file must have been seen
+/// unreferenced by an earlier collection pass of the running process
+/// before one may delete it, on top of [`BLOB_COLLECTION_GRACE`] by the
+/// wall clock: a wall clock set forward cannot then collect a blob
+/// written moments ago (AD-8, story 1.15). An initial value chosen here,
+/// not measured.
+pub const BLOB_COLLECTION_MIN_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The files one writer transaction of a blob collection pass re-checks
+/// and marks or deletes, so a pass over a large blob directory never holds
+/// a writer for long (AD-8, story 1.15). A capacity chosen here, not
+/// measured.
+pub const BLOB_COLLECTION_FILES_PER_TRANSACTION: usize = 256;
+
+/// The longest intent id a caller may derive for a cross-store flow, in
+/// bytes (AD-27, story 1.16): ids are bookkeeping keys in every store a
+/// flow reaches, so a digest or a few ids joined fit with room to spare.
+pub const INTENT_ID_MAX_BYTES: usize = 256;
+
+/// How long after its creation an open intent is still run, at startup or
+/// on request (AD-27, story 1.16). Past it the intent stays open, is no
+/// longer run and is reported, for an operator to settle: a follow-up
+/// applied in a target store is recorded there for
+/// [`INTENT_APPLIED_RETENTION`] only, so running it later could apply it
+/// twice. An initial value chosen by story 1.16, not measured: a flow
+/// completes within seconds unless a handler keeps failing.
+pub const INTENT_RUN_WINDOW: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// How long a target store keeps the record of an intent applied there
+/// (AD-27, story 1.16), from the later of its application and the intent's
+/// creation, both by the store's clock. Longer than [`INTENT_RUN_WINDOW`], so no intent that may
+/// still run loses the record that makes its follow-up idempotent.
+pub const INTENT_APPLIED_RETENTION: Duration = Duration::from_secs(60 * DAY_SECONDS);
+
+const _: () = assert!(
+    INTENT_APPLIED_RETENTION.as_secs() > INTENT_RUN_WINDOW.as_secs(),
+    "an applied record must outlive every run of its intent"
+);
+
+/// How long a completed intent stays in `global.db` or `queue.db` after
+/// it completed (AD-27, story 1.16): a flow started again with the same
+/// id within it is a no-op returning the completed intent. At least
+/// [`INTENT_APPLIED_RETENTION`], so a start repeated while the follow-ups
+/// of the earlier flow are still recorded is still recognised as that
+/// flow. An initial value chosen by story 1.16.
+pub const INTENT_RETENTION: Duration = INTENT_APPLIED_RETENTION;
+
+const _: () = assert!(
+    INTENT_RETENTION.as_secs() >= INTENT_APPLIED_RETENTION.as_secs(),
+    "a completed intent must outlive the records of its follow-ups"
+);
+
+/// The intent rows one transaction prunes, and the open intents one read
+/// of the startup sweep loads, so neither holds a writer or memory for
+/// long after a backlog (AD-27, story 1.16). A capacity chosen here, not
+/// measured.
+pub const INTENT_ROWS_PER_TRANSACTION: usize = 256;
+
+/// The intents a startup sweep reports one by one as left open (AD-27,
+/// story 1.16); past it the sweep only counts them, so a backlog of
+/// failing flows cannot grow the report without bound. A capacity chosen
+/// here, not measured.
+pub const INTENT_SWEEP_FAILURES_REPORTED: usize = 64;
+
+/// AD-9: the seals of a database's newest page key at which the store's
+/// maintenance call rotates its DEK (story 1.19), the account DEK for an
+/// account database, the server DEK for `global.db` and `queue.db`.
+///
+/// It sits 2^30 seals below the default seal ceiling (2^32 - 2^24, the
+/// `crypto` `SealCeiling::DEFAULT`, which `store` asserts it stays under
+/// with a seal reservation to spare). A rotation only takes effect for
+/// WAL frames once SQLite starts a new WAL, and the maintenance call that
+/// sees the threshold may run a tick late, so the room must last that
+/// long under the heaviest write load. The NFR write rates are a burst of
+/// 50 inbound messages per second (NFR-2) and 20 per second sustained at
+/// Phase 4 scale (NFR-10); even at a pessimistic 50,000 seals per second
+/// for one database (each message rewriting a hundred pages three times
+/// over, three commits each), 2^30 seals last about six hours, against a
+/// tick of seconds to minutes. A key reaching the threshold has sealed
+/// about four billion pages, so the rotations it causes stay rare. An
+/// initial value chosen by story 1.19, not measured.
+pub const PAGE_KEY_ROTATION_SEALS: u64 = (1 << 32) - (1 << 24) - (1 << 30);
+
+/// AD-5, AD-9: how far a database's op log head moves between two records
+/// of it in another database of the data directory (story 1.20), and so
+/// the detection granularity of a stale copy. Positions are op log
+/// positions, not commits: a commit that logs several ops moves the head
+/// by as many, and one that logs none does not move it. A database is
+/// recorded once its head is this many positions past its latest record,
+/// after the commit that got it there; a copy put back in its place is
+/// refused at open when its head is below that record. A rollback
+/// spanning at least this many positions is seen as long as the records
+/// are written: a record the recorder refuses, or that a busy recorder
+/// leaves to a later commit, widens the window until the next one lands
+/// (the refusals are counted in `Store::maintain`'s report). A shorter
+/// rollback is seen only when it crosses a record, and otherwise goes
+/// unnoticed: that window is the residual risk.
+///
+/// The cost is at most one extra transaction of `global.db` (or of
+/// `queue.db`, for `global.db`'s own records) per this many positions of a
+/// database, and one row per database. A lower value narrows the window at
+/// a proportional cost; mail delivery logs a few ops per message, so the
+/// window is a handful of messages of one account. An initial value chosen
+/// by story 1.20, not measured.
+pub const FRESHNESS_RECORD_POSITIONS: u64 = 16;
+
+/// The pages one step of the re-seal sweep reads and at most rewrites, in
+/// one short write transaction of a database's writer (AD-9, story 1.19).
+/// A capacity chosen here, not measured: a megabyte read, and a write
+/// transaction of the same order as an ordinary delivery.
+pub const SWEEP_PAGES_PER_STEP: u32 = 256;
+
+/// The re-seal sweep steps one maintenance call runs per database (AD-9,
+/// story 1.19), so a call never reads more than
+/// `SWEEP_STEPS_PER_MAINTENANCE * SWEEP_PAGES_PER_STEP` pages of one
+/// database for the sweep. A capacity chosen here, not measured.
+pub const SWEEP_STEPS_PER_MAINTENANCE: usize = 16;
+
+/// The account blob files one maintenance call examines per account to
+/// re-seal those still under an older DEK generation than the newest
+/// (AD-8, AD-9, story 1.19). A capacity chosen here, not measured.
+pub const BLOB_RESEALS_PER_MAINTENANCE: usize = 256;
+
+/// The write transactions one maintenance call spends per database on op
+/// log retention, and on intent pruning (AD-5, AD-27, story 1.19); the
+/// rest of a backlog waits for the next call. A capacity chosen here, not
+/// measured.
+pub const MAINTENANCE_TRANSACTIONS_PER_DATABASE: usize = 16;
+
+/// The open intents one maintenance call runs again per home, oldest
+/// first from where the previous call stopped (AD-27, story 1.19). A
+/// capacity chosen here, not measured.
+pub const MAINTENANCE_INTENT_RUNS: usize = 64;
+
+/// How far the store's wall clock may run ahead of the high-water mark
+/// recorded in `global.db` before an intent run records it again (story
+/// 1.19). A run prunes applied records and completed intents up to the
+/// recorded mark only, so this bounds how late they are pruned, and it
+/// bounds the extra `global.db` commits of busy flows to one per interval
+/// instead of one per run. The maintenance call records it at the same
+/// interval: lateness only delays deletions, which use the recorded mark.
+pub const WALL_CLOCK_RECORD_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How far past the time the monotonic clock allows the wall clock may
+/// read when the store records it as its high-water mark (story 1.19):
+/// a raise is bounded by the wall time of the last raise this process
+/// recorded plus the monotonic time elapsed since, plus this. It absorbs
+/// the steps of a time synchronisation and a host suspended for a while;
+/// a clock that jumps further ahead is not recorded but reported as an
+/// anomaly, and every time-based deletion keeps using the unraised mark
+/// until the clock comes back, the process restarts, or an operator
+/// resets the mark. A value chosen here, not measured.
+pub const WALL_CLOCK_STEP_TOLERANCE: Duration = Duration::from_secs(60 * 60);
+
+/// How far ahead of the recorded high-water mark the wall clock may read
+/// at the first raise of a process (story 1.19), which has no earlier
+/// raise to measure the elapsed monotonic time from: a server stopped for
+/// longer comes back with its mark refused until an operator resets it.
+/// Generous on purpose, since a stop of days is an ordinary event, and
+/// well under [`INTENT_APPLIED_RETENTION`], so a first raise alone never
+/// takes the mark past the retention of a record written just before the
+/// stop. A value chosen here, not measured.
+pub const WALL_CLOCK_FIRST_RAISE_MAX_JUMP: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+const _: () = assert!(
+    WALL_CLOCK_FIRST_RAISE_MAX_JUMP.as_secs() < INTENT_APPLIED_RETENTION.as_secs(),
+    "a first raise must stay within the retention of an applied record"
+);
+
+/// How long the maintenance call waits before it tries again a DEK
+/// retirement that was refused or failed (AD-9, story 1.19), by the
+/// monotonic clock: each try checkpoints the database and reads every
+/// page header and every blob header, so a retirement that waits for a
+/// keyed-hash row to expire or a queue blob to be collected costs that
+/// once per interval, not once per call. A value chosen here, not
+/// measured.
+pub const RETIREMENT_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// One line of the memory budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetLine {
+    /// What the line covers.
+    pub component: &'static str,
+    /// Its share of the NFR-1 ceiling on the reference load, bytes.
+    pub bytes: u64,
+    /// Why the line costs no anonymous memory, for a zero line only.
+    pub zero_because: Option<&'static str>,
+}
+
+const fn line(component: &'static str, bytes: u64) -> BudgetLine {
+    BudgetLine {
+        component,
+        bytes,
+        zero_because: None,
+    }
+}
+
+/// Databases open on the reference load.
+pub const REFERENCE_DATABASES: u64 = REFERENCE_ACCOUNTS + SERVER_DATABASES;
+
+/// Connections open on the reference load: each database's write
+/// connection and read pool.
+pub const REFERENCE_CONNECTIONS: u64 =
+    REFERENCE_DATABASES * (STORE_WRITE_CONNECTIONS + STORE_READ_POOL_CONNECTIONS) as u64;
+
+/// Runtime threads at most: the workers and the blocking pool.
+pub const RUNTIME_THREADS_MAX: u64 = (RUNTIME_WORKER_THREADS_MAX + STORE_BLOCKING_THREADS) as u64;
+
+/// One TLS session at full capacity: its measured idle cost plus both
+/// session buffers and one full TLS record in each direction.
+pub const TLS_SESSION_BYTES: u64 = TLS_SESSION_IDLE_BYTES
+    + SESSION_READ_BUFFER_BYTES
+    + SESSION_WRITE_BUFFER_BYTES
+    + 2 * TLS_RECORD_BUFFER_BYTES;
+
+/// One account's writer task with every channel slot full.
+pub const CHANNELS_BYTES_PER_ACCOUNT: u64 = WRITER_TASK_BYTES
+    + (STORE_SUBMISSION_CHANNEL_DEPTH + ACCOUNT_EVENT_CHANNEL_DEPTH) * CHANNEL_SLOT_BYTES;
+
+/// The per-component memory budget of the NFR-1 reference load, each line
+/// derived from the constants above.
+pub const MEMORY_BUDGET: &[BudgetLine] = &[
+    line(
+        "process baseline (runtime, listeners)",
+        PROCESS_BASELINE_BYTES,
+    ),
+    line(
+        "runtime thread stacks",
+        RUNTIME_THREADS_MAX * THREAD_STACK_TOUCHED_BYTES,
+    ),
+    line("TLS sessions", REFERENCE_SESSIONS * TLS_SESSION_BYTES),
+    line(
+        "selected mailboxes",
+        REFERENCE_SESSIONS
+            * REFERENCE_LARGEST_MAILBOX_MESSAGES
+            * SELECTED_MAILBOX_BYTES_PER_MESSAGE,
+    ),
+    line(
+        "SQLite page caches",
+        REFERENCE_CONNECTIONS * SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION,
+    ),
+    line(
+        "SQLite connections",
+        REFERENCE_CONNECTIONS * SQLITE_CONNECTION_OVERHEAD_BYTES,
+    ),
+    line(
+        "WAL indexes",
+        REFERENCE_DATABASES * WAL_INDEX_BYTES_PER_DATABASE,
+    ),
+    line("SQLite temporary storage", SQLITE_TEMP_STORE_BYTES),
+    line(
+        "writer tasks and channels",
+        REFERENCE_ACCOUNTS * CHANNELS_BYTES_PER_ACCOUNT,
+    ),
+    line(
+        "password hashes",
+        CONCURRENT_PASSWORD_HASHES as u64 * PASSWORD_HASH_MEMORY_BYTES,
+    ),
+    line("moka caches", MOKA_CACHES_BYTES),
+    line("in-flight message bytes", IN_FLIGHT_BYTES),
+    line(
+        "sandbox children",
+        SANDBOX_CHILDREN_MAX * SANDBOX_CHILD_ANON_BYTES,
+    ),
+    BudgetLine {
+        component: "embedded breached password list (FR-17)",
+        bytes: 0,
+        zero_because: Some(
+            "read in place from the binary's read-only data: file-backed pages count in RssFile, not RssAnon",
+        ),
+    },
+    line(
+        "allocator slack",
+        GLIBC_MALLOC_ARENAS * ALLOCATOR_SLACK_BYTES_PER_ARENA,
+    ),
+];
+
+/// The sum of [`MEMORY_BUDGET`].
+///
+/// ```
+/// use tabellarius_types::limits::{IDLE_ANON_MEMORY_CEILING_BYTES, memory_budget_total};
+///
+/// assert!(memory_budget_total() <= IDLE_ANON_MEMORY_CEILING_BYTES);
+/// ```
+pub const fn memory_budget_total() -> u64 {
+    let mut total = 0;
+    let mut index = 0;
+    while index < MEMORY_BUDGET.len() {
+        total += MEMORY_BUDGET[index].bytes;
+        index += 1;
+    }
+    total
+}
+
+const _: () = assert!(
+    memory_budget_total() <= IDLE_ANON_MEMORY_CEILING_BYTES,
+    "the memory budget is over the NFR-1 ceiling"
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_components_sum_under_the_nfr1_ceiling() {
+        let total: u64 = MEMORY_BUDGET.iter().map(|line| line.bytes).sum();
+        assert_eq!(total, memory_budget_total());
+        assert!(
+            total <= IDLE_ANON_MEMORY_CEILING_BYTES,
+            "budget {total} bytes over the NFR-1 ceiling of {IDLE_ANON_MEMORY_CEILING_BYTES}"
+        );
+    }
+
+    #[test]
+    fn a_line_is_zero_only_with_a_stated_reason() {
+        for line in MEMORY_BUDGET {
+            assert_eq!(
+                line.bytes == 0,
+                line.zero_because.is_some(),
+                "{}: a zero line needs a reason, a non-zero line must not carry one",
+                line.component
+            );
+        }
+    }
+
+    #[test]
+    fn every_component_appears_once() {
+        for (index, line) in MEMORY_BUDGET.iter().enumerate() {
+            assert!(
+                MEMORY_BUDGET[..index]
+                    .iter()
+                    .all(|earlier| earlier.component != line.component),
+                "{} appears twice",
+                line.component
+            );
+        }
+    }
+}

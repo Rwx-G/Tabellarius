@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Key screen: Webmail desktop and phone - Tabellarius</title>
+<style>
+/*
+  Key screen: Webmail (MVP-B), desktop browser with reading pane, then the same at 360 px. Light theme.
+
+  Spine sections this mock illustrates (check these before changing it):
+  - DESIGN.md: Layout & Spacing (Webmail desktop row: top bar over Mailbox list 232 px, Conversation list
+    440 px, fluid reading pane; Portal and Webmail phone row), Typography (title-conversation, body-message,
+    chip, kbd), Components: Conversation row (unread, selected), Verdict chip, Sandboxed message frame,
+    Status pill, Banner (warning tint), Toast (inverse ink, Undo in the opposite theme accent), Avatar,
+    Keys, Brand mark ("Mail"), Buttons.
+  - EXPERIENCE.md: Information Architecture > Webmail (regions; phones stack: Mailbox list as a drawer,
+    Conversation list as home, Conversation view full screen); Component Patterns: Conversation row and
+    verdict chip (chip opens the verdict details: score, layers, decision), Sandboxed message frame, Toast;
+    Interaction Primitives: Undo windows (send, 10 s), Shortcuts, Pointer (phone: visible buttons, no swipe);
+    Security-sensitive UI: Untrusted content (warnings outside the frame, in Tabellarius chrome);
+    Key Flows: UJ-6 step 4 (Undo toast after sending).
+  - .memlog.md: Webmail IA, phone buttons only with swipe deferred to P3.
+
+  Open in the spines, drawn here with the nearest existing pattern and flagged in the report:
+  the verdict details are drawn as a warning Banner above the message frame; the toast sits bottom left;
+  the phone top bar holds a Menu button for the Mailbox list drawer.
+
+  Accessibility drawn here (review-accessibility.md H1, H8, M2, M3, M5, M8, L5, L8):
+  - The search fields are real inputs whose boundary uses the field-border token (#80878d light,
+    #737b82 dark), 3:1 or more.
+  - Conversation list: a list of rows; each row has its own checkbox for bulk selection and one link
+    whose accessible name summarizes unread state, sender, message count, subject, snippet, date,
+    attachment and star. aria-setsize and aria-posinset keep the position when the list is virtualized.
+    The open row is marked by its checked box, a 3 px accent bar and aria-current="true", not by tint
+    alone. The verdict chip and the star are their own buttons (star with aria-pressed).
+  - Toast: labeled region "Notifications"; the Undo focus ring uses accent-dark, as its text does, so it
+    stays above 3:1 on the inverse ink. Undo carries aria-keyshortcuts.
+  - Mailbox counts read "3 unread"; the active Mailbox also carries a 3 px accent bar.
+  - Each frame stands for a separate page: skip link to main, header, labeled nav, main, one h1.
+
+  Tokens: DESIGN.md light theme; the toast Undo uses accent-dark (#6cc3df) as DESIGN.md Toast specifies.
+  Presentation only (not product tokens): #dcdcd6 canvas, #e8e8e3 browser chrome and address strip,
+  #c3c3bb chrome dots, #2b2f33 phone bezel.
+*/
+:root{
+  --bg:#f4f4f1;--surface:#ffffff;--surface-2:#f9f9f7;--field:#eef0ee;--line:#e2e4e0;--field-border:#80878d;
+  --text:#2b2f33;--muted:#5c6369;--heading:#15191c;
+  --accent:#0f6b8a;--accent-soft:#e2f0f4;--accent-text:#0b5068;--on-accent:#ffffff;--accent-dark:#6cc3df;
+  --star:#b86e00;
+  --passing:#2f8a57;--passing-soft:#e5f3ea;--passing-text:#1b5e38;
+  --warning:#c77700;--warning-soft:#fdf1dc;--warning-text:#7f4700;
+  --canvas:#dcdcd6;--chrome:#e8e8e3;--chrome-dot:#c3c3bb;--bezel:#2b2f33;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.55;font-variant-numeric:tabular-nums}
+.doc{max-width:1340px;margin:0 auto;padding:36px 24px 72px}
+.doc>header h1{margin:0 0 6px;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em}
+.doc>header p{margin:0 0 24px;max-width:900px}
+.doc-h{font-size:14px;font-weight:600;color:var(--muted);margin:40px 0 12px}
+.ic{width:18px;height:18px;flex:none}
+.ic-sm{width:14px;height:14px;flex:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip:not(:focus){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip:focus{position:absolute;left:12px;top:12px;z-index:5;background:var(--surface);color:var(--accent-text);font-weight:600;padding:8px 14px;border-radius:10px}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.acct{width:44px;height:44px;display:grid;place-items:center;background:none;border:0;padding:0;border-radius:999px;cursor:pointer;flex:none}
+.browser{border-radius:16px;overflow:hidden;box-shadow:0 12px 40px rgba(21,25,28,.08)}
+.chrome{background:var(--chrome);display:flex;align-items:center;gap:12px;padding:10px 16px}
+.dots{display:flex;gap:7px}.dots i{width:11px;height:11px;border-radius:50%;background:var(--chrome-dot);display:block}
+.url{flex:1;max-width:560px;background:var(--surface);border-radius:999px;padding:3px 14px;font-size:12px;color:var(--muted)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:18px;color:var(--heading)}
+.brand .lg{width:32px;height:32px;border-radius:10px;background:var(--accent);color:var(--on-accent);display:grid;place-items:center}
+.btn{font:inherit;font-size:14px;font-weight:550;border-radius:12px;padding:8px 16px;border:1px solid var(--line);background:var(--surface);color:var(--text);display:inline-flex;align-items:center;gap:8px;cursor:pointer}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.sm{font-size:13px;padding:5px 12px;border-radius:10px}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;border-radius:999px;padding:2px 11px 2px 9px;white-space:nowrap}
+.pill::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+.p-ok{background:var(--passing-soft);color:var(--passing-text)}
+.p-warn{background:var(--warning-soft);color:var(--warning-text)}
+.av{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:650;flex:none}
+.a1{background:#dbe9f0;color:#0b5068}.a2{background:#f1e4d8;color:#6b3d14}.a3{background:#e3e8d8;color:#3c5222}.a4{background:#e9e2f0;color:#4d3566}
+kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:0 6px;background:var(--surface);color:var(--text)}
+.it{display:flex;align-items:center;gap:12px;padding:7px 12px;border-radius:10px;font-size:14px;color:var(--text);text-decoration:none}
+.it.on{background:var(--accent-soft);color:var(--accent-text);font-weight:600;box-shadow:inset 3px 0 0 var(--accent)}
+.it .n{margin-left:auto;font-size:12px;color:var(--muted)}
+.grp{font-size:12px;font-weight:600;color:var(--muted);padding:14px 12px 4px}
+.track{height:8px;border-radius:999px;background:var(--field);margin-top:8px;overflow:hidden}
+.track i{display:block;height:100%;border-radius:999px;background:var(--accent)}
+
+/* desktop */
+.mail{display:grid;grid-template-columns:232px 1fr;grid-template-rows:auto 1fr;background:var(--bg);min-height:700px;position:relative}
+.mmain{display:grid;grid-template-columns:440px 1fr;min-width:0}
+.mtop{grid-column:1/-1;display:flex;align-items:center;gap:20px;padding:14px 20px}
+.mtop .brand{width:212px}
+.mtop .acct{margin-left:auto}
+.search{flex:1;max-width:680px;display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--field-border);border-radius:14px;padding:10px 16px;color:var(--muted);font-size:14px}
+.search kbd{margin-left:auto}
+.search:focus-within,.psearch:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+.search input,.psearch input{flex:1;min-width:0;height:22px;font:inherit;font-size:14px;color:var(--heading);background:none;border:0;padding:0}
+.search input::placeholder,.psearch input::placeholder{color:var(--muted);opacity:1}
+.search input:focus-visible,.psearch input:focus-visible{outline:none}
+.boxes{padding:4px 12px 16px;display:flex;flex-direction:column;gap:2px}
+.compose{margin:0 4px 14px;padding:12px 18px;border-radius:14px;justify-content:flex-start}
+.quota{margin-top:auto;font-size:13px;color:var(--muted);padding:16px 12px 0}
+.list{background:var(--surface);border-radius:16px 16px 0 0;border:1px solid var(--line);border-bottom:0;margin-right:12px;overflow:hidden}
+.ltb{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);font-size:13px;color:var(--muted)}
+.ltb .r{margin-left:auto}
+.clist{list-style:none;margin:0;padding:0}
+.cv{position:relative;display:grid;grid-template-columns:24px 36px 1fr auto;gap:0 12px;padding:12px 16px;border-bottom:1px solid var(--line);font-size:14px}
+.cv .ck{grid-row:1/4;width:18px;height:18px;margin:7px 3px 0;accent-color:var(--accent);position:relative;z-index:1;cursor:pointer}
+.cv .av{grid-row:1/4}
+.cv .f{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text);text-decoration:none}
+.cv a.f::after{content:"";position:absolute;inset:0}
+.cv a.f:focus-visible{outline:none}
+.cv a.f:focus-visible::after{outline:3px solid var(--accent);outline-offset:-3px}
+.cv .f .c{font-weight:400;color:var(--muted)}
+.cv .dt{font-size:13px;color:var(--muted);display:flex;gap:6px;align-items:center}
+.cv .sj{grid-column:3/5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.cv .sn{grid-column:3/5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:13px}
+.cv .x{grid-column:3/5;margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.cv.un .f,.cv.un .sj{font-weight:700;color:var(--heading)}
+.cv.un .dt{color:var(--accent-text);font-weight:650}
+.cv.un .dt::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.cv.sel{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.star{color:var(--star);margin-left:auto;background:none;border:0;padding:3px;display:grid;place-items:center;border-radius:6px;cursor:pointer;position:relative;z-index:1}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12.5px;color:var(--text);background:var(--surface)}
+.why{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 10px;font-size:12.5px;font-weight:600;background:var(--warning-soft);color:var(--warning-text);border:0;font-family:inherit;text-align:left;cursor:pointer;position:relative;z-index:1}
+.pane{background:var(--surface);border-radius:16px 16px 0 0;border:1px solid var(--line);border-bottom:0;margin-right:20px;padding:22px 28px;min-width:0}
+.pane h2{margin:0;font-size:22px;font-weight:650;color:var(--heading);letter-spacing:-.01em;line-height:1.3}
+.pane .m{font-size:13px;color:var(--muted);margin:4px 0 14px}
+.racts{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.banner{border-radius:12px;padding:10px 14px;font-size:14px;margin-bottom:12px}
+.banner.warn{background:var(--warning-soft);color:var(--warning-text)}
+.banner b{display:block;font-size:15px}
+.banner ul{margin:6px 0 8px;padding-left:18px}
+.banner li{margin:2px 0}
+.banner .acts{display:flex;gap:8px;flex-wrap:wrap}
+.msg{border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+.mh{display:flex;gap:12px;align-items:center}
+.mh b{color:var(--heading)}
+.mh .a{display:block;font-size:13px;color:var(--muted)}
+.mh .t{margin-left:auto;font-size:13px;color:var(--muted);white-space:nowrap}
+.vd{margin-top:10px;font-size:13px;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.bd{margin:14px 0;font-size:15px;line-height:1.6;border-top:1px solid var(--line);padding-top:14px}
+.bd p{margin:0 0 10px}
+.qr{display:flex;gap:10px;flex-wrap:wrap}
+.toast{position:absolute;left:24px;bottom:24px;display:flex;align-items:center;gap:18px;background:var(--heading);color:var(--bg);border-radius:12px;padding:10px 12px 10px 16px;font-size:14px;box-shadow:0 8px 24px rgba(21,25,28,.2)}
+.toast button{font:inherit;font-weight:650;font-size:14px;color:var(--accent-dark);background:none;border:0;padding:6px 8px;border-radius:8px;cursor:pointer;min-height:32px}
+.toast button:focus-visible,.ptoast button:focus-visible{outline-color:var(--accent-dark)}
+
+/* phone */
+.row{display:flex;flex-wrap:wrap;gap:48px;align-items:flex-start}
+.phone{width:384px;background:var(--bezel);border-radius:44px;padding:12px;box-shadow:0 16px 40px rgba(21,25,28,.18)}
+.screen{width:360px;height:780px;border-radius:34px;overflow:hidden;background:var(--bg);position:relative;display:flex;flex-direction:column}
+.status{display:flex;justify-content:space-between;padding:10px 24px 4px;font-size:13px;font-weight:600;color:var(--heading);background:var(--chrome)}
+.addr{background:var(--chrome);padding:4px 16px 10px}
+.addr span{display:block;background:var(--surface);border-radius:999px;padding:4px 14px;font-size:12px;color:var(--muted);text-align:center}
+.ptop{display:flex;align-items:center;gap:8px;padding:10px 16px}
+.pbtn{font:inherit;font-size:13px;font-weight:550;min-height:44px;min-width:44px;border-radius:12px;border:1px solid var(--line);background:var(--surface);color:var(--text);display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:0 12px;cursor:pointer}
+.psearch{flex:1;min-width:0;min-height:44px;display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--field-border);border-radius:14px;padding:0 12px;color:var(--muted);font-size:14px}
+.pmain{flex:1;display:flex;flex-direction:column;min-height:0}
+.ptitle{display:flex;align-items:baseline;gap:8px;padding:2px 16px 8px}
+.ptitle h1{margin:0;font-size:20px;font-weight:650;color:var(--heading)}
+.ptitle span{font-size:13px;color:var(--muted)}
+.plist{background:var(--surface);border-top:1px solid var(--line);flex:1;overflow:hidden}
+.plist .cv{padding:12px 16px}
+.pfab{position:absolute;right:16px;bottom:16px;padding:12px 18px;border-radius:14px;min-height:48px;box-shadow:0 6px 18px rgba(21,25,28,.18)}
+.ptoast{position:absolute;left:16px;right:16px;bottom:80px;display:flex;align-items:center;gap:12px;background:var(--heading);color:var(--bg);border-radius:12px;padding:6px 8px 6px 14px;font-size:14px}
+.ptoast button{margin-left:auto;font:inherit;font-weight:650;color:var(--accent-dark);background:none;border:0;min-height:44px;min-width:64px;border-radius:8px;cursor:pointer}
+.pbar{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--surface);overflow:hidden}
+.pbar .pbtn{padding:0 10px}
+.pconv{flex:1;overflow:hidden;background:var(--surface);padding:14px 16px}
+.pconv h1{margin:0 0 2px;font-size:20px;font-weight:650;color:var(--heading);line-height:1.3}
+.pconv .m{font-size:13px;color:var(--muted);margin:0 0 12px}
+.pconv .msg{padding:12px 14px}
+.preply{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:var(--surface)}
+.preply .pbtn{flex:1}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-inbox" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13L22 12v7H2v-7z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/></symbol>
+    <symbol id="i-star-on" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v12h14V8M10 12h4"/></symbol>
+    <symbol id="i-octagon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="M12 8v5M12 16h.01"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 15h10l1-15"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h6l2 2h10v11H3z"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11l-9 9a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L20 8l-4-4L4 16z"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5 12 4l8 3.5v9L12 20l-8-3.5z"/><path d="M4 7.5 12 12l8-4.5"/></symbol>
+  </defs>
+</svg>
+
+<div class="doc">
+<header>
+  <h1>Key screen: Webmail</h1>
+  <p>Desktop with Mailbox list, Conversation list and reading pane. The open Conversation carries a Junk verdict with its explanation outside the message frame; a reply was just sent and the Undo toast is up. Then the same Conversation list and Conversation at 360 px, stacked, with visible buttons and no swipe.</p>
+</header>
+
+<h2 class="doc-h">1. Desktop, reading pane on, probable junk open, Undo toast after sending</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://mail.example.org/mail/inbox</div></div>
+  <div class="mail">
+    <a class="skip" href="#wm-main">Skip to Conversations</a>
+    <header class="mtop">
+      <div class="brand"><img src="../brand/logo-tabellarius-mark.svg" alt="" width="32" height="32" style="flex:none">Mail</div>
+      <div class="search" role="search"><svg aria-hidden="true" class="ic"><use href="#i-search"/></svg><label class="sr" for="q-desk">Search mail</label><input id="q-desk" type="search" placeholder="Search mail" aria-keyshortcuts="/"><kbd aria-hidden="true">/</kbd></div>
+      <button class="acct" type="button" aria-haspopup="menu" aria-label="Account menu, ines.moreau@example.org"><span class="av a2" aria-hidden="true">IM</span></button>
+    </header>
+    <nav class="boxes" aria-label="Mailboxes">
+      <button class="btn pri compose"><svg aria-hidden="true" class="ic"><use href="#i-pencil"/></svg>New message</button>
+      <a class="it on" href="#" aria-current="page"><svg aria-hidden="true" class="ic"><use href="#i-inbox"/></svg>Inbox<span class="n" style="color:var(--accent-text);font-weight:650">3<span class="sr"> unread</span></span></a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-star"/></svg>Starred</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-send"/></svg>Sent</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-file"/></svg>Drafts</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-clock"/></svg>Scheduled</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-archive"/></svg>Archive</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-octagon"/></svg>Junk<span class="n">2<span class="sr"> unread</span></span></a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-trash"/></svg>Trash</a>
+      <div class="grp">Your mailboxes</div>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-folder"/></svg>Clients</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-folder"/></svg>Invoices</a>
+      <div class="quota">1.2 GB of 10 GB used<div class="track"><i style="width:12%"></i></div></div>
+    </nav>
+    <main class="mmain" id="wm-main" tabindex="-1">
+    <h1 class="sr">Inbox</h1>
+    <section class="list" aria-label="Conversations">
+      <div class="ltb" role="toolbar" aria-label="Selected conversations"><button class="btn sm"><svg aria-hidden="true" class="ic"><use href="#i-archive"/></svg>Archive</button><button class="btn sm"><svg aria-hidden="true" class="ic"><use href="#i-octagon"/></svg>Junk</button><button class="btn sm" aria-label="Delete"><svg aria-hidden="true" class="ic"><use href="#i-trash"/></svg></button><span class="r">1-50 of 412</span></div>
+      <ul class="clist">
+        <li class="cv un sel" aria-setsize="412" aria-posinset="1"><input class="ck" type="checkbox" checked aria-label="Select: Prize Desk, You have been selected for a reward"><span class="av a2" aria-hidden="true">PD</span><a class="f" href="#" aria-current="true" aria-label="Unread. Prize Desk. You have been selected for a reward. 08:51. Probably junk." aria-describedby="d-sn1">Prize Desk</a><span class="dt" aria-hidden="true">08:51</span><span class="sj" aria-hidden="true">You have been selected for a reward</span><span class="sn" id="d-sn1" aria-hidden="true">Confirm your details within 24 hours</span><span class="x"><button class="why"><svg aria-hidden="true" class="ic-sm"><use href="#i-octagon"/></svg>Probably junk: sender not verified, never wrote to you before<span class="sr">. Show verdict details</span></button></span></li>
+        <li class="cv un" aria-setsize="412" aria-posinset="2"><input class="ck" type="checkbox" aria-label="Select: Alice Martin, October invoices for the Durand file"><span class="av a1" aria-hidden="true">AM</span><a class="f" href="#" aria-label="Unread. Alice Martin, me, 3 messages. October invoices for the Durand file. 08:20. 1 attachment. Starred." aria-describedby="d-sn2">Alice Martin, me <span class="c">3</span></a><span class="dt" aria-hidden="true">08:20</span><span class="sj" aria-hidden="true">October invoices for the Durand file</span><span class="sn" id="d-sn2" aria-hidden="true">Thanks, I attached the two missing receipts</span><span class="x"><span class="chip" aria-hidden="true"><svg aria-hidden="true" class="ic-sm"><use href="#i-clip"/></svg>receipts-oct.pdf</span><button class="star" type="button" aria-pressed="true" aria-label="Star"><svg aria-hidden="true" class="ic"><use href="#i-star-on"/></svg></button></span></li>
+        <li class="cv un" aria-setsize="412" aria-posinset="3"><input class="ck" type="checkbox" aria-label="Select: Bob Durand, Meeting moved to Thursday"><span class="av a3" aria-hidden="true">BD</span><a class="f" href="#" aria-label="Unread. Bob Durand. Meeting moved to Thursday. 07:55." aria-describedby="d-sn3">Bob Durand</a><span class="dt" aria-hidden="true">07:55</span><span class="sj" aria-hidden="true">Meeting moved to Thursday</span><span class="sn" id="d-sn3" aria-hidden="true">Same room, 10:00 instead of 9:00</span></li>
+        <li class="cv" aria-setsize="412" aria-posinset="4"><input class="ck" type="checkbox" aria-label="Select: Claire Petit, Welcome to the firm"><span class="av a4" aria-hidden="true">CP</span><a class="f" href="#" aria-label="Claire Petit. Welcome to the firm. Yesterday." aria-describedby="d-sn4">Claire Petit</a><span class="dt" aria-hidden="true">Yesterday</span><span class="sj" aria-hidden="true">Welcome to the firm</span><span class="sn" id="d-sn4" aria-hidden="true">Your account is ready, here is what to set up first</span></li>
+        <li class="cv" aria-setsize="412" aria-posinset="5"><input class="ck" type="checkbox" aria-label="Select: Example Bank, Your November statement is ready"><span class="av a1" aria-hidden="true">EB</span><a class="f" href="#" aria-label="Example Bank. Your November statement is ready. Dec 4." aria-describedby="d-sn5">Example Bank</a><span class="dt" aria-hidden="true">Dec 4</span><span class="sj" aria-hidden="true">Your November statement is ready</span><span class="sn" id="d-sn5" aria-hidden="true">Sign in to your account to view it</span></li>
+        <li class="cv" aria-setsize="412" aria-posinset="6"><input class="ck" type="checkbox" aria-label="Select: The Weekly Digest, Five ways to keep a quieter inbox"><span class="av a3" aria-hidden="true">WD</span><a class="f" href="#" aria-label="The Weekly Digest. Five ways to keep a quieter inbox. Dec 3." aria-describedby="d-sn6">The Weekly Digest</a><span class="dt" aria-hidden="true">Dec 3</span><span class="sj" aria-hidden="true">Five ways to keep a quieter inbox</span><span class="sn" id="d-sn6" aria-hidden="true">Filters, rules and the art of archiving</span></li>
+      </ul>
+    </section>
+    <article class="pane" aria-label="Conversation">
+      <h2>You have been selected for a reward</h2>
+      <div class="m">1 message in Inbox</div>
+      <div class="racts"><button class="btn sm"><svg aria-hidden="true" class="ic"><use href="#i-reply"/></svg>Reply</button><button class="btn sm"><svg aria-hidden="true" class="ic"><use href="#i-archive"/></svg>Archive</button><button class="btn sm"><svg aria-hidden="true" class="ic"><use href="#i-octagon"/></svg>Move to Junk</button><button class="btn sm">Mark as unread</button><span style="margin-left:auto;font-size:13px;color:var(--muted);align-self:center">Shortcuts: press <kbd>?</kbd></span></div>
+      <div class="banner warn" role="region" aria-label="Verdict details">
+        <b>Probably junk</b>
+        <ul>
+          <li>Sender not verified: example.net does not confirm it sent this message.</li>
+          <li>First contact: this sender never wrote to you before.</li>
+          <li>Wording often seen in prize scams.</li>
+        </ul>
+        <div>Score 4.6. Messages from 5.0 go to Junk, so this one stayed in your Inbox.</div>
+        <div class="acts" style="margin-top:8px"><button class="btn sm"><svg aria-hidden="true" class="ic-sm"><use href="#i-octagon"/></svg>Move to Junk</button><button class="btn sm">Not junk</button></div>
+      </div>
+      <div class="msg">
+        <div class="mh"><span class="av a2" aria-hidden="true">PD</span><span><b>Prize Desk</b><span class="a">winners@example.net, to me</span></span><span class="t">08:51, 2 hours ago</span></div>
+        <div class="vd"><span class="pill p-warn">Not verified</span>We could not confirm this message comes from example.net.</div>
+        <div class="bd"><p>Dear customer,</p><p>You have been selected for a reward. Confirm your details within 24 hours to receive it.</p><p>The Prize Desk</p></div>
+        <div class="qr"><button class="btn sm"><svg aria-hidden="true" class="ic"><use href="#i-reply"/></svg>Reply</button><button class="btn sm">Forward</button></div>
+      </div>
+    </article>
+    </main>
+    <section aria-label="Notifications"><div class="toast" role="status">Message sent.<button type="button" aria-keyshortcuts="Control+Z">Undo</button></div></section>
+  </div>
+</div>
+
+<h2 class="doc-h">2. Phone at 360 px: Conversation list (home view) with the Undo toast, then the Conversation full screen. Visible buttons, no swipe.</h2>
+<div class="row">
+  <div class="phone"><div class="screen">
+    <div class="status"><span>10:42</span><span>100%</span></div>
+    <div class="addr"><span>mail.example.org/mail/inbox</span></div>
+    <a class="skip" href="#wm-p1">Skip to Conversations</a>
+    <header class="ptop">
+      <button class="pbtn" aria-label="Mailboxes" aria-expanded="false"><svg aria-hidden="true" class="ic"><use href="#i-menu"/></svg></button>
+      <div class="psearch" role="search"><svg aria-hidden="true" class="ic"><use href="#i-search"/></svg><label class="sr" for="q-p1">Search mail</label><input id="q-p1" type="search" placeholder="Search mail"></div>
+      <button class="acct" type="button" aria-haspopup="menu" aria-label="Account menu, ines.moreau@example.org"><span class="av a2" aria-hidden="true">IM</span></button>
+    </header>
+    <main class="pmain" id="wm-p1" tabindex="-1">
+    <div class="ptitle"><h1>Inbox</h1><span>3 unread</span></div>
+    <section class="plist" aria-label="Conversations">
+      <ul class="clist">
+        <li class="cv un" aria-setsize="412" aria-posinset="1"><input class="ck" type="checkbox" aria-label="Select: Prize Desk, You have been selected for a reward"><span class="av a2" aria-hidden="true">PD</span><a class="f" href="#" aria-label="Unread. Prize Desk. You have been selected for a reward. 08:51. Probably junk." aria-describedby="p-sn1">Prize Desk</a><span class="dt" aria-hidden="true">08:51</span><span class="sj" aria-hidden="true">You have been selected for a reward</span><span class="sn" id="p-sn1" aria-hidden="true">Confirm your details within 24 hours</span><span class="x"><button class="why"><svg aria-hidden="true" class="ic-sm"><use href="#i-octagon"/></svg>Probably junk: sender not verified, never wrote to you before<span class="sr">. Show verdict details</span></button></span></li>
+        <li class="cv un" aria-setsize="412" aria-posinset="2"><input class="ck" type="checkbox" aria-label="Select: Alice Martin, October invoices for the Durand file"><span class="av a1" aria-hidden="true">AM</span><a class="f" href="#" aria-label="Unread. Alice Martin, me, 3 messages. October invoices for the Durand file. 08:20. 1 attachment. Starred." aria-describedby="p-sn2">Alice Martin, me <span class="c">3</span></a><span class="dt" aria-hidden="true">08:20</span><span class="sj" aria-hidden="true">October invoices for the Durand file</span><span class="sn" id="p-sn2" aria-hidden="true">Thanks, I attached the two missing receipts</span><span class="x"><span class="chip" aria-hidden="true"><svg aria-hidden="true" class="ic-sm"><use href="#i-clip"/></svg>receipts-oct.pdf</span><button class="star" type="button" aria-pressed="true" aria-label="Star"><svg aria-hidden="true" class="ic"><use href="#i-star-on"/></svg></button></span></li>
+        <li class="cv un" aria-setsize="412" aria-posinset="3"><input class="ck" type="checkbox" aria-label="Select: Bob Durand, Meeting moved to Thursday"><span class="av a3" aria-hidden="true">BD</span><a class="f" href="#" aria-label="Unread. Bob Durand. Meeting moved to Thursday. 07:55." aria-describedby="p-sn3">Bob Durand</a><span class="dt" aria-hidden="true">07:55</span><span class="sj" aria-hidden="true">Meeting moved to Thursday</span><span class="sn" id="p-sn3" aria-hidden="true">Same room, 10:00 instead of 9:00</span></li>
+        <li class="cv" aria-setsize="412" aria-posinset="4"><input class="ck" type="checkbox" aria-label="Select: Claire Petit, Welcome to the firm"><span class="av a4" aria-hidden="true">CP</span><a class="f" href="#" aria-label="Claire Petit. Welcome to the firm. Yesterday." aria-describedby="p-sn4">Claire Petit</a><span class="dt" aria-hidden="true">Yesterday</span><span class="sj" aria-hidden="true">Welcome to the firm</span><span class="sn" id="p-sn4" aria-hidden="true">Your account is ready, here is what to set up first</span></li>
+      </ul>
+    </section>
+    </main>
+    <section aria-label="Notifications"><div class="ptoast" role="status">Message sent.<button type="button" aria-keyshortcuts="Control+Z">Undo</button></div></section>
+    <button class="btn pri pfab"><svg aria-hidden="true" class="ic"><use href="#i-pencil"/></svg>New message</button>
+  </div></div>
+
+  <div class="phone"><div class="screen">
+    <div class="status"><span>10:43</span><span>100%</span></div>
+    <div class="addr"><span>mail.example.org/mail/inbox</span></div>
+    <a class="skip" href="#wm-p2">Skip to the Conversation</a>
+    <main class="pmain" id="wm-p2" tabindex="-1">
+    <div class="pbar" role="toolbar" aria-label="Conversation actions">
+      <button class="pbtn" aria-label="Back to Inbox"><svg aria-hidden="true" class="ic"><use href="#i-left"/></svg></button>
+      <button class="pbtn"><svg aria-hidden="true" class="ic"><use href="#i-archive"/></svg>Archive</button>
+      <button class="pbtn"><svg aria-hidden="true" class="ic"><use href="#i-octagon"/></svg>Junk</button>
+      <button class="pbtn" aria-label="Delete"><svg aria-hidden="true" class="ic"><use href="#i-trash"/></svg></button>
+    </div>
+    <article class="pconv" aria-labelledby="pconv-h">
+      <h1 id="pconv-h">You have been selected for a reward</h1>
+      <p class="m">1 message in Inbox</p>
+      <div class="banner warn" role="region" aria-label="Verdict details">
+        <b>Probably junk</b>
+        <ul>
+          <li>Sender not verified: example.net does not confirm it sent this message.</li>
+          <li>First contact: this sender never wrote to you before.</li>
+          <li>Wording often seen in prize scams.</li>
+        </ul>
+        <div>Score 4.6. Messages from 5.0 go to Junk, so this one stayed in your Inbox.</div>
+        <div class="acts" style="margin-top:8px"><button class="pbtn">Move to Junk</button><button class="pbtn">Not junk</button></div>
+      </div>
+      <div class="msg">
+        <div class="mh"><span class="av a2" aria-hidden="true">PD</span><span><b>Prize Desk</b><span class="a">winners@example.net</span></span><span class="t">08:51</span></div>
+        <div class="vd"><span class="pill p-warn">Not verified</span></div>
+        <div class="bd" style="margin-bottom:0"><p>Dear customer,</p><p>You have been selected for a reward. Confirm your details within 24 hours to receive it.</p></div>
+      </div>
+    </article>
+    </main>
+    <div class="preply"><button class="pbtn"><svg aria-hidden="true" class="ic"><use href="#i-reply"/></svg>Reply</button><button class="pbtn">Forward</button></div>
+  </div></div>
+</div>
+</div>
+</body>
+</html>

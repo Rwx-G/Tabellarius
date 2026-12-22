@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Key screen: Invitation activation - Tabellarius</title>
+<style>
+/*
+  Key screen: Invitation activation. Phone at 360 px: choose a password, the 2FA offer, the expired or used
+  link. Then a 1280 px browser frame of the password page with a field error. Light theme (pages before
+  sign-in follow the OS only).
+
+  Spine sections this mock illustrates (check these before changing it):
+  - DESIGN.md: Brand & Style (Mark: logo-tabellarius-mark.svg on auth cards, wordmark TABELLARIVS);
+    Layout & Spacing (phone-margin, target-touch 44 px); Typography (display, title-empty, label, body,
+    meta); Components: Buttons, Input, Focus ring, Status pill (passing), Card, Empty state icon tile,
+    Fix box; Do's and Don'ts (cause and next step, never color alone).
+  - EXPERIENCE.md: Information Architecture > Account portal entry pages (activation link page: set
+    password, offer 2FA, then Connect a device) and Other surfaces (Activation link page); Key Flows:
+    Activation steps 2 and 3 and its failure; State Patterns: Error field, Link expired or used (invitation
+    or reset); Security-sensitive UI: Non-enumeration; Accessibility Floor; Foundation: Theme (OS only
+    before sign-in), Language (browser before sign-in).
+  - .memlog.md: user onboarding (single-use link valid 72 h [ASSUMPTION], the User sets the password, then
+    the 2FA offer); auth-style pages use one centered single-card layout (full width with 16 px margins on
+    phones, card of at most 420 px centered horizontally and vertically on wider screens); password rules
+    after NIST SP 800-63B rev 4 (15 to 128 characters, no composition rules, spaces and Unicode allowed,
+    local list of common and breached passwords, live checklist, show-password toggle, autocomplete
+    new-password); logo final.
+
+  Layout and behavior drawn here:
+  - The card centers both ways in the viewport; on a phone a tall card simply starts at the top margin.
+  - Inputs use 16 px text (no zoom on iOS), 48 px height; the Show toggle is a 44 px button with the
+    accessible name "Show password" and aria-pressed.
+  - Field boundaries use the field-border token (#80878d light, #737b82 dark), 3:1 or more.
+  - Credential fields: autocomplete="username" on the hidden address, "new-password" on both password
+    fields; nothing blocks paste. Each card sits in main; one h1 per page.
+  - The password field is described by the hint only. The visible checklist is not a live region: a
+    separate visually hidden polite status speaks rule changes only, debounced about 1 s after typing
+    stops. Each rule states its state in a word ("Met", "Not yet", "No") and an icon, besides its color.
+  - The "For" address wraps instead of being truncated.
+  - The submit button stays enabled; on submit, an unmet rule shows as an error under its field, the field
+    gets aria-invalid and focus moves to it (frame 4).
+  - Error page: icon, heading, cause, next step. One answer for a used, expired, replaced or unknown link
+    (FR-10, AD-12): it names neither the invited account nor the issuing Administrator and offers no mail
+    link. "Sign in" covers the already-used case.
+
+  Tokens: DESIGN.md light theme. Presentation only (not product tokens): #dcdcd6 canvas, #2b2f33 device
+  bezel and gesture handle, #e8e8e3 browser chrome.
+*/
+:root{
+  --bg:#f4f4f1;--surface:#ffffff;--surface-2:#f9f9f7;--field:#eef0ee;--line:#e2e4e0;--field-border:#80878d;
+  --text:#2b2f33;--muted:#5c6369;--heading:#15191c;
+  --accent:#0f6b8a;--accent-soft:#e2f0f4;--accent-text:#0b5068;--on-accent:#ffffff;
+  --passing:#2f8a57;--passing-soft:#e5f3ea;--passing-text:#1b5e38;
+  --failing:#c8372d;--failing-soft:#fde9e7;--failing-text:#9c241b;
+  --canvas:#dcdcd6;--bezel:#2b2f33;--chrome:#e8e8e3;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --serif:Georgia,"Times New Roman",serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.55;font-variant-numeric:tabular-nums}
+.doc{max-width:1340px;margin:0 auto;padding:36px 24px 72px}
+.doc>header h1{margin:0 0 6px;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em}
+.doc>header p{margin:0 0 28px;max-width:900px}
+.row{display:flex;flex-wrap:wrap;gap:40px;align-items:flex-start}
+.doc-h{font-size:14px;font-weight:600;color:var(--muted);margin:0 0 12px;max-width:384px}
+.doc-h2{font-size:14px;font-weight:600;color:var(--muted);margin:48px 0 12px}
+.ic{width:18px;height:18px;flex:none}
+.ic-sm{width:16px;height:16px;flex:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+
+/* Device frames (presentation) */
+.phone{width:384px;background:var(--bezel);border-radius:44px;padding:12px;box-shadow:0 16px 40px rgba(21,25,28,.18)}
+.screen{width:360px;min-height:800px;border-radius:34px;overflow:hidden;background:var(--bg);display:flex;flex-direction:column}
+.sys{display:flex;justify-content:space-between;padding:8px 22px 2px;font-size:13px;font-weight:600;color:var(--heading);background:var(--chrome)}
+.url{background:var(--chrome);padding:4px 14px 10px}
+.url span{display:block;background:var(--surface);border-radius:999px;padding:6px 14px;font-size:13px;color:var(--muted);text-align:center}
+.gesture{height:22px;display:grid;place-items:center}
+.gesture i{display:block;width:108px;height:4px;border-radius:4px;background:var(--bezel)}
+.browser{width:1280px;background:var(--surface);border-radius:12px;overflow:hidden;box-shadow:0 16px 40px rgba(21,25,28,.18);border:1px solid #c9c9c3}
+.b-tabs{display:flex;align-items:flex-end;gap:8px;background:var(--chrome);padding:8px 12px 0}
+.b-tab{display:flex;align-items:center;gap:8px;background:var(--surface);border-radius:10px 10px 0 0;padding:7px 14px;font-size:13px;color:var(--heading)}
+.b-tab img{width:16px;height:16px}
+.b-bar{display:flex;align-items:center;background:var(--surface);padding:8px 12px;border-bottom:1px solid var(--line)}
+.b-bar span{flex:1;background:var(--field);border-radius:999px;padding:6px 16px;font-size:13px;color:var(--muted)}
+
+/* Product: centered single-card auth layout */
+.auth{flex:1;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg)}
+.auth.tall{min-height:840px}
+.auth-card{width:100%;max-width:420px;background:var(--surface);border:1px solid var(--line);border-radius:16px;box-shadow:0 1px 3px rgba(21,25,28,.06);padding:24px 20px}
+.wide .auth-card{padding:32px 32px 28px}
+.lockup{display:flex;align-items:center;justify-content:center;gap:10px;margin:0 0 18px}
+.lockup img{width:48px;height:48px}
+.wordmark{font-family:var(--serif);font-size:18px;letter-spacing:.16em;color:var(--heading);line-height:1}
+.auth-card h1{margin:0;text-align:center;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em;line-height:1.2}
+.for{margin:6px 0 22px;text-align:center;font-size:15px;color:var(--muted)}
+.for b{overflow-wrap:anywhere;color:var(--heading);font-weight:600}
+.fld{margin-bottom:18px}
+label{display:block;font-size:15px;font-weight:600;color:var(--heading);margin:0 0 6px}
+.pw{position:relative}
+.in{display:block;width:100%;height:48px;font:inherit;font-size:16px;color:var(--heading);background:var(--field);border:1px solid var(--field-border);border-radius:12px;padding:0 92px 0 14px}
+.in.is-focus{outline:3px solid var(--accent);outline-offset:2px;background:var(--surface);border-color:var(--accent)}
+.in[aria-invalid="true"]{border:2px solid var(--failing-text);background:var(--surface)}
+.eye{position:absolute;right:2px;top:2px;height:44px;min-width:80px;display:inline-flex;align-items:center;justify-content:center;gap:6px;font:inherit;font-size:14px;font-weight:550;color:var(--accent-text);background:transparent;border:0;border-radius:10px;cursor:pointer}
+.hint{font-size:14px;color:var(--muted);margin:8px 0 0;line-height:1.5}
+.rules{list-style:none;margin:12px 0 0;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2);display:flex;flex-direction:column;gap:8px}
+.rules li{display:grid;grid-template-columns:20px 1fr auto;align-items:start;gap:10px;font-size:14px;line-height:1.4;color:var(--text)}
+.rules .ico{width:20px;height:20px;margin-top:-1px}
+.rules .st{font-size:13px;font-weight:650;white-space:nowrap}
+.rules .met .ico,.rules .met .st{color:var(--passing-text)}
+.rules .todo .ico,.rules .todo .st{color:var(--muted)}
+.rules .bad .ico,.rules .bad .st{color:var(--failing-text)}
+.err{display:flex;gap:8px;align-items:flex-start;margin:8px 0 0;font-size:14px;font-weight:550;color:var(--failing-text);line-height:1.45}
+.err .ic{margin-top:1px}
+.btn{font:inherit;font-size:15px;font-weight:600;border-radius:12px;padding:10px 16px;min-height:48px;border:1px solid var(--line);background:var(--surface);color:var(--text);display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;text-decoration:none}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.full{width:100%}
+.stack{display:flex;flex-direction:column;gap:10px}
+.note{font-size:14px;color:var(--muted);margin:14px 0 0;text-align:center}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;border-radius:999px;padding:2px 11px 2px 9px;white-space:nowrap}
+.pill::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+.p-ok{background:var(--passing-soft);color:var(--passing-text)}
+.center{text-align:center}
+.tile{width:64px;height:64px;border-radius:20px;display:grid;place-items:center;margin:0 auto 14px}
+.tile.accent{background:var(--accent-soft);color:var(--accent-text)}
+.tile.failing{background:var(--failing-soft);color:var(--failing-text)}
+.tile svg{width:28px;height:28px}
+.auth-card h1.t2{font-size:20px;line-height:1.3;letter-spacing:0}
+.body{margin:10px 0 0;font-size:15px;text-align:left}
+.fix{margin:18px 0;padding:12px 14px;background:var(--surface-2);border:1px solid var(--line);border-radius:12px;font-size:15px;text-align:left}
+.fix b{display:block;color:var(--heading);font-weight:650;margin-bottom:2px}
+.fix p{margin:0}
+.fix p+p{margin-top:6px;font-size:14px;color:var(--muted)}
+.alt{margin:16px 0 8px;font-size:14px;color:var(--muted);text-align:center}
+.wide{min-height:880px;background:var(--bg)}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-met" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.7 2.7L16 9.8"/></symbol>
+    <symbol id="i-todo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-dasharray="3 2.6"><circle cx="12" cy="12" r="9"/></symbol>
+    <symbol id="i-bad" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></symbol>
+    <symbol id="i-shieldok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3z"/><path d="M9 12l2 2 4-4"/></symbol>
+    <symbol id="i-expired" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9.5 2.5h5"/></symbol>
+  </defs>
+</svg>
+
+<div class="doc">
+<header>
+  <h1>Key screen: Invitation activation</h1>
+  <p>The User opens the single-use invitation link, chooses her password against a live checklist, is offered 2FA, then lands on Connect a device. Every page uses the centered single-card layout: full width with 16 px margins on a phone, a card of at most 420 px centered both ways on a wider screen. The failure state is the expired or already-used link, with the next step.</p>
+</header>
+
+<div class="row">
+  <section>
+    <h2 class="doc-h">1. Choose a password, focus in the first field</h2>
+    <div class="phone"><div class="screen">
+      <div class="sys"><span>9:38</span><span>100%</span></div>
+      <div class="url"><span>mail.example.org/activate</span></div>
+      <main class="auth">
+        <form class="auth-card" action="#" method="post" novalidate>
+          <div class="lockup"><img src="../brand/logo-tabellarius-mark.svg" alt="Tabellarius"><span class="wordmark" aria-hidden="true">TABELLARIVS</span></div>
+          <h1>Choose a password</h1>
+          <p class="for">For <b>ines.moreau@example.org</b></p>
+          <input type="email" name="username" autocomplete="username" value="ines.moreau@example.org" hidden>
+
+          <div class="fld">
+            <label for="a-pw">New password</label>
+            <div class="pw">
+              <input class="in is-focus" id="a-pw" name="password" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" value="corner lamp river" aria-describedby="a-hint">
+              <button class="eye" type="button" aria-label="Show password" aria-pressed="false" aria-controls="a-pw"><svg aria-hidden="true" class="ic"><use href="#i-eye"/></svg>Show</button>
+            </div>
+            <p class="hint" id="a-hint">15 to 128 characters. Spaces and any letters or symbols are allowed. A few unrelated words are strong and easy to remember.</p>
+            <ul class="rules" id="a-rules" aria-label="Password rules">
+              <li class="met"><svg class="ico" aria-hidden="true"><use href="#i-met"/></svg><span>At least 15 characters</span><span class="st">Met</span></li>
+              <li class="met"><svg class="ico" aria-hidden="true"><use href="#i-met"/></svg><span>Not a common or breached password</span><span class="st">Met</span></li>
+              <li class="todo"><svg class="ico" aria-hidden="true"><use href="#i-todo"/></svg><span>Both entries match</span><span class="st">Not yet</span></li>
+            </ul>
+            <p class="sr" role="status">At least 15 characters: met. Not a common or breached password: met.</p>
+          </div>
+
+          <div class="fld">
+            <label for="a-pw2">Type the password again</label>
+            <div class="pw">
+              <input class="in" id="a-pw2" name="password-again" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
+              <button class="eye" type="button" aria-label="Show password again" aria-pressed="false" aria-controls="a-pw2"><svg aria-hidden="true" class="ic"><use href="#i-eye"/></svg>Show</button>
+            </div>
+          </div>
+
+          <button class="btn pri full" type="submit">Set password</button>
+          <p class="note">Only you know this password. Your administrator never sees it.</p>
+        </form>
+      </main>
+      <div class="gesture" aria-hidden="true"><i></i></div>
+    </div></div>
+  </section>
+
+  <section>
+    <h2 class="doc-h">2. Password set, then the 2FA offer</h2>
+    <div class="phone"><div class="screen">
+      <div class="sys"><span>9:39</span><span>100%</span></div>
+      <div class="url"><span>mail.example.org/activate</span></div>
+      <main class="auth">
+        <div class="auth-card center">
+          <div class="lockup"><img src="../brand/logo-tabellarius-mark.svg" alt="Tabellarius"><span class="wordmark" aria-hidden="true">TABELLARIVS</span></div>
+          <p style="margin:0 0 16px" role="status"><span class="pill p-ok">Password set</span></p>
+          <div class="tile accent" aria-hidden="true"><svg aria-hidden="true"><use href="#i-shieldok"/></svg></div>
+          <h1 class="t2">Add a second step to sign-in</h1>
+          <p class="body">With 2FA, signing in asks for your password and a code from an authenticator app on your phone. Someone who learns your password still cannot get in.</p>
+          <p class="body" style="margin-bottom:22px">You also get recovery codes, shown once, in case you lose your phone.</p>
+          <div class="stack">
+            <a class="btn pri full" href="#">Set up 2FA</a>
+            <a class="btn full" href="#">Not now</a>
+          </div>
+          <p class="note">You can turn on 2FA later in Security. Next, you connect your phone or computer.</p>
+        </div>
+      </main>
+      <div class="gesture" aria-hidden="true"><i></i></div>
+    </div></div>
+  </section>
+
+  <section>
+    <h2 class="doc-h">3. Error: the invitation link has expired or was already used</h2>
+    <div class="phone"><div class="screen">
+      <div class="sys"><span>9:38</span><span>100%</span></div>
+      <div class="url"><span>mail.example.org/activate</span></div>
+      <main class="auth">
+        <div class="auth-card center">
+          <div class="lockup"><img src="../brand/logo-tabellarius-mark.svg" alt="Tabellarius"><span class="wordmark" aria-hidden="true">TABELLARIVS</span></div>
+          <div class="tile failing" aria-hidden="true"><svg aria-hidden="true"><use href="#i-expired"/></svg></div>
+          <h1 class="t2">This link has expired or was already used</h1>
+          <p class="body">An invitation link works once, and for 72 hours. This one can no longer set a password.</p>
+          <div class="fix">
+            <b>What to do</b>
+            <p>Ask your administrator for a new invitation link. The new link replaces this one.</p>
+          </div>
+          <p class="alt">Already chose your password with this link?</p>
+          <a class="btn pri full" href="#">Sign in</a>
+        </div>
+      </main>
+      <div class="gesture" aria-hidden="true"><i></i></div>
+    </div></div>
+  </section>
+</div>
+
+<h2 class="doc-h2">4. Choose a password at 1280 px, after Set password with entries that differ: the card centers both ways, the error sits under its field and focus moves there</h2>
+<div class="browser">
+  <div class="b-tabs"><div class="b-tab"><img src="../brand/logo-tabellarius-mark.svg" alt="">Choose a password - Tabellarius</div></div>
+  <div class="b-bar"><span>https://mail.example.org/activate</span></div>
+  <main class="auth wide">
+    <form class="auth-card" action="#" method="post" novalidate>
+      <div class="lockup"><img src="../brand/logo-tabellarius-mark.svg" alt="Tabellarius"><span class="wordmark" aria-hidden="true">TABELLARIVS</span></div>
+      <h1>Choose a password</h1>
+      <p class="for">For <b>ines.moreau@example.org</b></p>
+      <input type="email" name="username" autocomplete="username" value="ines.moreau@example.org" hidden>
+
+      <div class="fld">
+        <label for="d-pw">New password</label>
+        <div class="pw">
+          <input class="in" id="d-pw" name="password" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" value="corner lamp river" aria-describedby="d-hint">
+          <button class="eye" type="button" aria-label="Show password" aria-pressed="false" aria-controls="d-pw"><svg aria-hidden="true" class="ic"><use href="#i-eye"/></svg>Show</button>
+        </div>
+        <p class="hint" id="d-hint">15 to 128 characters. Spaces and any letters or symbols are allowed. A few unrelated words are strong and easy to remember.</p>
+        <ul class="rules" id="d-rules" aria-label="Password rules">
+          <li class="met"><svg class="ico" aria-hidden="true"><use href="#i-met"/></svg><span>At least 15 characters</span><span class="st">Met</span></li>
+          <li class="met"><svg class="ico" aria-hidden="true"><use href="#i-met"/></svg><span>Not a common or breached password</span><span class="st">Met</span></li>
+          <li class="bad"><svg class="ico" aria-hidden="true"><use href="#i-bad"/></svg><span>Both entries match</span><span class="st">No</span></li>
+        </ul>
+        <p class="sr" role="status"></p>
+      </div>
+
+      <div class="fld">
+        <label for="d-pw2">Type the password again</label>
+        <div class="pw">
+          <input class="in is-focus" id="d-pw2" name="password-again" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" value="corner lamp rivers" aria-invalid="true" aria-describedby="d-err">
+          <button class="eye" type="button" aria-label="Show password again" aria-pressed="false" aria-controls="d-pw2"><svg aria-hidden="true" class="ic"><use href="#i-eye"/></svg>Show</button>
+        </div>
+        <p class="err" id="d-err"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg><span><span class="sr">Error: </span>The two entries are different. Type the same password in both fields.</span></p>
+      </div>
+
+      <button class="btn pri full" type="submit">Set password</button>
+      <p class="note">Only you know this password. Your administrator never sees it.</p>
+    </form>
+  </main>
+</div>
+</div>
+</body>
+</html>

@@ -1,0 +1,143 @@
+# Testing
+
+How Tabellarius is tested, for contributors. `sh scripts/check.sh` is the single gate: every tier below is one argument of that script, runs on Linux x86_64 in the CI image built from `docker/ci.Dockerfile`, and is what the workflows under `.github/workflows` run. On Windows, run it from Git Bash with Docker Desktop.
+
+Author: Romain G.
+
+## Tiers
+
+| Tier | Command | Where CI runs it | What it runs |
+| --- | --- | --- | --- |
+| pr | `sh scripts/check.sh` | `pr.yml`, every pull request and push to `main` | On the workspace: `cargo build --all-targets`, `cargo fmt --check`, `cargo clippy -D warnings`, `cargo doc` with rustdoc warnings denied, `cargo test`, `cargo deny check`. On the fuzz crate: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, `cargo deny check` with `fuzz/deny.toml`. Then `typos`, a 30-second run of each fuzz target, and zizmor and actionlint on `.github/`. Every cargo step but `fmt` is `--locked` |
+| release | `sh scripts/check.sh release` | `release.yml`, by hand | the pr tier, then `cargo build --workspace --release` |
+| audit | `sh scripts/check.sh audit` | `audit.yml`, daily | `cargo audit --deny warnings` on `Cargo.lock` and on `fuzz/Cargo.lock` |
+| miri | `sh scripts/check.sh miri` | `nightly.yml` | the unit tests of `vfs` under Miri (below) |
+| kills | `sh scripts/check.sh kills` | `nightly.yml`, with 1,000 kills and a 5 GB account | the forced-kill loop and the recovery time of a large account (below) |
+| powerloss | `sh scripts/check.sh powerloss` | `release.yml`, with 100 power cuts | the power cuts through LazyFS (below) |
+| fuzz | `sh scripts/check.sh fuzz` | `nightly.yml`, 600 seconds a target | every fuzz target for `TABELLARIUS_FUZZ_SECONDS` seconds each (below) |
+| cov | `sh scripts/check.sh cov` | `nightly.yml` | line coverage of the workspace tests with `cargo llvm-cov`, reported without a threshold (below) |
+| e2e | `sh tests/e2e/run.sh smoke` | `nightly.yml` | the end-to-end harness: every service answers and the server under test runs |
+
+The `pr.yml` workflow also runs the DCO check (`scripts/dco.sh`, described in `CONTRIBUTING.md`) on every pull request and every push to `main`. The jobs of the scheduled workflows, `nightly.yml` and `audit.yml`, carry `if: github.repository == 'Rwx-G/Tabellarius'` and run only in this repository, never on a fork's schedule; a workspace policy test requires that exact guard on every scheduled job.
+
+Every tier needs network access: the advisory database is fetched on each run, and the `cargo deny` fixtures resolve their crates.io metadata.
+
+### Build cache
+
+Locally, build output, the crate registry and the advisory database persist in the Docker volumes `tabellarius-target`, `tabellarius-cargo-registry` and `tabellarius-advisory-db`, so reruns are incremental. With `TABELLARIUS_CACHE_DIR` set to an absolute host directory, its `target`, `cargo-registry` and `advisory-db` subdirectories are bind-mounted in their place and incremental compilation is off. The workflows set it and keep three actions caches, described at the top of `pr.yml`: the crate registry with the advisory database, keyed on both lock files; the build output, keyed on the stable and nightly toolchains, the CI image and both lock files; and the nightly fuzzing corpus. Only the pr gates of a push to `main` save the registry and build caches; pull requests and nightly jobs restore them. The toolchain is always the CI image's own, never a cache.
+
+### Inside the container
+
+`scripts/check.sh` passes into every container:
+
+- a 64 MiB tmpfs at `/small-fs`, named by `TABELLARIUS_SMALL_FS`, with `TABELLARIUS_REQUIRE_SMALL_FS` set, so the full-disk tests fail rather than skip;
+- the host's `CI`, under which the full-disk tests and the hygiene test fail where they would otherwise skip;
+- `TABELLARIUS_DURABILITY_SEED_OVERRIDE`, to replay a durability run;
+- `TABELLARIUS_HOST_OWNER`, set by the script, not by hand: on a Linux host, where the containers run as root, the caller's uid and gid, to which an exit trap hands back `fuzz/corpus`, `fuzz/artifacts` and `target/coverage`. It is empty on Windows and when the caller is root.
+
+### What the pr tier proves beyond the tests of each crate
+
+- **Workspace policy** (`crates/tabellarius/tests/workspace_policy.rs`): the dependency edges against `layers.toml` and the architecture, the `unsafe` policy, the commit scopes, the clippy bans, the exact fork guard of every scheduled job, and the text-hygiene check. That check scans every file `git ls-files --cached --others --exclude-standard` lists, except `-text` files, and refuses a carriage return, an em dash or an emoji, naming the file and the line. Emoji are recognized from tables generated from Unicode 17.0, so text symbols such as a check mark or a warning sign without the emoji selector pass. Outside a git work tree the check skips with a message, unless `CI=true`, where it fails.
+- **Supply chain** (`crates/tabellarius/tests/supply_chain.rs`): `cargo deny` on the fixture crates of `tests/fixtures/` that must fail and the one wrapper that must pass; exact pins; action and image hash pins; the CI image's tools, each verified by SHA-256; Dependabot coverage of every lock file, Dockerfile and Compose file; `fuzz/deny.toml` differing from the root policy only by its fuzz-only exceptions; the crates both lock files hold resolving to the same versions; and `THIRD_PARTY.md` against the tree.
+- **`unsafe` register** (`crates/tabellarius/tests/unsafe_register.rs`): every item of `vfs` allowed `unsafe_code` has a row in `crates/vfs/UNSAFE.md`, and every row names an item that still has one.
+- **Replay property** (`crates/store`): random op sequences of every family, replayed onto empty `global.db`, `queue.db` and `account.db` stores, give identical logical dumps.
+- **Golden fixtures and fuzz seeds**: every op variant and key format still encodes to its committed bytes, and every fuzz seed still parses as its target expects (below).
+- **`typos`**: over every file git does not ignore, hidden ones included. `_typos.toml` excludes only spike results, the generated sprint status and the binary fuzz inputs, and each ignored word or pattern names the false positive it covers.
+
+## Seeds
+
+Randomized tests print their seed when they fail and take it back from an environment variable, so a failure replays exactly.
+
+- **Replay property test.** It draws a random seed per run. On failure it prints `rerun with TABELLARIUS_REPLAY_SEED=<seed>`. Rerun it inside the CI image, or on a Linux host with its tools:
+
+  ```sh
+  TABELLARIUS_REPLAY_SEED=<seed> cargo test -p tabellarius-store --lib --locked random_op_sequences_replayed_onto_empty_stores_give_identical_dumps
+  ```
+
+  A value that is not a number fails the run rather than running another seed.
+
+- **Forced kills and power cuts** (`crates/store/tests/durability.rs`). Children run mixed writes, maintenance (key rotation, re-seal, retirement) and, one run in three, a torn page or WAL frame write injected through the `vfs` `fault-injection` feature (test-only, refused in the binary graph by the workspace policy); part of the nearly full runs use a real ext4 volume. Each run prints `seed <seed> (replay with TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed>)`. `scripts/check.sh` passes that variable into the container, so the same draws replay with:
+
+  ```sh
+  TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed> sh scripts/check.sh kills
+  ```
+
+## Durability loop
+
+The three durability tests are `#[ignore]`d in the pr tier and need the `test-families` feature. Each starts the test binary as a child process doing mixed writes (account and queue blobs with the rows naming them, removals, two-family batches, cross-store intent flows) while a thread of the child runs blob collection passes with a short grace. The child records every write it was told was durable in an fsynced side channel outside the data directory. After each kill or cut the parent checks that the store opens with no intent left open, every database passes `PRAGMA integrity_check`, every acknowledged write is present, every flow is complete with each follow-up applied exactly once, no row names a missing blob, and two collection passes with no grace leave exactly the blobs rows name. Part of the kills run on the nearly full tmpfs, where only errors caused by the lack of space are accepted.
+
+## Environment variables
+
+Set by hand or by the workflows:
+
+| Variable | Read by | Effect |
+| --- | --- | --- |
+| `TABELLARIUS_REPLAY_SEED` | replay property test | Seed of the run; random when unset |
+| `TABELLARIUS_DURABILITY_SEED_OVERRIDE` | durability tests | Seed of a forced-kill or power-cut run; random when unset |
+| `TABELLARIUS_KILLS` | `forced_kills` | Number of forced kills; 20 when unset, 1,000 in the nightly job |
+| `TABELLARIUS_EXT4_FS` | `forced_kills` | Mount point of a small ext4 volume; the nearly full runs alternate between it and the tmpfs. `sh scripts/check.sh kills` loop-mounts a 64 MiB ext4 image there (privileged container) |
+| `TABELLARIUS_REQUIRE_EXT4_FS` | `forced_kills` | When set, the loop fails instead of skipping the ext4 runs if `TABELLARIUS_EXT4_FS` is missing |
+| `TABELLARIUS_RECOVERY_BYTES` | `the_recovery_time` | Blob bytes of the account whose recovery is timed; 32 MiB when unset, 5,000,000,000 in the nightly job |
+| `TABELLARIUS_POWER_CUTS` | `power_cuts` | Number of power cuts; 5 when unset, 100 in the release job |
+| `TABELLARIUS_FUZZ_SECONDS` | fuzz tier | Seconds of fuzzing per target, a whole number above zero (anything else fails the tier); 600 when unset |
+| `TABELLARIUS_CACHE_DIR` | `scripts/check.sh` | Absolute host directory whose `target`, `cargo-registry` and `advisory-db` replace the Docker volumes; set by the workflows |
+| `TABELLARIUS_WRITE_SEEDS` | `fuzz/tests/seeds.rs` | `derived` or `all`: rewrite the fuzz seeds instead of only checking them (Fuzzing, below) |
+| `TABELLARIUS_LAZYFS` | `power_cuts` | Path of the LazyFS binary; `/usr/local/bin/lazyfs` when unset, as in the powerloss image |
+| `TABELLARIUS_SMALL_FS` | full-disk tests | Path of a size-capped file system; `scripts/check.sh` sets `/small-fs` |
+| `TABELLARIUS_REQUIRE_SMALL_FS` | full-disk tests | Fail instead of skipping when no small file system is named; `scripts/check.sh` sets it |
+| `CI` | full-disk tests, hygiene test | Fail where they would skip; passed from the host into the container |
+| `TABELLARIUS_CI_IMAGE` | `tests/e2e/compose.yaml` | The CI image the server under test is built from; set by `tests/e2e/run.sh`, which the harness must be started through |
+
+Set by `scripts/check.sh` or by a test for the process it starts, never by hand: `TABELLARIUS_HOST_OWNER`, `TABELLARIUS_DURABILITY_CHILD`, `TABELLARIUS_DURABILITY_DATA`, `TABELLARIUS_DURABILITY_CREDENTIALS`, `TABELLARIUS_DURABILITY_ACKS`, `TABELLARIUS_DURABILITY_SEED`, `TABELLARIUS_DURABILITY_NEAR_FULL`, `TABELLARIUS_DURABILITY_BUILD_BYTES`, `TABELLARIUS_STORE_TEST_CHILD`, `TABELLARIUS_STORE_TEST_DATA`, `TABELLARIUS_STORE_TEST_CREDENTIALS`, `TABELLARIUS_STORE_UNIT_CHILD_DATA` and `TABELLARIUS_STORE_UNIT_CHILD_CREDENTIALS`.
+
+## Golden fixtures
+
+Committed fixtures pin formats that data on disk depends on. A test compares the code with them; no test of the workspace ever writes them.
+
+- **Op ids** (`crates/store/tests/fixtures/*/registered-ids.txt`): one `code family number Name effect` line per op variant ever registered. A line is added with its variant and never removed or edited, so a variant number is never renumbered or reused, and a storage effect never changes silently.
+- **Op envelopes** (`crates/store/tests/fixtures/<set>/<family>/<Variant>.v<version>.hex`): the encoded envelope of each variant's golden sample. The registry test checks that every variant encodes to its committed bytes and decodes them back; a missing fixture fails with the bytes to review and commit. Fixtures of earlier payload versions stay and must still decode.
+- **Replay corpus** (`crates/store/tests/fixtures/replay/`): a recorded `oplog` per kind of database and the logical dump replaying it must give. A new op kind is appended by the generator described in that directory's `README.md`; the envelopes already committed must stay byte for byte, and the dump may only gain the new kind's rows.
+- **Key formats** (`crates/crypto/tests/fixtures/`): a wrapped account DEK, a wrapped lookup key and a sealed blob of format version 1. The known answers are reproduced independently of the Rust code by `crates/crypto/tests/kat/kat.py` and `blob_kat.py` (Python 3 with pyca/cryptography), which print the values and write nothing.
+
+A fixture that no longer matches means a codec, an `apply` or a format changed. That is a compatibility break with stores and backups already written, so the fix is in the code, or a new variant or format version with its own fixture: an existing fixture is never regenerated to make a test pass. `.gitattributes` keeps the replay corpus in LF so its bytes compare on every platform.
+
+## Miri
+
+`sh scripts/check.sh miri` installs a pinned nightly toolchain with Miri into a throwaway container on each run (the CI image keeps only the stable pin; the fuzz tier uses the same nightly) and runs `cargo miri test -p tabellarius-vfs --lib`. It covers the unit tests of `vfs`, the crate that holds the workspace's `unsafe` code, that need no C library: the page layout, the classification of opened files, the in-process wal-index, the torn-tail rule and the FFI helpers. Tests that call into SQLite's or aws-lc's C code cannot run under Miri and are marked `cfg_attr(miri, ignore)`; integration tests are not run.
+
+## Fuzzing
+
+Every parser of untrusted or on-disk bytes has a cargo-fuzz target, reached through the public API of the crate that owns it. A new parser lands with its target, its `[[bin]]` entry and its seeds.
+
+The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root workspace. It has its own `Cargo.lock`, which `cargo deny` and `cargo audit` review like the root one, and its own `fuzz/deny.toml`: the root policy plus two exceptions for crates the binary never builds, the NCSA license of `libfuzzer-sys` (the libFuzzer sources it bundles) and `tabellarius-fuzz` as one more `rusqlite` wrapper. A policy test refuses any other difference, and requires every crate both lock files hold to resolve to the same version. It builds on the pinned nightly of `scripts/check.sh` with the sanitizer flags cargo-fuzz adds. `crates/store` exposes its two decoders to it through a `fuzzing` feature, which a policy test keeps out of the binary's graph.
+
+| Target | What it reads |
+| --- | --- |
+| `blob_open` | Sealed blobs, items and queue blobs (`crypto`): the header parser and the three openers on arbitrary bytes |
+| `blob_seal` | A blob, item or queue blob sealed from a plaintext the fuzzer chooses and opened again, which must give back that plaintext |
+| `wrapped_key` | Wrapped keys (`crypto`): the decoder and the unwrapping of each kind, as `server.keys` and keyring rows hold them |
+| `master_key_credential` | The Master key credential file systemd passes to the service (`crypto`) |
+| `server_keys` | `server.keys` (`store`), decoded as `Store::open` decodes it |
+| `op_envelope` | The postcard op envelope (`store`), as replay reads it; one that decodes re-encodes to a canonical form that decodes to itself |
+| `op_payload` | Each op family's payload decoder, for any variant and version; one that decodes survives a second round trip |
+| `ids` | The text forms of account ids, 256-bit ids, blob ids, queue blob ids and intent ids; one that parses renders back to the input |
+| `vfs_database` | A whole sealed database file, opened read-only through the encrypting VFS and read page by page |
+| `vfs_wal` | The WAL of a fixed database, read through the wal-index the VFS rebuilds, then recovered and checkpointed |
+| `vfs_pages` | A plaintext page the fuzzer chooses, written into a fixed database through `sqlite_dbpage` and sealed by the VFS, then read again, so SQLite's page parsing sees arbitrary content after decryption |
+
+The pr tier runs each target for 30 seconds; the fuzz tier runs each for `TABELLARIUS_FUZZ_SECONDS` (600 unless set), one after the other, every target listed by `cargo fuzz list` (an empty list fails). Each run starts from the committed seeds in `fuzz/seeds/<target>` and adds what it finds to `fuzz/corpus/<target>`, which git ignores; the nightly job carries that corpus from one night to the next in its cache. An input that crashes, or runs longer than 10 seconds, fails the tier once every target has run, and is saved under `fuzz/artifacts/<target>`; the pr gates and the nightly job upload those inputs as the `fuzz-artifacts` artifact, kept 30 days. To reproduce one, run `cargo fuzz run` on that input in the CI image with the nightly (`MIRI_TOOLCHAIN`) and the `--target x86_64-unknown-linux-gnu` that `scripts/check.sh` uses.
+
+The seeds are sealed with fixed keys and files under `fuzz/fixtures/`. `fuzz/tests/seeds.rs`, run by the pr tier, checks that the `[[bin]]` names, the `fuzz_targets/` files and the `seeds/` directories are the same set and every target has seeds, that sealed seeds still open, that the seeds derived from the code (golden envelopes, op samples, ids, wrapped keys, the credential, `blob_seal` inputs) are byte for byte what the code gives today, and that each `vfs` seed still holds its rows. When one of those checks fails after an intended change, rewrite the seeds and review the diff:
+
+- `TABELLARIUS_WRITE_SEEDS=derived cargo test --manifest-path fuzz/Cargo.toml` after a new op variant or golden envelope: it rewrites the derived seeds only.
+- `TABELLARIUS_WRITE_SEEDS=all cargo test --manifest-path fuzz/Cargo.toml` after a format change that leaves the sealed seeds unreadable: it also rewrites the fixture keys and the sealed seeds.
+
+Either run then checks what it wrote. Unlike the golden fixtures of the workspace, fuzz seeds are inputs, not compatibility promises, which is why they may be rewritten.
+
+## Coverage
+
+`sh scripts/check.sh cov` runs `cargo llvm-cov --workspace --locked` and writes `target/coverage/lcov.info` and `target/coverage/summary.md`, a table of lines found and covered per crate with a total over every source file of the report. A report that names no crate or counts no line fails the tier; there is no threshold yet. The nightly job adds the summary to the run's step summary and uploads `lcov.info` as the `coverage-lcov` artifact, kept 30 days.
+
+## End-to-end harness
+
+`sh tests/e2e/run.sh smoke` builds the CI image and the harness images, starts an ACME test CA, a peer MTA, a signed DNS zone behind a validating resolver and the server under test on an isolated Docker network, runs the command in a runner container, and removes the containers, the network and the volumes on every exit path. It clears what an interrupted run left behind before starting. New end-to-end tests extend this harness.

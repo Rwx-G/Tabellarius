@@ -1,0 +1,21 @@
+[package]
+name = "tabellarius-types"
+description = "Foundation types shared by every Tabellarius crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Ids and actors are fields of op payloads and envelopes, which `store`
+# encodes with postcard through serde.
+serde.workspace = true
+thiserror.workspace = true
+
+[features]
+# The family ids of `store`'s test op families and its test intent kinds;
+# only test builds enable it.
+test-families = []

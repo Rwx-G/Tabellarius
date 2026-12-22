@@ -1,0 +1,49 @@
+[package]
+name = "tabellarius-store"
+description = "Encrypted stores of Tabellarius: the locked data directory, server.keys, global.db and queue.db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The op payload and envelope codec (AD-5, exact pin).
+postcard.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+tabellarius-crypto.workspace = true
+tabellarius-types.workspace = true
+tabellarius-vfs.workspace = true
+thiserror.workspace = true
+# `sync` only: the blocking pool answers through oneshot channels and the
+# read pool hands out connections behind a semaphore.
+tokio = { workspace = true, features = ["sync"] }
+
+[features]
+# The test op families (`test_families`) and their family ids, for the
+# tests of crates that need ops in a store, and the fresh-store lifecycle
+# check, which drives a store from its own current-thread runtime, and the
+# torn writes of `vfs` for the durability loop; never on in a release
+# build.
+test-families = [
+    "tabellarius-types/test-families",
+    "tabellarius-vfs/fault-injection",
+    "tokio/rt",
+]
+# `fuzzing`: the decoders of server.keys and of the op envelope as public
+# functions, for the fuzz targets of `fuzz/`; never on in a release build.
+fuzzing = []
+
+[dev-dependencies]
+tabellarius-types = { workspace = true, features = ["test-families"] }
+# The tests drive the store from a current-thread runtime.
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+# The crash and power-loss tests collect blobs with a short grace through
+# the entry `test-families` adds.
+[[test]]
+name = "durability"
+required-features = ["test-families"]

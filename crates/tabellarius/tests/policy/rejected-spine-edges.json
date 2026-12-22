@@ -1,0 +1,22 @@
+{
+  "workspace_root": "/ws",
+  "workspace_members": ["tabellarius-admin", "tabellarius-content", "tabellarius-fetch", "tabellarius-imap", "tabellarius-queue", "tabellarius-sandbox"],
+  "packages": [
+    { "id": "tabellarius-admin", "name": "tabellarius-admin", "source": null, "manifest_path": "/ws/crates/admin/Cargo.toml" },
+    { "id": "tabellarius-content", "name": "tabellarius-content", "source": null, "manifest_path": "/ws/crates/content/Cargo.toml" },
+    { "id": "tabellarius-fetch", "name": "tabellarius-fetch", "source": null, "manifest_path": "/ws/crates/fetch/Cargo.toml" },
+    { "id": "tabellarius-imap", "name": "tabellarius-imap", "source": null, "manifest_path": "/ws/crates/imap/Cargo.toml" },
+    { "id": "tabellarius-queue", "name": "tabellarius-queue", "source": null, "manifest_path": "/ws/crates/queue/Cargo.toml" },
+    { "id": "tabellarius-sandbox", "name": "tabellarius-sandbox", "source": null, "manifest_path": "/ws/crates/sandbox/Cargo.toml" }
+  ],
+  "resolve": {
+    "nodes": [
+      { "id": "tabellarius-admin", "deps": [{ "pkg": "tabellarius-fetch", "dep_kinds": [{ "kind": null }] }] },
+      { "id": "tabellarius-content", "deps": [{ "pkg": "tabellarius-sandbox", "dep_kinds": [{ "kind": null }] }] },
+      { "id": "tabellarius-fetch", "deps": [] },
+      { "id": "tabellarius-imap", "deps": [{ "pkg": "tabellarius-queue", "dep_kinds": [{ "kind": null }] }] },
+      { "id": "tabellarius-queue", "deps": [] },
+      { "id": "tabellarius-sandbox", "deps": [] }
+    ]
+  }
+}

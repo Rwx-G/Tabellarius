@@ -1,0 +1,45 @@
+# Release tier (architecture spine, Test tiers), started by hand: the PR
+# gates, then the release build, and the power cuts through LazyFS
+# (NFR-12). The other release suites (soak, scale, client matrix,
+# differential tests, accessibility audit) join with the stories that
+# create their subjects; packaging, signing and tags arrive with the
+# release workflow of the packaging epic.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-gates:
+    name: Release gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: PR gates and release build
+        run: sh scripts/check.sh release
+
+  power-loss:
+    name: Power cuts through LazyFS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: scripts/check.sh powerloss
+        env:
+          TABELLARIUS_POWER_CUTS: "100"
+        run: sh scripts/check.sh powerloss

@@ -1,0 +1,22 @@
+[package]
+name = "tabellarius"
+description = "Mail server and webmail in one binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tabellarius-store.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# The test op families, opened with this build's families by the
+# fresh-store lifecycle check.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tabellarius-types.workspace = true
+toml.workspace = true

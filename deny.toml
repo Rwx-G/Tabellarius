@@ -1,0 +1,116 @@
+# cargo-deny policy (cargo-deny 0.22, v2 keys). `scripts/check.sh` runs
+# `cargo deny --locked check` in the PR tier, on the workspace and, through
+# `fuzz/deny.toml` (this policy plus one license exception, which the
+# supply-chain policy test holds to that), on the fuzz crate's own lock
+# file; the supply-chain policy test
+# (`crates/tabellarius/tests/supply_chain.rs`) runs the fixtures under
+# `tests/fixtures/deny-*` against this file to prove the license, ban,
+# wrapper and source rules fire, and that a wrapper is accepted.
+#
+# [graph]       Linux x86_64 is the only platform (NFR-30), so dependencies
+#               of other targets are not part of the shipped graph.
+# [advisories]  RUSTSEC advisories fail the build. An ignore needs a
+#               `reason` naming the dependency path, the runtime exposure
+#               and the trigger that removes it, and the same id in
+#               `.cargo/audit.toml`; the supply-chain policy test compares
+#               the two lists.
+# [licenses]    Permissive licenses only (NFR-31, AD-24). Copyleft licenses
+#               (GPL, AGPL, LGPL, SSPL, EUPL, MPL) are refused because they
+#               are not listed. MPL-2.0 enters only as a crate-scoped
+#               exception the owner accepts at the passkey story; there is
+#               none yet. The list is the policy, not the current graph, so
+#               an allowed license nothing uses yet is not reported.
+# [bans]        AD-10: aws-lc-rs is the sole cryptographic provider, so the
+#               other TLS and crypto libraries are denied, as are RustCrypto
+#               ciphers and public-key crates, and one aws-lc-sys version is
+#               allowed. `cipher` is reachable only through the bcrypt
+#               verifier's blowfish, so any other block or stream cipher
+#               fails. Password hashing is the only other cryptography and
+#               stays inside `tabellarius-auth`. `chacha20` is allowed under
+#               `rand` only (owner decision of 2026-12-21): hickory-resolver
+#               with `std` pulls `rand`'s thread RNG, which uses it as a
+#               CSPRNG and never to encrypt data, and no feature avoids it.
+#               Until hickory-resolver lands, cargo deny reports that
+#               wrapper as unused, a warning that does not fail the check.
+#               AD-3: SQLite is reached only through `tabellarius-store` and
+#               `tabellarius-vfs`, and no other SQLite driver is allowed. A
+#               wrapper is the one crate allowed to depend on the banned
+#               crate directly.
+# [sources]     AD-24: crates.io only. No git dependency and no other
+#               registry; a fork is vendored under `third_party/`.
+
+[graph]
+targets = [{ triple = "x86_64-unknown-linux-gnu" }]
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "OpenSSL",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "ring", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
+    { crate = "openssl", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
+    { crate = "openssl-sys", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
+    { crate = "boring", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
+    { crate = "boring-sys", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
+    { crate = "mbedtls", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
+    { crate = "aws-lc-sys", deny-multiple-versions = true, reason = "AD-24: one aws-lc-sys version; an aws-lc-rs upgrade waits for mail-auth to follow" },
+
+    { crate = "aes", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "aes-gcm", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "aes-gcm-siv", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "aes-kw", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "aes-siv", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "ccm", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "chacha20", wrappers = ["rand"], reason = "AD-10: ciphers come from aws-lc-rs only; rand's CSPRNG, pulled by hickory-resolver, is the one user" },
+    { crate = "chacha20poly1305", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "cbc", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "ctr", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "des", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "salsa20", reason = "AD-10: ciphers come from aws-lc-rs only" },
+    { crate = "cipher", wrappers = ["blowfish"], reason = "AD-10: ciphers come from aws-lc-rs only; blowfish serves the bcrypt verifier" },
+
+    { crate = "ed25519-dalek", reason = "AD-10: signatures and key exchange come from aws-lc-rs only" },
+    { crate = "p256", reason = "AD-10: signatures and key exchange come from aws-lc-rs only" },
+    { crate = "p384", reason = "AD-10: signatures and key exchange come from aws-lc-rs only" },
+    { crate = "rsa", reason = "AD-10: signatures and key exchange come from aws-lc-rs only" },
+    { crate = "x25519-dalek", reason = "AD-10: signatures and key exchange come from aws-lc-rs only" },
+
+    { crate = "argon2", wrappers = ["tabellarius-auth"], reason = "AD-10: password hashing lives in auth only" },
+    { crate = "bcrypt", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
+    { crate = "blowfish", wrappers = ["bcrypt"], reason = "AD-10: reached only through the bcrypt verifier" },
+    { crate = "md-5", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
+    { crate = "password-hash", wrappers = ["tabellarius-auth"], reason = "AD-10: password hashing lives in auth only" },
+    { crate = "sha-crypt", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
+
+    { crate = "rusqlite", wrappers = ["tabellarius-store", "tabellarius-vfs"], reason = "AD-3: only store and vfs touch SQLite" },
+    { crate = "libsqlite3-sys", wrappers = ["tabellarius-store", "tabellarius-vfs", "rusqlite"], reason = "AD-3: only store and vfs touch SQLite" },
+    { crate = "libsql", reason = "AD-3: SQLite is reached through rusqlite in store and vfs only" },
+    { crate = "sqlx-sqlite", reason = "AD-3: SQLite is reached through rusqlite in store and vfs only" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

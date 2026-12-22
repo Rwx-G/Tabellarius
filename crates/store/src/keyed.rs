@@ -1,0 +1,75 @@
+//! Keyed hashes for lookups under the server DEK (AD-9 Keyed lookups): a
+//! row records the generation its hash was computed under; a lookup tries
+//! every live generation, newest first, and the owning family re-hashes a
+//! row found under an older generation with the newest on its next
+//! successful use.
+
+use tabellarius_crypto::{KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel};
+
+use crate::Store;
+use crate::database::lock;
+use crate::error::{ServerKeysError, StoreError};
+use crate::tree;
+
+/// The keyed-hash keys of one scope, one per live server DEK generation,
+/// newest first. Taken when needed: a rotation or a retirement after it is
+/// not seen.
+pub struct KeyedHasher {
+    newest: (KeyGeneration, MacKey),
+    older: Vec<(KeyGeneration, MacKey)>,
+}
+
+impl KeyedHasher {
+    /// The hash of `data` under the newest generation, which a new or
+    /// re-hashed row records.
+    pub fn newest(&self, data: &[u8]) -> (KeyGeneration, [u8; MAC_TAG_LEN]) {
+        let (generation, key) = &self.newest;
+        (*generation, key.sign(data))
+    }
+
+    /// The hash of `data` under every live generation, newest first: a
+    /// lookup tries each against the rows naming that generation.
+    pub fn candidates<'a>(
+        &'a self,
+        data: &'a [u8],
+    ) -> impl Iterator<Item = (KeyGeneration, [u8; MAC_TAG_LEN])> + 'a {
+        std::iter::once(&self.newest)
+            .chain(&self.older)
+            .map(move |(generation, key)| (*generation, key.sign(data)))
+    }
+}
+
+impl Store {
+    /// The keyed-hash keys of `scope` (a non-empty name of what is hashed,
+    /// such as a token kind), derived from every live server DEK
+    /// generation.
+    pub fn keyed_hasher(&self, scope: &[u8]) -> Result<KeyedHasher, StoreError> {
+        let state = self.state()?;
+        let server_deks = lock(&state.server_deks);
+        let key = |generation| {
+            server_deks
+                .get(generation)
+                .and_then(|dek| dek.mac_key(MacLabel::ServerTokenKey, scope))
+                .map(|key| (generation, key))
+                .map_err(StoreError::Key)
+        };
+        let newest = server_deks
+            .newest_generation()
+            .ok_or_else(|| StoreError::ServerKeys {
+                path: state.data_directory.join(tree::SERVER_KEYS),
+                source: ServerKeysError::NoServerDek,
+            })?;
+        let mut older = Vec::new();
+        for generation in server_deks
+            .generations()
+            .filter(|&generation| generation != newest)
+        {
+            older.push(key(generation)?);
+        }
+        older.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
+        Ok(KeyedHasher {
+            newest: key(newest)?,
+            older,
+        })
+    }
+}

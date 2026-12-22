@@ -1,0 +1,118 @@
+# The cargo-fuzz targets: one per parser that reads untrusted or on-disk
+# bytes, through the public API of the crate that owns it. Not a member of
+# the root workspace: it builds on the pinned nightly of scripts/check.sh
+# (`MIRI_TOOLCHAIN`) with the sanitizer flags cargo-fuzz adds, and keeps
+# its own Cargo.lock, which `cargo deny` reviews in the PR tier like the
+# root one.
+#
+#   sh scripts/check.sh fuzz      every target for TABELLARIUS_FUZZ_SECONDS
+#                                 seconds; the PR tier runs a short smoke
+#                                 of each
+#
+# Each target starts from its committed seeds in seeds/<target>; the keys
+# and files the seeds were sealed with are under fixtures/. tests/seeds.rs
+# checks that every seed still parses as intended and, with
+# TABELLARIUS_WRITE_SEEDS set, rewrites them (see its module comment).
+[package]
+name = "tabellarius-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "=1.5.0", features = ["derive"] }
+libfuzzer-sys = "=0.4.13"
+# `vfs_pages` turns off the defensive flag to write `sqlite_dbpage`, as the
+# VFS sweep does; the policy tests hold it to the root lock's version.
+rusqlite = { version = "=0.43.0", default-features = false }
+tabellarius-crypto = { path = "../crates/crypto" }
+tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
+tabellarius-types = { path = "../crates/types" }
+tabellarius-vfs = { path = "../crates/vfs" }
+# The store's API is async; the targets drive it from a current-thread
+# runtime.
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+
+[[bin]]
+name = "blob_open"
+path = "fuzz_targets/blob_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wrapped_key"
+path = "fuzz_targets/wrapped_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "master_key_credential"
+path = "fuzz_targets/master_key_credential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_keys"
+path = "fuzz_targets/server_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "op_envelope"
+path = "fuzz_targets/op_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "op_payload"
+path = "fuzz_targets/op_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ids"
+path = "fuzz_targets/ids.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vfs_database"
+path = "fuzz_targets/vfs_database.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vfs_wal"
+path = "fuzz_targets/vfs_wal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blob_seal"
+path = "fuzz_targets/blob_seal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vfs_pages"
+path = "fuzz_targets/vfs_pages.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,295 @@
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created, ready for development
+#   - in-progress: Developer actively working on implementation
+#   - review: Implementation complete, ready for review
+#   - done: Story completed
+
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+
+# Action Item Status:
+#   - open: Committed during a retrospective, not yet addressed
+#   - in-progress: Actively being worked on
+#   - done: Completed
+
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when its first story starts (via build's sprint sync)
+# - Stories can be worked in parallel if team capacity allows
+# - Developer typically creates the next story after the previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+# - Retrospective appends its action items to action_items; the status view surfaces open ones
+generated: 12-06-2026 23:30
+last_updated: 12-20-2026 10:00
+project: Tabellarius
+project_key: NOKEY
+tracking_system: file-system
+story_location: docs/stories
+development_status:
+  epic-1: in-progress
+  1-1-scaffold-the-cargo-workspace-with-an-enforced-layer-allow-li: review
+  1-2-gate-dependencies-licenses-and-ci-tiers-with-recorded-proven: review
+  1-3-spike-s3-tls-build-and-post-quantum-interoperability: review
+  1-4-spike-s2-page-encryption: review
+  1-5-spike-s1-storage-bake-off-with-encryption-on: review
+  1-6-spike-s4-idle-memory-skeleton-and-budget-table: review
+  1-7-derive-every-working-key-from-a-kek-wrapped-dek-hierarchy: review
+  1-8-seal-blobs-and-encrypted-items-with-self-describing-headers: review
+  1-9-encrypt-every-database-page-in-the-vfs-crate: review
+  1-10-open-encrypted-stores-in-an-exclusively-locked-data-director: review
+  1-11-commit-typed-operations-through-one-writer-per-store: review
+  1-12-apply-multi-family-batches-with-derived-rows-atomically: review
+  1-13-register-the-lifecycle-of-every-table-file-kind-and-log-stre: review
+  1-14-retain-the-op-log-and-prove-replay-rebuilds-every-store: review
+  1-15-write-blobs-durably-before-the-commit-and-collect-them-safel: review
+  1-16-complete-cross-store-flows-through-registered-intents: review
+  1-17-spike-s5-imap-interoperability-on-shared-flags: review
+  1-18-spike-s6-mail-auth-and-mail-parser-checks: review
+  1-19-rotate-keys-and-maintain-the-store-without-an-operator: review
+  1-20-detect-stale-database-copies-and-close-the-durability-gaps: review
+  1-21-harden-ci-with-fuzzing-coverage-hygiene-and-dependency-updates: review
+  epic-1-retrospective: optional
+
+  epic-2: backlog
+  2-1-run-the-server-as-one-supervised-process-with-an-admin-socke: backlog
+  2-2-change-settings-from-the-cli-with-an-audit-trail: backlog
+  2-3-resolve-dns-through-one-dnssec-validating-resolver: backlog
+  2-4-add-verify-and-remove-hosted-domains-from-the-cli: backlog
+  2-5-manage-mailbox-accounts-from-the-cli: backlog
+  2-6-resolve-aliases-catch-all-and-plus-addresses: backlog
+  2-7-obtain-certificates-for-the-host-set-with-acme: backlog
+  2-8-renew-certificates-answer-dns-challenges-and-serve-the-mta-s: backlog
+  2-9-deliver-a-message-durably-into-one-account: backlog
+  2-10-accept-mail-on-port-25-and-acknowledge-it-only-once-stored: backlog
+  2-11-harden-port-25-starttls-strict-framing-and-connection-limits: backlog
+  2-12-fan-out-mail-for-several-accounts-from-one-durable-inbound-r: backlog
+  2-13-accept-mail-from-a-trusted-relay-with-the-original-client-da: backlog
+  2-14-run-an-interim-host: backlog
+  epic-2-retrospective: optional
+
+  epic-3: backlog
+  3-1-sign-in-with-a-password-stored-as-an-argon2id-hash: backlog
+  3-2-accept-imported-modoboa-hashes-and-upgrade-them-on-sign-in: backlog
+  3-3-create-scope-and-revoke-app-passwords: backlog
+  3-4-rate-limit-authentication-with-one-limiter-for-every-protoco: backlog
+  3-5-connect-over-imap-on-ports-993-and-143-and-sign-in: backlog
+  3-6-browse-mailboxes-and-read-messages-in-thunderbird: backlog
+  3-7-flag-copy-move-and-delete-messages-across-mailboxes: backlog
+  3-8-stay-in-sync-with-idle-condstore-and-qresync: backlog
+  3-9-search-mail-through-the-full-text-index: backlog
+  3-10-sort-and-thread-messages-and-pass-the-imap-conformance-gate: backlog
+  3-11-refuse-common-and-breached-passwords-from-an-embedded-list: backlog
+  epic-3-retrospective: optional
+
+  epic-4: backlog
+  4-1-score-every-message-and-decide-inbox-junk-or-refusal: backlog
+  4-2-evaluate-spf-dkim-dmarc-and-arc-on-every-inbound-message: backlog
+  4-3-keep-known-correspondents-and-protect-their-mail: backlog
+  4-4-enable-only-reputation-services-whose-terms-allow-the-deploy: backlog
+  4-5-score-connection-and-envelope-greylisting-only-suspicious-se: backlog
+  4-6-sanitize-message-html-and-css: backlog
+  4-7-score-message-content-links-hidden-text-image-heavy-and-bulk: backlog
+  4-8-enforce-the-dangerous-attachment-policy-and-hash-lists: backlog
+  4-9-run-image-perceptual-hashing-in-the-sandbox: backlog
+  4-10-flag-first-contacts-display-name-impersonation-and-lookalike: backlog
+  4-11-classify-with-per-account-statistics-and-a-server-wide-suppl: backlog
+  4-12-learn-from-junk-moves-made-in-any-client: backlog
+  4-13-compute-the-spam-metric-per-account-and-week: backlog
+  4-14-serve-message-content-from-the-cookieless-content-origin: backlog
+  4-15-run-shadow-mode-on-live-traffic-from-a-trusted-relay: backlog
+  4-16-label-the-shadow-sample-in-a-minimal-admin-view: backlog
+  epic-4-retrospective: optional
+
+  epic-5: backlog
+  5-1-manage-sending-identities-and-their-credentials: backlog
+  5-2-queue-outbound-mail-durably-through-delivery-submit: backlog
+  5-3-accept-submissions-from-sending-identities-on-ports-465-and: backlog
+  5-4-deliver-queued-mail-to-remote-servers-with-retries: backlog
+  5-5-sign-outgoing-mail-with-ed25519-and-rsa-dkim-keys: backlog
+  5-6-enforce-mta-sts-through-the-one-fetcher: backlog
+  5-7-authenticate-receivers-with-dane: backlog
+  5-8-offer-post-quantum-tls-with-a-classical-fallback-and-an-oppo: backlog
+  5-9-attribute-every-bounce-to-its-message-and-recipient: backlog
+  5-10-classify-bounces-and-keep-a-suppression-list-per-identity: backlog
+  5-11-search-the-delivery-history-and-read-a-decoded-delivery-reco: backlog
+  5-12-add-one-click-unsubscribe-for-list-identities: backlog
+  epic-5-retrospective: optional
+
+  epic-6: backlog
+  6-1-import-the-modoboa-directory-with-a-dry-run-and-delta-re-run: backlog
+  6-2-import-stored-mail-with-its-flags-keywords-uidvalidity-and-u: backlog
+  6-3-import-sieve-scripts-auto-replies-and-forwards: backlog
+  6-4-import-radicale-calendars-and-contacts-into-minimal-pim-stor: backlog
+  6-5-bootstrap-the-spam-filter-from-the-imported-mail: backlog
+  6-6-rehearse-the-full-migration-against-a-modoboa-fixture-and-th: backlog
+  epic-6-retrospective: optional
+
+  epic-7: backlog
+  7-1-hand-over-a-recovery-bundle-for-the-master-key: backlog
+  7-2-rotate-the-master-key-and-verify-the-new-recovery-bundle: backlog
+  7-3-run-the-host-preflight: backlog
+  7-4-generate-the-dns-record-set-for-each-hosted-domain: backlog
+  7-5-show-the-dns-records-as-a-diff-against-what-the-domain-publi: backlog
+  7-6-verify-dns-records-on-demand-and-send-the-setup-test-message: backlog
+  7-7-run-the-guided-setup-from-the-command-line: backlog
+  7-8-complete-setup-from-the-first-run-page: backlog
+  7-9-serve-the-web-interfaces-behind-a-reverse-proxy: backlog
+  epic-7-retrospective: optional
+
+  epic-8: backlog
+  8-1-submit-mail-as-a-user-with-send-as-rules-and-message-hygiene: backlog
+  8-2-limit-outbound-recipients-per-mailbox-account-and-for-the-wh: backlog
+  8-3-suspend-a-bursting-sender-and-release-it: backlog
+  8-4-send-delivery-reports-to-the-submitting-user: backlog
+  8-5-manage-the-outbound-queue-from-the-cli-and-the-admin-api: backlog
+  8-6-delete-queued-messages-and-search-every-delivery-record: backlog
+  epic-8-retrospective: optional
+
+  epic-9: backlog
+  9-1-interpret-sieve-scripts-in-the-sieve-crate: backlog
+  9-2-store-a-user-s-script-and-run-it-at-delivery: backlog
+  9-3-send-vacation-replies-within-rfc-5230-limits: backlog
+  9-4-keep-external-redirect-targets-inactive-until-the-user-confi: backlog
+  9-5-forward-mail-with-srs-without-forwarding-spam: backlog
+  9-6-handle-forwarding-failures-without-backscatter: backlog
+  epic-9-retrospective: optional
+
+  epic-10: backlog
+  10-1-vendor-calcard-and-build-the-dav-proto-codec: backlog
+  10-2-store-calendars-and-address-books-with-change-tracking: backlog
+  10-3-sync-address-books-over-carddav: backlog
+  10-4-sync-calendars-over-caldav: backlog
+  10-5-pass-caldavtester-and-the-client-matrix: backlog
+  10-6-edit-the-collected-recipients-address-book: backlog
+  epic-10-retrospective: optional
+
+  epic-11: backlog
+  11-1-complete-the-frontend-workspace-with-the-portal-and-the-shar: backlog
+  11-2-turn-on-totp-two-factor-authentication-with-recovery-codes: backlog
+  11-3-sign-in-to-the-web-host-with-protected-sessions: backlog
+  11-4-administrator-accounts-on-the-loopback-admin-listener: backlog
+  11-5-admin-api-tokens-and-local-command-line-access: backlog
+  11-6-render-message-content-safely-in-the-web-interfaces: backlog
+  11-7-manage-password-2fa-and-app-passwords-in-the-account-portal: backlog
+  11-8-see-and-revoke-persistence-on-the-security-page: backlog
+  11-9-manage-vacation-forwarding-filtering-rules-and-the-spam-metr: backlog
+  11-10-admin-console-shell-administrator-accounts-settings-and-the: backlog
+  11-11-manage-domains-accounts-aliases-and-catch-all-in-the-admin-c: backlog
+  11-12-manage-sending-identities-delivery-history-the-queue-and-dki: backlog
+  11-13-watch-dns-certificates-reputation-services-spam-and-imports: backlog
+  epic-11-retrospective: optional
+
+  epic-12: backlog
+  12-1-enforce-quotas-at-delivery-and-report-them-over-imap: backlog
+  12-2-protect-the-store-when-the-disk-runs-low: backlog
+  12-3-check-and-repair-store-consistency: backlog
+  12-4-back-up-the-server-to-an-off-host-target: backlog
+  12-5-delete-and-destroy-a-mailbox-account: backlog
+  12-8-sign-audit-checkpoints-and-prune-the-audit-log-past-retentio: backlog
+  12-6-restore-onto-a-fresh-host-with-a-new-restore-epoch: backlog
+  12-7-export-a-mailbox-account: backlog
+  epic-12-retrospective: optional
+
+  epic-13: backlog
+  13-1-start-from-a-bootstrap-file-and-keep-every-other-setting-in: backlog
+  13-2-supervise-the-process-readiness-watchdog-and-drain-on-stop: backlog
+  13-3-evolve-store-schemas-expand-then-contract: backlog
+  13-4-install-a-signed-deb-with-an-sbom-and-the-hardened-unit: backlog
+  13-5-upgrade-with-a-snapshot-taken-before-any-migration: backlog
+  13-6-run-every-operation-from-the-command-line: backlog
+  13-7-watch-health-and-prometheus-metrics: backlog
+  13-8-receive-notifications-through-channels-that-survive-an-outbo: backlog
+  epic-13-retrospective: optional
+
+  epic-14: backlog
+  14-1-evaluate-the-cutover-checklist-from-the-command-line-and-the: backlog
+  14-2-run-the-cutover-window-with-a-rollback-path: backlog
+  14-3-follow-the-cutover-from-the-admin-console: backlog
+  14-4-qualify-the-cutover-release-and-move-the-owner-s-domain: backlog
+  epic-14-retrospective: optional
+
+  epic-15: backlog
+  15-1-create-disable-re-enable-and-delete-masked-aliases: backlog
+  15-2-send-and-reply-from-a-masked-alias: backlog
+  15-3-manage-masked-aliases-in-the-account-portal: backlog
+  15-4-enforce-storage-quotas-per-hosted-domain: backlog
+  15-5-export-the-spam-metric-to-prometheus: backlog
+  15-6-seal-forwarded-mail-with-arc: backlog
+  15-7-file-received-dmarc-and-tls-rpt-reports-in-a-dedicated-mailb: backlog
+  15-8-send-daily-dmarc-aggregate-reports: backlog
+  15-9-send-daily-tls-rpt-reports: backlog
+  15-10-re-check-dns-records-daily-and-notify-drift: backlog
+  15-11-apply-the-dns-diff-through-a-dns-provider-api: backlog
+  15-12-guide-the-dmarc-and-mta-sts-ramp-in-the-admin-console: backlog
+  15-13-publish-tlsa-records-and-roll-the-mx-key-without-breaking-da: backlog
+  15-14-publish-client-autoconfiguration: backlog
+  15-15-set-up-an-ios-device-from-a-configuration-profile: backlog
+  15-16-send-local-mail-through-tabellarius-sendmail: backlog
+  15-17-show-users-the-delivery-history-of-their-sent-mail: backlog
+  15-18-build-filtering-rules-in-the-rule-editor: backlog
+  15-19-open-or-export-a-user-s-mail-only-with-a-stated-audited-reas: backlog
+  15-20-show-administrator-access-on-the-user-s-security-page: backlog
+  15-21-bind-the-master-key-to-the-tpm-when-one-exists: backlog
+  15-22-sign-in-with-a-passkey: backlog
+  15-23-restore-one-mailbox-account-or-one-mailbox-into-the-live-ser: backlog
+  15-24-export-and-import-the-configuration-as-versioned-toml: backlog
+  15-25-complete-the-admin-console-with-backups-restores-configurati: backlog
+  epic-15-retrospective: optional
+
+  epic-16: backlog
+  16-1-build-and-sign-the-rpm-package: backlog
+  16-2-publish-signed-apt-and-dnf-repositories: backlog
+  16-3-roll-back-to-the-previous-minor-version-without-losing-mail: backlog
+  16-4-fuzz-the-sieve-search-syntax-mta-sts-policy-and-autoconfig-p: backlog
+  16-5-fuzz-the-webdav-icalendar-vcard-and-importer-parsers: backlog
+  16-6-differential-tests-of-smtp-framing-mime-and-imap-parsing-aga: backlog
+  16-7-verify-the-500-account-scale-target: backlog
+  16-8-pass-the-7-day-soak-test: backlog
+  16-9-meet-wcag-2-2-aa-on-the-admin-console-account-portal-and-set: backlog
+  16-10-ship-the-french-catalog-for-the-mvp-a-surfaces-and-server-ge: backlog
+  16-11-check-the-client-matrix: backlog
+  16-12-cut-the-first-public-release-with-a-signed-tag: backlog
+  epic-16-retrospective: optional
+
+  epic-17: backlog
+  17-1-serve-the-jmap-session-and-core-api-to-authenticated-clients: backlog
+  17-2-sync-mailboxes-and-threads-over-jmap: backlog
+  17-3-read-messages-and-attachments-over-jmap: backlog
+  17-4-query-and-search-mail-over-jmap-with-one-query-language: backlog
+  17-5-change-keywords-and-mailbox-memberships-over-jmap: backlog
+  17-6-upload-blobs-import-messages-and-save-drafts-over-jmap: backlog
+  17-7-push-changes-to-jmap-clients-over-eventsource-and-websocket: backlog
+  17-8-send-mail-over-jmap-with-identities-and-emailsubmission: backlog
+  17-9-hold-submitted-mail-for-undo-send-and-scheduled-send: backlog
+  17-10-schedule-mail-from-standard-clients-with-smtp-future-release: backlog
+  17-11-manage-the-vacation-responder-and-sieve-scripts-over-jmap: backlog
+  17-12-sync-contacts-and-report-quotas-over-jmap: backlog
+  17-13-manage-masked-aliases-over-the-jmap-masked-email-extension: backlog
+  epic-17-retrospective: optional
+
+  epic-18: backlog
+  18-1-sign-in-to-the-webmail: backlog
+  18-2-browse-mailboxes-and-conversations-with-live-updates: backlog
+  18-3-read-a-conversation-safely: backlog
+  18-4-act-on-conversations-and-messages: backlog
+  18-5-organize-mailboxes: backlog
+  18-6-search-with-gmail-operators: backlog
+  18-7-compose-reply-and-forward: backlog
+  18-8-send-with-undo-and-schedule: backlog
+  18-9-drive-the-webmail-from-the-keyboard: backlog
+  18-10-unsubscribe-with-one-click-through-the-server: backlog
+  18-11-load-remote-images-through-the-image-proxy: backlog
+  18-12-manage-account-security-from-the-webmail: backlog
+  18-13-manage-filtering-forwarding-masked-aliases-and-spam-results: backlog
+  18-14-manage-send-as-addresses-signatures-and-display-preferences: backlog
+  18-15-pass-the-webmail-release-gates: backlog
+  epic-18-retrospective: optional

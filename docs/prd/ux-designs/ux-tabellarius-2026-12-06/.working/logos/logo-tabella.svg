@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Tabellarius logo, Tabella: an open wax writing tablet</title>
+  <rect x="5" y="12" width="26" height="40" rx="3" fill="#0f6b8a"/>
+  <rect x="33" y="12" width="26" height="40" rx="3" fill="#0f6b8a"/>
+  <rect x="9" y="16" width="18" height="32" rx="1.5" fill="#f1e4d8"/>
+  <rect x="37" y="16" width="18" height="32" rx="1.5" fill="#f1e4d8"/>
+  <g stroke="#6b3d14" stroke-width="2" stroke-linecap="round">
+    <path d="M12.5 23H23.5M12.5 29H23.5M12.5 35H19.5"/>
+    <path d="M40.5 23H51.5M40.5 29H47"/>
+  </g>
+  <circle cx="32" cy="21" r="2" fill="#0b566f"/>
+  <circle cx="32" cy="43" r="2" fill="#0b566f"/>
+</svg>

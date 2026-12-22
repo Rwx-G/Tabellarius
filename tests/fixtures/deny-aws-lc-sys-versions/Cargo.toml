@@ -1,0 +1,15 @@
+# Not a workspace member: a crate depending on two aws-lc-sys versions, so
+# the policy test can prove the deny.toml single-version rule refuses it.
+[workspace]
+
+[package]
+name = "deny-aws-lc-sys-versions"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+aws-lc-sys-older = { package = "aws-lc-sys", version = "=0.47.0" }
+aws-lc-sys-newer = { package = "aws-lc-sys", version = "=0.48.0" }

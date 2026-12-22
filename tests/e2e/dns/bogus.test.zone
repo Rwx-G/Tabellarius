@@ -1,0 +1,6 @@
+; Signed child of `test.`, whose parent DS matches none of its keys.
+$ORIGIN bogus.test.
+$TTL 300
+@    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@    NS   ns.test.
+www  A    192.0.2.30

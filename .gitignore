@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Fuzzing output
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/coverage/
+
+# Build artifacts
+dist/*.deb
+dist/*.rpm
+
+# Frontend
+node_modules/
+.pnpm-store/
+**/frontend/dist/
+**/frontend/coverage/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

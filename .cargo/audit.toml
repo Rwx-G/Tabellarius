@@ -1,0 +1,12 @@
+# cargo-audit configuration, read by `cargo audit` from the workspace root:
+# the daily audit workflow runs it through `scripts/check.sh audit`.
+#
+# An ignored advisory is an exception, never a convenience. cargo-audit has
+# no reason field, so each entry carries a comment above it naming the
+# dependency path, the runtime exposure and the trigger that removes it.
+# Every id here is also in the `[advisories] ignore` list of `deny.toml`,
+# with the same rationale as its `reason`; the supply-chain policy test
+# compares the two lists.
+
+[advisories]
+ignore = []

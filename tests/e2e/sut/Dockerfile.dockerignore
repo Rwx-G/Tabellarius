@@ -1,0 +1,8 @@
+# The build context is the repository root; send only what the release
+# build reads.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+crates/*/target/

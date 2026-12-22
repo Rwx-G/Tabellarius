@@ -1,0 +1,15 @@
+# The ids of the test op families (crates/store/src/test_families.rs), held
+# to the same rules as fixtures/ops/registered-ids.txt.
+65281 test-alpha 1 CreateWidget grows
+65281 test-alpha 2 DeleteWidget does-not-grow
+65281 test-alpha 3 RejectWidget does-not-grow
+65281 test-alpha 4 CrashWidget does-not-grow
+65281 test-alpha 5 RunStatement grows
+65282 test-beta 1 AddNote grows
+65282 test-beta 2 QueueNote grows
+65282 test-beta 3 KeepNote grows
+65283 test-gamma 1 RecordToken grows
+65283 test-gamma 2 RehashToken does-not-grow
+65283 test-gamma 3 RecordRefusal grows
+65286 test-zeta 1 RecordDelivery grows
+65286 test-zeta 2 PruneDeliveries does-not-grow

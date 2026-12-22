@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Tabellarius logo, Mercurius: a winged letter, after the messenger god</title>
+  <path d="M22 25Q10 19 3 23Q11 27 22 29.5Z" fill="#b86e00"/>
+  <path d="M22 30.5Q12 27.5 6 31.5Q13 34 22 35Z" fill="#b86e00"/>
+  <path d="M22 36Q15 35 10 39Q15 41 22 40.5Z" fill="#b86e00"/>
+  <rect x="20" y="21" width="40" height="27" rx="3.5" fill="#0f6b8a"/>
+  <path d="M21.5 23L40 36L58.5 23" fill="none" stroke="#f4f4f1" stroke-width="2.6" stroke-linejoin="round"/>
+</svg>

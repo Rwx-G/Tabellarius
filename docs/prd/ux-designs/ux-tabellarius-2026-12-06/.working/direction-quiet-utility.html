@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Direction 3: Quiet utility - Tabellarius visual directions</title>
+<style>
+/*
+  Direction 3: quiet-utility
+  Every color value used in this file, with its role.
+  Near-monochrome zinc scale, one accent (indigo), status hues used only as small solid tags and 2px rules.
+
+  LIGHT THEME
+  #ffffff  --bg           app background, tables, reading pane
+  #f4f4f5  --panel        side nav, table headers, inputs, code, gauge track
+  #e4e4e7  --line-soft    row separators
+  #d4d4d8  --line         borders, tile grid lines
+  #18181b  --text         body text and numbers (17.7:1 on --bg)
+  #52525b  --muted        labels, snippets, column headers (7.7:1 on --bg, 7.1:1 on --panel)
+  #18181b  --top          top bar background (same value as --text)
+  #fafafa  --top-text     top bar text (17:1 on --top)
+  #a1a1aa  --top-muted    top bar secondary text (7.3:1 on --top)
+  #4338ca  --accent       the one accent: links, focus, selection rule, unread marker, Compose, progress (7.9:1 on --bg)
+  #eef0fb  --accent-tint  selected row, active nav (accent text on it 6.9:1)
+  #15803d  --ok           OK tag fill and rule (white text 5.0:1)
+  #b45309  --warn         WARN tag fill and rule (white text 5.0:1)
+  #b91c1c  --fail         FAIL tag fill and rule (white text 6.4:1)
+  #fef2f2  --fail-tint    background of the failing DNS row only
+  #fffbeb  --warn-tint    background of the warning certificate cell and junk badge
+  #ffffff  --on-fill      text on solid tags and buttons
+
+  DARK THEME
+  #0a0a0a  --bg           app background
+  #141414  --panel        panels, table headers
+  #262626  --line-soft    row separators
+  #2e2e2e  --line         borders
+  #e4e4e7  --text         body text
+  #a1a1aa  --muted        labels (7.4:1 on --panel)
+  #a5b4fc  --accent       accent on dark
+  #1e1b3a  --accent-tint  selection on dark
+  #4ade80  --ok           OK tag fill (dark text #0a0a0a on it)
+  #fbbf24  --warn         WARN tag fill
+  #f87171  --fail         FAIL tag fill
+  #2a1212  --fail-tint    failing row background
+  #2a2110  --warn-tint    warning cell background
+  #0a0a0a  --on-fill      text on solid tags in dark
+
+  PRESENTATION ONLY
+  #d4d4d8  canvas behind frames reuses --line; #a1a1aa window dots reuse --top-muted
+  #e4e4e7  browser title bar reuses --line-soft
+  rgba(10,10,10,.6)       modal backdrop (#0a0a0a at 60 percent)
+*/
+:root{
+  --bg:#ffffff;--panel:#f4f4f5;--line-soft:#e4e4e7;--line:#d4d4d8;--text:#18181b;--muted:#52525b;
+  --top:#18181b;--top-text:#fafafa;--top-muted:#a1a1aa;
+  --accent:#4338ca;--accent-tint:#eef0fb;
+  --ok:#15803d;--warn:#b45309;--fail:#b91c1c;--fail-tint:#fef2f2;--warn-tint:#fffbeb;--on-fill:#ffffff;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"Cascadia Mono","Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace;
+}
+.theme-dark{
+  --bg:#0a0a0a;--panel:#141414;--line-soft:#262626;--line:#2e2e2e;--text:#e4e4e7;--muted:#a1a1aa;
+  --accent:#a5b4fc;--accent-tint:#1e1b3a;
+  --ok:#4ade80;--warn:#fbbf24;--fail:#f87171;--fail-tint:#2a1212;--warn-tint:#2a2110;--on-fill:#0a0a0a;
+}
+*{box-sizing:border-box;border-radius:0}
+body{margin:0;background:var(--line);color:var(--text);font-family:var(--sans);font-size:12.5px;line-height:1.4;font-variant-numeric:tabular-nums slashed-zero}
+.doc{max-width:1320px;margin:0 auto;padding:28px 24px 56px}
+.doc>header h1{margin:0 0 6px;font-size:20px;font-weight:600}
+.rationale{max-width:900px;margin:0 0 24px;font-size:14px}
+.doc-h{font-family:var(--mono);font-size:12px;color:var(--muted);margin:30px 0 8px;font-weight:600;text-transform:uppercase}
+.mono,code{font-family:var(--mono);font-size:12px}
+.browser{border:1px solid var(--muted);background:var(--bg)}
+.chrome{background:var(--line-soft);display:flex;align-items:center;gap:10px;padding:5px 10px;border-bottom:1px solid var(--line)}
+.dots{display:flex;gap:5px}.dots i{width:9px;height:9px;background:var(--top-muted);display:block}
+.url{flex:1;max-width:520px;background:var(--bg);border:1px solid var(--line);padding:1px 8px;font-size:11.5px;color:var(--muted);font-family:var(--mono)}
+
+/* shell */
+.top{display:flex;align-items:center;gap:18px;background:var(--top);color:var(--top-text);padding:0 14px;height:34px;font-size:12px}
+.top .name{font-family:var(--mono);font-weight:700;letter-spacing:.02em}
+.top .host{color:var(--top-muted);font-family:var(--mono)}
+.top .r{margin-left:auto;display:flex;gap:16px;color:var(--top-muted)}
+.top .r b{color:var(--top-text);font-weight:600}
+.app{display:flex;min-height:620px;background:var(--bg)}
+.nav{width:172px;flex:none;background:var(--panel);border-right:1px solid var(--line);padding:8px 0;font-size:12.5px}
+.nav .h{font-family:var(--mono);font-size:11px;color:var(--muted);padding:9px 12px 2px;text-transform:uppercase}
+.nav a{display:flex;padding:2px 12px;color:var(--text);text-decoration:none;border-left:2px solid transparent}
+.nav a.on{background:var(--accent-tint);color:var(--accent);border-left-color:var(--accent);font-weight:600}
+.nav a span{margin-left:auto;font-family:var(--mono);color:var(--muted)}
+.content{flex:1;min-width:0;padding:12px 16px 20px}
+.hdr{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);padding-bottom:7px;margin-bottom:10px}
+.hdr h1{font-size:16px;margin:0;font-weight:700}
+.hdr .sub{color:var(--muted);font-family:var(--mono);font-size:11.5px}
+.hdr .acts{margin-left:auto;display:flex;gap:6px}
+.btn{font:inherit;font-size:12px;padding:3px 10px;border:1px solid var(--line);background:var(--bg);color:var(--text);display:inline-flex;gap:6px;align-items:center}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-fill)}
+.btn.del{background:var(--fail);border-color:var(--fail);color:var(--on-fill)}
+.btn:disabled{opacity:.45}
+.focus{outline:2px solid var(--accent);outline-offset:1px}
+.tag{display:inline-block;font-family:var(--mono);font-size:10.5px;font-weight:700;padding:0 5px;line-height:16px;color:var(--on-fill)}
+.t-ok{background:var(--ok)}.t-warn{background:var(--warn)}.t-fail{background:var(--fail)}
+.t-info{background:var(--accent)}
+.board{display:grid;grid-template-columns:repeat(6,1fr);border-top:1px solid var(--line);border-left:1px solid var(--line)}
+.cell{border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:6px 8px 7px}
+.cell.warn{background:var(--warn-tint);box-shadow:inset 0 2px 0 var(--warn)}
+.cell .k{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted);text-transform:uppercase;font-family:var(--mono)}
+.cell .v{font-family:var(--mono);font-size:20px;font-weight:700;line-height:1.3}
+.cell .v small{font-size:11px;font-weight:400;color:var(--muted);margin-left:3px}
+.cell .d{font-size:11.5px;color:var(--muted)}
+.meter{height:3px;background:var(--panel);margin:3px 0}
+.meter i{display:block;height:100%;background:var(--text)}
+.meter.acc i{background:var(--accent)}
+.lbl{font-family:var(--mono);font-size:11px;color:var(--muted);text-transform:uppercase;margin:12px 0 4px;display:flex;gap:10px}
+.lbl a{margin-left:auto;color:var(--accent);text-transform:none}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-weight:600;font-size:11px;color:var(--muted);background:var(--panel);padding:3px 8px;border:1px solid var(--line);font-family:var(--mono);text-transform:uppercase}
+td{padding:3px 8px;border:1px solid var(--line-soft);vertical-align:top}
+tr.fail td{background:var(--fail-tint)}
+tr.fail td:first-child{box-shadow:inset 2px 0 0 var(--fail)}
+.fixline{font-family:var(--mono);font-size:11.5px;background:var(--panel);border:1px solid var(--line);padding:3px 6px;margin-top:3px;word-break:break-all}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.kv{display:grid;grid-template-columns:auto 1fr auto;gap:2px 10px;align-items:center;border:1px solid var(--line);padding:6px 8px}
+.kv .n{font-family:var(--mono);font-weight:700;text-align:right}
+.strip{padding:12px 16px;background:var(--bg);color:var(--text)}
+
+/* webmail */
+.mail{display:grid;grid-template-columns:156px 1fr 42%;grid-template-rows:auto auto 1fr;min-height:560px;background:var(--bg)}
+.mail .top{grid-column:1/-1}
+.sbar{grid-column:1/-1;display:flex;align-items:center;gap:8px;padding:5px 10px;border-bottom:1px solid var(--line);background:var(--panel)}
+.sbar .q{flex:1;max-width:680px;border:1px solid var(--line);background:var(--bg);padding:2px 8px;font-family:var(--mono);font-size:12px;color:var(--muted)}
+.sbar .q b{color:var(--text);font-weight:400}
+kbd{font-family:var(--mono);font-size:10.5px;border:1px solid var(--line);padding:0 4px;background:var(--bg);color:var(--text)}
+.mb{background:var(--panel);border-right:1px solid var(--line);padding:6px 0}
+.mb .btn.pri{margin:2px 10px 8px;width:calc(100% - 20px);justify-content:center}
+.lst{border-right:1px solid var(--line);min-width:0}
+.ltb{display:flex;gap:4px;padding:4px 8px;border-bottom:1px solid var(--line);font-size:11.5px;color:var(--muted);align-items:center}
+.ltb .r{margin-left:auto;font-family:var(--mono)}
+.r1{display:grid;grid-template-columns:14px 14px 128px 1fr auto;gap:6px;align-items:center;padding:3px 8px;border-bottom:1px solid var(--line-soft);border-left:2px solid transparent;white-space:nowrap}
+.r1 .cb{width:11px;height:11px;border:1px solid var(--muted)}
+.r1 .st{font-size:12px;color:var(--muted);text-align:center;font-family:var(--mono)}
+.r1 .st.on{color:var(--warn)}
+.r1 .fr,.r1 .sj{overflow:hidden;text-overflow:ellipsis}
+.r1 .sj{color:var(--muted)}
+.r1 .sj b{color:var(--text);font-weight:400}
+.r1 .dt{font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+.r1.u{border-left-color:var(--accent)}
+.r1.u .fr,.r1.u .sj b{font-weight:700;color:var(--text)}
+.r1.u .dt{color:var(--text);font-weight:700}
+.r1.sel{background:var(--accent-tint)}
+.r1.sel .cb{background:var(--accent);border-color:var(--accent)}
+.jk{font-family:var(--mono);font-size:10.5px;color:var(--warn);border:1px solid var(--warn);background:var(--warn-tint);padding:0 4px;margin-right:4px;font-weight:700}
+.att{font-family:var(--mono);font-size:10.5px;color:var(--muted);border:1px solid var(--line);padding:0 3px;margin-right:4px}
+.pn{padding:8px 14px;min-width:0}
+.pn h2{font-size:15px;margin:2px 0 2px}
+.pn .m{font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:6px}
+.fold{display:grid;grid-template-columns:96px 1fr auto;gap:8px;padding:3px 6px;border:1px solid var(--line-soft);border-bottom:0;font-size:12px;white-space:nowrap}
+.fold span:nth-child(2){overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+.fold span:last-child{font-family:var(--mono);color:var(--muted);font-size:11.5px}
+.msg{border:1px solid var(--line);padding:8px 10px}
+.mh{display:flex;gap:8px;font-size:12px}
+.mh b{font-weight:700}
+.mh .a{color:var(--muted);font-family:var(--mono);font-size:11.5px}
+.mh .t{margin-left:auto;font-family:var(--mono);color:var(--muted);font-size:11.5px}
+.vd{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;border-top:1px dashed var(--line);padding-top:4px}
+.bd{font-size:13px;line-height:1.5;margin:8px 0}
+.bd p{margin:0 0 7px}
+.file{display:inline-block;border:1px solid var(--line);padding:2px 8px;font-family:var(--mono);font-size:11.5px}
+.keys{font-size:11px;color:var(--muted);margin-top:8px;display:flex;gap:12px}
+
+/* dialog */
+.stage{position:relative;min-height:400px;background:var(--bg);padding:12px 16px}
+.veil{position:absolute;inset:0;background:rgba(10,10,10,.6);display:grid;place-items:center}
+.dlg{width:520px;background:var(--bg);border:1px solid var(--text)}
+.dlg .tt{background:var(--fail);color:var(--on-fill);padding:5px 10px;font-weight:700;font-size:13px}
+.dlg .in{padding:10px 12px;font-size:12.5px}
+.dlg .in p{margin:0 0 8px}
+.dlg input{font:inherit;font-family:var(--mono);border:1px solid var(--accent);outline:2px solid var(--accent);outline-offset:0;padding:3px 6px;width:120px;background:var(--bg);color:var(--text)}
+.dlg .ft{display:flex;gap:6px;justify-content:flex-end;padding:7px 12px;border-top:1px solid var(--line);background:var(--panel)}
+</style>
+</head>
+<body>
+<div class="doc">
+<header>
+  <h1>Direction 3: Quiet utility</h1>
+  <p class="rationale">A sysadmin instrument panel: zinc greys, sharp corners, 12.5px body text, monospaced tabular numerals everywhere a number can change, and a single indigo accent kept for focus, selection and the one primary action. Status color appears only as small solid OK / WARN / FAIL tags and 2px rules, so a failing row reads at a glance on a screen that otherwise stays quiet. The Webmail uses Gmail's compact density (one line per conversation), which power users like and occasional Users of the Account portal may find austere.</p>
+</header>
+
+<h2 class="doc-h">A. Hero screen: Admin console / Overview / light</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/overview</div></div>
+  <div class="top"><span class="name">tabellarius</span><span class="host">mail.example.org</span><span class="host">v0.1.0</span><span class="r"><span>personal install</span><span>updated <b class="mono">14:06:12</b></span><span><b>admin</b></span><span>sign out</span></span></div>
+  <div class="app">
+    <nav class="nav" aria-label="Main">
+      <a class="on" aria-current="page">Overview</a>
+      <div class="h">mail</div>
+      <a>Domains<span>2</span></a><a>Accounts<span>6</span></a><a>Aliases<span>9</span></a><a>Sending identities<span>3</span></a><a>Delivery history</a><a>Queue<span>14</span></a><a>Suppression lists<span>27</span></a>
+      <div class="h">security</div>
+      <a>DNS and certificates</a><a>Reputation services</a><a>Trust lists</a><a>Rejection log</a><a>Spam metric</a><a>Shadow mode</a>
+      <div class="h">migration</div>
+      <a>Import reports</a><a>Cutover checklist</a>
+      <div class="h">system</div>
+      <a>Administrators</a><a>API tokens</a><a>Settings</a><a>Audit log</a>
+    </nav>
+    <main class="content">
+      <div class="hdr"><h1>Overview</h1><span class="sub">2 domains / 6 accounts / 3 identities</span><span class="acts"><button class="btn">Run DNS check</button><button class="btn">Retry renewal</button></span></div>
+
+      <div class="board">
+        <div class="cell"><div class="k">smtp<span class="tag t-ok">OK</span></div><div class="v">1,284<small>in today</small></div><div class="d">:25 :465 :587 up / 41 refused</div></div>
+        <div class="cell"><div class="k">imap<span class="tag t-ok">OK</span></div><div class="v">38<small>sessions</small></div><div class="d">:993 up / 31 idle</div></div>
+        <div class="cell"><div class="k">dav<span class="tag t-ok">OK</span></div><div class="v">12<small>sessions</small></div><div class="d">caldav carddav :443</div></div>
+        <div class="cell"><div class="k">queue<span class="tag t-ok">OK</span></div><div class="v">14<small>queued</small></div><div class="d">11 active / 3 deferred / 0 held / oldest 2h14m</div></div>
+        <div class="cell"><div class="k">disk<span class="tag t-ok">OK</span></div><div class="v">62.0%<small>used</small></div><div class="meter"><i style="width:62%"></i></div><div class="d">148 GB free of 400 GB</div></div>
+        <div class="cell warn"><div class="k">certs<span class="tag t-warn">WARN</span></div><div class="v">9 d<small>to expiry</small></div><div class="d">mail.example.net, 2026-12-15. Renewal failed: HTTP-01 got 404.</div></div>
+      </div>
+
+      <div class="lbl">dns checks / 11 of 12 match <a href="#">all records</a></div>
+      <table>
+        <thead><tr><th style="width:62px">state</th><th style="width:180px">record</th><th>result, cause and fix</th></tr></thead>
+        <tbody>
+          <tr class="fail"><td><span class="tag t-fail">FAIL</span></td><td class="mono">DKIM example.net</td><td><b>Selector tab2026 has no TXT record.</b> Receivers see mail from example.net as unsigned and Gmail may refuse it. Fix: publish the record below at your DNS provider, then run the check.<div class="fixline">tab2026._domainkey.example.net. IN TXT "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="</div></td></tr>
+          <tr><td><span class="tag t-ok">OK</span></td><td class="mono">MX, SPF</td><td>example.org, example.net point to mail.example.org; SPF includes it.</td></tr>
+          <tr><td><span class="tag t-ok">OK</span></td><td class="mono">DKIM example.org</td><td>Selector tab2026, ed25519, published.</td></tr>
+          <tr><td><span class="tag t-ok">OK</span></td><td class="mono">DMARC, MTA-STS, TLS-RPT</td><td>p=none since 2026-11-22 (ramp to quarantine proposed after 4 weeks); MTA-STS testing.</td></tr>
+          <tr><td><span class="tag t-warn">OVRD</span></td><td class="mono">PTR 2001:db8::25</td><td>Preflight overridden by admin on 2026-11-20: generic reverse DNS, outbound IPv6 off. Ask the provider for a PTR naming mail.example.org.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="split">
+        <div>
+          <div class="lbl">shadow mode / day 11 of 14 min <a href="#">label next 20</a></div>
+          <div class="kv">
+            <span>labeled</span><div class="meter acc"><i style="width:70.7%"></i></div><span class="n">212/300</span>
+            <span>spam labeled</span><div class="meter acc"><i style="width:76%"></i></div><span class="n">38/50</span>
+            <span>missed spam, wk 49</span><span></span><span class="n">3</span>
+            <span>false positives, wk 49</span><span></span><span class="n">0</span>
+          </div>
+        </div>
+        <div>
+          <div class="lbl">master key</div>
+          <div class="kv" style="grid-template-columns:auto 1fr">
+            <span class="tag t-ok">TPM</span><span>Sealed to this host's TPM. A copied disk or stolen backup reveals no mail without this TPM or the Recovery bundle. Root on this host can read mail while the server runs.</span>
+            <span class="tag t-info">BNDL</span><span>Recovery bundle last proven <span class="mono">2026-11-28</span>.</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="lbl">audit / last 5 <a href="#">audit log</a></div>
+      <table>
+        <thead><tr><th style="width:80px">time</th><th style="width:70px">actor</th><th style="width:200px">action</th><th>target</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">14:02:31</td><td class="mono">admin</td><td>account.create</td><td class="mono">alice.martin@example.org</td></tr>
+          <tr><td class="mono">13:47:09</td><td class="mono">admin</td><td>dkim.rotate</td><td class="mono">example.org sel=tab2026</td></tr>
+          <tr><td class="mono">12:10:44</td><td class="mono">system</td><td>acme.renew <span class="tag t-warn">FAILED</span></td><td class="mono">mail.example.net</td></tr>
+          <tr><td class="mono">09:31:02</td><td class="mono">admin</td><td>setting.change</td><td class="mono">smtp.max_message_size 25MB -&gt; 50MB</td></tr>
+          <tr><td class="mono">08:00:12</td><td class="mono">system</td><td>backup.complete</td><td class="mono">off-host 2.1 GB</td></tr>
+        </tbody>
+      </table>
+      <div class="d" style="font-size:11.5px;color:var(--muted);margin-top:4px;font-family:var(--mono)">chain verified 14:00 / last anchor off host 08:00</div>
+    </main>
+  </div>
+</div>
+
+<h2 class="doc-h">A2. Same header and tiles / dark</h2>
+<div class="browser">
+  <div class="strip theme-dark">
+    <div class="hdr"><h1>Overview</h1><span class="sub">mail.example.org / updated 14:06:12</span><span class="acts"><button class="btn">Run DNS check</button></span></div>
+    <div class="board">
+      <div class="cell"><div class="k">smtp<span class="tag t-ok">OK</span></div><div class="v">1,284<small>in today</small></div></div>
+      <div class="cell"><div class="k">imap<span class="tag t-ok">OK</span></div><div class="v">38<small>sessions</small></div></div>
+      <div class="cell"><div class="k">queue<span class="tag t-ok">OK</span></div><div class="v">14<small>queued</small></div></div>
+      <div class="cell"><div class="k">disk<span class="tag t-ok">OK</span></div><div class="v">62.0%<small>used</small></div></div>
+      <div class="cell warn"><div class="k">certs<span class="tag t-warn">WARN</span></div><div class="v">9 d<small>to expiry</small></div></div>
+      <div class="cell"><div class="k">dns<span class="tag t-fail">FAIL</span></div><div class="v">11/12<small>match</small></div></div>
+    </div>
+  </div>
+</div>
+
+<h2 class="doc-h">B. Secondary screen: Webmail / Conversation list with reading pane</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://mail.example.org/mail/inbox</div></div>
+  <div class="mail">
+    <div class="top"><span class="name">tabellarius mail</span><span class="host">user01@example.org</span><span class="r"><span>2.4 / 10 GB</span><span>settings</span><span>sign out</span></span></div>
+    <div class="sbar"><span class="q"><b>in:inbox</b> from:bank has:attachment newer_than:30d</span><kbd>/</kbd><span style="margin-left:auto;font-size:11.5px;color:var(--muted)">shortcuts on <kbd>?</kbd></span></div>
+    <nav class="mb nav" style="width:auto" aria-label="Mailboxes">
+      <button class="btn pri">Compose <kbd>c</kbd></button>
+      <a class="on" aria-current="page">Inbox<span>3</span></a><a>Starred</a><a>Sent</a><a>Drafts<span>1</span></a><a>Scheduled</a><a>Archive</a><a>Junk<span>2</span></a><a>Trash</a>
+      <div class="h">mailboxes</div>
+      <a>Projects</a><a>Receipts</a><a>Family</a>
+    </nav>
+    <section class="lst" aria-label="Conversations">
+      <div class="ltb"><button class="btn">Archive <kbd>e</kbd></button><button class="btn">Junk <kbd>!</kbd></button><button class="btn">Delete <kbd>#</kbd></button><button class="btn">Unread <kbd>U</kbd></button><span class="r">1-50 / 1,212</span></div>
+      <div class="r1 u sel"><span class="cb"></span><span class="st on">*</span><span class="fr">Alice Martin (3)</span><span class="sj"><span class="att">xlsx</span><b>Quarterly figures for the board</b> - Here is the revised table with the December forecast</span><span class="dt">10:42</span></div>
+      <div class="r1 u"><span class="cb"></span><span class="st">.</span><span class="fr">Bob Durand</span><span class="sj"><b>Saturday hike: meeting point</b> - North car park at 8:30</span><span class="dt">09:15</span></div>
+      <div class="r1 u"><span class="cb"></span><span class="st">.</span><span class="fr">Prize Desk</span><span class="sj"><span class="jk" title="Spam score 4.6 of 5.0">JUNK? dmarc=fail, first contact</span><b>You have been selected for a reward</b></span><span class="dt">08:51</span></div>
+      <div class="r1"><span class="cb"></span><span class="st on">*</span><span class="fr">Claire Petit, me (2)</span><span class="sj"><span class="att">pdf</span><b>Draft contract for review</b> - I marked the two clauses</span><span class="dt">Dec 05</span></div>
+      <div class="r1"><span class="cb"></span><span class="st">.</span><span class="fr">Example Bank</span><span class="sj"><b>Your November statement is ready</b> - Sign in to view it</span><span class="dt">Dec 04</span></div>
+      <div class="r1"><span class="cb"></span><span class="st">.</span><span class="fr">The Weekly Digest</span><span class="sj"><b>Five ways to keep a quieter inbox</b> - Filters and rules</span><span class="dt">Dec 03</span></div>
+      <div class="r1"><span class="cb"></span><span class="st">.</span><span class="fr">Hugo Bernard</span><span class="sj"><b>Photos from Lyon</b> - The shared album is ready, 48 photos</span><span class="dt">Dec 02</span></div>
+      <div class="keys" style="padding:6px 8px"><span><kbd>j</kbd>/<kbd>k</kbd> move</span><span><kbd>x</kbd> select</span><span><kbd>s</kbd> star</span><span><kbd>o</kbd> open</span><span><kbd>g</kbd> <kbd>i</kbd> go to Inbox</span></div>
+    </section>
+    <article class="pn" aria-label="Conversation">
+      <h2>Quarterly figures for the board</h2>
+      <div class="m">3 messages / Inbox / starred</div>
+      <div class="fold"><span>Alice Martin</span><span>Draft attached, the numbers are still moving on two lines.</span><span>Dec 04</span></div>
+      <div class="fold"><span>me</span><span>Thanks, I added two comments on the revenue forecast.</span><span>Dec 05</span></div>
+      <div class="msg">
+        <div class="mh"><b>Alice Martin</b><span class="a">&lt;alice.martin@example.org&gt; to me</span><span class="t">10:42</span></div>
+        <div class="vd">inbox / score 0.4 / spf=pass dkim=pass dmarc=pass / tls 1.3</div>
+        <div class="bd"><p>Hi,</p><p>Here is the revised table with the December forecast. Both of your comments are answered in the notes column.</p><p>Could you confirm by Thursday so I can send it to the board?</p><p>Thanks,<br>Alice</p></div>
+        <span class="file">Q4-figures.xlsx / 84 KB</span>
+        <div class="keys"><span><kbd>r</kbd> reply</span><span><kbd>a</kbd> reply all</span><span><kbd>f</kbd> forward</span><span><kbd>e</kbd> archive</span><span><kbd>z</kbd> undo</span></div>
+      </div>
+    </article>
+  </div>
+</div>
+
+<h2 class="doc-h">C. State variant: destructive action confirmation / Queue</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/queue?domain=example.net</div></div>
+  <div class="stage">
+    <div class="hdr"><h1>Queue</h1><span class="sub">domain=example.net / 3 deferred / 3 selected</span></div>
+    <table><thead><tr><th>recipient</th><th>sender</th><th>last answer</th><th>next retry</th></tr></thead><tbody><tr><td class="mono">orders@example.net</td><td class="mono">billing@example.org</td><td class="mono">421 4.7.0 try again later</td><td class="mono">14:20</td></tr><tr><td class="mono">support@example.net</td><td class="mono">alice.martin@example.org</td><td class="mono">421 4.7.0 try again later</td><td class="mono">14:22</td></tr><tr><td class="mono">hr@example.net</td><td class="mono">noreply@example.org</td><td class="mono">421 4.7.0 try again later</td><td class="mono">14:25</td></tr></tbody></table>
+    <div class="veil">
+      <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg3">
+        <div class="tt" id="dlg3">Delete 3 queued messages without NDR?</div>
+        <div class="in">
+          <p>3 messages to example.net are removed for good. Senders get no non-delivery report and will assume delivery. Not reversible. Recorded in the audit log.</p>
+          <p class="mono" style="color:var(--muted)">CLI equivalent: tabellarius queue delete --domain example.net --no-ndr --ids 7f3a,7f3b,7f41</p>
+          <p>Type <b class="mono">delete 3</b> to confirm: <input value="delete" aria-label="Confirmation text"></p>
+        </div>
+        <div class="ft"><button class="btn">Delete and send NDR</button><button class="btn">Cancel</button><button class="btn del" disabled title="Enabled once the confirmation text matches">Delete without NDR</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+</body>
+</html>

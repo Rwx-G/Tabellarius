@@ -1,0 +1,17 @@
+{
+  "packages": [
+    {
+      "name": "tabellarius-mime",
+      "source": null,
+      "dependencies": [
+        { "name": "mail-parser", "req": "^1.0.4" },
+        { "name": "mail-builder", "req": "=2.0.1" }
+      ]
+    },
+    {
+      "name": "mail-parser",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "dependencies": []
+    }
+  ]
+}

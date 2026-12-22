@@ -1,0 +1,11 @@
+# Not a workspace member: a crate that breaks the clock ban on purpose, so
+# the policy test can prove `cargo clippy -D warnings` refuses it.
+[workspace]
+
+[package]
+name = "clock-gate"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false

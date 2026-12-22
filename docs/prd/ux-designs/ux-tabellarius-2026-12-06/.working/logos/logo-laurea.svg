@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Tabellarius logo, Laurea: a letter inside a laurel wreath</title>
+<g>
+  <path d="M23.8 53.4A22 22 0 0 1 21.7 13.6" fill="none" stroke="#3c5222" stroke-width="1.6" stroke-linecap="round"/>
+  <ellipse cx="20.17" cy="55.25" rx="5" ry="2.1" fill="#3c5222" transform="rotate(176 20.17 55.25)"/>
+  <ellipse cx="23.17" cy="49.60" rx="5" ry="2.1" fill="#3c5222" transform="rotate(240 23.17 49.60)"/>
+  <ellipse cx="13.27" cy="49.86" rx="5" ry="2.1" fill="#3c5222" transform="rotate(196 13.27 49.86)"/>
+  <ellipse cx="18.03" cy="45.58" rx="5" ry="2.1" fill="#3c5222" transform="rotate(260 18.03 45.58)"/>
+  <ellipse cx="8.63" cy="42.44" rx="5" ry="2.1" fill="#3c5222" transform="rotate(216 8.63 42.44)"/>
+  <ellipse cx="14.57" cy="40.04" rx="5" ry="2.1" fill="#3c5222" transform="rotate(280 14.57 40.04)"/>
+  <ellipse cx="6.82" cy="33.88" rx="5" ry="2.1" fill="#3c5222" transform="rotate(236 6.82 33.88)"/>
+  <ellipse cx="13.21" cy="33.66" rx="5" ry="2.1" fill="#3c5222" transform="rotate(300 13.21 33.66)"/>
+  <ellipse cx="8.03" cy="25.21" rx="5" ry="2.1" fill="#3c5222" transform="rotate(256 8.03 25.21)"/>
+  <ellipse cx="14.12" cy="27.19" rx="5" ry="2.1" fill="#3c5222" transform="rotate(320 14.12 27.19)"/>
+  <ellipse cx="12.14" cy="17.49" rx="5" ry="2.1" fill="#3c5222" transform="rotate(276 12.14 17.49)"/>
+  <ellipse cx="17.19" cy="21.43" rx="5" ry="2.1" fill="#3c5222" transform="rotate(340 17.19 21.43)"/>
+  <ellipse cx="18.65" cy="11.63" rx="5" ry="2.1" fill="#3c5222" transform="rotate(296 18.65 11.63)"/>
+  <ellipse cx="22.04" cy="17.06" rx="5" ry="2.1" fill="#3c5222" transform="rotate(360 22.04 17.06)"/>
+</g>
+<g transform="translate(64 0) scale(-1 1)">
+  <path d="M23.8 53.4A22 22 0 0 1 21.7 13.6" fill="none" stroke="#3c5222" stroke-width="1.6" stroke-linecap="round"/>
+  <ellipse cx="20.17" cy="55.25" rx="5" ry="2.1" fill="#3c5222" transform="rotate(176 20.17 55.25)"/>
+  <ellipse cx="23.17" cy="49.60" rx="5" ry="2.1" fill="#3c5222" transform="rotate(240 23.17 49.60)"/>
+  <ellipse cx="13.27" cy="49.86" rx="5" ry="2.1" fill="#3c5222" transform="rotate(196 13.27 49.86)"/>
+  <ellipse cx="18.03" cy="45.58" rx="5" ry="2.1" fill="#3c5222" transform="rotate(260 18.03 45.58)"/>
+  <ellipse cx="8.63" cy="42.44" rx="5" ry="2.1" fill="#3c5222" transform="rotate(216 8.63 42.44)"/>
+  <ellipse cx="14.57" cy="40.04" rx="5" ry="2.1" fill="#3c5222" transform="rotate(280 14.57 40.04)"/>
+  <ellipse cx="6.82" cy="33.88" rx="5" ry="2.1" fill="#3c5222" transform="rotate(236 6.82 33.88)"/>
+  <ellipse cx="13.21" cy="33.66" rx="5" ry="2.1" fill="#3c5222" transform="rotate(300 13.21 33.66)"/>
+  <ellipse cx="8.03" cy="25.21" rx="5" ry="2.1" fill="#3c5222" transform="rotate(256 8.03 25.21)"/>
+  <ellipse cx="14.12" cy="27.19" rx="5" ry="2.1" fill="#3c5222" transform="rotate(320 14.12 27.19)"/>
+  <ellipse cx="12.14" cy="17.49" rx="5" ry="2.1" fill="#3c5222" transform="rotate(276 12.14 17.49)"/>
+  <ellipse cx="17.19" cy="21.43" rx="5" ry="2.1" fill="#3c5222" transform="rotate(340 17.19 21.43)"/>
+  <ellipse cx="18.65" cy="11.63" rx="5" ry="2.1" fill="#3c5222" transform="rotate(296 18.65 11.63)"/>
+  <ellipse cx="22.04" cy="17.06" rx="5" ry="2.1" fill="#3c5222" transform="rotate(360 22.04 17.06)"/>
+</g>
+  <rect x="20.5" y="26" width="23" height="16" rx="2" fill="#0f6b8a"/>
+  <path d="M21.5 27.5L32 35L42.5 27.5" fill="none" stroke="#f4f4f1" stroke-width="1.8" stroke-linejoin="round"/>
+</svg>

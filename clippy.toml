@@ -1,0 +1,36 @@
+# Constructors that exist once in the workspace, banned everywhere else.
+# The one legitimate call site carries a local
+# `#[expect(clippy::disallowed_methods, reason = "...")]`.
+#
+# `allow-invalid = true` marks an entry clippy cannot resolve yet: its crate
+# is not in the dependency graph, or the crate gates the path's module behind
+# a feature of the same name that nothing enables (`tokio::time` needs
+# `time`). The story that brings the path in removes the flag and adds a
+# fixture call proving the entry fires: `tests/fixtures/clock-gate` must call
+# every entry without the flag, and the policy test fails on a flag whose
+# path is resolvable.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "read time through the injected types::Clock (Time convention)" },
+    { path = "std::time::Instant::now", reason = "read time through the injected types::Clock (Time convention)" },
+    { path = "std::time::SystemTime::elapsed", reason = "reads the system clock; read time through the injected types::Clock (Time convention)" },
+    { path = "std::time::Instant::elapsed", reason = "reads the monotonic clock; read time through the injected types::Clock (Time convention)" },
+    { path = "tokio::time::Instant::now", reason = "read time through the injected types::Clock (Time convention)", allow-invalid = true },
+
+    { path = "rustls::ServerConfig::builder", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ServerConfig::builder_with_provider", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ServerConfig::builder_with_details", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ClientConfig::builder", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ClientConfig::builder_with_provider", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ClientConfig::builder_with_details", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+
+    { path = "hyper_util::client::legacy::Client::builder", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
+    { path = "hyper_util::client::legacy::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
+
+    { path = "hickory_resolver::Resolver::builder", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
+    { path = "hickory_resolver::Resolver::builder_tokio", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
+    { path = "hickory_resolver::Resolver::builder_with_config", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "resolves names outside the dns crate, which owns the only resolver (AD-29)" },
+    { path = "tokio::net::lookup_host", reason = "resolves names outside the dns crate, which owns the only resolver (AD-29)", allow-invalid = true },
+]

@@ -1,0 +1,22 @@
+[package]
+name = "tabellarius-vfs"
+description = "SQLite VFS of Tabellarius: every database and WAL page sealed with AES-256-GCM-SIV"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+libsqlite3-sys.workspace = true
+rusqlite.workspace = true
+tabellarius-crypto.workspace = true
+thiserror.workspace = true
+
+[features]
+# `fault-injection`: `faults::tear_write`, which makes one write to a
+# database file or WAL stop part way, for the durability loop of `store`
+# (story 1.20); never on in a release build.
+fault-injection = []

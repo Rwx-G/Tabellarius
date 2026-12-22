@@ -1,0 +1,14 @@
+{
+  "workspace_root": "/ws",
+  "workspace_members": ["tabellarius-ghost", "tabellarius-types"],
+  "packages": [
+    { "id": "tabellarius-ghost", "name": "tabellarius-ghost", "source": null, "manifest_path": "/ws/crates/ghost/Cargo.toml" },
+    { "id": "tabellarius-types", "name": "tabellarius-types", "source": null, "manifest_path": "/ws/crates/types/Cargo.toml" }
+  ],
+  "resolve": {
+    "nodes": [
+      { "id": "tabellarius-ghost", "deps": [{ "pkg": "tabellarius-types", "dep_kinds": [{ "kind": null }] }] },
+      { "id": "tabellarius-types", "deps": [] }
+    ]
+  }
+}

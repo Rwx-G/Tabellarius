@@ -1,0 +1,15 @@
+# The one Rust toolchain for local builds and every CI tier. The CI image
+# (docker/ci.Dockerfile) starts from the official image of this channel,
+# and the supply-chain policy test fails when the two disagree, so a bump
+# changes both in the same commit:
+#   1. update `channel` below and the `FROM` tag and digest of the CI image
+#   2. run `sh scripts/check.sh`
+#   3. commit
+#
+# rustup honours this file, so a local `cargo` outside Docker installs the
+# same channel on first use.
+
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

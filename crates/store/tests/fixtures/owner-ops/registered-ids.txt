@@ -1,0 +1,11 @@
+# The ids of the test op families owned outside store
+# (crates/store/tests/owners/), held to the same rules as
+# fixtures/ops/registered-ids.txt.
+65284 test-delta 1 CreateFolder grows
+65284 test-delta 2 RenameFolder grows
+65285 test-epsilon 1 AppendEntry grows
+65285 test-epsilon 2 RemoveLastEntry does-not-grow
+65287 test-eta 1 StoreMessage grows
+65287 test-eta 2 RemoveMessage does-not-grow
+65287 test-eta 3 QueueEntry grows
+65287 test-eta 4 DequeueEntry does-not-grow

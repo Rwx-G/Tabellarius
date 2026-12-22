@@ -1,0 +1,33 @@
+# Every text file is stored and checked out with LF line endings, whatever
+# core.autocrlf says, so a file written on Windows cannot reach a Linux
+# container with CRLF. The rules below refine this one; the hygiene test of
+# crates/tabellarius/tests/workspace_policy.rs refuses a carriage return in
+# any file that is not byte-exact.
+* text=auto eol=lf
+
+# Force LF line endings for files read inside Linux containers
+*.sh text eol=lf
+entrypoint* text eol=lf
+Dockerfile* text eol=lf
+*.Dockerfile text eol=lf
+# RPM spec files must use LF (rpmbuild fails on CRLF)
+*.spec text eol=lf
+# PEM fixtures are compared byte for byte; autocrlf on Windows would change them
+*.pem text eol=lf
+# Configuration and zone files mounted into the e2e harness containers
+*.conf text eol=lf
+*.zone text eol=lf
+# The replay corpus is compared byte for byte with what replay writes
+crates/store/tests/fixtures/replay/** text eol=lf
+
+# Mail, calendar and contact fixtures are protocol data with CRLF line
+# endings (RFC 5322, RFC 5545, RFC 6350). Parsers and DKIM tests depend on
+# the exact bytes, so git must never convert them.
+*.eml -text
+*.mbox -text
+*.ics -text
+*.vcf -text
+
+# Fuzz seeds and the key material they were sealed with are raw bytes.
+fuzz/seeds/** binary
+fuzz/fixtures/** binary

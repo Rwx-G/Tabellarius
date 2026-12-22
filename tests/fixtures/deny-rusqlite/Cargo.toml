@@ -1,0 +1,15 @@
+# Not a workspace member: a crate other than tabellarius-store and
+# tabellarius-vfs depending on rusqlite, so the policy test can prove the
+# deny.toml wrapper ban refuses it.
+[workspace]
+
+[package]
+name = "deny-rusqlite"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+rusqlite = "=0.43.0"

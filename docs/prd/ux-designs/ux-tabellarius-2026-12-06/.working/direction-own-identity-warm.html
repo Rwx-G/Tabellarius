@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Direction 2: Own identity, warm - Tabellarius visual directions</title>
+<style>
+/*
+  Direction 2: own-identity-warm
+  Every color value used in this file, with its role.
+
+  LIGHT THEME
+  #f6f3ec  --paper        app background (warm parchment, not yellow)
+  #fffdf8  --sheet        cards, tables, reading pane, modal
+  #efeadf  --well         inputs, search, code blocks, gauge track
+  #f1ece2  --hover        row hover
+  #e2dccf  --line         borders
+  #ece6da  --line-soft    row separators
+  #2e2822  --ink          body text (13.6:1 on --paper)
+  #685e51  --ink-muted    labels, snippets, table headers (5.7:1 on --paper, 5.2:1 on --well)
+  #1a1511  --ink-strong   headings, KPI numbers, unread sender and subject
+  #6e2b5c  --plum         the one brand accent (Tyrian plum): links, focus, Compose, unread marker, progress (9.5:1 on --sheet)
+  #57204a  --plum-hover   accent hover
+  #f3e9ef  --plum-tint    selected conversation, active nav in light surfaces, info badge background
+  #5a2049  --plum-text    text on --plum-tint
+  #a8660b  --star         starred icon (ochre, non-text 4.2:1)
+  #241e19  --side         console sidebar (ink brown)
+  #e9e1d4  --side-text    sidebar text (13:1 on --side)
+  #a89c8b  --side-muted   sidebar group labels and footer (6.3:1 on --side)
+  #3a2f37  --side-active  active nav background in the sidebar
+  #e0a9cf  --side-accent  active nav marker and text accent on the dark sidebar
+  #2e7d4f  --green        healthy seal
+  #e7f2ea  --green-tint   healthy badge background
+  #1d5e38  --green-text   text on --green-tint (AA)
+  #c26a0a  --orange       warning seal and rule
+  #fbeedd  --orange-tint  warning badge and banner background
+  #87420a  --orange-text  text on --orange-tint (AA)
+  #b3261e  --red          failing seal and rule
+  #f9e5e2  --red-tint     failing notice background
+  #8f1d16  --red-text     text on --red-tint (AA)
+  #a3241a  --red-fill     destructive button fill (white text 6.6:1)
+  #861d15  --red-fill-hover
+  #ffffff  --on-fill      text on solid fills
+
+  DARK THEME
+  #17130f  --paper        app background
+  #211b16  --sheet        cards
+  #2b241e  --well         inputs, gauge track
+  #3a3128  --line         borders and separators
+  #e8e0d3  --ink          body text
+  #b3a795  --ink-muted    labels (7.4:1 on --sheet)
+  #f7f1e6  --ink-strong   headings and numbers
+  #d9a0c8  --plum         accent on dark
+  #3a2734  --plum-tint    info badge background
+  #ecc3df  --plum-text    text on --plum-tint
+  #110e0b  --side         sidebar on dark
+  #7ccf98  --green        healthy seal       #1f3226 --green-tint   #8fdcaa --green-text
+  #f2b25c  --orange       warning seal       #3a2c19 --orange-tint  #f5c27a --orange-text
+  #f28b80  --red          failing seal       #3d201c --red-tint     #f6a59c --red-text
+
+  PRESENTATION ONLY
+  #d8d2c6  --canvas       page behind the browser frames
+  #cbc4b6  --chrome       browser title bar
+  #a99f8f  --chrome-dot   browser window dots
+  rgba(26,21,17,.55)      modal backdrop (#1a1511 at 55 percent)
+*/
+:root{
+  --paper:#f6f3ec;--sheet:#fffdf8;--well:#efeadf;--hover:#f1ece2;--line:#e2dccf;--line-soft:#ece6da;
+  --ink:#2e2822;--ink-muted:#685e51;--ink-strong:#1a1511;
+  --plum:#6e2b5c;--plum-hover:#57204a;--plum-tint:#f3e9ef;--plum-text:#5a2049;--star:#a8660b;
+  --side:#241e19;--side-text:#e9e1d4;--side-muted:#a89c8b;--side-active:#3a2f37;--side-accent:#e0a9cf;
+  --green:#2e7d4f;--green-tint:#e7f2ea;--green-text:#1d5e38;
+  --orange:#c26a0a;--orange-tint:#fbeedd;--orange-text:#87420a;
+  --red:#b3261e;--red-tint:#f9e5e2;--red-text:#8f1d16;--red-fill:#a3241a;--red-fill-hover:#861d15;
+  --on-fill:#ffffff;
+  --canvas:#d8d2c6;--chrome:#cbc4b6;--chrome-dot:#a99f8f;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
+  --mono:ui-monospace,"Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace;
+}
+.theme-dark{
+  --paper:#17130f;--sheet:#211b16;--well:#2b241e;--hover:#2b241e;--line:#3a3128;--line-soft:#3a3128;
+  --ink:#e8e0d3;--ink-muted:#b3a795;--ink-strong:#f7f1e6;
+  --plum:#d9a0c8;--plum-tint:#3a2734;--plum-text:#ecc3df;--side:#110e0b;
+  --green:#7ccf98;--green-tint:#1f3226;--green-text:#8fdcaa;
+  --orange:#f2b25c;--orange-tint:#3a2c19;--orange-text:#f5c27a;
+  --red:#f28b80;--red-tint:#3d201c;--red-text:#f6a59c;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--ink);font-family:var(--sans);font-size:13.5px;line-height:1.45;font-variant-numeric:tabular-nums lining-nums}
+.doc{max-width:1320px;margin:0 auto;padding:32px 24px 64px}
+.doc>header h1{font-family:var(--serif);font-weight:600;font-size:28px;color:var(--ink-strong);margin:0 0 8px}
+.rationale{max-width:900px;margin:0 0 28px;font-size:15px}
+.doc-h{font-family:var(--serif);font-variant:small-caps;letter-spacing:.08em;font-size:16px;color:var(--ink-muted);margin:36px 0 10px;font-weight:600}
+.ic{width:16px;height:16px;flex:none}
+.ic-lg{width:20px;height:20px;flex:none}
+.browser{border-radius:6px;overflow:hidden;border:1px solid var(--chrome);box-shadow:0 6px 20px rgba(26,21,17,.14)}
+.chrome{background:var(--chrome);display:flex;align-items:center;gap:12px;padding:7px 12px}
+.dots{display:flex;gap:6px}.dots i{width:10px;height:10px;border-radius:50%;background:var(--chrome-dot);display:block}
+.url{flex:1;max-width:560px;background:var(--sheet);border-radius:4px;padding:2px 10px;font-size:12px;color:var(--ink-muted);font-family:var(--mono)}
+
+/* logo: a wax tablet (tabella) closed by a seal */
+.mark{display:inline-flex;align-items:center;gap:9px}
+.mark svg{width:26px;height:26px}
+.mark b{font-family:var(--serif);font-weight:600;font-size:19px;letter-spacing:.01em}
+
+/* console shell */
+.app{display:flex;background:var(--paper);min-height:640px}
+.side{width:212px;flex:none;background:var(--side);color:var(--side-text);padding:16px 0;display:flex;flex-direction:column}
+.side .mark{padding:0 18px 14px;color:var(--side-text)}
+.side .mark small{font-size:11px;color:var(--side-muted);margin-left:4px;font-family:var(--sans)}
+.grp{font-family:var(--serif);font-variant:small-caps;letter-spacing:.1em;font-size:13px;color:var(--side-muted);padding:12px 18px 3px}
+.lnk{display:flex;padding:4px 18px 4px 15px;font-size:13px;color:var(--side-text);border-left:3px solid transparent;text-decoration:none}
+.lnk.on{background:var(--side-active);border-left-color:var(--side-accent);color:var(--sheet);font-weight:600}
+.lnk em{margin-left:auto;font-style:normal;font-size:11px;color:var(--side-muted);font-family:var(--mono)}
+.side-foot{margin-top:auto;padding:12px 18px 0;border-top:1px solid var(--side-active);font-size:12px;color:var(--side-muted)}
+.side-foot b{color:var(--side-text);display:block;font-weight:600}
+.main{flex:1;min-width:0}
+.crumbs{display:flex;align-items:center;gap:10px;padding:9px 28px;border-bottom:1px solid var(--line);background:var(--sheet);font-size:12px;color:var(--ink-muted)}
+.crumbs .right{margin-left:auto;display:flex;gap:14px;align-items:center}
+.body{padding:20px 28px 28px}
+.title-row{display:flex;align-items:flex-end;gap:16px;margin-bottom:14px}
+.title-row h1{font-family:var(--serif);font-weight:600;font-size:26px;color:var(--ink-strong);margin:0;line-height:1.1}
+.title-row .sub{font-size:12px;color:var(--ink-muted)}
+.title-row .actions{margin-left:auto;display:flex;gap:8px}
+.btn{font:inherit;font-size:13px;font-weight:500;border-radius:4px;padding:6px 12px;border:1px solid var(--line);background:var(--sheet);color:var(--ink);display:inline-flex;align-items:center;gap:6px}
+.btn.primary{background:var(--plum);border-color:var(--plum);color:var(--on-fill)}
+.btn.danger{background:var(--red-fill);border-color:var(--red-fill);color:var(--on-fill)}
+.focus{outline:2px solid var(--plum);outline-offset:2px}
+.sec{font-family:var(--serif);font-variant:small-caps;letter-spacing:.08em;font-size:15px;font-weight:600;color:var(--ink-strong);margin:18px 0 8px;display:flex;align-items:baseline;gap:10px;border-bottom:1px solid var(--line);padding-bottom:4px}
+.sec a{font-family:var(--sans);font-variant:normal;letter-spacing:0;font-size:12px;font-weight:500;color:var(--plum);margin-left:auto}
+.note{display:flex;gap:10px;align-items:flex-start;padding:8px 12px;font-size:13px;border-left:4px solid;border-radius:0 4px 4px 0}
+.note.warn{background:var(--orange-tint);color:var(--orange-text);border-color:var(--orange)}
+.note.fail{background:var(--red-tint);color:var(--red-text);border-color:var(--red)}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border:1px solid var(--line);border-radius:4px;background:var(--sheet)}
+.tile{padding:11px 14px;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
+.tile:nth-child(3n){border-right:0}
+.tile:nth-last-child(-n+3){border-bottom:0}
+.t-head{display:flex;align-items:center;justify-content:space-between}
+.t-name{font-family:var(--serif);font-variant:small-caps;letter-spacing:.08em;font-size:14px;font-weight:600;color:var(--ink-muted)}
+.seal{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600}
+.seal::before{content:"";width:9px;height:9px;border-radius:50%;background:currentColor;box-shadow:0 0 0 2px var(--sheet),0 0 0 3px currentColor}
+.s-ok{color:var(--green-text)}.s-warn{color:var(--orange-text)}.s-fail{color:var(--red-text)}
+.t-num{font-family:var(--serif);font-size:28px;font-weight:600;color:var(--ink-strong);line-height:1.15;margin-top:2px}
+.t-num small{font-family:var(--sans);font-size:12px;font-weight:400;color:var(--ink-muted);margin-left:5px}
+.t-det{font-size:12px;color:var(--ink-muted)}
+.tile.warn{box-shadow:inset 0 3px 0 var(--orange)}
+.bar{height:4px;background:var(--well);margin:6px 0 4px}
+.bar i{display:block;height:100%;background:var(--green)}
+.bar.plum i{background:var(--plum)}
+.dns{margin-top:10px;display:grid;grid-template-columns:1fr 280px;background:var(--sheet);border:1px solid var(--line);border-left:4px solid var(--red);border-radius:0 4px 4px 0}
+.dns .l{padding:12px 16px}
+.dns .r{border-left:1px solid var(--line);padding:10px 14px}
+.dns h3{margin:4px 0 4px;font-size:14px;color:var(--red-text)}
+.dns ol{margin:6px 0 0;padding-left:18px;font-size:13px}
+.dns li{margin-bottom:4px}
+code,.code{font-family:var(--mono);font-size:12px}
+.code{display:block;background:var(--well);border:1px solid var(--line);border-radius:3px;padding:6px 9px;word-break:break-all;color:var(--ink-strong);margin-top:4px}
+.chk{list-style:none;margin:0;padding:0;font-size:12px}
+.chk li{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--line-soft)}
+.chk li:last-child{border-bottom:0}
+.pass{color:var(--green-text)}.miss{color:var(--red-text);font-weight:700}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.panel{background:var(--sheet);border:1px solid var(--line);border-radius:4px;padding:12px 14px}
+.prow{display:flex;justify-content:space-between;font-size:13px;margin-top:8px}
+.prow b{font-family:var(--serif);font-size:15px;color:var(--ink-strong)}
+.tag{display:inline-block;font-size:11px;font-weight:600;padding:1px 7px;border-radius:3px}
+.tag.info{background:var(--plum-tint);color:var(--plum-text)}
+.tag.ok{background:var(--green-tint);color:var(--green-text)}
+.tag.warn{background:var(--orange-tint);color:var(--orange-text)}
+table{width:100%;border-collapse:collapse;font-size:13px;background:var(--sheet)}
+.ledger{border:1px solid var(--line);border-radius:4px;overflow:hidden}
+th{text-align:left;font-family:var(--serif);font-variant:small-caps;letter-spacing:.08em;font-size:13px;font-weight:600;color:var(--ink-muted);padding:6px 12px;border-bottom:1px solid var(--line);background:var(--paper)}
+td{padding:6px 12px;border-bottom:1px solid var(--line-soft)}
+tr:last-child td{border-bottom:0}
+td.t{font-family:var(--mono);font-size:12px;color:var(--ink-muted)}
+.lfoot{font-size:12px;color:var(--ink-muted);padding:6px 12px;background:var(--paper);border-top:1px solid var(--line)}
+.strip{background:var(--paper);padding:16px 24px;color:var(--ink)}
+
+/* webmail */
+.mail{display:grid;grid-template-columns:200px 460px 1fr;grid-template-rows:auto 1fr;background:var(--paper);min-height:600px}
+.mtop{grid-column:1/-1;display:flex;align-items:center;gap:18px;padding:9px 16px;border-bottom:1px solid var(--line);background:var(--sheet)}
+.mtop .mark{width:184px;color:var(--ink-strong)}
+.search{flex:1;max-width:620px;display:flex;align-items:center;gap:8px;background:var(--well);border:1px solid var(--line);border-radius:4px;padding:6px 10px;color:var(--ink-muted);font-size:13px}
+.search kbd{margin-left:auto}
+kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-bottom-width:2px;border-radius:3px;padding:0 4px;background:var(--sheet);color:var(--ink)}
+.who-me{margin-left:auto;font-size:12px;color:var(--ink-muted)}
+.boxes{padding:12px 0;border-right:1px solid var(--line)}
+.boxes .btn.primary{margin:0 14px 10px;width:calc(100% - 28px);justify-content:center}
+.box{display:flex;align-items:center;gap:9px;padding:4px 14px 4px 11px;font-size:13px;color:var(--ink);border-left:3px solid transparent}
+.box.on{background:var(--plum-tint);border-left-color:var(--plum);color:var(--plum-text);font-weight:600}
+.box em{margin-left:auto;font-style:normal;font-size:12px;font-weight:600}
+.boxes .grp{color:var(--ink-muted);padding:12px 14px 3px}
+.quota{padding:14px 14px 0;font-size:12px;color:var(--ink-muted)}
+.list{background:var(--sheet);border-right:1px solid var(--line)}
+.ltool{display:flex;gap:6px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink-muted)}
+.ltool span.r{margin-left:auto}
+.row{display:grid;grid-template-columns:16px 1fr auto;column-gap:10px;padding:8px 12px 8px 9px;border-bottom:1px solid var(--line-soft);border-left:3px solid transparent;font-size:13px}
+.row .st{color:var(--ink-muted);padding-top:1px}
+.row .st.on{color:var(--star)}
+.row .f{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+.row .d{font-size:12px;color:var(--ink-muted)}
+.row .s{grid-column:2/4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink-muted)}
+.row .s b{font-weight:400;color:var(--ink)}
+.row.unread{border-left-color:var(--plum)}
+.row.unread .f,.row.unread .s b{font-weight:700;color:var(--ink-strong)}
+.row.unread .d{color:var(--plum);font-weight:600}
+.row.sel{background:var(--plum-tint)}
+.row .x{grid-column:2/4;margin-top:3px;display:flex;gap:6px;align-items:center;font-size:12px;color:var(--ink-muted)}
+.why{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;background:var(--orange-tint);color:var(--orange-text);border:1px solid var(--orange);border-radius:3px;padding:0 6px}
+.read{padding:16px 22px;min-width:0}
+.read h2{font-family:var(--serif);font-size:22px;font-weight:600;color:var(--ink-strong);margin:0}
+.read .meta{font-size:12px;color:var(--ink-muted);margin:2px 0 10px}
+.racts{display:flex;gap:6px;margin-bottom:12px}
+.fold{display:flex;gap:10px;padding:7px 12px;border:1px solid var(--line);border-bottom:0;background:var(--sheet);font-size:13px}
+.fold:first-of-type{border-radius:4px 4px 0 0}
+.fold b{width:104px;color:var(--ink-strong)}
+.fold span{flex:1;color:var(--ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fold i{font-style:normal;font-size:12px;color:var(--ink-muted)}
+.letter{background:var(--sheet);border:1px solid var(--line);border-radius:0 0 4px 4px;padding:14px 18px}
+.lhead{display:flex;gap:10px;align-items:baseline}
+.lhead b{color:var(--ink-strong)}
+.lhead span{font-size:12px;color:var(--ink-muted)}
+.lhead .w{margin-left:auto}
+.verdict{font-size:12px;color:var(--ink-muted);margin-top:6px;display:flex;gap:8px;align-items:center}
+.ltxt{margin:12px 0;font-size:14px;line-height:1.55}
+.ltxt p{margin:0 0 9px}
+.att{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:4px;padding:6px 10px;font-size:13px;background:var(--paper)}
+.quick{margin-top:10px;display:flex;gap:14px;font-size:12px;color:var(--ink-muted)}
+
+/* dialog */
+.stage{position:relative;background:var(--paper);min-height:420px;padding:20px 28px}
+.veil{position:absolute;inset:0;background:rgba(26,21,17,.55);display:grid;place-items:center}
+.dlg{width:500px;background:var(--sheet);border-radius:4px;border-top:4px solid var(--red);box-shadow:0 10px 30px rgba(26,21,17,.35)}
+.dlg h3{font-family:var(--serif);font-size:19px;font-weight:600;color:var(--ink-strong);margin:0;padding:16px 20px 6px}
+.dlg .in{padding:0 20px 14px;font-size:13px}
+.dlg .in p{margin:0 0 10px}
+.dlg table{border:1px solid var(--line);font-size:12px}
+.dlg td{padding:4px 8px}
+.dlg .ft{display:flex;gap:8px;justify-content:flex-end;padding:10px 20px;background:var(--paper);border-top:1px solid var(--line)}
+.dlg .ft a{margin-right:auto;align-self:center;font-size:12px;color:var(--plum)}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="tablet" viewBox="0 0 28 28"><rect x="2.5" y="5" width="23" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 10h11M6.5 13.5h9M6.5 17h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="21" cy="18.5" r="4.2" fill="#6e2b5c" stroke="currentColor" stroke-width="1.2"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13L22 12v7H2v-7z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/></symbol>
+    <symbol id="i-star-on" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4"/><path d="M5 8v12h14V8M10 12h4"/></symbol>
+    <symbol id="i-octagon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="M12 8v5M12 16h.01"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 15h10l1-15"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h6l2 2h10v11H3z"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11l-9 9a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3z"/><path d="M9 12l2 2 4-4"/></symbol>
+  </defs>
+</svg>
+
+<div class="doc">
+<header>
+  <h1>Direction 2: Own identity, warm</h1>
+  <p class="rationale">Tabellarius gets its own register from the Roman letter carrier without dressing up as a museum: warm parchment neutrals, an ink-brown console sidebar, one restrained Tyrian plum accent chosen because it cannot be confused with the green, orange and red status colors, and a system serif in small caps for headings and labels, as on an inscription. The console stays dense and appliance-like (4px corners, hairline ledgers, 13.5px body), while the same paper and plum give the Webmail a recognizable identity that is clearly not Google's.</p>
+</header>
+
+<h2 class="doc-h">A. Hero screen: Admin console, Overview (light theme)</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/overview</div></div>
+  <div class="app">
+    <nav class="side" aria-label="Main">
+      <span class="mark"><svg><use href="#tablet"/></svg><b>Tabellarius</b><small>0.1.0</small></span>
+      <a class="lnk on" aria-current="page">Overview</a>
+      <div class="grp">mail</div>
+      <a class="lnk">Domains<em>2</em></a>
+      <a class="lnk">Accounts<em>6</em></a>
+      <a class="lnk">Aliases</a>
+      <a class="lnk">Sending identities<em>3</em></a>
+      <a class="lnk">Delivery history</a>
+      <a class="lnk">Outbound queue<em>14</em></a>
+      <a class="lnk">Suppression lists</a>
+      <div class="grp">security and trust</div>
+      <a class="lnk">DNS and certificates</a>
+      <a class="lnk">Reputation services</a>
+      <a class="lnk">Rejection log</a>
+      <a class="lnk">Spam metric</a>
+      <a class="lnk">Shadow mode</a>
+      <div class="grp">migration</div>
+      <a class="lnk">Import reports</a>
+      <a class="lnk">Cutover checklist</a>
+      <div class="grp">system</div>
+      <a class="lnk">Administrator accounts</a>
+      <a class="lnk">Settings</a>
+      <a class="lnk">Audit log</a>
+      <div class="side-foot"><b>admin</b>Session ends after 15 min idle &middot; Sign out</div>
+    </nav>
+    <div class="main">
+      <div class="crumbs"><span>mail.example.org</span><span>/</span><span>Overview</span><span class="right"><span>Personal install</span><span>Updated 14:06:12</span></span></div>
+      <div class="body">
+        <div class="title-row">
+          <div><h1>Overview</h1><div class="sub">Everything this server needs from you today, worst first.</div></div>
+          <div class="actions"><button class="btn">Run DNS check</button><button class="btn primary">Open audit log</button></div>
+        </div>
+
+        <div class="dns" role="alert">
+          <div class="l">
+            <span class="seal s-fail">Failing</span>
+            <h3>example.net: DKIM record missing</h3>
+            <div style="font-size:13px">Selector <code>tab2026</code> has no TXT record. Receivers see mail from example.net as unsigned, and Gmail may refuse it.</div>
+            <ol>
+              <li>At your DNS provider, add this TXT record:<span class="code">tab2026._domainkey.example.net TXT "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="</span></li>
+              <li>Wait for it to publish, then select <b>Run DNS check</b>.</li>
+            </ol>
+          </div>
+          <div class="r">
+            <div class="t-name">dns checks, 11 of 12</div>
+            <ul class="chk">
+              <li><span>MX</span><span class="pass">Pass</span></li>
+              <li><span>SPF</span><span class="pass">Pass</span></li>
+              <li><span>DKIM example.org</span><span class="pass">Pass</span></li>
+              <li><span>DKIM example.net</span><span class="miss">Missing</span></li>
+              <li><span>DMARC</span><span class="pass">Pass, p=none</span></li>
+              <li><span>MTA-STS and TLS-RPT</span><span class="pass">Pass</span></li>
+            </ul>
+          </div>
+        </div>
+
+        <h2 class="sec">Services and resources</h2>
+        <div class="tiles">
+          <div class="tile"><div class="t-head"><span class="t-name">smtp</span><span class="seal s-ok">Healthy</span></div><div class="t-num">1,284<small>accepted today</small></div><div class="t-det">Listening on 25, 465, 587. 41 refused at SMTP time.</div></div>
+          <div class="tile"><div class="t-head"><span class="t-name">imap</span><span class="seal s-ok">Healthy</span></div><div class="t-num">38<small>sessions</small></div><div class="t-det">Port 993. 31 waiting in IDLE.</div></div>
+          <div class="tile"><div class="t-head"><span class="t-name">dav</span><span class="seal s-ok">Healthy</span></div><div class="t-num">12<small>sessions</small></div><div class="t-det">CalDAV and CardDAV on 443.</div></div>
+          <div class="tile"><div class="t-head"><span class="t-name">outbound queue</span><span class="seal s-ok">Healthy</span></div><div class="t-num">14<small>queued</small></div><div class="t-det">11 active &middot; 3 deferred to example.net &middot; 0 held. Oldest 2h 14m.</div></div>
+          <div class="tile"><div class="t-head"><span class="t-name">disk space</span><span class="seal s-ok">Healthy</span></div><div class="t-num">148 GB<small>free of 400 GB</small></div><div class="bar"><i style="width:62%"></i></div><div class="t-det">62 percent used on /var/lib/tabellarius.</div></div>
+          <div class="tile warn"><div class="t-head"><span class="t-name">certificates</span><span class="seal s-warn">Expires in 9 days</span></div><div class="t-num">9<small>days, mail.example.net</small></div><div class="t-det">Renewal failed: the HTTP-01 challenge got 404. Make sure port 80 reaches this host, then retry renewal.</div></div>
+        </div>
+
+        <div class="note warn" style="margin-top:10px" role="note"><span><b>Preflight override in force.</b> Reverse DNS for 2001:db8::25 is generic, so outbound IPv6 stays off. Ask your provider for a PTR record naming mail.example.org. Overridden by admin on 2026-11-20.</span></div>
+
+        <div class="two" style="margin-top:12px">
+          <div class="panel">
+            <div class="t-head"><span class="t-name">shadow mode</span><span class="tag info">Day 11 of 14 minimum</span></div>
+            <div class="prow"><span>Messages labeled</span><b>212 of 300</b></div><div class="bar plum"><i style="width:70.7%"></i></div>
+            <div class="prow"><span>Spam among them</span><b>38 of 50</b></div><div class="bar plum"><i style="width:76%"></i></div>
+            <div class="t-det" style="margin-top:6px">This week 3 spam got through and no good mail was held back. <a href="#" style="color:var(--plum)">Label the next 20</a></div>
+          </div>
+          <div class="panel">
+            <div class="t-head"><span class="t-name">master key</span><span class="tag ok">Sealed by TPM</span></div>
+            <div style="display:flex;gap:10px;margin-top:8px;font-size:13px"><svg class="ic-lg" style="color:var(--green)"><use href="#i-shield"/></svg><span>The Master key is sealed to this host's TPM. A copied disk or a stolen backup reveals no mail without this TPM or your Recovery bundle. Root on this host can still read mail while the server runs.</span></div>
+            <div class="t-det" style="margin-top:6px">Recovery bundle last proven 2026-11-28.</div>
+          </div>
+        </div>
+
+        <h2 class="sec">Recent audit entries <a href="#">All entries</a></h2>
+        <div class="ledger">
+          <table>
+            <thead><tr><th>time</th><th>by</th><th>action</th><th>on</th></tr></thead>
+            <tbody>
+              <tr><td class="t">14:02:31</td><td>admin</td><td>Created account</td><td>alice.martin@example.org</td></tr>
+              <tr><td class="t">13:47:09</td><td>admin</td><td>Rotated DKIM key</td><td>example.org, selector tab2026</td></tr>
+              <tr><td class="t">12:10:44</td><td>system</td><td><span class="tag warn">Certificate renewal failed</span></td><td>mail.example.net</td></tr>
+              <tr><td class="t">09:31:02</td><td>admin</td><td>Changed setting</td><td><code>smtp.max_message_size</code>, 25 MB to 50 MB</td></tr>
+              <tr><td class="t">08:00:12</td><td>system</td><td>Backup completed</td><td>Off-host target, 2.1 GB</td></tr>
+            </tbody>
+          </table>
+          <div class="lfoot">Chain verified at 14:00. Last checkpoint anchored off host at 08:00.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<h2 class="doc-h">A2. Same header and tiles, dark theme</h2>
+<div class="browser">
+  <div class="strip theme-dark">
+    <div class="title-row"><div><h1>Overview</h1><div class="sub">mail.example.org &middot; updated 14:06:12</div></div><div class="actions"><button class="btn">Run DNS check</button></div></div>
+    <div class="tiles">
+      <div class="tile"><div class="t-head"><span class="t-name">smtp</span><span class="seal s-ok">Healthy</span></div><div class="t-num">1,284<small>accepted today</small></div></div>
+      <div class="tile"><div class="t-head"><span class="t-name">outbound queue</span><span class="seal s-ok">Healthy</span></div><div class="t-num">14<small>queued</small></div></div>
+      <div class="tile"><div class="t-head"><span class="t-name">disk space</span><span class="seal s-ok">Healthy</span></div><div class="t-num">148 GB<small>free</small></div></div>
+      <div class="tile warn"><div class="t-head"><span class="t-name">certificates</span><span class="seal s-warn">Expires in 9 days</span></div><div class="t-num">9<small>days</small></div></div>
+      <div class="tile"><div class="t-head"><span class="t-name">dns checks</span><span class="seal s-fail">1 failing</span></div><div class="t-num">11 / 12<small>records</small></div></div>
+      <div class="tile"><div class="t-head"><span class="t-name">shadow mode</span><span class="seal s-ok">On track</span></div><div class="t-num">212 / 300<small>labeled</small></div></div>
+    </div>
+  </div>
+</div>
+
+<h2 class="doc-h">B. Secondary screen: Webmail, Conversation list with reading pane</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://mail.example.org/mail/inbox</div></div>
+  <div class="mail">
+    <div class="mtop">
+      <span class="mark"><svg><use href="#tablet"/></svg><b>Tabellarius</b></span>
+      <div class="search"><svg class="ic"><use href="#i-search"/></svg>Search, for example from:bank has:attachment newer_than:30d<kbd>/</kbd></div>
+      <span class="who-me">user01@example.org</span>
+    </div>
+    <nav class="boxes" aria-label="Mailboxes">
+      <button class="btn primary">Compose <kbd>c</kbd></button>
+      <a class="box on" aria-current="page"><svg class="ic"><use href="#i-inbox"/></svg>Inbox<em>3</em></a>
+      <a class="box"><svg class="ic"><use href="#i-star"/></svg>Starred</a>
+      <a class="box"><svg class="ic"><use href="#i-send"/></svg>Sent</a>
+      <a class="box"><svg class="ic"><use href="#i-file"/></svg>Drafts<em>1</em></a>
+      <a class="box"><svg class="ic"><use href="#i-clock"/></svg>Scheduled</a>
+      <a class="box"><svg class="ic"><use href="#i-archive"/></svg>Archive</a>
+      <a class="box"><svg class="ic"><use href="#i-octagon"/></svg>Junk<em>2</em></a>
+      <a class="box"><svg class="ic"><use href="#i-trash"/></svg>Trash</a>
+      <div class="grp">mailboxes</div>
+      <a class="box"><svg class="ic"><use href="#i-folder"/></svg>Projects</a>
+      <a class="box"><svg class="ic"><use href="#i-folder"/></svg>Receipts</a>
+      <a class="box"><svg class="ic"><use href="#i-folder"/></svg>Family</a>
+      <div class="quota">2.4 GB of 10 GB<div class="bar"><i style="width:24%"></i></div></div>
+    </nav>
+    <section class="list" aria-label="Conversations">
+      <div class="ltool"><button class="btn">Archive <kbd>e</kbd></button><button class="btn">Junk <kbd>!</kbd></button><button class="btn">Delete <kbd>#</kbd></button><span class="r">1-50 of 1,212</span></div>
+      <div class="row unread sel"><span class="st on"><svg class="ic"><use href="#i-star-on"/></svg></span><span class="f">Alice Martin, me, Alice Martin</span><span class="d">10:42</span><span class="s"><b>Quarterly figures for the board</b> - Here is the revised table with the December forecast</span><span class="x"><svg class="ic"><use href="#i-clip"/></svg>Q4-figures.xlsx</span></div>
+      <div class="row unread"><span class="st"><svg class="ic"><use href="#i-star"/></svg></span><span class="f">Bob Durand</span><span class="d">09:15</span><span class="s"><b>Saturday hike: meeting point</b> - North car park at 8:30, bring water and a jacket</span></div>
+      <div class="row unread"><span class="st"><svg class="ic"><use href="#i-star"/></svg></span><span class="f">Prize Desk</span><span class="d">08:51</span><span class="s"><b>You have been selected for a reward</b> - Confirm your details within 24 hours</span><span class="x"><span class="why" title="Spam score 4.6 of 5.0"><svg class="ic" style="width:12px;height:12px"><use href="#i-octagon"/></svg>Likely junk: DMARC failed, first contact</span></span></div>
+      <div class="row"><span class="st on"><svg class="ic"><use href="#i-star-on"/></svg></span><span class="f">Claire Petit, me</span><span class="d">Yesterday</span><span class="s"><b>Draft contract for review</b> - I marked the two clauses we discussed on Tuesday</span><span class="x"><svg class="ic"><use href="#i-clip"/></svg>contract-v2.pdf</span></div>
+      <div class="row"><span class="st"><svg class="ic"><use href="#i-star"/></svg></span><span class="f">Example Bank</span><span class="d">Dec 4</span><span class="s"><b>Your November statement is ready</b> - Sign in to your account to view it</span></div>
+      <div class="row"><span class="st"><svg class="ic"><use href="#i-star"/></svg></span><span class="f">The Weekly Digest</span><span class="d">Dec 3</span><span class="s"><b>Five ways to keep a quieter inbox</b> - Filters, rules and the art of archiving</span></div>
+      <div class="row"><span class="st"><svg class="ic"><use href="#i-star"/></svg></span><span class="f">Hugo Bernard</span><span class="d">Dec 2</span><span class="s"><b>Photos from Lyon</b> - The shared album is ready, 48 photos from the weekend</span></div>
+      <div style="padding:8px 12px;font-size:12px;color:var(--ink-muted)"><kbd>j</kbd> <kbd>k</kbd> to move, <kbd>o</kbd> to open, <kbd>?</kbd> for all shortcuts.</div>
+    </section>
+    <article class="read" aria-label="Conversation">
+      <h2>Quarterly figures for the board</h2>
+      <div class="meta">3 messages in Inbox</div>
+      <div class="racts"><button class="btn">Reply <kbd>r</kbd></button><button class="btn">Archive <kbd>e</kbd></button><button class="btn">Mark unread <kbd>u</kbd></button></div>
+      <div class="fold"><b>Alice Martin</b><span>Draft attached, the numbers are still moving on two lines.</span><i>Dec 4</i></div>
+      <div class="fold"><b>me</b><span>Thanks, I added two comments on the revenue forecast.</span><i>Dec 5</i></div>
+      <div class="letter">
+        <div class="lhead"><b>Alice Martin</b><span>alice.martin@example.org to me</span><span class="w">10:42</span></div>
+        <div class="verdict"><span class="tag ok">Verified sender</span>Inbox, spam score 0.4. SPF, DKIM and DMARC pass.</div>
+        <div class="ltxt"><p>Hi,</p><p>Here is the revised table with the December forecast. Both of your comments are answered in the notes column.</p><p>Could you confirm by Thursday so I can send it to the board?</p><p>Thanks,<br>Alice</p></div>
+        <span class="att"><svg class="ic"><use href="#i-file"/></svg>Q4-figures.xlsx <span style="color:var(--ink-muted)">84 KB</span></span>
+        <div class="quick"><span><svg class="ic" style="vertical-align:-3px"><use href="#i-reply"/></svg> Reply <kbd>r</kbd></span><span>Reply all <kbd>a</kbd></span><span>Forward <kbd>f</kbd></span></div>
+      </div>
+    </article>
+  </div>
+</div>
+
+<h2 class="doc-h">C. State variant: destructive action confirmation (Outbound queue)</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/queue?domain=example.net</div></div>
+  <div class="stage">
+    <div class="title-row"><div><h1>Outbound queue</h1><div class="sub">example.net &middot; 3 deferred, 3 selected</div></div></div>
+    <div class="ledger"><table><thead><tr><th>recipient</th><th>sender</th><th>last answer</th><th>next retry</th></tr></thead><tbody><tr><td>orders@example.net</td><td>billing@example.org</td><td>421 Try again later</td><td class="t">14:20</td></tr><tr><td>support@example.net</td><td>alice.martin@example.org</td><td>421 Try again later</td><td class="t">14:22</td></tr><tr><td>hr@example.net</td><td>noreply@example.org</td><td>421 Try again later</td><td class="t">14:25</td></tr></tbody></table></div>
+    <div class="veil">
+      <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg2">
+        <h3 id="dlg2">Delete 3 queued messages without NDR?</h3>
+        <div class="in">
+          <p>They leave the queue for good. The senders get no non-delivery report, so they will think their mail was delivered. This cannot be undone and goes into the audit log.</p>
+          <table><tbody><tr><td>billing@example.org</td><td>to orders@example.net</td></tr><tr><td>alice.martin@example.org</td><td>to support@example.net</td></tr><tr><td>noreply@example.org</td><td>to hr@example.net</td></tr></tbody></table>
+        </div>
+        <div class="ft"><a href="#">Delete and notify senders instead</a><button class="btn focus">Cancel</button><button class="btn danger">Delete without NDR</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+</body>
+</html>

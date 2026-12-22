@@ -1,0 +1,290 @@
+#!/bin/sh
+# Runs one CI tier on Linux x86_64 in the CI image (docker/ci.Dockerfile),
+# from a Linux shell or Git Bash on Windows. The workflows under
+# .github/workflows call this script, so a contributor runs exactly what
+# CI runs.
+#
+#   sh scripts/check.sh           the PR tier
+#   sh scripts/check.sh release   the PR tier, then the release build
+#   sh scripts/check.sh audit     cargo audit (the daily audit workflow)
+#   sh scripts/check.sh miri      the pure unit tests of vfs under Miri
+#                                 (the nightly workflow)
+#   sh scripts/check.sh kills     the forced-kill loop and the recovery
+#                                 time of a large account (the nightly
+#                                 workflow)
+#   sh scripts/check.sh powerloss the power cuts through LazyFS (the
+#                                 release workflow)
+#   sh scripts/check.sh fuzz      every fuzz target of fuzz/ for
+#                                 TABELLARIUS_FUZZ_SECONDS seconds each
+#                                 (600 unless set; the nightly workflow)
+#   sh scripts/check.sh cov       line coverage of the workspace tests,
+#                                 written to target/coverage/ (the nightly
+#                                 workflow)
+#
+# The PR tier builds, checks formatting, runs clippy and rustdoc with
+# warnings denied, runs every test and cargo deny, all against the
+# committed Cargo.lock, does the same for the fuzz crate and its own lock
+# file, runs typos over the tree and a short smoke of every fuzz target,
+# then lints the workflows with zizmor and actionlint. Build output, the
+# crate registry and the cargo-deny advisory database live in the
+# tabellarius-target, tabellarius-cargo-registry and tabellarius-advisory-db
+# volumes, so reruns are incremental; with TABELLARIUS_CACHE_DIR set to an
+# absolute host directory, its target, cargo-registry and advisory-db
+# subdirectories are bind-mounted in their place, which is what the
+# workflows cache between hosted runs (incremental compilation is then off,
+# since its files would only grow the cache). The toolchain is the CI
+# image's own, never a volume, so it cannot drift from the pin.
+#
+# Every tier needs network access: the advisory database is fetched on each
+# run, and the cargo-deny fixtures resolve their crates.io metadata.
+#
+# Every container gets a size-capped tmpfs at /small-fs, named by
+# TABELLARIUS_SMALL_FS, for the full-disk tests; TABELLARIUS_REQUIRE_SMALL_FS
+# makes them fail rather than skip without it.
+#
+# The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) and
+# times the recovery of an account of TABELLARIUS_RECOVERY_BYTES of blobs
+# (32 MiB unless set); the powerloss tier runs TABELLARIUS_POWER_CUTS power
+# cuts (5 unless set) in a privileged container of the image built from
+# docker/powerloss.Dockerfile, which adds LazyFS to the CI image.
+# TABELLARIUS_DURABILITY_SEED_OVERRIDE replays the draws of an earlier run.
+#
+# Miri and cargo-fuzz need a nightly toolchain, pinned below and installed
+# into the throwaway container on each run, so the CI image keeps only the
+# stable pin. Tests that call into SQLite's or aws-lc's C code are marked
+# `cfg_attr(miri, ignore)`; integration tests are not run under Miri. Each
+# fuzz target starts from its committed seeds (fuzz/seeds/<target>) and
+# adds what it finds to fuzz/corpus/<target>, which stays on the machine
+# (git ignores it) and which the nightly workflow carries from one night to
+# the next in its cache; a crash, or an input slower than
+# FUZZ_INPUT_TIMEOUT, fails the tier after every target ran, with the input
+# saved under fuzz/artifacts/<target>.
+#
+# On a Linux host the containers run as root; the fuzzing corpus and
+# artifacts and the coverage report they leave in the work tree are handed
+# back to the caller's user and group when the container exits.
+set -eu
+
+TIER=${1:-pr}
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$HERE" && (pwd -W 2>/dev/null || pwd))
+export MSYS_NO_PATHCONV=1
+
+ZIZMOR=ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+MIRI_TOOLCHAIN=nightly-2026-12-18
+ACTIONLINT=rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+SMALL_FS_BYTES=67108864
+# The forced-kill loop runs part of its nearly full runs on a loop-mounted
+# ext4 volume of this size, so ENOSPC comes from a real file system's
+# writeback and not only from tmpfs.
+EXT4_FS_BYTES=67108864
+DURABILITY_TEST='cargo test -p tabellarius-store --features test-families --test durability --locked -- --ignored --nocapture --test-threads=1'
+PR_FUZZ_SECONDS=30
+# libFuzzer reports an input running longer than this many seconds as a
+# timeout, a failure with the input saved. Its default, 1200, would let one
+# slow input eat a PR smoke or the nightly job; the slowest targets
+# (vfs_pages and vfs_wal open a database per input) take milliseconds an
+# input under ASan, so this only catches a hang, and it stays below the PR
+# smoke's length so a hang there is reported rather than cut short.
+FUZZ_INPUT_TIMEOUT=10
+
+# Exits unless $2, the value of the setting $1, is a whole number of
+# seconds above zero.
+require_seconds() {
+  case $2 in
+    '' | 0* | *[!0-9]*)
+      echo "$1 must be a whole number of seconds above zero, not '$2'" >&2
+      exit 2
+      ;;
+  esac
+}
+
+HOST_OWNER=''
+if ! (cd "$HERE" && pwd -W) >/dev/null 2>&1 && [ "$(id -u)" != 0 ]; then
+  HOST_OWNER="$(id -u):$(id -g)"
+fi
+# Prefixed to every container script: on exit, the outputs written into the
+# bind-mounted tree go back to TABELLARIUS_HOST_OWNER when it is set.
+GIVE_BACK='if [ -n "${TABELLARIUS_HOST_OWNER:-}" ]; then
+  trap '"'"'for output in fuzz/corpus fuzz/artifacts target/coverage; do
+    if [ -e "$output" ]; then chown -R "$TABELLARIUS_HOST_OWNER" "$output"; fi
+  done'"'"' EXIT
+fi
+'
+
+if [ -n "${TABELLARIUS_CACHE_DIR:-}" ]; then
+  mkdir -p "$TABELLARIUS_CACHE_DIR/target" "$TABELLARIUS_CACHE_DIR/cargo-registry" \
+    "$TABELLARIUS_CACHE_DIR/advisory-db"
+  CACHE=$(cd "$TABELLARIUS_CACHE_DIR" && (pwd -W 2>/dev/null || pwd))
+  TARGET_MOUNT=$CACHE/target
+  REGISTRY_MOUNT=$CACHE/cargo-registry
+  ADVISORY_DB_MOUNT=$CACHE/advisory-db
+  INCREMENTAL=0
+else
+  TARGET_MOUNT=tabellarius-target
+  REGISTRY_MOUNT=tabellarius-cargo-registry
+  ADVISORY_DB_MOUNT=tabellarius-advisory-db
+  INCREMENTAL=''
+fi
+
+# Runs the script $1 in $IMAGE; further arguments go to docker run.
+in_ci_image() {
+  script=$1
+  shift
+  docker run --rm --platform linux/amd64 \
+    -v "$ROOT:/work" \
+    -v "$TARGET_MOUNT:/target" \
+    -v "$REGISTRY_MOUNT:/usr/local/cargo/registry" \
+    -v "$ADVISORY_DB_MOUNT:/usr/local/cargo/advisory-dbs" \
+    -e CARGO_TARGET_DIR=/target \
+    ${INCREMENTAL:+-e CARGO_INCREMENTAL=$INCREMENTAL} \
+    -e TABELLARIUS_HOST_OWNER="$HOST_OWNER" \
+    --mount "type=tmpfs,destination=/small-fs,tmpfs-size=$SMALL_FS_BYTES" \
+    -e TABELLARIUS_SMALL_FS=/small-fs \
+    -e TABELLARIUS_REQUIRE_SMALL_FS=1 \
+    -e TABELLARIUS_DURABILITY_SEED_OVERRIDE \
+    -e CI \
+    "$@" \
+    -w /work "$IMAGE" sh -euc "$GIVE_BACK$script"
+}
+
+# Runs every fuzz target for $2 seconds (the setting $1) on the pinned
+# nightly.
+fuzz_targets() {
+  require_seconds "$1" "$2"
+  in_ci_image "
+    rustup toolchain install --no-self-update $MIRI_TOOLCHAIN --profile minimal
+    cargo +$MIRI_TOOLCHAIN fetch --manifest-path fuzz/Cargo.toml --locked
+    cargo +$MIRI_TOOLCHAIN fuzz build --target x86_64-unknown-linux-gnu --target-dir /target/fuzz
+    targets=\$(cargo +$MIRI_TOOLCHAIN fuzz list)
+    if [ -z \"\$targets\" ]; then
+      echo 'cargo fuzz list found no target' >&2
+      exit 1
+    fi
+    failed=''
+    for target in \$targets; do
+      mkdir -p fuzz/corpus/\$target
+      cargo +$MIRI_TOOLCHAIN fuzz run --target x86_64-unknown-linux-gnu \
+          --target-dir /target/fuzz \$target fuzz/corpus/\$target fuzz/seeds/\$target \
+          -- -max_total_time=$2 -timeout=$FUZZ_INPUT_TIMEOUT \
+        || failed=\"\$failed \$target\"
+    done
+    if [ -n \"\$failed\" ]; then
+      echo \"fuzz targets that failed:\$failed; inputs under fuzz/artifacts/\" >&2
+      exit 1
+    fi
+  "
+}
+
+pr_tier() {
+  in_ci_image '
+    cargo build --workspace --all-targets --locked
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+    cargo test --workspace --locked
+    cargo deny --locked check
+    cargo fmt --manifest-path fuzz/Cargo.toml --check
+    cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+    cargo test --manifest-path fuzz/Cargo.toml --locked
+    cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml check
+    typos
+  '
+  fuzz_targets PR_FUZZ_SECONDS "$PR_FUZZ_SECONDS"
+  docker run --rm -v "$ROOT:/work:ro" -w /work "$ZIZMOR" --offline .github
+  docker run --rm -v "$ROOT:/work:ro" -w /work "$ACTIONLINT"
+}
+
+case $TIER in
+  pr|release|audit|miri|kills|powerloss|fuzz|cov) ;;
+  *)
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|cov]" >&2
+    exit 2
+    ;;
+esac
+
+IMAGE=$(sh "$HERE/scripts/ci-image.sh")
+
+case $TIER in
+  pr)
+    pr_tier
+    ;;
+  release)
+    pr_tier
+    # The release binary starts: it refuses to when a test-only feature
+    # reached the build.
+    in_ci_image '
+      cargo build --workspace --release --locked
+      /target/release/tabellarius'
+    ;;
+  audit)
+    in_ci_image '
+      cargo audit --deny warnings
+      cargo audit --deny warnings --file fuzz/Cargo.lock
+    '
+    ;;
+  miri)
+    in_ci_image "
+      rustup toolchain install --no-self-update $MIRI_TOOLCHAIN --profile minimal --component miri,rust-src
+      cargo +$MIRI_TOOLCHAIN miri test -p tabellarius-vfs --lib --locked
+    "
+    ;;
+  kills)
+    in_ci_image "
+      truncate -s $EXT4_FS_BYTES /tmp/ext4.img
+      mkfs.ext4 -q -F -m 0 /tmp/ext4.img
+      mkdir -p /ext4-fs
+      mount -o loop /tmp/ext4.img /ext4-fs
+      $DURABILITY_TEST forced_kills the_recovery_time" \
+      --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
+      -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES
+    ;;
+  powerloss)
+    DOCKER_DIR=$(cd "$HERE/docker" && (pwd -W 2>/dev/null || pwd))
+    POWERLOSS_IMAGE=tabellarius-powerloss:local
+    docker build --platform linux/amd64 --build-arg "BUILD_IMAGE=$IMAGE" \
+      -t "$POWERLOSS_IMAGE" -f "$DOCKER_DIR/powerloss.Dockerfile" "$DOCKER_DIR" >&2
+    IMAGE=$POWERLOSS_IMAGE
+    in_ci_image "$DURABILITY_TEST power_cuts" \
+      --privileged --device /dev/fuse -e TABELLARIUS_POWER_CUTS
+    ;;
+  fuzz)
+    fuzz_targets TABELLARIUS_FUZZ_SECONDS "${TABELLARIUS_FUZZ_SECONDS:-600}"
+    ;;
+  cov)
+    # Per crate: the lines found (LF) and hit (LH) of the lcov records whose
+    # source file (SF) lies under crates/<name>/; the total counts every
+    # record. A report without a crate or without a line fails the tier.
+    in_ci_image '
+      mkdir -p target/coverage
+      cargo llvm-cov --workspace --locked --lcov --output-path target/coverage/lcov.info
+      rows='"'"'
+        /^SF:/ { crate = ""; if ($2 ~ /\/crates\//) { crate = $2; sub(/^.*\/crates\//, "", crate); sub(/\/.*$/, "", crate) } }
+        /^LF:/ { all_found += $2; if (crate != "") found[crate] += $2 }
+        /^LH:/ { all_hit += $2; if (crate != "") hit[crate] += $2 }
+        END {
+          for (crate in found) print crate, found[crate], hit[crate] | "sort"
+          close("sort")
+          print "total", all_found + 0, all_hit + 0
+        }
+      '"'"'
+      row='"'"'{ printf "| %s | %d | %d | %.1f%% |\n", $1, $2, $3, $2 ? 100 * $3 / $2 : 0 }'"'"'
+      awk -F: "$rows" target/coverage/lcov.info > target/coverage/rows
+      if ! grep -qv "^total " target/coverage/rows; then
+        echo "the coverage report names no crate" >&2
+        exit 1
+      fi
+      if ! grep -q "^total [1-9]" target/coverage/rows; then
+        echo "the coverage report counts no line" >&2
+        exit 1
+      fi
+      {
+        echo "| Crate | Lines | Covered | Line coverage |"
+        echo "| --- | ---: | ---: | ---: |"
+        awk "$row" target/coverage/rows
+      } > target/coverage/summary.md
+      cat target/coverage/summary.md
+    '
+    ;;
+esac

@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Key screen: Admin console Overview and Delivery history - Tabellarius</title>
+<style>
+/*
+  Key screen: Admin console, desktop browser, light theme.
+
+  Spine sections this mock illustrates (check these before changing it):
+  - DESIGN.md: Colors (status semantics), Typography (display, title-card, figure, table-compact, mono),
+    Layout & Spacing (Console desktop row, density), Components: Buttons, Status pill, Needs-attention card,
+    Service tile, Data table compact, Filter bar, Avatar, Brand mark.
+  - EXPERIENCE.md: Information Architecture > Admin console sidebar (eight sections, sidebar footer),
+    Component Patterns: Needs-attention card, Status pill, Service tile, Data table, Filter bar;
+    State Patterns: Pending (none shown), Unknown (none shown);
+    Key Flows: Setup to console (step 5, Overview content), UJ-4 steps 1 to 4 (Delivery record, decoded cause);
+    Voice and Tone (cause and fix, plain answer above the raw answer).
+  - .memlog.md: accepted console IA, status colors, compact density assumption.
+
+  Section 2 shows the Delivery record as a right-hand drawer. EXPERIENCE.md says "Row opens a detail page
+  or drawer" and DESIGN.md has no drawer component: the drawer choice and its visual are open (see report).
+
+  Accessibility drawn here (review-accessibility.md H1, H6, H7, M1, M3, L4, L5):
+  - Filter fields and selects use the field-border token (#80878d light, #737b82 dark), 3:1 or more.
+  - Needs-attention cards are not live regions. Overview sections are h2, cards are h3.
+  - Delivery history: native table with th scope="col", the sorted header carries aria-sort and holds a
+    button; the Subject cell is the link that opens the drawer; the open row is marked by a 3 px accent
+    bar at its leading edge plus aria-current="true" on its link, not by tint alone.
+  - Actions name their object in their accessible name, starting with the visible text.
+  - Links in running text are underlined; navigation items and buttons are not.
+  - Each browser frame stands for a separate page: skip link to main, labeled nav, one h1.
+
+  Tokens: DESIGN.md light theme. Presentation only (not product tokens):
+  #dcdcd6 canvas behind frames, #e8e8e3 browser chrome, #c3c3bb chrome dots.
+*/
+:root{
+  --bg:#f4f4f1;--surface:#ffffff;--surface-2:#f9f9f7;--field:#eef0ee;--line:#e2e4e0;--field-border:#80878d;
+  --text:#2b2f33;--muted:#5c6369;--heading:#15191c;
+  --accent:#0f6b8a;--accent-hover:#0b566f;--accent-soft:#e2f0f4;--accent-text:#0b5068;--on-accent:#ffffff;
+  --passing:#2f8a57;--passing-soft:#e5f3ea;--passing-text:#1b5e38;
+  --warning:#c77700;--warning-soft:#fdf1dc;--warning-text:#7f4700;
+  --failing:#c8372d;--failing-soft:#fde9e7;--failing-text:#9c241b;--failing-fill:#b3261e;--on-fill:#ffffff;
+  --unknown:#5c6369;--unknown-soft:#eef0ee;--unknown-text:#5c6369;
+  --canvas:#dcdcd6;--chrome:#e8e8e3;--chrome-dot:#c3c3bb;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.55;font-variant-numeric:tabular-nums}
+.doc{max-width:1340px;margin:0 auto;padding:36px 24px 72px}
+.doc>header h1{margin:0 0 6px;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em}
+.doc>header p{margin:0 0 24px;max-width:900px}
+.doc-h{font-size:14px;font-weight:600;color:var(--muted);margin:40px 0 12px}
+.ic{width:18px;height:18px;flex:none}
+.ic-sm{width:14px;height:14px;flex:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip:not(:focus){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip:focus{position:absolute;left:12px;top:12px;z-index:5;background:var(--surface);color:var(--accent-text);font-weight:600;padding:8px 14px;border-radius:10px}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.ulink{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.browser{border-radius:16px;overflow:hidden;box-shadow:0 12px 40px rgba(21,25,28,.08)}
+.chrome{background:var(--chrome);display:flex;align-items:center;gap:12px;padding:10px 16px}
+.dots{display:flex;gap:7px}.dots i{width:11px;height:11px;border-radius:50%;background:var(--chrome-dot);display:block}
+.url{flex:1;max-width:560px;background:var(--surface);border-radius:999px;padding:3px 14px;font-size:12px;color:var(--muted)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:18px;color:var(--heading)}
+.brand .lg{width:32px;height:32px;border-radius:10px;background:var(--accent);color:var(--on-accent);display:grid;place-items:center}
+
+.app{display:flex;background:var(--bg);min-height:700px;position:relative}
+.side{width:248px;flex:none;padding:20px 14px;display:flex;flex-direction:column;gap:2px}
+.side .brand{padding:0 10px 18px}
+.it{display:flex;align-items:center;gap:12px;padding:7px 12px;border-radius:10px;font-size:14px;color:var(--text);text-decoration:none;min-height:36px}
+.it.on{background:var(--accent-soft);color:var(--accent-text);font-weight:600;box-shadow:inset 3px 0 0 var(--accent)}
+.it .n{margin-left:auto;font-size:12px;color:var(--muted)}
+.it .n.bad{color:var(--failing-text);font-weight:650}
+.foot{margin-top:auto;padding:14px 10px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--muted)}
+.foot .who{display:flex;align-items:center;gap:10px}
+.foot .who b{display:block;color:var(--text);font-weight:600}
+.foot a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.main{flex:1;min-width:0;padding:28px 36px 36px}
+.ph{display:flex;align-items:flex-end;gap:16px;margin-bottom:22px}
+.ph h1{margin:0;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em;line-height:1.2}
+.ph p{margin:2px 0 0;color:var(--muted)}
+.ph .acts{margin-left:auto;display:flex;gap:10px}
+.btn{font:inherit;font-size:14px;font-weight:550;border-radius:12px;padding:8px 16px;border:1px solid var(--line);background:var(--surface);color:var(--text);display:inline-flex;align-items:center;gap:8px;cursor:pointer}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.sm{font-size:13px;padding:5px 12px;border-radius:10px}
+.btn.link{border:0;background:none;color:var(--accent);padding:5px 4px}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;border-radius:999px;padding:2px 11px 2px 9px;white-space:nowrap}
+.pill::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+.p-ok{background:var(--passing-soft);color:var(--passing-text)}
+.p-warn{background:var(--warning-soft);color:var(--warning-text)}
+.p-bad{background:var(--failing-soft);color:var(--failing-text)}
+.p-unk{background:var(--unknown-soft);color:var(--unknown-text)}
+.p-unk::before{background:transparent;border:1.5px solid var(--unknown)}
+.p-info{background:var(--accent-soft);color:var(--accent-text)}
+.p-info::before{display:none}
+.attn{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;margin-bottom:24px}
+.card{background:var(--surface);border-radius:16px;padding:18px 20px;box-shadow:0 1px 3px rgba(21,25,28,.06);border:1px solid var(--line)}
+.card.bad{border-top:4px solid var(--failing)}
+.card.warn{border-top:4px solid var(--warning)}
+.card h3{margin:10px 0 6px;font-size:17px;font-weight:650;color:var(--heading);line-height:1.35}
+.card p{margin:0 0 10px;font-size:14px}
+.fixbox{background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:14px}
+.fixbox b{color:var(--heading)}
+.code{display:block;font-family:var(--mono);font-size:12.5px;background:var(--field);border-radius:8px;padding:8px 10px;margin:8px 0 10px;word-break:break-all;color:var(--heading)}
+.sec{display:flex;align-items:baseline;gap:12px;margin:26px 0 12px}
+.sec h2{margin:0;font-size:18px;font-weight:650;color:var(--heading)}
+.sec a{font-size:14px;color:var(--accent);margin-left:auto;text-decoration:underline;text-underline-offset:2px}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.tile{display:block;text-decoration:none;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px 18px}
+.tile .h{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:600;color:var(--text)}
+.tile .h .pill{margin-left:auto}
+.ico{width:34px;height:34px;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);display:grid;place-items:center;color:var(--muted);flex:none}
+.big{font-size:30px;font-weight:650;color:var(--heading);margin-top:10px;line-height:1.15;letter-spacing:-.01em}
+.big small{font-size:14px;font-weight:400;color:var(--muted);margin-left:6px;letter-spacing:0}
+.tile .d{font-size:13px;color:var(--muted);margin-top:4px;line-height:1.45}
+.track{height:8px;border-radius:999px;background:var(--field);margin-top:10px;overflow:hidden}
+.track i{display:block;height:100%;border-radius:999px;background:var(--accent)}
+.prog{display:flex;justify-content:space-between;font-size:14px;margin-top:14px}
+.prog b{color:var(--heading)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
+.ch{display:flex;align-items:center;gap:10px;font-weight:600;font-size:14px}
+.ch .pill{margin-left:auto}
+.audit{list-style:none;margin:0;padding:0}
+.audit li{display:grid;grid-template-columns:56px 36px 1fr auto;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}
+.audit li:last-child{border-bottom:0}
+.audit .t,.audit .tg{font-size:13px;color:var(--muted)}
+.av{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:650;flex:none}
+.a1{background:#dbe9f0;color:#0b5068}.a2{background:#f1e4d8;color:#6b3d14}.a3{background:#e3e8d8;color:#3c5222}.a4{background:#e9e2f0;color:#4d3566}
+
+/* Delivery history */
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px}
+.field{display:flex;align-items:center;gap:8px;background:var(--field);border:1px solid var(--field-border);border-radius:12px;padding:6px 12px;font-size:14px;color:var(--text);min-height:36px}
+.field:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+.field label{font-size:13px;color:var(--muted)}
+.field .v{font-family:var(--mono);font-size:12.5px;color:var(--heading);background:none;border:0;padding:0;width:25ch}
+.field .v:focus-visible{outline:none}
+.select{display:inline-flex;align-items:center;gap:8px;background:var(--field);border:1px solid var(--field-border);border-radius:12px;padding:6px 12px;font:inherit;font-size:14px;color:var(--text);min-height:36px;cursor:pointer}
+.fchip{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 6px 2px 11px;font-size:13px;background:var(--accent-soft);color:var(--accent-text);font-weight:550}
+.fchip button{border:0;background:none;color:var(--accent-text);font:inherit;width:24px;height:24px;border-radius:999px;display:grid;place-items:center;cursor:pointer}
+.count{margin-left:auto;font-size:13px;color:var(--muted)}
+.tbl{width:100%;border-collapse:separate;border-spacing:0;background:var(--surface);border:1px solid var(--line);border-radius:16px;overflow:hidden;font-size:13px;line-height:1.4}
+.tbl th{text-align:left;font-weight:600;color:var(--muted);padding:8px 12px;border-bottom:1px solid var(--line);background:var(--surface);white-space:nowrap}
+.tbl td{padding:6px 12px;border-bottom:1px solid var(--line);vertical-align:middle}
+.tbl tr:last-child td{border-bottom:0}
+.tbl tr.open td{background:var(--accent-soft)}
+.tbl tr.open td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.tbl th .sort{font:inherit;font-weight:600;color:inherit;background:none;border:0;padding:0;margin:0;display:inline-flex;align-items:center;gap:2px;min-height:24px;cursor:pointer}
+.tbl th .sort svg{width:12px;height:12px}
+.tbl a.rl{color:inherit;text-decoration:underline;text-underline-offset:2px}
+.tbl tr.open a.rl{color:var(--heading)}
+.tbl :focus-visible{outline-offset:-3px}
+.tbl .mono{font-family:var(--mono);font-size:12.5px;color:var(--heading)}
+.tbl .mu{color:var(--muted)}
+.with-drawer{padding-right:500px}
+.drawer{position:absolute;top:0;right:0;bottom:0;width:480px;background:var(--surface);border-left:1px solid var(--line);box-shadow:-12px 0 32px rgba(21,25,28,.08);padding:22px 24px;overflow:hidden}
+.drawer .dh{display:flex;align-items:flex-start;gap:12px}
+.drawer .dh h2{margin:2px 0 2px;font-size:19px;font-weight:650;color:var(--heading);line-height:1.3}
+.drawer .dh .k{font-size:13px;color:var(--muted)}
+.drawer .dh .btn{margin-left:auto}
+.answer{background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:16px 0;font-size:14px}
+.answer b{color:var(--heading)}
+.att{list-style:none;margin:0 0 16px;padding:0;border:1px solid var(--line);border-radius:12px}
+.att li{padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}
+.att li:last-child{border-bottom:0}
+.att .row{display:flex;align-items:center;gap:10px}
+.att .row .t{font-size:13px;color:var(--muted);margin-left:auto}
+.att p{margin:6px 0 0}
+.att .code{margin:6px 0 0}
+.dl{display:grid;grid-template-columns:140px 1fr;gap:6px 12px;margin:0;font-size:13px}
+.dl dt{color:var(--muted)}
+.dl dd{margin:0;color:var(--text)}
+.dl .mono{font-family:var(--mono);font-size:12.5px;color:var(--heading);word-break:break-all}
+.dsec{font-size:14px;font-weight:600;color:var(--heading);margin:0 0 8px;line-height:1.55}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2M16 7l3 3M18 5l2 2"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 8l10 5 10-5-10-5zM2 16l10 5 10-5M2 12l10 5 10-5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3z"/></symbol>
+    <symbol id="i-shieldok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3z"/><path d="M9 12l2 2 4-4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-octagon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="M12 8v5M12 16h.01"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
+    <symbol id="i-disk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
+    <symbol id="i-cal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13L22 12v7H2v-7z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-5.5 6.5-5.5s6.5 2 6.5 5.5"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.8c2 .7 3.5 2.4 3.5 5.2"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5 12 4l8 3.5v9L12 20l-8-3.5z"/><path d="M4 7.5 12 12l8-4.5"/></symbol>
+  </defs>
+</svg>
+
+<div class="doc">
+<header>
+  <h1>Key screen: Admin console</h1>
+  <p>Overview with two needs-attention cards, service health and the Master key protection statement; then the compact Delivery history of a Sending identity with one Delivery record open (UJ-4).</p>
+</header>
+
+<h2 class="doc-h">1. Overview, canonical state: one failing DNS check, one certificate expiring in 9 days</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/overview</div></div>
+  <div class="app">
+    <a class="skip" href="#main-1">Skip to main content</a>
+    <nav class="side" aria-label="Console sections">
+      <div class="brand"><img src="../brand/logo-tabellarius-mark.svg" alt="" width="32" height="32" style="flex:none">Tabellarius</div>
+      <a class="it on" href="#" aria-current="page"><svg aria-hidden="true" class="ic"><use href="#i-home"/></svg>Overview<span class="n bad">2<span class="sr"> need attention</span></span></a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-layers"/></svg>Mail flow</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-globe"/></svg>Directory</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-key"/></svg>Sending identities</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-octagon"/></svg>Spam</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-server"/></svg>Server</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-shield"/></svg>Security</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-sliders"/></svg>Settings</a>
+      <div class="foot">
+        <div class="who"><span class="av a1" aria-hidden="true">AD</span><span><b>admin</b>Administrator</span></div>
+        <span>Theme: follows system</span>
+        <a href="#">Open the Account portal</a>
+        <a href="#">Sign out</a>
+      </div>
+    </nav>
+    <main class="main" id="main-1" tabindex="-1">
+      <div class="ph">
+        <div><h1>Overview</h1><p>mail.example.org is running. Two things need your attention.</p></div>
+        <div class="acts"><button class="btn">Run DNS check</button></div>
+      </div>
+
+      <section aria-labelledby="attn-h">
+      <h2 class="sr" id="attn-h">Needs attention</h2>
+      <div class="attn">
+        <div class="card bad">
+          <span class="pill p-bad">DNS check failing</span>
+          <h3>example.net has no DKIM record</h3>
+          <p>Mail from example.net is sent unsigned, so receivers like Gmail may refuse it.</p>
+          <div class="fixbox"><b>How to fix it.</b> Add this TXT record at your DNS provider, then run the check again.<span class="code">tab2026._domainkey.example.net TXT "v=DKIM1; k=ed25519; p=&lt;PUBLIC_KEY&gt;"</span><button class="btn sm pri">Copy record<span class="sr"> for the DKIM key of example.net</span></button> <button class="btn sm">Run DNS check<span class="sr"> for example.net</span></button></div>
+        </div>
+        <div class="card warn">
+          <span class="pill p-warn">Certificate expires in 9 days</span>
+          <h3>mail.example.net renewal failed</h3>
+          <p>The certificate ends on 2026-12-15. The certificate authority could not reach this server on port 80.</p>
+          <div class="fixbox"><b>How to fix it.</b> Make sure port 80 is open and forwarded to this host, then retry. Renewal also retries by itself every 12 hours.<div style="margin-top:10px"><button class="btn sm pri">Retry renewal<span class="sr"> of mail.example.net</span></button></div></div>
+        </div>
+      </div>
+      </section>
+
+      <div class="sec"><h2>Services</h2></div>
+      <div class="tiles">
+        <a class="tile" href="#"><div class="h"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-send"/></svg></span>SMTP<span class="pill p-ok">Healthy</span></div><div class="big">1,284<small>messages accepted today</small></div><div class="d">Ports 25, 465 and 587 open. 41 refused before delivery.</div></a>
+        <a class="tile" href="#"><div class="h"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-inbox"/></svg></span>IMAP<span class="pill p-ok">Healthy</span></div><div class="big">38<small>connected devices</small></div><div class="d">Port 993 open. 31 waiting for new mail.</div></a>
+        <a class="tile" href="#"><div class="h"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-cal"/></svg></span>Calendars and contacts<span class="pill p-ok">Healthy</span></div><div class="big">12<small>connected devices</small></div><div class="d">CalDAV and CardDAV on port 443.</div></a>
+        <a class="tile" href="#"><div class="h"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-layers"/></svg></span>Outgoing queue<span class="pill p-ok">Healthy</span></div><div class="big">14<small>waiting to send</small></div><div class="d">11 sending, 3 retrying for example.net, 0 on hold.</div></a>
+        <a class="tile" href="#"><div class="h"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-disk"/></svg></span>Disk space<span class="pill p-ok">Healthy</span></div><div class="big">148 GB<small>free of 400 GB</small></div><div class="track"><i style="width:63%"></i></div></a>
+        <a class="tile" href="#"><div class="h"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-server"/></svg></span>Preflight<span class="pill p-ok">Passing</span></div><div class="big">8 of 8<small>checks passing</small></div><div class="d">No check overridden.</div></a>
+      </div>
+
+      <div class="two">
+        <div class="card">
+          <div class="ch"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-eye"/></svg></span>Shadow mode<span class="pill p-info">Day 11 of at least 14</span></div>
+          <div class="prog"><span>Messages you labeled</span><b>212 of 300</b></div><div class="track"><i style="width:70.7%"></i></div>
+          <div class="prog"><span>Spam among them</span><b>38 of 50</b></div><div class="track"><i style="width:76%"></i></div>
+          <p style="margin:14px 0 0;font-size:14px;color:var(--muted)">This week, 3 spam messages got through and no good message was caught. <a class="ulink" href="#">Label more messages</a></p>
+        </div>
+        <div class="card">
+          <div class="ch"><span class="ico" style="background:var(--passing-soft);color:var(--passing-text);border-color:var(--passing-soft)"><svg aria-hidden="true" class="ic"><use href="#i-shieldok"/></svg></span>Master key<span class="pill p-ok">Protected by TPM</span></div>
+          <p style="margin:14px 0 8px;font-size:14px">Your Master key is locked to this server's TPM chip. Someone who copies the disk or steals a backup cannot read mail without this chip or your Recovery bundle.</p>
+          <p style="margin:0;font-size:13px;color:var(--muted)">Anyone with root on this server can still read mail while it runs. Recovery bundle last tested on 2026-11-28.</p>
+        </div>
+      </div>
+
+      <div class="sec"><h2>Recent activity</h2><a href="#">Open audit log</a></div>
+      <div class="card" style="padding:4px 20px">
+        <ul class="audit">
+          <li><span class="t">14:02</span><span class="av a1" aria-hidden="true">AD</span><span>admin created the account ines.moreau@example.org and issued an invitation</span><span class="tg">Directory</span></li>
+          <li><span class="t">13:47</span><span class="av a1" aria-hidden="true">AD</span><span>admin rotated the DKIM key of example.org</span><span class="tg">Directory</span></li>
+          <li><span class="t">12:10</span><span class="av a3" aria-hidden="true">SY</span><span>Certificate renewal failed for mail.example.net <span class="pill p-warn" style="margin-left:6px">Warning</span></span><span class="tg">Server</span></li>
+          <li><span class="t">08:00</span><span class="av a3" aria-hidden="true">SY</span><span>Backup completed to the off-host target, 2.1 GB</span><span class="tg">Server</span></li>
+        </ul>
+      </div>
+    </main>
+  </div>
+</div>
+
+<h2 class="doc-h">2. Sending identity, Delivery history in compact density, one Delivery record open (UJ-4)</h2>
+<div class="browser">
+  <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://localhost:9443/identities/forge/deliveries?recipient=alice.martin%40example.net</div></div>
+  <div class="app">
+    <a class="skip" href="#main-2">Skip to main content</a>
+    <nav class="side" aria-label="Console sections">
+      <div class="brand"><img src="../brand/logo-tabellarius-mark.svg" alt="" width="32" height="32" style="flex:none">Tabellarius</div>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-home"/></svg>Overview<span class="n bad">2<span class="sr"> need attention</span></span></a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-layers"/></svg>Mail flow</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-globe"/></svg>Directory</a>
+      <a class="it on" href="#" aria-current="page"><svg aria-hidden="true" class="ic"><use href="#i-key"/></svg>Sending identities</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-octagon"/></svg>Spam</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-server"/></svg>Server</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-shield"/></svg>Security</a>
+      <a class="it" href="#"><svg aria-hidden="true" class="ic"><use href="#i-sliders"/></svg>Settings</a>
+      <div class="foot">
+        <div class="who"><span class="av a1" aria-hidden="true">AD</span><span><b>admin</b>Administrator</span></div>
+        <span>Theme: follows system</span>
+        <a href="#">Open the Account portal</a>
+        <a href="#">Sign out</a>
+      </div>
+    </nav>
+    <main class="main with-drawer" id="main-2" tabindex="-1">
+      <div class="ph">
+        <div><h1>forge</h1><p>Sending identity for noreply@forge.example.org. 1,940 messages in the last 30 days.</p></div>
+      </div>
+      <div class="sec" style="margin-top:0"><h2 id="dh-h">Delivery history</h2></div>
+      <div class="filters" role="search" aria-label="Filter the Delivery history">
+        <div class="field"><svg aria-hidden="true" class="ic" style="color:var(--muted)"><use href="#i-search"/></svg><label for="f-rcpt">Recipient</label><input class="v" id="f-rcpt" type="email" autocomplete="off" spellcheck="false" value="alice.martin@example.net"></div>
+        <button class="select" type="button" aria-haspopup="listbox"><span class="sr">Period: </span>Last 30 days<svg aria-hidden="true" class="ic-sm"><use href="#i-down"/></svg></button>
+        <button class="select" type="button" aria-haspopup="listbox"><span class="sr">Status: </span>Any status<svg aria-hidden="true" class="ic-sm"><use href="#i-down"/></svg></button>
+      </div>
+      <div class="filters">
+        <span class="fchip">Recipient: alice.martin@example.net<button aria-label="Remove filter Recipient: alice.martin@example.net"><svg aria-hidden="true" class="ic-sm"><use href="#i-x"/></svg></button></span>
+        <button class="btn sm link">Clear filters</button>
+        <span class="count" role="status">4 records</span>
+      </div>
+      <table class="tbl" aria-labelledby="dh-h">
+        <thead><tr><th scope="col" aria-sort="descending"><button class="sort" type="button">Sent<svg aria-hidden="true" class="ic-sm"><use href="#i-down"/></svg></button></th><th scope="col"><button class="sort" type="button">Recipient</button></th><th scope="col">Subject</th><th scope="col"><button class="sort" type="button">Status</button></th><th scope="col">Attempts</th></tr></thead>
+        <tbody>
+          <tr class="open"><td>Today 13:58</td><td class="mono">alice.martin@example.net</td><td><a class="rl" href="#" aria-current="true">Reset your password<span class="sr">, sent today 13:58</span></a></td><td><span class="pill p-ok">Delivered</span></td><td>2</td></tr>
+          <tr><td>Today 13:41</td><td class="mono">alice.martin@example.net</td><td><a class="rl" href="#">Reset your password<span class="sr">, sent today 13:41</span></a></td><td><span class="pill p-ok">Delivered</span></td><td>1</td></tr>
+          <tr><td>Dec 2 09:12</td><td class="mono">alice.martin@example.net</td><td><a class="rl" href="#">New comment on issue 418<span class="sr">, sent Dec 2 09:12</span></a></td><td><span class="pill p-ok">Delivered</span></td><td>1</td></tr>
+          <tr><td>Nov 28 17:30</td><td class="mono">alice.martin@example.net</td><td><a class="rl" href="#">Confirm your address<span class="sr">, sent Nov 28 17:30</span></a></td><td><span class="pill p-ok">Delivered</span></td><td>1</td></tr>
+        </tbody>
+      </table>
+    </main>
+    <section class="drawer" aria-labelledby="dr-k dr-h">
+      <div class="dh">
+        <div><span class="k" id="dr-k">Delivery record</span><h2 id="dr-h">Reset your password</h2><span class="k">noreply@forge.example.org to alice.martin@example.net</span></div>
+        <button class="btn sm"><svg aria-hidden="true" class="ic-sm"><use href="#i-x"/></svg>Close<span class="sr"> the Delivery record</span></button>
+      </div>
+      <div style="margin-top:12px"><span class="pill p-ok">Delivered at 14:05</span></div>
+      <div class="answer"><b>mx1.example.net rate-limited this sender. Retry scheduled at 14:05.</b> The retry was accepted at 14:05, 7 minutes after the first try.</div>
+      <h3 class="dsec">Attempts</h3>
+      <ul class="att">
+        <li>
+          <div class="row"><span class="pill p-warn">Deferred</span>Attempt 1<span class="t">13:58</span></div>
+          <p>mx1.example.net rate-limited this sender. Retry scheduled at 14:05.</p>
+          <span class="code">421 4.7.28 Rate limit exceeded for this sender, try again later</span>
+        </li>
+        <li>
+          <div class="row"><span class="pill p-ok">Delivered</span>Attempt 2<span class="t">14:05</span></div>
+          <p>mx1.example.net accepted the message.</p>
+          <span class="code">250 2.0.0 OK queued as &lt;QUEUE_ID&gt;</span>
+        </li>
+      </ul>
+      <h3 class="dsec">Connection</h3>
+      <dl class="dl">
+        <dt>Receiving server</dt><dd class="mono">mx1.example.net (192.0.2.25)</dd>
+        <dt>Source address</dt><dd class="mono">192.0.2.10</dd>
+        <dt>Encryption</dt><dd>TLS 1.3, certificate valid for mx1.example.net</dd>
+        <dt>Message ID</dt><dd class="mono">&lt;UUID&gt;@forge.example.org</dd>
+      </dl>
+    </section>
+  </div>
+</div>
+</div>
+</body>
+</html>

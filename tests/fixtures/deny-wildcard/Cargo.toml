@@ -1,0 +1,14 @@
+# Not a workspace member: a crate with a wildcard requirement, so the
+# policy test can prove the deny.toml wildcard ban refuses it.
+[workspace]
+
+[package]
+name = "deny-wildcard"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+cfg-if = "*"

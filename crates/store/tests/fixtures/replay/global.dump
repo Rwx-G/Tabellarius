@@ -1,0 +1,25 @@
+table alpha_widgets (id, label)
+  2 | "SECOND"
+table beta_notes (text)
+  "corpus note one"
+  "corpus note two"
+table gamma_refusals (hash)
+  x'0c0c0c0c'
+table gamma_tokens (hash, generation, expires_at)
+  x'0b0b0b0b' | 2 | 1796515200000
+table keyring_keys (owner, kind, generation, kek_generation, wrapped)
+  "account/aaaaaaaaaaaac" | 4 | 1 | 1 | x'01010400000001000001640ebda3840769004dabe90670aaecf05a4ff37d8925f8325b6e3e7b65199ddd703f6694db5ef3720c5f79bcf4cde756e77feca0ef5173053b0da454'
+  "account/aaaaaaaaaaaac" | 4 | 1 | 2 | x'01010400000002000001c65120906ffdbf5538332a6acb2977a910fd719e525c0ac5e69ef22f4eda77eed8355aa282dc653110ff8f22d21e55ffb16bcd4a1b8c64aab44065e9'
+  "account/aaaaaaaaaaaac" | 4 | 2 | 1 | x'01010400000001000002968d434f4d060fb6420c4203dfc6fd63849fbd56ca5fcea382431288d98aaa9dd6964fb831c00f466b09b600feaf870aeffb5101e65f0e2ea8c81d07'
+  "account/aaaaaaaaaaaac" | 4 | 2 | 2 | x'0101040000000200000254c98ed47b7ff0f84790f5242ade1729b63430cbbc5d6b75947edb2e21c105c37e062bc251531a9854ecdb54d8fdb4fcca0153006e6b69f49e2e7c54'
+  "account/aaaaaaaaaaaac" | 6 | 0 | 1 | x'01010600000001000000c9a654daf4e76a1d8669d5e7c1bd03f1b750d27599eb48a0562f0602ab389d4ab74a339a8313de675c5bc5987a3a8d179b271c81f670b87df4b67a51'
+  "account/aaaaaaaaaaaac" | 6 | 0 | 2 | x'01010600000002000000b8a662633bfa013d43ca62447c3ec45391c40a261c2f5e898eb87be4dd0681c440af689ee2d4114cc28e19ac370d534a14e9b3bbecb9465294c1bd90'
+  "shadow" | 5 | 1 | 1 | x'0101050000000100000164df3a8e7ac2c45edf9104e6fde0bb270fedc0bf72081221abf17f4df075005799fe6cbfaaa3da3aaa00584becd2102d563f12cbfd8eaab7a475df72'
+  "shadow" | 5 | 1 | 2 | x'01010500000002000001975594253a160cfc95401d4ec972d75a7cd91b3722018d164b690c0786a6da486fe57f208ab296b54e35ad40e398055d9d80aed10729f271c67ec024'
+table keyring_retired (owner, kind, generation)
+  "account/aaaaaaaaaaaac" | 4 | 1
+table zeta_deliveries (recipient, at)
+  "user02@example.com" | 1796515200000
+table sqlite_sequence (name, seq)
+  "alpha_widgets" | 2
+  "oplog" | 116

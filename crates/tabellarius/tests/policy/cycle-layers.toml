@@ -1,0 +1,13 @@
+[rules]
+implicit = []
+no_same_layer_edges = []
+pure_layers = []
+impure_packages = []
+
+[crates.a]
+layer = 2
+may_depend_on = ["b"]
+
+[crates.b]
+layer = 2
+may_depend_on = ["a"]

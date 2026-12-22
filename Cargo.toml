@@ -1,0 +1,50 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["spikes", "tests/fixtures"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The pinned toolchain of rust-toolchain.toml; the supply-chain policy test
+# compares the two.
+rust-version = "1.100.1"
+license = "Apache-2.0"
+authors = ["Romain G."]
+repository = "https://github.com/Rwx-G/Tabellarius"
+
+[workspace.dependencies]
+# Only the aws-lc-sys backend: the default ring-io and ring-sig-verify
+# features pull `untrusted`, which nothing uses.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+# Stack pins (AD-24): SQLite 3.54.1 bundled with FTS5. Only `vfs` and
+# `store` may depend on them (deny.toml wrappers); build flags live in
+# `.cargo/config.toml`. `hooks` gives `vfs` the authorizer that refuses
+# attaching files; it adds no crate.
+libsqlite3-sys = { version = "=0.40.0", features = ["bundled"] }
+# The op payload codec (AD-5): golden fixtures pin its bytes, so it moves
+# only when every fixture reproduces. `alloc` only: no heapless, no std I/O.
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tabellarius-crypto = { path = "crates/crypto" }
+tabellarius-store = { path = "crates/store" }
+tabellarius-types = { path = "crates/types" }
+tabellarius-vfs = { path = "crates/vfs" }
+thiserror = "2.0.21"
+# No default features: each crate turns on the ones it uses.
+tokio = { version = "1.54.1", default-features = false }
+toml = "1.2.3"
+zeroize = "1.9.2"
+
+# Crates every requirement in the workspace pins with `=` (AD-24 Pins).
+# The supply-chain policy test checks each dependency declaration against
+# this list, and this list against the AD-24 rule of the spine.
+[workspace.metadata.tabellarius]
+exact-pins = ["mail-parser", "mail-builder", "mail-auth", "imap-codec", "imap-types", "postcard"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

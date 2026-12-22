@@ -1,0 +1,31 @@
+# Daily cargo audit of main (AD-24), of the workspace and of the fuzz
+# crate's own lock file. A schedule runs on the default branch; ignored
+# advisories are documented in .cargo/audit.toml. It runs in this
+# repository only, never on a fork's schedule.
+name: Audit
+
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: audit
+  cancel-in-progress: false
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cargo audit
+        run: sh scripts/check.sh audit

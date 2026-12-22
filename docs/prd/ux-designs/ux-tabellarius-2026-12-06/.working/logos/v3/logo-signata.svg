@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Tabellarius logo, Tabella signata: a closed tablet bound in a T and sealed</title>
+<rect x="13" y="8" width="38" height="50" rx="3.42" fill="#0f6b8a"/>
+<rect x="16.80" y="11.80" width="30.40" height="42.40" rx="1.52" fill="#f1e4d8"/>
+<rect x="9" y="19.30" width="46" height="3.4" rx="1.70" fill="#b86e00"/>
+<rect x="30.30" y="19.30" width="3.4" height="34.70" rx="1.70" fill="#b86e00"/>
+<circle cx="32" cy="21" r="7.5" fill="#9c241b"/>
+<circle cx="38.74" cy="22.81" r="1.80" fill="#9c241b"/>
+<circle cx="36.39" cy="26.42" r="1.80" fill="#9c241b"/>
+<circle cx="32.37" cy="27.97" r="1.80" fill="#9c241b"/>
+<circle cx="28.20" cy="26.85" r="1.80" fill="#9c241b"/>
+<circle cx="25.49" cy="23.50" r="1.80" fill="#9c241b"/>
+<circle cx="25.26" cy="19.19" r="1.80" fill="#9c241b"/>
+<circle cx="27.61" cy="15.58" r="1.80" fill="#9c241b"/>
+<circle cx="31.63" cy="14.03" r="1.80" fill="#9c241b"/>
+<circle cx="35.80" cy="15.15" r="1.80" fill="#9c241b"/>
+<circle cx="38.51" cy="18.50" r="1.80" fill="#9c241b"/>
+<path transform="translate(32 21) scale(1.071)" fill="#fde9e7" d="M-4.6 -4.4H4.6V-1.6L3.6 -2.5H1.1V3.4H2.5V4.6H-2.5V3.4H-1.1V-2.5H-3.6L-4.6 -1.6Z"/>
+</svg>

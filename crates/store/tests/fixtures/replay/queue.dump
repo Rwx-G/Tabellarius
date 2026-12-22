@@ -1,0 +1,5 @@
+table beta_queue_notes (text)
+  "corpus note one"
+  "corpus note two"
+table sqlite_sequence (name, seq)
+  "oplog" | 102

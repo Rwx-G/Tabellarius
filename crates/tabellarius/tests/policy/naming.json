@@ -1,0 +1,14 @@
+{
+  "workspace_root": "/ws",
+  "workspace_members": ["store", "tabellarius-imap"],
+  "packages": [
+    { "id": "store", "name": "store", "source": null, "manifest_path": "/ws/crates/store/Cargo.toml" },
+    { "id": "tabellarius-imap", "name": "tabellarius-imap", "source": null, "manifest_path": "/ws/crates/foo/Cargo.toml" }
+  ],
+  "resolve": {
+    "nodes": [
+      { "id": "store", "deps": [] },
+      { "id": "tabellarius-imap", "deps": [] }
+    ]
+  }
+}

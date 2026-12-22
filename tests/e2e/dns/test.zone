@@ -1,0 +1,12 @@
+; Parent zone, signed by Knot. `insecure` is delegated without a DS, so
+; it validates as insecure. `bogus` gets a DS whose digest matches no key
+; of the signed child, so it validates as bogus.
+$ORIGIN test.
+$TTL 300
+@         SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@         NS   ns
+ns        A    10.253.53.53
+secure    A    192.0.2.10
+insecure  NS   ns
+bogus     NS   ns
+bogus     DS   4242 13 2 0000000000000000000000000000000000000000000000000000000000000000

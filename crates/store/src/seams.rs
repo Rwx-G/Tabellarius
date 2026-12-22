@@ -1,0 +1,191 @@
+//! Pause points for the tests (story 1.19): a test arms a point, the store
+//! stops there on the blocking pool when a job reaches it, and the test
+//! runs whatever it wants to interleave before releasing it. The module
+//! exists only with the `test-families` feature (and in the crate's own
+//! tests), so no pause point is compiled into a production build.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use crate::database::lock;
+use crate::{Store, StoreError};
+
+/// Where a job of the store can be held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PausePoint {
+    /// A queue blob write whose blob is sealed and synced, before it
+    /// checks that the server DEK generation it sealed under is still live
+    /// and publishes the blob.
+    QueueBlobSealed,
+    /// An account blob write whose blob is sealed and synced, before it
+    /// checks that the account DEK generation it sealed under is still
+    /// live and publishes the blob.
+    AccountBlobSealed,
+    /// An account blob the maintenance call's walk re-sealed under the
+    /// newest generation and synced, before it checks that the generation
+    /// is still writable and publishes the blob.
+    AccountBlobResealed,
+    /// An account blob the walk re-sealed and found still stored, holding
+    /// the publishing lock of its directory, before it renames over it.
+    AccountBlobResealChecked,
+    /// A DEK retirement of a database whose checkpoint is done, its write
+    /// connection released, before it counts the pages of the file.
+    RetirementCounting,
+}
+
+/// Where an armed point stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    /// Armed: the next job reaching the point stops there.
+    Armed,
+    /// A job stopped there and waits for the release.
+    Reached,
+}
+
+/// Armed pause points by key, and the condition the jobs stopped there and
+/// the tests waiting for them wait on.
+#[derive(Debug)]
+pub(crate) struct Pauses<K> {
+    points: Mutex<BTreeMap<K, Pause>>,
+    changed: Condvar,
+}
+
+impl<K> Default for Pauses<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K> Pauses<K> {
+    const fn new() -> Self {
+        Self {
+            points: Mutex::new(BTreeMap::new()),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl<K: Ord + Clone> Pauses<K> {
+    /// Stops the calling job at `key` until the test releases it, when the
+    /// point is armed; returns at once otherwise. The point is disarmed on
+    /// the way out, so only one job stops there per arming.
+    pub(crate) fn pause_here(&self, key: K) {
+        let mut points = lock(&self.points);
+        if points.get(&key) != Some(&Pause::Armed) {
+            return;
+        }
+        points.insert(key.clone(), Pause::Reached);
+        self.changed.notify_all();
+        while points.get(&key) == Some(&Pause::Reached) {
+            points = self
+                .changed
+                .wait(points)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn arm(&self, key: K) {
+        lock(&self.points).insert(key, Pause::Armed);
+    }
+
+    fn wait_paused(&self, key: &K, timeout: Duration) -> bool {
+        let (points, waited) = self
+            .changed
+            .wait_timeout_while(lock(&self.points), timeout, |points| {
+                points.get(key) != Some(&Pause::Reached)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(points);
+        !waited.timed_out()
+    }
+
+    fn release(&self, key: &K) {
+        lock(&self.points).remove(key);
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    fn armed(&self, key: &K) -> bool {
+        lock(&self.points).contains_key(key)
+    }
+}
+
+/// The pause points of an open store.
+pub(crate) type Seams = Pauses<PausePoint>;
+
+impl Store {
+    /// Arms `point`: the next job of this store reaching it stops there
+    /// until [`Store::release_pause`]. For the tests only.
+    pub fn arm_pause(&self, point: PausePoint) -> Result<(), StoreError> {
+        self.state()?.seams.arm(point);
+        Ok(())
+    }
+
+    /// Waits, blocking the calling thread, until a job stopped at `point`
+    /// or `timeout` passed; returns whether one stopped. The caller must
+    /// not be the only thread driving the job's future: the job itself
+    /// runs on the store's blocking pool, so a test may wait here inside
+    /// the future it later drives to completion.
+    pub fn wait_paused(&self, point: PausePoint, timeout: Duration) -> Result<bool, StoreError> {
+        Ok(self.state()?.seams.wait_paused(&point, timeout))
+    }
+
+    /// Lets the job stopped at `point` go on, or disarms the point when no
+    /// job reached it.
+    pub fn release_pause(&self, point: PausePoint) -> Result<(), StoreError> {
+        self.state()?.seams.release(&point);
+        Ok(())
+    }
+}
+
+/// The armed pauses of [`Store::open`] between its two inspections of the
+/// data directory (story 1.20), by the path the open is given: there is no
+/// store yet to arm them on.
+static OPENING: Pauses<PathBuf> = Pauses::new();
+
+/// Stops the open of `data_directory`, holding the lock and before it
+/// inspects the directory again, until the test releases it, when a pause
+/// is armed for it; returns at once otherwise. Disarmed on the way out.
+pub(crate) fn pause_between_inspections(data_directory: &Path) {
+    OPENING.pause_here(data_directory.to_path_buf());
+}
+
+/// A pause armed for the next open of a data directory: dropped, it
+/// releases the open stopped there or disarms the pause, so a test that
+/// fails before its release leaks no pause into another.
+#[cfg(test)]
+pub(crate) struct OpenPause {
+    data_directory: PathBuf,
+}
+
+#[cfg(test)]
+impl OpenPause {
+    /// Arms a pause of the next [`Store::open`] of `data_directory`, once
+    /// it holds the lock and before it inspects the directory again.
+    pub(crate) fn arm(data_directory: &Path) -> Self {
+        OPENING.arm(data_directory.to_path_buf());
+        Self {
+            data_directory: data_directory.to_path_buf(),
+        }
+    }
+
+    /// Waits, blocking the calling thread, until the open stopped at the
+    /// pause or `timeout` passed; returns whether it stopped.
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        OPENING.wait_paused(&self.data_directory, timeout)
+    }
+
+    /// Whether a pause is armed or reached for `data_directory`.
+    pub(crate) fn armed(data_directory: &Path) -> bool {
+        OPENING.armed(&data_directory.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+impl Drop for OpenPause {
+    fn drop(&mut self) {
+        OPENING.release(&self.data_directory);
+    }
+}

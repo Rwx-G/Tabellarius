@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Key screen: Account portal Home, phone and wider screen - Tabellarius</title>
+<style>
+/*
+  Key screen: Account portal Home. Phone at 360 px (Home, then the Gmail app on Android guide), then a
+  1024 px browser frame of the same Home. Light theme.
+
+  Spine sections this mock illustrates (check these before changing it):
+  - DESIGN.md: Brand & Style (Mark: logo-tabellarius-mark.svg in the portal header, wordmark TABELLARIVS);
+    Layout & Spacing (Portal and Webmail phone row, phone-margin, target-touch 44 px); Typography (display,
+    title-card, figure, label, meta, mono); Components: Buttons, Banner, Progress track (percentage in text),
+    Secret panel, Connect-a-device guide, Code block, Status pill (unknown), Info pill, Nav item active, Avatar.
+  - EXPERIENCE.md: Information Architecture > Account portal (Home: quota, dismissible 2FA prompt, Connect a
+    device; Security, Rules, Spam, My data); Component Patterns: Connect-a-device guide (server name, ports
+    and username copyable; App password shown once inside the steps), Secret panel (secret shown once),
+    Banner; Interaction Primitives: Copy to clipboard, Focus; State Patterns: Quota; Key Flows: Activation
+    steps 4 to 6; Accessibility Floor (status never by color alone, aria-current); Responsive & Platform
+    (360 to 767 px and wider rows).
+  - .memlog.md: portal IA accepted; phones from 360 px first-class; Account portal on phones: bottom tab bar
+    (Home, Security, Rules, Spam, More), top navigation on wider screens with content capped at a readable
+    width; copyable values never break mid-word; logo final (full Signaculum mark at every size).
+
+  Layout rules drawn here:
+  - Tab bar: five equal tabs, 56 px tall, current tab marked by a tinted pill behind a filled icon, a bolder
+    label and aria-current="page", not by color alone. Bottom padding is max(8px, safe-area-inset-bottom).
+    More holds My data, theme and Sign out, and at MVP-A+ Masked aliases and Delivery history [ASSUMPTION].
+  - Copyable value: label and a Copy button on one line, the value alone on the next line at full width, in
+    mono, never wrapped: a value longer than the line scrolls sideways (the line is focusable for keyboard
+    scrolling). The Copy button names what it copies.
+  - Wider screens: top navigation bar across the window, content capped at 760 px and centered [ASSUMPTION:
+    760 px]. The current item carries a 3 px accent bar under its label besides the tint and weight.
+  - Each frame stands for a separate page: skip link to main, header, labeled nav, main, one h1. Text that
+    names the account wraps instead of being truncated. The App password value scrolls sideways and is
+    focusable like every copyable value.
+
+  Tokens: DESIGN.md light theme. Presentation only (not product tokens): #dcdcd6 canvas, #2b2f33 device
+  bezel and gesture handle, #e8e8e3 browser chrome.
+*/
+:root{
+  --bg:#f4f4f1;--surface:#ffffff;--surface-2:#f9f9f7;--field:#eef0ee;--line:#e2e4e0;
+  --text:#2b2f33;--muted:#5c6369;--heading:#15191c;
+  --accent:#0f6b8a;--accent-hover:#0b566f;--accent-soft:#e2f0f4;--accent-text:#0b5068;--on-accent:#ffffff;
+  --passing:#2f8a57;--passing-soft:#e5f3ea;--passing-text:#1b5e38;
+  --warning:#c77700;--warning-soft:#fdf1dc;--warning-text:#7f4700;
+  --unknown:#5c6369;--unknown-soft:#eef0ee;--unknown-text:#5c6369;
+  --canvas:#dcdcd6;--bezel:#2b2f33;--chrome:#e8e8e3;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace;
+  --serif:Georgia,"Times New Roman",serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.55;font-variant-numeric:tabular-nums}
+.doc{max-width:1100px;margin:0 auto;padding:36px 24px 72px}
+.doc>header h1{margin:0 0 6px;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em}
+.doc>header p{margin:0 0 28px;max-width:860px}
+.row{display:flex;flex-wrap:wrap;gap:48px;align-items:flex-start}
+.doc-h{font-size:14px;font-weight:600;color:var(--muted);margin:0 0 12px}
+.doc-h2{font-size:14px;font-weight:600;color:var(--muted);margin:48px 0 12px}
+.cap{font-size:13px;color:var(--muted);margin:10px 0 0;max-width:384px}
+.ic{width:18px;height:18px;flex:none}
+.ic-lg{width:22px;height:22px;flex:none}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip:not(:focus){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip:focus{position:absolute;left:12px;top:12px;z-index:5;background:var(--surface);color:var(--accent-text);font-weight:600;padding:8px 14px;border-radius:10px}
+
+/* Device frames (presentation) */
+.phone{width:384px;background:var(--bezel);border-radius:44px;padding:12px;box-shadow:0 16px 40px rgba(21,25,28,.18)}
+.screen{width:360px;min-height:780px;border-radius:34px;overflow:hidden;background:var(--bg);display:flex;flex-direction:column}
+.sys{display:flex;justify-content:space-between;padding:8px 22px 2px;font-size:13px;font-weight:600;color:var(--heading);background:var(--chrome)}
+.url{background:var(--chrome);padding:4px 14px 10px}
+.url span{display:block;background:var(--surface);border-radius:999px;padding:6px 14px;font-size:13px;color:var(--muted);text-align:center}
+.vp{flex:1;display:flex;flex-direction:column;min-height:0;position:relative}
+.gesture{height:22px;background:var(--surface);display:grid;place-items:center}
+.gesture i{display:block;width:108px;height:4px;border-radius:4px;background:var(--bezel)}
+.browser{background:var(--surface);border-radius:12px;overflow:hidden;box-shadow:0 16px 40px rgba(21,25,28,.18);border:1px solid #c9c9c3}
+.b-tabs{display:flex;align-items:flex-end;gap:8px;background:var(--chrome);padding:8px 12px 0}
+.b-tab{display:flex;align-items:center;gap:8px;background:var(--surface);border-radius:10px 10px 0 0;padding:7px 14px;font-size:13px;color:var(--heading);max-width:260px}
+.b-tab img{width:16px;height:16px}
+.b-bar{display:flex;align-items:center;gap:10px;background:var(--surface);padding:8px 12px;border-bottom:1px solid var(--line)}
+.b-bar span{flex:1;background:var(--field);border-radius:999px;padding:6px 16px;font-size:13px;color:var(--muted)}
+
+/* Product: shared */
+.brand{display:flex;align-items:center;gap:10px;color:var(--heading);text-decoration:none;min-height:44px}
+.brand img{width:32px;height:32px;flex:none}
+.wordmark{font-family:var(--serif);font-size:17px;letter-spacing:.16em;color:var(--heading);line-height:1}
+.btn{font:inherit;font-size:14px;font-weight:550;border-radius:12px;padding:10px 16px;min-height:44px;border:1px solid var(--line);background:var(--surface);color:var(--text);display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;text-decoration:none;white-space:nowrap}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.full{width:100%}
+.btn.sm{font-size:13px;border-radius:10px;padding:8px 12px}
+.av{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:650;flex:none;background:#f1e4d8;color:#6b3d14}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;border-radius:999px;padding:2px 11px 2px 9px;white-space:nowrap}
+.pill::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+.p-unk{background:var(--unknown-soft);color:var(--unknown-text)}
+.p-unk::before{background:transparent;border:1.5px solid var(--unknown)}
+.page{padding:8px 16px 24px;flex:1}
+.page h1{margin:0;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em;line-height:1.2}
+.page .sub{margin:4px 0 16px;color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.banner{border-radius:12px;padding:12px 14px;margin-bottom:16px;font-size:14px;background:var(--accent-soft);color:var(--accent-text)}
+.banner h2{margin:0 0 2px;font-size:15px;font-weight:650;color:var(--accent-text)}
+.banner p{margin:0 0 10px}
+.banner .acts{display:flex;gap:8px;flex-wrap:wrap}
+.card{background:var(--surface);border-radius:16px;padding:18px 16px;box-shadow:0 1px 3px rgba(21,25,28,.06);border:1px solid var(--line);margin-bottom:16px}
+.card h2{margin:0 0 4px;font-size:17px;font-weight:650;color:var(--heading)}
+.card>p{margin:0 0 12px;font-size:14px}
+.fig{display:flex;align-items:baseline;gap:6px;margin-top:4px;font-size:30px;font-weight:650;color:var(--heading);line-height:1.15;letter-spacing:-.01em}
+.fig small{font-size:14px;font-weight:400;color:var(--muted);letter-spacing:0}
+.quota{display:flex;align-items:center;gap:10px;margin-top:10px}
+.track{flex:1;height:8px;border-radius:999px;background:var(--field);overflow:hidden}
+.track i{display:block;height:100%;border-radius:999px;background:var(--accent)}
+.pct{font-size:13px;font-weight:600;color:var(--heading)}
+.meta{font-size:13px;color:var(--muted);margin-top:6px}
+.devices{display:flex;flex-direction:column;gap:8px}
+.device{display:flex;align-items:center;gap:12px;min-height:60px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2);text-decoration:none;color:var(--text)}
+.device .ico{width:36px;height:36px;border-radius:10px;background:var(--surface);border:1px solid var(--line);display:grid;place-items:center;color:var(--accent-text);flex:none}
+.device b{display:block;color:var(--heading);font-weight:600;font-size:15px;line-height:1.3}
+.device .d{display:block;font-size:13px;color:var(--muted)}
+.device .chev{margin-left:auto;color:var(--muted)}
+
+/* Phone header and tab bar */
+.top{display:flex;align-items:center;padding:6px 16px;background:var(--bg)}
+.tabbar{display:grid;grid-template-columns:repeat(5,1fr);background:var(--surface);border-top:1px solid var(--line);padding:4px 4px max(8px, env(safe-area-inset-bottom))}
+.tab{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:56px;color:var(--muted);font-size:13px;font-weight:550;text-decoration:none;border-radius:12px}
+.tab .ind{width:56px;height:30px;border-radius:999px;display:grid;place-items:center}
+.tab .on{display:none}
+.tab[aria-current="page"]{color:var(--accent-text);font-weight:700}
+.tab[aria-current="page"] .ind{background:var(--accent-soft)}
+.tab[aria-current="page"] .on{display:block}
+.tab[aria-current="page"] .off{display:none}
+
+/* Guide */
+.back{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:var(--accent-text);font-size:14px;font-weight:550;text-decoration:none;margin-left:-4px}
+.steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:20px}
+.steps>li{display:grid;grid-template-columns:28px 1fr;column-gap:10px;row-gap:10px;font-size:15px}
+.steps .num{width:26px;height:26px;border-radius:999px;background:var(--accent-soft);color:var(--accent-text);font-size:13px;font-weight:600;display:grid;place-items:center;margin-top:1px}
+.steps .txt{margin:0}
+.steps .span{grid-column:1 / -1;display:flex;flex-direction:column;gap:10px}
+.cv-h{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.cv-l{font-size:14px;font-weight:550;color:var(--heading)}
+.cv-v{display:block;font-family:var(--mono);font-size:14px;color:var(--heading);background:var(--field);border-radius:8px;padding:11px 12px;min-height:44px;white-space:nowrap;overflow-x:auto;overflow-y:hidden}
+.plain{font-size:14px;color:var(--text)}
+.plain b{font-weight:600;color:var(--heading)}
+.secret{background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.secret .val{display:block;font-family:var(--mono);font-size:17px;color:var(--heading);letter-spacing:.04em;white-space:nowrap;overflow-x:auto;margin:6px 0 10px}
+.secret .once{margin-top:12px;background:var(--warning-soft);color:var(--warning-text);border-radius:8px;padding:8px 10px;font-size:13px}
+.secret .once b{font-weight:650}
+.firstuse{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:22px 0 14px;font-size:14px;color:var(--muted)}
+
+/* Wider screen */
+.vp-wide{background:var(--bg);min-height:700px;position:relative}
+.topnav{display:flex;align-items:center;gap:20px;background:var(--surface);border-bottom:1px solid var(--line);padding:6px 24px}
+.topnav nav ul{display:flex;gap:4px;list-style:none;margin:0;padding:0}
+.nav-item{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 14px;border-radius:10px;color:var(--text);font-size:14px;text-decoration:none}
+.nav-item[aria-current="page"]{background:var(--accent-soft);color:var(--accent-text);font-weight:600;box-shadow:inset 0 -3px 0 var(--accent)}
+.acct{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:14px;color:var(--muted)}
+.capped{max-width:760px;margin:0 auto;padding:28px 24px 40px}
+.capped h1{margin:0;font-size:28px;font-weight:650;color:var(--heading);letter-spacing:-.015em;line-height:1.2}
+.capped .sub{margin:4px 0 20px;color:var(--muted);font-size:14px}
+.capped .banner{display:flex;align-items:center;gap:16px}
+.capped .banner p{margin:0}
+.capped .banner .acts{margin-left:auto;flex-wrap:nowrap}
+.devices.three{flex-direction:row}
+.devices.three .device{flex:1;min-width:0}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="i-home-on" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3z"/></symbol>
+    <symbol id="i-rules" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 12h10M10 18h4"/></symbol>
+    <symbol id="i-spam" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3h7L21 8.5v7L15.5 21h-7L3 15.5v-7z"/><path d="M12 8v5M12 16.5v.01"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M11 18.5h2"/></symbol>
+    <symbol id="i-cal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></symbol>
+  </defs>
+</svg>
+
+<div class="doc">
+<header>
+  <h1>Key screen: Account portal Home</h1>
+  <p>Home on a 360 px phone with the bottom tab bar, quota, the 2FA prompt and Connect a device. Then the Gmail app on Android guide with copyable values and the App password shown once inside step 3. Last, the same Home on a 1024 px screen with the top navigation and the content capped at a readable width.</p>
+</header>
+
+<div class="row">
+  <section>
+    <h2 class="doc-h">1. Home at 360 px, 2FA not yet on</h2>
+    <div class="phone"><div class="screen">
+      <div class="sys"><span>9:41</span><span>100%</span></div>
+      <div class="url"><span>mail.example.org/account</span></div>
+      <div class="vp">
+        <a class="skip" href="#pm-1">Skip to main content</a>
+        <header class="top">
+          <a class="brand" href="#"><img src="../brand/logo-tabellarius-mark.svg" alt="Tabellarius"><span class="wordmark" aria-hidden="true">TABELLARIVS</span></a>
+        </header>
+        <main class="page" id="pm-1" tabindex="-1">
+          <h1>Home</h1>
+          <p class="sub">ines.moreau@example.org</p>
+
+          <section class="banner" aria-labelledby="tfa-1">
+            <h2 id="tfa-1">Protect your account with 2FA</h2>
+            <p>With 2FA, someone who learns your password still cannot sign in without the code from your phone.</p>
+            <div class="acts"><a class="btn pri sm" href="#">Turn on 2FA</a><button class="btn sm" type="button">Not now</button></div>
+          </section>
+
+          <section class="card" aria-labelledby="st-1">
+            <h2 id="st-1">Storage</h2>
+            <div class="fig">1.2 GB<small>of 10 GB used</small></div>
+            <div class="quota"><div class="track" role="meter" aria-label="Storage used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="12" aria-valuetext="12 percent"><i style="width:12%"></i></div><span class="pct" aria-hidden="true">12%</span></div>
+            <div class="meta">8.8 GB left.</div>
+          </section>
+
+          <section class="card" aria-labelledby="cd-1">
+            <h2 id="cd-1">Connect a device</h2>
+            <p>Read your mail in the app you already use. Pick your device and follow the steps.</p>
+            <div class="devices">
+              <a class="device" href="#"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-monitor"/></svg></span><span><b>Thunderbird</b><span class="d">Mail, calendars and contacts on a computer</span></span><svg aria-hidden="true" class="ic chev"><use href="#i-right"/></svg></a>
+              <a class="device" href="#"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-phone"/></svg></span><span><b>Gmail app on Android</b><span class="d">Mail on an Android phone</span></span><svg aria-hidden="true" class="ic chev"><use href="#i-right"/></svg></a>
+              <a class="device" href="#"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-cal"/></svg></span><span><b>DAVx5</b><span class="d">Calendars and contacts on Android</span></span><svg aria-hidden="true" class="ic chev"><use href="#i-right"/></svg></a>
+            </div>
+          </section>
+        </main>
+        <nav class="tabbar" aria-label="Account portal">
+          <a class="tab" href="#" aria-current="page"><span class="ind"><svg aria-hidden="true" class="ic-lg on"><use href="#i-home-on"/></svg><svg aria-hidden="true" class="ic-lg off"><use href="#i-home"/></svg></span>Home</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-shield"/></svg></span>Security</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-rules"/></svg></span>Rules</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-spam"/></svg></span>Spam</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-more"/></svg></span>More</a>
+        </nav>
+      </div>
+      <div class="gesture" aria-hidden="true"><i></i></div>
+    </div></div>
+    <p class="cap">Current tab: tinted pill, filled icon, bold label and aria-current. More holds My data, theme and Sign out.</p>
+  </section>
+
+  <section>
+    <h2 class="doc-h">2. Gmail app on Android, App password just created (full length)</h2>
+    <div class="phone"><div class="screen">
+      <div class="sys"><span>9:43</span><span>100%</span></div>
+      <div class="url"><span>mail.example.org/account/devices/android</span></div>
+      <div class="vp">
+        <a class="skip" href="#pm-2">Skip to main content</a>
+        <header class="top">
+          <a class="brand" href="#"><img src="../brand/logo-tabellarius-mark.svg" alt="Tabellarius"><span class="wordmark" aria-hidden="true">TABELLARIVS</span></a>
+        </header>
+        <main class="page" id="pm-2" tabindex="-1" style="padding-top:0">
+          <a class="back" href="#"><svg aria-hidden="true" class="ic"><use href="#i-left"/></svg>Home</a>
+          <h1>Gmail app on Android</h1>
+          <p class="sub">Connect a device</p>
+
+          <div class="card">
+            <ol class="steps">
+              <li><span class="num" aria-hidden="true">1</span><p class="txt">In the Gmail app, tap your picture, then <b>Add another account</b>, then <b>Other</b>.</p></li>
+
+              <li><span class="num" aria-hidden="true">2</span><p class="txt">Type your address, tap <b>Manual setup</b>, then choose <b>Personal (IMAP)</b>.</p>
+                <div class="span">
+                  <div>
+                    <div class="cv-h"><span class="cv-l" id="g-addr">Address</span><button class="btn sm" type="button" aria-label="Copy address"><svg aria-hidden="true" class="ic"><use href="#i-copy"/></svg>Copy</button></div>
+                    <code class="cv-v" tabindex="0" role="region" aria-labelledby="g-addr">ines.moreau@example.org</code>
+                  </div>
+                </div>
+              </li>
+
+              <li><span class="num" aria-hidden="true">3</span><p class="txt">When the app asks for a password, use this App password, not your usual one.</p>
+                <div class="span">
+                  <div class="secret" role="group" aria-labelledby="g-ap">
+                    <div class="cv-h"><span class="cv-l" id="g-ap">App password for Ines's phone</span><button class="btn sm pri" type="button" aria-label="Copy App password"><svg aria-hidden="true" class="ic"><use href="#i-copy"/></svg>Copy</button></div>
+                    <code class="val" tabindex="0" role="region" aria-labelledby="g-ap">kq7m 2xtp 9wvd hr4c</code>
+                    <div class="once"><b>Shown once.</b> You will not see it again. If you lose it, delete it in Security and create a new one.</div>
+                  </div>
+                </div>
+              </li>
+
+              <li><span class="num" aria-hidden="true">4</span><p class="txt">On <b>Incoming server settings</b>, use these values.</p>
+                <div class="span">
+                  <div>
+                    <div class="cv-h"><span class="cv-l" id="g-user">Username</span><button class="btn sm" type="button" aria-label="Copy username"><svg aria-hidden="true" class="ic"><use href="#i-copy"/></svg>Copy</button></div>
+                    <code class="cv-v" tabindex="0" role="region" aria-labelledby="g-user">ines.moreau@example.org</code>
+                  </div>
+                  <div>
+                    <div class="cv-h"><span class="cv-l" id="g-in">Server</span><button class="btn sm" type="button" aria-label="Copy incoming server name"><svg aria-hidden="true" class="ic"><use href="#i-copy"/></svg>Copy</button></div>
+                    <code class="cv-v" tabindex="0" role="region" aria-labelledby="g-in">mail.example.org</code>
+                  </div>
+                  <div>
+                    <div class="cv-h"><span class="cv-l" id="g-inp">Port</span><button class="btn sm" type="button" aria-label="Copy incoming port"><svg aria-hidden="true" class="ic"><use href="#i-copy"/></svg>Copy</button></div>
+                    <code class="cv-v" tabindex="0" role="region" aria-labelledby="g-inp">993</code>
+                  </div>
+                  <p class="plain" style="margin:0">Security type: <b>SSL/TLS</b></p>
+                </div>
+              </li>
+
+              <li><span class="num" aria-hidden="true">5</span><p class="txt">On <b>Outgoing server settings</b>, keep <b>Require sign-in</b> on, with the same username and App password.</p>
+                <div class="span">
+                  <div>
+                    <div class="cv-h"><span class="cv-l" id="g-out">Server</span><button class="btn sm" type="button" aria-label="Copy outgoing server name"><svg aria-hidden="true" class="ic"><use href="#i-copy"/></svg>Copy</button></div>
+                    <code class="cv-v" tabindex="0" role="region" aria-labelledby="g-out">mail.example.org</code>
+                  </div>
+                  <div>
+                    <div class="cv-h"><span class="cv-l" id="g-outp">Port</span><button class="btn sm" type="button" aria-label="Copy outgoing port"><svg aria-hidden="true" class="ic"><use href="#i-copy"/></svg>Copy</button></div>
+                    <code class="cv-v" tabindex="0" role="region" aria-labelledby="g-outp">465</code>
+                  </div>
+                  <p class="plain" style="margin:0">Security type: <b>SSL/TLS</b></p>
+                </div>
+              </li>
+            </ol>
+            <div class="firstuse" role="status"><span class="pill p-unk">Not used yet</span>This page updates when your phone connects.</div>
+            <button class="btn pri full" type="button">I have saved it</button>
+          </div>
+        </main>
+        <nav class="tabbar" aria-label="Account portal">
+          <a class="tab" href="#" aria-current="page"><span class="ind"><svg aria-hidden="true" class="ic-lg on"><use href="#i-home-on"/></svg><svg aria-hidden="true" class="ic-lg off"><use href="#i-home"/></svg></span>Home</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-shield"/></svg></span>Security</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-rules"/></svg></span>Rules</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-spam"/></svg></span>Spam</a>
+          <a class="tab" href="#"><span class="ind"><svg aria-hidden="true" class="ic-lg"><use href="#i-more"/></svg></span>More</a>
+        </nav>
+      </div>
+      <div class="gesture" aria-hidden="true"><i></i></div>
+    </div></div>
+    <p class="cap">Drawn at full page length; on the phone the tab bar stays fixed at the bottom while the steps scroll. Each value sits alone on its line and scrolls sideways when longer than the line.</p>
+  </section>
+</div>
+
+<h2 class="doc-h2">3. Home at 1024 px: top navigation, content capped at 760 px and centered</h2>
+<div class="browser" style="width:1024px">
+  <div class="b-tabs"><div class="b-tab"><img src="../brand/logo-tabellarius-mark.svg" alt="">Home - Tabellarius</div></div>
+  <div class="b-bar"><span>https://mail.example.org/account</span></div>
+  <div class="vp-wide">
+    <a class="skip" href="#pm-3">Skip to main content</a>
+    <header class="topnav">
+      <a class="brand" href="#"><img src="../brand/logo-tabellarius-mark.svg" alt="Tabellarius"><span class="wordmark" aria-hidden="true">TABELLARIVS</span></a>
+      <nav aria-label="Account portal">
+        <ul>
+          <li><a class="nav-item" href="#" aria-current="page">Home</a></li>
+          <li><a class="nav-item" href="#">Security</a></li>
+          <li><a class="nav-item" href="#">Rules</a></li>
+          <li><a class="nav-item" href="#">Spam</a></li>
+          <li><a class="nav-item" href="#">My data</a></li>
+        </ul>
+      </nav>
+      <div class="acct"><span class="av" aria-hidden="true">IM</span>ines.moreau@example.org<a class="btn sm" href="#">Sign out</a></div>
+    </header>
+    <main class="capped" id="pm-3" tabindex="-1">
+      <h1>Home</h1>
+      <p class="sub">Your storage, your sign-in protection and the apps connected to your mail.</p>
+
+      <section class="banner" aria-labelledby="tfa-3">
+        <div><h2 id="tfa-3">Protect your account with 2FA</h2><p>With 2FA, someone who learns your password still cannot sign in without the code from your phone.</p></div>
+        <div class="acts"><a class="btn pri sm" href="#">Turn on 2FA</a><button class="btn sm" type="button">Not now</button></div>
+      </section>
+
+      <section class="card" aria-labelledby="st-3">
+        <h2 id="st-3">Storage</h2>
+        <div class="fig">1.2 GB<small>of 10 GB used</small></div>
+        <div class="quota"><div class="track" role="meter" aria-label="Storage used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="12" aria-valuetext="12 percent"><i style="width:12%"></i></div><span class="pct" aria-hidden="true">12%</span></div>
+        <div class="meta">8.8 GB left.</div>
+      </section>
+
+      <section class="card" aria-labelledby="cd-3">
+        <h2 id="cd-3">Connect a device</h2>
+        <p>Read your mail in the app you already use. Pick your device and follow the steps.</p>
+        <div class="devices three">
+          <a class="device" href="#"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-monitor"/></svg></span><span><b>Thunderbird</b><span class="d">On a computer</span></span></a>
+          <a class="device" href="#"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-phone"/></svg></span><span><b>Gmail app on Android</b><span class="d">Mail on an Android phone</span></span></a>
+          <a class="device" href="#"><span class="ico"><svg aria-hidden="true" class="ic"><use href="#i-cal"/></svg></span><span><b>DAVx5</b><span class="d">Calendars and contacts</span></span></a>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+</div>
+</body>
+</html>

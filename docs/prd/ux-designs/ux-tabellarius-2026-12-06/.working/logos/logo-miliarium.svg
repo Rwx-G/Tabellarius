@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Tabellarius logo, Miliarium: a Roman milestone carved with a letter</title>
+  <path d="M19 51V22Q19 11 32 11Q45 11 45 22V51Z" fill="#0f6b8a"/>
+  <rect x="13" y="50" width="38" height="6" rx="1.5" fill="#0b566f"/>
+  <rect x="24.5" y="23" width="15" height="10.5" rx="1" fill="none" stroke="#f4f4f1" stroke-width="1.8"/>
+  <path d="M24.5 23.5L32 29L39.5 23.5" fill="none" stroke="#f4f4f1" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M25 39L29 45M29 39L25 45M33 39V45M37 39V45" stroke="#f4f4f1" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

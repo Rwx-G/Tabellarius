@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Tabellarius logo, Signaculum: a wax seal struck with a laurel wreath and a T</title>
+<circle cx="32" cy="32" r="25" fill="#9c241b"/>
+<circle cx="54.46" cy="38.02" r="6.00" fill="#9c241b"/>
+<circle cx="46.63" cy="50.07" r="6.00" fill="#9c241b"/>
+<circle cx="33.22" cy="55.22" r="6.00" fill="#9c241b"/>
+<circle cx="19.34" cy="51.50" r="6.00" fill="#9c241b"/>
+<circle cx="10.29" cy="40.33" r="6.00" fill="#9c241b"/>
+<circle cx="9.54" cy="25.98" r="6.00" fill="#9c241b"/>
+<circle cx="17.37" cy="13.93" r="6.00" fill="#9c241b"/>
+<circle cx="30.78" cy="8.78" r="6.00" fill="#9c241b"/>
+<circle cx="44.66" cy="12.50" r="6.00" fill="#9c241b"/>
+<circle cx="53.71" cy="23.67" r="6.00" fill="#9c241b"/>
+<circle cx="32" cy="32" r="19.5" fill="none" stroke="#fde9e7" stroke-width="1.3" opacity="0.55"/>
+<g>
+<path d="M27.04 46.63A14.5 14.5 0 0 1 23.68 21.12" fill="none" stroke="#fde9e7" stroke-width="0.87" stroke-linecap="round"/>
+<ellipse cx="23.24" cy="46.75" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(178 23.24 46.75)"/>
+<ellipse cx="25.18" cy="43.71" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(246 25.18 43.71)"/>
+<ellipse cx="18.25" cy="41.76" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(204 18.25 41.76)"/>
+<ellipse cx="21.29" cy="39.82" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(272 21.29 39.82)"/>
+<ellipse cx="15.84" cy="35.13" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(228 15.84 35.13)"/>
+<ellipse cx="19.41" cy="34.66" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(296 19.41 34.66)"/>
+<ellipse cx="16.46" cy="28.10" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(254 16.46 28.10)"/>
+<ellipse cx="19.89" cy="29.18" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(322 19.89 29.18)"/>
+<ellipse cx="19.98" cy="21.99" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(278 19.98 21.99)"/>
+<ellipse cx="22.64" cy="24.42" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(346 22.64 24.42)"/>
+<ellipse cx="24.53" cy="20.57" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(325 24.53 20.57)"/>
+</g>
+<g transform="translate(64 0) scale(-1 1)">
+<path d="M27.04 46.63A14.5 14.5 0 0 1 23.68 21.12" fill="none" stroke="#fde9e7" stroke-width="0.87" stroke-linecap="round"/>
+<ellipse cx="23.24" cy="46.75" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(178 23.24 46.75)"/>
+<ellipse cx="25.18" cy="43.71" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(246 25.18 43.71)"/>
+<ellipse cx="18.25" cy="41.76" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(204 18.25 41.76)"/>
+<ellipse cx="21.29" cy="39.82" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(272 21.29 39.82)"/>
+<ellipse cx="15.84" cy="35.13" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(228 15.84 35.13)"/>
+<ellipse cx="19.41" cy="34.66" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(296 19.41 34.66)"/>
+<ellipse cx="16.46" cy="28.10" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(254 16.46 28.10)"/>
+<ellipse cx="19.89" cy="29.18" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(322 19.89 29.18)"/>
+<ellipse cx="19.98" cy="21.99" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(278 19.98 21.99)"/>
+<ellipse cx="22.64" cy="24.42" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(346 22.64 24.42)"/>
+<ellipse cx="24.53" cy="20.57" rx="2.90" ry="1.22" fill="#fde9e7" transform="rotate(325 24.53 20.57)"/>
+</g>
+<path transform="translate(32 32) scale(1.45)" fill="#fde9e7" d="M-4.6 -4.4H4.6V-1.6L3.6 -2.5H1.1V3.4H2.5V4.6H-2.5V3.4H-1.1V-2.5H-3.6L-4.6 -1.6Z"/>
+</svg>

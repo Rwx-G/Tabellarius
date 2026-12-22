@@ -1,0 +1,2280 @@
+//! Workspace policy: the crate layer allow-list (AD-2), the unsafe policy
+//! (AD-15), the clock gate and the commit scopes, checked against
+//! `layers.toml`, `cargo metadata`, the crate roots, `CONTRIBUTING.md` and
+//! the spine's AD-2 and commit scope tables; and the text hygiene of every
+//! file git tracks or would track (no em dash, emoji or carriage return),
+//! with the typos configuration that runs beside it.
+//!
+//! Every expectation comes from `layers.toml`, `cargo metadata`, git or
+//! `.gitattributes`; the fixtures under `tests/policy/` and the scratch
+//! trees the tests build only exercise the failure paths.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+
+mod common;
+#[path = "common/emoji_data.rs"]
+mod emoji_data;
+use common::{
+    SPINE, Scratch, assert_names, backticked, read, scratch_dir, spine_text, workspace_root,
+};
+
+const SPINE_AD2_HEADING: &str = "### AD-2:";
+const BINARY_PACKAGE: &str = "tabellarius";
+const CRATE_PACKAGE_PREFIX: &str = "tabellarius-";
+
+// ---------------------------------------------------------------------------
+// layers.toml
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Layers {
+    rules: Rules,
+    crates: BTreeMap<String, CrateRow>,
+    #[serde(default)]
+    forks: BTreeMap<String, ForkRow>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rules {
+    implicit: Vec<String>,
+    no_same_layer_edges: Vec<u8>,
+    pure_layers: Vec<u8>,
+    impure_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrateRow {
+    layer: u8,
+    #[serde(default)]
+    may_depend_on: Vec<String>,
+    #[serde(default)]
+    may_depend_on_every_crate: bool,
+    #[serde(default)]
+    unsafe_code: UnsafeLevel,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "a documented mark of layers.toml that no check reads yet"
+    )]
+    table_owner: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkRow {
+    layer: u8,
+    used_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UnsafeLevel {
+    #[default]
+    Forbid,
+    Deny,
+}
+
+impl UnsafeLevel {
+    fn attribute(self) -> &'static str {
+        match self {
+            Self::Forbid => "#![forbid(unsafe_code)]",
+            Self::Deny => "#![deny(unsafe_code)]",
+        }
+    }
+}
+
+impl Layers {
+    fn parse(text: &str) -> Self {
+        toml::from_str(text).unwrap_or_else(|error| panic!("layers.toml does not parse: {error}"))
+    }
+
+    fn layer_of(&self, row: &str) -> Option<u8> {
+        self.crates
+            .get(row)
+            .map(|crate_row| crate_row.layer)
+            .or_else(|| self.forks.get(row).map(|fork| fork.layer))
+    }
+
+    /// The row of a local package: `tabellarius` for the binary,
+    /// `<name>` for `tabellarius-<name>`, the package name for a fork.
+    fn row_of_package(&self, package: &str) -> String {
+        if self.forks.contains_key(package) || package == BINARY_PACKAGE {
+            return package.to_owned();
+        }
+        package
+            .strip_prefix(CRATE_PACKAGE_PREFIX)
+            .unwrap_or(package)
+            .to_owned()
+    }
+
+    /// Every edge the table allows, with `may_depend_on_every_crate`
+    /// expanded and fork `used_by` turned into edges.
+    fn listed_edges(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (name, row) in &self.crates {
+            let targets = graph.entry(name.clone()).or_default();
+            if row.may_depend_on_every_crate {
+                targets.extend(self.crates.keys().filter(|other| *other != name).cloned());
+            }
+            targets.extend(row.may_depend_on.iter().cloned());
+        }
+        for (fork, row) in &self.forks {
+            for user in &row.used_by {
+                graph.entry(user.clone()).or_default().insert(fork.clone());
+            }
+        }
+        graph
+    }
+}
+
+/// Every reason the edge `from -> to` breaks the table. Both ends must have
+/// a row; a missing row is reported by the caller.
+fn edge_problems(layers: &Layers, from: &str, to: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let (Some(from_layer), Some(to_layer)) = (layers.layer_of(from), layers.layer_of(to)) else {
+        return problems;
+    };
+    if let Some(fork) = layers.forks.get(to) {
+        if !fork.used_by.iter().any(|user| user == from) {
+            problems.push(format!(
+                "fork `{to}` is used by `{from}`, which its `used_by` in layers.toml does not list"
+            ));
+        }
+    } else if !layers.rules.implicit.iter().any(|implicit| implicit == to) {
+        let listed = layers.crates.get(from).is_some_and(|row| {
+            row.may_depend_on_every_crate || row.may_depend_on.iter().any(|edge| edge == to)
+        });
+        if !listed {
+            problems.push(format!(
+                "edge `{from} -> {to}` is not listed in the `{from}` row of layers.toml"
+            ));
+        }
+    }
+    if to_layer > from_layer {
+        problems.push(format!(
+            "edge `{from} -> {to}` points upward: L{from_layer} -> L{to_layer}"
+        ));
+    }
+    if to_layer == from_layer && layers.rules.no_same_layer_edges.contains(&from_layer) {
+        problems.push(format!(
+            "edge `{from} -> {to}` joins two L{from_layer} crates"
+        ));
+    }
+    problems
+}
+
+/// Every cycle found by a depth-first walk, written `a -> b -> a`.
+fn cycles(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        OnStack,
+        Done,
+    }
+
+    fn visit(
+        node: &str,
+        graph: &BTreeMap<String, BTreeSet<String>>,
+        marks: &mut BTreeMap<String, Mark>,
+        stack: &mut Vec<String>,
+        found: &mut Vec<String>,
+    ) {
+        marks.insert(node.to_owned(), Mark::OnStack);
+        stack.push(node.to_owned());
+        for next in graph.get(node).into_iter().flatten() {
+            match marks.get(next.as_str()) {
+                Some(Mark::OnStack) => {
+                    let start = stack.iter().position(|entry| entry == next).unwrap_or(0);
+                    let mut path = stack[start..].to_vec();
+                    path.push(next.clone());
+                    found.push(format!("dependency cycle: {}", path.join(" -> ")));
+                }
+                Some(Mark::Done) => {}
+                None => visit(next, graph, marks, stack, found),
+            }
+        }
+        stack.pop();
+        marks.insert(node.to_owned(), Mark::Done);
+    }
+
+    let mut marks = BTreeMap::new();
+    let mut found = Vec::new();
+    for node in graph.keys() {
+        if !marks.contains_key(node.as_str()) {
+            visit(node, graph, &mut marks, &mut Vec::new(), &mut found);
+        }
+    }
+    found
+}
+
+/// The table on its own: names resolve, listed edges keep the layer rules
+/// and form no cycle.
+fn check_layers(layers: &Layers) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in layers.forks.keys() {
+        if layers.crates.contains_key(name) {
+            problems.push(format!(
+                "`{name}` is both a crate row and a fork in layers.toml"
+            ));
+        }
+    }
+    for implicit in &layers.rules.implicit {
+        if !layers.crates.contains_key(implicit) {
+            problems.push(format!(
+                "implicit crate `{implicit}` has no row in layers.toml"
+            ));
+        }
+    }
+    for (name, row) in &layers.crates {
+        for edge in &row.may_depend_on {
+            if !layers.crates.contains_key(edge) {
+                problems.push(format!(
+                    "row `{name}` lists `{edge}`, which is not a crate row of layers.toml"
+                ));
+            }
+        }
+    }
+    for (fork, row) in &layers.forks {
+        for user in &row.used_by {
+            if !layers.crates.contains_key(user) {
+                problems.push(format!(
+                    "fork `{fork}` is used by `{user}`, which is not a crate row of layers.toml"
+                ));
+            }
+        }
+    }
+    let graph = layers.listed_edges();
+    for (from, targets) in &graph {
+        for to in targets {
+            problems.extend(edge_problems(layers, from, to));
+        }
+    }
+    problems.extend(cycles(&graph));
+    problems
+}
+
+// ---------------------------------------------------------------------------
+// cargo metadata
+
+#[derive(Debug, Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_members: Vec<String>,
+    workspace_root: PathBuf,
+    resolve: Resolve,
+}
+
+#[derive(Debug, Deserialize)]
+struct Package {
+    id: String,
+    name: String,
+    source: Option<String>,
+    manifest_path: PathBuf,
+    #[serde(default)]
+    targets: Vec<Target>,
+    /// The features the package declares.
+    #[serde(default)]
+    features: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Target {
+    src_path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct Resolve {
+    nodes: Vec<Node>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Node {
+    id: String,
+    deps: Vec<NodeDep>,
+    /// The features enabled on the package in this graph.
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeDep {
+    pkg: String,
+    dep_kinds: Vec<DepKind>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DepKind {
+    kind: Option<String>,
+}
+
+impl NodeDep {
+    fn is_normal(&self) -> bool {
+        self.dep_kinds.iter().any(|kind| kind.kind.is_none())
+    }
+}
+
+impl Metadata {
+    fn parse(text: &str) -> Self {
+        serde_json::from_str(text)
+            .unwrap_or_else(|error| panic!("metadata does not parse: {error}"))
+    }
+
+    fn package(&self, id: &str) -> &Package {
+        self.packages
+            .iter()
+            .find(|package| package.id == id)
+            .unwrap_or_else(|| panic!("resolve names `{id}`, which is not a package"))
+    }
+}
+
+/// The dependency graph against the table: every local package has a row
+/// and its conventional name and directory, every local edge is allowed,
+/// there is no cycle, and pure layers reach no impure package.
+///
+/// A package is local when it comes from a path, or when its name is a fork
+/// of layers.toml wherever it comes from, so a fork pulled from a registry
+/// or git still follows the fork rules.
+fn check_graph(layers: &Layers, metadata: &Metadata) -> Vec<String> {
+    let mut problems = Vec::new();
+    let local_packages: Vec<&Package> = metadata
+        .packages
+        .iter()
+        .filter(|package| package.source.is_none() || layers.forks.contains_key(&package.name))
+        .collect();
+    let local_rows: BTreeMap<&str, String> = local_packages
+        .iter()
+        .map(|package| (package.id.as_str(), layers.row_of_package(&package.name)))
+        .collect();
+
+    for package in &local_packages {
+        let row = &local_rows[package.id.as_str()];
+        if layers.layer_of(row).is_none() {
+            problems.push(format!(
+                "package `{}` has no row `{row}` in layers.toml",
+                package.name
+            ));
+            continue;
+        }
+        problems.extend(naming_problems(
+            layers,
+            &metadata.workspace_root,
+            package,
+            row,
+        ));
+    }
+
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for node in &metadata.resolve.nodes {
+        let Some(from) = local_rows.get(node.id.as_str()) else {
+            continue;
+        };
+        let targets = graph.entry(from.clone()).or_default();
+        for dep in &node.deps {
+            if let Some(to) = local_rows.get(dep.pkg.as_str()) {
+                targets.insert(to.clone());
+            }
+        }
+    }
+    for (from, targets) in &graph {
+        for to in targets {
+            problems.extend(edge_problems(layers, from, to));
+        }
+    }
+    problems.extend(cycles(&graph));
+    problems.extend(impurities(layers, metadata, &local_rows));
+    problems
+}
+
+/// A crate row is the package `tabellarius-<row>` (the binary:
+/// `tabellarius`) in `crates/<row>`; a fork is the package `<fork>` in
+/// `third_party/<fork>`.
+fn naming_problems(
+    layers: &Layers,
+    workspace_root: &Path,
+    package: &Package,
+    row: &str,
+) -> Vec<String> {
+    let (expected_name, expected_dir) = if layers.forks.contains_key(row) {
+        (row.to_owned(), workspace_root.join("third_party").join(row))
+    } else if row == BINARY_PACKAGE {
+        (row.to_owned(), workspace_root.join("crates").join(row))
+    } else {
+        (
+            format!("{CRATE_PACKAGE_PREFIX}{row}"),
+            workspace_root.join("crates").join(row),
+        )
+    };
+    let mut problems = Vec::new();
+    if package.name != expected_name {
+        problems.push(format!(
+            "package `{}` must be named `{expected_name}`",
+            package.name
+        ));
+    }
+    let manifest_dir = package.manifest_path.parent().unwrap_or(Path::new(""));
+    if manifest_dir != expected_dir {
+        problems.push(format!(
+            "package `{}` must live in {}, not {}",
+            package.name,
+            expected_dir.display(),
+            manifest_dir.display()
+        ));
+    }
+    problems
+}
+
+/// Each impure package a pure-layer crate reaches through normal
+/// dependencies, with the first path found.
+fn impurities(
+    layers: &Layers,
+    metadata: &Metadata,
+    local_rows: &BTreeMap<&str, String>,
+) -> Vec<String> {
+    let normal_deps: BTreeMap<&str, Vec<&str>> = metadata
+        .resolve
+        .nodes
+        .iter()
+        .map(|node| {
+            let deps = node
+                .deps
+                .iter()
+                .filter(|dep| dep.is_normal())
+                .map(|dep| dep.pkg.as_str())
+                .collect();
+            (node.id.as_str(), deps)
+        })
+        .collect();
+
+    let mut problems = Vec::new();
+    for (&start, row) in local_rows {
+        let Some(layer) = layers.layer_of(row) else {
+            continue;
+        };
+        if !layers.rules.pure_layers.contains(&layer) {
+            continue;
+        }
+        let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(current) = queue.pop_front() {
+            for &next in normal_deps.get(current).into_iter().flatten() {
+                if next == start || parent.contains_key(next) {
+                    continue;
+                }
+                parent.insert(next, current);
+                let name = &metadata.package(next).name;
+                if layers.rules.impure_packages.contains(name) {
+                    let mut path = vec![name.as_str()];
+                    let mut step = current;
+                    while step != start {
+                        path.push(metadata.package(step).name.as_str());
+                        step = parent[step];
+                    }
+                    path.push(metadata.package(start).name.as_str());
+                    path.reverse();
+                    problems.push(format!(
+                        "L{layer} crate `{row}` reaches `{name}`: {}",
+                        path.join(" -> ")
+                    ));
+                } else {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// The crate root must set the `unsafe_code` level of its row, and only
+/// that one.
+fn check_unsafe_root(layers: &Layers, row: &str, root: &str, text: &str) -> Option<String> {
+    let expected = layers
+        .crates
+        .get(row)
+        .map_or(UnsafeLevel::Forbid, |r| r.unsafe_code);
+    let has = |level: UnsafeLevel| {
+        text.lines().any(|line| {
+            let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            compact == level.attribute()
+        })
+    };
+    let other = match expected {
+        UnsafeLevel::Forbid => UnsafeLevel::Deny,
+        UnsafeLevel::Deny => UnsafeLevel::Forbid,
+    };
+    if has(other) {
+        return Some(format!(
+            "crate `{row}` sets `{}` in {root}; its row in layers.toml requires `{}`",
+            other.attribute(),
+            expected.attribute()
+        ));
+    }
+    if !has(expected) {
+        return Some(format!(
+            "crate `{row}` root {root} lacks `{}`",
+            expected.attribute()
+        ));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// The spine's AD-2 table
+
+#[derive(Debug, Default)]
+struct SpineRow {
+    layer: u8,
+    every_crate: bool,
+    depends_on: BTreeSet<String>,
+}
+
+/// The AD-2 table: the first table of the AD-2 section, which ends at the
+/// next heading. A row may name several crates; a `;` in its dependency
+/// cell pairs groups with crates in order, otherwise every crate of the row
+/// gets the whole cell.
+fn parse_spine_table(spine: &str) -> Result<BTreeMap<String, SpineRow>, String> {
+    let table: Vec<&str> = spine
+        .lines()
+        .skip_while(|line| !line.starts_with(SPINE_AD2_HEADING))
+        .skip(1)
+        .take_while(|line| !line.starts_with('#'))
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .skip(2)
+        .collect();
+    if table.is_empty() {
+        return Err(format!("no table in the `{SPINE_AD2_HEADING}` section"));
+    }
+    let mut rows = BTreeMap::new();
+    for line in table {
+        let cells: Vec<&str> = line
+            .trim()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        let [names, layer, depends_on] = cells[..] else {
+            return Err(format!("spine AD-2 row is not three cells: {line}"));
+        };
+        let names = backticked(names);
+        let layer: u8 = layer
+            .strip_prefix('L')
+            .and_then(|digits| digits.parse().ok())
+            .ok_or_else(|| format!("spine AD-2 row has no layer: {line}"))?;
+        let every_crate = depends_on == "every crate";
+        let groups: Vec<Vec<String>> = depends_on.split(';').map(backticked).collect();
+        if groups.len() > 1 && groups.len() != names.len() {
+            return Err(format!(
+                "spine AD-2 row pairs {} groups with {} crates: {line}",
+                groups.len(),
+                names.len()
+            ));
+        }
+        for (index, name) in names.into_iter().enumerate() {
+            let group = if groups.len() > 1 {
+                &groups[index]
+            } else {
+                &groups[0]
+            };
+            let row = SpineRow {
+                layer,
+                every_crate,
+                depends_on: group.iter().cloned().collect(),
+            };
+            if rows.insert(name.clone(), row).is_some() {
+                return Err(format!("spine AD-2 table names `{name}` twice"));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// `layers.toml` and the spine table say the same thing: rows, layers,
+/// edges and fork users. The implicit crates are no spine row.
+fn check_spine(layers: &Layers, spine: &str) -> Vec<String> {
+    let spine_rows = match parse_spine_table(spine) {
+        Ok(rows) => rows,
+        Err(problem) => return vec![problem],
+    };
+    let is_implicit = |name: &str| {
+        layers
+            .rules
+            .implicit
+            .iter()
+            .any(|implicit| implicit == name)
+    };
+    let mut problems = Vec::new();
+
+    for name in layers.crates.keys().filter(|name| !is_implicit(name)) {
+        if !spine_rows.contains_key(name) {
+            problems.push(format!(
+                "layers.toml row `{name}` is not in the spine AD-2 table"
+            ));
+        }
+    }
+    for fork in layers.forks.keys() {
+        if !spine_rows.values().any(|row| row.depends_on.contains(fork)) {
+            problems.push(format!(
+                "fork `{fork}` of layers.toml is not named in the spine AD-2 table"
+            ));
+        }
+    }
+    for (name, spine_row) in &spine_rows {
+        let Some(row) = layers.crates.get(name) else {
+            problems.push(format!("spine AD-2 row `{name}` has no row in layers.toml"));
+            continue;
+        };
+        if row.layer != spine_row.layer {
+            problems.push(format!(
+                "`{name}` is L{} in layers.toml and L{} in the spine",
+                row.layer, spine_row.layer
+            ));
+        }
+        if row.may_depend_on_every_crate != spine_row.every_crate {
+            problems.push(format!(
+                "`{name}` may depend on every crate in one of layers.toml and the spine only"
+            ));
+        }
+
+        let mut spine_crates = BTreeSet::new();
+        let mut spine_forks = BTreeSet::new();
+        for edge in spine_row
+            .depends_on
+            .iter()
+            .filter(|edge| !is_implicit(edge))
+        {
+            if layers.crates.contains_key(edge) {
+                spine_crates.insert(edge.clone());
+            } else if layers.forks.contains_key(edge) {
+                spine_forks.insert(edge.clone());
+            } else {
+                problems.push(format!(
+                    "spine row `{name}` lists `{edge}`, which is neither a crate nor a fork of layers.toml"
+                ));
+            }
+        }
+        let toml_crates: BTreeSet<String> = row.may_depend_on.iter().cloned().collect();
+        let toml_forks: BTreeSet<String> = layers
+            .forks
+            .iter()
+            .filter(|(_, fork)| fork.used_by.contains(name))
+            .map(|(fork, _)| fork.clone())
+            .collect();
+        for (side, only) in [
+            ("the spine", spine_crates.difference(&toml_crates)),
+            ("layers.toml", toml_crates.difference(&spine_crates)),
+            ("the spine", spine_forks.difference(&toml_forks)),
+            ("layers.toml", toml_forks.difference(&spine_forks)),
+        ] {
+            for edge in only {
+                problems.push(format!("edge `{name} -> {edge}` is only in {side}"));
+            }
+        }
+    }
+    problems
+}
+
+// ---------------------------------------------------------------------------
+// clippy.toml
+
+#[derive(Debug, Deserialize)]
+struct ClippyConf {
+    #[serde(rename = "disallowed-methods")]
+    disallowed_methods: Vec<DisallowedMethod>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DisallowedMethod {
+    path: String,
+    #[serde(rename = "allow-invalid", default)]
+    allow_invalid: bool,
+}
+
+impl DisallowedMethod {
+    /// The first path segment, spelled as a package name with `-`.
+    fn package(&self) -> String {
+        self.path
+            .split("::")
+            .next()
+            .unwrap_or_default()
+            .replace('_', "-")
+    }
+
+    /// The second path segment: the module, for a path into a crate.
+    fn module(&self) -> Option<&str> {
+        self.path.split("::").nth(1)
+    }
+
+    /// Whether clippy can resolve the path in `metadata`'s graph: its crate
+    /// is there and, when the crate gates the path's module behind a
+    /// feature of the same name (`tokio::time` behind `time`), that feature
+    /// is enabled.
+    fn resolvable_in(&self, metadata: &Metadata) -> bool {
+        let package = self.package();
+        metadata
+            .packages
+            .iter()
+            .filter(|p| p.name.replace('_', "-") == package)
+            .any(|p| match self.module() {
+                Some(module) if p.features.contains_key(module) => metadata
+                    .resolve
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == p.id && node.features.iter().any(|f| f == module)),
+                _ => true,
+            })
+    }
+}
+
+/// `allow-invalid` is for a path clippy cannot resolve yet, because its
+/// crate, or the feature gating its module, is not in the graph; once it
+/// is, the flag would hide a mistyped, inert path.
+fn check_allow_invalid(conf: &ClippyConf, metadata: &Metadata) -> Vec<String> {
+    conf.disallowed_methods
+        .iter()
+        .filter(|entry| entry.allow_invalid)
+        .filter(|entry| entry.resolvable_in(metadata))
+        .map(|entry| {
+            format!(
+                "clippy.toml entry `{}` keeps `allow-invalid` although `{}` is in the dependency graph with its module",
+                entry.path,
+                entry.package()
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+
+fn real_clippy_conf() -> ClippyConf {
+    toml::from_str(&read(&workspace_root().join("clippy.toml")))
+        .unwrap_or_else(|error| panic!("clippy.toml does not parse: {error}"))
+}
+
+fn real_layers() -> Layers {
+    Layers::parse(&read(&workspace_root().join("layers.toml")))
+}
+
+fn fixture(name: &str) -> String {
+    read(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/policy")
+            .join(name),
+    )
+}
+
+fn fixture_metadata(name: &str) -> Metadata {
+    Metadata::parse(&fixture(name))
+}
+
+fn real_metadata() -> Metadata {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Metadata::parse(&String::from_utf8(output.stdout).expect("cargo metadata prints UTF-8"))
+}
+
+// ---------------------------------------------------------------------------
+// The real workspace
+
+#[test]
+fn layers_toml_is_consistent() {
+    let problems = check_layers(&real_layers());
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn workspace_graph_follows_layers_toml() {
+    let problems = check_graph(&real_layers(), &real_metadata());
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn every_workspace_crate_root_sets_its_unsafe_level() {
+    let layers = real_layers();
+    let metadata = real_metadata();
+    let mut checked = 0;
+    let mut problems = Vec::new();
+    for member in &metadata.workspace_members {
+        let package = metadata.package(member);
+        let row = layers.row_of_package(&package.name);
+        for target in &package.targets {
+            let root = target.src_path.display().to_string();
+            problems.extend(check_unsafe_root(
+                &layers,
+                &row,
+                &root,
+                &read(&target.src_path),
+            ));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no crate root found in the workspace");
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn layers_toml_matches_the_spine_ad2_table() {
+    let spine = read(&workspace_root().join(SPINE));
+    let problems = check_spine(&real_layers(), &spine);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+// ---------------------------------------------------------------------------
+// Drift between layers.toml and the spine turns the check red
+
+#[test]
+fn an_edge_added_only_to_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let crate_names: Vec<String> = layers.crates.keys().cloned().collect();
+    let (from, to) = crate_names
+        .iter()
+        .find_map(|from| {
+            let row = &layers.crates[from];
+            if row.may_depend_on_every_crate {
+                return None;
+            }
+            crate_names
+                .iter()
+                .find(|to| {
+                    *to != from
+                        && !row.may_depend_on.contains(*to)
+                        && !layers.rules.implicit.contains(*to)
+                })
+                .map(|to| (from.clone(), to.clone()))
+        })
+        .expect("some row does not list every crate");
+    layers
+        .crates
+        .get_mut(&from)
+        .unwrap()
+        .may_depend_on
+        .push(to.clone());
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        &format!("edge `{from} -> {to}` is only in layers.toml"),
+    );
+}
+
+#[test]
+fn an_edge_missing_from_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let (from, row) = layers
+        .crates
+        .iter_mut()
+        .find(|(_, row)| !row.may_depend_on.is_empty())
+        .expect("some row lists an edge");
+    let from = from.clone();
+    let to = row.may_depend_on.remove(0);
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        &format!("edge `{from} -> {to}` is only in the spine"),
+    );
+}
+
+#[test]
+fn a_fork_user_missing_from_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let (fork, row) = layers
+        .forks
+        .iter_mut()
+        .find(|(_, row)| !row.used_by.is_empty())
+        .expect("some fork has a user");
+    let fork = fork.clone();
+    let user = row.used_by.remove(0);
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        &format!("edge `{user} -> {fork}` is only in the spine"),
+    );
+}
+
+/// The first row of layers.toml that is a spine row, not an implicit one.
+fn first_spine_row(layers: &Layers) -> String {
+    layers
+        .crates
+        .keys()
+        .find(|name| !layers.rules.implicit.contains(*name))
+        .expect("layers.toml has a row beyond the implicit ones")
+        .clone()
+}
+
+#[test]
+fn a_layer_changed_only_in_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let name = first_spine_row(&layers);
+    let row = layers.crates.get_mut(&name).unwrap();
+    let spine_layer = row.layer;
+    row.layer = spine_layer.wrapping_add(1);
+    let toml_layer = row.layer;
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        &format!("`{name}` is L{toml_layer} in layers.toml and L{spine_layer} in the spine"),
+    );
+}
+
+#[test]
+fn every_crate_toggled_only_in_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let name = first_spine_row(&layers);
+    let row = layers.crates.get_mut(&name).unwrap();
+    row.may_depend_on_every_crate = !row.may_depend_on_every_crate;
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        &format!("`{name}` may depend on every crate in one of layers.toml and the spine only"),
+    );
+}
+
+#[test]
+fn a_row_added_only_to_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let template = layers.crates[&first_spine_row(&layers)].clone();
+    layers.crates.insert("ghost".to_owned(), template);
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        "layers.toml row `ghost` is not in the spine AD-2 table",
+    );
+}
+
+#[test]
+fn a_row_removed_only_from_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let name = first_spine_row(&layers);
+    layers.crates.remove(&name);
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        &format!("spine AD-2 row `{name}` has no row in layers.toml"),
+    );
+}
+
+#[test]
+fn a_fork_user_added_only_to_layers_toml_fails_against_the_spine() {
+    let mut layers = real_layers();
+    let crate_names: Vec<String> = layers.crates.keys().cloned().collect();
+    let implicit = layers.rules.implicit.clone();
+    let (fork, row) = layers
+        .forks
+        .iter_mut()
+        .next()
+        .expect("layers.toml has a fork");
+    let fork = fork.clone();
+    let user = crate_names
+        .into_iter()
+        .find(|name| !row.used_by.contains(name) && !implicit.contains(name))
+        .expect("some crate does not use the fork");
+    row.used_by.push(user.clone());
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        &format!("edge `{user} -> {fork}` is only in layers.toml"),
+    );
+}
+
+#[test]
+fn a_fork_the_spine_never_names_fails() {
+    let mut layers = real_layers();
+    layers.forks.insert(
+        "unnamed-tab".to_owned(),
+        ForkRow {
+            layer: 1,
+            used_by: Vec::new(),
+        },
+    );
+
+    let problems = check_spine(&layers, &spine_text());
+    assert_names(
+        &problems,
+        "fork `unnamed-tab` of layers.toml is not named in the spine AD-2 table",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// layers.toml on its own
+
+#[test]
+fn an_implicit_crate_without_a_row_fails() {
+    let mut layers = real_layers();
+    layers.rules.implicit.push("ghost".to_owned());
+    assert_names(
+        &check_layers(&layers),
+        "implicit crate `ghost` has no row in layers.toml",
+    );
+}
+
+#[test]
+fn a_name_that_is_both_crate_and_fork_fails() {
+    let mut layers = real_layers();
+    let name = first_spine_row(&layers);
+    layers.forks.insert(
+        name.clone(),
+        ForkRow {
+            layer: 1,
+            used_by: Vec::new(),
+        },
+    );
+    assert_names(
+        &check_layers(&layers),
+        &format!("`{name}` is both a crate row and a fork in layers.toml"),
+    );
+}
+
+#[test]
+fn a_fork_used_by_a_name_without_a_crate_row_fails() {
+    let mut layers = real_layers();
+    let (fork, row) = layers
+        .forks
+        .iter_mut()
+        .next()
+        .expect("layers.toml has a fork");
+    let fork = fork.clone();
+    row.used_by.push("ghost".to_owned());
+    assert_names(
+        &check_layers(&layers),
+        &format!("fork `{fork}` is used by `ghost`, which is not a crate row of layers.toml"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Spine parsing
+
+fn spine_snippet(rows: &str) -> String {
+    format!(
+        "{SPINE_AD2_HEADING} t\n\n| Crate | Layer | May depend on |\n| --- | --- | --- |\n{rows}"
+    )
+}
+
+#[track_caller]
+fn assert_parse_error(spine: &str, expected: &str) {
+    match parse_spine_table(spine) {
+        Ok(rows) => panic!("parsed {rows:?}, expected an error naming `{expected}`"),
+        Err(problem) => assert!(problem.contains(expected), "{problem}"),
+    }
+}
+
+#[test]
+fn a_spine_row_without_three_cells_fails() {
+    assert_parse_error(
+        &spine_snippet("| `a` | L2 |\n"),
+        "spine AD-2 row is not three cells",
+    );
+}
+
+#[test]
+fn a_crate_named_twice_in_the_spine_fails() {
+    assert_parse_error(
+        &spine_snippet("| `a` | L2 | `b` |\n| `a` | L2 | `c` |\n"),
+        "spine AD-2 table names `a` twice",
+    );
+}
+
+#[test]
+fn a_spine_row_pairing_groups_and_crates_unevenly_fails() {
+    assert_parse_error(
+        &spine_snippet("| `a`, `b` | L1 | `x`; `y`; `z` |\n"),
+        "spine AD-2 row pairs 3 groups with 2 crates",
+    );
+}
+
+#[test]
+fn the_spine_table_is_read_only_inside_the_ad2_section() {
+    let spine = format!(
+        "{SPINE_AD2_HEADING} t\n\nNo table here.\n\n### AD-3: next\n\n| Crate | Layer | May depend on |\n| --- | --- | --- |\n| `a` | L2 | `b` |\n"
+    );
+    assert_parse_error(&spine, "no table in the");
+}
+
+// ---------------------------------------------------------------------------
+// Matrix fixtures
+
+#[test]
+fn an_unlisted_edge_fails() {
+    let problems = check_graph(&real_layers(), &fixture_metadata("unlisted-edge.json"));
+    assert_names(
+        &problems,
+        "edge `imap -> smtp` is not listed in the `imap` row",
+    );
+}
+
+#[test]
+fn an_upward_edge_fails() {
+    let problems = check_graph(&real_layers(), &fixture_metadata("upward-edge.json"));
+    assert_names(&problems, "edge `types -> store` points upward: L0 -> L2");
+}
+
+#[test]
+fn edges_the_spine_rejected_fail() {
+    let problems = check_graph(
+        &real_layers(),
+        &fixture_metadata("rejected-spine-edges.json"),
+    );
+    for edge in ["content -> sandbox", "imap -> queue", "admin -> fetch"] {
+        assert_names(&problems, &format!("edge `{edge}` is not listed"));
+    }
+}
+
+#[test]
+fn an_l3_to_l3_edge_fails_even_when_listed() {
+    let mut layers = real_layers();
+    layers
+        .crates
+        .get_mut("jmap")
+        .unwrap()
+        .may_depend_on
+        .push("smtp".to_owned());
+
+    let problems = check_graph(&layers, &fixture_metadata("l3-to-l3.json"));
+    assert_names(&problems, "edge `jmap -> smtp` joins two L3 crates");
+    assert!(
+        !problems
+            .iter()
+            .any(|problem| problem.contains("not listed")),
+        "the edge is listed: {problems:#?}"
+    );
+    assert_names(
+        &check_layers(&layers),
+        "edge `jmap -> smtp` joins two L3 crates",
+    );
+}
+
+#[test]
+fn a_cycle_fails() {
+    let layers = Layers::parse(&fixture("cycle-layers.toml"));
+    let problems = check_graph(&layers, &fixture_metadata("cycle.json"));
+    assert_names(&problems, "dependency cycle: a -> b -> a");
+}
+
+#[test]
+fn a_crate_without_a_row_fails() {
+    let problems = check_graph(&real_layers(), &fixture_metadata("missing-row.json"));
+    assert_names(
+        &problems,
+        "package `tabellarius-ghost` has no row `ghost` in layers.toml",
+    );
+}
+
+#[test]
+fn a_fork_used_by_an_unlisted_row_fails() {
+    let problems = check_graph(&real_layers(), &fixture_metadata("fork-misuse.json"));
+    assert_names(&problems, "fork `smtp-proto-tab` is used by `imap`");
+}
+
+#[test]
+fn a_fork_pulled_from_a_registry_still_follows_the_fork_rules() {
+    let problems = check_graph(&real_layers(), &fixture_metadata("registry-fork.json"));
+    assert_names(&problems, "fork `smtp-proto-tab` is used by `imap`");
+    assert_names(
+        &problems,
+        "package `smtp-proto-tab` must live in /ws/third_party/smtp-proto-tab",
+    );
+}
+
+#[test]
+fn a_crate_off_the_naming_convention_fails() {
+    let problems = check_graph(&real_layers(), &fixture_metadata("naming.json"));
+    assert_names(
+        &problems,
+        "package `store` must be named `tabellarius-store`",
+    );
+    assert_names(
+        &problems,
+        "package `tabellarius-imap` must live in /ws/crates/imap, not /ws/crates/foo",
+    );
+}
+
+#[test]
+fn a_pure_crate_reaching_an_impure_package_fails() {
+    let problems = check_graph(&real_layers(), &fixture_metadata("impurity.json"));
+    assert_names(
+        &problems,
+        "L1 crate `mime` reaches `tokio`: tabellarius-mime -> codec-helper -> tokio",
+    );
+    assert!(
+        !problems.iter().any(|problem| problem.contains("`rand`")),
+        "a dev-dependency does not make a crate impure: {problems:#?}"
+    );
+}
+
+#[test]
+fn a_crate_root_without_forbid_fails() {
+    let problem = check_unsafe_root(&real_layers(), "imap", "lib.rs", "//! IMAP.\n");
+    assert!(
+        problem
+            .is_some_and(|p| p.contains("`imap`") && p.contains("lacks `#![forbid(unsafe_code)]`"))
+    );
+}
+
+#[test]
+fn only_the_row_marked_deny_may_deny_unsafe_code() {
+    let layers = real_layers();
+    let deny_rows: Vec<&String> = layers
+        .crates
+        .iter()
+        .filter(|(_, row)| row.unsafe_code == UnsafeLevel::Deny)
+        .map(|(name, _)| name)
+        .collect();
+    assert!(!deny_rows.is_empty(), "layers.toml marks no row `deny`");
+    let deny = "#![deny(unsafe_code)]\n";
+    let forbid = "#![forbid(unsafe_code)]\n";
+
+    let problem = check_unsafe_root(&layers, "imap", "lib.rs", deny);
+    assert!(
+        problem.is_some_and(|p| p.contains("`imap`") && p.contains("sets `#![deny(unsafe_code)]`"))
+    );
+    assert_eq!(check_unsafe_root(&layers, "imap", "lib.rs", forbid), None);
+    for row in deny_rows {
+        assert_eq!(check_unsafe_root(&layers, row, "lib.rs", deny), None);
+        assert!(check_unsafe_root(&layers, row, "lib.rs", forbid).is_some());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clock gate
+
+#[test]
+fn no_landed_crate_keeps_allow_invalid() {
+    let problems = check_allow_invalid(&real_clippy_conf(), &real_metadata());
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn allow_invalid_on_a_landed_crate_fails() {
+    let conf = real_clippy_conf();
+    let metadata = fixture_metadata("impurity.json");
+    let landed: Vec<&DisallowedMethod> = conf
+        .disallowed_methods
+        .iter()
+        .filter(|entry| {
+            entry.allow_invalid
+                && metadata
+                    .packages
+                    .iter()
+                    .any(|p| p.name.replace('_', "-") == entry.package())
+        })
+        .collect();
+    assert!(
+        !landed.is_empty(),
+        "impurity.json holds no package of an allow-invalid entry"
+    );
+
+    let problems = check_allow_invalid(&conf, &metadata);
+    for entry in landed {
+        assert_names(
+            &problems,
+            &format!("clippy.toml entry `{}` keeps `allow-invalid`", entry.path),
+        );
+    }
+}
+
+/// A crate that gates a module behind a feature of the module's name keeps
+/// the flag on paths into that module until the feature is enabled.
+#[test]
+fn allow_invalid_follows_the_feature_gating_a_module() {
+    let conf: ClippyConf = toml::from_str(
+        r#"disallowed-methods = [
+            { path = "gated::time::now", allow-invalid = true },
+            { path = "gated::open::call", allow-invalid = true },
+        ]"#,
+    )
+    .expect("clippy configuration parses");
+    let metadata = |enabled: &str| {
+        Metadata::parse(&format!(
+            r#"{{
+                "workspace_root": "/ws",
+                "workspace_members": [],
+                "packages": [{{
+                    "id": "gated", "name": "gated", "source": null,
+                    "manifest_path": "/registry/gated/Cargo.toml",
+                    "features": {{ "time": [], "sync": [] }}
+                }}],
+                "resolve": {{ "nodes": [{{ "id": "gated", "deps": [], "features": [{enabled}] }}] }}
+            }}"#
+        ))
+    };
+
+    let problems = check_allow_invalid(&conf, &metadata(r#""sync""#));
+    assert!(
+        !problems.iter().any(|p| p.contains("`gated::time::now`")),
+        "{problems:#?}"
+    );
+    assert_names(
+        &problems,
+        "clippy.toml entry `gated::open::call` keeps `allow-invalid`",
+    );
+
+    let problems = check_allow_invalid(&conf, &metadata(r#""sync", "time""#));
+    assert_names(
+        &problems,
+        "clippy.toml entry `gated::time::now` keeps `allow-invalid`",
+    );
+}
+
+/// The fixture calls every path clippy can resolve today, which is every
+/// entry without `allow-invalid`, once per `pub fn`: deleting, breaking or
+/// leaving an entry uncalled turns this red.
+#[test]
+fn clippy_refuses_every_resolvable_banned_method() {
+    let resolvable: Vec<String> = real_clippy_conf()
+        .disallowed_methods
+        .into_iter()
+        .filter(|entry| !entry.allow_invalid)
+        .map(|entry| entry.path)
+        .collect();
+    assert!(
+        !resolvable.is_empty(),
+        "clippy.toml bans nothing resolvable"
+    );
+
+    let root = workspace_root();
+    let output = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .env("CLIPPY_CONF_DIR", &root)
+        .args(["clippy", "--locked", "--manifest-path"])
+        .arg(root.join("tests/fixtures/clock-gate/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(Path::new(env!("CARGO_TARGET_TMPDIR")).join("clock-gate"))
+        .args(["--", "-D", "warnings"])
+        .output()
+        .expect("cargo clippy runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clippy accepted the fixture:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("clippy::disallowed-methods"),
+        "clippy failed for another reason:\n{stderr}"
+    );
+    for path in &resolvable {
+        assert!(
+            stderr.contains(&format!("use of a disallowed method `{path}`")),
+            "clippy did not refuse `{path}`:\n{stderr}"
+        );
+    }
+
+    // The fixture is the second side: each `pub fn` makes one banned call,
+    // so an entry deleted from clippy.toml leaves a call without a
+    // diagnostic.
+    let fixture_calls = read(&root.join("tests/fixtures/clock-gate/src/lib.rs"))
+        .lines()
+        .filter(|line| line.trim_start().starts_with("pub fn "))
+        .count();
+    let diagnostics = stderr.matches("use of a disallowed method `").count();
+    assert_eq!(
+        diagnostics, fixture_calls,
+        "every banned call of the fixture must draw a diagnostic:\n{stderr}"
+    );
+    assert_eq!(
+        diagnostics,
+        resolvable.len(),
+        "every resolvable clippy.toml entry must draw exactly one diagnostic:\n{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Commit scopes: the crate-to-scope table of CONTRIBUTING.md
+
+const CONTRIBUTING: &str = "CONTRIBUTING.md";
+const SCOPE_TABLE_HEADER: &str = "| Commit scope | Crates |";
+const SCOPE_LIST_MARKER: &str = "**Scopes:**";
+const ONE_CRATE_EACH: &str = "one crate each";
+
+/// The first table of `text` under the scope table header: each scope with
+/// what it covers. A row may name several scopes; a `;` in its second cell
+/// pairs groups with scopes in order, and `one crate each` gives each scope
+/// the crate of its own name.
+fn parse_scope_table(text: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let rows = scope_table_lines(text);
+    if rows.is_empty() {
+        return Err(format!("no `{SCOPE_TABLE_HEADER}` table"));
+    }
+    let mut table = BTreeMap::new();
+    for line in rows {
+        let cells: Vec<&str> = line
+            .trim()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        let [scopes, covered] = cells[..] else {
+            return Err(format!("scope table row is not two cells: {line}"));
+        };
+        let scopes = backticked(scopes);
+        let groups: Vec<BTreeSet<String>> = if covered == ONE_CRATE_EACH {
+            scopes
+                .iter()
+                .map(|scope| BTreeSet::from([scope.clone()]))
+                .collect()
+        } else {
+            covered
+                .split(';')
+                .map(|group| backticked(group).into_iter().collect())
+                .collect()
+        };
+        if groups.len() != scopes.len() {
+            return Err(format!(
+                "scope table row pairs {} groups with {} scopes: {line}",
+                groups.len(),
+                scopes.len()
+            ));
+        }
+        for (scope, group) in scopes.into_iter().zip(groups) {
+            if table.insert(scope.clone(), group).is_some() {
+                return Err(format!("scope table names `{scope}` twice"));
+            }
+        }
+    }
+    Ok(table)
+}
+
+/// The body rows of the first table under the scope table header.
+fn scope_table_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| !line.starts_with(SCOPE_TABLE_HEADER))
+        .take_while(|line| line.starts_with('|'))
+        .skip(2)
+        .collect()
+}
+
+/// Each scope table row as text, scope cell to covered cell, whitespace
+/// collapsed: the words outside backticks (`workflows`, `lockfiles`) count
+/// too.
+fn raw_scope_rows(text: &str) -> BTreeMap<String, String> {
+    scope_table_lines(text)
+        .into_iter()
+        .filter_map(|line| {
+            let cells: Vec<String> = line
+                .trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|cell| cell.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect();
+            match &cells[..] {
+                [scopes, covered] => Some((scopes.clone(), covered.clone())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A covered entry is a crate when it is a bare name: paths (`dist/`,
+/// `frontend/ui`) and files (`layers.toml`) are not.
+fn is_crate_name(entry: &str) -> bool {
+    !entry.contains('/') && !entry.contains('.')
+}
+
+/// The scope table of CONTRIBUTING.md equals the spine's, names only crates
+/// of layers.toml, gives every crate of layers.toml exactly one scope, and
+/// uses only scopes of the CONTRIBUTING.md scope list.
+fn check_scopes(layers: &Layers, spine: &str, contributing: &str) -> Vec<String> {
+    let parsed = |side: &str, text: &str| {
+        parse_scope_table(text).map_err(|problem| format!("{side}: {problem}"))
+    };
+    let (spine_table, table) = match (
+        parsed("the spine", spine),
+        parsed(CONTRIBUTING, contributing),
+    ) {
+        (Ok(spine_table), Ok(table)) => (spine_table, table),
+        (spine_result, table_result) => {
+            return [spine_result.err(), table_result.err()]
+                .into_iter()
+                .flatten()
+                .collect();
+        }
+    };
+    let mut problems = Vec::new();
+
+    let spine_rows = raw_scope_rows(spine);
+    for (scopes, covered) in raw_scope_rows(contributing) {
+        if let Some(spine_covered) = spine_rows.get(&scopes)
+            && *spine_covered != covered
+        {
+            problems.push(format!(
+                "scope row `{scopes}` reads `{spine_covered}` in the spine and `{covered}` in {CONTRIBUTING}"
+            ));
+        }
+    }
+
+    let empty = BTreeSet::new();
+    let scopes: BTreeSet<&String> = spine_table.keys().chain(table.keys()).collect();
+    for scope in scopes {
+        for (side, missing_from) in [("the spine", &table), (CONTRIBUTING, &spine_table)] {
+            if !missing_from.contains_key(scope) {
+                problems.push(format!("scope `{scope}` is only in {side}"));
+            }
+        }
+        let in_spine = spine_table.get(scope).unwrap_or(&empty);
+        let in_table = table.get(scope).unwrap_or(&empty);
+        for (side, only) in [
+            ("the spine", in_spine.difference(in_table)),
+            (CONTRIBUTING, in_table.difference(in_spine)),
+        ] {
+            for entry in only {
+                problems.push(format!("scope `{scope}` covers `{entry}` only in {side}"));
+            }
+        }
+    }
+
+    let mut scopes_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (scope, covered) in &table {
+        for entry in covered.iter().filter(|entry| is_crate_name(entry)) {
+            if !layers.crates.contains_key(entry) {
+                problems.push(format!(
+                    "scope `{scope}` covers `{entry}`, which is not a crate of layers.toml"
+                ));
+            }
+            scopes_of.entry(entry).or_default().push(scope);
+        }
+    }
+    for name in layers.crates.keys() {
+        match scopes_of.get(name.as_str()).map(Vec::as_slice) {
+            None | Some([]) => problems.push(format!(
+                "crate `{name}` of layers.toml has no commit scope in {CONTRIBUTING}"
+            )),
+            Some([_]) => {}
+            Some(several) => problems.push(format!(
+                "crate `{name}` has several commit scopes: {}",
+                several.join(", ")
+            )),
+        }
+    }
+
+    let listed = contributing
+        .lines()
+        .find(|line| line.starts_with(SCOPE_LIST_MARKER))
+        .map(backticked)
+        .unwrap_or_default();
+    for scope in table.keys() {
+        if !listed.contains(scope) {
+            problems.push(format!(
+                "scope `{scope}` of the table is missing from the {CONTRIBUTING} scope list"
+            ));
+        }
+    }
+    problems
+}
+
+fn contributing_text() -> String {
+    read(&workspace_root().join(CONTRIBUTING))
+}
+
+/// `text` with the backticked `from` replaced by `to` in the covered cells
+/// of the scope table only, never in its scope cells.
+fn with_scope_entry_replaced(text: &str, from: &str, to: &str) -> String {
+    let mut in_table = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        in_table = line.starts_with(SCOPE_TABLE_HEADER) || (in_table && line.starts_with('|'));
+        let second_bar = line.char_indices().filter(|(_, c)| *c == '|').nth(1);
+        if let (true, Some((at, _))) = (in_table, second_bar) {
+            let (scopes, covered) = line.split_at(at);
+            out.push_str(scopes);
+            out.push_str(&covered.replace(&format!("`{from}`"), &format!("`{to}`")));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The first crate the CONTRIBUTING.md table covers, with its scope.
+fn first_scoped_crate() -> (String, String) {
+    parse_scope_table(&contributing_text())
+        .expect("the CONTRIBUTING.md scope table parses")
+        .into_iter()
+        .find_map(|(scope, covered)| {
+            covered
+                .into_iter()
+                .find(|entry| is_crate_name(entry))
+                .map(|entry| (scope, entry))
+        })
+        .expect("the scope table covers a crate")
+}
+
+#[test]
+fn contributing_scope_table_matches_the_spine_and_layers_toml() {
+    let problems = check_scopes(&real_layers(), &spine_text(), &contributing_text());
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn a_scope_table_edited_only_in_contributing_fails() {
+    let (scope, name) = first_scoped_crate();
+    let contributing = with_scope_entry_replaced(&contributing_text(), &name, "ghost");
+
+    let problems = check_scopes(&real_layers(), &spine_text(), &contributing);
+    assert_names(
+        &problems,
+        &format!("scope `{scope}` covers `{name}` only in the spine"),
+    );
+    assert_names(
+        &problems,
+        &format!("scope `{scope}` covers `ghost` only in CONTRIBUTING.md"),
+    );
+    assert_names(
+        &problems,
+        &format!("crate `{name}` of layers.toml has no commit scope"),
+    );
+    assert_names(
+        &problems,
+        &format!("scope `{scope}` covers `ghost`, which is not a crate of layers.toml"),
+    );
+}
+
+#[test]
+fn a_scope_table_edited_only_in_the_spine_fails() {
+    let (scope, name) = first_scoped_crate();
+    let spine = with_scope_entry_replaced(&spine_text(), &name, "ghost");
+
+    let problems = check_scopes(&real_layers(), &spine, &contributing_text());
+    assert_names(
+        &problems,
+        &format!("scope `{scope}` covers `{name}` only in CONTRIBUTING.md"),
+    );
+}
+
+#[test]
+fn a_crate_without_a_commit_scope_fails() {
+    let mut layers = real_layers();
+    let template = layers.crates[&first_spine_row(&layers)].clone();
+    layers.crates.insert("ghost".to_owned(), template);
+
+    let problems = check_scopes(&layers, &spine_text(), &contributing_text());
+    assert_names(
+        &problems,
+        "crate `ghost` of layers.toml has no commit scope in CONTRIBUTING.md",
+    );
+}
+
+#[test]
+fn a_crate_under_two_scopes_fails() {
+    let (scope, name) = first_scoped_crate();
+    let table = parse_scope_table(&contributing_text()).expect("the table parses");
+    let (other_scope, other_crate) = table
+        .iter()
+        .filter(|(other, _)| **other != scope)
+        .find_map(|(other, covered)| {
+            covered
+                .iter()
+                .find(|entry| is_crate_name(entry) && **entry != name)
+                .map(|entry| (other.clone(), entry.clone()))
+        })
+        .expect("a second scope covers a crate");
+    let both = |text: &str| with_scope_entry_replaced(text, &other_crate, &name);
+
+    let problems = check_scopes(
+        &real_layers(),
+        &both(&spine_text()),
+        &both(&contributing_text()),
+    );
+    let mut expected = [scope, other_scope];
+    expected.sort();
+    assert_names(
+        &problems,
+        &format!(
+            "crate `{name}` has several commit scopes: {}",
+            expected.join(", ")
+        ),
+    );
+}
+
+#[test]
+fn a_table_scope_missing_from_the_scope_list_fails() {
+    let (scope, _) = first_scoped_crate();
+    let contributing: String = contributing_text()
+        .lines()
+        .map(|line| {
+            if line.starts_with(SCOPE_LIST_MARKER) {
+                line.replace(&format!("`{scope}`"), "`elsewhere`")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let problems = check_scopes(&real_layers(), &spine_text(), &contributing);
+    assert_names(
+        &problems,
+        &format!("scope `{scope}` of the table is missing from the CONTRIBUTING.md scope list"),
+    );
+}
+
+#[test]
+fn unbackticked_words_edited_only_in_contributing_fail() {
+    let contributing = contributing_text();
+    let bare_word = |covered: &str| -> Option<String> {
+        covered
+            .split('`')
+            .step_by(2)
+            .flat_map(str::split_whitespace)
+            .map(|word| word.trim_matches([',', ';']))
+            .find(|word| word.chars().any(char::is_alphabetic))
+            .map(str::to_owned)
+    };
+    // A row that also names crates, so the edit leaves its parse intact and
+    // only the raw text comparison can see it.
+    let (scopes, covered, word) = raw_scope_rows(&contributing)
+        .into_iter()
+        .filter(|(_, covered)| covered.contains('`'))
+        .find_map(|(scopes, covered)| {
+            bare_word(&covered).map(|word| (scopes, covered.clone(), word))
+        })
+        .expect("a scope row has words outside backticks");
+    let edited_cell = covered
+        .split('`')
+        .enumerate()
+        .map(|(index, part)| {
+            if index % 2 == 0
+                && part
+                    .split_whitespace()
+                    .any(|w| w.trim_matches([',', ';']) == word)
+            {
+                part.replacen(word.as_str(), "edited", 1)
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("`");
+    let edited = contributing.replacen(&covered, &edited_cell, 1);
+    assert_ne!(edited, contributing, "the covered cell is found verbatim");
+
+    let problems = check_scopes(&real_layers(), &spine_text(), &edited);
+    assert_names(
+        &problems,
+        &format!(
+            "scope row `{scopes}` reads `{covered}` in the spine and `{edited_cell}` in CONTRIBUTING.md"
+        ),
+    );
+}
+
+#[test]
+fn a_scope_row_pairing_groups_and_scopes_unevenly_fails() {
+    let table = format!("{SCOPE_TABLE_HEADER}\n| --- | --- |\n| `a`, `b` | `x`; `y`; `z` |\n");
+    match parse_scope_table(&table) {
+        Ok(rows) => panic!("parsed {rows:?}"),
+        Err(problem) => assert!(
+            problem.contains("scope table row pairs 3 groups with 2 scopes"),
+            "{problem}"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test-only features stay out of the binary
+
+/// Features that exist for tests or for the fuzz targets only: the binary's
+/// graph never enables them, whoever declares them.
+const TEST_ONLY_FEATURES: &[&str] = &["fault-injection", "fuzzing", "test-families"];
+
+/// The test-only features `tree` enables, from `cargo tree` lines
+/// formatted `{p}|{f}`, as `<package line>: <feature>`.
+fn test_only_features_in(tree: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in tree.lines() {
+        let Some((package, features)) = line.split_once('|') else {
+            continue;
+        };
+        for feature in features.trim_end_matches(" (*)").split(',') {
+            if TEST_ONLY_FEATURES.contains(&feature.trim()) {
+                found.push(format!("{package}: {}", feature.trim()));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn the_binary_graph_enables_no_test_only_feature() {
+    let metadata = real_metadata();
+    for feature in TEST_ONLY_FEATURES {
+        assert!(
+            metadata
+                .packages
+                .iter()
+                .any(|package| package.source.is_none() && package.features.contains_key(*feature)),
+            "no workspace crate declares `{feature}`; drop it from TEST_ONLY_FEATURES"
+        );
+    }
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args([
+            "tree",
+            "--locked",
+            "-p",
+            BINARY_PACKAGE,
+            "-e",
+            "normal,build",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+            "-f",
+            "{p}|{f}",
+        ])
+        .output()
+        .expect("cargo tree runs");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        tree.lines()
+            .any(|line| line.starts_with(&format!("{BINARY_PACKAGE} v"))),
+        "cargo tree did not list the binary:\n{tree}"
+    );
+    let enabled = test_only_features_in(&tree);
+    assert!(
+        enabled.is_empty(),
+        "the binary's graph enables {enabled:#?}"
+    );
+}
+
+#[test]
+fn a_test_only_feature_in_the_binary_graph_fails() {
+    let tree = "tabellarius v0.1.0 (/work/crates/tabellarius)|\n\
+                tabellarius-store v0.1.0 (/work/crates/store)|default,fuzzing\n\
+                tabellarius-types v0.1.0 (/work/crates/types)|test-families (*)\n\
+                tokio v1.54.1|rt,sync\n";
+    assert_eq!(
+        test_only_features_in(tree),
+        [
+            "tabellarius-store v0.1.0 (/work/crates/store): fuzzing",
+            "tabellarius-types v0.1.0 (/work/crates/types): test-families",
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Text hygiene: no em dash, no emoji and no carriage return in any text file
+// git tracks or would track
+
+/// U+2014, which the house rules refuse everywhere.
+const EM_DASH: char = '\u{2014}';
+
+/// The emoji presentation selector (VS16): a pictograph followed by it is
+/// shown as emoji.
+const EMOJI_SELECTOR: char = '\u{FE0F}';
+/// The combining keycap of keycap emoji (`1` VS16 keycap).
+const KEYCAP: char = '\u{20E3}';
+/// The zero width joiner of emoji sequences.
+const ZERO_WIDTH_JOINER: char = '\u{200D}';
+/// The tag characters of flag sequences.
+const TAGS: (char, char) = ('\u{E0020}', '\u{E007F}');
+
+/// Bytes git reads to tell a binary file, looking for a NUL.
+const BINARY_SNIFF_LEN: usize = 8000;
+
+/// Extensions of files that are always text: they are scanned whatever
+/// they hold, and a NUL in one is itself refused. Other files are scanned
+/// unless git would call them binary.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "Dockerfile",
+    "conf",
+    "css",
+    "hex",
+    "html",
+    "js",
+    "json",
+    "lock",
+    "md",
+    "py",
+    "rs",
+    "sh",
+    "svg",
+    "toml",
+    "ts",
+    "txt",
+    "xml",
+    "yaml",
+    "yml",
+];
+/// Names of files without a text extension that are always text.
+const TEXT_FILE_NAMES: &[&str] = &[
+    ".editorconfig",
+    ".gitattributes",
+    ".gitignore",
+    "CODEOWNERS",
+    "Dockerfile",
+    "LICENSE",
+    "NOTICE",
+];
+
+fn in_ranges(ranges: &[(char, char)], character: char) -> bool {
+    ranges
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&character))
+}
+
+/// The first character of `line` that makes it show an emoji: one with
+/// `Emoji_Presentation`, an `Extended_Pictographic` one followed by VS16,
+/// a keycap, a zero width joiner or a tag. A text-presentation symbol
+/// without VS16 (a check mark, (c), (R)) is not one.
+fn first_emoji(line: &str) -> Option<char> {
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        let selected = characters.peek() == Some(&EMOJI_SELECTOR);
+        if in_ranges(emoji_data::EMOJI_PRESENTATION, character)
+            || (selected && in_ranges(emoji_data::EXTENDED_PICTOGRAPHIC, character))
+            || character == KEYCAP
+            || character == ZERO_WIDTH_JOINER
+            || (TAGS.0..=TAGS.1).contains(&character)
+        {
+            return Some(character);
+        }
+    }
+    None
+}
+
+/// A path git printed, byte for byte: a name need not be UTF-8.
+fn path_from_git(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// The files of the work tree at `root` that git tracks or would track
+/// (`.gitignore` honoured), with the `text` attribute git gives each:
+/// `-text` for a file `.gitattributes` keeps byte-exact. An error says why
+/// git could not list them (git missing, or not a work tree).
+fn git_files(root: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
+    // The work tree is often a bind mount owned by another user; the
+    // command-line setting is the one git honours for that check.
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "safe.directory=*"])
+        .args([
+            "ls-files",
+            "-z",
+            "--eol",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .map_err(|error| format!("git does not run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut files: Vec<(PathBuf, bool)> = output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let tab = record
+                .iter()
+                .position(|&byte| byte == b'\t')
+                .expect("an --eol record is `<info>\\t<path>`");
+            let info = String::from_utf8_lossy(&record[..tab]);
+            let attribute = info.split_once("attr/").map_or("", |(_, attr)| attr);
+            let byte_exact = attribute.split_whitespace().any(|word| word == "-text");
+            (path_from_git(&record[tab + 1..]), byte_exact)
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// The files to scan, or `None` to skip the check with a message when git
+/// cannot list them; in CI (`ci`), where the checkout and git are part of
+/// the image, that is a failure instead.
+fn listed_or_skipped(
+    listed: Result<Vec<(PathBuf, bool)>, String>,
+    ci: bool,
+) -> Option<Vec<(PathBuf, bool)>> {
+    match listed {
+        Ok(files) => Some(files),
+        Err(reason) if ci => panic!("the hygiene check cannot list the files in CI: {reason}"),
+        Err(reason) => {
+            eprintln!("skipping the hygiene check outside a git work tree: {reason}");
+            None
+        }
+    }
+}
+
+fn running_in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|value| value == "true")
+}
+
+fn is_text_by_name(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    name.is_some_and(|name| TEXT_FILE_NAMES.contains(&name))
+        || extension.is_some_and(|extension| TEXT_EXTENSIONS.contains(&extension))
+}
+
+/// Every problem of `files` under `root`, as `<file>:<line>: <what>` for an
+/// em dash, an emoji or a carriage return, `<file>: ...` for an unreadable
+/// file or a NUL in a text file. Byte-exact files, symbolic links (their
+/// target is scanned where it lives) and files gone from the work tree are
+/// skipped, and so are binary files (a NUL in the first bytes, git's own
+/// test) unless their name says text.
+fn check_files(root: &Path, files: &[(PathBuf, bool)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (file, byte_exact) in files {
+        if *byte_exact {
+            continue;
+        }
+        let path = root.join(file);
+        let shown = file.display();
+        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                problems.push(format!("{shown}: unreadable ({error})"));
+                continue;
+            }
+        };
+        if is_text_by_name(file) {
+            if bytes.contains(&0) {
+                problems.push(format!("{shown}: NUL byte in a text file"));
+            }
+        } else if bytes[..bytes.len().min(BINARY_SNIFF_LEN)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (index, line) in text.split('\n').enumerate() {
+            let at = format!("{shown}:{}", index + 1);
+            if line.contains('\r') {
+                problems.push(format!("{at}: carriage return (CRLF line ending)"));
+            }
+            if line.contains(EM_DASH) {
+                problems.push(format!("{at}: em dash (U+2014)"));
+            }
+            if let Some(emoji) = first_emoji(line) {
+                problems.push(format!("{at}: emoji U+{:04X}", u32::from(emoji)));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn tracked_text_files_hold_no_em_dash_emoji_or_carriage_return() {
+    let root = workspace_root();
+    let Some(files) = listed_or_skipped(git_files(&root), running_in_ci()) else {
+        return;
+    };
+    let problems = check_files(&root, &files);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn outside_a_work_tree_the_hygiene_check_skips_except_in_ci() {
+    let outside = scratch_dir("not-a-work-tree");
+    let listed = git_files(&outside);
+    assert!(listed.is_err(), "a plain directory is listed: {listed:?}");
+    assert!(listed_or_skipped(listed.clone(), false).is_none());
+    let in_ci = std::panic::catch_unwind(|| listed_or_skipped(listed, true));
+    assert!(in_ci.is_err(), "CI accepts a hygiene check that cannot run");
+}
+
+/// A scratch git work tree with this repository's `.gitattributes` and
+/// `.gitignore`, a file for each refusal, and the files the check must pass
+/// over, among them fuzzing output (corpus and crash inputs are arbitrary
+/// bytes, often with a carriage return and no NUL).
+fn hygiene_fixture() -> Scratch {
+    let root = scratch_dir("hygiene");
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&*root)
+            .args(args)
+            .status()
+            .expect("git runs (the CI image ships it)");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    let write = |name: &str, bytes: &[u8]| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("a file has a parent"))
+            .expect("the parent directory is creatable");
+        std::fs::write(path, bytes).expect("a fixture file is writable");
+    };
+    write(
+        ".gitattributes",
+        read(&workspace_root().join(".gitattributes")).as_bytes(),
+    );
+    let ignore = read(&workspace_root().join(".gitignore"));
+    write(".gitignore", format!("{ignore}ignored.md\n").as_bytes());
+    write("fuzz/corpus/blob_open/input", b"\x01\r\n\xe2\x80\x94");
+    write(
+        "fuzz/artifacts/blob_open/crash-input",
+        b"\x01\r\n\xe2\x80\x94",
+    );
+    write(
+        "clean.rs",
+        "fn main() {}\n// a hyphen - and \u{2192} pass\n".as_bytes(),
+    );
+    write("dash.md", format!("# Title\n\nA{EM_DASH}B\n").as_bytes());
+    write("emoji.txt", "one\ntwo\nthree \u{1F600}\n".as_bytes());
+    write("selector.md", "warning \u{26A0}\u{FE0F}\n".as_bytes());
+    write("crlf.sh", b"#!/bin/sh\r\necho ok\r\n");
+    write("ignored.md", format!("{EM_DASH}\r\n").as_bytes());
+    write(
+        "message.eml",
+        format!("Subject: {EM_DASH}\r\n\r\nbody\r\n").as_bytes(),
+    );
+    write("blob.bin", b"\0\r\n\xe2\x80\x94");
+    write("nul.rs", b"fn main() {}\0\r\n");
+    // A path the index holds as a file but the work tree as a directory:
+    // reading it fails whoever runs the test.
+    write("was-a-file", b"text\n");
+    git(&["add", "was-a-file"]);
+    std::fs::remove_file(root.join("was-a-file")).expect("the file is removable");
+    write("was-a-file/inner.txt", b"text\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"latin1-\xe9.txt");
+        std::fs::write(root.join(name), b"latin1 \xe9\r\n").expect("a non-UTF-8 name is writable");
+    }
+    root
+}
+
+#[test]
+fn an_em_dash_an_emoji_or_a_carriage_return_fails_naming_file_and_line() {
+    let root = hygiene_fixture();
+    let files = git_files(&root).expect("the fixture is a work tree");
+    let problems = check_files(&root, &files);
+    let mut expected = vec![
+        "crlf.sh:1: carriage return (CRLF line ending)".to_owned(),
+        "crlf.sh:2: carriage return (CRLF line ending)".to_owned(),
+        "dash.md:3: em dash (U+2014)".to_owned(),
+        "emoji.txt:3: emoji U+1F600".to_owned(),
+    ];
+    #[cfg(unix)]
+    expected.push("latin1-\u{FFFD}.txt:1: carriage return (CRLF line ending)".to_owned());
+    expected.extend([
+        "nul.rs: NUL byte in a text file".to_owned(),
+        "nul.rs:1: carriage return (CRLF line ending)".to_owned(),
+        "selector.md:1: emoji U+26A0".to_owned(),
+    ]);
+    let unreadable: Vec<&String> = problems
+        .iter()
+        .filter(|problem| problem.starts_with("was-a-file: unreadable ("))
+        .collect();
+    assert_eq!(unreadable.len(), 1, "{problems:#?}");
+    let rest: Vec<String> = problems
+        .iter()
+        .filter(|problem| !problem.starts_with("was-a-file: "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        rest, expected,
+        "byte-exact (-text), binary, ignored and fuzzing output files pass, and so does clean text"
+    );
+}
+
+#[test]
+fn emoji_are_told_from_text_symbols() {
+    for (text, emoji) in [
+        ("\u{1F600}", '\u{1F600}'),
+        ("\u{231A}", '\u{231A}'),
+        ("\u{2705}", '\u{2705}'),
+        ("\u{1F1EB}\u{1F1F7}", '\u{1F1EB}'),
+        ("\u{26A0}\u{FE0F}", '\u{26A0}'),
+        ("\u{00A9}\u{FE0F}", '\u{00A9}'),
+        ("1\u{FE0F}\u{20E3}", '\u{20E3}'),
+        ("a\u{200D}b", '\u{200D}'),
+        ("\u{1F3F4}\u{E0067}", '\u{1F3F4}'),
+        ("x\u{E0067}", '\u{E0067}'),
+    ] {
+        assert_eq!(first_emoji(text), Some(emoji), "{text:?}");
+    }
+    for text in [
+        "\u{2713} done",
+        "\u{2714} done",
+        "\u{00A9} 2026 Romain G.",
+        "Tabellarius\u{00AE}",
+        "\u{26A0} careful",
+        "\u{2192} next",
+        "\u{2022} item",
+        "# 1 * 2",
+        "\u{E9}t\u{E9}",
+    ] {
+        assert_eq!(first_emoji(text), None, "{text:?}");
+    }
+}
+
+/// The PR tier runs typos with the repository's `_typos.toml`; its
+/// exclusions must leave a plain misspelling in code and in prose refused.
+#[test]
+fn a_misspelling_in_code_or_prose_fails_typos() {
+    let dir = scratch_dir("typos");
+    // Spelled in two halves, so typos does not refuse this file itself.
+    let receive = ["Rec", "ieve"].concat();
+    let limit = ["li", "mt"].concat();
+    std::fs::write(
+        dir.join("code.rs"),
+        format!("// {receive} the message.\nfn main() {{}}\n"),
+    )
+    .expect("a fixture file is writable");
+    std::fs::write(
+        dir.join("notes.md"),
+        format!("# Notes\n\nThe {limit} is one.\n"),
+    )
+    .expect("a fixture file is writable");
+    let output = Command::new("typos")
+        .arg("--config")
+        .arg(workspace_root().join("_typos.toml"))
+        .args(["--format", "brief"])
+        .arg(&*dir)
+        .output()
+        .expect("typos runs (the CI image ships it)");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "typos accepted misspellings:\n{report}"
+    );
+    for at in ["code.rs:1:", "notes.md:3:"] {
+        assert!(report.contains(at), "typos did not name {at}:\n{report}");
+    }
+}

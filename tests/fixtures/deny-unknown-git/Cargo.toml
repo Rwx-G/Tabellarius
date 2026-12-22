@@ -1,0 +1,13 @@
+# Not a workspace member: the crate the supply-chain policy test commits to
+# a local git repository and depends on by `git = "file://..."`, so it can
+# prove the deny.toml source rule refuses a git dependency without any
+# network.
+[workspace]
+
+[package]
+name = "deny-git-upstream"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
