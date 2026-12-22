@@ -329,14 +329,29 @@ pub enum StoreError {
         generation: KeyGeneration,
     },
 
-    /// A write committed but its reservation could not be renewed, so the
-    /// database takes no further write until the store is opened again.
-    #[error("{}: writes are stopped: renewing the seal reservation failed: {reason}", database.display())]
+    /// An earlier write left the database unfit for another one: its seal
+    /// reservation could not be renewed, its rollback failed, or whether it
+    /// committed is unknown. The database takes no further write until the
+    /// store is opened again.
+    #[error("{}: writes are stopped: {reason}", database.display())]
     WritesStopped {
         /// The database.
         database: PathBuf,
-        /// Why the renewal failed.
+        /// Why they are.
         reason: String,
+    },
+
+    /// A commit failed when what it wrote may be whole in the WAL: the file
+    /// could not be synced, for one. The transaction is there at the next
+    /// start of the server, or it is not, and nothing tells before. The
+    /// database takes no further write until then
+    /// ([`StoreError::WritesStopped`]).
+    #[error("{}: whether the commit took is unknown until the next start: {source}", database.display())]
+    CommitUnknown {
+        /// The database.
+        database: PathBuf,
+        /// The failure of the commit.
+        source: VfsError,
     },
 
     /// The closing checkpoint could not copy the whole WAL back, so the
@@ -559,9 +574,10 @@ pub enum StoreError {
     #[error("a batch must hold at least one op, advance a watermark or carry an intent step")]
     EmptyBatch,
 
-    /// The database's writer stopped for good (a failed rollback, a failed
-    /// renewal of the seal reservation, a panic outside an op): the
-    /// process must exit so it restarts (AD-30).
+    /// The database's writer stopped for good (a failed rollback, a commit
+    /// nobody knows the outcome of, a failed renewal of the seal
+    /// reservation, a panic outside an op): the process must exit so it
+    /// restarts (AD-30).
     #[error("{}: the writer stopped: {reason}", database.display())]
     WriterStopped {
         /// The database.
@@ -1150,10 +1166,9 @@ impl StoreError {
     /// Whether this error of a submission says for sure that nothing of its
     /// batch persists: it was refused before it ran, or rolled back.
     ///
-    /// `false` when that is not known. A commit whose last sync failed is
-    /// undone in this process, but its transaction may be whole in the WAL,
-    /// and the next open then finds it committed. A store that closed, or a
-    /// writer that stopped, may have done so on either side of the commit.
+    /// `false` when that is not known: after a
+    /// [`StoreError::CommitUnknown`], and when a store closed or a writer
+    /// stopped, which may have been on either side of the commit.
     pub fn nothing_persists(&self) -> bool {
         matches!(
             self,

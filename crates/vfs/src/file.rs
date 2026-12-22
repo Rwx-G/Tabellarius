@@ -20,6 +20,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_int;
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use libsqlite3_sys as ffi;
@@ -97,6 +100,10 @@ pub(crate) struct FileState {
     written: Option<(Salts, u64)>,
     pub(crate) shm: ShmHandle,
     registered_as: Option<Vec<u8>>,
+    path: PathBuf,
+    /// Whether the directory that names the file was synced since SQLite
+    /// opened it, for a WAL alone: the store syncs that of a new database.
+    entry_synced: bool,
 }
 
 /// Which page a frame written to the WAL carries.
@@ -148,8 +155,11 @@ impl FileState {
         database: Arc<DatabaseState>,
         inner: InnerFile,
         registered_as: Option<Vec<u8>>,
+        path: PathBuf,
     ) -> Self {
         Self {
+            path,
+            entry_synced: role == FileRole::Database,
             role,
             database,
             inner,
@@ -252,6 +262,41 @@ impl FileState {
             Ok(false) => self.database.first_wal_frame_opens(),
             Err(_) => false,
         }
+    }
+
+    /// Syncs the file, then once the directory that names it. SQLite syncs
+    /// the directory of a new WAL too, but takes a failure for a file
+    /// system that cannot do it: a commit would then be told of that goes
+    /// with its WAL when the power fails.
+    pub(crate) fn sync(&mut self, flags: c_int) -> c_int {
+        if let Err(code) = self.flush_pending_header() {
+            return code;
+        }
+        #[cfg(feature = "fault-injection")]
+        if crate::faults::sync_fails(&self.path, crate::faults::WalSync::File) {
+            return ffi::SQLITE_IOERR_FSYNC;
+        }
+        let code = self.inner.sync(flags);
+        if code != ffi::SQLITE_OK || self.entry_synced {
+            return code;
+        }
+        match self.sync_directory() {
+            Ok(()) => {
+                self.entry_synced = true;
+                ffi::SQLITE_OK
+            }
+            Err(_) => ffi::SQLITE_IOERR_DIR_FSYNC,
+        }
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        #[cfg(feature = "fault-injection")]
+        if crate::faults::sync_fails(&self.path, crate::faults::WalSync::Directory) {
+            return Err(io::ErrorKind::Other.into());
+        }
+        // SQLite gives absolute paths, so there is a directory.
+        let directory = self.path.parent().ok_or(io::ErrorKind::NotFound)?;
+        File::open(directory)?.sync_all()
     }
 
     /// Writes `buffer` at `offset` of the underlying file, unless it is the

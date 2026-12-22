@@ -152,7 +152,9 @@
 //! the server DEK), then its `apply` through a [`Tx`]; then every op's
 //! envelope is appended to the database's `oplog`, and the transaction
 //! commits with `synchronous = FULL`. The caller's future resolves only
-//! after that commit returns.
+//! after that commit returns. A batch whose submission fails is not in the
+//! database, but for one failure: when the disk fails at the end of the
+//! commit, only the next start tells ([`StoreError::CommitUnknown`]).
 //!
 //! The write connection's authorizer holds each step to its rules (see
 //! [`Tx`]): `apply` writes only its family's tables, and neither step may
@@ -164,10 +166,10 @@
 //! panics or is refused fails its submission with
 //! [`StoreError::OpFailed`]; the transaction is rolled back, the failure is
 //! counted ([`Store::op_failures`]) and the writer serves the next
-//! submission. A writer that cannot go on (a rollback that fails, a seal
-//! reservation that cannot be renewed, a panic in the store's own code)
-//! stops for good and is reported through [`Store::stopped_writer`], so the
-//! process can exit and restart (AD-30).
+//! submission. A writer that cannot go on (a rollback that fails, a commit
+//! that could not be synced, a seal reservation that cannot be renewed, a
+//! panic in the store's own code) stops for good and is reported through
+//! [`Store::stopped_writer`], so the process can exit and restart (AD-30).
 //!
 //! Each writer's queue holds at most
 //! [`STORE_SUBMISSION_CHANNEL_DEPTH`](tabellarius_types::limits::STORE_SUBMISSION_CHANNEL_DEPTH)
@@ -653,9 +655,20 @@
 //! A file is sealed under a key made when the store opens and written nowhere
 //! ([`SpoolKey`]). It goes with the message, whatever became of it
 //! ([`Spooled::discard`], or the last handle on it); it is never synced, since
-//! nothing in it was acknowledged. The next open removes what a stopped process left, before
-//! any caller has the store. What it cannot remove it logs, and opens: nobody
-//! has the key of it.
+//! nothing in it was acknowledged. The next open removes what a stopped
+//! process left, before any caller has the store. What it cannot remove it
+//! logs, and opens: nobody has the key of it.
+//!
+//! # Mail
+//!
+//! The mailbox family ([`MailboxFamily`]) holds the mail of an account: its
+//! Mailboxes, the messages, the memberships that put a message in a Mailbox
+//! under a UID, the threads, the keywords and the change log that every
+//! protocol reads (AD-6, AD-7). A message row holds what a list of messages
+//! shows ([`MessageMetadata`]), bounded whatever the message, and names the
+//! blob of its bytes. A UID, a MODSEQ and the thread are given in the
+//! `prepare` of [`DeliverMessage`], so two deliveries at once never get the
+//! same one.
 //!
 //! # Maintenance
 //!
@@ -696,7 +709,9 @@
 //! pool the store owns, of [`STORE_BLOCKING_THREADS`] threads at most,
 //! never on a Tokio runtime thread: the public API is
 //! async, and each function that blocks takes a proof that it runs on the
-//! pool, which only a pool thread can create. Dropping a [`Store`] hands
+//! pool, which only a pool thread can create. Work of another crate that
+//! reads a file or takes long goes there too ([`Store::run_blocking`]).
+//! Dropping a [`Store`] hands
 //! its connections and its lock to the pool to close. Every open database
 //! shares the lock, so it is released only once no job holds any of them;
 //! [`Store::close`] waits until it is.
@@ -732,6 +747,7 @@ mod accounts;
 mod blobs;
 mod consumers;
 mod database;
+mod deliver_message;
 mod dump;
 mod envelope;
 mod error;
@@ -746,6 +762,7 @@ mod lifecycle;
 mod lock;
 mod mailbox;
 mod maintenance;
+mod message;
 mod ops;
 mod pool;
 mod registry;
@@ -798,6 +815,7 @@ pub use database::{
     CLEAN_CLOSE_MARGIN, DatabaseName, MIN_READER_VERSION, PageKeyState, SCHEMA_VERSION,
     SEAL_RESERVATION, StaleDerived, Versions,
 };
+pub use deliver_message::{DeliverMessage, DeliveredMessage, NewMessage, StoredMessage};
 pub use error::{NotRetirable, ServerKeysError, StoreError};
 pub use freshness::AcceptedCopy;
 pub use intents::{
@@ -817,6 +835,10 @@ pub use lifecycle::{
 };
 pub use mailbox::{CreateRoleMailboxes, MailboxError, MailboxFamily, MailboxOp, MailboxRole};
 pub use maintenance::{MaintenanceFailure, MaintenanceReport, MaintenanceStep, RetirementWaiting};
+pub use message::{
+    AddressGroup, Correspondent, MessageDetails, MessageFields, MessageMetadata, MessagePart,
+    PartContent, PartSource, Partial, SentDate,
+};
 pub use ops::{
     BlobKind, BlobReference, CodecError, DatabaseKind, DerivedTable, JournalTable,
     KeyedHashColumns, OpFamily, Seq, StorageEffect, Table, Variant, decode_payload, encode_payload,
@@ -831,6 +853,8 @@ pub use writer::{Batch, Committed, OpFailure, Step};
 
 #[cfg(any(test, feature = "test-families"))]
 pub use seams::{OpenPause, PausePoint};
+#[cfg(feature = "test-families")]
+pub use tabellarius_vfs::faults::WalSync;
 
 use crate::accounts::OpenAccount;
 use crate::database::{Database, lock};
@@ -1278,6 +1302,17 @@ impl Store {
             .await
     }
 
+    /// Runs `work`, which blocks or takes long, on the blocking pool. When
+    /// the caller stops waiting, it runs to its end all the same, and what
+    /// it gives is dropped there.
+    pub async fn run_blocking<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.pool.run(move |_| Ok(work())).await
+    }
+
     /// Runs `query` on a read connection of the open `database`, on the
     /// blocking pool, without counting as a use of it: the maintenance
     /// call reads this way, so it never keeps an account open.
@@ -1617,6 +1652,8 @@ mod account_tests;
 mod blob_tests;
 #[cfg(test)]
 mod consumer_tests;
+#[cfg(test)]
+mod deliver_message_tests;
 #[cfg(test)]
 mod derived_tests;
 #[cfg(test)]

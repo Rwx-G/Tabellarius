@@ -1781,6 +1781,7 @@ dependencies = [
  "tabellarius-audit",
  "tabellarius-config",
  "tabellarius-crypto",
+ "tabellarius-delivery",
  "tabellarius-directory",
  "tabellarius-dns",
  "tabellarius-dnscheck",
@@ -1886,6 +1887,19 @@ dependencies = [
  "tabellarius-types",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "tabellarius-delivery"
+version = "0.1.0"
+dependencies = [
+ "tabellarius-audit",
+ "tabellarius-directory",
+ "tabellarius-mime",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -57,6 +57,12 @@
 //! file's pages, and a generation the database does not hold is always an
 //! error.
 //!
+//! A commit that returns is on stable storage, and so is the directory that
+//! names the WAL: a failure to sync either fails the commit. What such a
+//! commit wrote may be whole all the same, and valid at the next start,
+//! so after `SQLITE_IOERR_FSYNC` or `SQLITE_IOERR_DIR_FSYNC` the caller
+//! does not know whether its transaction is there.
+//!
 //! The wal-index lives in process memory, shared by the connections of
 //! the process; no `-shm` file is created.
 //!

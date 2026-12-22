@@ -24,10 +24,11 @@ use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAler
 use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
+use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
 use tabellarius_queue::{
-    DropReason, Envelope, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome, Recipient,
-    Returned,
+    DropReason, Envelope, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
+    Recipient as EnvelopeRecipient, Returned,
 };
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
@@ -400,6 +401,32 @@ impl Run<'_> {
         address
     }
 
+    /// Delivers a message to the first account, of which others may be
+    /// answers and which may be there already.
+    async fn deliver(&mut self) {
+        let received = format!(
+            "Message-ID: <{}@example.org>\r\nIn-Reply-To: <{}@example.org>\r\n\
+             Subject: Re: subject {}\r\nTo: user01@example.org\r\n\r\nA text.\r\n",
+            self.generator.below(5),
+            self.generator.below(5),
+            self.generator.below(2)
+        );
+        let (size, received) = (received.len(), std::io::Cursor::new(received));
+        let message = match self.generator.below(3) {
+            0 => IncomingMessage::mail(&ReturnPath::null(), &[], AT, size, received),
+            1 => IncomingMessage::notification(AT, size, received),
+            _ => IncomingMessage::import(AT, size, received),
+        };
+        let recipient = Recipient {
+            account: account(HOME),
+            tag: None,
+        };
+        Delivery::new(Arc::new(ManualClock::new(AT)))
+            .deliver(&self.store, &self.directory, message, &[recipient])
+            .await
+            .expect("delivered");
+    }
+
     async fn change_account(&mut self, address: &Address, change: AccountChange) {
         let actor = self.actor();
         let at = AT + i64::try_from(self.generator.below(1000)).expect("small");
@@ -513,7 +540,7 @@ impl Run<'_> {
     /// returns its record with the accounts it leads to, in any order.
     async fn new_record(&mut self) -> (InboundId, Vec<AccountId>) {
         let mut some = || self.generator.below(2) == 0;
-        let recipient = Recipient {
+        let recipient = EnvelopeRecipient {
             address: "team+shop@example.org".to_owned(),
             notify: some().then_some(Notify {
                 success: true,
@@ -740,6 +767,7 @@ impl Run<'_> {
             ("mailbox", "CreateRoleMailboxes") => {
                 self.new_mailbox_account().await;
             }
+            ("mailbox", "DeliverMessage") => self.deliver().await,
             ("queue", name) => self.submit_queue(name).await,
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {

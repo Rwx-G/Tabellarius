@@ -1,15 +1,18 @@
 //! Pause points for the tests (story 1.19): a test arms a point, the store
 //! stops there on the blocking pool when a job reaches it, and the test
 //! runs whatever it wants to interleave before releasing it. A test can
-//! also stop a writer, lower the alert thresholds or change rows behind the
-//! ops' back. The module exists only with the `test-families` feature (and
-//! in the crate's own tests), so no pause point is compiled into a
-//! production build.
+//! also stop a writer, make the disk fail at a commit, lower the alert
+//! thresholds or change rows behind the ops' back. The module exists only
+//! with the `test-families` feature (and in the crate's own tests), so no
+//! pause point is compiled into a production build.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
+
+#[cfg(feature = "test-families")]
+use tabellarius_vfs::faults::WalSync;
 
 use crate::database::lock;
 use crate::retention::AlertThresholds;
@@ -167,13 +170,22 @@ impl Store {
         Ok(())
     }
 
-    /// Makes the next commit of the open database `name` fail at the sync of
-    /// its WAL, which holds the whole transaction by then: a later open may
-    /// find it committed. For the tests only.
+    /// Makes the next `sync` of the WAL of the open database `name` fail, as
+    /// a disk that does. For the tests only.
     #[cfg(feature = "test-families")]
-    pub fn fail_next_commit(&self, name: DatabaseName) -> Result<(), StoreError> {
-        let database = self.state()?.open_database_counted(name, false)?;
-        database.encrypted.fail_next_wal_sync();
+    pub fn fail_wal_sync(&self, name: DatabaseName, sync: WalSync) -> Result<(), StoreError> {
+        let state = self.state()?;
+        let database = state.open_database_counted(name, false)?;
+        // SQLite follows the symbolic links of a path.
+        let path = database.path();
+        let path = path.canonicalize().map_err(|source| StoreError::Io {
+            action: "resolve",
+            path: path.to_owned(),
+            source,
+        })?;
+        let mut wal = path.into_os_string();
+        wal.push("-wal");
+        tabellarius_vfs::faults::fail_sync(Path::new(&wal), sync);
         Ok(())
     }
 

@@ -12,11 +12,12 @@ Author: Romain G.
 | release | `sh scripts/check.sh release` | `release.yml`, by hand | the pr tier, then `cargo build --workspace --release` and a start of the binary, which refuses to when a test-only feature reached the build |
 | audit | `sh scripts/check.sh audit` | `audit.yml`, daily | `cargo audit --deny warnings` on `Cargo.lock` and on `fuzz/Cargo.lock`, derived first |
 | miri | `sh scripts/check.sh miri` | `nightly.yml` | the unit tests of `vfs` under Miri (below) |
-| kills | `sh scripts/check.sh kills` | `nightly.yml`, with 1,000 kills and a 5 GB account | the forced-kill loops of mixed writes, of account creations and of inbound messages, and the recovery time of a large account (below) |
+| kills | `sh scripts/check.sh kills` | `nightly.yml`, with 1,000 kills and a 5 GB account | the forced-kill loops of mixed writes, of account creations, of deliveries and of inbound messages, and the recovery time of a large account (below) |
 | powerloss | `sh scripts/check.sh powerloss` | `release.yml`, with 100 power cuts | the power cuts through LazyFS (below) |
 | fuzz | `sh scripts/check.sh fuzz` | `nightly.yml`, 600 seconds a target | every fuzz target for `TABELLARIUS_FUZZ_SECONDS` seconds each (below) |
 | startup | `sh scripts/check.sh startup` | `nightly.yml` | the start of the release binary against the limit of NFR-7 (Process tests, below) |
 | cost | `sh scripts/check.sh cost` | `nightly.yml` | the time and the memory the largest messages take to be read, against their bounds (Message reading tests, below) |
+| throughput | `sh scripts/check.sh throughput` | `nightly.yml` | the deliveries two cores sustain, against the rate of NFR-4 (Delivery tests, below) |
 | cov | `sh scripts/check.sh cov` | `nightly.yml` | line coverage of the workspace tests with `cargo llvm-cov`, reported without a threshold (below) |
 | e2e | `sh tests/e2e/run.sh smoke` | `nightly.yml` | the end-to-end harness: every service answers and the server under test runs |
 | e2e | `sh tests/e2e/run.sh dns` | `nightly.yml` | the resolver and the verification of Hosted domains against the signed zones of the harness, and the server without a network (End-to-end harness, below) |
@@ -44,7 +45,7 @@ Locally, build output, the crate registry and the advisory database persist in t
 
 ### What the pr tier proves beyond the tests of each crate
 
-- **Workspace policy** (`crates/tabellarius/tests/workspace_policy.rs`): the dependency edges against `layers.toml` and the architecture, the `unsafe` policy, the overflow checks the release build keeps in the parser crates, every member of the workspace being in the build context of the end-to-end harness, the commit scopes, the clippy bans, every crate that opens a connection to the outside having an entry in the egress registry, the exact fork guard of every scheduled job, and the text-hygiene check. That check scans every file `git ls-files --cached --others --exclude-standard` lists, except `-text` files, and refuses a carriage return, an em dash or an emoji, naming the file and the line. It also refuses, for every file, a name Windows cannot hold (`nul`, `aux.rs`, a colon), since git could not check it out where the project is developed. Emoji are recognized from tables generated from Unicode 17.0, so text symbols such as a check mark or a warning sign without the emoji selector pass. Outside a git work tree the check skips with a message, unless `CI=true`, where it fails.
+- **Workspace policy** (`crates/tabellarius/tests/workspace_policy.rs`): the dependency edges against `layers.toml` and the architecture, the `unsafe` policy, the overflow checks the release build keeps in the parser crates, every member of the workspace being in the build context of the end-to-end harness, the commit scopes, the clippy bans, every crate that opens a connection to the outside having an entry in the egress registry, the op that delivers a message being built by `delivery` alone, the exact fork guard of every scheduled job, and the text-hygiene check. That check scans every file `git ls-files --cached --others --exclude-standard` lists, except `-text` files, and refuses a carriage return, an em dash or an emoji, naming the file and the line. It also refuses, for every file, a name Windows cannot hold (`nul`, `aux.rs`, a colon), since git could not check it out where the project is developed. Emoji are recognized from tables generated from Unicode 17.0, so text symbols such as a check mark or a warning sign without the emoji selector pass. Outside a git work tree the check skips with a message, unless `CI=true`, where it fails.
 - **Files of `dist/`** (`crates/tabellarius/src/dist_tests.rs`): the systemd unit, the user, the data directory, the journal and the example of the bootstrap file agree with the constants of the server, and so does what the procedure of the interim host says of them.
 - **Supply chain** (`crates/tabellarius/tests/supply_chain.rs`): `cargo deny` on the fixture crates of `tests/fixtures/` that must fail and the one wrapper that must pass; exact pins; action and image hash pins; the CI image's tools, each verified by SHA-256; Dependabot coverage of every committed lock file, Dockerfile and Compose file; `fuzz/deny.toml` differing from the root policy only by its fuzz-only exceptions; the crates both lock files hold resolving to the same versions; and `THIRD_PARTY.md` against the tree.
 - **`unsafe` register** (`crates/tabellarius/tests/unsafe_register.rs`): every item of `vfs` allowed `unsafe_code` has a row in `crates/vfs/UNSAFE.md`, and every row names an item that still has one.
@@ -67,13 +68,19 @@ Randomized tests print their seed when they fail and take it back from an enviro
 
   A value that is not a number fails the run rather than running another seed.
 
+- **Any bytes delivered** (`crates/delivery/tests/deliver.rs`). It prints `rerun with TABELLARIUS_DELIVERY_SEED=<seed>`, and fails on a value that is not a number:
+
+  ```sh
+  TABELLARIUS_DELIVERY_SEED=<seed> cargo test -p tabellarius-delivery --test deliver --locked any_bytes_delivered_are_read_back_and_their_row_is_small
+  ```
+
 - **Forced kills and power cuts** (`crates/store/tests/durability.rs`). Children run mixed writes, maintenance (key rotation, re-seal, retirement) and, one run in three, a torn page or WAL frame write injected through the `vfs` `fault-injection` feature (test-only, refused in the binary graph by the workspace policy); part of the nearly full runs use a real ext4 volume. Each run prints `seed <seed> (replay with TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed>)`. `scripts/check.sh` passes that variable into the container, so the same draws replay with:
 
   ```sh
   TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed> sh scripts/check.sh kills
   ```
 
-  The loops of account creations (`crates/directory/tests/durability.rs`) and of inbound messages (`crates/queue/tests/durability.rs`) print their own seeds in the same way and take them back from the same variable. The seed fixes when each kill lands, not what the child was doing then.
+  The loops of account creations (`crates/directory/tests/durability.rs`), of deliveries (`crates/delivery/tests/durability.rs`) and of inbound messages (`crates/queue/tests/durability.rs`) print their own seeds in the same way and take them back from the same variable. The seed fixes when each kill lands, not what the child was doing then.
 
 ## Durability loop
 
@@ -81,6 +88,7 @@ The three durability tests are `#[ignore]`d in the pr tier and need the `test-fa
 
 A loop of its own creates accounts (`crates/directory/tests/durability.rs`), since `store` cannot depend on `directory`. Its child creates one account after the other through the directory, writing each address to a side channel before it asks and the id once it is answered, and it is killed while it creates or while it starts. After each kill the parent starts the directory and checks that no intent stays open, every account answered is there, every account has one store that passes `PRAGMA integrity_check` and holds one Mailbox of each role, no two Mailboxes of the server share a UIDVALIDITY, these are the same after every later kill, and the audit log verifies and has one entry for the creation of each account. A loop of 20 kills or more fails when none of them left an account without its store.
 
+Another one delivers messages (`crates/delivery/tests/durability.rs`): its child delivers several at once to one account, some of them with the same bytes, while it collects blobs without a grace period. After each kill the parent checks that every message answered is where it was said to be, that no delivery left two, of those with the same bytes either, that every message has its blob and its bytes, that the UIDs follow each other and the MODSEQs grow with them, that the change log has the entries of these rows and no other, and that the database passes `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. It fails when no kill cut a delivery.
 Another one takes inbound messages (`crates/queue/tests/durability.rs`). Its child accepts messages for one to several accounts, several at once, and sets the outcomes of their accounts in any order, each in a commit of its own, until the record closes, while closed records are pruned a moment later. It writes to a side channel what it was told is durable, and starts with the records the kill before left open. After each kill the parent checks that `queue.db` passes `PRAGMA integrity_check`, every record answered is there with its accounts and every outcome answered, unless its last outcome was asked for and it may be pruned, every closed record has an outcome for each account, every open record waits for an account and has its whole body and the envelope that came with it, and two collection passes with no grace leave the bodies of the open records and nothing else. A loop of 20 kills or more fails when none of them left a record open.
 
 ## Process tests
@@ -91,7 +99,7 @@ Another one takes inbound messages (`crates/queue/tests/durability.rs`). Its chi
 - **What the binary must not be able to do.** An invalid registry, a stopped or blocked writer and a handler that panics are produced by the test executable starting itself again on an ignored test, which runs the binary's own code with injected registries and routes. The binary has no switch for any of it.
 - **The log scan.** The whole log of every server a test starts is scanned when the server ends: an address, the id of an account the tests create, their Master key or the payload of a panic on any line fails the test.
 
-`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys and its Mailboxes, as many Hosted domains with a postmaster account, one stored setting, and inbound records of which most are closed, against `limits::STARTUP_DEADLINE`. The accounts hold no mail, since nothing stores any there yet; the story that adds a family adds its rows.
+`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys, its Mailboxes and messages, as many Hosted domains with a postmaster account, one stored setting, and inbound records of which most are closed, against `limits::STARTUP_DEADLINE`. One account has the messages of the largest Mailbox of reference (`limits::REFERENCE_LARGEST_MAILBOX_MESSAGES`), the others the number `process_tests` sets, all put there by `delivery`. Its files are in memory (3 GB at the most): on a development machine in December 2026 they were built in under two minutes that way, and at 45 messages a second on a disk that other work shared, which would be three hours. So the start reads nothing from a disk, as when the files are in the page cache; it opens the server databases alone, an account at its first use. The story that adds a family adds its rows.
 
 `admin audit verify` walks the whole audit log within one request, so its speed bounds the log it can check in `limits::ADMIN_REQUEST_TIMEOUT`. No tier times it; an ignored test does, on a release build, inside the CI image:
 
@@ -123,7 +131,13 @@ On a development machine in December 2026 no kind of address took a microsecond 
 
 What the parser allocates is measured, never derived from a second model of it. The pass that bounds it counts what each header field may take (`crates/mime/src/growth.rs`); its test compares that count with the peak of the memory the parse took, on the worst fields known and on random ones. It reads the peak from `/proc`, in a process of its own, because a counting allocator needs `unsafe` code, which only `vfs` may hold. The fuzz target, outside the workspace, has such an allocator: the peak of a reading must stay linear in the size of the message, so an input of a few kilobytes is enough to show a cost that is not. One input in many has a piece of it repeated up to some megabytes, which is how the target reaches the limits on headers.
 
-`sh scripts/check.sh cost` reads messages of the largest default size (FR-24) on a release build, ordinary ones and the worst for their size, each in a process of its own. It prints the time and the memory each took and how the time per megabyte compares with a quarter of that size, and fails when one takes more than the bounds the test states. On a development machine in December 2026 an ordinary message of 50 MB took about 30 ms, an encoded one up to 120 ms and the worst one a second. One bound holds for the memory of every message, `MIME_READ_MEMORY_MAX_BYTES` (the message excluded); the worst took 106 MB. A shape that is found to cost more is added to the test, then bounded in `crates/mime`: the bound is not raised for it.
+`sh scripts/check.sh cost` reads messages of the largest default size (FR-24) on a release build, ordinary ones and the worst for their size, each in a process of its own. It prints the time and the memory each took and how the time per megabyte compares with a quarter of that size, and fails when one takes more than the bounds the test states. On a development machine in December 2026 an ordinary message of 50 MB took about 30 ms, an encoded one up to 120 ms and the worst one a second. One bound holds for the memory of every message, `limits::mime_read_memory_max_bytes` of its size (the message excluded), which the deliveries count too; the worst took 106 MB. A shape that is found to cost more is added to the test, then bounded in `crates/mime`: the bound is not raised for it.
+
+## Delivery tests
+
+`crates/delivery/tests/deliver.rs` has a test or more for each promise of `deliver`, on a store and a directory started as a server starts them. The seams of the store hold a delivery between two steps, where the test takes the blob away, fills the disk, makes a sync fail, stops the writer or drops the caller. How threads are chosen is a table of messages in it.
+
+`sh scripts/check.sh throughput` delivers a mix of messages with a median of 75 KB to the reference number of accounts, on a release build and two cores: once as fast as it can, then at the rate of NFR-4 for a minute, whatever became of the messages before. It fails when more and more of them are on their way: when even the fewest at any moment of the last quarter are ten more than in the second one. No step of the pipeline asks the DNS yet; the story that adds one brings its local answers. On a development machine in December 2026 it delivered from 64 to 151 messages a second as fast as it could, other work sharing the disk. A disk that stops for some seconds shows as a peak of the messages on their way, which are caught up with after it: a peak alone does not fail the run.
 
 ## Environment variables
 
@@ -132,8 +146,9 @@ Set by hand or by the workflows:
 | Variable | Read by | Effect |
 | --- | --- | --- |
 | `TABELLARIUS_REPLAY_SEED` | replay property tests | Seed of the run; random when unset |
+| `TABELLARIUS_DELIVERY_SEED` | `any_bytes_delivered_are_read_back_and_their_row_is_small` | Seed of the run; random when unset |
 | `TABELLARIUS_DURABILITY_SEED_OVERRIDE` | durability tests | Seed of a forced-kill or power-cut run; random when unset |
-| `TABELLARIUS_KILLS` | `forced_kills`, `accounts_survive_forced_kills` | Number of forced kills of each loop; 20 when unset, 1,000 in the nightly job |
+| `TABELLARIUS_KILLS` | `forced_kills`, `accounts_survive_forced_kills`, `deliveries_survive_forced_kills` | Number of forced kills of each loop; 20 when unset, 1,000 in the nightly job |
 | `TABELLARIUS_EXT4_FS` | `forced_kills` | Mount point of a small ext4 volume; the nearly full runs alternate between it and the tmpfs. `sh scripts/check.sh kills` loop-mounts a 64 MiB ext4 image there (privileged container) |
 | `TABELLARIUS_REQUIRE_EXT4_FS` | `forced_kills` | When set, the loop fails instead of skipping the ext4 runs if `TABELLARIUS_EXT4_FS` is missing |
 | `TABELLARIUS_RECOVERY_BYTES` | `the_recovery_time` | Blob bytes of the account whose recovery is timed; 32 MiB when unset, 5,000,000,000 in the nightly job |
@@ -150,7 +165,7 @@ Set by hand or by the workflows:
 | `TABELLARIUS_CI_IMAGE` | `tests/e2e/compose.yaml` | The CI image the server under test is built from; set by `tests/e2e/run.sh`, which the harness must be started through |
 | `TABELLARIUS_E2E_NAMESERVER` | `tests/e2e/compose.yaml` | The nameserver of the container `run.sh online` starts; set by `tests/e2e/run.sh` from its argument |
 
-Set by `scripts/check.sh` or by a test for the process it starts, never by hand: `TABELLARIUS_HOST_OWNER`, `TABELLARIUS_DURABILITY_CHILD`, `TABELLARIUS_DURABILITY_DATA`, `TABELLARIUS_DURABILITY_CREDENTIALS`, `TABELLARIUS_DURABILITY_ACKS`, `TABELLARIUS_DURABILITY_SEED`, `TABELLARIUS_DURABILITY_NEAR_FULL`, `TABELLARIUS_DURABILITY_BUILD_BYTES`, `TABELLARIUS_DIRECTORY_DURABILITY_CHILD`, `TABELLARIUS_TEST_CHILD`, `TABELLARIUS_TEST_CONFIG`, `TABELLARIUS_STORE_TEST_CHILD`, `TABELLARIUS_STORE_TEST_DATA`, `TABELLARIUS_STORE_TEST_CREDENTIALS`, `TABELLARIUS_STORE_UNIT_CHILD_DATA`, `TABELLARIUS_STORE_UNIT_CHILD_CREDENTIALS`, `TABELLARIUS_MIME_COST_SHAPE` and `TABELLARIUS_MIME_MEASURES_GROWTH`.
+Set by `scripts/check.sh` or by a test for the process it starts, never by hand: `TABELLARIUS_HOST_OWNER`, `TABELLARIUS_DURABILITY_CHILD`, `TABELLARIUS_DURABILITY_DATA`, `TABELLARIUS_DURABILITY_CREDENTIALS`, `TABELLARIUS_DURABILITY_ACKS`, `TABELLARIUS_DURABILITY_SEED`, `TABELLARIUS_DURABILITY_NEAR_FULL`, `TABELLARIUS_DURABILITY_BUILD_BYTES`, `TABELLARIUS_DIRECTORY_DURABILITY_CHILD`, `TABELLARIUS_DELIVERY_DURABILITY_CHILD`, `TABELLARIUS_TEST_CHILD`, `TABELLARIUS_TEST_CONFIG`, `TABELLARIUS_STORE_TEST_CHILD`, `TABELLARIUS_STORE_TEST_DATA`, `TABELLARIUS_STORE_TEST_CREDENTIALS`, `TABELLARIUS_STORE_UNIT_CHILD_DATA`, `TABELLARIUS_STORE_UNIT_CHILD_CREDENTIALS`, `TABELLARIUS_MIME_COST_SHAPE` and `TABELLARIUS_MIME_MEASURES_GROWTH`.
 
 ## Golden fixtures
 

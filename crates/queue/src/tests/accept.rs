@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::pin::pin;
 
-use tabellarius_store::{OpFamily, StorageEffect};
+use tabellarius_store::{OpFamily, StorageEffect, WalSync};
 use tabellarius_types::actor::Origin;
 use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, INBOUND_BODY_WRITES_MAX, INBOUND_ENVELOPE_ID_MAX_BYTES,
@@ -458,18 +458,26 @@ async fn an_error_after_the_commit_leaves_the_record_open_with_its_body() {
 }
 
 /// The commit fails at its last sync, so the WAL holds the whole of it, and a
-/// server that stops there starts with the record.
+/// server that stops there starts with the record. Until then nothing else is
+/// accepted.
 #[tokio::test]
 async fn a_commit_that_may_come_back_keeps_its_body() {
     let site = Site::new("comes-back");
     let store = site.open().await;
     let before = for_two(&store, b"before").await;
-    store.fail_next_commit(QUEUE).expect("open");
+    store.fail_wal_sync(QUEUE, WalSync::File).expect("open");
     let sent = message(b"x", vec![target(1), target(2)]);
     let failed = accepted(&store, sent).await.expect_err("the sync failed");
     assert!(!store_error(&failed).nothing_persists(), "{failed}");
     assert_eq!(all_open(&store).await, [before], "undone here");
     assert_eq!(site.files().len(), 2, "its body waits for the collection");
+    let sent = message(b"y", vec![target(1), target(2)]);
+    let refused = accepted(&store, sent).await.expect_err("no write");
+    let refused = store_error(&refused);
+    assert!(
+        matches!(refused, StoreError::WriterStopped { .. }),
+        "{refused}"
+    );
 
     let stopped = Site::new("comes-back-stopped");
     let copied = std::process::Command::new("cp")
@@ -484,11 +492,9 @@ async fn a_commit_that_may_come_back_keeps_its_body() {
     assert_eq!(open.len(), 2, "the commit is whole");
     assert_eq!(body_of(&restarted, open[1]).await.expect("read"), b"x");
 
-    // Where the server went on, the next commit takes its place.
-    let after = for_two(&store, b"after").await;
-    assert_eq!(collect(&store).await, 1);
-    store.close().await.expect("closed");
-    assert_eq!(all_open(&site.open().await).await, [before, after]);
+    let after = for_two(&restarted, b"after").await;
+    assert_eq!(collect(&restarted).await, 1, "the body of no record");
+    assert_eq!(all_open(&restarted).await, [open[0], open[1], after]);
 }
 
 #[tokio::test]

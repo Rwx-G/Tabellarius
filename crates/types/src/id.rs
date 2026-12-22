@@ -86,156 +86,88 @@ fn parse(text: &str) -> Result<NonZeroU64, IdParseError> {
     NonZeroU64::new((bits >> PADDING_BITS) as u64).ok_or(IdParseError::Zero)
 }
 
-/// The id of an account: the `accounts/<id>/` directory of the data
-/// directory is named by its external form.
-///
-/// ```
-/// use std::num::NonZeroU64;
-///
-/// use tabellarius_types::id::{AccountId, AllocatedId};
-///
-/// let id = AccountId::from_allocated(NonZeroU64::MIN);
-/// assert_eq!(id.to_string(), "aaaaaaaaaaaac");
-/// assert_eq!("aaaaaaaaaaaac".parse::<AccountId>(), Ok(id));
-/// assert!("AAAAAAAAAAAAC".parse::<AccountId>().is_err());
-/// ```
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AccountId(NonZeroU64);
+/// Defines the id of an entity: a value its store's writer allocates, with
+/// the one external form of [`render`] and [`parse`].
+macro_rules! allocated_id {
+    ($(#[$documentation:meta])* $name:ident) => {
+        $(#[$documentation])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(NonZeroU64);
 
-impl AllocatedId for AccountId {
-    fn from_allocated(value: NonZeroU64) -> Self {
-        Self(value)
-    }
+        impl AllocatedId for $name {
+            fn from_allocated(value: NonZeroU64) -> Self {
+                Self(value)
+            }
 
-    fn allocated(self) -> NonZeroU64 {
-        self.0
-    }
+            fn allocated(self) -> NonZeroU64 {
+                self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                render(self.0, formatter)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, concat!(stringify!($name), "({})"), self)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = IdParseError;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                parse(text).map(Self)
+            }
+        }
+    };
 }
 
-impl fmt::Display for AccountId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        render(self.0, formatter)
-    }
+allocated_id! {
+    /// The id of an account: the `accounts/<id>/` directory of the data
+    /// directory is named by its external form.
+    ///
+    /// ```
+    /// use std::num::NonZeroU64;
+    ///
+    /// use tabellarius_types::id::{AccountId, AllocatedId};
+    ///
+    /// let id = AccountId::from_allocated(NonZeroU64::MIN);
+    /// assert_eq!(id.to_string(), "aaaaaaaaaaaac");
+    /// assert_eq!("aaaaaaaaaaaac".parse::<AccountId>(), Ok(id));
+    /// assert!("AAAAAAAAAAAAC".parse::<AccountId>().is_err());
+    /// ```
+    AccountId
 }
 
-impl fmt::Debug for AccountId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "AccountId({self})")
-    }
+allocated_id! {
+    /// The id of a Hosted domain.
+    DomainId
 }
 
-impl FromStr for AccountId {
-    type Err = IdParseError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        parse(text).map(Self)
-    }
+allocated_id! {
+    /// The id of a Mailbox, among those of its account.
+    MailboxId
 }
 
-/// The id of a Hosted domain.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DomainId(NonZeroU64);
-
-impl AllocatedId for DomainId {
-    fn from_allocated(value: NonZeroU64) -> Self {
-        Self(value)
-    }
-
-    fn allocated(self) -> NonZeroU64 {
-        self.0
-    }
+allocated_id! {
+    /// The id of a message, among those of its account. It is not the
+    /// `Message-ID` its sender chose, which two messages may share.
+    MessageId
 }
 
-impl fmt::Display for DomainId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        render(self.0, formatter)
-    }
+allocated_id! {
+    /// The id of an Alias.
+    AliasId
 }
 
-impl fmt::Debug for DomainId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "DomainId({self})")
-    }
-}
-
-impl FromStr for DomainId {
-    type Err = IdParseError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        parse(text).map(Self)
-    }
-}
-
-/// The id of an Alias.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AliasId(NonZeroU64);
-
-impl AllocatedId for AliasId {
-    fn from_allocated(value: NonZeroU64) -> Self {
-        Self(value)
-    }
-
-    fn allocated(self) -> NonZeroU64 {
-        self.0
-    }
-}
-
-impl fmt::Display for AliasId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        render(self.0, formatter)
-    }
-}
-
-impl fmt::Debug for AliasId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "AliasId({self})")
-    }
-}
-
-impl FromStr for AliasId {
-    type Err = IdParseError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        parse(text).map(Self)
-    }
-}
-
-/// The id of a Mailbox, among those of its account.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MailboxId(NonZeroU64);
-
-impl AllocatedId for MailboxId {
-    fn from_allocated(value: NonZeroU64) -> Self {
-        Self(value)
-    }
-
-    fn allocated(self) -> NonZeroU64 {
-        self.0
-    }
-}
-
-impl fmt::Display for MailboxId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        render(self.0, formatter)
-    }
-}
-
-impl fmt::Debug for MailboxId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "MailboxId({self})")
-    }
-}
-
-impl FromStr for MailboxId {
-    type Err = IdParseError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        parse(text).map(Self)
-    }
+allocated_id! {
+    /// The id of a thread, a conversation, among those of its account.
+    ThreadId
 }
 
 /// Bytes of a 256-bit id: a [`QueueBlobId`] here, and the content-keyed
@@ -441,6 +373,15 @@ mod tests {
         AccountId::from_allocated(NonZeroU64::new(value).expect("a non-zero value"))
     }
 
+    fn same_form<Id>(text: &str, value: u64)
+    where
+        Id: AllocatedId + FromStr<Err = IdParseError> + fmt::Display,
+    {
+        let id: Id = text.parse().expect("the same form");
+        assert_eq!(id.allocated().get(), value);
+        assert_eq!(id.to_string(), text);
+    }
+
     #[test]
     fn the_external_form_round_trips_at_the_edges() {
         for value in [1, 2, 31, 32, 1 << 32, u64::MAX - 1, u64::MAX] {
@@ -448,15 +389,11 @@ mod tests {
             assert_eq!(text.len(), ID_TEXT_LEN);
             assert!(text.bytes().all(|byte| ALPHABET.contains(&byte)), "{text}");
             assert_eq!(text.parse::<AccountId>(), Ok(id(value)), "{text}");
-            let domain = text.parse::<DomainId>().expect("the same form");
-            assert_eq!(domain.allocated().get(), value);
-            assert_eq!(domain.to_string(), text);
-            let alias = text.parse::<AliasId>().expect("the same form");
-            assert_eq!(alias.allocated().get(), value);
-            assert_eq!(alias.to_string(), text);
-            let mailbox = text.parse::<MailboxId>().expect("the same form");
-            assert_eq!(mailbox.allocated().get(), value);
-            assert_eq!(mailbox.to_string(), text);
+            same_form::<AliasId>(&text, value);
+            same_form::<DomainId>(&text, value);
+            same_form::<MailboxId>(&text, value);
+            same_form::<MessageId>(&text, value);
+            same_form::<ThreadId>(&text, value);
         }
     }
 

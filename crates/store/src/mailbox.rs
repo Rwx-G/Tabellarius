@@ -1,7 +1,7 @@
 //! The mailbox family (AD-7), owned by the store: the Mailboxes of an
-//! account, in its `account.db`. The one op so far gives a new account the
-//! Mailboxes that have a role. The messages, and the memberships that put
-//! them in Mailboxes, join the family with the delivery of mail.
+//! account and the messages in them, in its `account.db`. One op gives a new
+//! account the Mailboxes that have a role, the other puts a message in one
+//! of them ([`DeliverMessage`]).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
 use tabellarius_types::family::FamilyId;
@@ -12,11 +12,12 @@ use tabellarius_types::lifecycle::{
 
 use crate::Store;
 use crate::database::DatabaseName;
+use crate::deliver_message::{self, DeliverMessage, NewMessage};
 use crate::error::StoreError;
 use crate::lifecycle::TableLifecycle;
 use crate::ops::{
-    CodecError, DatabaseKind, OpFamily, StorageEffect, Table, Variant, decode_payload,
-    encode_payload,
+    BlobReference, CodecError, DatabaseKind, OpFamily, StorageEffect, Table, Variant,
+    decode_payload, encode_payload,
 };
 use crate::tx::{Prepare, Tx, TxError};
 
@@ -125,6 +126,8 @@ impl<'de> Deserialize<'de> for CreateRoleMailboxes {
 pub enum MailboxOp {
     /// Variant 1.
     CreateRoleMailboxes(CreateRoleMailboxes),
+    /// Variant 2.
+    DeliverMessage(DeliverMessage),
 }
 
 impl MailboxOp {
@@ -134,6 +137,13 @@ impl MailboxOp {
     /// changes nothing.
     pub fn create_role_mailboxes(first_uid_validity: u32) -> Self {
         MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Asked { first_uid_validity }))
+    }
+
+    /// The op that puts `message` in the Inbox of the account. Only the
+    /// crate `delivery` calls it (AD-28), so that no message skips a step of
+    /// the pipeline: a policy test finds any other caller.
+    pub fn deliver_message(message: NewMessage) -> Self {
+        MailboxOp::DeliverMessage(DeliverMessage::asked(message))
     }
 }
 
@@ -149,12 +159,25 @@ pub enum MailboxError {
     /// The account gave its last UIDVALIDITY, which has 32 bits.
     #[error("the account has no UIDVALIDITY left to give")]
     UidValidityExhausted,
-    /// The op reached `apply` without the Mailboxes its `prepare` resolves.
-    #[error("the Mailboxes were not prepared")]
+    /// The op reached `apply` without what its `prepare` resolves.
+    #[error("the op was not prepared")]
     NotPrepared,
     /// An op read from a log was submitted as a new one.
     #[error("the Mailboxes were created already")]
     CreatedAlready,
+    /// A delivery read from a log was submitted as a new one.
+    #[error("the message was delivered already")]
+    DeliveredAlready,
+    /// The account has no Mailbox to deliver to: what creates them did not
+    /// complete yet.
+    #[error("the account has no Mailboxes yet")]
+    NoMailboxes,
+    /// The Mailbox gave its last UID, which has 32 bits.
+    #[error("the Mailbox has no UID left to give")]
+    UidsExhausted,
+    /// What the row of a message holds could not be encoded.
+    #[error(transparent)]
+    Codec(#[from] CodecError),
 }
 
 /// The UIDVALIDITY to give when `wanted` is asked for: that one, or the first
@@ -220,70 +243,105 @@ impl Store {
     }
 }
 
+const MAILBOX_TABLES: [Table; 2] = [
+    Table {
+        name: MAILBOXES,
+        database: DatabaseKind::Account,
+        schema: "CREATE TABLE mailboxes (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL UNIQUE,
+                     role TEXT UNIQUE,
+                     uid_validity INTEGER NOT NULL UNIQUE
+                         CHECK (uid_validity BETWEEN 1 AND 4294967295),
+                     uid_next INTEGER NOT NULL
+                         CHECK (uid_next BETWEEN 1 AND 4294967295),
+                     highest_modseq INTEGER NOT NULL CHECK (highest_modseq > 0)
+                 ) STRICT;",
+        keyed_hash: None,
+    },
+    // Apart from the Mailboxes, whose deletion must not give a value
+    // back.
+    Table {
+        name: UID_VALIDITY,
+        database: DatabaseKind::Account,
+        schema: "CREATE TABLE mailbox_uid_validity (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     last INTEGER NOT NULL
+                 ) STRICT;",
+        keyed_hash: None,
+    },
+];
+
+const MAILBOX_LIFECYCLE: [TableLifecycle; 2] = [
+    TableLifecycle {
+        table: MAILBOXES,
+        database: DatabaseKind::Account,
+        class: LifecycleClass::OpLogged,
+        lifecycle: Lifecycle {
+            personal_data: PersonalData::Content,
+            retention: Retention::WhileAccountExists,
+            deletion: &[DeletionHook::AccountDestruction],
+        },
+        residue: Some(OpLogResidue {
+            what: "the op that created the Mailboxes of a destroyed account, with their names",
+            bounded_by: &ResidueBound::REQUIRED,
+        }),
+    },
+    TableLifecycle {
+        table: UID_VALIDITY,
+        database: DatabaseKind::Account,
+        class: LifecycleClass::OpLogged,
+        lifecycle: Lifecycle::NO_PERSONAL_DATA,
+        residue: None,
+    },
+];
+
+/// Both lists in one: a family names all it owns in one place.
+const fn joined<T: Copy, const FIRST: usize, const SECOND: usize, const ALL: usize>(
+    first: [T; FIRST],
+    second: [T; SECOND],
+) -> [T; ALL] {
+    assert!(FIRST + SECOND == ALL);
+    let mut all = [first[0]; ALL];
+    let mut index = 0;
+    while index < ALL {
+        all[index] = if index < FIRST {
+            first[index]
+        } else {
+            second[index - FIRST]
+        };
+        index += 1;
+    }
+    all
+}
+
 /// The store's mailbox family.
 pub struct MailboxFamily;
 
 impl OpFamily for MailboxFamily {
     const ID: FamilyId = FamilyId::MAILBOX;
-    const VARIANTS: &'static [Variant] = &[Variant {
-        number: 1,
-        name: "CreateRoleMailboxes",
-        version: 1,
-        database: DatabaseKind::Account,
-        storage: StorageEffect::Grows,
-        derived: &[],
-    }];
-    const TABLES: &'static [Table] = &[
-        Table {
-            name: MAILBOXES,
+    const VARIANTS: &'static [Variant] = &[
+        Variant {
+            number: 1,
+            name: "CreateRoleMailboxes",
+            version: 1,
             database: DatabaseKind::Account,
-            schema: "CREATE TABLE mailboxes (
-                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                         name TEXT NOT NULL UNIQUE,
-                         role TEXT UNIQUE,
-                         uid_validity INTEGER NOT NULL UNIQUE
-                             CHECK (uid_validity BETWEEN 1 AND 4294967295),
-                         uid_next INTEGER NOT NULL
-                             CHECK (uid_next BETWEEN 1 AND 4294967295),
-                         highest_modseq INTEGER NOT NULL CHECK (highest_modseq > 0)
-                     ) STRICT;",
-            keyed_hash: None,
+            storage: StorageEffect::Grows,
+            derived: &[],
         },
-        // Apart from the Mailboxes, whose deletion must not give a value
-        // back.
-        Table {
-            name: UID_VALIDITY,
+        Variant {
+            number: 2,
+            name: "DeliverMessage",
+            version: 1,
             database: DatabaseKind::Account,
-            schema: "CREATE TABLE mailbox_uid_validity (
-                         id INTEGER PRIMARY KEY CHECK (id = 1),
-                         last INTEGER NOT NULL
-                     ) STRICT;",
-            keyed_hash: None,
+            storage: StorageEffect::Grows,
+            derived: &[],
         },
     ];
-    const LIFECYCLE: &'static [TableLifecycle] = &[
-        TableLifecycle {
-            table: MAILBOXES,
-            database: DatabaseKind::Account,
-            class: LifecycleClass::OpLogged,
-            lifecycle: Lifecycle {
-                personal_data: PersonalData::Content,
-                retention: Retention::WhileAccountExists,
-                deletion: &[DeletionHook::AccountDestruction],
-            },
-            residue: Some(OpLogResidue {
-                what: "the op that created the Mailboxes of a destroyed account, with their names",
-                bounded_by: &ResidueBound::REQUIRED,
-            }),
-        },
-        TableLifecycle {
-            table: UID_VALIDITY,
-            database: DatabaseKind::Account,
-            class: LifecycleClass::OpLogged,
-            lifecycle: Lifecycle::NO_PERSONAL_DATA,
-            residue: None,
-        },
-    ];
+    const BLOB_REFERENCES: &'static [BlobReference] = deliver_message::BLOB_REFERENCES;
+    const TABLES: &'static [Table] = &joined::<_, 2, 5, 7>(MAILBOX_TABLES, deliver_message::TABLES);
+    const LIFECYCLE: &'static [TableLifecycle] =
+        &joined::<_, 2, 5, 7>(MAILBOX_LIFECYCLE, deliver_message::LIFECYCLE);
 
     type Op = MailboxOp;
     type Error = MailboxError;
@@ -291,18 +349,21 @@ impl OpFamily for MailboxFamily {
     fn variant(op: &MailboxOp) -> u16 {
         match op {
             MailboxOp::CreateRoleMailboxes(_) => 1,
+            MailboxOp::DeliverMessage(_) => 2,
         }
     }
 
     fn encode(op: &MailboxOp) -> Result<Vec<u8>, CodecError> {
         match op {
             MailboxOp::CreateRoleMailboxes(payload) => encode_payload(payload),
+            MailboxOp::DeliverMessage(payload) => encode_payload(payload),
         }
     }
 
     fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<MailboxOp, CodecError> {
         match (variant, version) {
             (1, 1) => decode_payload(payload).map(MailboxOp::CreateRoleMailboxes),
+            (2, 1) => decode_payload(payload).map(MailboxOp::DeliverMessage),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -319,11 +380,17 @@ impl OpFamily for MailboxFamily {
             MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Prepared(_))) => {
                 Err(MailboxError::CreatedAlready)
             }
+            MailboxOp::DeliverMessage(delivery) => {
+                delivery.prepare(prepare).map(MailboxOp::DeliverMessage)
+            }
         }
     }
 
     fn apply(op: &MailboxOp, tx: &Tx<'_>) -> Result<(), MailboxError> {
-        let MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(stage)) = op;
+        let stage = match op {
+            MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(stage)) => stage,
+            MailboxOp::DeliverMessage(delivery) => return delivery.apply(tx),
+        };
         let Stage::Prepared(mailboxes) = stage else {
             return Err(MailboxError::NotPrepared);
         };
@@ -366,9 +433,10 @@ impl OpFamily for MailboxFamily {
                 highest_modseq: 1,
             })
             .collect();
-        vec![MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(
-            Stage::Prepared(mailboxes),
-        ))]
+        vec![
+            MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Prepared(mailboxes))),
+            MailboxOp::DeliverMessage(DeliverMessage::golden_sample()),
+        ]
     }
 }
 

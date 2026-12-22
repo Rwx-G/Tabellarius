@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its DNS resolver, its web listeners and its certificates. Each protocol epic will add its own sections: SMTP, IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its DNS resolver, its web listeners, its certificates and the delivery of messages. Each protocol epic will add its own sections: SMTP, IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -174,6 +174,19 @@ The attackers are someone on the path to the certification authority, the author
 - **DNS records.** The value to publish for a name in `acme.dns_names` is public. What it is derived from, which holds the thumbprint of the account key, is neither stored, shown nor logged. The nameservers of the zone are asked less often as the order ages, and an authority that does not answer is asked about one order, not about each.
 
 Not protected: whoever controls the DNS of a name, or the path between the authority and the server, can obtain a certificate for that name. An administrator can point `acme.directory` at any host, which the audit log shows.
+
+## Delivery of messages
+
+The attacker is whoever writes a message, or a header of it, to a User of the server.
+
+- **What a message costs.** It is read within the limits of `types::limits`, which cut what is read of it, never what is stored. The deliveries under way share `DELIVERY_MEMORY_BYTES`, and `DELIVERIES_READ_AT_ONCE` of them are read, sealed and synced at once: the others wait and hold nothing but what their caller gave them. Large messages have a share of the memory and of the places of their own (`DELIVERY_LARGE_MEMORY_BYTES`, `DELIVERIES_LARGE_READ_AT_ONCE`), so whoever sends many of them delays the large messages of others, not the small ones.
+- **What it leaves in the database.** The row of a message, which its op log entry repeats, holds at most `MESSAGE_METADATA_MAX_BYTES`, whatever its headers and its parts are. What was cut is marked in the row, so a client can tell a list that is not whole.
+- **Forged trace headers.** The `Return-Path` that counts is the one the server puts first, from the envelope; one the message brought stays below it. No text of the peer that goes into a trace header can end its line, so it adds no header. A message that begins with a space or a tab would continue the last trace header: an empty line is put between the two.
+- **Threads.** Whoever knows the `Message-ID` and the subject of a message can write one that joins its thread, as any reply does. It cannot merge two threads or move a message from one to another.
+- **Two Users.** A delivery goes to one account and reads that account alone. Its errors hold no address, subject or file name, and the debug form of what is read of a message has sizes and counts alone.
+- **A disk that fails.** A delivery that is answered is on stable storage, the directory entry of a new log of the database included. One failure leaves its outcome unknown until the next start: a commit whose last sync fails may be whole on the disk or not. The account database then takes no more writes and the server stops. A sender that was told of a temporary failure tries again and may leave a second copy; nothing is lost.
+
+Not protected: until the op log is pruned, the entry of a deleted message still says what its row said, its correspondents, its subject and the start of its text among them, encrypted like the rest of the database.
 
 ## Where the details live
 

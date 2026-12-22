@@ -135,3 +135,33 @@ fn a_torn_frame_found_again_by_a_later_recovery_counts_once() {
     assert_eq!(database.torn_frames(), 3, "another frame, or another WAL");
     std::fs::remove_dir_all(&directory).expect("clean up");
 }
+
+/// SQLite alone reports the first failure and not the second.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[cfg_attr(miri, ignore = "calls into SQLite")]
+fn a_commit_fails_when_its_wal_or_the_directory_that_names_it_is_not_synced() {
+    use crate::faults::{WalSync, fail_sync};
+
+    let directory = scratch("sync").canonicalize().expect("a path");
+    let keyring = keyring(&directory);
+    for (name, sync, code) in [
+        ("file", WalSync::File, ffi::SQLITE_IOERR_FSYNC),
+        ("directory", WalSync::Directory, ffi::SQLITE_IOERR_DIR_FSYNC),
+    ] {
+        let path = directory.join(format!("{name}.db"));
+        let database =
+            EncryptedDatabase::open(&path, "unit", &keyring, &OpenOptions::new()).expect("open");
+        let connection = database.connect().expect("connection");
+        fail_sync(&directory.join(format!("{name}.db-wal")), sync);
+        let error = connection
+            .execute_batch("CREATE TABLE t(x)")
+            .expect_err("not synced");
+        let reported = error.sqlite_error().map(|error| error.extended_code);
+        assert_eq!(reported, Some(code), "{name}");
+        connection
+            .execute_batch("CREATE TABLE t(x)")
+            .expect("synced");
+    }
+    std::fs::remove_dir_all(&directory).expect("clean up");
+}
