@@ -1698,12 +1698,14 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         let near_full = !capped.is_empty() && run % NEAR_FULL_EVERY == NEAR_FULL_EVERY - 1;
         let mut filler = None;
         let mut near_full_turn = None;
+        let mut refused_nothing_yet = false;
         let subject = if near_full {
             let turn = usize::try_from(run / NEAR_FULL_EVERY).expect("run") % capped.len();
             near_full_turn = Some(turn);
             let target = &mut capped[turn];
             target.runs += 1;
             near_full_runs += 1;
+            refused_nothing_yet = target.refusals == 0;
             let slack = rng.below(4 * MAX_BLOB_BYTES);
             let (mut placed, mut free) = Filler::fill(&target.directory, slack);
             if free < NEAR_FULL_RESET_BYTES {
@@ -1730,10 +1732,13 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         let tear = Tear::of_run(run, &mut rng);
         tears.arm(tear);
         let mut running = Running::start(subject, &credentials, rng.next(), near_full, tear);
+        // Until a nearly full file system refused a write, its runs wait for
+        // that: on a slow machine a random moment may always come before.
+        let awaits_refusal = refused_nothing_yet && tear.is_none();
         // One kill in four of the runs that tear nothing lands at a random
         // point of the start, recovery included; the others once the child
         // writes, or once it tore its write.
-        if tear.is_none() && rng.below(4) == 0 {
+        if tear.is_none() && !awaits_refusal && rng.below(4) == 0 {
             early_kills += 1;
             std::thread::sleep(rng.millis(300));
         } else {
@@ -1745,6 +1750,13 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
                 "run {run}: the child never got ready: {:?}",
                 running.errors
             );
+            if awaits_refusal && running.refused.is_empty() {
+                assert!(
+                    running.wait_for(CHILD_REFUSED, Duration::from_secs(120)),
+                    "run {run}: the nearly full file system refused no write: {:?}",
+                    running.errors
+                );
+            }
             running.run_on(tear, rng.millis(800));
         }
         let ended = running.kill();
@@ -1817,11 +1829,10 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
     tears.check();
     for target in &capped {
         assert!(target.runs > 0, "no nearly full run on {}", target.label);
-    }
-    if let Some(ext4) = capped.iter().find(|target| target.label == "ext4") {
         assert!(
-            ext4.refusals > 0,
-            "the nearly full ext4 runs never refused a write: ENOSPC on ext4 went untested"
+            target.refusals > 0,
+            "the nearly full {} runs never refused a write: ENOSPC there went untested",
+            target.label
         );
     }
     assert!(
