@@ -1598,6 +1598,7 @@ So that mail arrives encrypted whenever the peer can, SMTP smuggling cannot inje
 **Given** a certificate for the mail host from story 2.7
 **When** a peer sends `EHLO` on port 25
 **Then** `STARTTLS` is advertised, the handshake uses the `tls` SMTP configuration (TLS 1.2 floor, X25519MLKEM768 first, never post-quantum groups alone), and after the handshake the session state is reset so the peer must send `EHLO` again
+**And** a peer that names no host, or a host the server has no certificate for, gets the certificate of the mail host: many mail servers send no server name, and refusing them would make them deliver in plaintext
 
 **Given** no certificate has been issued yet for the mail host
 **When** a peer sends `EHLO` on port 25
