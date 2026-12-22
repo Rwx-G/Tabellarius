@@ -15,6 +15,7 @@ use tabellarius_types::limits::{
     ADMIN_REPLY_MAX_BYTES, CLIENT_HOST_NAMES_MAX, DOMAINS_PER_PAGE_MAX,
 };
 
+use crate::accounts::{self, ACCOUNT_SUMMARY_MAX_BYTES, AccountSummary};
 use crate::failure::{Refused, store_failure};
 use crate::page::page_start;
 use crate::principal::actor;
@@ -45,6 +46,9 @@ pub struct DomainView {
     pub domain: NameView,
     /// Its client host names, in order.
     pub host_names: Vec<NameView>,
+    /// The account chosen for the mail of its reserved addresses, or the
+    /// first one it got. Closed, it receives none: they refuse it for now.
+    pub postmaster_account: Option<AccountSummary>,
 }
 
 /// A page of the Hosted domains, in the order of their names: at most
@@ -70,7 +74,8 @@ const NAME_VIEW_MAX_BYTES: usize =
     r#"{"name":"","unicode":""}"#.len() + (1 + 4) * DomainName::MAX_LEN;
 
 /// The most bytes of a [`DomainView`] in JSON, commas included.
-const DOMAIN_VIEW_MAX_BYTES: usize = r#"{"domain":,"host_names":[]}"#.len()
+const DOMAIN_VIEW_MAX_BYTES: usize = r#"{"domain":,"host_names":[],"postmaster_account":}"#.len()
+    + ACCOUNT_SUMMARY_MAX_BYTES
     + (1 + CLIENT_HOST_NAMES_MAX) * (NAME_VIEW_MAX_BYTES + 1);
 
 /// The most bytes of a [`DomainPage`] in JSON.
@@ -83,8 +88,24 @@ const _: () = assert!(
     "a page of the Hosted domains may be larger than what a command reads"
 );
 
-/// The body that adds a Hosted domain, or a client host name to one. The
-/// answer is the [`NameView`] added.
+/// The body that adds a Hosted domain. The answer is the [`NameView`] added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainAddition {
+    /// The name, as a person types it.
+    pub name: String,
+    /// The primary address of the account its reserved addresses lead to, in
+    /// any Hosted domain. Without one, it is the first account created in the
+    /// domain.
+    #[serde(default)]
+    pub postmaster_account: Option<String>,
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The body that adds a client host name to a Hosted domain. The answer is
+/// the [`NameView`] added.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NameAddition {
@@ -230,7 +251,7 @@ fn typed(what: &str, text: &str) -> Result<DomainName, Refused> {
 }
 
 /// The Hosted domain a path names.
-pub(crate) struct PathDomain(DomainName);
+pub(crate) struct PathDomain(pub(crate) DomainName);
 
 impl<S: Send + Sync> FromRequestParts<S> for PathDomain {
     type Rejection = Refused;
@@ -258,7 +279,7 @@ impl<S: Send + Sync> FromRequestParts<S> for PathHostName {
 }
 
 /// A JSON body, whose refusal is a problem document.
-pub(crate) struct Body<T>(T);
+pub(crate) struct Body<T>(pub(crate) T);
 
 impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Body<T> {
     type Rejection = Refused;
@@ -273,12 +294,16 @@ pub(crate) async fn list(
     _: LocalPeer,
     State(admin): State<Arc<Admin>>,
     RawQuery(query): RawQuery,
-) -> Result<Json<DomainPage>, Refused> {
+) -> Result<Response, Refused> {
     let start = page_start(query.as_deref(), "the name to list after")?;
     let start = start.map(|name| typed("name to list after", name));
     let start = start.transpose()?;
     let start = start.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
     let snapshot = admin.directory.snapshot();
+    let without_store = match accounts::without_store(&admin).await {
+        Ok(without_store) => without_store,
+        Err(failure) => return Ok(failure),
+    };
     let mut rest = snapshot
         .domains()
         .range::<DomainName, _>((start, Bound::Unbounded));
@@ -288,22 +313,31 @@ pub(crate) async fn list(
         .map(|(domain, host_names)| DomainView {
             domain: domain.into(),
             host_names: host_names.iter().map(NameView::from).collect(),
+            postmaster_account: accounts::postmaster(&snapshot, domain, &without_store),
         })
         .collect();
     let next = rest
         .next()
         .and_then(|_| domains.last())
         .map(|last| last.domain.name.clone());
-    Ok(Json(DomainPage { domains, next }))
+    Ok(Json(DomainPage { domains, next }).into_response())
 }
 
 pub(crate) async fn add(
     peer: LocalPeer,
     State(admin): State<Arc<Admin>>,
     headers: HeaderMap,
-    Body(NameAddition { name, reason }): Body<NameAddition>,
+    Body(addition): Body<DomainAddition>,
 ) -> Result<Response, Refused> {
+    let DomainAddition {
+        name,
+        postmaster_account,
+        reason,
+    } = addition;
     let domain = typed("domain", &name)?;
+    let postmaster = postmaster_account
+        .map(|address| accounts::typed("postmaster account", &address))
+        .transpose()?;
     let actor = acting(peer, &headers, reason)?;
     let changed = admin
         .directory
@@ -312,6 +346,7 @@ pub(crate) async fn add(
             actor,
             admin.clock.now_unix_ms(),
             domain.clone(),
+            postmaster,
         )
         .await;
     Ok(answer(changed, &domain))
@@ -383,7 +418,7 @@ pub(crate) async fn verify(
     Json(verification(&domain, report)).into_response()
 }
 
-fn acting(
+pub(crate) fn acting(
     LocalPeer(principal): LocalPeer,
     headers: &HeaderMap,
     reason: Option<String>,
@@ -396,30 +431,53 @@ fn acting(
 fn answer(changed: Result<(), ChangeError>, name: &DomainName) -> Response {
     match changed {
         Ok(()) => Json(NameView::from(name)).into_response(),
-        Err(ChangeError::Refused(reason)) => refusal(&reason),
-        Err(ChangeError::Store(error)) => {
-            store_failure(&error, "the Hosted domains were not changed")
+        Err(error) => failed(&error, "the Hosted domains were not changed"),
+    }
+}
+
+/// The answer to a change of the directory that failed: `what` says which
+/// part of it did not happen, when it is known.
+pub(crate) fn failed(error: &ChangeError, what: &str) -> Response {
+    match error {
+        ChangeError::Refused(reason) => refusal(reason),
+        ChangeError::Store(error) => store_failure(error, what),
+        ChangeError::Intent(_) | ChangeError::NoUidValidity | ChangeError::StoreAskedBefore => {
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&format!("{what}: {error}")),
+            )
         }
-        Err(ChangeError::Died) => problem(
+        ChangeError::Died => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some("the change failed; whether it took effect is unknown"),
         ),
     }
 }
 
-fn refusal(reason: &Refusal) -> Response {
+pub(crate) fn refusal(reason: &Refusal) -> Response {
     let status = match reason {
-        Refusal::NotHosted { .. } | Refusal::NoSuchHostName { .. } => StatusCode::NOT_FOUND,
+        Refusal::NotHosted { .. }
+        | Refusal::NoSuchHostName { .. }
+        | Refusal::NoSuchAccount { .. }
+        | Refusal::NotGranted { .. } => StatusCode::NOT_FOUND,
         Refusal::AlreadyHosted { .. }
         | Refusal::DerivedNameOfServer { .. }
         | Refusal::DerivedNameTaken { .. }
         | Refusal::InUse { .. }
         | Refusal::HostNameTaken { .. }
         | Refusal::HostNameDerived { .. }
-        | Refusal::TooManyHostNames { .. } => StatusCode::CONFLICT,
-        Refusal::NoDerivedName { .. } | Refusal::OutsideDomain { .. } => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        | Refusal::TooManyHostNames { .. }
+        | Refusal::AddressTaken { .. }
+        | Refusal::NotInState { .. }
+        | Refusal::AddressGranted { .. }
+        | Refusal::ServesDomains { .. }
+        | Refusal::GrantedAlready { .. }
+        | Refusal::TooManyGrants { .. } => StatusCode::CONFLICT,
+        Refusal::NoDerivedName { .. }
+        | Refusal::OutsideDomain { .. }
+        | Refusal::ReservedAddress { .. }
+        | Refusal::OwnAddress { .. }
+        | Refusal::QuotaTooLarge => StatusCode::UNPROCESSABLE_ENTITY,
     };
     problem(status, Some(&reason.to_string()))
 }
@@ -432,6 +490,7 @@ mod tests {
     use tabellarius_store::StoreError;
 
     use super::*;
+    use crate::accounts::{AccountState, AddressView};
 
     #[test]
     fn a_verification_tells_each_result_apart() {
@@ -510,6 +569,15 @@ mod tests {
         let domain = DomainView {
             domain: name.clone(),
             host_names: vec![name; CLIENT_HOST_NAMES_MAX],
+            postmaster_account: Some(AccountSummary {
+                id: "x".repeat(ACCOUNT_SUMMARY_MAX_BYTES / 2),
+                address: AddressView {
+                    address: String::new(),
+                    unicode: None,
+                },
+                state: AccountState::Suspended,
+                store_ready: false,
+            }),
         };
         assert!(bytes(&json!(domain)) <= DOMAIN_VIEW_MAX_BYTES);
         let page = DomainPage {

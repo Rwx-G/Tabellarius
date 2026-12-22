@@ -298,7 +298,8 @@ pub struct PageKeyState {
 pub(crate) struct Inspected {
     name: DatabaseName,
     path: PathBuf,
-    versions: Option<Versions>,
+    /// None for a database nothing was committed in yet.
+    pub(crate) versions: Option<Versions>,
     reserved: BTreeMap<KeyGeneration, u64>,
     retired: BTreeSet<KeyGeneration>,
     pub(crate) freshness: Found,

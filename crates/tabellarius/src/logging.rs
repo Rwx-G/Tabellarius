@@ -220,9 +220,15 @@ impl Scrubber {
                 single.push(character);
             }
         }
-        let mut scrubbed = self.accounts(&self.addresses(&without_panic_message(&single)));
+        let mut scrubbed = self.text(&single);
         scrubbed.push('\n');
         scrubbed
+    }
+
+    /// `text` without the message of a panic, its addresses and account ids
+    /// replaced by pseudonyms.
+    pub(crate) fn text(&self, text: &str) -> String {
+        self.accounts(&self.addresses(&without_panic_message(text)))
     }
 
     fn addresses(&self, text: &str) -> String {

@@ -4,9 +4,10 @@
 //! the alert travels.
 //!
 //! An alert says that a condition holds. Its [`AlertKey`] names the
-//! condition: raising an alert whose key is open already changes nothing, so
+//! condition: raising an alert whose key is open already opens no other, so
 //! a crate raises at every check that finds the condition and clears the key
-//! at every check that does not.
+//! at every check that does not. At most the text of the open one follows
+//! ([`Alert::text_follows`]).
 //!
 //! ```
 //! use tabellarius_types::alert::{Alert, AlertKey, AlertSink, RecordingAlerts};
@@ -59,16 +60,18 @@ pub enum Alert {
         /// The threshold they passed.
         threshold: u64,
     },
-    /// A cross-store flow the startup sweep could not complete (AD-27).
+    /// A cross-store flow that could not be completed yet (AD-27), at the
+    /// start or since.
     IntentLeftOpen {
         /// The kind of the intent.
         kind: IntentKind,
         /// Its id.
         id: String,
-        /// Why it stays open.
+        /// Why it stays open, at the last run.
         reason: String,
     },
-    /// The startup sweep left more flows open than it names one by one.
+    /// The start or the maintenance left more flows open than it names one by
+    /// one.
     IntentsLeftOpen {
         /// How many it did not name.
         unnamed: u64,
@@ -107,6 +110,21 @@ impl Alert {
             Alert::UndocumentedBlocklistCode { zone, .. } => AlertKey::blocklist_code(zone),
         }
     }
+
+    /// Whether the text of an open alert becomes that of the last one raised
+    /// for its condition. Not when it holds a figure that moves at each
+    /// check, each of which would be stored, nor when it says where the
+    /// current state is shown.
+    pub const fn text_follows(&self) -> bool {
+        match self {
+            Alert::IntentLeftOpen { .. } => true,
+            Alert::OpLogGrowthWithoutSnapshot { .. }
+            | Alert::ConsumerLagging { .. }
+            | Alert::IntentsLeftOpen { .. }
+            | Alert::DnsValidationUnavailable { .. }
+            | Alert::UndocumentedBlocklistCode { .. } => false,
+        }
+    }
 }
 
 /// What the Administrator reads.
@@ -131,14 +149,12 @@ impl fmt::Display for Alert {
                 formatter,
                 "consumer {consumer} is {entries_behind} entries behind {source} in {target}, more than {threshold}"
             ),
-            Alert::IntentLeftOpen { kind, id, reason } => write!(
-                formatter,
-                "intent {kind} {id} was not completed at the start: {reason}"
-            ),
-            Alert::IntentsLeftOpen { unnamed } => write!(
-                formatter,
-                "{unnamed} more intents were not completed at the start"
-            ),
+            Alert::IntentLeftOpen { kind, id, reason } => {
+                write!(formatter, "intent {kind} {id} is not completed: {reason}")
+            }
+            Alert::IntentsLeftOpen { unnamed } => {
+                write!(formatter, "{unnamed} more intents are not completed")
+            }
             Alert::DnsValidationUnavailable { reason } => write!(
                 formatter,
                 "DNSSEC validation is unavailable and DANE is disabled (`tabellarius admin dns status` gives the current reason): {reason}"

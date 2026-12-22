@@ -50,20 +50,25 @@
 //!
 //! # Pseudonyms
 //!
-//! An entry never holds an account id. An account, as the actor or as the
-//! target, gets a keyed pseudonym the first time an entry names it, kept in
-//! a table of its own; deleting that row ([`delete_pseudonym`]) leaves the
-//! entries, and their MACs, as they are. The pseudonym also covers the
-//! position of the entry it was made for, so an account named again after
-//! its row went gets another one.
+//! An entry never holds an account id. An account, as the actor, as the
+//! target or as a value, gets a keyed pseudonym the first time an entry
+//! names it, kept in a table of its own; deleting that row
+//! ([`delete_pseudonym`]) leaves the entries, and their MACs, as they are.
+//! The pseudonym also covers the position of the entry it was made for, so
+//! an account named again after its row went gets another one.
+//!
+//! An address goes by a pseudonym made the same way, for the account it is
+//! recorded about ([`OwnedAddress`]): an address has one for each. Another
+//! table tells which address each stands for, and its rows about an account
+//! go with the pseudonym of the account.
 //!
 //! [`delete_pseudonym`] belongs to the destruction of an account, and to
 //! nothing else. It records no entry of its own, which could not name the
 //! account: the entry of the destruction, in the same batch or before it,
 //! is what tells that it happened.
 //!
-//! No MAC covers that table: whoever can write `global.db` can have an
-//! entry point to another account, and [`verify`] does not see it.
+//! No MAC covers those tables: whoever can write `global.db` can have an
+//! entry point to another account or address, and [`verify`] does not see it.
 
 #![forbid(unsafe_code)]
 
@@ -77,10 +82,20 @@ mod tests;
 
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_types::address::Address;
 use tabellarius_types::id::AccountId;
 
 pub use family::{AuditError, AuditFamily, AuditOp, DeletePseudonym, RecordEntry};
 pub use verify::{Failure, Verification, end_verifies, verify};
+
+/// An address an entry names, by a pseudonym.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedAddress {
+    /// The account whose destruction makes the pseudonym unreadable.
+    pub account: AccountId,
+    /// The address, which may be another's.
+    pub address: Address,
+}
 
 /// What was done. The list is closed: a service that audits something new
 /// adds its action here, so no two of them invent a format.
@@ -120,6 +135,49 @@ pub enum Action {
         /// The host name.
         host_name: String,
     },
+    /// The account that gets the mail of the reserved addresses of a Hosted
+    /// domain was chosen, by somebody or as the first of the domain. The
+    /// entry holds pseudonyms.
+    DomainPostmasterSet {
+        /// The account that got it before.
+        old: Option<AccountId>,
+        /// The account that gets it.
+        new: AccountId,
+    },
+    /// An account was created.
+    AccountCreate,
+    /// An account was suspended.
+    AccountSuspend,
+    /// A suspended account was resumed.
+    AccountResume,
+    /// An account was closed.
+    AccountDelete,
+    /// A closed account got back the state it had.
+    AccountUndelete,
+    /// An account got another address.
+    AccountRename {
+        /// The address before.
+        old: OwnedAddress,
+        /// The address after.
+        new: OwnedAddress,
+    },
+    /// An account got another quota.
+    AccountQuotaSet {
+        /// The bytes before; none for no quota.
+        old: Option<u64>,
+        /// The bytes after.
+        new: Option<u64>,
+    },
+    /// An account may send as an address beside its own.
+    AccountSendAsGrant {
+        /// That address.
+        send_as: OwnedAddress,
+    },
+    /// An account may no longer send as an address.
+    AccountSendAsRevoke {
+        /// That address.
+        send_as: OwnedAddress,
+    },
 }
 
 impl Action {
@@ -131,6 +189,16 @@ impl Action {
             Action::DomainRemove { .. } => "domain.remove",
             Action::DomainHostNameAdd { .. } => "domain.host_name.add",
             Action::DomainHostNameRemove { .. } => "domain.host_name.remove",
+            Action::DomainPostmasterSet { .. } => "domain.postmaster.set",
+            Action::AccountCreate => "account.create",
+            Action::AccountSuspend => "account.suspend",
+            Action::AccountResume => "account.resume",
+            Action::AccountDelete => "account.delete",
+            Action::AccountUndelete => "account.undelete",
+            Action::AccountRename { .. } => "account.rename",
+            Action::AccountQuotaSet { .. } => "account.quota.set",
+            Action::AccountSendAsGrant { .. } => "account.send_as.grant",
+            Action::AccountSendAsRevoke { .. } => "account.send_as.revoke",
         }
     }
 }
@@ -152,9 +220,10 @@ pub fn entry(action: Action, target: Target) -> AuditOp {
     AuditOp::RecordEntry(RecordEntry::new(action, target))
 }
 
-/// The op that forgets which account a pseudonym stands for, for the
-/// destruction of the account alone, whose own entry records it. An account
-/// no entry named has none, and the op then changes nothing.
+/// The op that forgets which account a pseudonym stands for, and which
+/// addresses those recorded about it do, for the destruction of the account
+/// alone, whose own entry records it. An account no entry named has none, and
+/// the op then changes nothing.
 pub fn delete_pseudonym(account: AccountId) -> AuditOp {
     AuditOp::DeletePseudonym(DeletePseudonym { account })
 }

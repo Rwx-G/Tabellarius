@@ -1,7 +1,7 @@
 //! The sink the binary injects: which conditions are open, what waits to be
 //! stored, and the task that stores it.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tabellarius_store::{DatabaseName, Store, StoreError};
@@ -11,14 +11,14 @@ use tabellarius_types::limits::{ALERT_TEXT_MAX_BYTES, ALERTS_OPEN_MAX};
 use tokio::sync::Notify;
 
 use crate::stored::{Open, batch, open};
-use crate::{AlertOp, ClearAlert, RaiseAlert};
+use crate::{AlertOp, ClearAlert, RaiseAlert, RewordAlert};
 
 /// The conditions known to hold and the changes waiting to be stored.
 #[derive(Default)]
 struct State {
-    /// The conditions with an open alert, once every change of `waiting` is
-    /// stored.
-    open: BTreeSet<AlertKey>,
+    /// The conditions with an open alert, and its text, once every change of
+    /// `waiting` is stored.
+    open: BTreeMap<AlertKey, String>,
     /// The changes to store, oldest first.
     waiting: VecDeque<Change>,
     /// The conditions whose last change was not stored, already logged:
@@ -30,8 +30,10 @@ struct State {
 #[derive(Clone)]
 struct Change {
     key: AlertKey,
-    /// What the alert to open says; `None` clears it.
-    raised: Option<String>,
+    /// What the open alert says before it; `None` when there is none.
+    before: Option<String>,
+    /// What it says after it; `None` clears it.
+    after: Option<String>,
     at_unix_ms: i64,
 }
 
@@ -39,7 +41,12 @@ impl Change {
     fn op(self) -> AlertOp {
         let kind = self.key.kind().as_str().to_owned();
         let subject = self.key.subject().to_owned();
-        match self.raised {
+        match self.after {
+            Some(text) if self.before.is_some() => AlertOp::RewordAlert(RewordAlert {
+                kind,
+                subject,
+                text,
+            }),
             Some(text) => AlertOp::RaiseAlert(RaiseAlert {
                 id: None,
                 kind,
@@ -121,7 +128,7 @@ impl Alerts {
     pub fn open(&self, kind: AlertKind) -> Vec<AlertKey> {
         self.state()
             .open
-            .iter()
+            .keys()
             .filter(|key| key.kind() == kind)
             .cloned()
             .collect()
@@ -137,11 +144,10 @@ impl Alerts {
     fn forget(&self, change: &Change, error: &StoreError) {
         let mut state = self.state();
         state.waiting.retain(|waiting| waiting.key != change.key);
-        if change.raised.is_some() {
-            state.open.remove(&change.key);
-        } else {
-            state.open.insert(change.key.clone());
-        }
+        match &change.before {
+            Some(text) => state.open.insert(change.key.clone(), text.clone()),
+            None => state.open.remove(&change.key),
+        };
         let news = state.refuse(&change.key);
         drop(state);
         if news {
@@ -154,15 +160,20 @@ impl Alerts {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queues `raised` or a clear for `key` in `state`, unless the queue is
-    /// full.
-    fn queue(&self, state: &mut State, key: &AlertKey, raised: Option<String>) -> bool {
+    /// Has the alert of `key` say `after`, or clears it, in `state` and in the
+    /// queue, unless that is full.
+    fn queue(&self, state: &mut State, key: &AlertKey, after: Option<String>) -> bool {
         if state.waiting.len() >= ALERTS_OPEN_MAX {
             return false;
         }
+        let before = match &after {
+            Some(text) => state.open.insert(key.clone(), text.clone()),
+            None => state.open.remove(key),
+        };
         state.waiting.push_back(Change {
             key: key.clone(),
-            raised,
+            before,
+            after,
             at_unix_ms: self.clock.now_unix_ms(),
         });
         self.changed.notify_one();
@@ -199,18 +210,16 @@ async fn clear_forgotten(store: &Store, forgotten: Vec<(String, String)>, at_uni
 impl AlertSink for Alerts {
     fn raise(&self, alert: Alert) {
         let key = alert.key();
-        let mut state = self.state();
-        if state.open.contains(&key) {
-            return;
-        }
         let mut text = alert.to_string();
         text.truncate(text.floor_char_boundary(ALERT_TEXT_MAX_BYTES));
-        let known = state.refused.contains(&key);
-        let taken =
-            state.open.len() < ALERTS_OPEN_MAX && self.queue(&mut state, &key, Some(text.clone()));
-        if taken {
-            state.open.insert(key.clone());
+        let mut state = self.state();
+        let open = state.open.get(&key);
+        if open.is_some_and(|open| *open == text || !alert.text_follows()) {
+            return;
         }
+        let room = open.is_some() || state.open.len() < ALERTS_OPEN_MAX;
+        let known = state.refused.contains(&key);
+        let taken = room && self.queue(&mut state, &key, Some(text.clone()));
         let dropped = !taken && state.refuse(&key);
         // The log may wait for its reader; other callers must not.
         drop(state);
@@ -224,11 +233,10 @@ impl AlertSink for Alerts {
     fn clear(&self, key: &AlertKey) {
         let mut state = self.state();
         let refused = state.refused.contains(key);
-        if state.open.contains(key) {
+        if state.open.contains_key(key) {
             if !self.queue(&mut state, key, None) {
                 return;
             }
-            state.open.remove(key);
             if refused {
                 // Its clear was logged when it was first tried.
                 return;

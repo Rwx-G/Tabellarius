@@ -172,6 +172,13 @@ pub(crate) fn open(
         state.user,
     )
     .map_err(|error| keyring_behind(name, error))?;
+    if inspected.versions.is_none() {
+        // Before the first commit in the database, which a power cut would
+        // lose with a directory its parent does not hold durably. An earlier
+        // process may have made the directories and died before this.
+        tree::sync_directory(on_pool, &state.data_directory)?;
+        tree::sync_directory(on_pool, &directory)?;
+    }
     let checked = match check {
         FreshnessCheck::Enforce => true,
         FreshnessCheck::AcceptEmpty => inspected.freshness.progress.head > 0,

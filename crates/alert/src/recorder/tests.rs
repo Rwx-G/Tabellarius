@@ -8,6 +8,7 @@ use std::time::Duration;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{KeyringFamily, LifecycleRegistry, PausePoint, Registry, SequenceFamily};
 use tabellarius_types::ManualClock;
+use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_LISTED_MAX};
 
 use super::*;
@@ -170,6 +171,76 @@ async fn a_lasting_condition_has_one_alert_and_a_returning_one_another() {
         Some(START_UNIX_MS + 1_000)
     );
     store.close().await.expect("closed");
+}
+
+fn left_open(reason: &str) -> Alert {
+    Alert::IntentLeftOpen {
+        kind: IntentKind::TEST_GLOBAL_NOTES,
+        id: "flow-1".to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn the_text_of_an_open_alert_follows_its_reason() {
+    let site = Site::new();
+    let (store, alerts) = site.open("data").await;
+    let shown = async |store: &Store| -> Vec<(String, i64)> {
+        let listing = list(store).await.expect("listed");
+        let alerts = listing.alerts.into_iter();
+        alerts
+            .map(|alert| (alert.text, alert.raised_at_unix_ms))
+            .collect()
+    };
+    let says = |reason: &str| vec![(left_open(reason).to_string(), START_UNIX_MS)];
+    alerts.raise(left_open("the disk is full"));
+    settle(&alerts, &store).await;
+    site.clock.advance(1_000);
+    alerts.raise(left_open("a file is in the way"));
+    settle(&alerts, &store).await;
+    assert_eq!(shown(&store).await, says("a file is in the way"));
+    let ops = logged_ops(&store).await;
+    alerts.raise(left_open("a file is in the way"));
+    settle(&alerts, &store).await;
+    assert_eq!(logged_ops(&store).await, ops, "nothing changed");
+    store.close().await.expect("closed");
+
+    // The text is read back, so only another one is stored.
+    let (store, alerts) = site.open("data").await;
+    let ops = logged_ops(&store).await;
+    alerts.raise(left_open("a file is in the way"));
+    settle(&alerts, &store).await;
+    assert_eq!(logged_ops(&store).await, ops);
+
+    // One that is refused is tried again, and the alert stays open meanwhile.
+    let (broken, _) = site.open("broken").await;
+    broken
+        .stop_writer(GLOBAL, "the test stops it")
+        .expect("stopped");
+    alerts.raise(left_open("the disk is full"));
+    settle(&alerts, &broken).await;
+    assert_eq!(alerts.open(AlertKind::IntentOpen).len(), 1);
+    alerts.raise(left_open("the disk is full"));
+    settle(&alerts, &store).await;
+    assert_eq!(shown(&store).await, says("the disk is full"));
+}
+
+/// Each check finds another figure, and storing each would never end.
+#[tokio::test]
+async fn an_alert_about_a_figure_keeps_the_one_it_was_raised_with() {
+    let site = Site::new();
+    let (store, alerts) = site.open("data").await;
+    let growth = |entries| Alert::OpLogGrowthWithoutSnapshot {
+        database: "global.db".to_owned(),
+        entries,
+        threshold: 10,
+    };
+    alerts.raise(growth(11));
+    settle(&alerts, &store).await;
+    let ops = logged_ops(&store).await;
+    alerts.raise(growth(12));
+    settle(&alerts, &store).await;
+    assert_eq!(logged_ops(&store).await, ops);
 }
 
 #[tokio::test]
@@ -341,12 +412,12 @@ async fn a_burst_keeps_to_its_bound_and_what_it_dropped_comes_back() {
     let dropped = growth_of(&database(ALERTS_OPEN_MAX));
     alerts.raise(dropped.clone());
     settle(&alerts, &store).await;
-    assert!(!alerts.state().open.contains(&dropped.key()));
+    assert!(!alerts.state().open.contains_key(&dropped.key()));
 
     alerts.clear(&AlertKey::op_log_growth(&database(0)));
     alerts.raise(dropped.clone());
     settle(&alerts, &store).await;
-    assert!(alerts.state().open.contains(&dropped.key()));
+    assert!(alerts.state().open.contains_key(&dropped.key()));
     assert_eq!(alerts.state().refused, BTreeSet::new());
 }
 
@@ -415,6 +486,8 @@ async fn replay_rebuilds_the_same_alerts() {
         alerts.raise(growth_of(database));
     }
     alerts.clear(&AlertKey::op_log_growth("pruned.db"));
+    alerts.raise(left_open("the first reason"));
+    alerts.raise(left_open("the second reason"));
     settle(&alerts, &store).await;
     let retention = i64::try_from(ALERT_RETENTION.as_millis()).expect("fits");
     prune(&store, START_UNIX_MS + retention + 1)
@@ -431,7 +504,9 @@ async fn replay_rebuilds_the_same_alerts() {
     rebuilt.replay(GLOBAL, recorded).await.expect("replayed");
     let dump = store.logical_dump(GLOBAL, &lifecycle).await.expect("dump");
     assert!(
-        dump.contains("cleared.db") && !dump.contains("pruned.db"),
+        dump.contains("cleared.db")
+            && dump.contains("the second reason")
+            && !dump.contains("pruned.db"),
         "{dump}"
     );
     assert_eq!(

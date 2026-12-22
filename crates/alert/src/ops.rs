@@ -59,6 +59,17 @@ pub struct RaiseAlert {
     pub at_unix_ms: i64,
 }
 
+/// Gives the open alert of a condition another text, if it has one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewordAlert {
+    /// The kind of condition, by its stored name.
+    pub kind: String,
+    /// What it is about, among those of its kind.
+    pub subject: String,
+    /// What the Administrator reads.
+    pub text: String,
+}
+
 /// Clears the open alert of a condition, if it has one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClearAlert {
@@ -86,6 +97,8 @@ pub enum AlertOp {
     ClearAlert(ClearAlert),
     /// Variant 3.
     PruneAlerts(PruneAlerts),
+    /// Variant 4.
+    RewordAlert(RewordAlert),
 }
 
 /// The family owning `alerts`.
@@ -109,6 +122,7 @@ impl OpFamily for AlertFamily {
         // The time it adds makes the row longer.
         variant(2, "ClearAlert", StorageEffect::Grows),
         variant(3, "PruneAlerts", StorageEffect::DoesNotGrow),
+        variant(4, "RewordAlert", StorageEffect::Grows),
     ];
     const TABLES: &'static [Table] = &[Table {
         name: ALERTS,
@@ -137,7 +151,7 @@ impl OpFamily for AlertFamily {
             deletion: &[DeletionHook::RetentionPrune],
         },
         residue: Some(OpLogResidue {
-            what: "the ops that raised and cleared a pruned alert, with its text",
+            what: "the ops that raised, reworded and cleared a pruned alert, with each text it had",
             bounded_by: &ResidueBound::REQUIRED,
         }),
     }];
@@ -150,6 +164,7 @@ impl OpFamily for AlertFamily {
             AlertOp::RaiseAlert(_) => 1,
             AlertOp::ClearAlert(_) => 2,
             AlertOp::PruneAlerts(_) => 3,
+            AlertOp::RewordAlert(_) => 4,
         }
     }
 
@@ -158,6 +173,7 @@ impl OpFamily for AlertFamily {
             AlertOp::RaiseAlert(payload) => encode_payload(payload),
             AlertOp::ClearAlert(payload) => encode_payload(payload),
             AlertOp::PruneAlerts(payload) => encode_payload(payload),
+            AlertOp::RewordAlert(payload) => encode_payload(payload),
         }
     }
 
@@ -166,6 +182,7 @@ impl OpFamily for AlertFamily {
             (1, 1) => decode_payload(payload).map(AlertOp::RaiseAlert),
             (2, 1) => decode_payload(payload).map(AlertOp::ClearAlert),
             (3, 1) => decode_payload(payload).map(AlertOp::PruneAlerts),
+            (4, 1) => decode_payload(payload).map(AlertOp::RewordAlert),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -209,6 +226,11 @@ impl OpFamily for AlertFamily {
                 "DELETE FROM alerts WHERE cleared_at < ?1",
                 [prune.cleared_before_unix_ms],
             )?,
+            AlertOp::RewordAlert(reword) => tx.execute(
+                "UPDATE alerts SET text = ?3
+                 WHERE kind = ?1 AND subject = ?2 AND cleared_at IS NULL",
+                (&reword.kind, &reword.subject, &reword.text),
+            )?,
         };
         Ok(())
     }
@@ -224,12 +246,17 @@ impl OpFamily for AlertFamily {
                 at_unix_ms: 1_796_515_200_000,
             }),
             AlertOp::ClearAlert(ClearAlert {
-                kind,
+                kind: kind.clone(),
                 subject: "global.db".to_owned(),
                 at_unix_ms: 1_796_518_800_000,
             }),
             AlertOp::PruneAlerts(PruneAlerts {
                 cleared_before_unix_ms: 1_793_923_200_000,
+            }),
+            AlertOp::RewordAlert(RewordAlert {
+                kind,
+                subject: "global.db".to_owned(),
+                text: "the op log of global.db still grows".to_owned(),
             }),
         ]
     }

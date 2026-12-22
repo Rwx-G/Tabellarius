@@ -607,7 +607,14 @@ fn run(on_pool: &OnPool, state: &OpenState, database: &Database, submission: Sub
     let Submission { batch, reply, slot } = submission;
     drop(slot);
     #[cfg(any(test, feature = "test-families"))]
-    state.seams.pause_here(crate::PausePoint::WriterCommit);
+    {
+        state.seams.pause_here(crate::PausePoint::WriterCommit);
+        if matches!(database.name(), DatabaseName::Account(_)) {
+            state
+                .seams
+                .pause_here(crate::PausePoint::AccountWriterCommit);
+        }
+    }
     let records = freshness::due_in_commit(state, database);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         commit(on_pool, state, database, batch, &records)

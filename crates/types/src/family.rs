@@ -56,7 +56,8 @@ impl FamilyId {
         name: "alert",
     };
 
-    /// The Hosted domains of `directory` in `global.db` (AD-4).
+    /// The Hosted domains and the accounts of `directory` in `global.db`
+    /// (AD-4).
     pub const DIRECTORY: FamilyId = FamilyId {
         code: 6,
         name: "directory",
@@ -68,6 +69,12 @@ impl FamilyId {
         name: "acme",
     };
 
+    /// The Mailboxes of `store` in each `account.db` (AD-7).
+    pub const MAILBOX: FamilyId = FamilyId {
+        code: 8,
+        name: "mailbox",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -77,6 +84,7 @@ impl FamilyId {
         FamilyId::ALERT,
         FamilyId::DIRECTORY,
         FamilyId::ACME,
+        FamilyId::MAILBOX,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

@@ -13,15 +13,17 @@ use tabellarius_admin::{API_PREFIX, Admin};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
-use tabellarius_directory::{Directory, DirectoryFamily, UsageHook};
+use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
 use tabellarius_store::test_families::{Alpha, Beta, GlobalNotes, test_master_keys};
-use tabellarius_store::{IntentRegistry, KeyringFamily, Registry, SequenceFamily, Store};
+use tabellarius_store::{
+    IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily, Store,
+};
 use tabellarius_types::ManualClock;
 use tabellarius_types::host::{DomainName, HostSet};
 use tower::ServiceExt;
 
-pub struct Scratch(PathBuf);
+pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new(name: &str) -> Self {
@@ -47,12 +49,14 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<SettingsFamily>()
         .family::<AlertFamily>()
         .family::<DirectoryFamily>()
+        .family::<MailboxFamily>()
         .family::<Alpha>()
         .family::<Beta>()
         .build()
         .expect("registry");
     let intents = IntentRegistry::builder()
         .handler(GlobalNotes)
+        .handler(CreateAccountStore)
         .build()
         .expect("intents");
     let data: &Path = &scratch.join("data");

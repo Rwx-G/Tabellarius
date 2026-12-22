@@ -5474,6 +5474,7 @@ So that deleted Users' data is really gone and I can tell when it is gone from b
 **And** `accounts/<id>/` is removed, the account's Delivery history is removed from `queue.db`, and its spam vote rows are removed so server-wide reputation no longer counts them
 **And** its hosted addresses are removed from other accounts' Collected recipients through per-account intents, idempotent on the intent id
 **And** its pseudonym mapping is deleted, so audit entries keep only the pseudonym
+**And** so are the mappings of its addresses, those included that entries about another account hold because that account was granted one of them to send as (from story 2.5)
 **And** queued outbound mail the account submitted is deleted without a report `[ASSUMPTION]`
 **And** the open alerts about its database are cleared, since nothing checks that database again (from story 2.3)
 
@@ -5922,6 +5923,7 @@ So that every operation is scriptable and every command action is attributed in 
 **Then** it exits 0 on success and with documented distinct codes for refused, service not running and invalid input, and `--json` prints machine-readable output `[ASSUMPTION: exit code set and --json flag]`
 **And** no command prints a secret except once at creation (App passwords, tokens, Activation links), and nothing secret reaches the journal (NFR-24)
 **And** an Operator who knowingly lost or rolled back a database accepts the copy on disk with a root-only command that calls `Store::open_accepting` (story 1.20): it names each accepted database and the new restore epoch, refuses without an explicit confirmation flag, and writes its audit entry before the store serves
+**And** accepting an older `global.db` raises the next account id above every id that has a directory under `accounts/`, since a new account given one of them would meet a store sealed under other keys and never get its own (from story 2.5)
 **And** `tabellarius admin intents list` shows every open intent with its kind, id, age and last failure, flagging those past `INTENT_RUN_WINDOW`, and an Administrator settles one by abandoning it or by running it once after checking that no target applied it, the settlement recorded as `LifecycleEvent::IntentSettled` `[ASSUMPTION: subcommand name]` (from story 1.16)
 
 ### Story 13.7: Watch health and Prometheus metrics

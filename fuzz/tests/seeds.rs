@@ -42,9 +42,12 @@ use tabellarius_fuzz::{
     scratch_dir, seeds_dir, wrapped, write_file,
 };
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
-use tabellarius_store::{IntentId, KeyringFamily, OpFamily, Registry, SequenceFamily, Store};
+use tabellarius_store::{
+    IntentId, KeyringFamily, MailboxFamily, OpFamily, Registry, SequenceFamily, Store,
+};
 use tabellarius_tls::Certificate;
 use tabellarius_types::SystemClock;
+use tabellarius_types::address::Address;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 
@@ -528,6 +531,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<AlertFamily>(PayloadFamily::Alert, &mut wanted);
     payload_seeds_of::<DirectoryFamily>(PayloadFamily::Directory, &mut wanted);
     payload_seeds_of::<AcmeFamily>(PayloadFamily::Acme, &mut wanted);
+    payload_seeds_of::<MailboxFamily>(PayloadFamily::Mailbox, &mut wanted);
     wanted
 }
 
@@ -588,18 +592,52 @@ fn domain_name_seeds() -> BTreeMap<String, Vec<u8>> {
         ("bad-a-label", "xn--a.example"),
         ("double-a-label", "xn--xn---3ra.example"),
     ];
-    let accepted = accepted.map(|(name, text)| (name, text, true));
-    let refused = refused.map(|(name, text)| (name, text, false));
+    typed_seeds("name", &accepted, &refused, |text| {
+        DomainName::parse_typed(text).is_ok()
+    })
+}
+
+/// The texts of `accepted`, which `reads` reads and whose seeds are named
+/// after `outcome`, and those of `refused`, which it does not.
+fn typed_seeds(
+    outcome: &str,
+    accepted: &[(&str, &str)],
+    refused: &[(&str, &str)],
+    reads: impl Fn(&str) -> bool,
+) -> BTreeMap<String, Vec<u8>> {
+    let accepted = accepted.iter().map(|seed| (outcome, seed, true));
+    let refused = refused.iter().map(|seed| ("refused", seed, false));
     named(
         accepted
-            .into_iter()
             .chain(refused)
-            .map(|(name, text, reads)| {
-                assert_eq!(DomainName::parse_typed(text).is_ok(), reads, "{text}");
-                let outcome = if reads { "name" } else { "refused" };
+            .map(|(outcome, (name, text), expected)| {
+                assert_eq!(reads(text), expected, "{text}");
                 (format!("{outcome}-{name}"), text.as_bytes().to_vec())
             }),
     )
+}
+
+/// Addresses in each form a person types, and one refused by each step that
+/// reads them.
+fn address_seeds() -> BTreeMap<String, Vec<u8>> {
+    let accepted = [
+        ("ascii", "User01@Example.org."),
+        ("dots", "first.last@example.org"),
+        ("marks", "!#$%&'*-/=?^_`{|}~@example.org"),
+        ("unicode-domain", "user01@b\u{fc}cher.example"),
+    ];
+    let refused = [
+        ("no-domain", "user01"),
+        ("no-local-part", "@example.org"),
+        ("tag", "user01+tag@example.org"),
+        ("quoted", "\"user 01\"@example.org"),
+        ("dots", "user..01@example.org"),
+        ("unicode-local-part", "andr\u{e9}@example.org"),
+        ("literal", "user01@[192.0.2.1]"),
+    ];
+    typed_seeds("address", &accepted, &refused, |text| {
+        Address::parse_typed(text).is_ok()
+    })
 }
 
 /// For each type of setting, texts that parse and one that does not.
@@ -863,6 +901,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("ids", &id_seeds());
     derived_seeds("setting_value", &setting_seeds());
     derived_seeds("domain_name", &domain_name_seeds());
+    derived_seeds("address", &address_seeds());
     derived_seeds("smtp_commands", &smtp_command_seeds());
     derived_seeds("smtp_data", &smtp_data_seeds());
     derived_seeds("smtp_replies", &smtp_reply_seeds());

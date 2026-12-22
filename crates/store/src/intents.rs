@@ -205,6 +205,11 @@ pub trait IntentHandler: Send + Sync + 'static {
     /// flows touch (AD-27: held messages, `queue.db`; accounts,
     /// `global.db`): what another store holds of it follows from there.
     const AUTHORITATIVE: DatabaseKind;
+    /// Whether a flow of the kind is given up once it is older than
+    /// [`INTENT_RUN_WINDOW`]. A kind may say no only when a follow-up that
+    /// was applied already changes nothing by its own means: the record that
+    /// says so is pruned after [`INTENT_APPLIED_RETENTION`].
+    const EXPIRES: bool = true;
 
     /// What a flow carries from its start to its follow-ups, recorded with
     /// the intent and encoded with `postcard`.
@@ -271,7 +276,8 @@ pub enum IntentFailure {
     #[error("marking it complete failed: {0}")]
     Completion(#[source] Box<StoreError>),
 
-    /// The intent is older than
+    /// The intent, of a kind that [expires](IntentHandler::EXPIRES), is
+    /// older than
     /// [`INTENT_RUN_WINDOW`](tabellarius_types::limits::INTENT_RUN_WINDOW)
     /// by the store's clock: it is not run any more, since an applied
     /// record it relies on may have been pruned. The flow stays half done,
@@ -442,6 +448,7 @@ pub enum IntentRegistryError {
 struct RegisteredHandler {
     kind: IntentKind,
     home: IntentHome,
+    expires: bool,
     handler_type: TypeId,
     handler: Box<dyn ErasedHandler>,
 }
@@ -465,6 +472,7 @@ impl IntentRegistryBuilder {
         self.handlers.push(RegisteredHandler {
             kind: H::KIND,
             home: H::HOME,
+            expires: H::EXPIRES,
             handler_type: TypeId::of::<H>(),
             handler: Box::new(Erased(handler)),
         });
@@ -898,6 +906,26 @@ impl Store {
         .await
     }
 
+    /// The payloads of the open intents of `H`'s kind, in the order the flows
+    /// started.
+    pub async fn open_flows<H: IntentHandler>(&self) -> Result<Vec<H::Payload>, StoreError> {
+        let payloads: Vec<Vec<u8>> = self
+            .read(H::HOME.database(), |connection| {
+                connection
+                    .prepare(
+                        "SELECT payload FROM store_intents
+                         WHERE completed_at IS NULL AND kind = ?1 ORDER BY ordinal",
+                    )?
+                    .query_map([H::KIND.code()], |row| row.get(0))?
+                    .collect()
+            })
+            .await?;
+        payloads
+            .iter()
+            .map(|payload| decode_payload(payload).map_err(StoreError::from))
+            .collect()
+    }
+
     /// How many intents are open, in every home.
     pub async fn open_intents(&self) -> Result<u64, StoreError> {
         let mut open: u64 = 0;
@@ -1145,7 +1173,8 @@ impl Store {
             id: id.clone(),
             failure,
         };
-        if state.wall.now_unix_ms().saturating_sub(created_at) > millis(INTENT_RUN_WINDOW) {
+        let age = state.wall.now_unix_ms().saturating_sub(created_at);
+        if registered.expires && age > millis(INTENT_RUN_WINDOW) {
             return Err(failed(IntentFailure::Expired {
                 created_at_unix_ms: created_at,
             }));

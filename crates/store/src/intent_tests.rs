@@ -1100,6 +1100,77 @@ fn an_intent_past_its_run_window_is_not_run_and_stays_open() {
     fixture.close(store);
 }
 
+/// [`GlobalNotes`] whose flows never expire.
+struct LastingNotes;
+
+impl IntentHandler for LastingNotes {
+    const KIND: IntentKind = GlobalNotes::KIND;
+    const HOME: IntentHome = GlobalNotes::HOME;
+    const AUTHORITATIVE: DatabaseKind = GlobalNotes::AUTHORITATIVE;
+    const EXPIRES: bool = false;
+
+    type Payload = NoteFanOut;
+    type Error = NoteFanOutError;
+
+    fn targets(&self, fan_out: &NoteFanOut) -> Result<Vec<DatabaseName>, NoteFanOutError> {
+        GlobalNotes.targets(fan_out)
+    }
+
+    fn follow_up(
+        &self,
+        fan_out: &NoteFanOut,
+        target: DatabaseName,
+        batch: &mut Batch,
+    ) -> Result<(), NoteFanOutError> {
+        GlobalNotes.follow_up(fan_out, target, batch)
+    }
+}
+
+#[test]
+fn an_intent_of_a_kind_that_does_not_expire_runs_whatever_its_age() {
+    let fixture = Fixture::new("intent-lasting");
+    let clock = Arc::new(ManualClock::new(AT_UNIX_MS));
+    let intents = || {
+        let handlers = IntentRegistry::builder().handler(LastingNotes);
+        Arc::new(handlers.build().expect("one handler"))
+    };
+    let open = || {
+        fixture
+            .open_with_intents("lasting", &registry(), &intents(), dyn_clock(&clock))
+            .expect("opened")
+    };
+    let store = open();
+    fixture.create_account_keys(&store, account(1));
+    for flow in ["on request", "at the start"] {
+        let notes = fan_out(flow, &[1], false);
+        start::<LastingNotes>(&fixture, &store, flow, &notes, batch_at(AT_UNIX_MS));
+    }
+    let flows = fixture.run(store.open_flows::<LastingNotes>());
+    let texts: Vec<String> = flows
+        .expect("read")
+        .into_iter()
+        .map(|flow| flow.text)
+        .collect();
+    assert_eq!(texts, ["on request", "at the start"]);
+    clock.elapse(INTENT_RUN_WINDOW);
+    clock.elapse(INTENT_RUN_WINDOW);
+    let ran = run(
+        &fixture,
+        &store,
+        IntentKind::TEST_GLOBAL_NOTES,
+        "on request",
+    );
+    assert_eq!(ran.expect("run"), IntentRun::Completed);
+    fixture.close(store);
+    let store = open();
+    assert_eq!(store.intent_sweep().completed, 1);
+    assert_eq!(
+        account_notes(&fixture, &store, 1),
+        ["on request", "at the start"]
+    );
+    fixture.close(store);
+}
+
 #[test]
 fn completed_intents_and_applied_records_are_pruned_after_their_retention() {
     let fixture = Fixture::new("intent-prune");

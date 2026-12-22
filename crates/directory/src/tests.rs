@@ -1,6 +1,8 @@
 //! The directory over a real store: what a change commits and publishes, what
 //! it is refused for, what a start makes of what is stored.
 
+mod accounts;
+
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,12 +12,13 @@ use std::time::Duration;
 use tabellarius_audit::{AuditFamily, Verification};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
-    Batch, CodecError, DatabaseKind, DatabaseName, KeyringFamily, OpFamily, PausePoint, Prepare,
-    Registry, SequenceFamily, StorageEffect, Store, StoreError, Table, TableLifecycle, Tx, TxError,
-    Variant, decode_payload, encode_payload,
+    Batch, CodecError, DatabaseKind, DatabaseName, IntentRegistry, KeyringFamily, MailboxFamily,
+    OpFamily, PausePoint, Prepare, Registry, SequenceFamily, StorageEffect, Store, StoreError,
+    Table, TableLifecycle, Tx, TxError, Variant, decode_payload, encode_payload,
 };
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::address::Address;
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::host::{DomainName, HostRole, HostSet};
 use tabellarius_types::id::DomainId;
@@ -23,8 +26,8 @@ use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
 use tabellarius_types::limits::{CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX};
 
 use crate::{
-    ChangeError, Directory, DirectoryFamily, LoadError, RESERVED_LOCAL_PARTS, Refusal, Resolution,
-    RowProblem, Snapshot, UsageHook, Uses,
+    ChangeError, CreateAccountStore, Directory, DirectoryFamily, LoadError, RESERVED_LOCAL_PARTS,
+    Refusal, Resolution, RowProblem, Snapshot, UsageHook, Uses,
 };
 
 const AT: i64 = 1_796_515_200_000;
@@ -142,19 +145,29 @@ impl Site {
     }
 
     async fn open(&self) -> Arc<Store> {
+        self.open_at(Arc::new(ManualClock::new(AT))).await
+    }
+
+    async fn open_at(&self, clock: Arc<ManualClock>) -> Arc<Store> {
         let registry = Registry::builder()
             .family::<KeyringFamily>()
             .family::<SequenceFamily>()
             .family::<AuditFamily>()
             .family::<DirectoryFamily>()
+            .family::<MailboxFamily>()
             .family::<Users>()
             .build()
             .expect("registry");
-        let store = Store::open(
+        let intents = IntentRegistry::builder()
+            .handler(CreateAccountStore)
+            .build()
+            .expect("handlers");
+        let store = Store::open_with_intents(
             self.0.join("data"),
             test_master_keys(&self.0.join("credentials")).expect("KEK"),
             Arc::new(registry),
-            Arc::new(ManualClock::new(AT)),
+            Arc::new(intents),
+            clock,
         )
         .await
         .expect("opened");
@@ -198,7 +211,7 @@ fn peer() -> Actor {
 
 async fn add(directory: &Directory, store: &Arc<Store>, domain: &str) -> Result<(), ChangeError> {
     directory
-        .create_domain(store, peer(), AT, name(domain))
+        .create_domain(store, peer(), AT, name(domain), None)
         .await
 }
 
@@ -852,6 +865,23 @@ impl io::Write for Log {
     }
 }
 
+/// What stops the logging when dropped.
+type Logging = (tracing::subscriber::DefaultGuard, tracing::Dispatch);
+
+impl Log {
+    fn start(&self) -> Logging {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || log.clone())
+            .finish();
+        // With one subscriber alive, `tracing` disables for good a log line
+        // that a thread without it, that of another test, comes to first.
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (tracing::subscriber::set_default(subscriber), second)
+    }
+}
+
 /// The mail host changed in the bootstrap file to a name of a domain.
 #[tokio::test]
 async fn a_name_that_became_one_of_the_server_is_logged_with_what_it_lost() {
@@ -864,12 +894,7 @@ async fn a_name_that_became_one_of_the_server_is_logged_with_what_it_lost() {
     directory.finish().await;
 
     let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
+    let _logging = log.start();
     for (mail_host, lost) in [
         (MAIL_HOST, None),
         ("mta-sts.example.org", Some("MTA-STS policy")),
@@ -1087,7 +1112,7 @@ async fn a_reader_sees_a_change_whole_or_not_at_all() {
                         assert_eq!(names, 0);
                         without += 1;
                     }
-                    Resolution::Unknown => panic!("a Hosted domain without a postmaster"),
+                    other => panic!("a Hosted domain without a postmaster: {other:?}"),
                 }
             }
             (with, without)

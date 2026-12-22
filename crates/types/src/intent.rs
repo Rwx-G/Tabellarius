@@ -54,6 +54,10 @@ impl IntentKind {
             owner: "migrate",
             codes: 0x0300..=0x03ff,
         },
+        IntentRange {
+            owner: "directory",
+            codes: 0x0400..=0x04ff,
+        },
     ];
 
     /// The range of the test kinds, apart from every owning crate's.
@@ -62,10 +66,15 @@ impl IntentKind {
         codes: 0xff00..=0xffff,
     };
 
-    /// Every kind of production code. None yet: the crates owning the
-    /// first flows (`delivery`, `queue`, `migrate`) register theirs with
-    /// them.
-    pub const REGISTERED: &'static [IntentKind] = &[];
+    /// The kind of `directory` that gives a new account its store: from
+    /// `global.db`, where the account is created, to its `account.db`.
+    pub const CREATE_ACCOUNT_STORE: IntentKind = IntentKind {
+        code: 0x0401,
+        name: "create-account-store",
+    };
+
+    /// Every kind of production code.
+    pub const REGISTERED: &'static [IntentKind] = &[IntentKind::CREATE_ACCOUNT_STORE];
 
     /// A test kind of `store`: notes fanned out from `global.db` to
     /// account databases and `queue.db`.

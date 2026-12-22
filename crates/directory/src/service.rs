@@ -1,19 +1,27 @@
-//! The Hosted domains of a running server: loaded, read, changed.
+//! The directory of a running server: loaded, read, changed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use tabellarius_audit::{Action, AuditFamily, Target};
-use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
+use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
+use tabellarius_store::{
+    Batch, DatabaseName, IntentFailure, IntentHandler, IntentIdError, IntentStart, KeyringFamily,
+    OpFailure, Store, StoreError,
+};
 use tabellarius_types::actor::{Actor, Origin};
-use tabellarius_types::host::{DomainName, HostRole, HostSet, InvalidDomainName};
+use tabellarius_types::address::Address;
+use tabellarius_types::host::{DomainName, HostRole, HostSet};
+use tabellarius_types::id::AccountId;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
+use crate::account_store::{CreateAccountStore, NewAccountStore, intent_id};
+use crate::accounts::{self, AccountChange, Asked, Next};
+use crate::load::{self, LoadError};
 use crate::ops::{Change, DirectoryError, DirectoryFamily, DirectoryOp, Refusal, Rules, UsageHook};
-use crate::snapshot::{Domains, Snapshot};
+use crate::snapshot::{Account, Contents, Domains, Snapshot};
 
-/// The Hosted domains of a running server.
+/// The Hosted domains and the accounts of a running server.
 pub struct Directory {
     state: Arc<State>,
     /// The changes under way, each in a task of its own.
@@ -29,43 +37,7 @@ struct State {
     turn: tokio::sync::Mutex<()>,
 }
 
-/// The directory cannot be loaded, so the server must not start.
-#[derive(Debug, thiserror::Error)]
-pub enum LoadError {
-    /// The store failed.
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    /// This build refuses a row: mail for the domain it is about would be
-    /// refused for good if the server went without it.
-    #[error("the stored {what} `{}` is refused: {problem}", text.escape_debug())]
-    Row {
-        /// What the row is about.
-        what: &'static str,
-        /// The name it holds.
-        text: String,
-        /// What is wrong with it.
-        problem: RowProblem,
-    },
-}
-
-/// What is wrong with a stored name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum RowProblem {
-    /// It is not a name, or leaves no room for the names derived from it.
-    #[error(transparent)]
-    Name(#[from] InvalidDomainName),
-    /// It is a name in another form than the one stored.
-    #[error("it is not in the form the DNS holds")]
-    Form,
-    /// It is a client host name of no Hosted domain.
-    #[error("its Hosted domain is not stored")]
-    NoDomain,
-    /// It is a client host name outside its Hosted domain.
-    #[error("it is not inside its Hosted domain")]
-    OutsideDomain,
-}
-
-/// Why the Hosted domains were not changed.
+/// Why the directory was not changed.
 #[derive(Debug, thiserror::Error)]
 pub enum ChangeError {
     /// The change is refused.
@@ -74,6 +46,16 @@ pub enum ChangeError {
     /// The change was not committed.
     #[error("the change was not stored: {0}")]
     Store(#[source] StoreError),
+    /// The creation of the store of an account has no id to go by.
+    #[error("the creation of the store of the account cannot be recorded: {0}")]
+    Intent(#[from] IntentIdError),
+    /// Every UIDVALIDITY the Mailboxes of an account can have was given.
+    #[error("the server has no UIDVALIDITY left for the Mailboxes of another account")]
+    NoUidValidity,
+    /// The creation of a store is recorded for the id the account was to
+    /// get, though no account had it.
+    #[error("the store of the account was asked for before the account")]
+    StoreAskedBefore,
     /// The task making the change died; whether it was committed is not
     /// known here.
     #[error("the change did not come to its end")]
@@ -94,78 +76,38 @@ impl From<StoreError> for ChangeError {
     }
 }
 
-/// The name `bytes` hold, which must be as this crate stores one.
-fn stored_name(what: &'static str, bytes: &[u8]) -> Result<DomainName, LoadError> {
-    let text = String::from_utf8_lossy(bytes);
-    let refused = |problem| LoadError::Row {
-        what,
-        text: text.clone().into_owned(),
-        problem,
-    };
-    let name = DomainName::parse_typed(&text).map_err(|rule| refused(rule.into()))?;
-    if name.as_str().as_bytes() != bytes {
-        return Err(refused(RowProblem::Form));
-    }
-    Ok(name)
+/// What came of a change that can ask for what is already so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Changed {
+    /// It is made.
+    Made,
+    /// Everything was as asked: nothing was committed.
+    AsItWas,
 }
 
-/// The rows of a table, names as bytes: one that is not UTF-8 is a row to
-/// name, not a table that cannot be read.
-type Rows = Vec<(Vec<u8>, i64)>;
-
-const DOMAIN_ROW: &str = "Hosted domain";
-const HOST_NAME_ROW: &str = "client host name";
+/// An account that was created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewAccount {
+    /// Its id, which never changes.
+    pub id: AccountId,
+    /// Whether its store holds its Mailboxes. If not, the log says why, and
+    /// the maintenance of the store and the next start try again.
+    pub store_ready: bool,
+}
 
 impl Directory {
-    /// Loads the Hosted domains `store` holds, for a server whose own names
-    /// are `server`. `usage` finds what uses a domain in the tables of other
-    /// crates. Called once, before any service starts.
+    /// Loads what `store` holds of the directory, for a server whose own
+    /// names are `server`. `usage` finds what uses a domain in the tables of
+    /// other crates. Called once, before any service starts.
     pub async fn load(
         server: HostSet,
         usage: Vec<UsageHook>,
         store: &Store,
     ) -> Result<Self, LoadError> {
-        let (domain_rows, host_name_rows) = store
-            .read(DatabaseName::Global, |connection| {
-                let rows = |sql: &str| -> Result<Rows, _> {
-                    connection
-                        .prepare(sql)?
-                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                        .collect()
-                };
-                Ok((
-                    rows("SELECT CAST(name AS BLOB), id FROM domains ORDER BY id")?,
-                    rows("SELECT CAST(name AS BLOB), domain FROM domain_host_names ORDER BY name")?,
-                ))
-            })
-            .await?;
-        let mut by_id = BTreeMap::new();
-        for (text, id) in domain_rows {
-            by_id.insert(id, (stored_name(DOMAIN_ROW, &text)?, BTreeSet::new()));
-        }
-        for (text, id) in host_name_rows {
-            let name = stored_name(HOST_NAME_ROW, &text)?;
-            let refused = |problem| LoadError::Row {
-                what: HOST_NAME_ROW,
-                text: name.to_string(),
-                problem,
-            };
-            let Some((domain, host_names)) = by_id.get_mut(&id) else {
-                return Err(refused(RowProblem::NoDomain));
-            };
-            if !name.is_below(domain) {
-                return Err(refused(RowProblem::OutsideDomain));
-            }
-            host_names.insert(name);
-        }
-        let domains: Domains = by_id.into_values().collect();
-        warn_of_names_kept_by_the_server(&server, &domains);
-        let snapshot =
-            Snapshot::new(&server, domains).map_err(|(domain, rule)| LoadError::Row {
-                what: DOMAIN_ROW,
-                text: domain.to_string(),
-                problem: rule.into(),
-            })?;
+        let contents = load::contents(store).await?;
+        warn_of_names_kept_by_the_server(&server, &contents.domains);
+        let snapshot = Snapshot::new(&server, contents)
+            .map_err(|(domain, rule)| load::no_derived_name(&domain, rule))?;
         let (hosts, _) = watch::channel(Arc::clone(snapshot.hosts()));
         Ok(Self {
             state: Arc::new(State {
@@ -178,7 +120,7 @@ impl Directory {
         })
     }
 
-    /// The Hosted domains in use.
+    /// The directory in use.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.state.snapshot()
     }
@@ -190,7 +132,9 @@ impl Directory {
     }
 
     /// Adds the Hosted domain `domain`, on behalf of `actor`, at `at_unix_ms`
-    /// (UTC Unix milliseconds). It is in use before this returns.
+    /// (UTC Unix milliseconds). It is in use before this returns. The mail of
+    /// its reserved addresses goes to the account `postmaster`; without one,
+    /// to the first account created in it.
     ///
     /// The change goes to its end whether or not this future is still
     /// polled, so nothing committed stays unpublished; so do the changes
@@ -201,9 +145,17 @@ impl Directory {
         actor: Actor,
         at_unix_ms: i64,
         domain: DomainName,
+        postmaster: Option<Address>,
     ) -> Result<(), ChangeError> {
-        self.change(store, actor, at_unix_ms, Change::CreateDomain(domain))
-            .await
+        self.change(store, actor, at_unix_ms, |before| {
+            let mut changes = vec![Change::CreateDomain(domain.clone())];
+            if let Some(address) = postmaster {
+                changes.push(set_postmaster(before, domain, address)?);
+            }
+            Ok(changes)
+        })
+        .await
+        .map(drop)
     }
 
     /// Removes the Hosted domain `domain` and its client host names, once
@@ -215,8 +167,10 @@ impl Directory {
         at_unix_ms: i64,
         domain: DomainName,
     ) -> Result<(), ChangeError> {
-        self.change(store, actor, at_unix_ms, Change::RemoveDomain(domain))
+        let change = Change::RemoveDomain(domain);
+        self.change(store, actor, at_unix_ms, |_| Ok(vec![change]))
             .await
+            .map(drop)
     }
 
     /// Adds `host_name` to the names mail clients of the Hosted domain
@@ -230,7 +184,9 @@ impl Directory {
         host_name: DomainName,
     ) -> Result<(), ChangeError> {
         let change = Change::AddHostName { domain, host_name };
-        self.change(store, actor, at_unix_ms, change).await
+        self.change(store, actor, at_unix_ms, |_| Ok(vec![change]))
+            .await
+            .map(drop)
     }
 
     /// Removes a name [`Directory::add_host_name`] added.
@@ -243,26 +199,109 @@ impl Directory {
         host_name: DomainName,
     ) -> Result<(), ChangeError> {
         let change = Change::RemoveHostName { domain, host_name };
-        self.change(store, actor, at_unix_ms, change).await
+        self.change(store, actor, at_unix_ms, |_| Ok(vec![change]))
+            .await
+            .map(drop)
     }
 
+    /// Gives the mail of the reserved addresses of the Hosted domain `domain`
+    /// to the account whose address is `address`, in any Hosted domain.
+    pub async fn set_postmaster(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        domain: DomainName,
+        address: Address,
+    ) -> Result<Changed, ChangeError> {
+        self.change(store, actor, at_unix_ms, |before| {
+            let serves = before.open_postmaster(&domain);
+            if serves.is_some() && serves == before.addresses().get(&address).copied() {
+                return Ok(Vec::new());
+            }
+            Ok(vec![set_postmaster(before, domain, address)?])
+        })
+        .await
+    }
+
+    /// The accounts whose store `store` does not hold yet, or not with its
+    /// Mailboxes: their creation goes on by itself.
+    pub async fn accounts_without_store(
+        &self,
+        store: &Store,
+    ) -> Result<BTreeSet<AccountId>, StoreError> {
+        let mut without = BTreeSet::new();
+        for NewAccountStore { account, .. } in store.open_flows::<CreateAccountStore>().await? {
+            // The flow of one that is there can be open too, for want of
+            // being recorded as complete.
+            if !matches!(store.has_mailboxes(account).await, Ok(true)) {
+                without.insert(account);
+            }
+        }
+        Ok(without)
+    }
+
+    /// Creates an account whose primary address is `address`, with its store
+    /// and its Mailboxes. It exists once its batch is committed: what fails
+    /// after that is told in the answer and made up for later.
+    pub async fn create_account(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        address: Address,
+    ) -> Result<NewAccount, ChangeError> {
+        let state = Arc::clone(&self.state);
+        let store = Arc::clone(store);
+        self.to_its_end(async move {
+            state
+                .create_account(&store, actor, at_unix_ms, address)
+                .await
+        })
+        .await
+    }
+
+    /// Makes `change` to the account whose primary address is `address`.
+    pub async fn change_account(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        address: Address,
+        change: AccountChange,
+    ) -> Result<Changed, ChangeError> {
+        self.change(store, actor, at_unix_ms, |before| {
+            change_account(before, address, change)
+        })
+        .await
+    }
+
+    /// Commits what `decide` makes of the snapshot in use, and publishes it.
     async fn change(
         &self,
         store: &Arc<Store>,
         actor: Actor,
         at_unix_ms: i64,
-        change: Change,
-    ) -> Result<(), ChangeError> {
+        decide: impl FnOnce(&Snapshot) -> Result<Vec<Change>, Refusal> + Send + 'static,
+    ) -> Result<Changed, ChangeError> {
         let state = Arc::clone(&self.state);
         let store = Arc::clone(store);
+        self.to_its_end(async move { state.change(&store, actor, at_unix_ms, decide).await })
+            .await
+    }
+
+    /// Runs `change` in a task, so that it goes on without its caller.
+    async fn to_its_end<T: Send + 'static>(
+        &self,
+        change: impl Future<Output = Result<T, ChangeError>> + Send + 'static,
+    ) -> Result<T, ChangeError> {
         let (answer, outcome) = oneshot::channel();
         {
             let mut changes = lock(&self.changes);
             while changes.try_join_next().is_some() {}
             changes.spawn(async move {
-                let changed = state.change(&store, actor, at_unix_ms, change).await;
                 // The caller may be gone.
-                let _ = answer.send(changed);
+                let _ = answer.send(change.await);
             });
         }
         outcome.await.unwrap_or(Err(ChangeError::Died))
@@ -281,56 +320,244 @@ impl State {
         Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    async fn change(
-        &self,
-        store: &Store,
-        actor: Actor,
-        at_unix_ms: i64,
-        change: Change,
-    ) -> Result<(), ChangeError> {
-        let _turn = self.turn.lock().await;
-        // Made before the commit, so that nothing can fail after it. The
-        // writer refuses the changes that make no sense here.
-        let before = self.snapshot();
-        let (action, target) = audited(&change, before.domains());
-        let mut domains = before.domains().clone();
-        make(&mut domains, &change);
-        let after = Snapshot::new(&self.rules.server, domains)
-            .map_err(|(domain, rule)| Refusal::NoDerivedName { domain, rule })?;
-
-        let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
-        batch.push::<DirectoryFamily>(DirectoryOp::new(change, Arc::clone(&self.rules)));
-        batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
-        store.submit(DatabaseName::Global, batch).await?;
-
+    fn publish(&self, after: Snapshot) {
         let hosts = Arc::clone(after.hosts());
         *self
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(after);
-        self.hosts.send_replace(hosts);
-        Ok(())
+        // An account changes no name.
+        self.hosts.send_if_modified(|current| {
+            let changed = **current != *hosts;
+            if changed {
+                *current = hosts;
+            }
+            changed
+        });
+    }
+
+    /// The snapshot after `changes`, and the batch that makes them with their
+    /// audit entries. Made before the commit, so that nothing can fail after
+    /// it. The writer refuses the changes that make no sense here.
+    fn planned(
+        &self,
+        before: &Snapshot,
+        actor: Actor,
+        at_unix_ms: i64,
+        changes: Vec<Change>,
+    ) -> Result<(Snapshot, Batch), Refusal> {
+        let mut contents = before.contents().clone();
+        let mut entries = Vec::new();
+        for change in &changes {
+            entries.extend(audited(change, &contents));
+            make(&mut contents, change, at_unix_ms);
+        }
+        let after = Snapshot::new(&self.rules.server, contents)
+            .map_err(|(domain, rule)| Refusal::NoDerivedName { domain, rule })?;
+
+        let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
+        for change in changes {
+            batch.push::<DirectoryFamily>(DirectoryOp::new(change, Arc::clone(&self.rules)));
+        }
+        for (action, target) in entries {
+            batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
+        }
+        Ok((after, batch))
+    }
+
+    async fn change(
+        &self,
+        store: &Store,
+        actor: Actor,
+        at_unix_ms: i64,
+        decide: impl FnOnce(&Snapshot) -> Result<Vec<Change>, Refusal>,
+    ) -> Result<Changed, ChangeError> {
+        let _turn = self.turn.lock().await;
+        let before = self.snapshot();
+        let changes = decide(&before)?;
+        if changes.is_empty() {
+            return Ok(Changed::AsItWas);
+        }
+        let (after, batch) = self.planned(&before, actor, at_unix_ms, changes)?;
+        store.submit(DatabaseName::Global, batch).await?;
+        self.publish(after);
+        Ok(Changed::Made)
+    }
+
+    async fn create_account(
+        &self,
+        store: &Store,
+        actor: Actor,
+        at_unix_ms: i64,
+        address: Address,
+    ) -> Result<NewAccount, ChangeError> {
+        let turn = self.turn.lock().await;
+        let before = self.snapshot();
+        let Next {
+            account,
+            first_uid_validity,
+        } = accounts::next_account(store, at_unix_ms).await?;
+        let first_uid_validity = first_uid_validity.ok_or(ChangeError::NoUidValidity)?;
+        let intent = intent_id(store, account)?;
+        let postmaster = before.open_postmaster(address.domain()).is_none();
+        let change = Change::Account(Asked::Create {
+            account,
+            address,
+            first_uid_validity,
+            postmaster,
+        });
+        let (after, mut batch) = self.planned(&before, actor, at_unix_ms, vec![change])?;
+        batch.push::<KeyringFamily>(store.new_account_keys(account)?);
+        let flow = NewAccountStore {
+            account,
+            first_uid_validity,
+        };
+        let started = store
+            .start_intent::<CreateAccountStore>(intent.clone(), &flow, batch)
+            .await?;
+        if let IntentStart::Existing(_) = started {
+            return Err(ChangeError::StoreAskedBefore);
+        }
+        self.publish(after);
+        // The rest is about this account alone.
+        drop(turn);
+
+        let ran = store.run_intent(CreateAccountStore::KIND, &intent).await;
+        let store_ready = match &ran {
+            Ok(_) => true,
+            Err(StoreError::IntentFailed(failed)) => {
+                // Only what records that the store is there failed.
+                matches!(failed.failure, IntentFailure::Completion(_))
+            }
+            Err(_) => false,
+        };
+        if let Err(error) = &ran {
+            let left = if store_ready {
+                "is created, and not recorded as such yet"
+            } else {
+                "is not created yet"
+            };
+            tracing::error!(
+                "the store of the new account {account} {left}, which is tried again: {error}"
+            );
+        }
+        Ok(NewAccount {
+            id: account,
+            store_ready,
+        })
     }
 }
 
-/// Makes `change` in `domains`.
-fn make(domains: &mut Domains, change: &Change) {
+/// The id of the account whose primary address is `address`.
+fn account_at(snapshot: &Snapshot, address: &Address) -> Result<AccountId, Refusal> {
+    let found = snapshot.addresses().get(address).copied();
+    found.ok_or_else(|| Refusal::NoSuchAccount {
+        address: address.clone(),
+    })
+}
+
+fn set_postmaster(
+    before: &Snapshot,
+    domain: DomainName,
+    address: Address,
+) -> Result<Change, Refusal> {
+    Ok(Change::Account(Asked::SetPostmaster {
+        domain,
+        account: account_at(before, &address)?,
+        address,
+    }))
+}
+
+/// What `change` to the account at `address` takes: nothing when all is as it
+/// asks.
+fn change_account(
+    before: &Snapshot,
+    address: Address,
+    change: AccountChange,
+) -> Result<Vec<Change>, Refusal> {
+    let id = account_at(before, &address)?;
+    if let Some(account) = before.account(id)
+        && change.possible_in(account.state())
+    {
+        let as_it_is = match &change {
+            AccountChange::Rename(to) => *to == account.address,
+            AccountChange::SetQuota(bytes) => *bytes == account.quota_bytes,
+            _ => false,
+        };
+        if as_it_is {
+            return Ok(Vec::new());
+        }
+    }
+    let gets_address_in = match &change {
+        AccountChange::Rename(to) => Some(to.domain()),
+        AccountChange::Undelete => Some(address.domain()),
+        _ => None,
+    };
+    let postmaster = gets_address_in.is_some_and(|domain| before.open_postmaster(domain).is_none());
+    Ok(vec![Change::Account(Asked::Change {
+        account: id,
+        address,
+        change,
+        postmaster,
+    })])
+}
+
+/// Makes `change` in `contents`, at `at_unix_ms`.
+fn make(contents: &mut Contents, change: &Change, at_unix_ms: i64) {
     match change {
         Change::CreateDomain(domain) => {
-            domains.entry(domain.clone()).or_default();
+            contents.domains.entry(domain.clone()).or_default();
         }
         Change::RemoveDomain(domain) => {
-            domains.remove(domain);
+            contents.domains.remove(domain);
+            contents.postmasters.remove(domain);
         }
         Change::AddHostName { domain, host_name } => {
-            if let Some(host_names) = domains.get_mut(domain) {
+            if let Some(host_names) = contents.domains.get_mut(domain) {
                 host_names.insert(host_name.clone());
             }
         }
         Change::RemoveHostName { domain, host_name } => {
-            if let Some(host_names) = domains.get_mut(domain) {
+            if let Some(host_names) = contents.domains.get_mut(domain) {
                 host_names.remove(host_name);
             }
+        }
+        Change::Account(asked) => {
+            if let Asked::Create {
+                account, address, ..
+            } = asked
+            {
+                contents
+                    .accounts
+                    .insert(*account, Account::new(address.clone()));
+            }
+            if let Asked::Change {
+                account, change, ..
+            } = asked
+                && let Some(account) = contents.accounts.get_mut(account)
+            {
+                make_in(account, change, at_unix_ms);
+            }
+            if let Some((domain, account)) = asked.new_postmaster() {
+                contents.postmasters.insert(domain.clone(), account);
+            }
+        }
+    }
+}
+
+fn make_in(account: &mut Account, change: &AccountChange, at_unix_ms: i64) {
+    match change {
+        AccountChange::Suspend => account.suspended = true,
+        AccountChange::Resume => account.suspended = false,
+        AccountChange::Delete => account.closed_at_unix_ms = Some(at_unix_ms),
+        AccountChange::Undelete => account.closed_at_unix_ms = None,
+        AccountChange::Rename(to) => account.address = to.clone(),
+        AccountChange::SetQuota(bytes) => account.quota_bytes = *bytes,
+        AccountChange::GrantSendAs(address) => {
+            account.send_as.insert(address.clone());
+        }
+        AccountChange::RevokeSendAs(address) => {
+            account.send_as.remove(address);
         }
     }
 }
@@ -361,12 +588,12 @@ fn warn_of_names_kept_by_the_server(server: &HostSet, domains: &Domains) {
     }
 }
 
-/// What the audit log says of `change`, made in `domains`.
-fn audited(change: &Change, domains: &Domains) -> (Action, Target) {
+/// What the audit log says of `change`, made in `contents`.
+fn audited(change: &Change, contents: &Contents) -> Vec<(Action, Target)> {
     let (action, domain) = match change {
         Change::CreateDomain(domain) => (Action::DomainCreate, domain),
         Change::RemoveDomain(domain) => {
-            let host_names = domains.get(domain).into_iter().flatten();
+            let host_names = contents.domains.get(domain).into_iter().flatten();
             let host_names = host_names.map(DomainName::to_string).collect();
             (Action::DomainRemove { host_names }, domain)
         }
@@ -378,8 +605,63 @@ fn audited(change: &Change, domains: &Domains) -> (Action, Target) {
             let host_name = host_name.to_string();
             (Action::DomainHostNameRemove { host_name }, domain)
         }
+        Change::Account(asked) => return audited_account(asked, contents),
     };
-    (action, Target::Domain(domain.to_string()))
+    vec![(action, Target::Domain(domain.to_string()))]
+}
+
+fn audited_account(asked: &Asked, contents: &Contents) -> Vec<(Action, Target)> {
+    let mut entries = Vec::new();
+    match asked {
+        Asked::Create { account, .. } => {
+            entries.push((Action::AccountCreate, Target::Account(*account)));
+        }
+        Asked::Change {
+            account,
+            address,
+            change,
+            ..
+        } => {
+            let of_account = |address: &Address| OwnedAddress {
+                account: *account,
+                address: address.clone(),
+            };
+            let action = match change {
+                AccountChange::Suspend => Action::AccountSuspend,
+                AccountChange::Resume => Action::AccountResume,
+                AccountChange::Delete => Action::AccountDelete,
+                AccountChange::Undelete => Action::AccountUndelete,
+                AccountChange::Rename(to) => Action::AccountRename {
+                    old: of_account(address),
+                    new: of_account(to),
+                },
+                AccountChange::SetQuota(new) => Action::AccountQuotaSet {
+                    old: contents
+                        .accounts
+                        .get(account)
+                        .and_then(|account| account.quota_bytes),
+                    new: *new,
+                },
+                AccountChange::GrantSendAs(send_as) => Action::AccountSendAsGrant {
+                    send_as: of_account(send_as),
+                },
+                AccountChange::RevokeSendAs(send_as) => Action::AccountSendAsRevoke {
+                    send_as: of_account(send_as),
+                },
+            };
+            entries.push((action, Target::Account(*account)));
+        }
+        Asked::SetPostmaster { .. } => {}
+    }
+    if let Some((domain, new)) = asked.new_postmaster() {
+        let old = contents.postmasters.get(domain).copied();
+        // A closed one that comes back serves again without a new choice.
+        if old != Some(new) {
+            let action = Action::DomainPostmasterSet { old, new };
+            entries.push((action, Target::Domain(domain.to_string())));
+        }
+    }
+    entries
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -48,7 +48,7 @@ use tracing::Instrument;
 use crate::admin_socket::{self, AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
 use crate::listeners::{Admission, Listeners, Protocol, Web};
-use crate::logging::describe;
+use crate::logging::{Scrubber, describe};
 use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
@@ -252,7 +252,12 @@ impl Server {
             let usage = Vec::new();
             let directory = Directory::load(self.bootstrap.hosts.clone(), usage, &store)
                 .await
-                .map_err(|error| format!("cannot load the Hosted domains: {}", describe(&error)))?;
+                .map_err(|error| {
+                    format!(
+                        "cannot load the Hosted domains and the accounts: {}",
+                        describe(&error)
+                    )
+                })?;
             Ok::<_, String>((settings, Arc::new(alerts), Arc::new(directory)))
         };
         let started = match loaded.await {
@@ -372,7 +377,14 @@ impl Server {
         background.spawn(job(
             "maintenance",
             stop.child_token(),
-            maintenance::run(Arc::clone(store), Arc::clone(alerts), MAINTENANCE_INTERVAL),
+            maintenance::run(
+                Arc::clone(store),
+                Arc::clone(alerts),
+                Scrubber {
+                    pseudonyms: Arc::clone(&self.pseudonyms),
+                },
+                MAINTENANCE_INTERVAL,
+            ),
         ));
         let (recorder, recorded_in) = (Arc::clone(alerts), Arc::clone(store));
         background.spawn(job("alerts", stop.child_token(), async move {
