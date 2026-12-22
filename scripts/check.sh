@@ -23,17 +23,19 @@
 #
 # The PR tier builds, checks formatting, runs clippy and rustdoc with
 # warnings denied, runs every test and cargo deny, all against the
-# committed Cargo.lock, does the same for the fuzz crate and its own lock
-# file, runs typos over the tree and a short smoke of every fuzz target,
-# then lints the workflows with zizmor and actionlint. Build output, the
-# crate registry and the cargo-deny advisory database live in the
-# tabellarius-target, tabellarius-cargo-registry and tabellarius-advisory-db
-# volumes, so reruns are incremental; with TABELLARIUS_CACHE_DIR set to an
-# absolute host directory, its target, cargo-registry and advisory-db
-# subdirectories are bind-mounted in their place, which is what the
-# workflows cache between hosted runs (incremental compilation is then off,
-# since its files would only grow the cache). The toolchain is the CI
-# image's own, never a volume, so it cannot drift from the pin.
+# committed Cargo.lock, does the same for the fuzz crate against
+# fuzz/Cargo.lock, which every tier derives from Cargo.lock (see
+# derive_fuzz_lock below), runs typos over the tree and a short smoke of
+# every fuzz target, then lints the workflows with zizmor and actionlint.
+# Build output, the crate registry and the cargo-deny advisory database
+# live in the tabellarius-target, tabellarius-cargo-registry and
+# tabellarius-advisory-db volumes, so reruns are incremental; with
+# TABELLARIUS_CACHE_DIR set to an absolute host directory, its target,
+# cargo-registry and advisory-db subdirectories are bind-mounted in their
+# place, which is what the workflows cache between hosted runs (incremental
+# compilation is then off, since its files would only grow the cache). The
+# toolchain is the CI image's own, never a volume, so it cannot drift from
+# the pin.
 #
 # Every tier needs network access: the advisory database is fetched on each
 # run, and the cargo-deny fixtures resolve their crates.io metadata.
@@ -60,9 +62,10 @@
 # FUZZ_INPUT_TIMEOUT, fails the tier after every target ran, with the input
 # saved under fuzz/artifacts/<target>.
 #
-# On a Linux host the containers run as root; the fuzzing corpus and
-# artifacts and the coverage report they leave in the work tree are handed
-# back to the caller's user and group when the container exits.
+# On a Linux host the containers run as root; the derived fuzz lock file,
+# the fuzzing corpus and artifacts and the coverage report they leave in the
+# work tree are handed back to the caller's user and group when the
+# container exits.
 set -eu
 
 TIER=${1:-pr}
@@ -107,10 +110,23 @@ fi
 # Prefixed to every container script: on exit, the outputs written into the
 # bind-mounted tree go back to TABELLARIUS_HOST_OWNER when it is set.
 GIVE_BACK='if [ -n "${TABELLARIUS_HOST_OWNER:-}" ]; then
-  trap '"'"'for output in fuzz/corpus fuzz/artifacts target/coverage; do
+  trap '"'"'for output in fuzz/Cargo.lock fuzz/corpus fuzz/artifacts target/coverage; do
     if [ -e "$output" ]; then chown -R "$TABELLARIUS_HOST_OWNER" "$output"; fi
   done'"'"' EXIT
 fi
+'
+# Also prefixed to every container script. fuzz/Cargo.lock is not committed:
+# two committed lock files drifted apart under Dependabot, which resolves
+# each on its own, so the fuzz targets would no longer exercise the crate
+# versions the server ships. The fuzz lock is the root lock completed for
+# the fuzz crate: `cargo update --workspace` keeps every root entry the fuzz
+# graph uses at its version, adds the fuzz-only crates and drops the rest.
+# Every tier that reads it calls this first; the steps after it stay
+# --locked.
+DERIVE_FUZZ_LOCK='derive_fuzz_lock() {
+  cp Cargo.lock fuzz/Cargo.lock
+  cargo update --quiet --manifest-path fuzz/Cargo.toml --workspace
+}
 '
 
 if [ -n "${TABELLARIUS_CACHE_DIR:-}" ]; then
@@ -146,7 +162,7 @@ in_ci_image() {
     -e TABELLARIUS_DURABILITY_SEED_OVERRIDE \
     -e CI \
     "$@" \
-    -w /work "$IMAGE" sh -euc "$GIVE_BACK$script"
+    -w /work "$IMAGE" sh -euc "$GIVE_BACK$DERIVE_FUZZ_LOCK$script"
 }
 
 # Runs every fuzz target for $2 seconds (the setting $1) on the pinned
@@ -155,6 +171,7 @@ fuzz_targets() {
   require_seconds "$1" "$2"
   in_ci_image "
     rustup toolchain install --no-self-update $MIRI_TOOLCHAIN --profile minimal
+    derive_fuzz_lock
     cargo +$MIRI_TOOLCHAIN fetch --manifest-path fuzz/Cargo.toml --locked
     cargo +$MIRI_TOOLCHAIN fuzz build --target x86_64-unknown-linux-gnu --target-dir /target/fuzz
     targets=\$(cargo +$MIRI_TOOLCHAIN fuzz list)
@@ -178,7 +195,10 @@ fuzz_targets() {
 }
 
 pr_tier() {
+  # The workspace tests read fuzz/Cargo.lock and run cargo deny on the fuzz
+  # crate, so the lock is derived before them.
   in_ci_image '
+    derive_fuzz_lock
     cargo build --workspace --all-targets --locked
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -220,6 +240,7 @@ case $TIER in
     ;;
   audit)
     in_ci_image '
+      derive_fuzz_lock
       cargo audit --deny warnings
       cargo audit --deny warnings --file fuzz/Cargo.lock
     '
@@ -257,6 +278,7 @@ case $TIER in
     # source file (SF) lies under crates/<name>/; the total counts every
     # record. A report without a crate or without a line fails the tier.
     in_ci_image '
+      derive_fuzz_lock
       mkdir -p target/coverage
       cargo llvm-cov --workspace --locked --lcov --output-path target/coverage/lcov.info
       rows='"'"'

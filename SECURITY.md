@@ -33,12 +33,14 @@ a GitHub security advisory.
 
 Every change passes `cargo deny` in the pr tier of `sh scripts/check.sh`:
 licenses, bans, sources and the RustSec advisories, against the committed
-`Cargo.lock`, and against the fuzz crate's own `fuzz/Cargo.lock` with
-`fuzz/deny.toml`. `cargo audit` runs daily on both lock files, so an
+`Cargo.lock`, and against the fuzz crate's `fuzz/Cargo.lock` with
+`fuzz/deny.toml`; that lock file is derived from `Cargo.lock` on each run, so
+the fuzz targets build the crate versions the server ships. `cargo audit`
+runs daily on both lock files, so an
 advisory published after a change merged is still caught. An ignored
 advisory is listed in both `deny.toml` and `.cargo/audit.toml` with the
 reason it does not apply, and a policy test keeps the two lists equal.
 
-Dependabot proposes dependency updates weekly for the GitHub Actions, both
-Cargo lock files and the Docker images, and never proposes a release younger
+Dependabot proposes dependency updates weekly for the GitHub Actions, the
+root `Cargo.lock` (which the fuzz lock file follows) and the Docker images, and never proposes a release younger
 than 7 days.

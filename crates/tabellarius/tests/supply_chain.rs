@@ -2323,7 +2323,9 @@ fn dependabot_updates(text: &str) -> Vec<UpdateBlock> {
 
 /// What dependabot.yml must cover, read from the tree.
 struct DependabotFacts {
-    /// Directories holding a Cargo.lock (spikes and fixtures aside).
+    /// Directories holding a committed Cargo.lock: spikes and fixtures
+    /// aside, and not [`FUZZ_LOCK`], which scripts/check.sh derives from the
+    /// root lock and Dependabot must not resolve on its own.
     lock_dirs: BTreeSet<String>,
     /// Directories holding a Dockerfile with a registry base image.
     dockerfile_dirs: BTreeSet<String>,
@@ -2367,7 +2369,7 @@ fn dependabot_facts() -> DependabotFacts {
         if file.starts_with("spikes/") || file.starts_with("tests/fixtures/") {
             continue;
         }
-        if file.ends_with("/Cargo.lock") || file == "Cargo.lock" {
+        if (file.ends_with("/Cargo.lock") || file == "Cargo.lock") && file != FUZZ_LOCK {
             facts.lock_dirs.insert(dependabot_dir(&file));
         }
         match pinned_kind(&file) {
@@ -2459,8 +2461,8 @@ fn check_dependabot(text: &str, facts: &DependabotFacts) -> Vec<String> {
 fn dependabot_covers_every_manifest_and_ignores_the_exact_pins() {
     let facts = dependabot_facts();
     assert!(
-        facts.lock_dirs.contains("/") && facts.lock_dirs.len() > 1,
-        "the walk must find the root and the fuzz lock files: {:?}",
+        facts.lock_dirs.contains("/"),
+        "the walk must find the root lock file: {:?}",
         facts.lock_dirs
     );
     let problems = check_dependabot(&root_file(DEPENDABOT), &facts);
@@ -2476,19 +2478,24 @@ fn dependabot_drifting_from_the_tree_fails() {
         .next()
         .expect("Cargo.toml pins a crate")
         .clone();
+    // The cargo updates moved from the root to the fuzz crate, whose lock
+    // file is derived from the root's and never resolved by Dependabot.
     let text = root_file(DEPENDABOT)
         .replace(&format!("      - dependency-name: \"{pin}\"\n"), "")
-        .replace("      - \"/fuzz\"\n", "      - \"/ghost\"\n")
+        .replace(
+            "  - package-ecosystem: cargo\n    directory: \"/\"\n",
+            "  - package-ecosystem: cargo\n    directories:\n      - \"/fuzz\"\n",
+        )
         .replace("interval: weekly", "interval: daily");
     let problems = check_dependabot(&text, &facts);
     assert_names(
         &problems,
         &format!("the cargo updates do not ignore the exact pin `{pin}`"),
     );
-    assert_names(&problems, "the cargo updates miss `/fuzz`");
+    assert_names(&problems, "the cargo updates miss `/`");
     assert_names(
         &problems,
-        "the cargo updates name `/ghost`, which holds nothing to update",
+        "the cargo updates name `/fuzz`, which holds nothing to update",
     );
     assert_names(
         &problems,
@@ -2554,7 +2561,9 @@ fn lock_versions(name: &str, text: &str) -> BTreeMap<String, BTreeSet<String>> {
 }
 
 /// A crate both lock files hold resolves to the same versions in each, so
-/// the fuzz targets exercise the code the server ships.
+/// the fuzz targets exercise the code the server ships. The derivation of
+/// [`FUZZ_LOCK`] by scripts/check.sh is what keeps this true; the check
+/// catches a derivation that stops doing so.
 fn check_shared_lock_versions(root_lock: &str, fuzz_lock: &str) -> Vec<String> {
     let root = lock_versions("Cargo.lock", root_lock);
     let fuzz = lock_versions(FUZZ_LOCK, fuzz_lock);
@@ -2570,10 +2579,21 @@ fn check_shared_lock_versions(root_lock: &str, fuzz_lock: &str) -> Vec<String> {
 
 const FUZZ_LOCK: &str = "fuzz/Cargo.lock";
 
+/// The fuzz crate's lock file, which is not committed: scripts/check.sh
+/// derives it from Cargo.lock before the workspace tests run.
+fn read_fuzz_lock() -> String {
+    std::fs::read_to_string(workspace_root().join(FUZZ_LOCK)).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {FUZZ_LOCK} ({error}): scripts/check.sh derives it from \
+             Cargo.lock, so run the tests through `sh scripts/check.sh`"
+        )
+    })
+}
+
 #[test]
 fn crates_shared_with_the_fuzz_crate_have_the_same_versions() {
     let root_lock = root_file("Cargo.lock");
-    let fuzz_lock = root_file(FUZZ_LOCK);
+    let fuzz_lock = read_fuzz_lock();
     let shared = lock_versions("Cargo.lock", &root_lock)
         .keys()
         .filter(|name| lock_versions(FUZZ_LOCK, &fuzz_lock).contains_key(*name))
@@ -2588,14 +2608,14 @@ fn a_crate_at_another_version_in_the_fuzz_lock_fails() {
     let root_lock = root_file("Cargo.lock");
     let (name, version) = {
         let versions = lock_versions("Cargo.lock", &root_lock);
-        let fuzz = lock_versions(FUZZ_LOCK, &root_file(FUZZ_LOCK));
+        let fuzz = lock_versions(FUZZ_LOCK, &read_fuzz_lock());
         let (name, versions) = versions
             .into_iter()
             .find(|(name, versions)| versions.len() == 1 && fuzz.contains_key(name))
             .expect("a shared crate with one version");
         (name, versions.into_iter().next().expect("one version"))
     };
-    let fuzz_lock = root_file(FUZZ_LOCK).replace(
+    let fuzz_lock = read_fuzz_lock().replace(
         &format!("name = \"{name}\"\nversion = \"{version}\""),
         &format!("name = \"{name}\"\nversion = \"0.0.0-moved\""),
     );
@@ -2680,7 +2700,7 @@ fn the_fuzz_deny_policy_is_the_root_policy_plus_fuzz_only_exceptions() {
         &deny_toml(),
         &parse_toml(FUZZ_DENY, &root_file(FUZZ_DENY)),
         &root_file("Cargo.lock"),
-        &root_file(FUZZ_LOCK),
+        &read_fuzz_lock(),
         &fuzz_package(),
     );
     assert!(problems.is_empty(), "{problems:#?}");
@@ -2723,7 +2743,7 @@ fn a_fuzz_deny_policy_drifting_from_the_root_fails() {
                 &deny_toml(),
                 drifted,
                 &root_file("Cargo.lock"),
-                &root_file(FUZZ_LOCK),
+                &read_fuzz_lock(),
                 &fuzz_package(),
             ),
             "differs from deny.toml beyond its license exceptions",
@@ -2733,7 +2753,7 @@ fn a_fuzz_deny_policy_drifting_from_the_root_fails() {
         &deny_toml(),
         &fuzz_deny,
         &root_file("Cargo.lock"),
-        &root_file(FUZZ_LOCK),
+        &read_fuzz_lock(),
         &fuzz_package(),
     );
     assert_names(
@@ -2746,6 +2766,9 @@ fn a_fuzz_deny_policy_drifting_from_the_root_fails() {
 /// license, so the exception lives only in the fuzz crate's policy.
 #[test]
 fn the_root_policy_refuses_ncsa() {
+    // `cargo deny --locked` needs the derived lock file: without it, fail
+    // with the message that names its source rather than a deny error.
+    read_fuzz_lock();
     let (passed, diagnostics) = cargo_deny(&workspace_root().join("fuzz/Cargo.toml"), "licenses");
     assert!(
         !passed,

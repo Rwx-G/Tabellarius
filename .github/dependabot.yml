@@ -1,7 +1,14 @@
 # Dependency update proposals, weekly and grouped per ecosystem. The
 # supply-chain policy test (crates/tabellarius/tests/supply_chain.rs)
-# checks that every lock file, Dockerfile and Compose file is covered and
-# that the cargo ignore list is the set of exact pins of Cargo.toml.
+# checks that every committed lock file, Dockerfile and Compose file is
+# covered and that the cargo ignore list is the set of exact pins of
+# Cargo.toml.
+#
+# Cargo covers the root only. The fuzz crate's lock file is not committed:
+# scripts/check.sh derives it from Cargo.lock on each run, so a bump of the
+# root lock reaches the fuzz crate at the same version. Dependabot resolves
+# each lock file on its own, and updating both moved a shared crate to two
+# different versions.
 #
 # Every ecosystem waits out a cooldown: a release younger than it is not
 # proposed, since a compromised version is usually yanked within days.
@@ -23,9 +30,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: cargo
-    directories:
-      - "/"
-      - "/fuzz"
+    directory: "/"
     schedule:
       interval: weekly
     cooldown:

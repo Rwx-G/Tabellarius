@@ -1,5 +1,6 @@
 # Daily cargo audit of main (AD-24), of the workspace and of the fuzz
-# crate's own lock file. A schedule runs on the default branch; ignored
+# crate's lock file, which scripts/check.sh derives from the workspace's.
+# A schedule runs on the default branch; ignored
 # advisories are documented in .cargo/audit.toml. It runs in this
 # repository only, never on a fork's schedule.
 name: Audit

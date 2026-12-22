@@ -1,8 +1,10 @@
 # The cargo-fuzz targets: one per parser that reads untrusted or on-disk
 # bytes, through the public API of the crate that owns it. Not a member of
 # the root workspace: it builds on the pinned nightly of scripts/check.sh
-# (`MIRI_TOOLCHAIN`) with the sanitizer flags cargo-fuzz adds, and keeps
-# its own Cargo.lock, which `cargo deny` reviews in the PR tier like the
+# (`MIRI_TOOLCHAIN`) with the sanitizer flags cargo-fuzz adds. Its
+# Cargo.lock is not committed: scripts/check.sh derives it from the root
+# Cargo.lock before any cargo step here, so a crate both graphs hold has the
+# root lock's version, and `cargo deny` reviews it in the PR tier like the
 # root one.
 #
 #   sh scripts/check.sh fuzz      every target for TABELLARIUS_FUZZ_SECONDS

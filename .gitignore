@@ -4,6 +4,8 @@
 
 # Fuzzing output
 fuzz/artifacts/
+# Derived from Cargo.lock by scripts/check.sh, so the two cannot drift
+fuzz/Cargo.lock
 fuzz/corpus/
 fuzz/coverage/
 

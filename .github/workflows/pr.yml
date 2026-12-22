@@ -6,11 +6,13 @@
 #
 # Caches (the repository holds 10 GB of them; the oldest go first):
 # - cargo-registry: the crate registry and the advisory database, shared by
-#   every job of every workflow, keyed on both lock files;
+#   every job of every workflow, keyed on Cargo.lock and fuzz/Cargo.toml
+#   (the fuzz lock file is derived from them by scripts/check.sh, so it is
+#   not in the checkout);
 # - target: build output, keyed on the stable toolchain and the CI image,
 #   on the nightly of scripts/check.sh (the fuzz smoke builds under
-#   target/fuzz with it) and on both lock files; a new key starts from the
-#   closest older one built by the same toolchains;
+#   target/fuzz with it) and on Cargo.lock and fuzz/Cargo.toml; a new key
+#   starts from the closest older one built by the same toolchains;
 # - the nightly fuzzing corpus, in nightly.yml.
 # Only this workflow's gates on a push to main save the registry and target
 # caches, so pull requests restore main's caches and never add their own;
@@ -53,14 +55,14 @@ jobs:
           path: |
             ${{ runner.temp }}/tabellarius-cache/cargo-registry
             ${{ runner.temp }}/tabellarius-cache/advisory-db
-          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
           restore-keys: cargo-registry-
       - name: Restore the build output
         id: target
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/tabellarius-cache/target
-          key: target-${{ steps.toolchains.outputs.nightly }}-${{ hashFiles('rust-toolchain.toml', 'docker/ci.Dockerfile') }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          key: target-${{ steps.toolchains.outputs.nightly }}-${{ hashFiles('rust-toolchain.toml', 'docker/ci.Dockerfile') }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
           restore-keys: target-${{ steps.toolchains.outputs.nightly }}-${{ hashFiles('rust-toolchain.toml', 'docker/ci.Dockerfile') }}-
       - name: Build, fmt, clippy, tests, cargo deny, typos, fuzz smoke, workflow lint
         env:
