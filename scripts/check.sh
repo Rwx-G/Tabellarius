@@ -36,7 +36,9 @@
 # TABELLARIUS_CACHE_DIR set to an absolute host directory, its target,
 # cargo-registry and advisory-db subdirectories are bind-mounted in their
 # place, which is what the workflows cache between hosted runs (incremental
-# compilation is then off, since its files would only grow the cache). The
+# compilation is then off, since its files would only grow the cache).
+# TABELLARIUS_TARGET_VOLUME names another build-output volume, so that two
+# work trees checked at once neither wait for nor rebuild each other. The
 # toolchain is the CI image's own, never a volume, so it cannot drift from
 # the pin.
 #
@@ -151,7 +153,7 @@ if [ -n "${TABELLARIUS_CACHE_DIR:-}" ]; then
   ADVISORY_DB_MOUNT=$CACHE/advisory-db
   INCREMENTAL=0
 else
-  TARGET_MOUNT=tabellarius-target
+  TARGET_MOUNT=${TABELLARIUS_TARGET_VOLUME:-tabellarius-target}
   REGISTRY_MOUNT=tabellarius-cargo-registry
   ADVISORY_DB_MOUNT=tabellarius-advisory-db
   INCREMENTAL=''
