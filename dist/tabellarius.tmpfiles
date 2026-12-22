@@ -1,0 +1,3 @@
+# The data directory (tmpfiles.d(5)), for the user of the service alone. It is
+# never cleaned: it has no age.
+d /var/lib/tabellarius 0700 tabellarius tabellarius -

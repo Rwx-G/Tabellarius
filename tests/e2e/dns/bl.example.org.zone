@@ -1,0 +1,7 @@
+; A blocklist (RFC 5782) that lists its test entry and 192.0.2.26.
+$ORIGIN bl.example.org.
+$TTL 300
+@    SOA  ns.test. hostmaster.example.org. 1 3600 600 86400 300
+@    NS   ns.test.
+2.0.0.127  A 127.0.0.2
+26.2.0.192 A 127.0.0.2

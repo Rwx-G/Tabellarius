@@ -1,0 +1,97 @@
+# Copied from: github.com/Rwx-G/Lorica
+# Path: dist/lorica.service
+# Commit: b32f29e99700611bc477cdd5063c465eda1f5c6c
+# Copyright 2026 Romain G.
+# License: Apache-2.0
+# Changed for Tabellarius: the Master key credential, the watchdog, the memory limits, the journal namespace, the runtime directory and the status that forbids a restart are added; worker processes, hot upgrade, certificate export and AF_NETLINK, which only Lorica needs, are gone.
+#
+# Installed as docs/operations/interim-host.md says. What the server and this
+# file must agree on is compared by crates/tabellarius/src/dist_tests.rs.
+# Change it on a host with `systemctl edit`, never here.
+
+[Unit]
+Description=Tabellarius mail server
+Documentation=https://github.com/Rwx-G/Tabellarius
+After=network-online.target
+Wants=network-online.target
+# A data directory on a disk of its own is mounted first.
+RequiresMountsFor=/var/lib/tabellarius
+# Started again without end, on purpose and whatever the default of the host:
+# a mail server comes back by itself once the address or the disk it waits
+# for is there.
+StartLimitIntervalSec=0
+
+[Service]
+# Ready once the stores are open and the listeners bound.
+Type=notify
+NotifyAccess=main
+# Opening the stores after a crash may take long. One that is cut off would
+# start over, and be cut off again.
+TimeoutStartSec=10min
+User=tabellarius
+Group=tabellarius
+ExecStart=/usr/bin/tabellarius serve
+# Pinged only while the writer of every open database answers.
+WatchdogSec=30s
+# Named without a path, so that systemd looks for it in its credential
+# stores, where `tabellarius keys init` puts it.
+LoadCredentialEncrypted=tabellarius-master-key
+RuntimeDirectory=tabellarius
+RuntimeDirectoryMode=0700
+
+Restart=on-failure
+RestartSec=5
+# The store holds what only a newer version understands: starting again would
+# end the same way.
+RestartPreventExitStatus=65
+KillMode=mixed
+# Above the longest drain an Operator can set (`server.drain_deadline`).
+TimeoutStopSec=45s
+
+LimitNOFILE=65536
+MemoryMax=1536M
+# Memory holds keys and mail: none of it goes to the swap space, nor to a
+# core file. With a limit of 0 the kernel still hands the memory to a crash
+# handler (`kernel.core_pattern`), and with 1 to none; no file is that small.
+MemorySwapMax=0
+LimitCORE=1
+
+# Logs, kept by a journal of their own for as long as
+# journald@tabellarius.conf says.
+LogNamespace=tabellarius
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tabellarius
+
+# Hardening. The one capability binds the ports below 1024 without root.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tabellarius
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

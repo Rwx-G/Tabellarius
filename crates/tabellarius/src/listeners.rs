@@ -542,10 +542,16 @@ mod tests {
         }
         drop(v4);
         // On an address of its own: another test may have the port by now,
-        // on that of the others.
-        connect("127.200.0.1")
+        // on that of the others. And a program that another test starts keeps
+        // the socket open until it runs.
+        let refused = async {
+            while connect("127.200.0.1").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), refused)
             .await
-            .expect_err("nothing of IPv4 is left");
+            .expect("nothing of IPv4 is left");
     }
 
     #[test]

@@ -26,6 +26,10 @@ pub(crate) const AUDIT_LOG_ALTERED: u8 = 3;
 /// that could not be asked ([`FAILURE`]).
 pub(crate) const DOMAIN_NOT_VERIFIED: u8 = 4;
 
+/// The status of `tabellarius preflight` when it did its work and the host is
+/// not fit for mail: a check failed, or one that is needed could not be made.
+pub(crate) const PREFLIGHT_NOT_PASSED: u8 = 5;
+
 /// The exit status for a store that failed to open or stopped with
 /// `error`.
 pub(crate) fn for_store_error(error: &StoreError) -> u8 {
@@ -62,14 +66,20 @@ mod tests {
     /// 2 is the status of the parser of the command line.
     #[test]
     fn what_a_command_found_has_a_status_of_its_own() {
-        for (found, other) in [
-            (AUDIT_LOG_ALTERED, DOMAIN_NOT_VERIFIED),
-            (DOMAIN_NOT_VERIFIED, AUDIT_LOG_ALTERED),
-        ] {
-            for other in [SUCCESS, FAILURE, 2, UNKNOWN_OP, other] {
-                assert_ne!(found, other);
-            }
-        }
+        let mut statuses = vec![
+            SUCCESS,
+            FAILURE,
+            2,
+            UNKNOWN_OP,
+            AUDIT_LOG_ALTERED,
+            DOMAIN_NOT_VERIFIED,
+            PREFLIGHT_NOT_PASSED,
+        ];
+        statuses.sort_unstable();
+        assert!(
+            statuses.windows(2).all(|pair| pair[0] != pair[1]),
+            "{statuses:?}"
+        );
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //! page of the database file and of its WAL with AES-256-GCM-SIV, built
 //! from the scheme of spike S2. This is the only crate with `unsafe` code
 //! and the only one that calls SQLite's C interface directly; every
-//! `unsafe` site is listed in `UNSAFE.md` beside this crate's manifest.
+//! `unsafe` site is listed in `UNSAFE.md` beside this crate's manifest. For
+//! that reason alone it also reads the state of the kernel's clock
+//! ([`system_clock_is_synchronized`]).
 //!
 //! # Page format, version 1
 //!
@@ -183,6 +185,7 @@
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod clock;
 mod database;
 mod error;
 #[cfg(feature = "fault-injection")]
@@ -199,6 +202,7 @@ mod open_kind;
 mod shm;
 mod torn_tail;
 
+pub use clock::system_clock_is_synchronized;
 pub use database::{
     CountedRetirement, EncryptedDatabase, OpenOptions, RangeSweep, Retirement, SweepReport,
     refuse_attaching_files,

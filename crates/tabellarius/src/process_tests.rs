@@ -58,8 +58,8 @@ use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, ALIAS_TARGETS_MAX,
     ALIASES_PER_PAGE_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
-    DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
-    WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
+    DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT, PREFLIGHT_OPTIONS_MAX, REFERENCE_ACCOUNTS,
+    STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1502,6 +1502,72 @@ fn root_does_not_serve_and_leaves_the_data_directory_alone() {
     );
     assert!(log.contains("service user"), "{log}");
     assert_eq!(site.data_files(), Vec::<std::path::PathBuf>::new());
+}
+
+/// What the shipped binary answers to `arguments`, run as `uid`.
+fn told(site: &Site, uid: u32, arguments: &[&str]) -> (Option<i32>, String) {
+    let output = site
+        .command(harness::server_binary(), uid)
+        .args(arguments)
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), said)
+}
+
+const FAILED: Option<i32> = Some(exit_status::FAILURE as i32);
+
+#[test]
+fn no_other_user_than_root_creates_a_master_key() {
+    let site = Site::new();
+    let config = site.config().display().to_string();
+    for uid in [SERVICE_UID, FOREIGN_UID] {
+        // Refused before the file is read, which this one could not be.
+        for config in [config.as_str(), "/nonexistent"] {
+            let (status, said) = told(&site, uid, &["keys", "init", "--config", config]);
+            assert_eq!(status, FAILED, "{said}");
+            assert!(said.contains("only root"), "{said}");
+        }
+    }
+    assert_eq!(site.data_files(), Vec::<std::path::PathBuf>::new());
+}
+
+/// Neither command goes further than the file: no network, no credential.
+#[test]
+fn the_commands_that_prepare_a_host_refuse_the_file_the_server_refuses() {
+    let site = Site::new();
+    site.configure("hostname = \"mail.example.com\"\n");
+    let config = site.config().display().to_string();
+    let (_, of_the_server) = told(&site, SERVICE_UID, &["serve", "--config", &config]);
+    let problem = format!("{config}: unknown key `hostname`");
+    assert!(of_the_server.contains(&problem), "{of_the_server}");
+    for command in [&["preflight"][..], &["keys", "init"]] {
+        let arguments = [command, &["--config", &config]].concat();
+        let (status, said) = told(&site, 0, &arguments);
+        assert_eq!(status, FAILED, "{said}");
+        assert!(said.contains(&problem), "{said}");
+        let (status, said) = told(&site, 0, &[command, &["--config", "/nonexistent"]].concat());
+        assert_eq!(status, FAILED, "{said}");
+        assert!(said.contains("cannot be read"), "{said}");
+    }
+}
+
+#[test]
+fn the_checks_of_a_host_take_so_many_options_and_no_more() {
+    let site = Site::new();
+    for option in ["--address=192.0.2.25", "--blocklist=bl.example.org"] {
+        // The file is read once the options are counted.
+        for (count, expected) in [
+            (PREFLIGHT_OPTIONS_MAX, "cannot be read"),
+            (PREFLIGHT_OPTIONS_MAX + 1, "is the most"),
+        ] {
+            let mut arguments = vec!["preflight", "--config", "/nonexistent"];
+            arguments.extend(vec![option; count]);
+            let (status, said) = told(&site, SERVICE_UID, &arguments);
+            assert_eq!(status, FAILED, "{said}");
+            assert!(said.contains(expected), "{said}");
+        }
+    }
 }
 
 #[test]

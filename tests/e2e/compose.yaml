@@ -127,7 +127,9 @@ services:
     build: ./peer-mta
     hostname: peer
     networks:
-      - e2e
+      e2e:
+        # The mail exchanger of the providers in the zones of the harness.
+        ipv4_address: 10.253.53.125
 
   # Server under test: the release binary on the CI image. Until a
   # test needs it to serve, it prints its version and stays up idle.
@@ -179,6 +181,57 @@ services:
     networks:
       e2e:
         ipv4_address: 10.253.53.80
+
+  # A host whose first process is systemd, on which run.sh follows
+  # docs/operations/interim-host.md.
+  host:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      target: host
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    profiles: ["runner"]
+    # What systemd needs to give a service its sandbox, and no more: it
+    # mounts (SYS_ADMIN, apparmor, systempaths), in a cgroup tree of its own,
+    # and starts services under seccomp filters of their own (seccomp).
+    # NET_ADMIN is for the addresses and the firewall of the harness, and
+    # SYS_PTRACE for /proc/PID/exe of the service, which root reads on a host
+    # to keep the binary that runs.
+    cgroup: private
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+      - SYS_PTRACE
+    security_opt:
+      - apparmor:unconfined
+      - seccomp:unconfined
+      - systempaths=unconfined
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    environment:
+      TABELLARIUS_SIGNED_ZONE_ANCHOR: /anchors/test.dnskey
+      TABELLARIUS_SIGNED_ZONE_RESOLV_CONF: /etc/resolv.conf
+    volumes:
+      - ./host:/host:ro
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - ../../docs/operations:/procedure:ro
+      # What the step `build` of the procedure gives.
+      - ../../target/host-files:/srv/host-files:ro
+      - anchors:/anchors:ro
+    depends_on:
+      knot:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "systemctl", "is-system-running"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.25
 
   # The server under test on a host without a network.
   offline:

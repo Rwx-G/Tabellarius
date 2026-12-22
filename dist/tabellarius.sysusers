@@ -1,0 +1,2 @@
+# The user of the service (sysusers.d(5)). It has no password and no shell.
+u tabellarius - "Tabellarius mail server" /var/lib/tabellarius

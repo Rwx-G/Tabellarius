@@ -1,0 +1,42 @@
+#!/bin/sh
+# Stands before /usr/bin/tabellarius in the PATH of the host of the harness,
+# so that the commands of the procedure run there as they are written. Every
+# command goes to the real binary unchanged, but `preflight`:
+#
+# - The clock is that of the machine under all its containers. The answer of
+#   the kernel is replaced by the one /run/harness/clock names.
+# - The binary trusts the keys of the root zone alone, and no zone of the
+#   harness is signed under them: validation is unavailable here, whatever
+#   the host. A report in which that alone did not pass counts as one that
+#   passed. The check itself is shown to pass by signed-zone-dnscheck.
+set -eu
+
+REAL=/usr/bin/tabellarius
+[ "${1:-}" = preflight ] || exec "$REAL" "$@"
+
+# struct timex: 24 bytes, then maxerror, 16 s once nothing keeps the clock.
+LEADING=000000000000000000000000000000000000000000000000
+case $(cat /run/harness/clock) in
+  synchronized) RETURNED=0 TIMEX=${LEADING}0000000000000000 ;;
+  unsynchronized) RETURNED=5 TIMEX=${LEADING}0024f40000000000 ;;
+  # A microsecond less, and the state a time daemon leaves that keeps the
+  # kernel away from the hardware clock.
+  daemon) RETURNED=5 TIMEX=${LEADING}ff23f40000000000 ;;
+esac
+STATUS=0
+strace -f -qq -o /run/harness/strace -e trace=clock_adjtime -e signal=none \
+  -e "inject=clock_adjtime:retval=$RETURNED:poke_exit=@arg2=$TIMEX" \
+  "$REAL" "$@" > /run/harness/report || STATUS=$?
+cat /run/harness/report
+grep -q 'clock_adjtime(.*INJECTED' /run/harness/strace || {
+  echo "FAIL: the clock was not asked for the way the harness answers" >&2
+  exit 99
+}
+# The checks with a fix are those that did not pass.
+UNFIT=$(grep -B 1 '^ *fix: ' /run/harness/report | grep -v -e '^ *fix: ' -e '^--$' || true)
+case $STATUS:$UNFIT in
+  5:'fail     DNSSEC validation: '*)
+    [ "$(printf '%s\n' "$UNFIT" | wc -l)" -ne 1 ] || STATUS=0
+    ;;
+esac
+exit "$STATUS"

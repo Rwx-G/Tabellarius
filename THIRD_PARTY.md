@@ -33,6 +33,7 @@ Checked: the file exists, its header carries every value of its row, its license
 | `.github/PULL_REQUEST_TEMPLATE.md` | github.com/Rwx-G/Lorica | .github/PULL_REQUEST_TEMPLATE.md | 79da8e635ba2158754f5a50fcee103d7f0818bc3 | Copyright 2026 Romain G. | Apache-2.0 |
 | `.github/ISSUE_TEMPLATE/bug_report.md` | github.com/Rwx-G/Lorica | .github/ISSUE_TEMPLATE/bug_report.md | 79da8e635ba2158754f5a50fcee103d7f0818bc3 | Copyright 2026 Romain G. | Apache-2.0 |
 | `.github/ISSUE_TEMPLATE/feature_request.md` | github.com/Rwx-G/Lorica | .github/ISSUE_TEMPLATE/feature_request.md | 79da8e635ba2158754f5a50fcee103d7f0818bc3 | Copyright 2026 Romain G. | Apache-2.0 |
+| `dist/tabellarius.service` | github.com/Rwx-G/Lorica | dist/lorica.service | b32f29e99700611bc477cdd5063c465eda1f5c6c | Copyright 2026 Romain G. | Apache-2.0 |
 | `CODE_OF_CONDUCT.md` | github.com/EthicalSource/contributor_covenant | content/version/2/1/code_of_conduct.md | 8a3be1350b07f38b53bbc7073f765a48c4c53ce1 | Copyright Contributor Covenant contributors | CC-BY-4.0 |
 
 ## Embedded data

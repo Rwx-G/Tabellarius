@@ -1,7 +1,8 @@
 //! Key hierarchy of Tabellarius (layer L2, AD-9 and AD-10).
 //!
-//! Only this crate ever holds key bytes. Everything it hands out is either
-//! a wrapped key, which is ciphertext and safe to store, or an opaque
+//! Only this crate ever holds key bytes, but for a new Master key on its way
+//! to `systemd-creds` ([`NewMasterKey`]). Everything else it hands out is
+//! either a wrapped key, which is ciphertext and safe to store, or an opaque
 //! handle that exposes no bytes, implements neither `Debug` nor `Clone`,
 //! and zeroizes its key on drop.
 //!
@@ -222,6 +223,7 @@ mod handle;
 mod kdf;
 mod keyring;
 mod master_key;
+mod new_master_key;
 mod page_key;
 mod signing;
 mod working;
@@ -243,6 +245,7 @@ pub use master_key::{
     CREDENTIAL_NAME, CredentialName, KekGeneration, MAX_CREDENTIAL_LEN, MAX_CREDENTIAL_NAME_LEN,
     MasterKeys,
 };
+pub use new_master_key::NewMasterKey;
 pub use page_key::{NONCE_POOL_BATCH, NoncePool, PageKey, PageSeal, SealCeiling};
 pub use signing::{SigningKey, SigningKeyType};
 pub use working::{Dek, MacLabel, SealLabel};

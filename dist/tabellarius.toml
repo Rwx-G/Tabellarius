@@ -1,0 +1,25 @@
+# The bootstrap file of Tabellarius: what the server needs before it can open
+# its store. Every other setting is in the store: `tabellarius admin config`.
+
+data_directory = "/var/lib/tabellarius"
+
+# The full name of this host, the one its reverse DNS gives.
+host_name = "mail.example.com"
+
+# One table per address the server listens on. An IPv6 address takes IPv6
+# alone, so both families are listed.
+[[listeners]]
+protocol = "https"
+address = "0.0.0.0:443"
+
+[[listeners]]
+protocol = "https"
+address = "[::]:443"
+
+[[listeners]]
+protocol = "http"
+address = "0.0.0.0:80"
+
+[[listeners]]
+protocol = "http"
+address = "[::]:80"

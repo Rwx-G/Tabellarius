@@ -573,6 +573,36 @@ pub const MTA_STS_MAX_AGE_DEFAULT: Duration = Duration::from_secs(7 * DAY_SECOND
 /// The longest a policy may be kept (RFC 8461, section 3.2).
 pub const MTA_STS_MAX_AGE_MAX: Duration = Duration::from_secs(31_557_600);
 
+/// How long `tabellarius preflight` takes at most, whatever does not answer:
+/// a check still open then is one that could not be made. It leaves room for
+/// two lookups after one another that both reach [`DNS_LOOKUP_DEADLINE`],
+/// and for a probe after them. An initial value, not measured.
+pub const PREFLIGHT_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How long one probe of `tabellarius preflight` waits for the greeting of a
+/// provider on port 25, the connection included, and then for the end of the
+/// session. An initial value, not measured.
+pub const PREFLIGHT_PROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The most bytes such a probe reads of a greeting: a few lines of the 512
+/// bytes RFC 5321, section 4.5.3.1.5, allows one.
+pub const PREFLIGHT_GREETING_MAX_BYTES: usize = 4 * KIB as usize;
+
+/// The PTR names of one address `tabellarius preflight` follows, as many as
+/// RFC 7208, section 4.6.4, has a receiver follow.
+pub const PREFLIGHT_PTR_NAMES_MAX: usize = 10;
+
+/// The addresses, and the blocklists, one `tabellarius preflight` takes.
+pub const PREFLIGHT_OPTIONS_MAX: usize = 16;
+
+/// How long `tabellarius keys init` waits for one run of `systemd-creds`,
+/// which may have a slow TPM2 at work. An initial value, not measured.
+pub const SYSTEMD_CREDS_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The most bytes read of an encrypted credential, and of what
+/// `systemd-creds` complains about: many times what a Master key takes.
+pub const SYSTEMD_CREDS_OUTPUT_MAX_BYTES: usize = 64 * KIB as usize;
+
 /// NFR-7: from the start of the process to the first connection accepted,
 /// on the reference load.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(3);
@@ -588,6 +618,10 @@ const DAY_SECONDS: u64 = 24 * 60 * 60;
 /// How long the service log keeps a line: the journal deletes it, under the
 /// retention the package gives the service's namespace (story 2.14).
 pub const SERVICE_LOG_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// How long the server may leave its service manager without a sign of life
+/// before it is restarted (AD-30): the `WatchdogSec=` of the unit in `dist/`.
+pub const SERVICE_WATCHDOG_PERIOD: Duration = Duration::from_secs(30);
 
 /// NFR-23 default: Delivery history entries.
 pub const DELIVERY_HISTORY_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);

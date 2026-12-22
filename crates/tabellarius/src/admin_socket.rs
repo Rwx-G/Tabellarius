@@ -32,7 +32,7 @@ use crate::pseudonyms::{Kind, Pseudonyms};
 
 const FILE_NAME: &str = "admin.sock";
 const RUNTIME_DIRECTORY_VARIABLE: &str = "RUNTIME_DIRECTORY";
-const DEFAULT_RUNTIME_DIRECTORY: &str = "/run/tabellarius";
+pub(crate) const DEFAULT_RUNTIME_DIRECTORY: &str = "/run/tabellarius";
 
 /// The name of the protocol in the logs.
 const PROTOCOL: &str = "admin";

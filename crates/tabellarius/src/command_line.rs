@@ -1,11 +1,13 @@
 //! The command line.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
 use clap::{Args, Parser, Subcommand};
 use tabellarius_directory::MtaStsMode;
+use tabellarius_dnscheck::preflight::NamedBlocklist;
 
 use crate::admin_socket;
 use crate::bootstrap::DEFAULT_PATH;
@@ -25,6 +27,56 @@ pub(crate) enum Command {
     Serve(ServeOptions),
     /// Administer the running server, as root or the service user.
     Admin(AdminOptions),
+    /// Check what this host needs to send mail: outgoing port 25, reverse
+    /// DNS, its clock, DNSSEC and blocklists. Whether mail from outside
+    /// reaches it is not checked. It changes nothing, and runs before the
+    /// first start or beside the server.
+    #[command(after_help = preflight_statuses())]
+    Preflight(PreflightOptions),
+    /// Create the Master key of this host, as root.
+    Keys {
+        #[command(subcommand)]
+        command: KeysCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct PreflightOptions {
+    /// The bootstrap file.
+    #[arg(long, value_name = "FILE", default_value = DEFAULT_PATH)]
+    pub(crate) config: PathBuf,
+    /// A public address the host sends mail from, when it is behind address
+    /// translation and cannot see it. Give it once per address. One that the
+    /// host does see is checked as well.
+    #[arg(long = "address", value_name = "ADDRESS")]
+    pub(crate) addresses: Vec<IpAddr>,
+    /// Ask this blocklist about each address, by its zone; `ZONE=CODE,CODE`
+    /// with every code it documents, when it has others than 127.0.0.2. Give
+    /// it once per list.
+    #[arg(long = "blocklist", value_name = "ZONE")]
+    pub(crate) blocklists: Vec<NamedBlocklist>,
+}
+
+fn preflight_statuses() -> String {
+    format!(
+        "Exit status: {} when no check failed and each one that is needed was made, {} otherwise, another one when the command could not do its work.",
+        exit_status::SUCCESS,
+        exit_status::PREFLIGHT_NOT_PASSED
+    )
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum KeysCommand {
+    /// Create the Master key everything stored is encrypted under, as an
+    /// encrypted systemd credential. An existing one is never replaced.
+    Init(KeysInitOptions),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct KeysInitOptions {
+    /// The bootstrap file.
+    #[arg(long, value_name = "FILE", default_value = DEFAULT_PATH)]
+    pub(crate) config: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -474,6 +526,54 @@ mod tests {
     }
 
     #[test]
+    fn the_checks_of_a_host_take_its_addresses_and_blocklists() {
+        let Ok(Command::Preflight(options)) = parse(&["preflight"]) else {
+            panic!("not the checks");
+        };
+        assert_eq!(options.config, PathBuf::from(DEFAULT_PATH));
+        assert!(options.addresses.is_empty() && options.blocklists.is_empty());
+        let line = [
+            "preflight",
+            "--address",
+            "192.0.2.25",
+            "--address",
+            "2001:db8::25",
+            "--blocklist",
+            "bl.example.org",
+            "--blocklist",
+            "zen.example.org=127.0.0.2,127.0.0.3",
+        ];
+        let Ok(Command::Preflight(options)) = parse(&line) else {
+            panic!("not the checks");
+        };
+        assert_eq!((options.addresses.len(), options.blocklists.len()), (2, 2));
+        let help = parse(&["preflight", "--help"])
+            .expect_err("the help")
+            .to_string();
+        let not_passed = exit_status::PREFLIGHT_NOT_PASSED;
+        assert!(help.contains(&format!("{not_passed} otherwise")), "{help}");
+    }
+
+    #[test]
+    fn a_master_key_is_created_from_the_default_file_unless_told_otherwise() {
+        for (arguments, expected) in [
+            (&["keys", "init"][..], DEFAULT_PATH),
+            (
+                &["keys", "init", "--config", "/tmp/other.toml"],
+                "/tmp/other.toml",
+            ),
+        ] {
+            let Ok(Command::Keys {
+                command: KeysCommand::Init(options),
+            }) = parse(arguments)
+            else {
+                panic!("{arguments:?} creates no key");
+            };
+            assert_eq!(options.config, PathBuf::from(expected));
+        }
+    }
+
+    #[test]
     fn the_socket_is_an_option_of_every_admin_command() {
         for arguments in [
             &["admin", "--socket", "/tmp/a.sock", "status"][..],
@@ -739,6 +839,10 @@ mod tests {
             &["admin"],
             &["serv"],
             &["serve", "--port", "1"],
+            &["keys"],
+            &["keys", "rotate"],
+            &["preflight", "--address", "mail.example.com"],
+            &["preflight", "--blocklist", "list"],
             &["admin", "config"],
             &["admin", "config", "get"],
             &["admin", "config", "get", ""],
