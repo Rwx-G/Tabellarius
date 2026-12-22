@@ -21,6 +21,7 @@ use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{SettingsFamily, SettingsRegistryError};
 use tabellarius_directory::{CreateAccountStore, DirectoryFamily};
+use tabellarius_queue::QueueFamily;
 use tabellarius_store::{
     IntentRegistry, IntentRegistryBuilder, IntentRegistryError, KeyringFamily, LifecycleError,
     LifecycleRegistry, LogStream, MailboxFamily, Registry, RegistryBuilder, RegistryError,
@@ -88,6 +89,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<DirectoryFamily>()
         .family::<AcmeFamily>()
         .family::<MailboxFamily>()
+        .family::<QueueFamily>()
 }
 
 /// Every op family of this build.

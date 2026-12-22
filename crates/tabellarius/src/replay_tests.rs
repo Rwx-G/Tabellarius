@@ -10,6 +10,8 @@ use std::collections::hash_map::RandomState;
 use std::env::VarError;
 use std::fs;
 use std::hash::BuildHasher;
+use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +25,10 @@ use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
+use tabellarius_queue::{
+    DropReason, Envelope, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome, Recipient,
+    Returned,
+};
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
     Batch, DatabaseKind, DatabaseName, KeyringFamily, KeyringOp, RetireAccountDek, SequenceFamily,
@@ -32,6 +38,7 @@ use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AliasId, AllocatedId};
+use tabellarius_types::limits::INBOUND_RECORD_RETENTION;
 use tabellarius_types::{Clock, ManualClock};
 
 use crate::registry::{assemble, intents, lifecycle};
@@ -502,6 +509,100 @@ impl Run<'_> {
         }
     }
 
+    /// Accepts a message with what a peer may leave out there or not, and
+    /// returns its record with the accounts it leads to, in any order.
+    async fn new_record(&mut self) -> (InboundId, Vec<AccountId>) {
+        let mut some = || self.generator.below(2) == 0;
+        let recipient = Recipient {
+            address: "team+shop@example.org".to_owned(),
+            notify: some().then_some(Notify {
+                success: true,
+                failure: false,
+                delay: true,
+            }),
+            original: some().then(|| OriginalRecipient {
+                kind: "rfc822".to_owned(),
+                address: "sales@example.com".to_owned(),
+            }),
+        };
+        let envelope = Envelope {
+            peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            hello: "mx.example.net".to_owned(),
+            received_id: "a2b3c4d5e6f7".to_owned(),
+            sender: some().then(|| "user03@example.net".to_owned()),
+            smtputf8: some(),
+            returned: some().then_some(Returned::Headers),
+            id: some().then(|| "report-1".to_owned()),
+            recipients: vec![recipient],
+        };
+        let mut accounts: Vec<_> = (1..=1 + self.generator.below(3)).map(account).collect();
+        let target = |&account| tabellarius_queue::Target {
+            account,
+            tag: (self.generator.below(2) == 0).then(|| "shop".to_owned()),
+        };
+        let message = InboundMessage {
+            envelope,
+            targets: accounts.iter().map(target).collect(),
+            accepted_at_unix_ms: AT,
+            body: || Cursor::new(b"Subject: hello\r\n\r\n"),
+        };
+        let actor = self.actor();
+        let store = &self.store;
+        let (record, _) = tabellarius_queue::accept(store, actor, message, |_, batch| {
+            store.submit(DatabaseName::Queue, batch)
+        })
+        .await
+        .expect("accepted");
+        for last in (1..accounts.len()).rev() {
+            let other = self.generator.below(last as u64 + 1);
+            accounts.swap(last, usize::try_from(other).expect("small"));
+        }
+        (record, accounts)
+    }
+
+    /// Sets the outcomes of the accounts `accounts` of `record`.
+    async fn set_outcomes(&mut self, record: InboundId, accounts: &[AccountId], at: i64) -> bool {
+        let mut outcome = || match self.generator.below(3) {
+            0 => Outcome::Delivered,
+            1 => Outcome::Dropped(DropReason::AccountClosed),
+            _ => Outcome::Dropped(DropReason::NoSuchAccount),
+        };
+        let outcomes: Vec<_> = accounts.iter().map(|&id| (id, outcome())).collect();
+        let actor = self.actor();
+        tabellarius_queue::set_outcomes(&self.store, actor, at, record, outcomes)
+            .await
+            .expect("set")
+    }
+
+    /// Commits a random op of the variant `name` of `queue`: records stay
+    /// open, whole or in part, or close, and some are pruned.
+    async fn submit_queue(&mut self, name: &str) {
+        let (record, accounts) = self.new_record().await;
+        match name {
+            "AcceptInbound" => {}
+            "SetInboundOutcome" => {
+                let count = 1 + self.generator.below(accounts.len() as u64);
+                let set = &accounts[..usize::try_from(count).expect("small")];
+                self.set_outcomes(record, set, AT).await;
+            }
+            "PruneInbound" => {
+                // One pruned at once, and one that is only closed.
+                assert!(self.set_outcomes(record, &accounts, AT - 1).await);
+                let (kept, accounts) = self.new_record().await;
+                assert!(self.set_outcomes(kept, &accounts, AT).await);
+                let retention = INBOUND_RECORD_RETENTION.as_millis();
+                let now = AT + i64::try_from(retention).expect("small");
+                tabellarius_queue::prune(&self.store, now)
+                    .await
+                    .expect("pruned");
+                let found = async |id| tabellarius_queue::record(&self.store, id).await;
+                assert_eq!(found(record).await.expect("read"), None);
+                assert!(found(kept).await.expect("read").is_some());
+            }
+            _ => panic!("no generator for {name} of queue: add one here with the variant"),
+        }
+    }
+
     /// Commits a random op of the variant `name` of `family`.
     async fn submit(&mut self, family: &str, name: &str) {
         match (family, name) {
@@ -639,6 +740,7 @@ impl Run<'_> {
             ("mailbox", "CreateRoleMailboxes") => {
                 self.new_mailbox_account().await;
             }
+            ("queue", name) => self.submit_queue(name).await,
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);

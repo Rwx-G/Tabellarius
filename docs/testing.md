@@ -12,7 +12,7 @@ Author: Romain G.
 | release | `sh scripts/check.sh release` | `release.yml`, by hand | the pr tier, then `cargo build --workspace --release` and a start of the binary, which refuses to when a test-only feature reached the build |
 | audit | `sh scripts/check.sh audit` | `audit.yml`, daily | `cargo audit --deny warnings` on `Cargo.lock` and on `fuzz/Cargo.lock`, derived first |
 | miri | `sh scripts/check.sh miri` | `nightly.yml` | the unit tests of `vfs` under Miri (below) |
-| kills | `sh scripts/check.sh kills` | `nightly.yml`, with 1,000 kills and a 5 GB account | the forced-kill loop of mixed writes, that of account creations and the recovery time of a large account (below) |
+| kills | `sh scripts/check.sh kills` | `nightly.yml`, with 1,000 kills and a 5 GB account | the forced-kill loops of mixed writes, of account creations and of inbound messages, and the recovery time of a large account (below) |
 | powerloss | `sh scripts/check.sh powerloss` | `release.yml`, with 100 power cuts | the power cuts through LazyFS (below) |
 | fuzz | `sh scripts/check.sh fuzz` | `nightly.yml`, 600 seconds a target | every fuzz target for `TABELLARIUS_FUZZ_SECONDS` seconds each (below) |
 | startup | `sh scripts/check.sh startup` | `nightly.yml` | the start of the release binary against the limit of NFR-7 (Process tests, below) |
@@ -73,13 +73,15 @@ Randomized tests print their seed when they fail and take it back from an enviro
   TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed> sh scripts/check.sh kills
   ```
 
-  The loop of account creations (`crates/directory/tests/durability.rs`) prints its own seed in the same way and takes it back from the same variable. The seed fixes when each kill lands, not what the child was doing then.
+  The loops of account creations (`crates/directory/tests/durability.rs`) and of inbound messages (`crates/queue/tests/durability.rs`) print their own seeds in the same way and take them back from the same variable. The seed fixes when each kill lands, not what the child was doing then.
 
 ## Durability loop
 
 The three durability tests are `#[ignore]`d in the pr tier and need the `test-families` feature. Each starts the test binary as a child process doing mixed writes (account and queue blobs with the rows naming them, removals, two-family batches, cross-store intent flows) while a thread of the child runs blob collection passes with a short grace. The child records every write it was told was durable in an fsynced side channel outside the data directory. After each kill or cut the parent checks that the store opens with no intent left open, every database passes `PRAGMA integrity_check`, every acknowledged write is present, every flow is complete with each follow-up applied exactly once, no row names a missing blob, and two collection passes with no grace leave exactly the blobs rows name. Part of the kills run on the nearly full tmpfs, where only errors caused by the lack of space are accepted.
 
 A loop of its own creates accounts (`crates/directory/tests/durability.rs`), since `store` cannot depend on `directory`. Its child creates one account after the other through the directory, writing each address to a side channel before it asks and the id once it is answered, and it is killed while it creates or while it starts. After each kill the parent starts the directory and checks that no intent stays open, every account answered is there, every account has one store that passes `PRAGMA integrity_check` and holds one Mailbox of each role, no two Mailboxes of the server share a UIDVALIDITY, these are the same after every later kill, and the audit log verifies and has one entry for the creation of each account. A loop of 20 kills or more fails when none of them left an account without its store.
+
+Another one takes inbound messages (`crates/queue/tests/durability.rs`). Its child accepts messages for one to several accounts, several at once, and sets the outcomes of their accounts in any order, each in a commit of its own, until the record closes, while closed records are pruned a moment later. It writes to a side channel what it was told is durable, and starts with the records the kill before left open. After each kill the parent checks that `queue.db` passes `PRAGMA integrity_check`, every record answered is there with its accounts and every outcome answered, unless its last outcome was asked for and it may be pruned, every closed record has an outcome for each account, every open record waits for an account and has its whole body and the envelope that came with it, and two collection passes with no grace leave the bodies of the open records and nothing else. A loop of 20 kills or more fails when none of them left a record open.
 
 ## Process tests
 
@@ -89,7 +91,7 @@ A loop of its own creates accounts (`crates/directory/tests/durability.rs`), sin
 - **What the binary must not be able to do.** An invalid registry, a stopped or blocked writer and a handler that panics are produced by the test executable starting itself again on an ignored test, which runs the binary's own code with injected registries and routes. The binary has no switch for any of it.
 - **The log scan.** The whole log of every server a test starts is scanned when the server ends: an address, the id of an account the tests create, their Master key or the payload of a panic on any line fails the test.
 
-`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys and its Mailboxes, as many Hosted domains with a postmaster account, and one stored setting, against `limits::STARTUP_DEADLINE`. The data set holds no mail, since nothing stores any yet; the story that adds a family adds its rows.
+`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys and its Mailboxes, as many Hosted domains with a postmaster account, one stored setting, and inbound records of which most are closed, against `limits::STARTUP_DEADLINE`. The accounts hold no mail, since nothing stores any there yet; the story that adds a family adds its rows.
 
 `admin audit verify` walks the whole audit log within one request, so its speed bounds the log it can check in `limits::ADMIN_REQUEST_TIMEOUT`. No tier times it; an ignored test does, on a release build, inside the CI image:
 

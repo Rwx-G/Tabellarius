@@ -45,6 +45,8 @@ use crate::registry::Registry;
 use crate::tx::{JournalTx, Prepare, Tx, TxError};
 use crate::{Batch, DatabaseName, JournalRows, KeyringFamily, Store, StoreError};
 
+pub use crate::blobs::blob_reference_statements;
+
 /// A test table holding no personal data.
 const fn no_personal_data(table: &'static str, database: DatabaseKind) -> TableLifecycle {
     TableLifecycle {

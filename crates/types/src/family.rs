@@ -75,6 +75,12 @@ impl FamilyId {
         name: "mailbox",
     };
 
+    /// The messages in transit of `queue` in `queue.db` (AD-8).
+    pub const QUEUE: FamilyId = FamilyId {
+        code: 9,
+        name: "queue",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -85,6 +91,7 @@ impl FamilyId {
         FamilyId::DIRECTORY,
         FamilyId::ACME,
         FamilyId::MAILBOX,
+        FamilyId::QUEUE,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

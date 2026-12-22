@@ -890,7 +890,7 @@ fn real_paths_of_the_data_directory_have_the_file_kind_their_lifecycle_needs() {
     let queue_blob = kind_of(&Path::new("queue/blobs").join(&blob));
     assert_eq!(
         queue_blob.lifecycle.deletion,
-        [DeletionHook::BlobCollection]
+        [DeletionHook::OwningOp, DeletionHook::BlobCollection]
     );
     let temporary_name = format!("{TEMPORARY_PREFIX}1-2");
     for blob_write in [

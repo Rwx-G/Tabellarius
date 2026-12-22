@@ -7,7 +7,7 @@ This document covers what exists today: the encrypted store of epic 1 (crates `c
 ## Assets
 
 - **Mail and metadata.** Message bodies and attachments are stored as sealed blobs. Mailboxes, flags, threads and the search index are rows in each account's `account.db`.
-- **Server state.** Accounts, domains, credentials, DKIM private keys and settings live in `global.db`; the outbound queue lives in `queue.db` and `queue/blobs/`.
+- **Server state.** Accounts, domains, credentials, DKIM private keys and settings live in `global.db`; the messages in transit live in `queue.db` and `queue/blobs/`: so far the inbound ones that lead to several accounts, and later the outbound queue.
 - **Keys.** The Master key (KEK), the server and account data keys (DEKs) and the keys derived from them.
 
 ## Key hierarchy
@@ -57,6 +57,7 @@ The Recovery bundle and Master key rotation (epic 7) bound the damage of a lost 
 - **Rollback inside the detection window.** A copy fewer than `FRESHNESS_RECORD_POSITIONS` positions behind is not detected. A record lost to a crash, or to a failed recorder write, widens that window.
 - **Rollback of the whole data directory.** Every database put back together from one older set opens normally, because nothing outside the directory remembers its progress. Detecting this needs a monotonic counter outside the directory (a TPM NV counter or a remote counter). No story plans one: this residual is accepted (owner decision, 2026-12-21). Binding the Master key to a TPM2 ([Master key of a host](#master-key-of-a-host)) protects confidentiality, not freshness.
 - **Changes that log no op.** Seal reservations, retirement marks, journal rows and the freshness records themselves do not move the op log head, so rolling back only those is not seen.
+- **The envelope of a message that is gone.** An inbound record loses its envelope (the sender, the recipients, the address of the peer) and its body once every account has its copy. The operation log keeps the envelope, sealed like everything else, until it is truncated, and nothing truncates it before backups exist.
 - **Page splice inside one file.** An older data page put back under a current `sqlite_sequence` page is not caught; that would need a per-page version.
 - **Metadata visible on disk.** The following stay visible:
   - file sizes, page counts and which pages change on each write;

@@ -759,6 +759,55 @@ const _: () = assert!(
     "a completed intent must outlive the records of its follow-ups"
 );
 
+/// The recipients of the envelope of one inbound record (AD-8), as many as
+/// RFC 5321 (section 4.5.3.1.8) has a server take at least.
+pub const INBOUND_RECIPIENTS_MAX: usize = 100;
+
+/// The accounts one inbound record leads to: every recipient may be an Alias
+/// with as many targets as it can have, so no message whose recipients were
+/// taken is refused for the accounts they lead to.
+pub const INBOUND_TARGETS_MAX: usize = INBOUND_RECIPIENTS_MAX * ALIAS_TARGETS_MAX;
+
+/// An address of the envelope of an inbound record, as the peer wrote it, or
+/// the tag that was part of one: the longest path of RFC 5321 (section
+/// 4.5.3.1.3).
+pub const INBOUND_ADDRESS_MAX_BYTES: usize = 256;
+
+/// The name the peer of an inbound message gave itself: the longest domain
+/// name, which an address literal is shorter than.
+pub const INBOUND_HELLO_MAX_BYTES: usize = 255;
+
+/// The `ENVID` of an inbound message, decoded (RFC 3461, section 4.4).
+pub const INBOUND_ENVELOPE_ID_MAX_BYTES: usize = 100;
+
+/// The `ORCPT` of one recipient, its type included (RFC 3461, section 4.2).
+pub const INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES: usize = 500;
+
+/// The id the server gave an inbound message in its `Received` header.
+pub const INBOUND_RECEIVED_ID_MAX_BYTES: usize = 64;
+
+/// How many times the acceptance of an inbound message writes its body: the
+/// key one was sealed under may retire before it is stored. Each time needs
+/// a retirement to pass at that very moment, so a second one is rare already.
+pub const INBOUND_BODY_WRITES_MAX: usize = 3;
+
+/// The open inbound records in one page of their list.
+pub const INBOUND_RECORDS_PER_PAGE: usize = 256;
+
+/// The most closed inbound records one commit prunes, so that a backlog never
+/// holds the writer of `queue.db` for long.
+pub const INBOUND_RECORDS_PER_PRUNE: usize = 256;
+
+/// The most targets of inbound records one commit gives an outcome or prunes,
+/// for the same reason. What cannot be split goes over it: the acceptance of
+/// a record, and the pruning of one, each with up to [`INBOUND_TARGETS_MAX`].
+pub const INBOUND_TARGETS_PER_COMMIT: usize = 1_000;
+
+/// How long the outcomes of an inbound record stay after its last one, so
+/// that a flow which still runs finds the record it names, and what it asks
+/// for already done.
+pub const INBOUND_RECORD_RETENTION: Duration = INTENT_RUN_WINDOW;
+
 /// The intent rows one transaction prunes, and the open intents one read
 /// of the startup sweep loads, so neither holds a writer or memory for
 /// long after a backlog (AD-27, story 1.16). A capacity chosen here, not

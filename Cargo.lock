@@ -1785,6 +1785,7 @@ dependencies = [
  "tabellarius-dns",
  "tabellarius-dnscheck",
  "tabellarius-http",
+ "tabellarius-queue",
  "tabellarius-store",
  "tabellarius-tls",
  "tabellarius-types",
@@ -1947,6 +1948,21 @@ version = "0.1.0"
 dependencies = [
  "mail-parser",
  "tabellarius-types",
+]
+
+[[package]]
+name = "tabellarius-queue"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabellarius-audit",
+ "tabellarius-directory",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

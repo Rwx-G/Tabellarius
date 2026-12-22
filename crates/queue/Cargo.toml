@@ -1,0 +1,26 @@
+[package]
+name = "tabellarius-queue"
+description = "Messages in transit of Tabellarius: the durable record of an inbound message for several accounts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The accounts a record names, one of which is deleted meanwhile.
+tabellarius-audit.workspace = true
+tabellarius-directory.workspace = true
+# The test KEK, the pause seams and the statements that alter rows.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tracing-subscriber.workspace = true

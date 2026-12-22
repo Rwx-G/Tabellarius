@@ -46,6 +46,7 @@ tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-directory = { path = "../crates/directory" }
 tabellarius-mime = { path = "../crates/mime" }
+tabellarius-queue = { path = "../crates/queue" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
 tabellarius-tls = { path = "../crates/tls" }
 tabellarius-types = { path = "../crates/types" }
