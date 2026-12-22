@@ -1,9 +1,10 @@
 //! The rotation row of the story 1.9 matrix: generation 2 added and
-//! switched to while a reader and a writer that never pauses keep going,
-//! the sweep down to zero old pages without blocking the reader,
-//! generation 1 retired, and a page under the retired generation refused
-//! by name; then a sweep run before the switch, a pass of bounded ranges
-//! (story 1.19), and a retirement asked for before the sweep ends.
+//! switched to while a reader and a steady writer keep going, the sweep
+//! down to zero old pages while the reader keeps reading and the writer
+//! writes between its steps, generation 1 retired, and a page under the
+//! retired generation refused by name; then a sweep run before the
+//! switch, a pass of bounded ranges (story 1.19), and a retirement asked
+//! for before the sweep ends.
 
 #![deny(unsafe_code)]
 #![cfg(not(miri))]
@@ -12,7 +13,7 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use common::{Fixture, GENERATION_BYTES, PAGE_SIZE, page_failure, read_every_page};
@@ -23,8 +24,42 @@ const ROWS: i64 = 3000;
 const RETRIES: usize = 5000;
 /// Pauses of a millisecond the switch may take under a steady writer.
 const SWITCH_POLLS: usize = 30_000;
-/// Sweep steps the writer may keep out past SQLite's busy timeout each.
+/// Sweep steps refused past SQLite's busy timeout each before the test
+/// fails: with the writer aside, nothing else of the test takes the write
+/// lock, so a refused step means one was left held.
 const BUSY_STEPS: usize = 20;
+/// Pauses of a millisecond the sweep waits for the writer to step aside,
+/// or to write again between two steps, before it calls the writer stuck.
+const WRITER_POLLS: usize = 60_000;
+
+/// The turn between the writer and the sweep. The store runs every write
+/// and every sweep step on one writer connection under one lock, so they
+/// never race for SQLite's write lock. Here they are two connections, and
+/// SQLite's busy handler is not fair: a writer that never pauses can keep a
+/// step's `BEGIN IMMEDIATE` out for as long as the scheduler favours it,
+/// which a 2-core runner did. So the writer steps aside, between two of its
+/// own transactions, while a step is wanted.
+#[derive(Default)]
+struct Turn {
+    step_wanted: AtomicBool,
+    writer_aside: AtomicBool,
+    written: AtomicU64,
+}
+
+/// Waits until `ready` holds; false when the writer ended first or
+/// [`WRITER_POLLS`] pauses passed.
+fn wait_for<T>(writer: &JoinHandle<T>, ready: impl Fn() -> bool) -> bool {
+    for _ in 0..WRITER_POLLS {
+        if ready() {
+            return true;
+        }
+        if writer.is_finished() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    ready()
+}
 
 fn generation(value: u32) -> KeyGeneration {
     KeyGeneration::new(value).expect("generation")
@@ -117,19 +152,27 @@ fn rotation_under_load_sweeps_every_old_page_and_retires_the_generation() {
             Ok(())
         })
     };
+    let turn = Arc::new(Turn::default());
     let writer = {
-        let (database, stop) = (Arc::clone(&database), Arc::clone(&stop));
+        let (database, stop, turn) = (Arc::clone(&database), Arc::clone(&stop), Arc::clone(&turn));
         thread::spawn(move || -> Result<i64, VfsError> {
             let connection = database.connect()?;
-            let mut written = 0;
             while !stop.load(Ordering::SeqCst) {
+                if turn.step_wanted.load(Ordering::SeqCst) {
+                    turn.writer_aside.store(true, Ordering::SeqCst);
+                    while turn.step_wanted.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        thread::yield_now();
+                    }
+                    turn.writer_aside.store(false, Ordering::SeqCst);
+                    continue;
+                }
                 connection.execute(
                     "INSERT INTO t(v) VALUES ('written during the rotation')",
                     [],
                 )?;
-                written += 1;
+                turn.written.fetch_add(1, Ordering::SeqCst);
             }
-            Ok(written)
+            Ok(i64::try_from(turn.written.load(Ordering::SeqCst)).expect("a row count"))
         })
     };
 
@@ -155,10 +198,16 @@ fn rotation_under_load_sweeps_every_old_page_and_retires_the_generation() {
     let mut reads_during_sweep = Vec::new();
     loop {
         let before = reads.load(Ordering::SeqCst);
-        // SQLite's busy handler is not fair: a writer that never pauses can
-        // keep a step's `BEGIN IMMEDIATE` out past the busy timeout. The step
-        // is then refused whole and tried again, as a caller would.
-        let report = match database.sweep_step(&connection, 16) {
+        turn.step_wanted.store(true, Ordering::SeqCst);
+        if !wait_for(&writer, || turn.writer_aside.load(Ordering::SeqCst)) {
+            stop.store(true, Ordering::SeqCst);
+            panic!("the writer did not step aside: {:?}", writer.join());
+        }
+        let outcome = database.sweep_step(&connection, 16);
+        turn.step_wanted.store(false, Ordering::SeqCst);
+        let written_before_resuming = turn.written.load(Ordering::SeqCst);
+        // A refused step is tried again whole, as a caller would.
+        let report = match outcome {
             Ok(report) => report,
             Err(error) if is_busy(&error) => {
                 busy += 1;
@@ -174,7 +223,15 @@ fn rotation_under_load_sweeps_every_old_page_and_retires_the_generation() {
             break;
         }
         assert!(steps < 10_000, "the sweep does not converge");
-        thread::sleep(Duration::from_millis(1));
+        if !wait_for(&writer, || {
+            turn.written.load(Ordering::SeqCst) > written_before_resuming
+        }) {
+            stop.store(true, Ordering::SeqCst);
+            panic!(
+                "the writer wrote nothing between two sweep steps: {:?}",
+                writer.join()
+            );
+        }
     }
     assert!(steps > 2, "the sweep ran in several small steps");
     assert!(
