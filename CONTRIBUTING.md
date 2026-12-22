@@ -35,7 +35,7 @@ The supply-chain policy (`crates/tabellarius/tests/supply_chain.rs`) runs `cargo
 
 The end-to-end harness (`tests/e2e/`) starts its services on an isolated Docker network: an ACME test CA, a peer MTA, a signed DNS zone behind a validating resolver, and the server under test built from the CI image. It clears what an interrupted run left behind before starting, and always removes its containers and volumes, whatever the outcome. New end-to-end tests extend this harness.
 
-The code under `spikes/` is not part of the workspace and is not maintained: each spike's `VERDICT.md` and `results/` are what it delivered, and the code stays only as history.
+Each spike under `spikes/` keeps only what it delivered: its `VERDICT.md` and `results/`. The spike code was removed right after the first commit and stays in the git history; it is not part of the workspace and is not maintained.
 
 ## Development Workflow
 
