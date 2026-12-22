@@ -306,7 +306,9 @@
 //! [`INTENT_RUN_WINDOW`](tabellarius_types::limits::INTENT_RUN_WINDOW) by
 //! the store's clock, which is shorter than the applied records'
 //! retention, is no longer run ([`IntentFailure::Expired`]), so no
-//! follow-up runs after its applied record could be pruned. The times
+//! follow-up runs after its applied record could be pruned; only a kind
+//! whose follow-ups do without that record declares that it does not
+//! expire ([`IntentHandler::EXPIRES`]). The times
 //! involved are the store's wall time, the later of its clock and the
 //! high-water mark `global.db` records, and pruning goes only up to the
 //! recorded mark, so a clock set back after running ahead cannot bring a
@@ -714,6 +716,7 @@ mod keyed;
 mod keyring;
 mod lifecycle;
 mod lock;
+mod mailbox;
 mod maintenance;
 mod ops;
 mod pool;
@@ -779,6 +782,7 @@ pub use lifecycle::{
     FileKind, GapProblem, LifecycleError, LifecycleGap, LifecycleRegistry,
     LifecycleRegistryBuilder, LogStream, RegisteredTable, TableLifecycle, TableOwner,
 };
+pub use mailbox::{CreateRoleMailboxes, MailboxError, MailboxFamily, MailboxOp, MailboxRole};
 pub use maintenance::{MaintenanceFailure, MaintenanceReport, MaintenanceStep, RetirementWaiting};
 pub use ops::{
     BlobKind, BlobReference, CodecError, DatabaseKind, DerivedTable, JournalTable,

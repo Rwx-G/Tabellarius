@@ -39,6 +39,8 @@ pub enum PausePoint {
     /// A submission a writer took from its queue, before it begins the
     /// transaction.
     WriterCommit,
+    /// The same, of the writer of an account database only.
+    AccountWriterCommit,
 }
 
 /// Where an armed point stands.

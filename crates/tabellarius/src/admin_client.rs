@@ -13,11 +13,14 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tabellarius_admin::{
-    AFTER_PARAMETER, ALERTS_PATH, API_PREFIX, AUDIT_VERIFY_PATH, AlertList, AuditVerification,
-    CERTIFICATES_PATH, CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH,
-    DnssecState, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState,
-    NameAddition, NameView, Removal, SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged,
-    SettingView, Status, VERIFICATION_SEGMENT, WriterState,
+    ACCOUNTS_PATH, AFTER_PARAMETER, ALERTS_PATH, API_PREFIX, AUDIT_VERIFY_PATH, AccountAddition,
+    AccountChange, AccountChangeRequest, AccountChanged, AccountCreated, AccountPage, AccountState,
+    AccountSummary, AccountView, AddressView, AlertList, AuditVerification, CERTIFICATES_PATH,
+    CHANGES_SEGMENT, CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH,
+    DnssecState, DomainAddition, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT,
+    IssuanceState, NameAddition, NameView, POSTMASTER_SEGMENT, PostmasterChoice, PostmasterChosen,
+    Removal, SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged, SettingView, Status,
+    VERIFICATION_SEGMENT, WriterState,
 };
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
 use tokio::net::UnixStream;
@@ -146,13 +149,84 @@ impl AdminClient {
         }
     }
 
-    /// Adds the Hosted domain `domain` for `reason`.
+    /// Adds the Hosted domain `domain` for `reason`, its reserved addresses
+    /// leading to the account `postmaster_account`, if one is given.
     pub(crate) fn add_domain(
         &self,
         domain: &str,
+        postmaster_account: Option<&str>,
         reason: Option<&str>,
     ) -> Result<NameView, ClientError> {
-        self.add_name(DOMAINS_PATH, domain, reason)
+        let addition = DomainAddition {
+            name: domain.to_owned(),
+            postmaster_account: postmaster_account.map(str::to_owned),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, DOMAINS_PATH, &addition)
+    }
+
+    /// Makes the account at `account` the postmaster account of the Hosted
+    /// domain `domain` for `reason`.
+    pub(crate) fn set_postmaster(
+        &self,
+        domain: &str,
+        account: &str,
+        reason: Option<&str>,
+    ) -> Result<PostmasterChosen, ClientError> {
+        let choice = PostmasterChoice {
+            account: account.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{POSTMASTER_SEGMENT}", domain_path(domain));
+        self.send(Method::PUT, &path, &choice)
+    }
+
+    /// The accounts, page after page, in the order of their addresses.
+    pub(crate) fn accounts(&self) -> Result<Vec<AccountSummary>, ClientError> {
+        let mut accounts = Vec::new();
+        let mut path = ACCOUNTS_PATH.to_owned();
+        loop {
+            let page: AccountPage = self.call(Method::GET, &path, String::new())?;
+            accounts.extend(page.accounts);
+            let Some(next) = page.next else {
+                accounts.sort_by(|one, other| one.address.address.cmp(&other.address.address));
+                return Ok(accounts);
+            };
+            path = format!("{ACCOUNTS_PATH}?{AFTER_PARAMETER}={next}");
+        }
+    }
+
+    /// The account at `address`.
+    pub(crate) fn account(&self, address: &str) -> Result<AccountView, ClientError> {
+        self.call(Method::GET, &account_path(address), String::new())
+    }
+
+    /// Creates an account at `address` for `reason`.
+    pub(crate) fn create_account(
+        &self,
+        address: &str,
+        reason: Option<&str>,
+    ) -> Result<AccountCreated, ClientError> {
+        let addition = AccountAddition {
+            address: address.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, ACCOUNTS_PATH, &addition)
+    }
+
+    /// Makes `change` to the account at `address` for `reason`.
+    pub(crate) fn change_account(
+        &self,
+        address: &str,
+        change: AccountChange,
+        reason: Option<&str>,
+    ) -> Result<AccountChanged, ClientError> {
+        let request = AccountChangeRequest {
+            change,
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{CHANGES_SEGMENT}", account_path(address));
+        self.send(Method::POST, &path, &request)
     }
 
     /// Removes the Hosted domain `domain` for `reason`.
@@ -178,7 +252,11 @@ impl AdminClient {
         reason: Option<&str>,
     ) -> Result<NameView, ClientError> {
         let path = format!("{}/{HOST_NAMES_SEGMENT}", domain_path(domain));
-        self.add_name(&path, host_name, reason)
+        let addition = NameAddition {
+            name: host_name.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, &path, &addition)
     }
 
     /// Removes `host_name` from the client host names of `domain` for
@@ -192,19 +270,6 @@ impl AdminClient {
         let host_name = path_segment(host_name);
         let path = format!("{}/{HOST_NAMES_SEGMENT}/{host_name}", domain_path(domain));
         self.remove_name(&path, reason)
-    }
-
-    fn add_name(
-        &self,
-        path: &str,
-        name: &str,
-        reason: Option<&str>,
-    ) -> Result<NameView, ClientError> {
-        let addition = NameAddition {
-            name: name.to_owned(),
-            reason: reason.map(str::to_owned),
-        };
-        self.send(Method::POST, path, &addition)
     }
 
     fn remove_name(&self, path: &str, reason: Option<&str>) -> Result<NameView, ClientError> {
@@ -251,6 +316,11 @@ impl AdminClient {
 /// The path of the Hosted domain `domain`.
 fn domain_path(domain: &str) -> String {
     format!("{DOMAINS_PATH}/{}", path_segment(domain))
+}
+
+/// The path of the account at `address`.
+fn account_path(address: &str) -> String {
+    format!("{ACCOUNTS_PATH}/{}", path_segment(address))
 }
 
 /// `text` as one segment of a URL path: a key somebody mistyped reaches the
@@ -391,6 +461,89 @@ impl fmt::Display for Name<'_> {
     }
 }
 
+/// An address as the commands print it: with its domain in the form the DNS
+/// holds, then in the Unicode one when it is another.
+pub(crate) struct Mailbox<'a>(pub(crate) &'a AddressView);
+
+impl fmt::Display for Mailbox<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0.address)?;
+        match &self.0.unicode {
+            Some(unicode) => write!(formatter, " ({unicode})"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn state_name(state: AccountState) -> &'static str {
+    match state {
+        AccountState::Active => "active",
+        AccountState::Suspended => "suspended",
+        AccountState::Closed => "closed",
+    }
+}
+
+/// What a command says of an account whose store is not there yet.
+const NO_STORE_YET: &str = "its store is not created yet, which the server goes on trying";
+
+/// The accounts as the command lists them, a line each.
+pub(crate) struct Accounts<'a>(pub(crate) &'a [AccountSummary]);
+
+impl fmt::Display for Accounts<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return writeln!(formatter, "no accounts");
+        }
+        for account in self.0 {
+            let AccountSummary {
+                id,
+                address,
+                state,
+                store_ready,
+            } = account;
+            let state = state_name(*state);
+            write!(formatter, "{id}  {state:<9}  {}", Mailbox(address))?;
+            if !store_ready {
+                write!(formatter, ": {NO_STORE_YET}")?;
+            }
+            writeln!(formatter)?;
+        }
+        Ok(())
+    }
+}
+
+/// An account as the command shows it.
+pub(crate) struct AccountReport<'a>(pub(crate) &'a AccountView);
+
+impl fmt::Display for AccountReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let AccountView {
+            account,
+            closed_at_unix_ms,
+            quota_bytes,
+            send_as,
+        } = self.0;
+        writeln!(formatter, "address  {}", Mailbox(&account.address))?;
+        writeln!(formatter, "id       {}", account.id)?;
+        write!(formatter, "state    {}", state_name(account.state))?;
+        match closed_at_unix_ms {
+            Some(at) => writeln!(formatter, " since {}", Utc(*at))?,
+            None => writeln!(formatter)?,
+        }
+        if !account.store_ready {
+            writeln!(formatter, "store    {NO_STORE_YET}")?;
+        }
+        match quota_bytes {
+            Some(bytes) => writeln!(formatter, "quota    {bytes} bytes")?,
+            None => writeln!(formatter, "quota    none")?,
+        }
+        for address in send_as {
+            writeln!(formatter, "send as  {}", Mailbox(address))?;
+        }
+        Ok(())
+    }
+}
+
 /// The Hosted domain just added, and what is left to do for it.
 pub(crate) struct DomainAdded<'a>(pub(crate) &'a NameView);
 
@@ -405,8 +558,11 @@ impl fmt::Display for DomainAdded<'_> {
     }
 }
 
+/// What a Hosted domain without an open postmaster account does.
+const RESERVED_ADDRESSES_REFUSE: &str = "its postmaster and abuse addresses refuse mail for now";
+
 /// The Hosted domains as the command lists them, each with its client host
-/// names.
+/// names and its postmaster account.
 pub(crate) struct Domains<'a>(pub(crate) &'a [DomainView]);
 
 impl fmt::Display for Domains<'_> {
@@ -414,10 +570,29 @@ impl fmt::Display for Domains<'_> {
         if self.0.is_empty() {
             return writeln!(formatter, "no Hosted domains");
         }
-        for DomainView { domain, host_names } in self.0 {
+        for DomainView {
+            domain,
+            host_names,
+            postmaster_account,
+        } in self.0
+        {
             writeln!(formatter, "{}", Name(domain))?;
             for host_name in host_names {
                 writeln!(formatter, "    client host name {}", Name(host_name))?;
+            }
+            match postmaster_account {
+                Some(account) => {
+                    write!(formatter, "    postmaster account ")?;
+                    write!(formatter, "{}", Mailbox(&account.address))?;
+                    if account.state == AccountState::Closed {
+                        write!(formatter, ", closed: {RESERVED_ADDRESSES_REFUSE}")?;
+                    }
+                    writeln!(formatter)?;
+                }
+                None => writeln!(
+                    formatter,
+                    "    no postmaster account: {RESERVED_ADDRESSES_REFUSE}"
+                )?,
             }
         }
         Ok(())
@@ -839,23 +1014,102 @@ mod tests {
         }
     }
 
+    fn account(address: &str, unicode: Option<&str>, state: AccountState) -> AccountSummary {
+        AccountSummary {
+            id: "an-id".to_owned(),
+            address: AddressView {
+                address: address.to_owned(),
+                unicode: unicode.map(str::to_owned),
+            },
+            state,
+            store_ready: true,
+        }
+    }
+
+    #[test]
+    fn accounts_are_listed_and_shown() {
+        let unicode = Some("u@b\u{fc}cher.example");
+        let closed = account("u@xn--bcher-kva.example", unicode, AccountState::Closed);
+        let list = [
+            account("a@example.org", None, AccountState::Active),
+            account("b@example.org", None, AccountState::Suspended),
+            closed.clone(),
+        ];
+        assert_eq!(
+            Accounts(&list).to_string(),
+            "an-id  active     a@example.org\n\
+             an-id  suspended  b@example.org\n\
+             an-id  closed     u@xn--bcher-kva.example (u@b\u{fc}cher.example)\n"
+        );
+        assert_eq!(Accounts(&[]).to_string(), "no accounts\n");
+        let mut view = AccountView {
+            account: closed.clone(),
+            closed_at_unix_ms: Some(1_796_515_200_000),
+            quota_bytes: Some(42),
+            send_as: vec![list[0].address.clone(), list[1].address.clone()],
+        };
+        assert_eq!(
+            AccountReport(&view).to_string(),
+            "address  u@xn--bcher-kva.example (u@b\u{fc}cher.example)\n\
+             id       an-id\n\
+             state    closed since 2026-12-06 00:00:00 UTC\n\
+             quota    42 bytes\n\
+             send as  a@example.org\n\
+             send as  b@example.org\n"
+        );
+        let without_store = AccountSummary {
+            store_ready: false,
+            ..list[0].clone()
+        };
+        assert_eq!(
+            Accounts(std::slice::from_ref(&without_store)).to_string(),
+            format!("an-id  active     a@example.org: {NO_STORE_YET}\n")
+        );
+        view.account = without_store;
+        let shown = AccountReport(&view).to_string();
+        assert!(
+            shown.contains(&format!("\nstore    {NO_STORE_YET}\n")),
+            "{shown}"
+        );
+        view.account = list[0].clone();
+        view.closed_at_unix_ms = None;
+        view.quota_bytes = None;
+        view.send_as.clear();
+        assert_eq!(
+            AccountReport(&view).to_string(),
+            "address  a@example.org\nid       an-id\nstate    active\nquota    none\n"
+        );
+    }
+
     #[test]
     fn domains_are_listed_in_both_their_forms() {
         let domains = [
             DomainView {
                 domain: name("example.org", None),
                 host_names: vec![name("imap.example.org", None)],
+                postmaster_account: Some(account("a@example.org", None, AccountState::Active)),
             },
             DomainView {
                 domain: name("xn--bcher-kva.example", Some("b\u{fc}cher.example")),
                 host_names: Vec::new(),
+                postmaster_account: None,
+            },
+            DomainView {
+                domain: name("example.net", None),
+                host_names: Vec::new(),
+                postmaster_account: Some(account("b@example.org", None, AccountState::Closed)),
             },
         ];
         assert_eq!(
             Domains(&domains).to_string(),
             "example.org\n\
              \x20   client host name imap.example.org\n\
-             xn--bcher-kva.example (b\u{fc}cher.example)\n"
+             \x20   postmaster account a@example.org\n\
+             xn--bcher-kva.example (b\u{fc}cher.example)\n\
+             \x20   no postmaster account: its postmaster and abuse addresses refuse mail for now\n\
+             example.net\n\
+             \x20   postmaster account b@example.org, closed: its postmaster and abuse addresses \
+             refuse mail for now\n"
         );
         assert_eq!(Domains(&[]).to_string(), "no Hosted domains\n");
         assert_eq!(

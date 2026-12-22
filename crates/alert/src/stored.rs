@@ -65,7 +65,8 @@ pub async fn list(store: &Store) -> Result<Listing, StoreError> {
 
 /// What the open alerts of a store are about.
 pub(crate) struct Open {
-    pub(crate) known: Vec<AlertKey>,
+    /// Each with its text.
+    pub(crate) known: Vec<(AlertKey, String)>,
     /// The kinds and subjects no check of this build ever looks at again.
     pub(crate) forgotten: Vec<(String, String)>,
 }
@@ -75,18 +76,18 @@ pub(crate) async fn open(store: &Store) -> Result<Open, StoreError> {
     let stored = store
         .read(DatabaseName::Global, |connection| {
             connection
-                .prepare("SELECT kind, subject FROM alerts WHERE cleared_at IS NULL")?
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<Vec<(String, String)>, _>>()
+                .prepare("SELECT kind, subject, text FROM alerts WHERE cleared_at IS NULL")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<(String, String, String)>, _>>()
         })
         .await?;
     let mut open = Open {
         known: Vec::new(),
         forgotten: Vec::new(),
     };
-    for (kind, subject) in stored {
+    for (kind, subject, text) in stored {
         match known(store, &kind, &subject)? {
-            Some(key) => open.known.push(key),
+            Some(key) => open.known.push((key, text)),
             None => open.forgotten.push((kind, subject)),
         }
     }

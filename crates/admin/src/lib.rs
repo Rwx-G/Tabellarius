@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod accounts;
 mod alerts;
 mod audit;
 mod certificates;
@@ -34,6 +35,11 @@ use tabellarius_http::problem;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
 
+pub use accounts::{
+    AccountAddition, AccountChange, AccountChangeRequest, AccountChanged, AccountCreated,
+    AccountPage, AccountState, AccountSummary, AccountView, AddressView, PostmasterChoice,
+    PostmasterChosen,
+};
 pub use alerts::{Alert, AlertList};
 pub use audit::AuditVerification;
 pub use certificates::{
@@ -41,8 +47,8 @@ pub use certificates::{
     NameLeftOut,
 };
 pub use domains::{
-    CheckOutcome, CheckSubject, DnssecState, DomainCheck, DomainPage, DomainVerification,
-    DomainView, NameAddition, NameView, Removal,
+    CheckOutcome, CheckSubject, DnssecState, DomainAddition, DomainCheck, DomainPage,
+    DomainVerification, DomainView, NameAddition, NameView, Removal,
 };
 pub use principal::{LocalPeer, for_local_peer};
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
@@ -69,7 +75,7 @@ pub const ALERTS_PATH: &str = "/alerts";
 pub const CERTIFICATES_PATH: &str = "/certificates";
 
 /// The path of the Hosted domains, one [`DomainPage`] at a time, under
-/// [`API_PREFIX`], where a [`NameAddition`] is posted. A Hosted domain is one
+/// [`API_PREFIX`], where a [`DomainAddition`] is posted. A Hosted domain is one
 /// segment below, its name, which a [`Removal`] deletes.
 pub const DOMAINS_PATH: &str = "/domains";
 
@@ -85,13 +91,24 @@ pub const VERIFICATION_SEGMENT: &str = "verification";
 /// deletes.
 pub const HOST_NAMES_SEGMENT: &str = "host-names";
 
+/// The segment below a Hosted domain where a [`PostmasterChoice`] is put.
+pub const POSTMASTER_SEGMENT: &str = "postmaster-account";
+
+/// The path of the accounts, one [`AccountPage`] at a time, under
+/// [`API_PREFIX`], where an [`AccountAddition`] is posted. An account is one
+/// segment below, its primary address, with its [`AccountView`].
+pub const ACCOUNTS_PATH: &str = "/accounts";
+
+/// The segment below an account where an [`AccountChangeRequest`] is posted.
+pub const CHANGES_SEGMENT: &str = "changes";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
     pub store: Arc<Store>,
     /// The settings `store` holds.
     pub settings: Arc<Settings>,
-    /// The Hosted domains `store` holds.
+    /// The Hosted domains and the accounts `store` holds.
     pub directory: Arc<Directory>,
     /// Verifies the DNS records of a Hosted domain.
     pub verifier: Verifier,
@@ -112,6 +129,7 @@ pub struct Admin {
 pub fn router(admin: Admin) -> Router {
     let domain = format!("{DOMAINS_PATH}/{{domain}}");
     let host_names = format!("{domain}/{HOST_NAMES_SEGMENT}");
+    let account = format!("{ACCOUNTS_PATH}/{{address}}");
     let api = Router::new()
         .route(STATUS_PATH, get(status::status))
         .route(SETTINGS_PATH, get(settings::list))
@@ -129,6 +147,16 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{host_names}/{{host_name}}"),
             delete(domains::remove_host_name),
+        )
+        .route(
+            &format!("{domain}/{POSTMASTER_SEGMENT}"),
+            put(accounts::set_postmaster),
+        )
+        .route(ACCOUNTS_PATH, get(accounts::list).post(accounts::create))
+        .route(&account, get(accounts::show))
+        .route(
+            &format!("{account}/{CHANGES_SEGMENT}"),
+            post(accounts::change),
         )
         .with_state(Arc::new(admin));
     Router::new()

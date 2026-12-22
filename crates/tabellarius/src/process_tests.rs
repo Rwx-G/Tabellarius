@@ -34,7 +34,8 @@ use axum::routing::{get, post};
 use rustix::process::Signal;
 use tabellarius_acme::{AcmeFamily, AcmeOp, StoreCertificate};
 use tabellarius_admin::{
-    ALERTS_PATH, API_PREFIX, DOMAINS_PATH, SETTINGS_PATH, STATUS_PATH, Status, VERIFICATION_SEGMENT,
+    ACCOUNTS_PATH, ALERTS_PATH, API_PREFIX, DOMAINS_PATH, SETTINGS_PATH, STATUS_PATH, Status,
+    VERIFICATION_SEGMENT,
 };
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, Setting, Settings};
@@ -46,17 +47,18 @@ use tabellarius_store::test_families::{
 };
 use tabellarius_store::{
     ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, IntentId, IntentRegistry, KeyringFamily,
-    LifecycleRegistry, OpenPause, PausePoint, Registry, Store,
+    LifecycleRegistry, MailboxRole, OpenPause, PausePoint, Registry, Store,
 };
 use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::address::Address;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT,
-    DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
-    WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
+    ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DOMAINS_PER_PAGE_MAX,
+    DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, REFERENCE_ACCOUNTS,
+    STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -75,7 +77,7 @@ use crate::dns_status::DNS_STATUS_PATH;
 use crate::logging::tests::{Captured, scrubber};
 use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
-use crate::registry::{InvalidRegistry, Registries, families, lifecycle};
+use crate::registry::{InvalidRegistry, Registries, families, handlers, lifecycle};
 use crate::settings::{Sections, ServerSettings};
 use crate::{exit_status, logging, settings};
 
@@ -163,7 +165,7 @@ fn test_registries() -> Result<Registries, InvalidRegistry> {
         failing: Arc::new(AtomicBool::new(true)),
         ..FlakyNotes::default()
     };
-    let intents = IntentRegistry::builder().handler(failing).build();
+    let intents = handlers(IntentRegistry::builder()).handler(failing).build();
     Registries::checked(ops, lifecycle, intents, settings::assemble())
 }
 
@@ -458,14 +460,25 @@ async fn open_store(
 /// opening it.
 fn copy_of(site: &Site) -> Site {
     let copy = Site::new();
-    for entry in std::fs::read_dir(site.data()).expect("listed") {
+    copy_files(&site.data(), &copy.data());
+    copy
+}
+
+fn copy_files(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).expect("listed") {
         let path = entry.expect("entry").path();
+        let to = to.join(path.file_name().expect("a name"));
         if path.is_file() {
-            let to = copy.data().join(path.file_name().expect("a name"));
             std::fs::copy(&path, &to).expect("copied");
+        } else if path.is_dir() {
+            if !to.exists() {
+                std::fs::create_dir(&to).expect("created");
+                let mode = path.metadata().expect("read").permissions();
+                std::fs::set_permissions(&to, mode).expect("mode");
+            }
+            copy_files(&path, &to);
         }
     }
-    copy
 }
 
 /// The labels of the widgets in the store of `site`, whose server ended.
@@ -1034,7 +1047,7 @@ fn store_a_domain(site: &Site, authority: &Authority, client: &str) {
             .expect("loaded");
         let actor = Actor::new(Principal::System);
         directory
-            .create_domain(&store, actor.clone(), 0, name(DOMAIN))
+            .create_domain(&store, actor.clone(), 0, name(DOMAIN), None)
             .await
             .expect("added");
         directory
@@ -1426,11 +1439,6 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
     let site = Site::new();
     current_thread().block_on(async {
         let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
-        for number in 1..=REFERENCE_ACCOUNTS {
-            let account =
-                AccountId::from_allocated(NonZeroU64::new(number).expect("counted from one"));
-            create_test_account(&store, account).await.expect("created");
-        }
         let store = Arc::new(store);
         let registry = settings::assemble().expect("settings").registry;
         let (settings, _) = Settings::load(registry, &store).await.expect("loaded");
@@ -1445,10 +1453,17 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
             .expect("loaded");
         for number in 1..=REFERENCE_ACCOUNTS {
             let domain = DomainName::parse(&format!("d{number}.example")).expect("a name");
+            let actor = || Actor::new(Principal::System);
             directory
-                .create_domain(&store, Actor::new(Principal::System), 0, domain)
+                .create_domain(&store, actor(), 0, domain.clone(), None)
                 .await
                 .expect("added");
+            let address = Address::new("user01", domain).expect("an address");
+            let created = directory
+                .create_account(&store, actor(), 0, address)
+                .await
+                .expect("created");
+            assert!(created.store_ready);
         }
         directory.finish().await;
         let store = Arc::into_inner(store).expect("the last holder");
@@ -1865,14 +1880,17 @@ fn domains_are_administered_from_the_command_line_and_outlive_a_kill() {
 
     let mut server = site.serve();
     server.wait_ready();
-    let listed = format!("example.org\n    client host name imap.example.org\n{SHOWN_DOMAIN}\n");
+    let none =
+        "    no postmaster account: its postmaster and abuse addresses refuse mail for now\n";
+    let listed =
+        format!("example.org\n    client host name imap.example.org\n{none}{SHOWN_DOMAIN}\n{none}");
     assert_eq!(domain(&["list"]), listed);
     let host_name = ["host-name", "remove", DOMAIN, "imap.example.org"];
     let printed = domain(&[&host_name[..], &["--reason", "no phones"]].concat());
     assert_eq!(printed, "client host name imap.example.org removed\n");
     let printed = domain(&["remove", UNICODE_DOMAIN, "--reason", "it moved"]);
     assert_eq!(printed, format!("Hosted domain {SHOWN_DOMAIN} removed\n"));
-    assert_eq!(domain(&["list"]), "example.org\n");
+    assert_eq!(domain(&["list"]), format!("example.org\n{none}"));
     assert!(site.administer(VERIFY).contains("intact: 5 entries"));
     server.stop();
     let reasons = stored(
@@ -1907,7 +1925,7 @@ fn a_long_list_of_domains_is_shown_whole() {
         for name in &names {
             let domain = DomainName::parse(name).expect("a name");
             directory
-                .create_domain(&store, Actor::new(Principal::System), 0, domain)
+                .create_domain(&store, Actor::new(Principal::System), 0, domain, None)
                 .await
                 .expect("added");
         }
@@ -1919,7 +1937,8 @@ fn a_long_list_of_domains_is_shown_whole() {
     let mut server = site.serve();
     server.wait_ready();
     let listed = site.administer(&["domain", "list"]);
-    assert_eq!(listed.lines().collect::<Vec<_>>(), names);
+    let shown = listed.lines().filter(|line| !line.starts_with(' '));
+    assert_eq!(shown.collect::<Vec<_>>(), names);
     let listed = site.administer(&["certificates", "list"]);
     let groups = listed.lines().filter(|line| !line.starts_with(' '));
     let expected = std::iter::once("server").chain(names.iter().map(String::as_str));
@@ -1957,6 +1976,458 @@ fn a_domain_whose_client_left_is_stored_before_the_store_closes() {
     let body = format!(r#"{{"name":"{DOMAIN}"}}"#);
     stop_with_a_change_nobody_waits_for(&site, "POST", DOMAINS_PATH, &body);
     assert_eq!(stored(&site, "SELECT name FROM domains"), DOMAIN);
+}
+
+// ---------------------------------------------------------------------------
+// Accounts
+
+const USER: &str = "user01@example.org";
+
+/// Role, name and UIDVALIDITY of each Mailbox of `account` in the store of
+/// `site`, whose server ended.
+fn mailboxes(site: &Site, account: AccountId) -> Vec<(String, String, u32)> {
+    let copy = copy_of(site);
+    current_thread().block_on(async {
+        let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
+        let mailboxes = store
+            .read(DatabaseName::Account(account), |reader| {
+                reader
+                    .prepare("SELECT role, name, uid_validity FROM mailboxes ORDER BY id")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect()
+            })
+            .await
+            .expect("read");
+        store.close().await.expect("closed");
+        mailboxes
+    })
+}
+
+/// The id a line about a new account starts with, after `account `.
+fn printed_id(printed: &str) -> AccountId {
+    printed
+        .split(' ')
+        .nth(1)
+        .and_then(|id| id.parse().ok())
+        .unwrap_or_else(|| panic!("no id: {printed}"))
+}
+
+#[test]
+fn accounts_are_administered_from_the_command_line_and_outlive_a_kill() {
+    let site = Site::new();
+    let mut killed = site.serve();
+    killed.wait_ready();
+    let run = |group: &'static str| {
+        let site = &site;
+        move |arguments: &[&str]| site.administer(&[&[group], arguments].concat())
+    };
+    let (domain, account) = (run("domain"), run("account"));
+    let refused = |arguments: &[&str]| site.administer_refused(arguments);
+    assert_eq!(account(&["list"]), "no accounts\n");
+    domain(&["add", DOMAIN]);
+    let printed = account(&["create", "User01@Example.org", "--reason", "it is new"]);
+    let id = printed_id(&printed);
+    assert_eq!(printed, format!("account {id} created: {USER}\n"));
+    let other = printed_id(&account(&["create", "a/b@example.org"]));
+    killed.signal(Signal::KILL);
+    killed.wait_exit();
+
+    let mut server = site.serve();
+    server.wait_ready();
+    assert_eq!(
+        account(&["list"]),
+        format!("{other}  active     a/b@example.org\n{id}  active     {USER}\n")
+    );
+    for (arguments, named) in [
+        (&["account", "create", USER][..], "an account already"),
+        (&["account", "create", "u@example.net"], "not a Hosted"),
+        (&["account", "create", "abuse@example.org"], "is reserved"),
+        (&["account", "create", "u+v@example.org"], "plus-address"),
+        (&["account", "show", "u@example.org"], "no account has"),
+        (&["account", "resume", USER], "is active"),
+        (&["account", "delete", USER], "set-postmaster"),
+        (&["account", "rename", USER, "A/b@example.org"], "already"),
+        (
+            &["account", "set-quota", USER, "18446744073709551615"],
+            "at most",
+        ),
+        (
+            &["account", "grant-send-as", USER, "u@example.net"],
+            "not a Hosted",
+        ),
+        (
+            &["account", "revoke-send-as", USER, "u@example.org"],
+            "no Send-as grant",
+        ),
+        (&["domain", "remove", DOMAIN], USER),
+        (
+            &["domain", "set-postmaster", DOMAIN, "u@example.org"],
+            "no account has",
+        ),
+    ] {
+        let complaint = refused(arguments);
+        assert!(complaint.contains(named), "{named}: {complaint}");
+    }
+    let moved = "moved@example.org";
+    let other_address = "a/b@example.org";
+    for (group, arguments, printed) in [
+        (
+            "domain",
+            &[
+                "set-postmaster",
+                DOMAIN,
+                other_address,
+                "--reason",
+                "they reply",
+            ][..],
+            "a/b@example.org is the postmaster account of example.org\n",
+        ),
+        (
+            "domain",
+            &["set-postmaster", DOMAIN, other_address],
+            "a/b@example.org is the postmaster account of example.org already\n",
+        ),
+        (
+            "domain",
+            &["add", "example.net", "--postmaster-account", other_address],
+            "Hosted domain example.net added\n",
+        ),
+        (
+            "account",
+            &["set-quota", USER, "1000"],
+            "user01@example.org has a quota of 1000 bytes\n",
+        ),
+        (
+            "account",
+            &["set-quota", USER, "1000"],
+            "user01@example.org has a quota of 1000 bytes already\n",
+        ),
+        (
+            "account",
+            &["grant-send-as", USER, "sales@example.net"],
+            "user01@example.org may send as sales@example.net\n",
+        ),
+        (
+            "account",
+            &["rename", USER, moved],
+            "moved@example.org is the new address of the account\n",
+        ),
+        (
+            "account",
+            &["suspend", moved],
+            "moved@example.org is suspended\n",
+        ),
+        (
+            "account",
+            &["delete", moved, "--reason", "they left"],
+            "moved@example.org is closed\n",
+        ),
+    ] {
+        let given = [&[group], arguments].concat();
+        let shown = site.administer(&given);
+        assert!(shown.starts_with(printed), "{given:?}: {shown}");
+    }
+    let shown = account(&["show", moved]);
+    for part in [
+        "address  moved@example.org\n",
+        &format!("id       {id}\n"),
+        "state    closed since ",
+        "quota    1000 bytes\n",
+        "send as  sales@example.net\n",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    for arguments in [
+        &["undelete", moved][..],
+        &["resume", moved],
+        &["set-quota", moved, "none"],
+        &["revoke-send-as", moved, "sales@example.net"],
+    ] {
+        account(arguments);
+    }
+    assert_eq!(
+        account(&["show", moved]),
+        format!("address  {moved}\nid       {id}\nstate    active\nquota    none\n")
+    );
+    let listed = domain(&["list"]);
+    assert_eq!(
+        listed.matches("postmaster account a/b@example.org").count(),
+        2,
+        "{listed}"
+    );
+    assert!(site.administer(VERIFY).contains("intact"));
+    // Its log is scanned for addresses and ids once it stops.
+    server.stop();
+
+    let entries = stored(
+        &site,
+        "SELECT group_concat(concat_ws(' ', action, reason, target, old_value, new_value), ';')
+         FROM audit_entries",
+    );
+    assert!(entries.contains("account.create it is new"), "{entries}");
+    assert!(entries.contains("account.delete they left"), "{entries}");
+    let chosen = "SELECT concat_ws(' ', actor, action, target) FROM audit_entries
+                  WHERE reason = 'they reply'";
+    assert_eq!(
+        stored(&site, chosen),
+        format!("{SERVICE_UID} domain.postmaster.set {DOMAIN}")
+    );
+    for secret in ["@", "user01", "moved", "sales", &id.to_string()] {
+        assert!(!entries.contains(secret), "{secret}: {entries}");
+    }
+    let found = mailboxes(&site, id);
+    let roles: Vec<&str> = found.iter().map(|mailbox| mailbox.0.as_str()).collect();
+    assert_eq!(roles, MailboxRole::ALL.map(MailboxRole::as_str));
+}
+
+/// More accounts than two pages of the API hold, which follow each other in
+/// the order the accounts were created in.
+#[test]
+fn a_long_list_of_accounts_is_shown_whole_by_address() {
+    const ACCOUNTS: usize = 2 * ACCOUNTS_PER_PAGE_MAX + 1;
+    let site = Site::new();
+    site.configure("");
+    current_thread().block_on(async {
+        let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let store = Arc::new(store);
+        let hosts = Bootstrap::load(&site.config()).expect("valid").hosts;
+        let directory = Directory::load(hosts, Vec::new(), &store)
+            .await
+            .expect("loaded");
+        let domain = DomainName::parse(DOMAIN).expect("a name");
+        directory
+            .create_domain(&store, Actor::new(Principal::System), 0, domain, None)
+            .await
+            .expect("added");
+        directory.finish().await;
+        // By hand: a store for each would take long.
+        let rows = format!(
+            "WITH RECURSIVE more(n) AS
+                 (SELECT 1 UNION ALL SELECT n + 1 FROM more WHERE n < {ACCOUNTS})
+             INSERT INTO accounts (id, domain, local_part, suspended)
+             SELECT n, 1, format('u%04d', {ACCOUNTS} - n), 0 FROM more"
+        );
+        store
+            .tamper(DatabaseName::Global, rows)
+            .await
+            .expect("written");
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+    let mut server = site.serve();
+    server.wait_ready();
+    let listed = site.administer(&["account", "list"]);
+    server.stop();
+    let expected: String = (0..ACCOUNTS)
+        .map(|index| {
+            let id = u64::try_from(ACCOUNTS - index).expect("small");
+            let id = AccountId::from_allocated(NonZeroU64::new(id).expect("not zero"));
+            format!("{id}  active     u{index:04}@{DOMAIN}\n")
+        })
+        .collect();
+    assert_eq!(listed, expected);
+}
+
+/// The names are read back through the store, and are in no file as they are.
+#[test]
+fn the_files_of_an_account_show_no_name_of_its_mailboxes() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let id = printed_id(&site.administer(&["account", "create", USER]));
+    server.stop();
+    let found = mailboxes(&site, id);
+    let mut scanned = 0;
+    let directory = site.data().join("accounts").join(id.to_string());
+    let mut pending = vec![directory];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            let entries = std::fs::read_dir(&path).expect("listed");
+            pending.extend(entries.map(|entry| entry.expect("entry").path()));
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read");
+        scanned += bytes.len();
+        for (_, name, _) in &found {
+            // Four bytes are found by chance once in many runs.
+            if name.len() > 4 {
+                let shown = bytes
+                    .windows(name.len())
+                    .any(|window| window.eq_ignore_ascii_case(name.as_bytes()));
+                assert!(!shown, "{name} in {}", path.display());
+            }
+        }
+    }
+    assert!(scanned > 0, "nothing was scanned");
+}
+
+#[test]
+fn an_account_whose_store_cannot_be_created_exists_and_gets_it_later() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    // A file where the store of the first account goes.
+    let first = AccountId::from_allocated(NonZeroU64::MIN);
+    let accounts = site.data().join("accounts");
+    if !accounts.exists() {
+        std::fs::create_dir(&accounts).expect("created");
+    }
+    let in_the_way = accounts.join(first.to_string());
+    std::fs::write(&in_the_way, "in the way").expect("written");
+    site.hand_over();
+
+    let output = site.admin(SERVICE_UID, &["account", "create", USER]);
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout).expect("text");
+    assert_eq!(printed_id(&printed), first);
+    let note = String::from_utf8(output.stderr).expect("text");
+    assert!(note.contains("the server goes on trying"), "{note}");
+    let ready = |arguments: &[&str]| {
+        let shown = site.administer(arguments);
+        assert!(shown.contains(USER), "{shown}");
+        !shown.contains("its store is not created yet")
+    };
+    let listed = || ready(&["account", "list"]);
+    let shown_by_itself = || ready(&["account", "show", USER]);
+    assert!(!listed() && !shown_by_itself());
+
+    let alerts = || site.administer(&["alerts", "list"]);
+    wait_until("the alert", || alerts().contains("create-account-store"));
+    let shown = alerts();
+    assert!(shown.contains("accounts/account-"), "{shown}");
+    assert_no_personal_data(&shown);
+    let log = server.stop();
+    assert!(log.contains("is not created yet"), "{log}");
+
+    // The next start fails for the same reason, its maintenance for another,
+    // which the alert then gives.
+    let mut server = site.serve();
+    server.wait_ready();
+    let reason = || {
+        let shown = alerts();
+        let about = shown
+            .lines()
+            .filter(|text| text.contains("create-account-store"));
+        let about: Vec<&str> = about.collect();
+        assert_eq!(about.len(), 1, "{shown}");
+        about[0].to_owned()
+    };
+    let at_the_start = reason();
+    std::fs::remove_file(&in_the_way).expect("removed");
+    std::fs::create_dir(&in_the_way).expect("created");
+    let anyone = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&in_the_way, anyone).expect("set");
+    site.hand_over();
+    assert!(!at_the_start.contains("has mode 0755"), "{at_the_start}");
+    wait_until("the other reason", || reason().contains("has mode 0755"));
+    std::fs::remove_dir(&in_the_way).expect("removed");
+    wait_until("the store", || {
+        site.administer(&["status"])
+            .contains("open intents       0")
+    });
+    wait_until("the end of the alert", || {
+        let shown = alerts();
+        let mut about = shown.lines().zip(shown.lines().skip(1));
+        about.any(|(dates, text)| {
+            dates.starts_with("cleared") && text.contains("create-account-store")
+        })
+    });
+    assert!(listed() && shown_by_itself());
+    server.stop();
+    assert_eq!(mailboxes(&site, first).len(), MailboxRole::ALL.len());
+}
+
+/// The same data as a server killed between the batch and its follow-up
+/// leaves, or during the commit of the follow-up.
+#[test]
+fn a_start_completes_the_store_of_an_account_once() {
+    let site = Site::new();
+    let first = AccountId::from_allocated(NonZeroU64::MIN);
+    let accounts = site.data().join("accounts");
+    current_thread().block_on(async {
+        let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let store = Arc::new(store);
+        let hosts = Bootstrap::load(&site.config()).expect("valid").hosts;
+        let directory = Directory::load(hosts, Vec::new(), &store)
+            .await
+            .expect("loaded");
+        let actor = || Actor::new(Principal::System);
+        let domain = DomainName::parse(DOMAIN).expect("a name");
+        directory
+            .create_domain(&store, actor(), 0, domain, None)
+            .await
+            .expect("added");
+        std::fs::create_dir_all(&accounts).expect("created");
+        std::fs::write(accounts.join(first.to_string()), "in the way").expect("written");
+        let address = Address::parse_typed(USER).expect("an address");
+        let created = directory
+            .create_account(&store, actor(), 5_000, address)
+            .await
+            .expect("created");
+        assert!(!created.store_ready);
+        directory.finish().await;
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+    });
+    std::fs::remove_file(accounts.join(first.to_string())).expect("removed");
+    site.hand_over();
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let mut server = site.serve();
+        server.wait_ready();
+        let status = site.administer(&["status"]);
+        assert!(status.contains("open intents       0"), "{status}");
+        server.stop();
+        found.push(mailboxes(&site, first));
+    }
+    assert_eq!(found[0], found[1]);
+    let validities: Vec<u32> = found[0].iter().map(|mailbox| mailbox.2).collect();
+    let from_the_start: Vec<u32> = (5..).take(MailboxRole::ALL.len()).collect();
+    assert_eq!(validities, from_the_start, "of the moment of the command");
+}
+
+#[test]
+fn a_stored_account_this_build_refuses_stops_the_start_and_is_a_pseudonym() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    site.administer(&["account", "create", USER]);
+    server.stop();
+    let refused = tampered(&site, "UPDATE accounts SET local_part = 'User01'");
+    let mut server = refused.serve();
+    // Its log is scanned there for the address and the id.
+    let (status, log) = server.wait_end();
+    assert_eq!(
+        status.code(),
+        Some(i32::from(exit_status::FAILURE)),
+        "{log}"
+    );
+    let line = log
+        .lines()
+        .find(|line| line.contains("not started"))
+        .unwrap_or_else(|| panic!("not logged: {log}"));
+    assert!(line.contains("the stored account account-"), "{line}");
+    assert!(line.contains("local part"), "{line}");
+    assert!(server.notified(Duration::from_millis(1)).is_none());
+    assert!(!refused.socket().exists(), "no listener was opened");
+}
+
+#[test]
+fn an_account_whose_client_left_is_stored_with_its_mailboxes() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    server.stop();
+    let body = format!(r#"{{"address":"{USER}"}}"#);
+    stop_with_a_change_nobody_waits_for(&site, "POST", ACCOUNTS_PATH, &body);
+    assert_eq!(stored(&site, "SELECT local_part FROM accounts"), "user01");
+    let first = AccountId::from_allocated(NonZeroU64::MIN);
+    assert_eq!(mailboxes(&site, first).len(), MailboxRole::ALL.len());
 }
 
 /// What `tabellarius admin domain verify` does with the `verification` of
@@ -2155,7 +2626,7 @@ fn an_intent_the_sweep_cannot_complete_has_its_alert() {
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout)
             .expect("text")
-            .contains("flow-1 was not completed at the start")
+            .contains("flow-1 is not completed")
     });
     let log = server.stop();
     assert_eq!(log.matches("alert: intent").count(), 1, "{log}");
@@ -2486,6 +2957,7 @@ fn the_maintenance_job_closes_an_idle_account_database() {
         let maintaining = tokio::spawn(crate::maintenance::run(
             Arc::clone(&store),
             Arc::new(alerts),
+            scrubber(),
             Duration::from_millis(5),
         ));
         timeout(harness::PATIENCE, async {

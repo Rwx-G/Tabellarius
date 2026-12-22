@@ -9,7 +9,7 @@
 #   sh scripts/check.sh audit     cargo audit (the daily audit workflow)
 #   sh scripts/check.sh miri      the pure unit tests of vfs under Miri
 #                                 (the nightly workflow)
-#   sh scripts/check.sh kills     the forced-kill loop and the recovery
+#   sh scripts/check.sh kills     the forced-kill loops and the recovery
 #                                 time of a large account (the nightly
 #                                 workflow)
 #   sh scripts/check.sh powerloss the power cuts through LazyFS (the
@@ -49,8 +49,9 @@
 # TABELLARIUS_SMALL_FS, for the full-disk tests; TABELLARIUS_REQUIRE_SMALL_FS
 # makes them fail rather than skip without it.
 #
-# The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) and
-# times the recovery of an account of TABELLARIUS_RECOVERY_BYTES of blobs
+# The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) of
+# mixed writes, as many of account creations, and times the recovery of an
+# account of TABELLARIUS_RECOVERY_BYTES of blobs
 # (32 MiB unless set); the powerloss tier runs TABELLARIUS_POWER_CUTS power
 # cuts (5 unless set) in a privileged container of the image built from
 # docker/powerloss.Dockerfile, which adds LazyFS to the CI image.
@@ -88,6 +89,9 @@ SMALL_FS_BYTES=67108864
 # writeback and not only from tmpfs.
 EXT4_FS_BYTES=67108864
 DURABILITY_TEST='cargo test -p tabellarius-store --features test-families --test durability --locked -- --ignored --nocapture --test-threads=1'
+ACCOUNT_KILLS_TEST='cargo test -p tabellarius-directory --test durability --locked -- --ignored --nocapture --exact'
+ACCOUNT_KILLS=accounts_survive_forced_kills
+STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
 PR_FUZZ_SECONDS=30
 # libFuzzer reports an input running longer than this many seconds as a
 # timeout, a failure with the input saved. Its default, 1200, would let one
@@ -146,6 +150,25 @@ TRUST_ADVISORY_DBS='for clone in /usr/local/cargo/advisory-dbs/*/; do
 done
 '
 
+# Also prefixed to every container script: runs the test command after `--`
+# and fails unless each name before it matched a test that ran, since cargo
+# test passes when a filter matches none.
+RUN_TESTS_NAMED='run_tests_named() {
+  names=""
+  while [ "$1" != -- ]; do names="$names $1"; shift; done
+  shift
+  rm -f /tmp/tests.failed
+  { "$@" || touch /tmp/tests.failed; } | tee /tmp/tests.log
+  if [ -e /tmp/tests.failed ]; then return 1; fi
+  for name in $names; do
+    if ! grep -q "^test [^ ]*$name" /tmp/tests.log; then
+      echo "no test matches the name $name" >&2
+      return 1
+    fi
+  done
+}
+'
+
 if [ -n "${TABELLARIUS_CACHE_DIR:-}" ]; then
   mkdir -p "$TABELLARIUS_CACHE_DIR/target" "$TABELLARIUS_CACHE_DIR/cargo-registry" \
     "$TABELLARIUS_CACHE_DIR/advisory-db"
@@ -179,7 +202,7 @@ in_ci_image() {
     -e TABELLARIUS_DURABILITY_SEED_OVERRIDE \
     -e CI \
     "$@" \
-    -w /work "$IMAGE" sh -euc "$GIVE_BACK$TRUST_ADVISORY_DBS$DERIVE_FUZZ_LOCK$script"
+    -w /work "$IMAGE" sh -euc "$GIVE_BACK$TRUST_ADVISORY_DBS$DERIVE_FUZZ_LOCK$RUN_TESTS_NAMED$script"
 }
 
 # Runs every fuzz target for $2 seconds (the setting $1) on the pinned
@@ -280,7 +303,9 @@ case $TIER in
       mkfs.ext4 -q -F -m 0 /tmp/ext4.img
       mkdir -p /ext4-fs
       mount -o loop /tmp/ext4.img /ext4-fs
-      $DURABILITY_TEST forced_kills the_recovery_time" \
+      run_tests_named forced_kills the_recovery_time -- \
+        $DURABILITY_TEST forced_kills the_recovery_time
+      run_tests_named $ACCOUNT_KILLS -- $ACCOUNT_KILLS_TEST $ACCOUNT_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES
     ;;
@@ -290,7 +315,7 @@ case $TIER in
     docker build --platform linux/amd64 --build-arg "BUILD_IMAGE=$IMAGE" \
       -t "$POWERLOSS_IMAGE" -f "$DOCKER_DIR/powerloss.Dockerfile" "$DOCKER_DIR" >&2
     IMAGE=$POWERLOSS_IMAGE
-    in_ci_image "$DURABILITY_TEST power_cuts" \
+    in_ci_image "run_tests_named power_cuts -- $DURABILITY_TEST power_cuts" \
       --privileged --device /dev/fuse -e TABELLARIUS_POWER_CUTS
     ;;
   fuzz)
@@ -298,17 +323,12 @@ case $TIER in
     ;;
   startup)
     # The harness of the process tests runs the binary the variable names.
-    in_ci_image '
+    in_ci_image "
       cargo build -p tabellarius --release --locked
-      TABELLARIUS_SERVER_BINARY=/target/release/tabellarius \
+      export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
+      run_tests_named $STARTUP_TEST -- \
         cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact \
-          process_tests::the_server_accepts_in_time_on_the_reference_data_set \
-        | tee /tmp/startup.log
-      # A name that matches no test passes too.
-      if ! grep -q "^test result: ok\. 1 passed" /tmp/startup.log; then
-        echo "the startup test failed or did not run" >&2
-        exit 1
-      fi'
+          process_tests::$STARTUP_TEST"
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose

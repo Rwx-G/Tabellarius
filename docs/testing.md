@@ -12,7 +12,7 @@ Author: Romain G.
 | release | `sh scripts/check.sh release` | `release.yml`, by hand | the pr tier, then `cargo build --workspace --release` and a start of the binary, which refuses to when a test-only feature reached the build |
 | audit | `sh scripts/check.sh audit` | `audit.yml`, daily | `cargo audit --deny warnings` on `Cargo.lock` and on `fuzz/Cargo.lock`, derived first |
 | miri | `sh scripts/check.sh miri` | `nightly.yml` | the unit tests of `vfs` under Miri (below) |
-| kills | `sh scripts/check.sh kills` | `nightly.yml`, with 1,000 kills and a 5 GB account | the forced-kill loop and the recovery time of a large account (below) |
+| kills | `sh scripts/check.sh kills` | `nightly.yml`, with 1,000 kills and a 5 GB account | the forced-kill loop of mixed writes, that of account creations and the recovery time of a large account (below) |
 | powerloss | `sh scripts/check.sh powerloss` | `release.yml`, with 100 power cuts | the power cuts through LazyFS (below) |
 | fuzz | `sh scripts/check.sh fuzz` | `nightly.yml`, 600 seconds a target | every fuzz target for `TABELLARIUS_FUZZ_SECONDS` seconds each (below) |
 | startup | `sh scripts/check.sh startup` | `nightly.yml` | the start of the release binary against the limit of NFR-7 (Process tests, below) |
@@ -69,9 +69,13 @@ Randomized tests print their seed when they fail and take it back from an enviro
   TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed> sh scripts/check.sh kills
   ```
 
+  The loop of account creations (`crates/directory/tests/durability.rs`) prints its own seed in the same way and takes it back from the same variable. The seed fixes when each kill lands, not what the child was doing then.
+
 ## Durability loop
 
 The three durability tests are `#[ignore]`d in the pr tier and need the `test-families` feature. Each starts the test binary as a child process doing mixed writes (account and queue blobs with the rows naming them, removals, two-family batches, cross-store intent flows) while a thread of the child runs blob collection passes with a short grace. The child records every write it was told was durable in an fsynced side channel outside the data directory. After each kill or cut the parent checks that the store opens with no intent left open, every database passes `PRAGMA integrity_check`, every acknowledged write is present, every flow is complete with each follow-up applied exactly once, no row names a missing blob, and two collection passes with no grace leave exactly the blobs rows name. Part of the kills run on the nearly full tmpfs, where only errors caused by the lack of space are accepted.
+
+A loop of its own creates accounts (`crates/directory/tests/durability.rs`), since `store` cannot depend on `directory`. Its child creates one account after the other through the directory, writing each address to a side channel before it asks and the id once it is answered, and it is killed while it creates or while it starts. After each kill the parent starts the directory and checks that no intent stays open, every account answered is there, every account has one store that passes `PRAGMA integrity_check` and holds one Mailbox of each role, no two Mailboxes of the server share a UIDVALIDITY, these are the same after every later kill, and the audit log verifies and has one entry for the creation of each account. A loop of 20 kills or more fails when none of them left an account without its store.
 
 ## Process tests
 
@@ -81,7 +85,7 @@ The three durability tests are `#[ignore]`d in the pr tier and need the `test-fa
 - **What the binary must not be able to do.** An invalid registry, a stopped or blocked writer and a handler that panics are produced by the test executable starting itself again on an ignored test, which runs the binary's own code with injected registries and routes. The binary has no switch for any of it.
 - **The log scan.** The whole log of every server a test starts is scanned when the server ends: an address, the id of an account the tests create, their Master key or the payload of a panic on any line fails the test.
 
-`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys and an empty database, as many Hosted domains, and one stored setting, against `limits::STARTUP_DEADLINE`. The data set holds no mail, since nothing stores any yet; the story that adds a family adds its rows.
+`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys and its Mailboxes, as many Hosted domains with a postmaster account, and one stored setting, against `limits::STARTUP_DEADLINE`. The data set holds no mail, since nothing stores any yet; the story that adds a family adds its rows.
 
 `admin audit verify` walks the whole audit log within one request, so its speed bounds the log it can check in `limits::ADMIN_REQUEST_TIMEOUT`. No tier times it; an ignored test does, on a release build, inside the CI image:
 
@@ -97,7 +101,7 @@ On a development machine in December 2026 it verified 800,000 entries a second, 
 
 ## Certificate tests
 
-`crates/acme/src/tests` runs the job against a certification authority the tests hold (`tests/ca.rs`), over HTTPS on a loopback address. It verifies the challenges for real, on a later poll than the one that asks: the body of HTTP-01 with the thumbprint of the account key, and over a TLS handshake the certificate of TLS-ALPN-01, its name and its digest. It can be told to refuse at any step, blame names, ask for a wait, close an account, forget an order, never settle or stay silent. The clock of the job is the one of the test, so no wait is real but those between two polls. `sh tests/e2e/run.sh acme` runs the shipped binary against Pebble.
+`crates/acme/src/tests` runs the job against a certification authority the tests hold (`tests/ca.rs`), over HTTPS on a loopback address. It verifies the challenges for real, on a later poll than the one that asks: the body of HTTP-01 with the thumbprint of the account key, and over a TLS handshake the certificate of TLS-ALPN-01, its name and its digest. It can be told to refuse at any step, blame names, ask for a wait, close an account, forget an order, never settle or stay silent. The clock of the job is the one of the test, so no wait is real but those between two polls. `crates/tabellarius/src/issuance_tests.rs` runs the job on the host set of the real directory: a new Hosted domain wakes it, and nothing done to an account does. `sh tests/e2e/run.sh acme` runs the shipped binary against Pebble.
 
 ## Environment variables
 
@@ -107,7 +111,7 @@ Set by hand or by the workflows:
 | --- | --- | --- |
 | `TABELLARIUS_REPLAY_SEED` | replay property tests | Seed of the run; random when unset |
 | `TABELLARIUS_DURABILITY_SEED_OVERRIDE` | durability tests | Seed of a forced-kill or power-cut run; random when unset |
-| `TABELLARIUS_KILLS` | `forced_kills` | Number of forced kills; 20 when unset, 1,000 in the nightly job |
+| `TABELLARIUS_KILLS` | `forced_kills`, `accounts_survive_forced_kills` | Number of forced kills of each loop; 20 when unset, 1,000 in the nightly job |
 | `TABELLARIUS_EXT4_FS` | `forced_kills` | Mount point of a small ext4 volume; the nearly full runs alternate between it and the tmpfs. `sh scripts/check.sh kills` loop-mounts a 64 MiB ext4 image there (privileged container) |
 | `TABELLARIUS_REQUIRE_EXT4_FS` | `forced_kills` | When set, the loop fails instead of skipping the ext4 runs if `TABELLARIUS_EXT4_FS` is missing |
 | `TABELLARIUS_RECOVERY_BYTES` | `the_recovery_time` | Blob bytes of the account whose recovery is timed; 32 MiB when unset, 5,000,000,000 in the nightly job |
@@ -124,7 +128,7 @@ Set by hand or by the workflows:
 | `TABELLARIUS_CI_IMAGE` | `tests/e2e/compose.yaml` | The CI image the server under test is built from; set by `tests/e2e/run.sh`, which the harness must be started through |
 | `TABELLARIUS_E2E_NAMESERVER` | `tests/e2e/compose.yaml` | The nameserver of the container `run.sh online` starts; set by `tests/e2e/run.sh` from its argument |
 
-Set by `scripts/check.sh` or by a test for the process it starts, never by hand: `TABELLARIUS_HOST_OWNER`, `TABELLARIUS_DURABILITY_CHILD`, `TABELLARIUS_DURABILITY_DATA`, `TABELLARIUS_DURABILITY_CREDENTIALS`, `TABELLARIUS_DURABILITY_ACKS`, `TABELLARIUS_DURABILITY_SEED`, `TABELLARIUS_DURABILITY_NEAR_FULL`, `TABELLARIUS_DURABILITY_BUILD_BYTES`, `TABELLARIUS_TEST_CHILD`, `TABELLARIUS_TEST_CONFIG`, `TABELLARIUS_STORE_TEST_CHILD`, `TABELLARIUS_STORE_TEST_DATA`, `TABELLARIUS_STORE_TEST_CREDENTIALS`, `TABELLARIUS_STORE_UNIT_CHILD_DATA` and `TABELLARIUS_STORE_UNIT_CHILD_CREDENTIALS`.
+Set by `scripts/check.sh` or by a test for the process it starts, never by hand: `TABELLARIUS_HOST_OWNER`, `TABELLARIUS_DURABILITY_CHILD`, `TABELLARIUS_DURABILITY_DATA`, `TABELLARIUS_DURABILITY_CREDENTIALS`, `TABELLARIUS_DURABILITY_ACKS`, `TABELLARIUS_DURABILITY_SEED`, `TABELLARIUS_DURABILITY_NEAR_FULL`, `TABELLARIUS_DURABILITY_BUILD_BYTES`, `TABELLARIUS_DIRECTORY_DURABILITY_CHILD`, `TABELLARIUS_TEST_CHILD`, `TABELLARIUS_TEST_CONFIG`, `TABELLARIUS_STORE_TEST_CHILD`, `TABELLARIUS_STORE_TEST_DATA`, `TABELLARIUS_STORE_TEST_CREDENTIALS`, `TABELLARIUS_STORE_UNIT_CHILD_DATA` and `TABELLARIUS_STORE_UNIT_CHILD_CREDENTIALS`.
 
 ## Golden fixtures
 
@@ -158,6 +162,7 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 | `ca_reply` | What a certification authority sends that the server parses itself (`tls`, `acme`): a certificate chain, for the key and name asked for, and the header `Retry-After`, whose wait stays within its bound |
 | `setting_value` | The value of a setting (`config`), as typed on the command line, for each type; one that parses is written back in a form that parses to it |
 | `domain_name` | A domain or host name (`types`) as a person types it, in either form of an internationalized one; one that reads gives the same name again from its stored form and from its Unicode one |
+| `address` | The address of an account (`types`) as a person types it; one that reads gives the same address again from its stored form, from its parts and from its Unicode form |
 | `smtp_commands` | An SMTP session (`smtp-proto-tab`): command lines, and the message data and chunks they announce. The result is the same however the stream is cut into reads; the lines, the messages, the chunks, `DATA` and `BDAT` are those of the strict reader of the fork's own tests; an address is what stands between the brackets of its own line. That the parameters mean what the client wrote is for the unit tests |
 | `smtp_data` | Message data (`smtp-proto-tab`), after `DATA`, then in chunks after `BDAT`, compared in the same two ways |
 | `smtp_replies` | The replies of an SMTP server (`smtp-proto-tab`), the same however they are cut into reads and once written again, and so is what an `EHLO` reply offers |
@@ -171,7 +176,7 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 
 The pr tier runs each target for 30 seconds; the fuzz tier runs each for `TABELLARIUS_FUZZ_SECONDS` (600 unless set), as many at once as half the processors, every target listed by `cargo fuzz list` (an empty list fails). Each run starts from the committed seeds in `fuzz/seeds/<target>` and adds what it finds to `fuzz/corpus/<target>`, which git ignores; the nightly job carries that corpus from one night to the next in its cache. An input that crashes, or runs longer than 10 seconds, fails the tier once every target has run, and is saved under `fuzz/artifacts/<target>`; the pr gates and the nightly job upload those inputs as the `fuzz-artifacts` artifact, kept 30 days. To reproduce one, run `cargo fuzz run` on that input in the CI image with the nightly (`MIRI_TOOLCHAIN`) and the `--target x86_64-unknown-linux-gnu` that `scripts/check.sh` uses.
 
-The seeds are sealed with fixed keys and files under `fuzz/fixtures/`. `fuzz/tests/seeds.rs`, run by the pr tier, checks that the `[[bin]]` names, the `fuzz_targets/` files and the `seeds/` directories are the same set and every target has seeds, that sealed seeds still open, that the bootstrap seeds still parse or are refused as named, that the seeds derived from the code (golden envelopes, op samples, ids, wrapped keys, the credential, `blob_seal` inputs, setting values, domain names, SMTP streams) are byte for byte what the code gives today, and that each `vfs` seed still holds its rows. When one of those checks fails after an intended change, rewrite the seeds and review the diff:
+The seeds are sealed with fixed keys and files under `fuzz/fixtures/`. `fuzz/tests/seeds.rs`, run by the pr tier, checks that the `[[bin]]` names, the `fuzz_targets/` files and the `seeds/` directories are the same set and every target has seeds, that sealed seeds still open, that the bootstrap seeds still parse or are refused as named, that the seeds derived from the code (golden envelopes, op samples, ids, wrapped keys, the credential, `blob_seal` inputs, setting values, domain names, addresses, SMTP streams) are byte for byte what the code gives today, and that each `vfs` seed still holds its rows. When one of those checks fails after an intended change, rewrite the seeds and review the diff:
 
 - `TABELLARIUS_WRITE_SEEDS=derived cargo test --manifest-path fuzz/Cargo.toml` after a new op variant or golden envelope: it rewrites the derived seeds only.
 - `TABELLARIUS_WRITE_SEEDS=all cargo test --manifest-path fuzz/Cargo.toml` after a format change that leaves the sealed seeds unreadable: it also rewrites the fixture keys and the sealed seeds.

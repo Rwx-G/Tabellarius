@@ -161,6 +161,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "address"
+path = "fuzz_targets/address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "smtp_commands"
 path = "fuzz_targets/smtp_commands.rs"
 test = false

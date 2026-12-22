@@ -1,6 +1,6 @@
 //! The directory of Tabellarius (layer L2, AD-4): the Hosted domains with
-//! their client host names, what an address in them leads to, and the one
-//! set of the names of the server (AD-16).
+//! their client host names, the accounts, what an address leads to, and the
+//! one set of the names of the server (AD-16).
 //!
 //! # Reading
 //!
@@ -16,6 +16,27 @@
 //! refused for (a domain hosted already, one still used) is decided in the
 //! `prepare` of the op, which the writer runs one at a time: two changes
 //! made at once cannot both win.
+//!
+//! # Accounts
+//!
+//! An account is its id: its primary address is what it has at the moment,
+//! and a closed one keeps its address from any other. The batch that creates
+//! it wraps its keys and starts the flow that creates its store
+//! ([`CreateAccountStore`]), so an account that exists has its store or is
+//! about to. Addresses stay in the tables, the snapshot and the answers: the
+//! audit entries name accounts, and the addresses they are given, by
+//! pseudonyms.
+//!
+//! The mail of the [`RESERVED_LOCAL_PARTS`] of a domain goes to its
+//! postmaster account: the one chosen, or the first one the domain gets while
+//! it has none that is open. It is not closed while another account can take
+//! its place: for its own domain another account of that domain, for any
+//! other domain another account of the server. The choice is no use of the
+//! domain, and goes with it.
+//!
+//! An address an account may send as is nobody's to get, since the grant would
+//! go on for the address of an account that never made it. It is created or
+//! renamed to once the grants are revoked.
 //!
 //! # Uses of a domain
 //!
@@ -33,6 +54,9 @@
 
 #![forbid(unsafe_code)]
 
+mod account_store;
+mod accounts;
+mod load;
 mod ops;
 mod service;
 mod snapshot;
@@ -40,6 +64,9 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+pub use account_store::{CreateAccountStore, NewAccountStore};
+pub use accounts::{AccountChange, AccountState};
+pub use load::{LoadError, RowProblem};
 pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses};
-pub use service::{ChangeError, Directory, LoadError, RowProblem};
-pub use snapshot::{RESERVED_LOCAL_PARTS, Resolution, Snapshot};
+pub use service::{ChangeError, Changed, Directory, NewAccount};
+pub use snapshot::{Account, RESERVED_LOCAL_PARTS, Resolution, Snapshot};

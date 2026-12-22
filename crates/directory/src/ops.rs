@@ -1,4 +1,5 @@
-//! The ops and tables of the Hosted domains.
+//! The op family of the directory, and the ops and tables of the Hosted
+//! domains.
 
 use std::fmt;
 use std::sync::Arc;
@@ -8,11 +9,16 @@ use tabellarius_store::{
     CodecError, DatabaseKind, OpFamily, Prepare, StorageEffect, Table, TableLifecycle, Tx, TxError,
     Variant, decode_payload, encode_payload,
 };
+use tabellarius_types::address::Address;
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::host::{DomainName, HostSet, InvalidDomainName};
 use tabellarius_types::id::{AllocatedId, DomainId};
 use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
-use tabellarius_types::limits::{CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX};
+use tabellarius_types::limits::{
+    ACCOUNT_QUOTA_MAX_BYTES, CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX, SEND_AS_GRANTS_MAX,
+};
+
+use crate::accounts::{self, AccountState};
 
 const DOMAINS: &str = "domains";
 const HOST_NAMES: &str = "domain_host_names";
@@ -23,9 +29,9 @@ const HOST_NAMES: &str = "domain_host_names";
 /// checks, in its own `prepare`, that the domain is there.
 pub type UsageHook = fn(&Prepare<'_>, DomainId, &DomainName) -> Result<Uses, TxError>;
 
-/// What uses a Hosted domain: how many uses, and a few of them in words. A
-/// domain may have as many as the server has accounts, and the writer waits
-/// for the list.
+/// What holds a change back, such as the uses of a Hosted domain that is to
+/// be removed: how many, and a few of them in words. There may be as many as
+/// the server has accounts, and the writer waits for the list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Uses {
     listed: Vec<String>,
@@ -50,7 +56,7 @@ impl Uses {
     }
 
     /// Counts `more` too.
-    fn add(&mut self, more: Self) {
+    pub(crate) fn add(&mut self, more: Self) {
         let total = self.total.saturating_add(more.total);
         let listed = std::mem::take(&mut self.listed);
         *self = Self::new(total, listed.into_iter().chain(more.listed));
@@ -68,7 +74,8 @@ impl fmt::Display for Uses {
     }
 }
 
-/// Why a change of the Hosted domains is refused.
+/// Why a change of the directory is refused. The texts are for whoever asked
+/// for the change: they hold addresses, so no log line nor entry does.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     /// The domain is a Hosted domain already.
@@ -154,6 +161,87 @@ pub enum Refusal {
         /// The host name.
         host_name: DomainName,
     },
+    /// The address is one every Hosted domain has.
+    #[error("{address} is reserved: it leads to the postmaster account of its domain")]
+    ReservedAddress {
+        /// It.
+        address: Address,
+    },
+    /// The address belongs to an account, a closed one included.
+    #[error("{address} is the address of an account already, which is {state}")]
+    AddressTaken {
+        /// It.
+        address: Address,
+        /// The state of the account.
+        state: AccountState,
+    },
+    /// No account has the address.
+    #[error("no account has the address {address}")]
+    NoSuchAccount {
+        /// It.
+        address: Address,
+    },
+    /// The state of the account leaves no room for the change.
+    #[error("{address} is {state}, so it cannot be {refused_as}")]
+    NotInState {
+        /// The account.
+        address: Address,
+        /// Its state.
+        state: AccountState,
+        /// What it cannot be.
+        refused_as: &'static str,
+    },
+    /// Accounts may send as the address, so nobody gets it.
+    #[error(
+        "{address} is an address to send as, granted to {granted_to}: revoke that first with `tabellarius admin account revoke-send-as`"
+    )]
+    AddressGranted {
+        /// The address.
+        address: Address,
+        /// The accounts, by their addresses.
+        granted_to: Uses,
+    },
+    /// The account is the postmaster account of domains another can serve.
+    #[error(
+        "{address} is the postmaster account of {domains}, which another account can be: name that one first with `tabellarius admin domain set-postmaster`"
+    )]
+    ServesDomains {
+        /// The account.
+        address: Address,
+        /// The domains.
+        domains: Uses,
+    },
+    /// The quota is above what an account can have.
+    #[error("a quota has at most {ACCOUNT_QUOTA_MAX_BYTES} bytes")]
+    QuotaTooLarge,
+    /// The address to send as is the one of the account.
+    #[error("{address} is the address of the account itself: it needs no Send-as grant for it")]
+    OwnAddress {
+        /// It.
+        address: Address,
+    },
+    /// The account may send as the address already.
+    #[error("{address} may send as {send_as} already")]
+    GrantedAlready {
+        /// The account.
+        address: Address,
+        /// The address to send as.
+        send_as: Address,
+    },
+    /// The account was not granted the address.
+    #[error("{address} has no Send-as grant for {send_as}")]
+    NotGranted {
+        /// The account.
+        address: Address,
+        /// The address to send as.
+        send_as: Address,
+    },
+    /// The account has as many grants as it can.
+    #[error("{address} has {SEND_AS_GRANTS_MAX} Send-as grants, the most an account can have")]
+    TooManyGrants {
+        /// The account.
+        address: Address,
+    },
 }
 
 /// Why an op of the directory failed.
@@ -171,6 +259,10 @@ pub enum DirectoryError {
     /// A change read from a log was submitted as a new one.
     #[error("the change was made already")]
     MadeAlready,
+    /// The tables are not as they were when the change was decided, so what
+    /// would be published and audited is not what would be stored.
+    #[error("the directory changed since the change was decided: ask for it again")]
+    Outdated,
 }
 
 /// A change somebody asks for.
@@ -186,6 +278,7 @@ pub(crate) enum Change {
         domain: DomainName,
         host_name: DomainName,
     },
+    Account(accounts::Asked),
 }
 
 /// What a change is checked against beside the tables.
@@ -222,6 +315,7 @@ enum Prepared {
     RemoveDomain(RemoveDomain),
     AddHostName(AddHostName),
     RemoveHostName(RemoveHostName),
+    Account(accounts::Logged),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,7 +324,8 @@ struct CreateDomain {
     name: String,
 }
 
-/// Removes a domain and its client host names.
+/// Removes a domain, its client host names and the choice of its postmaster
+/// account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RemoveDomain {
     id: DomainId,
@@ -253,7 +348,7 @@ impl DirectoryOp {
     }
 }
 
-fn number(id: DomainId) -> i64 {
+pub(crate) fn number(id: DomainId) -> i64 {
     id.allocated().get().cast_signed()
 }
 
@@ -270,7 +365,7 @@ fn hosted(prepare: &Prepare<'_>, domain: &DomainName) -> Result<Option<DomainId>
         .map(DomainId::from_allocated))
 }
 
-fn hosted_or_refused(
+pub(crate) fn hosted_or_refused(
     prepare: &Prepare<'_>,
     domain: &DomainName,
 ) -> Result<DomainId, DirectoryError> {
@@ -340,7 +435,7 @@ fn remove_domain(
     prepare: &Prepare<'_>,
 ) -> Result<RemoveDomain, DirectoryError> {
     let id = hosted_or_refused(prepare, &name)?;
-    let mut uses = Uses::default();
+    let mut uses = accounts::uses(prepare, id)?;
     for hook in &rules.usage {
         uses.add(hook(prepare, id, &name)?);
     }
@@ -457,6 +552,86 @@ impl OpFamily for DirectoryFamily {
             storage: StorageEffect::DoesNotGrow,
             derived: &[],
         },
+        Variant {
+            number: 5,
+            name: "CreateAccount",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 6,
+            name: "SuspendAccount",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
+        Variant {
+            number: 7,
+            name: "ResumeAccount",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
+        Variant {
+            number: 8,
+            name: "CloseAccount",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 9,
+            name: "ReopenAccount",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 10,
+            name: "RenameAccount",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 11,
+            name: "SetAccountQuota",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 12,
+            name: "GrantSendAs",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 13,
+            name: "RevokeSendAs",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
+        Variant {
+            number: 14,
+            name: "SetPostmaster",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -479,9 +654,13 @@ impl OpFamily for DirectoryFamily {
                          ON domain_host_names (domain);",
             keyed_hash: None,
         },
+        accounts::ACCOUNTS_TABLE,
+        accounts::SEND_AS_TABLE,
+        accounts::POSTMASTERS_TABLE,
+        accounts::UID_VALIDITY_TABLE,
     ];
-    // The names a server serves, which the DNS publishes: not about a
-    // person.
+    // The names a server serves, which the DNS publishes, are not about a
+    // person; the accounts are.
     const LIFECYCLE: &'static [TableLifecycle] = &[
         TableLifecycle {
             table: DOMAINS,
@@ -497,6 +676,10 @@ impl OpFamily for DirectoryFamily {
             lifecycle: Lifecycle::NO_PERSONAL_DATA,
             residue: None,
         },
+        accounts::ACCOUNTS_LIFECYCLE,
+        accounts::SEND_AS_LIFECYCLE,
+        accounts::POSTMASTERS_LIFECYCLE,
+        accounts::UID_VALIDITY_LIFECYCLE,
     ];
 
     type Op = DirectoryOp;
@@ -509,12 +692,14 @@ impl OpFamily for DirectoryFamily {
                 Change::RemoveDomain(_) => 2,
                 Change::AddHostName { .. } => 3,
                 Change::RemoveHostName { .. } => 4,
+                Change::Account(asked) => asked.variant(),
             },
             Stage::Prepared(prepared) => match prepared {
                 Prepared::CreateDomain(_) => 1,
                 Prepared::RemoveDomain(_) => 2,
                 Prepared::AddHostName(_) => 3,
                 Prepared::RemoveHostName(_) => 4,
+                Prepared::Account(logged) => logged.variant(),
             },
         }
     }
@@ -527,6 +712,7 @@ impl OpFamily for DirectoryFamily {
                 Prepared::RemoveDomain(payload) => encode_payload(payload),
                 Prepared::AddHostName(payload) => encode_payload(payload),
                 Prepared::RemoveHostName(payload) => encode_payload(payload),
+                Prepared::Account(logged) => logged.encode(),
             },
         }
     }
@@ -537,7 +723,7 @@ impl OpFamily for DirectoryFamily {
             (2, 1) => decode_payload(payload).map(Prepared::RemoveDomain),
             (3, 1) => decode_payload(payload).map(Prepared::AddHostName),
             (4, 1) => decode_payload(payload).map(Prepared::RemoveHostName),
-            _ => Err(CodecError::UnknownVariant { variant, version }),
+            _ => accounts::Logged::decode(variant, version, payload).map(Prepared::Account),
         };
         prepared.map(|prepared| DirectoryOp(Stage::Prepared(prepared)))
     }
@@ -559,6 +745,7 @@ impl OpFamily for DirectoryFamily {
             Change::RemoveHostName { domain, host_name } => {
                 Prepared::RemoveHostName(remove_host_name(domain, host_name, prepare)?)
             }
+            Change::Account(asked) => Prepared::Account(accounts::prepare(asked, prepare)?),
         };
         Ok(DirectoryOp(Stage::Prepared(prepared)))
     }
@@ -579,6 +766,7 @@ impl OpFamily for DirectoryFamily {
                     "DELETE FROM domain_host_names WHERE domain = ?1",
                     [number(*id)],
                 )?;
+                accounts::forget_postmaster(tx, *id)?;
                 tx.execute("DELETE FROM domains WHERE id = ?1", [number(*id)])?;
             }
             Prepared::AddHostName(AddHostName { domain, name }) => {
@@ -590,6 +778,7 @@ impl OpFamily for DirectoryFamily {
             Prepared::RemoveHostName(RemoveHostName { name }) => {
                 tx.execute("DELETE FROM domain_host_names WHERE name = ?1", [name])?;
             }
+            Prepared::Account(logged) => logged.apply(tx)?,
         }
         Ok(())
     }
@@ -610,8 +799,14 @@ impl OpFamily for DirectoryFamily {
                 name: "imap.example.org".to_owned(),
             }),
         ]
+        .into_iter()
+        .chain(
+            accounts::Logged::samples()
+                .into_iter()
+                .map(Prepared::Account),
+        )
         .map(|prepared| DirectoryOp(Stage::Prepared(prepared)))
-        .into()
+        .collect()
     }
 }
 

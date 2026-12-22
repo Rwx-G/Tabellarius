@@ -15,7 +15,7 @@ use tabellarius_types::lifecycle::{
 
 use crate::chain::{FORMAT, Fields, GENESIS, Mac, encode_end};
 use crate::end::{READ_END, StoredEnd, generation};
-use crate::{Action, Target};
+use crate::{Action, OwnedAddress, Target};
 
 /// The entries.
 pub(crate) const ENTRIES: &str = "audit_entries";
@@ -23,6 +23,9 @@ pub(crate) const ENTRIES: &str = "audit_entries";
 pub(crate) const END: &str = "audit_end";
 /// Which account each pseudonym stands for.
 pub(crate) const PSEUDONYMS: &str = "audit_pseudonyms";
+
+/// Which address each pseudonym of one stands for.
+pub(crate) const ADDRESSES: &str = "audit_address_pseudonyms";
 
 /// The bytes of the MAC a pseudonym shows. It names an account for as long
 /// as its entries are kept, so no two may ever meet.
@@ -57,7 +60,16 @@ pub struct RecordEntry(Stage);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Stage {
     Asked { action: Action, target: Target },
-    Prepared(Box<PreparedEntry>),
+    Prepared(Box<Prepared>),
+}
+
+/// What an entry writes: the payload of its op since version 2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Prepared {
+    /// The payload of version 1, whole.
+    entry: PreparedEntry,
+    /// The pseudonyms of addresses this entry is the first to use.
+    new_addresses: Vec<AddressPseudonym>,
 }
 
 /// An entry as stored, with the other rows it writes.
@@ -90,7 +102,16 @@ struct Pseudonym {
     pseudonym: String,
 }
 
-/// Forgets which account a pseudonym stands for.
+/// The pseudonym of an address, for the entries about an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AddressPseudonym {
+    account: AccountId,
+    address: String,
+    pseudonym: String,
+}
+
+/// Forgets which account a pseudonym stands for, and which addresses those
+/// recorded about it do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletePseudonym {
     /// The account.
@@ -118,14 +139,17 @@ impl Serialize for RecordEntry {
 
 impl<'de> Deserialize<'de> for RecordEntry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        PreparedEntry::deserialize(deserializer)
-            .map(|prepared| RecordEntry(Stage::Prepared(Box::new(prepared))))
+        Prepared::deserialize(deserializer).map(RecordEntry::prepared)
     }
 }
 
 impl RecordEntry {
     pub(crate) fn new(action: Action, target: Target) -> Self {
         Self(Stage::Asked { action, target })
+    }
+
+    fn prepared(prepared: Prepared) -> Self {
+        Self(Stage::Prepared(Box::new(prepared)))
     }
 
     /// The entry with its place in the chain, its pseudonyms and its MACs.
@@ -142,6 +166,7 @@ impl RecordEntry {
             generation,
             position,
             new: Vec::new(),
+            new_addresses: Vec::new(),
         };
         let actor = prepare.actor();
         let (actor_kind, actor_name) = match actor.principal {
@@ -168,9 +193,29 @@ impl RecordEntry {
             }
             Action::DomainHostNameAdd { host_name } => (None, Some(host_name), false),
             Action::DomainHostNameRemove { host_name } => (Some(host_name), None, false),
+            Action::DomainPostmasterSet { old, new } => {
+                let old = old.map(|account| names.of(account)).transpose()?;
+                (old, Some(names.of(new)?), false)
+            }
+            Action::AccountCreate
+            | Action::AccountSuspend
+            | Action::AccountResume
+            | Action::AccountDelete
+            | Action::AccountUndelete => (None, None, false),
+            Action::AccountRename { old, new } => {
+                let old = names.of_address(old)?;
+                (Some(old), Some(names.of_address(new)?), false)
+            }
+            Action::AccountQuotaSet { old, new } => (Some(quota(old)), Some(quota(new)), false),
+            Action::AccountSendAsGrant { send_as } => {
+                (None, Some(names.of_address(send_as)?), false)
+            }
+            Action::AccountSendAsRevoke { send_as } => {
+                (Some(names.of_address(send_as)?), None, false)
+            }
         };
 
-        let mut prepared = PreparedEntry {
+        let mut entry = PreparedEntry {
             position,
             generation: generation.get(),
             at_unix_ms: prepare.at_unix_ms(),
@@ -188,8 +233,11 @@ impl RecordEntry {
             end_mac: GENESIS,
             new_pseudonyms: names.new,
         };
-        prepared.seal(&key, &previous);
-        Ok(Self(Stage::Prepared(Box::new(prepared))))
+        entry.seal(&key, &previous);
+        Ok(Self::prepared(Prepared {
+            entry,
+            new_addresses: names.new_addresses,
+        }))
     }
 }
 
@@ -226,7 +274,7 @@ impl PreparedEntry {
         for new in &self.new_pseudonyms {
             tx.execute(
                 "INSERT INTO audit_pseudonyms (account, pseudonym) VALUES (?1, ?2)",
-                (new.account.allocated().get().cast_signed(), &new.pseudonym),
+                (number(new.account), &new.pseudonym),
             )?;
         }
         tx.execute(
@@ -264,6 +312,28 @@ impl PreparedEntry {
     }
 }
 
+impl Prepared {
+    fn apply(&self, tx: &Tx<'_>) -> Result<(), AuditError> {
+        for new in &self.new_addresses {
+            tx.execute(
+                "INSERT INTO audit_address_pseudonyms (account, address, pseudonym)
+                 VALUES (?1, ?2, ?3)",
+                (number(new.account), &new.address, &new.pseudonym),
+            )?;
+        }
+        self.entry.apply(tx)
+    }
+}
+
+fn number(account: AccountId) -> i64 {
+    account.allocated().get().cast_signed()
+}
+
+/// A quota as an entry holds it.
+fn quota(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "none".to_owned(), |bytes| bytes.to_string())
+}
+
 /// The position of the next entry and the MAC of the one before it, from
 /// the row recording the last entry, which must verify.
 fn next_place(prepare: &Prepare<'_>) -> Result<(i64, Mac), AuditError> {
@@ -291,12 +361,13 @@ fn next_place(prepare: &Prepare<'_>) -> Result<(i64, Mac), AuditError> {
     end.next_place(key.as_ref()).ok_or(AuditError::EndAltered)
 }
 
-/// Gives the accounts of one entry their pseudonyms.
+/// Gives the accounts and the addresses of one entry their pseudonyms.
 struct Names<'p, 'a> {
     prepare: &'p Prepare<'a>,
     generation: KeyGeneration,
     position: i64,
     new: Vec<Pseudonym>,
+    new_addresses: Vec<AddressPseudonym>,
 }
 
 impl Names<'_, '_> {
@@ -304,29 +375,59 @@ impl Names<'_, '_> {
         if let Some(new) = self.new.iter().find(|new| new.account == account) {
             return Ok(new.pseudonym.clone());
         }
-        let number = account.allocated().get();
         let known = self.prepare.query_optional(
             "SELECT pseudonym FROM audit_pseudonyms WHERE account = ?1",
-            [number.cast_signed()],
+            [number(account)],
             |row| row.get::<_, String>(0),
         )?;
         if let Some(pseudonym) = known {
             return Ok(pseudonym);
         }
-        let key = self
-            .prepare
-            .server_mac_key(self.generation, MacLabel::AuditPseudonym, b"")?;
-        let mut named = number.to_be_bytes().to_vec();
-        named.extend_from_slice(&self.position.to_be_bytes());
-        let pseudonym: String = key.sign(&named)[..PSEUDONYM_BYTES]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let pseudonym = self.made(account, "")?;
         self.new.push(Pseudonym {
             account,
             pseudonym: pseudonym.clone(),
         });
         Ok(pseudonym)
+    }
+
+    fn of_address(&mut self, named: OwnedAddress) -> Result<String, AuditError> {
+        let OwnedAddress { account, address } = named;
+        let address = address.to_string();
+        let mut new = self.new_addresses.iter();
+        if let Some(new) = new.find(|new| new.account == account && new.address == address) {
+            return Ok(new.pseudonym.clone());
+        }
+        let known = self.prepare.query_optional(
+            "SELECT pseudonym FROM audit_address_pseudonyms WHERE account = ?1 AND address = ?2",
+            (number(account), &address),
+            |row| row.get::<_, String>(0),
+        )?;
+        if let Some(pseudonym) = known {
+            return Ok(pseudonym);
+        }
+        let pseudonym = self.made(account, &address)?;
+        self.new_addresses.push(AddressPseudonym {
+            account,
+            address,
+            pseudonym: pseudonym.clone(),
+        });
+        Ok(pseudonym)
+    }
+
+    /// The pseudonym of `account`, or of `address` for it, which is never
+    /// empty.
+    fn made(&self, account: AccountId, address: &str) -> Result<String, AuditError> {
+        let key = self
+            .prepare
+            .server_mac_key(self.generation, MacLabel::AuditPseudonym, b"")?;
+        let mut named = number(account).to_be_bytes().to_vec();
+        named.extend_from_slice(&self.position.to_be_bytes());
+        named.extend_from_slice(address.as_bytes());
+        Ok(key.sign(&named)[..PSEUDONYM_BYTES]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
     }
 }
 
@@ -339,7 +440,7 @@ impl OpFamily for AuditFamily {
         Variant {
             number: 1,
             name: "RecordEntry",
-            version: 1,
+            version: 2,
             database: DatabaseKind::Global,
             storage: StorageEffect::Grows,
             derived: &[],
@@ -407,6 +508,17 @@ impl OpFamily for AuditFamily {
             // once a pseudonym is stored.
             keyed_hash: None,
         },
+        Table {
+            name: ADDRESSES,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE audit_address_pseudonyms (
+                         account INTEGER NOT NULL,
+                         address TEXT NOT NULL,
+                         pseudonym TEXT NOT NULL UNIQUE,
+                         PRIMARY KEY (account, address)
+                     ) STRICT, WITHOUT ROWID;",
+            keyed_hash: None,
+        },
     ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         TableLifecycle {
@@ -444,6 +556,20 @@ impl OpFamily for AuditFamily {
                 bounded_by: &ResidueBound::REQUIRED,
             }),
         },
+        TableLifecycle {
+            table: ADDRESSES,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Identity,
+                retention: Retention::WhileAccountExists,
+                deletion: &[DeletionHook::OwningOp, DeletionHook::AccountDestruction],
+            },
+            residue: Some(OpLogResidue {
+                what: "the ops of the entries that first named an address of a forgotten account, or one it was granted, with the address, its pseudonym and the id of the account",
+                bounded_by: &ResidueBound::REQUIRED,
+            }),
+        },
     ];
 
     type Op = AuditOp;
@@ -465,7 +591,13 @@ impl OpFamily for AuditFamily {
 
     fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<AuditOp, CodecError> {
         match (variant, version) {
-            (1, 1) => decode_payload(payload).map(AuditOp::RecordEntry),
+            (1, 1) => decode_payload(payload).map(|entry| {
+                AuditOp::RecordEntry(RecordEntry::prepared(Prepared {
+                    entry,
+                    new_addresses: Vec::new(),
+                }))
+            }),
+            (1, 2) => decode_payload(payload).map(AuditOp::RecordEntry),
             (2, 1) => decode_payload(payload).map(AuditOp::DeletePseudonym),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
@@ -485,7 +617,11 @@ impl OpFamily for AuditFamily {
             AuditOp::DeletePseudonym(DeletePseudonym { account }) => {
                 tx.execute(
                     "DELETE FROM audit_pseudonyms WHERE account = ?1",
-                    [account.allocated().get().cast_signed()],
+                    [number(*account)],
+                )?;
+                tx.execute(
+                    "DELETE FROM audit_address_pseudonyms WHERE account = ?1",
+                    [number(*account)],
                 )?;
                 Ok(())
             }
@@ -494,9 +630,16 @@ impl OpFamily for AuditFamily {
 
     fn golden_samples() -> Vec<AuditOp> {
         let account = AccountId::from_allocated(std::num::NonZeroU64::MIN);
-        let sample = golden_entry(account);
+        let sample = Prepared {
+            entry: golden_entry(account),
+            new_addresses: vec![AddressPseudonym {
+                account,
+                address: "user01@example.org".to_owned(),
+                pseudonym: "ffeeddccbbaa99887766554433221100".to_owned(),
+            }],
+        };
         vec![
-            AuditOp::RecordEntry(RecordEntry(Stage::Prepared(Box::new(sample)))),
+            AuditOp::RecordEntry(RecordEntry::prepared(sample)),
             AuditOp::DeletePseudonym(DeletePseudonym { account }),
         ]
     }

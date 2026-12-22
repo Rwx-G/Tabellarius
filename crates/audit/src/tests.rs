@@ -14,7 +14,7 @@ use tabellarius_types::limits::AUDIT_VERIFY_PAGE_ENTRIES;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 
 use super::*;
-use crate::family::{END, ENTRIES, PSEUDONYMS};
+use crate::family::{ADDRESSES, END, ENTRIES, PSEUDONYMS};
 
 const AT: i64 = 1_796_515_200_000;
 const GLOBAL: DatabaseName = DatabaseName::Global;
@@ -552,6 +552,141 @@ async fn an_account_keeps_its_pseudonym_until_its_row_goes() {
     assert_ne!(targets[3], targets[0], "a forgotten account gets another");
     assert_eq!(targets[4], targets[1]);
     assert_eq!(verified(&store).await, Verification::Intact { entries: 5 });
+    store.close().await.expect("closed");
+}
+
+/// The values of an entry about accounts are pseudonyms too, those of its
+/// targets, and one the entry is the first to name gets its row.
+#[tokio::test]
+async fn the_accounts_among_the_values_of_an_entry_are_pseudonyms() {
+    let (_site, store) = Site::new("values").await;
+    let (first, second) = (account(41), account(42));
+    let record_action = async |action, target| {
+        let actor = Actor::new(Principal::System);
+        record(&store, actor, Origin::Administrator, AT, action, target)
+            .await
+            .expect("recorded");
+    };
+    let domain = || Target::Domain("example.org".to_owned());
+    for (old, new) in [(None, first), (Some(first), second)] {
+        record_action(Action::DomainPostmasterSet { old, new }, domain()).await;
+    }
+    for named in [first, second] {
+        record_action(Action::AccountCreate, Target::Account(named)).await;
+    }
+    for (old, new) in [(None, Some(0)), (Some(u64::MAX), None)] {
+        let action = Action::AccountQuotaSet { old, new };
+        record_action(action, Target::Account(first)).await;
+    }
+    let targets = column(&store, "target").await;
+    assert_ne!(targets[2], targets[3]);
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        column(&store, "old_value").await,
+        [
+            None,
+            targets[2].clone(),
+            None,
+            None,
+            some("none"),
+            some("18446744073709551615")
+        ]
+    );
+    assert_eq!(
+        column(&store, "new_value").await,
+        [
+            targets[2].clone(),
+            targets[3].clone(),
+            None,
+            None,
+            some("0"),
+            some("none")
+        ]
+    );
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 6 });
+    store.close().await.expect("closed");
+}
+
+/// Which address each pseudonym stands for, and for which account.
+async fn addresses(store: &Store) -> Vec<(i64, String, String)> {
+    store
+        .read(GLOBAL, |connection| {
+            connection
+                .prepare(&format!(
+                    "SELECT account, address, pseudonym FROM {ADDRESSES} ORDER BY account, address"
+                ))?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .await
+        .expect("read")
+}
+
+#[tokio::test]
+async fn an_address_has_a_pseudonym_for_each_account_that_goes_with_the_account() {
+    let (_site, store) = Site::new("addresses").await;
+    let (first, second) = (account(41), account(42));
+    let of = |account, text: &str| OwnedAddress {
+        account,
+        address: Address::parse_typed(text).expect("an address"),
+    };
+    let record_action = async |action, account| {
+        let actor = Actor::new(Principal::System);
+        let target = Target::Account(account);
+        record(&store, actor, Origin::Administrator, AT, action, target)
+            .await
+            .expect("recorded");
+    };
+    let (one, two) = ("user01@example.org", "user02@example.org");
+    let rename = |old, new| Action::AccountRename {
+        old: of(first, old),
+        new: of(first, new),
+    };
+    record_action(rename(one, two), first).await;
+    record_action(rename(two, one), first).await;
+    let send_as = of(first, two);
+    record_action(Action::AccountSendAsGrant { send_as }, first).await;
+    let send_as = of(second, two);
+    record_action(Action::AccountSendAsGrant { send_as }, second).await;
+    let send_as = of(second, two);
+    record_action(Action::AccountSendAsRevoke { send_as }, second).await;
+
+    let rows = addresses(&store).await;
+    let named: Vec<(i64, &str)> = rows.iter().map(|row| (row.0, row.1.as_str())).collect();
+    assert_eq!(named, [(41, one), (41, two), (42, two)]);
+    let pseudonym = |row: usize| Some(rows[row].2.clone());
+    let distinct: std::collections::BTreeSet<_> = rows.iter().map(|row| &row.2).collect();
+    assert_eq!(distinct.len(), rows.len());
+    assert_eq!(
+        column(&store, "old_value").await,
+        [pseudonym(0), pseudonym(1), None, None, pseudonym(2)]
+    );
+    assert_eq!(
+        column(&store, "new_value").await,
+        [pseudonym(1), pseudonym(0), pseudonym(1), pseudonym(2), None]
+    );
+    let targets = column(&store, "target").await;
+    assert!(
+        !rows
+            .iter()
+            .any(|row| targets.contains(&Some(row.2.clone())))
+    );
+
+    let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
+    batch.push::<AuditFamily>(delete_pseudonym(first));
+    store.submit(GLOBAL, batch).await.expect("committed");
+    assert_eq!(
+        addresses(&store).await,
+        rows[2..],
+        "those of the other stay"
+    );
+    record_action(rename(one, two), first).await;
+    let again = addresses(&store).await;
+    assert!(
+        rows[..2].iter().all(|row| !again.contains(row)),
+        "{again:?}"
+    );
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 6 });
     store.close().await.expect("closed");
 }
 

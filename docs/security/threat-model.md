@@ -80,7 +80,7 @@ Not protected: root, or anyone who can run code as the service user.
 
 ## Audit log
 
-The audit log in `global.db` records who changed what: today every change of a setting. The attacker is someone who wants an entry changed or gone without it being noticed.
+The audit log in `global.db` records who changed what: an entry is in the transaction of its change, and a change that is refused has none. What has entries is the closed list `Action` of `crates/audit`. The attacker is someone who wants an entry changed or gone without it being noticed.
 
 What `tabellarius admin audit verify` shows:
 
@@ -93,10 +93,10 @@ What it does not show:
 
 - **A rewrite by a holder of the server data key**: root, the service user, or anyone with the data directory and the Master key. They can compute the whole chain again. Signed checkpoints that leave the host come with stories 12.8 and 13.8; until then the chain is evidence against someone who lacks that key, and against faults and careless edits, not against the host's own administrator.
 - **A return to an earlier state.** Putting back an older record of the last entry with exactly the entries it covers gives a shorter log that verifies, as does removing every entry together with that record. The stale copy detection above covers whole databases, within its limits.
-- **Which account a pseudonym stands for, if somebody changed it.** The table of pseudonyms is under no MAC. Whoever can write the database can give the pseudonym of one account to another, which attributes its entries to that other account, and the verification still passes.
+- **Which account or address a pseudonym stands for, if somebody changed it.** The tables of pseudonyms are under no MAC. Whoever can write the database can give the pseudonym of one account to another, which attributes its entries to that other account, and the verification still passes.
 - **An action the server did not record**, such as one made on the files while it was stopped.
 
-Accounts appear in entries only as pseudonyms, an HMAC under a key derived from the server data key. The table linking a pseudonym to its account is separate, and deleting a row leaves the chain valid. A holder of the server data key can compute the pseudonym of a guessed account id again, so deletion protects against readers of the log, not against that holder. The operation log keeps the id until it is truncated, as the lifecycle registry states.
+Accounts appear in entries only as pseudonyms, an HMAC under a key derived from the server data key. The table linking a pseudonym to its account is separate, and deleting a row leaves the chain valid. An address an account had, or was granted to send as, appears by a pseudonym made the same way for that account, in a second table whose rows go with the pseudonym of the account. An address granted to several accounts thus has a pseudonym for each, and the log alone does not show that they are one address. A holder of the server data key can compute the pseudonym of a guessed account id or address again, so deletion protects against readers of the log, not against that holder. The operation log keeps the id and the address until it is truncated, as the lifecycle registry states.
 
 Each entry keeps the generation of the server data key it names live, since it could not be checked without it. So a rotation does not get rid of the old generations, one rotated away because it may have been exposed included: they stay in `server.keys`, and whoever has one can still compute the MACs of the entries it covers, until entries are pruned (story 12.8).
 
@@ -105,7 +105,7 @@ Each entry keeps the generation of the server data key it names live, since it c
 The attacker is someone who reads the journal, or a copy of it, without access to the store.
 
 - **Pseudonyms.** Peers, accounts and addresses appear as an HMAC under a key derived from the server data key for each day. The lines of one day can be linked to each other; without the server data key they cannot be linked to a person or to another day. A rotation of that key followed by a restart starts new pseudonyms within the day.
-- **A second barrier.** Each line passes through a filter, at every level, that replaces an address or an account id that reached it inside another text. It recognizes forms: an address without `@`, a name on its own or a bare IP address would pass, so what is logged is still chosen where it is written. The text around an address can change what the filter takes for it, so a pseudonym the filter makes is not promised to be the same on two lines.
+- **A second barrier.** Each line passes through a filter, at every level, that replaces an address or an account id that reached it inside another text. It recognizes forms: an address without `@`, a name on its own or a bare IP address would pass, so what is logged is still chosen where it is written. The text around an address can change what the filter takes for it, so a pseudonym the filter makes is not promised to be the same on two lines. What an alert quotes of a failed flow passes through the same filter before it is stored.
 - **Panics.** The place of a panic is logged, never its message: the same filter cuts a line after the word that reports one.
 - **Retention** is the journal's: the package will set it (story 2.14). Until then the host's journal settings apply.
 

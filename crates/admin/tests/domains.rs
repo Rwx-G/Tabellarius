@@ -128,12 +128,14 @@ async fn domains_and_their_host_names_are_added_listed_removed_and_audited() {
     let plain = DomainView {
         domain: view(DOMAIN, None),
         host_names: Vec::new(),
+        postmaster_account: None,
     };
     let expected = [
         plain.clone(),
         DomainView {
             domain: view(A_LABELS, Some(UNICODE)),
             host_names: vec![stored.clone()],
+            postmaster_account: None,
         },
     ];
     assert_eq!(listed, expected);
@@ -345,6 +347,7 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
     let expected = DomainView {
         domain: view(DOMAIN, None),
         host_names: Vec::new(),
+        postmaster_account: None,
     };
     assert_eq!(listed, [expected]);
 }

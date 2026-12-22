@@ -14,16 +14,29 @@ use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::INTENT_SWEEP_FAILURES_REPORTED;
 use tokio::time::sleep;
 
-use crate::logging::{describe, without_panic_message};
+use crate::logging::{Scrubber, describe};
 
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
-/// follows the intents the startup sweep left open, and prunes the alerts
-/// past their retention.
-pub(crate) async fn run(store: Arc<Store>, alerts: Arc<Alerts>, interval: Duration) {
+/// follows the intents the startup sweep and that call leave open, and
+/// prunes the alerts past their retention. `scrubber` makes what the alerts
+/// quote fit to be stored and shown.
+pub(crate) async fn run(
+    store: Arc<Store>,
+    alerts: Arc<Alerts>,
+    scrubber: Scrubber,
+    interval: Duration,
+) {
     let mut failures = Repeats::default();
+    // What the last call left open: an intent started since the start, too.
+    let mut last = None;
     loop {
         // First, for what the start and an earlier run left open.
-        let followed = follow_intents(&store, &alerts, store.intent_sweep()).await;
+        let start = store.intent_sweep();
+        let (latest, earlier) = match &last {
+            Some(last) => (last, Some(start)),
+            None => (start, None),
+        };
+        let followed = follow_intents(&store, &alerts, &scrubber, latest, earlier).await;
         sleep(interval).await;
         let Ok(report) = store.maintain(&*alerts).await else {
             return;
@@ -43,16 +56,23 @@ pub(crate) async fn run(store: Arc<Store>, alerts: Arc<Alerts>, interval: Durati
             tracing::error!("store maintenance: {text}");
         }
         log_progress(&report);
+        // A call that found another one under way ran nothing.
+        if !report.skipped {
+            last = Some(report.intents);
+        }
     }
 }
 
-/// Raises an alert for each intent that `sweep`, the startup sweep, left
-/// open and that still is, and clears the alerts about the others. Raising
-/// them once would lose those the sink could not take.
+/// Raises an alert for each intent that `latest` or `earlier` left open and
+/// that still is, and clears the alerts about the others. Raising them once
+/// would lose those the sink could not take. An alert that is open says what
+/// `latest` does: the reason of `earlier` may be of the past.
 async fn follow_intents(
     store: &Store,
     alerts: &Alerts,
-    sweep: &IntentSweep,
+    scrubber: &Scrubber,
+    latest: &IntentSweep,
+    earlier: Option<&IntentSweep>,
 ) -> Result<(), StoreError> {
     for key in alerts.open(AlertKind::IntentOpen) {
         let Some((kind, id)) = key.intent() else {
@@ -65,29 +85,36 @@ async fn follow_intents(
             alerts.clear(&key);
         }
     }
-    for failed in &sweep.failed {
+    for failed in &latest.failed {
         if is_open(store, failed.kind, &failed.id).await? {
-            alerts.raise(alert_about(failed));
+            alerts.raise(alert_about(failed, scrubber));
         }
     }
-    if sweep.unreported == 0 && alerts.open(AlertKind::IntentsOpen).is_empty() {
+    let alerted = alerts.open(AlertKind::IntentOpen);
+    for failed in earlier.iter().flat_map(|sweep| &sweep.failed) {
+        let alert = alert_about(failed, scrubber);
+        if !alerted.contains(&alert.key()) && is_open(store, failed.kind, &failed.id).await? {
+            alerts.raise(alert);
+        }
+    }
+    let unnamed = earlier.map_or(0, |sweep| sweep.unreported);
+    let unnamed = unnamed.max(latest.unreported);
+    if unnamed == 0 && alerts.open(AlertKind::IntentsOpen).is_empty() {
         return Ok(());
     }
     if store.open_intents().await? <= INTENT_SWEEP_FAILURES_REPORTED as u64 {
         alerts.clear(&AlertKey::intents_open());
-    } else if sweep.unreported > 0 {
-        alerts.raise(Alert::IntentsLeftOpen {
-            unnamed: sweep.unreported,
-        });
+    } else if unnamed > 0 {
+        alerts.raise(Alert::IntentsLeftOpen { unnamed });
     }
     Ok(())
 }
 
-fn alert_about(failed: &IntentFailed) -> Alert {
+fn alert_about(failed: &IntentFailed, scrubber: &Scrubber) -> Alert {
     Alert::IntentLeftOpen {
         kind: failed.kind,
         id: failed.id.to_string(),
-        reason: without_panic_message(&describe(&failed.failure)),
+        reason: scrubber.text(&describe(&failed.failure)),
     }
 }
 
@@ -202,6 +229,7 @@ mod tests {
         MaintenanceFailure, MaintenanceStep, Registry, SequenceFamily, WallClockAnomaly,
     };
     use tabellarius_types::actor::{Actor, Origin, Principal};
+    use tabellarius_types::id::{AccountId, AllocatedId};
     use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_OPEN_MAX};
     use tabellarius_types::{Clock, ManualClock};
 
@@ -221,15 +249,19 @@ mod tests {
     }
 
     fn left_open() -> IntentSweep {
+        left_open_for(IntentFailure::Panicked {
+            message: "the secret".to_owned(),
+        })
+    }
+
+    fn left_open_for(failure: IntentFailure) -> IntentSweep {
         IntentSweep {
             completed: 0,
             failed: vec![IntentFailed {
                 home: IntentHome::Global,
                 kind: IntentKind::TEST_GLOBAL_NOTES,
                 id: IntentId::new("flow-1").expect("an id"),
-                failure: IntentFailure::Panicked {
-                    message: "the secret".to_owned(),
-                },
+                failure,
             }],
             unreported: 3,
         }
@@ -291,10 +323,25 @@ mod tests {
     }
 
     #[test]
-    fn the_alert_about_an_intent_leaves_a_panic_message_out() {
-        let text = alert_about(&left_open().failed[0]).to_string();
+    fn the_alert_about_an_intent_leaves_a_panic_message_and_an_account_out() {
+        let text = alert_about(&left_open().failed[0], &scrubber()).to_string();
         assert!(text.contains("panicked"), "{text}");
         assert!(!text.contains("the secret"), "{text}");
+
+        let account = AccountId::from_allocated(std::num::NonZeroU64::MIN);
+        let mut failed = left_open().failed.remove(0);
+        failed.failure = IntentFailure::FollowUp {
+            target: DatabaseName::Account(account),
+            source: Box::new(StoreError::Io {
+                action: "create",
+                path: format!("/data/accounts/{account}").into(),
+                source: io::Error::other("the disk is full"),
+            }),
+        };
+        let text = alert_about(&failed, &scrubber()).to_string();
+        assert!(text.contains("the disk is full"), "{text}");
+        assert!(text.contains("accounts/account-"), "{text}");
+        assert!(!text.contains(&account.to_string()), "{text}");
     }
 
     /// A store of its own directory, with the clock it reads.
@@ -412,7 +459,8 @@ mod tests {
         alerts.raise(Alert::IntentsLeftOpen { unnamed: 1 });
 
         let follow = || async {
-            let followed = follow_intents(&site.store, &alerts, &left_open()).await;
+            let sweep = left_open();
+            let followed = follow_intents(&site.store, &alerts, &scrubber(), &sweep, None).await;
             followed.expect("read");
         };
         follow().await;
@@ -433,6 +481,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_alert_about_an_intent_says_why_the_last_run_failed() {
+        let site = Site::open("reason").await;
+        site.start_flow().await;
+        let alerts = site.alerts().await;
+        let start = left_open();
+        let last = left_open_for(IntentFailure::Completion(Box::new(StoreError::Closed)));
+        let (first_reason, last_reason) = ("panicked", "marking it complete failed");
+        let elsewhere = IntentSweep::default();
+        let recording = alerts.record(Arc::clone(&site.store));
+        let rounds = async {
+            // A run may leave out an intent the start named.
+            for (round, (latest, earlier, reason)) in [
+                (&start, None, first_reason),
+                (&last, Some(&start), last_reason),
+                (&elsewhere, Some(&start), last_reason),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                follow_intents(&site.store, &alerts, &scrubber(), latest, earlier)
+                    .await
+                    .expect("read");
+                // What is stored next comes after what this round changed.
+                let next = list_alert(&format!("round{round}.example"));
+                alerts.raise(next.clone());
+                site.wait_for(|alerts| alerts.iter().any(|alert| alert.text == next.to_string()))
+                    .await;
+                let listing = tabellarius_alert::list(&site.store).await.expect("listed");
+                let about = |alert: &&StoredAlert| alert.kind == "intent-open";
+                let texts: Vec<&str> = listing
+                    .alerts
+                    .iter()
+                    .filter(about)
+                    .map(|alert| alert.text.as_str())
+                    .collect();
+                assert_eq!(texts.len(), 1, "{texts:?}");
+                assert!(texts[0].contains(reason), "{reason}: {texts:?}");
+            }
+        };
+        tokio::select! {
+            () = recording => unreachable!("it never ends"),
+            done = tokio::time::timeout(PATIENCE, rounds) => done.expect("in time"),
+        }
+    }
+
+    #[tokio::test]
     async fn an_alert_about_an_intent_that_found_no_room_comes_back() {
         let site = Site::open("comes-back").await;
         site.start_flow().await;
@@ -443,7 +537,8 @@ mod tests {
         let recording = alerts.record(Arc::clone(&site.store));
         let raised_again = async {
             let sweep = left_open();
-            let follow = || follow_intents(&site.store, &alerts, &sweep);
+            let scrubber = scrubber();
+            let follow = || follow_intents(&site.store, &alerts, &scrubber, &sweep, None);
             follow().await.expect("read");
             site.wait_for(|alerts| alerts.len() == ALERTS_OPEN_MAX)
                 .await;
@@ -479,6 +574,7 @@ mod tests {
             run(
                 Arc::clone(&site.store),
                 Arc::clone(&alerts),
+                scrubber(),
                 Duration::from_millis(1),
             )
             .await;

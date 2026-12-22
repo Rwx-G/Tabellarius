@@ -40,6 +40,8 @@ mod utc;
 mod watchdog;
 
 #[cfg(test)]
+mod issuance_tests;
+#[cfg(test)]
 mod process_tests;
 #[cfg(test)]
 mod replay_tests;
@@ -50,12 +52,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use tabellarius_admin::AuditVerification;
+use tabellarius_admin::{AccountChange, AuditVerification};
 
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
-    AdminCommand, AdminOptions, AlertsCommand, AuditCommand, CertificatesCommand, Command,
-    CommandLine, ConfigCommand, DnsCommand, DomainCommand, HostNameCommand,
+    AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AuditCommand, CertificatesCommand,
+    Command, CommandLine, ConfigCommand, DnsCommand, DomainCommand, HostNameCommand,
 };
 use crate::registry::{InvalidRegistry, Registries};
 
@@ -172,6 +174,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
             command: DnsCommand::Status,
         } => print(admin_client::DnsReport(&server.dns_status()?)),
         AdminCommand::Domain { command } => administer_domains(&server, command),
+        AdminCommand::Account { command } => administer_accounts(&server, command),
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
@@ -180,9 +183,27 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
 
 fn administer_domains(server: &AdminClient, command: &DomainCommand) -> Result<(), Failed> {
     match command {
-        DomainCommand::Add { domain, reason } => {
-            let added = server.add_domain(domain, reason.text.as_deref())?;
+        DomainCommand::Add {
+            domain,
+            postmaster_account,
+            reason,
+        } => {
+            let reason = reason.text.as_deref();
+            let added = server.add_domain(domain, postmaster_account.as_deref(), reason)?;
             print(admin_client::DomainAdded(&added))
+        }
+        DomainCommand::SetPostmaster {
+            domain,
+            account,
+            reason,
+        } => {
+            let chosen = server.set_postmaster(domain, account, reason.text.as_deref())?;
+            let already = if chosen.changed { "" } else { " already" };
+            print(format_args!(
+                "{} is the postmaster account of {}{already}\n",
+                admin_client::Mailbox(&chosen.account),
+                admin_client::Name(&chosen.domain),
+            ))
         }
         DomainCommand::List => print(admin_client::Domains(&server.domains()?)),
         DomainCommand::Remove { domain, reason } => {
@@ -225,6 +246,66 @@ fn administer_domains(server: &AdminClient, command: &DomainCommand) -> Result<(
             }
         },
     }
+}
+
+fn administer_accounts(server: &AdminClient, command: &AccountCommand) -> Result<(), Failed> {
+    let (account, change, done) = match command {
+        AccountCommand::Create(account) => {
+            let reason = account.reason.text.as_deref();
+            let created = server.create_account(&account.address, reason)?;
+            let address = admin_client::Mailbox(&created.address);
+            print(format_args!("account {} created: {address}\n", created.id))?;
+            if !created.store_ready {
+                complain(
+                    "the store of the account could not be created yet: the server goes on trying, and its log says why",
+                );
+            }
+            return Ok(());
+        }
+        AccountCommand::List => return print(admin_client::Accounts(&server.accounts()?)),
+        AccountCommand::Show { address } => {
+            return print(admin_client::AccountReport(&server.account(address)?));
+        }
+        AccountCommand::Suspend(account) => {
+            (account, AccountChange::Suspend, "is suspended".to_owned())
+        }
+        AccountCommand::Resume(account) => (account, AccountChange::Resume, "is active".to_owned()),
+        AccountCommand::Delete(account) => (account, AccountChange::Delete, "is closed".to_owned()),
+        AccountCommand::Undelete(account) => {
+            let done = "has the state it had when it was closed".to_owned();
+            (account, AccountChange::Undelete, done)
+        }
+        AccountCommand::Rename {
+            account,
+            new_address,
+        } => {
+            let address = new_address.clone();
+            let done = "is the new address of the account".to_owned();
+            (account, AccountChange::Rename { address }, done)
+        }
+        AccountCommand::SetQuota { account, quota } => {
+            let done = match quota.0 {
+                Some(bytes) => format!("has a quota of {bytes} bytes"),
+                None => "has no quota".to_owned(),
+            };
+            (account, AccountChange::SetQuota { bytes: quota.0 }, done)
+        }
+        AccountCommand::GrantSendAs { account, send_as } => {
+            let address = send_as.clone();
+            let done = format!("may send as {address}");
+            (account, AccountChange::GrantSendAs { address }, done)
+        }
+        AccountCommand::RevokeSendAs { account, send_as } => {
+            let address = send_as.clone();
+            let done = format!("may no longer send as {address}");
+            (account, AccountChange::RevokeSendAs { address }, done)
+        }
+    };
+    let changed =
+        server.change_account(&account.address, change, account.reason.text.as_deref())?;
+    let already = if changed.changed { "" } else { " already" };
+    let address = admin_client::Mailbox(&changed.address);
+    print(format_args!("{address} {done}{already}\n"))
 }
 
 /// Writes `answer` for the person or the script that asked: a failure to do

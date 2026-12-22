@@ -18,22 +18,23 @@ use tabellarius_acme::{
     AcmeFamily, AcmeOp, AttemptOutcome, RemoveAccount, RemoveAttempt, RemoveCertificate,
     StoreAccount, StoreAttempt, StoreCertificate,
 };
-use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert};
-use tabellarius_audit::{Action, AuditFamily, Target};
+use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert, RewordAlert};
+use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
-use tabellarius_directory::Directory;
-use tabellarius_store::test_families::{TEST_KEK_HEX, create_test_account};
+use tabellarius_directory::{AccountChange, Directory};
+use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
     Batch, DatabaseKind, DatabaseName, KeyringFamily, KeyringOp, RetireAccountDek, SequenceFamily,
     SequenceOp, Store,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::{Clock, ManualClock};
 
-use crate::registry::{assemble, lifecycle};
+use crate::registry::{assemble, intents, lifecycle};
 use crate::settings;
 
 const AT: i64 = 1_796_515_200_000;
@@ -116,17 +117,30 @@ async fn open(data: &Path, keys: Arc<MasterKeys>) -> Store {
     fs::create_dir_all(data).expect("created");
     let registry = Arc::new(assemble().expect("registry"));
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT));
-    Store::open(data, keys, registry, clock)
+    let intents = Arc::new(intents().expect("handlers"));
+    Store::open_with_intents(data, keys, registry, intents, clock)
         .await
         .expect("opened")
+}
+
+async fn load_directory(store: &Store) -> Directory {
+    let mail_host = DomainName::parse("mail.example.com").expect("a name");
+    let server = HostSet::new(mail_host).expect("short enough");
+    Directory::load(server, Vec::new(), store)
+        .await
+        .expect("loaded")
 }
 
 fn account(number: u64) -> AccountId {
     AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
 }
 
-/// The account whose database is replayed too.
+/// The account whose database is replayed too: the first one created.
 const HOME: u64 = 1;
+
+/// The first account of those the keyring alone knows, out of the way of the
+/// ids the directory gives.
+const FIRST_KEYS_ONLY: u64 = 1_000_000;
 
 /// The store the ops go to, with what it takes to make valid ones.
 struct Run<'a> {
@@ -134,8 +148,9 @@ struct Run<'a> {
     store: Arc<Store>,
     settings: Settings,
     directory: Directory,
-    /// The newest DEK generation of each account but [`HOME`] and those a
-    /// retirement was recorded of, whose database no longer opens.
+    /// The newest DEK generation of each account from [`FIRST_KEYS_ONLY`]
+    /// but those a retirement was recorded of, whose database no longer
+    /// opens.
     accounts: &'a mut BTreeMap<u64, u32>,
     next_account: &'a mut u64,
 }
@@ -159,6 +174,17 @@ impl Run<'_> {
 
     fn any_account(&mut self) -> AccountId {
         account(1 + self.generator.below(5))
+    }
+
+    /// An action whose entry names one of a few addresses.
+    fn send_as_grant(&mut self) -> Action {
+        let address = format!("user{}@example.org", self.generator.below(3));
+        Action::AccountSendAsGrant {
+            send_as: OwnedAddress {
+                account: self.any_account(),
+                address: Address::parse_typed(&address).expect("an address"),
+            },
+        }
     }
 
     async fn commit(&mut self, name: DatabaseName, fill: impl FnOnce(&mut Self, &mut Batch)) {
@@ -212,6 +238,11 @@ impl Run<'_> {
                 text: format!("text {}", self.generator.below(9)),
                 at_unix_ms,
             }),
+            "RewordAlert" => AlertOp::RewordAlert(RewordAlert {
+                kind,
+                subject,
+                text: format!("another text {}", self.generator.below(9)),
+            }),
             "ClearAlert" => AlertOp::ClearAlert(ClearAlert {
                 kind,
                 subject,
@@ -230,7 +261,7 @@ impl Run<'_> {
         let domain = DomainName::parse(&domain).expect("a name");
         let actor = self.actor();
         self.directory
-            .create_domain(&self.store, actor, AT, domain.clone())
+            .create_domain(&self.store, actor, AT, domain.clone(), None)
             .await
             .expect("added");
         domain
@@ -306,6 +337,82 @@ impl Run<'_> {
         }
     }
 
+    /// Creates an account in a Hosted domain of its own and returns its
+    /// address.
+    async fn new_mailbox_account(&mut self) -> Address {
+        let domain = self.new_domain().await;
+        let address = Address::new("user01", domain).expect("an address");
+        let actor = self.actor();
+        let created = self
+            .directory
+            .create_account(&self.store, actor, AT, address.clone())
+            .await
+            .expect("created");
+        assert!(created.store_ready);
+        address
+    }
+
+    async fn change_account(&mut self, address: &Address, change: AccountChange) {
+        let actor = self.actor();
+        let at = AT + i64::try_from(self.generator.below(1000)).expect("small");
+        self.directory
+            .change_account(&self.store, actor, at, address.clone(), change)
+            .await
+            .expect("changed");
+    }
+
+    /// Commits an op of the variant `name` about an account.
+    async fn submit_account(&mut self, name: &str) {
+        let address = self.new_mailbox_account().await;
+        let changes = match name {
+            "CreateAccount" => vec![],
+            "SuspendAccount" => vec![AccountChange::Suspend],
+            "ResumeAccount" => vec![AccountChange::Suspend, AccountChange::Resume],
+            "CloseAccount" => vec![AccountChange::Delete],
+            "ReopenAccount" => vec![AccountChange::Delete, AccountChange::Undelete],
+            "RenameAccount" => {
+                // Of a domain without an account, or of its own.
+                let domain = if self.generator.below(2) == 0 {
+                    self.new_domain().await
+                } else {
+                    address.domain().clone()
+                };
+                let to = Address::new("user02", domain).expect("an address");
+                vec![AccountChange::Rename(to)]
+            }
+            "SetAccountQuota" => {
+                let bytes = 1 + self.generator.below(1 << 40);
+                let mut changes = vec![AccountChange::SetQuota(Some(bytes))];
+                changes.extend(
+                    bytes
+                        .is_multiple_of(2)
+                        .then_some(AccountChange::SetQuota(None)),
+                );
+                changes
+            }
+            "GrantSendAs" | "RevokeSendAs" => {
+                let send_as = Address::new("sales", self.new_domain().await).expect("an address");
+                let mut changes = vec![AccountChange::GrantSendAs(send_as.clone())];
+                if name == "RevokeSendAs" {
+                    changes.push(AccountChange::RevokeSendAs(send_as));
+                }
+                changes
+            }
+            "SetPostmaster" => {
+                let (domain, actor) = (self.new_domain().await, self.actor());
+                self.directory
+                    .set_postmaster(&self.store, actor, AT, domain, address.clone())
+                    .await
+                    .expect("chosen");
+                vec![]
+            }
+            _ => panic!("no generator for {name} of directory: add one here with the variant"),
+        };
+        for change in changes {
+            self.change_account(&address, change).await;
+        }
+    }
+
     /// Commits a random op of the variant `name` of `family`.
     async fn submit(&mut self, family: &str, name: &str) {
         match (family, name) {
@@ -353,12 +460,16 @@ impl Run<'_> {
             ("audit", "RecordEntry") => {
                 self.commit(GLOBAL, |run, batch| {
                     for _ in 0..=run.generator.below(3) {
-                        let action = Action::SettingChange {
-                            old: (run.generator.below(3) > 0)
-                                .then(|| format!("old {}", run.generator.below(9))),
-                            new: (run.generator.below(4) > 0)
-                                .then(|| format!("new {}", run.generator.below(9))),
-                            weakens_security: run.generator.below(2) == 0,
+                        let action = if run.generator.below(2) == 0 {
+                            Action::SettingChange {
+                                old: (run.generator.below(3) > 0)
+                                    .then(|| format!("old {}", run.generator.below(9))),
+                                new: (run.generator.below(4) > 0)
+                                    .then(|| format!("new {}", run.generator.below(9))),
+                                weakens_security: run.generator.below(2) == 0,
+                            }
+                        } else {
+                            run.send_as_grant()
                         };
                         let target = if run.generator.below(2) == 0 {
                             Target::Account(run.any_account())
@@ -372,7 +483,13 @@ impl Run<'_> {
             }
             ("audit", "DeletePseudonym") => {
                 self.commit(GLOBAL, |run, batch| {
-                    let account = run.any_account();
+                    let action = run.send_as_grant();
+                    let Action::AccountSendAsGrant { send_as } = &action else {
+                        unreachable!("made so")
+                    };
+                    let account = send_as.account;
+                    let target = Target::Account(account);
+                    batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
                     batch.push::<AuditFamily>(tabellarius_audit::delete_pseudonym(account));
                 })
                 .await;
@@ -406,6 +523,10 @@ impl Run<'_> {
                     .remove_host_name(&self.store, actor, AT, domain, host_name)
                     .await
                     .expect("removed");
+            }
+            ("directory", name) => self.submit_account(name).await,
+            ("mailbox", "CreateRoleMailboxes") => {
+                self.new_mailbox_account().await;
             }
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {
@@ -462,11 +583,23 @@ async fn assert_replays(original: &Store, replayed: &Store, name: DatabaseName) 
 async fn run_case(generator: &mut Generator, scratch: &Path) {
     let variants = variants();
     let data = scratch.join("original");
-    let (mut accounts, mut next_account) = (BTreeMap::new(), HOME + 1);
-    let store = open(&data, master_keys(scratch, 1)).await;
-    create_test_account(&store, account(HOME))
+    let (mut accounts, mut next_account) = (BTreeMap::new(), FIRST_KEYS_ONLY);
+    let store = Arc::new(open(&data, master_keys(scratch, 1)).await);
+    let directory = load_directory(&store).await;
+    let domain = DomainName::parse("example.org").expect("a name");
+    let system = || Actor::new(Principal::System);
+    directory
+        .create_domain(&store, system(), AT, domain.clone(), None)
+        .await
+        .expect("added");
+    let address = Address::new("user01", domain).expect("an address");
+    let home = directory
+        .create_account(&store, system(), AT, address)
         .await
         .expect("created");
+    assert_eq!((home.id, home.store_ready), (account(HOME), true));
+    directory.finish().await;
+    let store = Arc::into_inner(store).expect("the last holder");
     store.close().await.expect("closed");
 
     // Under a newer Master key, so a re-wrap has something to do.
@@ -475,11 +608,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     let (loaded, _) = Settings::load(sections.registry, &store)
         .await
         .expect("loaded");
-    let mail_host = DomainName::parse("mail.example.com").expect("a name");
-    let server = HostSet::new(mail_host).expect("short enough");
-    let directory = Directory::load(server, Vec::new(), &store)
-        .await
-        .expect("loaded");
+    let directory = load_directory(&store).await;
     let mut run = Run {
         generator,
         store: Arc::clone(&store),

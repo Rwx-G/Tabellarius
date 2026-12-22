@@ -1,6 +1,7 @@
 //! The command line.
 
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
@@ -78,6 +79,11 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: DomainCommand,
     },
+    /// Read and change the accounts that receive mail.
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
     /// The certificates of the server.
     Certificates {
         #[command(subcommand)]
@@ -100,10 +106,28 @@ pub(crate) enum DomainCommand {
         /// The domain, in its Unicode form or in the one the DNS holds.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         domain: String,
+        /// The account, of any domain, that gets the mail of the postmaster
+        /// and abuse addresses of this one [default: the first account
+        /// created in the domain].
+        #[arg(long, value_name = "ADDRESS", value_parser = NonEmptyStringValueParser::new())]
+        postmaster_account: Option<String>,
         #[command(flatten)]
         reason: Reason,
     },
-    /// List the domains with their client host names.
+    /// Choose the account that gets the mail of the postmaster and abuse
+    /// addresses of a domain. The change goes to the audit log.
+    SetPostmaster {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        /// The address of the account, in any domain of the server.
+        #[arg(value_name = "ADDRESS", value_parser = NonEmptyStringValueParser::new())]
+        account: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
+    /// List the domains with their client host names and their postmaster
+    /// account.
     List,
     /// Receive no more mail for a domain, which nothing may use any more.
     /// Its client host names and its certificate go with it. The change goes
@@ -155,6 +179,91 @@ pub(crate) enum HostNameCommand {
         #[command(flatten)]
         reason: Reason,
     },
+}
+
+/// The account a change is about, and why it is made.
+#[derive(Debug, Args)]
+pub(crate) struct OfAccount {
+    /// The address of the account.
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) address: String,
+    #[command(flatten)]
+    pub(crate) reason: Reason,
+}
+
+/// Every change goes to the audit log, which names the account by a
+/// pseudonym.
+#[derive(Debug, Subcommand)]
+pub(crate) enum AccountCommand {
+    /// Create an account and its Mailboxes.
+    Create(OfAccount),
+    /// List the accounts: their id, their state and their address.
+    List,
+    /// Show an account with its quota and the addresses it may send as.
+    Show {
+        /// The address of the account.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        address: String,
+    },
+    /// Suspend an account: nobody signs in to it, and it still receives mail.
+    Suspend(OfAccount),
+    /// Make a suspended account active again.
+    Resume(OfAccount),
+    /// Give an account another address. The one it had becomes free.
+    Rename {
+        #[command(flatten)]
+        account: OfAccount,
+        /// The new address.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        new_address: String,
+    },
+    /// Close an account: it receives no more mail, and its address stays
+    /// taken. `undelete` opens it again.
+    Delete(OfAccount),
+    /// Give a closed account the state it had when it was closed.
+    Undelete(OfAccount),
+    /// Set how much an account may store, which this version does not
+    /// enforce.
+    SetQuota {
+        #[command(flatten)]
+        account: OfAccount,
+        /// The quota in bytes, or `none`.
+        #[arg(value_name = "BYTES")]
+        quota: Quota,
+    },
+    /// Let an account send as an address beside its own.
+    GrantSendAs {
+        #[command(flatten)]
+        account: OfAccount,
+        /// The address to send as, in a domain of the server.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        send_as: String,
+    },
+    /// Take back what `grant-send-as` gave.
+    RevokeSendAs {
+        #[command(flatten)]
+        account: OfAccount,
+        /// The address to send as.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        send_as: String,
+    },
+}
+
+/// A quota as it is typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Quota(pub(crate) Option<u64>);
+
+impl FromStr for Quota {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "none" {
+            return Ok(Self(None));
+        }
+        text.parse()
+            .map(|bytes| Self(Some(bytes)))
+            .map_err(|_| "a quota is a number of bytes, or `none`")
+    }
 }
 
 fn domain_verify_statuses() -> String {
@@ -325,8 +434,20 @@ mod tests {
                 panic!("{line:?} is not about a domain");
             };
             match command {
-                DomainCommand::Add { domain, reason }
-                | DomainCommand::Remove { domain, reason } => (vec![domain], reason.text),
+                DomainCommand::Add {
+                    domain,
+                    postmaster_account,
+                    reason,
+                } => {
+                    let names = std::iter::once(domain).chain(postmaster_account);
+                    (names.collect(), reason.text)
+                }
+                DomainCommand::Remove { domain, reason } => (vec![domain], reason.text),
+                DomainCommand::SetPostmaster {
+                    domain,
+                    account,
+                    reason,
+                } => (vec![domain, account], reason.text),
                 DomainCommand::HostName {
                     command:
                         HostNameCommand::Add {
@@ -345,7 +466,15 @@ mod tests {
         };
         for (line, names) in [
             (&["add", "a.example"][..], &["a.example"][..]),
+            (
+                &["add", "a.example", "--postmaster-account", "u@b.example"],
+                &["a.example", "u@b.example"],
+            ),
             (&["remove", "a.example"], &["a.example"]),
+            (
+                &["set-postmaster", "a.example", "u@b.example"],
+                &["a.example", "u@b.example"],
+            ),
             (
                 &["host-name", "add", "a.example", "imap.a.example"],
                 &["a.example", "imap.a.example"],
@@ -359,6 +488,68 @@ mod tests {
             assert_eq!(changed(line), (names.clone(), None));
             let line = [line, &["--reason", "a test"]].concat();
             assert_eq!(changed(&line), (names, Some("a test".to_owned())));
+        }
+    }
+
+    #[test]
+    fn an_account_is_changed_with_a_reason() {
+        let changed = |line: &[&str]| -> (Vec<String>, Option<String>) {
+            let Ok(Command::Admin(AdminOptions {
+                command: AdminCommand::Account { command },
+                ..
+            })) = parse(&[&["admin", "account"], line].concat())
+            else {
+                panic!("{line:?} is not about an account");
+            };
+            let (account, more) = match command {
+                AccountCommand::Create(account)
+                | AccountCommand::Suspend(account)
+                | AccountCommand::Resume(account)
+                | AccountCommand::Delete(account)
+                | AccountCommand::Undelete(account) => (account, None),
+                AccountCommand::Rename {
+                    account,
+                    new_address: address,
+                }
+                | AccountCommand::GrantSendAs {
+                    account,
+                    send_as: address,
+                }
+                | AccountCommand::RevokeSendAs {
+                    account,
+                    send_as: address,
+                } => (account, Some(address)),
+                AccountCommand::SetQuota { account, quota } => {
+                    (account, Some(format!("{:?}", quota.0)))
+                }
+                other => panic!("{other:?} changes nothing"),
+            };
+            let given = std::iter::once(account.address).chain(more);
+            (given.collect(), account.reason.text)
+        };
+        let user = "u@a.example";
+        for (line, more) in [
+            (&["create", user][..], None),
+            (&["suspend", user], None),
+            (&["resume", user], None),
+            (&["delete", user], None),
+            (&["undelete", user], None),
+            (&["rename", user, "v@a.example"], Some("v@a.example")),
+            (&["grant-send-as", user, "v@a.example"], Some("v@a.example")),
+            (
+                &["revoke-send-as", user, "v@a.example"],
+                Some("v@a.example"),
+            ),
+            (&["set-quota", user, "42"], Some("Some(42)")),
+            (&["set-quota", user, "none"], Some("None")),
+        ] {
+            let given: Vec<String> = std::iter::once(user)
+                .chain(more)
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(changed(line), (given.clone(), None), "{line:?}");
+            let line = [line, &["--reason", "a test"]].concat();
+            assert_eq!(changed(&line), (given, Some("a test".to_owned())));
         }
     }
 
@@ -402,6 +593,17 @@ mod tests {
                 "--reason",
                 "a test",
             ],
+            &["admin", "domain", "add", "a.example", "u@b.example"],
+            &["admin", "domain", "set-postmaster", "a.example"],
+            &["admin", "account"],
+            &["admin", "account", "create"],
+            &["admin", "account", "create", ""],
+            &["admin", "account", "rename", "u@a.example"],
+            &["admin", "account", "set-quota", "u@a.example"],
+            &["admin", "account", "set-quota", "u@a.example", ""],
+            &["admin", "account", "set-quota", "u@a.example", "1G"],
+            &["admin", "account", "set-quota", "u@a.example", "-1"],
+            &["admin", "account", "list", "--reason", "a test"],
             &["admin", "domain", "host-name"],
             &["admin", "domain", "host-name", "add", "a.example"],
         ] {

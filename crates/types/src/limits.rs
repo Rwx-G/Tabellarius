@@ -263,6 +263,20 @@ pub const DOMAIN_USES_LISTED_MAX: usize = 32;
 /// checks where it writes one.
 pub const DOMAINS_PER_PAGE_MAX: usize = 32;
 
+/// The accounts in one page of their list. A page fits in
+/// [`ADMIN_REPLY_MAX_BYTES`] whatever the addresses, which the crate `admin`
+/// checks where it writes one.
+pub const ACCOUNTS_PER_PAGE_MAX: usize = 256;
+
+/// The addresses one account may send as beside its own. An initial value: a
+/// person answers for a few shared addresses, and an account that sends for
+/// more is a Sending identity.
+pub const SEND_AS_GRANTS_MAX: usize = 64;
+
+/// The largest quota of an account, in bytes: 1 PiB, more than any host this
+/// server is made for holds. Past it a value is a mistake.
+pub const ACCOUNT_QUOTA_MAX_BYTES: u64 = 1 << 50;
+
 /// How long a blocklist must go without an undocumented code before the
 /// alert about it clears: some lists answer one for a few lookups only, and
 /// each change of an alert is an op.
@@ -583,17 +597,18 @@ pub const INTENT_ID_MAX_BYTES: usize = 256;
 
 /// How long after its creation an open intent is still run, at startup or
 /// on request (AD-27, story 1.16). Past it the intent stays open, is no
-/// longer run and is reported, for an operator to settle: a follow-up
-/// applied in a target store is recorded there for
-/// [`INTENT_APPLIED_RETENTION`] only, so running it later could apply it
-/// twice. An initial value chosen by story 1.16, not measured: a flow
-/// completes within seconds unless a handler keeps failing.
+/// longer run and is reported, for an operator to settle, unless its kind
+/// declares that it does not expire: a follow-up applied in a target store
+/// is recorded there for [`INTENT_APPLIED_RETENTION`] only, so running it
+/// later could apply it twice. An initial value chosen by story 1.16, not
+/// measured: a flow completes within seconds unless a handler keeps failing.
 pub const INTENT_RUN_WINDOW: Duration = Duration::from_secs(30 * DAY_SECONDS);
 
 /// How long a target store keeps the record of an intent applied there
 /// (AD-27, story 1.16), from the later of its application and the intent's
-/// creation, both by the store's clock. Longer than [`INTENT_RUN_WINDOW`], so no intent that may
-/// still run loses the record that makes its follow-up idempotent.
+/// creation, both by the store's clock. Longer than [`INTENT_RUN_WINDOW`],
+/// so no intent that may still run loses the record that makes its follow-up
+/// idempotent, but those of a kind that does without it.
 pub const INTENT_APPLIED_RETENTION: Duration = Duration::from_secs(60 * DAY_SECONDS);
 
 const _: () = assert!(

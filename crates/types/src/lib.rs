@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actor;
+pub mod address;
 pub mod alert;
 pub mod clock;
 pub mod egress;

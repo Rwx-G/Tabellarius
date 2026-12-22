@@ -9,21 +9,22 @@
 //! ([`Registries`]), and all are checked at every start. The intent
 //! registry has one handler per intent kind, and every kind of
 //! `IntentKind::REGISTERED` must have one: an owning crate adds its
-//! handler here in the change that registers its kind. This build has no
-//! intent kind yet. The lifecycle registry covers the store's own tables
-//! and file kinds, each family's table registrations (a family table
-//! without one refuses the start), and the log streams of this binary,
-//! which join [`LOG_STREAMS`]. The PR-tier test below also opens fresh
-//! stores of every kind and fails naming any table nobody registered.
+//! handler here in the change that registers its kind. The lifecycle
+//! registry covers the store's own tables and file kinds, each family's
+//! table registrations (a family table without one refuses the start), and
+//! the log streams of this binary, which join [`LOG_STREAMS`]. The PR-tier
+//! test below also opens fresh stores of every kind and fails naming any
+//! table nobody registered.
 
 use tabellarius_acme::AcmeFamily;
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{SettingsFamily, SettingsRegistryError};
-use tabellarius_directory::DirectoryFamily;
+use tabellarius_directory::{CreateAccountStore, DirectoryFamily};
 use tabellarius_store::{
     IntentRegistry, IntentRegistryBuilder, IntentRegistryError, KeyringFamily, LifecycleError,
-    LifecycleRegistry, LogStream, Registry, RegistryBuilder, RegistryError, SequenceFamily,
+    LifecycleRegistry, LogStream, MailboxFamily, Registry, RegistryBuilder, RegistryError,
+    SequenceFamily,
 };
 
 use crate::settings::Sections;
@@ -86,6 +87,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<AlertFamily>()
         .family::<DirectoryFamily>()
         .family::<AcmeFamily>()
+        .family::<MailboxFamily>()
 }
 
 /// Every op family of this build.
@@ -93,10 +95,9 @@ pub(crate) fn assemble() -> Result<Registry, RegistryError> {
     families(Registry::builder()).build()
 }
 
-/// Adds the handler of every intent kind of this build to `builder`: none
-/// yet.
-fn handlers(builder: IntentRegistryBuilder) -> IntentRegistryBuilder {
-    builder
+/// Adds the handler of every intent kind of this build to `builder`.
+pub(crate) fn handlers(builder: IntentRegistryBuilder) -> IntentRegistryBuilder {
+    builder.handler(CreateAccountStore)
 }
 
 /// The handler of every intent kind of this build, refused when a kind has
