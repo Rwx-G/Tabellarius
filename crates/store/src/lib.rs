@@ -734,6 +734,10 @@ mod seams;
 pub const TEST_ONLY_FEATURES_ENABLED: bool =
     cfg!(any(feature = "test-families", feature = "fuzzing"))
         || tabellarius_vfs::TEST_ONLY_FEATURES_ENABLED;
+
+/// The file of a data directory that holds the keys of its server, wrapped
+/// under the Master key: where it is, only that Master key opens the rest.
+pub const SERVER_KEYS_FILE: &str = tree::SERVER_KEYS;
 mod sequence;
 mod server_keys;
 mod tree;

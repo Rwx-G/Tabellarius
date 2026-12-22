@@ -5,6 +5,8 @@
 //! `tabellarius serve` runs the server: one process under one cancellation
 //! tree, holding the data directory, with the admin API on a local Unix
 //! socket. `tabellarius admin` calls that socket and never opens a store.
+//! `tabellarius preflight` and `tabellarius keys init` prepare the host, and
+//! open none either.
 //!
 //! # Exit status
 //!
@@ -14,8 +16,10 @@
 //! parse exits with the parser's; `tabellarius admin audit verify` has a
 //! status for an altered log (`exit_status::AUDIT_LOG_ALTERED`) and
 //! `tabellarius admin domain verify` one for a domain whose checks did not
-//! all pass (`exit_status::DOMAIN_NOT_VERIFIED`); every other failure exits
-//! with `exit_status::FAILURE`, as does a build that carries a test-only
+//! all pass (`exit_status::DOMAIN_NOT_VERIFIED`), as has `tabellarius
+//! preflight` for a host that is not fit for mail
+//! (`exit_status::PREFLIGHT_NOT_PASSED`); every other failure exits with
+//! `exit_status::FAILURE`, as does a build that carries a test-only
 //! feature (the fault injection and the pause seams of the store, the client
 //! of `tls` that accepts any certificate), which never runs.
 
@@ -28,16 +32,20 @@ mod admin_socket;
 mod command_line;
 mod dns_status;
 mod exit_status;
+mod keys;
 mod listeners;
 mod logging;
 mod maintenance;
 mod metrics;
+mod preflight;
 mod pseudonyms;
 mod registry;
 mod settings;
 mod supervisor;
 mod watchdog;
 
+#[cfg(test)]
+mod dist_tests;
 #[cfg(test)]
 mod issuance_tests;
 #[cfg(test)]
@@ -57,7 +65,7 @@ use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AuditCommand,
     CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand, DomainCommand,
-    HostNameCommand,
+    HostNameCommand, KeysCommand,
 };
 use crate::registry::{InvalidRegistry, Registries};
 
@@ -112,14 +120,44 @@ fn run(
             registries,
             |api, _, _, _| api,
         ),
-        Command::Admin(options) => match administer(&options) {
-            Ok(()) => exit_status::SUCCESS,
-            Err(Failed { status, problem }) => {
-                complain(problem);
-                status
-            }
-        },
+        Command::Admin(options) => status_of(administer(&options)),
+        Command::Preflight(options) => {
+            status_of(preflight::check_host(&options, Path::new(RESOLV_CONF)))
+        }
+        Command::Keys {
+            command: KeysCommand::Init(options),
+        } => status_of(create_master_key(&options.config)),
     }
+}
+
+/// The status of a command that ended with `result`, once its failure is
+/// told.
+fn status_of(result: Result<(), Failed>) -> u8 {
+    match result {
+        Ok(()) => exit_status::SUCCESS,
+        Err(Failed { status, problem }) => {
+            complain(problem);
+            status
+        }
+    }
+}
+
+/// Runs `tabellarius keys init`.
+fn create_master_key(config: &Path) -> Result<(), Failed> {
+    let created = keys::init(config, &keys::Places::of_the_host()).map_err(|error| Failed {
+        status: exit_status::FAILURE,
+        problem: format!("no Master key was created: {error}"),
+    })?;
+    tell_created(&mut std::io::stdout(), &created)
+}
+
+/// Writes what the Operator has to know of `created` to `output`, or else
+/// leaves it to the complaint: the key is there all the same.
+fn tell_created(output: &mut impl Write, created: &keys::Created) -> Result<(), Failed> {
+    write_answer(output, created).map_err(|Failed { status, problem }| Failed {
+        status,
+        problem: format!("{problem}, and the Master key exists all the same.\n\n{created}"),
+    })
 }
 
 /// Why a command failed: what to say and the status to exit with.
@@ -382,7 +420,10 @@ fn administer_aliases(server: &AdminClient, command: &AliasCommand) -> Result<()
 /// Writes `answer` for the person or the script that asked: a failure to do
 /// so is one of the command.
 fn print(answer: impl std::fmt::Display) -> Result<(), Failed> {
-    let mut output = std::io::stdout();
+    write_answer(&mut std::io::stdout(), answer)
+}
+
+fn write_answer(output: &mut impl Write, answer: impl std::fmt::Display) -> Result<(), Failed> {
     write!(output, "{answer}")
         .and_then(|()| output.flush())
         .map_err(|error| Failed {

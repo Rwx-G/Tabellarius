@@ -1788,12 +1788,14 @@ dependencies = [
  "tabellarius-store",
  "tabellarius-tls",
  "tabellarius-types",
+ "tabellarius-vfs",
  "thiserror",
  "tokio",
  "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -1918,6 +1920,7 @@ version = "0.1.0"
 dependencies = [
  "tabellarius-dns",
  "tabellarius-types",
+ "thiserror",
  "tokio",
 ]
 

@@ -34,16 +34,20 @@ tabellarius-http.workspace = true
 tabellarius-store.workspace = true
 tabellarius-tls.workspace = true
 tabellarius-types.workspace = true
+# Reads the state of the kernel's clock.
+tabellarius-vfs.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# `io-util` and `process`: `systemd-creds`, which `keys init` runs.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
 # The test op families, opened with this build's families by the
 # fresh-store lifecycle check.
 tabellarius-store = { workspace = true, features = ["test-families"] }
-tokio = { workspace = true, features = ["io-util", "test-util"] }
+tokio = { workspace = true, features = ["test-util"] }

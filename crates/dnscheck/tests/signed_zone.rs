@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tabellarius_dns::{Dns, Settings, TrustAnchor, Validation};
+use tabellarius_dnscheck::preflight::{self, Host, Verdict};
 use tabellarius_dnscheck::{Dnssec, Outcome, Subject, Verifier};
 use tabellarius_types::SystemClock;
 use tabellarius_types::alert::RecordingAlerts;
@@ -31,18 +32,47 @@ fn name(text: &str) -> DomainName {
     DomainName::parse(text).expect("a name")
 }
 
-#[tokio::test]
-#[ignore = "asks the nameserver of the harness: sh tests/e2e/run.sh dns"]
-async fn each_domain_of_the_signed_zones_is_verified_for_what_it_holds() {
-    let dns = Dns::new(Settings {
+/// The resolver of the server, but for the zones and the keys of the harness.
+fn harness_dns() -> Arc<Dns> {
+    Arc::new(Dns::new(Settings {
         resolv_conf: path_in(RESOLV_CONF),
         trust_anchor: TrustAnchor::read(&path_in(ANCHOR)).expect("the anchor"),
         alerts: Arc::new(RecordingAlerts::default()),
         clock: Arc::new(SystemClock),
         cache_usage: Box::new(|_| {}),
-    });
+    }))
+}
+
+/// `tabellarius preflight` trusts the root zone alone, which the harness
+/// cannot sign; `sh tests/e2e/run.sh host` runs the rest of it.
+#[tokio::test]
+#[ignore = "asks the nameserver of the harness: sh tests/e2e/run.sh dns"]
+async fn the_preflight_passes_the_signed_zone() {
+    let host = Host {
+        mail_host: name("mail.example.com"),
+        addresses: Vec::new(),
+        blocklists: Vec::new(),
+        clock_is_synchronized: Ok(true),
+    };
+    let report = preflight::run(harness_dns(), host).await;
+    println!("{report:#?}");
+    let dnssec = report
+        .checks
+        .iter()
+        .find(|check| check.subject == preflight::Subject::Dnssec)
+        .expect("checked");
+    assert!(
+        matches!(dnssec.verdict, Verdict::Passed { .. }),
+        "{dnssec:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "asks the nameserver of the harness: sh tests/e2e/run.sh dns"]
+async fn each_domain_of_the_signed_zones_is_verified_for_what_it_holds() {
+    let dns = harness_dns();
     assert_eq!(dns.check().await, Validation::Available);
-    let verifier = Verifier::of(Arc::new(dns));
+    let verifier = Verifier::of(dns);
 
     let mut hosts = HostSet::new(name(MAIL_HOST)).expect("short enough");
     for (domain, clients) in [

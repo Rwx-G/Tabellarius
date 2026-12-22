@@ -12,8 +12,10 @@ publish = false
 [dependencies]
 tabellarius-dns.workspace = true
 tabellarius-types.workspace = true
-# `rt`: the lookups of a verification run at once.
-tokio = { workspace = true, features = ["rt"] }
+thiserror.workspace = true
+# `rt`: the lookups of a verification run at once. The others: the probes of
+# port 25.
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }

@@ -1,0 +1,7 @@
+; Each of the large providers whose port 25 the Preflight contacts, whose
+; mail exchanger is here the peer MTA of the harness.
+$TTL 300
+@    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@    NS   ns.test.
+@    MX   10 mx
+mx   A    10.253.53.125

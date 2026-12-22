@@ -1,0 +1,166 @@
+# Install the server on the interim host
+
+Author: Romain G.
+
+How to put Tabellarius on a host by hand, before the setup page and the package exist. The host receives the mail of the test domain, and it is the one the real domains move to later: see [What carries over](#what-carries-over).
+
+The end-to-end harness runs every command block below, as it stands and in this order (`sh tests/e2e/run.sh host`). A change here is a change of that test.
+
+## What the host needs
+
+- A Linux x86_64 host with **systemd 251 or later** and glibc 2.36 or later, such as Debian 12, Debian 13 or Ubuntu 24.04. The unit names its credential without a path, which older versions of systemd do not look for. Ubuntu 22.04 is too old.
+- An `/etc/machine-id` that is final, and `/var/lib` on a disk: see [step 4](#4-create-the-master-key).
+- A public address, IPv4 at least, with outgoing port 25 open and the reverse DNS set to the mail host. Many hosting providers block that port until they are asked.
+- Ports 80 and 443 reachable from outside, for the certificates.
+- A time service that keeps the clock, such as `systemd-timesyncd` or `chrony`.
+- For a host with a TPM2, the libraries by which systemd reaches it. Debian and Ubuntu do not install them with systemd: they are the packages whose names start with `libtss2-esys`, `libtss2-mu`, `libtss2-rc` and `libtss2-tcti-device`.
+- A name for the mail host, with an `A` record, and an `AAAA` record when the host has a public IPv6 address.
+
+## 1. Build the files
+
+On a machine with Docker, in a clone of the repository at the version to install:
+
+```sh build
+docker build --build-arg CI_IMAGE="$(sh scripts/ci-image.sh)" \
+  --file tests/e2e/sut/Dockerfile --target host-files \
+  --output type=local,dest=target/host-files .
+```
+
+`target/host-files` then holds the binary and the files of `dist/`. Copy that directory to the host. Every command from here on is run by root on the host, in that directory.
+
+## 2. Install them
+
+The binary, on a host that has none:
+
+```sh binary
+test ! -e /usr/bin/tabellarius &&
+install -D -m 755 tabellarius /usr/bin/tabellarius
+```
+
+Later versions of it take the place of this one by [another way](#replace-the-binary), which keeps the old one. The files that systemd reads:
+
+```sh units
+install -D -m 644 tabellarius.service /usr/lib/systemd/system/tabellarius.service &&
+install -D -m 644 tabellarius.sysusers /usr/lib/sysusers.d/tabellarius.conf &&
+install -D -m 644 tabellarius.tmpfiles /usr/lib/tmpfiles.d/tabellarius.conf &&
+install -D -m 644 journald@tabellarius.conf /etc/systemd/journald@tabellarius.conf &&
+systemd-sysusers tabellarius.conf &&
+systemd-tmpfiles --create tabellarius.conf &&
+systemctl daemon-reload
+```
+
+This creates the user `tabellarius` and its data directory, `/var/lib/tabellarius`. Nothing is started. To keep the data on a disk of its own, mount it there first: the unit waits for it.
+
+## 3. Write the bootstrap file
+
+```sh bootstrap
+install -D -m 644 tabellarius.toml /etc/tabellarius/tabellarius.toml
+```
+
+Then edit it: `host_name` is the name of the mail host. Leave `data_directory` as it is, since the unit lets the service write there alone. Remove the listeners of a family the host does not have, and add none for mail yet: this version serves no mail protocol, and refuses such a listener alone.
+
+## 4. Create the Master key
+
+Settle two things first, since the key does not survive a change of them:
+
+- **The machine id**, `/etc/machine-id`. systemd holds the secret that opens the key to it, and deletes that secret when the id has changed, even while it only reads it. A host made from an image or a clone gets its own id before this step, never after.
+- **The TPM2**, when there is one. It has to be the one the host keeps.
+
+```sh key
+tabellarius keys init
+```
+
+Everything the server stores is encrypted under this key. It exists only as an encrypted systemd credential, `/etc/credstore.encrypted/tabellarius-master-key`, which systemd opens for the service. The command says what the credential opens with, and it matters:
+
+- **The TPM2 of the host and a secret on its disk**, when there is a TPM2. A copy of the disk alone does not reveal mail.
+- **A secret on the disk alone**, `/var/lib/systemd/credential.secret`, otherwise. Encryption at rest then protects backups and deleted accounts, but not a full copy of the disk.
+
+**There is no Recovery bundle yet.** If the host is lost, or its TPM2, or that secret, the data directory cannot be read again, on this host or another. Until a later version makes one, keep nothing on this server that exists nowhere else. Do not change the machine id, do not clear the TPM2, and do not move the disk to another machine.
+
+The key does not depend on the state of Secure Boot, which updates of the firmware change. That does not make every update safe: a TPM2 that is a part of the firmware can be emptied by one, and that of a virtual machine by a rebuild or a move to another host. On a virtual machine whose provider may do either, remove the virtual TPM2 before this step.
+
+When the command says that the host has a TPM2 that cannot be used, it says why, and uses the disk alone. That can be repaired as long as the service was never started, since nothing is encrypted under the key yet: install what is missing, delete the credential and run the command again.
+
+When it says that a register of the TPM2 is not zero, restart the host and run it again. A program that extends that register on a running host does not lose the key, but the service cannot start again until the host is restarted.
+
+The command never replaces a key. It refuses when a credential of that name exists, or when the data directory already holds the keys of a server. With another `master_key_credential` in the bootstrap file, it prints what the unit then needs.
+
+## 5. Check the host
+
+```sh check
+tabellarius preflight
+```
+
+Each line says `pass`, `warning`, `fail` or `not run`, with the cause, and what to do. The command changes nothing, and can be run again at any time, also while the server runs. When it is not satisfied, it ends with a status other than 0: follow what stands beside `fix`, and run it again.
+
+It looks at what the host needs to **send** mail: outgoing port 25, the reverse DNS of its addresses, its clock, DNSSEC validation, and the blocklists you name. It does not see the host from outside: whether ports 80 and 443 are reached, or whether the `A` and `AAAA` records of the mail host are complete, is yours to check.
+
+- **Behind address translation**, the host does not see its public address: name it, once per address, with `--address 192.0.2.25`. A public address that the host does see is checked as well.
+- **Blocklists** are asked only when they are named, with `--blocklist bl.example.org`, once per list. Name those whose terms cover this use. A list that documents several codes needs every one of them, as in `--blocklist bl.example.org=127.0.0.2,127.0.0.3`: with a code missing it is reported as unavailable. So are most lists when the questions come through a public resolver, which they refuse, and a list about the addresses of a family it does not hold.
+- **DNSSEC** needs nameservers that hand over signatures. A resolver on the host, such as Unbound, does.
+
+## 6. Start the service
+
+Only a host that passes the checks starts the service. With `--address` or `--blocklist` above, give them here too.
+
+```sh start
+tabellarius preflight && systemctl enable --now tabellarius.service
+```
+
+The command returns once the server is ready, with its store open and its ports bound.
+
+```sh status
+systemctl status --no-pager tabellarius.service
+tabellarius admin status
+journalctl --namespace=tabellarius --no-pager --lines=20
+```
+
+The logs are in a journal of their own. They hold pseudonyms in place of addresses. A line is kept for 30 days: files that are older are deleted when the journal starts a new one, which what is written to it brings about. So the last lines of a service that is stopped stay until it writes again.
+
+When the service cannot start or ends by itself, systemd starts it again after a few seconds, without end, so that it comes back once what it lacks is there. A service that keeps doing so is `activating (auto-restart)` in its status, and this number grows:
+
+```sh restarts
+systemctl show --property NRestarts tabellarius.service
+```
+
+The journal says why it ends.
+
+## Replace the binary
+
+Build the files of the new version as above, and copy them to the host in a directory of their own. When files of `dist/` changed, first run the second block of [step 2](#2-install-them) there. Then, in the same directory:
+
+```sh replace
+RUNNING="/proc/$(systemctl show --property MainPID --value tabellarius.service)/exe" &&
+test -e "$RUNNING" &&
+{ cmp --silent "$RUNNING" tabellarius ||
+  { install -m 755 "$RUNNING" /usr/bin/tabellarius.saved &&
+    mv /usr/bin/tabellarius.saved /usr/bin/tabellarius.previous; }; } &&
+install -m 755 tabellarius /usr/bin/tabellarius.new &&
+mv /usr/bin/tabellarius.new /usr/bin/tabellarius &&
+systemctl try-restart tabellarius.service &&
+tabellarius admin status
+```
+
+It keeps the version that runs as `tabellarius.previous`, the one known to work, whatever is installed. It can be run again: the new version is never kept in the place of the old one. It stops before it changes anything when the service does not run: roll back first.
+
+Never run `tabellarius keys init` again: the new binary opens the same credential and the same data directory.
+
+### Roll back
+
+If the new version does not work:
+
+```sh rollback
+install -m 755 /usr/bin/tabellarius.previous /usr/bin/tabellarius.new &&
+mv /usr/bin/tabellarius.new /usr/bin/tabellarius &&
+systemctl is-enabled --quiet tabellarius.service && systemctl restart tabellarius.service &&
+tabellarius admin status
+```
+
+When files of `dist/` had changed, first run the second block of [step 2](#2-install-them) in the directory of the old version. A version that finds in the store something only a newer one understands ends with status 65, and systemd does not start it again: then only the newer version can open the data.
+
+## What carries over
+
+This host becomes the Cutover host, the one the real domains move to. Its data directory, its credential and its bootstrap file are kept as they are: the setup page and the package adopt them, and never create others beside them, change the key or ask for a reinstall. The Recovery bundle will be made from the key this host already has. Until then:
+
+- keep `/var/lib/tabellarius`, `/etc/credstore.encrypted/tabellarius-master-key`, `/var/lib/systemd/credential.secret`, `/etc/machine-id` and `/etc/tabellarius/tabellarius.toml`;
+- do not reinstall the host.

@@ -24,7 +24,7 @@ impl Egress {
         owner: "dns",
         destination: "the DNS resolvers the host is configured with in resolv.conf",
         when: "at the start and at intervals, to check that DNSSEC validation works, and for each name the server looks up",
-        discloses: "the names looked up, those of the server among them, and in the lookups of a blocklist the address of the peer it is asked about",
+        discloses: "the names looked up, those of the server among them, and in the lookups of a blocklist the address it is asked about: that of a peer, or that of the server in `tabellarius preflight`",
     };
 
     /// The nameservers `dns` asks one by one whether a DNS record is
@@ -46,9 +46,22 @@ impl Egress {
         discloses: "the contact address, and the names of the server, which the certification authority also publishes in the public logs of certificates",
     };
 
+    /// The mail servers `tabellarius preflight` connects to on port 25.
+    pub const PREFLIGHT_PORT_25: Egress = Egress {
+        name: "preflight-port-25",
+        owner: "dnscheck",
+        destination: "the mail exchangers of the large providers shipped in the list of `dnscheck`",
+        when: "each time `tabellarius preflight` runs, never by the server itself",
+        discloses: "nothing more: the connection ends after their greeting, with QUIT alone",
+    };
+
     /// Every class of destination.
-    pub const REGISTERED: &'static [Egress] =
-        &[Egress::DNS, Egress::DNS_AUTHORITATIVE, Egress::ACME_CA];
+    pub const REGISTERED: &'static [Egress] = &[
+        Egress::DNS,
+        Egress::DNS_AUTHORITATIVE,
+        Egress::ACME_CA,
+        Egress::PREFLIGHT_PORT_25,
+    ];
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ aliased.
 
 | File | Function | Assumes | Why it holds |
 |------|----------|---------|--------------|
+| `src/clock.rs` | `system_clock_is_synchronized` | The C library's `adjtimex` takes a `struct timex` it may write whole, and changes the clock only for a non-zero `modes`. | The struct is a live local with the kernel's layout for 64-bit systems, whose size is asserted at compile time; it is all zeros, `modes` included. |
 | `src/shm.rs` | `impl Send for Regions` | The wal-index blocks may move to another thread with their owner. | They are heap blocks owned by `Regions` alone; SQLite reaches them only under its own wal-index locks, and they are freed only when no connection is attached. |
 | `src/shm.rs` | `map` | `alloc_zeroed` gets a layout of non-zero size. | The first region size is checked non-zero before the layout is built, and every later region must have that same size. |
 | `src/shm.rs` | `release` | Each block is freed once, with the layout it was allocated with. | Blocks are drained from the vector as they are freed, and the layout is the one recorded on the first `map`. |

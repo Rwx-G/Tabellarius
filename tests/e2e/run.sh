@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns|acme
+#   sh tests/e2e/run.sh smoke|dns|acme|host
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -21,19 +21,25 @@
 #           with its port 80 alone; the domain serves its MTA-STS policy.
 #           A certificate that lasts two minutes is renewed, and a name is
 #           verified through a DNS record two nameservers get one by one.
+#   host    docs/operations/interim-host.md, followed with the commands it
+#           gives on a host that runs systemd: the Master key, the checks of
+#           the host, which first do not pass, the service under its unit, a
+#           new version and the way back.
 #   online  the server, with a route out and the nameserver of that IP
 #           address, authenticates the root zone, the only one it asks
-#           about, from its built-in root keys. Starts no other service.
+#           about, from its built-in root keys, and `tabellarius preflight`
+#           passes that check too: it asks about the providers it probes, and
+#           connects to them where port 25 is open. Starts no other service.
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|host|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns | acme) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme | host) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -107,5 +113,11 @@ case $COMMAND in
     done
     compose run --rm web sh /sut/published.sh
     compose run --rm web sh /sut/renewal.sh
+    ;;
+  host)
+    BUILD=$(sh "$HERE/host/step.sh" "$ROOT/docs/operations/interim-host.md" build)
+    (cd "$ROOT" && sh -euc "$BUILD")
+    compose up --detach --wait --wait-timeout 120 host
+    compose exec -T host bash /host/check.sh
     ;;
 esac

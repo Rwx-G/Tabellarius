@@ -115,7 +115,7 @@ impl Dnssec {
 }
 
 /// The records `answer` found, of whatever type was asked for.
-fn records(answer: &Answer) -> &[RData] {
+pub(crate) fn records(answer: &Answer) -> &[RData] {
     match answer {
         Answer::Secure(Found::Records(records)) | Answer::Insecure(Found::Records(records)) => {
             records
@@ -125,7 +125,7 @@ fn records(answer: &Answer) -> &[RData] {
 }
 
 /// The addresses `answer` found.
-fn addresses(answer: &Answer) -> impl Iterator<Item = IpAddr> {
+pub(crate) fn addresses(answer: &Answer) -> impl Iterator<Item = IpAddr> {
     records(answer).iter().filter_map(|record| match record {
         RData::A(rdata::A(address)) => Some(IpAddr::V4(*address)),
         RData::AAAA(rdata::AAAA(address)) => Some(IpAddr::V6(*address)),
@@ -177,7 +177,7 @@ fn not_known(reasons: &[String], found: &BTreeSet<IpAddr>) -> Outcome {
 
 /// The kind of `address`, when no host on another network reaches it. The
 /// documentation ranges are none of these: the tests stand on them.
-fn unreachable(address: IpAddr) -> Option<&'static str> {
+pub(crate) fn unreachable(address: IpAddr) -> Option<&'static str> {
     const SHARED: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
     const SHARED_MASK: u32 = u32::MAX << 22;
     match address {
@@ -199,13 +199,13 @@ fn unreachable(address: IpAddr) -> Option<&'static str> {
 }
 
 /// Every one of `items` in one line.
-fn listed<T: Display>(items: impl IntoIterator<Item = T>) -> String {
+pub(crate) fn listed<T: Display>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();
     items.join(", ")
 }
 
 /// `items` in one line, cut when they are many.
-fn shown<T: Display>(items: impl IntoIterator<Item = T>) -> String {
+pub(crate) fn shown<T: Display>(items: impl IntoIterator<Item = T>) -> String {
     let mut items = items.into_iter();
     let mut text = listed(items.by_ref().take(SHOWN_MAX));
     let more = items.count();

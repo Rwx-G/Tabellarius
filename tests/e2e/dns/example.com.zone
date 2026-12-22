@@ -1,0 +1,7 @@
+; The zone of the host of `run.sh host`, as docs/operations/interim-host.md
+; asks for it.
+$ORIGIN example.com.
+$TTL 300
+@    SOA  ns.test. hostmaster.example.com. 1 3600 600 86400 300
+@    NS   ns.test.
+mail A    192.0.2.25

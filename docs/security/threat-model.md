@@ -55,7 +55,7 @@ The Recovery bundle and Master key rotation (epic 7) bound the damage of a lost 
 ## What is not protected
 
 - **Rollback inside the detection window.** A copy fewer than `FRESHNESS_RECORD_POSITIONS` positions behind is not detected. A record lost to a crash, or to a failed recorder write, widens that window.
-- **Rollback of the whole data directory.** Every database put back together from one older set opens normally, because nothing outside the directory remembers its progress. Detecting this needs a monotonic counter outside the directory (a TPM NV counter or a remote counter). No story plans one: this residual is accepted (owner decision, 2026-12-21). Story 15.21 binds the Master key to the TPM, which protects confidentiality, not freshness.
+- **Rollback of the whole data directory.** Every database put back together from one older set opens normally, because nothing outside the directory remembers its progress. Detecting this needs a monotonic counter outside the directory (a TPM NV counter or a remote counter). No story plans one: this residual is accepted (owner decision, 2026-12-21). Binding the Master key to a TPM2 ([Master key of a host](#master-key-of-a-host)) protects confidentiality, not freshness.
 - **Changes that log no op.** Seal reservations, retirement marks, journal rows and the freshness records themselves do not move the op log head, so rolling back only those is not seen.
 - **Page splice inside one file.** An older data page put back under a current `sqlite_sequence` page is not caught; that would need a per-page version.
 - **Metadata visible on disk.** The following stay visible:
@@ -64,7 +64,29 @@ The Recovery bundle and Master key rotation (epic 7) bound the damage of a lost 
   - the number of accounts and blobs, and each blob's exact plaintext length.
 
   Within one account, equal blob ids mean equal plaintexts, because ids are keyed and deterministic so that a blob is stored once. Ids of different accounts are unrelated. The `vfs` and `crypto` crate docs list these precisely, including the WAL checksum mask property.
-- **Keys in memory.** A process memory dump, swap without encryption, or a core dump can expose key material. Hardening against that (no core dumps, locked memory, a sandboxed service unit) comes with the systemd unit and packaging stories.
+- **Keys in memory.** A process memory dump, swap without encryption, or a core dump can expose key material. The systemd unit keeps the memory of the service out of the swap space and out of core files, and other users out of its process. `tabellarius keys init` runs without that unit: it forbids core files for itself and for `systemd-creds`, but the memory of both may be swapped while they hold the Master key. Memory is not locked, so hibernation writes it to the disk, and root can always read it.
+
+## Master key of a host
+
+`tabellarius keys init` makes the Master key and has `systemd-creds` encrypt it; systemd decrypts the credential for the service at each start. The attacker has a copy of the disk of the host, or of a part of it.
+
+- **What opens the credential.** With a TPM2, that chip and a secret on the disk (`/var/lib/systemd/credential.secret`) together: a copy of the disk alone does not reveal mail. Without one, the secret on the disk alone: encryption at rest then protects backups of the data directory and deleted accounts, but not a full copy of the disk. The command says which it is.
+- **The TPM2 does not check what the host started.** The credential is bound to the chip, not to the state of Secure Boot, which an update of the firmware changes: while no Recovery bundle exists, such an update would lose the data. Whoever can start another system on the same host, with its disk, can have the chip open the credential.
+- **The debug register of the TPM2.** The credential opens while that register is zero, as a start of the host leaves it. No firmware measures into it, but whoever can open the chip can extend it. The key is not lost by that: the service cannot start again until the host is restarted. The command refuses to bind a key while the register is not zero, since the credential would then open until the next restart and never after.
+- **Where the key passes.** In clear, only in the memory of the command and of `systemd-creds` and in the pipes between them, never in an argument, the environment or a file. The buffers of the command are wiped. What `systemd-creds` says while it holds the key is not shown.
+- **What cannot be recovered.** No Recovery bundle exists yet: without the credential, the chip or the secret it opens with, the data is lost. An update of the firmware can empty a chip that is a part of it, and a rebuild or a move that of a virtual machine.
+- **The machine id.** systemd holds the secret on the disk to `/etc/machine-id` and deletes it when the two no longer agree, whatever the credential is bound to: a changed id loses the data. Only root can change it, but tools that prepare images and clones do.
+- **A secret that is not kept.** The command refuses when `/var/lib/systemd` is on a file system that a restart empties.
+
+Not protected: root on the running host, who can have systemd decrypt the credential at any time.
+
+## Checks of a host
+
+`tabellarius preflight` runs before the server and beside it. The attacker controls the answers it gets: a nameserver, a mail server it probes, a blocklist.
+
+- **What is disclosed.** The nameservers of the host see the names asked: those of a few large mail providers, the reverse names of the addresses of the host, and those of the blocklists the Operator names, whose operators learn the address asked about. The mail servers of those providers see a connection that says nothing but `QUIT`. The egress registry (`crates/types/src/egress.rs`) lists both.
+- **Bounds.** Each probe has a deadline and a cap on what it reads, and one deadline holds for all the checks together. What a stranger wrote is shown without its control characters.
+- **What a wrong answer can do.** Make a check pass or fail. The checks advise the Operator: nothing in the server relies on them. They look at what the host needs to send mail, not at whether it is reached from outside.
 
 ## Administration socket
 
@@ -107,7 +129,7 @@ The attacker is someone who reads the journal, or a copy of it, without access t
 - **Pseudonyms.** Peers, accounts, Aliases and addresses appear as an HMAC under a key derived from the server data key for each day. The lines of one day can be linked to each other; without the server data key they cannot be linked to a person or to another day. A rotation of that key followed by a restart starts new pseudonyms within the day.
 - **A second barrier.** Each line passes through a filter, at every level, that replaces an address or the id of an account or an Alias that reached it inside another text. It recognizes forms: an address without `@`, a name on its own, a large id that no word such as `account` or `Alias` comes before, or a bare IP address would pass, so what is logged is still chosen where it is written. The text around an address can change what the filter takes for it, so a pseudonym the filter makes is not promised to be the same on two lines. What an alert quotes of a failed flow passes through the same filter before it is stored.
 - **Panics.** The place of a panic is logged, never its message: the same filter cuts a line after the word that reports one.
-- **Retention** is the journal's: the package will set it (story 2.14). Until then the host's journal settings apply.
+- **Retention** is the journal's. The unit writes to a journal of its own, whose configuration in `dist/` keeps a line for the time `limits::SERVICE_LOG_RETENTION` gives and forwards nothing to a syslog daemon. The journal deletes old files when it starts a new one, which writing to it brings about, so the last lines of a service that is stopped stay until it writes again. A server started without that unit is under the settings of the host's journal.
 
 Not protected: a day's pseudonym can be recomputed for a guessed name by whoever holds the server data key.
 

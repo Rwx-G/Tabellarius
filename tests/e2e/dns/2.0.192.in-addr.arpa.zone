@@ -1,0 +1,6 @@
+; The reverse zone of the host of `run.sh host`: 192.0.2.26 has no name.
+$ORIGIN 2.0.192.in-addr.arpa.
+$TTL 300
+@    SOA  ns.test. hostmaster.example.com. 1 3600 600 86400 300
+@    NS   ns.test.
+25   PTR  mail.example.com.

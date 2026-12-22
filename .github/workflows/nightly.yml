@@ -1,6 +1,8 @@
 # Nightly tier (architecture spine, Test tiers). Today it holds the e2e
 # harness smoke test, the DNSSEC states against the signed zones of that
-# harness, DNSSEC validation from the root keys over the Internet, Miri on the pure tests of vfs, the forced-kill loop with the
+# harness, the procedure of the interim host under systemd, DNSSEC
+# validation from the root keys over the Internet, Miri on the pure tests
+# of vfs, the forced-kill loop with the
 # recovery time of a 5 GB account (NFR-11), the longer fuzzing of every
 # fuzz target, the startup time of the server (NFR-7), the cost of reading
 # the largest messages and the line coverage of the workspace tests; the other resource gates and the conformance
@@ -55,6 +57,20 @@ jobs:
       - name: tests/e2e/run.sh dns
         run: sh tests/e2e/run.sh dns
 
+  e2e-host:
+    name: The procedure of the interim host under systemd
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh host
+        run: sh tests/e2e/run.sh host
+
   e2e-acme:
     name: Certificates from the ACME test CA
     if: github.repository == 'Rwx-G/Tabellarius'
@@ -69,8 +85,9 @@ jobs:
       - name: tests/e2e/run.sh acme
         run: sh tests/e2e/run.sh acme
 
-  # The one job that asks a nameserver of the Internet, about the root zone:
-  # it shows that the keys built into the server are those of the root.
+  # The one job that asks a nameserver of the Internet: it shows that the keys
+  # built into the server are those of the root. Its Preflight also asks about
+  # the providers it probes on port 25.
   e2e-online:
     name: DNSSEC validation from the root keys
     if: github.repository == 'Rwx-G/Tabellarius'

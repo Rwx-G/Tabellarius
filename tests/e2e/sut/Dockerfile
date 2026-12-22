@@ -1,7 +1,9 @@
 # Server under test of the e2e harness: the release binary on the CI image.
 # CI_IMAGE is the tag scripts/ci-image.sh prints; run.sh passes it. The
 # target `signed-zone` holds the tests of the crates `dns` and `dnscheck`
-# against the zones of the harness instead.
+# against the zones of the harness instead. The target `host-files` is what
+# docs/operations/interim-host.md copies to a host, and `host` such a host:
+# systemd, without those files, which `run.sh host` gives it.
 ARG CI_IMAGE
 
 # The cache of builds is the same for every copy of the repository on a
@@ -28,6 +30,25 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         "/usr/local/bin/signed-zone-$package" \
       || exit 1; \
     done
+
+FROM scratch AS host-files
+COPY --from=build /usr/local/bin/tabellarius /work/dist/ /
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS host
+# The sysctls a container could set are those of the machine under it.
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends iproute2 nftables strace systemd; \
+    rm -rf /var/lib/apt/lists/*; \
+    systemctl mask systemd-sysctl.service systemd-binfmt.service
+COPY --from=build-signed-zone /usr/local/bin/signed-zone-dnscheck /usr/local/bin/
+COPY --chmod=755 tests/e2e/host/tabellarius /usr/local/bin/tabellarius
+ENV container=docker
+STOPSIGNAL SIGRTMIN+3
+# Two things the kernel gives systemd on a host, and Docker does not: cgroups
+# it can write, and mounts that propagate, by which a service gets its
+# credentials.
+CMD ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && mount --make-rshared / && exec /lib/systemd/systemd"]
 
 FROM ${CI_IMAGE} AS signed-zone
 COPY --from=build-signed-zone /usr/local/bin/signed-zone-dns \
