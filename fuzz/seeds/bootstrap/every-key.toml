@@ -1,0 +1,12 @@
+data_directory = "/var/lib/tabellarius"
+host_name = "mail.example.com"
+log_level = "debug"
+master_key_credential = "tabellarius-master-key"
+
+[[listeners]]
+protocol = "smtp"
+address = "[::]:25"
+
+[[listeners]]
+protocol = "imaps"
+address = "192.0.2.10:993"

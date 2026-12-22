@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tabellarius_crypto::{CREDENTIAL_NAME, MasterKeys};
+use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::{Clock, SystemClock};
 
@@ -71,7 +71,7 @@ pub(crate) fn master_keys(scratch: &Path, generations: &[u32]) -> MasterKeys {
         .map(|&generation| format!("{generation} {}\n", kek_hex(generation)))
         .collect();
     fs::write(directory.join(CREDENTIAL_NAME), credential).expect("credential written");
-    MasterKeys::load(Some(&directory)).expect("test KEKs load")
+    MasterKeys::load(Some(&directory), &CredentialName::default()).expect("test KEKs load")
 }
 
 pub(crate) fn runtime() -> tokio::runtime::Runtime {

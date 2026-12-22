@@ -12,17 +12,69 @@ use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::{constant_time, rand};
 use zeroize::Zeroizing;
 
-use crate::error::{CredentialError, CryptoError, MalformedLine};
+use crate::error::{CredentialError, CryptoError, InvalidCredentialName, MalformedLine};
 use crate::handle::{MacKey, NONCE_LEN};
 use crate::kdf::{KEY_LEN, hkdf_sha256};
 use crate::working::Dek;
 use crate::wrapped::{KeyGeneration, KeyKind, SEALED_LEN, WrappedKey};
 
-/// The name of the systemd credential that holds the KEK generations.
+/// The name of the systemd credential that holds the KEK generations,
+/// unless the bootstrap file gives another ([`CredentialName`]).
 pub const CREDENTIAL_NAME: &str = "tabellarius-master-key";
 
 const CREDENTIALS_DIRECTORY_VARIABLE: &str = "CREDENTIALS_DIRECTORY";
 const KEY_HEX_DIGITS: usize = 2 * KEY_LEN;
+
+/// The longest credential name accepted, the longest file name Linux
+/// allows.
+pub const MAX_CREDENTIAL_NAME_LEN: usize = 255;
+
+/// The name of a systemd credential: the file name it has in
+/// `$CREDENTIALS_DIRECTORY`, always a single path component. The default is
+/// [`CREDENTIAL_NAME`].
+///
+/// ```
+/// use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName};
+///
+/// assert_eq!(CredentialName::default().as_str(), CREDENTIAL_NAME);
+/// assert!(CredentialName::new("../other").is_err());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialName(String);
+
+impl CredentialName {
+    /// `name`, refused when it is not a name systemd gives a credential.
+    pub fn new(name: impl Into<String>) -> Result<Self, InvalidCredentialName> {
+        let name = name.into();
+        let allowed = |byte: u8| matches!(byte, b' '..=b'~') && byte != b'/' && byte != b':';
+        if name.is_empty()
+            || name.len() > MAX_CREDENTIAL_NAME_LEN
+            || name == "."
+            || name == ".."
+            || !name.bytes().all(allowed)
+        {
+            return Err(InvalidCredentialName);
+        }
+        Ok(Self(name))
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for CredentialName {
+    fn default() -> Self {
+        Self(CREDENTIAL_NAME.to_owned())
+    }
+}
+
+impl fmt::Display for CredentialName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
 
 /// The largest credential accepted, far above any real one (a line is at
 /// most 76 bytes).
@@ -92,35 +144,47 @@ pub struct MasterKeys {
 }
 
 impl MasterKeys {
-    /// Loads the credential from `$CREDENTIALS_DIRECTORY`, as systemd
-    /// passes it to the service.
-    pub fn load_from_environment() -> Result<Self, CredentialError> {
+    /// Loads the credential `name` from `$CREDENTIALS_DIRECTORY`, as
+    /// systemd passes it to the service.
+    pub fn load_from_environment(name: &CredentialName) -> Result<Self, CredentialError> {
         let directory = std::env::var_os(CREDENTIALS_DIRECTORY_VARIABLE);
-        Self::load(directory.as_deref().map(Path::new))
+        Self::load(directory.as_deref().map(Path::new), name)
     }
 
-    /// Loads the credential from `credentials_directory`, the value of
+    /// Loads the credential `name` from `credentials_directory`, the value of
     /// `$CREDENTIALS_DIRECTORY` (`None` when it is unset). The credential
     /// must be a regular file of at most [`MAX_CREDENTIAL_LEN`] bytes, so a
     /// FIFO or a device cannot block or exhaust the startup.
-    pub fn load(credentials_directory: Option<&Path>) -> Result<Self, CredentialError> {
-        let directory = credentials_directory.ok_or(CredentialError::DirectoryNotSet)?;
+    pub fn load(
+        credentials_directory: Option<&Path>,
+        name: &CredentialName,
+    ) -> Result<Self, CredentialError> {
+        let directory = credentials_directory
+            .ok_or_else(|| CredentialError::DirectoryNotSet { name: name.clone() })?;
         if !directory.is_absolute() {
             return Err(CredentialError::DirectoryNotAbsolute {
+                name: name.clone(),
                 directory: directory.to_path_buf(),
             });
         }
-        let path = directory.join(CREDENTIAL_NAME);
+        let path = directory.join(name.as_str());
         let unreadable = |source| CredentialError::Unreadable {
+            name: name.clone(),
             path: path.clone(),
             source,
         };
         let metadata = fs::metadata(&path).map_err(unreadable)?;
         if !metadata.is_file() {
-            return Err(CredentialError::NotAFile { path });
+            return Err(CredentialError::NotAFile {
+                name: name.clone(),
+                path,
+            });
         }
         if metadata.len() > MAX_CREDENTIAL_LEN as u64 {
-            return Err(CredentialError::TooLarge { path });
+            return Err(CredentialError::TooLarge {
+                name: name.clone(),
+                path,
+            });
         }
         // One allocation large enough for the cap plus the byte that detects
         // growth, so reading never reallocates and leaves no unzeroized copy.
@@ -132,15 +196,19 @@ impl MasterKeys {
             })
             .map_err(unreadable)?;
         if content.len() > MAX_CREDENTIAL_LEN {
-            return Err(CredentialError::TooLarge { path });
+            return Err(CredentialError::TooLarge {
+                name: name.clone(),
+                path,
+            });
         }
-        Self::parse(&content)
+        Self::parse(&content, name)
     }
 
-    pub(crate) fn parse(content: &[u8]) -> Result<Self, CredentialError> {
+    pub(crate) fn parse(content: &[u8], name: &CredentialName) -> Result<Self, CredentialError> {
         let body = content.strip_suffix(b"\n").unwrap_or(content);
         if body.is_empty() {
             return Err(CredentialError::Malformed {
+                name: name.clone(),
                 line: 1,
                 reason: MalformedLine::NoGeneration,
             });
@@ -154,6 +222,7 @@ impl MasterKeys {
         let mut current = KekGeneration(0);
         for (index, line) in lines().enumerate() {
             let malformed = |reason| CredentialError::Malformed {
+                name: name.clone(),
                 line: index + 1,
                 reason,
             };
@@ -168,7 +237,10 @@ impl MasterKeys {
             {
                 return Err(malformed(MalformedLine::RepeatedKey));
             }
-            let wrapping_key = wrapping_key(&kek).map_err(CredentialError::Provider)?;
+            let wrapping_key = wrapping_key(&kek).map_err(|source| CredentialError::Provider {
+                name: name.clone(),
+                source,
+            })?;
             wrapping_keys.insert(generation, wrapping_key);
             seen_keys.extend_from_slice(std::slice::from_ref(&*kek));
             current = generation;

@@ -1267,25 +1267,37 @@ fn no_landed_crate_keeps_allow_invalid() {
 #[test]
 fn allow_invalid_on_a_landed_crate_fails() {
     let conf = real_clippy_conf();
-    let metadata = fixture_metadata("impurity.json");
-    let landed: Vec<&DisallowedMethod> = conf
+    let waiting: Vec<&DisallowedMethod> = conf
         .disallowed_methods
         .iter()
-        .filter(|entry| {
-            entry.allow_invalid
-                && metadata
-                    .packages
-                    .iter()
-                    .any(|p| p.name.replace('_', "-") == entry.package())
+        .filter(|entry| entry.allow_invalid)
+        .collect();
+    assert!(!waiting.is_empty(), "no clippy.toml entry waits");
+    let packages: Vec<serde_json::Value> = waiting
+        .iter()
+        .map(|entry| entry.package())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|name| {
+            serde_json::json!({
+                "id": name, "name": name, "source": null,
+                "manifest_path": format!("/registry/{name}/Cargo.toml"),
+                "features": {}
+            })
         })
         .collect();
-    assert!(
-        !landed.is_empty(),
-        "impurity.json holds no package of an allow-invalid entry"
+    let metadata = Metadata::parse(
+        &serde_json::json!({
+            "workspace_root": "/ws",
+            "workspace_members": [],
+            "packages": packages,
+            "resolve": { "nodes": [] }
+        })
+        .to_string(),
     );
 
     let problems = check_allow_invalid(&conf, &metadata);
-    for entry in landed {
+    for entry in waiting {
         assert_names(
             &problems,
             &format!("clippy.toml entry `{}` keeps `allow-invalid`", entry.path),

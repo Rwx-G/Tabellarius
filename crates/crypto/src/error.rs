@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use aws_lc_rs::error::Unspecified;
 
 use crate::handle::TAG_LEN;
-use crate::master_key::{CREDENTIAL_NAME, KekGeneration, MAX_CREDENTIAL_LEN};
+use crate::master_key::{CredentialName, KekGeneration, MAX_CREDENTIAL_LEN};
 use crate::wrapped::{KeyGeneration, KeyKind, WRAPPED_KEY_LEN};
 
 /// Why the Master key credential could not be loaded. Startup stops on any
@@ -16,21 +16,32 @@ use crate::wrapped::{KeyGeneration, KeyKind, WRAPPED_KEY_LEN};
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
     /// `$CREDENTIALS_DIRECTORY` is not set, so systemd passed no credential.
-    #[error("$CREDENTIALS_DIRECTORY is not set: the credential `{CREDENTIAL_NAME}` is required and there is no fallback key", CREDENTIAL_NAME = CREDENTIAL_NAME)]
-    DirectoryNotSet,
+    #[error(
+        "$CREDENTIALS_DIRECTORY is not set: the credential `{name}` is required and there is no fallback key"
+    )]
+    DirectoryNotSet {
+        /// The credential's name.
+        name: CredentialName,
+    },
 
     /// `$CREDENTIALS_DIRECTORY` is empty or relative; systemd always sets
     /// an absolute path, and a relative one would read from the working
     /// directory.
-    #[error("$CREDENTIALS_DIRECTORY is not an absolute path ({directory}): cannot read the credential `{CREDENTIAL_NAME}`", CREDENTIAL_NAME = CREDENTIAL_NAME)]
+    #[error(
+        "$CREDENTIALS_DIRECTORY is not an absolute path ({directory}): cannot read the credential `{name}`"
+    )]
     DirectoryNotAbsolute {
+        /// The credential's name.
+        name: CredentialName,
         /// The value of the variable.
         directory: PathBuf,
     },
 
     /// The credential file is missing or cannot be read.
-    #[error("cannot read the credential `{CREDENTIAL_NAME}` at {path}", CREDENTIAL_NAME = CREDENTIAL_NAME)]
+    #[error("cannot read the credential `{name}` at {path}")]
     Unreadable {
+        /// The credential's name.
+        name: CredentialName,
         /// The path that was read.
         path: PathBuf,
         /// The underlying error.
@@ -40,22 +51,28 @@ pub enum CredentialError {
 
     /// The credential is not a regular file (a directory, a FIFO, a
     /// device), so it is not read at all.
-    #[error("the credential `{CREDENTIAL_NAME}` at {path} is not a regular file", CREDENTIAL_NAME = CREDENTIAL_NAME)]
+    #[error("the credential `{name}` at {path} is not a regular file")]
     NotAFile {
+        /// The credential's name.
+        name: CredentialName,
         /// The path that was checked.
         path: PathBuf,
     },
 
     /// The credential is larger than [`MAX_CREDENTIAL_LEN`].
-    #[error("the credential `{CREDENTIAL_NAME}` at {path} is larger than {MAX_CREDENTIAL_LEN} bytes", CREDENTIAL_NAME = CREDENTIAL_NAME, MAX_CREDENTIAL_LEN = MAX_CREDENTIAL_LEN)]
+    #[error("the credential `{name}` at {path} is larger than {MAX_CREDENTIAL_LEN} bytes", MAX_CREDENTIAL_LEN = MAX_CREDENTIAL_LEN)]
     TooLarge {
+        /// The credential's name.
+        name: CredentialName,
         /// The path that was checked.
         path: PathBuf,
     },
 
     /// A line of the credential breaks the format.
-    #[error("credential `{CREDENTIAL_NAME}`, line {line}: {reason}", CREDENTIAL_NAME = CREDENTIAL_NAME)]
+    #[error("credential `{name}`, line {line}: {reason}")]
     Malformed {
+        /// The credential's name.
+        name: CredentialName,
         /// One-based line number.
         line: usize,
         /// What is wrong with the line.
@@ -63,9 +80,25 @@ pub enum CredentialError {
     },
 
     /// The cryptographic provider refused to derive a wrapping key.
-    #[error("the cryptographic provider failed while loading the credential `{CREDENTIAL_NAME}`", CREDENTIAL_NAME = CREDENTIAL_NAME)]
-    Provider(#[source] Unspecified),
+    #[error("the cryptographic provider failed while loading the credential `{name}`")]
+    Provider {
+        /// The credential's name.
+        name: CredentialName,
+        /// The provider's error.
+        #[source]
+        source: Unspecified,
+    },
 }
+
+/// A credential name that is not one systemd could pass: it must be a
+/// single path component, so it never names a file outside the credential
+/// directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a credential name is a file name of 1 to {MAX_CREDENTIAL_NAME_LEN} printable ASCII characters, without `/` or `:`, and neither `.` nor `..`",
+    MAX_CREDENTIAL_NAME_LEN = crate::master_key::MAX_CREDENTIAL_NAME_LEN
+)]
+pub struct InvalidCredentialName;
 
 /// What is wrong with one line of the Master key credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

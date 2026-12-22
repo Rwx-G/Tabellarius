@@ -161,7 +161,7 @@
 //! use tabellarius_vfs::{EncryptedDatabase, OpenOptions};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let master_keys = MasterKeys::load_from_environment()?;
+//! let master_keys = MasterKeys::load_from_environment(&tabellarius_crypto::CredentialName::default())?;
 //! let context = b"account 42 DEK";
 //! let wrapped = master_keys.create_key(KeyKind::AccountDek, KeyGeneration::new(1)?, context)?;
 //! let mut keyring = Keyring::new(KeyKind::AccountDek)?;

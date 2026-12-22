@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arbitrary::{Arbitrary, Unstructured};
+use tabellarius::bootstrap::{Bootstrap, BootstrapProblem};
 use tabellarius_crypto::{
     BlobId, CHUNK_LEN, KeyGeneration, Keyring, open_blob, open_item, open_queue_blob, seal_blob,
     seal_item, seal_queue_blob,
@@ -302,6 +303,22 @@ fn fresh_data_directory(name: &str) -> PathBuf {
     data_directory
 }
 
+/// `unknown-key.toml` is refused for its key; the others parse, one of them
+/// with every key set.
+fn check_bootstrap_seeds() {
+    for (name, bytes) in seeds("bootstrap") {
+        let text = String::from_utf8(bytes).expect("a bootstrap seed is text");
+        match (name.as_str(), Bootstrap::parse(&text)) {
+            ("unknown-key.toml", Err(BootstrapProblem::UnknownKey { key })) => {
+                assert_eq!(key, "listeners[0].port");
+            }
+            ("every-key.toml", Ok(bootstrap)) => assert!(!bootstrap.listeners.is_empty()),
+            ("minimal.toml", Ok(bootstrap)) => assert!(bootstrap.listeners.is_empty()),
+            (name, result) => panic!("{name}: {result:?}"),
+        }
+    }
+}
+
 fn write_server_keys_seeds() {
     let server_keys = fs::read(fresh_data_directory("seed-server-keys").join("server.keys"))
         .expect("server.keys is readable");
@@ -522,5 +539,6 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     check_blob_seeds();
     check_vfs_seeds();
     check_server_keys_seeds();
+    check_bootstrap_seeds();
     check_targets_sources_and_seeds_agree();
 }

@@ -221,6 +221,34 @@ fn an_account_database_opens_on_first_use_under_its_own_dek_and_closes_when_idle
 }
 
 #[test]
+fn a_probe_reaches_an_open_account_and_does_not_keep_it_open() {
+    let fixture = Fixture::new("account-probed");
+    let store = fixture.open();
+    let id = account(3);
+    fixture.create_account(&store, id);
+    fixture.keep_note(&store, id, "opened");
+    fixture.clock.elapse(ACCOUNT_IDLE_CLOSE);
+    let probes = store.probe_writers().expect("open");
+    let probed: Vec<DatabaseName> = probes.iter().map(|probe| probe.database).collect();
+    assert_eq!(probed.last(), Some(&DatabaseName::Account(id)));
+    assert_eq!(probed, store.open_databases().expect("open"));
+    for probe in probes {
+        fixture
+            .runtime
+            .block_on(probe.answered())
+            .expect("a working writer");
+    }
+    // The step that answered may still be on its way out.
+    let closed = (0..1000).any(|_| {
+        std::thread::sleep(Duration::from_millis(1));
+        let swept = fixture.runtime.block_on(store.close_idle_accounts());
+        swept.expect("swept").closed == [id]
+    });
+    assert!(closed, "a probe counted as a use");
+    fixture.close(store);
+}
+
+#[test]
 fn an_account_database_in_use_is_not_closed() {
     let fixture = Fixture::new("account-in-use");
     let store = fixture.open();

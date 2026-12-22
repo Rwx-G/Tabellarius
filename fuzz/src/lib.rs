@@ -13,7 +13,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use tabellarius_crypto::{CREDENTIAL_NAME, KeyKind, Keyring, MacKey, MasterKeys, WrappedKey};
+use tabellarius_crypto::{
+    CREDENTIAL_NAME, CredentialName, KeyKind, Keyring, MacKey, MasterKeys, WrappedKey,
+};
 use tabellarius_types::id::QueueBlobId;
 
 /// The Master key credential of every target: two KEK generations, so a
@@ -96,7 +98,7 @@ pub fn write_file(path: &Path, bytes: &[u8]) {
 pub fn master_keys() -> MasterKeys {
     let dir = scratch_dir("credential");
     write_file(&dir.join(CREDENTIAL_NAME), CREDENTIAL.as_bytes());
-    MasterKeys::load(Some(&dir)).expect("the fixed credential loads")
+    MasterKeys::load(Some(&dir), &CredentialName::default()).expect("the fixed credential loads")
 }
 
 /// The keys the sealed seeds were made with.

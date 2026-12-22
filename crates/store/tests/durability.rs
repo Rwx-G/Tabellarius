@@ -481,7 +481,11 @@ fn child_process() {
         return;
     };
     let path = |name| PathBuf::from(std::env::var_os(name).expect("child setting"));
-    let keys = MasterKeys::load(Some(&path(CHILD_CREDENTIALS))).expect("child KEKs load");
+    let keys = MasterKeys::load(
+        Some(&path(CHILD_CREDENTIALS)),
+        &tabellarius_crypto::CredentialName::default(),
+    )
+    .expect("child KEKs load");
     let seed: u64 = std::env::var(CHILD_SEED)
         .expect("child seed")
         .parse()

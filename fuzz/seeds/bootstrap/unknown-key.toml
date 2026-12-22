@@ -1,0 +1,7 @@
+data_directory = "/var/lib/tabellarius"
+host_name = "mail.example.com"
+
+[[listeners]]
+protocol = "smtp"
+address = "[::]:25"
+port = 25

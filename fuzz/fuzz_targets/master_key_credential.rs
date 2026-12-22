@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use tabellarius_crypto::{CREDENTIAL_NAME, MasterKeys};
+use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys};
 use tabellarius_fuzz::{scratch_dir, write_file};
 
 fn credential_dir() -> &'static PathBuf {
@@ -18,7 +18,7 @@ fn credential_dir() -> &'static PathBuf {
 fuzz_target!(|content: &[u8]| {
     let dir = credential_dir();
     write_file(&dir.join(CREDENTIAL_NAME), content);
-    if let Ok(master_keys) = MasterKeys::load(Some(dir)) {
+    if let Ok(master_keys) = MasterKeys::load(Some(dir), &CredentialName::default()) {
         let generations: Vec<_> = master_keys.generations().collect();
         assert!(
             !generations.is_empty(),

@@ -48,7 +48,11 @@ impl Fixture {
             format!("1 {key}\n"),
         )
         .expect("write the test KEK");
-        let master_keys = MasterKeys::load(Some(&credentials)).expect("load the test KEK");
+        let master_keys = MasterKeys::load(
+            Some(&credentials),
+            &tabellarius_crypto::CredentialName::default(),
+        )
+        .expect("load the test KEK");
         Self {
             directory,
             master_keys,

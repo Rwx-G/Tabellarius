@@ -2,7 +2,8 @@
 //! row records the generation its hash was computed under; a lookup tries
 //! every live generation, newest first, and the owning family re-hashes a
 //! row found under an older generation with the newest on its next
-//! successful use.
+//! successful use. The daily key of the log pseudonyms comes from the same
+//! DEK.
 
 use tabellarius_crypto::{KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel};
 
@@ -40,6 +41,24 @@ impl KeyedHasher {
 }
 
 impl Store {
+    /// The key of the pseudonyms the logs give peers and accounts on `day`
+    /// (days since 1970-01-01, UTC), from the newest server DEK generation:
+    /// a pseudonym links the log lines of one day and no two days (NFR-24).
+    pub fn log_pseudonym_key(&self, day: i64) -> Result<MacKey, StoreError> {
+        let state = self.state()?;
+        let server_deks = lock(&state.server_deks);
+        let newest = server_deks
+            .newest_generation()
+            .ok_or_else(|| StoreError::ServerKeys {
+                path: state.data_directory.join(tree::SERVER_KEYS),
+                source: ServerKeysError::NoServerDek,
+            })?;
+        server_deks
+            .get(newest)
+            .and_then(|dek| dek.mac_key(MacLabel::DailyLogPseudonym, day.to_string().as_bytes()))
+            .map_err(StoreError::Key)
+    }
+
     /// The keyed-hash keys of `scope` (a non-empty name of what is hashed,
     /// such as a token kind), derived from every live server DEK
     /// generation.

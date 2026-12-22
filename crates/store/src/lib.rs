@@ -455,9 +455,8 @@
 //! registers its bookkeeping tables and the file kinds of the data
 //! directory itself, `server.keys` being the one entry of the key-file
 //! class. The binary assembles the [`LifecycleRegistry`] next to the op
-//! registry and would add its log streams (journal or ephemeral); it
-//! registers none yet, the logging story does. [`Store::lifecycle_gaps`]
-//! lists the tables of open databases nobody registered, which the PR tier
+//! registry and adds its log streams (journal or ephemeral).
+//! [`Store::lifecycle_gaps`] lists the tables of open databases nobody registered, which the PR tier
 //! checks on fresh stores of every kind.
 //!
 //! # Storage effect
@@ -667,12 +666,12 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use tabellarius_crypto::MasterKeys;
+//! use tabellarius_crypto::{CredentialName, MasterKeys};
 //! use tabellarius_store::{DatabaseName, KeyringFamily, Registry, Store};
 //! use tabellarius_types::SystemClock;
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let master_keys = Arc::new(MasterKeys::load_from_environment()?);
+//! let master_keys = Arc::new(MasterKeys::load_from_environment(&CredentialName::default())?);
 //! let registry = Arc::new(Registry::builder().family::<KeyringFamily>().build()?);
 //! let clock = Arc::new(SystemClock);
 //! let store = Store::open("/var/lib/tabellarius", master_keys, registry, clock).await?;
@@ -783,7 +782,7 @@ pub use wall_clock::WallClockAnomaly;
 pub use writer::{Batch, Committed, OpFailure, Step};
 
 #[cfg(any(test, feature = "test-families"))]
-pub use seams::PausePoint;
+pub use seams::{OpenPause, PausePoint};
 
 use crate::accounts::OpenAccount;
 use crate::database::{Database, lock};
@@ -807,6 +806,26 @@ pub struct WriterStopped {
     pub database: DatabaseName,
     /// Why.
     pub reason: String,
+}
+
+/// A round trip under way through the writer of one database
+/// ([`Store::probe_writers`]).
+#[derive(Debug)]
+pub struct WriterProbe {
+    /// The database.
+    pub database: DatabaseName,
+    answer: oneshot::Receiver<Result<(), StoreError>>,
+}
+
+impl WriterProbe {
+    /// Resolves once the writer served the probe: it took it from its
+    /// queue, ahead of the submissions waiting, and got hold of the write
+    /// connection. A writer that is stuck never answers, so the caller
+    /// bounds the wait. A database closed meanwhile counts as answered; a
+    /// dead writer is an error.
+    pub async fn answered(self) -> Result<(), StoreError> {
+        self.answer.await.map_err(|_| StoreError::Closed)?
+    }
 }
 
 /// What an open store holds that must be closed on the blocking pool.
@@ -1284,8 +1303,44 @@ impl Store {
         Ok(self.state()?.open_database(name)?.queue.op_failures())
     }
 
-    /// Whether every writer is still serving (the supervisor's probe,
-    /// AD-30).
+    /// Starts a round trip through the writer of every open database, for
+    /// the supervisor's watchdog (AD-30). A probe commits nothing, takes no
+    /// slot of the submission queue and does not count as a use of an
+    /// account database.
+    pub fn probe_writers(&self) -> Result<Vec<WriterProbe>, StoreError> {
+        let state = self.state()?;
+        Ok(state
+            .databases()
+            .iter()
+            .map(|database| WriterProbe {
+                database: database.name(),
+                answer: writer::probe(self.pool.handle(), state, database),
+            })
+            .collect())
+    }
+
+    /// The open databases, the server ones first.
+    pub fn open_databases(&self) -> Result<Vec<DatabaseName>, StoreError> {
+        Ok(self
+            .state()?
+            .databases()
+            .iter()
+            .map(|database| database.name())
+            .collect())
+    }
+
+    /// Whether the writer of `name` is still serving; an account database
+    /// must be open.
+    pub fn writer_alive(&self, name: DatabaseName) -> Result<bool, StoreError> {
+        Ok(self
+            .state()?
+            .open_database_counted(name, false)?
+            .queue
+            .alive())
+    }
+
+    /// Whether no writer has died. It reads a flag: a writer that is stuck
+    /// is found by [`Store::probe_writers`].
     pub fn writers_alive(&self) -> Result<bool, StoreError> {
         Ok(self
             .state()?

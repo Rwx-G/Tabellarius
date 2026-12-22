@@ -311,6 +311,9 @@ pub(crate) struct Submission {
     pub(crate) slot: OwnedSemaphorePermit,
 }
 
+/// The answer to a probe of a writer ([`crate::WriterProbe`]).
+pub(crate) type ProbeReply = oneshot::Sender<Result<(), StoreError>>;
+
 enum Stopped {
     Closed,
     Died(String),
@@ -320,6 +323,10 @@ struct QueueState {
     /// At most [`SUBMISSION_SLOTS`] long: each holds a slot. A batch whose
     /// caller dropped its future once queued stays queued and commits.
     pending: VecDeque<Submission>,
+    /// The probes waiting for the next step. They hold no slot and go ahead
+    /// of the submissions, so a full queue on a working writer never delays
+    /// an answer past the submission running.
+    probes: Vec<ProbeReply>,
     /// Whether a step is queued on the pool or running.
     scheduled: bool,
     stopped: Option<Stopped>,
@@ -336,6 +343,15 @@ impl QueueState {
             None => None,
         }
     }
+
+    /// What a probe of a stopped queue is answered: a closed database has
+    /// no writer to be stuck.
+    fn probe_answer(&self, database: &Path) -> Result<(), StoreError> {
+        match self.refusal(database) {
+            None | Some(StoreError::Closed) => Ok(()),
+            Some(died) => Err(died),
+        }
+    }
 }
 
 /// The queue of one database's writer and its failure counter.
@@ -350,6 +366,7 @@ impl WriterQueue {
         Self {
             state: Mutex::new(QueueState {
                 pending: VecDeque::new(),
+                probes: Vec::new(),
                 scheduled: false,
                 stopped: None,
             }),
@@ -387,25 +404,46 @@ impl WriterQueue {
         Ok(!std::mem::replace(&mut state.scheduled, true))
     }
 
-    fn next(&self) -> Option<Submission> {
+    /// Queues a probe; true when the caller must schedule a step. A closed
+    /// queue answers at once that its writer is not stuck, a dead writer's
+    /// that it died.
+    pub(crate) fn enqueue_probe(&self, reply: ProbeReply, database: &Path) -> bool {
         let mut state = lock(&self.state);
-        let next = state.pending.pop_front();
-        if next.is_none() {
-            state.scheduled = false;
+        if state.stopped.is_some() {
+            let answer = state.probe_answer(database);
+            drop(state);
+            let _ = reply.send(answer);
+            return false;
         }
-        next
+        // A probe nobody waits for any more must not pile up behind a stuck
+        // writer.
+        state.probes.retain(|waiting| !waiting.is_closed());
+        state.probes.push(reply);
+        !std::mem::replace(&mut state.scheduled, true)
     }
 
-    /// After a step: true when another submission waits, so the step must
-    /// be scheduled again; otherwise the writer goes idle.
+    /// The probes and the submission the next step serves; when there is
+    /// neither, the writer goes idle.
+    fn next(&self) -> (Vec<ProbeReply>, Option<Submission>) {
+        let mut state = lock(&self.state);
+        let probes = std::mem::take(&mut state.probes);
+        let next = state.pending.pop_front();
+        if next.is_none() && probes.is_empty() {
+            state.scheduled = false;
+        }
+        (probes, next)
+    }
+
+    /// After a step: true when another submission or probe waits, so the
+    /// step must be scheduled again; otherwise the writer goes idle.
     fn more(&self) -> bool {
         let mut state = lock(&self.state);
-        state.scheduled = !state.pending.is_empty();
+        state.scheduled = !state.pending.is_empty() || !state.probes.is_empty();
         state.scheduled
     }
 
     fn stop(&self, stopped: Stopped, database: &Path) {
-        let (pending, died) = {
+        let (pending, probes, died) = {
             let mut state = lock(&self.state);
             if state.stopped.is_none() {
                 state.stopped = Some(stopped);
@@ -417,9 +455,16 @@ impl WriterQueue {
                 Some(Stopped::Died(reason)) => Some(reason.clone()),
                 _ => None,
             };
-            (std::mem::take(&mut state.pending), died)
+            let probes: Vec<_> = std::mem::take(&mut state.probes)
+                .into_iter()
+                .map(|probe| (probe, state.probe_answer(database)))
+                .collect();
+            (std::mem::take(&mut state.pending), probes, died)
         };
         self.slots.close();
+        for (probe, answer) in probes {
+            let _ = probe.send(answer);
+        }
         for submission in pending {
             let error =
                 died.as_ref()
@@ -453,10 +498,10 @@ impl WriterQueue {
         !matches!(lock(&self.state).stopped, Some(Stopped::Died(_)))
     }
 
-    /// Whether no submission waits or runs.
+    /// Whether no submission or probe waits or runs.
     pub(crate) fn idle(&self) -> bool {
         let state = lock(&self.state);
-        state.pending.is_empty() && !state.scheduled
+        state.pending.is_empty() && state.probes.is_empty() && !state.scheduled
     }
 
     /// The submissions waiting in the queue.
@@ -494,6 +539,27 @@ pub(crate) async fn submit(
     outcome.await.map_err(|_| StoreError::Closed)?
 }
 
+/// Sends a probe through the writer of `database`: the receiver resolves
+/// once the writer took it from its queue and got hold of the write
+/// connection. It opens no transaction, so it commits nothing.
+pub(crate) fn probe(
+    pool: &PoolHandle,
+    state: &Arc<OpenState>,
+    database: &Arc<Database>,
+) -> oneshot::Receiver<Result<(), StoreError>> {
+    let (reply, answer) = oneshot::channel();
+    if database.queue.enqueue_probe(reply, database.path())
+        && let Err(error) = schedule(pool, Arc::downgrade(state), Arc::downgrade(database))
+    {
+        writer_died(
+            state,
+            database,
+            format!("cannot schedule the writer: {error}"),
+        );
+    }
+    answer
+}
+
 fn schedule(
     pool: &PoolHandle,
     state: Weak<OpenState>,
@@ -505,8 +571,8 @@ fn schedule(
     }))
 }
 
-/// Runs the next submission of the writer of `database`, then schedules
-/// itself again if another waits.
+/// Answers the waiting probes of the writer of `database` and runs its next
+/// submission, then schedules itself again if something waits.
 fn step(on_pool: &OnPool, pool: &PoolHandle, state: &Weak<OpenState>, database: &Weak<Database>) {
     // A store dropped without `close` takes its waiting submissions with
     // it; their callers see the store closed. A database closed while idle
@@ -514,13 +580,37 @@ fn step(on_pool: &OnPool, pool: &PoolHandle, state: &Weak<OpenState>, database: 
     let (Some(state), Some(database)) = (state.upgrade(), database.upgrade()) else {
         return;
     };
-    let Some(Submission { batch, reply, slot }) = database.queue.next() else {
-        return;
-    };
+    let (probes, submission) = database.queue.next();
+    if !probes.is_empty() {
+        drop(lock(&database.writer));
+        for probe in probes {
+            let _ = probe.send(Ok(()));
+        }
+    }
+    if let Some(submission) = submission {
+        run(on_pool, &state, &database, submission);
+    }
+    if database.queue.more()
+        && let Err(error) = schedule(pool, Arc::downgrade(&state), Arc::downgrade(&database))
+    {
+        writer_died(
+            &state,
+            &database,
+            format!("cannot schedule the writer: {error}"),
+        );
+    }
+}
+
+/// Commits one submission of the writer of `database` and answers it; a
+/// failure that stops the writes ends the writer.
+fn run(on_pool: &OnPool, state: &OpenState, database: &Database, submission: Submission) {
+    let Submission { batch, reply, slot } = submission;
     drop(slot);
-    let records = freshness::due_in_commit(&state, &database);
+    #[cfg(any(test, feature = "test-families"))]
+    state.seams.pause_here(crate::PausePoint::WriterCommit);
+    let records = freshness::due_in_commit(state, database);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        commit(on_pool, &database, &state.registry, batch, &records)
+        commit(on_pool, database, &state.registry, batch, &records)
     }));
     let result = outcome.unwrap_or_else(|panic| {
         let reason = format!("the writer panicked: {}", panic_message(panic.as_ref()));
@@ -539,27 +629,14 @@ fn step(on_pool: &OnPool, pool: &PoolHandle, state: &Weak<OpenState>, database: 
         database.queue.op_failures.fetch_add(1, Ordering::Relaxed);
     }
     if result.is_ok() {
-        freshness::committed(&database, &records);
+        freshness::committed(database, &records);
         // Counted, and reported by the next maintenance call.
-        let _ = freshness::record_progress(
-            on_pool,
-            &state,
-            &database,
-            freshness::Recording::AfterCommit,
-        );
+        let _ =
+            freshness::record_progress(on_pool, state, database, freshness::Recording::AfterCommit);
     }
     let _ = reply.send(result);
     if let Some(reason) = database.writes_stopped() {
-        writer_died(&state, &database, reason);
-    }
-    if database.queue.more()
-        && let Err(error) = schedule(pool, Arc::downgrade(&state), Arc::downgrade(&database))
-    {
-        writer_died(
-            &state,
-            &database,
-            format!("cannot schedule the writer: {error}"),
-        );
+        writer_died(state, database, reason);
     }
 }
 

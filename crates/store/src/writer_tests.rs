@@ -1303,3 +1303,112 @@ fn allocate_refuses_a_foreign_table_or_one_without_autoincrement_and_moves_no_se
         );
     }
 }
+
+/// The answers of a probe of every open database.
+fn probe_all(fixture: &Fixture, store: &Store) -> Vec<(DatabaseName, Result<(), StoreError>)> {
+    let probes = store.probe_writers().expect("open");
+    fixture.runtime.block_on(async {
+        let mut answers = Vec::new();
+        for probe in probes {
+            answers.push((probe.database, probe.answered().await));
+        }
+        answers
+    })
+}
+
+#[test]
+fn a_probe_goes_through_every_open_writer_and_commits_nothing() {
+    let fixture = Fixture::new("probe");
+    let store = fixture.open();
+    let changes = |name| {
+        fixture.query(&store, name, "PRAGMA data_version", |row| {
+            row.get::<_, i64>(0)
+        })[0]
+    };
+    let before: Vec<i64> = DatabaseName::SERVER.map(changes).to_vec();
+    let answers = probe_all(&fixture, &store);
+    let probed: Vec<DatabaseName> = answers.iter().map(|(name, _)| *name).collect();
+    assert_eq!(probed, store.open_databases().expect("open"));
+    for (name, answer) in answers {
+        answer.unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+    let after: Vec<i64> = DatabaseName::SERVER.map(changes).to_vec();
+    assert_eq!(before, after, "a probe commits nothing");
+    fixture.close(store);
+}
+
+#[test]
+fn a_held_writer_does_not_answer_a_probe_while_the_others_do() {
+    let fixture = Fixture::new("probe-held");
+    let store = fixture.open();
+    let state = Arc::clone(store.state().expect("open"));
+    let held = lock_mutex(&state.global.writer);
+    // Behind the held writer, abandoned probes do not pile up.
+    for _ in 0..3 {
+        drop(store.probe_writers().expect("open"));
+    }
+    let mut probes = store.probe_writers().expect("open");
+    let queue = probes.pop().expect("queue.db");
+    let mut global = probes.pop().expect("global.db");
+    assert_eq!(
+        (global.database, queue.database),
+        (DatabaseName::Global, DatabaseName::Queue)
+    );
+    fixture
+        .runtime
+        .block_on(queue.answered())
+        .expect("the free writer answers");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(matches!(
+        global.answer.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    drop(held);
+    fixture
+        .runtime
+        .block_on(global.answered())
+        .expect("the writer answers once it is free");
+    drop(state);
+    fixture.close(store);
+}
+
+#[test]
+fn a_probe_of_a_dead_writer_fails_and_one_of_a_closed_writer_does_not() {
+    let runtime = runtime();
+    let database = std::path::Path::new("/nonexistent/global.db");
+    let answer_after = |stop: &dyn Fn(&WriterQueue)| {
+        let waiting = WriterQueue::new();
+        let (reply, waited) = tokio::sync::oneshot::channel();
+        assert!(waiting.enqueue_probe(reply, database), "a step is due");
+        assert!(!waiting.idle());
+        stop(&waiting);
+        assert!(waiting.idle());
+        let (reply, late) = tokio::sync::oneshot::channel();
+        assert!(!waiting.enqueue_probe(reply, database), "nothing to run");
+        [waited, late].map(|answer| runtime.block_on(answer).expect("answered"))
+    };
+    for answer in answer_after(&|queue| queue.close(database)) {
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+    for answer in answer_after(&|queue| queue.stop_after_death("gone".to_owned(), database)) {
+        assert!(
+            matches!(answer, Err(StoreError::WriterStopped { .. })),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn the_log_pseudonym_key_changes_with_the_day() {
+    let fixture = Fixture::new("log-pseudonym");
+    let store = fixture.open();
+    let sign = |day| {
+        store
+            .log_pseudonym_key(day)
+            .expect("a server DEK")
+            .sign(b"192.0.2.10")
+    };
+    assert_eq!(sign(20_000), sign(20_000));
+    assert_ne!(sign(20_000), sign(20_001));
+    fixture.close(store);
+}

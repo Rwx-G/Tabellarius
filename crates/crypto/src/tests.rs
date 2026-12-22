@@ -18,7 +18,10 @@ use zeroize::Zeroizing;
 use crate::error::{CredentialError, CryptoError, MalformedLine};
 use crate::handle::{MacKey, SealAlgorithm, SealKey};
 use crate::kdf::KEY_LEN;
-use crate::master_key::{CREDENTIAL_NAME, KekGeneration, MAX_CREDENTIAL_LEN, MasterKeys};
+use crate::master_key::{
+    CREDENTIAL_NAME, CredentialName, KekGeneration, MAX_CREDENTIAL_LEN, MAX_CREDENTIAL_NAME_LEN,
+    MasterKeys,
+};
 use crate::working::{Dek, LabelRule, MacLabel, SealLabel};
 use crate::wrapped::{HEADER_LEN, KeyGeneration, KeyKind, WRAPPED_KEY_LEN, WrappedKey};
 
@@ -53,18 +56,19 @@ fn credential(lines: &[(u32, &str)]) -> String {
 }
 
 fn master_keys(text: &str) -> MasterKeys {
-    MasterKeys::parse(text.as_bytes()).unwrap_or_else(|error| panic!("credential refused: {error}"))
+    MasterKeys::parse(text.as_bytes(), &CredentialName::default())
+        .unwrap_or_else(|error| panic!("credential refused: {error}"))
 }
 
 fn parse_error(text: &str) -> CredentialError {
-    match MasterKeys::parse(text.as_bytes()) {
+    match MasterKeys::parse(text.as_bytes(), &CredentialName::default()) {
         Ok(_) => panic!("a malformed credential was accepted"),
         Err(error) => error,
     }
 }
 
 fn load_error(directory: Option<&Path>) -> CredentialError {
-    match MasterKeys::load(directory) {
+    match MasterKeys::load(directory, &CredentialName::default()) {
         Ok(_) => panic!("the credential loaded"),
         Err(error) => error,
     }
@@ -148,7 +152,7 @@ fn a_credential_with_two_generations_loads_both_and_the_highest_is_current() {
     let text = credential(&[(1, &random_kek_hex()), (2, &random_kek_hex())]);
     fs::write(directory.0.join(CREDENTIAL_NAME), text).expect("credential written");
 
-    let keys = MasterKeys::load(Some(&directory.0))
+    let keys = MasterKeys::load(Some(&directory.0), &CredentialName::default())
         .unwrap_or_else(|error| panic!("credential refused: {error}"));
 
     assert_eq!(
@@ -174,7 +178,7 @@ fn a_credential_without_a_final_line_feed_loads() {
 #[test]
 fn an_unset_credentials_directory_fails_naming_the_credential() {
     let error = load_error(None);
-    assert!(matches!(error, CredentialError::DirectoryNotSet));
+    assert!(matches!(error, CredentialError::DirectoryNotSet { .. }));
     assert!(error.to_string().contains(CREDENTIAL_NAME), "{error}");
 }
 
@@ -376,7 +380,7 @@ fn malformed_credentials_fail_naming_the_line_without_echoing_keys() {
     ];
     for (name, text, expected_line, expected_reason) in cases {
         let error = parse_error(&text);
-        let CredentialError::Malformed { line, reason } = error else {
+        let CredentialError::Malformed { line, reason, .. } = error else {
             panic!("{name}: not a malformed-line error: {error}");
         };
         assert_eq!((line, reason), (expected_line, expected_reason), "{name}");
@@ -1125,5 +1129,37 @@ fn copies_of_one_key_compare_equal_and_other_keys_do_not() {
             both.wrap_the_same_key(&key, CONTEXT, &copy, CONTEXT),
             Err(CryptoError::Authentication)
         ));
+    }
+}
+
+#[test]
+fn a_credential_is_loaded_under_the_name_given() {
+    let directory = ScratchDirectory::new("named-credential");
+    let name = CredentialName::new("another-master-key").expect("a file name");
+    let text = format!("7 {}\n", "5a".repeat(32));
+    fs::write(directory.0.join(name.as_str()), text).expect("credential written");
+    let keys = MasterKeys::load(Some(&directory.0), &name).expect("the named credential loads");
+    assert_eq!(keys.current_generation(), KekGeneration::new(7));
+
+    let error = load_error(Some(&directory.0));
+    assert!(
+        matches!(&error, CredentialError::Unreadable { name, .. } if name.as_str() == CREDENTIAL_NAME),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_credential_name_is_a_single_path_component() {
+    let longest = "k".repeat(MAX_CREDENTIAL_NAME_LEN);
+    for accepted in [CREDENTIAL_NAME, "a", "...", "key.v2", &longest] {
+        let name = CredentialName::new(accepted).expect("a file name");
+        assert_eq!(name.to_string(), accepted);
+    }
+    let too_long = "k".repeat(MAX_CREDENTIAL_NAME_LEN + 1);
+    for refused in [
+        "", ".", "..", "/", "/etc/key", "../key", "key/", "a:b", "a\0b", "a\nb", "cl\u{e9}",
+        &too_long,
+    ] {
+        assert!(CredentialName::new(refused).is_err(), "{refused:?}");
     }
 }

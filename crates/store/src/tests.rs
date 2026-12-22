@@ -610,7 +610,11 @@ fn child_writes_then_waits_to_be_killed() {
     ) else {
         return;
     };
-    let keys = MasterKeys::load(Some(PathBuf::from(credentials).as_path())).expect("KEKs");
+    let keys = MasterKeys::load(
+        Some(PathBuf::from(credentials).as_path()),
+        &tabellarius_crypto::CredentialName::default(),
+    )
+    .expect("KEKs");
     let runtime = runtime();
     let store = runtime
         .block_on(Store::open(

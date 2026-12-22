@@ -1,10 +1,11 @@
 # Nightly tier (architecture spine, Test tiers). Today it holds the e2e
 # harness smoke test, Miri on the pure tests of vfs, the forced-kill loop
 # with the recovery time of a 5 GB account (NFR-11), the longer fuzzing of
-# every fuzz target and the line coverage of the workspace tests; resource
-# gates and conformance suites join with the stories that create their
-# subjects. Every job runs in this repository only: a fork's schedule would
-# spend its owner's minutes.
+# every fuzz target, the startup time of the server (NFR-7) and the line
+# coverage of the workspace tests; the other resource gates and the
+# conformance suites join with the stories that create their subjects.
+# Every job runs in this repository only: a fork's schedule would spend its
+# owner's minutes.
 #
 # Caches (design in pr.yml): the jobs that build restore the registry and,
 # for the jobs whose build the PR gates share, the target cache that main's
@@ -150,6 +151,30 @@ jobs:
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
+
+  startup:
+    name: Startup time on the reference data set
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+          restore-keys: cargo-registry-
+      - name: scripts/check.sh startup
+        env:
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh startup
 
   # Reported, not gated: no threshold until a baseline is agreed.
   coverage:

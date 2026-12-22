@@ -17,6 +17,9 @@
 #   sh scripts/check.sh fuzz      every fuzz target of fuzz/ for
 #                                 TABELLARIUS_FUZZ_SECONDS seconds each
 #                                 (600 unless set; the nightly workflow)
+#   sh scripts/check.sh startup   the start of the release binary on the
+#                                 reference data set, against the limit of
+#                                 NFR-7 (the nightly workflow)
 #   sh scripts/check.sh cov       line coverage of the workspace tests,
 #                                 written to target/coverage/ (the nightly
 #                                 workflow)
@@ -227,9 +230,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cov]" >&2
     exit 2
     ;;
 esac
@@ -246,7 +249,7 @@ case $TIER in
     # reached the build.
     in_ci_image '
       cargo build --workspace --release --locked
-      /target/release/tabellarius'
+      /target/release/tabellarius --version'
     ;;
   audit)
     in_ci_image '
@@ -282,6 +285,20 @@ case $TIER in
     ;;
   fuzz)
     fuzz_targets TABELLARIUS_FUZZ_SECONDS "${TABELLARIUS_FUZZ_SECONDS:-600}"
+    ;;
+  startup)
+    # The harness of the process tests runs the binary the variable names.
+    in_ci_image '
+      cargo build -p tabellarius --release --locked
+      TABELLARIUS_SERVER_BINARY=/target/release/tabellarius \
+        cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact \
+          process_tests::the_server_accepts_in_time_on_the_reference_data_set \
+        | tee /tmp/startup.log
+      # A name that matches no test passes too.
+      if ! grep -q "^test result: ok\. 1 passed" /tmp/startup.log; then
+        echo "the startup test failed or did not run" >&2
+        exit 1
+      fi'
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose

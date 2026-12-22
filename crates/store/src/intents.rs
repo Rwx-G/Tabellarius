@@ -898,6 +898,24 @@ impl Store {
         .await
     }
 
+    /// How many intents are open, in every home.
+    pub async fn open_intents(&self) -> Result<u64, StoreError> {
+        let mut open: u64 = 0;
+        for home in IntentHome::ALL {
+            let found: i64 = self
+                .read(home.database(), |connection| {
+                    connection.query_row(
+                        "SELECT count(*) FROM store_intents WHERE completed_at IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                })
+                .await?;
+            open = open.saturating_add(u64::try_from(found).unwrap_or(0));
+        }
+        Ok(open)
+    }
+
     /// What the startup sweep of this open did.
     pub fn intent_sweep(&self) -> &IntentSweep {
         &self.intent_sweep

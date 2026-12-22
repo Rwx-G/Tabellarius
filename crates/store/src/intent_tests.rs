@@ -395,6 +395,11 @@ fn a_start_commits_its_ops_and_its_intent_together_and_a_second_start_is_a_no_op
 
     // Nothing ran a follow-up.
     assert_eq!(fixture.count(&store, QUEUE, "beta_queue_notes"), 0);
+
+    // Both are open, in their two homes, until they complete.
+    assert_eq!(fixture.run(store.open_intents()).expect("counted"), 2);
+    run(&fixture, &store, IntentKind::TEST_GLOBAL_NOTES, "flow").expect("completed");
+    assert_eq!(fixture.run(store.open_intents()).expect("counted"), 1);
     fixture.close(store);
 }
 

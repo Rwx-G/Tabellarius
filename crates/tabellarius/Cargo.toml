@@ -9,14 +9,32 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+# The modules are a library so the fuzz target of the bootstrap parser
+# reaches it; the binary is `main.rs` alone.
 [dependencies]
+axum.workspace = true
+clap.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+prometheus-client.workspace = true
+rustix.workspace = true
+sd-notify.workspace = true
+serde_json.workspace = true
+tabellarius-admin.workspace = true
+tabellarius-crypto.workspace = true
+tabellarius-http.workspace = true
 tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
-serde_json.workspace = true
 # The test op families, opened with this build's families by the
 # fresh-store lifecycle check.
 tabellarius-store = { workspace = true, features = ["test-families"] }
-tabellarius-types.workspace = true
-toml.workspace = true
+tokio = { workspace = true, features = ["io-util"] }

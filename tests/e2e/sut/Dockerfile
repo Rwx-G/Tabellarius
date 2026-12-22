@@ -14,4 +14,4 @@ FROM ${CI_IMAGE}
 COPY --from=build /usr/local/bin/tabellarius /usr/local/bin/tabellarius
 RUN useradd --system --uid 10001 tabellarius
 USER 10001
-CMD ["sh", "-c", "tabellarius && exec sleep infinity"]
+CMD ["sh", "-c", "tabellarius --version && exec sleep infinity"]
