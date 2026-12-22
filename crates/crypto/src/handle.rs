@@ -4,7 +4,7 @@
 //! is aws-lc's: the AEAD context of a [`SealKey`] is allocated by aws-lc
 //! and freed with `OPENSSL_free`, which cleanses it, and the HMAC context
 //! of a [`MacKey`] is cleansed by `HMAC_CTX_cleanup`. Checked on
-//! aws-lc-sys 0.47.0; re-check on each aws-lc-sys bump (CONTRIBUTING,
+//! aws-lc-sys 0.48.0; re-check on each aws-lc-sys bump (CONTRIBUTING,
 //! Code Quality). The bytes a handle is built from live in a zeroizing
 //! buffer that is dropped once the handle exists.
 

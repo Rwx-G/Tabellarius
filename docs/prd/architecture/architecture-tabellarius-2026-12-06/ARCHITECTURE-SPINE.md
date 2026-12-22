@@ -449,12 +449,12 @@ A fork under `third_party/` and a fuzz target take the scope of the crate that u
 
 ## Stack
 
-Verified current on 2026-12-06: `extract-versions.md`, plus the live registry checks in `reviews/review-versions.md`, `reviews/review-versions-update.md` (including `hyper-util`, `serde`, `serde_json` and `rustix`) and `.memlog.md`. Floors set by security advisories: tokio 1.54.1, rustls 0.23.46, ammonia 4.2.5, libsqlite3-sys 0.39.0, hickory-resolver 0.26.2, rustix 1.1.6 (RUSTSEC-2026-0486), serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+Verified current on 2026-12-06: `extract-versions.md`, plus the live registry checks in `reviews/review-versions.md`, `reviews/review-versions-update.md` (including `hyper-util`, `serde`, `serde_json` and `rustix`) and `.memlog.md`; tokio and aws-lc-rs moved on 2026-12-22. Floors set by security advisories: tokio 1.54.1, rustls 0.23.46, ammonia 4.2.5, libsqlite3-sys 0.39.0, hickory-resolver 0.26.2, rustix 1.1.6 (RUSTSEC-2026-0486), serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
 
 | Name | Version |
 | --- | --- |
 | Rust toolchain (pinned, edition 2024) | 1.100.1 |
-| tokio | 1.54.1 |
+| tokio | 1.55.0 |
 | tokio-util (cancellation) | 0.7.20 |
 | hyper | 1.13.0 |
 | hyper-util (Tokio adapters; client behind `fetch`) | 0.1.21 |
@@ -464,7 +464,7 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | tower | 0.5.3 |
 | rustls | 0.23.48 |
 | tokio-rustls | 0.26.6 |
-| aws-lc-rs (sole crypto provider) | 1.19.0 |
+| aws-lc-rs (sole crypto provider) | 1.20.0 |
 | instant-acme (`aws-lc-rs` feature) | 0.8.6 |
 | hickory-resolver (`dnssec-aws-lc-rs`) | 0.26.4 |
 | rusqlite (bundled, FTS5) | 0.43.0 |
