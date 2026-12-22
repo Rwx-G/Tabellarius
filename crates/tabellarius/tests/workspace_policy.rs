@@ -2169,14 +2169,19 @@ fn path_from_git(bytes: &[u8]) -> PathBuf {
 
 /// The files of the work tree at `root` that git tracks or would track
 /// (`.gitignore` honoured), with the `text` attribute git gives each:
-/// `-text` for a file `.gitattributes` keeps byte-exact. An error says why
+/// `-text` for a file `.gitattributes` keeps byte-exact. Git finds its
+/// directory by itself unless `git_directory` names it. An error says why
 /// git could not list them (git missing, or not a work tree).
-fn git_files(root: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
+fn git_files(root: &Path, git_directory: Option<&Path>) -> Result<Vec<(PathBuf, bool)>, String> {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(root);
+    if let Some(directory) = git_directory {
+        git.arg("--git-dir").arg(directory);
+        git.arg("--work-tree").arg(root);
+    }
     // The work tree is often a bind mount owned by another user; the
     // command-line setting is the one git honours for that check.
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let output = git
         .args(["-c", "safe.directory=*"])
         .args([
             "ls-files",
@@ -2215,15 +2220,16 @@ fn git_files(root: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
 }
 
 /// The files to scan, or `None` to skip the check with a message when git
-/// cannot list them; in CI (`ci`), where the checkout and git are part of
-/// the image, that is a failure instead.
+/// cannot list them; where it has to (`has_to_run`), in CI or when
+/// scripts/check.sh says where git keeps the files of the work tree, that is
+/// a failure instead.
 fn listed_or_skipped(
     listed: Result<Vec<(PathBuf, bool)>, String>,
-    ci: bool,
+    has_to_run: bool,
 ) -> Option<Vec<(PathBuf, bool)>> {
     match listed {
         Ok(files) => Some(files),
-        Err(reason) if ci => panic!("the hygiene check cannot list the files in CI: {reason}"),
+        Err(reason) if has_to_run => panic!("the hygiene check cannot list the files: {reason}"),
         Err(reason) => {
             eprintln!("skipping the hygiene check outside a git work tree: {reason}");
             None
@@ -2322,7 +2328,11 @@ fn check_files(root: &Path, files: &[(PathBuf, bool)]) -> Vec<String> {
 #[test]
 fn tracked_files_have_a_portable_name_and_no_em_dash_emoji_or_carriage_return() {
     let root = workspace_root();
-    let Some(files) = listed_or_skipped(git_files(&root), running_in_ci()) else {
+    // Named by scripts/check.sh for a linked work tree.
+    let git_directory = std::env::var_os("TABELLARIUS_GIT_DIR").map(PathBuf::from);
+    let listed = git_files(&root, git_directory.as_deref());
+    let has_to_run = running_in_ci() || git_directory.is_some();
+    let Some(files) = listed_or_skipped(listed, has_to_run) else {
         return;
     };
     let problems = check_files(&root, &files);
@@ -2332,7 +2342,7 @@ fn tracked_files_have_a_portable_name_and_no_em_dash_emoji_or_carriage_return() 
 #[test]
 fn outside_a_work_tree_the_hygiene_check_skips_except_in_ci() {
     let outside = scratch_dir("not-a-work-tree");
-    let listed = git_files(&outside);
+    let listed = git_files(&outside, None);
     assert!(listed.is_err(), "a plain directory is listed: {listed:?}");
     assert!(listed_or_skipped(listed.clone(), false).is_none());
     let in_ci = std::panic::catch_unwind(|| listed_or_skipped(listed, true));
@@ -2405,7 +2415,7 @@ fn hygiene_fixture() -> Scratch {
 #[test]
 fn an_em_dash_an_emoji_or_a_carriage_return_fails_naming_file_and_line() {
     let root = hygiene_fixture();
-    let files = git_files(&root).expect("the fixture is a work tree");
+    let files = git_files(&root, None).expect("the fixture is a work tree");
     let problems = check_files(&root, &files);
     let mut expected = vec![
         "crlf.sh:1: carriage return (CRLF line ending)".to_owned(),

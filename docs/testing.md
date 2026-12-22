@@ -38,6 +38,7 @@ Locally, build output, the crate registry and the advisory database persist in t
 
 - a 64 MiB tmpfs at `/small-fs`, named by `TABELLARIUS_SMALL_FS`, with `TABELLARIUS_REQUIRE_SMALL_FS` set, so the full-disk tests fail rather than skip;
 - the host's `CI`, under which the full-disk tests and the hygiene test fail where they would otherwise skip;
+- in a linked work tree (`git worktree add`), the repository at `/git`, read only, with `TABELLARIUS_GIT_DIR`: the `.git` of such a tree leads nowhere in a container, and without them the hygiene test would skip;
 - `TABELLARIUS_DURABILITY_SEED_OVERRIDE`, to replay a durability run;
 - `TABELLARIUS_HOST_OWNER`, set by the script, not by hand: on a Linux host, where the containers run as root, the caller's uid and gid, to which an exit trap hands back `fuzz/corpus`, `fuzz/artifacts` and `target/coverage`. It is empty on Windows and when the caller is root.
 
