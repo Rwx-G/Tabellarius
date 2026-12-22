@@ -7,6 +7,7 @@ pub mod actor;
 pub mod alert;
 pub mod clock;
 pub mod family;
+pub mod host;
 pub mod id;
 pub mod intent;
 pub mod lifecycle;
