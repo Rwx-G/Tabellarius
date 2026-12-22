@@ -129,6 +129,16 @@ DERIVE_FUZZ_LOCK='derive_fuzz_lock() {
 }
 '
 
+# Also prefixed to every container script. A cache restored by the CI
+# runner hands the cargo-deny advisory clones to the runner's user, not to
+# the container's root, and git then refuses to fetch into them ("dubious
+# ownership"). The clones are this script's own cache, so each one present
+# is marked safe in the container's throwaway global git config.
+TRUST_ADVISORY_DBS='for clone in /usr/local/cargo/advisory-dbs/*/; do
+  if [ -d "$clone" ]; then git config --global --add safe.directory "${clone%/}"; fi
+done
+'
+
 if [ -n "${TABELLARIUS_CACHE_DIR:-}" ]; then
   mkdir -p "$TABELLARIUS_CACHE_DIR/target" "$TABELLARIUS_CACHE_DIR/cargo-registry" \
     "$TABELLARIUS_CACHE_DIR/advisory-db"
@@ -162,7 +172,7 @@ in_ci_image() {
     -e TABELLARIUS_DURABILITY_SEED_OVERRIDE \
     -e CI \
     "$@" \
-    -w /work "$IMAGE" sh -euc "$GIVE_BACK$DERIVE_FUZZ_LOCK$script"
+    -w /work "$IMAGE" sh -euc "$GIVE_BACK$TRUST_ADVISORY_DBS$DERIVE_FUZZ_LOCK$script"
 }
 
 # Runs every fuzz target for $2 seconds (the setting $1) on the pinned
