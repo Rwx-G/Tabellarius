@@ -187,6 +187,18 @@ else
   INCREMENTAL=''
 fi
 
+# The .git of a linked work tree (`git worktree add`) is a file with a path
+# of the host, which leads nowhere in a container. The container then gets
+# the repository, read only, and TABELLARIUS_GIT_DIR says where in it the
+# files of this work tree are kept: the hygiene test would skip otherwise.
+GIT_MOUNT=''
+GIT_DIRECTORY=''
+if [ -f "$HERE/.git" ]; then
+  LINKED=$(git -C "$HERE" rev-parse --absolute-git-dir)
+  GIT_MOUNT=$(cd "$LINKED/../.." && (pwd -W 2>/dev/null || pwd))
+  GIT_DIRECTORY=/git/worktrees/$(basename "$LINKED")
+fi
+
 # Runs the script $1 in $IMAGE; further arguments go to docker run.
 in_ci_image() {
   script=$1
@@ -198,6 +210,7 @@ in_ci_image() {
     -v "$ADVISORY_DB_MOUNT:/usr/local/cargo/advisory-dbs" \
     -e CARGO_TARGET_DIR=/target \
     ${INCREMENTAL:+-e CARGO_INCREMENTAL=$INCREMENTAL} \
+    ${GIT_MOUNT:+-v "$GIT_MOUNT:/git:ro" -e "TABELLARIUS_GIT_DIR=$GIT_DIRECTORY"} \
     -e TABELLARIUS_HOST_OWNER="$HOST_OWNER" \
     --mount "type=tmpfs,destination=/small-fs,tmpfs-size=$SMALL_FS_BYTES" \
     -e TABELLARIUS_SMALL_FS=/small-fs \
