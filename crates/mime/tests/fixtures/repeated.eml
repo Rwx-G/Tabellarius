@@ -1,0 +1,8 @@
+From: first@example.com
+Subject: First
+From: second@example.org
+Subject: Second
+Content-Type: text/html
+Content-Type: text/plain
+
+text

@@ -2,8 +2,8 @@
 # harness smoke test, the DNSSEC states against the signed zones of that
 # harness, DNSSEC validation from the root keys over the Internet, Miri on the pure tests of vfs, the forced-kill loop with the
 # recovery time of a 5 GB account (NFR-11), the longer fuzzing of every
-# fuzz target, the startup time of the server (NFR-7) and the line coverage
-# of the workspace tests; the other resource gates and the conformance
+# fuzz target, the startup time of the server (NFR-7), the cost of reading
+# the largest messages and the line coverage of the workspace tests; the other resource gates and the conformance
 # suites join with the stories that create their subjects.
 # Every job runs in this repository only: a fork's schedule would spend its
 # owner's minutes.
@@ -222,6 +222,30 @@ jobs:
         env:
           TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
         run: sh scripts/check.sh startup
+
+  cost:
+    name: Cost of reading the largest messages
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+          restore-keys: cargo-registry-
+      - name: scripts/check.sh cost
+        env:
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh cost
 
   # Reported, not gated: no threshold until a baseline is agreed.
   coverage:

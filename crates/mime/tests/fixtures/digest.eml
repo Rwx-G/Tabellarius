@@ -1,0 +1,18 @@
+From: list@example.com
+Subject: [list] Digest
+MIME-Version: 1.0
+Content-Type: multipart/digest; boundary=d
+
+--d
+
+From: ann@example.com
+Subject: One
+
+first
+--d
+
+From: bob@example.org
+Subject: Two
+
+second
+--d--

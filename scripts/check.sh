@@ -20,6 +20,9 @@
 #   sh scripts/check.sh startup   the start of the release binary on the
 #                                 reference data set, against the limit of
 #                                 NFR-7 (the nightly workflow)
+#   sh scripts/check.sh cost      the time and the memory the largest
+#                                 messages take to be read, against their
+#                                 bounds (the nightly workflow)
 #   sh scripts/check.sh cov       line coverage of the workspace tests,
 #                                 written to target/coverage/ (the nightly
 #                                 workflow)
@@ -263,9 +266,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|startup|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|cov]" >&2
     exit 2
     ;;
 esac
@@ -329,6 +332,15 @@ case $TIER in
       run_tests_named $STARTUP_TEST -- \
         cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact \
           process_tests::$STARTUP_TEST"
+    ;;
+  cost)
+    in_ci_image '
+      cargo test -p tabellarius-mime --release --test cost --locked -- --ignored --nocapture \
+        | tee /tmp/cost.log
+      if ! grep -q "^test result: ok\. 1 passed" /tmp/cost.log; then
+        echo "the cost test failed or did not run" >&2
+        exit 1
+      fi'
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose

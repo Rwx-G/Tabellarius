@@ -2307,6 +2307,56 @@ fn scheduled_workflows_run_every_job_in_this_repository_only() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// The tiers scripts/check.sh accepts, from the pattern that checks its
+/// argument.
+fn tiers(script: &str) -> Vec<&str> {
+    let accepted = script
+        .lines()
+        .map(str::trim)
+        .find_map(|line| {
+            line.strip_suffix(") ;;")
+                .filter(|line| line.starts_with("pr|"))
+        })
+        .expect("scripts/check.sh checks its argument");
+    accepted.split('|').collect()
+}
+
+#[test]
+fn every_tier_is_documented_and_run_by_a_workflow() {
+    let root = workspace_root();
+    let script = read(&root.join("scripts/check.sh"));
+    let workflows: Vec<String> = walk(&root.join(".github/workflows"))
+        .iter()
+        .map(|path| read(path))
+        .collect();
+    let table = read(&root.join("docs/testing.md"));
+    let guide = read(&root.join("CONTRIBUTING.md"));
+    for tier in tiers(&script) {
+        // The PR tier is the one without an argument.
+        let command = match tier {
+            "pr" => "sh scripts/check.sh".to_owned(),
+            other => format!("sh scripts/check.sh {other}"),
+        };
+        assert!(
+            table.contains(&format!("| {tier} | `{command}` |")),
+            "docs/testing.md has no row for the tier {tier}"
+        );
+        assert!(
+            guide.lines().any(|line| line
+                .split_once('#')
+                .is_some_and(|(start, _)| start.trim() == command)),
+            "CONTRIBUTING.md does not list the tier {tier}"
+        );
+        assert!(
+            workflows
+                .iter()
+                .flat_map(|workflow| workflow.lines())
+                .any(|line| line.trim() == format!("run: sh scripts/check.sh {tier}")),
+            "no workflow runs the tier {tier}"
+        );
+    }
+}
+
 #[test]
 fn a_scheduled_job_without_the_exact_guard_fails() {
     let guard = fork_guard("example/repo");

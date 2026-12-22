@@ -755,6 +755,128 @@ const _: () = assert!(
 /// measured.
 pub const RETIREMENT_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+/// AD-15: how many parts deep a message is read, the part at the top
+/// included. Measured by spike S6 (story 1.8,
+/// `spikes/s6-mailauth/VERDICT.md`, Hostile MIME) on messages that hold
+/// themselves.
+pub const MIME_DEPTH_MAX: usize = 32;
+
+/// AD-15: the parts read of one message, those of the messages it holds
+/// included. Measured by spike S6 (story 1.8): the cost of a message with
+/// many more parts stays the cost of its size.
+pub const MIME_PARTS_MAX: usize = 1_000;
+
+/// AD-15: how many messages in base64 or quoted-printable are opened one
+/// inside the other. Such a message is decoded to be read, so each level
+/// holds the ones under it once more. Measured by spike S6 (story 1.8).
+pub const MIME_ENCODED_NESTING_MAX: usize = 3;
+
+/// AD-15: what reading a message may decode, in multiples of its size.
+/// Decided from spike S6 (story 1.8): in base64, the
+/// [`MIME_ENCODED_NESTING_MAX`] levels together decode to less than this.
+pub const MIME_DECODED_SIZE_FACTOR: usize = 2;
+
+/// The bytes of a message that are read. `mail-parser` keeps offsets of 32
+/// bits and refuses a longer input, so what lies past this is not read.
+/// Far above any message size a server accepts.
+pub const MIME_SOURCE_MAX_BYTES: usize = u32::MAX as usize;
+
+/// AD-15: the header fields read of one source, a source being a message or
+/// an encoded message it holds. The fields after them are skipped. Chosen
+/// by story 2.9: each of [`MIME_PARTS_MAX`] parts may have as many fields as
+/// a message that went through several servers, and the index of them all
+/// stays within a few megabytes. A field may be three bytes long, a small
+/// part of what is kept of it.
+pub const MIME_HEADER_FIELDS_MAX: usize = 65_536;
+
+/// AD-15: the bytes read of one header block, the header of one part. A
+/// field that ends after them is skipped, with those that follow it. Chosen
+/// by story 2.9: several lists of recipients as long as
+/// [`MIME_HEADER_VALUE_MAX_BYTES`] fit beside the rest.
+///
+/// It also bounds what one block adds to [`MIME_HEADER_ITEMS_MAX`].
+pub const MIME_HEADER_BLOCK_MAX_BYTES: usize = 1024 * 1024;
+
+// Without this a value would be skipped whole rather than kept cut.
+const _: () = assert!(MIME_HEADER_BLOCK_MAX_BYTES >= 4 * MIME_HEADER_VALUE_MAX_BYTES);
+
+/// AD-15: the memory reading a message of the default size limit (50 MB,
+/// FR-24) may take, the message excluded: one message must not take a small
+/// host down. `crates/mime/tests/cost.rs` holds the worst messages known to
+/// it; the worst took 106 MB (story 2.9).
+///
+/// Most of that is encoded messages, held decoded while they are read. It
+/// grows with the size: at most twice the message. The rest does not:
+/// [`MIME_HEADER_TEXT_MAX_BYTES`] and the texts kept of
+/// [`MIME_PARTS_MAX`] parts. A server that accepts longer messages needs
+/// more than this.
+pub const MIME_READ_MEMORY_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// AD-15: the memory for the header text `mail-parser` copies out of one
+/// source rather than borrow it. A parameter that does not decode takes many
+/// times its length, in as many parts as there are. The fields that cost the
+/// most are not read when all of them could take more. Chosen by story 2.9:
+/// a file name in each of [`MIME_PARTS_MAX`] parts fits, encoded as RFC 2231
+/// has it and as long as a file system allows (255 bytes).
+pub const MIME_HEADER_TEXT_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+/// AD-15: how many times its length one header field may take once parsed.
+/// One that could take more is not read, in a message of any size. Chosen by
+/// story 2.9: text that does not decode, in sections and with a charset,
+/// takes a third of it. Only a field that repeats a long name passes it.
+pub const MIME_HEADER_FIELD_GROWTH_MAX: usize = 64;
+
+/// AD-15: the items `mail-parser` keeps of the header fields of one source:
+/// the parameters of `Content-Type` and `Content-Disposition`, and the names
+/// it does not know. Chosen by story 2.9: several for each of
+/// [`MIME_HEADER_FIELDS_MAX`] fields.
+///
+/// The parser counts before each block, not within one, so the last block
+/// read may pass it. That block is bounded by its size: a parameter takes at
+/// least four bytes (`;a=b`) of [`MIME_HEADER_BLOCK_MAX_BYTES`], and the
+/// parser reads a fixed number of them per field.
+pub const MIME_HEADER_ITEMS_MAX: usize = 262_144;
+
+// A name the parser does not know is an item: with fewer items than fields,
+// the limit on fields would never be the one that is reached.
+const _: () = assert!(MIME_HEADER_ITEMS_MAX >= MIME_HEADER_FIELDS_MAX);
+
+/// AD-15: the bytes read of one header value that is kept (a subject, a
+/// list of addresses). A capacity chosen by story 2.9: the longest list of
+/// [`MIME_ADDRESSES_MAX`] ordinary recipients fits several times over.
+/// Lists of message identifiers are read to their end, since the last ones
+/// count.
+pub const MIME_HEADER_VALUE_MAX_BYTES: usize = 256 * 1024;
+
+/// AD-15: the mailboxes kept of one address header. A capacity chosen by
+/// story 2.9.
+pub const MIME_ADDRESSES_MAX: usize = 1_000;
+
+/// AD-15: the message identifiers kept of one header, the first and the
+/// latest ones: the first names the thread, the latest ones its nearest
+/// messages. A capacity chosen by story 2.9.
+pub const MIME_IDENTIFIERS_MAX: usize = 100;
+
+/// AD-15: the longest message identifier, content identifier or address
+/// that is kept, in bytes: a line of RFC 5322 (section 2.1.1), which none
+/// of them may exceed. A longer one is left out, never cut: a cut one could
+/// be somebody else's.
+pub const MIME_IDENTIFIER_MAX_BYTES: usize = 998;
+
+/// AD-15: the longest text kept of a message (a subject, the name of a
+/// person or of a file), in bytes. A longer one is cut. A capacity chosen
+/// by story 2.9.
+pub const MIME_TEXT_MAX_BYTES: usize = 4 * 1024;
+
+/// The longest preview of the text of a message, in characters: the bound
+/// RFC 8621 (section 4.1.4) sets for JMAP.
+pub const MIME_PREVIEW_MAX_CHARS: usize = 256;
+
+/// AD-15: the bytes read of the body of a part to find the start of its
+/// text. Chosen by story 2.9: the style sheets of a newsletter come before
+/// its text and take less. A text that starts further has no preview.
+pub const MIME_PREVIEW_SOURCE_MAX_BYTES: usize = 256 * 1024;
+
 /// One line of the memory budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetLine {

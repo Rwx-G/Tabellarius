@@ -1,0 +1,321 @@
+//! The bytes of the parts, and what may be decoded to give them.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::ops::Range;
+
+use mail_parser::Encoding;
+use tabellarius_types::limits::{MIME_DECODED_SIZE_FACTOR, MIME_TEXT_MAX_BYTES};
+
+use crate::kept::{self, Stops};
+use crate::message::{Message, Part, Source, TransferEncoding};
+
+/// The bytes that may still be decoded for one message.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    left: usize,
+    spent: usize,
+}
+
+impl Budget {
+    pub(crate) fn of_size(size: usize) -> Self {
+        Self {
+            left: size.saturating_mul(MIME_DECODED_SIZE_FACTOR),
+            spent: 0,
+        }
+    }
+
+    pub(crate) fn spent(&self) -> usize {
+        self.spent
+    }
+
+    /// Decodes `raw` and charges the length of the result. `None` when the
+    /// budget does not cover it; nothing is charged then. A body that is not
+    /// encoded costs nothing.
+    pub(crate) fn decode<'x>(
+        &mut self,
+        encoding: &TransferEncoding,
+        raw: &'x [u8],
+    ) -> Option<Cow<'x, [u8]>> {
+        let decoder = encoding.decoder();
+        let most = match decoder {
+            Encoding::None => return Some(Cow::Borrowed(raw)),
+            Encoding::QuotedPrintable => raw.len(),
+            Encoding::Base64 => 3 * raw.len().div_ceil(4),
+        };
+        // The body is only measured when its length leaves a doubt: once the
+        // budget is spent, refusing it reads none of it.
+        if most > self.left && (self.left == 0 || decoder.decoded_len(raw) > self.left) {
+            return None;
+        }
+        let decoded = decoder.decode(raw);
+        self.left = self.left.checked_sub(decoded.len())?;
+        self.spent += decoded.len();
+        Some(decoded)
+    }
+}
+
+impl TransferEncoding {
+    /// The encoding a raw header value names, read as the parser reads it.
+    pub(crate) fn of(value: &[u8], stops: &mut Stops) -> Self {
+        let token = value
+            .split(|&byte| byte == b'(')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        let known: [(&[u8], Self); 6] = [
+            (b"", Self::SevenBit),
+            (b"7bit", Self::SevenBit),
+            (b"8bit", Self::EightBit),
+            (b"binary", Self::Binary),
+            (b"quoted-printable", Self::QuotedPrintable),
+            (b"base64", Self::Base64),
+        ];
+        known
+            .into_iter()
+            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .map_or_else(
+                || {
+                    // One byte past the limit is enough to cut the text.
+                    let start = token.get(..=MIME_TEXT_MAX_BYTES).unwrap_or(token);
+                    Self::Other(kept::text(&String::from_utf8_lossy(start), stops))
+                },
+                |(_, encoding)| encoding,
+            )
+    }
+
+    pub(crate) fn decoder(&self) -> Encoding {
+        match self {
+            Self::SevenBit | Self::EightBit | Self::Binary | Self::Other(_) => Encoding::None,
+            Self::QuotedPrintable => Encoding::QuotedPrintable,
+            Self::Base64 => Encoding::Base64,
+        }
+    }
+}
+
+/// Reads the bodies of the parts of a message, without parsing it again.
+///
+/// Every byte it decodes counts against one budget of
+/// [`MIME_DECODED_SIZE_FACTOR`] times the size of the message, so walking
+/// the leaves of any message costs no more than its size. A message in
+/// base64 that holds other parts is decoded once and kept; the body of a
+/// leaf is decoded each time it is asked for.
+///
+/// ```
+/// use tabellarius_mime::{Bodies, read};
+///
+/// let mail = b"Content-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n";
+/// let message = read(mail);
+/// let mut bodies = Bodies::new(&message, mail);
+/// assert_eq!(bodies.raw(0)?, b"SGVsbG8=\r\n");
+/// assert_eq!(bodies.decoded(0)?.as_ref(), b"Hello");
+/// # Ok::<(), tabellarius_mime::BodyError>(())
+/// ```
+#[derive(Debug)]
+pub struct Bodies<'x> {
+    message: &'x Message,
+    bytes: &'x [u8],
+    /// The decoded bodies of the parts others are read from.
+    opened: BTreeMap<usize, Vec<u8>>,
+    budget: Budget,
+}
+
+impl<'x> Bodies<'x> {
+    /// The bodies of `message`, which [`read`](crate::read()) gave for these
+    /// `bytes`.
+    pub fn new(message: &'x Message, bytes: &'x [u8]) -> Self {
+        Self {
+            message,
+            bytes,
+            opened: BTreeMap::new(),
+            budget: Budget::of_size(bytes.len()),
+        }
+    }
+
+    /// The header fields of the part at this place in [`Message::parts`],
+    /// as written.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Bodies::raw`].
+    pub fn header(&mut self, part: usize) -> Result<&[u8], BodyError> {
+        let part = self.part(part)?;
+        self.range(part.source, &part.header)
+    }
+
+    /// The body of the part at this place in [`Message::parts`], as
+    /// transferred.
+    ///
+    /// # Errors
+    ///
+    /// [`BodyError::NoSuchPart`] when the message has no such part, or is
+    /// not the one these bytes gave. [`BodyError::OverBudget`] when the part
+    /// is in an encoded message the budget does not let decode.
+    pub fn raw(&mut self, part: usize) -> Result<&[u8], BodyError> {
+        let part = self.part(part)?;
+        self.range(part.source, &part.body)
+    }
+
+    /// The body of the part at this place in [`Message::parts`], without its
+    /// transfer encoding. What is not valid in that encoding is skipped or
+    /// kept as written.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Bodies::raw`], and [`BodyError::OverBudget`] when the
+    /// budget does not cover the body itself.
+    pub fn decoded(&mut self, part: usize) -> Result<Cow<'_, [u8]>, BodyError> {
+        let part = self.part(part)?;
+        self.open(part.source)?;
+        let raw = in_source(self.bytes, &self.opened, part.source)
+            .and_then(|source| source.get(part.body.clone()))
+            .ok_or(BodyError::NoSuchPart)?;
+        self.budget
+            .decode(&part.encoding, raw)
+            .ok_or(BodyError::OverBudget)
+    }
+
+    fn part(&self, part: usize) -> Result<&'x Part, BodyError> {
+        self.message.parts.get(part).ok_or(BodyError::NoSuchPart)
+    }
+
+    fn range(&mut self, source: Source, range: &Range<usize>) -> Result<&[u8], BodyError> {
+        self.open(source)?;
+        in_source(self.bytes, &self.opened, source)
+            .and_then(|source| source.get(range.clone()))
+            .ok_or(BodyError::NoSuchPart)
+    }
+
+    /// Decodes what `source` is made of, from the outside in.
+    fn open(&mut self, mut source: Source) -> Result<(), BodyError> {
+        let mut closed = Vec::new();
+        while let Source::DecodedBody(holder) = source {
+            if self.opened.contains_key(&holder) {
+                break;
+            }
+            // A part comes after the one that holds it: anything else is a
+            // message this crate did not give, and could go round in circles.
+            if closed.last().is_some_and(|&inner| holder >= inner) {
+                return Err(BodyError::NoSuchPart);
+            }
+            closed.push(holder);
+            source = self.part(holder)?.source;
+        }
+        while let Some(holder) = closed.pop() {
+            let part = self.part(holder)?;
+            let raw = in_source(self.bytes, &self.opened, part.source)
+                .and_then(|source| source.get(part.body.clone()))
+                .ok_or(BodyError::NoSuchPart)?;
+            let decoded = self
+                .budget
+                .decode(&part.encoding, raw)
+                .ok_or(BodyError::OverBudget)?
+                .into_owned();
+            self.opened.insert(holder, decoded);
+        }
+        Ok(())
+    }
+}
+
+fn in_source<'a>(
+    bytes: &'a [u8],
+    opened: &'a BTreeMap<usize, Vec<u8>>,
+    source: Source,
+) -> Option<&'a [u8]> {
+    match source {
+        Source::Message => Some(bytes),
+        Source::DecodedBody(holder) => opened.get(&holder).map(Vec::as_slice),
+    }
+}
+
+/// Why the body of a part is not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyError {
+    /// The message has no part at this place, or the bytes are not those the
+    /// message was read from.
+    NoSuchPart,
+    /// Decoding it would pass the budget of the message.
+    OverBudget,
+}
+
+impl fmt::Display for BodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoSuchPart => "the message has no such part",
+            Self::OverBudget => "the message decodes to more than its size allows",
+        })
+    }
+}
+
+impl Error for BodyError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_encoding_is_read_as_the_parser_reads_it() {
+        for (value, encoding) in [
+            ("", TransferEncoding::SevenBit),
+            (" 7bit\r\n", TransferEncoding::SevenBit),
+            (" 8BIT\r\n", TransferEncoding::EightBit),
+            (" binary\r\n", TransferEncoding::Binary),
+            (" Quoted-Printable\r\n", TransferEncoding::QuotedPrintable),
+            (" base64 (a comment)\r\n", TransferEncoding::Base64),
+            (
+                " base64;\r\n",
+                TransferEncoding::Other("base64;".to_owned()),
+            ),
+            (
+                " x-uuencode\r\n",
+                TransferEncoding::Other("x-uuencode".to_owned()),
+            ),
+        ] {
+            let read = TransferEncoding::of(value.as_bytes(), &mut Stops::default());
+            assert_eq!(read, encoding, "{value:?}");
+            let mail = format!("Content-Transfer-Encoding:{value}\n\n");
+            let parsed = mail_parser::MessageParser::new()
+                .parse(&mail)
+                .expect("a message");
+            assert_eq!(
+                parsed.root().root_part().encoding(),
+                encoding.decoder(),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_past_the_budget_is_refused_and_costs_nothing() {
+        let mut budget = Budget::of_size(2);
+        let left = 2 * MIME_DECODED_SIZE_FACTOR;
+        let raw = "=41".repeat(left + 1);
+        let encoding = TransferEncoding::QuotedPrintable;
+        assert_eq!(budget.decode(&encoding, raw.as_bytes()), None);
+        assert_eq!(budget.spent(), 0);
+        let fits = "=41".repeat(left);
+        assert_eq!(
+            budget.decode(&encoding, fits.as_bytes()).as_deref(),
+            Some("A".repeat(left).as_bytes())
+        );
+        assert_eq!(budget.spent(), left);
+        assert_eq!(budget.decode(&encoding, b"=41"), None);
+        // A body that is not encoded is not decoded.
+        let text = budget.decode(&TransferEncoding::SevenBit, b"text");
+        assert_eq!(text.as_deref(), Some(&b"text"[..]));
+        assert_eq!(budget.spent(), left);
+    }
+
+    #[test]
+    fn parts_that_hold_each_other_are_refused() {
+        let mail = b"a: b\n\ntext";
+        let mut message = crate::read(mail);
+        message.parts[0].source = Source::DecodedBody(0);
+        assert_eq!(
+            Bodies::new(&message, mail).raw(0),
+            Err(BodyError::NoSuchPart)
+        );
+    }
+}

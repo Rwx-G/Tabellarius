@@ -31,6 +31,8 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 libfuzzer-sys = "=0.4.13"
+# `mime_message` compares the parts it reads with those the parser finds.
+mail-parser = { version = "=1.0.6", default-features = false }
 # `vfs_pages` turns off the defensive flag to write `sqlite_dbpage`, as the
 # VFS sweep does; the policy tests hold it to the root lock's version.
 rusqlite = { version = "=0.43.0", default-features = false }
@@ -43,6 +45,7 @@ tabellarius-audit = { path = "../crates/audit" }
 tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-directory = { path = "../crates/directory" }
+tabellarius-mime = { path = "../crates/mime" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
 tabellarius-tls = { path = "../crates/tls" }
 tabellarius-types = { path = "../crates/types" }
@@ -184,6 +187,13 @@ bench = false
 [[bin]]
 name = "smtp_replies"
 path = "fuzz_targets/smtp_replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mime_message"
+path = "fuzz_targets/mime_message.rs"
 test = false
 doc = false
 bench = false
