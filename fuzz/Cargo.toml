@@ -34,6 +34,7 @@ libfuzzer-sys = "=0.4.13"
 # `vfs_pages` turns off the defensive flag to write `sqlite_dbpage`, as the
 # VFS sweep does; the policy tests hold it to the root lock's version.
 rusqlite = { version = "=0.43.0", default-features = false }
+smtp-proto-tab = { path = "../third_party/smtp-proto-tab" }
 # The parser of the bootstrap file.
 tabellarius = { path = "../crates/tabellarius" }
 tabellarius-alert = { path = "../crates/alert" }
@@ -142,6 +143,27 @@ bench = false
 [[bin]]
 name = "setting_value"
 path = "fuzz_targets/setting_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp_commands"
+path = "fuzz_targets/smtp_commands.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp_data"
+path = "fuzz_targets/smtp_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp_replies"
+path = "fuzz_targets/smtp_replies.rs"
 test = false
 doc = false
 bench = false

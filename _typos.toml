@@ -17,6 +17,9 @@ extend-exclude = [
     # Sealed bytes: blobs, keys, database pages and WAL frames.
     "fuzz/seeds/",
     "fuzz/fixtures/",
+    # Long texts cut in the middle of words into strings of one length, as
+    # the upstream of the fork has them.
+    "third_party/smtp-proto-tab/src/response/generate.rs",
 ]
 
 [default]

@@ -1468,6 +1468,7 @@ const DOCUMENTATION_LICENSES: &[&str] = &["CC-BY-4.0"];
 const DOCUMENTATION_EXTENSION: &str = ".md";
 const FORK_PENDING: &str = "pending";
 const FORK_VENDORED: &str = "vendored";
+const FORK_README: &str = "README.md";
 const LICENSE_NONE: &str = "none";
 
 struct TreeFacts<'a> {
@@ -1484,6 +1485,72 @@ fn is_license_file(name: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
 }
 
+/// The license files of a fork: at its top, or in a directory named as one
+/// (`LICENSES/`), whose name alone proves nothing.
+fn license_files(fork: &Path) -> Vec<PathBuf> {
+    let files_of = |directory: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(directory)
+            .expect("a fork directory is listable")
+            .map(|entry| entry.expect("a directory entry").path())
+            .collect()
+    };
+    files_of(fork)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_license_file)
+        })
+        .flat_map(|path| {
+            if path.is_dir() {
+                files_of(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .filter(|path| std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0))
+        .collect()
+}
+
+/// The provenance header of a vendored fork, at the top of its README: the
+/// upstream and version of its row, the digest of the archive it was taken
+/// from, its license and what was changed.
+fn fork_header_problems(row: &Row, fork: &Path) -> Vec<String> {
+    let name = cell(row, "Fork");
+    let Ok(readme) = std::fs::read_to_string(fork.join(FORK_README)) else {
+        return vec![format!("fork `{name}` has no {FORK_README}")];
+    };
+    let header = header_lines(&readme);
+    let value_of = |key: &str| {
+        header
+            .iter()
+            .find_map(|line| line.strip_prefix(key))
+            .map_or("", str::trim)
+    };
+    let source = format!("{} {}", cell(row, "Upstream"), cell(row, "Version"));
+    let digest = value_of("SHA-256:");
+    [
+        (
+            PROVENANCE_MARKER,
+            value_of(PROVENANCE_MARKER)
+                .replace('`', "")
+                .ends_with(&source),
+        ),
+        (
+            "SHA-256:",
+            digest.len() == 64 && digest.bytes().all(|ch| ch.is_ascii_hexdigit()),
+        ),
+        ("License:", value_of("License:") == cell(row, "License")),
+        (PROVENANCE_CHANGED, !value_of(PROVENANCE_CHANGED).is_empty()),
+    ]
+    .into_iter()
+    .filter(|(_, holds)| !holds)
+    .map(|(key, _)| {
+        format!("fork `{name}`: the header of its {FORK_README} has no `{key}` line that matches its row")
+    })
+    .collect()
+}
+
 /// The version AD-24 gives a fork: the first word starting with a digit in
 /// the parenthesis after its backticked name, so a prefix such as `0.13` of
 /// `0.13.3`, or a later version the sentence mentions, never matches.
@@ -1496,7 +1563,8 @@ fn ad24_fork_version<'a>(forks_bullet: &'a str, fork: &str) -> Option<&'a str> {
         .map(|word| word.trim_end_matches('.'))
 }
 
-/// Forks: rows against layers.toml, `third_party/` and AD-24.
+/// Forks: rows against layers.toml, `third_party/` and AD-24, and the
+/// license files and provenance header of each vendored one.
 fn check_forks(rows: &[Row], facts: &TreeFacts) -> Vec<String> {
     let mut problems = Vec::new();
     let forks_bullet = ad24_bullet(facts.spine, "Forks").unwrap_or_else(|problem| {
@@ -1521,7 +1589,10 @@ fn check_forks(rows: &[Row], facts: &TreeFacts) -> Vec<String> {
             FORK_VENDORED if !has_directory => problems.push(format!(
                 "fork `{name}` is marked `{FORK_VENDORED}` but third_party/{name} does not exist"
             )),
-            FORK_PENDING | FORK_VENDORED => {}
+            FORK_VENDORED => {
+                problems.extend(fork_header_problems(row, &third_party.join(name)));
+            }
+            FORK_PENDING => {}
             other => problems.push(format!(
                 "fork `{name}` has status `{other}`, neither `{FORK_PENDING}` nor `{FORK_VENDORED}`"
             )),
@@ -1559,11 +1630,7 @@ fn check_forks(rows: &[Row], facts: &TreeFacts) -> Vec<String> {
             if !recorded.contains(name) {
                 problems.push(format!("`third_party/{name}` has no {THIRD_PARTY} row"));
             }
-            let licensed = std::fs::read_dir(&directory)
-                .expect("a fork directory is listable")
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .any(|file| is_license_file(&file));
-            if !licensed {
+            if license_files(&directory).is_empty() {
                 problems.push(format!("`third_party/{name}` has no license file"));
             }
         }
@@ -1751,21 +1818,34 @@ fn third_party_md_matches_the_tree() {
     assert!(!copies.is_empty(), "{THIRD_PARTY} records no copied file");
 }
 
+/// The top of the README of the fork the fixture tree holds.
+const FIXTURE_FORK_README: &str = "<!--
+Copied from: crates.io, `smtp-proto` 0.2.5
+SHA-256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+License: Apache-2.0 OR MIT
+Changed for Tabellarius: strict framing.
+-->
+";
+
 /// The fixture tree of `tests/policy/third-party.md`: a vendored fork with
-/// its license and its own upstream provenance, a fork directory with
-/// neither row nor license, copied files with a full, a loose, an
+/// its license and provenance header, a fork directory with no row and
+/// nothing in its license directory, copied files with a full, a loose, an
 /// incomplete or no header, an unrecorded copy, and one data file.
 fn third_party_fixture_tree(name: &str) -> Scratch {
     let root = scratch_dir(name);
     write(
-        &root.join("third_party/smtp-proto-tab/LICENSE-MIT"),
+        &root.join("third_party/smtp-proto-tab/LICENSES/MIT.txt"),
         "MIT\n",
+    );
+    write(
+        &root.join("third_party/smtp-proto-tab/README.md"),
+        FIXTURE_FORK_README,
     );
     write(
         &root.join("third_party/smtp-proto-tab/src/lib.rs"),
         "// Copied from: github.com/example/upstream\n",
     );
-    write(&root.join("third_party/x/src/lib.rs"), "\n");
+    write(&root.join("third_party/x/LICENSES/MIT.txt"), "");
     let header = |path: &str, path_line: &str, license_line: &str, changed: &str| {
         format!(
             "# Copied from: github.com/Rwx-G/Lorica\n# {path_line}\n\
@@ -1866,6 +1946,38 @@ fn an_unrecorded_fork_directory_fails() {
             .any(|p| p.contains("third_party/smtp-proto-tab")),
         "a vendored fork with a license file passes: {problems:#?}"
     );
+}
+
+#[test]
+fn a_vendored_fork_without_its_provenance_fails() {
+    let text = fixture("third-party.md");
+    let rows = section_table(&text, "Forks", FORK_COLUMNS).expect("the table parses");
+    let row = rows
+        .iter()
+        .find(|row| cell(row, "Fork") == "smtp-proto-tab")
+        .expect("the fixture records smtp-proto-tab");
+    let root = scratch_dir("third-party-fork-header");
+    let problems_with = |readme: &str| {
+        write(&root.join(FORK_README), readme);
+        fork_header_problems(row, &root)
+    };
+    assert_eq!(problems_with(FIXTURE_FORK_README), Vec::<String>::new());
+    for (from, to, line) in [
+        ("0.2.5", "0.2.4", PROVENANCE_MARKER),
+        ("`smtp-proto`", "`other`", PROVENANCE_MARKER),
+        ("cdef\n", "\n", "SHA-256:"),
+        ("SHA-256: 0", "SHA-256: x", "SHA-256:"),
+        ("Apache-2.0 OR MIT", "MIT", "License:"),
+        (" strict framing.", "", PROVENANCE_CHANGED),
+    ] {
+        let readme = FIXTURE_FORK_README.replacen(from, to, 1);
+        assert_ne!(readme, FIXTURE_FORK_README, "{from:?} is in the fixture");
+        let problems = problems_with(&readme);
+        assert_eq!(problems.len(), 1, "{to:?}: {problems:#?}");
+        assert_names(&problems, &format!("has no `{line}` line"));
+    }
+    let missing = fork_header_problems(row, &root.join("elsewhere"));
+    assert_names(&missing, "fork `smtp-proto-tab` has no README.md");
 }
 
 #[test]

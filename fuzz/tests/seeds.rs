@@ -1,7 +1,7 @@
 //! The committed seeds and fixtures still mean what the targets expect:
 //! every target has seeds, sealed seeds open under the fixture keys, and
-//! seeds derived from the code (golden envelopes, op samples, ids, the
-//! credential) are byte for byte what the code gives today.
+//! seeds derived from the code (golden envelopes, op samples, ids, SMTP
+//! sessions, the credential) are byte for byte what the code gives today.
 //!
 //! `TABELLARIUS_WRITE_SEEDS=derived cargo test --manifest-path fuzz/Cargo.toml`
 //! rewrites the derived seeds, after a new op variant or golden envelope;
@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arbitrary::{Arbitrary, Unstructured};
+use smtp_proto_tab::Error;
+use smtp_proto_tab::response::parser::ResponseReceiver;
 use tabellarius::bootstrap::{Bootstrap, BootstrapProblem};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
@@ -27,11 +29,13 @@ use tabellarius_crypto::{
     seal_item, seal_queue_blob,
 };
 use tabellarius_directory::DirectoryFamily;
+use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
     BLOB_PLAINTEXT, CREDENTIAL, ITEM_CONTEXT, Keys, MAX_EXTRA_CHUNKS, PageInput, PayloadFamily,
-    PayloadInput, QUEUE_BLOB_ID, SealInput, SealedKind, SettingInput, WAL_BASE_DATABASE,
-    WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime, scratch_dir, seeds_dir, write_file,
+    PayloadInput, QUEUE_BLOB_ID, SMTP_LIMITS, SealInput, SealedKind, SettingInput, StreamInput,
+    WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime, scratch_dir,
+    seeds_dir, write_file,
 };
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{IntentId, KeyringFamily, OpFamily, Registry, SequenceFamily, Store};
@@ -524,6 +528,152 @@ fn setting_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// The seed of `stream`, cut into reads byte by byte.
+fn stream_seed(stream: &[u8]) -> Vec<u8> {
+    let input = StreamInput {
+        division: 0,
+        stream,
+    };
+    let seed = input.to_seed();
+    let read_back =
+        StreamInput::arbitrary_take_rest(Unstructured::new(&seed)).expect("arbitrary reads a seed");
+    assert_eq!(
+        read_back, input,
+        "StreamInput::to_seed is the inverse of arbitrary"
+    );
+    seed
+}
+
+/// Command lines, each seed of a kind the parser reads apart, with the
+/// number of lines that are an error.
+fn smtp_command_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (name, stream, refused) in [
+        (
+            "session",
+            &b"EHLO mail.example.com\r\nMAIL FROM:<a@example.com> SIZE=10 BODY=8BITMIME\r\n\
+               RCPT TO:<b@example.com>\r\nDATA\r\n..a\r\n.\r\nQUIT\r\n"[..],
+            0,
+        ),
+        (
+            "chunks",
+            b"BDAT 3\r\na\r\nBDAT 0\r\nBDAT 1 LAST\r\nbBDAT 1\r\n\rRSET\r\nBDAT 3 LAST\r\na\r\n\
+              BDAT 18446744073709551616\r\n",
+            1,
+        ),
+        // The session ends at the first line: what follows may be its chunk.
+        ("refused-chunk", b"BDAT 14 x\r\nMAIL FROM:<>\r\n", 1),
+        (
+            "long-chunk-line",
+            b"BDAT 14 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+              aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nMAIL FROM:<>\r\n",
+            1,
+        ),
+        (
+            "addresses",
+            b"MAIL FROM:<>\r\nMAIL FROM:<\"a\\\"b\"@example.com>\r\nRCPT TO:<@a,@b:c@[192.0.2.1]>\r\n\
+              RCPT TO:<c@[IPv6:2001:db8::1]>\r\nRCPT TO:<postmaster>\r\n\
+              MAIL FROM:<\xc3\xa9@example.com> SMTPUTF8\r\nMAIL FROM:<\xe9@example.com>\r\n",
+            1,
+        ),
+        (
+            "separators",
+            b"RCPT TO:<a\xe2\x80\xa8b@example.com>\r\nEHLO a\xe2\x80\xaeb\r\n",
+            2,
+        ),
+        (
+            "delivery-status",
+            b"MAIL FROM:<> RET=HDRS ENVID=a+2Bb AUTH=<>\r\n\
+              RCPT TO:<a@b> NOTIFY=SUCCESS,DELAY ORCPT=rfc822;a+40b\r\n\
+              RCPT TO:<a@b> NOTIFY=NEVER ORCPT=utf-8;\\x{E9}@b\r\n\
+              RCPT TO:<a@b> ORCPT=x400;a\r\nRCPT TO:<a@b> ORCPT=rfc822;+E9\r\n",
+            1,
+        ),
+        (
+            "other-parameters",
+            b"MAIL FROM:<> BY=10;RT HOLDFOR=5 MT-PRIORITY=3\r\n\
+              MAIL FROM:<> HOLDUNTIL=2026-08-10T03:00:00Z TRANSID=<a> MTRK=a:5\r\n\
+              MAIL FROM:<> SOLICIT=a REQUIRETLS CONPERM\r\n\
+              RCPT TO:<a@b> RRVS=2026-08-10T03:00:00+02:00;C CONNEG\r\n",
+            0,
+        ),
+        (
+            "other-commands",
+            b"HELO a\r\nLHLO a\r\nAUTH PLAIN AGEAYg==\r\nVRFY \"a b\"\r\nEXPN a SMTPUTF8\r\nHELP\r\nRSET\r\n\
+              ETRN a\r\nATRN a,b\r\nBURL imap://a LAST\r\nSTARTTLS\r\n",
+            0,
+        ),
+        // Each ends its session, so there is one in each.
+        ("line-ends", b"NOOP\r\nNOOP\nQUIT\r\nQUIT\r\n", 1),
+        ("bare-cr", b"NOOP\rQUIT\r\nQUIT\r\n", 1),
+        ("cr-crlf", b"NOOP\r\r\nQUIT\r\n", 1),
+        ("nul-byte", b"NO\0OP\r\nQUIT\r\n", 1),
+    ] {
+        let events = assert_read_strictly(SMTP_LIMITS, stream, &[stream]);
+        let errors = events
+            .iter()
+            .filter(|event| matches!(event, Event::Refused(_)));
+        assert_eq!(errors.count(), refused, "{name}: {events:?}");
+        wanted.insert(name.to_owned(), stream_seed(stream));
+    }
+    wanted
+}
+
+/// Message data: a whole message, then the false ends of one.
+fn smtp_data_seeds() -> BTreeMap<String, Vec<u8>> {
+    named([
+        ("message", stream_seed(b"Subject: a\r\n\r\n..b\r\n.\r\n")),
+        ("empty", stream_seed(b".\r\n")),
+        ("lf-dot-lf", stream_seed(b"a\n.\nMAIL FROM:<>\r\n.\r\n")),
+        ("cr-dot-cr", stream_seed(b"a\r.\rMAIL FROM:<>\r\n.\r\n")),
+        ("lf-dot-crlf", stream_seed(b"a\n.\r\nMAIL FROM:<>\r\n.\r\n")),
+        ("crlf-dot-lf", stream_seed(b"a\r\n.\nMAIL FROM:<>\r\n.\r\n")),
+        ("crlf-dot-cr", stream_seed(b"a\r\n.\rMAIL FROM:<>\r\n.\r\n")),
+        ("nul-dot", stream_seed(b"a\r\n\0.\r\nMAIL FROM:<>\r\n.\r\n")),
+        (
+            "crcrlf-dot-crlf",
+            stream_seed(b"a\r\r\n.\r\nMAIL FROM:<>\r\n.\r\n"),
+        ),
+        (
+            "long-line",
+            stream_seed(b"aaaaaaaaaaaaaaaaaaaaaaaa\r\n.\r\n"),
+        ),
+    ])
+}
+
+/// Replies, with whether the first is whole.
+fn smtp_reply_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (name, stream, expected) in [
+        (
+            "ehlo",
+            &b"250-mail.example.com\r\n250-SIZE 1000\r\n250-AUTH PLAIN SCRAM-SHA-256-PLUS\r\n\
+               250-DELIVERBY 240\r\n250-FUTURERELEASE 5 2026-08-10T03:00:00Z\r\n250-MT-PRIORITY NSEP\r\n\
+               250-NO-SOLICITING a\r\n250-ENHANCEDSTATUSCODES\r\n250 STARTTLS\r\n"[..],
+            Ok(()),
+        ),
+        (
+            "enhanced-code",
+            b"550-5.7.606 a\r\n550 5.7.606 b\r\n250 2.0.0\r\n250 5.0.0 a\r\n",
+            Ok(()),
+        ),
+        ("bare-lf", b"220 a\n250-\n250\n", Ok(())),
+        ("controls", b"250 2.0.0\ta\0b\rc\xe2\x80\xa8d\r\n", Ok(())),
+        (
+            "two-codes",
+            b"250-a\r\n550 b\r\n",
+            Err(Error::SyntaxError {
+                syntax: "One code on every line of a response",
+            }),
+        ),
+    ] {
+        let first = ResponseReceiver::default().parse(&mut stream.iter());
+        assert_eq!(first.map(|_| ()), expected, "{name}");
+        wanted.insert(name.to_owned(), stream_seed(stream));
+    }
+    wanted
+}
+
 fn wrapped_key_seeds() -> BTreeMap<String, Vec<u8>> {
     named(
         WRAPPED_KEYS
@@ -605,6 +755,9 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("ids", &id_seeds());
     derived_seeds("setting_value", &setting_seeds());
     derived_seeds("domain_name", &domain_name_seeds());
+    derived_seeds("smtp_commands", &smtp_command_seeds());
+    derived_seeds("smtp_data", &smtp_data_seeds());
+    derived_seeds("smtp_replies", &smtp_reply_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(

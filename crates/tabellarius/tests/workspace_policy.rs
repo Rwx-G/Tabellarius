@@ -1,9 +1,10 @@
 //! Workspace policy: the crate layer allow-list (AD-2), the unsafe policy
-//! (AD-15), the clock gate and the commit scopes, checked against
-//! `layers.toml`, `cargo metadata`, the crate roots, `CONTRIBUTING.md` and
-//! the spine's AD-2 and commit scope tables; and the text hygiene of every
-//! file git tracks or would track (no em dash, emoji or carriage return),
-//! with the typos configuration that runs beside it.
+//! (AD-15), the overflow checks of the parsers, the clock gate and the
+//! commit scopes, checked against `layers.toml`, `cargo metadata`, the crate
+//! roots, `CONTRIBUTING.md` and the spine's AD-2 and commit scope tables;
+//! and the text hygiene of every file git tracks or would track (no em dash,
+//! emoji or carriage return), with the typos configuration that runs beside
+//! it.
 //!
 //! Every expectation comes from `layers.toml`, `cargo metadata`, git or
 //! `.gitattributes`; the fixtures under `tests/policy/` and the scratch
@@ -1268,6 +1269,61 @@ fn only_the_row_marked_deny_may_deny_unsafe_code() {
 }
 
 // ---------------------------------------------------------------------------
+// Overflow checks (AD-15)
+
+/// The members of a pure layer, which parse hostile input, whose release
+/// build does not keep its overflow checks.
+fn members_without_overflow_checks(
+    layers: &Layers,
+    metadata: &Metadata,
+    manifest: &str,
+) -> Vec<String> {
+    let manifest: toml::Table = manifest
+        .parse()
+        .unwrap_or_else(|error| panic!("the root manifest does not parse: {error}"));
+    let release_packages = manifest
+        .get("profile")
+        .and_then(|profile| profile.get("release")?.get("package"));
+    metadata
+        .workspace_members
+        .iter()
+        .map(|member| &metadata.package(member).name)
+        .filter(|name| {
+            layers
+                .layer_of(&layers.row_of_package(name))
+                .is_some_and(|layer| layers.rules.pure_layers.contains(&layer))
+        })
+        .filter(|name| {
+            release_packages
+                .and_then(|packages| packages.get(name.as_str())?.get("overflow-checks"))
+                .and_then(toml::Value::as_bool)
+                != Some(true)
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn parser_crates_keep_overflow_checks_in_release() {
+    let manifest = read(&workspace_root().join("Cargo.toml"));
+    let layers = real_layers();
+    let metadata = real_metadata();
+    assert_eq!(
+        members_without_overflow_checks(&layers, &metadata, &manifest),
+        Vec::<String>::new()
+    );
+    let unchecked = manifest.replace("overflow-checks = true", "overflow-checks = false");
+    assert_names(
+        &members_without_overflow_checks(&layers, &metadata, &unchecked),
+        "smtp-proto-tab",
+    );
+    assert_names(
+        &members_without_overflow_checks(&layers, &metadata, "[workspace]\n"),
+        "smtp-proto-tab",
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Clock gate
 
 #[test]
@@ -1989,6 +2045,10 @@ const TEXT_FILE_NAMES: &[&str] = &[
     "NOTICE",
 ];
 
+/// The names of devices on Windows, and those a digit from 1 to 9 follows.
+const WINDOWS_DEVICES: &[&str] = &["CON", "PRN", "AUX", "NUL"];
+const WINDOWS_NUMBERED_DEVICES: &[&str] = &["COM", "LPT"];
+
 fn in_ranges(ranges: &[(char, char)], character: char) -> bool {
     ranges
         .iter()
@@ -2103,20 +2163,48 @@ fn is_text_by_name(path: &Path) -> bool {
         || extension.is_some_and(|extension| TEXT_EXTENSIONS.contains(&extension))
 }
 
+/// Whether Windows cannot hold a file of this name, so that git fails to
+/// check the repository out there, where it is developed. A device name
+/// stays one with an extension.
+fn is_refused_by_windows(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let is_device = WINDOWS_DEVICES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        || WINDOWS_NUMBERED_DEVICES.iter().any(|device| {
+            stem.split_at_checked(device.len())
+                .is_some_and(|(start, number)| {
+                    start.eq_ignore_ascii_case(device) && matches!(number.as_bytes(), [b'1'..=b'9'])
+                })
+        });
+    is_device
+        || name.ends_with(['.', ' '])
+        || name.contains(|character: char| {
+            character.is_ascii_control() || r#"<>:"\|?*"#.contains(character)
+        })
+}
+
 /// Every problem of `files` under `root`, as `<file>:<line>: <what>` for an
 /// em dash, an emoji or a carriage return, `<file>: ...` for an unreadable
-/// file or a NUL in a text file. Byte-exact files, symbolic links (their
-/// target is scanned where it lives) and files gone from the work tree are
-/// skipped, and so are binary files (a NUL in the first bytes, git's own
-/// test) unless their name says text.
+/// file, a NUL in a text file or a name Windows refuses. The contents of
+/// byte-exact files, symbolic links (their target is scanned where it lives)
+/// and files gone from the work tree are skipped, and so are those of binary
+/// files (a NUL in the first bytes, git's own test) unless their name says
+/// text.
 fn check_files(root: &Path, files: &[(PathBuf, bool)]) -> Vec<String> {
     let mut problems = Vec::new();
     for (file, byte_exact) in files {
+        let shown = file.display();
+        if file
+            .iter()
+            .any(|name| is_refused_by_windows(&name.to_string_lossy()))
+        {
+            problems.push(format!("{shown}: a name Windows refuses"));
+        }
         if *byte_exact {
             continue;
         }
         let path = root.join(file);
-        let shown = file.display();
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
             continue;
         }
@@ -2153,7 +2241,7 @@ fn check_files(root: &Path, files: &[(PathBuf, bool)]) -> Vec<String> {
 }
 
 #[test]
-fn tracked_text_files_hold_no_em_dash_emoji_or_carriage_return() {
+fn tracked_files_have_a_portable_name_and_no_em_dash_emoji_or_carriage_return() {
     let root = workspace_root();
     let Some(files) = listed_or_skipped(git_files(&root), running_in_ci()) else {
         return;
@@ -2219,7 +2307,7 @@ fn hygiene_fixture() -> Scratch {
         format!("Subject: {EM_DASH}\r\n\r\nbody\r\n").as_bytes(),
     );
     write("blob.bin", b"\0\r\n\xe2\x80\x94");
-    write("nul.rs", b"fn main() {}\0\r\n");
+    write("null.rs", b"fn main() {}\0\r\n");
     // A path the index holds as a file but the work tree as a directory:
     // reading it fails whoever runs the test.
     write("was-a-file", b"text\n");
@@ -2249,8 +2337,8 @@ fn an_em_dash_an_emoji_or_a_carriage_return_fails_naming_file_and_line() {
     #[cfg(unix)]
     expected.push("latin1-\u{FFFD}.txt:1: carriage return (CRLF line ending)".to_owned());
     expected.extend([
-        "nul.rs: NUL byte in a text file".to_owned(),
-        "nul.rs:1: carriage return (CRLF line ending)".to_owned(),
+        "null.rs: NUL byte in a text file".to_owned(),
+        "null.rs:1: carriage return (CRLF line ending)".to_owned(),
         "selector.md:1: emoji U+26A0".to_owned(),
     ]);
     let unreadable: Vec<&String> = problems
@@ -2266,6 +2354,53 @@ fn an_em_dash_an_emoji_or_a_carriage_return_fails_naming_file_and_line() {
     assert_eq!(
         rest, expected,
         "byte-exact (-text), binary, ignored and fuzzing output files pass, and so does clean text"
+    );
+}
+
+#[test]
+fn a_name_windows_refuses_fails_whatever_the_file_holds() {
+    let numbered = WINDOWS_NUMBERED_DEVICES
+        .iter()
+        .flat_map(|device| [format!("{device}1"), format!("{device}9")]);
+    for device in WINDOWS_DEVICES
+        .iter()
+        .map(|&device| device.to_owned())
+        .chain(numbered)
+    {
+        for name in [
+            device.clone(),
+            device.to_lowercase(),
+            format!("{device}.tar.gz"),
+            format!("{device} .txt"),
+        ] {
+            assert!(is_refused_by_windows(&name), "{name:?} passes");
+        }
+        for name in [
+            format!("{device}-byte"),
+            format!("a{device}"),
+            format!("a.{device}"),
+        ] {
+            assert!(!is_refused_by_windows(&name), "{name:?} is refused");
+        }
+    }
+    for name in ["a:b", "a?", "a\\b", "a\tb", "a.", "a "] {
+        assert!(is_refused_by_windows(name), "{name:?} passes");
+    }
+    for name in [".gitignore", "COM", "com0", "lpt10", "a b.c", "\u{e9}.txt"] {
+        assert!(!is_refused_by_windows(name), "{name:?} is refused");
+    }
+
+    let byte_exact = [
+        (PathBuf::from("seeds/nul"), true),
+        (PathBuf::from("aux/seed"), true),
+        (PathBuf::from("seeds/nul-byte"), true),
+    ];
+    assert_eq!(
+        check_files(&workspace_root(), &byte_exact),
+        [
+            "seeds/nul: a name Windows refuses",
+            "aux/seed: a name Windows refuses"
+        ]
     );
 }
 
