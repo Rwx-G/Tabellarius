@@ -1,0 +1,5 @@
+{
+  "checked": "containers s4-build s4-gate s4-load s4-latency s4-server s4-client; network s4-net; volumes s4-data s4-target; image s4-memory:local",
+  "left": [],
+  "clean": true
+}

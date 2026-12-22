@@ -1,0 +1,19 @@
+{
+  "tokio": {"version": "1.54.1", "license": "MIT"},
+  "tokio-rustls": {"version": "0.26.6", "license": "MIT OR Apache-2.0"},
+  "rustls": {"version": "0.23.48", "license": "Apache-2.0 OR ISC OR MIT"},
+  "aws-lc-rs": {"version": "1.19.0", "license": "ISC AND (Apache-2.0 OR ISC)"},
+  "rusqlite": {"version": "0.43.0", "license": "MIT"},
+  "libsqlite3-sys": {"version": "0.40.0", "license": "MIT"},
+  "mimalloc": {"version": "0.1.52", "license": "MIT"},
+  "libmimalloc-sys": {"version": "0.1.49", "license": "MIT"},
+  "tikv-jemallocator": {"version": "0.6.1", "license": "MIT/Apache-2.0"},
+  "tikv-jemalloc-sys": {"version": "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7", "license": "MIT/Apache-2.0"},
+  "mimalloc_c_version": "30302",
+  "crates_in_tree": 69,
+  "root_deny_toml_license_check": "licenses ok",
+  "binary_bytes_system": 37130736,
+  "binary_bytes_mimalloc": 38830464,
+  "binary_bytes_jemalloc": 43164008,
+  "server_certificate": "id-ecPublicKey, chain of leaf and test CA"
+}

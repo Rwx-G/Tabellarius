@@ -1,0 +1,11 @@
+{
+  "ci_image": "tabellarius-ci:local",
+  "ci_image_id": "sha256:2635affd8dc0c5f4991b0f9b1cdcfd1b630e37e5294147b9d976f1ecd83e4049",
+  "spike_image_id": "sha256:42b8023b1b3481f707c122c1f8b1f0f7c6e9f43124c9c7da50c86d2c45f882bd",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "glibc": "ldd (Debian GLIBC 2.36-9+deb12u14) 2.36",
+  "cpus": 24,
+  "memory_kib": 49006232,
+  "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+  "kernel": "6.18.33.2-microsoft-standard-WSL2"
+}

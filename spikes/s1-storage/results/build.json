@@ -1,0 +1,12 @@
+{
+  "aws-lc-rs": {"version": "1.19.0", "license": "ISC AND (Apache-2.0 OR ISC)"},
+  "libsqlite3-sys": {"version": "0.40.0", "license": "MIT"},
+  "rusqlite": {"version": "0.43.0", "license": "MIT"},
+  "redb": {"version": "5.0.1", "license": "MIT OR Apache-2.0"},
+  "tantivy": {"version": "0.27.0", "license": "MIT"},
+  "crates_in_tree": 144,
+  "root_deny_toml_license_check": "licenses ok",
+  "root_deny_toml_license_check_exit_status": 0,
+  "sqlite_version": "3.54.1",
+  "lazyfs": "0.3.1, built from the release tarball, see Dockerfile"
+}

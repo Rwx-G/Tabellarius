@@ -1,0 +1,1 @@
+{"kind":"deny","exit":2,"summary":"advisories ok, bans FAILED, licenses ok, sources ok","banned":["chacha20 = 0.10.2"],"graph_versions":{"ring":0,"openssl":0,"openssl-sys":0,"aws-lc-sys":1,"chacha20":1},"lock_versions":{"ring":1,"openssl":0,"openssl-sys":0,"aws-lc-sys":1,"chacha20":1}}

@@ -1,0 +1,100 @@
+{
+  "cases": {
+    "sqlite_into_sqlite": {
+      "pass": true,
+      "ops_replayed": 3825,
+      "seq_strictly_increasing": true,
+      "replay_seconds": 0.332,
+      "dump_equal": true,
+      "search_results_equal": true,
+      "replayed_dump": {
+        "last_seq": 3825,
+        "mailboxes": 10,
+        "messages": 2806,
+        "memberships": 2860,
+        "vanished": 82,
+        "oplog": 3825,
+        "hash": "bb35b374753a5240"
+      }
+    },
+    "sqlite_into_redb-tantivy": {
+      "pass": true,
+      "ops_replayed": 3825,
+      "seq_strictly_increasing": true,
+      "replay_seconds": 0.543,
+      "dump_equal": true,
+      "search_results_equal": true,
+      "replayed_dump": {
+        "last_seq": 3825,
+        "mailboxes": 10,
+        "messages": 2806,
+        "memberships": 2860,
+        "vanished": 82,
+        "oplog": 3825,
+        "hash": "bb35b374753a5240"
+      }
+    },
+    "redb-tantivy_into_sqlite": {
+      "pass": true,
+      "ops_replayed": 3825,
+      "seq_strictly_increasing": true,
+      "replay_seconds": 0.333,
+      "dump_equal": true,
+      "search_results_equal": true,
+      "replayed_dump": {
+        "last_seq": 3825,
+        "mailboxes": 10,
+        "messages": 2806,
+        "memberships": 2860,
+        "vanished": 82,
+        "oplog": 3825,
+        "hash": "bb35b374753a5240"
+      }
+    },
+    "redb-tantivy_into_redb-tantivy": {
+      "pass": true,
+      "ops_replayed": 3825,
+      "seq_strictly_increasing": true,
+      "replay_seconds": 0.555,
+      "dump_equal": true,
+      "search_results_equal": true,
+      "replayed_dump": {
+        "last_seq": 3825,
+        "mailboxes": 10,
+        "messages": 2806,
+        "memberships": 2860,
+        "vanished": 82,
+        "oplog": 3825,
+        "hash": "bb35b374753a5240"
+      }
+    }
+  },
+  "engines_agree_on_the_same_intents": {
+    "pass": true,
+    "dump_equal": true,
+    "search_results_equal": true
+  },
+  "source_sqlite": {
+    "last_seq": 3825,
+    "mailboxes": 10,
+    "messages": 2806,
+    "memberships": 2860,
+    "vanished": 82,
+    "oplog": 3825,
+    "hash": "bb35b374753a5240",
+    "search_hash": "2af5ce3c0137ab47",
+    "search_result_ids": 9736
+  },
+  "source_redb-tantivy": {
+    "last_seq": 3825,
+    "mailboxes": 10,
+    "messages": 2806,
+    "memberships": 2860,
+    "vanished": 82,
+    "oplog": 3825,
+    "hash": "bb35b374753a5240",
+    "search_hash": "2af5ce3c0137ab47",
+    "search_result_ids": 9736
+  },
+  "queries": 40
+}

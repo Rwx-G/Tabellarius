@@ -1,0 +1,130 @@
+--- a/imap-types/src/flag.rs
++++ b/imap-types/src/flag.rs
+@@ -154,6 +154,32 @@
+     /// last time the mailbox was selected. (`\Unmarked`)
+     Unmarked,
+ 
++    /// The mailbox presents all messages in the user's message store
++    /// (`\All`, RFC 6154).
++    All,
++
++    /// The mailbox is used to archive messages (`\Archive`, RFC 6154).
++    Archive,
++
++    /// The mailbox is used to hold draft messages (`\Drafts`, RFC 6154).
++    Drafts,
++
++    /// The mailbox presents all messages marked as important
++    /// (`\Flagged`, RFC 6154).
++    Flagged,
++
++    /// The mailbox is where messages deemed to be junk mail are held
++    /// (`\Junk`, RFC 6154).
++    Junk,
++
++    /// The mailbox is used to hold copies of messages that have been sent
++    /// (`\Sent`, RFC 6154).
++    Sent,
++
++    /// The mailbox is used to hold messages that have been deleted or
++    /// marked for deletion (`\Trash`, RFC 6154).
++    Trash,
++
+     /// An extension flags.
+     Extension(FlagNameAttributeExtension<'a>),
+ }
+@@ -185,6 +211,13 @@
+             "noselect" => Self::Noselect,
+             "marked" => Self::Marked,
+             "unmarked" => Self::Unmarked,
++            "all" => Self::All,
++            "archive" => Self::Archive,
++            "drafts" => Self::Drafts,
++            "flagged" => Self::Flagged,
++            "junk" => Self::Junk,
++            "sent" => Self::Sent,
++            "trash" => Self::Trash,
+             _ => Self::Extension(FlagNameAttributeExtension(atom)),
+         }
+     }
+@@ -197,6 +230,13 @@
+             Self::Noselect => f.write_str("\\Noselect"),
+             Self::Marked => f.write_str("\\Marked"),
+             Self::Unmarked => f.write_str("\\Unmarked"),
++            Self::All => f.write_str("\\All"),
++            Self::Archive => f.write_str("\\Archive"),
++            Self::Drafts => f.write_str("\\Drafts"),
++            Self::Flagged => f.write_str("\\Flagged"),
++            Self::Junk => f.write_str("\\Junk"),
++            Self::Sent => f.write_str("\\Sent"),
++            Self::Trash => f.write_str("\\Trash"),
+             Self::Extension(extension) => write!(f, "\\{}", extension.0),
+         }
+     }
+@@ -221,9 +261,27 @@
+ 
+ #[cfg(test)]
+ mod tests {
++    use alloc::{format, string::ToString};
++
+     use super::*;
+ 
+     #[test]
++    fn special_use_attributes_round_trip_through_atoms() {
++        for name in [
++            "All", "Archive", "Drafts", "Flagged", "Junk", "Sent", "Trash",
++        ] {
++            let attribute = FlagNameAttribute::from(Atom::try_from(name).unwrap());
++            assert!(
++                !matches!(attribute, FlagNameAttribute::Extension(_)),
++                "{name}"
++            );
++            assert_eq!(attribute.to_string(), format!("\\{name}"));
++            let lower = FlagNameAttribute::from(Atom::try_from(name.to_ascii_lowercase()).unwrap());
++            assert_eq!(lower, attribute);
++        }
++    }
++
++    #[test]
+     fn test_flagfetch() {
+         let flag: Flag<'static> = Flag::Seen;
+         let flag_fetch: FlagFetch<'static> = flag.into();
+--- a/imap-types/src/response.rs
++++ b/imap-types/src/response.rs
+@@ -1101,6 +1101,8 @@
+     UidPlus,
+     /// LIST-EXTENDED extension (RFC 5258)
+     ListExtended,
++    /// See RFC 6154.
++    SpecialUse,
+     /// CONDSTORE extension (RFC 7162)
+     #[cfg(feature = "ext_condstore_qresync")]
+     CondStore,
+@@ -1157,6 +1159,7 @@
+             Self::Binary => write!(f, "BINARY"),
+             Self::UidPlus => write!(f, "UIDPLUS"),
+             Self::ListExtended => write!(f, "LIST-EXTENDED"),
++            Self::SpecialUse => write!(f, "SPECIAL-USE"),
+             #[cfg(feature = "ext_condstore_qresync")]
+             Self::CondStore => write!(f, "CONDSTORE"),
+             #[cfg(feature = "ext_condstore_qresync")]
+@@ -1232,6 +1235,7 @@
+             "metadata-server" => Self::MetadataServer,
+             "binary" => Self::Binary,
+             "list-extended" => Self::ListExtended,
++            "special-use" => Self::SpecialUse,
+             "unselect" => Self::Unselect,
+             #[cfg(feature = "ext_condstore_qresync")]
+             "condstore" => Self::CondStore,
+@@ -1340,6 +1344,11 @@
+             Capability::ListExtended,
+         );
+         assert_eq!(Capability::ListExtended.to_string(), "LIST-EXTENDED");
++        assert_eq!(Capability::SpecialUse.to_string(), "SPECIAL-USE");
++        assert_eq!(
++            Capability::from(Atom::try_from("special-use").unwrap()),
++            Capability::SpecialUse
++        );
+     }
+ 
+     #[cfg(feature = "ext_status_size")]

@@ -1,0 +1,430 @@
+{
+  "engine": "sqlite",
+  "default": {
+    "pass": true,
+    "engine": "sqlite",
+    "variant": "default",
+    "store_bytes": 140787917,
+    "mail_bytes_represented": 4983241689,
+    "measured": "open + write handles (index catch-up) + first changes-since query",
+    "recovery_cold_ms": {
+      "count": 10,
+      "p50_ms": 11.245,
+      "p95_ms": 34.878,
+      "p99_ms": 34.878,
+      "max_ms": 34.878,
+      "mean_ms": 13.739
+    },
+    "recovery_warm_ms": {
+      "count": 10,
+      "p50_ms": 9.288,
+      "p95_ms": 13.550,
+      "p99_ms": 13.550,
+      "max_ms": 13.550,
+      "mean_ms": 9.490
+    },
+    "runs": [
+      {
+        "child_ready_before_kill": true,
+        "acks": 835,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 34.878,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.149,
+          "check_ms": 2042.814,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 58565,
+          "acked_seq": 58565,
+          "acked_present": true,
+          "messages": 51661,
+          "appends_logged": 51661,
+          "index_docs": 51661
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 328,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 9.998,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.226,
+          "check_ms": 1516.698,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 60031,
+          "acked_seq": 60025,
+          "acked_present": true,
+          "messages": 52303,
+          "appends_logged": 52303,
+          "index_docs": 52303
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 952,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 14.684,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.139,
+          "check_ms": 2027.043,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 64342,
+          "acked_seq": 64338,
+          "acked_present": true,
+          "messages": 54238,
+          "appends_logged": 54238,
+          "index_docs": 54238
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 674,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 9.288,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.139,
+          "check_ms": 1549.016,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 67388,
+          "acked_seq": 67388,
+          "acked_present": true,
+          "messages": 55612,
+          "appends_logged": 55612,
+          "index_docs": 55612
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 370,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 10.513,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.143,
+          "check_ms": 2126.651,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 69070,
+          "acked_seq": 69066,
+          "acked_present": true,
+          "messages": 56358,
+          "appends_logged": 56358,
+          "index_docs": 56358
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 870,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 7.367,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.150,
+          "check_ms": 1588.424,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 72973,
+          "acked_seq": 72967,
+          "acked_present": true,
+          "messages": 58108,
+          "appends_logged": 58108,
+          "index_docs": 58108
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 477,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 11.223,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.148,
+          "check_ms": 2344.092,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 75078,
+          "acked_seq": 75072,
+          "acked_present": true,
+          "messages": 59062,
+          "appends_logged": 59062,
+          "index_docs": 59062
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 425,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 12.450,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.137,
+          "check_ms": 1634.182,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 77020,
+          "acked_seq": 77015,
+          "acked_present": true,
+          "messages": 59910,
+          "appends_logged": 59910,
+          "index_docs": 59910
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 634,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 12.360,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.140,
+          "check_ms": 2367.742,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 79907,
+          "acked_seq": 79903,
+          "acked_present": true,
+          "messages": 61174,
+          "appends_logged": 61174,
+          "index_docs": 61174
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 997,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 7.434,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.155,
+          "check_ms": 1756.067,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 84456,
+          "acked_seq": 84456,
+          "acked_present": true,
+          "messages": 63171,
+          "appends_logged": 63171,
+          "index_docs": 63171
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 249,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 11.621,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.174,
+          "check_ms": 2685.543,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 85567,
+          "acked_seq": 85562,
+          "acked_present": true,
+          "messages": 63653,
+          "appends_logged": 63653,
+          "index_docs": 63653
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 253,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 9.325,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.183,
+          "check_ms": 1772.005,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 86732,
+          "acked_seq": 86727,
+          "acked_present": true,
+          "messages": 64181,
+          "appends_logged": 64181,
+          "index_docs": 64181
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 1017,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 8.077,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.151,
+          "check_ms": 2433.526,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 91339,
+          "acked_seq": 91336,
+          "acked_present": true,
+          "messages": 66238,
+          "appends_logged": 66238,
+          "index_docs": 66238
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 909,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 8.342,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.159,
+          "check_ms": 1923.388,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 95527,
+          "acked_seq": 95524,
+          "acked_present": true,
+          "messages": 68039,
+          "appends_logged": 68039,
+          "index_docs": 68039
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 251,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 12.175,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.140,
+          "check_ms": 2702.392,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 96689,
+          "acked_seq": 96689,
+          "acked_present": true,
+          "messages": 68540,
+          "appends_logged": 68540,
+          "index_docs": 68540
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 1016,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 6.265,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.154,
+          "check_ms": 1957.809,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 101226,
+          "acked_seq": 101222,
+          "acked_present": true,
+          "messages": 70571,
+          "appends_logged": 70571,
+          "index_docs": 70571
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 745,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 10.613,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.139,
+          "check_ms": 2792.259,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 104682,
+          "acked_seq": 104677,
+          "acked_present": true,
+          "messages": 72081,
+          "appends_logged": 72081,
+          "index_docs": 72081
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 251,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 10.882,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.151,
+          "check_ms": 2028.564,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 105804,
+          "acked_seq": 105799,
+          "acked_present": true,
+          "messages": 72571,
+          "appends_logged": 72571,
+          "index_docs": 72571
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 874,
+        "child_errors": [],
+        "page_cache_evicted": true,
+        "recovery_to_ready_ms": 11.245,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.171,
+          "check_ms": 3349.084,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 109799,
+          "acked_seq": 109794,
+          "acked_present": true,
+          "messages": 74320,
+          "appends_logged": 74320,
+          "index_docs": 74320
+        }
+      },
+      {
+        "child_ready_before_kill": true,
+        "acks": 435,
+        "child_errors": [],
+        "page_cache_evicted": false,
+        "recovery_to_ready_ms": 13.550,
+        "ready_error": null,
+        "check": {
+          "pass": true,
+          "open_ms": 0.155,
+          "check_ms": 2073.168,
+          "integrity": "integrity_check ok; fts5 ok",
+          "last_seq": 111775,
+          "acked_seq": 111768,
+          "acked_present": true,
+          "messages": 75190,
+          "appends_logged": 75190,
+          "index_docs": 75190
+        }
+      }
+    ]
+  },
+  "pass": true
+}

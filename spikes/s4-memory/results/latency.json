@@ -1,0 +1,224 @@
+{
+  "pass": true,
+  "account": 0,
+  "messages": 50000,
+  "method": "one open store per cache size, every read run once as warm-up, then each timed once",
+  "per_cache": [
+    {
+      "cache_kib": 4096,
+      "pass": true,
+      "reads": {
+        "list_uid_range": {
+          "runs": 1000,
+          "p50_ms": 0.303,
+          "p99_ms": 0.402,
+          "max_ms": 0.655,
+          "target_ms": 100.000,
+          "met": true
+        },
+        "changes_since": {
+          "runs": 1000,
+          "p50_ms": 0.041,
+          "p99_ms": 2.095,
+          "max_ms": 2.449,
+          "target_ms": 50.000,
+          "met": true
+        },
+        "fts_word": {
+          "runs": 1000,
+          "p50_ms": 0.208,
+          "p99_ms": 1.617,
+          "max_ms": 2.511,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_and": {
+          "runs": 1000,
+          "p50_ms": 0.241,
+          "p99_ms": 2.144,
+          "max_ms": 2.581,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_phrase": {
+          "runs": 1000,
+          "p50_ms": 0.328,
+          "p99_ms": 18.085,
+          "max_ms": 19.260,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_from_and_word": {
+          "runs": 1000,
+          "p50_ms": 0.115,
+          "p99_ms": 0.656,
+          "max_ms": 0.765,
+          "target_ms": 200.000,
+          "met": true
+        }
+      }
+    },
+    {
+      "cache_kib": 1024,
+      "pass": true,
+      "reads": {
+        "list_uid_range": {
+          "runs": 1000,
+          "p50_ms": 0.330,
+          "p99_ms": 0.505,
+          "max_ms": 0.859,
+          "target_ms": 100.000,
+          "met": true
+        },
+        "changes_since": {
+          "runs": 1000,
+          "p50_ms": 0.046,
+          "p99_ms": 2.998,
+          "max_ms": 3.722,
+          "target_ms": 50.000,
+          "met": true
+        },
+        "fts_word": {
+          "runs": 1000,
+          "p50_ms": 0.212,
+          "p99_ms": 1.637,
+          "max_ms": 2.027,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_and": {
+          "runs": 1000,
+          "p50_ms": 0.282,
+          "p99_ms": 2.242,
+          "max_ms": 2.920,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_phrase": {
+          "runs": 1000,
+          "p50_ms": 0.358,
+          "p99_ms": 18.222,
+          "max_ms": 19.872,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_from_and_word": {
+          "runs": 1000,
+          "p50_ms": 0.129,
+          "p99_ms": 0.677,
+          "max_ms": 0.804,
+          "target_ms": 200.000,
+          "met": true
+        }
+      }
+    },
+    {
+      "cache_kib": 512,
+      "pass": true,
+      "reads": {
+        "list_uid_range": {
+          "runs": 1000,
+          "p50_ms": 0.316,
+          "p99_ms": 0.467,
+          "max_ms": 0.649,
+          "target_ms": 100.000,
+          "met": true
+        },
+        "changes_since": {
+          "runs": 1000,
+          "p50_ms": 0.153,
+          "p99_ms": 3.384,
+          "max_ms": 3.818,
+          "target_ms": 50.000,
+          "met": true
+        },
+        "fts_word": {
+          "runs": 1000,
+          "p50_ms": 0.224,
+          "p99_ms": 1.703,
+          "max_ms": 1.865,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_and": {
+          "runs": 1000,
+          "p50_ms": 0.259,
+          "p99_ms": 2.154,
+          "max_ms": 2.607,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_phrase": {
+          "runs": 1000,
+          "p50_ms": 0.381,
+          "p99_ms": 18.368,
+          "max_ms": 19.888,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_from_and_word": {
+          "runs": 1000,
+          "p50_ms": 0.128,
+          "p99_ms": 0.685,
+          "max_ms": 0.809,
+          "target_ms": 200.000,
+          "met": true
+        }
+      }
+    },
+    {
+      "cache_kib": 256,
+      "pass": true,
+      "reads": {
+        "list_uid_range": {
+          "runs": 1000,
+          "p50_ms": 0.321,
+          "p99_ms": 0.486,
+          "max_ms": 0.708,
+          "target_ms": 100.000,
+          "met": true
+        },
+        "changes_since": {
+          "runs": 1000,
+          "p50_ms": 0.171,
+          "p99_ms": 3.672,
+          "max_ms": 4.361,
+          "target_ms": 50.000,
+          "met": true
+        },
+        "fts_word": {
+          "runs": 1000,
+          "p50_ms": 0.221,
+          "p99_ms": 1.649,
+          "max_ms": 1.845,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_and": {
+          "runs": 1000,
+          "p50_ms": 0.269,
+          "p99_ms": 2.252,
+          "max_ms": 2.640,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_phrase": {
+          "runs": 1000,
+          "p50_ms": 0.381,
+          "p99_ms": 18.346,
+          "max_ms": 19.593,
+          "target_ms": 200.000,
+          "met": true
+        },
+        "fts_from_and_word": {
+          "runs": 1000,
+          "p50_ms": 0.130,
+          "p99_ms": 0.706,
+          "max_ms": 1.219,
+          "target_ms": 200.000,
+          "met": true
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+run	allocator	components	sessions	touch	cache_kib	readers	samples	rss_anon_median_mib	rss_anon_peak_mib	cpu_percent_of_one_core	tls_open_at_end	tls_closed	client_alive
+step1-listeners	system		0	light	512	0	180	0.41	0.41	0.000	0	0	n/a
+step2-tls	system		150	light	512	0	180	4.34	4.34	0.000	150	0	150
+step3-stores	system	stores	150	light	512	1	180	49.96	49.96	0.000	150	0	150
+step4-pools	system	stores,pools	150	light	512	2	180	80.26	80.26	0.000	150	0	150
+full-mimalloc	mimalloc	stores,pools,channels	150	light	512	2	600	228.86	228.86	0.000	150	0	150
+full-jemalloc	jemalloc	stores,pools,channels	150	light	512	2	600	84.55	84.55	0.000	150	0	150
+fill-mimalloc-cache-512	mimalloc	stores,pools,channels	150	fill	512	2	180	237.45	242.74	0.000	150	0	150
+fill-jemalloc-cache-512	jemalloc	stores,pools,channels	150	fill	512	2	180	121.45	121.45	0.000	150	0	150
+fill-system-cache-4096	system	stores,pools,channels	150	fill	4096	2	180	627.71	627.71	0.000	150	0	150
+fill-system-cache-1024	system	stores,pools,channels	150	fill	1024	2	180	208.74	208.74	0.000	150	0	150
+full-system	system	stores,pools,channels	150	light	512	2	600	81.73	81.73	0.000	150	0	150
+full-system-arena2	system-arena2	stores,pools,channels	150	light	512	2	600	79.68	79.68	0.000	150	0	150
+fill-system-cache-512	system	stores,pools,channels	150	fill	512	2	180	161.51	161.51	0.000	150	0	150
+fill-system-arena2-cache-512	system-arena2	stores,pools,channels	150	fill	512	2	180	115.82	115.82	0.000	150	0	150

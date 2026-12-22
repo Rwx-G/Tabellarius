@@ -1,0 +1,9 @@
+{
+  "ci_image": "tabellarius-ci:local",
+  "ci_image_id": "sha256:f40344dcf95d1ff6a1d3a1c7921d11acc4fb67fc37c7e9c672b7b34d5e05a898",
+  "spike_image_id": "sha256:3126f19b041411cb6be7920bc94ddc80460b230023b52f3e159f650fe3650d8c",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpus": 24,
+  "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+  "kernel": "6.18.33.2-microsoft-standard-WSL2"
+}

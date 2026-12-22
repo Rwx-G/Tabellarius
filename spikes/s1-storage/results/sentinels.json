@@ -1,0 +1,94 @@
+{
+  "sqlite": {
+    "encrypted": {
+      "pass": true,
+      "role": "no sentinel in any file, every byte inside an authenticated sealed unit",
+      "sentinel_docs_found_by_search": 5,
+      "literal_hits_while_open": [],
+      "literal_hits_after_close": [],
+      "metadata_sentinel_found": false,
+      "index_sentinel_found": false,
+      "sealed_coverage_while_open": {
+        "units_checked": 378,
+        "failures": 0,
+        "first_failures": []
+      },
+      "sealed_coverage_after_close": {
+        "units_checked": 269,
+        "failures": 0,
+        "first_failures": []
+      },
+      "files_while_open": ["account.db (4096 bytes)", "account.db-wal (1553272 bytes)"],
+      "files_after_close": ["account.db (1101824 bytes)"]
+    },
+    "plain_control": {
+      "pass": true,
+      "role": "control: metadata sentinel found by the literal scan, files not sealed",
+      "sentinel_docs_found_by_search": 5,
+      "literal_hits_while_open": ["account.db-wal:metadata", "account.db-wal:index"],
+      "literal_hits_after_close": ["account.db:metadata", "account.db:index"],
+      "metadata_sentinel_found": true,
+      "index_sentinel_found": true,
+      "sealed_coverage_while_open": {
+        "units_checked": 345,
+        "failures": 345,
+        "first_failures": ["db page 1", "wal frame at 32", "wal frame at 4152", "wal frame at 8272", "wal frame at 12392"]
+      },
+      "sealed_coverage_after_close": {
+        "units_checked": 244,
+        "failures": 244,
+        "first_failures": ["db page 1", "db page 2", "db page 3", "db page 4", "db page 5"]
+      },
+      "files_while_open": ["account.db (4096 bytes)", "account.db-shm (32768 bytes)", "account.db-wal (1417312 bytes)"],
+      "files_after_close": ["account.db (999424 bytes)"]
+    }
+  },
+  "redb-tantivy": {
+    "encrypted": {
+      "pass": true,
+      "role": "no sentinel in any file, every byte inside an authenticated sealed unit",
+      "sentinel_docs_found_by_search": 5,
+      "literal_hits_while_open": [],
+      "literal_hits_after_close": [],
+      "metadata_sentinel_found": false,
+      "index_sentinel_found": false,
+      "sealed_coverage_while_open": {
+        "units_checked": 245,
+        "index_files": 34,
+        "failures": 0,
+        "first_failures": []
+      },
+      "sealed_coverage_after_close": {
+        "units_checked": 245,
+        "index_files": 34,
+        "failures": 0,
+        "first_failures": []
+      },
+      "files_while_open": ["account.redb (288976 bytes)", "index/.managed.json (1266 bytes)", "index/.tantivy-meta.lock (0 bytes)", "index/.tantivy-writer.lock (0 bytes)", "index/31359c7a488d4389b58eaafc54f27557.fast (212 bytes)", "index/31359c7a488d4389b58eaafc54f27557.fieldnorm (411 bytes)", "index/31359c7a488d4389b58eaafc54f27557.idx (32980 bytes)", "index/31359c7a488d4389b58eaafc54f27557.pos (46985 bytes)", "index/31359c7a488d4389b58eaafc54f27557.store (377 bytes)", "index/31359c7a488d4389b58eaafc54f27557.term (82659 bytes)", "index/5121854572724bd7b06d567df299f561.fast (204 bytes)", "index/5121854572724bd7b06d567df299f561.fieldnorm (185 bytes)", "index/5121854572724bd7b06d567df299f561.idx (2378 bytes)", "index/5121854572724bd7b06d567df299f561.pos (3332 bytes)", "index/5121854572724bd7b06d567df299f561.store (195 bytes)", "index/5121854572724bd7b06d567df299f561.term (10676 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.fast (212 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.fieldnorm (411 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.idx (30458 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.pos (43569 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.store (377 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.term (78259 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.fast (212 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.fieldnorm (411 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.idx (32441 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.pos (46318 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.store (377 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.term (81634 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.fast (212 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.fieldnorm (411 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.idx (26446 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.pos (36066 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.store (377 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.term (70892 bytes)", "index/meta.json (2003 bytes)"],
+      "files_after_close": ["account.redb (288976 bytes)", "index/.managed.json (1266 bytes)", "index/.tantivy-meta.lock (0 bytes)", "index/.tantivy-writer.lock (0 bytes)", "index/31359c7a488d4389b58eaafc54f27557.fast (212 bytes)", "index/31359c7a488d4389b58eaafc54f27557.fieldnorm (411 bytes)", "index/31359c7a488d4389b58eaafc54f27557.idx (32980 bytes)", "index/31359c7a488d4389b58eaafc54f27557.pos (46985 bytes)", "index/31359c7a488d4389b58eaafc54f27557.store (377 bytes)", "index/31359c7a488d4389b58eaafc54f27557.term (82659 bytes)", "index/5121854572724bd7b06d567df299f561.fast (204 bytes)", "index/5121854572724bd7b06d567df299f561.fieldnorm (185 bytes)", "index/5121854572724bd7b06d567df299f561.idx (2378 bytes)", "index/5121854572724bd7b06d567df299f561.pos (3332 bytes)", "index/5121854572724bd7b06d567df299f561.store (195 bytes)", "index/5121854572724bd7b06d567df299f561.term (10676 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.fast (212 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.fieldnorm (411 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.idx (30458 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.pos (43569 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.store (377 bytes)", "index/9db06bd9c3c240bdb8dbd8b1b1d1bede.term (78259 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.fast (212 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.fieldnorm (411 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.idx (32441 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.pos (46318 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.store (377 bytes)", "index/c16f12a9eea74d8a8cb201ca63d634c4.term (81634 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.fast (212 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.fieldnorm (411 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.idx (26446 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.pos (36066 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.store (377 bytes)", "index/fdcf9f966ee54f7e9bde8de9db3d5932.term (70892 bytes)", "index/meta.json (2003 bytes)"]
+    },
+    "plain_control": {
+      "pass": true,
+      "role": "control: metadata sentinel found by the literal scan, files not sealed",
+      "sentinel_docs_found_by_search": 5,
+      "literal_hits_while_open": ["account.redb:metadata"],
+      "literal_hits_after_close": ["account.redb:metadata"],
+      "metadata_sentinel_found": true,
+      "index_sentinel_found": false,
+      "sealed_coverage_while_open": {
+        "units_checked": 174,
+        "index_files": 34,
+        "failures": 33,
+        "first_failures": ["length 282624 is not a sealed layout", "a78984028260469bb11e428e30037230.store: a78984028260469bb11e428e30037230.store chunk 0: UnknownFormat(57)", "1cd39094a63b40e18ce7ea7766991fff.fast: 1cd39094a63b40e18ce7ea7766991fff.fast chunk 0: UnknownFormat(57)", "a9c87981a8d74e0591c8fd09edb100c1.pos: a9c87981a8d74e0591c8fd09edb100c1.pos chunk 0: UnknownFormat(129)", "c1c27307fdc34187abb64365d5ad5374.pos: c1c27307fdc34187abb64365d5ad5374.pos chunk 0: UnknownFormat(57)"]
+      },
+      "sealed_coverage_after_close": {
+        "units_checked": 174,
+        "index_files": 34,
+        "failures": 33,
+        "first_failures": ["length 282624 is not a sealed layout", "a78984028260469bb11e428e30037230.store: a78984028260469bb11e428e30037230.store chunk 0: UnknownFormat(57)", "1cd39094a63b40e18ce7ea7766991fff.fast: 1cd39094a63b40e18ce7ea7766991fff.fast chunk 0: UnknownFormat(57)", "a9c87981a8d74e0591c8fd09edb100c1.pos: a9c87981a8d74e0591c8fd09edb100c1.pos chunk 0: UnknownFormat(129)", "c1c27307fdc34187abb64365d5ad5374.pos: c1c27307fdc34187abb64365d5ad5374.pos chunk 0: UnknownFormat(57)"]
+      },
+      "files_while_open": ["account.redb (282624 bytes)", "index/.managed.json (1234 bytes)", "index/.tantivy-meta.lock (0 bytes)", "index/.tantivy-writer.lock (0 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.fast (180 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.fieldnorm (379 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.idx (30202 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.pos (43217 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.store (345 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.term (77651 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.fast (180 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.fieldnorm (379 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.idx (32724 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.pos (46601 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.store (345 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.term (81987 bytes)", "index/a78984028260469bb11e428e30037230.fast (180 bytes)", "index/a78984028260469bb11e428e30037230.fieldnorm (379 bytes)", "index/a78984028260469bb11e428e30037230.idx (32185 bytes)", "index/a78984028260469bb11e428e30037230.pos (45934 bytes)", "index/a78984028260469bb11e428e30037230.store (345 bytes)", "index/a78984028260469bb11e428e30037230.term (80994 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.fast (180 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.fieldnorm (379 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.idx (26222 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.pos (35778 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.store (345 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.term (70316 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.fast (172 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.fieldnorm (153 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.idx (2346 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.pos (3300 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.store (163 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.term (10580 bytes)", "index/meta.json (1971 bytes)"],
+      "files_after_close": ["account.redb (282624 bytes)", "index/.managed.json (1234 bytes)", "index/.tantivy-meta.lock (0 bytes)", "index/.tantivy-writer.lock (0 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.fast (180 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.fieldnorm (379 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.idx (30202 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.pos (43217 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.store (345 bytes)", "index/00fcbd5c0c8b4c0c8cb67bbbd0b8f0f7.term (77651 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.fast (180 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.fieldnorm (379 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.idx (32724 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.pos (46601 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.store (345 bytes)", "index/1cd39094a63b40e18ce7ea7766991fff.term (81987 bytes)", "index/a78984028260469bb11e428e30037230.fast (180 bytes)", "index/a78984028260469bb11e428e30037230.fieldnorm (379 bytes)", "index/a78984028260469bb11e428e30037230.idx (32185 bytes)", "index/a78984028260469bb11e428e30037230.pos (45934 bytes)", "index/a78984028260469bb11e428e30037230.store (345 bytes)", "index/a78984028260469bb11e428e30037230.term (80994 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.fast (180 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.fieldnorm (379 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.idx (26222 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.pos (35778 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.store (345 bytes)", "index/a9c87981a8d74e0591c8fd09edb100c1.term (70316 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.fast (172 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.fieldnorm (153 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.idx (2346 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.pos (3300 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.store (163 bytes)", "index/c1c27307fdc34187abb64365d5ad5374.term (10580 bytes)", "index/meta.json (1971 bytes)"]
+    }
+  }
+}

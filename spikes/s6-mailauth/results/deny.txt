@@ -1,0 +1,132 @@
+error[banned]: crate 'chacha20 = 0.10.2' is explicitly banned
+   ┌─ /work/deny.toml:79:16
+   │
+79 │     { crate = "chacha20", reason = "AD-10: ciphers come from aws-lc-rs only" },
+   │                ━━━━━━━━             ─────────────────────────────────────── reason
+   │                │                     
+   │                banned here
+   │
+   ├ chacha20 v0.10.2
+     └── rand v0.10.5
+         ├── hickory-net v0.26.4
+         │   └── hickory-resolver v0.26.4
+         │       ├── mail-auth v0.17.0
+         │       │   └── s6-mailauth v0.0.0
+         │       └── s6-mailauth v0.0.0 (*)
+         ├── hickory-proto v0.26.4
+         │   ├── hickory-net v0.26.4 (*)
+         │   └── hickory-resolver v0.26.4 (*)
+         └── hickory-resolver v0.26.4 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'untrusted'
+    ┌─ /work/spikes/s6-mailauth/Cargo.lock:114:1
+    │  
+114 │ ╭ untrusted 0.7.1 registry+https://github.com/rust-lang/crates.io-index
+115 │ │ untrusted 0.9.0 registry+https://github.com/rust-lang/crates.io-index
+    │ ╰─────────────────────────────────────────────────────────────────────┘ lock entries
+    │  
+    ├ untrusted v0.7.1
+      └── aws-lc-rs v1.19.0
+          ├── hickory-net v0.26.4
+          │   └── hickory-resolver v0.26.4
+          │       ├── mail-auth v0.17.0
+          │       │   └── s6-mailauth v0.0.0
+          │       └── s6-mailauth v0.0.0 (*)
+          ├── hickory-proto v0.26.4
+          │   ├── hickory-net v0.26.4 (*)
+          │   └── hickory-resolver v0.26.4 (*)
+          ├── mail-auth v0.17.0 (*)
+          ├── rustls v0.23.48
+          │   ├── hickory-net v0.26.4 (*)
+          │   ├── hickory-resolver v0.26.4 (*)
+          │   └── tokio-rustls v0.26.6
+          │       ├── hickory-net v0.26.4 (*)
+          │       └── hickory-resolver v0.26.4 (*)
+          └── rustls-webpki v0.103.17
+              └── rustls v0.23.48 (*)
+    ├ untrusted v0.9.0
+      └── rustls-webpki v0.103.17
+          └── rustls v0.23.48
+              ├── hickory-net v0.26.4
+              │   └── hickory-resolver v0.26.4
+              │       ├── mail-auth v0.17.0
+              │       │   └── s6-mailauth v0.0.0
+              │       └── s6-mailauth v0.0.0 (*)
+              ├── hickory-resolver v0.26.4 (*)
+              └── tokio-rustls v0.26.6
+                  ├── hickory-net v0.26.4 (*)
+                  └── hickory-resolver v0.26.4 (*)
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+   ┌─ /work/deny.toml:85:38
+   │
+85 │     { crate = "cipher", wrappers = ["blowfish"], reason = "AD-10: ciphers come from aws-lc-rs only; blowfish serves the bcrypt verifier" },
+   │                                      ━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+   ┌─ /work/deny.toml:93:38
+   │
+93 │     { crate = "argon2", wrappers = ["tabellarius-auth"], reason = "AD-10: password hashing lives in auth only" },
+   │                                      ━━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+   ┌─ /work/deny.toml:94:38
+   │
+94 │     { crate = "bcrypt", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
+   │                                      ━━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+   ┌─ /work/deny.toml:95:40
+   │
+95 │     { crate = "blowfish", wrappers = ["bcrypt"], reason = "AD-10: reached only through the bcrypt verifier" },
+   │                                        ━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+   ┌─ /work/deny.toml:96:36
+   │
+96 │     { crate = "md-5", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
+   │                                    ━━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+   ┌─ /work/deny.toml:97:45
+   │
+97 │     { crate = "password-hash", wrappers = ["tabellarius-auth"], reason = "AD-10: password hashing lives in auth only" },
+   │                                             ━━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+   ┌─ /work/deny.toml:98:41
+   │
+98 │     { crate = "sha-crypt", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
+   │                                         ━━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+    ┌─ /work/deny.toml:100:40
+    │
+100 │     { crate = "rusqlite", wrappers = ["tabellarius-store", "tabellarius-vfs"], reason = "AD-3: only store and vfs touch SQLite" },
+    │                                        ━━━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+    ┌─ /work/deny.toml:100:61
+    │
+100 │     { crate = "rusqlite", wrappers = ["tabellarius-store", "tabellarius-vfs"], reason = "AD-3: only store and vfs touch SQLite" },
+    │                                                             ━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+    ┌─ /work/deny.toml:101:46
+    │
+101 │     { crate = "libsqlite3-sys", wrappers = ["tabellarius-store", "tabellarius-vfs", "rusqlite"], reason = "AD-3: only store and vfs touch SQLite" },
+    │                                              ━━━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+    ┌─ /work/deny.toml:101:67
+    │
+101 │     { crate = "libsqlite3-sys", wrappers = ["tabellarius-store", "tabellarius-vfs", "rusqlite"], reason = "AD-3: only store and vfs touch SQLite" },
+    │                                                                   ━━━━━━━━━━━━━━━ unmatched wrapper
+
+warning[unused-wrapper]: wrapper for banned crate was not encountered
+    ┌─ /work/deny.toml:101:86
+    │
+101 │     { crate = "libsqlite3-sys", wrappers = ["tabellarius-store", "tabellarius-vfs", "rusqlite"], reason = "AD-3: only store and vfs touch SQLite" },
+    │                                                                                      ━━━━━━━━ unmatched wrapper
+
+advisories ok, bans FAILED, licenses ok, sources ok

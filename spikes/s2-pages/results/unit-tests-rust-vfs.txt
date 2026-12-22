@@ -1,0 +1,35 @@
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running unittests src/main.rs (/target/spike-s2-bundled/release/build/s2-pages/230899cf59dfd29c/out/s2_pages-230899cf59dfd29c)
+
+running 28 tests
+test keys::tests::a_bare_file_name_lives_in_the_current_directory ... ok
+test page::tests::frame_header_mask_is_an_involution_bound_to_slot_and_fields ... ok
+test vfs::tests::journal_page_records_are_the_only_sealed_journal_io ... ok
+test keys::tests::write_atomic_removes_its_temporary_file_on_error ... ok
+test vfs::tests::main_database_reads_map_to_whole_pages ... ok
+test vfs::tests::wal_frames_split_into_header_and_page ... ok
+test keys::tests::write_atomic_never_follows_a_link_planted_at_the_temporary_name ... ok
+test keys::tests::a_key_listed_twice_under_one_kek_is_a_duplicate ... ok
+test keys::tests::sample_round_trips ... ok
+test keys::tests::a_key_missing_its_copy_under_one_kek_fails ... ok
+test keys::tests::a_missing_or_wrong_kek_fails ... ok
+test page::tests::seal_then_open_restores_payload_and_zeroes_reserved_bytes ... ok
+test page::tests::two_seals_of_one_page_use_different_nonces ... ok
+test keys::tests::generations_wider_than_the_page_format_cannot_be_encoded ... ok
+test keys::tests::a_file_without_a_server_dek_or_lookup_key_fails ... ok
+test keys::tests::two_copies_that_differ_are_inconsistent ... ok
+test page::tests::a_page_does_not_open_in_another_slot_role_or_database ... ok
+test keys::tests::dropping_or_reordering_entries_fails_authentication ... ok
+test page::tests::the_pool_hands_out_distinct_nonces_across_refills ... ok
+test page::tests::older_generations_open_until_removed ... ok
+test keys::tests::a_public_key_on_the_wrong_kind_or_of_the_wrong_length_fails ... ok
+test keys::tests::the_valid_base_decodes ... ok
+test keys::tests::keys_of_the_wrong_length_fail ... ok
+test page::tests::every_bit_of_a_sealed_page_is_authenticated ... ok
+test vfs::tests::a_page_1_without_the_spike_layout_is_refused_at_its_first_write ... ok
+test keys::tests::unknown_versions_fail_before_any_entry ... ok
+test keys::tests::every_truncation_and_every_bit_flip_fails ... ok
+test keys::tests::write_atomic_replaces_the_file_with_mode_0600 ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

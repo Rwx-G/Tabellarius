@@ -1,0 +1,158 @@
+{
+  "page_cipher_micro": {
+    "unit": "ns per 4096-byte page (median of 5 runs)",
+    "aes_256_gcm_siv_seal_with_pooled_nonce": 586.731,
+    "aes_256_gcm_siv_open": 480.335,
+    "aes_256_gcm_seal_reference": 458.168,
+    "aes_256_gcm_open_reference": 436.798,
+    "wal_frame_header_mask": 127.478,
+    "nonce_draw_12_bytes": 1391.393,
+    "nonce_from_pool": 7.984
+  },
+  "baseline": "plain",
+  "encrypted": "rust-vfs",
+  "plain": {
+    "messages": 20000,
+    "database_bytes": 140361728,
+    "build_seconds": 1.520,
+    "build_page_writes": 106309,
+    "bulk_write_seconds_median": 0.264,
+    "bulk_write_pages": 100246,
+    "scan_seconds_median": 0.019,
+    "scan_page_reads": 22046,
+    "latency": {
+      "point_lookup": {
+        "cold": {
+          "open_ms_median": 0.213,
+          "total_ms_median": 0.468,
+          "total_ms_p90": 0.687
+        },
+        "warm": {
+          "open_ms_median": 0.086,
+          "total_ms_median": 0.251,
+          "total_ms_p90": 0.437
+        }
+      },
+      "fts_search": {
+        "cold": {
+          "open_ms_median": 0.260,
+          "total_ms_median": 3.030,
+          "total_ms_p90": 4.209
+        },
+        "warm": {
+          "open_ms_median": 0.084,
+          "total_ms_median": 0.423,
+          "total_ms_p90": 1.225
+        }
+      },
+      "mailbox_page": {
+        "cold": {
+          "open_ms_median": 0.310,
+          "total_ms_median": 7.625,
+          "total_ms_p90": 9.545
+        },
+        "warm": {
+          "open_ms_median": 0.053,
+          "total_ms_median": 0.088,
+          "total_ms_p90": 0.126
+        }
+      }
+    }
+  },
+  "rust-vfs": {
+    "messages": 20000,
+    "database_bytes": 145375232,
+    "build_seconds": 1.828,
+    "build_page_writes": 113237,
+    "bulk_write_seconds_median": 0.350,
+    "bulk_write_pages": 100248,
+    "scan_seconds_median": 0.045,
+    "scan_page_reads": 24046,
+    "latency": {
+      "point_lookup": {
+        "cold": {
+          "open_ms_median": 0.244,
+          "total_ms_median": 0.531,
+          "total_ms_p90": 0.861
+        },
+        "warm": {
+          "open_ms_median": 0.088,
+          "total_ms_median": 0.355,
+          "total_ms_p90": 0.643
+        }
+      },
+      "fts_search": {
+        "cold": {
+          "open_ms_median": 0.303,
+          "total_ms_median": 3.805,
+          "total_ms_p90": 4.403
+        },
+        "warm": {
+          "open_ms_median": 0.091,
+          "total_ms_median": 0.963,
+          "total_ms_p90": 1.945
+        }
+      },
+      "mailbox_page": {
+        "cold": {
+          "open_ms_median": 0.363,
+          "total_ms_median": 11.116,
+          "total_ms_p90": 12.842
+        },
+        "warm": {
+          "open_ms_median": 0.043,
+          "total_ms_median": 0.134,
+          "total_ms_p90": 0.199
+        }
+      }
+    }
+  },
+  "overhead": {
+    "write_ns_per_page_added": 856.898,
+    "read_ns_per_page_added": 1088.286,
+    "latency": {
+      "point_lookup_cold": {
+        "baseline_ms_median": 0.468,
+        "encrypted_ms_median": 0.531,
+        "added_ms_median": 0.063,
+        "baseline_ms_p90": 0.687,
+        "encrypted_ms_p90": 0.861
+      },
+      "point_lookup_warm": {
+        "baseline_ms_median": 0.251,
+        "encrypted_ms_median": 0.355,
+        "added_ms_median": 0.104,
+        "baseline_ms_p90": 0.437,
+        "encrypted_ms_p90": 0.643
+      },
+      "fts_search_cold": {
+        "baseline_ms_median": 3.030,
+        "encrypted_ms_median": 3.805,
+        "added_ms_median": 0.775,
+        "baseline_ms_p90": 4.209,
+        "encrypted_ms_p90": 4.403
+      },
+      "fts_search_warm": {
+        "baseline_ms_median": 0.423,
+        "encrypted_ms_median": 0.963,
+        "added_ms_median": 0.541,
+        "baseline_ms_p90": 1.225,
+        "encrypted_ms_p90": 1.945
+      },
+      "mailbox_page_cold": {
+        "baseline_ms_median": 7.625,
+        "encrypted_ms_median": 11.116,
+        "added_ms_median": 3.491,
+        "baseline_ms_p90": 9.545,
+        "encrypted_ms_p90": 12.842
+      },
+      "mailbox_page_warm": {
+        "baseline_ms_median": 0.088,
+        "encrypted_ms_median": 0.134,
+        "added_ms_median": 0.045,
+        "baseline_ms_p90": 0.126,
+        "encrypted_ms_p90": 0.199
+      }
+    }
+  }
+}

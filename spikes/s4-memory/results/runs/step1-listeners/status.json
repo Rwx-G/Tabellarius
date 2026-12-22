@@ -1,0 +1,61 @@
+{
+  "pid": 7,
+  "config": {
+    "allocator": "system",
+    "malloc_arena_max": null,
+    "components": "",
+    "cores_seen": 24,
+    "worker_threads": 4,
+    "max_blocking_threads": 16,
+    "hash_permits": 2,
+    "session_read_buffer_bytes": 8192,
+    "session_write_buffer_bytes": 8192,
+    "sqlite_cache_kib_per_connection": 512
+  },
+  "tls_sessions_open": 0,
+  "tls_sessions_open_by_port": {
+    "25": 0,
+    "465": 0,
+    "587": 0,
+    "143": 0,
+    "993": 0,
+    "80": 0,
+    "443": 0
+  },
+  "tls_sessions_closed": 0,
+  "tls_handshakes_failed": 0,
+  "accounts_open": 0,
+  "selected_mailboxes": 0,
+  "uid_map_bytes": 0,
+  "hash_permits_available": 2,
+  "proc_status": {
+    "VmPeak": "345896 kB",
+    "VmSize": "280372 kB",
+    "VmLck": "0 kB",
+    "VmPin": "0 kB",
+    "VmHWM": "5528 kB",
+    "VmRSS": "5528 kB",
+    "RssAnon": "428 kB",
+    "RssFile": "5100 kB",
+    "RssShmem": "0 kB",
+    "VmData": "9024 kB",
+    "VmStk": "132 kB",
+    "VmExe": "5024 kB",
+    "VmLib": "2084 kB",
+    "VmPTE": "92 kB",
+    "VmSwap": "0 kB",
+    "Threads": "5"
+  },
+  "glibc_mallinfo2": {
+    "arena_bytes": 675840,
+    "mmapped_bytes": 0,
+    "in_use_bytes": 158272,
+    "free_in_arena_bytes": 517568,
+    "free_chunks": 13,
+    "releasable_top_bytes": 20128,
+    "fastbin_free_bytes": 576,
+    "mmapped_chunks": 0,
+    "unused_smblks": 6,
+    "unused_usmblks": 0
+  }
+}

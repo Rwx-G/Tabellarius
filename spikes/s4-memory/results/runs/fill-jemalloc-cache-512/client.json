@@ -1,0 +1,52 @@
+{
+  "pass": true,
+  "sessions": 150,
+  "established": 150,
+  "alive_at_release": 150,
+  "seconds_from_start_to_release": 241.291,
+  "per_port": {
+    "25": {
+      "sessions": 25,
+      "established": 25,
+      "alive_at_release": 25,
+      "version": "TLSv1_3",
+      "group": "X25519MLKEM768"
+    },
+    "465": {
+      "sessions": 25,
+      "established": 25,
+      "alive_at_release": 25,
+      "version": "TLSv1_3",
+      "group": "X25519MLKEM768"
+    },
+    "587": {
+      "sessions": 25,
+      "established": 25,
+      "alive_at_release": 25,
+      "version": "TLSv1_3",
+      "group": "X25519MLKEM768"
+    },
+    "143": {
+      "sessions": 25,
+      "established": 25,
+      "alive_at_release": 25,
+      "version": "TLSv1_3",
+      "group": "X25519MLKEM768"
+    },
+    "993": {
+      "sessions": 25,
+      "established": 25,
+      "alive_at_release": 25,
+      "version": "TLSv1_3",
+      "group": "X25519MLKEM768"
+    },
+    "443": {
+      "sessions": 25,
+      "established": 25,
+      "alive_at_release": 25,
+      "version": "TLSv1_3",
+      "group": "X25519MLKEM768"
+    }
+  },
+  "errors": []
+}

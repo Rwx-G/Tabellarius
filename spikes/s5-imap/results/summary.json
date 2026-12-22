@@ -1,0 +1,1 @@
+{"deny_exit":2,"matrix_rows_passed":6,"scripted":{"pass":35,"fail":0,"skip":37,"shared_flags":0,"prototype_bug":0,"crate_gap":0},"stress_errors":{"total":579,"shared_flags":579,"prototype_bug":0,"crate_gap":0},"failures":[]}

@@ -1,0 +1,2199 @@
+{
+  "engine": "redb-tantivy",
+  "method": "LazyFS 0.3.1 (FUSE): the writer is SIGKILLed once ready, then lazyfs::clear-cache drops every write not fsynced, then the store is checked through the mount",
+  "lazyfs_control": {
+    "pass": true,
+    "synced_write_kept": true,
+    "unsynced_write_dropped": true
+  },
+  "tested": {
+    "pass": true,
+    "engine": "redb-tantivy",
+    "configuration": "default",
+    "runs_planned": 100,
+    "runs_done": 100,
+    "failed_runs": 0,
+    "runs_with_at_least_one_ack": 72,
+    "runs_with_at_least_one_ack_passing": 72,
+    "acknowledged_submissions": 163,
+    "runs_losing_an_acknowledged_write": 0,
+    "detail": [
+      {
+        "pass": true,
+        "acks": 8,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 102.920,
+          "check_ms": 140.583,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 551,
+          "acked_seq": 548,
+          "acked_present": true,
+          "messages": 513,
+          "appends_logged": 513,
+          "index_docs": 513
+        }
+      },
+      {
+        "pass": true,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 52.720,
+          "check_ms": 95.740,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 570,
+          "acked_seq": 564,
+          "acked_present": true,
+          "messages": 520,
+          "appends_logged": 520,
+          "index_docs": 520
+        }
+      },
+      {
+        "pass": true,
+        "acks": 13,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 105.468,
+          "check_ms": 176.595,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 635,
+          "acked_seq": 635,
+          "acked_present": true,
+          "messages": 549,
+          "appends_logged": 549,
+          "index_docs": 549
+        }
+      },
+      {
+        "pass": true,
+        "acks": 11,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 95.311,
+          "check_ms": 159.374,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 682,
+          "acked_seq": 678,
+          "acked_present": true,
+          "messages": 572,
+          "appends_logged": 572,
+          "index_docs": 572
+        }
+      },
+      {
+        "pass": true,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 90.309,
+          "check_ms": 160.626,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 704,
+          "acked_seq": 699,
+          "acked_present": true,
+          "messages": 581,
+          "appends_logged": 581,
+          "index_docs": 581
+        }
+      },
+      {
+        "pass": true,
+        "acks": 10,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 146.595,
+          "check_ms": 230.928,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 749,
+          "acked_seq": 749,
+          "acked_present": true,
+          "messages": 602,
+          "appends_logged": 602,
+          "index_docs": 602
+        }
+      },
+      {
+        "pass": true,
+        "acks": 4,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 123.783,
+          "check_ms": 225.013,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 772,
+          "acked_seq": 770,
+          "acked_present": true,
+          "messages": 610,
+          "appends_logged": 610,
+          "index_docs": 610
+        }
+      },
+      {
+        "pass": true,
+        "acks": 5,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 146.742,
+          "check_ms": 252.421,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 802,
+          "acked_seq": 798,
+          "acked_present": true,
+          "messages": 627,
+          "appends_logged": 627,
+          "index_docs": 627
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 147.014,
+          "check_ms": 258.972,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 809,
+          "acked_seq": 806,
+          "acked_present": true,
+          "messages": 630,
+          "appends_logged": 630,
+          "index_docs": 630
+        }
+      },
+      {
+        "pass": true,
+        "acks": 5,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 161.342,
+          "check_ms": 288.299,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 840,
+          "acked_seq": 835,
+          "acked_present": true,
+          "messages": 642,
+          "appends_logged": 642,
+          "index_docs": 642
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 170.089,
+          "check_ms": 302.387,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 854,
+          "acked_seq": 850,
+          "acked_present": true,
+          "messages": 648,
+          "appends_logged": 648,
+          "index_docs": 648
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 176.406,
+          "check_ms": 310.873,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 869,
+          "acked_seq": 864,
+          "acked_present": true,
+          "messages": 656,
+          "appends_logged": 656,
+          "index_docs": 656
+        }
+      },
+      {
+        "pass": true,
+        "acks": 4,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 179.086,
+          "check_ms": 555.306,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 894,
+          "acked_seq": 887,
+          "acked_present": true,
+          "messages": 666,
+          "appends_logged": 666,
+          "index_docs": 666
+        }
+      },
+      {
+        "pass": true,
+        "acks": 4,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 201.878,
+          "check_ms": 359.156,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 917,
+          "acked_seq": 913,
+          "acked_present": true,
+          "messages": 678,
+          "appends_logged": 678,
+          "index_docs": 678
+        }
+      },
+      {
+        "pass": true,
+        "acks": 5,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 168.286,
+          "check_ms": 277.835,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 943,
+          "acked_seq": 937,
+          "acked_present": true,
+          "messages": 691,
+          "appends_logged": 691,
+          "index_docs": 691
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 222.509,
+          "check_ms": 430.467,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 950,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 694,
+          "appends_logged": 694,
+          "index_docs": 694
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 234.045,
+          "check_ms": 414.946,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 963,
+          "acked_seq": 957,
+          "acked_present": true,
+          "messages": 699,
+          "appends_logged": 699,
+          "index_docs": 699
+        }
+      },
+      {
+        "pass": true,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 223.426,
+          "check_ms": 396.018,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 983,
+          "acked_seq": 978,
+          "acked_present": true,
+          "messages": 705,
+          "appends_logged": 705,
+          "index_docs": 705
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 232.916,
+          "check_ms": 411.142,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 998,
+          "acked_seq": 994,
+          "acked_present": true,
+          "messages": 710,
+          "appends_logged": 710,
+          "index_docs": 710
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 240.938,
+          "check_ms": 417.421,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1002,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 711,
+          "appends_logged": 711,
+          "index_docs": 711
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 236.192,
+          "check_ms": 414.665,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1009,
+          "acked_seq": 1004,
+          "acked_present": true,
+          "messages": 713,
+          "appends_logged": 713,
+          "index_docs": 713
+        }
+      },
+      {
+        "pass": true,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 265.527,
+          "check_ms": 453.714,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1026,
+          "acked_seq": 1021,
+          "acked_present": true,
+          "messages": 721,
+          "appends_logged": 721,
+          "index_docs": 721
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 249.956,
+          "check_ms": 656.852,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1037,
+          "acked_seq": 1033,
+          "acked_present": true,
+          "messages": 727,
+          "appends_logged": 727,
+          "index_docs": 727
+        }
+      },
+      {
+        "pass": true,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 284.351,
+          "check_ms": 480.143,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1058,
+          "acked_seq": 1052,
+          "acked_present": true,
+          "messages": 734,
+          "appends_logged": 734,
+          "index_docs": 734
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 261.455,
+          "check_ms": 464.410,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1063,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 737,
+          "appends_logged": 737,
+          "index_docs": 737
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 295.161,
+          "check_ms": 503.073,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1076,
+          "acked_seq": 1071,
+          "acked_present": true,
+          "messages": 743,
+          "appends_logged": 743,
+          "index_docs": 743
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 290.162,
+          "check_ms": 509.650,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1087,
+          "acked_seq": 1083,
+          "acked_present": true,
+          "messages": 749,
+          "appends_logged": 749,
+          "index_docs": 749
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 292.192,
+          "check_ms": 561.878,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1097,
+          "acked_seq": 1092,
+          "acked_present": true,
+          "messages": 754,
+          "appends_logged": 754,
+          "index_docs": 754
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 303.254,
+          "check_ms": 556.258,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1102,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 756,
+          "appends_logged": 756,
+          "index_docs": 756
+        }
+      },
+      {
+        "pass": true,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 313.312,
+          "check_ms": 542.963,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1120,
+          "acked_seq": 1115,
+          "acked_present": true,
+          "messages": 764,
+          "appends_logged": 764,
+          "index_docs": 764
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 305.970,
+          "check_ms": 534.829,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1135,
+          "acked_seq": 1130,
+          "acked_present": true,
+          "messages": 771,
+          "appends_logged": 771,
+          "index_docs": 771
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 314.408,
+          "check_ms": 543.588,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1144,
+          "acked_seq": 1139,
+          "acked_present": true,
+          "messages": 776,
+          "appends_logged": 776,
+          "index_docs": 776
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 315.036,
+          "check_ms": 544.954,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1154,
+          "acked_seq": 1148,
+          "acked_present": true,
+          "messages": 781,
+          "appends_logged": 781,
+          "index_docs": 781
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 314.750,
+          "check_ms": 561.992,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1165,
+          "acked_seq": 1161,
+          "acked_present": true,
+          "messages": 786,
+          "appends_logged": 786,
+          "index_docs": 786
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 383.922,
+          "check_ms": 641.450,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1178,
+          "acked_seq": 1174,
+          "acked_present": true,
+          "messages": 792,
+          "appends_logged": 792,
+          "index_docs": 792
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 408.275,
+          "check_ms": 659.012,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1189,
+          "acked_seq": 1183,
+          "acked_present": true,
+          "messages": 796,
+          "appends_logged": 796,
+          "index_docs": 796
+        }
+      },
+      {
+        "pass": true,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 360.588,
+          "check_ms": 615.825,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1207,
+          "acked_seq": 1202,
+          "acked_present": true,
+          "messages": 806,
+          "appends_logged": 806,
+          "index_docs": 806
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 375.795,
+          "check_ms": 637.861,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1215,
+          "acked_seq": 1209,
+          "acked_present": true,
+          "messages": 810,
+          "appends_logged": 810,
+          "index_docs": 810
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 387.123,
+          "check_ms": 649.983,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1222,
+          "acked_seq": 1219,
+          "acked_present": true,
+          "messages": 815,
+          "appends_logged": 815,
+          "index_docs": 815
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 384.761,
+          "check_ms": 657.987,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1231,
+          "acked_seq": 1227,
+          "acked_present": true,
+          "messages": 817,
+          "appends_logged": 817,
+          "index_docs": 817
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 380.368,
+          "check_ms": 698.869,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1236,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 819,
+          "appends_logged": 819,
+          "index_docs": 819
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 396.699,
+          "check_ms": 675.313,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1249,
+          "acked_seq": 1246,
+          "acked_present": true,
+          "messages": 823,
+          "appends_logged": 823,
+          "index_docs": 823
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 398.649,
+          "check_ms": 668.780,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1253,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 825,
+          "appends_logged": 825,
+          "index_docs": 825
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 378.487,
+          "check_ms": 655.470,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1259,
+          "acked_seq": 1257,
+          "acked_present": true,
+          "messages": 828,
+          "appends_logged": 828,
+          "index_docs": 828
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 369.290,
+          "check_ms": 654.287,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1263,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 830,
+          "appends_logged": 830,
+          "index_docs": 830
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 376.253,
+          "check_ms": 671.839,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1279,
+          "acked_seq": 1274,
+          "acked_present": true,
+          "messages": 838,
+          "appends_logged": 838,
+          "index_docs": 838
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 374.487,
+          "check_ms": 659.877,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1283,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 840,
+          "appends_logged": 840,
+          "index_docs": 840
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 375.786,
+          "check_ms": 692.371,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1292,
+          "acked_seq": 1288,
+          "acked_present": true,
+          "messages": 844,
+          "appends_logged": 844,
+          "index_docs": 844
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 362.090,
+          "check_ms": 650.340,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1297,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 846,
+          "appends_logged": 846,
+          "index_docs": 846
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 365.315,
+          "check_ms": 665.482,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1306,
+          "acked_seq": 1303,
+          "acked_present": true,
+          "messages": 848,
+          "appends_logged": 848,
+          "index_docs": 848
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 369.851,
+          "check_ms": 667.165,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1324,
+          "acked_seq": 1319,
+          "acked_present": true,
+          "messages": 854,
+          "appends_logged": 854,
+          "index_docs": 854
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 485.007,
+          "check_ms": 810.752,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1327,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 855,
+          "appends_logged": 855,
+          "index_docs": 855
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 383.437,
+          "check_ms": 700.117,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1331,
+          "acked_seq": 1331,
+          "acked_present": true,
+          "messages": 858,
+          "appends_logged": 858,
+          "index_docs": 858
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 409.811,
+          "check_ms": 721.660,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1340,
+          "acked_seq": 1338,
+          "acked_present": true,
+          "messages": 862,
+          "appends_logged": 862,
+          "index_docs": 862
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 386.384,
+          "check_ms": 694.894,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1345,
+          "acked_seq": 1342,
+          "acked_present": true,
+          "messages": 865,
+          "appends_logged": 865,
+          "index_docs": 865
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 394.442,
+          "check_ms": 745.352,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1356,
+          "acked_seq": 1354,
+          "acked_present": true,
+          "messages": 869,
+          "appends_logged": 869,
+          "index_docs": 869
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 395.980,
+          "check_ms": 716.261,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1369,
+          "acked_seq": 1364,
+          "acked_present": true,
+          "messages": 876,
+          "appends_logged": 876,
+          "index_docs": 876
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 398.075,
+          "check_ms": 728.212,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1376,
+          "acked_seq": 1372,
+          "acked_present": true,
+          "messages": 880,
+          "appends_logged": 880,
+          "index_docs": 880
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 420.399,
+          "check_ms": 753.899,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1386,
+          "acked_seq": 1382,
+          "acked_present": true,
+          "messages": 885,
+          "appends_logged": 885,
+          "index_docs": 885
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 459.609,
+          "check_ms": 1242.643,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1393,
+          "acked_seq": 1391,
+          "acked_present": true,
+          "messages": 889,
+          "appends_logged": 889,
+          "index_docs": 889
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 433.820,
+          "check_ms": 772.492,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1401,
+          "acked_seq": 1397,
+          "acked_present": true,
+          "messages": 892,
+          "appends_logged": 892,
+          "index_docs": 892
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 418.704,
+          "check_ms": 776.684,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1405,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 893,
+          "appends_logged": 893,
+          "index_docs": 893
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 429.915,
+          "check_ms": 778.715,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1412,
+          "acked_seq": 1409,
+          "acked_present": true,
+          "messages": 896,
+          "appends_logged": 896,
+          "index_docs": 896
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 471.773,
+          "check_ms": 840.120,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1428,
+          "acked_seq": 1421,
+          "acked_present": true,
+          "messages": 902,
+          "appends_logged": 902,
+          "index_docs": 902
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 453.463,
+          "check_ms": 834.256,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1439,
+          "acked_seq": 1437,
+          "acked_present": true,
+          "messages": 906,
+          "appends_logged": 906,
+          "index_docs": 906
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 466.978,
+          "check_ms": 827.535,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1446,
+          "acked_seq": 1443,
+          "acked_present": true,
+          "messages": 909,
+          "appends_logged": 909,
+          "index_docs": 909
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 523.101,
+          "check_ms": 856.922,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1450,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 912,
+          "appends_logged": 912,
+          "index_docs": 912
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 467.554,
+          "check_ms": 829.523,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1464,
+          "acked_seq": 1461,
+          "acked_present": true,
+          "messages": 918,
+          "appends_logged": 918,
+          "index_docs": 918
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 487.105,
+          "check_ms": 843.122,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1476,
+          "acked_seq": 1471,
+          "acked_present": true,
+          "messages": 923,
+          "appends_logged": 923,
+          "index_docs": 923
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 539.782,
+          "check_ms": 886.963,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1481,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 924,
+          "appends_logged": 924,
+          "index_docs": 924
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 518.667,
+          "check_ms": 863.655,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1487,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 927,
+          "appends_logged": 927,
+          "index_docs": 927
+        }
+      },
+      {
+        "pass": true,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 475.853,
+          "check_ms": 869.154,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1498,
+          "acked_seq": 1498,
+          "acked_present": true,
+          "messages": 933,
+          "appends_logged": 933,
+          "index_docs": 933
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 475.378,
+          "check_ms": 851.678,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1502,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 935,
+          "appends_logged": 935,
+          "index_docs": 935
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 455.905,
+          "check_ms": 799.160,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1512,
+          "acked_seq": 1507,
+          "acked_present": true,
+          "messages": 940,
+          "appends_logged": 940,
+          "index_docs": 940
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 476.668,
+          "check_ms": 868.868,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1522,
+          "acked_seq": 1517,
+          "acked_present": true,
+          "messages": 945,
+          "appends_logged": 945,
+          "index_docs": 945
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 472.484,
+          "check_ms": 838.746,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1528,
+          "acked_seq": 1524,
+          "acked_present": true,
+          "messages": 949,
+          "appends_logged": 949,
+          "index_docs": 949
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 442.337,
+          "check_ms": 909.844,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1531,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 950,
+          "appends_logged": 950,
+          "index_docs": 950
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 729.233,
+          "check_ms": 1192.892,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1533,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 951,
+          "appends_logged": 951,
+          "index_docs": 951
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 544.688,
+          "check_ms": 922.164,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1538,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 953,
+          "appends_logged": 953,
+          "index_docs": 953
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 460.911,
+          "check_ms": 841.107,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1546,
+          "acked_seq": 1543,
+          "acked_present": true,
+          "messages": 956,
+          "appends_logged": 956,
+          "index_docs": 956
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 489.393,
+          "check_ms": 942.817,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1555,
+          "acked_seq": 1549,
+          "acked_present": true,
+          "messages": 960,
+          "appends_logged": 960,
+          "index_docs": 960
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 445.538,
+          "check_ms": 801.103,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1564,
+          "acked_seq": 1559,
+          "acked_present": true,
+          "messages": 964,
+          "appends_logged": 964,
+          "index_docs": 964
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 498.987,
+          "check_ms": 881.907,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1574,
+          "acked_seq": 1569,
+          "acked_present": true,
+          "messages": 966,
+          "appends_logged": 966,
+          "index_docs": 966
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 518.453,
+          "check_ms": 901.760,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1583,
+          "acked_seq": 1578,
+          "acked_present": true,
+          "messages": 969,
+          "appends_logged": 969,
+          "index_docs": 969
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 535.716,
+          "check_ms": 992.379,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1590,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 972,
+          "appends_logged": 972,
+          "index_docs": 972
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 571.448,
+          "check_ms": 1473.904,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1601,
+          "acked_seq": 1596,
+          "acked_present": true,
+          "messages": 977,
+          "appends_logged": 977,
+          "index_docs": 977
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 514.788,
+          "check_ms": 903.477,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1610,
+          "acked_seq": 1606,
+          "acked_present": true,
+          "messages": 981,
+          "appends_logged": 981,
+          "index_docs": 981
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 495.913,
+          "check_ms": 948.010,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1615,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 984,
+          "appends_logged": 984,
+          "index_docs": 984
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 654.895,
+          "check_ms": 1126.084,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1621,
+          "acked_seq": 1619,
+          "acked_present": true,
+          "messages": 986,
+          "appends_logged": 986,
+          "index_docs": 986
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 545.886,
+          "check_ms": 998.706,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1624,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 987,
+          "appends_logged": 987,
+          "index_docs": 987
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 578.278,
+          "check_ms": 1007.831,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1635,
+          "acked_seq": 1629,
+          "acked_present": true,
+          "messages": 993,
+          "appends_logged": 993,
+          "index_docs": 993
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 593.137,
+          "check_ms": 996.985,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1639,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 995,
+          "appends_logged": 995,
+          "index_docs": 995
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 555.928,
+          "check_ms": 1002.990,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1649,
+          "acked_seq": 1643,
+          "acked_present": true,
+          "messages": 999,
+          "appends_logged": 999,
+          "index_docs": 999
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 536.940,
+          "check_ms": 955.161,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1654,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 1001,
+          "appends_logged": 1001,
+          "index_docs": 1001
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 611.592,
+          "check_ms": 1026.903,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1658,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 1003,
+          "appends_logged": 1003,
+          "index_docs": 1003
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 668.401,
+          "check_ms": 1066.542,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1660,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 1004,
+          "appends_logged": 1004,
+          "index_docs": 1004
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 568.975,
+          "check_ms": 986.591,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1666,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 1007,
+          "appends_logged": 1007,
+          "index_docs": 1007
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 572.739,
+          "check_ms": 996.915,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1669,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 1009,
+          "appends_logged": 1009,
+          "index_docs": 1009
+        }
+      },
+      {
+        "pass": true,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 540.353,
+          "check_ms": 949.987,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1678,
+          "acked_seq": 1675,
+          "acked_present": true,
+          "messages": 1014,
+          "appends_logged": 1014,
+          "index_docs": 1014
+        }
+      },
+      {
+        "pass": true,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": true,
+          "open_ms": 571.996,
+          "check_ms": 988.740,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 1682,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 1017,
+          "appends_logged": 1017,
+          "index_docs": 1017
+        }
+      }
+    ]
+  },
+  "negative_control_not_durable": {
+    "pass": false,
+    "engine": "redb-tantivy",
+    "configuration": "not-durable-control",
+    "runs_planned": 20,
+    "runs_done": 20,
+    "failed_runs": 20,
+    "runs_with_at_least_one_ack": 18,
+    "runs_with_at_least_one_ack_passing": 0,
+    "acknowledged_submissions": 81,
+    "runs_losing_an_acknowledged_write": 18,
+    "detail": [
+      {
+        "pass": false,
+        "acks": 10,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 37.131,
+          "check_ms": 78.201,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 554,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 524
+        }
+      },
+      {
+        "pass": false,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 37.293,
+          "check_ms": 85.579,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 520,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 529
+        }
+      },
+      {
+        "pass": false,
+        "acks": 14,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 72.493,
+          "check_ms": 131.250,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 566,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 554
+        }
+      },
+      {
+        "pass": false,
+        "acks": 9,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 95.130,
+          "check_ms": 166.024,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 547,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 571
+        }
+      },
+      {
+        "pass": false,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 86.429,
+          "check_ms": 174.233,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 517,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 576
+        }
+      },
+      {
+        "pass": false,
+        "acks": 8,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 132.874,
+          "check_ms": 236.698,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 541,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 592
+        }
+      },
+      {
+        "pass": false,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 105.369,
+          "check_ms": 221.935,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 527,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 601
+        }
+      },
+      {
+        "pass": false,
+        "acks": 4,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 131.985,
+          "check_ms": 240.273,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 528,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 611
+        }
+      },
+      {
+        "pass": false,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 119.811,
+          "check_ms": 234.546,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 514,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 614
+        }
+      },
+      {
+        "pass": false,
+        "acks": 5,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 130.360,
+          "check_ms": 256.028,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 530,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 622
+        }
+      },
+      {
+        "pass": false,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 136.851,
+          "check_ms": 285.091,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 518,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 627
+        }
+      },
+      {
+        "pass": false,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 154.783,
+          "check_ms": 286.537,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 520,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 635
+        }
+      },
+      {
+        "pass": false,
+        "acks": 4,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 177.677,
+          "check_ms": 329.340,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 527,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 646
+        }
+      },
+      {
+        "pass": false,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 190.296,
+          "check_ms": 353.950,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 524,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 656
+        }
+      },
+      {
+        "pass": false,
+        "acks": 4,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 182.752,
+          "check_ms": 338.598,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 529,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 664
+        }
+      },
+      {
+        "pass": false,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": false,
+          "open_ms": 191.475,
+          "check_ms": 370.454,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 666
+        }
+      },
+      {
+        "pass": false,
+        "acks": 1,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 192.155,
+          "check_ms": 357.043,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 516,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 669
+        }
+      },
+      {
+        "pass": false,
+        "acks": 3,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 205.347,
+          "check_ms": 374.601,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 525,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 678
+        }
+      },
+      {
+        "pass": false,
+        "acks": 2,
+        "child_errors": [],
+        "acked_write_lost": true,
+        "check": {
+          "pass": false,
+          "open_ms": 219.584,
+          "check_ms": 386.210,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 521,
+          "acked_present": false,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 685
+        }
+      },
+      {
+        "pass": false,
+        "acks": 0,
+        "child_errors": [],
+        "acked_write_lost": false,
+        "check": {
+          "pass": false,
+          "open_ms": 251.136,
+          "check_ms": 428.555,
+          "integrity": "redb check_integrity ok; tantivy corrupted files 0",
+          "last_seq": 510,
+          "acked_seq": 0,
+          "acked_present": true,
+          "messages": 500,
+          "appends_logged": 500,
+          "index_docs": 686
+        }
+      }
+    ]
+  },
+  "negative_control_detected_a_loss": true,
+  "pass": true
+}

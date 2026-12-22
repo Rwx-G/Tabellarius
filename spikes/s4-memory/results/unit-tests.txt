@@ -1,0 +1,76 @@
+   Compiling libc v0.2.192
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.18
+   Compiling pkg-config v0.3.34
+   Compiling dunce v1.0.5
+   Compiling fs_extra v1.3.0
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling aws-lc-rs v1.19.0
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.7.1
+   Compiling vcpkg v0.2.15
+   Compiling untrusted v0.9.0
+   Compiling foldhash v0.2.0
+   Compiling rustls v0.23.48
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.19
+   Compiling subtle v2.6.1
+   Compiling once_cell v1.21.4
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling fallible-iterator v0.3.0
+   Compiling smallvec v1.16.7
+   Compiling bitflags v2.13.2
+   Compiling rustls-pki-types v1.16.0
+   Compiling hashbrown v0.17.2
+   Compiling syn v3.0.10
+   Compiling hashlink v0.12.3
+   Compiling jobserver v0.1.36
+   Compiling errno v0.3.15
+   Compiling socket2 v0.6.7
+   Compiling mio v1.2.6
+   Compiling signal-hook-registry v1.4.9
+   Compiling cc v1.15.0
+   Compiling cmake v0.1.58
+   Compiling libsqlite3-sys v0.40.0
+   Compiling aws-lc-sys v0.47.0
+   Compiling tokio-macros v2.7.2
+   Compiling tokio v1.54.1
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling rusqlite v0.43.0
+   Compiling s4-memory v0.0.0 (/spike)
+    Finished `release` profile [optimized + debuginfo] target(s) in 39.98s
+     Running unittests src/main.rs (/target/release/build/s4-memory/1636a600d553f82b/out/s4_memory-1636a600d553f82b)
+
+running 26 tests
+test keys::tests::a_generation_past_24_bits_is_refused - should panic ... ok
+test client::tests::imap_sessions_take_each_account_once_before_any_twice ... ok
+test client::tests::sessions_spread_evenly_over_the_ports ... ok
+test client::tests::without_accounts_no_session_logs_in ... ok
+test conn::tests::a_line_stops_at_max_line ... ok
+test model::tests::every_op_variant_round_trips ... ok
+test model::tests::the_encoding_is_fixed ... ok
+test page::tests::frame_header_mask_is_an_involution_bound_to_slot_and_fields ... ok
+test model::tests::truncated_or_extended_ops_are_refused ... ok
+test vfs::tests::journal_page_records_are_the_only_sealed_journal_io ... ok
+test vfs::tests::wal_frames_split_into_header_and_page ... ok
+test tls::tests::hybrid_first_then_classical_with_x25519_first ... ok
+test vfs::tests::main_database_reads_map_to_whole_pages ... ok
+test workload::tests::sentinel_text_only_in_flagged_blobs ... ok
+test workload::tests::the_raw_message_has_the_recorded_size ... ok
+test keys::tests::a_sealed_unit_opens_only_in_its_context ... ok
+test page::tests::the_pool_hands_out_distinct_nonces_across_refills ... ok
+test page::tests::older_generations_open_until_removed ... ok
+test keys::tests::every_trailer_and_payload_bit_is_authenticated ... ok
+test page::tests::a_page_does_not_open_in_another_slot_role_or_database ... ok
+test page::tests::seal_then_open_restores_payload_and_zeroes_reserved_bytes ... ok
+test page::tests::two_seals_of_one_page_use_different_nonces ... ok
+test page::tests::every_bit_of_a_sealed_page_is_authenticated ... ok
+test workload::tests::messages_and_text_are_deterministic ... ok
+test workload::tests::sizes_have_the_reference_median_and_mean ... ok
+test conn::tests::a_line_survives_a_cancelled_read ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+

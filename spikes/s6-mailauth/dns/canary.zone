@@ -1,0 +1,9 @@
+; The canary answers every name, with records that would change a DMARC
+; outcome, so a bypass shows in the results as well as in its log.
+$ORIGIN test.
+$TTL 300
+@  SOA ns.test. hostmaster.test. 1 3600 600 86400 300
+@  NS  ns
+ns A   10.253.56.54
+*  TXT "v=DMARC1; p=none; rua=mailto:canary@canary.test"
+*  A   192.0.2.99

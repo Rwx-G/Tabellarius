@@ -1,0 +1,11 @@
+{
+  "ci_image_id": "sha256:e3c31fb5b4488f97fa54aca1dd40ac5a6ca4afe57743a7656e75637f4bb5bc9c",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpus": 24,
+  "rustls": "0.23.48",
+  "aws_lc_rs": "1.19.0",
+  "aws_lc_sys": "0.47.0",
+  "baseline": {"image": "tabellarius-ci:local", "manifest": "Cargo.toml", "ok": true, "seconds": 2, "bytes": 362800, "stripped_bytes": 290960},
+  "spike-ci": {"image": "tabellarius-ci:local", "manifest": "spikes/s3-tls/Cargo.toml", "ok": true, "seconds": 22, "bytes": 4311312, "stripped_bytes": 3901632, "delta_bytes": 3948512, "delta_stripped_bytes": 3610672},
+  "spike-rust": {"image": "rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85", "manifest": "spikes/s3-tls/Cargo.toml", "ok": true, "seconds": 22, "bytes": 4311312, "stripped_bytes": 3901632, "delta_bytes": 3948512, "delta_stripped_bytes": 3610672}
+}

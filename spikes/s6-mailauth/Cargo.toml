@@ -1,0 +1,29 @@
+# Spike S6 (story 1.18): mail-auth and mail-parser checks.
+# Not a workspace member and never shipped; removed once its verdict lands
+# in the spine, keeping only VERDICT.md and results/.
+#
+# Dependencies are the spine Stack rows with their exact pins and features,
+# nothing else. Cargo.lock also holds aws-lc-rs at 1.19.0 and rustls at
+# 0.23.48, the Stack versions, through `cargo update --precise`.
+[workspace]
+
+[package]
+name = "s6-mailauth"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+mail-auth = { version = "=0.17.0", default-features = false, features = ["aws-lc-rs", "arc"] }
+mail-parser = "=1.0.4"
+# Without its default features, so results/hickory-features.txt shows
+# which features mail-auth turns on by itself.
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "dnssec-aws-lc-rs"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

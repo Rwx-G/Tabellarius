@@ -1,0 +1,15 @@
+{
+  "method": "RssAnon from /proc/PID/status every 1 s; CPU from utime + stime in /proc/PID/stat over /proc/uptime wall time",
+  "pid": 7,
+  "samples": 180,
+  "wall_seconds": 179.50,
+  "rss_anon_median_kib": 243146,
+  "rss_anon_peak_kib": 248568,
+  "rss_anon_min_kib": 219908,
+  "rss_anon_mean_kib": 237180.0,
+  "rss_anon_median_mib": 237.45,
+  "rss_anon_peak_mib": 242.74,
+  "cpu_seconds": 0.00,
+  "cpu_percent_of_one_core": 0.000,
+  "limit_kib": null
+}

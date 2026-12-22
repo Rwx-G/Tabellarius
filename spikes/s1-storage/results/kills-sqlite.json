@@ -1,0 +1,16 @@
+{
+  "engine": "sqlite",
+  "pass": true,
+  "kills_planned": 1000,
+  "full_volume_kills_planned": 200,
+  "kills_done": 1000,
+  "kills_on_full_volume": 200,
+  "full_volume_checks_passed_before_freeing": 200,
+  "kills_after_at_least_one_ack": 920,
+  "acknowledged_submissions": 46088,
+  "replay_checks": 10,
+  "replay_checks_passing": 10,
+  "lines_with_a_step_that_could_not_run": 0,
+  "failures": 0,
+  "first_failures": []
+}

@@ -1,0 +1,11 @@
+{
+  "ci_image": "tabellarius-ci:local",
+  "ci_image_id": "sha256:874ba0252a02592f6389f6619ae639b20811f88e7ff5aa31df43d11c79abdee8",
+  "spike_image_id": "sha256:fdb6990d4561e62c2e1acf786b50344c6e123061dafd8d7481b6a2b6e4c58b5f",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpus": 24,
+  "memory_kib": 49006232,
+  "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+  "kernel": "6.18.33.2-microsoft-standard-WSL2",
+  "data_volume": "named volume s1-data (ext4 of the Docker data disk)"
+}

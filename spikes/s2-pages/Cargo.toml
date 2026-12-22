@@ -1,0 +1,47 @@
+# Spike S2 (story 1.4): page encryption.
+# Not a workspace member and never shipped; removed once its verdict lands
+# in the spine, keeping only VERDICT.md and results/.
+#
+# One crate, two builds of the same SQLite (3.54.1):
+#   --features bundled   libsqlite3-sys compiles its own amalgamation; the
+#                        Rust VFS prototype and the unencrypted baseline
+#   --features mc        libsqlite3-sys links the SQLite3MC 2.7.1
+#                        amalgamation built by the Dockerfile
+[workspace]
+
+[package]
+name = "s2-pages"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[features]
+# libsqlite3-sys compiles its bundled SQLite 3.54.1 (LIBSQLITE3_FLAGS adds
+# SQLITE_TEMP_STORE=3 and the dbpage table, see run.sh).
+bundled = ["rusqlite/bundled", "libsqlite3-sys/bundled"]
+# libsqlite3-sys links the static SQLite3MC library named by SQLITE3_LIB_DIR
+# and uses its bundled 3.54.1 bindings (modern_sqlite enables them).
+mc = ["rusqlite/modern_sqlite"]
+
+[dependencies]
+aws-lc-rs = "=1.19.0"
+libsqlite3-sys = "=0.40.0"
+rusqlite = "=0.43.0"
+
+# The suite runs with debug assertions and overflow checks on.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug-assertions = true
+overflow-checks = true
+
+# The measurements run without them, as a shipped build would. The C side
+# (SQLite, SQLite3MC) is built at -O3 in both profiles: the cc crate maps
+# opt-level 3 to -O3 and the Dockerfile builds SQLite3MC with -O3.
+[profile.measure]
+inherits = "release"
+debug-assertions = false
+overflow-checks = false

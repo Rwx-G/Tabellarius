@@ -1,0 +1,11 @@
+{
+  "pass": true,
+  "cases": [
+    {"case": "over the limit fails", "expected": 1, "got": 1, "pass": true},
+    {"case": "every process of the tree is counted", "expected": 3, "got": 3, "pass": true},
+    {"case": "under the limit passes", "expected": 0, "got": 0, "pass": true},
+    {"case": "a window shorter than the interval is a usage error", "expected": 64, "got": 64, "pass": true},
+    {"case": "a process ending in the window is reported", "expected": 2, "got": 2, "pass": true},
+    {"case": "a missing process is reported", "expected": 2, "got": 2, "pass": true}
+  ]
+}

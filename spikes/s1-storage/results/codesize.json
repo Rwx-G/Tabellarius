@@ -1,0 +1,40 @@
+{
+  "method": "non-blank, non-comment lines before the module-level #[cfg(test)]",
+  "query_layer_sqlite": {
+    "lines": 556,
+    "files": {
+      "sqlite.rs": 556
+    }
+  },
+  "query_layer_redb_tantivy": {
+    "lines": 844,
+    "files": {
+      "redbtan.rs": 844
+    }
+  },
+  "encryption_sqlite": {
+    "lines": 1009,
+    "files": {
+      "vfs.rs": 661,
+      "page.rs": 190,
+      "shim.rs": 158
+    }
+  },
+  "encryption_redb_tantivy": {
+    "lines": 740,
+    "files": {
+      "enc_redb.rs": 373,
+      "enc_tantivy.rs": 367
+    }
+  },
+  "shared_not_counted": {
+    "lines": 1255,
+    "files": {
+      "model.rs": 642,
+      "engine.rs": 163,
+      "workload.rs": 313,
+      "keys.rs": 137
+    }
+  },
+  "keys_rs": "account DEK derivation used by both engines and the chunk cipher of enc_redb and enc_tantivy; charged to neither"
+}

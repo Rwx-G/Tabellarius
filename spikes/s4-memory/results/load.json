@@ -1,0 +1,461 @@
+{
+  "pass": true,
+  "engine": "sqlite + fts5, S2 VFS (AES-256-GCM-SIV pages)",
+  "accounts": 50,
+  "threads": 8,
+  "seconds_this_run": 98.689,
+  "store_bytes_all_accounts": 4330980695,
+  "word_ranks": [5, 20, 100, 1000, 5000],
+  "per_account": [
+    {
+      "account": 0,
+      "messages": 50000,
+      "last_seq": 54793,
+      "mail_bytes_represented": 4983241689,
+      "indexed_text_bytes": 163572252,
+      "store_bytes": 140787712,
+      "build_seconds": 27.592
+    },
+    {
+      "account": 1,
+      "messages": 10000,
+      "last_seq": 10976,
+      "mail_bytes_represented": 1009260063,
+      "indexed_text_bytes": 32475185,
+      "store_bytes": 29143040,
+      "build_seconds": 5.449
+    },
+    {
+      "account": 2,
+      "messages": 10833,
+      "last_seq": 11875,
+      "mail_bytes_represented": 1092207976,
+      "indexed_text_bytes": 35560130,
+      "store_bytes": 32522240,
+      "build_seconds": 6.040
+    },
+    {
+      "account": 3,
+      "messages": 11666,
+      "last_seq": 12802,
+      "mail_bytes_represented": 1175940757,
+      "indexed_text_bytes": 38520107,
+      "store_bytes": 33722368,
+      "build_seconds": 6.433
+    },
+    {
+      "account": 4,
+      "messages": 12500,
+      "last_seq": 13708,
+      "mail_bytes_represented": 1256651989,
+      "indexed_text_bytes": 40399604,
+      "store_bytes": 35741696,
+      "build_seconds": 6.699
+    },
+    {
+      "account": 5,
+      "messages": 13333,
+      "last_seq": 14633,
+      "mail_bytes_represented": 1331203154,
+      "indexed_text_bytes": 43439910,
+      "store_bytes": 38932480,
+      "build_seconds": 7.244
+    },
+    {
+      "account": 6,
+      "messages": 14166,
+      "last_seq": 15536,
+      "mail_bytes_represented": 1418099376,
+      "indexed_text_bytes": 46637678,
+      "store_bytes": 41881600,
+      "build_seconds": 7.587
+    },
+    {
+      "account": 7,
+      "messages": 15000,
+      "last_seq": 16439,
+      "mail_bytes_represented": 1494342245,
+      "indexed_text_bytes": 49176633,
+      "store_bytes": 44118016,
+      "build_seconds": 8.105
+    },
+    {
+      "account": 8,
+      "messages": 15833,
+      "last_seq": 17354,
+      "mail_bytes_represented": 1582862119,
+      "indexed_text_bytes": 52466504,
+      "store_bytes": 46788608,
+      "build_seconds": 8.572
+    },
+    {
+      "account": 9,
+      "messages": 16666,
+      "last_seq": 18274,
+      "mail_bytes_represented": 1662740966,
+      "indexed_text_bytes": 55084521,
+      "store_bytes": 48214016,
+      "build_seconds": 9.030
+    },
+    {
+      "account": 10,
+      "messages": 17500,
+      "last_seq": 19184,
+      "mail_bytes_represented": 1739315358,
+      "indexed_text_bytes": 57217763,
+      "store_bytes": 50647040,
+      "build_seconds": 9.232
+    },
+    {
+      "account": 11,
+      "messages": 18333,
+      "last_seq": 20108,
+      "mail_bytes_represented": 1857396548,
+      "indexed_text_bytes": 60776928,
+      "store_bytes": 53547008,
+      "build_seconds": 9.675
+    },
+    {
+      "account": 12,
+      "messages": 19166,
+      "last_seq": 21018,
+      "mail_bytes_represented": 1910487509,
+      "indexed_text_bytes": 63492091,
+      "store_bytes": 55296000,
+      "build_seconds": 10.078
+    },
+    {
+      "account": 13,
+      "messages": 20000,
+      "last_seq": 21922,
+      "mail_bytes_represented": 2016135964,
+      "indexed_text_bytes": 64600892,
+      "store_bytes": 56496128,
+      "build_seconds": 10.409
+    },
+    {
+      "account": 14,
+      "messages": 20833,
+      "last_seq": 22855,
+      "mail_bytes_represented": 2073788316,
+      "indexed_text_bytes": 68118898,
+      "store_bytes": 60203008,
+      "build_seconds": 10.963
+    },
+    {
+      "account": 15,
+      "messages": 21666,
+      "last_seq": 23745,
+      "mail_bytes_represented": 2163905757,
+      "indexed_text_bytes": 71151937,
+      "store_bytes": 63225856,
+      "build_seconds": 11.111
+    },
+    {
+      "account": 16,
+      "messages": 22500,
+      "last_seq": 24675,
+      "mail_bytes_represented": 2252692881,
+      "indexed_text_bytes": 74429556,
+      "store_bytes": 64925696,
+      "build_seconds": 11.691
+    },
+    {
+      "account": 17,
+      "messages": 23333,
+      "last_seq": 25573,
+      "mail_bytes_represented": 2334612661,
+      "indexed_text_bytes": 75898343,
+      "store_bytes": 66637824,
+      "build_seconds": 11.943
+    },
+    {
+      "account": 18,
+      "messages": 24166,
+      "last_seq": 26493,
+      "mail_bytes_represented": 2422975551,
+      "indexed_text_bytes": 78860995,
+      "store_bytes": 68579328,
+      "build_seconds": 12.523
+    },
+    {
+      "account": 19,
+      "messages": 25000,
+      "last_seq": 27412,
+      "mail_bytes_represented": 2496921316,
+      "indexed_text_bytes": 82210635,
+      "store_bytes": 71753728,
+      "build_seconds": 12.842
+    },
+    {
+      "account": 20,
+      "messages": 25833,
+      "last_seq": 28323,
+      "mail_bytes_represented": 2602751432,
+      "indexed_text_bytes": 85278316,
+      "store_bytes": 74461184,
+      "build_seconds": 13.193
+    },
+    {
+      "account": 21,
+      "messages": 26666,
+      "last_seq": 29225,
+      "mail_bytes_represented": 2670056222,
+      "indexed_text_bytes": 87134847,
+      "store_bytes": 76820480,
+      "build_seconds": 13.728
+    },
+    {
+      "account": 22,
+      "messages": 27500,
+      "last_seq": 30148,
+      "mail_bytes_represented": 2769481007,
+      "indexed_text_bytes": 89681739,
+      "store_bytes": 77934592,
+      "build_seconds": 13.698
+    },
+    {
+      "account": 23,
+      "messages": 28333,
+      "last_seq": 31072,
+      "mail_bytes_represented": 2855463290,
+      "indexed_text_bytes": 93375922,
+      "store_bytes": 81793024,
+      "build_seconds": 14.483
+    },
+    {
+      "account": 24,
+      "messages": 29166,
+      "last_seq": 31971,
+      "mail_bytes_represented": 2927454661,
+      "indexed_text_bytes": 95972904,
+      "store_bytes": 83677184,
+      "build_seconds": 15.143
+    },
+    {
+      "account": 25,
+      "messages": 30000,
+      "last_seq": 32863,
+      "mail_bytes_represented": 2985157341,
+      "indexed_text_bytes": 98618235,
+      "store_bytes": 86654976,
+      "build_seconds": 15.372
+    },
+    {
+      "account": 26,
+      "messages": 30833,
+      "last_seq": 33796,
+      "mail_bytes_represented": 3052868484,
+      "indexed_text_bytes": 100510106,
+      "store_bytes": 87441408,
+      "build_seconds": 15.973
+    },
+    {
+      "account": 27,
+      "messages": 31666,
+      "last_seq": 34717,
+      "mail_bytes_represented": 3143968029,
+      "indexed_text_bytes": 102770119,
+      "store_bytes": 89468928,
+      "build_seconds": 16.512
+    },
+    {
+      "account": 28,
+      "messages": 32500,
+      "last_seq": 35614,
+      "mail_bytes_represented": 3269113628,
+      "indexed_text_bytes": 106346530,
+      "store_bytes": 93442048,
+      "build_seconds": 16.799
+    },
+    {
+      "account": 29,
+      "messages": 33333,
+      "last_seq": 36526,
+      "mail_bytes_represented": 3324409374,
+      "indexed_text_bytes": 109224589,
+      "store_bytes": 95412224,
+      "build_seconds": 17.501
+    },
+    {
+      "account": 30,
+      "messages": 34166,
+      "last_seq": 37452,
+      "mail_bytes_represented": 3433515678,
+      "indexed_text_bytes": 112277239,
+      "store_bytes": 98422784,
+      "build_seconds": 18.087
+    },
+    {
+      "account": 31,
+      "messages": 35000,
+      "last_seq": 38376,
+      "mail_bytes_represented": 3509937895,
+      "indexed_text_bytes": 114538170,
+      "store_bytes": 100507648,
+      "build_seconds": 18.266
+    },
+    {
+      "account": 32,
+      "messages": 35833,
+      "last_seq": 39277,
+      "mail_bytes_represented": 3579729373,
+      "indexed_text_bytes": 116885070,
+      "store_bytes": 101609472,
+      "build_seconds": 18.761
+    },
+    {
+      "account": 33,
+      "messages": 36666,
+      "last_seq": 40183,
+      "mail_bytes_represented": 3695435044,
+      "indexed_text_bytes": 121625031,
+      "store_bytes": 104169472,
+      "build_seconds": 19.342
+    },
+    {
+      "account": 34,
+      "messages": 37500,
+      "last_seq": 41115,
+      "mail_bytes_represented": 3745514248,
+      "indexed_text_bytes": 122145213,
+      "store_bytes": 106106880,
+      "build_seconds": 19.856
+    },
+    {
+      "account": 35,
+      "messages": 38333,
+      "last_seq": 42029,
+      "mail_bytes_represented": 3805451614,
+      "indexed_text_bytes": 125304063,
+      "store_bytes": 107134976,
+      "build_seconds": 19.973
+    },
+    {
+      "account": 36,
+      "messages": 39166,
+      "last_seq": 42922,
+      "mail_bytes_represented": 3907972726,
+      "indexed_text_bytes": 128241657,
+      "store_bytes": 111599616,
+      "build_seconds": 20.749
+    },
+    {
+      "account": 37,
+      "messages": 40000,
+      "last_seq": 43854,
+      "mail_bytes_represented": 3994509606,
+      "indexed_text_bytes": 132571730,
+      "store_bytes": 113254400,
+      "build_seconds": 21.106
+    },
+    {
+      "account": 38,
+      "messages": 40833,
+      "last_seq": 44742,
+      "mail_bytes_represented": 4076256377,
+      "indexed_text_bytes": 134415889,
+      "store_bytes": 114339840,
+      "build_seconds": 21.412
+    },
+    {
+      "account": 39,
+      "messages": 41666,
+      "last_seq": 45669,
+      "mail_bytes_represented": 4139646499,
+      "indexed_text_bytes": 136694924,
+      "store_bytes": 119283712,
+      "build_seconds": 21.666
+    },
+    {
+      "account": 40,
+      "messages": 42500,
+      "last_seq": 46567,
+      "mail_bytes_represented": 4246957963,
+      "indexed_text_bytes": 139766747,
+      "store_bytes": 119218176,
+      "build_seconds": 21.790
+    },
+    {
+      "account": 41,
+      "messages": 43333,
+      "last_seq": 47455,
+      "mail_bytes_represented": 4340826099,
+      "indexed_text_bytes": 142507931,
+      "store_bytes": 123371520,
+      "build_seconds": 22.811
+    },
+    {
+      "account": 42,
+      "messages": 44166,
+      "last_seq": 48416,
+      "mail_bytes_represented": 4408214507,
+      "indexed_text_bytes": 142817969,
+      "store_bytes": 123617280,
+      "build_seconds": 22.708
+    },
+    {
+      "account": 43,
+      "messages": 45000,
+      "last_seq": 49344,
+      "mail_bytes_represented": 4525309231,
+      "indexed_text_bytes": 147800901,
+      "store_bytes": 127041536,
+      "build_seconds": 23.218
+    },
+    {
+      "account": 44,
+      "messages": 45833,
+      "last_seq": 50227,
+      "mail_bytes_represented": 4563967235,
+      "indexed_text_bytes": 150437679,
+      "store_bytes": 128163840,
+      "build_seconds": 22.229
+    },
+    {
+      "account": 45,
+      "messages": 46666,
+      "last_seq": 51161,
+      "mail_bytes_represented": 4668328827,
+      "indexed_text_bytes": 154399262,
+      "store_bytes": 131944448,
+      "build_seconds": 21.529
+    },
+    {
+      "account": 46,
+      "messages": 47500,
+      "last_seq": 52074,
+      "mail_bytes_represented": 4765542861,
+      "indexed_text_bytes": 156190748,
+      "store_bytes": 132751360,
+      "build_seconds": 17.559
+    },
+    {
+      "account": 47,
+      "messages": 48333,
+      "last_seq": 52984,
+      "mail_bytes_represented": 4850762184,
+      "indexed_text_bytes": 158338670,
+      "store_bytes": 137277440,
+      "build_seconds": 16.002
+    },
+    {
+      "account": 48,
+      "messages": 49166,
+      "last_seq": 53883,
+      "mail_bytes_represented": 4911485726,
+      "indexed_text_bytes": 160736366,
+      "store_bytes": 138399744,
+      "build_seconds": 14.554
+    },
+    {
+      "account": 49,
+      "messages": 50000,
+      "last_seq": 54783,
+      "mail_bytes_represented": 5017050871,
+      "indexed_text_bytes": 164855423,
+      "store_bytes": 142487552,
+      "build_seconds": 13.553
+    }
+  ]
+}

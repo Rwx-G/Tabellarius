@@ -1,0 +1,35 @@
+{
+  "pass": true,
+  "sample": "2 KEK generations x (2 server DEK generations, lookup key, 1 audit signing key)",
+  "atomic_write_round_trip": true,
+  "file_bytes": 659,
+  "truncations": 659,
+  "truncations_accepted": 0,
+  "bit_flips": 5272,
+  "bit_flips_accepted": 0,
+  "versions": [
+    {
+      "version": 0,
+      "outcome": "Err(UnknownVersion(0))"
+    },
+    {
+      "version": 2,
+      "outcome": "Err(UnknownVersion(2))"
+    },
+    {
+      "version": 255,
+      "outcome": "Err(UnknownVersion(255))"
+    }
+  ],
+  "errors": {
+    "Authentication": 4573,
+    "BadMagic": 64,
+    "Malformed": 63,
+    "MissingKek": 256,
+    "TrailingBytes": 1,
+    "Truncated": 848,
+    "UnknownAlgorithm": 64,
+    "UnknownKind": 54,
+    "UnknownVersion": 8
+  }
+}

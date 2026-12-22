@@ -1,0 +1,71 @@
+# Spike S5, driven by run.sh. Own project and network, never the e2e
+# harness's; the network is internal, so nothing reaches outside it.
+#
+#   10.253.55.10  server    the spike IMAP server (143 STARTTLS, 993 TLS)
+#   matrix                  the story's matrix over IMAP, then the restart
+#   imaptest                Dovecot imaptest from pinned sources
+#
+# The spike images build from the CI image run.sh passes in; the imaptest
+# image builds from imaptest/Dockerfile. Base images are pinned by tag and
+# digest in the Dockerfiles. Every image, container, network and volume
+# carries the s5-imap project name and is removed by run.sh.
+name: s5-imap
+
+networks:
+  s5:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.253.55.0/24
+
+volumes:
+  # Account stores and the command log; survives the restart cell.
+  data: {}
+  # The throwaway certificate, shared with the matrix client.
+  certs: {}
+  # The matrix's snapshot before the restart.
+  state: {}
+
+x-spike-build: &spike-build
+  context: .
+  args:
+    BUILD_IMAGE: ${S5_BUILD_IMAGE:?start the spike through run.sh}
+
+services:
+  server:
+    build: *spike-build
+    init: true
+    environment:
+      # Throwaway accounts on an internal network, not secrets.
+      S5_USERS: "testuser:testpass shareduser:testpass matrix:matrixpass"
+      S5_HOSTNAME: s5-server
+    volumes:
+      - data:/data
+      - certs:/certs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/993"]
+      interval: 300s
+      timeout: 2s
+      start_period: 60s
+      start_interval: 1s
+    networks:
+      s5:
+        ipv4_address: 10.253.55.10
+
+  matrix:
+    build: *spike-build
+    profiles: ["tools"]
+    volumes:
+      - certs:/certs:ro
+      - state:/state
+      - data:/data:ro
+    networks:
+      - s5
+
+  imaptest:
+    build: ./imaptest
+    profiles: ["tools"]
+    volumes:
+      - ./imaptest:/s5:ro
+    networks:
+      - s5

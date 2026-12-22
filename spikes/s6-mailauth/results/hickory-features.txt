@@ -1,0 +1,28 @@
+hickory-resolver v0.26.4
+├── hickory-resolver feature "__dnssec"
+│   └── hickory-resolver feature "dnssec-aws-lc-rs"
+│       └── s6-mailauth v0.0.0 (/work/spikes/s6-mailauth)
+│           └── s6-mailauth feature "default" (command-line)
+│       └── mail-auth feature "aws-lc-rs"
+│           └── s6-mailauth v0.0.0 (/work/spikes/s6-mailauth) (*)
+├── hickory-resolver feature "__tls"
+│   └── hickory-resolver feature "tls-aws-lc-rs"
+│       └── mail-auth feature "aws-lc-rs" (*)
+├── hickory-resolver feature "default"
+│   └── mail-auth v0.17.0
+│       ├── mail-auth feature "arc"
+│       │   └── s6-mailauth v0.0.0 (/work/spikes/s6-mailauth) (*)
+│       ├── mail-auth feature "aws-lc-rs" (*)
+│       ├── mail-auth feature "dns-hickory"
+│       │   └── mail-auth feature "aws-lc-rs" (*)
+│       └── mail-auth feature "hickory-resolver"
+│           └── mail-auth feature "aws-lc-rs" (*)
+├── hickory-resolver feature "dnssec-aws-lc-rs" (*)
+├── hickory-resolver feature "system-config"
+│   └── hickory-resolver feature "default" (*)
+├── hickory-resolver feature "tls-aws-lc-rs" (*)
+└── hickory-resolver feature "tokio"
+    └── s6-mailauth v0.0.0 (/work/spikes/s6-mailauth) (*)
+    ├── hickory-resolver feature "__tls" (*)
+    ├── hickory-resolver feature "default" (*)
+    └── hickory-resolver feature "tokio" (*)
