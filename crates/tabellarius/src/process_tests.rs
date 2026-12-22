@@ -18,6 +18,7 @@ use std::path::Path;
 use std::pin::pin;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -29,18 +30,20 @@ use axum::middleware::{Next, from_fn};
 use axum::response::Response;
 use axum::routing::{get, post};
 use rustix::process::Signal;
-use tabellarius_admin::{API_PREFIX, SETTINGS_PATH, STATUS_PATH, Status};
+use tabellarius_admin::{ALERTS_PATH, API_PREFIX, SETTINGS_PATH, STATUS_PATH, Status};
+use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, Setting, Settings, SettingsBuilder};
 use tabellarius_crypto::CREDENTIAL_NAME;
 use tabellarius_store::test_families::{
-    Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, Gamma, RunStatement, Zeta,
-    create_test_account, test_master_keys,
+    Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
+    Zeta, create_test_account, test_master_keys,
 };
 use tabellarius_store::{
-    ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, IntentRegistry, KeyringFamily, LifecycleRegistry,
-    OpenPause, PausePoint, Registry, Store,
+    ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, IntentId, IntentRegistry, KeyringFamily,
+    LifecycleRegistry, OpenPause, PausePoint, Registry, Store,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
@@ -59,6 +62,7 @@ use self::harness::{
 };
 use crate::admin_socket::{AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
+use crate::dns_status::DNS_STATUS_PATH;
 use crate::logging::tests::{Captured, scrubber};
 use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
@@ -122,7 +126,7 @@ fn extra_setting() -> Result<Registries, InvalidRegistry> {
 }
 
 /// The registries of this build with the test families, to break things
-/// with.
+/// with, and one kind of intent whose handler always fails.
 fn test_registries() -> Result<Registries, InvalidRegistry> {
     let ops = families(Registry::builder())
         .family::<Alpha>()
@@ -130,12 +134,12 @@ fn test_registries() -> Result<Registries, InvalidRegistry> {
         .family::<Gamma>()
         .family::<Zeta>()
         .build();
-    Registries::checked(
-        ops,
-        lifecycle,
-        IntentRegistry::builder().build(),
-        settings::assemble(),
-    )
+    let failing = FlakyNotes {
+        failing: Arc::new(AtomicBool::new(true)),
+        ..FlakyNotes::default()
+    };
+    let intents = IntentRegistry::builder().handler(failing).build();
+    Registries::checked(ops, lifecycle, intents, settings::assemble())
 }
 
 fn invalid_registries(kind: &str) -> Result<Registries, InvalidRegistry> {
@@ -245,7 +249,12 @@ fn endless_op() -> AlphaOp {
 }
 
 /// The API with one route per way to break the server.
-fn breakable(api: Router, store: &Arc<Store>, background: &mut JoinSet<()>) -> Router {
+fn breakable(
+    api: Router,
+    store: &Arc<Store>,
+    alerts: &Arc<Alerts>,
+    background: &mut JoinSet<()>,
+) -> Router {
     // Ends on a request, or with the API when the server drains.
     let (end, mut ending) = mpsc::channel::<()>(1);
     background.spawn(async move {
@@ -273,7 +282,23 @@ fn breakable(api: Router, store: &Arc<Store>, background: &mut JoinSet<()>) -> R
             message: PANIC_PAYLOAD.to_owned(),
         })
     };
+    let (raising, clearing) = (Arc::clone(alerts), Arc::clone(alerts));
+    let growth = || Alert::OpLogGrowthWithoutSnapshot {
+        database: DatabaseName::Queue.to_string(),
+        entries: 11,
+        threshold: 10,
+    };
     api.route("/commit-held", post(move || commit_held(Arc::clone(&held))))
+        .route(
+            "/raise",
+            post(move || async move { raising.raise(growth()) }),
+        )
+        .route(
+            "/clear",
+            post(move || async move {
+                clearing.clear(&AlertKey::op_log_growth(&DatabaseName::Queue.to_string()));
+            }),
+        )
         .route("/commit-forever", committing(endless_op))
         .route("/crash-op", committing(crash))
         .route(
@@ -331,7 +356,9 @@ fn child() {
                 test_registries()
             };
             let registries = registries.unwrap_or_else(|error| panic!("{error}"));
-            crate::supervisor::serve(config.as_ref(), registries, breakable)
+            // Beside the bootstrap file, where a test may write one.
+            let resolv_conf = Path::new(&config).with_file_name("resolv.conf");
+            crate::supervisor::serve(config.as_ref(), &resolv_conf, registries, breakable)
         }
         Some((_, kind)) => {
             let arguments = ["tabellarius", "serve", "--config"].map(OsString::from);
@@ -395,9 +422,15 @@ async fn open_store(
     site.take_over_data();
     let keys = test_master_keys(&site.credentials()).expect("the test KEK");
     let registries = registries.unwrap_or_else(|error| panic!("{error}"));
-    Store::open(site.data(), keys, Arc::new(registries.ops), clock)
-        .await
-        .expect("opened")
+    Store::open_with_intents(
+        site.data(),
+        keys,
+        Arc::new(registries.ops),
+        Arc::new(registries.intents),
+        clock,
+    )
+    .await
+    .expect("opened")
 }
 
 /// A site with a copy of the data of `site`, whose server ended, for this
@@ -1144,6 +1177,133 @@ fn an_invalid_registry_stops_the_start_before_any_store() {
 }
 
 #[test]
+fn a_host_without_nameservers_serves_and_the_commands_say_so() {
+    let site = Site::new();
+    let begun = now();
+    let server = breakable_server(&site, None);
+    assert!(now() - begun < STARTUP_DEADLINE, "ready too late");
+    let printed = |arguments: &[&str]| {
+        let output = site.admin(SERVICE_UID, arguments);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    wait_until("the first check", || {
+        printed(&["dns", "status"]).contains(" UTC")
+    });
+    let status = printed(&["dns", "status"]);
+    for expected in [
+        "unavailable, DANE is disabled",
+        "cannot read",
+        "resolv.conf",
+    ] {
+        assert!(status.contains(expected), "{status}");
+    }
+    wait_until("the alert", || {
+        printed(&["alerts", "list"]).contains("DNSSEC validation is unavailable")
+    });
+
+    // An alert that cleared comes after the one that is open.
+    for path in ["/raise", "/raise", "/clear"] {
+        assert_eq!(server.request("POST", path).expect("an answer").0, 200);
+    }
+    wait_until("the second alert", || {
+        printed(&["alerts", "list"]).contains("cleared")
+    });
+    let alerts = printed(&["alerts", "list"]);
+    let lines: Vec<&str> = alerts.lines().collect();
+    assert_eq!(lines.len(), 4, "{alerts}");
+    assert!(lines[0].starts_with("open "), "{alerts}");
+    assert!(lines[1].contains("DNSSEC"), "{alerts}");
+    assert!(lines[2].starts_with("cleared "), "{alerts}");
+    assert!(lines[3].contains("queue.db"), "{alerts}");
+    for path in [DNS_STATUS_PATH, ALERTS_PATH] {
+        let (code, _) = server
+            .request("POST", &format!("{API_PREFIX}{path}"))
+            .expect("an answer");
+        assert_eq!(code, 405, "{path}");
+    }
+
+    let log = server.stop();
+    for (expected, times) in [
+        ("alert: DNSSEC validation is unavailable", 1),
+        ("alert: the op log of queue.db", 1),
+        ("alert cleared: op-log-growth queue.db", 1),
+    ] {
+        assert_eq!(log.matches(expected).count(), times, "{expected}: {log}");
+    }
+}
+
+#[test]
+fn an_intent_the_sweep_cannot_complete_has_its_alert() {
+    let site = Site::new();
+    current_thread().block_on(async {
+        let store = open_store(&site, test_registries(), Arc::new(SystemClock)).await;
+        create_test_account(&store, account())
+            .await
+            .expect("created");
+        let notes = NoteFanOut {
+            text: "a note".to_owned(),
+            accounts: vec![account()],
+            server: false,
+            home: false,
+        };
+        let id = IntentId::new("flow-1").expect("an id");
+        store
+            .start_intent::<FlakyNotes>(id, &notes, batch_of(new_widget("starts the flow")))
+            .await
+            .expect("started");
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+    let server = breakable_server(&site, None);
+    wait_until("the alert", || {
+        let output = site.admin(SERVICE_UID, &["alerts", "list"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .expect("text")
+            .contains("flow-1 was not completed at the start")
+    });
+    let log = server.stop();
+    assert_eq!(log.matches("alert: intent").count(), 1, "{log}");
+}
+
+#[test]
+fn a_silent_nameserver_does_not_hold_the_drain() {
+    let site = Site::new();
+    // On an address of its own.
+    let silent = std::net::UdpSocket::bind(("127.0.53.1", 53)).expect("bound");
+    std::fs::write(
+        site.config().with_file_name("resolv.conf"),
+        "nameserver 127.0.53.1\n",
+    )
+    .expect("written");
+    let server = breakable_server(&site, None);
+    silent
+        .set_read_timeout(Some(harness::PATIENCE))
+        .expect("read timeout");
+    silent.recv(&mut [0; 512]).expect("the check asks it");
+    let log = server.stop();
+    assert!(!log.contains("drain deadline"), "{log}");
+}
+
+#[test]
+fn an_alert_behind_a_held_commit_does_not_hold_the_drain() {
+    let site = Site::new();
+    let server = breakable_server(&site, None);
+    let mut held = server.connect();
+    held.send("POST", "/commit-held");
+    server.wait_for_log("holding the commit");
+    assert_eq!(server.request("POST", "/raise").expect("an answer").0, 200);
+    server.signal(Signal::TERM);
+    server.wait_for_log("stopping");
+    site.release_commit();
+    assert_eq!(held.answer().map(|(code, _)| code), Some(200));
+    let (status, log) = server.wait_exit();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(!log.contains("drain deadline"), "{log}");
+}
+
+#[test]
 fn a_commit_in_flight_at_the_signal_is_durable_and_acknowledged() {
     let site = Site::new();
     let server = breakable_server(&site, None);
@@ -1426,8 +1586,12 @@ fn the_maintenance_job_closes_an_idle_account_database() {
             .expect("created");
         assert_eq!(store.open_accounts().expect("open").len(), 1);
         clock.elapse(ACCOUNT_IDLE_CLOSE);
+        let alerts = Alerts::load(&store, Arc::clone(&clock) as _)
+            .await
+            .expect("loaded");
         let maintaining = tokio::spawn(crate::maintenance::run(
             Arc::clone(&store),
+            Arc::new(alerts),
             Duration::from_millis(5),
         ));
         timeout(harness::PATIENCE, async {

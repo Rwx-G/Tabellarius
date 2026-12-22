@@ -24,6 +24,7 @@ use crate::blobs::{self, CollectionSettings};
 use crate::database::{Database, DatabaseName, lock, names_blobs};
 use crate::error::StoreError;
 use crate::intents::{IntentHome, IntentSweep};
+#[cfg(not(any(test, feature = "test-families")))]
 use crate::retention::AlertThresholds;
 use crate::rotation::mark_all_retiring;
 use crate::wall_clock::WallClockAnomaly;
@@ -488,11 +489,15 @@ impl Store {
         report: &mut MaintenanceReport,
     ) {
         let name = database.name();
+        #[cfg(any(test, feature = "test-families"))]
+        let thresholds = *lock(&state.alert_thresholds);
+        #[cfg(not(any(test, feature = "test-families")))]
+        let thresholds = AlertThresholds::LIMITS;
         match self
             .retain_oplog_in(
                 Arc::clone(database),
                 alerts,
-                AlertThresholds::LIMITS,
+                thresholds,
                 settings.retention_entries,
                 settings.transactions,
             )

@@ -15,7 +15,7 @@
 //! status.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -23,9 +23,12 @@ use std::time::Duration;
 use axum::Router;
 use rustix::fs::Mode;
 use tabellarius_admin::Admin;
+use tabellarius_alert::Alerts;
 use tabellarius_config::{Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
+use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
+use tabellarius_types::alert::AlertSink;
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
     RUNTIME_WORKER_THREADS_MAX,
@@ -44,16 +47,27 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
 use crate::settings::{Sections, ServerSettings};
-use crate::{exit_status, listeners, logging, maintenance, watchdog};
+use crate::{dns_status, exit_status, listeners, logging, maintenance, watchdog};
 
-/// Runs the server with the bootstrap file at `config` until it is told to
-/// stop or fails, and returns the exit status. `extend` receives the admin
-/// API, the store it acts on and the background tasks of the server, and
-/// returns the API served: the binary serves it as it is.
+/// What a caller of [`serve`] adds to the server: it receives the admin API,
+/// the store and the alerts it acts on and the background tasks of the
+/// server, and returns the API served.
+pub(crate) trait Extend:
+    FnOnce(Router, &Arc<Store>, &Arc<Alerts>, &mut JoinSet<()>) -> Router
+{
+}
+
+impl<F> Extend for F where F: FnOnce(Router, &Arc<Store>, &Arc<Alerts>, &mut JoinSet<()>) -> Router {}
+
+/// Runs the server with the bootstrap file at `config`, asking the
+/// nameservers `resolv_conf` names, until it is told to stop or fails, and
+/// returns the exit status. The binary serves the API as it is, without an
+/// `extend` that changes it.
 pub(crate) fn serve(
     config: &Path,
+    resolv_conf: &Path,
     registries: Registries,
-    extend: impl FnOnce(Router, &Arc<Store>, &mut JoinSet<()>) -> Router,
+    extend: impl Extend,
 ) -> u8 {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let started = clock.monotonic();
@@ -94,6 +108,7 @@ pub(crate) fn serve(
     let server = Server {
         settings: server,
         bootstrap,
+        resolv_conf: resolv_conf.to_owned(),
         uid,
         clock,
         started,
@@ -153,6 +168,7 @@ impl StopSignals {
 struct Server {
     settings: ServerSettings,
     bootstrap: Bootstrap,
+    resolv_conf: PathBuf,
     uid: u32,
     clock: Arc<dyn Clock>,
     started: Duration,
@@ -178,7 +194,7 @@ impl Server {
         ops: Registry,
         intents: IntentRegistry,
         settings: SettingsRegistry,
-        extend: impl FnOnce(Router, &Arc<Store>, &mut JoinSet<()>) -> Router,
+        extend: impl Extend,
     ) -> u8 {
         let mut signals = match StopSignals::listen() {
             Ok(signals) => signals,
@@ -209,11 +225,17 @@ impl Server {
             }
         };
         self.pseudonyms.use_store(&store);
-        maintenance::log_sweep(store.intent_sweep());
-        let started = match load_settings(settings, &store).await {
-            Ok(settings) => {
+        let loaded = async {
+            let settings = load_settings(settings, &store).await?;
+            let alerts = Alerts::load(&store, Arc::clone(&self.clock))
+                .await
+                .map_err(|error| format!("cannot read the alerts: {}", describe(&error)))?;
+            Ok::<_, String>((settings, Arc::new(alerts)))
+        };
+        let started = match loaded.await {
+            Ok((settings, alerts)) => {
                 log_broken_audit_end(&store).await;
-                self.start(&store, settings, extend)
+                self.start(&store, settings, &alerts, extend)
             }
             Err(reason) => Err(reason),
         };
@@ -242,7 +264,8 @@ impl Server {
         &self,
         store: &Arc<Store>,
         settings: Arc<Settings>,
-        extend: impl FnOnce(Router, &Arc<Store>, &mut JoinSet<()>) -> Router,
+        alerts: &Arc<Alerts>,
+        extend: impl Extend,
     ) -> Result<Running, String> {
         let refused_listeners = listeners::refuse_unserved(&self.bootstrap.listeners);
         let admin_socket =
@@ -257,9 +280,17 @@ impl Server {
             version: env!("CARGO_PKG_VERSION"),
             internal_failures: Box::new(move || metrics.internal_failures.get()),
         });
+        let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
+            resolv_conf: self.resolv_conf.clone(),
+            trust_anchor: TrustAnchor::root(),
+            alerts: Arc::clone(alerts) as Arc<dyn AlertSink>,
+            clock: Arc::clone(&self.clock),
+            cache_usage: self.metrics.dns_cache_usage(),
+        }));
+        let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();
         let service = Service {
-            api: extend(api, store, &mut background),
+            api: extend(api, store, alerts, &mut background),
             metrics: Arc::clone(&self.metrics),
             pseudonyms: Arc::clone(&self.pseudonyms),
             uid: self.uid,
@@ -274,8 +305,15 @@ impl Server {
         background.spawn(job(
             "maintenance",
             stop.child_token(),
-            maintenance::run(Arc::clone(store), MAINTENANCE_INTERVAL),
+            maintenance::run(Arc::clone(store), Arc::clone(alerts), MAINTENANCE_INTERVAL),
         ));
+        let (recorder, recorded_in) = (Arc::clone(alerts), Arc::clone(store));
+        background.spawn(job("alerts", stop.child_token(), async move {
+            recorder.record(recorded_in).await;
+        }));
+        background.spawn(job("dns", stop.child_token(), async move {
+            dns.watch().await;
+        }));
         Ok(Running {
             stop,
             drain_deadline,

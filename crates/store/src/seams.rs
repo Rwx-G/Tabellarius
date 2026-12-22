@@ -1,9 +1,10 @@
 //! Pause points for the tests (story 1.19): a test arms a point, the store
 //! stops there on the blocking pool when a job reaches it, and the test
 //! runs whatever it wants to interleave before releasing it. A test can
-//! also stop a writer or change rows behind the ops' back. The module
-//! exists only with the `test-families` feature (and in the crate's own
-//! tests), so no pause point is compiled into a production build.
+//! also stop a writer, lower the alert thresholds or change rows behind the
+//! ops' back. The module exists only with the `test-families` feature (and
+//! in the crate's own tests), so no pause point is compiled into a
+//! production build.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::database::lock;
+use crate::retention::AlertThresholds;
 use crate::{DatabaseName, Store, StoreError, writer};
 
 /// Where a job of the store can be held.
@@ -140,6 +142,17 @@ impl Store {
     /// job reached it.
     pub fn release_pause(&self, point: PausePoint) -> Result<(), StoreError> {
         self.state()?.seams.release(&point);
+        Ok(())
+    }
+
+    /// Makes the maintenance calls of this store raise their alerts past
+    /// `entries` op log entries: the limits take too long to reach. For the
+    /// tests only.
+    pub fn alert_past(&self, entries: u64) -> Result<(), StoreError> {
+        *lock(&self.state()?.alert_thresholds) = AlertThresholds {
+            growth: entries,
+            lag: entries,
+        };
         Ok(())
     }
 

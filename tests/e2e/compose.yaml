@@ -1,6 +1,6 @@
 # End-to-end harness (architecture spine, Tests and Test tiers). Every
-# service sits on one internal network with no route out; run.sh starts
-# them, runs a command from the runner and always tears everything down,
+# service sits on one internal network with no route out, but the one of
+# `run.sh online`; run.sh starts them, runs a command from the runner and always tears everything down,
 # volumes included. Later stories add their services and commands here,
 # never a second harness.
 #
@@ -18,8 +18,8 @@ networks:
         - subnet: 10.253.53.0/24
 
 volumes:
-  # The DS records of the signed `test.` zone, written by knot and read by
-  # the resolver as its trust anchor.
+  # The DS and DNSKEY records of the signed `test.` zone, written by knot:
+  # the trust anchors of the resolver and of the signed-zone test.
   anchors: {}
 
 services:
@@ -86,6 +86,59 @@ services:
     init: true
     networks:
       - e2e
+
+  # The test of the crate `dns` that asks the knot service.
+  signed-zone:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      target: signed-zone
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    profiles: ["runner"]
+    environment:
+      TABELLARIUS_SIGNED_ZONE_ANCHOR: /anchors/test.dnskey
+      TABELLARIUS_SIGNED_ZONE_RESOLV_CONF: /dns/resolv.conf
+    volumes:
+      - ./dns:/dns:ro
+      - anchors:/anchors:ro
+    depends_on:
+      knot:
+        condition: service_healthy
+    networks:
+      - e2e
+
+  # The server under test on a host without a network.
+  offline:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["runner"]
+    volumes:
+      - ./sut:/sut:ro
+    network_mode: none
+
+  # The server under test on a host with a route out, asking the nameserver
+  # `run.sh online` was given. No other command starts it: the default is an
+  # address no host has.
+  online:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["runner"]
+    volumes:
+      - ./sut:/sut:ro
+    # The default bridge writes the nameserver itself in the resolv.conf; on
+    # a network of its own the container would ask the one of Docker.
+    network_mode: bridge
+    dns:
+      - ${TABELLARIUS_E2E_NAMESERVER:-192.0.2.53}
 
   # Test runner: run.sh executes its commands here, never on the host.
   runner:

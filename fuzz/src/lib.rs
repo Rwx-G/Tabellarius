@@ -159,10 +159,17 @@ pub enum PayloadFamily {
     Sequence,
     Audit,
     Settings,
+    Alert,
 }
 
 impl PayloadFamily {
-    const ALL: [Self; 4] = [Self::Keyring, Self::Sequence, Self::Audit, Self::Settings];
+    const ALL: [Self; 5] = [
+        Self::Keyring,
+        Self::Sequence,
+        Self::Audit,
+        Self::Settings,
+        Self::Alert,
+    ];
 }
 
 /// One `op_payload` input: a family, the variant and version its decoder

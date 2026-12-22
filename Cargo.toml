@@ -14,8 +14,8 @@ authors = ["Romain G."]
 repository = "https://github.com/Rwx-G/Tabellarius"
 
 [workspace.dependencies]
-# Only the aws-lc-sys backend: the default ring-io and ring-sig-verify
-# features pull `untrusted`, which nothing uses.
+# Only the aws-lc-sys backend: nothing here uses the other default features.
+# hickory-resolver turns `ring-io` on for itself.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 # The JSON API and its router: no default feature, so no form, query,
 # multipart or tracing code, and no listener of its own.
@@ -23,6 +23,9 @@ axum = { version = "0.8.9", default-features = false, features = ["json"] }
 # The argument parser (owner decision 2026-12-22): no colour and no terminal
 # size detection.
 clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
+# Named by `dns` alone (AD-29). No default feature, so no other transport
+# than UDP and TCP, and no reader of resolv.conf: `dns` has its own.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["dnssec-aws-lc-rs", "tokio"] }
 hyper = { version = "1.13.0", default-features = false }
 # `tokio` only: the I/O and timer adapters. Its client stays out of the
 # graph (AD-14).
@@ -32,6 +35,9 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 # `.cargo/config.toml`. `hooks` gives `vfs` the authorizer that refuses
 # attaching files; it adds no crate.
 libsqlite3-sys = { version = "=0.40.0", features = ["bundled"] }
+# Declared only to give the copy in the tree of `hickory-resolver` its `std`
+# feature, without which that crate does not link.
+once_cell = { version = "1.21.4", default-features = false, features = ["std"] }
 # The op payload codec (AD-5): golden fixtures pin its bytes, so it moves
 # only when every fixture reproduces. `alloc` only: no heapless, no std I/O.
 postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
@@ -42,9 +48,11 @@ sd-notify = "0.5.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tabellarius-admin = { path = "crates/admin" }
+tabellarius-alert = { path = "crates/alert" }
 tabellarius-audit = { path = "crates/audit" }
 tabellarius-config = { path = "crates/config" }
 tabellarius-crypto = { path = "crates/crypto" }
+tabellarius-dns = { path = "crates/dns" }
 tabellarius-http = { path = "crates/http" }
 tabellarius-store = { path = "crates/store" }
 tabellarius-types = { path = "crates/types" }

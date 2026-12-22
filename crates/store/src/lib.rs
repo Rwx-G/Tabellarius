@@ -346,7 +346,7 @@
 //! [`OPLOG_ENTRIES_WITHOUT_SNAPSHOT_ALERT`](tabellarius_types::limits::OPLOG_ENTRIES_WITHOUT_SNAPSHOT_ALERT)
 //! entries above its snapshot and a consumer more than
 //! [`CONSUMER_LAG_ALERT_ENTRIES`](tabellarius_types::limits::CONSUMER_LAG_ALERT_ENTRIES)
-//! entries behind.
+//! entries behind, and clears both once they are not.
 //!
 //! # Replay and logical dumps
 //!
@@ -897,6 +897,10 @@ struct OpenState {
     /// The pause points armed by the tests.
     #[cfg(any(test, feature = "test-families"))]
     seams: seams::Seams,
+    /// The entries past which the maintenance call raises its alerts, for
+    /// the tests to lower.
+    #[cfg(any(test, feature = "test-families"))]
+    alert_thresholds: Mutex<retention::AlertThresholds>,
     data_directory: PathBuf,
     user: u32,
     /// The first writer that stopped for good.
@@ -1509,6 +1513,8 @@ fn open_data_directory(
             retirement_tries: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-families"))]
             seams: seams::Seams::default(),
+            #[cfg(any(test, feature = "test-families"))]
+            alert_thresholds: Mutex::new(retention::AlertThresholds::LIMITS),
             data_directory: data_directory.to_path_buf(),
             user,
             stops: watch::Sender::new(None),

@@ -28,6 +28,12 @@ use tracing_subscriber::fmt::MakeWriter;
 use crate::bootstrap::LogLevel;
 use crate::pseudonyms::{Kind, Pseudonyms};
 
+/// How the targets of the events of the resolver library start. It reports
+/// each answer it finds wrong as a warning or an error, with the answer:
+/// whoever a name points to would write as much of the log as it likes. What
+/// matters in them reaches the caller, so they are kept for `debug` only.
+const RESOLVER_TARGET: &str = "hickory_";
+
 /// The one log stream of this binary: what the service did and for whom,
 /// by pseudonym.
 pub(crate) const SERVICE_LOG: LogStream = LogStream {
@@ -95,6 +101,7 @@ pub(crate) fn subscriber<W: Write + 'static>(
         .with_writer(ScrubbedOutput {
             scrubber,
             journal,
+            resolver_events: LevelFilter::from(level) >= LevelFilter::DEBUG,
             output,
         })
         .finish()
@@ -113,6 +120,8 @@ fn priority(level: Level) -> &'static str {
 struct ScrubbedOutput<O> {
     scrubber: Scrubber,
     journal: bool,
+    /// Whether the events of the resolver library are written.
+    resolver_events: bool,
     output: O,
 }
 
@@ -127,6 +136,7 @@ where
         ScrubbedLine {
             scrubber: &self.scrubber,
             prefix: "",
+            written: true,
             output: (self.output)(),
         }
     }
@@ -136,6 +146,7 @@ where
         if self.journal {
             line.prefix = priority(*event.level());
         }
+        line.written = self.resolver_events || !event.target().starts_with(RESOLVER_TARGET);
         line
     }
 }
@@ -144,11 +155,15 @@ where
 struct ScrubbedLine<'a, W> {
     scrubber: &'a Scrubber,
     prefix: &'static str,
+    written: bool,
     output: W,
 }
 
 impl<W: Write> Write for ScrubbedLine<'_, W> {
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        if !self.written {
+            return Ok(line.len());
+        }
         let scrubbed = self.scrubber.line(&String::from_utf8_lossy(line));
         self.output
             .write_all(format!("{}{scrubbed}", self.prefix).as_bytes())?;
@@ -176,7 +191,7 @@ pub(crate) fn describe(error: &dyn Error) -> String {
 
 /// `text` without what follows the word every report of a panic uses: its
 /// message, in whatever form the reporter gives it.
-fn without_panic_message(text: &str) -> String {
+pub(crate) fn without_panic_message(text: &str) -> String {
     const PANICKED: &str = "panicked";
     // Lowered in ASCII only, so the places in it are those in `text`.
     match text.to_ascii_lowercase().find(PANICKED) {
@@ -445,6 +460,22 @@ pub(crate) mod tests {
             );
             assert!(text.contains(&format!("at {name}")), "{text}");
             assert!(!text.contains("user01"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_resolver_library_is_heard_for_debugging_only() {
+        for (level, heard) in [(LogLevel::Warn, false), (LogLevel::Debug, true)] {
+            let captured = Captured::default();
+            let output = captured.clone();
+            let subscriber = subscriber(level, scrubber(), false, move || output.clone());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::error!(target: "hickory_net::dnssec", "a long answer");
+                tracing::error!("ours");
+            });
+            let text = captured.text();
+            assert_eq!(text.contains("a long answer"), heard, "{text}");
+            assert!(text.contains("ours"), "{text}");
         }
     }
 

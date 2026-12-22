@@ -178,8 +178,68 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 /// at 0.4 MiB; the rest is a share for the real binary.
 pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB;
 
-/// All `moka` caches together. A share, not measured by S4 (none).
-pub const MOKA_CACHES_BYTES: u64 = 8 * MIB;
+/// All `moka` caches together, but the resolver's
+/// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none).
+pub const MOKA_CACHES_BYTES: u64 = 4 * MIB;
+
+/// What the resolver of `dns` keeps of the answers it got: the answers, and
+/// the signatures it verified for them (AD-29). A share, taken from
+/// [`MOKA_CACHES_BYTES`].
+pub const DNS_CACHE_BYTES: u64 = 4 * MIB;
+
+/// What the resolver keeps for one question beside the records of its
+/// answer, which are counted apart. Story 2.3 measured the growth of
+/// `RssAnon` at 8.6 KiB per question about an absent name of a signed zone,
+/// and at 16 KiB per name of a signed zone of its own with keys of the size
+/// of RSA ones, the records and the keys included.
+pub const DNS_CACHE_BYTES_PER_QUESTION: u64 = 8 * KIB;
+
+/// The most questions one resolver may cache the answers of: the flat charge
+/// of so many fills [`DNS_CACHE_BYTES`], so a fresh one takes its place by
+/// then.
+pub const DNS_CACHED_QUESTIONS_MAX: usize =
+    (DNS_CACHE_BYTES / DNS_CACHE_BYTES_PER_QUESTION) as usize;
+
+/// How often the DNSSEC validation of the resolver is checked again, and the
+/// host's `resolv.conf` read again, while it works (AD-29). An initial value,
+/// not measured.
+pub const DNS_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// [`DNS_CHECK_INTERVAL`] while validation is unavailable: a host whose
+/// network comes up after the server gets DANE soon after.
+pub const DNS_CHECK_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long one DNS lookup may take, every query it makes to authenticate
+/// its answer included; past it the answer is unavailable. An initial value,
+/// not measured.
+pub const DNS_LOOKUP_DEADLINE: Duration = Duration::from_secs(20);
+
+/// How many questions the resolver of `dns` asks for one lookup beside those
+/// the validation of each makes: the aliases it follows by itself, and, for
+/// an answer whose signatures do not hold, the zones it goes through to
+/// tell a forgery from a key it could not fetch. Past it the answer is
+/// unavailable. An answer about to be refused is asked for once more, within
+/// the same number again. An initial value: enough for a reversed IPv6
+/// address in a blocklist, of more than 32 labels.
+pub const DNS_QUESTIONS_PER_LOOKUP_MAX: usize = 64;
+
+/// How many aliases the resolver of `dns` follows by itself for one name.
+pub const DNS_ALIASES_MAX: usize = 8;
+
+/// How long the resolver of `dns` remembers that the signatures of a name do
+/// not hold, or that finding out takes too many questions. RFC 4035,
+/// section 4.7, asks for a short time: the zone may be repaired.
+pub const DNS_BOGUS_REMEMBERED: Duration = Duration::from_secs(60);
+
+/// How long one lookup may take to count the keys its answer rests on, which
+/// the caches hold. An initial value: the nameservers were just asked for
+/// them.
+pub const DNS_KEY_COUNT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long a blocklist must go without an undocumented code before the
+/// alert about it clears: some lists answer one for a few lookups only, and
+/// each change of an alert is an op.
+pub const BLOCKLIST_CODE_QUIET: Duration = Duration::from_secs(60 * 60);
 
 /// Message bytes held in memory across sessions before they spill to the
 /// spool (AD-15). A share, not measured by S4 (none in flight).
@@ -291,6 +351,26 @@ pub const SENDER_REPUTATION_RETENTION: Duration = Duration::from_secs(180 * DAY_
 
 /// NFR-23 default: Suppression list entries.
 pub const SUPPRESSION_LIST_RETENTION: Duration = Duration::from_secs(180 * DAY_SECONDS);
+
+/// How long an alert stays listed after its condition ended (AD-32).
+pub const ALERT_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// The alerts open at once, and the changes to alerts waiting to be stored;
+/// past either, a new alert goes to the log only, and is recorded when it is
+/// raised again with room for it. A capacity chosen here, not measured.
+pub const ALERTS_OPEN_MAX: usize = 256;
+
+/// The alerts one listing shows: every open one, then the latest that
+/// cleared.
+pub const ALERTS_LISTED_MAX: usize = 512;
+
+const _: () = assert!(
+    ALERTS_LISTED_MAX >= ALERTS_OPEN_MAX,
+    "a listing must show every open alert"
+);
+
+/// The text of a stored alert, in UTF-8 bytes; a longer one is cut.
+pub const ALERT_TEXT_MAX_BYTES: usize = 512;
 
 /// NFR-23 default: daily backup copies kept.
 pub const BACKUP_DAILY_COPIES: u32 = 14;
@@ -598,6 +678,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         CONCURRENT_PASSWORD_HASHES as u64 * PASSWORD_HASH_MEMORY_BYTES,
     ),
     line("moka caches", MOKA_CACHES_BYTES),
+    line("dns", DNS_CACHE_BYTES),
     line("in-flight message bytes", IN_FLIGHT_BYTES),
     line(
         "sandbox children",

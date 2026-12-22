@@ -30,8 +30,6 @@
 #               `rand` only (owner decision of 2026-12-21): hickory-resolver
 #               with `std` pulls `rand`'s thread RNG, which uses it as a
 #               CSPRNG and never to encrypt data, and no feature avoids it.
-#               Until hickory-resolver lands, cargo deny reports that
-#               wrapper as unused, a warning that does not fail the check.
 #               AD-3: SQLite is reached only through `tabellarius-store` and
 #               `tabellarius-vfs`, and no other SQLite driver is allowed. A
 #               wrapper is the one crate allowed to depend on the banned

@@ -50,12 +50,19 @@ impl FamilyId {
         name: "settings",
     };
 
+    /// The alerts of `alert` in `global.db` (AD-32).
+    pub const ALERT: FamilyId = FamilyId {
+        code: 5,
+        name: "alert",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
         FamilyId::SEQUENCE,
         FamilyId::AUDIT,
         FamilyId::SETTINGS,
+        FamilyId::ALERT,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

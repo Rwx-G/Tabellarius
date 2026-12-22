@@ -16,6 +16,7 @@
 //! which join [`LOG_STREAMS`]. The PR-tier test below also opens fresh
 //! stores of every kind and fails naming any table nobody registered.
 
+use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{SettingsFamily, SettingsRegistryError};
 use tabellarius_store::{
@@ -80,6 +81,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<SequenceFamily>()
         .family::<AuditFamily>()
         .family::<SettingsFamily>()
+        .family::<AlertFamily>()
 }
 
 /// Every op family of this build.

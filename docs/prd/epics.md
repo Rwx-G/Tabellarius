@@ -2336,6 +2336,10 @@ So that forged senders are refused or filed to Junk and the results travel with 
 
 **Acceptance Criteria:**
 
+**Given** the one resolver of `dns` (story 2.3) and `mail-auth`, whose constructors build their own
+**When** this story lands
+**Then** `dns` builds the `MessageAuthenticator` and takes its resolver for every other lookup (spike S6), with the cache budget, the replacement of a full resolver and the validation state of story 2.3 kept, and the signed zone of the harness, whose trust anchor no `mail-auth` constructor accepts, still tested
+
 **Given** the `spam` crate of Story 4.1
 **When** this story lands
 **Then** the authentication layer lives in it, and `smtp` calls it at MAIL FROM (SPF) and at end of DATA (DKIM, DMARC, ARC)
@@ -2444,8 +2448,12 @@ So that filtering works at install time without breaking any service's terms or 
 
 **Given** an enabled blocklist
 **When** its self-test runs at startup or on demand from the CLI
-**Then** its documented listed entry must answer listed and its clean entry clean; a list that answers otherwise is disabled and an alert is raised through `alert::raise` (AD-32)
+**Then** its documented listed entry must answer listed and its clean entry clean; a list that answers otherwise is disabled and an alert is raised through the `AlertSink` (AD-32)
 **And** the self-test is one function that epic 7's Preflight calls
+
+**Given** a blocklist that is disabled while it has an open alert
+**When** the change applies
+**Then** the alert about its codes is cleared, since no later lookup would do it (from story 2.3)
 
 **Given** a blocklist answer outside the list's documented listing codes, for example a "query refused" code
 **When** it is read
@@ -3046,7 +3054,7 @@ So that receivers authenticate my mail and DMARC aligns.
 
 **Given** mail from a domain without keys
 **When** it is released
-**Then** it is delivered unsigned and an alert is raised through `alert::raise` [ASSUMPTION]
+**Then** it is delivered unsigned and an alert is raised through the `AlertSink` [ASSUMPTION]
 
 ### Story 5.6: Enforce MTA-STS through the one fetcher
 
@@ -3191,7 +3199,7 @@ So that my application stops mailing dead addresses without losing good recipien
 
 **Given** a policy or reputation refusal
 **When** it is classified
-**Then** the attempt is marked failed, the recipient is not suppressed, and an alert is raised through `alert::raise` for the Administrator
+**Then** the attempt is marked failed, the recipient is not suppressed, and an alert is raised through the `AlertSink` for the Administrator
 
 **Given** a Suppression list entry
 **When** its configurable period passes [ASSUMPTION: 180 days by default]
@@ -3572,7 +3580,7 @@ So that I never hold a bundle that cannot decrypt my current data or my retained
 
 **Given** a rotation whose new bundle has not been verified
 **When** the Operator runs `tabellarius keys status`
-**Then** the rotation is reported incomplete, and `alert::raise` records a deduplicated `KeyRotationIncomplete` event for the Administrator channels (AD-32) `[ASSUMPTION: alert event name and deduplication]`
+**Then** the rotation is reported incomplete, and the `AlertSink` records a deduplicated `KeyRotationIncomplete` event for the Administrator channels (AD-32) `[ASSUMPTION: alert event name and deduplication]`
 
 **Given** the Operator runs `tabellarius keys export-recovery` then `tabellarius keys verify-recovery` with that bundle
 **When** the bundle carries every KEK generation not yet retired
@@ -3623,7 +3631,7 @@ So that I do not discover after Cutover that my host cannot deliver mail.
 **Given** the kernel reports the clock as unsynchronized, injected through the sync-state source in an integration test
 **When** the clock check runs
 **Then** it fails and names the fix (enable a time synchronization service)
-**And** while `serve` runs, the clock state is re-checked continuously `[ASSUMPTION: every 10 minutes]` and an unsynchronized clock is raised through `alert::raise` with deduplication (FR-90 event)
+**And** while `serve` runs, the clock state is re-checked continuously `[ASSUMPTION: every 10 minutes]` and an unsynchronized clock is raised through the `AlertSink` with deduplication (FR-90 event)
 
 **Given** the local signed DNS zone fixture of the e2e harness (CR-3)
 **When** the DNSSEC check queries a correctly signed name and a deliberately broken one
@@ -4014,7 +4022,7 @@ So that a burst from a stolen App password stops before it damages the server's 
 **When** the threshold is crossed
 **Then** submission for that sender is suspended through an op on its owning entity (`directory` for a Mailbox account, `identity` for a Sending identity) `[ASSUMPTION: suspension is an attribute of the entity]`
 **And** further submissions are refused with an error saying submission is suspended and to contact the Administrator, while IMAP and DAV sign-in keep working
-**And** `alert::raise` records a `SubmissionSuspended` event naming the sender and the cause for the Administrator channels (AD-32, FR-90)
+**And** the `AlertSink` records a `SubmissionSuspended` event naming the sender and the cause for the Administrator channels (AD-32, FR-90)
 **And** that sender's external queue entries not yet delivered are held so the Administrator can review them `[ASSUMPTION]`
 
 **Given** a short burst that only hits a rate limit, below the refusal threshold
@@ -4307,7 +4315,7 @@ So that an attacker who uploads a script or imports a rule cannot silently copy 
 
 **Given** the creation, change, confirmation or revocation of a Forwarding target or redirect
 **When** it commits
-**Then** `audit::record` writes the entry before the change takes effect (AD-18), and `alert::raise` records an event targeted at the User (AD-32)
+**Then** `audit::record` writes the entry before the change takes effect (AD-18), and the `AlertSink` records an event targeted at the User (AD-32)
 
 **Given** an account
 **When** `filters::list_forwarding(account)` is called
@@ -4374,7 +4382,7 @@ So that forwarding never sends mail to a forged address.
 
 **Given** the same failure when the original passed neither aligned SPF nor aligned DKIM
 **When** it is handled
-**Then** nothing is sent, the refusal is recorded in the Delivery history of the forward, and `alert::raise` records an event targeted at the forwarding User `[ASSUMPTION: a User notification makes the record visible before FR-46's Delivery history page]`
+**Then** nothing is sent, the refusal is recorded in the Delivery history of the forward, and the `AlertSink` records an event targeted at the forwarding User `[ASSUMPTION: a User notification makes the record visible before FR-46's Delivery history page]`
 **And** `queue::forwarding_failures(account)` returns these records for the epic 11 Account portal
 
 **Given** a bounce accepted at a valid SRS address (story 9.5)
@@ -4712,7 +4720,7 @@ So that a stolen account password alone no longer opens my account on any protoc
 
 **Given** an Administrator resets a User's 2FA (FR-10)
 **When** the reset op commits
-**Then** the TOTP seed and every recovery code of that account are removed, the action is audited with the Administrator as actor, and a User-targeted event is raised through `alert::raise` (AD-32)
+**Then** the TOTP seed and every recovery code of that account are removed, the action is audited with the Administrator as actor, and a User-targeted event is raised through the `AlertSink` (AD-32)
 
 **Given** a Mailbox account with 2FA enabled through this story, whose password an Administrator then reset with an Activation link redeemed through `auth::activate` (story 3.1)
 **When** its User next signs in
@@ -5016,7 +5024,7 @@ So that an attacker who got in once cannot keep access without me seeing it.
 
 **Given** any of these events, from any channel (portal, CLI, Sieve upload, import): Forwarding or a redirect created or changed, an App password created, the password changed, 2FA changed or disabled, recovery codes regenerated, a web sign-in from a new device
 **When** the event commits
-**Then** a User-targeted event is raised through `alert::raise` (AD-32) and an audit entry naming the account by pseudonym is written (AD-18)
+**Then** a User-targeted event is raised through the `AlertSink` (AD-32) and an audit entry naming the account by pseudonym is written (AD-18)
 **And** an integration test per event asserts both, and that the notification text renders from the catalog in the account's language
 **And** "new device" means a web sign-in from a browser without the account's known-device marker [ASSUMPTION: a long-lived `__Host-` device cookie; protocol clients show through App password last use]
 
@@ -5285,7 +5293,7 @@ So that a full account never loses mail and I know when to clean up.
 
 **Given** a message accepted through a `queue.db` inbound record (several targets, AD-8)
 **When** one target account is over quota at fan-out after the `250`
-**Then** the message is still delivered to that account, overshooting the quota by at most the maximum message size (owner-confirmed reading of FR-15, AD-8), the event is recorded, and the User and the Administrator are notified through `alert::raise`; nothing is sent back to the sender
+**Then** the message is still delivered to that account, overshooting the quota by at most the maximum message size (owner-confirmed reading of FR-15, AD-8), the event is recorded, and the User and the Administrator are notified through the `AlertSink`; nothing is sent back to the sender
 
 **Given** an IMAP `APPEND` that would exceed the quota
 **When** the server processes it
@@ -5335,7 +5343,7 @@ So that a full disk never corrupts the store or loses an acknowledged message.
 
 **Given** free space falling past 20 percent, then 15 percent (FR-64 assumption)
 **When** the free-space monitor samples the volume
-**Then** one deduplicated alert per threshold is raised through `alert::raise` to the Administrator channels
+**Then** one deduplicated alert per threshold is raised through the `AlertSink` to the Administrator channels
 
 **Given** the nightly forced-kill loop (NFR-11)
 **When** it runs mixed writes while the test volume reaches the reserve and then the hard floor
@@ -5412,7 +5420,7 @@ So that a lost host or a bad upgrade never loses my mail.
 
 **Given** a finished backup
 **When** the manifest and blob set are read back and verified
-**Then** the backup is marked verified, op-log retention (AD-5) may advance to it, and a verification failure raises a backup-failure alert through `alert::raise`
+**Then** the backup is marked verified, op-log retention (AD-5) may advance to it, and a verification failure raises a backup-failure alert through the `AlertSink`
 
 **Given** the default schedule
 **When** days pass
@@ -5456,6 +5464,7 @@ So that deleted Users' data is really gone and I can tell when it is gone from b
 **And** its hosted addresses are removed from other accounts' Collected recipients through per-account intents, idempotent on the intent id
 **And** its pseudonym mapping is deleted, so audit entries keep only the pseudonym
 **And** queued outbound mail the account submitted is deleted without a report `[ASSUMPTION]`
+**And** the open alerts about its database are cleared, since nothing checks that database again (from story 2.3)
 
 **Given** a destroyed account
 **When** the PR-tier test dumps every store and lists the data directory
@@ -5498,7 +5507,7 @@ So that tampering is detectable, old entries do not outlive their retention, and
 **Given** the setting `audit.checkpoint.interval`, registered with its reason, bounds and a 24-hour default `[ASSUMPTION: bounds of 1 hour to 7 days]`
 **When** the interval elapses, changed live without a restart
 **Then** the `audit` background job reads the committed chain head, signs a checkpoint naming the chain position and head MAC it covers, the MAC key generation, the destroyed-account tombstones since the previous checkpoint and its signing key generation, then submits a `RecordCheckpoint` op carrying the signature, so `apply` reads nothing outside its transaction (AD-5)
-**And** each checkpoint is raised through `alert::raise` as a checkpoint event (AD-32), shown by `tabellarius admin alerts list`
+**And** each checkpoint is raised through the `AlertSink` as a checkpoint event (AD-32), shown by `tabellarius admin alerts list`
 **And** a checkpoint carries entity ids, positions and key generations only: no pseudonym mapping, no address and no message content
 
 **Given** accounts destroyed by story 12.5 between two checkpoints
@@ -5837,7 +5846,7 @@ So that I can always get back to the pre-upgrade state, and my users see an inte
 
 **Given** a backup target that is unavailable, unwritable, or on the data filesystem without the Operator's override (FR-63)
 **When** `preinst` runs
-**Then** it aborts the upgrade before unpacking, the old version keeps running, the message names the cause, and an alert is raised through `alert::raise`
+**Then** it aborts the upgrade before unpacking, the old version keeps running, the message names the cause, and an alert is raised through the `AlertSink`
 
 **Given** an upgrade that carries no migration
 **When** it runs
@@ -5962,7 +5971,7 @@ So that I learn about certificate, queue, backup, blocklist, disk and clock prob
 **When** `serve` starts
 **Then** it logs a warning at every start and raises an alert until one is configured `[ASSUMPTION: warn rather than refuse to start]`
 
-**Given** an alert raised through `alert::raise`
+**Given** an alert raised through the `AlertSink`
 **When** `notify` consumes it behind its watermark (AD-11)
 **Then** the local Mailbox channel delivers through `delivery::deliver` with origin `Notification`, never through the queue, and delivers even over quota
 **And** the external address goes through `delivery::send_system`
@@ -6108,7 +6117,7 @@ So that no message is delivered on both servers and I can return to Modoboa with
 
 **Given** four consecutive passing weeks
 **When** the fourth is confirmed
-**Then** the window closes, SM-1 is recorded as met if no rollback export was used to restart Modoboa, `rollback-export` reports the window closed, and an alert raised through `alert::raise` prompts the Administrator to remove Modoboa from the Trusted relay list
+**Then** the window closes, SM-1 is recorded as met if no rollback export was used to restart Modoboa, `rollback-export` reports the window closed, and an alert raised through the `AlertSink` prompts the Administrator to remove Modoboa from the Trusted relay list
 **And** the alert stays until that entry is removed, and the removal is audited
 
 ### Story 14.3: Follow the Cutover from the Admin console
@@ -6305,7 +6314,7 @@ So that one organization's domain cannot fill the host, and I know which account
 
 **Given** a domain reaches its quota
 **When** admission first refuses mail for it
-**Then** `alert::raise` emits a deduplicated event to the Administrator channels naming the Hosted domain and the Mailbox account using the largest share of its quota `[ASSUMPTION: the largest account is the one "filling" the domain]`
+**Then** the `AlertSink` emits a deduplicated event to the Administrator channels naming the Hosted domain and the Mailbox account using the largest share of its quota `[ASSUMPTION: the largest account is the one "filling" the domain]`
 **And** User notifications at 80 and 95 percent of the account quota keep working unchanged
 
 **Given** an IMAP client issues `GETQUOTAROOT`
@@ -6475,7 +6484,7 @@ So that I am told when a record disappears or drifts before mail starts failing.
 
 **Given** a record missing, changed to a weaker value, or diverging from the expected set
 **When** the job finishes
-**Then** `alert::raise` emits one deduplicated DNS drift event per domain naming each failing record, its expected and observed values, and `notify` dispatches it on the configured channels (FR-90)
+**Then** the `AlertSink` emits one deduplicated DNS drift event per domain naming each failing record, its expected and observed values, and `notify` dispatches it on the configured channels (FR-90)
 **And** when the record is fixed, the next check clears the alert and the Admin console DNS view returns to green
 
 **Given** the resolver returns `Unavailable` or `Bogus` for a record

@@ -18,6 +18,8 @@ Author: Romain G.
 | startup | `sh scripts/check.sh startup` | `nightly.yml` | the start of the release binary against the limit of NFR-7 (Process tests, below) |
 | cov | `sh scripts/check.sh cov` | `nightly.yml` | line coverage of the workspace tests with `cargo llvm-cov`, reported without a threshold (below) |
 | e2e | `sh tests/e2e/run.sh smoke` | `nightly.yml` | the end-to-end harness: every service answers and the server under test runs |
+| e2e | `sh tests/e2e/run.sh dns` | `nightly.yml` | the resolver against the signed zones of the harness, and the server without a network (End-to-end harness, below) |
+| e2e | `sh tests/e2e/run.sh online <nameserver>` | `nightly.yml` | the server validates the root zone over the Internet from its built-in root keys (End-to-end harness, below) |
 
 The `pr.yml` workflow also runs the DCO check (`scripts/dco.sh`, described in `CONTRIBUTING.md`) on every pull request and every push to `main`. The jobs of the scheduled workflows, `nightly.yml` and `audit.yml`, carry `if: github.repository == 'Rwx-G/Tabellarius'` and run only in this repository, never on a fork's schedule; a workspace policy test requires that exact guard on every scheduled job.
 
@@ -87,6 +89,10 @@ cargo test --release -p tabellarius-audit --lib --locked -- --ignored --nocaptur
 
 On a development machine in December 2026 it verified 800,000 entries a second, and a log of 1,000,000 entries (the constant of the test raised for the run) in 1.2 seconds, with the files in the page cache of the system. A change that makes it far slower has to move the verification out of the request.
 
+## Resolver tests
+
+`crates/dns/tests/answers.rs` asks a nameserver the test runs itself, on port 53 of a loopback address of its own, so it needs root, as in the CI image, and no network. That nameserver signs a small tree of zones whose root is the trust anchor, and can be told to misbehave: drop signatures or proofs of absence, forge answers, cut them short, lose packets, stay silent or answer with an error. `crates/dns/tests/memory.rs` is alone in its process, whose memory it compares with what the resolver counts for its caches. Nothing in the pr tier depends on a DNS answer from outside; the shipped binary, started by the process tests, does ask the nameservers of the container about the root zone in the background, and passes whatever they answer. The same states are checked against zones signed by Knot in the end-to-end harness.
+
 ## Environment variables
 
 Set by hand or by the workflows:
@@ -108,7 +114,9 @@ Set by hand or by the workflows:
 | `TABELLARIUS_SMALL_FS` | full-disk tests | Path of a size-capped file system; `scripts/check.sh` sets `/small-fs` |
 | `TABELLARIUS_REQUIRE_SMALL_FS` | full-disk tests | Fail instead of skipping when no small file system is named; `scripts/check.sh` sets it |
 | `CI` | full-disk tests, hygiene test | Fail where they would skip; passed from the host into the container |
+| `TABELLARIUS_SIGNED_ZONE_ANCHOR`, `TABELLARIUS_SIGNED_ZONE_RESOLV_CONF` | `crates/dns/tests/signed_zone.rs` | The DNSKEY file and the `resolv.conf` of the zones to ask; set by `tests/e2e/compose.yaml` |
 | `TABELLARIUS_CI_IMAGE` | `tests/e2e/compose.yaml` | The CI image the server under test is built from; set by `tests/e2e/run.sh`, which the harness must be started through |
+| `TABELLARIUS_E2E_NAMESERVER` | `tests/e2e/compose.yaml` | The nameserver of the container `run.sh online` starts; set by `tests/e2e/run.sh` from its argument |
 
 Set by `scripts/check.sh` or by a test for the process it starts, never by hand: `TABELLARIUS_HOST_OWNER`, `TABELLARIUS_DURABILITY_CHILD`, `TABELLARIUS_DURABILITY_DATA`, `TABELLARIUS_DURABILITY_CREDENTIALS`, `TABELLARIUS_DURABILITY_ACKS`, `TABELLARIUS_DURABILITY_SEED`, `TABELLARIUS_DURABILITY_NEAR_FULL`, `TABELLARIUS_DURABILITY_BUILD_BYTES`, `TABELLARIUS_TEST_CHILD`, `TABELLARIUS_TEST_CONFIG`, `TABELLARIUS_STORE_TEST_CHILD`, `TABELLARIUS_STORE_TEST_DATA`, `TABELLARIUS_STORE_TEST_CREDENTIALS`, `TABELLARIUS_STORE_UNIT_CHILD_DATA` and `TABELLARIUS_STORE_UNIT_CHILD_CREDENTIALS`.
 
@@ -166,3 +174,7 @@ Either run then checks what it wrote. Unlike the golden fixtures of the workspac
 ## End-to-end harness
 
 `sh tests/e2e/run.sh smoke` builds the CI image and the harness images, starts an ACME test CA, a peer MTA, a signed DNS zone behind a validating resolver and the server under test on an isolated Docker network, runs the command in a runner container, and removes the containers, the network and the volumes on every exit path. It clears what an interrupted run left behind before starting. New end-to-end tests extend this harness.
+
+`sh tests/e2e/run.sh dns` starts the same services, then runs two containers. The first holds `crates/dns/tests/signed_zone.rs`, with the DNSKEY of `test.` as its trust anchor: it asks Knot directly for a signed name, one of an unsigned zone, one of a zone whose DS record matches no key, absent names, an alias to an absent name, and a name under a DNAME. A validating resolver in between would answer the third with SERVFAIL, which says nothing about signatures. The second runs the server under test without any network: it must answer within `limits::STARTUP_DEADLINE`, and `tabellarius admin dns status` must say that validation is unavailable and why.
+
+`sh tests/e2e/run.sh online <nameserver>` starts the server under test alone, in a container with a route out whose `resolv.conf` names that nameserver, and waits until validation is available. It is the only test that depends on the Internet, and it asks about the root zone only. The nameserver is an argument of the run: the binary knows none and falls back to none.

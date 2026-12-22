@@ -138,9 +138,11 @@ DERIVE_FUZZ_LOCK='derive_fuzz_lock() {
 # runner hands the cargo-deny advisory clones to the runner's user, not to
 # the container's root, and git then refuses to fetch into them ("dubious
 # ownership"). The clones are this script's own cache, so each one present
-# is marked safe in the container's throwaway global git config.
+# is marked safe in the container's throwaway global git config, from
+# outside /work: the .git file of a linked work tree names a path of the
+# host, and git refuses to run there.
 TRUST_ADVISORY_DBS='for clone in /usr/local/cargo/advisory-dbs/*/; do
-  if [ -d "$clone" ]; then git config --global --add safe.directory "${clone%/}"; fi
+  if [ -d "$clone" ]; then git -C / config --global --add safe.directory "${clone%/}"; fi
 done
 '
 

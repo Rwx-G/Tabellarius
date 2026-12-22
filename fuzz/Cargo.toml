@@ -36,6 +36,7 @@ libfuzzer-sys = "=0.4.13"
 rusqlite = { version = "=0.43.0", default-features = false }
 # The parser of the bootstrap file.
 tabellarius = { path = "../crates/tabellarius" }
+tabellarius-alert = { path = "../crates/alert" }
 tabellarius-audit = { path = "../crates/audit" }
 tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }

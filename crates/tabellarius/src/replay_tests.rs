@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert};
 use tabellarius_audit::{Action, AuditFamily, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys};
@@ -190,6 +191,32 @@ impl Run<'_> {
         .await;
     }
 
+    /// An op of the variant `name` about one of a few conditions, so some are
+    /// open, open twice or cleared when it applies.
+    fn alert(&mut self, name: &str) -> AlertOp {
+        let kind = "op-log-growth".to_owned();
+        let subject = format!("database {}", self.generator.below(3));
+        let at_unix_ms = AT + i64::try_from(self.generator.below(1000)).expect("small");
+        match name {
+            "RaiseAlert" => AlertOp::RaiseAlert(RaiseAlert {
+                id: None,
+                kind,
+                subject,
+                text: format!("text {}", self.generator.below(9)),
+                at_unix_ms,
+            }),
+            "ClearAlert" => AlertOp::ClearAlert(ClearAlert {
+                kind,
+                subject,
+                at_unix_ms,
+            }),
+            "PruneAlerts" => AlertOp::PruneAlerts(PruneAlerts {
+                cleared_before_unix_ms: at_unix_ms,
+            }),
+            _ => panic!("no generator for {name} of alert: add one here with the variant"),
+        }
+    }
+
     /// Commits a random op of the variant `name` of `family`.
     async fn submit(&mut self, family: &str, name: &str) {
         match (family, name) {
@@ -267,6 +294,13 @@ impl Run<'_> {
                     .set(&self.store, actor, AT, "server.drain_deadline", &value)
                     .await
                     .expect("set");
+            }
+            ("alert", name) => {
+                self.commit(GLOBAL, |run, batch| {
+                    let op = run.alert(name);
+                    batch.push::<AlertFamily>(op);
+                })
+                .await;
             }
             _ => panic!("no generator for {name} of {family}: add one here with the variant"),
         }

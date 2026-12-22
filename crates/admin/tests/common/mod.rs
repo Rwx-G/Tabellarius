@@ -9,6 +9,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use tabellarius_admin::API_PREFIX;
+use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_store::test_families::{Alpha, Beta, GlobalNotes, test_master_keys};
@@ -40,6 +41,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<SequenceFamily>()
         .family::<AuditFamily>()
         .family::<SettingsFamily>()
+        .family::<AlertFamily>()
         .family::<Alpha>()
         .family::<Beta>()
         .build()

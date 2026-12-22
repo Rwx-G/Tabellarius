@@ -2,9 +2,10 @@
 //! admin listener will.
 
 use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-/// The counters of the process, registered in its registry.
+/// The metrics of the process, registered in its registry.
 pub(crate) struct Metrics {
     #[cfg_attr(
         not(test),
@@ -20,6 +21,8 @@ pub(crate) struct Metrics {
     /// The connections to the admin socket from another user than root or
     /// the service user.
     pub(crate) refused_admin_peers: Counter,
+    /// What the caches of the resolver hold.
+    dns_cache_bytes: Gauge,
 }
 
 impl Metrics {
@@ -37,11 +40,26 @@ impl Metrics {
             "Connections to the admin socket refused for their user",
             refused_admin_peers.clone(),
         );
+        let dns_cache_bytes = Gauge::default();
+        registry.register(
+            "dns_cache_bytes",
+            "Bytes the caches of the DNS resolver hold, an upper estimate",
+            dns_cache_bytes.clone(),
+        );
         Self {
             registry,
             internal_failures,
             refused_admin_peers,
+            dns_cache_bytes,
         }
+    }
+
+    /// Sets the gauge of the resolver's caches to the bytes it is given.
+    pub(crate) fn dns_cache_usage(&self) -> Box<dyn Fn(u64) + Send + Sync> {
+        let gauge = self.dns_cache_bytes.clone();
+        Box::new(move |bytes| {
+            gauge.set(i64::try_from(bytes).unwrap_or(i64::MAX));
+        })
     }
 
     /// Every metric in the exposition format.
@@ -58,9 +76,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_counters_are_exposed_by_the_registry() {
+    fn the_metrics_are_exposed_by_the_registry() {
         let metrics = Metrics::new();
         metrics.internal_failures.inc();
+        let dns_cache_usage = metrics.dns_cache_usage();
+        dns_cache_usage(7);
+        dns_cache_usage(42);
         let text = metrics.exposed();
         assert!(
             text.contains("tabellarius_process_internal_failures_total 1"),
@@ -70,5 +91,6 @@ mod tests {
             text.contains("tabellarius_admin_refused_peers_total 0"),
             "{text}"
         );
+        assert!(text.contains("tabellarius_dns_cache_bytes 42"), "{text}");
     }
 }

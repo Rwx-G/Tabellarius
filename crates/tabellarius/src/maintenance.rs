@@ -1,41 +1,102 @@
 //! The background work of the store: its maintenance call on a timer, and
-//! what that call and the start left undone, in the log.
+//! what that call and the start left undone, in the log or as alerts.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tabellarius_store::{IntentSweep, MaintenanceReport, Store};
-use tabellarius_types::alert::{Alert, RecordingAlerts};
+use tabellarius_alert::Alerts;
+use tabellarius_store::{
+    IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
+};
+use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink};
+use tabellarius_types::intent::IntentKind;
+use tabellarius_types::limits::INTENT_SWEEP_FAILURES_REPORTED;
 use tokio::time::sleep;
 
-use crate::logging::describe;
+use crate::logging::{describe, without_panic_message};
 
-/// Calls [`Store::maintain`] every `interval` until the store is closed. The
-/// alerts it raises are logged until the `alert` crate records them.
-pub(crate) async fn run(store: Arc<Store>, interval: Duration) {
+/// Calls [`Store::maintain`] every `interval` until the store is closed,
+/// follows the intents the startup sweep left open, and prunes the alerts
+/// past their retention.
+pub(crate) async fn run(store: Arc<Store>, alerts: Arc<Alerts>, interval: Duration) {
     let mut failures = Repeats::default();
-    let mut alerts = Repeats::default();
     loop {
+        // First, for what the start and an earlier run left open.
+        let followed = follow_intents(&store, &alerts, store.intent_sweep()).await;
         sleep(interval).await;
-        let raised = RecordingAlerts::default();
-        let Ok(report) = store.maintain(&raised).await else {
+        let Ok(report) = store.maintain(&*alerts).await else {
             return;
         };
-        for text in failures.new_ones(problems(&report)) {
-            tracing::error!("store maintenance: {text}");
+        let mut problems = problems(&report);
+        if let Err(error) = followed {
+            let reason = describe(&error);
+            problems.push(format!("the open intents cannot be read: {reason}").into());
         }
-        for text in alerts.new_ones(raised.raised().iter().map(alert_message)) {
-            tracing::warn!("alert: {text}");
+        if let Some(now) = report.wall_clock_high_water_unix_ms
+            && let Err(error) = tabellarius_alert::prune(&store, now).await
+        {
+            let reason = describe(&error);
+            problems.push(format!("the old alerts cannot be pruned: {reason}").into());
+        }
+        for text in failures.new_ones(problems) {
+            tracing::error!("store maintenance: {text}");
         }
         log_progress(&report);
     }
 }
 
-/// Logs each intent the startup sweep left open.
-pub(crate) fn log_sweep(sweep: &IntentSweep) {
-    for problem in sweep_problems(sweep) {
-        tracing::error!("startup: {problem}");
+/// Raises an alert for each intent that `sweep`, the startup sweep, left
+/// open and that still is, and clears the alerts about the others. Raising
+/// them once would lose those the sink could not take.
+async fn follow_intents(
+    store: &Store,
+    alerts: &Alerts,
+    sweep: &IntentSweep,
+) -> Result<(), StoreError> {
+    for key in alerts.open(AlertKind::IntentOpen) {
+        let Some((kind, id)) = key.intent() else {
+            continue;
+        };
+        let Ok(id) = IntentId::new(id) else {
+            continue;
+        };
+        if !is_open(store, kind, &id).await? {
+            alerts.clear(&key);
+        }
+    }
+    for failed in &sweep.failed {
+        if is_open(store, failed.kind, &failed.id).await? {
+            alerts.raise(alert_about(failed));
+        }
+    }
+    if sweep.unreported == 0 && alerts.open(AlertKind::IntentsOpen).is_empty() {
+        return Ok(());
+    }
+    if store.open_intents().await? <= INTENT_SWEEP_FAILURES_REPORTED as u64 {
+        alerts.clear(&AlertKey::intents_open());
+    } else if sweep.unreported > 0 {
+        alerts.raise(Alert::IntentsLeftOpen {
+            unnamed: sweep.unreported,
+        });
+    }
+    Ok(())
+}
+
+fn alert_about(failed: &IntentFailed) -> Alert {
+    Alert::IntentLeftOpen {
+        kind: failed.kind,
+        id: failed.id.to_string(),
+        reason: without_panic_message(&describe(&failed.failure)),
+    }
+}
+
+async fn is_open(store: &Store, kind: IntentKind, id: &IntentId) -> Result<bool, StoreError> {
+    match store.intent(kind, id).await {
+        Ok(intent) => Ok(intent.is_some_and(|intent| intent.completed_at_unix_ms.is_none())),
+        // A store holding an open intent of such a kind does not open.
+        Err(StoreError::UnregisteredIntentKind { .. }) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -59,22 +120,6 @@ impl From<String> for Message {
             subject: text.clone(),
             text,
         }
-    }
-}
-
-fn alert_message(alert: &Alert) -> Message {
-    let subject = match alert {
-        Alert::OpLogGrowthWithoutSnapshot { database, .. } => format!("growth {database}"),
-        Alert::ConsumerLagging {
-            consumer,
-            source,
-            target,
-            ..
-        } => format!("lag {consumer} {source} {target}"),
-    };
-    Message {
-        subject,
-        text: format!("{alert:?}"),
     }
 }
 
@@ -145,12 +190,20 @@ impl Repeats {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
 
-    use tabellarius_store::{
-        DatabaseName, IntentFailed, IntentFailure, IntentHome, IntentId, MaintenanceFailure,
-        MaintenanceStep, StoreError, WallClockAnomaly,
+    use tabellarius_alert::{AlertFamily, StoredAlert};
+    use tabellarius_store::test_families::{
+        Alpha, AlphaOp, Beta, CreateWidget, GlobalNotes, NoteFanOut, test_master_keys,
     };
-    use tabellarius_types::intent::IntentKind;
+    use tabellarius_store::{
+        Batch, DatabaseName, IntentFailure, IntentHome, IntentRegistry, KeyringFamily,
+        MaintenanceFailure, MaintenanceStep, Registry, SequenceFamily, WallClockAnomaly,
+    };
+    use tabellarius_types::actor::{Actor, Origin, Principal};
+    use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_OPEN_MAX};
+    use tabellarius_types::{Clock, ManualClock};
 
     use super::*;
     use crate::bootstrap::LogLevel;
@@ -165,21 +218,6 @@ mod tests {
         assert_eq!(repeats.new_ones(round(&["a", "b"])), ["a", "b"]);
         assert_eq!(repeats.new_ones(round(&["b", "c"])), ["c"]);
         assert_eq!(repeats.new_ones(round(&["a"])), ["a"]);
-    }
-
-    #[test]
-    fn an_alert_is_new_once_per_subject_and_again_after_it_cleared() {
-        let growth = |database: &str, entries| Alert::OpLogGrowthWithoutSnapshot {
-            database: database.to_owned(),
-            entries,
-            threshold: 10,
-        };
-        let mut repeats = Repeats::default();
-        let mut new = |alerts: &[Alert]| repeats.new_ones(alerts.iter().map(alert_message)).len();
-        assert_eq!(new(&[growth("global.db", 11)]), 1);
-        assert_eq!(new(&[growth("global.db", 12), growth("queue.db", 11)]), 1);
-        assert_eq!(new(&[]), 0);
-        assert_eq!(new(&[growth("global.db", 13)]), 1);
     }
 
     fn left_open() -> IntentSweep {
@@ -253,10 +291,210 @@ mod tests {
     }
 
     #[test]
-    fn the_startup_sweep_logs_what_stays_open() {
-        let log = logged(|| log_sweep(&left_open()));
-        assert_eq!(log.lines().count(), 2, "{log}");
-        assert!(log.contains("flow-1"), "{log}");
-        assert!(!log.contains("the secret"), "{log}");
+    fn the_alert_about_an_intent_leaves_a_panic_message_out() {
+        let text = alert_about(&left_open().failed[0]).to_string();
+        assert!(text.contains("panicked"), "{text}");
+        assert!(!text.contains("the secret"), "{text}");
+    }
+
+    /// A store of its own directory, with the clock it reads.
+    struct Site {
+        root: PathBuf,
+        clock: Arc<ManualClock>,
+        store: Arc<Store>,
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Site {
+        async fn open(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("tabellarius-{label}-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("data")).expect("created");
+            let families = Registry::builder()
+                .family::<KeyringFamily>()
+                .family::<SequenceFamily>()
+                .family::<AlertFamily>()
+                .family::<Alpha>()
+                .family::<Beta>();
+            let handlers = IntentRegistry::builder().handler(GlobalNotes);
+            let clock = Arc::new(ManualClock::new(0));
+            let store = Store::open_with_intents(
+                root.join("data"),
+                test_master_keys(&root.join("credentials")).expect("the test KEK"),
+                Arc::new(families.build().expect("families")),
+                Arc::new(handlers.build().expect("handlers")),
+                Arc::clone(&clock) as _,
+            )
+            .await
+            .expect("opened");
+            Self {
+                root,
+                clock,
+                store: Arc::new(store),
+            }
+        }
+
+        async fn alerts(&self) -> Arc<Alerts> {
+            let clock = Arc::clone(&self.clock) as Arc<dyn Clock>;
+            Arc::new(Alerts::load(&self.store, clock).await.expect("loaded"))
+        }
+
+        /// Starts the intent `flow-1`, which nothing completes yet.
+        async fn start_flow(&self) -> IntentId {
+            let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 0);
+            batch.push::<Alpha>(AlphaOp::CreateWidget(CreateWidget {
+                id: None,
+                label: "starts the flow".to_owned(),
+            }));
+            let id = IntentId::new("flow-1").expect("an id");
+            let notes = NoteFanOut {
+                text: "a note".to_owned(),
+                accounts: Vec::new(),
+                server: true,
+                home: false,
+            };
+            self.store
+                .start_intent::<GlobalNotes>(id.clone(), &notes, batch)
+                .await
+                .expect("started");
+            id
+        }
+
+        /// Waits until the store holds alerts that are as `expected` says.
+        async fn wait_for(&self, expected: impl Fn(&[StoredAlert]) -> bool) {
+            loop {
+                let listing = tabellarius_alert::list(&self.store).await.expect("listed");
+                if expected(&listing.alerts) {
+                    return;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    fn lasts(alert: &StoredAlert) -> bool {
+        alert.cleared_at_unix_ms.is_none()
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    fn flow_alert() -> Alert {
+        Alert::IntentLeftOpen {
+            kind: IntentKind::TEST_GLOBAL_NOTES,
+            id: "flow-1".to_owned(),
+            reason: "the handler failed".to_owned(),
+        }
+    }
+
+    fn list_alert(zone: &str) -> Alert {
+        Alert::UndocumentedBlocklistCode {
+            zone: zone.to_owned(),
+            code: Ipv4Addr::LOCALHOST,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_intent_left_open_has_its_alert_until_it_completes() {
+        let site = Site::open("follow").await;
+        let id = site.start_flow().await;
+        let alerts = site.alerts().await;
+        // Of a kind an earlier build ran, and this one does not.
+        alerts.raise(Alert::IntentLeftOpen {
+            kind: IntentKind::TEST_QUEUE_NOTES,
+            id: "flow-0".to_owned(),
+            reason: "the handler failed".to_owned(),
+        });
+        alerts.raise(Alert::IntentsLeftOpen { unnamed: 1 });
+
+        let follow = || async {
+            let followed = follow_intents(&site.store, &alerts, &left_open()).await;
+            followed.expect("read");
+        };
+        follow().await;
+
+        let kind = IntentKind::TEST_GLOBAL_NOTES;
+        let open = || alerts.open(AlertKind::IntentOpen);
+        assert_eq!(open(), [AlertKey::intent_open(kind, "flow-1")]);
+        assert_eq!(
+            alerts.open(AlertKind::IntentsOpen),
+            [],
+            "one open intent is one that is named"
+        );
+        site.store.run_intent(kind, &id).await.expect("completed");
+        follow().await;
+        assert_eq!(open(), []);
+        follow().await;
+        assert_eq!(open(), [], "it is not raised again");
+    }
+
+    #[tokio::test]
+    async fn an_alert_about_an_intent_that_found_no_room_comes_back() {
+        let site = Site::open("comes-back").await;
+        site.start_flow().await;
+        let alerts = site.alerts().await;
+        for number in 0..ALERTS_OPEN_MAX {
+            alerts.raise(list_alert(&format!("list{number}.example")));
+        }
+        let recording = alerts.record(Arc::clone(&site.store));
+        let raised_again = async {
+            let sweep = left_open();
+            let follow = || follow_intents(&site.store, &alerts, &sweep);
+            follow().await.expect("read");
+            site.wait_for(|alerts| alerts.len() == ALERTS_OPEN_MAX)
+                .await;
+            assert_eq!(alerts.open(AlertKind::IntentOpen), []);
+            alerts.clear(&AlertKey::blocklist_code("list0.example"));
+            follow().await.expect("read");
+            site.wait_for(|alerts| alerts.iter().any(|alert| alert.kind == "intent-open"))
+                .await;
+        };
+        tokio::select! {
+            () = recording => unreachable!("it never ends"),
+            done = tokio::time::timeout(PATIENCE, raised_again) => done.expect("in time"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_follows_the_store_the_intents_and_the_old_alerts() {
+        let site = Site::open("round").await;
+        let alerts = site.alerts().await;
+        alerts.raise(list_alert("ended.example"));
+        alerts.clear(&AlertKey::blocklist_code("ended.example"));
+        site.store.alert_past(0).expect("open");
+
+        let recording = alerts.record(Arc::clone(&site.store));
+        let rounds = async {
+            site.wait_for(|alerts| alerts.iter().any(|alert| !lasts(alert)))
+                .await;
+            site.clock
+                .elapse(ALERT_RETENTION + Duration::from_millis(1));
+            // An intent has a limited time to complete: this one starts now.
+            site.start_flow().await;
+            alerts.raise(flow_alert());
+            run(
+                Arc::clone(&site.store),
+                Arc::clone(&alerts),
+                Duration::from_millis(1),
+            )
+            .await;
+        };
+        // The first round completes the intent, so the next one clears its
+        // alert.
+        let done = site.wait_for(|alerts| {
+            let of = |kind: &str| alerts.iter().find(|alert| alert.kind == kind);
+            of("op-log-growth").is_some_and(lasts)
+                && of("intent-open").is_some_and(|alert| !lasts(alert))
+                && of("blocklist-code").is_none()
+        });
+        tokio::select! {
+            () = recording => unreachable!("it never ends"),
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, done) => done.expect("in time"),
+        }
     }
 }
