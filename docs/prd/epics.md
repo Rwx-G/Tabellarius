@@ -1499,7 +1499,7 @@ So that every message the server accepts survives and later appears in my mail c
 **Given** the `mime` crate created by this story
 **When** a message is parsed for delivery
 **Then** traversal enforces the `types::limits` defaults of 32 nesting levels and 1,000 parts, a cyclic `message/rfc822` regression test passes, and a fuzz target runs as a PR smoke test and longer nightly
-**And** a message that exceeds a parse limit is still stored byte for byte, with only the parsed metadata truncated [ASSUMPTION: parse limits bound the work, they do not refuse mail]
+**And** a message that exceeds a parse limit is still stored byte for byte, with only the parsed metadata truncated (owner, 2026-12-22: parse limits bound the work, they do not refuse mail), and the stored metadata say that they are partial
 
 **Given** a delivered message
 **When** its stored bytes are read back
