@@ -1930,6 +1930,7 @@ dependencies = [
  "hyper-util",
  "serde_json",
  "tabellarius-acme",
+ "tabellarius-directory",
  "tabellarius-types",
  "thiserror",
  "tokio",

@@ -7,7 +7,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use tabellarius_directory::{ChangeError, Refusal};
+use tabellarius_directory::{ChangeError, Changed, MtaStsMode, Refusal};
 use tabellarius_dnscheck::{Check, Dnssec, Outcome, RECORDS_NOT_VERIFIED, Report, Subject};
 use tabellarius_http::problem;
 use tabellarius_types::host::DomainName;
@@ -49,6 +49,8 @@ pub struct DomainView {
     /// The account chosen for the mail of its reserved addresses, or the
     /// first one it got. Closed, it receives none: they refuse it for now.
     pub postmaster_account: Option<AccountSummary>,
+    /// The mode of its MTA-STS policy, by its name there.
+    pub mta_sts_mode: String,
 }
 
 /// A page of the Hosted domains, in the order of their names: at most
@@ -74,9 +76,10 @@ const NAME_VIEW_MAX_BYTES: usize =
     r#"{"name":"","unicode":""}"#.len() + (1 + 4) * DomainName::MAX_LEN;
 
 /// The most bytes of a [`DomainView`] in JSON, commas included.
-const DOMAIN_VIEW_MAX_BYTES: usize = r#"{"domain":,"host_names":[],"postmaster_account":}"#.len()
-    + ACCOUNT_SUMMARY_MAX_BYTES
-    + (1 + CLIENT_HOST_NAMES_MAX) * (NAME_VIEW_MAX_BYTES + 1);
+const DOMAIN_VIEW_MAX_BYTES: usize =
+    r#"{"domain":,"host_names":[],"postmaster_account":,"mta_sts_mode":"testing"}"#.len()
+        + ACCOUNT_SUMMARY_MAX_BYTES
+        + (1 + CLIENT_HOST_NAMES_MAX) * (NAME_VIEW_MAX_BYTES + 1);
 
 /// The most bytes of a [`DomainPage`] in JSON.
 const DOMAIN_PAGE_MAX_BYTES: usize = r#"{"domains":[],"next":""}"#.len()
@@ -124,6 +127,29 @@ pub struct Removal {
     /// Why, for the audit log.
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// The body that sets the mode of the MTA-STS policy of a Hosted domain. The
+/// answer is an [`MtaStsModeSet`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MtaStsModeChange {
+    /// The mode, by its name in a policy.
+    pub mode: String,
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The MTA-STS policy of a Hosted domain after a [`MtaStsModeChange`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MtaStsModeSet {
+    /// The domain.
+    pub domain: NameView,
+    /// The mode, by its name in a policy.
+    pub mode: String,
+    /// False when it was that mode already.
+    pub changed: bool,
 }
 
 /// What the DNS holds for a Hosted domain, against what it should.
@@ -314,6 +340,10 @@ pub(crate) async fn list(
             domain: domain.into(),
             host_names: host_names.iter().map(NameView::from).collect(),
             postmaster_account: accounts::postmaster(&snapshot, domain, &without_store),
+            mta_sts_mode: snapshot
+                .mta_sts_mode(domain)
+                .unwrap_or_default()
+                .to_string(),
         })
         .collect();
     let next = rest
@@ -405,6 +435,37 @@ pub(crate) async fn remove_host_name(
     Ok(answer(changed, &host_name))
 }
 
+pub(crate) async fn set_mta_sts_mode(
+    peer: LocalPeer,
+    State(admin): State<Arc<Admin>>,
+    PathDomain(domain): PathDomain,
+    headers: HeaderMap,
+    Body(MtaStsModeChange { mode, reason }): Body<MtaStsModeChange>,
+) -> Result<Response, Refused> {
+    let mode = MtaStsMode::from_name(&mode).ok_or_else(|| {
+        let modes = MtaStsMode::ALL.map(MtaStsMode::name).join(", ");
+        Refused::because(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("the mode of an MTA-STS policy is one of {modes}"),
+        )
+    })?;
+    let actor = acting(peer, &headers, reason)?;
+    let at_unix_ms = admin.clock.now_unix_ms();
+    let changed = admin
+        .directory
+        .set_mta_sts_mode(&admin.store, actor, at_unix_ms, domain.clone(), mode)
+        .await;
+    Ok(match changed {
+        Ok(changed) => Json(MtaStsModeSet {
+            domain: (&domain).into(),
+            mode: mode.to_string(),
+            changed: changed == Changed::Made,
+        })
+        .into_response(),
+        Err(error) => failed(&error, NOT_CHANGED),
+    })
+}
+
 pub(crate) async fn verify(
     _: LocalPeer,
     State(admin): State<Arc<Admin>>,
@@ -427,11 +488,13 @@ pub(crate) fn acting(
         .map_err(|detail| Refused::because(StatusCode::UNPROCESSABLE_ENTITY, detail))
 }
 
+const NOT_CHANGED: &str = "the Hosted domains were not changed";
+
 /// The answer to a change about `name`.
 fn answer(changed: Result<(), ChangeError>, name: &DomainName) -> Response {
     match changed {
         Ok(()) => Json(NameView::from(name)).into_response(),
-        Err(error) => failed(&error, "the Hosted domains were not changed"),
+        Err(error) => failed(&error, NOT_CHANGED),
     }
 }
 
@@ -578,6 +641,11 @@ mod tests {
                 state: AccountState::Suspended,
                 store_ready: false,
             }),
+            mta_sts_mode: MtaStsMode::ALL
+                .map(|mode| mode.to_string())
+                .into_iter()
+                .max_by_key(String::len)
+                .expect("a mode"),
         };
         assert!(bytes(&json!(domain)) <= DOMAIN_VIEW_MAX_BYTES);
         let page = DomainPage {

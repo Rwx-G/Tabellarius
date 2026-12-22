@@ -26,8 +26,8 @@ use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
 use tabellarius_types::limits::{CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX};
 
 use crate::{
-    ChangeError, CreateAccountStore, Directory, DirectoryFamily, LoadError, RESERVED_LOCAL_PARTS,
-    Refusal, Resolution, RowProblem, Snapshot, UsageHook, Uses,
+    ChangeError, Changed, CreateAccountStore, Directory, DirectoryFamily, LoadError, MtaStsMode,
+    RESERVED_LOCAL_PARTS, Refusal, Resolution, RowProblem, Snapshot, UsageHook, Uses,
 };
 
 const AT: i64 = 1_796_515_200_000;
@@ -1062,6 +1062,16 @@ async fn a_stored_row_this_build_refuses_stops_the_start_and_is_named() {
             Some(RowProblem::NoDomain),
         ),
         (
+            "INSERT INTO domain_mta_sts VALUES (1, 'Enforce')".to_owned(),
+            "`Enforce`",
+            Some(RowProblem::Mode),
+        ),
+        (
+            "INSERT INTO domain_mta_sts VALUES (9, 'enforce')".to_owned(),
+            "`enforce`",
+            Some(RowProblem::NoDomain),
+        ),
+        (
             "INSERT INTO domain_host_names VALUES ('i_map.example.org', 1)".to_owned(),
             "`i_map.example.org`",
             None,
@@ -1184,4 +1194,125 @@ async fn the_id_of_a_domain_is_never_given_again() {
     add(&directory, &store, "example.org").await.expect("added");
     assert_ne!(id(&store).await, first);
     stop(store, directory).await;
+}
+
+async fn set_mode(
+    directory: &Directory,
+    store: &Arc<Store>,
+    domain: &str,
+    mode: MtaStsMode,
+) -> Result<Changed, ChangeError> {
+    let domain = name(domain);
+    directory
+        .set_mta_sts_mode(store, peer(), AT, domain, mode)
+        .await
+}
+
+#[tokio::test]
+async fn the_mode_of_a_policy_is_set_audited_kept_and_goes_with_its_domain() {
+    let site = Site::new("mta-sts");
+    let (store, directory) = site.start().await;
+    let org = name("example.org");
+    assert_eq!(directory.snapshot().mta_sts_mode(&org), None);
+    let refused = refusal(
+        set_mode(&directory, &store, "example.org", MtaStsMode::Enforce)
+            .await
+            .map(drop),
+    );
+    assert_eq!(
+        refused,
+        Refusal::NotHosted {
+            domain: org.clone()
+        }
+    );
+    for domain in ["example.org", "example.net"] {
+        add(&directory, &store, domain).await.expect("added");
+    }
+    assert_eq!(
+        directory.snapshot().mta_sts_mode(&org),
+        Some(MtaStsMode::Testing)
+    );
+
+    let hosts = directory.hosts();
+    let audited = async || -> i64 {
+        store
+            .read(GLOBAL, |connection| {
+                let sql = "SELECT count(*) FROM audit_entries";
+                connection.query_row(sql, [], |row| row.get(0))
+            })
+            .await
+            .expect("read")
+    };
+    let mut before = MtaStsMode::Testing;
+    // From each mode to each other one, and to itself.
+    let to_each = MtaStsMode::ALL.into_iter().flat_map(|from| {
+        let others = MtaStsMode::ALL.into_iter();
+        others.flat_map(move |to| [from, to])
+    });
+    for mode in to_each {
+        let entries = audited().await;
+        let set = set_mode(&directory, &store, "example.org", mode).await;
+        if mode == before {
+            assert_eq!(set.expect("allowed"), Changed::AsItWas);
+            assert_eq!(audited().await, entries, "{mode}: nothing is committed");
+            continue;
+        }
+        assert_eq!(set.expect("set"), Changed::Made);
+        assert_eq!(audited().await, entries + 1);
+        assert_eq!(directory.snapshot().mta_sts_mode(&org), Some(mode));
+        let last: (String, String, String, bool) = store
+            .read(GLOBAL, |connection| {
+                connection.query_row(
+                    "SELECT target, old_value, new_value, weakens_security FROM audit_entries
+                     WHERE action = 'domain.mta_sts_mode.set'
+                     ORDER BY position DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+            })
+            .await
+            .expect("read");
+        let expected = (
+            org.to_string(),
+            before.to_string(),
+            mode.to_string(),
+            before == MtaStsMode::Enforce,
+        );
+        assert_eq!(last, expected);
+        before = mode;
+    }
+    assert!(!hosts.has_changed().expect("open"), "no name came or went");
+    stop(store, directory).await;
+
+    let (store, directory) = site.start().await;
+    let snapshot = directory.snapshot();
+    assert_eq!(snapshot.mta_sts_mode(&org), Some(before));
+    let other = snapshot.mta_sts_mode(&name("example.net"));
+    assert_eq!(other, Some(MtaStsMode::Testing));
+    remove(&directory, &store, "example.org")
+        .await
+        .expect("removed");
+    assert_eq!(directory.snapshot().mta_sts_mode(&org), None);
+    add(&directory, &store, "example.org").await.expect("added");
+    assert_eq!(
+        directory.snapshot().mta_sts_mode(&org),
+        Some(MtaStsMode::Testing),
+        "it does not come back with it"
+    );
+    stop(store, directory).await;
+    // Nor from what is stored.
+    let (store, directory) = site.start().await;
+    let mode = directory.snapshot().mta_sts_mode(&org);
+    assert_eq!(mode, Some(MtaStsMode::Testing));
+    stop(store, directory).await;
+}
+
+#[test]
+fn every_mode_is_found_by_its_name() {
+    for mode in MtaStsMode::ALL {
+        assert_eq!(MtaStsMode::from_name(mode.name()), Some(mode));
+    }
+    for other in ["", "Testing", "report"] {
+        assert_eq!(MtaStsMode::from_name(other), None);
+    }
 }

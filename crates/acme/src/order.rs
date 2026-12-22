@@ -1,13 +1,13 @@
 //! One attempt at a certificate: the account, an order, its challenges and
 //! what comes back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use instant_acme::{
     Account, AuthorizationStatus, ChallengeHandle, ChallengeStatus, ChallengeType, Error,
-    Identifier, Key, NewOrder, Order, OrderStatus, Problem,
+    Identifier, Key, KeyAuthorization, NewOrder, Order, OrderStatus, Problem,
 };
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, PublicKeyData, SignatureAlgorithm,
@@ -17,9 +17,13 @@ use tabellarius_store::{Store, StoreError};
 use tabellarius_tls::{Certificate, ChainError, ChallengeAnswer, ServerTls, TrustAnchorsError};
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::limits::{ACME_FINALIZED_ORDER_KEPT, ACME_ORDER_STEP_TIMEOUT};
+use tabellarius_types::limits::{
+    ACME_FINALIZED_ORDER_KEPT, ACME_ORDER_STEP_TIMEOUT, ACME_SEARCH_ORDERS_MAX,
+};
+use tabellarius_types::utc::Utc;
 use tokio::time::sleep;
 
+use crate::DnsRecord;
 use crate::client::{CaClient, RequestError};
 use crate::groups::GroupId;
 use crate::http01::{HttpAnswer, HttpChallenges};
@@ -29,10 +33,23 @@ use crate::stored;
 /// The longest text of a certification authority that is shown.
 const TOLD_MAX_CHARS: usize = 400;
 
+/// The problems of ACME that are about a name of the order (RFC 8555, section
+/// 6.7), also when nothing in them says which.
+const PROBLEMS_OF_NAMES: &[&str] = &[
+    "caa",
+    "connection",
+    "dns",
+    "incorrectResponse",
+    "malformed",
+    "rejectedIdentifier",
+    "tls",
+    "unsupportedIdentifier",
+];
+
 const POLL_MIN: Duration = Duration::from_millis(250);
 const POLL_MAX: Duration = Duration::from_secs(5);
 
-/// How the server proves that a name is its own.
+/// How the server proves by itself that a name is its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Challenge {
     /// TLS-ALPN-01, on port 443 (RFC 8737).
@@ -41,19 +58,30 @@ pub enum Challenge {
     Http01,
 }
 
-impl Challenge {
+/// How the certification authority is shown that a name is of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    /// By the server alone.
+    Answered(Challenge),
+    /// By a DNS record somebody publishes: DNS-01.
+    Published,
+}
+
+impl Method {
     fn wire(self) -> ChallengeType {
         match self {
-            Challenge::TlsAlpn01 => ChallengeType::TlsAlpn01,
-            Challenge::Http01 => ChallengeType::Http01,
+            Method::Answered(Challenge::TlsAlpn01) => ChallengeType::TlsAlpn01,
+            Method::Answered(Challenge::Http01) => ChallengeType::Http01,
+            Method::Published => ChallengeType::Dns01,
         }
     }
 
     /// Its name in the messages.
     fn name(self) -> &'static str {
         match self {
-            Challenge::TlsAlpn01 => "TLS-ALPN-01",
-            Challenge::Http01 => "HTTP-01",
+            Method::Answered(Challenge::TlsAlpn01) => "TLS-ALPN-01",
+            Method::Answered(Challenge::Http01) => "HTTP-01",
+            Method::Published => "DNS-01",
         }
     }
 }
@@ -77,6 +105,9 @@ pub(crate) enum AttemptError {
     Limited(String),
     #[error("{0}")]
     Order(String),
+    /// It refuses a name of the order, and does not say which.
+    #[error("{0}")]
+    Unnamed(String),
     #[error("the certification authority names {0}, which was not ordered")]
     OtherName(String),
     #[error(
@@ -99,6 +130,8 @@ pub(crate) enum AttemptError {
     Crashed,
     #[error(transparent)]
     Chain(#[from] ChainError),
+    #[error("the certificate issued expired on {}, so the clock of the server may be ahead", Utc(*.0))]
+    Expired(i64),
     #[error("a key cannot be made: {0}")]
     Key(#[from] CryptoError),
     #[error("a certificate request cannot be made: {0}")]
@@ -116,6 +149,7 @@ impl AttemptError {
                 | AttemptError::Account(_)
                 | AttemptError::Closed(_)
                 | AttemptError::Limited(_)
+                | AttemptError::Expired(_)
         )
     }
 }
@@ -151,14 +185,56 @@ pub(crate) struct Refused {
     by_challenge: bool,
 }
 
-type Refusals = BTreeMap<DomainName, Refused>;
+pub(crate) type Refusals = BTreeMap<DomainName, Refused>;
+
+/// An order that waits until DNS records are published.
+pub(crate) struct Open {
+    pub(crate) url: String,
+    pub(crate) names: Vec<DomainName>,
+    /// The records, one at least.
+    pub(crate) records: Vec<DnsRecord>,
+}
+
+/// What came of one order.
+enum Ordered {
+    Issued(Issued),
+    /// The names refused, one at least: the order is over.
+    Refused(Refusals),
+    /// Every name is verified but those with a record.
+    Awaits(Open),
+}
+
+/// What came of an order that was open.
+pub(crate) enum Resumed {
+    /// It was seen through.
+    Ended(Outcome),
+    /// It is no more, and what was published for it of no use.
+    Gone,
+}
 
 /// What the certification authority made of the names of an attempt.
 pub(crate) struct Outcome {
-    /// Nothing when it refused every new name.
+    /// Nothing when it refused every new name, or waits.
     pub(crate) issued: Option<Issued>,
+    /// The order that waits for DNS records.
+    pub(crate) awaits: Option<Open>,
     /// The names it refused.
     pub(crate) refused: Refusals,
+}
+
+/// What came of the challenges of an order.
+struct Verified {
+    refused: Refusals,
+    /// The names whose verification did not end in time, one at least.
+    late: Option<Late>,
+    /// The records to publish for the names that are neither verified nor
+    /// refused.
+    awaited: Vec<DnsRecord>,
+}
+
+struct Late {
+    names: Vec<(DomainName, Method)>,
+    error: AttemptError,
 }
 
 /// The account in use.
@@ -200,6 +276,12 @@ struct Withheld<'a> {
 }
 
 impl Withheld<'_> {
+    /// Withholds `response`, the answer to a challenge, and its digest.
+    fn of(&mut self, response: &KeyAuthorization) {
+        self.responses.push(response.as_str().to_owned());
+        self.responses.push(hex(response.digest().as_ref()));
+    }
+
     fn text(&self, text: &str) -> String {
         let mut text = text.to_owned();
         for response in &self.responses {
@@ -254,11 +336,27 @@ fn replaced(text: &str, hidden: &str, other: &str) -> String {
 
 /// Whether `error` is the problem `class` of ACME (RFC 8555, section 6.7).
 fn is_problem(error: &Error, class: &str) -> bool {
-    let Error::Api(problem) = error else {
-        return false;
-    };
-    let named = problem.r#type.as_deref();
-    named.and_then(|named| named.strip_prefix("urn:ietf:params:acme:error:")) == Some(class)
+    match error {
+        Error::Api(problem) => class_of(problem) == Some(class),
+        _ => false,
+    }
+}
+
+fn class_of(problem: &Problem) -> Option<&str> {
+    let named = problem.r#type.as_deref()?;
+    named.strip_prefix("urn:ietf:params:acme:error:")
+}
+
+/// Those of `names` that stand as whole names in `text`.
+fn names_told<'a>(text: &str, names: &'a [DomainName]) -> Vec<&'a DomainName> {
+    let is_of_a_name =
+        |character: char| character.is_ascii_alphanumeric() || "-_.".contains(character);
+    let words = text.split(|character| !is_of_a_name(character));
+    let words: BTreeSet<String> = words
+        .map(|word| word.trim_matches('.').to_ascii_lowercase())
+        .collect();
+    let names = names.iter();
+    names.filter(|name| words.contains(name.as_str())).collect()
 }
 
 /// Whether `error` says that the account is no more: closed, or not known.
@@ -333,6 +431,22 @@ impl Orders {
         })?;
         *lock(&self.registered) = Some(registered);
         Ok(outcome)
+    }
+
+    /// The account of `settings` that is in use, or that
+    /// [`Orders::account`] finds. It is out of use until it is put back.
+    async fn registered(&self, settings: &Settings) -> Result<Registered, AttemptError> {
+        self.client.start().await?;
+        let known = lock(&self.registered)
+            .take()
+            .filter(|known| known.directory == settings.directory);
+        if let Some(known) = known {
+            match self.told(settings, known).await {
+                Err(AttemptError::Closed(_)) => {}
+                told => return told,
+            }
+        }
+        self.account(settings).await
     }
 
     /// The account of `settings`, found by its key or made with it. One that
@@ -446,6 +560,7 @@ impl Orders {
                 Ok(Ok(issued)) => {
                     return Ok(Outcome {
                         issued: Some(issued),
+                        awaits: None,
                         refused: Refusals::new(),
                     });
                 }
@@ -455,23 +570,31 @@ impl Orders {
             }
         }
         let names = &wanted.names;
-        // The setting accepts no other name.
-        let key_type = SigningKeyType::from_name(&settings.key_type).unwrap_or(DEFAULT_KEY_TYPE);
+        let published = settings.dns_names();
+        let methods = |name: &DomainName| self.methods(&published, name);
         // How many challenges each name failed.
-        let mut failed: BTreeMap<&DomainName, usize> = BTreeMap::new();
+        let mut failed: BTreeMap<DomainName, usize> = BTreeMap::new();
         let mut refused = Refusals::new();
-        // Each round costs one name one challenge at least, and the one
-        // after the last of them orders nothing.
-        for _ in 0..=names.len() * self.challenges.len() {
+        // The names left out while the one refused is looked for.
+        let mut put_off = Refusals::new();
+        let mut searches = 0;
+        // Each round costs one name one challenge at least, or is one of a
+        // search, and the one after the last of them orders nothing.
+        let challenges: usize = names.iter().map(|name| methods(name).len()).sum();
+        for _ in 0..=challenges + ACME_SEARCH_ORDERS_MAX {
             let left: Vec<DomainName> = names
                 .iter()
-                .filter(|name| failed.get(name).copied().unwrap_or(0) < self.challenges.len())
+                .filter(|name| failed.get(name).copied().unwrap_or(0) < methods(name).len())
+                .filter(|name| !put_off.contains_key(name))
                 .cloned()
                 .collect();
             let brings = wanted.brings.as_ref();
             if !brings.is_some_and(|name| left.contains(name))
                 && let Some(lost) = wanted.kept.iter().find(|name| !left.contains(name))
-                && let Some((name, why)) = refused.get_key_value(brings.unwrap_or(lost))
+                && let blamed = brings.unwrap_or(lost)
+                && let Some((name, why)) = refused
+                    .get_key_value(blamed)
+                    .or_else(|| put_off.get_key_value(blamed))
             {
                 return Err(AttemptError::WouldLose {
                     lost: lost.clone(),
@@ -480,35 +603,87 @@ impl Orders {
                 });
             }
             if !left.iter().any(|name| wanted.new.contains(name)) {
+                refused.append(&mut put_off);
                 return Ok(Outcome {
                     issued: None,
+                    awaits: None,
                     refused,
                 });
             }
             let ordered = self
-                .one_order(account, settings, id, key_type, &left, |name| {
-                    self.challenges[failed.get(name).copied().unwrap_or(0)]
+                .one_order(account, settings, id, &left, |name| {
+                    methods(name)[failed.get(name).copied().unwrap_or(0)]
                 })
-                .await?;
+                .await;
+            let ordered = match ordered {
+                Err(AttemptError::Unnamed(reason)) => {
+                    let doubtful = left.iter().filter(|name| !wanted.kept.contains(name));
+                    let doubtful: Vec<&DomainName> = doubtful.collect();
+                    let refusal = |reason: &str| Refused {
+                        reason: reason.to_owned(),
+                        asked: self.client.asked_wait(),
+                        by_challenge: false,
+                    };
+                    let is_beside = |name: &DomainName| {
+                        let mut others = left.iter().filter(|other| *other != name);
+                        others.any(|other| wanted.new.contains(other))
+                    };
+                    match doubtful[..] {
+                        [] => return Err(AttemptError::Order(reason)),
+                        // The others are in a certificate already.
+                        [name] if !is_beside(name) => {
+                            failed.insert(name.clone(), methods(name).len());
+                            refused.insert(name.clone(), refusal(&reason));
+                            put_off.clear();
+                        }
+                        _ => {
+                            let half = if searches < ACME_SEARCH_ORDERS_MAX {
+                                doubtful.len() / 2
+                            } else {
+                                0
+                            };
+                            let reason = format!(
+                                "an order with this name is refused, and nothing says for which of its names: {reason}"
+                            );
+                            let half = doubtful[half..].iter();
+                            put_off.extend(half.map(|name| ((*name).clone(), refusal(&reason))));
+                        }
+                    }
+                    searches += 1;
+                    continue;
+                }
+                ordered => ordered?,
+            };
             match ordered {
-                Ok(issued) => {
+                Ordered::Issued(issued) => {
+                    refused.append(&mut put_off);
                     refused.retain(|name, _| !issued.names.contains(name));
                     return Ok(Outcome {
                         issued: Some(issued),
+                        awaits: None,
                         refused,
                     });
                 }
-                Err(names_refused) => {
+                Ordered::Awaits(open) => {
+                    refused.append(&mut put_off);
+                    refused.retain(|name, _| !open.names.contains(name));
+                    return Ok(Outcome {
+                        issued: None,
+                        awaits: Some(open),
+                        refused,
+                    });
+                }
+                Ordered::Refused(names_refused) => {
                     for (name, why) in names_refused {
                         let known = names.iter().find(|known| **known == name);
                         let Some(known) = known.filter(|name| left.contains(name)) else {
                             return Err(AttemptError::OtherName(name.to_string()));
                         };
-                        let count = failed.entry(known).or_default();
+                        let count = failed.entry(known.clone()).or_default();
                         *count = if why.by_challenge {
                             *count + 1
                         } else {
-                            self.challenges.len()
+                            methods(known).len()
                         };
                         refused.insert(name, why);
                     }
@@ -520,17 +695,154 @@ impl Orders {
         ))
     }
 
-    /// Orders one certificate for `names`: it, or the names refused, one at
-    /// least.
+    /// The ways to show that `name` is of the server, the first to try first:
+    /// a record for those of `published`, and nothing else for them.
+    fn methods(&self, published: &BTreeSet<DomainName>, name: &DomainName) -> Vec<Method> {
+        if published.contains(name) {
+            return vec![Method::Published];
+        }
+        let challenges = self.challenges.iter();
+        challenges.copied().map(Method::Answered).collect()
+    }
+
+    /// Whether the order at `url`, of the group `id`, still waits: the
+    /// certification authority ends one after some time.
+    pub(crate) async fn is_open(
+        &self,
+        settings: &Settings,
+        id: &GroupId,
+        url: &str,
+    ) -> Result<bool, AttemptError> {
+        if self.requested(settings, id, url).is_some() {
+            // It waits for the authority, not for somebody.
+            return Ok(true);
+        }
+        let registered = self.registered(settings).await?;
+        let withheld = Withheld {
+            contact: &settings.contact,
+            responses: Vec::new(),
+        };
+        let order = self.reopen(&registered.account, url, &withheld).await?;
+        *lock(&self.registered) = Some(registered);
+        Ok(order.is_some())
+    }
+
+    /// The order at `url`, while its names can still be verified and its
+    /// certificate requested. One of another account is no order of this one.
+    async fn reopen(
+        &self,
+        account: &Account,
+        url: &str,
+        withheld: &Withheld<'_>,
+    ) -> Result<Option<Order>, AttemptError> {
+        let over = |error: Error| {
+            if matches!(error, Error::Api(_)) && !self.is_passing(&error) {
+                Ok(None)
+            } else {
+                Err(self.of_order(&error, withheld))
+            }
+        };
+        let mut order = match account.order(url.to_owned()).await {
+            Ok(order) => order,
+            Err(error) => return over(error),
+        };
+        if !matches!(
+            order.state().status,
+            OrderStatus::Pending | OrderStatus::Ready
+        ) {
+            return Ok(None);
+        }
+        let mut authorizations = order.authorizations();
+        while let Some(authorization) = authorizations.next().await {
+            let status = match authorization {
+                Ok(authorization) => authorization.status,
+                Err(error) => return over(error),
+            };
+            if !matches!(
+                status,
+                AuthorizationStatus::Pending | AuthorizationStatus::Valid
+            ) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(order))
+    }
+
+    /// Sees `open`, an order of the group `id` whose records are published,
+    /// through to its certificate.
+    pub(crate) async fn take_up(
+        &self,
+        settings: &Settings,
+        id: &GroupId,
+        open: &Open,
+    ) -> Result<Resumed, AttemptError> {
+        let registered = self.registered(settings).await?;
+        let mut withheld = Withheld {
+            contact: &settings.contact,
+            responses: Vec::new(),
+        };
+        let account = &registered.account;
+        if let Some(finalized) = self.requested(settings, id, &open.url) {
+            match self.resume(account, settings, id, finalized).await {
+                Ok(Ok(issued)) => {
+                    *lock(&self.registered) = Some(registered);
+                    return Ok(Resumed::Ended(Outcome {
+                        issued: Some(issued),
+                        awaits: None,
+                        refused: Refusals::new(),
+                    }));
+                }
+                Err(error) if lock(&self.finalized).contains_key(id) => return Err(error),
+                // It will never give a certificate.
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        let Some(mut order) = self.reopen(account, &open.url, &withheld).await? else {
+            return Ok(Resumed::Gone);
+        };
+        let verified = self
+            .verify(
+                &mut order,
+                &open.names,
+                |_| Method::Published,
+                &open.records,
+                &mut withheld,
+            )
+            .await?;
+        if let Some(late) = verified.late {
+            return Err(late.error);
+        }
+        if !verified.awaited.is_empty() {
+            // It asks for other records than those published.
+            return Ok(Resumed::Gone);
+        }
+        let ended = if verified.refused.is_empty() {
+            self.finalize(&mut order, settings, id, &open.names, &withheld)
+                .await?
+        } else {
+            Err(verified.refused)
+        };
+        let (issued, refused) = match ended {
+            Ok(issued) => (Some(issued), Refusals::new()),
+            Err(refused) => (None, refused),
+        };
+        *lock(&self.registered) = Some(registered);
+        Ok(Resumed::Ended(Outcome {
+            issued,
+            awaits: None,
+            refused,
+        }))
+    }
+
+    /// Orders one certificate for `names`.
     async fn one_order(
         &self,
         account: &Account,
         settings: &Settings,
         id: &GroupId,
-        key_type: SigningKeyType,
         names: &[DomainName],
-        challenge_for: impl Fn(&DomainName) -> Challenge,
-    ) -> Result<Result<Issued, Refusals>, AttemptError> {
+        method_for: impl Fn(&DomainName) -> Method,
+    ) -> Result<Ordered, AttemptError> {
         let mut withheld = Withheld {
             contact: &settings.contact,
             responses: Vec::new(),
@@ -542,23 +854,63 @@ impl Orders {
         let mut order = match account.new_order(&NewOrder::new(&identifiers)).await {
             Ok(order) => order,
             Err(error) => {
-                return match self.names_of(&error, &withheld) {
+                return match self.names_of(&error, names, &withheld) {
                     Err(AttemptError::Order(reason)) if is_of_closed_account(&error) => {
                         Err(AttemptError::Closed(reason))
                     }
-                    blamed => blamed.map(Err),
+                    blamed => blamed.map(Ordered::Refused),
                 };
             }
         };
-        let refused = self
-            .verify(&mut order, names, challenge_for, &mut withheld)
+        let mut verified = self
+            .verify(&mut order, names, method_for, &[], &mut withheld)
             .await?;
-        if !refused.is_empty() {
-            return Ok(Err(refused));
+        if let Some(Late { names: late, error }) = verified.late {
+            if late.len() + verified.awaited.len() == names.len() {
+                // None was verified: the authority is what is slow.
+                return Err(error);
+            }
+            let asked = self.asked_by(&error);
+            for (name, method) in late {
+                let refused = Refused {
+                    reason: format!("{} failed: {error}", method.name()),
+                    asked,
+                    by_challenge: true,
+                };
+                verified.refused.insert(name, refused);
+            }
         }
+        if !verified.refused.is_empty() {
+            return Ok(Ordered::Refused(verified.refused));
+        }
+        if !verified.awaited.is_empty() {
+            return Ok(Ordered::Awaits(Open {
+                url: order.url().to_owned(),
+                names: names.to_vec(),
+                records: verified.awaited,
+            }));
+        }
+        let finalized = self.finalize(&mut order, settings, id, names, &withheld);
+        Ok(match finalized.await? {
+            Ok(issued) => Ordered::Issued(issued),
+            Err(refused) => Ordered::Refused(refused),
+        })
+    }
+
+    /// Requests the certificate of `order`, whose `names` are verified.
+    async fn finalize(
+        &self,
+        order: &mut Order,
+        settings: &Settings,
+        id: &GroupId,
+        names: &[DomainName],
+        withheld: &Withheld<'_>,
+    ) -> Result<Result<Issued, Refusals>, AttemptError> {
         if let Err(error) = order.refresh().await {
-            return self.names_of(&error, &withheld).map(Err);
+            return self.names_of(&error, names, withheld).map(Err);
         }
+        // The setting accepts no other name.
+        let key_type = SigningKeyType::from_name(&settings.key_type).unwrap_or(DEFAULT_KEY_TYPE);
         let finalized = Finalized {
             directory: settings.directory.clone(),
             url: order.url().to_owned(),
@@ -566,7 +918,17 @@ impl Orders {
             key: Arc::new(SigningKey::generate(key_type)?),
             until: self.clock.monotonic() + ACME_FINALIZED_ORDER_KEPT,
         };
-        self.complete(&mut order, id, finalized, &withheld).await
+        self.complete(order, id, finalized, withheld).await
+    }
+
+    /// The order at `url`, of the group `id`, if its certificate was requested
+    /// already.
+    fn requested(&self, settings: &Settings, id: &GroupId, url: &str) -> Option<Finalized> {
+        let finalized = lock(&self.finalized);
+        let order = finalized.get(id).filter(|order| order.url == url)?;
+        let is_usable =
+            order.until > self.clock.monotonic() && order.directory == settings.directory;
+        is_usable.then(|| order.clone())
     }
 
     /// The order of the group `id` whose certificate was requested, when it
@@ -602,7 +964,7 @@ impl Orders {
             Ok(order) => order,
             Err(error) => {
                 self.drop_unless_passing(id, &error);
-                return self.names_of(&error, &withheld).map(Err);
+                return self.names_of(&error, &finalized.names, &withheld).map(Err);
             }
         };
         if order.state().status == OrderStatus::Pending {
@@ -616,7 +978,15 @@ impl Orders {
     /// Forgets the order of the group `id` whose certificate was requested,
     /// unless `error` may pass.
     fn drop_unless_passing(&self, id: &GroupId, error: &Error) {
-        let is_passing = self.is_limited(error)
+        if !self.is_passing(error) {
+            lock(&self.finalized).remove(id);
+        }
+    }
+
+    /// Whether `error` says nothing of what was asked for, so that the same
+    /// request may succeed later.
+    fn is_passing(&self, error: &Error) -> bool {
+        self.is_limited(error)
             || match error {
                 Error::Api(problem) => {
                     is_problem(error, "serverInternal")
@@ -626,10 +996,7 @@ impl Orders {
                     .downcast_ref::<RequestError>()
                     .is_some_and(RequestError::is_passing),
                 _ => false,
-            };
-        if !is_passing {
-            lock(&self.finalized).remove(id);
-        }
+            }
     }
 
     /// Sees `order`, whose names are verified, through to its certificate,
@@ -661,7 +1028,7 @@ impl Orders {
                     order.finalize_csr(&request).await.map(|()| None)
                 }
                 _ => {
-                    let step = if is_requested {
+                    let step = if is_requested || state.status == OrderStatus::Processing {
                         "issue the certificate"
                     } else {
                         "accept the names verified"
@@ -675,13 +1042,17 @@ impl Orders {
                 Ok(None) => {}
                 Err(error) => {
                     self.drop_unless_passing(id, &error);
-                    return self.names_of(&error, withheld).map(Err);
+                    return self.names_of(&error, &names, withheld).map(Err);
                 }
             }
         };
         // Whatever it holds, the same would come again.
         lock(&self.finalized).remove(id);
         let certificate = Certificate::from_chain(chain.as_bytes(), Arc::clone(&key), &names)?;
+        let validity = certificate.validity();
+        if validity.is_over(self.clock.now_unix_ms()) {
+            return Err(AttemptError::Expired(validity.not_after_unix_ms));
+        }
         Ok(Ok(Issued {
             names,
             key,
@@ -690,16 +1061,18 @@ impl Orders {
         }))
     }
 
-    /// Has every name of `order` verified; returns those that were not, with
-    /// the reason of each.
+    /// Has every name of `order` verified, but those whose record is not among
+    /// `published`.
     async fn verify(
         &self,
         order: &mut Order,
         names: &[DomainName],
-        challenge_for: impl Fn(&DomainName) -> Challenge,
+        method_for: impl Fn(&DomainName) -> Method,
+        published: &[DnsRecord],
         withheld: &mut Withheld<'_>,
-    ) -> Result<Refusals, AttemptError> {
+    ) -> Result<Verified, AttemptError> {
         let mut refused = Refusals::new();
+        let mut awaited = Vec::new();
         // The answers are given until every name is settled.
         let mut answers = Vec::new();
         let mut pending = Vec::new();
@@ -726,13 +1099,29 @@ impl Orders {
                     continue;
                 }
             }
-            let kind = challenge_for(&name);
+            let kind = method_for(&name);
             let Some(mut challenge) = authorization.challenge(kind.wire()) else {
                 let reason = format!("the certification authority does not offer {}", kind.name());
                 refused.insert(name, refuse(reason));
                 continue;
             };
-            answers.push(self.answer(kind, &name, &challenge, withheld)?);
+            match kind {
+                Method::Answered(kind) => {
+                    answers.push(self.answer(kind, &name, &challenge, withheld)?);
+                }
+                Method::Published => {
+                    let response = challenge.key_authorization();
+                    withheld.of(&response);
+                    let record = DnsRecord {
+                        host: name.as_str().to_owned(),
+                        value: response.dns_value(),
+                    };
+                    if !published.contains(&record) {
+                        awaited.push(record);
+                        continue;
+                    }
+                }
+            }
             match challenge.set_ready().await {
                 Ok(()) => pending.push((name, kind)),
                 Err(Error::Api(problem)) => {
@@ -745,8 +1134,15 @@ impl Orders {
 
         let mut polling = self.polling();
         let mut asked = None;
+        let mut late = None;
         while !pending.is_empty() {
-            polling.wait("verify the names", asked).await?;
+            if let Err(error) = polling.wait("verify the names", asked).await {
+                late = Some(Late {
+                    names: pending,
+                    error,
+                });
+                break;
+            }
             asked = None;
             let mut authorizations = order.authorizations();
             while let Some(authorization) = authorizations.next().await {
@@ -780,7 +1176,11 @@ impl Orders {
                 }
             }
         }
-        Ok(refused)
+        Ok(Verified {
+            refused,
+            late,
+            awaited,
+        })
     }
 
     /// Answers `challenge` for `name` until the value returned is dropped.
@@ -793,8 +1193,7 @@ impl Orders {
     ) -> Result<Answer, AttemptError> {
         let response = challenge.key_authorization();
         let digest = response.digest();
-        withheld.responses.push(response.as_str().to_owned());
-        withheld.responses.push(hex(digest.as_ref()));
+        withheld.of(&response);
         Ok(match kind {
             Challenge::TlsAlpn01 => {
                 let key = Arc::new(SigningKey::generate(SigningKeyType::EcdsaP256)?);
@@ -803,7 +1202,7 @@ impl Orders {
                 params.custom_extensions =
                     vec![CustomExtension::new_acme_identifier(digest.as_ref())];
                 let der = params.self_signed(&Signer(&key))?.der().to_vec();
-                let certificate = Certificate::for_challenge(der, key);
+                let certificate = Certificate::for_challenge(der, key)?;
                 Answer::Tls(self.server.answer_challenge(name, certificate))
             }
             Challenge::Http01 => {
@@ -817,6 +1216,17 @@ impl Orders {
             clock: &*self.clock,
             deadline: self.clock.monotonic() + ACME_ORDER_STEP_TIMEOUT,
             next: POLL_MIN,
+        }
+    }
+
+    /// How long the certification authority asked to wait when it answered
+    /// with `error`.
+    pub(crate) fn asked_by(&self, error: &AttemptError) -> Option<Duration> {
+        match error {
+            // Nobody was asked.
+            AttemptError::NotRecorded(_) => None,
+            AttemptError::TooSlow { asked, .. } => *asked,
+            _ => self.client.asked_wait(),
         }
     }
 
@@ -839,7 +1249,7 @@ impl Orders {
     /// What is said of a name whose challenge failed.
     fn failure(
         &self,
-        kind: Challenge,
+        kind: Method,
         problem: Option<Problem>,
         withheld: &Withheld<'_>,
     ) -> Result<Refused, AttemptError> {
@@ -858,25 +1268,41 @@ impl Orders {
         })
     }
 
-    /// The names `error` blames (RFC 8555, section 6.7.1), or the error when
-    /// it blames none.
-    fn names_of(&self, error: &Error, withheld: &Withheld<'_>) -> Result<Refusals, AttemptError> {
+    /// The names `error` blames: those of its subproblems (RFC 8555, section
+    /// 6.7.1), else those of the order, `names`, that its text holds. Boulder
+    /// has no subproblem when a single name is refused. When it blames none,
+    /// the error.
+    fn names_of(
+        &self,
+        error: &Error,
+        names: &[DomainName],
+        withheld: &Withheld<'_>,
+    ) -> Result<Refusals, AttemptError> {
         let mut blamed = Refusals::new();
         if let Error::Api(problem) = error
-            && !self.is_limited(error)
+            && !self.is_passing(error)
         {
+            let refused = |detail: Option<&str>| Refused {
+                reason: withheld.text(detail.unwrap_or("no reason given")),
+                asked: self.client.asked_wait(),
+                by_challenge: false,
+            };
             for part in &problem.subproblems {
                 if let Some(Identifier::Dns(name)) = &part.identifier
                     && let Ok(name) = DomainName::parse(name)
                 {
-                    let detail = part.detail.as_deref().unwrap_or("no reason given");
-                    let refused = Refused {
-                        reason: withheld.text(detail),
-                        asked: self.client.asked_wait(),
-                        by_challenge: false,
-                    };
-                    blamed.insert(name, refused);
+                    blamed.insert(name, refused(part.detail.as_deref()));
                 }
+            }
+            let detail = problem.detail.as_deref();
+            let class = class_of(problem);
+            let is_of_names = class.is_some_and(|class| PROBLEMS_OF_NAMES.contains(&class));
+            if blamed.is_empty() && (is_of_names || class == Some("unauthorized")) {
+                let told = names_told(detail.unwrap_or_default(), names).into_iter();
+                blamed.extend(told.map(|name| (name.clone(), refused(detail))));
+            }
+            if blamed.is_empty() && is_of_names {
+                return Err(AttemptError::Unnamed(withheld.error(error)));
             }
         }
         if blamed.is_empty() {

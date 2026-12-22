@@ -60,6 +60,12 @@
 //!   [`DNS_KEY_COUNT_DEADLINE`](tabellarius_types::limits::DNS_KEY_COUNT_DEADLINE),
 //!   beyond the flat charge of the question.
 //!
+//! # The nameservers of a zone
+//!
+//! [`Dns::published_text`] asks each authoritative nameserver of a zone by
+//! itself, through resolvers without a cache that last one question. It tells
+//! what a server has, and nothing about whether that is true.
+//!
 //! # Limits
 //!
 //! - Behind nameservers that validate themselves, a name whose signatures
@@ -74,6 +80,7 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod authoritative;
 mod blocklist;
 mod cache;
 mod inquiry;
@@ -81,6 +88,7 @@ mod resolver;
 mod service;
 
 pub use answer::{Absence, Answer, Found};
+pub use authoritative::{PublishedText, ServerSays, ServerText};
 pub use blocklist::{Blocklist, BlocklistAnswer};
 pub use hickory_resolver::proto::rr::{RData, RecordType, rdata};
 pub use resolver::{TrustAnchor, TrustAnchorError};

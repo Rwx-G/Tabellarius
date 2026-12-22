@@ -15,6 +15,7 @@ use tabellarius_store::test_families::test_master_keys;
 use tabellarius_tls::{Certificates, ClientTls, PolicyText, ServerTls};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address::Address;
+use tabellarius_types::alert::RecordingAlerts;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::{Clock, ManualClock};
 use tokio::sync::watch;
@@ -85,11 +86,15 @@ async fn a_domain_wakes_the_issuance_and_an_account_does_not() {
                 contact: String::new(),
                 directory: DEFAULT_DIRECTORY.to_owned(),
                 key_type: DEFAULT_KEY_TYPE.name().to_owned(),
+                dns_names: String::new(),
             }
         }),
         challenges: vec![Challenge::Http01],
         trust_anchors: None,
         attempted: Box::new(|_| {}),
+        published: Arc::new(|_, _| unreachable!("no name is certified through the DNS")),
+        alerts: Arc::new(RecordingAlerts::default()),
+        open_alerts: Box::new(|_| Vec::new()),
     };
     let settings_changes = watch::Sender::new(0);
     let issuance = Issuance::load(environment, directory.hosts(), settings_changes.subscribe());

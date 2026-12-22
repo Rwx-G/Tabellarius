@@ -36,7 +36,6 @@ mod pseudonyms;
 mod registry;
 mod settings;
 mod supervisor;
-mod utc;
 mod watchdog;
 
 #[cfg(test)]
@@ -224,6 +223,27 @@ fn administer_domains(server: &AdminClient, command: &DomainCommand) -> Result<(
                     admin_client::Name(&verification.domain)
                 ),
             })
+        }
+        DomainCommand::SetMtaSts {
+            domain,
+            mode,
+            reason,
+        } => {
+            let set = server.set_mta_sts_mode(domain, mode, reason.text.as_deref())?;
+            let shown = admin_client::Name(&set.domain);
+            if !set.changed {
+                return print(format_args!(
+                    "the MTA-STS policy of {shown} has the mode {} already\n",
+                    set.mode
+                ));
+            }
+            print(format_args!(
+                "the MTA-STS policy of {shown} has the mode {}\n\
+                 a mail server that holds an earlier one looks at this one only once the `id` in \
+                 the TXT record _mta-sts.{} changes, or once the `max_age` of the one it holds \
+                 ends\n",
+                set.mode, set.domain.name
+            ))
         }
         DomainCommand::HostName { command } => match command {
             HostNameCommand::Add {

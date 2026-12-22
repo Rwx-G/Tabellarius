@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::service::service_fn;
@@ -18,6 +19,7 @@ use instant_acme::BodyWrapper;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PublicKeyData};
 use serde_json::{Value, json};
 use tabellarius_crypto::{SigningKey, SigningKeyType};
+use tabellarius_dns::ServerSays;
 use tabellarius_tls::verifier::{challenge_certificate, sha256};
 use tabellarius_tls::{Accepted, Certificate, Certificates, PolicyText, ServerTls, Serves};
 use tabellarius_types::host::DomainName;
@@ -34,6 +36,10 @@ pub(super) const HOST: &str = "acme.example.net";
 
 pub(super) const ALPN: &str = "tls-alpn-01";
 pub(super) const HTTP: &str = "http-01";
+pub(super) const DNS: &str = "dns-01";
+
+/// How long a certificate is valid unless [`State::lifetime`] says otherwise.
+pub(super) const LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 /// What the certification authority sends for a certificate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,12 +86,16 @@ pub(super) struct State {
     /// The names it cannot verify, with the type of challenge.
     pub(super) unreachable: BTreeSet<(String, &'static str)>,
     /// What it answers the requests of a step with, by the first part of
-    /// their path; those for a new order alone, for `order`.
+    /// their path: `order` for a new one, `order/` for one it has.
     pub(super) refuses: BTreeMap<&'static str, Refusal>,
     pub(super) refuses_contacts: bool,
-    /// A name it has no certificate for, and the step it says so at: `order`
-    /// or `finalize`.
-    pub(super) forbids: Option<(&'static str, &'static str)>,
+    /// The names it has no certificate for, each with the step it says so at:
+    /// `order` or `finalize`.
+    pub(super) forbids: Vec<(&'static str, &'static str)>,
+    /// Does not say which of the names it refuses.
+    pub(super) is_vague: bool,
+    /// The names whose verification never ends.
+    pub(super) never_verified: BTreeSet<&'static str>,
     /// Knows none of the orders it took.
     pub(super) loses_orders: bool,
     pub(super) sends: Sends,
@@ -98,6 +108,16 @@ pub(super) struct State {
     pub(super) directory: BTreeMap<&'static str, Value>,
     /// Writes the names it was sent in capitals.
     pub(super) shouts: bool,
+    pub(super) lifetime: Option<Duration>,
+    /// How long before its order a certificate is valid; after it when it is
+    /// negative.
+    pub(super) backdates_seconds: i64,
+    /// What each authoritative nameserver has at a name.
+    pub(super) records: BTreeMap<String, Vec<(&'static str, ServerSays)>>,
+    /// The orders it gave up.
+    pub(super) ended: BTreeSet<usize>,
+    /// Has every name of each order verified again.
+    pub(super) forgets_names: bool,
     /// The names verified, so that a later order needs no challenge.
     known: BTreeSet<String>,
     authorizations: Vec<Authorization>,
@@ -130,6 +150,7 @@ struct Answers {
 
 pub(super) struct Ca {
     pub(super) address: SocketAddr,
+    clock: Arc<ManualClock>,
     state: Mutex<State>,
     params: CertificateParams,
     key: KeyPair,
@@ -139,7 +160,7 @@ pub(super) struct Ca {
 impl Ca {
     /// Starts it; its own certificate is then among what `anchors` vouches
     /// for.
-    pub(super) async fn start(anchors: &Path) -> Arc<Self> {
+    pub(super) async fn start(anchors: &Path, clock: &Arc<ManualClock>) -> Arc<Self> {
         let mut params = CertificateParams::new(Vec::new()).expect("no names");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().expect("generated");
@@ -150,6 +171,7 @@ impl Ca {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
         let ca = Arc::new(Self {
             address: listener.local_addr().expect("bound"),
+            clock: Arc::clone(clock),
             state: Mutex::default(),
             params,
             key,
@@ -213,13 +235,33 @@ impl Ca {
         Certificate::from_chain(chain.as_bytes(), key, &[name(HOST)]).expect("accepted")
     }
 
-    /// A certificate for `key` with `names`, and its chain.
+    /// A certificate for `key` with `names` that never expires, and its
+    /// chain.
     pub(super) fn issue(&self, key: &impl PublicKeyData, names: BTreeSet<String>) -> String {
+        let names = names.into_iter().collect::<Vec<_>>();
+        self.sign(key, CertificateParams::new(names).expect("names"))
+    }
+
+    /// The same, valid for `lifetime` since `backdates_seconds` ago.
+    fn issue_for(
+        &self,
+        lifetime: Duration,
+        backdates_seconds: i64,
+        key: &impl PublicKeyData,
+        names: BTreeSet<String>,
+    ) -> String {
+        let names = names.into_iter().collect::<Vec<_>>();
+        let mut params = CertificateParams::new(names).expect("names");
+        let since = self.clock.now_unix_ms() / 1000 - backdates_seconds;
+        let since = Duration::from_secs(u64::try_from(since).expect("after 1970"));
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + since;
+        params.not_after = params.not_before + lifetime;
+        self.sign(key, params)
+    }
+
+    fn sign(&self, key: &impl PublicKeyData, params: CertificateParams) -> String {
         let issuer = Issuer::from_params(&self.params, &self.key);
-        let certificate = CertificateParams::new(names.into_iter().collect::<Vec<_>>())
-            .expect("names")
-            .signed_by(key, &issuer)
-            .expect("signed");
+        let certificate = params.signed_by(key, &issuer).expect("signed");
         let own = self.params.self_signed(&self.key).expect("signed");
         pem(certificate.der()) + &pem(own.der())
     }
@@ -240,8 +282,11 @@ impl Ca {
         if self.state().hangs == Some(&step) {
             std::future::pending::<()>().await;
         }
-        let refusal = self.state().refuses.get(step.as_str()).cloned();
-        let refusal = refusal.filter(|_| step != "order" || id.is_none());
+        let refused = match step.as_str() {
+            "order" if id.is_some() => "order/",
+            step => step,
+        };
+        let refusal = self.state().refuses.get(refused).cloned();
         let mut answered = match refusal {
             Some(refusal) => refusal.into(),
             None => {
@@ -255,6 +300,7 @@ impl Ca {
         let asks = match step.as_str() {
             "authorization" => stuck != Some(Stuck::Issuing),
             "order" => stuck != Some(Stuck::Verifying),
+            "finalize" => stuck == Some(Stuck::Issuing),
             _ => false,
         };
         if asks
@@ -373,7 +419,7 @@ impl Ca {
                     return refusal;
                 }
                 for name in &names {
-                    let valid = state.known.contains(name);
+                    let valid = state.known.contains(name) && !state.forgets_names;
                     state.authorizations.push(Authorization {
                         order: id,
                         account: account.expect("a key id"),
@@ -389,11 +435,15 @@ impl Ca {
             ("order", Some(_)) if state.loses_orders => problem(404, "malformed", "no such order"),
             ("order", Some(id)) => ok(&state.order(id, &base)),
             ("authorization", Some(id)) => ok(&state.authorization(id, &base)),
-            ("alpn" | "http", Some(id)) => {
-                let kind = if step == "alpn" { ALPN } else { HTTP };
+            ("alpn" | "http" | "dns", Some(id)) => {
+                let (at, kind) = match step {
+                    "alpn" => (0, ALPN),
+                    "http" => (1, HTTP),
+                    _ => (2, DNS),
+                };
                 // As late as a real one, which queues it.
                 state.authorizations[id].asked = Some((kind, 1));
-                ok(&state.authorization(id, &base)["challenges"][usize::from(kind == HTTP)])
+                ok(&state.authorization(id, &base)["challenges"][at])
             }
             ("finalize", Some(id)) => {
                 let request = base64url(payload["csr"].as_str().expect("a request"));
@@ -405,7 +455,12 @@ impl Ca {
                     assert!(contains(&request, name.as_bytes()), "{name} is requested");
                 }
                 let chain = match state.sends {
-                    Sends::Certificate => self.issue(&Requested::of(&request), names),
+                    Sends::Certificate => self.issue_for(
+                        state.lifetime.unwrap_or(LIFETIME),
+                        state.backdates_seconds,
+                        &Requested::of(&request),
+                        names,
+                    ),
                     Sends::OfAnotherKey => {
                         self.issue(&KeyPair::generate().expect("generated"), names)
                     }
@@ -443,6 +498,10 @@ impl Ca {
                 return;
             }
             let (name, account) = (authorization.name.clone(), authorization.account);
+            if state.never_verified.contains(name.as_str()) {
+                state.authorizations[id].asked = Some((kind, 0));
+                return;
+            }
             let expected = format!("{}.{}", token(id), state.accounts[account].thumbprint);
             let is_unreachable = state.unreachable.contains(&(name.clone(), kind));
             (name, kind, expected, is_unreachable)
@@ -450,6 +509,7 @@ impl Ca {
         let (http, tls) = self.answers();
         let read = match kind {
             HTTP => read_http(&http, id, &expected),
+            DNS => read_dns(&self.state().records, &name, &expected),
             _ => read_tls(&tls, &name, &expected).await,
         };
         let mut state = self.state();
@@ -480,6 +540,26 @@ fn read_http(answers: &HttpChallenges, id: usize, expected: &str) -> Result<(), 
     }
 }
 
+/// Reads the record that answers DNS-01 (RFC 8555, section 8.4) on the
+/// nameserver that lacks it, if there is one.
+fn read_dns(
+    records: &BTreeMap<String, Vec<(&'static str, ServerSays)>>,
+    name: &str,
+    expected: &str,
+) -> Result<(), String> {
+    let value = to_base64url(&sha256(expected.as_bytes()));
+    let servers = records.get(&format!("_acme-challenge.{name}"));
+    let servers = servers.ok_or("no such record")?;
+    let has = |says: &ServerSays| match says {
+        ServerSays::Values(values) => values.contains(&value),
+        _ => false,
+    };
+    match servers.iter().find(|(_, says)| !has(says)) {
+        Some((server, says)) => Err(format!("{server} answers {says:?}")),
+        None => Ok(()),
+    }
+}
+
 /// Reads the certificate that answers TLS-ALPN-01 on port 443 (RFC 8737,
 /// section 3).
 async fn read_tls(tls: &ServerTls, name: &str, expected: &str) -> Result<(), String> {
@@ -506,13 +586,24 @@ async fn read_tls(tls: &ServerTls, name: &str, expected: &str) -> Result<(), Str
 }
 
 impl State {
-    /// The refusal of `names` at `step`, which blames one of them.
+    /// The refusal of `names` at `step`. As Boulder does, it names a single
+    /// one in its text alone, and several in subproblems too.
     fn forbidden(&self, step: &str, names: &BTreeSet<String>) -> Option<Response<Vec<u8>>> {
-        let (at, name) = self.forbids?;
-        (at == step && names.contains(name)).then(|| {
-            let refusal = refusal(403, "malformed", "some names are refused", None);
-            refusal.blaming("caa", name).into()
-        })
+        let forbidden = self.forbids.iter();
+        let forbidden = forbidden.filter(|(at, name)| *at == step && names.contains(*name));
+        let forbidden: Vec<&str> = forbidden.map(|(_, name)| *name).collect();
+        let (first, others) = forbidden.split_first()?;
+        let mut detail = match step {
+            _ if self.is_vague => "a name is forbidden by policy".to_owned(),
+            "order" => format!("Cannot issue for \"{first}\": forbidden by policy"),
+            _ => format!("Error finalizing order :: While processing CAA for {first}: refused"),
+        };
+        if self.is_vague || others.is_empty() {
+            return Some(problem(403, "rejectedIdentifier", &detail));
+        }
+        detail += &format!(" (and {} more problems)", others.len());
+        let refusal = refusal(403, "rejectedIdentifier", &detail, None);
+        Some(refusal.blaming("rejectedIdentifier", &forbidden).into())
     }
 
     fn order(&self, id: usize, base: &str) -> Value {
@@ -528,7 +619,9 @@ impl State {
             "valid"
         } else if is_requested {
             "processing"
-        } else if own().any(|(_, authorization)| authorization.failed.is_some()) {
+        } else if self.ended.contains(&id)
+            || own().any(|(_, authorization)| authorization.failed.is_some())
+        {
             "invalid"
         } else if own().all(|(_, authorization)| authorization.valid) {
             "ready"
@@ -577,7 +670,11 @@ impl State {
         json!({
             "status": status,
             "identifier": {"type": "dns", "value": name},
-            "challenges": [challenge(ALPN, "alpn"), challenge(HTTP, "http")],
+            "challenges": [
+                challenge(ALPN, "alpn"),
+                challenge(HTTP, "http"),
+                challenge(DNS, "dns"),
+            ],
         })
     }
 }
@@ -587,14 +684,17 @@ fn token(id: usize) -> String {
 }
 
 impl Refusal {
-    /// The same with a subproblem `class` about `name`.
-    pub(super) fn blaming(mut self, class: &str, name: &str) -> Self {
+    /// The same with a subproblem `class` about each of `names`.
+    pub(super) fn blaming(mut self, class: &str, names: &[&str]) -> Self {
         let mut problem: Value = serde_json::from_str(&self.body).expect("a problem");
-        problem["subproblems"] = json!([{
-            "type": format!("urn:ietf:params:acme:error:{class}"),
-            "detail": format!("no certificate for {name}"),
-            "identifier": {"type": "dns", "value": name},
-        }]);
+        let parts = names.iter().map(|name| {
+            json!({
+                "type": format!("urn:ietf:params:acme:error:{class}"),
+                "detail": format!("no certificate for {name}"),
+                "identifier": {"type": "dns", "value": name},
+            })
+        });
+        problem["subproblems"] = parts.collect();
         self.body = problem.to_string();
         self
     }

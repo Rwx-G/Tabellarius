@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, Version, header};
 use tabellarius_acme::HttpChallenges;
-use tabellarius_http::{plain_web, secure_web};
+use tabellarius_directory::MtaStsMode;
+use tabellarius_http::{MtaStsPolicy, SecureWeb, plain_web};
 use tabellarius_types::host::{DomainName, HostSet};
 use tokio::sync::watch;
 use tower::ServiceExt;
@@ -122,6 +124,11 @@ async fn a_request_names_one_host() {
     let challenges = Arc::new(HttpChallenges::default());
     let _held = challenges.answer("token", "response");
     let plain = plain_web(challenges, hosts.subscribe());
+    let secure_web = secure(&hosts, &testing());
+    let (secure, nameless) = (
+        secure_web.after_handshake(Some(MAIL)),
+        secure_web.after_handshake(None),
+    );
     let challenge = "/.well-known/acme-challenge/token";
     let (redirected, misdirected) = (
         StatusCode::PERMANENT_REDIRECT,
@@ -140,7 +147,9 @@ async fn a_request_names_one_host() {
             &[],
             bad,
         ),
-        (&secure_web(), "/", Version::HTTP_11, &[], bad),
+        (&secure, "/", Version::HTTP_11, &[], bad),
+        (&secure, "/", Version::HTTP_11, &[MAIL, MAIL], bad),
+        (&nameless, "/", Version::HTTP_11, &[], bad),
         // Which has no such header.
         (&plain, "/", Version::HTTP_10, &[], misdirected),
         (&plain, challenge, Version::HTTP_10, &[], StatusCode::OK),
@@ -159,14 +168,185 @@ async fn a_request_names_one_host() {
     }
 }
 
+/// The Hosted domain whose policy the tests ask for, and its name of it.
+const DOMAIN: &str = "example.org";
+const POLICY_HOST: &str = "mta-sts.example.org";
+const POLICY_PATH: &str = "/.well-known/mta-sts.txt";
+
+/// The names of a server with [`DOMAIN`] and one client host name of it.
+fn hosted() -> Arc<HostSet> {
+    let mut hosts = HostSet::new(name(MAIL)).expect("short");
+    hosts
+        .add_domain(&name(DOMAIN), &[name("imap.example.org")].into())
+        .expect("short");
+    Arc::new(hosts)
+}
+
+/// What HTTPS serves for `hosts`, whose policies are those of `policy`.
+fn secure(
+    hosts: &watch::Sender<Arc<HostSet>>,
+    policy: &watch::Sender<Option<MtaStsPolicy>>,
+) -> SecureWeb {
+    let policy = policy.subscribe();
+    SecureWeb::new(
+        hosts.subscribe(),
+        Arc::new(move |domain| policy.borrow().filter(|_| *domain == name(DOMAIN))),
+    )
+}
+
+fn testing() -> watch::Sender<Option<MtaStsPolicy>> {
+    watch::Sender::new(Some(MtaStsPolicy {
+        mode: MtaStsMode::Testing,
+        max_age: Duration::from_secs(604_800),
+    }))
+}
+
 #[tokio::test]
-async fn https_has_no_page_yet() {
-    for target in [
-        "/",
-        "/.well-known/acme-challenge/token",
-        "/api/v1/admin/status",
+async fn https_serves_the_name_of_the_handshake_alone() {
+    let hosts = watch::Sender::new(hosted());
+    let web = secure(&hosts, &testing());
+    let (ok, absent, misdirected) = (
+        StatusCode::OK,
+        StatusCode::NOT_FOUND,
+        StatusCode::MISDIRECTED_REQUEST,
+    );
+    let absolute = "https://mta-sts.example.org/.well-known/mta-sts.txt";
+    for (handshake, target, host, expected) in [
+        (Some(POLICY_HOST), POLICY_PATH, POLICY_HOST, ok),
+        (
+            Some("MTA-STS.example.org"),
+            POLICY_PATH,
+            "Mta-Sts.Example.Org:443",
+            ok,
+        ),
+        (
+            Some(POLICY_HOST),
+            "/.well-known/mta-sts.txt?a=b",
+            POLICY_HOST,
+            ok,
+        ),
+        // The host of the target goes before the header.
+        (Some(POLICY_HOST), absolute, MAIL, ok),
+        (Some(MAIL), absolute, MAIL, misdirected),
+        (Some(POLICY_HOST), POLICY_PATH, MAIL, misdirected),
+        (
+            Some(POLICY_HOST),
+            POLICY_PATH,
+            "mta-sts.example.net",
+            misdirected,
+        ),
+        (Some(POLICY_HOST), "/", MAIL, misdirected),
+        (Some(MAIL), POLICY_PATH, POLICY_HOST, misdirected),
+        (None, POLICY_PATH, POLICY_HOST, misdirected),
+        (Some("192.0.2.1"), POLICY_PATH, "192.0.2.1", misdirected),
+        // A name that is no more, or never was one.
+        (
+            Some("mta-sts.example.net"),
+            POLICY_PATH,
+            "mta-sts.example.net",
+            misdirected,
+        ),
+        (
+            Some("mta-sts.example.net"),
+            "/",
+            "mta-sts.example.net",
+            misdirected,
+        ),
+        (Some(POLICY_HOST), "/", POLICY_HOST, absent),
+        (
+            Some(POLICY_HOST),
+            "/.well-known/mta-sts.txt/",
+            POLICY_HOST,
+            absent,
+        ),
+        (
+            Some(POLICY_HOST),
+            "/.well-known/MTA-STS.txt",
+            POLICY_HOST,
+            absent,
+        ),
+        (
+            Some(POLICY_HOST),
+            "/api/v1/admin/status",
+            POLICY_HOST,
+            absent,
+        ),
+        // The policy is on no other name.
+        (Some(MAIL), POLICY_PATH, MAIL, absent),
+        (
+            Some("imap.example.org"),
+            POLICY_PATH,
+            "imap.example.org",
+            absent,
+        ),
+        (Some(MAIL), "/", MAIL, absent),
     ] {
-        let (status, ..) = ask(&secure_web(), Method::GET, target, Some(MAIL)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{target}");
+        let served = web.after_handshake(handshake);
+        let (status, location, _) = ask(&served, Method::GET, target, Some(host)).await;
+        let case = format!("{handshake:?} {target} {host}");
+        assert_eq!((status, location), (expected, None), "{case}");
     }
+}
+
+#[tokio::test]
+async fn the_policy_is_one_document_whatever_reads_it() {
+    let web = secure(&watch::Sender::new(hosted()), &testing());
+    let served = web.after_handshake(Some(POLICY_HOST));
+    let request = |method| {
+        Request::builder()
+            .method(method)
+            .uri(POLICY_PATH)
+            .header(header::HOST, POLICY_HOST)
+            .body(Body::empty())
+            .expect("a request")
+    };
+    let expected = "version: STSv1\r\nmode: testing\r\nmx: mail.example.com\r\n\
+                    max_age: 604800\r\n";
+    for (method, body) in [(Method::GET, expected), (Method::HEAD, "")] {
+        let response = served
+            .clone()
+            .oneshot(request(method))
+            .await
+            .expect("answered");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+        let length = expected.len().to_string();
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], length.as_str());
+        let read = to_bytes(response.into_body(), 4096).await.expect("read");
+        assert_eq!(read, body);
+    }
+    for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
+        let response = served
+            .clone()
+            .oneshot(request(method))
+            .await
+            .expect("answered");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::ALLOW], "GET,HEAD");
+    }
+}
+
+#[tokio::test]
+async fn a_change_is_in_the_next_answer_of_an_open_connection() {
+    let hosts = watch::Sender::new(hosted());
+    let policy = testing();
+    let web = secure(&hosts, &policy);
+    let served = web.after_handshake(Some(POLICY_HOST));
+    let get = async || ask(&served, Method::GET, POLICY_PATH, Some(POLICY_HOST)).await;
+    for mode in MtaStsMode::ALL {
+        let max_age = Duration::from_secs(60);
+        policy.send_replace(Some(MtaStsPolicy { mode, max_age }));
+        let (status, _, document) = get().await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            document.contains(&format!("\r\nmode: {mode}\r\n")),
+            "{document}"
+        );
+        assert!(document.ends_with("\r\nmax_age: 60\r\n"), "{document}");
+    }
+
+    // The domain is removed.
+    policy.send_replace(None);
+    hosts.send_replace(Arc::new(HostSet::new(name(MAIL)).expect("short")));
+    assert_eq!(get().await.0, StatusCode::MISDIRECTED_REQUEST);
 }

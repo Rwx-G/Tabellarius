@@ -20,8 +20,11 @@ use tabellarius_types::limits::{
 
 use crate::accounts::{self, AccountState};
 
+use crate::mta_sts::MtaStsMode;
+
 const DOMAINS: &str = "domains";
 const HOST_NAMES: &str = "domain_host_names";
+const MTA_STS_MODES: &str = "domain_mta_sts";
 
 /// Finds what uses a Hosted domain in the tables of the crate that declares
 /// the hook. The writer runs it while it decides whether the domain goes, so
@@ -279,6 +282,10 @@ pub(crate) enum Change {
         host_name: DomainName,
     },
     Account(accounts::Asked),
+    SetMtaStsMode {
+        domain: DomainName,
+        mode: MtaStsMode,
+    },
 }
 
 /// What a change is checked against beside the tables.
@@ -316,6 +323,7 @@ enum Prepared {
     AddHostName(AddHostName),
     RemoveHostName(RemoveHostName),
     Account(accounts::Logged),
+    SetMtaStsMode(SetMtaStsMode),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,8 +332,8 @@ struct CreateDomain {
     name: String,
 }
 
-/// Removes a domain, its client host names and the choice of its postmaster
-/// account.
+/// Removes a domain, its client host names, the choice of its postmaster
+/// account and the mode of its MTA-STS policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RemoveDomain {
     id: DomainId,
@@ -340,6 +348,13 @@ struct AddHostName {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RemoveHostName {
     name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SetMtaStsMode {
+    domain: DomainId,
+    /// By its name in a policy.
+    mode: String,
 }
 
 impl DirectoryOp {
@@ -632,6 +647,14 @@ impl OpFamily for DirectoryFamily {
             storage: StorageEffect::Grows,
             derived: &[],
         },
+        Variant {
+            number: 15,
+            name: "SetMtaStsMode",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -658,6 +681,15 @@ impl OpFamily for DirectoryFamily {
         accounts::SEND_AS_TABLE,
         accounts::POSTMASTERS_TABLE,
         accounts::UID_VALIDITY_TABLE,
+        Table {
+            name: MTA_STS_MODES,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE domain_mta_sts (
+                         domain INTEGER PRIMARY KEY,
+                         mode TEXT NOT NULL
+                     ) STRICT;",
+            keyed_hash: None,
+        },
     ];
     // The names a server serves, which the DNS publishes, are not about a
     // person; the accounts are.
@@ -680,6 +712,13 @@ impl OpFamily for DirectoryFamily {
         accounts::SEND_AS_LIFECYCLE,
         accounts::POSTMASTERS_LIFECYCLE,
         accounts::UID_VALIDITY_LIFECYCLE,
+        TableLifecycle {
+            table: MTA_STS_MODES,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle::NO_PERSONAL_DATA,
+            residue: None,
+        },
     ];
 
     type Op = DirectoryOp;
@@ -693,6 +732,7 @@ impl OpFamily for DirectoryFamily {
                 Change::AddHostName { .. } => 3,
                 Change::RemoveHostName { .. } => 4,
                 Change::Account(asked) => asked.variant(),
+                Change::SetMtaStsMode { .. } => 15,
             },
             Stage::Prepared(prepared) => match prepared {
                 Prepared::CreateDomain(_) => 1,
@@ -700,6 +740,7 @@ impl OpFamily for DirectoryFamily {
                 Prepared::AddHostName(_) => 3,
                 Prepared::RemoveHostName(_) => 4,
                 Prepared::Account(logged) => logged.variant(),
+                Prepared::SetMtaStsMode(_) => 15,
             },
         }
     }
@@ -713,6 +754,7 @@ impl OpFamily for DirectoryFamily {
                 Prepared::AddHostName(payload) => encode_payload(payload),
                 Prepared::RemoveHostName(payload) => encode_payload(payload),
                 Prepared::Account(logged) => logged.encode(),
+                Prepared::SetMtaStsMode(payload) => encode_payload(payload),
             },
         }
     }
@@ -723,6 +765,7 @@ impl OpFamily for DirectoryFamily {
             (2, 1) => decode_payload(payload).map(Prepared::RemoveDomain),
             (3, 1) => decode_payload(payload).map(Prepared::AddHostName),
             (4, 1) => decode_payload(payload).map(Prepared::RemoveHostName),
+            (15, 1) => decode_payload(payload).map(Prepared::SetMtaStsMode),
             _ => accounts::Logged::decode(variant, version, payload).map(Prepared::Account),
         };
         prepared.map(|prepared| DirectoryOp(Stage::Prepared(prepared)))
@@ -746,6 +789,10 @@ impl OpFamily for DirectoryFamily {
                 Prepared::RemoveHostName(remove_host_name(domain, host_name, prepare)?)
             }
             Change::Account(asked) => Prepared::Account(accounts::prepare(asked, prepare)?),
+            Change::SetMtaStsMode { domain, mode } => Prepared::SetMtaStsMode(SetMtaStsMode {
+                domain: hosted_or_refused(prepare, &domain)?,
+                mode: mode.name().to_owned(),
+            }),
         };
         Ok(DirectoryOp(Stage::Prepared(prepared)))
     }
@@ -767,6 +814,10 @@ impl OpFamily for DirectoryFamily {
                     [number(*id)],
                 )?;
                 accounts::forget_postmaster(tx, *id)?;
+                tx.execute(
+                    "DELETE FROM domain_mta_sts WHERE domain = ?1",
+                    [number(*id)],
+                )?;
                 tx.execute("DELETE FROM domains WHERE id = ?1", [number(*id)])?;
             }
             Prepared::AddHostName(AddHostName { domain, name }) => {
@@ -779,6 +830,13 @@ impl OpFamily for DirectoryFamily {
                 tx.execute("DELETE FROM domain_host_names WHERE name = ?1", [name])?;
             }
             Prepared::Account(logged) => logged.apply(tx)?,
+            Prepared::SetMtaStsMode(SetMtaStsMode { domain, mode }) => {
+                tx.execute(
+                    "INSERT INTO domain_mta_sts (domain, mode) VALUES (?1, ?2)
+                     ON CONFLICT (domain) DO UPDATE SET mode = excluded.mode",
+                    (number(*domain), mode),
+                )?;
+            }
         }
         Ok(())
     }
@@ -797,6 +855,10 @@ impl OpFamily for DirectoryFamily {
             }),
             Prepared::RemoveHostName(RemoveHostName {
                 name: "imap.example.org".to_owned(),
+            }),
+            Prepared::SetMtaStsMode(SetMtaStsMode {
+                domain: id,
+                mode: MtaStsMode::Enforce.name().to_owned(),
             }),
         ]
         .into_iter()

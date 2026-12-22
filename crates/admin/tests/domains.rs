@@ -13,8 +13,8 @@ use common::{Scratch, admin, call, directory, open_store, uri};
 use serde_json::{Value, json};
 use tabellarius_admin::{
     AFTER_PARAMETER, Admin, CERTIFICATES_PATH, CheckOutcome, DOMAINS_PATH, DnssecState, DomainPage,
-    DomainVerification, DomainView, HOST_NAMES_SEGMENT, NameView, VERIFICATION_SEGMENT,
-    for_local_peer, router,
+    DomainVerification, DomainView, HOST_NAMES_SEGMENT, MTA_STS_MODE_SEGMENT, MtaStsModeSet,
+    NameView, VERIFICATION_SEGMENT, for_local_peer, router,
 };
 use tabellarius_config::SettingsBuilder;
 use tabellarius_directory::Uses;
@@ -65,6 +65,10 @@ fn below(domain: &str, rest: &str) -> String {
 
 fn host_names(domain: &str) -> String {
     below(domain, &format!("/{HOST_NAMES_SEGMENT}"))
+}
+
+fn mta_sts_mode(domain: &str) -> String {
+    below(domain, &format!("/{MTA_STS_MODE_SEGMENT}"))
 }
 
 fn verification(domain: &str) -> String {
@@ -124,11 +128,24 @@ async fn domains_and_their_host_names_are_added_listed_removed_and_audited() {
     .await;
     assert_eq!(added, stored);
 
+    let enforced = json!({"mode": "enforce", "reason": "it is ready"});
+    for changed in [true, false] {
+        let path = mta_sts_mode(UNICODE_SEGMENT);
+        let set: MtaStsModeSet = ok(&peer, Method::PUT, &path, &enforced).await;
+        let expected = MtaStsModeSet {
+            domain: view(A_LABELS, Some(UNICODE)),
+            mode: "enforce".to_owned(),
+            changed,
+        };
+        assert_eq!(set, expected);
+    }
+
     let listed = first_page(&peer).await;
     let plain = DomainView {
         domain: view(DOMAIN, None),
         host_names: Vec::new(),
         postmaster_account: None,
+        mta_sts_mode: "testing".to_owned(),
     };
     let expected = [
         plain.clone(),
@@ -136,6 +153,7 @@ async fn domains_and_their_host_names_are_added_listed_removed_and_audited() {
             domain: view(A_LABELS, Some(UNICODE)),
             host_names: vec![stored.clone()],
             postmaster_account: None,
+            mta_sts_mode: "enforce".to_owned(),
         },
     ];
     assert_eq!(listed, expected);
@@ -181,6 +199,7 @@ async fn domains_and_their_host_names_are_added_listed_removed_and_audited() {
         entry(A_LABELS, "why"),
         entry(DOMAIN, ""),
         entry(A_LABELS, ""),
+        entry(A_LABELS, "it is ready"),
         entry(A_LABELS, "gone"),
         entry(A_LABELS, ""),
     ];
@@ -201,6 +220,8 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
     let host_name = format!("{host_names}/imap.{DOMAIN}");
     let too_long = json!({"reason": "x".repeat(ACTOR_TEXT_MAX_BYTES + 1)});
     let other = named("example.net");
+    let mode = mta_sts_mode(DOMAIN);
+    let enforce = json!({"mode": "enforce"});
     for (method, path, body, status, says) in [
         (
             Method::POST,
@@ -280,6 +301,27 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
             "not a client host name",
         ),
         (
+            Method::PUT,
+            &mode,
+            &json!({"mode": "Enforce"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "is one of none, testing, enforce",
+        ),
+        (
+            Method::PUT,
+            &mode,
+            &json!({"mode": "none", "reason": " "}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "blank",
+        ),
+        (
+            Method::PUT,
+            &mta_sts_mode("example.net"),
+            &enforce,
+            StatusCode::NOT_FOUND,
+            "not a Hosted domain",
+        ),
+        (
             Method::GET,
             &format!("{DOMAINS_PATH}?{AFTER_PARAMETER}=a_b.example"),
             &none,
@@ -331,6 +373,7 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
         (Method::GET, &verification, &none),
         (Method::POST, &host_names, &named("imap.example.org")),
         (Method::DELETE, &host_name, &none),
+        (Method::PUT, &mode, &enforce),
     ] {
         let (code, _, _) = call(api.clone(), request(method.clone(), path, body)).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "{method} {path}");
@@ -348,6 +391,7 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
         domain: view(DOMAIN, None),
         host_names: Vec::new(),
         postmaster_account: None,
+        mta_sts_mode: "testing".to_owned(),
     };
     assert_eq!(listed, [expected]);
 }

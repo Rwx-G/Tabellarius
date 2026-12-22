@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use axum::Router;
 use rustix::fs::Mode;
-use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through};
+use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, published_through};
 use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Settings, SettingsRegistry};
@@ -31,6 +31,7 @@ use tabellarius_crypto::MasterKeys;
 use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
+use tabellarius_http::SecureWeb;
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
@@ -52,7 +53,7 @@ use crate::logging::{Scrubber, describe};
 use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
-use crate::settings::{AcmeSettings, Sections, ServerSettings, TlsSettings};
+use crate::settings::{AcmeSettings, MtaStsSettings, Sections, ServerSettings, TlsSettings};
 use crate::{dns_status, exit_status, logging, maintenance, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
@@ -115,12 +116,14 @@ pub(crate) fn serve(
                 server,
                 tls,
                 acme,
+                mta_sts,
             },
     } = registries;
     let server = Server {
         settings: server,
         tls,
         acme,
+        mta_sts,
         bootstrap,
         resolv_conf: resolv_conf.to_owned(),
         uid,
@@ -183,6 +186,7 @@ struct Server {
     settings: ServerSettings,
     tls: TlsSettings,
     acme: AcmeSettings,
+    mta_sts: MtaStsSettings,
     bootstrap: Bootstrap,
     resolv_conf: PathBuf,
     uid: u32,
@@ -331,12 +335,21 @@ impl Server {
                 .collect(),
             trust_anchors: None,
             attempted: self.metrics.acme_attempts(),
+            published: published_through(Arc::clone(&dns)),
+            alerts: Arc::clone(alerts) as Arc<dyn AlertSink>,
+            open_alerts: {
+                let alerts = Arc::clone(alerts);
+                Box::new(move |kind| alerts.open(kind))
+            },
         };
         let issuance = Issuance::load(environment, directory.hosts(), settings.changes())
             .await
             .map_err(|error| format!("cannot read the certificates: {}", describe(&error)))?;
         let web = Web {
-            secure: tabellarius_http::secure_web(),
+            secure: SecureWeb::new(
+                directory.hosts(),
+                self.mta_sts.policies(Arc::clone(&directory)),
+            ),
             plain: tabellarius_http::plain_web(issuance.http_challenges(), directory.hosts()),
             tls,
             metrics: Arc::clone(&self.metrics),

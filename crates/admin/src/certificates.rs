@@ -19,10 +19,15 @@ pub struct CertificateGroup {
     pub group: String,
     /// The names it must have a certificate for.
     pub names: Vec<String>,
-    /// The certificate in use.
+    /// The certificate in use, or the one that expired.
     pub certificate: Option<CertificateInUse>,
     /// Those of its names that are left out for now.
     pub left_out: Vec<NameLeftOut>,
+    /// The DNS records somebody has to publish for it.
+    pub dns_records: Vec<DnsRecordToPublish>,
+    /// Whether these records took the place of others, which are of no use
+    /// any more.
+    pub dns_records_changed: bool,
     /// What is made of it.
     #[serde(flatten)]
     pub state: IssuanceState,
@@ -41,6 +46,10 @@ pub struct CertificateInUse {
     pub directory: String,
     /// When it was issued, UTC Unix milliseconds.
     pub issued_at_unix_ms: i64,
+    /// When it expires, UTC Unix milliseconds.
+    pub expires_at_unix_ms: i64,
+    /// Whether it did, so that it is served no more.
+    pub expired: bool,
 }
 
 /// A name left out of a certificate.
@@ -50,6 +59,19 @@ pub struct NameLeftOut {
     pub name: String,
     /// Why.
     pub reason: String,
+    /// Until when an older certificate serves it, UTC Unix milliseconds;
+    /// nothing when none does.
+    pub served_until_unix_ms: Option<i64>,
+}
+
+/// A DNS record a certification authority looks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRecordToPublish {
+    /// It, as the line of a zone file.
+    pub record: String,
+    /// What the nameservers that lack it hold instead, one text for each;
+    /// nothing before they were asked.
+    pub lacking: Option<Vec<String>>,
 }
 
 /// What is made of a [`CertificateGroup`].
@@ -152,6 +174,8 @@ impl From<GroupStatus> for CertificateGroup {
                 key_type: certificate.key_type.to_owned(),
                 directory: certificate.directory,
                 issued_at_unix_ms: certificate.issued_at_unix_ms,
+                expires_at_unix_ms: certificate.expires_at_unix_ms,
+                expired: certificate.expired,
             }),
             left_out: group
                 .left_out
@@ -159,8 +183,18 @@ impl From<GroupStatus> for CertificateGroup {
                 .map(|out| NameLeftOut {
                     name: out.name,
                     reason: out.reason,
+                    served_until_unix_ms: out.served_until_unix_ms,
                 })
                 .collect(),
+            dns_records: group
+                .records
+                .into_iter()
+                .map(|awaited| DnsRecordToPublish {
+                    record: awaited.line,
+                    lacking: awaited.lacking,
+                })
+                .collect(),
+            dns_records_changed: group.records_changed,
             state: match group.state {
                 GroupState::Issued => IssuanceState::Issued,
                 GroupState::Ordering => IssuanceState::Ordering,
@@ -177,8 +211,11 @@ impl From<GroupStatus> for CertificateGroup {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use tabellarius_acme::{Attempt, CertificateStatus, LeftOut};
-    use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, CERTIFICATE_NAMES_MAX};
+    use tabellarius_acme::{Attempt, AwaitedRecord, CertificateStatus, LeftOut};
+    use tabellarius_types::limits::{
+        ACME_RECORD_SERVERS_TOLD_MAX, ACME_RECORD_TOLD_MAX_CHARS, ADMIN_REPLY_MAX_BYTES,
+        CERTIFICATE_NAMES_MAX,
+    };
 
     use super::*;
 
@@ -189,6 +226,8 @@ mod tests {
             names: vec!["n".repeat(size)],
             certificate: None,
             left_out: Vec::new(),
+            records: Vec::new(),
+            records_changed: false,
             state: GroupState::Issued,
             last_attempt: None,
         };
@@ -246,14 +285,29 @@ mod tests {
                 key_type: "ecdsa-p384",
                 directory: "d".repeat(REASON),
                 issued_at_unix_ms: i64::MAX,
+                expires_at_unix_ms: i64::MAX,
+                expired: false,
             }),
             left_out: vec![
                 LeftOut {
                     name,
                     reason: "r".repeat(REASON),
+                    served_until_unix_ms: Some(i64::MAX),
                 };
                 CERTIFICATE_NAMES_MAX
             ],
+            records: vec![
+                AwaitedRecord {
+                    line: "l".repeat(2 * NAME),
+                    // Each nameserver named, and one text for the others.
+                    lacking: Some(vec![
+                        "\"".repeat(ACME_RECORD_TOLD_MAX_CHARS);
+                        ACME_RECORD_SERVERS_TOLD_MAX + 1
+                    ]),
+                };
+                CERTIFICATE_NAMES_MAX
+            ],
+            records_changed: false,
             state: GroupState::Waiting {
                 reason: "r".repeat(REASON),
             },
@@ -282,11 +336,19 @@ mod tests {
                 key_type: "ecdsa-p384",
                 directory: "https://ca.example.com/directory".to_owned(),
                 issued_at_unix_ms: 1,
+                expires_at_unix_ms: 3,
+                expired: true,
             }),
             left_out: vec![LeftOut {
                 name: "b.example.org".to_owned(),
                 reason: "no address".to_owned(),
+                served_until_unix_ms: Some(4),
             }],
+            records: vec![AwaitedRecord {
+                line: "_acme-challenge.b.example.org. 300 IN TXT \"x\"".to_owned(),
+                lacking: Some(vec!["ns1.example.net has nothing".to_owned()]),
+            }],
+            records_changed: true,
             state: GroupState::Waiting {
                 reason: "it lasts".to_owned(),
             },
@@ -303,8 +365,17 @@ mod tests {
                 "key_type": "ecdsa-p384",
                 "directory": "https://ca.example.com/directory",
                 "issued_at_unix_ms": 1,
+                "expires_at_unix_ms": 3,
+                "expired": true,
             },
-            "left_out": [{ "name": "b.example.org", "reason": "no address" }],
+            "left_out": [
+                { "name": "b.example.org", "reason": "no address", "served_until_unix_ms": 4 },
+            ],
+            "dns_records": [{
+                "record": "_acme-challenge.b.example.org. 300 IN TXT \"x\"",
+                "lacking": ["ns1.example.net has nothing"],
+            }],
+            "dns_records_changed": true,
             "state": "waiting",
             "reason": "it lasts",
             "last_attempt": { "at_unix_ms": 2, "error": "refused" },

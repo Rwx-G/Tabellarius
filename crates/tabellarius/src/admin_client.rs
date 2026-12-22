@@ -17,16 +17,17 @@ use tabellarius_admin::{
     AccountChange, AccountChangeRequest, AccountChanged, AccountCreated, AccountPage, AccountState,
     AccountSummary, AccountView, AddressView, AlertList, AuditVerification, CERTIFICATES_PATH,
     CHANGES_SEGMENT, CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH,
-    DnssecState, DomainAddition, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT,
-    IssuanceState, NameAddition, NameView, POSTMASTER_SEGMENT, PostmasterChoice, PostmasterChosen,
-    Removal, SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged, SettingView, Status,
+    DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification, DomainView,
+    HOST_NAMES_SEGMENT, IssuanceState, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet,
+    NameAddition, NameView, POSTMASTER_SEGMENT, PostmasterChoice, PostmasterChosen, Removal,
+    SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged, SettingView, Status,
     VERIFICATION_SEGMENT, WriterState,
 };
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
+use tabellarius_types::utc::Utc;
 use tokio::net::UnixStream;
 
 use crate::dns_status::{DNS_STATUS_PATH, DnsStatus, DnsValidation};
-use crate::utc::Utc;
 
 /// What the server knows this client as: the audit log keeps it.
 const USER_AGENT: &str = concat!("tabellarius/", env!("CARGO_PKG_VERSION"));
@@ -270,6 +271,21 @@ impl AdminClient {
         let host_name = path_segment(host_name);
         let path = format!("{}/{HOST_NAMES_SEGMENT}/{host_name}", domain_path(domain));
         self.remove_name(&path, reason)
+    }
+
+    /// Sets the mode of the MTA-STS policy of `domain` for `reason`.
+    pub(crate) fn set_mta_sts_mode(
+        &self,
+        domain: &str,
+        mode: &str,
+        reason: Option<&str>,
+    ) -> Result<MtaStsModeSet, ClientError> {
+        let change = MtaStsModeChange {
+            mode: mode.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{MTA_STS_MODE_SEGMENT}", domain_path(domain));
+        self.send(Method::PUT, &path, &change)
     }
 
     fn remove_name(&self, path: &str, reason: Option<&str>) -> Result<NameView, ClientError> {
@@ -561,8 +577,8 @@ impl fmt::Display for DomainAdded<'_> {
 /// What a Hosted domain without an open postmaster account does.
 const RESERVED_ADDRESSES_REFUSE: &str = "its postmaster and abuse addresses refuse mail for now";
 
-/// The Hosted domains as the command lists them, each with its client host
-/// names and its postmaster account.
+/// The Hosted domains as the command lists them, each with the mode of its
+/// MTA-STS policy, its client host names and its postmaster account.
 pub(crate) struct Domains<'a>(pub(crate) &'a [DomainView]);
 
 impl fmt::Display for Domains<'_> {
@@ -570,13 +586,15 @@ impl fmt::Display for Domains<'_> {
         if self.0.is_empty() {
             return writeln!(formatter, "no Hosted domains");
         }
-        for DomainView {
-            domain,
-            host_names,
-            postmaster_account,
-        } in self.0
-        {
+        for view in self.0 {
+            let DomainView {
+                domain,
+                host_names,
+                postmaster_account,
+                mta_sts_mode,
+            } = view;
             writeln!(formatter, "{}", Name(domain))?;
+            writeln!(formatter, "    MTA-STS mode {mta_sts_mode}")?;
             for host_name in host_names {
                 writeln!(formatter, "    client host name {}", Name(host_name))?;
             }
@@ -617,14 +635,20 @@ impl fmt::Display for CertificateReport<'_> {
             match &group.certificate {
                 None => writeln!(formatter, "    certificate   none")?,
                 Some(certificate) => {
+                    let expires = if certificate.expired {
+                        "expired"
+                    } else {
+                        "expires"
+                    };
                     writeln!(
                         formatter,
-                        "    certificate   {}, issued {}",
+                        "    certificate   {}, issued {}, {expires} {}",
                         certificate.key_type,
-                        Utc(certificate.issued_at_unix_ms)
+                        Utc(certificate.issued_at_unix_ms),
+                        Utc(certificate.expires_at_unix_ms)
                     )?;
                     writeln!(formatter, "    issued by     {}", certificate.directory)?;
-                    if certificate.names != group.names {
+                    if certificate.names != group.names && !certificate.expired {
                         let names = certificate.names.join(", ");
                         writeln!(formatter, "    in use for    {names}")?;
                     }
@@ -637,6 +661,28 @@ impl fmt::Display for CertificateReport<'_> {
                     out.name,
                     OneLine(&out.reason)
                 )?;
+                if let Some(until) = out.served_until_unix_ms {
+                    let until = Utc(until);
+                    writeln!(formatter, "                  still served until {until}")?;
+                }
+            }
+            for DnsRecordToPublish { record, lacking } in &group.dns_records {
+                writeln!(formatter, "    to publish    {record}")?;
+                if group.dns_records_changed {
+                    writeln!(
+                        formatter,
+                        "                  in the place of the one before, which is of no use any more"
+                    )?;
+                }
+                match lacking.as_deref() {
+                    None => writeln!(formatter, "                  not looked for yet")?,
+                    Some([]) => writeln!(formatter, "                  every nameserver has it")?,
+                    Some(lacking) => {
+                        for lacking in lacking {
+                            writeln!(formatter, "                  {}", OneLine(lacking))?;
+                        }
+                    }
+                }
             }
             match &group.last_attempt {
                 None => writeln!(formatter, "    last attempt  none")?,
@@ -646,7 +692,7 @@ impl fmt::Display for CertificateReport<'_> {
                         None => writeln!(formatter, "    last attempt  {at}, succeeded")?,
                         Some(error) => writeln!(
                             formatter,
-                            "    last attempt  {at}, failed: {}",
+                            "    last attempt  {at}, no certificate: {}",
                             OneLine(error)
                         )?,
                     }
@@ -1088,26 +1134,32 @@ mod tests {
                 domain: name("example.org", None),
                 host_names: vec![name("imap.example.org", None)],
                 postmaster_account: Some(account("a@example.org", None, AccountState::Active)),
+                mta_sts_mode: "enforce".to_owned(),
             },
             DomainView {
                 domain: name("xn--bcher-kva.example", Some("b\u{fc}cher.example")),
                 host_names: Vec::new(),
                 postmaster_account: None,
+                mta_sts_mode: "testing".to_owned(),
             },
             DomainView {
                 domain: name("example.net", None),
                 host_names: Vec::new(),
                 postmaster_account: Some(account("b@example.org", None, AccountState::Closed)),
+                mta_sts_mode: "testing".to_owned(),
             },
         ];
         assert_eq!(
             Domains(&domains).to_string(),
             "example.org\n\
+             \x20   MTA-STS mode enforce\n\
              \x20   client host name imap.example.org\n\
              \x20   postmaster account a@example.org\n\
              xn--bcher-kva.example (b\u{fc}cher.example)\n\
+             \x20   MTA-STS mode testing\n\
              \x20   no postmaster account: its postmaster and abuse addresses refuse mail for now\n\
              example.net\n\
+             \x20   MTA-STS mode testing\n\
              \x20   postmaster account b@example.org, closed: its postmaster and abuse addresses \
              refuse mail for now\n"
         );
@@ -1197,6 +1249,17 @@ mod tests {
             names: vec!["mail.example.com".to_owned()],
             certificate: None,
             left_out: Vec::new(),
+            dns_records: vec![
+                DnsRecordToPublish {
+                    record: "_acme-challenge.mail.example.com. 300 IN TXT \"x\"".to_owned(),
+                    lacking: Some(vec!["ns1 has\nnone".to_owned(), "ns2 is silent".to_owned()]),
+                },
+                DnsRecordToPublish {
+                    record: "_acme-challenge.b.example.com. 300 IN TXT \"y\"".to_owned(),
+                    lacking: Some(Vec::new()),
+                },
+            ],
+            dns_records_changed: false,
             state: IssuanceState::Waiting {
                 reason: "it lasts\nstill".to_owned(),
             },
@@ -1210,11 +1273,16 @@ mod tests {
                 key_type: "ecdsa-p256".to_owned(),
                 directory: "https://ca.example.com/directory".to_owned(),
                 issued_at_unix_ms: 1_796_515_200_000,
+                expires_at_unix_ms: 1_796_518_861_000,
+                expired: false,
             }),
             left_out: vec![NameLeftOut {
                 name: "b.example.org".to_owned(),
                 reason: "no address".to_owned(),
+                served_until_unix_ms: Some(1_796_515_200_000),
             }],
+            dns_records: Vec::new(),
+            dns_records_changed: false,
             state: IssuanceState::Ordering,
             last_attempt: Some(IssuanceAttempt {
                 at_unix_ms: 1_796_518_861_000,
@@ -1231,26 +1299,48 @@ mod tests {
             }),
             ..partial.clone()
         };
+        let mut expired = issued.clone();
+        expired.certificate.as_mut().expect("one").expired = true;
+        expired.dns_records = vec![DnsRecordToPublish {
+            record: "_acme-challenge.a.example.org. 300 IN TXT \"z\"".to_owned(),
+            lacking: None,
+        }];
+        expired.dns_records_changed = true;
         assert_eq!(
-            CertificateReport(&[missing, partial, issued]).to_string(),
+            CertificateReport(&[missing, partial, issued, expired]).to_string(),
             "the server\n\
              \x20   names         mail.example.com\n\
              \x20   state         waiting: it lasts\\nstill\n\
              \x20   certificate   none\n\
+             \x20   to publish    _acme-challenge.mail.example.com. 300 IN TXT \"x\"\n\
+             \x20                 ns1 has\\nnone\n\
+             \x20                 ns2 is silent\n\
+             \x20   to publish    _acme-challenge.b.example.com. 300 IN TXT \"y\"\n\
+             \x20                 every nameserver has it\n\
              \x20   last attempt  none\n\
              example.org\n\
              \x20   names         a.example.org, b.example.org\n\
              \x20   state         ordering\n\
-             \x20   certificate   ecdsa-p256, issued 2026-12-06 00:00:00 UTC\n\
+             \x20   certificate   ecdsa-p256, issued 2026-12-06 00:00:00 UTC, expires 2026-12-06 01:01:01 UTC\n\
              \x20   issued by     https://ca.example.com/directory\n\
              \x20   in use for    a.example.org\n\
              \x20   left out      b.example.org: no address\n\
-             \x20   last attempt  2026-12-06 01:01:01 UTC, failed: refused\\r\n\
+             \x20                 still served until 2026-12-06 00:00:00 UTC\n\
+             \x20   last attempt  2026-12-06 01:01:01 UTC, no certificate: refused\\r\n\
              example.org\n\
              \x20   names         a.example.org\n\
              \x20   state         issued\n\
-             \x20   certificate   ecdsa-p256, issued 2026-12-06 00:00:00 UTC\n\
+             \x20   certificate   ecdsa-p256, issued 2026-12-06 00:00:00 UTC, expires 2026-12-06 01:01:01 UTC\n\
              \x20   issued by     https://ca.example.com/directory\n\
+             \x20   last attempt  2026-12-06 00:00:00 UTC, succeeded\n\
+             example.org\n\
+             \x20   names         a.example.org\n\
+             \x20   state         issued\n\
+             \x20   certificate   ecdsa-p256, issued 2026-12-06 00:00:00 UTC, expired 2026-12-06 01:01:01 UTC\n\
+             \x20   issued by     https://ca.example.com/directory\n\
+             \x20   to publish    _acme-challenge.a.example.org. 300 IN TXT \"z\"\n\
+             \x20                 in the place of the one before, which is of no use any more\n\
+             \x20                 not looked for yet\n\
              \x20   last attempt  2026-12-06 00:00:00 UTC, succeeded\n"
         );
     }

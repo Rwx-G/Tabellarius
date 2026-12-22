@@ -323,6 +323,58 @@ async fn what_is_not_recorded_is_logged_once() {
 }
 
 #[tokio::test]
+async fn what_the_server_checks_is_still_open_after_a_start() {
+    // One of each kind but the flows and their consumers, which a build may
+    // not have any more.
+    let alert_of = |kind| match kind {
+        AlertKind::ConsumerLag => None,
+        AlertKind::OpLogGrowth => Some(growth_of("global.db")),
+        AlertKind::IntentOpen => Some(left_open("a reason")),
+        AlertKind::IntentsOpen => Some(Alert::IntentsLeftOpen { unnamed: 1 }),
+        AlertKind::DnsValidation => Some(Alert::DnsValidationUnavailable {
+            reason: "a reason".to_owned(),
+        }),
+        AlertKind::BlocklistCode => Some(Alert::UndocumentedBlocklistCode {
+            zone: "zen.example.org".to_owned(),
+            code: [127, 0, 0, 99].into(),
+        }),
+        AlertKind::CertificateExpiry => Some(Alert::CertificateExpiring {
+            group: "example.org".to_owned(),
+            names: vec!["imap.example.org".to_owned()],
+            not_after_unix_ms: START_UNIX_MS,
+            expired: false,
+            reason: "a reason".to_owned(),
+        }),
+        AlertKind::DnsRecord => Some(Alert::DnsRecordAwaited {
+            group: "example.org".to_owned(),
+            records: vec!["a record".to_owned()],
+            not_after_unix_ms: START_UNIX_MS,
+            expired: false,
+            since_unix_ms: START_UNIX_MS,
+        }),
+    };
+    let raised: Vec<Alert> = AlertKind::ALL.into_iter().filter_map(alert_of).collect();
+    let site = Site::new();
+    let (store, alerts) = site.open("data").await;
+    for alert in &raised {
+        alerts.raise(alert.clone());
+    }
+    settle(&alerts, &store).await;
+    drop(alerts);
+    store.close().await.expect("closed");
+    let (store, alerts) = site.open("data").await;
+    for alert in &raised {
+        let key = alert.key();
+        assert_eq!(alerts.open(key.kind()), [key]);
+        // Which the next check raises again, for nothing.
+        alerts.raise(alert.clone());
+    }
+    settle(&alerts, &store).await;
+    let listing = list(&store).await.expect("listed");
+    assert_eq!(listing.alerts.len(), raised.len());
+}
+
+#[tokio::test]
 async fn an_alert_nothing_checks_any_more_is_cleared_at_the_start() {
     let site = Site::new();
     let (store, _) = site.open("data").await;

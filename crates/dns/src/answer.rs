@@ -149,7 +149,7 @@ fn insecure(found: Found) -> Reading {
     }
 }
 
-fn refusal(code: ResponseCode) -> String {
+pub(crate) fn refusal(code: ResponseCode) -> String {
     format!("the nameserver answered {code}")
 }
 

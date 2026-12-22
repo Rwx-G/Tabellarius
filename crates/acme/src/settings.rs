@@ -1,10 +1,13 @@
 //! What the settings of the section `acme` may hold.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use hyper::Uri;
 use tabellarius_crypto::SigningKeyType;
 use tabellarius_types::host::DomainName;
+
+use crate::dns01::RECORD_LABEL;
 
 /// The certification authority asked when nobody set another: Let's
 /// Encrypt.
@@ -24,6 +27,18 @@ pub struct Settings {
     pub directory: String,
     /// The type of the keys of the certificates, by its name.
     pub key_type: String,
+    /// The names verified through a DNS record somebody publishes, separated
+    /// by commas.
+    pub dns_names: String,
+}
+
+impl Settings {
+    /// The names of [`Settings::dns_names`].
+    pub(crate) fn dns_names(&self) -> BTreeSet<DomainName> {
+        // The setting accepts nothing that is not a name.
+        let names = names_in(&self.dns_names).map(DomainName::parse);
+        names.filter_map(Result::ok).collect()
+    }
 }
 
 /// Gives the settings in use at the moment it is called.
@@ -88,6 +103,32 @@ pub fn describe_key_type() -> String {
     names.join(" or ")
 }
 
+/// The names `text` lists.
+fn names_in(text: &str) -> impl Iterator<Item = &str> {
+    let listed = (!text.trim().is_empty()).then(|| text.split(',').map(str::trim));
+    listed.into_iter().flatten()
+}
+
+/// Whether `text` lists names to verify through a DNS record: none, or each
+/// of them once, short enough for the record to have a name.
+pub fn allows_dns_names(text: &str) -> bool {
+    let mut listed = BTreeSet::new();
+    let has_a_record =
+        |name: &DomainName| RECORD_LABEL.len() + 1 + name.as_str().len() <= DomainName::MAX_LEN;
+    names_in(text).all(|name| {
+        let name = DomainName::parse(name).ok().filter(has_a_record);
+        name.is_some_and(|name| listed.insert(name))
+    })
+}
+
+/// What [`allows_dns_names`] accepts, in words.
+pub fn describe_dns_names() -> String {
+    let longest = DomainName::MAX_LEN - RECORD_LABEL.len() - 1;
+    format!(
+        "host names separated by commas, each once and of at most {longest} characters, or nothing"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +189,57 @@ mod tests {
             "https://acme example.com/",
         ] {
             assert!(!allows_directory(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn names_to_verify_through_the_dns_are_listed_once_each() {
+        let of_length = |length: usize| {
+            let end = ".example.org";
+            let labels = "a.".repeat(length.div_ceil(2));
+            let start = length - end.len();
+            format!(
+                "{}b{end}",
+                &labels[labels.len() - start - 1..labels.len() - 2]
+            )
+        };
+        let longest = DomainName::MAX_LEN - "_acme-challenge.".len();
+        assert_eq!(of_length(longest).len(), longest);
+        assert!(allows_dns_names(&of_length(longest)));
+        assert!(describe_dns_names().contains(&longest.to_string()));
+        for (text, names) in [
+            ("", vec![]),
+            (" ", vec![]),
+            ("imap.example.org", vec!["imap.example.org"]),
+            (
+                "Imap.example.org, mail.example.com",
+                vec!["imap.example.org", "mail.example.com"],
+            ),
+        ] {
+            assert!(allows_dns_names(text), "{text}");
+            let settings = Settings {
+                contact: String::new(),
+                directory: String::new(),
+                key_type: String::new(),
+                dns_names: text.to_owned(),
+            };
+            let read = settings.dns_names();
+            assert_eq!(
+                read.iter().map(DomainName::as_str).collect::<Vec<_>>(),
+                names
+            );
+        }
+        for other in [
+            ",",
+            "imap.example.org,",
+            "imap.example.org mail.example.com",
+            "imap.example.org,IMAP.example.org",
+            "*.example.org",
+            "192.0.2.1",
+            &of_length(DomainName::MAX_LEN),
+            &of_length(longest + 1),
+        ] {
+            assert!(!allows_dns_names(other), "{other}");
         }
     }
 

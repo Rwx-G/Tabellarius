@@ -30,6 +30,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, PoisonError};
 
 use crate::intent::IntentKind;
+use crate::utc::Utc;
 
 /// An event a crate reports to the Administrator. Later stories add the
 /// events of their crates.
@@ -91,7 +92,43 @@ pub enum Alert {
         /// The code.
         code: Ipv4Addr,
     },
+    /// A certificate expires soon, and its renewal does not succeed (AD-16).
+    CertificateExpiring {
+        /// Its group, by its name in the list of certificates.
+        group: String,
+        /// Its names.
+        names: Vec<String>,
+        /// When it expires, UTC Unix milliseconds.
+        not_after_unix_ms: i64,
+        /// Whether it expired already.
+        expired: bool,
+        /// What the last attempt at another one, or the wait before it, says.
+        /// Whoever raises it leaves out what is not to be shown.
+        reason: String,
+    },
+    /// The renewal of a certificate waits for DNS records only a person can
+    /// publish (AD-16).
+    DnsRecordAwaited {
+        /// Its group, by its name in the list of certificates.
+        group: String,
+        /// The records, each as the line of a zone file. None once the
+        /// certification authority ended their order: they are of no use, and
+        /// another order asks for others.
+        records: Vec<String>,
+        /// When the certificate in use expires, UTC Unix milliseconds.
+        not_after_unix_ms: i64,
+        /// Whether it expired already.
+        expired: bool,
+        /// When the certification authority gave the records, UTC Unix
+        /// milliseconds: another time is another alert, for the records are
+        /// others.
+        since_unix_ms: i64,
+    },
 }
+
+/// The names of a certificate an alert gives one by one: the text of an
+/// alert is cut, and what comes after them must stay.
+const NAMES_TOLD_MAX: usize = 3;
 
 impl Alert {
     /// The condition the alert is about.
@@ -108,6 +145,16 @@ impl Alert {
             Alert::IntentsLeftOpen { .. } => AlertKey::intents_open(),
             Alert::DnsValidationUnavailable { .. } => AlertKey::dns_validation(),
             Alert::UndocumentedBlocklistCode { zone, .. } => AlertKey::blocklist_code(zone),
+            Alert::CertificateExpiring {
+                group,
+                not_after_unix_ms,
+                ..
+            } => AlertKey::certificate_expiry(group, *not_after_unix_ms),
+            Alert::DnsRecordAwaited {
+                group,
+                since_unix_ms,
+                ..
+            } => AlertKey::dns_record(group, *since_unix_ms),
         }
     }
 
@@ -117,7 +164,9 @@ impl Alert {
     /// current state is shown.
     pub const fn text_follows(&self) -> bool {
         match self {
-            Alert::IntentLeftOpen { .. } => true,
+            Alert::IntentLeftOpen { .. }
+            | Alert::CertificateExpiring { .. }
+            | Alert::DnsRecordAwaited { .. } => true,
             Alert::OpLogGrowthWithoutSnapshot { .. }
             | Alert::ConsumerLagging { .. }
             | Alert::IntentsLeftOpen { .. }
@@ -163,8 +212,56 @@ impl fmt::Display for Alert {
                 formatter,
                 "blocklist {zone} answered {code}, a code it does not document, so its answers are not used"
             ),
+            Alert::CertificateExpiring {
+                group,
+                names,
+                not_after_unix_ms,
+                expired,
+                reason,
+            } => {
+                let told: Vec<&str> = names
+                    .iter()
+                    .take(NAMES_TOLD_MAX)
+                    .map(String::as_str)
+                    .collect();
+                let more = match names.len().saturating_sub(told.len()) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                write!(
+                    formatter,
+                    "the certificate {group} of {}{more} {} {} and is not renewed: {reason}",
+                    told.join(", "),
+                    expires(*expired),
+                    Utc(*not_after_unix_ms)
+                )
+            }
+            Alert::DnsRecordAwaited {
+                group,
+                records,
+                not_after_unix_ms,
+                expired,
+                since_unix_ms: _,
+            } => {
+                let (expires, at) = (expires(*expired), Utc(*not_after_unix_ms));
+                write!(formatter, "the certificate {group} {expires} {at} and ")?;
+                if records.is_empty() {
+                    return formatter.write_str(
+                        "the certification authority ended the order whose DNS records its renewal waited for: they are of no use any more, and another order follows, which asks for others",
+                    );
+                }
+                write!(
+                    formatter,
+                    "its renewal waits for these DNS records, which `tabellarius admin certificates list` shows whole: {}",
+                    records.join("; ")
+                )
+            }
         }
     }
+}
+
+const fn expires(expired: bool) -> &'static str {
+    if expired { "expired on" } else { "expires on" }
 }
 
 /// The kinds of condition alerts are about, each with the name stored with
@@ -183,17 +280,23 @@ pub enum AlertKind {
     DnsValidation,
     /// [`Alert::UndocumentedBlocklistCode`].
     BlocklistCode,
+    /// [`Alert::CertificateExpiring`].
+    CertificateExpiry,
+    /// [`Alert::DnsRecordAwaited`].
+    DnsRecord,
 }
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 6] = [
+    pub const ALL: [AlertKind; 8] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
         AlertKind::IntentsOpen,
         AlertKind::DnsValidation,
         AlertKind::BlocklistCode,
+        AlertKind::CertificateExpiry,
+        AlertKind::DnsRecord,
     ];
 
     /// The stored name, never changed once an alert may carry it.
@@ -205,6 +308,8 @@ impl AlertKind {
             AlertKind::IntentsOpen => "intents-open",
             AlertKind::DnsValidation => "dns-validation",
             AlertKind::BlocklistCode => "blocklist-code",
+            AlertKind::CertificateExpiry => "certificate-expiry",
+            AlertKind::DnsRecord => "dns-record",
         }
     }
 
@@ -288,6 +393,24 @@ impl AlertKey {
     /// The codes of the blocklist `zone`.
     pub fn blocklist_code(zone: &str) -> Self {
         Self::new(AlertKind::BlocklistCode, zone)
+    }
+
+    /// The certificate of `group` that expires at `not_after_unix_ms`: the
+    /// one that takes its place is another condition.
+    pub fn certificate_expiry(group: &str, not_after_unix_ms: i64) -> Self {
+        Self::new(
+            AlertKind::CertificateExpiry,
+            format!("{group} until {}", Utc(not_after_unix_ms)),
+        )
+    }
+
+    /// The DNS records the certificate of `group` waits for since
+    /// `since_unix_ms`.
+    pub fn dns_record(group: &str, since_unix_ms: i64) -> Self {
+        Self::new(
+            AlertKind::DnsRecord,
+            format!("{group} since {}", Utc(since_unix_ms)),
+        )
     }
 
     /// The kind of condition.
@@ -381,6 +504,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+    use crate::limits::{ALERT_TEXT_MAX_BYTES, CERTIFICATE_NAMES_MAX};
 
     #[test]
     fn every_kind_is_found_by_a_name_of_its_own() {
@@ -415,6 +539,64 @@ mod tests {
         .to_string();
         assert!(text.contains("`tabellarius admin dns status`"), "{text}");
         assert!(text.ends_with("no answer"), "{text}");
+    }
+
+    #[test]
+    fn the_alert_about_a_certificate_keeps_its_reason_however_many_names_it_has() {
+        let alert = |names: usize| Alert::CertificateExpiring {
+            group: "example.org".to_owned(),
+            names: (0..names)
+                .map(|name| format!("{}{name}.example.org", "a".repeat(40)))
+                .collect(),
+            not_after_unix_ms: 0,
+            expired: false,
+            reason: "the authority is down".to_owned(),
+        };
+        for names in [1, NAMES_TOLD_MAX, CERTIFICATE_NAMES_MAX] {
+            let text = alert(names).to_string();
+            let end = text.floor_char_boundary(ALERT_TEXT_MAX_BYTES);
+            assert!(text[..end].ends_with("not renewed: the authority is down"));
+            let more = names - names.min(NAMES_TOLD_MAX);
+            assert_eq!(text.contains(&format!(" and {more} more")), more > 0);
+        }
+    }
+
+    #[test]
+    fn what_is_over_is_not_told_as_if_it_were_to_come() {
+        let expiry = |expired| Alert::CertificateExpiring {
+            group: "example.org".to_owned(),
+            names: vec!["imap.example.org".to_owned()],
+            not_after_unix_ms: 0,
+            expired,
+            reason: "the authority is down".to_owned(),
+        };
+        assert!(expiry(false).to_string().contains(" expires on 1970"));
+        assert!(expiry(true).to_string().contains(" expired on 1970"));
+        assert_eq!(expiry(false).key(), expiry(true).key());
+        let records = |records: &[&str]| Alert::DnsRecordAwaited {
+            group: "example.org".to_owned(),
+            records: records.iter().map(|line| (*line).to_owned()).collect(),
+            not_after_unix_ms: 0,
+            expired: true,
+            since_unix_ms: 0,
+        };
+        assert!(records(&["a line"]).to_string().ends_with(": a line"));
+        let ended = records(&[]).to_string();
+        assert!(ended.contains("another order follows"), "{ended}");
+        assert_eq!(records(&["a line"]).key(), records(&[]).key());
+    }
+
+    #[test]
+    fn another_certificate_and_other_records_are_other_conditions() {
+        let expiry = |at| AlertKey::certificate_expiry("example.org", at);
+        assert_eq!(
+            expiry(0).subject(),
+            "example.org until 1970-01-01 00:00:00 UTC"
+        );
+        assert_ne!(expiry(0), expiry(1000));
+        let record = |at| AlertKey::dns_record("example.org", at);
+        assert_ne!(record(0), record(1000));
+        assert_ne!(record(0).kind(), expiry(0).kind());
     }
 
     #[test]

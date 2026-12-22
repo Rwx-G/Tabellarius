@@ -16,7 +16,8 @@
 //! handshake takes its certificate and the key of it in one reading, so a
 //! replacement under way gives it the old pair or the new one. A peer that
 //! asks for another name, or for none, is refused: no certificate is made
-//! up for it.
+//! up for it. [`Certificate::validity`] gives its dates; comparing them with
+//! a clock is for who orders the certificates.
 //!
 //! A key is an opaque handle of `crypto`, which rustls signs with through
 //! an adapter: its bytes never come here.
@@ -40,6 +41,7 @@ mod client;
 mod policy;
 mod server;
 mod signer;
+mod validity;
 #[cfg(any(test, feature = "test-verifier"))]
 pub mod verifier;
 
@@ -57,3 +59,4 @@ pub use policy::{
     allows_floor, allows_groups, allows_suites, describe_floor, describe_groups, describe_suites,
 };
 pub use server::{Accepted, ChallengeAnswer, HandshakeError, ServerStream, ServerTls, Serves};
+pub use validity::Validity;

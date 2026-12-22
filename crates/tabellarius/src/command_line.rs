@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use clap::builder::NonEmptyStringValueParser;
+use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
 use clap::{Args, Parser, Subcommand};
+use tabellarius_directory::MtaStsMode;
 
 use crate::admin_socket;
 use crate::bootstrap::DEFAULT_PATH;
@@ -126,8 +127,8 @@ pub(crate) enum DomainCommand {
         #[command(flatten)]
         reason: Reason,
     },
-    /// List the domains with their client host names and their postmaster
-    /// account.
+    /// List the domains with the mode of their MTA-STS policy, their client
+    /// host names and their postmaster account.
     List,
     /// Receive no more mail for a domain, which nothing may use any more.
     /// Its client host names and its certificate go with it. The change goes
@@ -147,6 +148,23 @@ pub(crate) enum DomainCommand {
         /// The domain, as `list` shows it.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         domain: String,
+    },
+    /// Set the mode of the MTA-STS policy of a domain, which tells the mail
+    /// servers that send to it whether to insist on a verified TLS
+    /// connection. It is served at once, and a server that holds an earlier
+    /// policy looks at it only once the `id` in the TXT record `_mta-sts` of
+    /// the domain changes, or once the `max_age` of the one it holds ends. The
+    /// change goes to the audit log.
+    SetMtaSts {
+        /// The domain, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        /// `enforce` refuses delivery without one, `testing` only reports it,
+        /// `none` withdraws the policy.
+        #[arg(value_parser = PossibleValuesParser::new(MtaStsMode::ALL.map(MtaStsMode::name)))]
+        mode: String,
+        #[command(flatten)]
+        reason: Reason,
     },
     /// Change the names mail clients of a domain connect to.
     HostName {
@@ -276,8 +294,9 @@ fn domain_verify_statuses() -> String {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum CertificatesCommand {
-    /// List the names of the server by certificate: the one in use, the
-    /// names left out of it and why, and the last attempt at one.
+    /// List the names of the server by certificate: the one in use and when it
+    /// expires, the names left out of it and why, the DNS records to publish
+    /// for it, and the last attempt at one.
     List,
 }
 
@@ -461,6 +480,11 @@ mod tests {
                             reason,
                         },
                 } => (vec![domain, host_name], reason.text),
+                DomainCommand::SetMtaSts {
+                    domain,
+                    mode,
+                    reason,
+                } => (vec![domain, mode], reason.text),
                 other => panic!("{other:?} changes nothing"),
             }
         };
@@ -474,6 +498,10 @@ mod tests {
             (
                 &["set-postmaster", "a.example", "u@b.example"],
                 &["a.example", "u@b.example"],
+            ),
+            (
+                &["set-mta-sts", "a.example", "enforce"],
+                &["a.example", "enforce"],
             ),
             (
                 &["host-name", "add", "a.example", "imap.a.example"],
@@ -604,6 +632,8 @@ mod tests {
             &["admin", "account", "set-quota", "u@a.example", "1G"],
             &["admin", "account", "set-quota", "u@a.example", "-1"],
             &["admin", "account", "list", "--reason", "a test"],
+            &["admin", "domain", "set-mta-sts", "a.example"],
+            &["admin", "domain", "set-mta-sts", "a.example", "report"],
             &["admin", "domain", "host-name"],
             &["admin", "domain", "host-name", "add", "a.example"],
         ] {

@@ -1,0 +1,12 @@
+; A Hosted domain of the server under test, on two nameservers that take
+; dynamic updates each for itself, so a record can be on one alone. `imap`
+; has no address: nothing but a DNS record verifies it.
+$ORIGIN late.test.
+$TTL 300
+@          SOA  ns1.late.test. hostmaster.late.test. 1 3600 600 86400 300
+@          NS   ns1
+@          NS   ns2
+ns1        A    10.253.53.53
+ns2        A    10.253.53.54
+mta-sts    A    10.253.53.80
+autoconfig A    10.253.53.80

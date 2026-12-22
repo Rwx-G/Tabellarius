@@ -43,12 +43,13 @@ pub use accounts::{
 pub use alerts::{Alert, AlertList};
 pub use audit::AuditVerification;
 pub use certificates::{
-    CertificateGroup, CertificateInUse, CertificatePage, IssuanceAttempt, IssuanceState,
-    NameLeftOut,
+    CertificateGroup, CertificateInUse, CertificatePage, DnsRecordToPublish, IssuanceAttempt,
+    IssuanceState, NameLeftOut,
 };
 pub use domains::{
     CheckOutcome, CheckSubject, DnssecState, DomainAddition, DomainCheck, DomainPage,
-    DomainVerification, DomainView, NameAddition, NameView, Removal,
+    DomainVerification, DomainView, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
+    Removal,
 };
 pub use principal::{LocalPeer, for_local_peer};
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
@@ -102,6 +103,10 @@ pub const ACCOUNTS_PATH: &str = "/accounts";
 /// The segment below an account where an [`AccountChangeRequest`] is posted.
 pub const CHANGES_SEGMENT: &str = "changes";
 
+/// The segment below a Hosted domain where the mode of its MTA-STS policy is
+/// put as a [`MtaStsModeChange`].
+pub const MTA_STS_MODE_SEGMENT: &str = "mta-sts-mode";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
@@ -142,6 +147,10 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{domain}/{VERIFICATION_SEGMENT}"),
             get(domains::verify),
+        )
+        .route(
+            &format!("{domain}/{MTA_STS_MODE_SEGMENT}"),
+            put(domains::set_mta_sts_mode),
         )
         .route(&host_names, post(domains::add_host_name))
         .route(

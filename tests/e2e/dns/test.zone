@@ -6,8 +6,8 @@
 ; records it needs, `astray` sends its mail and its clients elsewhere, and
 ; `nomail` takes no mail.
 ; `mx` and `bare` are names of the server under test that gets certificates
-; from `pebble`, and `club` a Hosted domain of it; `bare` has no `content`
-; below it.
+; from `pebble` or `brief`, and `club` a Hosted domain of it; `bare` has no `content`
+; below it. `late` is another Hosted domain of it, on two nameservers.
 $ORIGIN test.
 $TTL 300
 @         SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
@@ -32,12 +32,17 @@ nomail    MX   0 .
 autoconfig.nomail CNAME mail
 mta-sts.nomail    CNAME mail
 pebble    A    10.253.53.140
+brief     A    10.253.53.141
 mx        A    10.253.53.80
 content.mx A   10.253.53.80
 bare      A    10.253.53.80
 mta-sts.club    A     10.253.53.80
 autoconfig.club CNAME mx
 imap.club       A     10.253.53.80
+late      NS   ns1.late
+late      NS   ns2.late
+ns1.late  A    10.253.53.53
+ns2.late  A    10.253.53.54
 insecure  NS   ns
 bogus     NS   ns
 bogus     DS   4242 13 2 0000000000000000000000000000000000000000000000000000000000000000

@@ -1,0 +1,450 @@
+//! The authoritative nameservers of a zone, asked one by one: a nameserver of
+//! the host that says which they are, and those of the zone, each with a zone
+//! of its own.
+
+#![forbid(unsafe_code)]
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+use hickory_resolver::proto::op::{Message, ResponseCode};
+use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, SOA, TXT};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use hickory_resolver::proto::serialize::binary::BinEncodable;
+use tabellarius_dns::{Dns, PublishedText, ServerSays, ServerText, Settings, TrustAnchor};
+use tabellarius_types::ManualClock;
+use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::limits::{
+    DNS_ALIASES_MAX, DNS_AUTHORITATIVE_SERVERS_MAX, DNS_TXT_CHARACTERS_MAX, DNS_TXT_RECORDS_MAX,
+};
+use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
+
+const RECORD: &str = "_acme-challenge.imap.example.org";
+/// The value looked for.
+const WANTED: &str = "new";
+
+fn name(text: &str) -> Name {
+    let mut name = Name::from_ascii(text).expect("a name");
+    name.set_fqdn(true);
+    name
+}
+
+fn text(value: &str) -> RData {
+    RData::TXT(TXT::try_new([value.as_bytes()].into_iter()).expect("short"))
+}
+
+fn alias(target: &str) -> RData {
+    RData::CNAME(CNAME(name(target)))
+}
+
+/// How a server answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// With what it holds, as a nameserver of the zone.
+    Holding,
+    /// With what it holds, as one that is none.
+    Lame,
+    /// The zone, but for what is under it, which others know.
+    Referring,
+    Refusing,
+    Silent,
+}
+
+#[derive(Default)]
+struct State {
+    records: Vec<(Name, RData)>,
+    mode: Option<Mode>,
+    /// The questions that asked for recursion.
+    recursions: usize,
+}
+
+/// A nameserver on an address of its own.
+struct Server {
+    address: Ipv4Addr,
+    state: Arc<Mutex<State>>,
+    _serving: JoinSet<()>,
+}
+
+impl Server {
+    async fn start(records: &[(&str, RData)]) -> Self {
+        static NEXT: AtomicU8 = AtomicU8::new(10);
+        let [_, _, high, low] = std::process::id().to_be_bytes();
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let address = Ipv4Addr::new(127, number, high, low.max(1));
+        let socket = UdpSocket::bind((address, 53))
+            .await
+            .expect("port 53 is bound by root, which the tests run as in the CI image");
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut serving = JoinSet::new();
+        serving.spawn(serve(socket, Arc::clone(&state)));
+        let server = Self {
+            address,
+            state,
+            _serving: serving,
+        };
+        server.hold(records);
+        server
+    }
+
+    fn hold(&self, records: &[(&str, RData)]) {
+        let records = records.iter();
+        self.state.lock().expect("sound").records = records
+            .map(|(owner, data)| (name(owner), data.clone()))
+            .collect();
+    }
+
+    fn set(&self, mode: Mode) {
+        self.state.lock().expect("sound").mode = Some(mode);
+    }
+
+    fn at(&self) -> RData {
+        RData::A(A(self.address))
+    }
+}
+
+async fn serve(socket: UdpSocket, state: Arc<Mutex<State>>) {
+    let mut buffer = [0; 4_096];
+    loop {
+        let (length, peer) = socket.recv_from(&mut buffer).await.expect("received");
+        let request = Message::from_vec(&buffer[..length]).expect("a query");
+        let Some(response) = respond(&request, &mut state.lock().expect("sound")) else {
+            continue;
+        };
+        let bytes = response.to_bytes().expect("encoded");
+        socket.send_to(&bytes, peer).await.expect("sent");
+    }
+}
+
+fn respond(request: &Message, state: &mut State) -> Option<Message> {
+    let query = request.queries.first()?;
+    let mode = state.mode.unwrap_or(Mode::Holding);
+    state.recursions += usize::from(request.metadata.recursion_desired);
+    let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+    response.add_query(query.clone());
+    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    let is_referred = mode == Mode::Referring && query.query_type() != RecordType::SOA;
+    response.metadata.authoritative = mode != Mode::Lame && !is_referred;
+    match mode {
+        Mode::Silent => return None,
+        Mode::Refusing => response.metadata.response_code = ResponseCode::Refused,
+        Mode::Referring if query.query_type() != RecordType::SOA => {
+            let other = RData::NS(NS(name("ns.example.net")));
+            response.add_authority(Record::from_rdata(query.name().clone(), 300, other));
+        }
+        // Whatever zone it is asked about.
+        Mode::Holding | Mode::Referring if query.query_type() == RecordType::SOA => {
+            let (server, person) = (name("ns1.example.org"), name("admin.example.org"));
+            let soa = RData::SOA(SOA::new(server, person, 1, 1, 1, 1, 1));
+            response.add_answer(Record::from_rdata(query.name().clone(), 300, soa));
+        }
+        Mode::Holding | Mode::Lame | Mode::Referring => {
+            // As a zone does, it gives the alias in the place of what is
+            // asked.
+            let held = |(owner, data): &&(Name, RData)| {
+                owner == query.name()
+                    && (data.record_type() == query.query_type() || matches!(data, RData::CNAME(_)))
+            };
+            for (owner, data) in state.records.iter().filter(held) {
+                response.add_answer(Record::from_rdata(owner.clone(), 300, data.clone()));
+            }
+        }
+    }
+    Some(response)
+}
+
+/// A resolver asking `host`, whose `resolv.conf` is removed on drop.
+struct Resolver {
+    dns: Arc<Dns>,
+    resolv_conf: PathBuf,
+}
+
+impl Drop for Resolver {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.resolv_conf);
+    }
+}
+
+impl Resolver {
+    async fn asking(host: &Server) -> Self {
+        let resolv_conf =
+            std::env::temp_dir().join(format!("tabellarius-dns-{}.conf", host.address));
+        let text = format!(
+            "nameserver {}\noptions timeout:1 attempts:1\n",
+            host.address
+        );
+        std::fs::write(&resolv_conf, text).expect("written");
+        let dns = Dns::new(Settings {
+            resolv_conf: resolv_conf.clone(),
+            trust_anchor: TrustAnchor::root(),
+            alerts: Arc::new(NoAlerts),
+            clock: Arc::new(ManualClock::new(0)),
+            cache_usage: Box::new(|_| {}),
+        });
+        // Nothing here is signed, which is not looked at.
+        dns.check().await;
+        Self {
+            dns: Arc::new(dns),
+            resolv_conf,
+        }
+    }
+
+    async fn published(&self) -> Result<PublishedText, String> {
+        self.dns.published_text(RECORD, WANTED).await
+    }
+}
+
+fn values(values: &[&str]) -> ServerSays {
+    ServerSays::Values(values.iter().map(|&value| value.to_owned()).collect())
+}
+
+/// What the servers `ns1` and on say at `name`.
+fn published(name: &str, said: &[ServerSays]) -> Result<PublishedText, String> {
+    let servers = said.iter().enumerate().map(|(at, says)| ServerText {
+        server: format!("ns{}.example.org", at + 1),
+        says: says.clone(),
+    });
+    Ok(PublishedText {
+        name: name.to_owned(),
+        servers: servers.collect(),
+    })
+}
+
+/// The records of the host for a zone `apex` with `servers`.
+fn delegation(
+    apex: &'static str,
+    servers: &[(&'static str, &Server)],
+) -> Vec<(&'static str, RData)> {
+    let names = servers
+        .iter()
+        .map(|(server, _)| (apex, RData::NS(NS(name(server)))));
+    let addresses = servers.iter().map(|(server, at)| (*server, at.at()));
+    names.chain(addresses).collect()
+}
+
+#[tokio::test]
+async fn each_nameserver_of_the_zone_is_asked_by_itself_and_again() {
+    let first = Server::start(&[(RECORD, text("new"))]).await;
+    let second = Server::start(&[]).await;
+    let host = Server::start(&delegation(
+        "example.org",
+        &[("ns1.example.org", &first), ("ns2.example.org", &second)],
+    ))
+    .await;
+    let resolver = Resolver::asking(&host).await;
+    assert_eq!(
+        resolver.published().await,
+        published(RECORD, &[values(&["new"]), values(&[])])
+    );
+    // Nothing of that is remembered.
+    second.hold(&[(RECORD, text("old")), (RECORD, text("new"))]);
+    assert_eq!(
+        resolver.published().await,
+        published(RECORD, &[values(&["new"]), values(&["new", "old"])])
+    );
+    for server in [&first, &second] {
+        assert_eq!(server.state.lock().expect("sound").recursions, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_says_nothing_of_use_is_told_from_one_without_the_record() {
+    let servers = [
+        Server::start(&[(RECORD, text("new"))]).await,
+        Server::start(&[(RECORD, text("new"))]).await,
+        Server::start(&[(RECORD, text("new"))]).await,
+        Server::start(&[(RECORD, text(&"x".repeat(200)))]).await,
+    ];
+    let names = [
+        "ns1.example.org",
+        "ns2.example.org",
+        "ns3.example.org",
+        "ns4.example.org",
+    ];
+    let named: Vec<_> = names.into_iter().zip(&servers).collect();
+    let mut known = delegation("example.org", &named);
+    known.push(("example.org", RData::NS(NS(name("ns5.example.org")))));
+    let host = Server::start(&known).await;
+    let resolver = Resolver::asking(&host).await;
+    for (server, mode) in servers
+        .iter()
+        .zip([Mode::Silent, Mode::Refusing, Mode::Lame])
+    {
+        server.set(mode);
+    }
+    let found = resolver.published().await.expect("the servers are known");
+    let reasons: Vec<&str> = found
+        .servers
+        .iter()
+        .filter_map(|server| match &server.says {
+            ServerSays::Silent(reason) => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons.len(), 4, "{found:?}");
+    assert!(reasons[0].contains("in time"), "{reasons:?}");
+    assert!(reasons[1].contains("Refused"), "{reasons:?}");
+    assert!(reasons[2].contains("not as a nameserver"), "{reasons:?}");
+    assert!(reasons[3].contains("no address"), "{reasons:?}");
+    let cut = "x".repeat(DNS_TXT_CHARACTERS_MAX);
+    assert_eq!(found.servers[3].says, values(&[&cut]));
+}
+
+/// A former nameserver, or one that never had the zone, knows nothing of the
+/// record: that says nothing of whether it is published.
+#[tokio::test]
+async fn an_empty_answer_counts_from_a_nameserver_of_the_zone_alone() {
+    let first = Server::start(&[]).await;
+    let host = Server::start(&delegation("example.org", &[("ns1.example.org", &first)])).await;
+    let resolver = Resolver::asking(&host).await;
+    assert_eq!(
+        resolver.published().await,
+        published(RECORD, &[values(&[])])
+    );
+    for mode in [Mode::Lame, Mode::Referring] {
+        first.set(mode);
+        let found = resolver.published().await.expect("the server is known");
+        let ServerSays::Silent(reason) = &found.servers[0].says else {
+            panic!("{found:?}");
+        };
+        assert!(reason.contains("not as a nameserver"), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn the_value_looked_for_is_found_among_any_number_of_others() {
+    let mut records: Vec<_> = (0..=DNS_TXT_RECORDS_MAX)
+        .map(|number| (RECORD, text(&format!("old{number}"))))
+        .collect();
+    records.push((RECORD, text(WANTED)));
+    let first = Server::start(&records).await;
+    let host = Server::start(&delegation("example.org", &[("ns1.example.org", &first)])).await;
+    let resolver = Resolver::asking(&host).await;
+    let found = resolver.published().await.expect("the server is known");
+    let ServerSays::Values(values) = &found.servers[0].says else {
+        panic!("{found:?}");
+    };
+    assert_eq!(values.len(), DNS_TXT_RECORDS_MAX);
+    assert!(values.iter().any(|value| value == WANTED), "{values:?}");
+}
+
+/// A host may have no way to the addresses of one family.
+#[tokio::test]
+async fn one_address_of_a_server_that_answers_is_enough_but_two_must_agree() {
+    let (one, other) = (Server::start(&[]).await, Server::start(&[]).await);
+    one.hold(&[(RECORD, text("new"))]);
+    other.set(Mode::Silent);
+    let mut known = delegation("example.org", &[("ns1.example.org", &one)]);
+    known.push(("ns1.example.org", other.at()));
+    let host = Server::start(&known).await;
+    let resolver = Resolver::asking(&host).await;
+    assert_eq!(
+        resolver.published().await,
+        published(RECORD, &[values(&["new"])])
+    );
+    other.set(Mode::Holding);
+    let found = resolver.published().await.expect("known");
+    let said: Vec<_> = found
+        .servers
+        .into_iter()
+        .map(|server| server.says)
+        .collect();
+    assert_eq!(said, [values(&[]), values(&["new"])]);
+}
+
+#[tokio::test]
+async fn an_alias_every_server_has_is_followed_to_its_own_zone() {
+    const TARGET: &str = "imap.challenges.example.net";
+    let first = Server::start(&[(RECORD, alias(TARGET))]).await;
+    let second = Server::start(&[]).await;
+    let target = Server::start(&[(TARGET, text("new"))]).await;
+    let mut known = delegation(
+        "example.org",
+        &[("ns1.example.org", &first), ("ns2.example.org", &second)],
+    );
+    known.extend(delegation(
+        "challenges.example.net",
+        &[("ns.example.net", &target)],
+    ));
+    // A name with an alias is never the top of a zone, whatever zone the
+    // alias leads to.
+    known.push(("imap.example.org", alias("challenges.example.net")));
+    known.push((RECORD, alias(TARGET)));
+    let host = Server::start(&known).await;
+    let resolver = Resolver::asking(&host).await;
+    assert_eq!(
+        resolver.published().await,
+        published(RECORD, &[ServerSays::Alias(TARGET.to_owned()), values(&[])])
+    );
+    second.hold(&[(RECORD, alias(TARGET))]);
+    assert_eq!(
+        resolver.published().await,
+        Ok(PublishedText {
+            name: TARGET.to_owned(),
+            servers: vec![ServerText {
+                server: "ns.example.net".to_owned(),
+                says: values(&["new"]),
+            }],
+        })
+    );
+    // It leads to itself.
+    for server in [&first, &second] {
+        server.hold(&[(RECORD, alias(RECORD))]);
+    }
+    let error = resolver.published().await.expect_err("endless");
+    assert!(error.contains("chain of aliases"), "{error}");
+}
+
+#[tokio::test]
+async fn a_chain_of_aliases_is_followed_as_far_as_allowed() {
+    let server = Server::start(&[]).await;
+    let host = Server::start(&delegation("example.org", &[("ns1.example.org", &server)])).await;
+    let resolver = Resolver::asking(&host).await;
+    for (aliases, is_allowed) in [(DNS_ALIASES_MAX, true), (DNS_ALIASES_MAX + 1, false)] {
+        let names: Vec<String> = (1..=aliases)
+            .map(|number| format!("a{number}.example.org"))
+            .collect();
+        let names: Vec<&str> = [RECORD]
+            .into_iter()
+            .chain(names.iter().map(String::as_str))
+            .collect();
+        let links = names.windows(2).map(|link| (link[0], alias(link[1])));
+        let mut records: Vec<_> = links.collect();
+        records.push((names[aliases], text(WANTED)));
+        server.hold(&records);
+        let found = resolver.published().await;
+        if is_allowed {
+            assert_eq!(found, published(names[aliases], &[values(&[WANTED])]));
+        } else {
+            let error = found.expect_err("too long");
+            assert!(error.contains("chain of aliases"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_zone_that_cannot_be_asked_says_why() {
+    let host = Server::start(&[]).await;
+    let resolver = Resolver::asking(&host).await;
+    let error = resolver.published().await.expect_err("no zone");
+    assert!(error.contains("no zone holds"), "{error}");
+    let many: Vec<(&str, RData)> = (0..=DNS_AUTHORITATIVE_SERVERS_MAX)
+        .map(|number| {
+            let server = name(&format!("ns{number}.example.org"));
+            ("example.org", RData::NS(NS(server)))
+        })
+        .collect();
+    host.hold(&many);
+    let error = resolver.published().await.expect_err("too many");
+    assert!(error.contains("nameservers"), "{error}");
+    host.hold(&many[1..]);
+    let found = resolver.published().await.expect("as many as allowed");
+    assert_eq!(found.servers.len(), DNS_AUTHORITATIVE_SERVERS_MAX);
+    host.set(Mode::Silent);
+    let error = resolver.published().await.expect_err("silent");
+    assert!(error.contains("gives no answer"), "{error}");
+    let wrong = resolver.dns.published_text("not a..name", WANTED).await;
+    assert!(wrong.is_err());
+}

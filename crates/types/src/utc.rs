@@ -1,9 +1,16 @@
-//! Times as the commands print them.
+//! Times as people read them.
 
 use std::fmt;
 
 /// A time in UTC Unix milliseconds, printed to the second.
-pub(crate) struct Utc(pub(crate) i64);
+///
+/// ```
+/// use tabellarius_types::utc::Utc;
+///
+/// assert_eq!(Utc(0).to_string(), "1970-01-01 00:00:00 UTC");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Utc(pub i64);
 
 impl fmt::Display for Utc {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
