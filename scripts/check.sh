@@ -194,7 +194,7 @@ fi
 GIT_MOUNT=''
 GIT_DIRECTORY=''
 if [ -f "$HERE/.git" ]; then
-  LINKED=$(git -C "$HERE" rev-parse --absolute-git-dir)
+  LINKED=$(cd "$HERE" && git rev-parse --absolute-git-dir)
   GIT_MOUNT=$(cd "$LINKED/../.." && (pwd -W 2>/dev/null || pwd))
   GIT_DIRECTORY=/git/worktrees/$(basename "$LINKED")
 fi
