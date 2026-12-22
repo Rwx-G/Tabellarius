@@ -2,7 +2,6 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, RawQuery, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
@@ -16,9 +15,10 @@ use tabellarius_types::limits::{
     ADMIN_REPLY_MAX_BYTES, CLIENT_HOST_NAMES_MAX, DOMAINS_PER_PAGE_MAX,
 };
 
-use crate::failure::store_failure;
+use crate::failure::{Refused, store_failure};
+use crate::page::page_start;
 use crate::principal::actor;
-use crate::{AFTER_PARAMETER, Admin, LocalPeer};
+use crate::{Admin, LocalPeer};
 
 /// A domain or host name as a command shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,36 +229,6 @@ fn typed(what: &str, text: &str) -> Result<DomainName, Refused> {
     })
 }
 
-/// A request refused before anything is changed.
-pub(crate) struct Refused {
-    status: StatusCode,
-    detail: String,
-}
-
-impl Refused {
-    fn because(status: StatusCode, detail: String) -> Self {
-        Self { status, detail }
-    }
-}
-
-impl From<PathRejection> for Refused {
-    fn from(rejection: PathRejection) -> Self {
-        Self::because(rejection.status(), rejection.body_text())
-    }
-}
-
-impl From<JsonRejection> for Refused {
-    fn from(rejection: JsonRejection) -> Self {
-        Self::because(rejection.status(), rejection.body_text())
-    }
-}
-
-impl IntoResponse for Refused {
-    fn into_response(self) -> Response {
-        problem(self.status, Some(&self.detail))
-    }
-}
-
 /// The Hosted domain a path names.
 pub(crate) struct PathDomain(DomainName);
 
@@ -299,27 +269,14 @@ impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Body<T> 
     }
 }
 
-/// The name a page starts after, which `query` holds in the form of
-/// [`DomainPage::next`]: nothing in it needs an escape.
-fn page_start(query: Option<&str>) -> Result<Option<DomainName>, Refused> {
-    let Some(query) = query else {
-        return Ok(None);
-    };
-    match query.split_once('=') {
-        Some((AFTER_PARAMETER, name)) => typed("name to list after", name).map(Some),
-        _ => Err(Refused::because(
-            StatusCode::BAD_REQUEST,
-            format!("the one parameter is `{AFTER_PARAMETER}`, the name to list after"),
-        )),
-    }
-}
-
 pub(crate) async fn list(
     _: LocalPeer,
     State(admin): State<Arc<Admin>>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<DomainPage>, Refused> {
-    let start = page_start(query.as_deref())?;
+    let start = page_start(query.as_deref(), "the name to list after")?;
+    let start = start.map(|name| typed("name to list after", name));
+    let start = start.transpose()?;
     let start = start.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
     let snapshot = admin.directory.snapshot();
     let mut rest = snapshot

@@ -27,3 +27,9 @@
 6 directory 2 RemoveDomain does-not-grow
 6 directory 3 AddHostName grows
 6 directory 4 RemoveHostName does-not-grow
+7 acme 1 StoreAccount grows
+7 acme 2 StoreCertificate grows
+7 acme 3 RemoveCertificate does-not-grow
+7 acme 4 RemoveAccount does-not-grow
+7 acme 5 StoreAttempt grows
+7 acme 6 RemoveAttempt does-not-grow

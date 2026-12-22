@@ -3,9 +3,10 @@
 //! every live generation, newest first, and the owning family re-hashes a
 //! row found under an older generation with the newest on its next
 //! successful use. The daily key of the log pseudonyms comes from the same
-//! DEK, and so do the keys that check the audit log.
+//! DEK, and so do the keys that check the audit log. The signing keys of
+//! the server are sealed under it: a row names the generation the same way.
 
-use tabellarius_crypto::{KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel};
+use tabellarius_crypto::{BlobHeader, KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel, SigningKey};
 
 use crate::Store;
 use crate::database::lock;
@@ -40,7 +41,63 @@ impl KeyedHasher {
     }
 }
 
+/// A signing key as a row stores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedSigningKey {
+    /// The server DEK generation it is sealed under, which its row records
+    /// in the column its table declares
+    /// ([`KeyedHashColumns`](crate::KeyedHashColumns)), so the retirement of
+    /// the generation waits for the row.
+    pub generation: KeyGeneration,
+    /// The sealed form.
+    pub sealed: Vec<u8>,
+}
+
 impl Store {
+    /// Seals `key` under the newest server DEK generation for the row
+    /// `context` names. The op that stores it checks in its `prepare` that
+    /// the generation is still live
+    /// ([`Prepare::check_server_generation`](crate::Prepare::check_server_generation)).
+    pub fn seal_signing_key(
+        &self,
+        key: &SigningKey,
+        context: &[u8],
+    ) -> Result<SealedSigningKey, StoreError> {
+        let server_deks = lock(&self.state()?.server_deks).clone();
+        key.seal(&server_deks, context)
+            .and_then(|sealed| {
+                Ok(SealedSigningKey {
+                    generation: BlobHeader::parse(&sealed)?.key_generation(),
+                    sealed,
+                })
+            })
+            .map_err(StoreError::SigningKey)
+    }
+
+    /// Opens what [`Store::seal_signing_key`] sealed for the row `context`
+    /// names.
+    pub fn open_signing_key(
+        &self,
+        sealed: &[u8],
+        context: &[u8],
+    ) -> Result<SigningKey, StoreError> {
+        let server_deks = lock(&self.state()?.server_deks).clone();
+        SigningKey::open(&server_deks, context, sealed).map_err(StoreError::SigningKey)
+    }
+
+    /// The generation [`Store::seal_signing_key`] seals under: the owner of
+    /// a key sealed under an older one seals it again, which lets the older
+    /// one retire.
+    pub fn newest_server_dek_generation(&self) -> Result<KeyGeneration, StoreError> {
+        let state = self.state()?;
+        lock(&state.server_deks)
+            .newest_generation()
+            .ok_or_else(|| StoreError::ServerKeys {
+                path: state.data_directory.join(tree::SERVER_KEYS),
+                source: ServerKeysError::NoServerDek,
+            })
+    }
+
     /// The key of the pseudonyms the logs give peers and accounts on `day`
     /// (days since 1970-01-01, UTC), from the newest server DEK generation:
     /// a pseudonym links the log lines of one day and no two days (NFR-24).

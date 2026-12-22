@@ -160,7 +160,7 @@ impl RecordEntry {
                 old,
                 new,
                 weakens_security,
-            } => (old, Some(new), weakens_security),
+            } => (old.filter(|_| new.is_some()), new, weakens_security),
             Action::DomainCreate => (None, None, false),
             Action::DomainRemove { host_names } => {
                 let host_names = (!host_names.is_empty()).then(|| host_names.join(", "));
@@ -633,7 +633,7 @@ mod tests {
         let asked = crate::entry(
             Action::SettingChange {
                 old: None,
-                new: String::new(),
+                new: None,
                 weakens_security: false,
             },
             Target::Setting("a.key".to_owned()),

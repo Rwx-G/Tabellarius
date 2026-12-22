@@ -14,10 +14,14 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tabellarius_acme::{
+    AcmeFamily, AcmeOp, AttemptOutcome, RemoveAccount, RemoveAttempt, RemoveCertificate,
+    StoreAccount, StoreAttempt, StoreCertificate,
+};
 use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert};
 use tabellarius_audit::{Action, AuditFamily, Target};
 use tabellarius_config::Settings;
-use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys};
+use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_directory::Directory;
 use tabellarius_store::test_families::{TEST_KEK_HEX, create_test_account};
 use tabellarius_store::{
@@ -244,6 +248,64 @@ impl Run<'_> {
         (domain, host_name)
     }
 
+    /// An op of the variant `name` about one of a few accounts or groups, so
+    /// what some hold is replaced or removed.
+    fn acme(&mut self, name: &str) -> AcmeOp {
+        let domain = (self.generator.below(2) == 0).then(|| "example.org".to_owned());
+        let part = u32::try_from(self.generator.below(2)).expect("small");
+        let directory = format!("https://ca{}.example.com/", self.generator.below(2));
+        let removed = i64::from(part);
+        match name {
+            "RemoveCertificate" => {
+                let part = removed;
+                return AcmeOp::RemoveCertificate(RemoveCertificate { domain, part });
+            }
+            "RemoveAttempt" => {
+                let part = removed;
+                return AcmeOp::RemoveAttempt(RemoveAttempt { domain, part });
+            }
+            "RemoveAccount" => return AcmeOp::RemoveAccount(RemoveAccount { directory }),
+            "StoreAttempt" => {
+                let outcome = match self.generator.below(4) {
+                    0 => AttemptOutcome::Begun,
+                    1 => AttemptOutcome::Obtained,
+                    2 => AttemptOutcome::ObtainedInPart,
+                    _ => AttemptOutcome::Failed("refused".to_owned()),
+                };
+                return AcmeOp::StoreAttempt(StoreAttempt {
+                    domain,
+                    part,
+                    directory,
+                    at_unix_ms: AT,
+                    outcome,
+                });
+            }
+            _ => {}
+        }
+        let key_type = SigningKeyType::EcdsaP256;
+        let key = SigningKey::generate(key_type).expect("generated");
+        let sealed = self.store.seal_signing_key(&key, b"a row").expect("sealed");
+        match name {
+            "StoreAccount" => AcmeOp::StoreAccount(StoreAccount {
+                directory,
+                key_generation: sealed.generation.get(),
+                sealed_key: sealed.sealed,
+            }),
+            "StoreCertificate" => AcmeOp::StoreCertificate(StoreCertificate {
+                domain,
+                part,
+                names: vec![format!("host{}.example.org", self.generator.below(9))],
+                key_type: key_type.name().to_owned(),
+                key_generation: sealed.generation.get(),
+                sealed_key: sealed.sealed,
+                chain: format!("chain {}", self.generator.below(9)),
+                directory,
+                issued_at_unix_ms: AT,
+            }),
+            _ => panic!("no generator for {name} of acme: add one here with the variant"),
+        }
+    }
+
     /// Commits a random op of the variant `name` of `family`.
     async fn submit(&mut self, family: &str, name: &str) {
         match (family, name) {
@@ -294,7 +356,8 @@ impl Run<'_> {
                         let action = Action::SettingChange {
                             old: (run.generator.below(3) > 0)
                                 .then(|| format!("old {}", run.generator.below(9))),
-                            new: format!("new {}", run.generator.below(9)),
+                            new: (run.generator.below(4) > 0)
+                                .then(|| format!("new {}", run.generator.below(9))),
                             weakens_security: run.generator.below(2) == 0,
                         };
                         let target = if run.generator.below(2) == 0 {
@@ -348,6 +411,13 @@ impl Run<'_> {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);
                     batch.push::<AlertFamily>(op);
+                })
+                .await;
+            }
+            ("acme", name) => {
+                self.commit(GLOBAL, |run, batch| {
+                    let op = run.acme(name);
+                    batch.push::<AcmeFamily>(op);
                 })
                 .await;
             }

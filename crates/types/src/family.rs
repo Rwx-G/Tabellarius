@@ -62,6 +62,12 @@ impl FamilyId {
         name: "directory",
     };
 
+    /// The certificates and the ACME accounts of `acme` in `global.db`.
+    pub const ACME: FamilyId = FamilyId {
+        code: 7,
+        name: "acme",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -70,6 +76,7 @@ impl FamilyId {
         FamilyId::SETTINGS,
         FamilyId::ALERT,
         FamilyId::DIRECTORY,
+        FamilyId::ACME,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

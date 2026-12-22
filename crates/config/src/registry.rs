@@ -12,7 +12,8 @@ use crate::value::{Kind, Refusal, SettingType, Value, accept};
 /// it with [`SettingsBuilder::register`].
 ///
 /// The values set go to the audit log in clear, where they outlive the
-/// setting: one that is a secret or about a person is not registered.
+/// setting, unless it is [`Setting::personal`]. One that is a secret is not
+/// registered.
 #[derive(Clone, Copy, Debug)]
 pub struct Setting<T: SettingType> {
     /// Its name: at least two snake_case words joined by dots, the first
@@ -31,6 +32,9 @@ pub struct Setting<T: SettingType> {
     pub weakens_security: bool,
     /// Whether signed-out pages may show its value.
     pub public: bool,
+    /// Whether its value is about a person: neither the audit log nor a
+    /// message then holds one.
+    pub personal: bool,
 }
 
 /// The value of a setting, live: each reading gives the value in use at
@@ -77,6 +81,12 @@ pub enum SettingsRegistryError {
         /// The key.
         key: &'static str,
     },
+    /// About a person, and shown to anyone.
+    #[error("{key} is about a person and cannot be public")]
+    PersonalAndPublic {
+        /// The key.
+        key: &'static str,
+    },
     /// The bounds allow nothing, or more than a value can be.
     #[error("{key} has bounds no value can have")]
     Bounds {
@@ -101,6 +111,7 @@ pub(crate) trait Slot: Send + Sync {
     fn needs_restart(&self) -> bool;
     fn weakens_security(&self) -> bool;
     fn public(&self) -> bool;
+    fn personal(&self) -> bool;
     fn default(&self) -> Value;
     fn bounds(&self) -> String;
     fn has_sound_bounds(&self) -> bool;
@@ -140,6 +151,10 @@ impl<T: SettingType> Slot for Registered<T> {
 
     fn public(&self) -> bool {
         self.setting.public
+    }
+
+    fn personal(&self) -> bool {
+        self.setting.personal
     }
 
     fn default(&self) -> Value {
@@ -187,6 +202,7 @@ impl<T: SettingType> Slot for Registered<T> {
 ///     needs_restart: false,
 ///     weakens_security: false,
 ///     public: false,
+///     personal: false,
 /// });
 /// settings.build().expect("a valid registration");
 /// assert_eq!(retries.get(), 3);
@@ -218,6 +234,9 @@ impl SettingsBuilder {
             }
             if slot.reason().trim().is_empty() {
                 return Err(SettingsRegistryError::NoReason { key });
+            }
+            if slot.personal() && slot.public() {
+                return Err(SettingsRegistryError::PersonalAndPublic { key });
             }
             if !slot.has_sound_bounds() {
                 return Err(SettingsRegistryError::Bounds { key });
@@ -258,7 +277,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::value::{MaxBytes, Range};
+    use crate::value::{Range, TextBounds};
 
     const VALID: Setting<i64> = Setting {
         key: "test.number",
@@ -268,6 +287,7 @@ mod tests {
         needs_restart: false,
         weakens_security: false,
         public: false,
+        personal: false,
     };
 
     fn refused<T: SettingType>(setting: Setting<T>) -> SettingsRegistryError {
@@ -309,6 +329,14 @@ mod tests {
         );
         assert_eq!(
             refused(Setting {
+                public: true,
+                personal: true,
+                ..VALID
+            }),
+            SettingsRegistryError::PersonalAndPublic { key }
+        );
+        assert_eq!(
+            refused(Setting {
                 bounds: Range { min: 9, max: 0 },
                 ..VALID
             }),
@@ -339,10 +367,11 @@ mod tests {
             key: "test.text",
             reason: VALID.reason,
             default,
-            bounds: MaxBytes(most),
+            bounds: TextBounds::max_bytes(most),
             needs_restart: false,
             weakens_security: false,
             public: false,
+            personal: false,
         };
         assert!(matches!(
             refused(text("two\nlines", 100)),
@@ -363,6 +392,7 @@ mod tests {
             needs_restart: false,
             weakens_security: false,
             public: false,
+            personal: false,
         };
         assert!(matches!(
             refused(duration(Duration::from_micros(1500), Duration::ZERO)),

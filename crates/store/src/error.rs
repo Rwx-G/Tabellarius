@@ -919,6 +919,12 @@ pub enum StoreError {
         source: BlobError,
     },
 
+    /// Sealing a signing key under the server DEK, or opening one, failed:
+    /// what is stored is damaged, belongs to another row, or names a
+    /// generation that is not live.
+    #[error("a signing key: {0}")]
+    SigningKey(#[source] BlobError),
+
     /// An op naming a blob its `prepare` refused: the blob does not
     /// exist, this database may not name that kind of blob, or its
     /// `apply` wrote into a blob reference column a value that is not the

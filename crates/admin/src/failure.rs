@@ -1,5 +1,6 @@
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use tabellarius_audit::AuditError;
 use tabellarius_http::problem;
 use tabellarius_store::StoreError;
@@ -25,6 +26,36 @@ pub(crate) fn store_failure(error: &StoreError, what: &str) -> Response {
         StatusCode::INTERNAL_SERVER_ERROR,
         Some(&format!("{what}; {why}")),
     )
+}
+
+/// A request refused before anything is done.
+pub(crate) struct Refused {
+    status: StatusCode,
+    detail: String,
+}
+
+impl Refused {
+    pub(crate) fn because(status: StatusCode, detail: String) -> Self {
+        Self { status, detail }
+    }
+}
+
+impl From<PathRejection> for Refused {
+    fn from(rejection: PathRejection) -> Self {
+        Self::because(rejection.status(), rejection.body_text())
+    }
+}
+
+impl From<JsonRejection> for Refused {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::because(rejection.status(), rejection.body_text())
+    }
+}
+
+impl IntoResponse for Refused {
+    fn into_response(self) -> Response {
+        problem(self.status, Some(&self.detail))
+    }
 }
 
 #[cfg(test)]

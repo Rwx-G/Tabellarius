@@ -1,0 +1,36 @@
+[package]
+name = "tabellarius-acme"
+description = "Certificates of Tabellarius: one per group of the host set, from an ACME certification authority"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+instant-acme.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tabellarius-crypto.workspace = true
+tabellarius-dns.workspace = true
+tabellarius-store.workspace = true
+tabellarius-tls.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The certification authority of the tests.
+hyper = { workspace = true, features = ["server"] }
+# The test KEK and the pause seams.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+# What reads the answer to a TLS-ALPN-01 challenge.
+tabellarius-tls = { workspace = true, features = ["test-verifier"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
+tracing-subscriber.workspace = true

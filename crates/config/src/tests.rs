@@ -16,8 +16,8 @@ use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::limits::SETTING_TEXT_MAX_BYTES;
 
 use crate::{
-    Handle, Ignored, Kind, MaxBytes, Outcome, Range, Refusal, SetError, Setting, SettingState,
-    Settings, SettingsBuilder, SettingsFamily, SettingsRegistry, Source, Value,
+    Handle, Ignored, Kind, Outcome, Range, Refusal, SetError, Setting, SettingState, Settings,
+    SettingsBuilder, SettingsFamily, SettingsRegistry, Source, TextBounds, Value,
 };
 
 const AT: i64 = 1_796_515_200_000;
@@ -34,6 +34,7 @@ const WAIT: Setting<Duration> = Setting {
     needs_restart: false,
     weakens_security: false,
     public: false,
+    personal: false,
 };
 
 const SIZE: Setting<i64> = Setting {
@@ -44,6 +45,7 @@ const SIZE: Setting<i64> = Setting {
     needs_restart: true,
     weakens_security: false,
     public: false,
+    personal: false,
 };
 
 const LAX: Setting<bool> = Setting {
@@ -54,16 +56,32 @@ const LAX: Setting<bool> = Setting {
     needs_restart: false,
     weakens_security: true,
     public: false,
+    personal: false,
 };
 
 const NAME: Setting<String> = Setting {
     key: "test.name",
     reason: "the tests need a text",
     default: "Example",
-    bounds: MaxBytes(12),
+    bounds: TextBounds::max_bytes(12),
     needs_restart: false,
     weakens_security: false,
     public: true,
+    personal: false,
+};
+
+const CONTACT: Setting<String> = Setting {
+    key: "test.contact",
+    reason: "the tests need one about a person",
+    default: "",
+    bounds: TextBounds::rule(
+        |text| text.is_empty() || text.contains('@'),
+        || "nothing, or an address".to_owned(),
+    ),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: true,
 };
 
 /// The handles of the settings above.
@@ -72,6 +90,7 @@ struct Handles {
     size: Handle<i64>,
     lax: Handle<bool>,
     name: Handle<String>,
+    contact: Handle<String>,
 }
 
 fn registry() -> (SettingsRegistry, Handles) {
@@ -81,6 +100,7 @@ fn registry() -> (SettingsRegistry, Handles) {
         size: builder.register(SIZE),
         lax: builder.register(LAX),
         name: builder.register(NAME),
+        contact: builder.register(CONTACT),
     };
     (builder.build().expect("valid"), handles)
 }
@@ -210,9 +230,12 @@ async fn a_change_is_stored_audited_and_in_use_at_once() {
     assert_eq!(state(&settings, WAIT.key).source, Source::Default);
     let before = log_length(&store).await;
 
+    let mut changes = settings.changes();
     let outcome = set(&settings, &store, WAIT.key, "3000ms")
         .await
         .expect("set");
+    assert!(changes.has_changed().expect("open"), "told of the change");
+    changes.mark_unchanged();
     let three = Value::Duration(Duration::from_secs(3));
     assert_eq!(
         outcome,
@@ -314,6 +337,7 @@ async fn the_stored_value_again_changes_nothing() {
     assert!(matches!(outcome, Outcome::Changed { .. }));
     assert_eq!(state(&settings, WAIT.key).source, Source::Stored);
     let before = log_length(&store).await;
+    let changes = settings.changes();
     let outcome = set(&settings, &store, WAIT.key, "1500ms")
         .await
         .expect("set");
@@ -324,6 +348,7 @@ async fn the_stored_value_again_changes_nothing() {
             at_next_start: false,
         }
     );
+    assert!(!changes.has_changed().expect("open"));
     assert_eq!(log_length(&store).await, before);
     stop(store, settings).await;
 }
@@ -343,7 +368,7 @@ async fn a_value_equal_to_a_bound_is_set() {
         let shown = state(&settings, SIZE.key);
         assert_eq!(shown.at_next_start, Some(Value::Integer(bound)));
     }
-    let longest = "x".repeat(NAME.bounds.0);
+    let longest = "x".repeat(NAME.bounds.max_bytes);
     set(&settings, &store, NAME.key, &longest)
         .await
         .expect("the longest");
@@ -401,6 +426,58 @@ async fn a_change_that_may_weaken_security_is_marked() {
     assert!(state(&settings, LAX.key).weakens_security);
     assert!(!state(&settings, NAME.key).weakens_security);
     assert!(state(&settings, NAME.key).public);
+    stop(store, settings).await;
+}
+
+/// The Operator reads the value back; the audit log and the messages about
+/// it, which the log of the service may hold, never do.
+#[tokio::test]
+async fn a_value_about_a_person_is_in_no_entry_and_no_message() {
+    let site = Site::new("personal");
+    let (store, settings, handles) = site.start().await;
+    for text in ["one@example.org", "two@example.org"] {
+        set(&settings, &store, CONTACT.key, text)
+            .await
+            .expect("set");
+        assert_eq!(handles.contact.get(), text);
+        assert_eq!(
+            state(&settings, CONTACT.key).value,
+            Value::Text(text.to_owned())
+        );
+    }
+    assert!(state(&settings, CONTACT.key).personal);
+    let entries: Vec<(Option<String>, Option<String>)> = store
+        .read(GLOBAL, |connection| {
+            connection
+                .prepare("SELECT old_value, new_value FROM audit_entries WHERE target = ?1")?
+                .query_map([CONTACT.key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .await
+        .expect("read");
+    assert_eq!(entries, [(None, None), (None, None)]);
+
+    for text in ["person.example.org", "a person\nand another"] {
+        let refused = set(&settings, &store, CONTACT.key, text)
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert!(refused.contains(CONTACT.key), "{refused}");
+        assert!(!refused.contains("person"), "{refused}");
+    }
+    store
+        .tamper(
+            GLOBAL,
+            "UPDATE settings SET value = 'a person' WHERE key = 'test.contact'",
+        )
+        .await
+        .expect("written");
+    let (registry, _handles) = registry();
+    let (again, ignored) = Settings::load(registry, &store).await.expect("loaded");
+    assert_eq!(ignored.len(), 1);
+    let told = format!("{} {:?}", ignored[0], ignored[0]);
+    assert!(!told.contains("person"), "{told}");
+    again.finish().await;
     stop(store, settings).await;
 }
 
@@ -477,7 +554,7 @@ async fn a_stored_value_this_build_refuses_leaves_the_default_in_use() {
     assert_eq!(wait.get(), WAIT.default);
     assert_eq!(size.get(), WAIT.default);
     let out_of_bounds = Refusal::OutOfBounds {
-        text: "20s".to_owned(),
+        text: Some("20s".to_owned()),
         bounds: "from 1s to 10s".to_owned(),
     };
     let other_kind = Refusal::StoredKind {

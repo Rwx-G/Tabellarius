@@ -16,29 +16,34 @@ use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arbitrary::{Arbitrary, Unstructured};
+use rcgen::{CertificateParams, PublicKeyData, SignatureAlgorithm};
 use smtp_proto_tab::Error;
 use smtp_proto_tab::response::parser::ResponseReceiver;
 use tabellarius::bootstrap::{Bootstrap, BootstrapProblem};
+use tabellarius_acme::{AcmeFamily, retry_after};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{Kind, SettingsFamily, Value};
 use tabellarius_crypto::{
-    BlobId, CHUNK_LEN, KeyGeneration, Keyring, open_blob, open_item, open_queue_blob, seal_blob,
-    seal_item, seal_queue_blob,
+    BlobId, CHUNK_LEN, KeyGeneration, KeyKind, Keyring, SigningKey, SigningKeyType, open_blob,
+    open_item, open_queue_blob, seal_blob, seal_item, seal_queue_blob,
 };
 use tabellarius_directory::DirectoryFamily;
 use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
-    BLOB_PLAINTEXT, CREDENTIAL, ITEM_CONTEXT, Keys, MAX_EXTRA_CHUNKS, PageInput, PayloadFamily,
-    PayloadInput, QUEUE_BLOB_ID, SMTP_LIMITS, SealInput, SealedKind, SettingInput, StreamInput,
-    WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime, scratch_dir,
-    seeds_dir, write_file,
+    BLOB_PLAINTEXT, CERTIFICATE_NAME, CREDENTIAL, ITEM_CONTEXT, Keys, MAX_EXTRA_CHUNKS, PageInput,
+    PayloadFamily, PayloadInput, QUEUE_BLOB_ID, RECEIVED_AT_UNIX_MS, SERVER_DEK_CONTEXT,
+    SIGNING_KEY, SIGNING_KEY_CONTEXT, SMTP_LIMITS, SealInput, SealedKind, SettingInput,
+    StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime,
+    scratch_dir, seeds_dir, wrapped, write_file,
 };
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{IntentId, KeyringFamily, OpFamily, Registry, SequenceFamily, Store};
+use tabellarius_tls::Certificate;
 use tabellarius_types::SystemClock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
@@ -132,6 +137,106 @@ fn write_fixture_keys() {
             .create_key(kind, generation, context)
             .expect("a key is created");
         write_file(&fixtures_dir().join(name), &wrapped.to_bytes());
+    }
+}
+
+/// Before anything reads [`Keys`], which opens it.
+fn write_signing_key() {
+    let mut server = Keyring::new(KeyKind::ServerDek).expect("a server keyring");
+    let dek = master_keys()
+        .unwrap_dek(&wrapped("server-dek.key"), SERVER_DEK_CONTEXT)
+        .expect("the server DEK unwraps");
+    server
+        .insert(dek)
+        .expect("the server DEK joins its keyring");
+    let sealed = SigningKey::generate(SigningKeyType::EcdsaP256)
+        .expect("a key is generated")
+        .seal(&server, SIGNING_KEY_CONTEXT)
+        .expect("the signing key seals");
+    write_file(&fixtures_dir().join(SIGNING_KEY), &sealed);
+}
+
+/// The signing key of the fixtures as rcgen takes it.
+struct Signer(Arc<SigningKey>);
+
+impl PublicKeyData for Signer {
+    fn der_bytes(&self) -> &[u8] {
+        self.0.public_key()
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl rcgen::SigningKey for Signer {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        self.0
+            .sign(message)
+            .map_err(|_| rcgen::Error::RemoteKeyError)
+    }
+}
+
+/// `der` as the text an authority sends.
+fn certificate_pem(der: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = "-----BEGIN CERTIFICATE-----\n".to_owned();
+    for line in der.chunks(48) {
+        for part in line.chunks(3) {
+            let bits = part
+                .iter()
+                .chain([0; 2].iter())
+                .take(3)
+                .fold(0, |bits, byte| bits << 8 | usize::from(*byte));
+            for digit in 0..4 {
+                text.push(if digit <= part.len() {
+                    char::from(DIGITS[bits >> (18 - 6 * digit) & 63])
+                } else {
+                    '='
+                });
+            }
+        }
+        text.push('\n');
+    }
+    text + "-----END CERTIFICATE-----\n"
+}
+
+fn write_ca_reply_seeds() {
+    let certificate = CertificateParams::new([CERTIFICATE_NAME.to_owned()])
+        .expect("a name")
+        .self_signed(&Signer(Arc::clone(&Keys::get().signing)))
+        .expect("a certificate is signed");
+    let pem = certificate_pem(certificate.der());
+    write_seeds(
+        "ca_reply",
+        &named([
+            ("chain.pem", pem.repeat(2).into_bytes()),
+            ("retry-after-seconds", b"3600".to_vec()),
+            (
+                "retry-after-date",
+                b"Sun, 06 Dec 2026 01:00:00 GMT".to_vec(),
+            ),
+        ]),
+    );
+}
+
+/// The chain is one the server would use, and both forms of the header ask
+/// for the same hour.
+fn check_ca_reply_seeds() {
+    let name = DomainName::parse(CERTIFICATE_NAME).expect("a name");
+    for (seed, reply) in seeds("ca_reply") {
+        if seed == "chain.pem" {
+            Certificate::from_chain(
+                &reply,
+                Arc::clone(&Keys::get().signing),
+                std::slice::from_ref(&name),
+            )
+            .unwrap_or_else(|error| panic!("the chain is refused: {error}"));
+        } else {
+            let value = String::from_utf8(reply).expect("a header is text");
+            let asked = retry_after(&value, RECEIVED_AT_UNIX_MS);
+            assert_eq!(asked, Some(Duration::from_secs(3600)), "{seed}");
+        }
     }
 }
 
@@ -422,6 +527,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<SettingsFamily>(PayloadFamily::Settings, &mut wanted);
     payload_seeds_of::<AlertFamily>(PayloadFamily::Alert, &mut wanted);
     payload_seeds_of::<DirectoryFamily>(PayloadFamily::Directory, &mut wanted);
+    payload_seeds_of::<AcmeFamily>(PayloadFamily::Acme, &mut wanted);
     wanted
 }
 
@@ -746,9 +852,11 @@ fn check_targets_sources_and_seeds_agree() {
 fn seeds_and_fixtures_mean_what_the_targets_expect() {
     if writing(WRITE_ALL) {
         write_fixture_keys();
+        write_signing_key();
         write_blob_seeds();
         write_vfs_seeds();
         write_server_keys_seeds();
+        write_ca_reply_seeds();
     }
     derived_seeds("op_envelope", &envelope_seeds());
     derived_seeds("op_payload", &payload_seeds());
@@ -768,5 +876,6 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     check_vfs_seeds();
     check_server_keys_seeds();
     check_bootstrap_seeds();
+    check_ca_reply_seeds();
     check_targets_sources_and_seeds_agree();
 }

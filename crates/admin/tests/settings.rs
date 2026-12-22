@@ -15,7 +15,7 @@ use tabellarius_admin::{
     AUDIT_VERIFY_PATH, AuditVerification, SETTINGS_PATH, SettingChanged, SettingSource,
     SettingView, for_local_peer, router,
 };
-use tabellarius_config::{Handle, MaxBytes, Range, Setting, SettingsBuilder};
+use tabellarius_config::{Handle, Range, Setting, SettingsBuilder, TextBounds};
 use tabellarius_store::{DatabaseName, Store};
 use tabellarius_types::ManualClock;
 use tabellarius_types::limits::ACTOR_TEXT_MAX_BYTES;
@@ -31,6 +31,7 @@ const SIZE: Setting<i64> = Setting {
     needs_restart: false,
     weakens_security: true,
     public: false,
+    personal: true,
 };
 
 /// Its flags are the opposite of those of [`SIZE`].
@@ -38,10 +39,11 @@ const NAME: Setting<String> = Setting {
     key: "test.name",
     reason: "the tests need another",
     default: "Example",
-    bounds: MaxBytes(12),
+    bounds: TextBounds::max_bytes(12),
     needs_restart: true,
     weakens_security: false,
     public: true,
+    personal: false,
 };
 
 /// The API over the store of `scratch`, whose settings are [`NAME`] and
@@ -95,6 +97,7 @@ async fn a_setting_is_listed_changed_and_audited() {
         needs_restart: true,
         weakens_security: false,
         public: true,
+        personal: false,
     };
     let view = SettingView {
         key: SIZE.key.to_owned(),
@@ -106,6 +109,7 @@ async fn a_setting_is_listed_changed_and_audited() {
         needs_restart: false,
         weakens_security: true,
         public: false,
+        personal: true,
         ..name.clone()
     };
     let listed: Vec<SettingView> = ok(peer.clone(), get(SETTINGS_PATH)).await;

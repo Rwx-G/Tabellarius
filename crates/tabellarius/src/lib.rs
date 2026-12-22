@@ -16,7 +16,8 @@
 //! `tabellarius admin domain verify` one for a domain whose checks did not
 //! all pass (`exit_status::DOMAIN_NOT_VERIFIED`); every other failure exits
 //! with `exit_status::FAILURE`, as does a build that carries a test-only
-//! feature of the store (fault injection, pause seams), which never runs.
+//! feature (the fault injection and the pause seams of the store, the client
+//! of `tls` that accepts any certificate), which never runs.
 
 #![forbid(unsafe_code)]
 
@@ -53,8 +54,8 @@ use tabellarius_admin::AuditVerification;
 
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
-    AdminCommand, AdminOptions, AlertsCommand, AuditCommand, Command, CommandLine, ConfigCommand,
-    DnsCommand, DomainCommand, HostNameCommand,
+    AdminCommand, AdminOptions, AlertsCommand, AuditCommand, CertificatesCommand, Command,
+    CommandLine, ConfigCommand, DnsCommand, DomainCommand, HostNameCommand,
 };
 use crate::registry::{InvalidRegistry, Registries};
 
@@ -64,7 +65,7 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Refuses a build that carries a test-only feature, `enabled`.
 fn refuse_test_only_build(enabled: bool) -> Result<(), &'static str> {
     if enabled {
-        Err("this build carries a test-only feature of the store and must not run")
+        Err("this build carries a test-only feature and must not run")
     } else {
         Ok(())
     }
@@ -72,7 +73,9 @@ fn refuse_test_only_build(enabled: bool) -> Result<(), &'static str> {
 
 /// Runs the program with the arguments of the process.
 pub fn main() -> ExitCode {
-    if let Err(reason) = refuse_test_only_build(tabellarius_store::TEST_ONLY_FEATURES_ENABLED) {
+    let enabled = tabellarius_store::TEST_ONLY_FEATURES_ENABLED
+        || tabellarius_tls::TEST_ONLY_FEATURES_ENABLED;
+    if let Err(reason) = refuse_test_only_build(enabled) {
         complain(reason);
         return ExitCode::from(exit_status::FAILURE);
     }
@@ -169,6 +172,9 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
             command: DnsCommand::Status,
         } => print(admin_client::DnsReport(&server.dns_status()?)),
         AdminCommand::Domain { command } => administer_domains(&server, command),
+        AdminCommand::Certificates {
+            command: CertificatesCommand::List,
+        } => print(admin_client::CertificateReport(&server.certificates()?)),
     }
 }
 

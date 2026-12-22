@@ -11,15 +11,16 @@ mod harness;
 
 use std::ffi::OsString;
 use std::future::poll_fn;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -31,12 +32,13 @@ use axum::middleware::{Next, from_fn};
 use axum::response::Response;
 use axum::routing::{get, post};
 use rustix::process::Signal;
+use tabellarius_acme::{AcmeFamily, AcmeOp, StoreCertificate};
 use tabellarius_admin::{
     ALERTS_PATH, API_PREFIX, DOMAINS_PATH, SETTINGS_PATH, STATUS_PATH, Status, VERIFICATION_SEGMENT,
 };
 use tabellarius_alert::Alerts;
-use tabellarius_config::{Range, Setting, Settings, SettingsBuilder};
-use tabellarius_crypto::CREDENTIAL_NAME;
+use tabellarius_config::{Range, Setting, Settings};
+use tabellarius_crypto::{CREDENTIAL_NAME, SigningKey, SigningKeyType};
 use tabellarius_directory::Directory;
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
@@ -46,6 +48,7 @@ use tabellarius_store::{
     ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, IntentId, IntentRegistry, KeyringFamily,
     LifecycleRegistry, OpenPause, PausePoint, Registry, Store,
 };
+use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::host::DomainName;
@@ -53,6 +56,7 @@ use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT,
     DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
+    WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -85,6 +89,25 @@ const EXTRA_SETTING: &str = "extra-setting";
 
 const LISTENER: &str = "[[listeners]]\nprotocol = \"smtp\"\naddress = \"127.0.0.1:2525\"\n";
 
+/// The name of the server in the bootstrap files of the tests.
+const MAIL_HOST: &str = "mail.example.com";
+
+/// The table of a listener for `protocol`.
+fn listener(protocol: &str, address: SocketAddr) -> String {
+    format!("[[listeners]]\nprotocol = \"{protocol}\"\naddress = \"{address}\"\n")
+}
+
+/// An address of this host nothing listens on, nor will: each call has an IP
+/// address of its own, so no other test can take the port before the server
+/// does.
+fn free_address() -> SocketAddr {
+    static CALLS: AtomicU8 = AtomicU8::new(1);
+    let own = Ipv4Addr::new(127, 100, 0, CALLS.fetch_add(1, Ordering::Relaxed));
+    std::net::TcpListener::bind((own, 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+}
+
 /// The account the tests create.
 fn account() -> AccountId {
     AccountId::from_allocated(NonZeroU64::new(7).expect("not zero"))
@@ -113,19 +136,16 @@ const LAX: Setting<i64> = Setting {
     needs_restart: true,
     weakens_security: true,
     public: false,
+    personal: false,
 };
 
 /// The registries of this build with [`LAX`].
 fn extra_setting() -> Result<Registries, InvalidRegistry> {
-    let mut settings = SettingsBuilder::default();
-    let server = ServerSettings::register(&mut settings);
-    settings.register(LAX);
     let registries = Registries::assemble()?;
     Ok(Registries {
-        settings: Sections {
-            registry: settings.build()?,
-            server,
-        },
+        settings: Sections::with(|settings| {
+            settings.register(LAX);
+        })?,
         ..registries
     })
 }
@@ -176,19 +196,14 @@ fn invalid_registries(kind: &str) -> Result<Registries, InvalidRegistry> {
                 .build(),
             settings::assemble(),
         ),
-        "settings" => {
-            let mut settings = SettingsBuilder::default();
-            let server = ServerSettings::register(&mut settings);
-            ServerSettings::register(&mut settings);
-            Registries::checked(
-                ops().build(),
-                lifecycle,
-                IntentRegistry::builder().build(),
-                settings
-                    .build()
-                    .map(|registry| Sections { registry, server }),
-            )
-        }
+        "settings" => Registries::checked(
+            ops().build(),
+            lifecycle,
+            IntentRegistry::builder().build(),
+            Sections::with(|settings| {
+                ServerSettings::register(settings);
+            }),
+        ),
         other => panic!("no such registry: {other}"),
     }
 }
@@ -656,6 +671,613 @@ fn a_listener_of_an_unserved_protocol_is_refused_alone() {
     assert!(server.log().contains("protocol=smtp"), "{}", server.log());
     status_of(server.request("GET", &status_path()));
     server.stop();
+}
+
+/// A connection to `address`.
+fn dial(address: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect_timeout(&address, harness::PATIENCE).expect("connected");
+    stream
+        .set_read_timeout(Some(harness::PATIENCE))
+        .expect("read timeout");
+    stream
+}
+
+/// What the server answers to a request of `path` for `host`.
+fn asked(address: SocketAddr, path: &str, host: &str) -> String {
+    let mut stream = dial(address);
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("sent");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("answered");
+    answer
+}
+
+#[test]
+fn the_web_listeners_are_open_when_the_server_is_ready() {
+    let site = Site::new();
+    let (https, http) = (free_address(), free_address());
+    site.configure(&(listener("https", https) + &listener("http", http)));
+    let mut server = site.serve();
+    server.wait_ready();
+
+    let redirected = asked(http, "/a/page", MAIL_HOST);
+    assert!(redirected.starts_with("HTTP/1.1 308 "), "{redirected}");
+    let location = format!("location: https://{MAIL_HOST}/a/page\r\n");
+    assert!(redirected.contains(&location), "{redirected}");
+    let foreign = asked(http, "/a/page", "other.example.net");
+    assert!(foreign.starts_with("HTTP/1.1 421 "), "{foreign}");
+    let token = asked(http, "/.well-known/acme-challenge/token", MAIL_HOST);
+    assert!(token.starts_with("HTTP/1.1 404 "), "{token}");
+    // Nothing is served there without TLS: an alert, or the end.
+    let mut stream = dial(https);
+    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").expect("sent");
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(!answer.starts_with(b"HTTP"), "{answer:?}");
+
+    let listed = site.administer(&["certificates", "list"]);
+    for shown in [MAIL_HOST, "waiting: ", "acme.contact", "last attempt  none"] {
+        assert!(listed.contains(shown), "{shown}: {listed}");
+    }
+    let settings = site.administer(&["config", "list"]);
+    assert!(
+        settings.contains("accepts the terms of service"),
+        "{settings}"
+    );
+    let log = server.stop();
+    for (address, port) in [(https, 443), (http, 80)] {
+        let warned = |line: &&str| {
+            line.contains(&format!("on port {port} of its public addresses"))
+                && line.contains(&address.to_string())
+        };
+        assert_eq!(log.lines().filter(warned).count(), 1, "{port}: {log}");
+    }
+}
+
+/// A key of `crypto` as rcgen takes it.
+struct Held(SigningKey);
+
+impl rcgen::PublicKeyData for Held {
+    fn der_bytes(&self) -> &[u8] {
+        self.0.public_key()
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl rcgen::SigningKey for Held {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        let signature = self.0.sign(message);
+        signature.map_err(|_| rcgen::Error::RemoteKeyError)
+    }
+}
+
+/// `der` as a PEM certificate.
+fn pem(der: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = "-----BEGIN CERTIFICATE-----\n".to_owned();
+    for line in der.chunks(48) {
+        for part in line.chunks(3) {
+            let bits = part
+                .iter()
+                .chain(&[0, 0])
+                .take(3)
+                .fold(0, |bits, byte| bits << 8 | usize::from(*byte));
+            for digit in 0..4 {
+                text.push(if digit <= part.len() {
+                    char::from(DIGITS[bits >> (18 - 6 * digit) & 63])
+                } else {
+                    '='
+                });
+            }
+        }
+        text.push('\n');
+    }
+    text + "-----END CERTIFICATE-----\n"
+}
+
+/// A certification authority of the tests.
+struct Authority {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    anchors: PathBuf,
+}
+
+impl Authority {
+    /// One whose own certificate is in a file of `site`.
+    fn of(site: &Site) -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).expect("no names");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().expect("generated");
+        let certificate = params.self_signed(&key).expect("signed");
+        let anchors = site.runtime().join("anchors.pem");
+        std::fs::write(&anchors, pem(certificate.der())).expect("written");
+        Self {
+            issuer: rcgen::Issuer::new(params, key),
+            anchors,
+        }
+    }
+
+    /// Stores in `store` a certificate for `names`, those of the server or
+    /// of the Hosted domain `domain`, as issuance does.
+    async fn store_one(&self, store: &Store, domain: Option<&str>, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let key = Held(SigningKey::generate(SigningKeyType::EcdsaP256).expect("generated"));
+        let certificate = rcgen::CertificateParams::new(names.clone())
+            .expect("names")
+            .signed_by(&key, &self.issuer)
+            .expect("signed");
+        let context = format!("acme_certificates\0{}\0{}", domain.unwrap_or_default(), 0);
+        let sealed = store
+            .seal_signing_key(&key.0, context.as_bytes())
+            .expect("sealed");
+        let actor = Actor::new(Principal::System);
+        let mut batch = Batch::new(actor, Origin::System, SystemClock.now_unix_ms());
+        batch.push::<AcmeFamily>(AcmeOp::StoreCertificate(StoreCertificate {
+            domain: domain.map(str::to_owned),
+            part: 0,
+            names,
+            key_type: SigningKeyType::EcdsaP256.name().to_owned(),
+            key_generation: sealed.generation.get(),
+            sealed_key: sealed.sealed,
+            chain: pem(certificate.der()),
+            directory: "https://ca.example.com/directory".to_owned(),
+            issued_at_unix_ms: SystemClock.now_unix_ms(),
+        }));
+        store
+            .submit(DatabaseName::Global, batch)
+            .await
+            .expect("committed");
+    }
+
+    /// What the server at `address` answers to a request of `/` for `host`
+    /// under a certificate of this authority; nothing when it has none.
+    fn asked(&self, address: SocketAddr, host: &str) -> Option<String> {
+        let stream = dial(address);
+        stream.set_nonblocking(true).expect("set");
+        current_thread().block_on(async {
+            let anchors = TrustAnchors::read(&self.anchors).await.expect("anchors");
+            let stream = tokio::net::TcpStream::from_std(stream).expect("a stream");
+            let mut stream = ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock))
+                .connect(&anchors, host, stream)
+                .await
+                .ok()?;
+            let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.expect("sent");
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.expect("read");
+            Some(answer)
+        })
+    }
+}
+
+/// The whole of the shipped wiring, from the row to the handshake: the
+/// certificate a server before it stored is served as soon as the server is
+/// ready, without any order.
+#[test]
+fn a_stored_certificate_is_served_as_soon_as_the_server_is_ready() {
+    let site = Site::new();
+    let https = free_address();
+    site.configure(&listener("https", https));
+    let authority = Authority::of(&site);
+    current_thread().block_on(async {
+        let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
+        authority.store_one(&store, None, &[MAIL_HOST]).await;
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+
+    let mut server = site.serve();
+    server.wait_ready();
+    let answer = authority.asked(https, MAIL_HOST).expect("a handshake");
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    let listed = site.administer(&["certificates", "list"]);
+    assert!(
+        listed.contains("https://ca.example.com/directory"),
+        "{listed}"
+    );
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// The names of the Hosted domains: port 80 and certificates
+
+/// The line of `certificates list` with the names of the group `group`, when
+/// there is one.
+fn names_listed(site: &Site, group: &str) -> Option<String> {
+    let listed = site.administer(&["certificates", "list"]);
+    let mut lines = listed.lines().skip_while(|line| *line != group);
+    let names = lines.nth(1)?.trim_start().strip_prefix("names")?;
+    Some(names.trim_start().to_owned())
+}
+
+/// Whether port 80 of the server at `address` redirects a request for
+/// `host`, rather than say that it is no name of the server.
+fn redirects(address: SocketAddr, host: &str) -> bool {
+    let answer = asked(address, "/", host);
+    let redirected = answer.starts_with("HTTP/1.1 308 ");
+    assert!(
+        redirected || answer.starts_with("HTTP/1.1 421 "),
+        "{answer}"
+    );
+    redirected
+}
+
+/// A nameserver that answers nothing but failures, and tells which names it
+/// was asked for.
+struct AskedNames(Arc<Mutex<Vec<String>>>);
+
+impl AskedNames {
+    /// The nameserver of the children of `site`, on `address`.
+    fn of(site: &Site, address: &str) -> Self {
+        let socket = std::net::UdpSocket::bind((address, 53)).expect("bound");
+        std::fs::write(
+            site.config().with_file_name("resolv.conf"),
+            format!("nameserver {address}\n"),
+        )
+        .expect("written");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let names = Arc::clone(&asked);
+        // Ends with the process.
+        std::thread::spawn(move || {
+            let mut query = [0; 4096];
+            while let Ok((length, peer)) = socket.recv_from(&mut query) {
+                let query = &mut query[..length];
+                names.lock().expect("held").push(name_asked(query));
+                // A response, of the code SERVFAIL.
+                query[2] |= 0x80;
+                query[3] = query[3] & 0xf0 | 2;
+                let _ = socket.send_to(query, peer);
+            }
+        });
+        Self(asked)
+    }
+
+    fn holds(&self, name: &str) -> bool {
+        self.0
+            .lock()
+            .expect("held")
+            .iter()
+            .any(|asked| asked == name)
+    }
+
+    fn forget(&self) {
+        self.0.lock().expect("held").clear();
+    }
+}
+
+/// The name the DNS message `query` asks for.
+fn name_asked(query: &[u8]) -> String {
+    let mut labels = Vec::new();
+    let mut rest = &query[12..];
+    while let Some((length, after)) = rest.split_first().filter(|(length, _)| **length > 0) {
+        let (label, after) = after.split_at(usize::from(*length));
+        labels.push(String::from_utf8_lossy(label).to_lowercase());
+        rest = after;
+    }
+    labels.join(".")
+}
+
+#[test]
+fn the_names_of_a_domain_are_followed_while_the_server_runs() {
+    const CLIENT: &str = "imap.example.org";
+    /// Its names are looked up after those of [`DOMAIN`].
+    const LATER_DOMAIN: &str = "zone.example";
+    let site = Site::new();
+    let nameserver = AskedNames::of(&site, "127.0.53.2");
+    let http = free_address();
+    site.configure(&listener("http", http));
+    let server = breakable_server(&site, None);
+    site.administer(&["config", "set", "acme.contact", ADDRESS]);
+    wait_until("the names of the server are looked up", || {
+        nameserver.holds(MAIL_HOST)
+    });
+    let derived = [format!("mta-sts.{DOMAIN}"), format!("autoconfig.{DOMAIN}")];
+    for name in &derived {
+        assert!(!redirects(http, name), "{name}");
+        assert!(!nameserver.holds(name), "{name}");
+    }
+
+    // Port 80 is asked at once after each command, without a wait.
+    site.administer(&["domain", "add", DOMAIN]);
+    for name in &derived {
+        assert!(redirects(http, name), "{name}");
+        wait_until("the names of the domain are looked up", || {
+            nameserver.holds(name)
+        });
+    }
+    // The domain itself is no host of the server.
+    assert!(!redirects(http, DOMAIN));
+    assert!(!redirects(http, CLIENT));
+    site.administer(&["domain", "host-name", "add", DOMAIN, CLIENT]);
+    assert!(redirects(http, CLIENT));
+    wait_until("the client host name is looked up", || {
+        nameserver.holds(CLIENT)
+    });
+    let names = format!("autoconfig.{DOMAIN}, {CLIENT}, mta-sts.{DOMAIN}");
+    assert_eq!(names_listed(&site, DOMAIN), Some(names));
+    site.administer(&["domain", "host-name", "remove", DOMAIN, CLIENT]);
+    assert!(!redirects(http, CLIENT));
+
+    site.administer(&["domain", "remove", DOMAIN]);
+    for name in &derived {
+        assert!(!redirects(http, name), "{name}");
+    }
+    assert!(redirects(http, MAIL_HOST));
+    wait_until("the domain has no certificate to get", || {
+        names_listed(&site, DOMAIN).is_none()
+    });
+    // A change of the names has all of them looked up again.
+    nameserver.forget();
+    site.administer(&["domain", "add", LATER_DOMAIN]);
+    wait_until("the names of the next domain are looked up", || {
+        nameserver.holds(&format!("mta-sts.{LATER_DOMAIN}"))
+    });
+    for name in derived.iter().map(String::as_str).chain([CLIENT]) {
+        assert!(!nameserver.holds(name), "{name}");
+    }
+    server.stop();
+}
+
+/// Adds [`DOMAIN`] with the client host name `client` to the empty store of
+/// `site`, a certificate of `authority` for all its names and one for
+/// [`MAIL_HOST`].
+fn store_a_domain(site: &Site, authority: &Authority, client: &str) {
+    let name = |text: &str| DomainName::parse(text).expect("a name");
+    current_thread().block_on(async {
+        let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let store = Arc::new(store);
+        let hosts = Bootstrap::load(&site.config()).expect("valid").hosts;
+        let directory = Directory::load(hosts, Vec::new(), &store)
+            .await
+            .expect("loaded");
+        let actor = Actor::new(Principal::System);
+        directory
+            .create_domain(&store, actor.clone(), 0, name(DOMAIN))
+            .await
+            .expect("added");
+        directory
+            .add_host_name(&store, actor, 0, name(DOMAIN), name(client))
+            .await
+            .expect("added");
+        directory.finish().await;
+        let names = [
+            &format!("autoconfig.{DOMAIN}"),
+            client,
+            &format!("mta-sts.{DOMAIN}"),
+        ];
+        authority.store_one(&store, Some(DOMAIN), &names).await;
+        authority.store_one(&store, None, &[MAIL_HOST]).await;
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+}
+
+/// The groups with a certificate in the store of `site`, stopped.
+fn groups_stored(site: &Site) -> String {
+    stored(
+        site,
+        "SELECT group_concat(CASE domain WHEN '' THEN 'server' ELSE domain END, ' ' ORDER BY domain)
+         FROM acme_certificates",
+    )
+}
+
+#[test]
+fn the_certificate_of_a_domain_outlives_restarts_and_goes_with_the_domain() {
+    let site = Site::new();
+    let https = free_address();
+    site.configure(&listener("https", https));
+    let authority = Authority::of(&site);
+    let client = "imap.example.org";
+    store_a_domain(&site, &authority, client);
+    let of_domain = [client, "autoconfig.example.org", "mta-sts.example.org"];
+    for _ in 0..2 {
+        let mut server = site.serve();
+        server.wait_ready();
+        for name in of_domain.into_iter().chain([MAIL_HOST]) {
+            assert!(authority.asked(https, name).is_some(), "{name}");
+        }
+        server.stop();
+        assert_eq!(groups_stored(&site), format!("server {DOMAIN}"));
+    }
+
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "remove", DOMAIN]);
+    for name in of_domain {
+        wait_until("the certificate is out of use", || {
+            authority.asked(https, name).is_none()
+        });
+    }
+    assert!(authority.asked(https, MAIL_HOST).is_some());
+    wait_until("the domain has no certificate", || {
+        names_listed(&site, DOMAIN).is_none()
+    });
+    server.stop();
+    assert_eq!(groups_stored(&site), "server");
+}
+
+/// The mail host of the bootstrap file becomes a client host name a domain
+/// has already: the name is the server's from then on, and is served by the
+/// certificate of the domain, the only one that has it, even once the domain
+/// is gone.
+#[test]
+fn a_name_the_server_takes_from_a_domain_stays_served() {
+    let site = Site::new();
+    let (https, http) = (free_address(), free_address());
+    let listeners = listener("https", https) + &listener("http", http);
+    site.configure(&listeners);
+    let authority = Authority::of(&site);
+    let shared = "imap.example.org";
+    store_a_domain(&site, &authority, shared);
+    site.write_config(&format!(
+        "data_directory = \"{}\"\nhost_name = \"{shared}\"\n{listeners}",
+        site.data().display()
+    ));
+
+    let mut server = site.serve();
+    server.wait_ready();
+    server.wait_for_log("is a name of the server itself");
+    let of_domain = "autoconfig.example.org, mta-sts.example.org".to_owned();
+    let of_server = format!("{shared}, content.{shared}");
+    assert_eq!(names_listed(&site, DOMAIN), Some(of_domain));
+    assert_eq!(names_listed(&site, "server"), Some(of_server));
+    assert!(authority.asked(https, shared).is_some());
+    assert!(authority.asked(https, "mta-sts.example.org").is_some());
+    assert!(redirects(http, shared));
+    assert!(!redirects(http, MAIL_HOST));
+    assert!(authority.asked(https, MAIL_HOST).is_none());
+
+    site.administer(&["domain", "remove", DOMAIN]);
+    wait_until("the names of the domain are out of use", || {
+        authority.asked(https, "mta-sts.example.org").is_none()
+    });
+    assert!(!redirects(http, "mta-sts.example.org"));
+    assert!(authority.asked(https, shared).is_some());
+    assert!(redirects(http, shared));
+    server.stop();
+    // Again after a start, which reads the row of the domain that is gone.
+    let mut server = site.serve();
+    server.wait_ready();
+    assert!(authority.asked(https, shared).is_some());
+    server.stop();
+}
+
+#[test]
+fn a_listener_that_cannot_be_opened_stops_the_start_with_the_reason() {
+    let site = Site::new();
+    let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bound");
+    let address = taken.local_addr().expect("an address");
+    for protocol in ["https", "http"] {
+        site.configure(&listener(protocol, address));
+        let server = site.serve();
+        let (status, log) = server.wait_exit();
+        assert_eq!(
+            status.code(),
+            Some(i32::from(exit_status::FAILURE)),
+            "{log}"
+        );
+        for part in ["not started", protocol, &address.to_string()] {
+            assert!(log.contains(part), "{part}: {log}");
+        }
+        assert!(!log.contains("INFO ready"), "{log}");
+    }
+}
+
+/// The peers past the share of an address are turned away at once, and those
+/// that never finish their request do not hold the drain.
+#[test]
+fn one_peer_cannot_take_the_web_listeners() {
+    let site = Site::new();
+    let (https, http) = (free_address(), free_address());
+    site.configure(&(listener("https", https) + &listener("http", http)));
+    let mut server = site.serve();
+    server.wait_ready();
+    let mut held: Vec<_> = (0..WEB_CONNECTIONS_PER_ADDRESS_MAX)
+        .map(|index| {
+            let (address, start) = if index % 2 == 0 {
+                (https, &b"\x16\x03\x01"[..])
+            } else {
+                (http, &b"GET / HTTP/1.1\r\n"[..])
+            };
+            let mut stream = dial(address);
+            stream.write_all(start).expect("sent");
+            stream
+        })
+        .collect();
+    wait_until("a refusal", || {
+        let mut asked = dial(http);
+        asked
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("read timeout");
+        let refused = matches!(asked.read(&mut [0]), Ok(0));
+        // The listeners accept side by side: this one may have the place of
+        // one dialed before it, and keeps it.
+        held.push(asked);
+        refused
+    });
+    site.administer(&["config", "set", DRAIN, "20s"]);
+    let signalled = now();
+    let log = server.stop();
+    // Well before a deadline of the connections would end them.
+    assert!(now() - signalled < WEB_IDLE_TIMEOUT / 2, "{log}");
+    drop(held);
+}
+
+/// What `tls` and `acme` read at each use is what was set last, and the
+/// audit log holds each change, that of the contact without its value.
+#[test]
+fn the_tls_and_acme_settings_are_followed_and_audited() {
+    let site = Site::new();
+    site.take_over_data();
+    current_thread().block_on(async {
+        let sections = settings::assemble().expect("settings");
+        let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let store = Arc::new(store);
+        let (settings, _) = Settings::load(sections.registry, &store)
+            .await
+            .expect("loaded");
+        let (tls, acme) = (sections.tls.source(), sections.acme.source());
+        let changes = settings.changes();
+        assert_eq!(acme().contact, "");
+        for (key, value) in [
+            ("tls.floor", "1.3"),
+            ("tls.groups", "X25519"),
+            ("tls.suites", "TLS13_AES_256_GCM_SHA384"),
+            ("acme.contact", ADDRESS),
+            ("acme.directory", "https://ca.example.com/directory"),
+            ("acme.key_type", "ecdsa-p384"),
+        ] {
+            let actor = Actor::new(Principal::System);
+            settings
+                .set(&store, actor, 0, key, value)
+                .await
+                .unwrap_or_else(|error| panic!("{key}: {error}"));
+        }
+        assert!(changes.has_changed().expect("open"));
+        let policy = tls();
+        assert_eq!(policy.floor, "1.3");
+        assert_eq!(policy.groups, "X25519");
+        assert_eq!(policy.suites, "TLS13_AES_256_GCM_SHA384");
+        let source = acme();
+        assert_eq!(source.contact, ADDRESS);
+        assert_eq!(source.directory, "https://ca.example.com/directory");
+        assert_eq!(source.key_type, "ecdsa-p384");
+        settings.finish().await;
+
+        let audited: Vec<(String, Option<String>, bool)> = store
+            .read(DatabaseName::Global, |reader| {
+                let sql = "SELECT target, new_value, weakens_security
+                           FROM audit_entries ORDER BY position";
+                let mut entries = reader.prepare(sql)?;
+                let entries =
+                    entries.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                entries.collect()
+            })
+            .await
+            .expect("read");
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+        let expected = [
+            ("tls.floor", Some("1.3"), true),
+            ("tls.groups", Some("X25519"), true),
+            ("tls.suites", Some("TLS13_AES_256_GCM_SHA384"), true),
+            ("acme.contact", None, false),
+            (
+                "acme.directory",
+                Some("https://ca.example.com/directory"),
+                true,
+            ),
+            ("acme.key_type", Some("ecdsa-p384"), false),
+        ];
+        let audited: Vec<_> = audited
+            .iter()
+            .map(|(target, new, weakens)| (target.as_str(), new.as_deref(), *weakens))
+            .collect();
+        assert_eq!(audited, expected);
+    });
 }
 
 #[test]
@@ -1266,7 +1888,8 @@ fn domains_are_administered_from_the_command_line_and_outlive_a_kill() {
     );
 }
 
-/// More domains than two pages of the API hold.
+/// More domains than two pages of the API hold, and more certificates than
+/// one does.
 #[test]
 fn a_long_list_of_domains_is_shown_whole() {
     let site = Site::new();
@@ -1297,6 +1920,10 @@ fn a_long_list_of_domains_is_shown_whole() {
     server.wait_ready();
     let listed = site.administer(&["domain", "list"]);
     assert_eq!(listed.lines().collect::<Vec<_>>(), names);
+    let listed = site.administer(&["certificates", "list"]);
+    let groups = listed.lines().filter(|line| !line.starts_with(' '));
+    let expected = std::iter::once("server").chain(names.iter().map(String::as_str));
+    assert_eq!(groups.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
     server.stop();
 }
 

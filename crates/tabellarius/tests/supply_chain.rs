@@ -320,6 +320,16 @@ fn rusqlite_outside_its_wrappers_fails_the_ban() {
 }
 
 #[test]
+fn rustls_outside_tls_fails_the_ban() {
+    let (passed, diagnostics) = cargo_deny_fixture("deny-rustls", "bans");
+    assert!(!passed, "cargo deny accepted rustls:\n{diagnostics}");
+    assert!(
+        diagnostics.contains("error[banned]: crate 'rustls "),
+        "cargo deny failed for another reason:\n{diagnostics}"
+    );
+}
+
+#[test]
 fn argon2_outside_auth_fails_the_ban() {
     let (passed, diagnostics) = cargo_deny_fixture("deny-argon2", "bans");
     assert!(!passed, "cargo deny accepted argon2:\n{diagnostics}");

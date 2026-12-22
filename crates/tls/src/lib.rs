@@ -1,0 +1,59 @@
+//! TLS of Tabellarius (layer L2, AD-10): this crate alone builds rustls
+//! configurations and holds the certificates in use.
+//!
+//! # Policy
+//!
+//! The protocol floor, the key exchange groups and the cipher suites are
+//! settings, which this crate cannot read: the binary injects a
+//! [`PolicySource`], read at each new handshake, so a change is followed by
+//! the next one. The texts a setting may hold are those [`Policy::read`]
+//! accepts; the three `allows_*` functions and their descriptions go into
+//! the registrations.
+//!
+//! # Certificates
+//!
+//! [`Certificates`] is a snapshot by exact name, replaced whole. A
+//! handshake takes its certificate and the key of it in one reading, so a
+//! replacement under way gives it the old pair or the new one. A peer that
+//! asks for another name, or for none, is refused: no certificate is made
+//! up for it.
+//!
+//! A key is an opaque handle of `crypto`, which rustls signs with through
+//! an adapter: its bytes never come here.
+//!
+//! # `acme-tls/1`
+//!
+//! A peer that offers the protocol of the TLS-ALPN-01 challenge (RFC 8737)
+//! is a certification authority verifying one. It gets the certificate of
+//! the challenge in progress for the name it asks, and the connection ends
+//! with the handshake; without one it is refused.
+//!
+//! # Clients
+//!
+//! [`ClientTls`] connects under the same policy, trusting the certification
+//! authorities of the operating system ([`TrustAnchors::of_system`]).
+
+#![forbid(unsafe_code)]
+
+mod certificates;
+mod client;
+mod policy;
+mod server;
+mod signer;
+#[cfg(any(test, feature = "test-verifier"))]
+pub mod verifier;
+
+/// Whether this build carries `verifier`, a client that accepts any
+/// certificate: the binary refuses to start when it does.
+pub const TEST_ONLY_FEATURES_ENABLED: bool = cfg!(feature = "test-verifier");
+
+#[cfg(test)]
+mod tests;
+
+pub use certificates::{Certificate, Certificates, ChainError};
+pub use client::{ClientStream, ClientTls, ConnectError, TrustAnchors, TrustAnchorsError};
+pub use policy::{
+    DEFAULT_FLOOR, DEFAULT_GROUPS, DEFAULT_SUITES, InvalidPolicy, Policy, PolicySource, PolicyText,
+    allows_floor, allows_groups, allows_suites, describe_floor, describe_groups, describe_suites,
+};
+pub use server::{Accepted, ChallengeAnswer, HandshakeError, ServerStream, ServerTls, Serves};

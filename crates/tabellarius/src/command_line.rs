@@ -78,6 +78,11 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: DomainCommand,
     },
+    /// The certificates of the server.
+    Certificates {
+        #[command(subcommand)]
+        command: CertificatesCommand,
+    },
 }
 
 /// Why a change is made.
@@ -101,7 +106,8 @@ pub(crate) enum DomainCommand {
     /// List the domains with their client host names.
     List,
     /// Receive no more mail for a domain, which nothing may use any more.
-    /// Its client host names go with it. The change goes to the audit log.
+    /// Its client host names and its certificate go with it. The change goes
+    /// to the audit log.
     Remove {
         /// The domain, as `list` shows it.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
@@ -157,6 +163,13 @@ fn domain_verify_statuses() -> String {
         exit_status::SUCCESS,
         exit_status::DOMAIN_NOT_VERIFIED
     )
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CertificatesCommand {
+    /// List the names of the server by certificate: the one in use, the
+    /// names left out of it and why, and the last attempt at one.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -250,6 +263,7 @@ mod tests {
             &["admin", "alerts", "list", "--socket", "/tmp/a.sock"],
             &["admin", "dns", "status", "--socket", "/tmp/a.sock"],
             &["admin", "domain", "list", "--socket", "/tmp/a.sock"],
+            &["admin", "certificates", "list", "--socket", "/tmp/a.sock"],
         ] {
             let Ok(Command::Admin(options)) = parse(arguments) else {
                 panic!("{arguments:?} is not admin");

@@ -770,7 +770,7 @@ pub use intents::{
     IntentRun, IntentStart, IntentSweep,
 };
 pub use journal::{JOURNAL_COMMIT_INTERVAL, JournalFailures, JournalRows};
-pub use keyed::KeyedHasher;
+pub use keyed::{KeyedHasher, SealedSigningKey};
 pub use keyring::{
     AddAccountDek, AddShadowDek, CreateAccountKeys, KeyCopy, KeyOwner, KeyringError, KeyringFamily,
     KeyringOp, RetireAccountDek, RewrapKeys,

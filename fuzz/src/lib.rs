@@ -11,12 +11,12 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use strict_reader::Limits;
 use tabellarius_config::Kind;
 use tabellarius_crypto::{
-    CREDENTIAL_NAME, CredentialName, KeyKind, Keyring, MacKey, MasterKeys, WrappedKey,
+    CREDENTIAL_NAME, CredentialName, KeyKind, Keyring, MacKey, MasterKeys, SigningKey, WrappedKey,
 };
 use tabellarius_types::id::QueueBlobId;
 
@@ -39,6 +39,14 @@ pub const BLOB_ID_KEY_CONTEXT: &[u8] = b"fuzz blob-id key";
 pub const SERVER_DEK_CONTEXT: &[u8] = b"fuzz server DEK";
 /// The context the lookup key of `fixtures/lookup.key` is wrapped in.
 pub const LOOKUP_KEY_CONTEXT: &[u8] = b"fuzz lookup key";
+/// The signing key of the certificate in the `ca_reply` seed, sealed under
+/// the server DEK, and the context it is sealed in.
+pub const SIGNING_KEY: &str = "signing.key";
+pub const SIGNING_KEY_CONTEXT: &[u8] = b"fuzz signing key";
+/// The name of that certificate.
+pub const CERTIFICATE_NAME: &str = "mail.example.com";
+/// When a `ca_reply` input is received: 2026-12-06.
+pub const RECEIVED_AT_UNIX_MS: i64 = 1_796_515_200_000;
 /// The context items are sealed in.
 pub const ITEM_CONTEXT: &[u8] = b"fuzz item";
 /// The id queue blobs are sealed under.
@@ -114,9 +122,11 @@ pub struct Keys {
     pub account: Keyring,
     pub server: Keyring,
     pub blob_id: MacKey,
+    pub signing: Arc<SigningKey>,
 }
 
-fn wrapped(name: &str) -> WrappedKey {
+/// The wrapped key `fixtures/<name>`.
+pub fn wrapped(name: &str) -> WrappedKey {
     WrappedKey::from_bytes(&fixture(name)).expect("a fixture wrapped key decodes")
 }
 
@@ -143,11 +153,14 @@ impl Keys {
         let blob_id = master
             .unwrap_blob_id_key(&wrapped("blob-id.key"), BLOB_ID_KEY_CONTEXT)
             .expect("the blob-id key unwraps");
+        let signing = SigningKey::open(&server, SIGNING_KEY_CONTEXT, &fixture(SIGNING_KEY))
+            .expect("the signing key opens");
         Self {
             master,
             account,
             server,
             blob_id,
+            signing: Arc::new(signing),
         }
     }
 
@@ -167,16 +180,18 @@ pub enum PayloadFamily {
     Settings,
     Alert,
     Directory,
+    Acme,
 }
 
 impl PayloadFamily {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Keyring,
         Self::Sequence,
         Self::Audit,
         Self::Settings,
         Self::Alert,
         Self::Directory,
+        Self::Acme,
     ];
 }
 

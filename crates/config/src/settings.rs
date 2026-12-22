@@ -8,7 +8,7 @@ use tabellarius_audit::{Action, AuditFamily, Target};
 use tabellarius_store::{Batch, DatabaseName, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::limits::SETTING_TEXT_MAX_BYTES;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::family::{SettingsFamily, SettingsOp, StoreSetting};
@@ -31,6 +31,8 @@ struct State {
     /// Held from the reading of the old value to the publication of the new
     /// one, so values are published in the order they were committed.
     turn: tokio::sync::Mutex<()>,
+    /// Counts the values published since the start.
+    published: watch::Sender<u64>,
 }
 
 /// The row of a setting.
@@ -102,6 +104,8 @@ pub struct SettingState {
     pub weakens_security: bool,
     /// Whether signed-out pages may show the value.
     pub public: bool,
+    /// Whether the value is about a person.
+    pub personal: bool,
 }
 
 /// Where the value of a setting in use comes from, as it was when the value
@@ -221,10 +225,17 @@ impl Settings {
                 registry,
                 stored: Mutex::new(stored),
                 turn: tokio::sync::Mutex::new(()),
+                published: watch::Sender::default(),
             }),
             changes: Mutex::new(JoinSet::new()),
         };
         Ok((settings, ignored))
+    }
+
+    /// Tells of each value that comes in use from now on, for a task that
+    /// waits for one; the handles give the values.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.state.published.subscribe()
     }
 
     /// Every setting, by key.
@@ -262,7 +273,10 @@ impl Settings {
         };
         let value = Value::parse(slot.kind(), text)
             .and_then(|value| slot.check(&value).map(|()| value))
-            .map_err(|refusal| SetError::Refused { key, refusal })?;
+            .map_err(|refusal| SetError::Refused {
+                key,
+                refusal: told(slot.as_ref(), refusal),
+            })?;
 
         let state = Arc::clone(&self.state);
         let store = Arc::clone(store);
@@ -324,7 +338,7 @@ impl State {
         batch.push::<AuditFamily>(tabellarius_audit::entry(
             Action::SettingChange {
                 old: overwritten,
-                new: new.to_string(),
+                new: (!slot.personal()).then(|| new.to_string()),
                 weakens_security: slot.weakens_security(),
             },
             Target::Setting(key.to_owned()),
@@ -337,6 +351,7 @@ impl State {
         let mut stored = lock(&self.stored);
         if !slot.needs_restart() {
             slot.publish(&new);
+            self.published.send_modify(|count| *count += 1);
         }
         let at_next_start = slot.current() != new;
         let source = match stored.remove(key) {
@@ -360,6 +375,15 @@ impl State {
     }
 }
 
+/// `refusal` as it is told about the setting of `slot`.
+fn told(slot: &dyn Slot, refusal: Refusal) -> Refusal {
+    if slot.personal() {
+        refusal.without_the_value()
+    } else {
+        refusal
+    }
+}
+
 /// The value of a stored row of the setting of `slot`.
 fn read(slot: &dyn Slot, code: i64, value: &[u8]) -> Result<Value, Refusal> {
     let stored = u8::try_from(code).ok().and_then(Kind::from_code);
@@ -370,9 +394,9 @@ fn read(slot: &dyn Slot, code: i64, value: &[u8]) -> Result<Value, Refusal> {
         });
     }
     let text = std::str::from_utf8(value).map_err(|_| Refusal::NotUtf8)?;
-    let value = Value::parse(slot.kind(), text)?;
-    slot.check(&value)?;
-    Ok(value)
+    Value::parse(slot.kind(), text)
+        .and_then(|value| slot.check(&value).map(|()| value))
+        .map_err(|refusal| told(slot, refusal))
 }
 
 fn state_of(slot: &dyn Slot, stored: Option<&Stored>) -> SettingState {
@@ -393,6 +417,7 @@ fn state_of(slot: &dyn Slot, stored: Option<&Stored>) -> SettingState {
         needs_restart: slot.needs_restart(),
         weakens_security: slot.weakens_security(),
         public: slot.public(),
+        personal: slot.personal(),
     }
 }
 

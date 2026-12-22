@@ -13,8 +13,10 @@
 
 mod alerts;
 mod audit;
+mod certificates;
 mod domains;
 mod failure;
+mod page;
 mod principal;
 mod settings;
 mod status;
@@ -34,6 +36,10 @@ use tabellarius_types::Clock;
 
 pub use alerts::{Alert, AlertList};
 pub use audit::AuditVerification;
+pub use certificates::{
+    CertificateGroup, CertificateInUse, CertificatePage, IssuanceAttempt, IssuanceState,
+    NameLeftOut,
+};
 pub use domains::{
     CheckOutcome, CheckSubject, DnssecState, DomainCheck, DomainPage, DomainVerification,
     DomainView, NameAddition, NameView, Removal,
@@ -58,12 +64,17 @@ pub const AUDIT_VERIFY_PATH: &str = "/audit/verify";
 /// The path of the [`AlertList`], under [`API_PREFIX`].
 pub const ALERTS_PATH: &str = "/alerts";
 
+/// The path of the list of [`CertificateGroup`]s, one [`CertificatePage`] at
+/// a time, under [`API_PREFIX`].
+pub const CERTIFICATES_PATH: &str = "/certificates";
+
 /// The path of the Hosted domains, one [`DomainPage`] at a time, under
 /// [`API_PREFIX`], where a [`NameAddition`] is posted. A Hosted domain is one
 /// segment below, its name, which a [`Removal`] deletes.
 pub const DOMAINS_PATH: &str = "/domains";
 
-/// The query parameter with the name a [`DomainPage`] starts after.
+/// The query parameter with what a page starts after: the `next` of the page
+/// before it.
 pub const AFTER_PARAMETER: &str = "after";
 
 /// The segment below a Hosted domain with its [`DomainVerification`].
@@ -90,6 +101,8 @@ pub struct Admin {
     pub started: Duration,
     /// The version of the build.
     pub version: &'static str,
+    /// The state of the certificates.
+    pub certificates: tabellarius_acme::Status,
     /// Reads the count of internal failures since the start (NFR-14).
     pub internal_failures: Box<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -105,6 +118,7 @@ pub fn router(admin: Admin) -> Router {
         .route(&format!("{SETTINGS_PATH}/{{key}}"), put(settings::change))
         .route(AUDIT_VERIFY_PATH, get(audit::verify))
         .route(ALERTS_PATH, get(alerts::alerts))
+        .route(CERTIFICATES_PATH, get(certificates::certificates))
         .route(DOMAINS_PATH, get(domains::list).post(domains::add))
         .route(&domain, delete(domains::remove))
         .route(

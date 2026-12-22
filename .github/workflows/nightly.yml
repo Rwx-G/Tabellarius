@@ -55,6 +55,20 @@ jobs:
       - name: tests/e2e/run.sh dns
         run: sh tests/e2e/run.sh dns
 
+  e2e-acme:
+    name: Certificates from the ACME test CA
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh acme
+        run: sh tests/e2e/run.sh acme
+
   # The one job that asks a nameserver of the Internet, about the root zone:
   # it shows that the keys built into the server are those of the root.
   e2e-online:

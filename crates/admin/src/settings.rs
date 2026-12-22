@@ -42,6 +42,8 @@ pub struct SettingView {
     pub weakens_security: bool,
     /// Whether signed-out pages may show the value.
     pub public: bool,
+    /// Whether the value is about a person, so no audit entry holds it.
+    pub personal: bool,
 }
 
 /// Where the value in use of a [`SettingView`] comes from.
@@ -112,6 +114,7 @@ impl From<SettingState> for SettingView {
             needs_restart: state.needs_restart,
             weakens_security: state.weakens_security,
             public: state.public,
+            personal: state.personal,
         }
     }
 }
@@ -199,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn each_failure_of_a_change_has_its_answer() {
         let refusal = Refusal::NotOfKind {
-            text: "soon".to_owned(),
+            text: Some("soon".to_owned()),
             kind: Kind::Duration,
         };
         let key = "a.key";

@@ -21,6 +21,7 @@ rustix.workspace = true
 sd-notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tabellarius-acme.workspace = true
 tabellarius-admin.workspace = true
 tabellarius-alert.workspace = true
 tabellarius-audit.workspace = true
@@ -31,6 +32,7 @@ tabellarius-dns.workspace = true
 tabellarius-dnscheck.workspace = true
 tabellarius-http.workspace = true
 tabellarius-store.workspace = true
+tabellarius-tls.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -40,7 +42,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 # The test op families, opened with this build's families by the
 # fresh-store lifecycle check.
 tabellarius-store = { workspace = true, features = ["test-families"] }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }

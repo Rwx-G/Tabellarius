@@ -5,6 +5,9 @@
 ; `mail` is the mail host of a server with Hosted domains: `hosted` has the
 ; records it needs, `astray` sends its mail and its clients elsewhere, and
 ; `nomail` takes no mail.
+; `mx` and `bare` are names of the server under test that gets certificates
+; from `pebble`, and `club` a Hosted domain of it; `bare` has no `content`
+; below it.
 $ORIGIN test.
 $TTL 300
 @         SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
@@ -28,6 +31,13 @@ mta-sts.astray    A     192.0.2.10
 nomail    MX   0 .
 autoconfig.nomail CNAME mail
 mta-sts.nomail    CNAME mail
+pebble    A    10.253.53.140
+mx        A    10.253.53.80
+content.mx A   10.253.53.80
+bare      A    10.253.53.80
+mta-sts.club    A     10.253.53.80
+autoconfig.club CNAME mx
+imap.club       A     10.253.53.80
 insecure  NS   ns
 bogus     NS   ns
 bogus     DS   4242 13 2 0000000000000000000000000000000000000000000000000000000000000000

@@ -74,6 +74,8 @@ pub enum LifecycleEvent {
     /// The condition an alert is about ends, and
     /// [`ALERT_RETENTION`](crate::limits::ALERT_RETENTION) passes (AD-32).
     AlertCleared,
+    /// An Operator gives the setting another value.
+    SettingChanged,
 }
 
 /// How long an entry keeps what it holds.
