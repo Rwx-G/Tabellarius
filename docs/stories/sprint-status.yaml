@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-06-2026 23:30
-last_updated: 12-23-2026 01:40
+last_updated: 12-23-2026 01:55
 project: Tabellarius
 project_key: NOKEY
 tracking_system: file-system
@@ -68,7 +68,7 @@ development_status:
   2-6-resolve-aliases-catch-all-and-plus-addresses: review
   2-7-obtain-certificates-for-the-host-set-with-acme: review
   2-8-renew-certificates-answer-dns-challenges-and-serve-the-mta-s: review
-  2-9-deliver-a-message-durably-into-one-account: in-progress
+  2-9-deliver-a-message-durably-into-one-account: review
   2-10-accept-mail-on-port-25-and-acknowledge-it-only-once-stored: in-progress
   2-11-harden-port-25-starttls-strict-framing-and-connection-limits: in-progress
   2-12-fan-out-mail-for-several-accounts-from-one-durable-inbound-r: in-progress

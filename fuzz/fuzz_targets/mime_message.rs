@@ -12,14 +12,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libfuzzer_sys::fuzz_target;
-use tabellarius_types::limits::MIME_HEADER_FIELD_GROWTH_MAX;
-
-/// The most memory a reading may take: so many bytes for each of the
-/// message, and what as many parts as are read take, whatever their size.
-/// A field may cost no more for its length (`MIME_HEADER_FIELD_GROWTH_MAX`),
-/// so a cost that is not linear shows in a message of 8 KB.
-const PER_BYTE: usize = MIME_HEADER_FIELD_GROWTH_MAX;
-const AT_LEAST: usize = 1024 * 1024;
+use tabellarius_types::limits::mime_read_memory_max_bytes;
 
 /// The size a message is brought to when a piece of it is repeated: past
 /// every limit on headers.
@@ -91,7 +84,7 @@ fuzz_target!(|bytes: &[u8]| {
     let peak = PEAK.load(Ordering::Relaxed) - before;
     drop(message);
     assert!(
-        peak <= AT_LEAST + PER_BYTE * bytes.len(),
+        peak <= mime_read_memory_max_bytes(bytes.len()),
         "{peak} bytes to read {}",
         bytes.len()
     );

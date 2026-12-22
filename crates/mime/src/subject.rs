@@ -1,14 +1,37 @@
-//! The base subject of RFC 5256, section 2.1.
+//! The base subject of RFC 5256, section 2.1, without the prefixes of other
+//! languages either.
 
 use tabellarius_types::limits::MIME_TEXT_MAX_BYTES;
 
+/// What a mail client writes before the subject of a message it answers or
+/// forwards, in lower case: those of the RFC, then those some clients write
+/// in the language of their user.
+///
+/// The RFC has those of the first line alone, and this departs from it on
+/// purpose. A message keeps the thread it gets when it arrives, so an answer
+/// whose prefix is not known here stays out of the conversation for good. A
+/// subject that starts with one of them by chance costs little: two messages
+/// share a thread only when one names the other as well.
+const PREFIXES: &[&str] = &[
+    "re", "fw", "fwd", // RFC 5256
+    "aw", "wg", // German
+    "sv", "vs", "vb", "vl", // Danish, Finnish, Norwegian, Swedish
+    "antw", "doorst", // Dutch
+    "tr",     // French
+    "rv", "res", "enc", // Portuguese, Spanish
+    "rif", // Italian
+    "odp", "pd", // Polish
+    "ynt", "ilt", // Turkish
+];
+
 /// The base subject of a decoded `subject`, in lower case.
 ///
-/// The steps are those of the RFC, in its order. Each pass drops something
-/// from one end, so the cost is the length of the subject. The leader of the
-/// RFC may start with `[...]` blobs; they are dropped by the step that drops
-/// blobs, since something always follows them in a leader. A few letters are
-/// longer in lower case: the result is cut at [`MIME_TEXT_MAX_BYTES`] too.
+/// The steps are those of the RFC, in its order, with more [`PREFIXES`].
+/// Each pass drops something from one end, so the cost is the length of the
+/// subject. The leader of the RFC may start with `[...]` blobs; they are
+/// dropped by the step that drops blobs, since something always follows them
+/// in a leader. A few letters are longer in lower case: the result is cut at
+/// [`MIME_TEXT_MAX_BYTES`] too.
 pub(crate) fn base_subject(subject: &str) -> String {
     let spaced: Vec<&str> = subject.split_whitespace().collect();
     let lower = spaced.join(" ").to_lowercase();
@@ -51,14 +74,12 @@ fn without_leaders(mut text: &str) -> &str {
     }
 }
 
-/// What follows a `re`, `fw` or `fwd`, its optional blob and its colon.
+/// What follows one of the [`PREFIXES`], its optional blob and its colon.
 fn after_reply_or_forward(text: &str) -> Option<&str> {
-    let rest = text
-        .strip_prefix("re")
-        .or_else(|| text.strip_prefix("fwd"))
-        .or_else(|| text.strip_prefix("fw"))?
-        .trim_start();
-    after_blob(rest).unwrap_or(rest).strip_prefix(':')
+    PREFIXES.iter().find_map(|prefix| {
+        let rest = text.strip_prefix(prefix)?.trim_start();
+        after_blob(rest).unwrap_or(rest).strip_prefix(':')
+    })
 }
 
 /// What follows a `[...]` that holds no bracket, and the white space after
@@ -87,10 +108,13 @@ mod tests {
             ("[Fwd: [list] x (fwd)]", "x"),
             ("[fwd: [fwd: x]]", "x"),
             ("Re: [fwd: Re: x]", "x"),
-            // Only what the RFC names is removed.
+            ("AW: x", "x"),
+            ("TR : RE: Antw[2]: x", "x"),
+            // Only what a client writes is removed.
             ("Re x", "re x"),
             ("Reply: x", "reply: x"),
-            ("AW: x", "aw: x"),
+            ("AW x", "aw x"),
+            ("Award: x", "award: x"),
             ("Re[2: x", "re[2: x"),
             ("[a[b]] x", "[a[b]] x"),
             ("[fwd: x] y", "y"),
@@ -98,6 +122,19 @@ mod tests {
             ("\u{c9}t\u{c9}", "\u{e9}t\u{e9}"),
         ] {
             assert_eq!(base_subject(subject), base, "{subject:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_is_removed_before_a_colon_alone() {
+        for prefix in PREFIXES {
+            let upper = prefix.to_uppercase();
+            assert_eq!(base_subject(&format!("{upper}: x")), "x");
+            assert_eq!(
+                base_subject(&format!("{upper} x")),
+                format!("{prefix} x"),
+                "a word of the subject"
+            );
         }
     }
 

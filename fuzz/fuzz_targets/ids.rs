@@ -1,7 +1,7 @@
-//! Id parsers (`types`, `crypto`, `store`): the text forms of account ids,
-//! 256-bit ids, blob ids, queue blob ids and intent ids, as paths, URLs
-//! and database rows carry them. An id that parses has one text form: it
-//! renders back to the input.
+//! Id parsers (`types`, `crypto`, `store`): the text forms of the ids a
+//! database allocates, which share one parser, 256-bit ids, blob ids, queue
+//! blob ids and intent ids, as paths, URLs and database rows carry them. An
+//! id that parses has one text form: it renders back to the input.
 
 #![no_main]
 

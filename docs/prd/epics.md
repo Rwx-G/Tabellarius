@@ -1488,7 +1488,7 @@ So that every message the server accepts survives and later appears in my mail c
 **Acceptance Criteria:**
 
 **Given** the `delivery` crate
-**When** a message is handed to `delivery::deliver(message, recipients, origin)`
+**When** a message is handed to `delivery::deliver(message, recipients)`, with the origin its constructor gave it
 **Then** it is the only code that can build the `DeliverMessage` op (the constructor is not public outside `delivery`), it runs recipient resolution through `directory`, and it runs only the steps that exist so far, with `origin` selecting which steps apply
 **And** the slots for Sieve and vacation (epic 9), the spam verdict (epic 4), quota admission (epic 12) and index rows (story 3.9) are named in the pipeline so later stories add steps without a second builder
 
@@ -5939,6 +5939,7 @@ So that every operation is scriptable and every command action is attributed in 
 **And** no command prints a secret except once at creation (App passwords, tokens, Activation links), and nothing secret reaches the journal (NFR-24)
 **And** an Operator who knowingly lost or rolled back a database accepts the copy on disk with a root-only command that calls `Store::open_accepting` (story 1.20): it names each accepted database and the new restore epoch, refuses without an explicit confirmation flag, and writes its audit entry before the store serves
 **And** accepting an older `global.db` raises the next account id above every id that has a directory under `accounts/`, since a new account given one of them would meet a store sealed under other keys and never get its own (from story 2.5)
+**And** accepting an older `account.db` gives each of its Mailboxes a new UIDVALIDITY, since the UIDs it would give next were given already, to messages the copy does not have: a client would show one for the other (from story 2.9)
 **And** `tabellarius admin intents list` shows every open intent with its kind, id, age and last failure, flagging those past `INTENT_RUN_WINDOW`, and an Administrator settles one by abandoning it or by running it once after checking that no target applied it, the settlement recorded as `LifecycleEvent::IntentSettled` `[ASSUMPTION: subcommand name]` (from story 1.16)
 
 ### Story 13.7: Watch health and Prometheus metrics

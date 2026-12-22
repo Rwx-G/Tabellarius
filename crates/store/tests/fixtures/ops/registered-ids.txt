@@ -57,6 +57,7 @@
 7 acme 9 StoreOrder grows
 7 acme 10 RemoveOrder does-not-grow
 8 mailbox 1 CreateRoleMailboxes grows
+8 mailbox 2 DeliverMessage grows
 9 queue 1 AcceptInbound grows
 9 queue 2 SetInboundOutcome does-not-grow
 9 queue 3 PruneInbound does-not-grow

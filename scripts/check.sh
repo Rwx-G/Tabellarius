@@ -23,6 +23,9 @@
 #   sh scripts/check.sh cost      the time and the memory the largest
 #                                 messages take to be read, against their
 #                                 bounds (the nightly workflow)
+#   sh scripts/check.sh throughput
+#                                 the deliveries two cores sustain, against
+#                                 the rate of NFR-4 (the nightly workflow)
 #   sh scripts/check.sh cov       line coverage of the workspace tests,
 #                                 written to target/coverage/ (the nightly
 #                                 workflow)
@@ -53,9 +56,10 @@
 # makes them fail rather than skip without it.
 #
 # The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) of
-# mixed writes, as many of account creations, as many of inbound messages,
-# and times the recovery of an account of TABELLARIUS_RECOVERY_BYTES of
-# blobs (32 MiB unless set); the powerloss tier runs TABELLARIUS_POWER_CUTS power
+# mixed writes, as many of account creations, of deliveries and of inbound
+# messages, and times the recovery of an account of
+# TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB unless set); the powerloss
+# tier runs TABELLARIUS_POWER_CUTS power
 # cuts (5 unless set) in a privileged container of the image built from
 # docker/powerloss.Dockerfile, which adds LazyFS to the CI image.
 # TABELLARIUS_DURABILITY_SEED_OVERRIDE replays the draws of an earlier run.
@@ -94,6 +98,13 @@ EXT4_FS_BYTES=67108864
 DURABILITY_TEST='cargo test -p tabellarius-store --features test-families --test durability --locked -- --ignored --nocapture --test-threads=1'
 ACCOUNT_KILLS_TEST='cargo test -p tabellarius-directory --test durability --locked -- --ignored --nocapture --exact'
 ACCOUNT_KILLS=accounts_survive_forced_kills
+DELIVERY_KILLS_TEST='cargo test -p tabellarius-delivery --test durability --locked -- --ignored --nocapture --exact'
+DELIVERY_KILLS=deliveries_survive_forced_kills
+# The room for the data set of the startup tier.
+STARTUP_DATA_BYTES=8589934592
+THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
+# NFR-4 states its rate for this many cores.
+THROUGHPUT_CPUS=2
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
@@ -281,9 +292,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|cov]" >&2
     exit 2
     ;;
 esac
@@ -324,7 +335,8 @@ case $TIER in
       run_tests_named forced_kills the_recovery_time -- \
         $DURABILITY_TEST forced_kills the_recovery_time
       run_tests_named $ACCOUNT_KILLS -- $ACCOUNT_KILLS_TEST $ACCOUNT_KILLS
-      run_tests_named $QUEUE_KILLS -- $QUEUE_KILLS_TEST $QUEUE_KILLS" \
+      run_tests_named $QUEUE_KILLS -- $QUEUE_KILLS_TEST $QUEUE_KILLS
+      run_tests_named $DELIVERY_KILLS -- $DELIVERY_KILLS_TEST $DELIVERY_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES
     ;;
@@ -342,12 +354,16 @@ case $TIER in
     ;;
   startup)
     # The harness of the process tests runs the binary the variable names.
+    # The test itself is built for release and has its files in memory: it
+    # delivers half a million messages, each synced, which takes minutes that
+    # way and hours on a disk.
     in_ci_image "
       cargo build -p tabellarius --release --locked
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
       run_tests_named $STARTUP_TEST -- \
-        cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact \
-          process_tests::$STARTUP_TEST"
+        cargo test -p tabellarius --release --lib --locked -- --ignored --nocapture --exact \
+          process_tests::$STARTUP_TEST" \
+      --mount "type=tmpfs,destination=/tmp,tmpfs-size=$STARTUP_DATA_BYTES"
     ;;
   cost)
     in_ci_image '
@@ -357,6 +373,14 @@ case $TIER in
         echo "the cost test failed or did not run" >&2
         exit 1
       fi'
+    ;;
+  throughput)
+    in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"
+    in_ci_image "
+      run_tests_named $THROUGHPUT_TEST -- \
+        cargo test -p tabellarius-delivery --release --test throughput --locked -- \
+          --ignored --nocapture --exact $THROUGHPUT_TEST" \
+      --cpus "$THROUGHPUT_CPUS"
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose

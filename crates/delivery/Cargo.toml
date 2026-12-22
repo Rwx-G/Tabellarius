@@ -1,0 +1,26 @@
+[package]
+name = "tabellarius-delivery"
+description = "Local delivery of Tabellarius: the one way a message gets into an account"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tabellarius-directory.workspace = true
+tabellarius-mime.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+# `sync`: the semaphores that bound the messages read at once.
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+# The families and the intent a data directory with accounts needs.
+tabellarius-audit.workspace = true
+# The test KEK and the seams that hold a writer and stop it.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

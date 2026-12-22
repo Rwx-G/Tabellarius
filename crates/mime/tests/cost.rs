@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 use memory::{peak_of, status};
 use tabellarius_mime::{Bodies, Content, Message, read};
 use tabellarius_types::limits::{
-    MIME_HEADER_BLOCK_MAX_BYTES, MIME_HEADER_VALUE_MAX_BYTES, MIME_PARTS_MAX,
-    MIME_READ_MEMORY_MAX_BYTES, MIME_TEXT_MAX_BYTES,
+    MESSAGE_SIZE_MAX_DEFAULT_BYTES, MIME_HEADER_BLOCK_MAX_BYTES, MIME_HEADER_VALUE_MAX_BYTES,
+    MIME_PARTS_MAX, MIME_TEXT_MAX_BYTES, mime_read_memory_max_bytes,
 };
 
 /// The default size limit of a message (FR-24).
-const LARGEST: usize = 50_000_000;
+const LARGEST: usize = MESSAGE_SIZE_MAX_DEFAULT_BYTES;
 
 /// The most a message of [`LARGEST`] bytes may take to be read, on a machine
 /// that does nothing else.
@@ -685,7 +685,7 @@ fn measure((name, shape): &Shape) {
     );
     assert!(cost.time <= TIME, "{:?}", cost.time);
     assert!(
-        cost.memory <= MIME_READ_MEMORY_MAX_BYTES,
+        cost.memory <= mime_read_memory_max_bytes(size),
         "{} bytes",
         cost.memory
     );

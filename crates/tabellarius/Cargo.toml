@@ -48,6 +48,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+# The tests deliver mail; the server does once it receives some.
+tabellarius-delivery.workspace = true
 # The test op families, opened with this build's families by the
 # fresh-store lifecycle check.
 tabellarius-store = { workspace = true, features = ["test-families"] }

@@ -71,10 +71,12 @@ tabellarius-alert = { path = "crates/alert" }
 tabellarius-audit = { path = "crates/audit" }
 tabellarius-config = { path = "crates/config" }
 tabellarius-crypto = { path = "crates/crypto" }
+tabellarius-delivery = { path = "crates/delivery" }
 tabellarius-directory = { path = "crates/directory" }
 tabellarius-dns = { path = "crates/dns" }
 tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-http = { path = "crates/http" }
+tabellarius-mime = { path = "crates/mime" }
 tabellarius-queue = { path = "crates/queue" }
 tabellarius-store = { path = "crates/store" }
 tabellarius-tls = { path = "crates/tls" }

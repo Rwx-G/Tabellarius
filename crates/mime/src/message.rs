@@ -31,8 +31,9 @@ pub struct Message {
     /// `Subject`, decoded.
     pub subject: String,
     /// The subject messages of one thread share: without the prefixes and
-    /// suffixes RFC 5256 (section 2.1) removes, in lower case, so that two
-    /// of them are compared as they are.
+    /// suffixes RFC 5256 (section 2.1) removes, nor the prefixes clients
+    /// write in other languages, in lower case, so that two of them are
+    /// compared as they are.
     pub base_subject: String,
     /// `Date`.
     pub date: Option<Date>,

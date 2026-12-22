@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use tabellarius_crypto::{Dek, KeyGeneration, Keyring, SealCeiling};
 use tabellarius_types::actor::{Origin, Principal};
 use tabellarius_types::family::FamilyId;
@@ -1177,7 +1177,10 @@ impl Database {
     /// value is still returned and the database refuses every later write
     /// ([`StoreError::WritesStopped`]). A rollback that fails, or a failed
     /// commit that leaves the transaction open, stops writes the same way,
-    /// since the connection's state is no longer known.
+    /// since the connection's state is no longer known. So does a commit
+    /// that fails once its last frame may be in the WAL
+    /// ([`StoreError::CommitUnknown`]): the transaction may come back at the
+    /// next start, and another one must not have been built without it.
     pub(crate) fn write<T>(
         &self,
         on_pool: &OnPool,
@@ -1242,7 +1245,15 @@ impl Database {
                     ));
                 }
             }
-            return Err(StoreError::sql(&self.path)(error));
+            if !may_have_committed(&error) {
+                return Err(StoreError::sql(&self.path)(error));
+            }
+            let error = StoreError::CommitUnknown {
+                database: self.path.clone(),
+                source: VfsError::from(error),
+            };
+            self.stop_writes(error.to_string());
+            return Err(error);
         }
         if let Err(error) = self.renew_if_due(on_pool, &writer) {
             self.stop_writes(error.to_string());
@@ -1475,6 +1486,22 @@ fn in_transaction<T>(
     let value = work(&transaction)?;
     transaction.commit()?;
     Ok(value)
+}
+
+/// Whether the transaction may be there at the next start though its
+/// `COMMIT` failed with `error`. SQLite writes the frame that ends it last,
+/// then syncs the WAL, then notes the frames in the wal-index: a failure of
+/// the last two leaves a WAL that may be whole. The errors named here come
+/// before that frame is whole. Any other one counts as late.
+fn may_have_committed(error: &rusqlite::Error) -> bool {
+    let Some(error) = error.sqlite_error() else {
+        return true;
+    };
+    let early = matches!(
+        error.code,
+        ErrorCode::DiskFull | ErrorCode::DatabaseBusy | ErrorCode::ConstraintViolation
+    );
+    !early && error.extended_code != rusqlite::ffi::SQLITE_IOERR_WRITE
 }
 
 fn page_count(_on_pool: &OnPool, connection: &Connection) -> rusqlite::Result<u64> {

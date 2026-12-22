@@ -1,14 +1,20 @@
-//! Torn writes, for the durability loop of `store` (story 1.20): one write
-//! to a database file or WAL, counted across every database of the
-//! process, writes only a prefix of its bytes and never returns, as when
-//! the power fails in the middle of it. Compiled only with the
-//! `fault-injection` feature, which no release build enables.
+//! Faults of the disk, for the tests of the crates above. Compiled only
+//! with the `fault-injection` feature, which no release build enables.
 //!
-//! The writing thread parks for good after the prefix: the process is
-//! expected to be killed. Every other thread runs on, so the kill that
-//! follows lands with the torn bytes on disk and the write unfinished.
+//! **A torn write**, for the durability loop of `store` (story 1.20): one
+//! write to a database file or WAL, counted across every database of the
+//! process, writes only a prefix of its bytes and never returns, as when
+//! the power fails in the middle of it. The writing thread parks for good
+//! after the prefix: the process is expected to be killed. Every other
+//! thread runs on, so the kill that follows lands with the torn bytes on
+//! disk and the write unfinished.
+//!
+//! **A sync that fails**, of one WAL, named by its path: what was written
+//! stays in the file, as after a real one, whose bytes the kernel may have
+//! written or not.
 
 use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -19,6 +25,34 @@ use crate::layout::FileRole;
 static WRITES_LEFT: AtomicU64 = AtomicU64::new(0);
 /// The armed tear.
 static TEAR: Mutex<Option<Tear>> = Mutex::new(None);
+
+/// The syncs that fail, each once.
+static FAILING_SYNCS: Mutex<Vec<(PathBuf, WalSync)>> = Mutex::new(Vec::new());
+
+/// What of a WAL is synced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalSync {
+    /// Its bytes.
+    File,
+    /// The directory that names it, once after it was opened.
+    Directory,
+}
+
+/// Makes the next `sync` of the WAL at `wal` fail, the path SQLite knows it
+/// by: absolute, without a symbolic link.
+pub fn fail_sync(wal: &Path, sync: WalSync) {
+    let mut failing = FAILING_SYNCS.lock().unwrap_or_else(PoisonError::into_inner);
+    failing.push((wal.to_owned(), sync));
+}
+
+/// Whether this `sync` of the WAL at `wal` is one that fails.
+pub(crate) fn sync_fails(wal: &Path, sync: WalSync) -> bool {
+    let mut failing = FAILING_SYNCS.lock().unwrap_or_else(PoisonError::into_inner);
+    let armed = failing
+        .iter()
+        .position(|(path, armed)| path == wal && *armed == sync);
+    armed.map(|index| failing.swap_remove(index)).is_some()
+}
 
 #[derive(Clone, Copy)]
 struct Tear {

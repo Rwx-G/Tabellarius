@@ -1161,6 +1161,29 @@ const _: () = assert!(MIME_HEADER_BLOCK_MAX_BYTES >= 4 * MIME_HEADER_VALUE_MAX_B
 /// more than this.
 pub const MIME_READ_MEMORY_MAX_BYTES: usize = 128 * 1024 * 1024;
 
+/// The most memory reading a message of `size` bytes may take, the message
+/// excluded: [`MIME_READ_MEMORY_MAX_BYTES`], less for a message that is too
+/// short to cost that much, and more for one longer than the default size
+/// limit. The fuzz target of `mime` holds every message to it, and
+/// `crates/mime/tests/cost.rs` the largest ones.
+///
+/// ```
+/// use tabellarius_types::limits::{MIME_READ_MEMORY_MAX_BYTES, mime_read_memory_max_bytes};
+///
+/// assert!(mime_read_memory_max_bytes(75_000) < MIME_READ_MEMORY_MAX_BYTES / 10);
+/// assert_eq!(mime_read_memory_max_bytes(50_000_000), MIME_READ_MEMORY_MAX_BYTES);
+/// ```
+pub const fn mime_read_memory_max_bytes(size: usize) -> usize {
+    // What as many parts as are read take, whatever their size.
+    const AT_LEAST: usize = 1024 * 1024;
+    let by_size = AT_LEAST.saturating_add(size.saturating_mul(MIME_HEADER_FIELD_GROWTH_MAX));
+    let most = MIME_READ_MEMORY_MAX_BYTES.saturating_add(
+        size.saturating_sub(MESSAGE_SIZE_MAX_DEFAULT_BYTES)
+            .saturating_mul(MIME_DECODED_SIZE_FACTOR),
+    );
+    if by_size < most { by_size } else { most }
+}
+
 /// AD-15: the memory for the header text `mail-parser` copies out of one
 /// source rather than borrow it. A parameter that does not decode takes many
 /// times its length, in as many parts as there are. The fields that cost the
@@ -1225,6 +1248,100 @@ pub const MIME_PREVIEW_MAX_CHARS: usize = 256;
 /// text. Chosen by story 2.9: the style sheets of a newsletter come before
 /// its text and take less. A text that starts further has no preview.
 pub const MIME_PREVIEW_SOURCE_MAX_BYTES: usize = 256 * 1024;
+
+/// AD-15: the encoded metadata of one message, which its row and its op both
+/// hold: what the message says about itself is what somebody else chose. A
+/// capacity chosen by story 2.9: an ordinary message takes a small part of
+/// it, and one with many recipients and files still fits whole.
+pub const MESSAGE_METADATA_MAX_BYTES: usize = 16 * 1024;
+
+/// The part of [`MESSAGE_METADATA_MAX_BYTES`] the addresses and the
+/// identifiers of `In-Reply-To` may fill, so that a long list of recipients
+/// leaves room for the parts. A capacity chosen by story 2.9.
+pub const MESSAGE_ENVELOPE_MAX_BYTES: usize = 6 * 1024;
+
+/// The longest text in the metadata of a message (a subject, the name of a
+/// person or of a file), in bytes. Two subjects that are the same up to there
+/// are the same for the choice of a thread. A capacity chosen by story 2.9: a
+/// line of RFC 5322 fits.
+pub const MESSAGE_METADATA_TEXT_MAX_BYTES: usize = 1024;
+
+const _: () = assert!(
+    // The subject and what is left of it without its prefixes, the
+    // identifier, the preview, in characters of four bytes, and then as much
+    // for the parts as for the envelope.
+    2 * MESSAGE_METADATA_TEXT_MAX_BYTES
+        + MIME_IDENTIFIER_MAX_BYTES
+        + 4 * MIME_PREVIEW_MAX_CHARS
+        + 2 * MESSAGE_ENVELOPE_MAX_BYTES
+        <= MESSAGE_METADATA_MAX_BYTES,
+    "the texts and the addresses of a message leave no room for its parts"
+);
+
+/// The longest line of a header the server adds to a message, in bytes: a
+/// line of RFC 5322 (section 2.1.1).
+pub const TRACE_LINE_MAX_BYTES: usize = 998;
+
+/// The messages being delivered whose bytes are read, sealed and synced at
+/// once. An initial value, not measured: it leaves most of the
+/// [`STORE_BLOCKING_THREADS`] to the commits and to the readers.
+pub const DELIVERIES_READ_AT_ONCE: usize = 4;
+
+const _: () = assert!(2 * DELIVERIES_READ_AT_ONCE <= STORE_BLOCKING_THREADS);
+
+/// The memory every message being delivered holds together: its bytes and
+/// the metadata of its row until it is committed, and what reading it may
+/// take ([`mime_read_memory_max_bytes`]) while it is read. A delivery
+/// that does not fit waits; one that would not fit alone, of a message longer
+/// than the default limit, runs without another large one. No line of
+/// [`MEMORY_BUDGET`]: an idle server delivers nothing. A capacity chosen by
+/// story 2.9, in two shares.
+pub const DELIVERY_MEMORY_BYTES: u64 = 256 * MIB;
+
+/// The share of [`DELIVERY_MEMORY_BYTES`] of the messages that need at most
+/// [`DELIVERY_SMALL_NEED_MAX_BYTES`], as nearly all do. Large ones that wait
+/// for one another never keep these waiting.
+pub const DELIVERY_SMALL_MEMORY_BYTES: u64 = 80 * MIB;
+
+/// The share of [`DELIVERY_MEMORY_BYTES`] of the other messages.
+pub const DELIVERY_LARGE_MEMORY_BYTES: u64 = 176 * MIB;
+
+/// The most memory a message may need, its bytes included, to be a small
+/// one: so little that such messages can take every place at once.
+pub const DELIVERY_SMALL_NEED_MAX_BYTES: u64 =
+    DELIVERY_SMALL_MEMORY_BYTES / DELIVERIES_READ_AT_ONCE as u64;
+
+/// How many of the [`DELIVERIES_READ_AT_ONCE`] may be of large messages,
+/// whose reading and writing last longest: the other places are left to the
+/// small ones.
+pub const DELIVERIES_LARGE_READ_AT_ONCE: usize = DELIVERIES_READ_AT_ONCE / 2;
+
+const _: () = assert!(
+    0 < DELIVERIES_LARGE_READ_AT_ONCE && DELIVERIES_LARGE_READ_AT_ONCE < DELIVERIES_READ_AT_ONCE
+);
+
+const _: () = assert!(
+    DELIVERY_SMALL_MEMORY_BYTES + DELIVERY_LARGE_MEMORY_BYTES == DELIVERY_MEMORY_BYTES,
+    "the shares are not the whole of the memory of the deliveries"
+);
+
+const _: () = assert!(
+    (MESSAGE_SIZE_MAX_DEFAULT_BYTES + mime_read_memory_max_bytes(MESSAGE_SIZE_MAX_DEFAULT_BYTES))
+        as u64
+        <= DELIVERY_LARGE_MEMORY_BYTES,
+    "the largest message does not fit in the share of the large ones"
+);
+
+const _: () = assert!(
+    IDLE_ANON_MEMORY_CEILING_BYTES + DELIVERY_MEMORY_BYTES <= PEAK_MEMORY_CEILING_BYTES,
+    "the deliveries take the server over the NFR-2 ceiling"
+);
+
+/// How many times one delivery writes its blob: a blob found stored already
+/// may be collected before the op that names it commits, and the key a new
+/// one was sealed under may retire. Each needs a collection or a retirement
+/// to pass at that very moment, so a second time is rare already.
+pub const DELIVERY_BLOB_WRITES_MAX: usize = 3;
 
 /// One line of the memory budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

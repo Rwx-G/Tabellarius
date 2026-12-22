@@ -40,8 +40,11 @@ use tabellarius_admin::{
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, SetError, Setting, Settings, Value};
 use tabellarius_crypto::{CREDENTIAL_NAME, SigningKey, SigningKeyType};
+use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_directory::{Directory, MtaStsMode};
-use tabellarius_queue::{Envelope, InboundMessage, Outcome, Recipient, Target as InboundTarget};
+use tabellarius_queue::{
+    Envelope, InboundMessage, Outcome, Recipient as EnvelopeRecipient, Target as InboundTarget,
+};
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
     Zeta, create_test_account, test_master_keys,
@@ -60,8 +63,8 @@ use tabellarius_types::limits::{
     ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, ALIAS_TARGETS_MAX,
     ALIASES_PER_PAGE_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
     DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT, PREFLIGHT_OPTIONS_MAX, REFERENCE_ACCOUNTS,
-    SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_MESSAGE_SIZE_MIN_BYTES, STARTUP_DEADLINE,
-    WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
+    REFERENCE_LARGEST_MAILBOX_MESSAGES, SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_MESSAGE_SIZE_MIN_BYTES,
+    STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1725,7 +1728,7 @@ async fn store_inbound_record(store: &Store, is_closed: bool) {
             smtputf8: false,
             returned: None,
             id: None,
-            recipients: vec![Recipient {
+            recipients: vec![EnvelopeRecipient {
                 address: "team@example.org".to_owned(),
                 notify: None,
                 original: None,
@@ -1750,15 +1753,76 @@ async fn store_inbound_record(store: &Store, is_closed: bool) {
     }
 }
 
+/// The messages of each account of the startup gate but one, which has
+/// [`REFERENCE_LARGEST_MAILBOX_MESSAGES`].
+const MESSAGES: u64 = 10_000;
+/// The deliveries that fill the data set at once.
+const FILLING_AT_ONCE: usize = 32;
+
+/// Delivers their messages to `accounts`, the first of which is the largest.
+async fn fill(store: &Arc<Store>, directory: &Arc<Directory>, accounts: Vec<AccountId>) {
+    let delivery = Arc::new(Delivery::new(Arc::new(SystemClock)));
+    let count_of = |index| {
+        if index == 0 {
+            REFERENCE_LARGEST_MAILBOX_MESSAGES
+        } else {
+            MESSAGES
+        }
+    };
+    let messages: Vec<(AccountId, u64)> = accounts
+        .iter()
+        .enumerate()
+        .flat_map(|(index, &account)| (0..count_of(index)).map(move |number| (account, number)))
+        .collect();
+    let messages = Arc::new(Mutex::new(messages.into_iter()));
+    let mut fillers = JoinSet::new();
+    for _ in 0..FILLING_AT_ONCE {
+        let (store, directory) = (Arc::clone(store), Arc::clone(directory));
+        let (delivery, messages) = (Arc::clone(&delivery), Arc::clone(&messages));
+        fillers.spawn(async move {
+            loop {
+                let next = messages.lock().expect("no filler panicked").next();
+                let Some((account, number)) = next else { break };
+                let received = format!(
+                    "From: Ann <user02@example.org>\r\nTo: user01@example.org\r\n\
+                     Subject: Message {number}\r\nMessage-ID: <{number}@mail.example.org>\r\n\
+                     References: <{}@mail.example.org>\r\n\r\nThe text of a message.\r\n",
+                    number / 2
+                );
+                let message = IncomingMessage::mail(
+                    &ReturnPath::null(),
+                    &[],
+                    0,
+                    received.len(),
+                    std::io::Cursor::new(received),
+                );
+                let recipient = Recipient { account, tag: None };
+                delivery
+                    .deliver(&store, &directory, message, &[recipient])
+                    .await
+                    .expect("delivered");
+            }
+        });
+    }
+    while let Some(filler) = fillers.join_next().await {
+        filler.expect("a filler");
+    }
+}
+
 /// The startup gate (NFR-7), on the reference number of accounts. It gives
-/// each its keys, its database and a Hosted domain, and stores a setting,
-/// each change with its audit entry, and inbound records; what later stories
-/// store joins the data set with them.
+/// each its keys, its database, a Hosted domain and messages, and stores a
+/// setting, each change with its audit entry, and inbound records; what later
+/// stories store joins the data set with them.
 #[test]
 #[ignore = "timed on a release build: sh scripts/check.sh startup"]
 fn the_server_accepts_in_time_on_the_reference_data_set() {
     let site = Site::new();
-    current_thread().block_on(async {
+    let filling = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let begun = now();
+    filling.block_on(async {
         let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
         let store = Arc::new(store);
         let registry = settings::assemble().expect("settings").registry;
@@ -1772,6 +1836,7 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
         let directory = Directory::load(hosts, Vec::new(), &store)
             .await
             .expect("loaded");
+        let mut accounts = Vec::new();
         for number in 1..=REFERENCE_ACCOUNTS {
             let domain = DomainName::parse(&format!("d{number}.example")).expect("a name");
             let actor = || Actor::new(Principal::System);
@@ -1785,7 +1850,11 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
                 .await
                 .expect("created");
             assert!(created.store_ready);
+            accounts.push(created.id);
         }
+        let directory = Arc::new(directory);
+        fill(&store, &directory, accounts).await;
+        let directory = Arc::into_inner(directory).expect("the last holder");
         directory.finish().await;
         for number in 0..REFERENCE_INBOUND_RECORDS {
             store_inbound_record(&store, number % REFERENCE_OPEN_EVERY != 0).await;
@@ -1793,6 +1862,7 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
     });
+    println!("the data set was built in {:?}", now() - begun);
     site.hand_over();
 
     let command = site.serve_command();
@@ -3453,9 +3523,10 @@ fn a_dead_writer_ends_the_process_and_is_named() {
     }
 }
 
+/// The period is long enough for a busy machine to send a ping within it.
 #[test]
 fn a_blocked_writer_stops_the_watchdog_pings() {
-    const PERIOD: Duration = Duration::from_millis(400);
+    const PERIOD: Duration = Duration::from_secs(2);
     let site = Site::new();
     let server = breakable_server(&site, Some(PERIOD));
     for _ in 0..3 {

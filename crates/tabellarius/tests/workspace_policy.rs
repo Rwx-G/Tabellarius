@@ -1978,6 +1978,25 @@ fn every_crate_that_contacts_the_outside_is_in_the_egress_registry() {
     assert_eq!(contacting, declared);
 }
 
+/// The constructor of the op that puts a message in an account. The store
+/// must let another crate call it, so the compiler cannot keep it to one.
+const DELIVERY_CONSTRUCTOR: &str = "deliver_message";
+
+/// The one local delivery pipeline (AD-28) is the only builder of that op.
+#[test]
+fn only_the_delivery_crate_builds_the_op_that_delivers_a_message() {
+    let crates = workspace_root().join("crates");
+    let builders: Vec<String> = std::fs::read_dir(&crates)
+        .expect("the crates are listable")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| sources_name(&path.join("src"), &[DELIVERY_CONSTRUCTOR]))
+        .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+        // It defines the constructor, and its tests call it.
+        .filter(|name| name != "store")
+        .collect();
+    assert_eq!(builders, ["delivery"]);
+}
+
 /// Features that exist for tests or for the fuzz targets only: the binary's
 /// graph never enables them, whoever declares them.
 const TEST_ONLY_FEATURES: &[&str] = &[

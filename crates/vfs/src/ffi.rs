@@ -10,7 +10,9 @@
 //! unix VFS ignores its `sqlite3_vfs` argument (SQLite 3.54.1 `os_unix.c`;
 //! only `unixOpen` reads `pAppData`), so they are used as they are.
 
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, OsStr, c_int, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -337,6 +339,7 @@ unsafe extern "C" fn x_open(
         database,
         InnerFile(inner),
         registered_as,
+        PathBuf::from(OsStr::from_bytes(name_bytes)),
     ));
     // SAFETY: the block starts with an EncryptedFile (OWN_SIZE bytes).
     unsafe {
@@ -424,15 +427,7 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: i64) -> c_in
 #[allow(unsafe_code, reason = "registered in crates/vfs/UNSAFE.md")]
 unsafe extern "C" fn x_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     // SAFETY: a file x_open opened.
-    let state = unsafe { state_of(file) };
-    match state.flush_pending_header() {
-        #[cfg(feature = "fault-injection")]
-        Ok(()) if state.role() == FileRole::Wal && state.database().takes_wal_sync_failure() => {
-            ffi::SQLITE_IOERR_FSYNC
-        }
-        Ok(()) => state.inner().sync(flags),
-        Err(code) => code,
-    }
+    unsafe { state_of(file) }.sync(flags)
 }
 
 #[allow(unsafe_code, reason = "registered in crates/vfs/UNSAFE.md")]
