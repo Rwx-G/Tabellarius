@@ -12,9 +12,17 @@
 //!
 //! # Optional, one table per listener.
 //! [[listeners]]
-//! protocol = "smtp"
-//! address = "[::]:25"
+//! protocol = "https"
+//! address = "0.0.0.0:443"
+//!
+//! [[listeners]]
+//! protocol = "https"
+//! address = "[::]:443"
 //! ```
+//!
+//! A listener on an IPv6 address takes connections over IPv6 alone,
+//! whatever the setting of the system: a server reached over both lists
+//! both, as above.
 //!
 //! A file with an unknown key, without a required one or with a value that
 //! does not parse stops the start ([`BootstrapError`], naming the file and
@@ -181,7 +189,7 @@ impl Bootstrap {
             })?,
             hosts: keys.required(
                 "host_name",
-                "a fully qualified host name, short enough for a label before it",
+                "a fully qualified host name, short enough for the names the server derives from it, such as `content.` before it",
                 |value| {
                     let mail_host = DomainName::parse_typed(value.as_str()?).ok()?;
                     HostSet::new(mail_host).ok()

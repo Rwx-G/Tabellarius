@@ -4,8 +4,8 @@
 #
 # `allow-invalid = true` marks an entry clippy cannot resolve yet: its crate
 # is not in the dependency graph, or the crate gates the path behind a
-# feature that nothing enables (`tokio::time` needs `time`,
-# `Resolver::builder` needs `system-config`). The story that brings the path in removes the flag and adds a
+# feature that nothing enables (`Resolver::builder` needs `system-config`).
+# The story that brings the path in removes the flag and adds a
 # fixture call proving the entry fires: `tests/fixtures/clock-gate` must call
 # every entry without the flag, and the policy test fails on a flag whose
 # path is resolvable.
@@ -16,19 +16,19 @@ disallowed-methods = [
     { path = "std::time::Instant::elapsed", reason = "reads the monotonic clock; read time through the injected types::Clock (Time convention)" },
     { path = "tokio::time::Instant::now", reason = "read time through the injected types::Clock (Time convention)" },
 
-    { path = "rustls::ServerConfig::builder", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
-    { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
-    { path = "rustls::ServerConfig::builder_with_provider", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
-    { path = "rustls::ServerConfig::builder_with_details", reason = "server TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
-    { path = "rustls::ClientConfig::builder", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
-    { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
-    { path = "rustls::ClientConfig::builder_with_provider", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
-    { path = "rustls::ClientConfig::builder_with_details", reason = "client TLS configs are built only in the tls crate (AD-10)", allow-invalid = true },
+    { path = "rustls::ServerConfig::builder", reason = "server TLS configs are built only in the tls crate (AD-10)" },
+    { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "server TLS configs are built only in the tls crate (AD-10)" },
+    { path = "rustls::ServerConfig::builder_with_provider", reason = "server TLS configs are built only in the tls crate (AD-10)" },
+    { path = "rustls::ServerConfig::builder_with_details", reason = "server TLS configs are built only in the tls crate (AD-10)" },
+    { path = "rustls::ClientConfig::builder", reason = "client TLS configs are built only in the tls crate (AD-10)" },
+    { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "client TLS configs are built only in the tls crate (AD-10)" },
+    { path = "rustls::ClientConfig::builder_with_provider", reason = "client TLS configs are built only in the tls crate (AD-10)" },
+    { path = "rustls::ClientConfig::builder_with_details", reason = "client TLS configs are built only in the tls crate (AD-10)" },
 
     { path = "hyper::client::conn::http1::handshake", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
     { path = "hyper::client::conn::http1::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
-    { path = "hyper_util::client::legacy::Client::builder", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
-    { path = "hyper_util::client::legacy::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
+    { path = "hyper_util::client::legacy::Client::builder", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
+    { path = "hyper_util::client::legacy::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
 
     { path = "hickory_resolver::Resolver::builder", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
     { path = "hickory_resolver::Resolver::builder_tokio", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },

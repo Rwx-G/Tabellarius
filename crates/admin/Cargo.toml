@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 axum.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tabellarius-acme.workspace = true
 tabellarius-alert.workspace = true
 tabellarius-audit.workspace = true
 tabellarius-config.workspace = true
@@ -23,7 +25,6 @@ tabellarius-types.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 # The test KEK, and the seams that stop a writer and change rows behind the
 # ops' back.
 tabellarius-store = { workspace = true, features = ["test-families"] }

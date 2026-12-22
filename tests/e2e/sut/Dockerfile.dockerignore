@@ -7,3 +7,5 @@
 !.cargo/config.toml
 !crates/
 crates/*/target/
+!third_party/
+third_party/*/target/

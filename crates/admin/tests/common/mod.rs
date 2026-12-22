@@ -84,7 +84,8 @@ pub async fn directory(usage: Vec<UsageHook>, store: &Store) -> Arc<Directory> {
 }
 
 /// What the API acts on: `store`, with the settings `settings` registers as
-/// it holds them, no use of a Hosted domain and a DNS that is [`Down`].
+/// it holds them, no use of a Hosted domain, a DNS that is [`Down`] and no
+/// certificate.
 pub async fn admin(
     settings: SettingsBuilder,
     store: &Arc<Store>,
@@ -100,6 +101,7 @@ pub async fn admin(
         clock,
         started: Duration::ZERO,
         version: "1.2.3",
+        certificates: Default::default(),
         internal_failures: Box::new(|| 0),
     }
 }

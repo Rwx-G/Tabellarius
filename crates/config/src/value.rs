@@ -88,7 +88,7 @@ impl Value {
             Kind::Text => is_one_line(text).then(|| Value::Text(text.to_owned())),
         };
         value.ok_or_else(|| Refusal::NotOfKind {
-            text: shown(text),
+            text: Some(shown(text)),
             kind,
         })
     }
@@ -157,18 +157,18 @@ fn shown(text: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     /// The text does not write a value of the setting's type.
-    #[error("`{text}` is not {}", expected(*kind))]
+    #[error("{} is not {}", named(text), expected(*kind))]
     NotOfKind {
-        /// The text, cut when it is long.
-        text: String,
+        /// The text, cut when it is long; none when it is about a person.
+        text: Option<String>,
         /// The type of the setting.
         kind: Kind,
     },
     /// The value is out of the setting's bounds.
-    #[error("`{text}` is out of bounds: {bounds}")]
+    #[error("{} is out of bounds: {bounds}", named(text))]
     OutOfBounds {
-        /// The value, cut when it is long.
-        text: String,
+        /// The value, cut when it is long; none when it is about a person.
+        text: Option<String>,
         /// What the bounds allow.
         bounds: String,
     },
@@ -184,6 +184,24 @@ pub enum Refusal {
     /// The stored value is no text at all.
     #[error("the stored value is not UTF-8")]
     NotUtf8,
+}
+
+impl Refusal {
+    /// The same refusal, which no longer says what was refused.
+    pub(crate) fn without_the_value(self) -> Self {
+        match self {
+            Refusal::NotOfKind { text: _, kind } => Refusal::NotOfKind { text: None, kind },
+            Refusal::OutOfBounds { text: _, bounds } => Refusal::OutOfBounds { text: None, bounds },
+            Refusal::StoredKind { .. } | Refusal::NotUtf8 => self,
+        }
+    }
+}
+
+fn named(text: &Option<String>) -> String {
+    match text {
+        Some(text) => format!("`{text}`"),
+        None => "the value".to_owned(),
+    }
 }
 
 /// What a value of `kind` looks like, for the person who wrote another one.
@@ -205,10 +223,42 @@ pub struct Range<T> {
     pub max: T,
 }
 
-/// The longest value of a text setting, in UTF-8 bytes, at most
-/// [`SETTING_TEXT_MAX_BYTES`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MaxBytes(pub usize);
+/// The values of a text setting.
+#[derive(Clone, Copy, Debug)]
+pub struct TextBounds {
+    /// The longest one, in UTF-8 bytes, at most [`SETTING_TEXT_MAX_BYTES`].
+    pub max_bytes: usize,
+    /// What else a value must be.
+    pub rule: Option<TextRule>,
+}
+
+/// What the text of a setting must be, by the crate it configures.
+#[derive(Clone, Copy, Debug)]
+pub struct TextRule {
+    /// Whether it allows a text.
+    pub allows: fn(&str) -> bool,
+    /// The texts it allows, in words.
+    pub describe: fn() -> String,
+}
+
+impl TextBounds {
+    /// Any text of at most `max_bytes`.
+    pub const fn max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            rule: None,
+        }
+    }
+
+    /// The texts `allows` accepts, which `describe` says in words, as long
+    /// as a setting can be.
+    pub const fn rule(allows: fn(&str) -> bool, describe: fn() -> String) -> Self {
+        Self {
+            max_bytes: SETTING_TEXT_MAX_BYTES,
+            rule: Some(TextRule { allows, describe }),
+        }
+    }
+}
 
 mod sealed {
     pub trait Sealed {}
@@ -354,7 +404,7 @@ fn is_whole_milliseconds(duration: Duration) -> bool {
 
 impl SettingType for String {
     type Default = &'static str;
-    type Bounds = MaxBytes;
+    type Bounds = TextBounds;
     const KIND: Kind = Kind::Text;
 
     fn from_default(default: &'static str) -> Self {
@@ -372,16 +422,20 @@ impl SettingType for String {
         }
     }
 
-    fn is_within(&self, MaxBytes(most): &MaxBytes) -> bool {
-        self.len() <= *most
+    fn is_within(&self, bounds: &TextBounds) -> bool {
+        self.len() <= bounds.max_bytes && bounds.rule.is_none_or(|rule| (rule.allows)(self))
     }
 
-    fn describe(MaxBytes(most): &MaxBytes) -> String {
-        format!("at most {most} bytes")
+    fn describe(bounds: &TextBounds) -> String {
+        let length = format!("at most {} bytes", bounds.max_bytes);
+        match bounds.rule {
+            Some(rule) => format!("{}; {length}", (rule.describe)()),
+            None => length,
+        }
     }
 
-    fn is_sound(MaxBytes(most): &MaxBytes) -> bool {
-        *most <= SETTING_TEXT_MAX_BYTES
+    fn is_sound(bounds: &TextBounds) -> bool {
+        bounds.max_bytes <= SETTING_TEXT_MAX_BYTES
     }
 }
 
@@ -395,7 +449,7 @@ pub(crate) fn accept<T: SettingType>(value: &Value, bounds: &T::Bounds) -> Resul
         Ok(typed)
     } else {
         Err(Refusal::OutOfBounds {
-            text: shown(&value.to_string()),
+            text: Some(shown(&value.to_string())),
             bounds: T::describe(bounds),
         })
     }
@@ -467,7 +521,28 @@ mod tests {
         // Bytes, not characters.
         for (text, accepted) in [("abcd", true), ("ab\u{e9}", true), ("abc\u{e9}", false)] {
             let value = Value::Text(text.to_owned());
-            assert_eq!(accept::<String>(&value, &MaxBytes(4)).is_ok(), accepted);
+            let bounds = TextBounds::max_bytes(4);
+            assert_eq!(accept::<String>(&value, &bounds).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn a_text_rule_narrows_the_values_and_says_so() {
+        let bounds = TextBounds {
+            max_bytes: 4,
+            ..TextBounds::rule(|text| text.starts_with('a'), || "an a first".to_owned())
+        };
+        for (text, accepted) in [("a", true), ("abcd", true), ("b", false), ("abcde", false)] {
+            let value = Value::Text(text.to_owned());
+            assert_eq!(
+                accept::<String>(&value, &bounds).is_ok(),
+                accepted,
+                "{text}"
+            );
+        }
+        let described = String::describe(&bounds);
+        for part in ["an a first", "4 bytes"] {
+            assert!(described.contains(part), "{described}");
         }
     }
 

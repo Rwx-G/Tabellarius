@@ -22,9 +22,10 @@
 //! [`Settings::set`] checks the value, commits it with its audit entry in
 //! one batch, then updates the handles, in the order of the commits.
 //! Settings hold no secret: values are listed, audited and logged as they
-//! are. For the same reason no setting is registered whose value is about a
-//! person, such as a contact address, until a registration can say so and
-//! its values stay out of the audit log (story 2.7).
+//! are. The registration of one whose value is about a person, such as a
+//! contact address, says so ([`Setting::personal`]): its values are still
+//! listed to the Operator, but its audit entries say only that it changed,
+//! and no message repeats them.
 
 #![forbid(unsafe_code)]
 
@@ -39,4 +40,4 @@ mod tests;
 pub use family::{SettingsError, SettingsFamily, SettingsOp, StoreSetting};
 pub use registry::{Handle, Setting, SettingsBuilder, SettingsRegistry, SettingsRegistryError};
 pub use settings::{Ignored, Outcome, SetError, SettingState, Settings, Source};
-pub use value::{Kind, MaxBytes, Range, Refusal, SettingType, Value};
+pub use value::{Kind, Range, Refusal, SettingType, TextBounds, TextRule, Value};

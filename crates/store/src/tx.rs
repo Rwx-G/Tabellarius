@@ -930,6 +930,17 @@ impl<'a> Prepare<'a> {
             .map_err(TxError::ServerKey)
     }
 
+    /// Refuses a `generation` that is not live, for an op carrying a value
+    /// sealed before it was submitted
+    /// ([`Store::seal_signing_key`](crate::Store::seal_signing_key)): the
+    /// generation may have retired since, and its row would never open.
+    pub fn check_server_generation(&self, generation: KeyGeneration) -> Result<(), TxError> {
+        self.server_deks()?
+            .get(generation)
+            .map(drop)
+            .map_err(TxError::ServerKey)
+    }
+
     /// The live generations now: the caller holds the write connection, so
     /// no retirement passes between this reading and the commit.
     fn server_deks(&self) -> Result<Arc<Keyring>, TxError> {

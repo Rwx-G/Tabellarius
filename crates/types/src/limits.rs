@@ -315,6 +315,11 @@ pub const ADMIN_BODY_MAX_BYTES: usize = 64 * KIB as usize;
 /// The largest reply an admin command reads.
 pub const ADMIN_REPLY_MAX_BYTES: usize = MIB as usize;
 
+/// How much JSON a page of the certificates holds before it ends: the group
+/// that reaches it is the last one, so a page is longer than this by one
+/// group at most.
+pub const CERTIFICATES_PAGE_BYTES: usize = 16 * KIB as usize;
+
 /// How long an admin connection may take to send the headers of its next
 /// request, and how long it may leave a response unread (AD-15).
 pub const ADMIN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -342,6 +347,121 @@ pub const DRAIN_STORE_RESERVE: Duration = Duration::from_millis(500);
 /// The part of the drain kept for the process to exit once the drain was
 /// cut.
 pub const DRAIN_EXIT_RESERVE: Duration = Duration::from_millis(100);
+
+/// The connections the web listeners, `https` and `http` together, serve at
+/// once; the next one is closed unanswered. They hold no memory on the
+/// reference load, whose sessions are other ones. An initial value, not
+/// measured.
+pub const WEB_CONNECTIONS_MAX: usize = 256;
+
+/// The connections of [`WEB_CONNECTIONS_MAX`] one address may have, an IPv6
+/// network of 64 bits counting as one address. A certification authority may
+/// verify every name of a certificate from one address at once.
+pub const WEB_CONNECTIONS_PER_ADDRESS_MAX: usize = 32;
+
+const _: () = assert!(
+    WEB_CONNECTIONS_PER_ADDRESS_MAX > CERTIFICATE_NAMES_MAX,
+    "a certification authority could not verify a whole certificate at once"
+);
+
+/// The connections of [`WEB_CONNECTIONS_MAX`] one IPv6 network of 48 bits may
+/// have, the most a subscriber usually gets: its networks of 64 bits are too
+/// many to count apart.
+pub const WEB_CONNECTIONS_PER_NETWORK_MAX: usize = 64;
+
+/// How long one web connection may last, whatever it asks. It is then closed
+/// after the response under way, which has [`WEB_REQUEST_TIMEOUT`] to end.
+pub const WEB_CONNECTION_LIFE: Duration = Duration::from_secs(10 * 60);
+
+/// How long a peer may take from its connection to the end of its TLS
+/// handshake.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The request line and headers of one web request, and the size of each of
+/// its connection's two buffers (AD-15).
+pub const WEB_HEADER_MAX_BYTES: usize = 16 * KIB as usize;
+
+/// The header fields of one web request (AD-15).
+pub const WEB_HEADERS_MAX: usize = 64;
+
+/// The body of one web request (AD-15), while nothing served takes one.
+pub const WEB_BODY_MAX_BYTES: usize = 4 * KIB as usize;
+
+/// How long a web peer may take to send the headers of its next request, and
+/// how long it may leave a response unread (AD-15).
+pub const WEB_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long one web request may take, its body and its handler (AD-15).
+pub const WEB_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the web connections left at a stop have to end by themselves,
+/// inside the drain.
+pub const WEB_DRAIN_PATIENCE: Duration = Duration::from_millis(250);
+
+/// The names of one certificate. The certification authorities that issue
+/// the shortest-lived certificates take no more.
+pub const CERTIFICATE_NAMES_MAX: usize = 25;
+
+/// A certificate with the chain a certification authority sends for it, in
+/// its text form (AD-15).
+pub const CERTIFICATE_CHAIN_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// The certificates in such a chain (AD-15).
+pub const CERTIFICATE_CHAIN_LENGTH_MAX: usize = 10;
+
+/// The certificates in use, their chains and keys. A share, not measured.
+pub const CERTIFICATES_BYTES: u64 = MIB;
+
+/// One answer of a certification authority, headers apart (AD-15): its chain
+/// is the largest.
+pub const ACME_REPLY_MAX_BYTES: usize = CERTIFICATE_CHAIN_MAX_BYTES;
+
+/// The header of one answer of a certification authority (AD-15).
+pub const ACME_REPLY_HEADER_MAX_BYTES: usize = 16 * KIB as usize;
+
+/// How long one request to a certification authority may take, from the
+/// lookup of its name to the last byte of the answer.
+pub const ACME_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the server waits for a certification authority at one step of an
+/// order: for the challenges of a round to be verified, for the order to be
+/// ready, then for the certificate. The attempt fails when a step takes
+/// longer; [`ACME_ATTEMPT_TIMEOUT`] bounds all of them together.
+pub const ACME_ORDER_STEP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the certificate of an order that was requested, and did not come
+/// in time, is asked for again before another one is ordered.
+pub const ACME_FINALIZED_ORDER_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long an attempt at a certificate may make requests, whatever the
+/// certification authority answers: no request begins later. The groups that
+/// wait for their turn wait no longer than that.
+pub const ACME_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long a group of names waits after its first failed order; each
+/// failure doubles the wait. An attempt fails two validations at most, one
+/// per challenge, and Let's Encrypt allows five per name and hour, giving one
+/// back every twelve minutes: from this wait on, doubling stays below that.
+pub const ACME_RETRY_MIN: Duration = Duration::from_secs(10 * 60);
+
+/// The longest wait of a group of names after a failure, unless the
+/// certification authority asks for a longer one.
+pub const ACME_RETRY_MAX: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// The longest wait a certification authority can ask for.
+pub const ACME_RETRY_AFTER_MAX: Duration = Duration::from_secs(7 * DAY_SECONDS);
+
+/// How long after its first lookup a name left out of its certificate is
+/// looked up again; each lookup that leaves one out doubles the wait.
+pub const ACME_NAME_RETRY_MIN: Duration = Duration::from_secs(5);
+
+/// The longest wait between two lookups of a name left out.
+pub const ACME_NAME_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// How long a certificate is kept before another one replaces it that lacks
+/// a name it has and the server still answers to: names that come and go in
+/// the DNS then reach no rate limit of a certification authority.
+pub const ACME_NAME_LOSS_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
 
 /// NFR-7: from the start of the process to the first connection accepted,
 /// on the reference load.
@@ -680,6 +800,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         ADMIN_CONNECTIONS_MAX as u64 * ADMIN_CONNECTION_BYTES,
     ),
     line("TLS sessions", REFERENCE_SESSIONS * TLS_SESSION_BYTES),
+    line("certificates in use", CERTIFICATES_BYTES),
     line(
         "selected mailboxes",
         REFERENCE_SESSIONS
@@ -746,7 +867,9 @@ pub const fn memory_budget_total() -> u64 {
 
 const _: () = assert!(
     DRAIN_STORE_RESERVE.as_millis() < DRAIN_DEADLINE_MIN.as_millis()
-        && DRAIN_EXIT_RESERVE.as_millis() < DRAIN_STORE_RESERVE.as_millis(),
+        && DRAIN_EXIT_RESERVE.as_millis() < DRAIN_STORE_RESERVE.as_millis()
+        && WEB_DRAIN_PATIENCE.as_millis() + DRAIN_STORE_RESERVE.as_millis()
+            < DRAIN_DEADLINE_MIN.as_millis(),
     "the drain leaves no time for the connections or for the store"
 );
 
@@ -758,6 +881,23 @@ const _: () = assert!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Let's Encrypt, 2026-12: failed validations per account, name and hour.
+    const FAILED_VALIDATIONS_PER_HOUR: f64 = 5.0;
+
+    #[test]
+    fn the_retries_of_an_order_stay_below_the_limit_on_failed_validations() {
+        const FAILED_PER_ATTEMPT: f64 = 2.0;
+        let mut left = FAILED_VALIDATIONS_PER_HOUR;
+        let mut wait = ACME_RETRY_MIN;
+        while wait < ACME_RETRY_MAX {
+            left -= FAILED_PER_ATTEMPT;
+            assert!(left >= 0.0, "refused before a wait of {wait:?}");
+            left += wait.as_secs_f64() / 3600.0 * FAILED_VALIDATIONS_PER_HOUR;
+            left = left.min(FAILED_VALIDATIONS_PER_HOUR);
+            wait *= 2;
+        }
+    }
 
     #[test]
     fn the_components_sum_under_the_nfr1_ceiling() {

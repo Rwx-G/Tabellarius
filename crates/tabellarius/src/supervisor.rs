@@ -8,12 +8,12 @@
 //! non-zero status; a signal while the store opens ends it like a kill, with
 //! status 0.
 //!
-//! One cancellation token stops everything: the admin socket stops
-//! accepting and says goodbye, the background tasks end, and the store
-//! closes last, within the setting `server.drain_deadline` as it is when
-//! the stop begins. A signal, a dead writer and a background task that ends
-//! on its own all go through that same drain; they differ by the exit
-//! status.
+//! One cancellation token stops everything: the admin socket and the
+//! listeners stop accepting and say goodbye, the background tasks end, the
+//! changes whose caller left come to their end, and the store closes last,
+//! within the setting `server.drain_deadline` as it is when the stop begins.
+//! A signal, a dead writer and a background task that ends on its own all go
+//! through that same drain; they differ by the exit status.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use axum::Router;
 use rustix::fs::Mode;
+use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through};
 use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Settings, SettingsRegistry};
@@ -31,6 +32,7 @@ use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
+use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
@@ -45,12 +47,13 @@ use tracing::Instrument;
 
 use crate::admin_socket::{self, AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
+use crate::listeners::{Admission, Listeners, Protocol, Web};
 use crate::logging::describe;
 use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
-use crate::settings::{Sections, ServerSettings};
-use crate::{dns_status, exit_status, listeners, logging, maintenance, watchdog};
+use crate::settings::{AcmeSettings, Sections, ServerSettings, TlsSettings};
+use crate::{dns_status, exit_status, logging, maintenance, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
 /// the store and the alerts it acts on and the background tasks of the
@@ -106,10 +109,18 @@ pub(crate) fn serve(
     let Registries {
         ops,
         intents,
-        settings: Sections { registry, server },
+        settings:
+            Sections {
+                registry,
+                server,
+                tls,
+                acme,
+            },
     } = registries;
     let server = Server {
         settings: server,
+        tls,
+        acme,
         bootstrap,
         resolv_conf: resolv_conf.to_owned(),
         uid,
@@ -170,6 +181,8 @@ impl StopSignals {
 
 struct Server {
     settings: ServerSettings,
+    tls: TlsSettings,
+    acme: AcmeSettings,
     bootstrap: Bootstrap,
     resolv_conf: PathBuf,
     uid: u32,
@@ -186,7 +199,8 @@ struct Running {
     drain_deadline: Arc<OnceLock<Duration>>,
     settings: Arc<Settings>,
     directory: Arc<Directory>,
-    socket: JoinSet<()>,
+    /// The admin socket and the network listeners.
+    listeners: JoinSet<()>,
     background: JoinSet<()>,
     refused_listeners: usize,
 }
@@ -245,6 +259,7 @@ impl Server {
             Ok((settings, alerts, directory)) => {
                 log_broken_audit_end(&store).await;
                 self.start(&store, settings, &alerts, directory, extend)
+                    .await
             }
             Err(reason) => Err(reason),
         };
@@ -269,7 +284,7 @@ impl Server {
 
     /// Opens the listeners and the admin socket and starts the background
     /// tasks.
-    fn start(
+    async fn start(
         &self,
         store: &Arc<Store>,
         settings: Arc<Settings>,
@@ -277,10 +292,8 @@ impl Server {
         directory: Arc<Directory>,
         extend: impl Extend,
     ) -> Result<Running, String> {
-        let refused_listeners = listeners::refuse_unserved(&self.bootstrap.listeners);
-        let admin_socket =
-            AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
-
+        let listeners = Listeners::open(&self.bootstrap.listeners)?;
+        let refused_listeners = listeners.refused;
         let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
             resolv_conf: self.resolv_conf.clone(),
             trust_anchor: TrustAnchor::root(),
@@ -288,6 +301,46 @@ impl Server {
             clock: Arc::clone(&self.clock),
             cache_usage: self.metrics.dns_cache_usage(),
         }));
+        let certificates = Arc::new(Certificates::default());
+        let tls = Arc::new(ServerTls::new(
+            self.tls.source(),
+            Arc::clone(&self.clock),
+            Arc::clone(&certificates),
+        ));
+        let challenges = [
+            (Protocol::Https, Challenge::TlsAlpn01),
+            (Protocol::Http, Challenge::Http01),
+        ];
+        let environment = Environment {
+            store: Arc::clone(store),
+            lookup: addresses_through(Arc::clone(&dns)),
+            server: Arc::clone(&tls),
+            client: ClientTls::new(self.tls.source(), Arc::clone(&self.clock)),
+            certificates,
+            clock: Arc::clone(&self.clock),
+            settings: self.acme.source(),
+            challenges: challenges
+                .into_iter()
+                .filter(|(protocol, _)| listeners.serve(*protocol))
+                .map(|(_, challenge)| challenge)
+                .collect(),
+            trust_anchors: None,
+            attempted: self.metrics.acme_attempts(),
+        };
+        let issuance = Issuance::load(environment, directory.hosts(), settings.changes())
+            .await
+            .map_err(|error| format!("cannot read the certificates: {}", describe(&error)))?;
+        let web = Web {
+            secure: tabellarius_http::secure_web(),
+            plain: tabellarius_http::plain_web(issuance.http_challenges(), directory.hosts()),
+            tls,
+            metrics: Arc::clone(&self.metrics),
+            pseudonyms: Arc::clone(&self.pseudonyms),
+            admission: Admission::default(),
+        };
+        let admin_socket =
+            AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
+
         let metrics = Arc::clone(&self.metrics);
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
@@ -297,6 +350,7 @@ impl Server {
             clock: Arc::clone(&self.clock),
             started: self.started,
             version: env!("CARGO_PKG_VERSION"),
+            certificates: issuance.status(),
             internal_failures: Box::new(move || metrics.internal_failures.get()),
         });
         let api = dns_status::add_to(api, Arc::clone(&dns));
@@ -308,12 +362,13 @@ impl Server {
             uid: self.uid,
         };
         let stop = CancellationToken::new();
-        let mut socket = JoinSet::new();
+        let mut serving = JoinSet::new();
         let drain_deadline = Arc::new(OnceLock::new());
         let decided = Arc::clone(&drain_deadline);
-        socket.spawn(service.run(admin_socket, stop.child_token(), move || {
+        serving.spawn(service.run(admin_socket, stop.child_token(), move || {
             *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE
         }));
+        listeners.start(web, &mut serving, &stop);
         background.spawn(job(
             "maintenance",
             stop.child_token(),
@@ -326,12 +381,13 @@ impl Server {
         background.spawn(job("dns", stop.child_token(), async move {
             dns.watch().await;
         }));
+        background.spawn(job("acme", stop.child_token(), issuance.run()));
         Ok(Running {
             stop,
             drain_deadline,
             settings,
             directory,
-            socket,
+            listeners: serving,
             background,
             refused_listeners,
         })
@@ -373,7 +429,7 @@ impl Server {
                 running.drain_deadline.get_or_init(|| deadline);
                 notify(sd_notify::NotifyState::Stopping);
                 running.stop.cancel();
-                while running.socket.join_next().await.is_some() {}
+                while running.listeners.join_next().await.is_some() {}
                 while running.background.join_next().await.is_some() {}
                 running.settings.finish().await;
                 running.directory.finish().await;
@@ -430,7 +486,7 @@ impl Running {
                 tracing::info!(signal = name, "stopping");
                 exit_status::SUCCESS
             }
-            _ = self.socket.join_next() => ended_early("admin socket"),
+            _ = self.listeners.join_next() => ended_early("listener"),
             _ = self.background.join_next() => ended_early("background"),
         }
     }

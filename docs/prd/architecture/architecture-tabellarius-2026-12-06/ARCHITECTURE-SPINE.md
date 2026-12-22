@@ -466,6 +466,7 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | tokio-rustls | 0.26.6 |
 | aws-lc-rs (sole crypto provider) | 1.20.0 |
 | instant-acme (`aws-lc-rs` feature) | 0.8.6 |
+| rcgen (certificate requests and the TLS-ALPN-01 certificate, owner decision of 2026-12-22; `default-features = false`, `aws_lc_rs`) | 0.14.12 |
 | hickory-resolver (`default-features = false`; `dnssec-aws-lc-rs`, `tokio`) | 0.26.4 |
 | once_cell (`std`, in the graph of hickory-resolver, which links only with that feature on) | 1.21.4 |
 | idna (`default-features = false`; `alloc`, `compiled_data`; in the graph of hickory-resolver already) | 1.1.0 |

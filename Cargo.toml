@@ -14,6 +14,7 @@ authors = ["Romain G."]
 repository = "https://github.com/Rwx-G/Tabellarius"
 
 [workspace.dependencies]
+arc-swap = "1.9.5"
 # Only the aws-lc-sys backend: nothing here uses the other default features.
 # hickory-resolver turns `ring-io` on for itself.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
@@ -33,6 +34,9 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 # Internationalized domain names (owner decision 2026-12-22), at the version
 # hickory-resolver brings.
 idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
+# The ACME protocol over an HTTP client `acme` gives it: without the default
+# features it brings no client of its own.
+instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs"] }
 # Stack pins (AD-24): SQLite 3.54.1 bundled with FTS5. Only `vfs` and
 # `store` may depend on them (deny.toml wrappers); build flags live in
 # `.cargo/config.toml`. `hooks` gives `vfs` the authorizer that refuses
@@ -46,11 +50,17 @@ once_cell = { version = "1.21.4", default-features = false, features = ["std"] }
 # only when every fixture reproduces. `alloc` only: no heapless, no std I/O.
 postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
 prometheus-client = "0.26.0"
+# Certificate requests and the certificate of TLS-ALPN-01, signed by a key
+# of `crypto`.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks"] }
-rustix = { version = "1.1.6", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+# Named by `tls` alone (AD-10), like tokio-rustls.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sd-notify = "0.5.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tabellarius-acme = { path = "crates/acme" }
 tabellarius-admin = { path = "crates/admin" }
 tabellarius-alert = { path = "crates/alert" }
 tabellarius-audit = { path = "crates/audit" }
@@ -61,11 +71,13 @@ tabellarius-dns = { path = "crates/dns" }
 tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-http = { path = "crates/http" }
 tabellarius-store = { path = "crates/store" }
+tabellarius-tls = { path = "crates/tls" }
 tabellarius-types = { path = "crates/types" }
 tabellarius-vfs = { path = "crates/vfs" }
 thiserror = "2.0.21"
 # No default features: each crate turns on the ones it uses.
 tokio = { version = "1.55.0", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false }
 # The cancellation token only.
 tokio-util = { version = "0.7.20", default-features = false }
 toml = "1.2.3"

@@ -42,6 +42,9 @@
 #               CSPRNG and never to encrypt data, and no feature avoids it.
 #               Until hickory-resolver lands, cargo deny reports that
 #               wrapper as unused, a warning that does not fail the check.
+#               rustls and tokio-rustls are reached only through
+#               `tabellarius-tls`, and instant-acme through
+#               `tabellarius-acme`.
 #               AD-3: SQLite is reached only through `tabellarius-store` and
 #               `tabellarius-vfs`, and no other SQLite driver is allowed. A
 #               wrapper is the one crate allowed to depend on the banned
@@ -117,6 +120,10 @@ deny = [
     { crate = "md-5", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
     { crate = "password-hash", wrappers = ["tabellarius-auth"], reason = "AD-10: password hashing lives in auth only" },
     { crate = "sha-crypt", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
+
+    { crate = "rustls", wrappers = ["tabellarius-tls", "tokio-rustls"], reason = "AD-10: only tls builds TLS configurations" },
+    { crate = "tokio-rustls", wrappers = ["tabellarius-tls"], reason = "AD-10: only tls builds TLS configurations" },
+    { crate = "instant-acme", wrappers = ["tabellarius-acme"], reason = "AD-14: only acme talks to a certification authority" },
 
     { crate = "rusqlite", wrappers = ["tabellarius-store", "tabellarius-vfs", "tabellarius-fuzz"], reason = "AD-3: only store and vfs touch SQLite" },
     { crate = "libsqlite3-sys", wrappers = ["tabellarius-store", "tabellarius-vfs", "rusqlite"], reason = "AD-3: only store and vfs touch SQLite" },

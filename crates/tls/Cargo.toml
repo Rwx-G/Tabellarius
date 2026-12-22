@@ -1,0 +1,29 @@
+[package]
+name = "tabellarius-tls"
+description = "TLS of Tabellarius: the policy, the certificates in use and every rustls configuration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The verifier of TLS-ALPN-01 challenges (`verifier`), for the tests of the
+# crates that answer one; never on in a release build.
+test-verifier = []
+
+[dependencies]
+arc-swap.workspace = true
+rustls.workspace = true
+tabellarius-crypto.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+# The certificates of the tests.
+rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

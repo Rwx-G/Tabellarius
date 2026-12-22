@@ -22,7 +22,7 @@
 //! batch.push::<AuditFamily>(entry(
 //!     Action::SettingChange {
 //!         old: Some("1500ms".to_owned()),
-//!         new: "3s".to_owned(),
+//!         new: Some("3s".to_owned()),
 //!         weakens_security: false,
 //!     },
 //!     Target::Setting("server.drain_deadline".to_owned()),
@@ -91,10 +91,13 @@ pub enum Action {
         /// What the change overwrote: the text stored before, as it was,
         /// even one the build refused and did not use. Nothing in it is
         /// checked, so whoever shows it escapes it. None when nothing was
-        /// stored, which means the default of that build.
+        /// stored, which means the default of that build, and None when `new`
+        /// is.
         old: Option<String>,
-        /// The value after, in text form.
-        new: String,
+        /// The value after, in text form. None when the setting is about a
+        /// person: the entry then says that it changed and neither value,
+        /// since the log outlives them.
+        new: Option<String>,
         /// Whether a change of this setting can weaken the security of the
         /// server.
         weakens_security: bool,

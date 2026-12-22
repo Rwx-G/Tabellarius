@@ -12,7 +12,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::{Scratch, admin, call, directory, open_store, uri};
 use serde_json::{Value, json};
 use tabellarius_admin::{
-    AFTER_PARAMETER, Admin, CheckOutcome, DOMAINS_PATH, DnssecState, DomainPage,
+    AFTER_PARAMETER, Admin, CERTIFICATES_PATH, CheckOutcome, DOMAINS_PATH, DnssecState, DomainPage,
     DomainVerification, DomainView, HOST_NAMES_SEGMENT, NameView, VERIFICATION_SEGMENT,
     for_local_peer, router,
 };
@@ -287,6 +287,20 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
         (
             Method::GET,
             &format!("{DOMAINS_PATH}?before=example.org"),
+            &none,
+            StatusCode::BAD_REQUEST,
+            AFTER_PARAMETER,
+        ),
+        (
+            Method::GET,
+            &format!("{CERTIFICATES_PATH}?{AFTER_PARAMETER}=example.org"),
+            &none,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no place in the list",
+        ),
+        (
+            Method::GET,
+            &format!("{CERTIFICATES_PATH}?before=/0"),
             &none,
             StatusCode::BAD_REQUEST,
             AFTER_PARAMETER,

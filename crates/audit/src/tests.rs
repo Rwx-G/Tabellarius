@@ -69,7 +69,7 @@ fn account(number: u64) -> AccountId {
 fn change(new: &str) -> Action {
     Action::SettingChange {
         old: Some("old".to_owned()),
-        new: new.to_owned(),
+        new: Some(new.to_owned()),
         weakens_security: false,
     }
 }
@@ -140,7 +140,7 @@ async fn an_entry_holds_what_its_batch_says() {
     batch.push::<AuditFamily>(entry(
         Action::SettingChange {
             old: Some("one".to_owned()),
-            new: "two".to_owned(),
+            new: Some("two".to_owned()),
             weakens_security: true,
         },
         a_setting(),
@@ -153,7 +153,7 @@ async fn an_entry_holds_what_its_batch_says() {
         AT + 1,
         Action::SettingChange {
             old: None,
-            new: "three".to_owned(),
+            new: Some("three".to_owned()),
             weakens_security: false,
         },
         a_setting(),

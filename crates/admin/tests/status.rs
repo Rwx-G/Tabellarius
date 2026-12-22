@@ -13,7 +13,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::{Scratch, admin, open_store, uri};
 use tabellarius_admin::{
-    ALERTS_PATH, Admin, AlertList, STATUS_PATH, Status, WriterState, for_local_peer, router,
+    ALERTS_PATH, Admin, AlertList, CERTIFICATES_PATH, STATUS_PATH, Status, WriterState,
+    for_local_peer, router,
 };
 use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, RaiseAlert};
 use tabellarius_config::SettingsBuilder;
@@ -69,6 +70,12 @@ async fn the_status_names_what_runs() {
     for (router, method, path, expected) in [
         (api.clone(), Method::GET, STATUS_PATH, StatusCode::FORBIDDEN),
         (api.clone(), Method::GET, ALERTS_PATH, StatusCode::FORBIDDEN),
+        (
+            api.clone(),
+            Method::GET,
+            CERTIFICATES_PATH,
+            StatusCode::FORBIDDEN,
+        ),
         (
             for_local_peer(api.clone(), 1000),
             Method::GET,

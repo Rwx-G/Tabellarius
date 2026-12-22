@@ -15,12 +15,17 @@
 //! - the time the peer may leave a written response unread.
 //!
 //! An error the crate answers itself is a problem document ([`problem`]).
+//!
+//! [`plain_web`] and [`secure_web`] are what the listeners of ports 80 and
+//! 443 serve.
 
 #![forbid(unsafe_code)]
 
 mod connection;
 mod problem;
 mod stall;
+mod web;
 
 pub use connection::{ConnectionError, ConnectionLimits, serve_connection};
 pub use problem::problem;
+pub use web::{plain_web, secure_web};

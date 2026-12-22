@@ -1,10 +1,10 @@
 //! Workspace policy: the crate layer allow-list (AD-2), the unsafe policy
-//! (AD-15), the overflow checks of the parsers, the clock gate and the
-//! commit scopes, checked against `layers.toml`, `cargo metadata`, the crate
-//! roots, `CONTRIBUTING.md` and the spine's AD-2 and commit scope tables;
-//! and the text hygiene of every file git tracks or would track (no em dash,
-//! emoji or carriage return), with the typos configuration that runs beside
-//! it.
+//! (AD-15), the overflow checks of the parsers, the clock gate, the build
+//! context of the end-to-end harness and the commit scopes, checked against
+//! `layers.toml`, `cargo metadata`, the crate roots, `CONTRIBUTING.md` and
+//! the spine's AD-2 and commit scope tables; and the text hygiene of every
+//! file git tracks or would track (no em dash, emoji or carriage return),
+//! with the typos configuration that runs beside it.
 //!
 //! Every expectation comes from `layers.toml`, `cargo metadata`, git or
 //! `.gitattributes`; the fixtures under `tests/policy/` and the scratch
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
+use tabellarius_types::egress::Egress;
 
 mod common;
 #[path = "common/emoji_data.rs"]
@@ -1324,6 +1325,42 @@ fn parser_crates_keep_overflow_checks_in_release() {
 }
 
 // ---------------------------------------------------------------------------
+// The build context of the end-to-end harness
+
+/// The members of the workspace whose directory the build context of the
+/// server under test leaves out: cargo loads every member, so the image
+/// would not build.
+fn members_outside_the_build_context(metadata: &Metadata, ignore: &str) -> Vec<String> {
+    metadata
+        .workspace_members
+        .iter()
+        .map(|member| metadata.package(member))
+        .filter(|package| {
+            let path = package.manifest_path.strip_prefix(&metadata.workspace_root);
+            let root = path.expect("inside the workspace").iter().next();
+            let root = root.expect("a directory").to_string_lossy();
+            !ignore.lines().any(|line| line == format!("!{root}/"))
+        })
+        .map(|package| package.name.clone())
+        .collect()
+}
+
+#[test]
+fn the_image_of_the_server_under_test_gets_every_member() {
+    let ignore = read(&workspace_root().join("tests/e2e/sut/Dockerfile.dockerignore"));
+    let metadata = real_metadata();
+    assert_eq!(
+        members_outside_the_build_context(&metadata, &ignore),
+        Vec::<String>::new()
+    );
+    let without = ignore.replace("!third_party/\n", "");
+    assert_names(
+        &members_outside_the_build_context(&metadata, &without),
+        "smtp-proto-tab",
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Clock gate
 
 #[test]
@@ -1904,9 +1941,51 @@ fn a_scope_row_pairing_groups_and_scopes_unevenly_fails() {
 // ---------------------------------------------------------------------------
 // Test-only features stay out of the binary
 
+/// What a crate that contacts the outside names in its sources: the socket
+/// of a client, since the other ways to connect are banned, or the library
+/// of the resolver.
+const OUTSIDE_CONTACTS: &[&str] = &["TcpSocket", "hickory_resolver::"];
+
+/// Whether a source file under `directory` holds one of `texts`.
+fn sources_name(directory: &Path, texts: &[&str]) -> bool {
+    std::fs::read_dir(directory)
+        .unwrap_or_else(|error| panic!("cannot list {}: {error}", directory.display()))
+        .any(|entry| {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                return sources_name(&path, texts);
+            }
+            let text = read(&path);
+            texts.iter().any(|name| text.contains(name))
+        })
+}
+
+/// The closed list of outside contacts (AD-14) names the crates that make
+/// one, and no other.
+#[test]
+fn every_crate_that_contacts_the_outside_is_in_the_egress_registry() {
+    let crates = workspace_root().join("crates");
+    let contacting: BTreeSet<String> = std::fs::read_dir(&crates)
+        .expect("the crates are listable")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| sources_name(&path.join("src"), OUTSIDE_CONTACTS))
+        .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+        .collect();
+    let declared: BTreeSet<String> = Egress::REGISTERED
+        .iter()
+        .map(|class| class.owner.to_owned())
+        .collect();
+    assert_eq!(contacting, declared);
+}
+
 /// Features that exist for tests or for the fuzz targets only: the binary's
 /// graph never enables them, whoever declares them.
-const TEST_ONLY_FEATURES: &[&str] = &["fault-injection", "fuzzing", "test-families"];
+const TEST_ONLY_FEATURES: &[&str] = &[
+    "fault-injection",
+    "fuzzing",
+    "test-families",
+    "test-verifier",
+];
 
 /// The test-only features `tree` enables, from `cargo tree` lines
 /// formatted `{p}|{f}`, as `<package line>: <feature>`.

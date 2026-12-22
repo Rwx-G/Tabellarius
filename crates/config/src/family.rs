@@ -6,7 +6,10 @@ use tabellarius_store::{
     decode_payload, encode_payload,
 };
 use tabellarius_types::family::FamilyId;
-use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
+use tabellarius_types::lifecycle::{
+    DeletionHook, Lifecycle, LifecycleClass, LifecycleEvent, OpLogResidue, PersonalData,
+    ResidueBound, Retention,
+};
 
 use crate::value::Value;
 
@@ -74,9 +77,17 @@ impl OpFamily for SettingsFamily {
         table: SETTINGS,
         database: DatabaseKind::Global,
         class: LifecycleClass::OpLogged,
-        // Policy of the server: neither a secret nor about a person.
-        lifecycle: Lifecycle::NO_PERSONAL_DATA,
-        residue: None,
+        // The policy of the server, but for the settings registered as about
+        // a person.
+        lifecycle: Lifecycle {
+            personal_data: PersonalData::Identity,
+            retention: Retention::UntilEvent(LifecycleEvent::SettingChanged),
+            deletion: &[DeletionHook::OwningOp],
+        },
+        residue: Some(OpLogResidue {
+            what: "the ops that stored the earlier values of a setting about a person",
+            bounded_by: &ResidueBound::REQUIRED,
+        }),
     }];
 
     type Op = SettingsOp;

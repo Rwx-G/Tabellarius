@@ -1,0 +1,14 @@
+# Not a workspace member: a crate other than tabellarius-tls depending on
+# rustls, so the policy test can prove the deny.toml wrapper ban refuses it.
+[workspace]
+
+[package]
+name = "deny-rustls"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Romain G."]
+publish = false
+
+[dependencies]
+rustls = { version = "=0.23.48", default-features = false }

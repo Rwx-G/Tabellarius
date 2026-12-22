@@ -14,9 +14,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tabellarius_admin::{
     AFTER_PARAMETER, ALERTS_PATH, API_PREFIX, AUDIT_VERIFY_PATH, AlertList, AuditVerification,
-    CheckOutcome, CheckSubject, DOMAINS_PATH, DnssecState, DomainPage, DomainVerification,
-    DomainView, HOST_NAMES_SEGMENT, NameAddition, NameView, Removal, SETTINGS_PATH, STATUS_PATH,
-    SettingChange, SettingChanged, SettingView, Status, VERIFICATION_SEGMENT, WriterState,
+    CERTIFICATES_PATH, CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH,
+    DnssecState, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState,
+    NameAddition, NameView, Removal, SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged,
+    SettingView, Status, VERIFICATION_SEGMENT, WriterState,
 };
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
 use tokio::net::UnixStream;
@@ -114,6 +115,20 @@ impl AdminClient {
     /// How the server resolves names.
     pub(crate) fn dns_status(&self) -> Result<DnsStatus, ClientError> {
         self.call(Method::GET, DNS_STATUS_PATH, String::new())
+    }
+
+    /// The names of the server by certificate, page after page.
+    pub(crate) fn certificates(&self) -> Result<Vec<CertificateGroup>, ClientError> {
+        let mut groups = Vec::new();
+        let mut path = CERTIFICATES_PATH.to_owned();
+        loop {
+            let page: CertificatePage = self.call(Method::GET, &path, String::new())?;
+            groups.extend(page.groups);
+            let Some(next) = page.next else {
+                return Ok(groups);
+            };
+            path = format!("{CERTIFICATES_PATH}?{AFTER_PARAMETER}={next}");
+        }
     }
 
     /// The Hosted domains, page after page. [`DomainPage`] says what a
@@ -409,6 +424,64 @@ impl fmt::Display for Domains<'_> {
     }
 }
 
+/// The certificates as the command prints them, a block for each group.
+pub(crate) struct CertificateReport<'a>(pub(crate) &'a [CertificateGroup]);
+
+impl fmt::Display for CertificateReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for group in self.0 {
+            writeln!(formatter, "{}", group.group)?;
+            writeln!(formatter, "    names         {}", group.names.join(", "))?;
+            match &group.state {
+                IssuanceState::Issued => writeln!(formatter, "    state         issued")?,
+                IssuanceState::Ordering => writeln!(formatter, "    state         ordering")?,
+                IssuanceState::Waiting { reason } => {
+                    writeln!(formatter, "    state         waiting: {}", OneLine(reason))?;
+                }
+            }
+            match &group.certificate {
+                None => writeln!(formatter, "    certificate   none")?,
+                Some(certificate) => {
+                    writeln!(
+                        formatter,
+                        "    certificate   {}, issued {}",
+                        certificate.key_type,
+                        Utc(certificate.issued_at_unix_ms)
+                    )?;
+                    writeln!(formatter, "    issued by     {}", certificate.directory)?;
+                    if certificate.names != group.names {
+                        let names = certificate.names.join(", ");
+                        writeln!(formatter, "    in use for    {names}")?;
+                    }
+                }
+            }
+            for out in &group.left_out {
+                writeln!(
+                    formatter,
+                    "    left out      {}: {}",
+                    out.name,
+                    OneLine(&out.reason)
+                )?;
+            }
+            match &group.last_attempt {
+                None => writeln!(formatter, "    last attempt  none")?,
+                Some(attempt) => {
+                    let at = Utc(attempt.at_unix_ms);
+                    match &attempt.error {
+                        None => writeln!(formatter, "    last attempt  {at}, succeeded")?,
+                        Some(error) => writeln!(
+                            formatter,
+                            "    last attempt  {at}, failed: {}",
+                            OneLine(error)
+                        )?,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The verification of a Hosted domain as the command prints it.
 pub(crate) struct VerificationReport<'a>(pub(crate) &'a DomainVerification);
 
@@ -526,6 +599,12 @@ impl fmt::Display for Settings<'_> {
             if setting.public {
                 writeln!(formatter, "    shown to visitors who are not signed in")?;
             }
+            if setting.personal {
+                writeln!(
+                    formatter,
+                    "    about a person: the audit log says that it changed, not its values"
+                )?;
+            }
         }
         Ok(())
     }
@@ -598,7 +677,10 @@ impl fmt::Display for Uptime {
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_admin::{Alert, DatabaseStatus, DomainCheck, SettingSource};
+    use tabellarius_admin::{
+        Alert, CertificateInUse, DatabaseStatus, DomainCheck, IssuanceAttempt, NameLeftOut,
+        SettingSource,
+    };
 
     use super::*;
 
@@ -628,6 +710,7 @@ mod tests {
             needs_restart: false,
             weakens_security: false,
             public: false,
+            personal: false,
         };
         let marked = SettingView {
             key: "a.marked".to_owned(),
@@ -636,6 +719,7 @@ mod tests {
             needs_restart: true,
             weakens_security: true,
             public: true,
+            personal: true,
             ..plain.clone()
         };
         let refused = SettingView {
@@ -654,6 +738,7 @@ mod tests {
                  \x20   a change applies at the next start\n\
                  \x20   a change can weaken the security of the server\n\
                  \x20   shown to visitors who are not signed in\n\
+                 \x20   about a person: the audit log says that it changed, not its values\n\
                  a.refused = 3s\n{described}\
                  \x20   the default is in use, because the value set before the start was \
                  refused: why\n"
@@ -848,6 +933,71 @@ mod tests {
              The host names are compared with the addresses of the mail host: confirm that these \
              are the public addresses of this server.\n\
              not verified by this version, a later one does: ONE, TWO\n"
+        );
+    }
+
+    #[test]
+    fn the_certificates_are_printed_with_what_they_lack() {
+        let missing = CertificateGroup {
+            group: "the server".to_owned(),
+            names: vec!["mail.example.com".to_owned()],
+            certificate: None,
+            left_out: Vec::new(),
+            state: IssuanceState::Waiting {
+                reason: "it lasts\nstill".to_owned(),
+            },
+            last_attempt: None,
+        };
+        let partial = CertificateGroup {
+            group: "example.org".to_owned(),
+            names: vec!["a.example.org".to_owned(), "b.example.org".to_owned()],
+            certificate: Some(CertificateInUse {
+                names: vec!["a.example.org".to_owned()],
+                key_type: "ecdsa-p256".to_owned(),
+                directory: "https://ca.example.com/directory".to_owned(),
+                issued_at_unix_ms: 1_796_515_200_000,
+            }),
+            left_out: vec![NameLeftOut {
+                name: "b.example.org".to_owned(),
+                reason: "no address".to_owned(),
+            }],
+            state: IssuanceState::Ordering,
+            last_attempt: Some(IssuanceAttempt {
+                at_unix_ms: 1_796_518_861_000,
+                error: Some("refused\r".to_owned()),
+            }),
+        };
+        let issued = CertificateGroup {
+            names: vec!["a.example.org".to_owned()],
+            left_out: Vec::new(),
+            state: IssuanceState::Issued,
+            last_attempt: Some(IssuanceAttempt {
+                at_unix_ms: 1_796_515_200_000,
+                error: None,
+            }),
+            ..partial.clone()
+        };
+        assert_eq!(
+            CertificateReport(&[missing, partial, issued]).to_string(),
+            "the server\n\
+             \x20   names         mail.example.com\n\
+             \x20   state         waiting: it lasts\\nstill\n\
+             \x20   certificate   none\n\
+             \x20   last attempt  none\n\
+             example.org\n\
+             \x20   names         a.example.org, b.example.org\n\
+             \x20   state         ordering\n\
+             \x20   certificate   ecdsa-p256, issued 2026-12-06 00:00:00 UTC\n\
+             \x20   issued by     https://ca.example.com/directory\n\
+             \x20   in use for    a.example.org\n\
+             \x20   left out      b.example.org: no address\n\
+             \x20   last attempt  2026-12-06 01:01:01 UTC, failed: refused\\r\n\
+             example.org\n\
+             \x20   names         a.example.org\n\
+             \x20   state         issued\n\
+             \x20   certificate   ecdsa-p256, issued 2026-12-06 00:00:00 UTC\n\
+             \x20   issued by     https://ca.example.com/directory\n\
+             \x20   last attempt  2026-12-06 00:00:00 UTC, succeeded\n"
         );
     }
 

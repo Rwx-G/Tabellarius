@@ -1,14 +1,15 @@
 # Sourced by the scripts that serve in a container of the server under test:
 # starts the server on a site of its own, in the background as $SERVER, with
-# its log in $SITE/log.
+# its log in $SITE/log. HOST_NAME and LISTENERS, when set, go into its
+# bootstrap file.
 
 SITE=$(mktemp -d)
 export RUNTIME_DIRECTORY="$SITE/run" CREDENTIALS_DIRECTORY="$SITE/credentials"
 mkdir -m 700 "$SITE/data" "$SITE/run" "$SITE/credentials"
 KEY=$(od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n')
 printf '1 %s\n' "$KEY" > "$SITE/credentials/tabellarius-master-key"
-printf 'data_directory = "%s"\nhost_name = "mail.example.com"\n' "$SITE/data" \
-  > "$SITE/tabellarius.toml"
+printf 'data_directory = "%s"\nhost_name = "%s"\n%s\n' \
+  "$SITE/data" "${HOST_NAME:-mail.example.com}" "${LISTENERS:-}" > "$SITE/tabellarius.toml"
 
 fail() {
   echo "FAIL: $1" >&2
@@ -22,5 +23,9 @@ stop_server() {
   echo "ok: the server stopped"
 }
 
-tabellarius serve --config "$SITE/tabellarius.toml" 2> "$SITE/log" &
-SERVER=$!
+start_server() {
+  tabellarius serve --config "$SITE/tabellarius.toml" 2>> "$SITE/log" &
+  SERVER=$!
+}
+
+start_server

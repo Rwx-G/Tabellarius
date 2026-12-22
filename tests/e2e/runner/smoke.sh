@@ -21,11 +21,9 @@ retry() {
   echo "ok: $what"
 }
 
-# Pebble serves its directory over TLS with a certificate from its own test
-# CA, which only exists inside the pebble image; -k is limited to this
-# liveness check.
 pebble_directory_answers() {
-  curl -fsSk --max-time 5 https://pebble:14000/dir | grep -q '"newAccount"'
+  curl -fsS --max-time 5 --cacert /certs/ca-certificates.crt https://pebble.test:14000/dir \
+    | grep -q '"newAccount"'
 }
 
 # Opening /dev/tcp has no timeout of its own and can block past the retry

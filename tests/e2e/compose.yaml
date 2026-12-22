@@ -21,6 +21,9 @@ volumes:
   # The DS and DNSKEY records of the signed `test.` zone, written by knot:
   # the trust anchors of the resolver and of the signed-zone tests.
   anchors: {}
+  # The certificate of the directory of pebble and the certification
+  # authority it comes from, made by the service `certificates`.
+  certs: {}
 
 services:
   # Authoritative server for the `test.` zones: `secure.test` is signed,
@@ -54,6 +57,21 @@ services:
     networks:
       - e2e
 
+  # Makes what the volume `certs` holds; run.sh runs it before the others.
+  certificates:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    profiles: ["runner"]
+    user: "0"
+    command: ["sh", "/sut/certificates.sh"]
+    volumes:
+      - ./sut:/sut:ro
+      - certs:/certs
+    network_mode: none
+
   # ACME test CA, resolving through the harness resolver.
   pebble:
     image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
@@ -63,10 +81,15 @@ services:
       PEBBLE_VA_NOSLEEP: "1"
     volumes:
       - ./pebble:/pebble:ro
+      - certs:/certs:ro
     depends_on:
       - resolver
     networks:
-      - e2e
+      e2e:
+        ipv4_address: 10.253.53.140
+        # The name its certificate has, which `test.` holds too.
+        aliases:
+          - pebble.test
 
   # Peer MTA: Postfix, the other side of SMTP tests.
   peer-mta:
@@ -108,6 +131,24 @@ services:
     networks:
       - e2e
 
+  # The server under test at the address its names have in `test.`, trusting
+  # the certification authority of the harness as that of its host.
+  web:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["runner"]
+    volumes:
+      - ./sut:/sut:ro
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - certs:/etc/ssl/certs:ro
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.80
+
   # The server under test on a host without a network.
   offline:
     build:
@@ -144,5 +185,7 @@ services:
   runner:
     build: ./runner
     profiles: ["runner"]
+    volumes:
+      - certs:/certs:ro
     networks:
       - e2e

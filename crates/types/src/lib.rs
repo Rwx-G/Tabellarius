@@ -6,6 +6,7 @@
 pub mod actor;
 pub mod alert;
 pub mod clock;
+pub mod egress;
 pub mod family;
 pub mod host;
 pub mod id;

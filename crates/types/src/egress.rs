@@ -1,0 +1,68 @@
+//! Every contact the server makes with the outside by itself (AD-14,
+//! NFR-22): one entry per class of destination, with what it discloses
+//! there. A crate that adds a contact adds its entry in the same change.
+
+/// One class of destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Egress {
+    /// Its name, lowercase with hyphens.
+    pub name: &'static str,
+    /// The crate that makes the contact, by its directory under `crates/`.
+    pub owner: &'static str,
+    /// Who is contacted.
+    pub destination: &'static str,
+    /// When the contact is made.
+    pub when: &'static str,
+    /// What the destination learns, beside the address of the server.
+    pub discloses: &'static str,
+}
+
+impl Egress {
+    /// The queries of the resolver of `dns`.
+    pub const DNS: Egress = Egress {
+        name: "dns",
+        owner: "dns",
+        destination: "the DNS resolvers the host is configured with in resolv.conf",
+        when: "at the start and at intervals, to check that DNSSEC validation works, and for each name the server looks up",
+        discloses: "the names looked up, those of the server among them, and in the lookups of a blocklist the address of the peer it is asked about",
+    };
+
+    /// The certification authority `acme` orders certificates from.
+    pub const ACME_CA: Egress = Egress {
+        name: "acme-ca",
+        owner: "acme",
+        destination: "the certification authority of the setting acme.directory",
+        when: "once the setting acme.contact holds an address: to create the account, to tell it a new contact, and for each certificate ordered",
+        discloses: "the contact address, and the names of the server, which the certification authority also publishes in the public logs of certificates",
+    };
+
+    /// Every class of destination.
+    pub const REGISTERED: &'static [Egress] = &[Egress::DNS, Egress::ACME_CA];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_class_is_named_once_and_says_what_it_discloses() {
+        for (index, class) in Egress::REGISTERED.iter().enumerate() {
+            assert!(
+                Egress::REGISTERED[..index]
+                    .iter()
+                    .all(|earlier| earlier.name != class.name),
+                "{} is registered twice",
+                class.name
+            );
+            for text in [
+                class.name,
+                class.owner,
+                class.destination,
+                class.when,
+                class.discloses,
+            ] {
+                assert!(!text.trim().is_empty(), "{} leaves a field out", class.name);
+            }
+        }
+    }
+}

@@ -37,17 +37,23 @@ rusqlite = { version = "=0.43.0", default-features = false }
 smtp-proto-tab = { path = "../third_party/smtp-proto-tab" }
 # The parser of the bootstrap file.
 tabellarius = { path = "../crates/tabellarius" }
+tabellarius-acme = { path = "../crates/acme" }
 tabellarius-alert = { path = "../crates/alert" }
 tabellarius-audit = { path = "../crates/audit" }
 tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-directory = { path = "../crates/directory" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
+tabellarius-tls = { path = "../crates/tls" }
 tabellarius-types = { path = "../crates/types" }
 tabellarius-vfs = { path = "../crates/vfs" }
 # The store's API is async; the targets drive it from a current-thread
 # runtime.
 tokio = { version = "1.55.0", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+# Issues the certificate of the `ca_reply` seed.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 
 [[bin]]
 name = "blob_open"
@@ -129,6 +135,13 @@ bench = false
 [[bin]]
 name = "bootstrap"
 path = "fuzz_targets/bootstrap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ca_reply"
+path = "fuzz_targets/ca_reply.rs"
 test = false
 doc = false
 bench = false

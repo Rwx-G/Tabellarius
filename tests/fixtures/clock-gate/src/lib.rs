@@ -11,6 +11,14 @@ use hickory_resolver::{NameServerPool, PoolContext, Resolver, ResolverBuilder};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::rt::{Read, Write};
+use hyper_util::client::legacy::{Builder, Client};
+use hyper_util::rt::TokioExecutor;
+use rustls::crypto::CryptoProvider;
+use rustls::time_provider::TimeProvider;
+use rustls::{
+    ClientConfig, ConfigBuilder, ServerConfig, SupportedProtocolVersion, WantsVerifier,
+    WantsVersions,
+};
 
 pub fn read_the_system_clock() -> SystemTime {
     SystemTime::now()
@@ -54,6 +62,60 @@ pub fn call_a_server(stream: impl Read + Write + Unpin) -> impl Future<Output = 
 
 pub fn prepare_to_call_a_server() -> http1::Builder {
     http1::Builder::new()
+}
+
+pub fn prepare_a_pooling_client() -> Builder {
+    Client::builder(TokioExecutor::new())
+}
+
+pub fn prepare_another_pooling_client() -> Builder {
+    Builder::new(TokioExecutor::new())
+}
+
+pub fn configure_a_server() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    ServerConfig::builder()
+}
+
+pub fn configure_a_server_of(
+    versions: &[&'static SupportedProtocolVersion],
+) -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    ServerConfig::builder_with_protocol_versions(versions)
+}
+
+pub fn configure_a_server_with(
+    provider: Arc<CryptoProvider>,
+) -> ConfigBuilder<ServerConfig, WantsVersions> {
+    ServerConfig::builder_with_provider(provider)
+}
+
+pub fn configure_a_server_at(
+    provider: Arc<CryptoProvider>,
+    clock: Arc<dyn TimeProvider>,
+) -> ConfigBuilder<ServerConfig, WantsVersions> {
+    ServerConfig::builder_with_details(provider, clock)
+}
+
+pub fn configure_a_client() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder()
+}
+
+pub fn configure_a_client_of(
+    versions: &[&'static SupportedProtocolVersion],
+) -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder_with_protocol_versions(versions)
+}
+
+pub fn configure_a_client_with(
+    provider: Arc<CryptoProvider>,
+) -> ConfigBuilder<ClientConfig, WantsVersions> {
+    ClientConfig::builder_with_provider(provider)
+}
+
+pub fn configure_a_client_at(
+    provider: Arc<CryptoProvider>,
+    clock: Arc<dyn TimeProvider>,
+) -> ConfigBuilder<ClientConfig, WantsVersions> {
+    ClientConfig::builder_with_details(provider, clock)
 }
 
 pub fn build_a_resolver_of(config: ResolverConfig) -> ResolverBuilder<TokioRuntimeProvider> {

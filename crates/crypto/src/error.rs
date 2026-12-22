@@ -260,6 +260,11 @@ pub enum CryptoError {
         generation: KeyGeneration,
     },
 
+    /// A sealed item opened, and what it holds is not a signing key this
+    /// build knows.
+    #[error("the sealed item holds no signing key of a known type")]
+    NotASigningKey,
+
     /// A seal ceiling of 0, or above the 2^32 seal budget of a page key.
     #[error("a seal ceiling is between 1 and {MAX} seals, not {0}", MAX = crate::page_key::SealCeiling::MAX)]
     SealCeilingOutOfRange(u64),

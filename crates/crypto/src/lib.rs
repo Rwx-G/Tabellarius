@@ -169,6 +169,15 @@
 //! [`CryptoError::SealCeilingReached`]; the count can be resumed across
 //! restarts.
 //!
+//! # Signing keys
+//!
+//! The private keys the server signs with ([`SigningKey`]) are made here
+//! and stored only as items sealed under the server DEK
+//! ([`SigningKey::seal`]), the context naming the row. They sign here too:
+//! a library that takes a signer gets the handle, and one that insists on
+//! a key of its own is lent the PKCS#8 form in a buffer wiped after the
+//! call ([`SigningKey::lend_pkcs8`]).
+//!
 //! # No asymmetric wrapping
 //!
 //! This crate offers no asymmetric key-wrapping API: every stored key is
@@ -214,6 +223,7 @@ mod kdf;
 mod keyring;
 mod master_key;
 mod page_key;
+mod signing;
 mod working;
 mod wrapped;
 
@@ -234,6 +244,7 @@ pub use master_key::{
     MasterKeys,
 };
 pub use page_key::{NONCE_POOL_BATCH, NoncePool, PageKey, PageSeal, SealCeiling};
+pub use signing::{SigningKey, SigningKeyType};
 pub use working::{Dek, MacLabel, SealLabel};
 pub use wrapped::{KEY_GENERATION_BYTES, KeyGeneration, KeyKind, WRAPPED_KEY_LEN, WrappedKey};
 

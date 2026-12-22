@@ -128,8 +128,10 @@ pub struct Table {
     /// table and indexes on it.
     pub schema: &'static str,
     /// Set when the table holds keyed hashes under the server DEK (AD-9
-    /// Keyed lookups): the store then refuses to retire a server DEK
-    /// generation a row still names, unless the row expired.
+    /// Keyed lookups), or signing keys sealed under it
+    /// ([`Store::seal_signing_key`](crate::Store::seal_signing_key)): the
+    /// store then refuses to retire a server DEK generation a row still
+    /// names, unless the row expired.
     pub keyed_hash: Option<KeyedHashColumns>,
 }
 
@@ -210,12 +212,12 @@ pub struct JournalTable {
     pub schema: &'static str,
 }
 
-/// The columns of a table holding keyed hashes computed under a server DEK
-/// generation.
+/// The columns of a table whose rows hold something made under a server DEK
+/// generation: a keyed hash, a sealed signing key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyedHashColumns {
     /// The `INTEGER` column naming the server DEK generation a row's hash
-    /// was computed under.
+    /// was computed under, or its key sealed under.
     pub generation: &'static str,
     /// For rows with a bounded life, the `INTEGER` column holding when the
     /// row expires (UTC Unix milliseconds): an expired row names no

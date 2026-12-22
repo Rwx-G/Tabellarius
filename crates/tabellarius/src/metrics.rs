@@ -23,6 +23,12 @@ pub(crate) struct Metrics {
     pub(crate) refused_admin_peers: Counter,
     /// What the caches of the resolver hold.
     dns_cache_bytes: Gauge,
+    /// The connections to a web listener closed for the number of those open.
+    pub(crate) refused_web_connections: Counter,
+    /// The TLS handshakes that failed or were refused.
+    pub(crate) failed_tls_handshakes: Counter,
+    acme_certificates: Counter,
+    acme_failures: Counter,
 }
 
 impl Metrics {
@@ -46,12 +52,48 @@ impl Metrics {
             "Bytes the caches of the DNS resolver hold, an upper estimate",
             dns_cache_bytes.clone(),
         );
+        let refused_web_connections = Counter::default();
+        registry.register(
+            "web_refused_connections",
+            "Connections to the web listeners refused because too many were open",
+            refused_web_connections.clone(),
+        );
+        let failed_tls_handshakes = Counter::default();
+        registry.register(
+            "tls_failed_handshakes",
+            "TLS handshakes that failed or were refused",
+            failed_tls_handshakes.clone(),
+        );
+        let acme_certificates = Counter::default();
+        registry.register(
+            "acme_certificates",
+            "Certificates obtained from a certification authority",
+            acme_certificates.clone(),
+        );
+        let acme_failures = Counter::default();
+        registry.register(
+            "acme_failures",
+            "Attempts at a certificate that failed",
+            acme_failures.clone(),
+        );
         Self {
             registry,
             internal_failures,
             refused_admin_peers,
             dns_cache_bytes,
+            refused_web_connections,
+            failed_tls_handshakes,
+            acme_certificates,
+            acme_failures,
         }
+    }
+
+    /// Counts an attempt at a certificate, told whether it gave one.
+    pub(crate) fn acme_attempts(&self) -> Box<dyn Fn(bool) + Send + Sync> {
+        let (certificates, failures) = (self.acme_certificates.clone(), self.acme_failures.clone());
+        Box::new(move |obtained| {
+            if obtained { &certificates } else { &failures }.inc();
+        })
     }
 
     /// Sets the gauge of the resolver's caches to the bytes it is given.
@@ -79,9 +121,15 @@ mod tests {
     fn the_metrics_are_exposed_by_the_registry() {
         let metrics = Metrics::new();
         metrics.internal_failures.inc();
+        metrics.refused_web_connections.inc_by(3);
+        metrics.failed_tls_handshakes.inc_by(4);
         let dns_cache_usage = metrics.dns_cache_usage();
         dns_cache_usage(7);
         dns_cache_usage(42);
+        let acme_attempts = metrics.acme_attempts();
+        for obtained in [false, true, false] {
+            acme_attempts(obtained);
+        }
         let text = metrics.exposed();
         assert!(
             text.contains("tabellarius_process_internal_failures_total 1"),
@@ -92,5 +140,13 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("tabellarius_dns_cache_bytes 42"), "{text}");
+        for line in [
+            "tabellarius_web_refused_connections_total 3",
+            "tabellarius_tls_failed_handshakes_total 4",
+            "tabellarius_acme_certificates_total 1",
+            "tabellarius_acme_failures_total 2",
+        ] {
+            assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
+        }
     }
 }

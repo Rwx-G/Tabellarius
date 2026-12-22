@@ -3,10 +3,11 @@
 //! the change that adds it, with a struct of the handles of its section;
 //! the settings of the server process itself are declared below.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_config::{
-    Handle, Range, Setting, SettingsBuilder, SettingsRegistry, SettingsRegistryError,
+    Handle, Range, Setting, SettingsBuilder, SettingsRegistry, SettingsRegistryError, TextBounds,
 };
 use tabellarius_types::limits::{DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN};
 
@@ -21,7 +22,148 @@ const DRAIN_DEADLINE: Setting<Duration> = Setting {
     needs_restart: false,
     weakens_security: false,
     public: false,
+    personal: false,
 };
+
+const TLS_FLOOR: Setting<String> = Setting {
+    key: "tls.floor",
+    reason: "the lowest version of TLS accepted: 1.3 keeps out the clients and mail servers that only know 1.2",
+    default: tabellarius_tls::DEFAULT_FLOOR,
+    bounds: TextBounds::rule(
+        tabellarius_tls::allows_floor,
+        tabellarius_tls::describe_floor,
+    ),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+const TLS_GROUPS: Setting<String> = Setting {
+    key: "tls.groups",
+    reason: "the key exchange groups accepted; a client that connects chooses among them; SMTP always accepts a classical one too",
+    default: tabellarius_tls::DEFAULT_GROUPS,
+    bounds: TextBounds::rule(
+        tabellarius_tls::allows_groups,
+        tabellarius_tls::describe_groups,
+    ),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+const TLS_SUITES: Setting<String> = Setting {
+    key: "tls.suites",
+    reason: "the cipher suites accepted, the preferred first: the server chooses the first one the client knows too",
+    default: tabellarius_tls::DEFAULT_SUITES,
+    bounds: TextBounds::rule(
+        tabellarius_tls::allows_suites,
+        tabellarius_tls::describe_suites,
+    ),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+/// The `tls` section: what a handshake may negotiate.
+#[derive(Clone)]
+pub(crate) struct TlsSettings {
+    floor: Handle<String>,
+    groups: Handle<String>,
+    suites: Handle<String>,
+}
+
+impl TlsSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            floor: settings.register(TLS_FLOOR),
+            groups: settings.register(TLS_GROUPS),
+            suites: settings.register(TLS_SUITES),
+        }
+    }
+
+    /// The section as the crate `tls` reads it, at each handshake.
+    pub(crate) fn source(&self) -> tabellarius_tls::PolicySource {
+        let section = self.clone();
+        Arc::new(move || tabellarius_tls::PolicyText {
+            floor: section.floor.get(),
+            groups: section.groups.get(),
+            suites: section.suites.get(),
+        })
+    }
+}
+
+const ACME_CONTACT: Setting<String> = Setting {
+    key: "acme.contact",
+    reason: "the address the certification authority may write to; no certificate is asked for before it is set, and setting it accepts the terms of service of that authority",
+    default: "",
+    bounds: TextBounds::rule(
+        tabellarius_acme::allows_contact,
+        tabellarius_acme::describe_contact,
+    ),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: true,
+};
+
+const ACME_DIRECTORY: Setting<String> = Setting {
+    key: "acme.directory",
+    reason: "the certification authority asked for certificates, by the URL of its ACME directory; when it changes, every certificate is ordered again from the new one, and the old ones stay in use until then",
+    default: tabellarius_acme::DEFAULT_DIRECTORY,
+    bounds: TextBounds::rule(
+        tabellarius_acme::allows_directory,
+        tabellarius_acme::describe_directory,
+    ),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+const ACME_KEY_TYPE: Setting<String> = Setting {
+    key: "acme.key_type",
+    reason: "the type of the key of the next certificates; those in use keep theirs",
+    default: tabellarius_acme::DEFAULT_KEY_TYPE.name(),
+    bounds: TextBounds::rule(
+        tabellarius_acme::allows_key_type,
+        tabellarius_acme::describe_key_type,
+    ),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
+/// The `acme` section: how certificates are obtained.
+#[derive(Clone)]
+pub(crate) struct AcmeSettings {
+    contact: Handle<String>,
+    directory: Handle<String>,
+    key_type: Handle<String>,
+}
+
+impl AcmeSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            contact: settings.register(ACME_CONTACT),
+            directory: settings.register(ACME_DIRECTORY),
+            key_type: settings.register(ACME_KEY_TYPE),
+        }
+    }
+
+    /// The section as the crate `acme` reads it, at each attempt.
+    pub(crate) fn source(&self) -> tabellarius_acme::SettingsSource {
+        let section = self.clone();
+        Arc::new(move || tabellarius_acme::Settings {
+            contact: section.contact.get(),
+            directory: section.directory.get(),
+            key_type: section.key_type.get(),
+        })
+    }
+}
 
 /// The `server` section: the settings of the process itself.
 pub(crate) struct ServerSettings {
@@ -42,14 +184,30 @@ impl ServerSettings {
 pub(crate) struct Sections {
     pub(crate) registry: SettingsRegistry,
     pub(crate) server: ServerSettings,
+    pub(crate) tls: TlsSettings,
+    pub(crate) acme: AcmeSettings,
+}
+
+impl Sections {
+    /// The settings of this build and those `more` registers.
+    pub(crate) fn with(
+        more: impl FnOnce(&mut SettingsBuilder),
+    ) -> Result<Self, SettingsRegistryError> {
+        let mut settings = SettingsBuilder::default();
+        let server = ServerSettings::register(&mut settings);
+        let tls = TlsSettings::register(&mut settings);
+        let acme = AcmeSettings::register(&mut settings);
+        more(&mut settings);
+        Ok(Self {
+            registry: settings.build()?,
+            server,
+            tls,
+            acme,
+        })
+    }
 }
 
 /// Every setting of this build.
 pub(crate) fn assemble() -> Result<Sections, SettingsRegistryError> {
-    let mut settings = SettingsBuilder::default();
-    let server = ServerSettings::register(&mut settings);
-    Ok(Sections {
-        registry: settings.build()?,
-        server,
-    })
+    Sections::with(|_| {})
 }

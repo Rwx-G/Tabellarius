@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns
+#   sh tests/e2e/run.sh smoke|dns|acme
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -16,19 +16,22 @@
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC
 #           validation is unavailable.
+#   acme    the server gets a certificate from the ACME test CA, once with
+#           its port 443 alone, where a Hosted domain gets one too, and once
+#           with its port 80 alone.
 #   online  the server, with a route out and the nameserver of that IP
 #           address, authenticates the root zone, the only one it asks
 #           about, from its built-in root keys. Starts no other service.
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -69,6 +72,8 @@ if [ "$COMMAND" = online ]; then
   exit 0
 fi
 compose --profile runner build
+# Before pebble starts, which reads them once.
+compose run --rm certificates
 compose up --detach --wait --wait-timeout 120
 
 case $COMMAND in
@@ -93,5 +98,10 @@ case $COMMAND in
       exit 1
     }
     compose run --rm offline sh /sut/offline.sh "$LIMIT"
+    ;;
+  acme)
+    for LISTENER in https http; do
+      compose run --rm web sh /sut/acme.sh "$LISTENER"
+    done
     ;;
 esac
