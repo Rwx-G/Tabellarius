@@ -125,8 +125,9 @@ jobs:
           TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
         run: sh scripts/check.sh kills
 
-  # Each target runs TABELLARIUS_FUZZ_SECONDS one after the other, after a
-  # build of up to 20 minutes on a cold cache; a crash fails the job once
+  # Each target runs TABELLARIUS_FUZZ_SECONDS, two at once on the four
+  # processors of a hosted runner, after a build of up to 20 minutes on a
+  # cold cache; a crash fails the job once
   # every target ran, and the failing inputs are kept as an artifact.
   fuzz:
     name: Fuzz every target

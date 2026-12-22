@@ -183,7 +183,8 @@ in_ci_image() {
 }
 
 # Runs every fuzz target for $2 seconds (the setting $1) on the pinned
-# nightly.
+# nightly, as many at once as half the processors, so that each keeps one to
+# itself. A target's output is printed whole when it ends.
 fuzz_targets() {
   require_seconds "$1" "$2"
   in_ci_image "
@@ -196,13 +197,18 @@ fuzz_targets() {
       echo 'cargo fuzz list found no target' >&2
       exit 1
     fi
+    mkdir /tmp/fuzz
+    printf '%s\n' \$targets | xargs -P \$(((\$(nproc) + 1) / 2)) -I '{}' sh -c '
+      mkdir -p fuzz/corpus/{}
+      if cargo +$MIRI_TOOLCHAIN fuzz run --target x86_64-unknown-linux-gnu \
+          --target-dir /target/fuzz {} fuzz/corpus/{} fuzz/seeds/{} \
+          -- -max_total_time=$2 -timeout=$FUZZ_INPUT_TIMEOUT > /tmp/fuzz/{}.log 2>&1
+      then touch /tmp/fuzz/{}.passed
+      fi
+      flock /tmp/fuzz cat /tmp/fuzz/{}.log'
     failed=''
     for target in \$targets; do
-      mkdir -p fuzz/corpus/\$target
-      cargo +$MIRI_TOOLCHAIN fuzz run --target x86_64-unknown-linux-gnu \
-          --target-dir /target/fuzz \$target fuzz/corpus/\$target fuzz/seeds/\$target \
-          -- -max_total_time=$2 -timeout=$FUZZ_INPUT_TIMEOUT \
-        || failed=\"\$failed \$target\"
+      if [ ! -e /tmp/fuzz/\$target.passed ]; then failed=\"\$failed \$target\"; fi
     done
     if [ -n \"\$failed\" ]; then
       echo \"fuzz targets that failed:\$failed; inputs under fuzz/artifacts/\" >&2
