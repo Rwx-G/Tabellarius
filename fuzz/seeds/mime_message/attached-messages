@@ -1,0 +1,39 @@
+Message-ID: <attached@example.com>
+From: ann@example.com
+Subject: Fwd: The question
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=out
+
+--out
+
+See below.
+--out
+Content-Type: message/rfc822
+
+Message-ID: <inner@example.org>
+From: carol@example.org
+Subject: The question
+Content-Type: multipart/mixed; boundary=in
+
+--in
+
+What do you think?
+--in
+Content-Type: application/octet-stream; name=notes.bin
+Content-Disposition: attachment
+Content-Transfer-Encoding: base64
+
+bm90ZXMgb2YgdGhlIG1lZXRpbmc=
+--in--
+--out
+Content-Type: message/rfc822; name="question.eml"
+Content-Disposition: attachment; filename="question.eml"
+Content-Transfer-Encoding: base64
+
+TWVzc2FnZS1JRDogPGlubmVyQGV4YW1wbGUub3JnPg0KRnJvbTogY2Fyb2xAZXhhbXBsZS5vcmcN
+ClN1YmplY3Q6IFRoZSBxdWVzdGlvbg0KQ29udGVudC1UeXBlOiBtdWx0aXBhcnQvbWl4ZWQ7IGJv
+dW5kYXJ5PWluDQoNCi0taW4NCg0KV2hhdCBkbyB5b3UgdGhpbms/DQotLWluDQpDb250ZW50LVR5
+cGU6IGFwcGxpY2F0aW9uL29jdGV0LXN0cmVhbTsgbmFtZT1ub3Rlcy5iaW4NCkNvbnRlbnQtRGlz
+cG9zaXRpb246IGF0dGFjaG1lbnQNCkNvbnRlbnQtVHJhbnNmZXItRW5jb2Rpbmc6IGJhc2U2NA0K
+DQpibTkwWlhNZ2IyWWdkR2hsSUcxbFpYUnBibWM9DQotLWluLS0NCg==
+--out--

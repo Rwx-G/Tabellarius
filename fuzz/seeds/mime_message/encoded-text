@@ -1,0 +1,27 @@
+Message-ID: <encoded@example.com>
+From: =?iso-8859-1?q?Andr=E9?= Example <andre@example.com>
+To: =?utf-8?b?w4lyaWM=?= <eric@example.org>, dvořák@example.org
+Subject: =?utf-8?q?Caf=C3=A9?= =?utf-8?q?_cr=C3=A8me?= à emporter
+ =?x-unknown?q?=FF?= =?utf-8?b?*broken*?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=x-unknown
+Content-Transfer-Encoding: 8bit
+
+é �
+--b
+Content-Type: application/octet-stream;
+ name*0*=iso-8859-1'fr'r%E9;
+ name*1*=sum%E9;
+ name*2=".txt"
+Content-Transfer-Encoding: base64
+
+SGVs!bG8=
+--b
+Content-Type: application/octet-stream; name="=?utf-8?q?=C3=A9t=C3=A9.txt?="
+Content-Transfer-Encoding: x-unknown
+
+as it is
+--b--

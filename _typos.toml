@@ -31,8 +31,12 @@ extend-ignore-re = [
     "b?\"fo\"",
     # A DMARC record split across two TXT strings ("p=rej" "ect; ...").
     "\"ect; rua=",
+    # The last word of a header name of RFC 7912 (MMHS-Originator-PLAD).
+    "\\bMMHS-Originator-PLAD\\b",
     # "caf\u{e9}", a word written with a Rust escape.
     "caf\\\\u\\{e9\\}",
+    # A full line of base64 in a mail fixture (RFC 2045: 76 characters).
+    "\\b[A-Za-z0-9+/]{76}",
     # A context cut one byte short on purpose, so it must not open.
     "subjec\"",
     # A person's name in a UX mockup.
@@ -60,5 +64,9 @@ cna = "cna"
 ba = "ba"
 # An accepted spelling of "unparsable".
 unparseable = "unparseable"
+# What is left of the same accented word in the encoded words and the
+# quoted-printable of the mail fixtures. A pattern would not do: typos
+# applies none to a file that is not UTF-8, as one of them is.
+caf = "caf"
 # Capitalis, the Roman square capitals, a lettering the UX logos study.
 capitalis = "capitalis"

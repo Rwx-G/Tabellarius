@@ -1,7 +1,8 @@
 //! The committed seeds and fixtures still mean what the targets expect:
 //! every target has seeds, sealed seeds open under the fixture keys, and
 //! seeds derived from the code (golden envelopes, op samples, ids, SMTP
-//! sessions, the credential) are byte for byte what the code gives today.
+//! sessions, the credential) or from the mail fixtures are byte for byte what they give
+//! today.
 //!
 //! `TABELLARIUS_WRITE_SEEDS=derived cargo test --manifest-path fuzz/Cargo.toml`
 //! rewrites the derived seeds, after a new op variant or golden envelope;
@@ -10,6 +11,10 @@
 //! test then checks what it wrote.
 
 #![forbid(unsafe_code)]
+
+/// The hostile messages the tests of `mime` read.
+#[path = "../../crates/mime/tests/support/shapes.rs"]
+mod mime_shapes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -50,11 +55,13 @@ use tabellarius_types::SystemClock;
 use tabellarius_types::address::Address;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::limits::{MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX, MIME_PARTS_MAX};
 
 const WRITE_SEEDS: &str = "TABELLARIUS_WRITE_SEEDS";
 const WRITE_DERIVED: &str = "derived";
 const WRITE_ALL: &str = "all";
 const GOLDEN_ENVELOPES: &str = "../crates/store/tests/fixtures/ops";
+const MAIL_FIXTURES: &str = "../crates/mime/tests/fixtures";
 
 /// Whether the run rewrites the seeds of `kind` ([`WRITE_DERIVED`] or
 /// [`WRITE_ALL`]); writing all includes the derived ones.
@@ -818,6 +825,39 @@ fn smtp_reply_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// The mail fixtures of `mime`, and its hostile messages just past the
+/// limits, where a small change goes either way.
+fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
+    let encoded = |encoding, encode| {
+        mime_shapes::encoded_chain(MIME_ENCODED_NESTING_MAX + 1, encoding, encode)
+    };
+    let mut wanted = named([
+        ("shape-nested", mime_shapes::nested(MIME_DEPTH_MAX)),
+        ("shape-wide", mime_shapes::wide(MIME_PARTS_MAX)),
+        (
+            "shape-message-chain",
+            mime_shapes::message_chain(MIME_DEPTH_MAX),
+        ),
+        (
+            "shape-multipart-chain",
+            mime_shapes::multipart_chain(MIME_DEPTH_MAX / 2),
+        ),
+        ("shape-base64", encoded("base64", mime_shapes::base64)),
+        (
+            "shape-quoted-printable",
+            encoded("quoted-printable", mime_shapes::quoted_printable),
+        ),
+    ]);
+    let dir = manifest_dir().join(MAIL_FIXTURES);
+    for name in entry_names(&dir, true) {
+        let path = dir.join(format!("{name}.eml"));
+        let mail = fs::read(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        wanted.insert(name, mail);
+    }
+    wanted
+}
+
 fn wrapped_key_seeds() -> BTreeMap<String, Vec<u8>> {
     named(
         WRAPPED_KEYS
@@ -905,6 +945,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("smtp_commands", &smtp_command_seeds());
     derived_seeds("smtp_data", &smtp_data_seeds());
     derived_seeds("smtp_replies", &smtp_reply_seeds());
+    derived_seeds("mime_message", &mime_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(

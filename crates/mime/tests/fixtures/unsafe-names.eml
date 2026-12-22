@@ -1,0 +1,18 @@
+From: mallory@example.net
+Subject: Invoice ‮ fdp.exe   second line
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Disposition: attachment; filename="../../elsewhere/notes.txt"
+
+one
+--b
+Content-Disposition: attachment; filename="C:\\Elsewhere\\a‮gpj.exe"
+
+two
+--b
+Content-Disposition: attachment; filename*=utf-8''nul%00tab%09line%0Aend.txt
+
+three
+--b--

@@ -1,0 +1,23 @@
+Return-Path: <ann@example.com>
+Received: from host01.example.com (host01.example.com [192.0.2.10])
+	by mail.example.org with ESMTPS; Tue, 22 Dec 2026 10:00:01 +0100
+Message-ID: <3.plain@example.com>
+In-Reply-To: <2.plain@example.org>
+References: <1.plain@example.com>
+ <2.plain@example.org>
+Date: Tue, 22 Dec 2026 10:00:00 +0100
+From: Ann Example <ann@example.com>
+Sender: office@example.com
+Reply-To: Ann <ann+reply@example.com>
+To: "Bob, of Sales" <bob@example.org>, carol@example.org
+Cc: Team: dan@example.org, erin@example.org;
+Bcc: archive@example.com
+Subject: Re: The plan
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Hello Bob,
+
+the plan is ready.
+
+Ann

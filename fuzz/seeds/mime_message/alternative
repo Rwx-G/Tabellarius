@@ -1,0 +1,22 @@
+Message-ID: <alternative@example.com>
+Date: Tue, 22 Dec 2026 11:00:00 +0000
+From: ann@example.com
+To: bob@example.org
+Subject: Lunch
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt"
+
+A client that knows no parts shows this line.
+--alt
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Lunch at the caf=C3=A9 at noon,=20
+as every week.
+--alt
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: base64
+
+PHA+THVuY2ggYXQgdGhlIDxiPmNhZsOpPC9iPiBhdCBub29uLDxicj5hcyBldmVyeSB3ZWVrLjwv
+cD4NCg==
+--alt--
