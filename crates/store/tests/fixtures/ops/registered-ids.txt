@@ -17,3 +17,6 @@
 2 sequence 1 RaiseGlobalSequence does-not-grow
 2 sequence 2 RaiseQueueSequence does-not-grow
 2 sequence 3 RaiseAccountSequence does-not-grow
+3 audit 1 RecordEntry grows
+3 audit 2 DeletePseudonym does-not-grow
+4 settings 1 StoreSetting grows

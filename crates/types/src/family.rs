@@ -37,8 +37,26 @@ impl FamilyId {
         name: "sequence",
     };
 
+    /// The audit log of `audit` in `global.db` (AD-18): its entries, the
+    /// record of its end and the pseudonyms it gives accounts.
+    pub const AUDIT: FamilyId = FamilyId {
+        code: 3,
+        name: "audit",
+    };
+
+    /// The settings of `config` in `global.db` (AD-23).
+    pub const SETTINGS: FamilyId = FamilyId {
+        code: 4,
+        name: "settings",
+    };
+
     /// Every family of production code.
-    pub const REGISTERED: &'static [FamilyId] = &[FamilyId::KEYRING, FamilyId::SEQUENCE];
+    pub const REGISTERED: &'static [FamilyId] = &[
+        FamilyId::KEYRING,
+        FamilyId::SEQUENCE,
+        FamilyId::AUDIT,
+        FamilyId::SETTINGS,
+    ];
 
     /// A test family of `store` (codes from `0xff00` are test families).
     #[cfg(feature = "test-families")]

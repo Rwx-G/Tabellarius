@@ -1,0 +1,401 @@
+//! The settings of a running server: loaded, listed, changed.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tabellarius_audit::{Action, AuditFamily, Target};
+use tabellarius_store::{Batch, DatabaseName, Store, StoreError};
+use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_types::limits::SETTING_TEXT_MAX_BYTES;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+
+use crate::family::{SettingsFamily, SettingsOp, StoreSetting};
+use crate::registry::{SettingsRegistry, Slot};
+use crate::value::{Kind, Refusal, Value};
+
+/// The settings of a running server.
+pub struct Settings {
+    state: Arc<State>,
+    /// The changes under way, each in a task of its own.
+    changes: Mutex<JoinSet<()>>,
+}
+
+struct State {
+    registry: SettingsRegistry,
+    /// What the table holds for each registered setting it has a row of.
+    /// A handle is updated under this lock, so nobody who reads both sees
+    /// one without the other.
+    stored: Mutex<BTreeMap<&'static str, Stored>>,
+    /// Held from the reading of the old value to the publication of the new
+    /// one, so values are published in the order they were committed.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// The row of a setting.
+struct Stored {
+    /// The value as the row holds it.
+    text: String,
+    /// The value it writes, unless this build refuses it.
+    value: Option<Value>,
+    /// Where the value in use comes from.
+    source: Source,
+}
+
+/// A stored row that is not in use. It stays as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ignored {
+    /// This build has no such setting: another build stored it.
+    UnknownKey {
+        /// The key.
+        key: String,
+    },
+    /// This build refuses the value: the default is in use.
+    Refused {
+        /// The key.
+        key: &'static str,
+        /// Why.
+        refusal: Refusal,
+    },
+}
+
+impl fmt::Display for Ignored {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ignored::UnknownKey { key } => write!(
+                formatter,
+                "the stored setting {} is not one of this build and is ignored",
+                key.escape_debug()
+            ),
+            Ignored::Refused { key, refusal } => write!(
+                formatter,
+                "the stored value of {key} is refused and its default is in use: {refusal}"
+            ),
+        }
+    }
+}
+
+/// One setting as an Operator sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingState {
+    /// Its key.
+    pub key: &'static str,
+    /// Why it exists.
+    pub reason: &'static str,
+    /// Its type.
+    pub kind: Kind,
+    /// The value in use.
+    pub value: Value,
+    /// The value when none is set.
+    pub default: Value,
+    /// The values allowed, in words.
+    pub bounds: String,
+    /// Where the value in use comes from.
+    pub source: Source,
+    /// The value stored to be in use from the next start on, when it is not
+    /// the one in use.
+    pub at_next_start: Option<Value>,
+    /// Whether a new value waits for the next start.
+    pub needs_restart: bool,
+    /// Whether a change can weaken the security of the server.
+    pub weakens_security: bool,
+    /// Whether signed-out pages may show the value.
+    pub public: bool,
+}
+
+/// Where the value of a setting in use comes from, as it was when the value
+/// came in use: at the start or at a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Nobody had set one: it is the default.
+    Default,
+    /// Somebody set it, be it to the default.
+    Stored,
+    /// Somebody had set one this build refuses: it is the default.
+    DefaultForRefused(Refusal),
+}
+
+/// What [`Settings::set`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The value was stored already: nothing was committed.
+    Unchanged {
+        /// It.
+        value: Value,
+        /// Whether it is in use from the next start on, not yet.
+        at_next_start: bool,
+    },
+    /// The value is stored and the change is in the audit log.
+    Changed {
+        /// The value stored before, or the default when there was none or
+        /// this build refused it.
+        old: Value,
+        /// The new value.
+        new: Value,
+        /// Whether it is in use from the next start on, not yet.
+        at_next_start: bool,
+    },
+}
+
+/// Why a setting was not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum SetError {
+    /// No setting has this key.
+    #[error("there is no setting `{}`", key.escape_debug())]
+    UnknownKey {
+        /// The key.
+        key: String,
+    },
+    /// The setting refuses the value.
+    #[error("{key}: {refusal}")]
+    Refused {
+        /// The key.
+        key: &'static str,
+        /// Why.
+        refusal: Refusal,
+    },
+    /// The change was not committed.
+    #[error("the change was not stored: {0}")]
+    Store(#[source] StoreError),
+    /// The task making the change died; whether it was committed is not
+    /// known here.
+    #[error("the change did not come to its end")]
+    Died,
+}
+
+impl Settings {
+    /// Puts the values `store` holds in use and returns them with what was
+    /// ignored, for the log. Called once, before any service starts.
+    pub async fn load(
+        registry: SettingsRegistry,
+        store: &Store,
+    ) -> Result<(Settings, Vec<Ignored>), StoreError> {
+        let rows = store
+            .read(DatabaseName::Global, |connection| {
+                connection
+                    .prepare(
+                        // As bytes: one text that is not UTF-8 is a row to
+                        // ignore, not a table that cannot be read.
+                        "SELECT CAST(key AS BLOB), kind, CAST(value AS BLOB)
+                         FROM settings ORDER BY key",
+                    )?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<Result<Vec<(Vec<u8>, i64, Vec<u8>)>, _>>()
+            })
+            .await?;
+        let mut stored = BTreeMap::new();
+        let mut ignored = Vec::new();
+        for (key, kind, value) in rows {
+            let key = String::from_utf8_lossy(&key);
+            let Some((&key, slot)) = registry.slots.get_key_value(&*key) else {
+                let key = key.into_owned();
+                ignored.push(Ignored::UnknownKey { key });
+                continue;
+            };
+            let text = String::from_utf8_lossy(&value).into_owned();
+            let (value, source) = match read(slot.as_ref(), kind, &value) {
+                Ok(value) => {
+                    slot.publish(&value);
+                    (Some(value), Source::Stored)
+                }
+                Err(refusal) => {
+                    ignored.push(Ignored::Refused {
+                        key,
+                        refusal: refusal.clone(),
+                    });
+                    (None, Source::DefaultForRefused(refusal))
+                }
+            };
+            stored.insert(
+                key,
+                Stored {
+                    text,
+                    value,
+                    source,
+                },
+            );
+        }
+        let settings = Settings {
+            state: Arc::new(State {
+                registry,
+                stored: Mutex::new(stored),
+                turn: tokio::sync::Mutex::new(()),
+            }),
+            changes: Mutex::new(JoinSet::new()),
+        };
+        Ok((settings, ignored))
+    }
+
+    /// Every setting, by key.
+    pub fn list(&self) -> Vec<SettingState> {
+        let stored = lock(&self.state.stored);
+        self.state
+            .registry
+            .slots
+            .values()
+            .map(|slot| state_of(slot.as_ref(), stored.get(slot.key())))
+            .collect()
+    }
+
+    /// Stores the value `text` writes for the setting `key`, on behalf of
+    /// `actor`, an Administrator or a local command, at `at_unix_ms` (UTC
+    /// Unix milliseconds). The value and its audit entry commit together;
+    /// the handles of a setting that needs no restart then give it, before
+    /// this returns.
+    ///
+    /// Once the value is accepted the change goes to its end whether or not
+    /// this future is still polled, so no committed value stays without its
+    /// handle. [`Settings::finish`] waits for the changes left that way.
+    pub async fn set(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        key: &str,
+        text: &str,
+    ) -> Result<Outcome, SetError> {
+        let Some((&key, slot)) = self.state.registry.slots.get_key_value(key) else {
+            return Err(SetError::UnknownKey {
+                key: key.to_owned(),
+            });
+        };
+        let value = Value::parse(slot.kind(), text)
+            .and_then(|value| slot.check(&value).map(|()| value))
+            .map_err(|refusal| SetError::Refused { key, refusal })?;
+
+        let state = Arc::clone(&self.state);
+        let store = Arc::clone(store);
+        let (answer, outcome) = oneshot::channel();
+        {
+            let mut changes = lock(&self.changes);
+            while changes.try_join_next().is_some() {}
+            changes.spawn(async move {
+                let changed = state.change(&store, actor, at_unix_ms, key, value).await;
+                // The caller may be gone.
+                let _ = answer.send(changed);
+            });
+        }
+        outcome.await.unwrap_or(Err(SetError::Died))
+    }
+
+    /// Waits for the changes whose caller went away. Afterwards nothing
+    /// here holds the store, provided no caller is left to start another.
+    pub async fn finish(&self) {
+        let mut changes = std::mem::take(&mut *lock(&self.changes));
+        while changes.join_next().await.is_some() {}
+    }
+}
+
+impl State {
+    async fn change(
+        &self,
+        store: &Store,
+        actor: Actor,
+        at_unix_ms: i64,
+        key: &'static str,
+        new: Value,
+    ) -> Result<Outcome, SetError> {
+        let _turn = self.turn.lock().await;
+        let Some(slot) = self.registry.slots.get(key) else {
+            return Err(SetError::UnknownKey {
+                key: key.to_owned(),
+            });
+        };
+        let (old, overwritten) = {
+            let stored = lock(&self.stored);
+            let row = stored.get(key);
+            let old = row.and_then(|row| row.value.clone());
+            if old.as_ref() == Some(&new) {
+                return Ok(Outcome::Unchanged {
+                    at_next_start: slot.current() != new,
+                    value: new,
+                });
+            }
+            let overwritten = row.map(|row| {
+                let end = row.text.floor_char_boundary(SETTING_TEXT_MAX_BYTES);
+                row.text[..end].to_owned()
+            });
+            (old.unwrap_or_else(|| slot.default()), overwritten)
+        };
+
+        let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
+        batch.push::<SettingsFamily>(SettingsOp::StoreSetting(StoreSetting::new(key, &new)));
+        batch.push::<AuditFamily>(tabellarius_audit::entry(
+            Action::SettingChange {
+                old: overwritten,
+                new: new.to_string(),
+                weakens_security: slot.weakens_security(),
+            },
+            Target::Setting(key.to_owned()),
+        ));
+        store
+            .submit(DatabaseName::Global, batch)
+            .await
+            .map_err(SetError::Store)?;
+
+        let mut stored = lock(&self.stored);
+        if !slot.needs_restart() {
+            slot.publish(&new);
+        }
+        let at_next_start = slot.current() != new;
+        let source = match stored.remove(key) {
+            _ if !at_next_start => Source::Stored,
+            Some(before) => before.source,
+            None => Source::Default,
+        };
+        stored.insert(
+            key,
+            Stored {
+                text: new.to_string(),
+                value: Some(new.clone()),
+                source,
+            },
+        );
+        Ok(Outcome::Changed {
+            old,
+            new,
+            at_next_start,
+        })
+    }
+}
+
+/// The value of a stored row of the setting of `slot`.
+fn read(slot: &dyn Slot, code: i64, value: &[u8]) -> Result<Value, Refusal> {
+    let stored = u8::try_from(code).ok().and_then(Kind::from_code);
+    if stored != Some(slot.kind()) {
+        return Err(Refusal::StoredKind {
+            stored,
+            kind: slot.kind(),
+        });
+    }
+    let text = std::str::from_utf8(value).map_err(|_| Refusal::NotUtf8)?;
+    let value = Value::parse(slot.kind(), text)?;
+    slot.check(&value)?;
+    Ok(value)
+}
+
+fn state_of(slot: &dyn Slot, stored: Option<&Stored>) -> SettingState {
+    let value = slot.current();
+    let source = stored.map_or(Source::Default, |row| row.source.clone());
+    let at_next_start = stored
+        .and_then(|row| row.value.clone())
+        .filter(|stored| *stored != value);
+    SettingState {
+        key: slot.key(),
+        reason: slot.reason(),
+        kind: slot.kind(),
+        value,
+        default: slot.default(),
+        bounds: slot.bounds(),
+        source,
+        at_next_start,
+        needs_restart: slot.needs_restart(),
+        weakens_security: slot.weakens_security(),
+        public: slot.public(),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

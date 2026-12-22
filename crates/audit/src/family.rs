@@ -1,0 +1,633 @@
+//! The ops and tables of the audit log.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
+use tabellarius_crypto::{KeyGeneration, MacKey, MacLabel};
+use tabellarius_store::{
+    CodecError, DatabaseKind, KeyedHashColumns, OpFamily, Prepare, StorageEffect, Table,
+    TableLifecycle, Tx, TxError, Variant, decode_payload, encode_payload,
+};
+use tabellarius_types::actor::Principal;
+use tabellarius_types::family::FamilyId;
+use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::lifecycle::{
+    DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
+};
+
+use crate::chain::{FORMAT, Fields, GENESIS, Mac, encode_end};
+use crate::end::{READ_END, StoredEnd, generation};
+use crate::{Action, Target};
+
+/// The entries.
+pub(crate) const ENTRIES: &str = "audit_entries";
+/// The one row recording the last entry.
+pub(crate) const END: &str = "audit_end";
+/// Which account each pseudonym stands for.
+pub(crate) const PSEUDONYMS: &str = "audit_pseudonyms";
+
+/// The bytes of the MAC a pseudonym shows. It names an account for as long
+/// as its entries are kept, so no two may ever meet.
+const PSEUDONYM_BYTES: usize = 16;
+
+/// Why an op of the audit log failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AuditError {
+    /// A statement failed or was refused, or a key could not be derived.
+    #[error(transparent)]
+    Tx(#[from] TxError),
+    /// The row recording the last entry is missing, does not verify or has
+    /// entries after it: the log was altered, and an entry appended now
+    /// would hide where.
+    #[error(
+        "the end of the audit log does not verify, so nothing is added to it: run `tabellarius admin audit verify`"
+    )]
+    EndAltered,
+    /// An entry reached `apply` without the fields its `prepare` resolves.
+    #[error("the entry was not prepared")]
+    NotPrepared,
+    /// An entry read from a log was submitted as a new one.
+    #[error("the entry was recorded already")]
+    RecordedAlready,
+}
+
+/// Records one entry. It is built by [`entry`](crate::entry) and completed
+/// by its `prepare`; its fields stay private, so nothing else writes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordEntry(Stage);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stage {
+    Asked { action: Action, target: Target },
+    Prepared(Box<PreparedEntry>),
+}
+
+/// An entry as stored, with the other rows it writes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PreparedEntry {
+    position: i64,
+    generation: u32,
+    at_unix_ms: i64,
+    actor_kind: String,
+    actor: Option<String>,
+    reason: Option<String>,
+    client: Option<String>,
+    action: String,
+    target_kind: String,
+    target: String,
+    old_value: Option<String>,
+    new_value: Option<String>,
+    weakens_security: bool,
+    mac: Mac,
+    /// The MAC of the row recording this entry as the last.
+    end_mac: Mac,
+    /// The pseudonyms this entry is the first to use.
+    new_pseudonyms: Vec<Pseudonym>,
+}
+
+/// The pseudonym of an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Pseudonym {
+    account: AccountId,
+    pseudonym: String,
+}
+
+/// Forgets which account a pseudonym stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletePseudonym {
+    /// The account.
+    pub account: AccountId,
+}
+
+/// The ops of [`AuditFamily`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditOp {
+    /// Variant 1.
+    RecordEntry(RecordEntry),
+    /// Variant 2.
+    DeletePseudonym(DeletePseudonym),
+}
+
+impl Serialize for RecordEntry {
+    /// Only an entry its `prepare` completed has a payload.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            Stage::Asked { .. } => Err(ser::Error::custom(AuditError::NotPrepared)),
+            Stage::Prepared(prepared) => prepared.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        PreparedEntry::deserialize(deserializer)
+            .map(|prepared| RecordEntry(Stage::Prepared(Box::new(prepared))))
+    }
+}
+
+impl RecordEntry {
+    pub(crate) fn new(action: Action, target: Target) -> Self {
+        Self(Stage::Asked { action, target })
+    }
+
+    /// The entry with its place in the chain, its pseudonyms and its MACs.
+    fn prepare(self, prepare: &Prepare<'_>) -> Result<Self, AuditError> {
+        let Stage::Asked { action, target } = self.0 else {
+            return Err(AuditError::RecordedAlready);
+        };
+        let (position, previous) = next_place(prepare)?;
+        let generation = prepare.newest_server_generation()?;
+        let key = prepare.server_mac_key(generation, MacLabel::AuditMac, b"")?;
+
+        let mut names = Names {
+            prepare,
+            generation,
+            position,
+            new: Vec::new(),
+        };
+        let actor = prepare.actor();
+        let (actor_kind, actor_name) = match actor.principal {
+            Principal::System => ("system", None),
+            Principal::Account(account) => ("account", Some(names.of(account)?)),
+            Principal::LocalPeer { uid } => ("local_peer", Some(uid.to_string())),
+        };
+        let (target_kind, target) = match target {
+            Target::Setting(key) => ("setting", key),
+            Target::Account(account) => ("account", names.of(account)?),
+        };
+        let name = action.name().to_owned();
+        let Action::SettingChange {
+            old,
+            new,
+            weakens_security,
+        } = action;
+
+        let mut prepared = PreparedEntry {
+            position,
+            generation: generation.get(),
+            at_unix_ms: prepare.at_unix_ms(),
+            actor_kind: actor_kind.to_owned(),
+            actor: actor_name,
+            reason: actor.reason.clone(),
+            client: actor.client.clone(),
+            action: name,
+            target_kind: target_kind.to_owned(),
+            target,
+            old_value: old,
+            new_value: Some(new),
+            weakens_security,
+            mac: GENESIS,
+            end_mac: GENESIS,
+            new_pseudonyms: names.new,
+        };
+        prepared.seal(&key, &previous);
+        Ok(Self(Stage::Prepared(Box::new(prepared))))
+    }
+}
+
+impl PreparedEntry {
+    pub(crate) fn fields(&self) -> Fields<'_> {
+        Fields {
+            position: self.position,
+            generation: i64::from(self.generation),
+            at_unix_ms: self.at_unix_ms,
+            actor_kind: self.actor_kind.as_bytes(),
+            actor: self.actor.as_deref().map(str::as_bytes),
+            reason: self.reason.as_deref().map(str::as_bytes),
+            client: self.client.as_deref().map(str::as_bytes),
+            action: self.action.as_bytes(),
+            target_kind: self.target_kind.as_bytes(),
+            target: self.target.as_bytes(),
+            old_value: self.old_value.as_deref().map(str::as_bytes),
+            new_value: self.new_value.as_deref().map(str::as_bytes),
+            weakens_security: i64::from(self.weakens_security),
+        }
+    }
+
+    /// Computes both MACs, `previous` being the MAC of the entry before.
+    fn seal(&mut self, key: &MacKey, previous: &Mac) {
+        self.mac = key.sign(&self.fields().encode(previous));
+        self.end_mac = key.sign(&encode_end(
+            self.position,
+            i64::from(self.generation),
+            &self.mac,
+        ));
+    }
+
+    fn apply(&self, tx: &Tx<'_>) -> Result<(), AuditError> {
+        for new in &self.new_pseudonyms {
+            tx.execute(
+                "INSERT INTO audit_pseudonyms (account, pseudonym) VALUES (?1, ?2)",
+                (new.account.allocated().get().cast_signed(), &new.pseudonym),
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO audit_entries (position, format, key_generation, at_unix_ms,
+                 actor_kind, actor, reason, client, action, target_kind, target,
+                 old_value, new_value, weakens_security, mac)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            (
+                self.position,
+                FORMAT,
+                self.generation,
+                self.at_unix_ms,
+                &self.actor_kind,
+                &self.actor,
+                &self.reason,
+                &self.client,
+                &self.action,
+                &self.target_kind,
+                &self.target,
+                &self.old_value,
+                &self.new_value,
+                self.weakens_security,
+                self.mac,
+            ),
+        )?;
+        tx.execute(
+            "INSERT INTO audit_end (id, position, key_generation, entry_mac, mac)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET position = excluded.position,
+                 key_generation = excluded.key_generation,
+                 entry_mac = excluded.entry_mac, mac = excluded.mac",
+            (self.position, self.generation, self.mac, self.end_mac),
+        )?;
+        Ok(())
+    }
+}
+
+/// The position of the next entry and the MAC of the one before it, from
+/// the row recording the last entry, which must verify.
+fn next_place(prepare: &Prepare<'_>) -> Result<(i64, Mac), AuditError> {
+    let end = prepare
+        .query_optional(READ_END, [], |row| {
+            Ok(StoredEnd::from_columns((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            )))
+        })?
+        .ok_or(AuditError::EndAltered)?;
+    let key = end
+        .recorded
+        .as_ref()
+        .and_then(|recorded| generation(recorded.generation))
+        .and_then(|generation| {
+            prepare
+                .server_mac_key(generation, MacLabel::AuditMac, b"")
+                .ok()
+        });
+    end.next_place(key.as_ref()).ok_or(AuditError::EndAltered)
+}
+
+/// Gives the accounts of one entry their pseudonyms.
+struct Names<'p, 'a> {
+    prepare: &'p Prepare<'a>,
+    generation: KeyGeneration,
+    position: i64,
+    new: Vec<Pseudonym>,
+}
+
+impl Names<'_, '_> {
+    fn of(&mut self, account: AccountId) -> Result<String, AuditError> {
+        if let Some(new) = self.new.iter().find(|new| new.account == account) {
+            return Ok(new.pseudonym.clone());
+        }
+        let number = account.allocated().get();
+        let known = self.prepare.query_optional(
+            "SELECT pseudonym FROM audit_pseudonyms WHERE account = ?1",
+            [number.cast_signed()],
+            |row| row.get::<_, String>(0),
+        )?;
+        if let Some(pseudonym) = known {
+            return Ok(pseudonym);
+        }
+        let key = self
+            .prepare
+            .server_mac_key(self.generation, MacLabel::AuditPseudonym, b"")?;
+        let mut named = number.to_be_bytes().to_vec();
+        named.extend_from_slice(&self.position.to_be_bytes());
+        let pseudonym: String = key.sign(&named)[..PSEUDONYM_BYTES]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.new.push(Pseudonym {
+            account,
+            pseudonym: pseudonym.clone(),
+        });
+        Ok(pseudonym)
+    }
+}
+
+/// The op family of the audit log.
+pub struct AuditFamily;
+
+impl OpFamily for AuditFamily {
+    const ID: FamilyId = FamilyId::AUDIT;
+    const VARIANTS: &'static [Variant] = &[
+        Variant {
+            number: 1,
+            name: "RecordEntry",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::Grows,
+            derived: &[],
+        },
+        Variant {
+            number: 2,
+            name: "DeletePseudonym",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
+    ];
+    const TABLES: &'static [Table] = &[
+        Table {
+            name: ENTRIES,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE audit_entries (
+                         position INTEGER PRIMARY KEY CHECK (position > 0),
+                         format INTEGER NOT NULL,
+                         key_generation INTEGER NOT NULL,
+                         at_unix_ms INTEGER NOT NULL,
+                         actor_kind TEXT NOT NULL,
+                         actor TEXT,
+                         reason TEXT,
+                         client TEXT,
+                         action TEXT NOT NULL,
+                         target_kind TEXT NOT NULL,
+                         target TEXT NOT NULL,
+                         old_value TEXT,
+                         new_value TEXT,
+                         weakens_security INTEGER NOT NULL,
+                         mac BLOB NOT NULL
+                     ) STRICT;
+                     CREATE INDEX audit_entries_key_generation
+                         ON audit_entries (key_generation);",
+            keyed_hash: Some(KeyedHashColumns {
+                generation: "key_generation",
+                expires_at: None,
+            }),
+        },
+        Table {
+            name: END,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE audit_end (
+                         id INTEGER PRIMARY KEY CHECK (id = 1),
+                         position INTEGER NOT NULL,
+                         key_generation INTEGER NOT NULL,
+                         entry_mac BLOB NOT NULL,
+                         mac BLOB NOT NULL
+                     ) STRICT;",
+            keyed_hash: Some(KeyedHashColumns {
+                generation: "key_generation",
+                expires_at: None,
+            }),
+        },
+        Table {
+            name: PSEUDONYMS,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE audit_pseudonyms (
+                         account INTEGER PRIMARY KEY,
+                         pseudonym TEXT NOT NULL UNIQUE
+                     ) STRICT;",
+            // Read back, never looked up by hash: no generation is needed
+            // once a pseudonym is stored.
+            keyed_hash: None,
+        },
+    ];
+    const LIFECYCLE: &'static [TableLifecycle] = &[
+        TableLifecycle {
+            table: ENTRIES,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Activity,
+                retention: Retention::SECURITY_EVENTS,
+                deletion: &[DeletionHook::RetentionPrune],
+            },
+            residue: Some(OpLogResidue {
+                what: "the ops that recorded pruned entries, with what the entries held, the pseudonym of each account they were the first to name beside its id, and the actor of the batch, an account by its id",
+                bounded_by: &ResidueBound::REQUIRED,
+            }),
+        },
+        TableLifecycle {
+            table: END,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle::NO_PERSONAL_DATA,
+            residue: None,
+        },
+        TableLifecycle {
+            table: PSEUDONYMS,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Identity,
+                retention: Retention::WhileAccountExists,
+                deletion: &[DeletionHook::OwningOp, DeletionHook::AccountDestruction],
+            },
+            residue: Some(OpLogResidue {
+                what: "the op of the entry that first named a forgotten account, with its id and its pseudonym, and the op that deleted the pseudonym, with the id",
+                bounded_by: &ResidueBound::REQUIRED,
+            }),
+        },
+    ];
+
+    type Op = AuditOp;
+    type Error = AuditError;
+
+    fn variant(op: &AuditOp) -> u16 {
+        match op {
+            AuditOp::RecordEntry(_) => 1,
+            AuditOp::DeletePseudonym(_) => 2,
+        }
+    }
+
+    fn encode(op: &AuditOp) -> Result<Vec<u8>, CodecError> {
+        match op {
+            AuditOp::RecordEntry(payload) => encode_payload(payload),
+            AuditOp::DeletePseudonym(payload) => encode_payload(payload),
+        }
+    }
+
+    fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<AuditOp, CodecError> {
+        match (variant, version) {
+            (1, 1) => decode_payload(payload).map(AuditOp::RecordEntry),
+            (2, 1) => decode_payload(payload).map(AuditOp::DeletePseudonym),
+            _ => Err(CodecError::UnknownVariant { variant, version }),
+        }
+    }
+
+    fn prepare(op: AuditOp, prepare: &mut Prepare<'_>) -> Result<AuditOp, AuditError> {
+        match op {
+            AuditOp::RecordEntry(entry) => entry.prepare(prepare).map(AuditOp::RecordEntry),
+            op @ AuditOp::DeletePseudonym(_) => Ok(op),
+        }
+    }
+
+    fn apply(op: &AuditOp, tx: &Tx<'_>) -> Result<(), AuditError> {
+        match op {
+            AuditOp::RecordEntry(RecordEntry(Stage::Prepared(prepared))) => prepared.apply(tx),
+            AuditOp::RecordEntry(RecordEntry(Stage::Asked { .. })) => Err(AuditError::NotPrepared),
+            AuditOp::DeletePseudonym(DeletePseudonym { account }) => {
+                tx.execute(
+                    "DELETE FROM audit_pseudonyms WHERE account = ?1",
+                    [account.allocated().get().cast_signed()],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    fn golden_samples() -> Vec<AuditOp> {
+        let account = AccountId::from_allocated(std::num::NonZeroU64::MIN);
+        let sample = golden_entry(account);
+        vec![
+            AuditOp::RecordEntry(RecordEntry(Stage::Prepared(Box::new(sample)))),
+            AuditOp::DeletePseudonym(DeletePseudonym { account }),
+        ]
+    }
+}
+
+/// An entry with every field set, naming `account` as actor and target.
+fn golden_entry(account: AccountId) -> PreparedEntry {
+    let pseudonym = "00112233445566778899aabbccddeeff".to_owned();
+    PreparedEntry {
+        position: 2,
+        generation: 1,
+        at_unix_ms: 1_796_515_200_000, // 2026-12-06T00:00:00Z
+        actor_kind: "account".to_owned(),
+        actor: Some(pseudonym.clone()),
+        reason: Some("golden fixture".to_owned()),
+        client: Some("tabellarius tests".to_owned()),
+        action: "setting.change".to_owned(),
+        target_kind: "account".to_owned(),
+        target: pseudonym.clone(),
+        old_value: Some("1500ms".to_owned()),
+        new_value: Some("3s".to_owned()),
+        weakens_security: true,
+        mac: [0x5a; 32],
+        end_mac: [0xa5; 32],
+        new_pseudonyms: vec![Pseudonym { account, pseudonym }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tabellarius_crypto::{CredentialName, KeyKind, MasterKeys, WrappedKey};
+
+    use super::*;
+
+    /// The one key of known bytes a crate outside `crypto` can hold: the
+    /// lookup key its fixture wraps.
+    fn known_key() -> MacKey {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crypto/tests/fixtures");
+        let wrapped = std::fs::read_to_string(fixtures.join("wrapped-lookup-key-v1.hex"))
+            .expect("the fixture of crypto");
+        let wrapped = WrappedKey::from_bytes(&from_hex(wrapped.trim())).expect("a wrapped key");
+        assert_eq!(wrapped.kind(), KeyKind::ServerLookupKey);
+        let directory =
+            std::env::temp_dir().join(format!("tabellarius-audit-kat-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("created");
+        let name = CredentialName::default();
+        let kek: String = (0..32).map(|byte| format!("{byte:02x}")).collect();
+        let credential = directory.join(tabellarius_crypto::CREDENTIAL_NAME);
+        std::fs::write(&credential, format!("7 {kek}\n")).expect("written");
+        let keys = MasterKeys::load(Some(&directory), &name).expect("the known KEK");
+        std::fs::remove_dir_all(&directory).expect("removed");
+        keys.unwrap_lookup_key(&wrapped, b"wrapped lookup key fixture v1")
+            .expect("unwrapped")
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).expect("ASCII");
+                u8::from_str_radix(pair, 16).expect("hex")
+            })
+            .collect()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// The expected values are printed by `tests/kat/kat.py`, written from
+    /// the description of the format. A change here breaks every log kept.
+    #[test]
+    fn an_entry_has_its_known_encoding_and_macs() {
+        let previous: Mac = [0x11; 32];
+        let mut every_field = golden_entry(AccountId::from_allocated(std::num::NonZeroU64::MIN));
+        let mut few_fields = PreparedEntry {
+            position: 1,
+            actor_kind: "system".to_owned(),
+            actor: None,
+            reason: None,
+            client: None,
+            old_value: None,
+            new_value: None,
+            weakens_security: false,
+            ..every_field.clone()
+        };
+        let key = known_key();
+        every_field.seal(&key, &previous);
+        few_fields.seal(&key, &GENESIS);
+        for (entry, previous, encoding, mac, end_mac) in [
+            (
+                &every_field,
+                previous,
+                KAT_EVERY.0,
+                KAT_EVERY.1,
+                KAT_EVERY.2,
+            ),
+            (&few_fields, GENESIS, KAT_FEW.0, KAT_FEW.1, KAT_FEW.2),
+        ] {
+            assert_eq!(hex(&entry.fields().encode(&previous)), encoding);
+            assert_eq!(hex(&entry.mac), mac);
+            assert_eq!(hex(&entry.end_mac), end_mac);
+        }
+    }
+
+    /// Encoding, MAC and end MAC of the entry with every field.
+    const KAT_EVERY: (&str, &str, &str) = (
+        "746162656c6c617269757320617564697420656e7472792076310001000000201111111111111111\
+         11111111111111111111111111111111111111111111111100000000000000020000000000000001\
+         000001a248a67c0001000000076163636f756e740100000020303031313232333334343535363637\
+         3738383939616162626363646465656666010000000e676f6c64656e206669787475726501000000\
+         11746162656c6c6172697573207465737473010000000e73657474696e672e6368616e6765010000\
+         00076163636f756e7401000000203030313132323333343435353636373738383939616162626363\
+         6464656566660100000006313530306d73010000000233730000000000000001",
+        "adc442d3ba32db92ff047a9448bf8fc29fce8f81e13cdc9dc1b586ee72acbf02",
+        "475f0ce323c5e7f3e913796e6d3ad82ef334f7ef0ce7b0a8e8c5dba0d32cf99e",
+    );
+
+    /// The same of the entry without its optional fields.
+    const KAT_FEW: (&str, &str, &str) = (
+        "746162656c6c617269757320617564697420656e7472792076310001000000200000000000000000\
+         00000000000000000000000000000000000000000000000000000000000000010000000000000001\
+         000001a248a67c00010000000673797374656d000000010000000e73657474696e672e6368616e67\
+         6501000000076163636f756e74010000002030303131323233333434353536363737383839396161\
+         6262636364646565666600000000000000000000",
+        "ee86641151fd9cd162ab7dcd80d1562d87254d5fd984576e2e90d75b5da70759",
+        "953846748d81f06e1559107e9de9626760365157c40388423c67883283e12d5f",
+    );
+
+    #[test]
+    fn an_entry_not_prepared_has_no_payload() {
+        let asked = crate::entry(
+            Action::SettingChange {
+                old: None,
+                new: String::new(),
+                weakens_security: false,
+            },
+            Target::Setting("a.key".to_owned()),
+        );
+        assert!(AuditFamily::encode(&asked).is_err());
+    }
+}

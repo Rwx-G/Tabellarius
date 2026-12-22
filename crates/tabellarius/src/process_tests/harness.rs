@@ -21,6 +21,8 @@ use rustix::process::{Pid, Signal, kill_process};
 use tabellarius_store::test_families::{TEST_KEK_HEX, test_master_keys};
 use tabellarius_types::{Clock, SystemClock};
 
+use crate::exit_status;
+
 /// The user the servers run as (`nobody`), and one more that is neither it
 /// nor root.
 pub(super) const SERVICE_UID: u32 = 65_534;
@@ -239,10 +241,54 @@ impl Site {
 
     /// Runs `tabellarius admin status` as `uid`.
     pub(super) fn admin_status(&self, uid: u32) -> Output {
+        self.admin(uid, &["status"])
+    }
+
+    /// Runs `tabellarius admin` with `arguments` as `uid`.
+    pub(super) fn admin(&self, uid: u32, arguments: &[&str]) -> Output {
         self.command(server_binary(), uid)
-            .args(["admin", "status"])
+            .arg("admin")
+            .args(arguments)
             .output()
             .expect("runs")
+    }
+
+    /// What `tabellarius admin` with `arguments` prints, when it succeeds.
+    #[track_caller]
+    pub(super) fn administer(&self, arguments: &[&str]) -> String {
+        let output = self.admin(SERVICE_UID, arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    /// What `tabellarius admin config get` prints for the setting `key`: its
+    /// value, and beside it what the value does not tell.
+    #[track_caller]
+    pub(super) fn setting(&self, key: &str) -> (String, String) {
+        let output = self.admin(SERVICE_UID, &["config", "get", key]);
+        assert!(output.status.success(), "{key}: {output:?}");
+        let text = |bytes| String::from_utf8(bytes).expect("text");
+        (text(output.stdout).trim().to_owned(), text(output.stderr))
+    }
+
+    /// The complaint of `tabellarius admin` with `arguments`, when it fails.
+    #[track_caller]
+    pub(super) fn administer_refused(&self, arguments: &[&str]) -> String {
+        self.administer_failed(arguments, exit_status::FAILURE)
+    }
+
+    /// The complaint of `tabellarius admin` with `arguments`, when it exits
+    /// with `status`.
+    #[track_caller]
+    pub(super) fn administer_failed(&self, arguments: &[&str], status: u8) -> String {
+        let output = self.admin(SERVICE_UID, arguments);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(status)),
+            "{arguments:?}: {output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stderr).expect("text")
     }
 
     /// Lets the commit `/commit-held` holds go on.
@@ -431,7 +477,13 @@ impl Client {
     }
 
     pub(super) fn send(&mut self, method: &str, path: &str) {
-        let request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        self.send_text(&format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ));
+    }
+
+    /// Sends `request` as it is.
+    pub(super) fn send_text(&mut self, request: &str) {
         // A server that closed already is what the answer tells.
         let _ = self.0.get_mut().write_all(request.as_bytes());
     }

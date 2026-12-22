@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use arbitrary::{Arbitrary, Unstructured};
 use tabellarius::bootstrap::{Bootstrap, BootstrapProblem};
+use tabellarius_audit::AuditFamily;
+use tabellarius_config::{Kind, SettingsFamily, Value};
 use tabellarius_crypto::{
     BlobId, CHUNK_LEN, KeyGeneration, Keyring, open_blob, open_item, open_queue_blob, seal_blob,
     seal_item, seal_queue_blob,
@@ -26,8 +28,8 @@ use tabellarius_crypto::{
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
     BLOB_PLAINTEXT, CREDENTIAL, ITEM_CONTEXT, Keys, MAX_EXTRA_CHUNKS, PageInput, PayloadFamily,
-    PayloadInput, QUEUE_BLOB_ID, SealInput, SealedKind, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture,
-    fixtures_dir, master_keys, runtime, scratch_dir, seeds_dir, write_file,
+    PayloadInput, QUEUE_BLOB_ID, SealInput, SealedKind, SettingInput, WAL_BASE_DATABASE,
+    WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime, scratch_dir, seeds_dir, write_file,
 };
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{IntentId, KeyringFamily, OpFamily, Registry, SequenceFamily, Store};
@@ -409,6 +411,8 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     let mut wanted = BTreeMap::new();
     payload_seeds_of::<KeyringFamily>(PayloadFamily::Keyring, &mut wanted);
     payload_seeds_of::<SequenceFamily>(PayloadFamily::Sequence, &mut wanted);
+    payload_seeds_of::<AuditFamily>(PayloadFamily::Audit, &mut wanted);
+    payload_seeds_of::<SettingsFamily>(PayloadFamily::Settings, &mut wanted);
     wanted
 }
 
@@ -446,6 +450,38 @@ fn seal_seeds() -> BTreeMap<String, Vec<u8>> {
                 );
                 wanted.insert(format!("{kind:?}-{label}-{extra_chunks}"), seed);
             }
+        }
+    }
+    wanted
+}
+
+/// For each type of setting, texts that parse and one that does not.
+fn setting_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (index, kind) in Kind::ALL.into_iter().enumerate() {
+        let (accepted, refused): (&[&str], &str) = match kind {
+            Kind::Boolean => (&["true", "false"], "yes"),
+            Kind::Integer => (&["0", "-42", "9223372036854775807"], "1.5"),
+            Kind::Duration => (&["1500ms", "30s", "5m", "24h"], "soon"),
+            Kind::Text => (&["", "Mail of Example"], "two\nlines"),
+        };
+        let texts = accepted.iter().map(|text| (*text, true));
+        for (number, (text, parses)) in texts.chain([(refused, false)]).enumerate() {
+            let input = SettingInput {
+                kind: u8::try_from(index).expect("few types"),
+                text,
+            };
+            assert_eq!(input.kind(), kind);
+            assert_eq!(Value::parse(kind, text).is_ok(), parses, "{text:?}");
+            let seed = input.to_seed();
+            let read_back = SettingInput::arbitrary_take_rest(Unstructured::new(&seed))
+                .expect("arbitrary reads a seed");
+            assert_eq!(
+                read_back, input,
+                "SettingInput::to_seed is the inverse of arbitrary"
+            );
+            let outcome = if parses { "value" } else { "refused" };
+            wanted.insert(format!("{kind}-{outcome}-{number}"), seed);
         }
     }
     wanted
@@ -530,6 +566,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("op_envelope", &envelope_seeds());
     derived_seeds("op_payload", &payload_seeds());
     derived_seeds("ids", &id_seeds());
+    derived_seeds("setting_value", &setting_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(

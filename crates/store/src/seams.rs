@@ -1,6 +1,7 @@
 //! Pause points for the tests (story 1.19): a test arms a point, the store
 //! stops there on the blocking pool when a job reaches it, and the test
-//! runs whatever it wants to interleave before releasing it. The module
+//! runs whatever it wants to interleave before releasing it. A test can
+//! also stop a writer or change rows behind the ops' back. The module
 //! exists only with the `test-families` feature (and in the crate's own
 //! tests), so no pause point is compiled into a production build.
 
@@ -149,6 +150,27 @@ impl Store {
         let database = state.open_database_counted(name, false)?;
         writer::writer_died(state, &database, reason.to_owned());
         Ok(())
+    }
+
+    /// Runs the statements `sql` in the open database `name` under none of
+    /// the rules an op obeys, as someone holding the data directory and its
+    /// keys could. For the tests only.
+    pub async fn tamper(
+        &self,
+        name: DatabaseName,
+        sql: impl Into<String>,
+    ) -> Result<(), StoreError> {
+        let database = self.state()?.open_database_counted(name, false)?;
+        let sql = sql.into();
+        self.pool
+            .run(move |on_pool| {
+                database.write(on_pool, |transaction| {
+                    transaction
+                        .execute_batch(&sql)
+                        .map_err(StoreError::sql(database.path()))
+                })
+            })
+            .await
     }
 }
 

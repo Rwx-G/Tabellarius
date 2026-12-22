@@ -2,12 +2,11 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use tabellarius_http::problem;
 use tabellarius_store::{DatabaseName, StoreError};
 
+use crate::failure::store_failure;
 use crate::{Admin, LocalPeer};
 
 /// The state of a running server, as `tabellarius admin status` shows it.
@@ -50,23 +49,8 @@ pub enum WriterState {
 pub(crate) async fn status(_: LocalPeer, State(admin): State<Arc<Admin>>) -> Response {
     match read(&admin).await {
         Ok(status) => Json(status).into_response(),
-        Err(StoreError::Closed) => problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("the server is stopping"),
-        ),
-        Err(error) => unreadable(&error),
+        Err(error) => store_failure(&error, "the status cannot be read"),
     }
-}
-
-/// The answer to a status that failed with `error`, which goes to the log
-/// only.
-fn unreadable(error: &StoreError) -> Response {
-    let error: &(dyn std::error::Error + 'static) = error;
-    tracing::error!(error, "the status cannot be read");
-    problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Some("the status cannot be read; the log of the server says why"),
-    )
 }
 
 async fn read(admin: &Admin) -> Result<Status, StoreError> {
@@ -95,21 +79,4 @@ async fn read(admin: &Admin) -> Result<Status, StoreError> {
         open_intents: admin.store.open_intents().await?,
         internal_failures: (admin.internal_failures)(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use axum::body::to_bytes;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn a_failure_points_to_the_log_without_its_reason() {
-        let response = unreadable(&StoreError::BlockingJobPanicked);
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body = to_bytes(response.into_body(), 1 << 16).await.expect("body");
-        let body = String::from_utf8(body.to_vec()).expect("text");
-        assert!(body.contains("the log of the server"), "{body}");
-        assert!(!body.contains("pool"), "{body}");
-    }
 }

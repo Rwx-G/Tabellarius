@@ -88,12 +88,17 @@ where
 async fn answer(router: Router, mut request: Request, limits: ConnectionLimits) -> Response {
     DefaultBodyLimit::max(limits.body_bytes).apply(&mut request);
     let request = request.with_limited_body();
+    let is_safe = request.method().is_safe();
     match tokio::time::timeout(limits.request_timeout, router.oneshot(request)).await {
         Ok(Ok(response)) => response,
         // Not 408, which invites a client to repeat the request.
         Err(_) => problem(
             StatusCode::SERVICE_UNAVAILABLE,
-            Some("the request took too long; whether it took effect is unknown"),
+            Some(if is_safe {
+                "the request took too long"
+            } else {
+                "the request took too long; whether it took effect is unknown"
+            }),
         ),
     }
 }

@@ -7,15 +7,22 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
+use axum::http::{Method, Request, StatusCode, header};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use tabellarius_admin::{API_PREFIX, STATUS_PATH, Status, WriterState};
+use serde::de::DeserializeOwned;
+use tabellarius_admin::{
+    API_PREFIX, AUDIT_VERIFY_PATH, AuditVerification, SETTINGS_PATH, STATUS_PATH, SettingChange,
+    SettingChanged, SettingView, Status, WriterState,
+};
 use tabellarius_types::limits::ADMIN_REQUEST_TIMEOUT;
 use tokio::net::UnixStream;
 
 /// The largest reply read.
 const REPLY_MAX_BYTES: usize = 1 << 20;
+
+/// What the server knows this client as: the audit log keeps it.
+const USER_AGENT: &str = concat!("tabellarius/", env!("CARGO_PKG_VERSION"));
 
 /// How much longer than the server's own limit the command waits.
 const GRACE: Duration = Duration::from_secs(5);
@@ -35,6 +42,8 @@ pub(crate) enum ClientError {
         "the server closed the connection without an answer: it is stopping, it failed, or this user is neither root nor the service user"
     )]
     Closed(#[source] hyper::Error),
+    #[error("there is no setting `{0}`")]
+    NoSuchSetting(String),
     #[error("the server answered {status}: {detail}")]
     Refused { status: StatusCode, detail: String },
     #[error("the server did not answer in time")]
@@ -45,21 +54,98 @@ pub(crate) enum ClientError {
     Runtime(#[source] io::Error),
 }
 
-/// Asks the server on `socket` for its status.
-pub(crate) fn status(socket: &Path) -> Result<Status, ClientError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(ClientError::Runtime)?;
-    let body = runtime.block_on(async {
-        tokio::time::timeout(ADMIN_REQUEST_TIMEOUT + GRACE, get(socket, STATUS_PATH))
-            .await
-            .map_err(|_| ClientError::TimedOut)?
-    })?;
-    serde_json::from_slice(&body).map_err(|_| ClientError::Unreadable)
+/// The commands of the server on one admin socket, each on a connection of
+/// its own.
+pub(crate) struct AdminClient {
+    socket: PathBuf,
 }
 
-async fn get(socket: &Path, path: &str) -> Result<Vec<u8>, ClientError> {
+impl AdminClient {
+    pub(crate) fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+
+    /// The status of the server.
+    pub(crate) fn status(&self) -> Result<Status, ClientError> {
+        self.call(Method::GET, STATUS_PATH, String::new())
+    }
+
+    /// Every setting of the server.
+    pub(crate) fn settings(&self) -> Result<Vec<SettingView>, ClientError> {
+        self.call(Method::GET, SETTINGS_PATH, String::new())
+    }
+
+    /// The setting `key`.
+    pub(crate) fn setting(&self, key: &str) -> Result<SettingView, ClientError> {
+        self.settings()?
+            .into_iter()
+            .find(|setting| setting.key == key)
+            .ok_or_else(|| ClientError::NoSuchSetting(key.escape_debug().to_string()))
+    }
+
+    /// Changes the setting `key` to `value` for `reason`.
+    pub(crate) fn change_setting(
+        &self,
+        key: &str,
+        value: &str,
+        reason: Option<&str>,
+    ) -> Result<SettingChanged, ClientError> {
+        let change = SettingChange {
+            value: value.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        let body = serde_json::to_string(&change).map_err(|_| ClientError::Unreadable)?;
+        let path = format!("{SETTINGS_PATH}/{}", path_segment(key));
+        self.call(Method::PUT, &path, body)
+    }
+
+    /// Has the server verify its audit log.
+    pub(crate) fn verify_audit_log(&self) -> Result<AuditVerification, ClientError> {
+        self.call(Method::GET, AUDIT_VERIFY_PATH, String::new())
+    }
+
+    /// Sends one request with the JSON `body` and reads the answer.
+    fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: String,
+    ) -> Result<T, ClientError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(ClientError::Runtime)?;
+        let answer = runtime.block_on(async {
+            tokio::time::timeout(
+                ADMIN_REQUEST_TIMEOUT + GRACE,
+                exchange(&self.socket, method, path, body),
+            )
+            .await
+            .map_err(|_| ClientError::TimedOut)?
+        })?;
+        serde_json::from_slice(&answer).map_err(|_| ClientError::Unreadable)
+    }
+}
+
+/// `text` as one segment of a URL path: a key somebody mistyped reaches the
+/// server as it was typed.
+fn path_segment(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+async fn exchange(
+    socket: &Path,
+    method: Method,
+    path: &str,
+    body: String,
+) -> Result<Vec<u8>, ClientError> {
     let stream = UnixStream::connect(socket)
         .await
         .map_err(|source| match source.kind() {
@@ -78,12 +164,16 @@ async fn get(socket: &Path, path: &str) -> Result<Vec<u8>, ClientError> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(ClientError::Closed)?;
-    let request = Request::get(format!("{API_PREFIX}{path}"))
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("{API_PREFIX}{path}"))
         .header(header::HOST, "localhost")
         .header(header::CONNECTION, "close")
-        .body(Body::empty())
+        .header(header::USER_AGENT, USER_AGENT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
         .map_err(|_| ClientError::Unreadable)?;
-    let exchange = async {
+    let answered = async {
         let response = sender
             .send_request(request)
             .await
@@ -103,7 +193,7 @@ async fn get(socket: &Path, path: &str) -> Result<Vec<u8>, ClientError> {
     };
     // The connection moves the bytes of the exchange, whose outcome tells
     // of its failure too.
-    let (answer, _) = tokio::join!(exchange, connection);
+    let (answer, _) = tokio::join!(answered, connection);
     answer
 }
 
@@ -136,6 +226,86 @@ impl fmt::Display for Report<'_> {
     }
 }
 
+/// The settings as the command lists them.
+pub(crate) struct Settings<'a>(pub(crate) &'a [SettingView]);
+
+impl fmt::Display for Settings<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for setting in self.0 {
+            writeln!(formatter, "{} = {}", setting.key, setting.value)?;
+            writeln!(formatter, "    {}", setting.reason)?;
+            writeln!(
+                formatter,
+                "    {}, {}, default {}",
+                setting.kind, setting.bounds, setting.default
+            )?;
+            for note in notes(setting) {
+                writeln!(formatter, "    {note}")?;
+            }
+            if setting.needs_restart {
+                writeln!(formatter, "    a change applies at the next start")?;
+            }
+            if setting.weakens_security {
+                writeln!(
+                    formatter,
+                    "    a change can weaken the security of the server"
+                )?;
+            }
+            if setting.public {
+                writeln!(formatter, "    shown to visitors who are not signed in")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the value of `setting` in use does not tell by itself.
+pub(crate) fn notes(setting: &SettingView) -> Vec<String> {
+    let refused = setting.refused.iter().map(|refusal| {
+        format!(
+            "the default is in use, because the value set before the start was refused: {refusal}"
+        )
+    });
+    let pending = setting
+        .at_next_start
+        .iter()
+        .map(|value| format!("the value set, {value}, applies at the next start"));
+    refused.chain(pending).collect()
+}
+
+/// The answer to a change of the setting `key`.
+pub(crate) struct Changed<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) changed: SettingChanged,
+}
+
+impl fmt::Display for Changed<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = self.key;
+        let at_next_start = match &self.changed {
+            SettingChanged::Unchanged {
+                value,
+                at_next_start,
+            } => {
+                writeln!(formatter, "{key} is unchanged: {value}")?;
+                at_next_start
+            }
+            SettingChanged::Changed {
+                old,
+                new,
+                at_next_start,
+            } => {
+                writeln!(formatter, "{key}: {old} -> {new}")?;
+                at_next_start
+            }
+        };
+        if *at_next_start {
+            writeln!(formatter, "it applies at the next start of the server")?;
+        }
+        Ok(())
+    }
+}
+
 struct Uptime(u64);
 
 impl fmt::Display for Uptime {
@@ -156,9 +326,98 @@ impl fmt::Display for Uptime {
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_admin::DatabaseStatus;
+    use tabellarius_admin::{DatabaseStatus, SettingSource};
 
     use super::*;
+
+    #[test]
+    fn a_key_is_one_path_segment_whatever_was_typed() {
+        for (key, segment) in [
+            ("server.drain_deadline", "server.drain_deadline"),
+            ("a/../b?c", "a%2F..%2Fb%3Fc"),
+            ("\u{e9} %", "%C3%A9%20%25"),
+        ] {
+            assert_eq!(path_segment(key), segment);
+        }
+    }
+
+    #[test]
+    fn a_list_shows_what_each_setting_entails() {
+        let plain = SettingView {
+            key: "a.plain".to_owned(),
+            reason: "the tests".to_owned(),
+            kind: "duration".to_owned(),
+            value: "3s".to_owned(),
+            default: "1500ms".to_owned(),
+            bounds: "from 1s to 30s".to_owned(),
+            source: SettingSource::Stored,
+            refused: None,
+            at_next_start: None,
+            needs_restart: false,
+            weakens_security: false,
+            public: false,
+        };
+        let marked = SettingView {
+            key: "a.marked".to_owned(),
+            source: SettingSource::Default,
+            at_next_start: Some("9s".to_owned()),
+            needs_restart: true,
+            weakens_security: true,
+            public: true,
+            ..plain.clone()
+        };
+        let refused = SettingView {
+            key: "a.refused".to_owned(),
+            source: SettingSource::DefaultForRefused,
+            refused: Some("why".to_owned()),
+            ..plain.clone()
+        };
+        let described = "\x20   the tests\n\x20   duration, from 1s to 30s, default 1500ms\n";
+        assert_eq!(
+            Settings(&[plain, marked, refused]).to_string(),
+            format!(
+                "a.plain = 3s\n{described}\
+                 a.marked = 3s\n{described}\
+                 \x20   the value set, 9s, applies at the next start\n\
+                 \x20   a change applies at the next start\n\
+                 \x20   a change can weaken the security of the server\n\
+                 \x20   shown to visitors who are not signed in\n\
+                 a.refused = 3s\n{described}\
+                 \x20   the default is in use, because the value set before the start was \
+                 refused: why\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_change_tells_when_it_applies() {
+        let shown = |changed| {
+            Changed {
+                key: "a.key",
+                changed,
+            }
+            .to_string()
+        };
+        let changed = |at_next_start| SettingChanged::Changed {
+            old: "1".to_owned(),
+            new: "2".to_owned(),
+            at_next_start,
+        };
+        assert_eq!(shown(changed(false)), "a.key: 1 -> 2\n");
+        assert_eq!(
+            shown(changed(true)),
+            "a.key: 1 -> 2\nit applies at the next start of the server\n"
+        );
+        let unchanged = |at_next_start| SettingChanged::Unchanged {
+            value: "2".to_owned(),
+            at_next_start,
+        };
+        assert_eq!(shown(unchanged(false)), "a.key is unchanged: 2\n");
+        assert_eq!(
+            shown(unchanged(true)),
+            "a.key is unchanged: 2\nit applies at the next start of the server\n"
+        );
+    }
 
     #[test]
     fn a_report_shows_every_field() {

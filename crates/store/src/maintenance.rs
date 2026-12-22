@@ -78,7 +78,8 @@ pub struct MaintenanceFailure {
 /// A retirement that waits for something the store does not control: a
 /// keyed-hash row that has not expired, a queue blob not yet collected, a
 /// checkpoint readers hold back, or a page or blob the sweep or the walk
-/// has yet to reach. The next call tries again.
+/// has yet to reach. The next call tries again. It is no failure: the audit
+/// log keeps each generation its entries name for as long as it keeps them.
 #[derive(Debug)]
 pub struct RetirementWaiting {
     /// The account whose DEK generation it is; `None` for the server DEK.

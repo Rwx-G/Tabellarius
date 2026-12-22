@@ -1,4 +1,4 @@
-//! How a store failure maps to the process exit status.
+//! The exit statuses of the program, and which one a store failure gives.
 
 use tabellarius_store::StoreError;
 
@@ -15,6 +15,11 @@ pub(crate) const SUCCESS: u8 = 0;
 
 /// The status for every failure a restart may cure.
 pub(crate) const FAILURE: u8 = 1;
+
+/// The status of `tabellarius admin audit verify` when it did its work and
+/// found the audit log altered, so a script tells it from a server that
+/// could not be asked ([`FAILURE`]).
+pub(crate) const AUDIT_LOG_ALTERED: u8 = 3;
 
 /// The exit status for a store that failed to open or stopped with
 /// `error`.
@@ -47,6 +52,14 @@ mod tests {
             code: 0xff,
         };
         assert_eq!(for_store_error(&unknown_origin), UNKNOWN_OP);
+    }
+
+    /// 2 is the status of the parser of the command line.
+    #[test]
+    fn an_altered_audit_log_has_a_status_of_its_own() {
+        for other in [SUCCESS, FAILURE, 2, UNKNOWN_OP] {
+            assert_ne!(AUDIT_LOG_ALTERED, other);
+        }
     }
 
     #[test]

@@ -1,0 +1,25 @@
+[package]
+name = "tabellarius-config"
+description = "Settings of Tabellarius: registered, typed, stored in global.db, read through live handles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+tabellarius-audit.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+# `rt` and `sync`: a change runs in a task of its own, one at a time, so a
+# caller that goes away does not stop it between its commit and its handle.
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+# The test KEK, and the seams that hold a writer and stop it.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

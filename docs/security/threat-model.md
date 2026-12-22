@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs and its local administration socket. Each protocol epic will add its own sections: SMTP, IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; "Administration socket" and "Logs" are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket and its audit log. Each protocol epic will add its own sections: SMTP, IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; "Administration socket", "Audit log" and "Logs" are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -78,6 +78,28 @@ The Recovery bundle and Master key rotation (epic 7) bound the damage of a lost 
 
 Not protected: root, or anyone who can run code as the service user.
 
+## Audit log
+
+The audit log in `global.db` records who changed what: today every change of a setting. The attacker is someone who wants an entry changed or gone without it being noticed.
+
+What `tabellarius admin audit verify` shows:
+
+- **An altered entry.** The MAC of an entry covers all its fields and the MAC of the entry before. The first entry that does not match is named by its position.
+- **A missing entry**, wherever it was, the last ones included: positions have no gap, and one more row records the last entry under a MAC of its own.
+- **An added entry**, before the first or after the last recorded.
+- **Nothing is added behind a broken end.** When the record of the last entry is missing, does not match its MAC or has entries after it, the server refuses to append, and so refuses the changes it cannot record. It says so in its log when it starts and to whoever asks for a change, with the advice to run the verification, which exits with a status of its own when the log was altered. There is no command to repair such a log.
+
+What it does not show:
+
+- **A rewrite by a holder of the server data key**: root, the service user, or anyone with the data directory and the Master key. They can compute the whole chain again. Signed checkpoints that leave the host come with stories 12.8 and 13.8; until then the chain is evidence against someone who lacks that key, and against faults and careless edits, not against the host's own administrator.
+- **A return to an earlier state.** Putting back an older record of the last entry with exactly the entries it covers gives a shorter log that verifies, as does removing every entry together with that record. The stale copy detection above covers whole databases, within its limits.
+- **Which account a pseudonym stands for, if somebody changed it.** The table of pseudonyms is under no MAC. Whoever can write the database can give the pseudonym of one account to another, which attributes its entries to that other account, and the verification still passes.
+- **An action the server did not record**, such as one made on the files while it was stopped.
+
+Accounts appear in entries only as pseudonyms, an HMAC under a key derived from the server data key. The table linking a pseudonym to its account is separate, and deleting a row leaves the chain valid. A holder of the server data key can compute the pseudonym of a guessed account id again, so deletion protects against readers of the log, not against that holder. The operation log keeps the id until it is truncated, as the lifecycle registry states.
+
+Each entry keeps the generation of the server data key it names live, since it could not be checked without it. So a rotation does not get rid of the old generations, one rotated away because it may have been exposed included: they stay in `server.keys`, and whoever has one can still compute the MACs of the entries it covers, until entries are pruned (story 12.8).
+
 ## Logs
 
 The attacker is someone who reads the journal, or a copy of it, without access to the store.
@@ -94,5 +116,6 @@ Not protected: a day's pseudonym can be recomputed for a guessed name by whoever
 - `crates/crypto/src/lib.rs`: key hierarchy, sealing format, what zeroization covers, what blob ids reveal.
 - `crates/vfs/src/lib.rs`: page and WAL sealing, "What is not protected".
 - `crates/store/src/lib.rs`: stale copies, restore epoch contract, blob collection, intents, maintenance and wall-clock handling.
-- `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-15, AD-27.
+- `crates/audit/src/lib.rs`: what an entry covers, the chain and its end, pseudonyms.
+- `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-15, AD-18, AD-27.
 - `SECURITY.md`: how to report a vulnerability.

@@ -32,7 +32,8 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension, Params, Row};
-use tabellarius_crypto::BlobId;
+use tabellarius_crypto::{BlobId, CryptoError, KeyGeneration, Keyring, MacKey, MacLabel};
+use tabellarius_types::actor::Actor;
 use tabellarius_types::id::{AllocatedId, QueueBlobId};
 use tabellarius_vfs::refuse_attaching_files;
 
@@ -173,6 +174,15 @@ pub enum TxError {
     /// database may not name.
     #[error(transparent)]
     Blob(BlobRefusal),
+
+    /// A `prepare` outside `global.db` asked for a key of the server DEK.
+    #[error("keys of the server DEK are given to the ops of global.db only")]
+    ServerKeyOutsideGlobal,
+
+    /// A key of the server DEK could not be derived: the generation is not
+    /// live, or the label refuses the scope.
+    #[error(transparent)]
+    ServerKey(CryptoError),
 }
 
 /// The write connection's authorizer and the scope it answers by.
@@ -793,13 +803,24 @@ impl<'a> JournalTx<'a> {
     }
 }
 
+/// What a `prepare` learns of the batch its op is in.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchContext<'a> {
+    pub(crate) actor: &'a Actor,
+    pub(crate) at_unix_ms: i64,
+    /// The live server DEK generations, for a batch of `global.db`.
+    pub(crate) server_deks: Option<&'a Mutex<Arc<Keyring>>>,
+}
+
 /// What a family's `prepare` may do: read the database inside the write
-/// transaction, learn the op's [`Seq`], allocate ids, and check the blobs
-/// the op names. It sees the effects of the ops before it in the same
-/// batch.
+/// transaction, learn the op's [`Seq`] and the actor and time of its batch,
+/// allocate ids, check the blobs the op names and, in `global.db`, compute
+/// MACs under the server DEK. It sees the effects of the ops before it in
+/// the same batch.
 pub struct Prepare<'a> {
     sql: Sql<'a>,
     seq: Seq,
+    context: BatchContext<'a>,
     tables: &'a BTreeSet<&'static str>,
     on_pool: &'a OnPool,
     blobs: BlobScope,
@@ -810,6 +831,7 @@ impl<'a> Prepare<'a> {
         connection: &'a Connection,
         guard: &'a WriteGuard,
         seq: Seq,
+        context: BatchContext<'a>,
         tables: &'a BTreeSet<&'static str>,
         on_pool: &'a OnPool,
         blobs: BlobScope,
@@ -817,6 +839,7 @@ impl<'a> Prepare<'a> {
         Self {
             sql: Sql { connection, guard },
             seq,
+            context,
             tables,
             on_pool,
             blobs,
@@ -862,6 +885,58 @@ impl<'a> Prepare<'a> {
     /// The position this op will have in the database's `oplog`.
     pub fn seq(&self) -> Seq {
         self.seq
+    }
+
+    /// Who makes the batch, as its envelopes record it.
+    pub fn actor(&self) -> &Actor {
+        self.context.actor
+    }
+
+    /// When the batch was made, as its envelopes record it (UTC Unix
+    /// milliseconds).
+    pub fn at_unix_ms(&self) -> i64 {
+        self.context.at_unix_ms
+    }
+
+    /// The newest server DEK generation, to compute a MAC under it with
+    /// [`Prepare::server_mac_key`]. The op carries the MAC and names the
+    /// generation in a column its table declares ([`KeyedHashColumns`]):
+    /// the retirement of the generation counts those rows with the write
+    /// connection held, so none is left naming a retired one. Refused
+    /// outside `global.db`.
+    ///
+    /// [`KeyedHashColumns`]: crate::KeyedHashColumns
+    pub fn newest_server_generation(&self) -> Result<KeyGeneration, TxError> {
+        let keyring = self.server_deks()?;
+        keyring
+            .newest_generation()
+            .ok_or(TxError::ServerKey(CryptoError::EmptyKeyring(
+                keyring.kind(),
+            )))
+    }
+
+    /// The MAC key of `label` within `scope`, from the live server DEK
+    /// generation `generation`. Refused outside `global.db`. `apply` gets
+    /// no key: it writes what the op carries, so replay needs none.
+    pub fn server_mac_key(
+        &self,
+        generation: KeyGeneration,
+        label: MacLabel,
+        scope: &[u8],
+    ) -> Result<MacKey, TxError> {
+        self.server_deks()?
+            .get(generation)
+            .and_then(|dek| dek.mac_key(label, scope))
+            .map_err(TxError::ServerKey)
+    }
+
+    /// The live generations now: the caller holds the write connection, so
+    /// no retirement passes between this reading and the commit.
+    fn server_deks(&self) -> Result<Arc<Keyring>, TxError> {
+        self.context
+            .server_deks
+            .map(|server_deks| Arc::clone(&lock(server_deks)))
+            .ok_or(TxError::ServerKeyOutsideGlobal)
     }
 
     /// The first row of a query, mapped by `map`, if there is one.

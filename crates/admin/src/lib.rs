@@ -11,7 +11,10 @@
 
 #![forbid(unsafe_code)]
 
+mod audit;
+mod failure;
 mod principal;
+mod settings;
 mod status;
 
 use std::sync::Arc;
@@ -19,12 +22,15 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, put};
+use tabellarius_config::Settings;
 use tabellarius_http::problem;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
 
+pub use audit::AuditVerification;
 pub use principal::{LocalPeer, for_local_peer};
+pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use status::{DatabaseStatus, Status, WriterState};
 
 /// Where the API is mounted.
@@ -33,10 +39,19 @@ pub const API_PREFIX: &str = "/api/v1/admin";
 /// The path of the server's [`Status`], under [`API_PREFIX`].
 pub const STATUS_PATH: &str = "/status";
 
+/// The path of the list of [`SettingView`]s, under [`API_PREFIX`]. A
+/// setting is one segment below, its key, where a [`SettingChange`] is put.
+pub const SETTINGS_PATH: &str = "/settings";
+
+/// The path of the [`AuditVerification`], under [`API_PREFIX`].
+pub const AUDIT_VERIFY_PATH: &str = "/audit/verify";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
     pub store: Arc<Store>,
+    /// The settings `store` holds.
+    pub settings: Arc<Settings>,
     /// The process clock.
     pub clock: Arc<dyn Clock>,
     /// The monotonic reading of `clock` when the process started.
@@ -52,6 +67,9 @@ pub struct Admin {
 pub fn router(admin: Admin) -> Router {
     let api = Router::new()
         .route(STATUS_PATH, get(status::status))
+        .route(SETTINGS_PATH, get(settings::list))
+        .route(&format!("{SETTINGS_PATH}/{{key}}"), put(settings::change))
+        .route(AUDIT_VERIFY_PATH, get(audit::verify))
         .with_state(Arc::new(admin));
     Router::new()
         .nest(API_PREFIX, api)

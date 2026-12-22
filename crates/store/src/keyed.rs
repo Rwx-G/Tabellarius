@@ -3,7 +3,7 @@
 //! every live generation, newest first, and the owning family re-hashes a
 //! row found under an older generation with the newest on its next
 //! successful use. The daily key of the log pseudonyms comes from the same
-//! DEK.
+//! DEK, and so do the keys that check the audit log.
 
 use tabellarius_crypto::{KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel};
 
@@ -56,6 +56,19 @@ impl Store {
         server_deks
             .get(newest)
             .and_then(|dek| dek.mac_key(MacLabel::DailyLogPseudonym, day.to_string().as_bytes()))
+            .map_err(StoreError::Key)
+    }
+
+    /// The key of the audit log's MACs under server DEK generation
+    /// `generation`, to verify the entries naming it (AD-18). A generation
+    /// that is not live is refused ([`StoreError::Key`]); the retirement
+    /// leaves those an entry names. The MACs are computed in the writer
+    /// ([`Prepare::server_mac_key`](crate::Prepare::server_mac_key)), never
+    /// with this key.
+    pub fn audit_verification_key(&self, generation: KeyGeneration) -> Result<MacKey, StoreError> {
+        lock(&self.state()?.server_deks)
+            .get(generation)
+            .and_then(|dek| dek.mac_key(MacLabel::AuditMac, b""))
             .map_err(StoreError::Key)
     }
 

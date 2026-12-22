@@ -10,19 +10,27 @@
 mod harness;
 
 use std::ffi::OsString;
+use std::future::poll_fn;
 use std::num::NonZeroU64;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::pin::pin;
 use std::process::Command;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::body::{Body, to_bytes};
+use axum::extract::Request;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{Next, from_fn};
+use axum::response::Response;
 use axum::routing::{get, post};
 use rustix::process::Signal;
-use tabellarius_admin::{API_PREFIX, STATUS_PATH, Status};
+use tabellarius_admin::{API_PREFIX, SETTINGS_PATH, STATUS_PATH, Status};
+use tabellarius_config::{Range, Setting, Settings, SettingsBuilder};
 use tabellarius_crypto::CREDENTIAL_NAME;
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, Gamma, RunStatement, Zeta,
@@ -30,12 +38,13 @@ use tabellarius_store::test_families::{
 };
 use tabellarius_store::{
     ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, IntentRegistry, KeyringFamily, LifecycleRegistry,
-    OpenPause, PausePoint, Registry, SequenceFamily, Store,
+    OpenPause, PausePoint, Registry, Store,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    ADMIN_CONNECTIONS_MAX, DRAIN_DEADLINE, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
+    ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
+    DRAIN_DEADLINE_MIN, REFERENCE_ACCOUNTS, STARTUP_DEADLINE,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,8 +62,9 @@ use crate::bootstrap::{Bootstrap, LogLevel};
 use crate::logging::tests::{Captured, scrubber};
 use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
-use crate::registry::{InvalidRegistry, Registries, lifecycle};
-use crate::{exit_status, logging};
+use crate::registry::{InvalidRegistry, Registries, families, lifecycle};
+use crate::settings::{Sections, ServerSettings};
+use crate::{exit_status, logging, settings};
 
 /// Tells [`child`] what to be.
 const CHILD_VARIABLE: &str = "TABELLARIUS_TEST_CHILD";
@@ -62,6 +72,7 @@ const CHILD_VARIABLE: &str = "TABELLARIUS_TEST_CHILD";
 /// The roles of [`child`]; `invalid <registry>` is one more.
 const BREAKABLE: &str = "breakable";
 const HELD_OPEN: &str = "held-open";
+const EXTRA_SETTING: &str = "extra-setting";
 
 const LISTENER: &str = "[[listeners]]\nprotocol = \"smtp\"\naddress = \"127.0.0.1:2525\"\n";
 
@@ -83,18 +94,48 @@ fn status_of(answer: Option<(u16, String)>) -> Status {
 // ---------------------------------------------------------------------------
 // The child process
 
+/// The setting [`EXTRA_SETTING`] has beside those of this build: it needs a
+/// restart and may weaken something.
+const LAX: Setting<i64> = Setting {
+    key: "test.lax",
+    reason: "the tests need one",
+    default: 1,
+    bounds: Range { min: 0, max: 9 },
+    needs_restart: true,
+    weakens_security: true,
+    public: false,
+};
+
+/// The registries of this build with [`LAX`].
+fn extra_setting() -> Result<Registries, InvalidRegistry> {
+    let mut settings = SettingsBuilder::default();
+    let server = ServerSettings::register(&mut settings);
+    settings.register(LAX);
+    let registries = Registries::assemble()?;
+    Ok(Registries {
+        settings: Sections {
+            registry: settings.build()?,
+            server,
+        },
+        ..registries
+    })
+}
+
 /// The registries of this build with the test families, to break things
 /// with.
 fn test_registries() -> Result<Registries, InvalidRegistry> {
-    let ops = Registry::builder()
-        .family::<KeyringFamily>()
-        .family::<SequenceFamily>()
+    let ops = families(Registry::builder())
         .family::<Alpha>()
         .family::<Beta>()
         .family::<Gamma>()
         .family::<Zeta>()
         .build();
-    Registries::checked(ops, lifecycle, IntentRegistry::builder().build())
+    Registries::checked(
+        ops,
+        lifecycle,
+        IntentRegistry::builder().build(),
+        settings::assemble(),
+    )
 }
 
 fn invalid_registries(kind: &str) -> Result<Registries, InvalidRegistry> {
@@ -104,6 +145,7 @@ fn invalid_registries(kind: &str) -> Result<Registries, InvalidRegistry> {
             ops().family::<KeyringFamily>().build(),
             lifecycle,
             IntentRegistry::builder().build(),
+            settings::assemble(),
         ),
         "lifecycle" => Registries::checked(
             ops().build(),
@@ -114,6 +156,7 @@ fn invalid_registries(kind: &str) -> Result<Registries, InvalidRegistry> {
                     .build()
             },
             IntentRegistry::builder().build(),
+            settings::assemble(),
         ),
         "intent" => Registries::checked(
             ops().build(),
@@ -122,7 +165,21 @@ fn invalid_registries(kind: &str) -> Result<Registries, InvalidRegistry> {
                 .handler(tabellarius_store::test_families::GlobalNotes)
                 .handler(tabellarius_store::test_families::GlobalNotes)
                 .build(),
+            settings::assemble(),
         ),
+        "settings" => {
+            let mut settings = SettingsBuilder::default();
+            let server = ServerSettings::register(&mut settings);
+            ServerSettings::register(&mut settings);
+            Registries::checked(
+                ops().build(),
+                lifecycle,
+                IntentRegistry::builder().build(),
+                settings
+                    .build()
+                    .map(|registry| Sections { registry, server }),
+            )
+        }
         other => panic!("no such registry: {other}"),
     }
 }
@@ -226,6 +283,27 @@ fn breakable(api: Router, store: &Arc<Store>, background: &mut JoinSet<()>) -> R
         .route("/stop-global", stopping(DatabaseName::Global))
         .route("/stop-account", stopping(DatabaseName::Account(account())))
         .route("/panic", get(panicking))
+        .layer(from_fn(tell_a_waiting_change))
+}
+
+/// What the log says once a change waits for the writer.
+const CHANGE_WAITS: &str = "a change waits";
+
+/// Logs [`CHANGE_WAITS`] when a `PUT` whose body is there already does not
+/// answer at once: what is left to wait for is its commit.
+async fn tell_a_waiting_change(request: Request, next: Next) -> Response {
+    if request.method() != Method::PUT {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let body = to_bytes(body, ADMIN_BODY_MAX_BYTES).await.expect("a body");
+    let mut answer = pin!(next.run(Request::from_parts(parts, Body::from(body))));
+    let first = poll_fn(|context| Poll::Ready(answer.as_mut().poll(context))).await;
+    if let Poll::Ready(answer) = first {
+        return answer;
+    }
+    tracing::info!("{CHANGE_WAITS}");
+    answer.await
 }
 
 async fn panicking() -> StatusCode {
@@ -247,7 +325,12 @@ fn child() {
             if role == HELD_OPEN {
                 hold_the_open(config.as_ref());
             }
-            let registries = test_registries().unwrap_or_else(|error| panic!("{error}"));
+            let registries = if role == EXTRA_SETTING {
+                extra_setting()
+            } else {
+                test_registries()
+            };
+            let registries = registries.unwrap_or_else(|error| panic!("{error}"));
             crate::supervisor::serve(config.as_ref(), registries, breakable)
         }
         Some((_, kind)) => {
@@ -317,9 +400,10 @@ async fn open_store(
         .expect("opened")
 }
 
-/// The labels of the widgets in the store of `site`, whose server ended.
-fn widgets(site: &Site) -> Vec<String> {
-    // The store refuses files of another user than the one opening it.
+/// A site with a copy of the data of `site`, whose server ended, for this
+/// process to open: the store refuses files of another user than the one
+/// opening it.
+fn copy_of(site: &Site) -> Site {
     let copy = Site::new();
     for entry in std::fs::read_dir(site.data()).expect("listed") {
         let path = entry.expect("entry").path();
@@ -328,6 +412,12 @@ fn widgets(site: &Site) -> Vec<String> {
             std::fs::copy(&path, &to).expect("copied");
         }
     }
+    copy
+}
+
+/// The labels of the widgets in the store of `site`, whose server ended.
+fn widgets(site: &Site) -> Vec<String> {
+    let copy = copy_of(site);
     current_thread().block_on(async {
         let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
         let labels = store
@@ -342,6 +432,22 @@ fn widgets(site: &Site) -> Vec<String> {
         store.close().await.expect("closed");
         labels
     })
+}
+
+/// A site whose store is that of `site`, whose server ended, after `sql`
+/// changed `global.db` behind the ops' back.
+fn tampered(site: &Site, sql: &str) -> Site {
+    let copy = copy_of(site);
+    current_thread().block_on(async {
+        let store = open_store(&copy, Registries::assemble(), Arc::new(SystemClock)).await;
+        store
+            .tamper(DatabaseName::Global, sql)
+            .await
+            .expect("tampered");
+        store.close().await.expect("closed");
+    });
+    copy.hand_over();
+    copy
 }
 
 fn current_thread() -> tokio::runtime::Runtime {
@@ -637,8 +743,8 @@ fn another_user_is_kept_out_by_the_file_mode_then_by_its_uid() {
 }
 
 /// The startup gate (NFR-7), on the reference number of accounts. It gives
-/// each its keys and its database; what later stories store joins the data
-/// set with them.
+/// each its keys and its database, and stores a setting, with its audit
+/// entry; what later stories store joins the data set with them.
 #[test]
 #[ignore = "timed on a release build: sh scripts/check.sh startup"]
 fn the_server_accepts_in_time_on_the_reference_data_set() {
@@ -650,6 +756,15 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
                 AccountId::from_allocated(NonZeroU64::new(number).expect("counted from one"));
             create_test_account(&store, account).await.expect("created");
         }
+        let store = Arc::new(store);
+        let registry = settings::assemble().expect("settings").registry;
+        let (settings, _) = Settings::load(registry, &store).await.expect("loaded");
+        settings
+            .set(&store, Actor::new(Principal::System), 0, DRAIN, "2s")
+            .await
+            .expect("set");
+        settings.finish().await;
+        let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
     });
     site.hand_over();
@@ -669,11 +784,348 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
 }
 
 // ---------------------------------------------------------------------------
+// Settings and the audit log
+
+const DRAIN: &str = "server.drain_deadline";
+const VERIFY: &[&str] = &["audit", "verify"];
+
+/// The value of a setting nothing more is to be said of.
+#[track_caller]
+fn value_of(site: &Site, key: &str) -> String {
+    let (value, notes) = site.setting(key);
+    assert_eq!(notes, "", "{key}");
+    value
+}
+
+fn text_of(duration: Duration) -> String {
+    tabellarius_config::Value::Duration(duration).to_string()
+}
+
+#[test]
+fn a_setting_is_changed_and_audited_from_the_command_line() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    let default = text_of(DRAIN_DEADLINE_DEFAULT);
+    assert_eq!(value_of(&site, DRAIN), default);
+    assert!(site.administer(VERIFY).contains("intact: 0 entries"));
+
+    let set = ["config", "set", DRAIN, "3s", "--reason", "a test"];
+    let printed = site.administer(&set);
+    assert!(
+        printed.contains(&format!("{DRAIN}: {default} -> 3s")),
+        "{printed}"
+    );
+    assert_eq!(value_of(&site, DRAIN), "3s");
+    let listed = site.administer(&["config", "list"]);
+    assert!(listed.contains(&format!("{DRAIN} = 3s")), "{listed}");
+    assert!(site.administer(VERIFY).contains("intact: 1 entries"));
+
+    let printed = site.administer(&set);
+    assert!(printed.contains("unchanged"), "{printed}");
+    for (key, value, named) in [
+        ("nope", "1", &["nope"][..]),
+        (DRAIN, "soon", &[DRAIN, "soon", "duration"]),
+        (DRAIN, "45s", &[DRAIN, "45s", "from 1s to 30s"]),
+    ] {
+        let complaint = site.administer_refused(&["config", "set", key, value]);
+        for part in named {
+            assert!(complaint.contains(part), "{part}: {complaint}");
+        }
+    }
+    let complaint = site.administer_refused(&["config", "get", "nope"]);
+    assert!(complaint.contains("`nope`"), "{complaint}");
+    let long = "x".repeat(tabellarius_types::limits::ACTOR_TEXT_MAX_BYTES + 1);
+    let complaint = site.administer_refused(&["config", "set", DRAIN, "4s", "--reason", &long]);
+    assert!(complaint.contains("reason"), "{complaint}");
+    assert_eq!(value_of(&site, DRAIN), "3s");
+    assert!(site.administer(VERIFY).contains("intact: 1 entries"));
+    let log = server.stop();
+    assert!(!log.contains("audit log"), "{log}");
+
+    let audited = current_thread().block_on(async {
+        let copy = copy_of(&site);
+        let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
+        let audited: (String, String, String, String, Option<String>, String) = store
+            .read(DatabaseName::Global, |reader| {
+                reader.query_row(
+                    "SELECT actor_kind || ' ' || actor, reason, client, target, old_value,
+                         new_value
+                     FROM audit_entries",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+            })
+            .await
+            .expect("read");
+        store.close().await.expect("closed");
+        audited
+    });
+    let expected = (
+        format!("local_peer {SERVICE_UID}"),
+        "a test".to_owned(),
+        concat!("tabellarius/", env!("CARGO_PKG_VERSION")).to_owned(),
+        DRAIN.to_owned(),
+        None,
+        "3s".to_owned(),
+    );
+    assert_eq!(audited, expected);
+}
+
+#[test]
+fn the_drain_deadline_takes_both_its_bounds() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    for bound in [DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN] {
+        let bound = text_of(bound);
+        site.administer(&["config", "set", DRAIN, &bound]);
+        assert_eq!(value_of(&site, DRAIN), bound);
+    }
+    server.stop();
+}
+
+/// A request whose body never comes keeps its connection until the drain
+/// cuts it, so the drain lasts what the setting allows.
+#[test]
+fn a_drain_lasts_what_the_setting_says_when_it_begins() {
+    const LONGER: Duration = Duration::from_secs(3);
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    let mut client = server.connect();
+    client.send_text(&format!(
+        "PUT {API_PREFIX}{SETTINGS_PATH}/{DRAIN} HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+    ));
+    site.administer(&["config", "set", DRAIN, &format!("{}s", LONGER.as_secs())]);
+    let signalled = now();
+    server.signal(Signal::TERM);
+    let (status, log) = server.wait_exit();
+    let elapsed = now() - signalled;
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(log.contains("connections cut"), "{log}");
+    assert!(
+        elapsed > DRAIN_DEADLINE_DEFAULT && elapsed < LONGER,
+        "drained in {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_change_answered_before_a_kill_is_in_use_after_it() {
+    let site = Site::new();
+    let mut killed = site.serve();
+    killed.wait_ready();
+    site.administer(&["config", "set", DRAIN, "2s"]);
+    killed.signal(Signal::KILL);
+    killed.wait_exit();
+
+    let mut server = site.serve();
+    server.wait_ready();
+    assert_eq!(value_of(&site, DRAIN), "2s");
+    assert!(site.administer(VERIFY).contains("intact: 1 entries"));
+    server.stop();
+}
+
+#[test]
+fn an_altered_audit_log_fails_its_verification_at_the_entry() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    for value in ["2s", "3s", "4s"] {
+        site.administer(&["config", "set", DRAIN, value]);
+    }
+    server.stop();
+    for (sql, named) in [
+        (
+            "UPDATE audit_entries SET new_value = '9s' WHERE position = 2",
+            "entry 2 was altered",
+        ),
+        (
+            "DELETE FROM audit_entries WHERE position = 3",
+            "entry 3 is missing",
+        ),
+    ] {
+        let altered = tampered(&site, sql);
+        let mut server = altered.serve();
+        server.wait_ready();
+        let complaint = altered.administer_failed(VERIFY, exit_status::AUDIT_LOG_ALTERED);
+        assert!(complaint.contains(named), "{complaint}");
+        let log = server.stop();
+        assert!(log.contains(named), "{log}");
+    }
+}
+
+#[test]
+fn an_altered_end_of_the_audit_log_is_told_at_the_start_and_to_who_changes_something() {
+    const ADVICE: &str = "`tabellarius admin audit verify`";
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["config", "set", DRAIN, "2s"]);
+    server.stop();
+
+    let altered = tampered(&site, "UPDATE audit_end SET entry_mac = zeroblob(32)");
+    let mut server = altered.serve();
+    server.wait_ready();
+    server.wait_for_log(ADVICE);
+    let log = server.log();
+    assert!(
+        log.lines()
+            .any(|line| line.contains(ADVICE) && line.contains("ERROR")),
+        "{log}"
+    );
+    assert_eq!(value_of(&altered, DRAIN), "2s");
+    let complaint = altered.administer_refused(&["config", "set", DRAIN, "3s"]);
+    assert!(complaint.contains(ADVICE), "{complaint}");
+    assert_eq!(value_of(&altered, DRAIN), "2s");
+    altered.administer_failed(VERIFY, exit_status::AUDIT_LOG_ALTERED);
+    server.stop();
+}
+
+/// The change waits behind a commit the writer holds, and nobody waits for
+/// the change any more: the stop does.
+#[test]
+fn a_change_whose_client_left_is_stored_before_the_store_closes() {
+    let site = Site::new();
+    // The end of a connection is a debug line.
+    site.configure("log_level = \"debug\"\n");
+    let server = breakable_server(&site, None);
+    let mut holding = server.connect();
+    holding.send("POST", "/commit-held");
+    server.wait_for_log("holding the commit");
+
+    let body = r#"{"value":"3s"}"#;
+    let mut client = server.connect();
+    client.send_text(&format!(
+        "PUT {API_PREFIX}{SETTINGS_PATH}/{DRAIN} HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    server.wait_for_log(CHANGE_WAITS);
+    drop(client);
+    server.wait_for_log("connection ended");
+
+    server.signal(Signal::TERM);
+    server.wait_for_log("stopping");
+    site.release_commit();
+    assert_eq!(holding.answer().map(|(code, _)| code), Some(200));
+    let (status, log) = server.wait_exit();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(log.contains("stopped"), "{log}");
+    for wrong in ["did not close", "drain deadline"] {
+        assert!(!log.contains(wrong), "{log}");
+    }
+
+    let copy = copy_of(&site);
+    let stored: String = current_thread().block_on(async {
+        let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
+        let stored = store
+            .read(DatabaseName::Global, |reader| {
+                reader.query_row("SELECT value FROM settings", [], |row| row.get(0))
+            })
+            .await
+            .expect("read");
+        store.close().await.expect("closed");
+        stored
+    });
+    assert_eq!(stored, "3s");
+}
+
+#[test]
+fn a_setting_that_needs_a_restart_says_so_and_is_flagged() {
+    let site = Site::new();
+    let extra_server = || {
+        let mut server = start_child(&site, EXTRA_SETTING, None);
+        server.wait_ready();
+        server
+    };
+    let server = extra_server();
+    let printed = site.administer(&["config", "set", LAX.key, "5"]);
+    assert!(printed.contains("at the next start"), "{printed}");
+    let (value, notes) = site.setting(LAX.key);
+    assert_eq!(value, "1");
+    assert!(
+        notes.contains("the value set, 5, applies at the next start"),
+        "{notes}"
+    );
+    let printed = site.administer(&["config", "set", LAX.key, "5"]);
+    for part in ["unchanged", "at the next start"] {
+        assert!(printed.contains(part), "{printed}");
+    }
+    let listed = site.administer(&["config", "list"]);
+    let lax = &listed[listed.find(LAX.key).expect("listed")..];
+    for part in [
+        "test.lax = 1",
+        "the value set, 5, applies at the next start",
+        "a change applies at the next start",
+        "can weaken the security",
+    ] {
+        assert!(lax.contains(part), "{lax}");
+    }
+    server.stop();
+
+    let server = extra_server();
+    assert_eq!(value_of(&site, LAX.key), "5");
+    server.stop();
+
+    // A build without the setting keeps it and says so.
+    let mut server = site.serve();
+    server.wait_ready();
+    let log = server.stop();
+    let line = log
+        .lines()
+        .find(|line| line.contains(LAX.key))
+        .unwrap_or_else(|| panic!("not logged: {log}"));
+    assert!(line.contains("ignored"), "{line}");
+    let server = extra_server();
+    assert_eq!(value_of(&site, LAX.key), "5");
+    server.stop();
+}
+
+#[test]
+fn a_stored_value_this_build_refuses_is_logged_and_shown() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["config", "set", DRAIN, "2s"]);
+    server.stop();
+    let refused = tampered(&site, "UPDATE settings SET value = '45s'");
+    let mut server = refused.serve();
+    server.wait_ready();
+    let (value, notes) = refused.setting(DRAIN);
+    assert_eq!(value, text_of(DRAIN_DEADLINE_DEFAULT));
+    let listed = refused.administer(&["config", "list"]);
+    for shown in [notes, listed] {
+        for part in ["was refused", "45s"] {
+            assert!(shown.contains(part), "{shown}");
+        }
+    }
+    let log = server.stop();
+    let line = log
+        .lines()
+        .find(|line| line.contains(DRAIN))
+        .unwrap_or_else(|| panic!("not logged: {log}"));
+    for part in ["refused", "45s", "default"] {
+        assert!(line.contains(part), "{line}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The child: invalid registries, broken writers, panics
 
 #[test]
 fn an_invalid_registry_stops_the_start_before_any_store() {
-    for registry in ["op", "lifecycle", "intent"] {
+    for registry in ["op", "lifecycle", "intent", "settings"] {
         let site = Site::new();
         let server = start_child(&site, &format!("invalid {registry}"), None);
         let (status, log) = server.wait_exit();
@@ -706,7 +1158,7 @@ fn a_commit_in_flight_at_the_signal_is_durable_and_acknowledged() {
     let (status, log) = server.wait_exit();
     let elapsed = now() - signalled;
     assert_eq!(status.code(), Some(0), "{log}");
-    assert!(elapsed < DRAIN_DEADLINE, "drained in {elapsed:?}");
+    assert!(elapsed < DRAIN_DEADLINE_DEFAULT, "drained in {elapsed:?}");
     assert!(!log.contains("drain deadline"), "{log}");
     assert_eq!(widgets(&site), ["held"]);
 }
@@ -723,7 +1175,7 @@ fn a_commit_that_outlasts_the_drain_is_cut_without_an_acknowledgement() {
     let (status, log) = server.wait_exit();
     let elapsed = now() - signalled;
     assert_eq!(status.code(), Some(0), "{log}");
-    assert!(elapsed < DRAIN_DEADLINE, "drained in {elapsed:?}");
+    assert!(elapsed < DRAIN_DEADLINE_DEFAULT, "drained in {elapsed:?}");
     assert!(client.answer().is_none(), "a cut commit was acknowledged");
     assert!(log.contains("drain deadline"), "{log}");
     assert_eq!(widgets(&site), Vec::<String>::new());
@@ -900,7 +1352,7 @@ fn a_foreign_connection_is_counted_and_never_reaches_the_api() {
                 uid: SERVICE_UID,
             };
             let stop = CancellationToken::new();
-            let serving = tokio::spawn(service.run(socket, stop.clone(), harness::PATIENCE));
+            let serving = tokio::spawn(service.run(socket, stop.clone(), || harness::PATIENCE));
             let mut client = site.command(harness::server_binary(), FOREIGN_UID);
             client.args(["admin", "status"]);
             let client = std::thread::spawn(move || client.output().expect("runs"));
@@ -938,7 +1390,7 @@ fn a_connection_past_the_limit_waits_until_another_ends() {
             uid: SERVICE_UID,
         };
         let stop = CancellationToken::new();
-        let serving = tokio::spawn(service.run(socket, stop.clone(), harness::PATIENCE));
+        let serving = tokio::spawn(service.run(socket, stop.clone(), || harness::PATIENCE));
         let connect = async || {
             let mut stream = tokio::net::UnixStream::connect(site.socket())
                 .await

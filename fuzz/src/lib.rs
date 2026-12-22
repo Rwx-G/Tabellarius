@@ -13,6 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use tabellarius_config::Kind;
 use tabellarius_crypto::{
     CREDENTIAL_NAME, CredentialName, KeyKind, Keyring, MacKey, MasterKeys, WrappedKey,
 };
@@ -156,6 +157,12 @@ impl Keys {
 pub enum PayloadFamily {
     Keyring,
     Sequence,
+    Audit,
+    Settings,
+}
+
+impl PayloadFamily {
+    const ALL: [Self; 4] = [Self::Keyring, Self::Sequence, Self::Audit, Self::Settings];
 }
 
 /// One `op_payload` input: a family, the variant and version its decoder
@@ -184,14 +191,37 @@ impl PayloadInput<'_> {
     /// ([`enum_seed`]), the two little-endian `u16`, then the payload as the
     /// rest of the input. `tests/seeds.rs` checks the inverse.
     pub fn to_seed(&self) -> Vec<u8> {
-        let family = match self.family {
-            PayloadFamily::Keyring => 0,
-            PayloadFamily::Sequence => 1,
-        };
-        let mut seed = enum_seed(family, 2).to_vec();
+        let family = PayloadFamily::ALL
+            .iter()
+            .position(|family| *family == self.family)
+            .expect("every family is listed");
+        let mut seed = enum_seed(family, PayloadFamily::ALL.len()).to_vec();
         seed.extend_from_slice(&self.variant.to_le_bytes());
         seed.extend_from_slice(&self.version.to_le_bytes());
         seed.extend_from_slice(self.payload);
+        seed
+    }
+}
+
+/// One `setting_value` input: the type of the setting, as an index in
+/// [`Kind::ALL`] (modulo its length), and the text to parse.
+#[derive(Debug, Clone, PartialEq, Eq, arbitrary::Arbitrary)]
+pub struct SettingInput<'a> {
+    pub kind: u8,
+    pub text: &'a str,
+}
+
+impl SettingInput<'_> {
+    /// The type of the setting.
+    pub fn kind(&self) -> Kind {
+        Kind::ALL[usize::from(self.kind) % Kind::ALL.len()]
+    }
+
+    /// The fuzz input `arbitrary` reads back as `self`: the index, then the
+    /// text as the rest of the input. `tests/seeds.rs` checks the inverse.
+    pub fn to_seed(&self) -> Vec<u8> {
+        let mut seed = vec![self.kind];
+        seed.extend_from_slice(self.text.as_bytes());
         seed
     }
 }

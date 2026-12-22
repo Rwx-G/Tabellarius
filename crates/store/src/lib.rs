@@ -146,8 +146,9 @@
 //! or several families) and hands it to [`Store::submit`]. Each database
 //! has one writer, which owns its write connection and runs submissions
 //! one at a time, in the order they arrive, each in one transaction: for
-//! each op in batch order, the family's `prepare` (reads only; ids and the
-//! op's [`Seq`]), then its `apply` through a [`Tx`]; then every op's
+//! each op in batch order, the family's `prepare` (reads only; ids, the
+//! op's [`Seq`], the batch's actor and time and, in `global.db`, MACs under
+//! the server DEK), then its `apply` through a [`Tx`]; then every op's
 //! envelope is appended to the database's `oplog`, and the transaction
 //! commits with `synchronous = FULL`. The caller's future resolves only
 //! after that commit returns.
@@ -521,15 +522,24 @@
 //! op. Permanent lookup rows (refusal records) use the server lookup key
 //! ([`Store::lookup_key`]), which never rotates.
 //!
+//! The audit log (AD-18) is the other user of these columns: its MACs are
+//! computed in `prepare` ([`Prepare::server_mac_key`]) under the newest
+//! generation, read while the writer holds the write connection, and each
+//! entry keeps the generation it names live until it is pruned.
+//!
 //! The retirement checks the rows again on each database while it holds
 //! the write connection, right before the retirement, so no batch commits
 //! between the check and it. One window stays: a caller that took its
 //! hasher before a rotation and commits a row under the old generation
 //! after its retirement leaves a row naming a retired generation, which no
-//! lookup matches again. Only bounded-life rows are keyed under a server
-//! DEK, so the cost is one lost bounded-life row (a session, a token) that
-//! expires anyway; permanent lookups use the lookup key, which no rotation
-//! touches.
+//! lookup matches again. Only bounded-life rows are looked up by a hash
+//! under a server DEK, so the cost is one lost bounded-life row (a session,
+//! a token) that expires anyway; permanent lookups use the lookup key,
+//! which no rotation touches. The rows of the audit log are kept for
+//! longer and never meet that window: no caller holds their key. The
+//! writer derives it in `prepare` with the write connection held, which the
+//! retirement needs for its check, so the generation an entry names is
+//! live when the entry commits and counted from then on.
 //! `test_families::keyed_lookups_survive_rotation` checks a table end to
 //! end; a credential story runs it on its own table.
 //!
@@ -1553,6 +1563,8 @@ mod lifecycle_tests;
 mod maintenance_tests;
 #[cfg(test)]
 mod oplog_test_support;
+#[cfg(test)]
+mod prepare_tests;
 #[cfg(test)]
 mod registry_tests;
 #[cfg(test)]
