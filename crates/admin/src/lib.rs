@@ -13,6 +13,7 @@
 
 mod alerts;
 mod audit;
+mod domains;
 mod failure;
 mod principal;
 mod settings;
@@ -23,14 +24,20 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::routing::{get, put};
+use axum::routing::{delete, get, post, put};
 use tabellarius_config::Settings;
+use tabellarius_directory::Directory;
+use tabellarius_dnscheck::Verifier;
 use tabellarius_http::problem;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
 
 pub use alerts::{Alert, AlertList};
 pub use audit::AuditVerification;
+pub use domains::{
+    CheckOutcome, CheckSubject, DnssecState, DomainCheck, DomainPage, DomainVerification,
+    DomainView, NameAddition, NameView, Removal,
+};
 pub use principal::{LocalPeer, for_local_peer};
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use status::{DatabaseStatus, Status, WriterState};
@@ -51,12 +58,32 @@ pub const AUDIT_VERIFY_PATH: &str = "/audit/verify";
 /// The path of the [`AlertList`], under [`API_PREFIX`].
 pub const ALERTS_PATH: &str = "/alerts";
 
+/// The path of the Hosted domains, one [`DomainPage`] at a time, under
+/// [`API_PREFIX`], where a [`NameAddition`] is posted. A Hosted domain is one
+/// segment below, its name, which a [`Removal`] deletes.
+pub const DOMAINS_PATH: &str = "/domains";
+
+/// The query parameter with the name a [`DomainPage`] starts after.
+pub const AFTER_PARAMETER: &str = "after";
+
+/// The segment below a Hosted domain with its [`DomainVerification`].
+pub const VERIFICATION_SEGMENT: &str = "verification";
+
+/// The segment below a Hosted domain where a client host name is posted as a
+/// [`NameAddition`]. Each is one segment below, its name, which a [`Removal`]
+/// deletes.
+pub const HOST_NAMES_SEGMENT: &str = "host-names";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
     pub store: Arc<Store>,
     /// The settings `store` holds.
     pub settings: Arc<Settings>,
+    /// The Hosted domains `store` holds.
+    pub directory: Arc<Directory>,
+    /// Verifies the DNS records of a Hosted domain.
+    pub verifier: Verifier,
     /// The process clock.
     pub clock: Arc<dyn Clock>,
     /// The monotonic reading of `clock` when the process started.
@@ -70,12 +97,25 @@ pub struct Admin {
 /// The API over `admin`, its routes under [`API_PREFIX`]. It holds the
 /// store until it and its clones are dropped.
 pub fn router(admin: Admin) -> Router {
+    let domain = format!("{DOMAINS_PATH}/{{domain}}");
+    let host_names = format!("{domain}/{HOST_NAMES_SEGMENT}");
     let api = Router::new()
         .route(STATUS_PATH, get(status::status))
         .route(SETTINGS_PATH, get(settings::list))
         .route(&format!("{SETTINGS_PATH}/{{key}}"), put(settings::change))
         .route(AUDIT_VERIFY_PATH, get(audit::verify))
         .route(ALERTS_PATH, get(alerts::alerts))
+        .route(DOMAINS_PATH, get(domains::list).post(domains::add))
+        .route(&domain, delete(domains::remove))
+        .route(
+            &format!("{domain}/{VERIFICATION_SEGMENT}"),
+            get(domains::verify),
+        )
+        .route(&host_names, post(domains::add_host_name))
+        .route(
+            &format!("{host_names}/{{host_name}}"),
+            delete(domains::remove_host_name),
+        )
         .with_state(Arc::new(admin));
     Router::new()
         .nest(API_PREFIX, api)

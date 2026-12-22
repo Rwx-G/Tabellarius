@@ -21,6 +21,11 @@ pub(crate) const FAILURE: u8 = 1;
 /// could not be asked ([`FAILURE`]).
 pub(crate) const AUDIT_LOG_ALTERED: u8 = 3;
 
+/// The status of `tabellarius admin domain verify` when it did its work and
+/// a check failed or could not be made, so a script tells it from a server
+/// that could not be asked ([`FAILURE`]).
+pub(crate) const DOMAIN_NOT_VERIFIED: u8 = 4;
+
 /// The exit status for a store that failed to open or stopped with
 /// `error`.
 pub(crate) fn for_store_error(error: &StoreError) -> u8 {
@@ -56,9 +61,14 @@ mod tests {
 
     /// 2 is the status of the parser of the command line.
     #[test]
-    fn an_altered_audit_log_has_a_status_of_its_own() {
-        for other in [SUCCESS, FAILURE, 2, UNKNOWN_OP] {
-            assert_ne!(AUDIT_LOG_ALTERED, other);
+    fn what_a_command_found_has_a_status_of_its_own() {
+        for (found, other) in [
+            (AUDIT_LOG_ALTERED, DOMAIN_NOT_VERIFIED),
+            (DOMAIN_NOT_VERIFIED, AUDIT_LOG_ALTERED),
+        ] {
+            for other in [SUCCESS, FAILURE, 2, UNKNOWN_OP, other] {
+                assert_ne!(found, other);
+            }
         }
     }
 

@@ -78,6 +78,16 @@ pub(crate) enum Reading {
     /// Nothing, but at the end of an alias, or of a chain that was cut: the
     /// alias has to be looked at by itself.
     Unproven(Absence),
+    /// Records, but none that `name` leads to. `hickory-resolver` loses an
+    /// alias that a nameserver answers alone when it holds the records of the
+    /// target already: the alias has to be looked at by itself. Without an
+    /// alias, it is no answer.
+    Unlinked,
+}
+
+/// Why [`Reading::Unlinked`] is no answer when there is no alias.
+pub(crate) fn unlinked() -> String {
+    "the nameserver answered without the records asked for".to_owned()
 }
 
 impl Reading {
@@ -89,8 +99,9 @@ impl Reading {
         result: &Result<Lookup, NetError>,
     ) -> Result<Self, String> {
         match result {
-            Ok(lookup) => positive(name, record_type, lookup.answers())
-                .ok_or_else(|| "the nameserver answered without the records asked for".to_owned()),
+            Ok(lookup) => {
+                Ok(positive(name, record_type, lookup.answers()).unwrap_or(Reading::Unlinked))
+            }
             Err(NetError::Dns(DnsError::NoRecordsFound(absent))) => negative(name, absent),
             Err(NetError::Dns(DnsError::DnssecBogus)) => Ok(Reading::Broken),
             Err(NetError::Dns(DnsError::Nsec {

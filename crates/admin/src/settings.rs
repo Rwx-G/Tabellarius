@@ -3,16 +3,14 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
-use axum::http::header::USER_AGENT;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tabellarius_config::{Outcome, SetError, SettingState, Source};
 use tabellarius_http::problem;
-use tabellarius_types::actor::Actor;
-use tabellarius_types::text::is_one_line;
 
 use crate::failure::store_failure;
+use crate::principal::actor;
 use crate::{Admin, LocalPeer};
 
 /// A setting as `tabellarius admin config list` shows it, its values in
@@ -143,26 +141,10 @@ pub(crate) async fn change(
         Ok(Json(change)) => change,
         Err(rejection) => return problem(rejection.status(), Some(&rejection.body_text())),
     };
-    let mut actor = Actor::new(principal);
-    if let Some(reason) = reason {
-        if reason.trim().is_empty() || !is_one_line(&reason) {
-            return problem(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Some(
-                    "a reason is one line of text, not blank, without control or text direction characters",
-                ),
-            );
-        }
-        actor = match actor.with_reason(reason) {
-            Ok(actor) => actor,
-            Err(refused) => {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&refused.to_string()));
-            }
-        };
-    }
-    if let Some(client) = headers.get(USER_AGENT).and_then(|name| name.to_str().ok()) {
-        actor = actor.with_client(client);
-    }
+    let actor = match actor(principal, &headers, reason) {
+        Ok(actor) => actor,
+        Err(detail) => return problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&detail)),
+    };
     let at_unix_ms = admin.clock.now_unix_ms();
     match admin
         .settings

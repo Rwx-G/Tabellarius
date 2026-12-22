@@ -27,15 +27,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use tabellarius_crypto::CredentialName;
+use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::limits::BOOTSTRAP_FILE_MAX_BYTES;
 use toml::{Table, Value};
 
 /// Where the bootstrap file is unless `--config` says otherwise.
 pub const DEFAULT_PATH: &str = "/etc/tabellarius/tabellarius.toml";
-
-/// The longest host name of the DNS, in characters.
-const HOST_NAME_MAX_LEN: usize = 253;
-const HOST_LABEL_MAX_LEN: usize = 63;
 
 /// How much the server logs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,8 +75,9 @@ pub struct Listener {
 pub struct Bootstrap {
     /// The data directory, an absolute path.
     pub data_directory: PathBuf,
-    /// The name of the server in the DNS.
-    pub host_name: String,
+    /// The names of the server that need no Hosted domain: `host_name`, the
+    /// mail host, and those derived from it.
+    pub hosts: HostSet,
     /// How much the server logs.
     pub log_level: LogLevel,
     /// The systemd credential holding the Master key.
@@ -181,12 +179,14 @@ impl Bootstrap {
                 let path = PathBuf::from(value.as_str()?);
                 path.is_absolute().then_some(path)
             })?,
-            host_name: keys.required("host_name", "a fully qualified host name", |value| {
-                value
-                    .as_str()
-                    .filter(|name| is_host_name(name))
-                    .map(str::to_owned)
-            })?,
+            hosts: keys.required(
+                "host_name",
+                "a fully qualified host name, short enough for a label before it",
+                |value| {
+                    let mail_host = DomainName::parse_typed(value.as_str()?).ok()?;
+                    HostSet::new(mail_host).ok()
+                },
+            )?,
             log_level: keys
                 .optional("log_level", &level_names(), |value| {
                     let name = value.as_str()?;
@@ -290,24 +290,6 @@ fn is_protocol_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// Whether `name` is a host name of at least two labels, without a final
-/// dot. A last label of digits makes it an IPv4 address.
-fn is_host_name(name: &str) -> bool {
-    let is_label = |label: &str| {
-        (1..=HOST_LABEL_MAX_LEN).contains(&label.len())
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    };
-    name.len() <= HOST_NAME_MAX_LEN
-        && name.split('.').all(is_label)
-        && name
-            .rsplit_once('.')
-            .is_some_and(|(_, last)| !last.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
 /// The keys of one table not read yet.
 struct Keys {
     table: Table,
@@ -369,6 +351,11 @@ mod tests {
         "data_directory = \"/var/lib/tabellarius\"\nhost_name = \"mail.example.com\"\n";
     const LISTENER: &str = "[[listeners]]\nprotocol = \"smtp\"\naddress = \"[::]:25\"\n";
 
+    fn hosts(mail_host: &str) -> HostSet {
+        let mail_host = DomainName::parse(mail_host).expect("a name");
+        HostSet::new(mail_host).expect("short enough")
+    }
+
     fn problem(text: &str) -> BootstrapProblem {
         match Bootstrap::parse(text) {
             Ok(_) => panic!("accepted:\n{text}"),
@@ -382,7 +369,7 @@ mod tests {
             Bootstrap::parse(MINIMAL).expect("complete"),
             Bootstrap {
                 data_directory: PathBuf::from("/var/lib/tabellarius"),
-                host_name: "mail.example.com".to_owned(),
+                hosts: hosts("mail.example.com"),
                 log_level: LogLevel::Info,
                 master_key_credential: CredentialName::new(CREDENTIAL_NAME).expect("a name"),
                 listeners: Vec::new(),
@@ -492,23 +479,31 @@ mod tests {
     }
 
     #[test]
-    fn host_names_are_checked() {
-        let label = "a".repeat(HOST_LABEL_MAX_LEN);
-        assert!(is_host_name(&format!("{label}.example")));
+    fn the_host_name_is_read_in_the_form_the_dns_holds() {
+        let file = |name: &str| MINIMAL.replace("mail.example.com", name);
+        for (typed, read) in [
+            ("Mail.Example.COM.", "mail.example.com"),
+            ("mail.b\u{fc}cher.example", "mail.xn--bcher-kva.example"),
+        ] {
+            let bootstrap = Bootstrap::parse(&file(typed)).expect("complete");
+            assert_eq!(bootstrap.hosts, hosts(read));
+        }
+        // A name itself, but not with another label before it.
+        let without_room = format!("{}com", "a.".repeat(125));
+        assert!(DomainName::parse(&without_room).is_ok());
         for refused in [
             "localhost",
-            "mail.example.com.",
-            "-a.example",
-            "a-.example",
-            "a..example",
             "a_b.example",
-            "192.0.2.10:25",
             "192.0.2.10",
-            "mail.10",
-            &format!("{label}a.example"),
-            &format!("{}example", "a.".repeat(HOST_NAME_MAX_LEN / 2)),
+            "xn--a.example",
+            &without_room,
         ] {
-            assert!(!is_host_name(refused), "{refused}");
+            let problem = problem(&file(refused));
+            assert!(
+                matches!(&problem, BootstrapProblem::InvalidValue { key, .. } if key == "host_name"),
+                "{problem}"
+            );
+            assert!(!problem.to_string().contains(refused), "{problem}");
         }
     }
 

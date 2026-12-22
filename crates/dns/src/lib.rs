@@ -53,6 +53,7 @@
 //! - a replaced resolver, until the lookups that still use it end;
 //! - the resolvers with empty caches that a check, or an answer about to be
 //!   `Bogus`, uses and drops;
+//! - those of [`OwnCaches`], which have a budget of their own;
 //! - the connections to the nameservers and what is being received on them;
 //! - the proofs that a zone is unsigned, and the keys that did not come again
 //!   within
@@ -83,4 +84,4 @@ pub use answer::{Absence, Answer, Found};
 pub use blocklist::{Blocklist, BlocklistAnswer};
 pub use hickory_resolver::proto::rr::{RData, RecordType, rdata};
 pub use resolver::{TrustAnchor, TrustAnchorError};
-pub use service::{Dns, Settings, Status, Validation};
+pub use service::{Dns, OwnCaches, Settings, Status, Validation};

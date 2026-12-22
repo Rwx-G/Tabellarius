@@ -1,0 +1,19 @@
+[package]
+name = "tabellarius-dnscheck"
+description = "Verification of the DNS records a Hosted domain of Tabellarius needs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tabellarius-dns.workspace = true
+tabellarius-types.workspace = true
+# `rt`: the lookups of a verification run at once.
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }

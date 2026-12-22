@@ -10,6 +10,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# The A-label form of an internationalized domain name.
+idna.workspace = true
 # Ids and actors are fields of op payloads and envelopes, which `store`
 # encodes with postcard through serde.
 serde.workspace = true

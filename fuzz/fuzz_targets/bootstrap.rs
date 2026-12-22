@@ -10,7 +10,7 @@ fuzz_target!(|content: &str| {
     match Bootstrap::parse(content) {
         Ok(bootstrap) => {
             assert!(bootstrap.data_directory.is_absolute());
-            assert!(bootstrap.host_name.contains('.'));
+            assert!(bootstrap.hosts.mail_host().as_str().contains('.'));
             assert!(bootstrap.listeners.iter().all(|l| !l.protocol.is_empty()));
         }
         Err(problem) => assert!(!problem.to_string().is_empty()),

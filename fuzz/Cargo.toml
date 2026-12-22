@@ -40,6 +40,7 @@ tabellarius-alert = { path = "../crates/alert" }
 tabellarius-audit = { path = "../crates/audit" }
 tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
+tabellarius-directory = { path = "../crates/directory" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
 tabellarius-types = { path = "../crates/types" }
 tabellarius-vfs = { path = "../crates/vfs" }
@@ -127,6 +128,13 @@ bench = false
 [[bin]]
 name = "bootstrap"
 path = "fuzz_targets/bootstrap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "domain_name"
+path = "fuzz_targets/domain_name.rs"
 test = false
 doc = false
 bench = false

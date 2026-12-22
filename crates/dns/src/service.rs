@@ -15,7 +15,7 @@ use tabellarius_types::Clock;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::limits::{
     DNS_BOGUS_REMEMBERED, DNS_CACHE_BYTES, DNS_CHECK_INTERVAL, DNS_CHECK_RETRY_INTERVAL,
-    DNS_KEY_COUNT_DEADLINE, DNS_LOOKUP_DEADLINE,
+    DNS_KEY_COUNT_DEADLINE, DNS_LOOKUP_DEADLINE, DNS_OWN_CACHES_BYTES,
 };
 
 use crate::answer::{Absence, Answer, Found};
@@ -100,6 +100,7 @@ impl Serving {
         config: ResolverConfig,
         options: ResolverOpts,
         anchor: Option<TrustAnchor>,
+        budget: u64,
     ) -> Result<Self, NetError> {
         Ok(Self {
             resolver: build(config.clone(), options.clone(), anchor.as_ref())?,
@@ -107,18 +108,24 @@ impl Serving {
             config,
             options,
             anchor,
-            usage: Usage::default(),
+            usage: Usage::new(budget),
             refuted: Mutex::new(HashMap::new()),
         })
     }
 
     /// Another one with empty caches, validating from `anchor`.
     pub(crate) fn fresh(&self, anchor: Option<TrustAnchor>) -> Result<Self, NetError> {
+        self.emptied(anchor, self.usage.budget())
+    }
+
+    /// [`Serving::fresh`] with caches of at most `budget` bytes.
+    fn emptied(&self, anchor: Option<TrustAnchor>, budget: u64) -> Result<Self, NetError> {
         Self::new(
             self.host_text.clone(),
             self.config.clone(),
             self.options.clone(),
             anchor,
+            budget,
         )
     }
 
@@ -238,7 +245,8 @@ impl Dns {
         let unbuilt = |error: NetError| unusable(format!("the resolver cannot be built: {error}"));
         let anchor = Some(self.trust_anchor.clone());
         // Its caches are empty, so the check asks the nameservers.
-        let candidate = Serving::new(text, host.config, host.options, anchor).map_err(unbuilt)?;
+        let candidate = Serving::new(text, host.config, host.options, anchor, DNS_CACHE_BYTES)
+            .map_err(unbuilt)?;
         let plain = Arc::new(candidate.fresh(None).map_err(unbuilt)?);
         // Names are resolved before the first check ends.
         {
@@ -296,19 +304,38 @@ impl Dns {
 
     /// The `record_type` records of `name`, a complete name in ASCII form.
     pub async fn lookup(&self, name: &str, record_type: RecordType) -> Answer {
-        let name = match Name::from_ascii(name) {
-            Ok(mut name) => {
-                name.set_fqdn(true);
-                name
-            }
-            Err(error) => return Answer::unavailable(format!("not a name: {error}")),
-        };
-        let serving = match self.with_room(&name, record_type) {
-            Ok(serving) => serving,
-            Err(reason) => return Answer::unavailable(reason),
-        };
-        let mut inquiry = Inquiry::new(self, &serving, self.trust_anchor.zone());
-        let found = self.find(&mut inquiry, &name, record_type);
+        let asked = complete(name).and_then(|name| {
+            let serving = self.with_room(&name, record_type)?;
+            Ok((serving, name))
+        });
+        match asked {
+            Ok((serving, name)) => self.ask(&serving, &name, record_type).await,
+            Err(reason) => Answer::unavailable(reason),
+        }
+    }
+
+    /// Lookups with the state of validation of this resolver, but caches of
+    /// their own, empty at first: for somebody who just changed a record and
+    /// asks what the DNS holds now.
+    pub fn with_own_caches(self: &Arc<Self>) -> OwnCaches {
+        let serving = self
+            .in_service()
+            .and_then(|serving| {
+                serving
+                    .emptied(serving.anchor.clone(), DNS_OWN_CACHES_BYTES)
+                    .map_err(|error| error.to_string())
+            })
+            .map(Arc::new);
+        OwnCaches {
+            dns: Arc::clone(self),
+            serving: Mutex::new(serving),
+        }
+    }
+
+    /// The answer of `serving`, which counted the question.
+    async fn ask(&self, serving: &Arc<Serving>, name: &Name, record_type: RecordType) -> Answer {
+        let mut inquiry = Inquiry::new(self, serving, self.trust_anchor.zone());
+        let found = self.find(&mut inquiry, name, record_type);
         let answer = tokio::time::timeout(DNS_LOOKUP_DEADLINE, found)
             .await
             .unwrap_or_else(|_| Answer::unavailable("no answer in time"));
@@ -377,12 +404,7 @@ impl Dns {
     /// one with empty caches if its own have no room for it.
     fn with_room(&self, name: &Name, record_type: RecordType) -> Result<Arc<Serving>, String> {
         loop {
-            let serving = self
-                .serving()
-                .ok_or_else(|| match self.status().validation {
-                    Validation::Unavailable { reason } => reason,
-                    Validation::Available => "the nameservers just changed".to_owned(),
-                })?;
+            let serving = self.in_service()?;
             if serving.usage.admit(name, record_type) {
                 return Ok(serving);
             }
@@ -400,11 +422,13 @@ impl Dns {
         result: &Result<Lookup, NetError>,
     ) {
         serving.usage.count(name, record_type, result);
-        let bytes = serving.usage.bytes();
-        if bytes > DNS_CACHE_BYTES {
+        if !self.is_serving(serving) {
+            return;
+        }
+        if serving.usage.is_over() {
             self.replace(serving);
-        } else if self.is_serving(serving) {
-            (self.cache_usage)(bytes);
+        } else {
+            (self.cache_usage)(serving.usage.bytes());
         }
     }
 
@@ -436,6 +460,15 @@ impl Dns {
         self.state().serving.clone()
     }
 
+    /// The resolver in service, or why there is none.
+    fn in_service(&self) -> Result<Arc<Serving>, String> {
+        self.serving()
+            .ok_or_else(|| match self.status().validation {
+                Validation::Unavailable { reason } => reason,
+                Validation::Available => "the nameservers just changed".to_owned(),
+            })
+    }
+
     /// Records `status` and puts `next` in service, unless the resolver in
     /// service is the same but for its caches, which are worth keeping.
     fn serve(&self, next: Option<Arc<Serving>>, status: Status) {
@@ -463,12 +496,59 @@ impl Dns {
     }
 }
 
+/// Lookups through caches of their own, which are dropped with this
+/// ([`Dns::with_own_caches`]). Past [`DNS_OWN_CACHES_BYTES`] empty ones take
+/// over.
+pub struct OwnCaches {
+    dns: Arc<Dns>,
+    /// What answers, or why nothing does.
+    serving: Mutex<Result<Arc<Serving>, String>>,
+}
+
+impl OwnCaches {
+    /// As [`Dns::lookup`].
+    pub async fn lookup(&self, name: &str, record_type: RecordType) -> Answer {
+        let asked = complete(name).and_then(|name| {
+            let serving = self.with_room(&name, record_type)?;
+            Ok((serving, name))
+        });
+        match asked {
+            Ok((serving, name)) => self.dns.ask(&serving, &name, record_type).await,
+            Err(reason) => Answer::unavailable(reason),
+        }
+    }
+
+    /// The resolver to ask, with the question counted.
+    fn with_room(&self, name: &Name, record_type: RecordType) -> Result<Arc<Serving>, String> {
+        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = serving.clone()?;
+        if !current.usage.is_over() && current.usage.admit(name, record_type) {
+            return Ok(current);
+        }
+        let fresh = current
+            .fresh(current.anchor.clone())
+            .map(Arc::new)
+            .map_err(|error| error.to_string())?;
+        fresh.usage.ask(name, record_type);
+        *serving = Ok(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+}
+
+/// The complete name `name` spells in ASCII form, or why it spells none.
+fn complete(name: &str) -> Result<Name, String> {
+    let mut name = Name::from_ascii(name).map_err(|error| format!("not a name: {error}"))?;
+    name.set_fqdn(true);
+    Ok(name)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
 
     use tabellarius_types::ManualClock;
     use tabellarius_types::alert::NoAlerts;
+    use tabellarius_types::limits::DNS_CACHE_BYTES_PER_QUESTION;
 
     use super::*;
     use crate::resolver::Host;
@@ -476,7 +556,13 @@ mod tests {
     fn serving(anchor: Option<TrustAnchor>) -> Arc<Serving> {
         let text = b"nameserver 192.0.2.53\n";
         let host = Host::read(text);
-        let serving = Serving::new(text.to_vec(), host.config, host.options, anchor);
+        let serving = Serving::new(
+            text.to_vec(),
+            host.config,
+            host.options,
+            anchor,
+            DNS_CACHE_BYTES,
+        );
         Arc::new(serving.expect("built"))
     }
 
@@ -526,6 +612,36 @@ mod tests {
             assert_eq!(times(address), expected, "{address}");
         }
         std::fs::remove_file(&file).expect("removed");
+    }
+
+    #[tokio::test]
+    async fn own_caches_stay_within_a_budget_of_their_own() {
+        const ROOM: u64 = DNS_OWN_CACHES_BYTES / DNS_CACHE_BYTES_PER_QUESTION;
+        let dns = Arc::new(dns(PathBuf::from("resolv.conf")));
+        let in_service = serving(Some(TrustAnchor::root()));
+        dns.state().serving = Some(Arc::clone(&in_service));
+        let own = dns.with_own_caches();
+        let resolver = |number: u64| {
+            let name = complete(&format!("n{number}.example")).expect("a name");
+            own.with_room(&name, RecordType::A).expect("a resolver")
+        };
+        let first = resolver(0);
+        assert!(first.anchor.is_some(), "it validates as well");
+        for number in 0..ROOM {
+            assert!(Arc::ptr_eq(&resolver(number), &first), "{number}");
+        }
+        let next = resolver(ROOM);
+        assert!(!Arc::ptr_eq(&next, &first));
+        assert_eq!(next.usage.bytes(), DNS_CACHE_BYTES_PER_QUESTION);
+
+        // An answer larger than what is left counts for the next question.
+        for number in 0..=ROOM {
+            let name = complete(&format!("n{number}.example")).expect("a name");
+            next.usage.ask(&name, RecordType::MX);
+        }
+        assert!(!Arc::ptr_eq(&resolver(ROOM), &next));
+        assert!(dns.is_serving(&in_service));
+        assert_eq!(in_service.usage.bytes(), 0);
     }
 
     #[tokio::test]

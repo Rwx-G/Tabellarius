@@ -26,6 +26,7 @@ use tabellarius_crypto::{
     BlobId, CHUNK_LEN, KeyGeneration, Keyring, open_blob, open_item, open_queue_blob, seal_blob,
     seal_item, seal_queue_blob,
 };
+use tabellarius_directory::DirectoryFamily;
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
     BLOB_PLAINTEXT, CREDENTIAL, ITEM_CONTEXT, Keys, MAX_EXTRA_CHUNKS, PageInput, PayloadFamily,
@@ -35,6 +36,7 @@ use tabellarius_fuzz::{
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{IntentId, KeyringFamily, OpFamily, Registry, SequenceFamily, Store};
 use tabellarius_types::SystemClock;
+use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 
 const WRITE_SEEDS: &str = "TABELLARIUS_WRITE_SEEDS";
@@ -415,6 +417,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<AuditFamily>(PayloadFamily::Audit, &mut wanted);
     payload_seeds_of::<SettingsFamily>(PayloadFamily::Settings, &mut wanted);
     payload_seeds_of::<AlertFamily>(PayloadFamily::Alert, &mut wanted);
+    payload_seeds_of::<DirectoryFamily>(PayloadFamily::Directory, &mut wanted);
     wanted
 }
 
@@ -455,6 +458,38 @@ fn seal_seeds() -> BTreeMap<String, Vec<u8>> {
         }
     }
     wanted
+}
+
+/// Names in each form a person types, and one refused by each step that
+/// reads them.
+fn domain_name_seeds() -> BTreeMap<String, Vec<u8>> {
+    let accepted = [
+        ("ascii", "Example.org."),
+        ("unicode", "b\u{fc}cher.example"),
+        ("a-label", "xn--bcher-kva.example"),
+        ("right-to-left", "\u{5d0}\u{5d1}.example"),
+        ("full-stop", "\u{4f8b}\u{3002}example"),
+        ("hyphens", "b\u{fc}cher.ab--cd.example"),
+        ("decomposed", "bu\u{308}cher.example"),
+    ];
+    let refused = [
+        ("address", "192.0.2.1"),
+        ("one-label", "localhost"),
+        ("bad-a-label", "xn--a.example"),
+        ("double-a-label", "xn--xn---3ra.example"),
+    ];
+    let accepted = accepted.map(|(name, text)| (name, text, true));
+    let refused = refused.map(|(name, text)| (name, text, false));
+    named(
+        accepted
+            .into_iter()
+            .chain(refused)
+            .map(|(name, text, reads)| {
+                assert_eq!(DomainName::parse_typed(text).is_ok(), reads, "{text}");
+                let outcome = if reads { "name" } else { "refused" };
+                (format!("{outcome}-{name}"), text.as_bytes().to_vec())
+            }),
+    )
 }
 
 /// For each type of setting, texts that parse and one that does not.
@@ -569,6 +604,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("op_payload", &payload_seeds());
     derived_seeds("ids", &id_seeds());
     derived_seeds("setting_value", &setting_seeds());
+    derived_seeds("domain_name", &domain_name_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(

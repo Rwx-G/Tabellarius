@@ -23,3 +23,7 @@
 5 alert 1 RaiseAlert grows
 5 alert 2 ClearAlert grows
 5 alert 3 PruneAlerts does-not-grow
+6 directory 1 CreateDomain grows
+6 directory 2 RemoveDomain does-not-grow
+6 directory 3 AddHostName grows
+6 directory 4 RemoveHostName does-not-grow

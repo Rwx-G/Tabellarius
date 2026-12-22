@@ -8,6 +8,7 @@ use libfuzzer_sys::fuzz_target;
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::SettingsFamily;
+use tabellarius_directory::DirectoryFamily;
 use tabellarius_fuzz::{PayloadFamily, PayloadInput};
 use tabellarius_store::{KeyringFamily, OpFamily, SequenceFamily};
 
@@ -36,5 +37,6 @@ fuzz_target!(|input: PayloadInput<'_>| {
         PayloadFamily::Audit => round_trip::<AuditFamily>(&input),
         PayloadFamily::Settings => round_trip::<SettingsFamily>(&input),
         PayloadFamily::Alert => round_trip::<AlertFamily>(&input),
+        PayloadFamily::Directory => round_trip::<DirectoryFamily>(&input),
     }
 });

@@ -152,13 +152,23 @@ impl RecordEntry {
         let (target_kind, target) = match target {
             Target::Setting(key) => ("setting", key),
             Target::Account(account) => ("account", names.of(account)?),
+            Target::Domain(name) => ("domain", name),
         };
         let name = action.name().to_owned();
-        let Action::SettingChange {
-            old,
-            new,
-            weakens_security,
-        } = action;
+        let (old_value, new_value, weakens_security) = match action {
+            Action::SettingChange {
+                old,
+                new,
+                weakens_security,
+            } => (old, Some(new), weakens_security),
+            Action::DomainCreate => (None, None, false),
+            Action::DomainRemove { host_names } => {
+                let host_names = (!host_names.is_empty()).then(|| host_names.join(", "));
+                (host_names, None, false)
+            }
+            Action::DomainHostNameAdd { host_name } => (None, Some(host_name), false),
+            Action::DomainHostNameRemove { host_name } => (Some(host_name), None, false),
+        };
 
         let mut prepared = PreparedEntry {
             position,
@@ -171,8 +181,8 @@ impl RecordEntry {
             action: name,
             target_kind: target_kind.to_owned(),
             target,
-            old_value: old,
-            new_value: Some(new),
+            old_value,
+            new_value,
             weakens_security,
             mac: GENESIS,
             end_mac: GENESIS,

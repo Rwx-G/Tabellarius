@@ -133,6 +133,41 @@ impl FromStr for AccountId {
     }
 }
 
+/// The id of a Hosted domain.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DomainId(NonZeroU64);
+
+impl AllocatedId for DomainId {
+    fn from_allocated(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    fn allocated(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl fmt::Display for DomainId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render(self.0, formatter)
+    }
+}
+
+impl fmt::Debug for DomainId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "DomainId({self})")
+    }
+}
+
+impl FromStr for DomainId {
+    type Err = IdParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        parse(text).map(Self)
+    }
+}
+
 /// Bytes of a 256-bit id: a [`QueueBlobId`] here, and the content-keyed
 /// blob id of `crypto`, which share one external form.
 pub const ID256_BYTES: usize = 32;
@@ -343,6 +378,9 @@ mod tests {
             assert_eq!(text.len(), ID_TEXT_LEN);
             assert!(text.bytes().all(|byte| ALPHABET.contains(&byte)), "{text}");
             assert_eq!(text.parse::<AccountId>(), Ok(id(value)), "{text}");
+            let domain = text.parse::<DomainId>().expect("the same form");
+            assert_eq!(domain.allocated().get(), value);
+            assert_eq!(domain.to_string(), text);
         }
     }
 

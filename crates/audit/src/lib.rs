@@ -99,6 +99,24 @@ pub enum Action {
         /// server.
         weakens_security: bool,
     },
+    /// A Hosted domain was added.
+    DomainCreate,
+    /// A Hosted domain was removed, its client host names with it: they are
+    /// the old value of the entry, so that the log tells what is to add again.
+    DomainRemove {
+        /// The client host names, in order.
+        host_names: Vec<String>,
+    },
+    /// A client host name was added to a Hosted domain.
+    DomainHostNameAdd {
+        /// The host name.
+        host_name: String,
+    },
+    /// A client host name was removed from a Hosted domain.
+    DomainHostNameRemove {
+        /// The host name.
+        host_name: String,
+    },
 }
 
 impl Action {
@@ -106,6 +124,10 @@ impl Action {
     pub const fn name(&self) -> &'static str {
         match self {
             Action::SettingChange { .. } => "setting.change",
+            Action::DomainCreate => "domain.create",
+            Action::DomainRemove { .. } => "domain.remove",
+            Action::DomainHostNameAdd { .. } => "domain.host_name.add",
+            Action::DomainHostNameRemove { .. } => "domain.host_name.remove",
         }
     }
 }
@@ -117,6 +139,8 @@ pub enum Target {
     Setting(String),
     /// An account. The entry holds its pseudonym.
     Account(AccountId),
+    /// A Hosted domain, by its name in the form the DNS holds.
+    Domain(String),
 }
 
 /// The op recording that `action` was done to `target`, for a batch of

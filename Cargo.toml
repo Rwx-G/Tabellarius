@@ -30,6 +30,9 @@ hyper = { version = "1.13.0", default-features = false }
 # `tokio` only: the I/O and timer adapters. Its client stays out of the
 # graph (AD-14).
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+# Internationalized domain names (owner decision 2026-12-22), at the version
+# hickory-resolver brings.
+idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
 # Stack pins (AD-24): SQLite 3.54.1 bundled with FTS5. Only `vfs` and
 # `store` may depend on them (deny.toml wrappers); build flags live in
 # `.cargo/config.toml`. `hooks` gives `vfs` the authorizer that refuses
@@ -52,7 +55,9 @@ tabellarius-alert = { path = "crates/alert" }
 tabellarius-audit = { path = "crates/audit" }
 tabellarius-config = { path = "crates/config" }
 tabellarius-crypto = { path = "crates/crypto" }
+tabellarius-directory = { path = "crates/directory" }
 tabellarius-dns = { path = "crates/dns" }
+tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-http = { path = "crates/http" }
 tabellarius-store = { path = "crates/store" }
 tabellarius-types = { path = "crates/types" }

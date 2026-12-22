@@ -19,7 +19,7 @@ networks:
 
 volumes:
   # The DS and DNSKEY records of the signed `test.` zone, written by knot:
-  # the trust anchors of the resolver and of the signed-zone test.
+  # the trust anchors of the resolver and of the signed-zone tests.
   anchors: {}
 
 services:
@@ -87,7 +87,7 @@ services:
     networks:
       - e2e
 
-  # The test of the crate `dns` that asks the knot service.
+  # The tests of the crates `dns` and `dnscheck` that ask the knot service.
   signed-zone:
     build:
       context: ../..

@@ -200,6 +200,13 @@ pub const DNS_CACHE_BYTES_PER_QUESTION: u64 = 8 * KIB;
 pub const DNS_CACHED_QUESTIONS_MAX: usize =
     (DNS_CACHE_BYTES / DNS_CACHE_BYTES_PER_QUESTION) as usize;
 
+/// What lookups through caches of their own keep of the answers, for as long
+/// as they last: the verification of a Hosted domain asks a few questions per
+/// host name, and the keys of a few zones. Past it, empty caches take over.
+/// No line of [`MEMORY_BUDGET`]: an idle server holds none, and
+/// [`ADMIN_CONNECTIONS_MAX`] bounds how many there are at once.
+pub const DNS_OWN_CACHES_BYTES: u64 = MIB;
+
 /// How often the DNSSEC validation of the resolver is checked again, and the
 /// host's `resolv.conf` read again, while it works (AD-29). An initial value,
 /// not measured.
@@ -235,6 +242,26 @@ pub const DNS_BOGUS_REMEMBERED: Duration = Duration::from_secs(60);
 /// the caches hold. An initial value: the nameservers were just asked for
 /// them.
 pub const DNS_KEY_COUNT_DEADLINE: Duration = Duration::from_secs(2);
+
+const _: () = assert!(
+    DNS_LOOKUP_DEADLINE.as_secs() + DNS_KEY_COUNT_DEADLINE.as_secs()
+        < ADMIN_REQUEST_TIMEOUT.as_secs(),
+    "a verification of a domain, whose lookups run at once, must end within its request"
+);
+
+/// The client host names of one Hosted domain (FR-6). Each is one more name
+/// to certify and to look up when the domain is verified. An initial value:
+/// a few per protocol.
+pub const CLIENT_HOST_NAMES_MAX: usize = 16;
+
+/// What still uses a Hosted domain, as far as the refusal to remove it lists
+/// it; the rest is counted.
+pub const DOMAIN_USES_LISTED_MAX: usize = 32;
+
+/// The Hosted domains in one page of their list. A page fits in
+/// [`ADMIN_REPLY_MAX_BYTES`] whatever the names, which the crate `admin`
+/// checks where it writes one.
+pub const DOMAINS_PER_PAGE_MAX: usize = 32;
 
 /// How long a blocklist must go without an undocumented code before the
 /// alert about it clears: some lists answer one for a few lookups only, and
@@ -284,6 +311,9 @@ pub const ADMIN_HEADERS_MAX: usize = 32;
 /// The body of one admin request (AD-15): JSON a command writes, never a
 /// message.
 pub const ADMIN_BODY_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// The largest reply an admin command reads.
+pub const ADMIN_REPLY_MAX_BYTES: usize = MIB as usize;
 
 /// How long an admin connection may take to send the headers of its next
 /// request, and how long it may leave a response unread (AD-15).

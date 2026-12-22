@@ -56,6 +56,12 @@ impl FamilyId {
         name: "alert",
     };
 
+    /// The Hosted domains of `directory` in `global.db` (AD-4).
+    pub const DIRECTORY: FamilyId = FamilyId {
+        code: 6,
+        name: "directory",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -63,6 +69,7 @@ impl FamilyId {
         FamilyId::AUDIT,
         FamilyId::SETTINGS,
         FamilyId::ALERT,
+        FamilyId::DIRECTORY,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

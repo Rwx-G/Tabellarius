@@ -2,6 +2,9 @@
 ; it validates as insecure. `bogus` gets a DS whose digest matches no key
 ; of the signed child, so it validates as bogus. `moved` leads to a name
 ; that is absent, and `former` stands for everything under `current`.
+; `mail` is the mail host of a server with Hosted domains: `hosted` has the
+; records it needs, `astray` sends its mail and its clients elsewhere, and
+; `nomail` takes no mail.
 $ORIGIN test.
 $TTL 300
 @         SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
@@ -11,6 +14,20 @@ secure    A    192.0.2.10
 moved     CNAME nowhere
 former    DNAME current
 www.current A  192.0.2.40
+mail      A    192.0.2.50
+mail      AAAA 2001:db8::50
+hosted    MX   10 mail
+hosted    MX   20 secure
+autoconfig.hosted CNAME mail
+mta-sts.hosted    A     192.0.2.50
+imap.hosted       AAAA  2001:db8::50
+astray    MX   5 secure
+astray    MX   10 mail
+mta-sts.astray    A     192.0.2.50
+mta-sts.astray    A     192.0.2.10
+nomail    MX   0 .
+autoconfig.nomail CNAME mail
+mta-sts.nomail    CNAME mail
 insecure  NS   ns
 bogus     NS   ns
 bogus     DS   4242 13 2 0000000000000000000000000000000000000000000000000000000000000000

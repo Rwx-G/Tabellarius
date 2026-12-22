@@ -384,6 +384,8 @@ pub enum Mode {
     WithoutKeys,
     /// Answers one alias at a time.
     LinkByLink,
+    /// Answers one alias at a time, but nothing when asked for the alias.
+    Contradicting,
     /// Answers that a name does not exist beside an alias it made up.
     Forging,
     /// Answers over UDP that the answer does not fit.
@@ -404,6 +406,8 @@ struct Shared {
     dropped: Mutex<BTreeMap<(Name, RecordType), usize>>,
     /// The question whose answers wait, with who holds them.
     held: Mutex<Option<((Name, RecordType), Held)>>,
+    /// The addresses of the names that moved.
+    moved: Mutex<BTreeMap<Name, Ipv4Addr>>,
     over_tcp: AtomicU32,
 }
 
@@ -488,10 +492,19 @@ impl Shared {
                             break;
                         }
                     }
-                    if mode == Mode::LinkByLink {
+                    if matches!(mode, Mode::LinkByLink | Mode::Contradicting) {
                         break;
                     }
                 }
+            }
+        }
+        if mode == Mode::Contradicting && query.query_type() == RecordType::CNAME {
+            response.answers.clear();
+        }
+        let moved = self.moved.lock().expect("not poisoned");
+        for record in &mut response.answers {
+            if let (RData::A(address), Some(to)) = (&mut record.data, moved.get(&record.name)) {
+                address.0 = *to;
             }
         }
         let is_denial = |record_type| matches!(record_type, RecordType::NSEC | RecordType::NSEC3);
@@ -633,6 +646,7 @@ impl Nameserver {
             asked: Mutex::new(Vec::new()),
             dropped: Mutex::new(BTreeMap::new()),
             held: Mutex::new(None),
+            moved: Mutex::new(BTreeMap::new()),
             over_tcp: AtomicU32::new(0),
         });
         let mut serving = JoinSet::new();
@@ -686,6 +700,13 @@ impl Nameserver {
     pub fn lose(&self, asked: &str, record_type: RecordType) {
         let mut dropped = self.shared.dropped.lock().expect("not poisoned");
         dropped.insert((name(asked), record_type), SENDINGS);
+    }
+
+    /// Gives `moved`, a name of the unsigned zone, the address `to` in place
+    /// of its own.
+    pub fn move_to(&self, moved: &str, to: Ipv4Addr) {
+        let mut addresses = self.shared.moved.lock().expect("not poisoned");
+        addresses.insert(name(moved), to);
     }
 
     /// How many queries for `asked` came.

@@ -1,0 +1,29 @@
+[package]
+name = "tabellarius-directory"
+description = "Directory of Tabellarius: Hosted domains, the host set derived from them, address resolution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+tabellarius-audit.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+# `rt` and `sync`: a change runs in a task of its own, one at a time, so a
+# caller that goes away does not stop it between its commit and what it
+# publishes; the host set goes through a watch channel.
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The test KEK, the seams that hold a writer and stop it, and the ids of
+# families of tests.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tracing-subscriber.workspace = true
