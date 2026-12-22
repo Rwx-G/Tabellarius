@@ -536,7 +536,7 @@ impl OwnCaches {
 }
 
 /// The complete name `name` spells in ASCII form, or why it spells none.
-fn complete(name: &str) -> Result<Name, String> {
+pub(crate) fn complete(name: &str) -> Result<Name, String> {
     let mut name = Name::from_ascii(name).map_err(|error| format!("not a name: {error}"))?;
     name.set_fqdn(true);
     Ok(name)

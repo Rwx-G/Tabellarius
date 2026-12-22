@@ -6,7 +6,6 @@
 set -eu
 
 PROTOCOL=$1
-CA=/etc/ssl/certs/ca-certificates.crt
 case $PROTOCOL in
   https)
     HOST_NAME=mx.test
@@ -26,70 +25,7 @@ LISTENERS="[[listeners]]
 protocol = \"$PROTOCOL\"
 address = \"0.0.0.0:$PORT\""
 . /sut/serve.sh
-
-admin() {
-  tabellarius admin "$@"
-}
-
-certificates() {
-  admin certificates list
-}
-
-answers() {
-  timeout 10 sh -c 'until tabellarius admin status > /dev/null 2>&1; do sleep 0.1; done' \
-    || fail "the server does not answer"
-}
-
-# Whether the state of the certificates has the line $1 within $2 seconds.
-shows() {
-  tries=0
-  until certificates | grep -q "$1"; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge "$2" ]; then
-      certificates >&2
-      return 1
-    fi
-    sleep 1
-  done
-}
-
-# A handshake for the name $1, which must be the one verified; further
-# arguments go to openssl.
-handshake() {
-  name=$1
-  shift
-  timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$name" -verify_hostname "$name" \
-    -CAfile "$SITE/issuer.pem" -verify_return_error "$@" < /dev/null 2>&1
-}
-
-# The certificate served for the name $1.
-fingerprint() {
-  handshake "$1" | openssl x509 -noout -fingerprint -sha256
-}
-
-# Whether the name $1 is served within $2 seconds.
-served() {
-  tries=0
-  until handshake "$1" > "$SITE/handshake"; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge "$2" ]; then
-      cat "$SITE/handshake" >&2
-      certificates >&2
-      return 1
-    fi
-    sleep 1
-  done
-}
-
-# Whether the name $1 is served no longer within $2 seconds.
-refused() {
-  tries=0
-  while handshake "$1" > /dev/null; do
-    tries=$((tries + 1))
-    [ "$tries" -lt "$2" ] || return 1
-    sleep 1
-  done
-}
+. /sut/client.sh
 
 answers
 certificates | grep -q "waiting: .*acme.contact" || fail "it does not wait for a contact"
@@ -109,7 +45,7 @@ certificates
 echo "ok: a certificate was issued with the listener $PROTOCOL alone"
 
 if [ "$PROTOCOL" = https ]; then
-  curl -fsS --max-time 10 --cacert "$CA" https://pebble.test:15000/roots/0 > "$SITE/issuer.pem"
+  trust pebble.test
   for name in "$HOST_NAME" "content.$HOST_NAME"; do
     handshake "$name" > "$SITE/handshake" || {
       cat "$SITE/handshake" >&2
@@ -154,6 +90,32 @@ if [ "$PROTOCOL" = https ]; then
   SERVED_DOMAIN=$(fingerprint "mta-sts.$DOMAIN")
   [ "$(fingerprint "$CLIENT")" = "$SERVED_DOMAIN" ] || fail "the domain has two certificates"
   echo "ok: a Hosted domain added while the server runs gets a certificate of its own"
+
+  # What is served at the path of the policy after a handshake for the name
+  # $1; further arguments go to curl.
+  policy() {
+    name=$1
+    shift
+    curl -sS --max-time 10 --cacert "$SITE/issuer.pem" --resolve "$name:443:127.0.0.1" "$@" \
+      "https://$name/.well-known/mta-sts.txt"
+  }
+  code() {
+    policy "$@" -o /dev/null -w '%{http_code}'
+  }
+  for mode in testing enforce none; do
+    if [ "$mode" != testing ]; then
+      admin domain set-mta-sts "$DOMAIN" "$mode" > /dev/null
+    fi
+    policy "mta-sts.$DOMAIN" -f > "$SITE/policy" || fail "no policy is served"
+    printf 'version: STSv1\r\nmode: %s\r\nmx: %s\r\nmax_age: 604800\r\n' "$mode" "$HOST_NAME" \
+      | cmp - "$SITE/policy" || fail "the policy is not the one of the mode $mode"
+  done
+  policy "mta-sts.$DOMAIN" -f -o /dev/null -w '%{content_type}' | grep -qx text/plain \
+    || fail "the policy is not of the type text/plain"
+  [ "$(code "mta-sts.$DOMAIN" -H "Host: $HOST_NAME")" = 421 ] || fail "another Host is answered"
+  [ "$(code "mta-sts.$DOMAIN" -X POST)" = 405 ] || fail "another method is answered"
+  [ "$(code "$HOST_NAME")" = 404 ] || fail "the mail host has a policy"
+  echo "ok: the policy of the domain is served, and follows its mode"
 else
   asked() {
     curl -s --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: $1" "http://127.0.0.1$2"

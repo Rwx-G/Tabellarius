@@ -16,16 +16,18 @@
 //!
 //! An error the crate answers itself is a problem document ([`problem`]).
 //!
-//! [`plain_web`] and [`secure_web`] are what the listeners of ports 80 and
+//! [`plain_web`] and [`SecureWeb`] are what the listeners of ports 80 and
 //! 443 serve.
 
 #![forbid(unsafe_code)]
 
 mod connection;
+mod mta_sts;
 mod problem;
 mod stall;
 mod web;
 
 pub use connection::{ConnectionError, ConnectionLimits, serve_connection};
+pub use mta_sts::{MtaStsPolicies, MtaStsPolicy};
 pub use problem::problem;
-pub use web::{plain_web, secure_web};
+pub use web::{SecureWeb, plain_web};

@@ -18,7 +18,9 @@
 #           validation is unavailable.
 #   acme    the server gets a certificate from the ACME test CA, once with
 #           its port 443 alone, where a Hosted domain gets one too, and once
-#           with its port 80 alone.
+#           with its port 80 alone; the domain serves its MTA-STS policy.
+#           A certificate that lasts two minutes is renewed, and a name is
+#           verified through a DNS record two nameservers get one by one.
 #   online  the server, with a route out and the nameserver of that IP
 #           address, authenticates the root zone, the only one it asks
 #           about, from its built-in root keys. Starts no other service.
@@ -103,5 +105,7 @@ case $COMMAND in
     for LISTENER in https http; do
       compose run --rm web sh /sut/acme.sh "$LISTENER"
     done
+    compose run --rm web sh /sut/published.sh
+    compose run --rm web sh /sut/renewal.sh
     ;;
 esac

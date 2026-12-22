@@ -38,10 +38,15 @@
 6 directory 12 GrantSendAs grows
 6 directory 13 RevokeSendAs does-not-grow
 6 directory 14 SetPostmaster grows
+6 directory 15 SetMtaStsMode grows
 7 acme 1 StoreAccount grows
 7 acme 2 StoreCertificate grows
 7 acme 3 RemoveCertificate does-not-grow
 7 acme 4 RemoveAccount does-not-grow
 7 acme 5 StoreAttempt grows
 7 acme 6 RemoveAttempt does-not-grow
+7 acme 7 KeepCertificate grows
+7 acme 8 RemoveKeptCertificate does-not-grow
+7 acme 9 StoreOrder grows
+7 acme 10 RemoveOrder does-not-grow
 8 mailbox 1 CreateRoleMailboxes grows

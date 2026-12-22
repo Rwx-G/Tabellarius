@@ -12,7 +12,7 @@ use hickory_resolver::proto::dnssec::TrustAnchors;
 use hickory_resolver::proto::rr::Name;
 use hickory_resolver::proto::serialize::txt::trust_anchor::{Entry, Parser};
 use hickory_resolver::{Resolver, TokioResolver};
-use tabellarius_types::limits::DNS_CACHED_QUESTIONS_MAX;
+use tabellarius_types::limits::{DNS_AUTHORITATIVE_TIMEOUT, DNS_CACHED_QUESTIONS_MAX};
 
 /// The most the C library takes from the `timeout` option, in seconds.
 const RESOLV_CONF_TIMEOUT_MAX: u8 = 30;
@@ -193,6 +193,24 @@ fn is_scoped(address: &str) -> bool {
     address
         .split_once('%')
         .is_some_and(|(address, _)| address.parse::<Ipv6Addr>().is_ok())
+}
+
+/// A resolver asking the nameserver at `address` for what it holds itself,
+/// which remembers nothing.
+pub(crate) fn authoritative(address: IpAddr) -> Result<TokioResolver, NetError> {
+    let mut options = ResolverOpts::default();
+    options.timeout = DNS_AUTHORITATIVE_TIMEOUT;
+    options.attempts = 1;
+    options.cache_size = 0;
+    options.edns0 = true;
+    options.use_hosts_file = ResolveHosts::Never;
+    options.recursion_desired = false;
+    let servers = vec![NameServerConfig::udp_and_tcp(address)];
+    build(
+        ResolverConfig::from_parts(None, Vec::new(), servers),
+        options,
+        None,
+    )
 }
 
 /// A resolver asking the nameservers of `config`, which validates from

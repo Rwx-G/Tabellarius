@@ -27,6 +27,16 @@ impl Egress {
         discloses: "the names looked up, those of the server among them, and in the lookups of a blocklist the address of the peer it is asked about",
     };
 
+    /// The nameservers `dns` asks one by one whether a DNS record is
+    /// published.
+    pub const DNS_AUTHORITATIVE: Egress = Egress {
+        name: "dns-authoritative",
+        owner: "dns",
+        destination: "every authoritative nameserver of the zone that holds the record of a DNS-01 challenge, and of the zone an alias of that record leads to",
+        when: "again and again while a certificate waits for the record of a name in the setting acme.dns_names",
+        discloses: "the name of the record, which is that of the name to certify with _acme-challenge before it",
+    };
+
     /// The certification authority `acme` orders certificates from.
     pub const ACME_CA: Egress = Egress {
         name: "acme-ca",
@@ -37,7 +47,8 @@ impl Egress {
     };
 
     /// Every class of destination.
-    pub const REGISTERED: &'static [Egress] = &[Egress::DNS, Egress::ACME_CA];
+    pub const REGISTERED: &'static [Egress] =
+        &[Egress::DNS, Egress::DNS_AUTHORITATIVE, Egress::ACME_CA];
 }
 
 #[cfg(test)]

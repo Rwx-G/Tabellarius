@@ -52,8 +52,9 @@ pub enum HandshakeError {
     /// The peer named no host.
     #[error("the peer named no host")]
     NoName,
-    /// The peer named a host without a certificate.
-    #[error("the peer named a host the server has no certificate for")]
+    /// The peer named a host without a certificate, or whose certificate is
+    /// not valid now.
+    #[error("the peer named a host the server has no valid certificate for")]
     UnknownName,
     /// The peer asked for the answer to a challenge that is not in progress.
     #[error("no challenge is in progress for the host the peer named")]
@@ -143,10 +144,10 @@ impl ServerTls {
         }
         let refusal = match name {
             None => Some(HandshakeError::NoName),
-            Some(name) if self.certificates.get(&name).is_none() => {
-                Some(HandshakeError::UnknownName)
+            Some(name) => {
+                let certificate = self.certificates.get(&name, self.clock.now_unix_ms());
+                certificate.is_none().then_some(HandshakeError::UnknownName)
             }
-            Some(_) => None,
         };
         let configuration = match serves {
             Serves::Https => &configurations.https,
@@ -182,7 +183,12 @@ impl ServerTls {
         let build = |policy: &Policy, resolver, protocol| {
             configuration(policy, &self.clock, resolver, protocol).map(Arc::new)
         };
-        let certificates = || Arc::new(ByName(Arc::clone(&self.certificates)));
+        let certificates = || {
+            Arc::new(ByName {
+                certificates: Arc::clone(&self.certificates),
+                clock: Arc::clone(&self.clock),
+            })
+        };
         let smtp = policy.clone().for_smtp();
         let configurations = Arc::new(Configurations {
             text,
@@ -241,13 +247,25 @@ impl TimeProvider for ClockTime {
 }
 
 /// Gives the certificate in use for the name the peer asks.
-#[derive(Debug)]
-struct ByName(Arc<Certificates>);
+struct ByName {
+    certificates: Arc<Certificates>,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for ByName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("ByName")
+            .field(&self.certificates)
+            .finish()
+    }
+}
 
 impl ResolvesServerCert for ByName {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let name = hello.server_name()?.to_ascii_lowercase();
-        self.0.get(&name).map(|certificate| certificate.0)
+        let certificate = self.certificates.get(&name, self.clock.now_unix_ms())?;
+        Some(certificate.certified)
     }
 }
 
@@ -272,7 +290,7 @@ struct OfChallenge(Arc<Challenges>);
 impl ResolvesServerCert for OfChallenge {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let name = hello.server_name()?.to_ascii_lowercase();
-        self.0.get(&name).map(|certificate| certificate.0)
+        self.0.get(&name).map(|certificate| certificate.certified)
     }
 }
 
@@ -298,7 +316,11 @@ pub(crate) mod tests {
     /// Checks that a server configuration can be made of `policy`.
     pub(crate) fn builds(policy: &Policy) {
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
-        configuration(policy, &clock, Arc::new(ByName(Arc::default())), None)
+        let resolver = Arc::new(ByName {
+            certificates: Arc::default(),
+            clock: Arc::clone(&clock),
+        });
+        configuration(policy, &clock, resolver, None)
             .unwrap_or_else(|error| panic!("{policy:?}: {error}"));
     }
 }

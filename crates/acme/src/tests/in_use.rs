@@ -69,7 +69,10 @@ async fn the_mail_host_waits_for_no_other_name() {
     site.ca.state().unreachable.clear();
     site.elapse(ACME_RETRY_MIN);
     let group = server.own(|group| names_of(group) == [MAIL]).await;
-    assert_eq!(left_out(&group), [""; 0], "not looked up as one left out");
+    assert_eq!(left_out(&group), [CONTENT]);
+    let before = site.served(&server, CONTENT).await;
+    assert!(before.is_some(), "the certificate it was in goes on");
+    assert_ne!(site.served(&server, MAIL).await, before);
     server.stop().await;
 }
 
@@ -83,7 +86,7 @@ async fn no_answer_of_the_dns_is_not_an_absence() {
     assert!(reason.contains(AUTOCONFIG) && reason.contains("no nameserver"));
     let orders = site.orders();
     site.elapse(ACME_NAME_LOSS_INTERVAL);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    site.settled().await;
     assert_eq!(site.orders(), orders, "whatever the age");
 
     site.dns(AUTOCONFIG, Dns::Absent);
@@ -110,9 +113,24 @@ async fn a_group_held_back_looks_its_new_names_up_again() {
 }
 
 #[tokio::test]
+async fn a_change_of_the_hosts_looks_every_name_up_again() {
+    let (site, server) = with_a_domain().await;
+    site.host_but(DOMAIN, &[], &[(AUTOCONFIG, Dns::Absent)]);
+    site.host_all(&[(DOMAIN, &[IMAP])], &[(IMAP, Dns::Absent)]);
+    server.once(DOMAIN, |group| left_out(group) == [IMAP]).await;
+    // Asleep until its next look, which the clock never reaches.
+    site.settled().await;
+    site.host_all(&[(DOMAIN, &[IMAP]), ("example.net", &[])], &[]);
+    server
+        .once(DOMAIN, |group| names_of(group).contains(&IMAP))
+        .await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn a_name_in_use_that_the_authority_refuses_is_not_lost() {
     let (site, server) = with_a_domain().await;
-    site.ca.state().forbids = Some(("order", AUTOCONFIG));
+    site.ca.state().forbids = vec![("order", AUTOCONFIG)];
     site.clock.elapse(ACME_NAME_LOSS_INTERVAL * 30);
     site.host(DOMAIN, &[IMAP]);
     let group = server.once(DOMAIN, has_failed).await;
@@ -123,7 +141,7 @@ async fn a_name_in_use_that_the_authority_refuses_is_not_lost() {
     );
     assert_eq!(names_of(&group), [AUTOCONFIG, MTA_STS]);
     site.served(&server, AUTOCONFIG).await.expect("served");
-    site.ca.state().forbids = None;
+    site.ca.state().forbids.clear();
     site.elapse(ACME_RETRY_MIN);
     let group = server
         .once(DOMAIN, |group| group.state == State::Issued)
@@ -269,7 +287,7 @@ async fn a_name_left_out_is_logged_once_for_each_reason() {
     again().await;
     server.once(domain, has_left_out("internal failure")).await;
     let lookups = site.lookups.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    site.settled().await;
     assert_eq!(site.lookups.load(Ordering::Relaxed), lookups);
     assert_eq!(lines(), 3);
 

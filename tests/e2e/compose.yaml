@@ -45,6 +45,20 @@ services:
       timeout: 2s
       retries: 60
 
+  # The second authoritative server of `late.test`, updated by itself.
+  knot-late:
+    image: cznic/knot:3.6@sha256:6cba878086fbf555ab19cfd3eed4991caf2521373c23fee495e33550e7ffb775
+    entrypoint:
+      - /bin/sh
+      - -c
+      - cp /dns/late.test.zone /storage/ && exec knotd -c /dns/late.conf
+    init: true
+    volumes:
+      - ./dns:/dns:ro
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.54
+
   # Validating resolver with the `test.` trust anchor.
   resolver:
     image: klutchell/unbound:1.26.2@sha256:8443262fa41fd22c18c6d98c25b350076fec05eb57bd1583f0f3bb7098419e47
@@ -90,6 +104,23 @@ services:
         # The name its certificate has, which `test.` holds too.
         aliases:
           - pebble.test
+
+  # The same, whose certificates last two minutes.
+  pebble-brief:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command: ["-config", "/pebble/brief-config.json", "-dnsserver", "resolver:53", "-strict"]
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+    volumes:
+      - ./pebble:/pebble:ro
+      - certs:/certs:ro
+    depends_on:
+      - resolver
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.141
+        aliases:
+          - brief.test
 
   # Peer MTA: Postfix, the other side of SMTP tests.
   peer-mta:

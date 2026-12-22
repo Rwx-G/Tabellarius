@@ -249,6 +249,25 @@ const _: () = assert!(
     "a verification of a domain, whose lookups run at once, must end within its request"
 );
 
+/// The authoritative nameservers of a zone that are asked one by one whether
+/// a record is published. The zone of a name to certify with DNS-01 cannot
+/// have more. The root zone has 13.
+pub const DNS_AUTHORITATIVE_SERVERS_MAX: usize = 16;
+
+/// How long one authoritative nameserver may take to answer one question,
+/// over one of its addresses.
+pub const DNS_AUTHORITATIVE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long all of them may take together, with the lookups that find them.
+pub const DNS_AUTHORITATIVE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The TXT records of one name that are read, and the characters kept of
+/// each: the answer of a nameserver is shown to the Operator.
+pub const DNS_TXT_RECORDS_MAX: usize = 64;
+
+/// See [`DNS_TXT_RECORDS_MAX`]. The value of a DNS-01 challenge has 43.
+pub const DNS_TXT_CHARACTERS_MAX: usize = 64;
+
 /// The client host names of one Hosted domain (FR-6). Each is one more name
 /// to certify and to look up when the domain is verified. An initial value:
 /// a few per protocol.
@@ -462,6 +481,12 @@ pub const ACME_RETRY_MIN: Duration = Duration::from_secs(10 * 60);
 /// certification authority asks for a longer one.
 pub const ACME_RETRY_MAX: Duration = Duration::from_secs(DAY_SECONDS);
 
+/// The orders an attempt makes at most to find the names a certification
+/// authority refuses without saying which: each leaves half of the names left
+/// out of the next. Enough for one name among [`CERTIFICATE_NAMES_MAX`], and
+/// far below the orders Let's Encrypt takes in three hours, which are 300.
+pub const ACME_SEARCH_ORDERS_MAX: usize = 8;
+
 /// The longest wait a certification authority can ask for.
 pub const ACME_RETRY_AFTER_MAX: Duration = Duration::from_secs(7 * DAY_SECONDS);
 
@@ -476,6 +501,56 @@ pub const ACME_NAME_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 /// a name it has and the server still answers to: names that come and go in
 /// the DNS then reach no rate limit of a certification authority.
 pub const ACME_NAME_LOSS_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// By how much the clock of the server and that of a certification authority
+/// may differ: a certificate that begins later than that waits until then
+/// before it is used.
+pub const CERTIFICATE_CLOCK_TOLERANCE: Duration = Duration::from_secs(5 * 60);
+
+/// How long before its order a certificate may be valid. Certification
+/// authorities write a time up to some hours old; one that is older says that
+/// the clock of the server is ahead.
+pub const CERTIFICATE_BACKDATED_MAX: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// How long before the end of a certificate that was not renewed its alert is
+/// raised.
+pub const CERTIFICATE_EXPIRY_ALERT: Duration = Duration::from_secs(14 * DAY_SECONDS);
+
+/// How long before the end of a certificate its renewal begins at the latest
+/// when it needs a DNS record only a person can publish, but no longer than
+/// two thirds of its lifetime.
+pub const ACME_DNS_RENEWAL_LEAD: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// How often the nameservers are asked whether the record of a DNS-01
+/// challenge is published, at first. An initial value: a person who just
+/// published it looks whether it was seen.
+pub const ACME_RECORD_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often they are asked in the end: a person may take weeks.
+pub const ACME_RECORD_CHECK_INTERVAL_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// Between the two, the interval is the age of the order divided by this.
+pub const ACME_RECORD_CHECKS_PER_AGE: u32 = 120;
+
+/// The records looked for at once; the others wait for their turn.
+pub const ACME_RECORD_CHECKS_MAX: usize = 4;
+
+/// The nameservers told one by one about a DNS record they lack.
+pub const ACME_RECORD_SERVERS_TOLD_MAX: usize = 4;
+
+/// What is told of one of them, whatever it answered.
+pub const ACME_RECORD_TOLD_MAX_CHARS: usize = 400;
+
+/// How often the certification authority is asked whether the order that
+/// waits for a DNS record is still open.
+pub const ACME_ORDER_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// How long a sending server may keep an MTA-STS policy, unless the setting
+/// `mta_sts.max_age` says otherwise.
+pub const MTA_STS_MAX_AGE_DEFAULT: Duration = Duration::from_secs(7 * DAY_SECONDS);
+
+/// The longest a policy may be kept (RFC 8461, section 3.2).
+pub const MTA_STS_MAX_AGE_MAX: Duration = Duration::from_secs(31_557_600);
 
 /// NFR-7: from the start of the process to the first connection accepted,
 /// on the reference load.

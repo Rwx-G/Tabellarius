@@ -463,6 +463,33 @@ async fn a_handshake_during_a_replacement_gets_a_certificate_with_its_own_key() 
 }
 
 #[tokio::test]
+async fn a_connection_outlives_the_certificate_it_began_with() {
+    let site = Site::new().await;
+    let served = |stream: &ClientStream<DuplexStream>| {
+        let chain = stream.get_ref().1.peer_certificates();
+        chain.expect("verified")[0].clone()
+    };
+    let shaken = async || {
+        let (accepted, connected) = site
+            .handshake(Serves::Https, PolicyText::default(), MAIL)
+            .await;
+        match accepted.expect("accepted") {
+            Accepted::Stream(stream) => (stream, connected.expect("verified")),
+            Accepted::Challenge => panic!("no challenge was asked for"),
+        }
+    };
+    let (mut server, mut client) = shaken().await;
+    site.renew(SigningKeyType::EcdsaP256);
+    let (_, renewed) = shaken().await;
+    assert_ne!(served(&renewed), served(&client));
+    client.write_all(b"still").await.expect("sent");
+    client.flush().await.expect("sent");
+    let mut read = [0; 5];
+    server.read_exact(&mut read).await.expect("read");
+    assert_eq!(&read, b"still");
+}
+
+#[tokio::test]
 async fn a_challenge_is_answered_while_it_is_in_progress_and_carries_nothing_else() {
     let site = Site::new().await;
     let content = "content.mail.example.com";
@@ -471,7 +498,7 @@ async fn a_challenge_is_answered_while_it_is_in_progress_and_carries_nothing_els
     params.custom_extensions = vec![CustomExtension::new_acme_identifier(&[7; 32])];
     let answer = params.self_signed(&Held(Arc::clone(&key))).expect("signed");
     let answer = answer.der().to_vec();
-    let certificate = Certificate::for_challenge(answer.clone(), key);
+    let certificate = Certificate::for_challenge(answer.clone(), key).expect("dated");
 
     let verify = async |serves, host: &'static str| {
         let (near, far) = duplex(64 * 1024);
@@ -572,7 +599,7 @@ fn nothing_shows_the_key_of_a_certificate() {
     let chain = issue(&key, &[MAIL]);
     let certificate =
         Certificate::from_chain(chain.as_bytes(), key, &[name(MAIL)]).expect("accepted");
-    let shown = format!("{:?}", certificate.0.key);
+    let shown = format!("{:?}", certificate.certified.key);
     assert_eq!(shown, "HeldKey { scheme: ECDSA_NISTP256_SHA256, .. }");
 }
 

@@ -178,6 +178,15 @@ pub enum Action {
         /// That address.
         send_as: OwnedAddress,
     },
+    /// The mode of the MTA-STS policy of a Hosted domain was set.
+    DomainMtaStsMode {
+        /// The mode before, by its name in a policy.
+        old: String,
+        /// The mode after.
+        new: String,
+        /// Whether mail to the domain is less protected with the new one.
+        weakens_security: bool,
+    },
 }
 
 impl Action {
@@ -199,6 +208,7 @@ impl Action {
             Action::AccountQuotaSet { .. } => "account.quota.set",
             Action::AccountSendAsGrant { .. } => "account.send_as.grant",
             Action::AccountSendAsRevoke { .. } => "account.send_as.revoke",
+            Action::DomainMtaStsMode { .. } => "domain.mta_sts_mode.set",
         }
     }
 }

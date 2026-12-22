@@ -110,7 +110,9 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
         AlertKind::OpLogGrowth
         | AlertKind::IntentsOpen
         | AlertKind::DnsValidation
-        | AlertKind::BlocklistCode => true,
+        | AlertKind::BlocklistCode
+        | AlertKind::CertificateExpiry
+        | AlertKind::DnsRecord => true,
     };
     Ok(checked.then_some(key))
 }

@@ -9,7 +9,12 @@ use std::time::Duration;
 use tabellarius_config::{
     Handle, Range, Setting, SettingsBuilder, SettingsRegistry, SettingsRegistryError, TextBounds,
 };
-use tabellarius_types::limits::{DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN};
+use tabellarius_directory::Directory;
+use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
+use tabellarius_types::limits::{
+    DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT,
+    MTA_STS_MAX_AGE_MAX,
+};
 
 const DRAIN_DEADLINE: Setting<Duration> = Setting {
     key: "server.drain_deadline",
@@ -137,12 +142,27 @@ const ACME_KEY_TYPE: Setting<String> = Setting {
     personal: false,
 };
 
+const ACME_DNS_NAMES: Setting<String> = Setting {
+    key: "acme.dns_names",
+    reason: "the host names verified through a DNS record you publish, for those a certification authority cannot reach on port 443 or 80; `tabellarius admin certificates list` shows each record, and every renewal asks for another one; a name that is not one of the server has no effect",
+    default: "",
+    bounds: TextBounds::rule(
+        tabellarius_acme::allows_dns_names,
+        tabellarius_acme::describe_dns_names,
+    ),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
 /// The `acme` section: how certificates are obtained.
 #[derive(Clone)]
 pub(crate) struct AcmeSettings {
     contact: Handle<String>,
     directory: Handle<String>,
     key_type: Handle<String>,
+    dns_names: Handle<String>,
 }
 
 impl AcmeSettings {
@@ -151,6 +171,7 @@ impl AcmeSettings {
             contact: settings.register(ACME_CONTACT),
             directory: settings.register(ACME_DIRECTORY),
             key_type: settings.register(ACME_KEY_TYPE),
+            dns_names: settings.register(ACME_DNS_NAMES),
         }
     }
 
@@ -161,6 +182,47 @@ impl AcmeSettings {
             contact: section.contact.get(),
             directory: section.directory.get(),
             key_type: section.key_type.get(),
+            dns_names: section.dns_names.get(),
+        })
+    }
+}
+
+const MTA_STS_MAX_AGE: Setting<Duration> = Setting {
+    key: "mta_sts.max_age",
+    reason: "how long a mail server that sends to a Hosted domain keeps the MTA-STS policy it read: longer protects better against someone who hides the next one, and makes a mistake in the policy last longer",
+    default: MTA_STS_MAX_AGE_DEFAULT,
+    bounds: Range {
+        min: Duration::ZERO,
+        max: MTA_STS_MAX_AGE_MAX,
+    },
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+/// The `mta_sts` section: what the policies of all Hosted domains share.
+#[derive(Clone)]
+pub(crate) struct MtaStsSettings {
+    max_age: Handle<Duration>,
+}
+
+impl MtaStsSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            max_age: settings.register(MTA_STS_MAX_AGE),
+        }
+    }
+
+    /// The policies of the Hosted domains of `directory`, read at each
+    /// request.
+    pub(crate) fn policies(&self, directory: Arc<Directory>) -> MtaStsPolicies {
+        let max_age = self.max_age.clone();
+        Arc::new(move |domain| {
+            Some(MtaStsPolicy {
+                mode: directory.snapshot().mta_sts_mode(domain)?,
+                max_age: max_age.get(),
+            })
         })
     }
 }
@@ -186,6 +248,7 @@ pub(crate) struct Sections {
     pub(crate) server: ServerSettings,
     pub(crate) tls: TlsSettings,
     pub(crate) acme: AcmeSettings,
+    pub(crate) mta_sts: MtaStsSettings,
 }
 
 impl Sections {
@@ -197,12 +260,14 @@ impl Sections {
         let server = ServerSettings::register(&mut settings);
         let tls = TlsSettings::register(&mut settings);
         let acme = AcmeSettings::register(&mut settings);
+        let mta_sts = MtaStsSettings::register(&mut settings);
         more(&mut settings);
         Ok(Self {
             registry: settings.build()?,
             server,
             tls,
             acme,
+            mta_sts,
         })
     }
 }

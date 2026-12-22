@@ -229,7 +229,7 @@ async fn a_panic_ends_an_attempt_and_not_the_job() {
 #[tokio::test]
 async fn a_name_blamed_that_was_not_ordered_ends_the_attempt() {
     let site = Site::new().await;
-    let blames = refusal(403, "malformed", "no", None).blaming("caa", "other.example.com");
+    let blames = refusal(403, "malformed", "no", None).blaming("caa", &["other.example.com"]);
     site.ca.state().refuses.insert("order", blames);
     let server = site.start(BOTH).await;
     let group = server.own(has_failed).await;
@@ -239,7 +239,7 @@ async fn a_name_blamed_that_was_not_ordered_ends_the_attempt() {
 
     // Nor is a name refused already, in the round after.
     let site = Site::new().await;
-    let blames = refusal(403, "malformed", "no", None).blaming("caa", CONTENT);
+    let blames = refusal(403, "malformed", "no", None).blaming("caa", &[CONTENT]);
     site.ca.state().refuses.insert("order", blames);
     let server = site.start(BOTH).await;
     let group = server.own(has_failed).await;
@@ -252,14 +252,16 @@ async fn a_name_blamed_that_was_not_ordered_ends_the_attempt() {
 async fn a_name_refused_by_the_order_is_left_out_without_the_other_challenge() {
     for step in ["order", "finalize"] {
         let site = Site::new().await;
-        site.ca.state().forbids = Some((step, CONTENT));
+        site.ca.state().forbids = vec![(step, CONTENT)];
         let server = site.start(BOTH).await;
         let group = server.own(|group| group.certificate.is_some()).await;
         assert_eq!(names_of(&group), [MAIL], "{step}");
         assert_eq!(left_out(&group), [CONTENT]);
-        assert_eq!(
-            group.left_out[0].reason,
-            format!("no certificate for {CONTENT}")
+        let reason = &group.left_out[0].reason;
+        assert!(
+            reason.contains(&format!("for \"{CONTENT}\""))
+                || reason.contains(&format!("for {CONTENT}")),
+            "{reason}"
         );
         assert_eq!(site.asked("POST /order"), 2 + site.asked("POST /order/"));
         let kinds: Vec<_> = site.ca.state().verified.clone();
@@ -277,7 +279,7 @@ async fn too_many_requests_refuse_no_name_and_stop_every_group() {
     for limit in limits {
         let site = Site::new().await;
         site.host(DOMAIN, &[]);
-        let limit = limit.blaming("rateLimited", CONTENT);
+        let limit = limit.blaming("rateLimited", &[CONTENT]);
         site.ca.state().refuses.insert("order", limit);
         let server = site.start(BOTH).await;
         for group in ["server", DOMAIN] {
@@ -429,7 +431,7 @@ async fn a_change_of_the_settings_ends_the_attempt_under_way() {
     until(|| (site.asked("POST /order") == 1).then_some(())).await;
     // Another type of key is for the next certificate.
     site.set(|settings| settings.key_type = SigningKeyType::EcdsaP384.name().to_owned());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    site.settings_seen().await;
     assert_eq!(server.group("server").expect("it").state, State::Ordering);
     let other = "postmaster@example.com";
     site.set(|settings| settings.contact = other.to_owned());
@@ -437,7 +439,7 @@ async fn a_change_of_the_settings_ends_the_attempt_under_way() {
     until(|| (site.asked("POST /order") == 2).then_some(())).await;
 
     // The next authority is asked at once too.
-    let second = Ca::start(&site.root.join("anchors.pem")).await;
+    let second = Ca::start(&site.root.join("anchors.pem"), &site.clock).await;
     let answers = site.ca.answers();
     second.verify_on(answers.0, answers.1);
     site.set(|settings| settings.directory = second.directory());
@@ -494,7 +496,7 @@ async fn another_authority_replaces_the_certificates_that_stay_in_use_until_then
     let before = site.served(&server, MAIL).await.expect("served");
     let asked = site.asked("");
 
-    let second = Ca::start(&site.root.join("anchors.pem")).await;
+    let second = Ca::start(&site.root.join("anchors.pem"), &site.clock).await;
     let answers = site.ca.answers();
     second.verify_on(answers.0, answers.1);
     let down = refusal(503, "serverInternal", "down", None);

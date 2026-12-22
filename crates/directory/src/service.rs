@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use crate::account_store::{CreateAccountStore, NewAccountStore, intent_id};
 use crate::accounts::{self, AccountChange, Asked, Next};
 use crate::load::{self, LoadError};
+use crate::mta_sts::MtaStsMode;
 use crate::ops::{Change, DirectoryError, DirectoryFamily, DirectoryOp, Refusal, Rules, UsageHook};
 use crate::snapshot::{Account, Contents, Domains, Snapshot};
 
@@ -202,6 +203,25 @@ impl Directory {
         self.change(store, actor, at_unix_ms, |_| Ok(vec![change]))
             .await
             .map(drop)
+    }
+
+    /// Serves the MTA-STS policy of the Hosted domain `domain` with `mode`, as
+    /// [`Directory::create_domain`] adds a domain.
+    pub async fn set_mta_sts_mode(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        domain: DomainName,
+        mode: MtaStsMode,
+    ) -> Result<Changed, ChangeError> {
+        self.change(store, actor, at_unix_ms, move |before| {
+            if before.mta_sts_mode(&domain) == Some(mode) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![Change::SetMtaStsMode { domain, mode }])
+        })
+        .await
     }
 
     /// Gives the mail of the reserved addresses of the Hosted domain `domain`
@@ -511,6 +531,7 @@ fn make(contents: &mut Contents, change: &Change, at_unix_ms: i64) {
         Change::RemoveDomain(domain) => {
             contents.domains.remove(domain);
             contents.postmasters.remove(domain);
+            contents.mta_sts.remove(domain);
         }
         Change::AddHostName { domain, host_name } => {
             if let Some(host_names) = contents.domains.get_mut(domain) {
@@ -521,6 +542,9 @@ fn make(contents: &mut Contents, change: &Change, at_unix_ms: i64) {
             if let Some(host_names) = contents.domains.get_mut(domain) {
                 host_names.remove(host_name);
             }
+        }
+        Change::SetMtaStsMode { domain, mode } => {
+            contents.mta_sts.insert(domain.clone(), *mode);
         }
         Change::Account(asked) => {
             if let Asked::Create {
@@ -606,6 +630,15 @@ fn audited(change: &Change, contents: &Contents) -> Vec<(Action, Target)> {
             (Action::DomainHostNameRemove { host_name }, domain)
         }
         Change::Account(asked) => return audited_account(asked, contents),
+        Change::SetMtaStsMode { domain, mode } => {
+            let old = contents.mta_sts.get(domain).copied().unwrap_or_default();
+            let action = Action::DomainMtaStsMode {
+                old: old.to_string(),
+                new: mode.to_string(),
+                weakens_security: old.is_stricter_than(*mode),
+            };
+            (action, domain)
+        }
     };
     vec![(action, Target::Domain(domain.to_string()))]
 }

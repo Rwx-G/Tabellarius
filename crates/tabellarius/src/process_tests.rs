@@ -40,7 +40,7 @@ use tabellarius_admin::{
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, Setting, Settings};
 use tabellarius_crypto::{CREDENTIAL_NAME, SigningKey, SigningKeyType};
-use tabellarius_directory::Directory;
+use tabellarius_directory::{Directory, MtaStsMode};
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
     Zeta, create_test_account, test_master_keys,
@@ -57,8 +57,8 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, DOMAINS_PER_PAGE_MAX,
-    DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, REFERENCE_ACCOUNTS,
-    STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
+    DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT,
+    REFERENCE_ACCOUNTS, STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -815,12 +815,30 @@ impl Authority {
     /// Stores in `store` a certificate for `names`, those of the server or
     /// of the Hosted domain `domain`, as issuance does.
     async fn store_one(&self, store: &Store, domain: Option<&str>, names: &[&str]) {
+        self.store_until(store, domain, names, None).await;
+    }
+
+    /// The same for one of ninety days that expires in `left`, if it says so.
+    async fn store_until(
+        &self,
+        store: &Store,
+        domain: Option<&str>,
+        names: &[&str],
+        left: Option<Duration>,
+    ) {
         let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
         let key = Held(SigningKey::generate(SigningKeyType::EcdsaP256).expect("generated"));
-        let certificate = rcgen::CertificateParams::new(names.clone())
-            .expect("names")
-            .signed_by(&key, &self.issuer)
-            .expect("signed");
+        let mut params = rcgen::CertificateParams::new(names.clone()).expect("names");
+        let mut issued_at_unix_ms = SystemClock.now_unix_ms();
+        if let Some(left) = left {
+            let lifetime = Duration::from_secs(90 * 86_400);
+            let age = i64::try_from((lifetime - left).as_millis()).expect("short");
+            issued_at_unix_ms -= age;
+            let since = u64::try_from(issued_at_unix_ms).expect("after 1970");
+            params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_millis(since);
+            params.not_after = params.not_before + lifetime;
+        }
+        let certificate = params.signed_by(&key, &self.issuer).expect("signed");
         let context = format!("acme_certificates\0{}\0{}", domain.unwrap_or_default(), 0);
         let sealed = store
             .seal_signing_key(&key.0, context.as_bytes())
@@ -836,7 +854,7 @@ impl Authority {
             sealed_key: sealed.sealed,
             chain: pem(certificate.der()),
             directory: "https://ca.example.com/directory".to_owned(),
-            issued_at_unix_ms: SystemClock.now_unix_ms(),
+            issued_at_unix_ms,
         }));
         store
             .submit(DatabaseName::Global, batch)
@@ -847,16 +865,29 @@ impl Authority {
     /// What the server at `address` answers to a request of `/` for `host`
     /// under a certificate of this authority; nothing when it has none.
     fn asked(&self, address: SocketAddr, host: &str) -> Option<String> {
+        self.asked_for(address, host, host, "/")
+    }
+
+    /// What it answers to a request of `path` for `host` after a handshake
+    /// for `server_name`.
+    fn asked_for(
+        &self,
+        address: SocketAddr,
+        server_name: &str,
+        host: &str,
+        path: &str,
+    ) -> Option<String> {
         let stream = dial(address);
         stream.set_nonblocking(true).expect("set");
         current_thread().block_on(async {
             let anchors = TrustAnchors::read(&self.anchors).await.expect("anchors");
             let stream = tokio::net::TcpStream::from_std(stream).expect("a stream");
             let mut stream = ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock))
-                .connect(&anchors, host, stream)
+                .connect(&anchors, server_name, stream)
                 .await
                 .ok()?;
-            let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
             stream.write_all(request.as_bytes()).await.expect("sent");
             let mut answer = String::new();
             stream.read_to_string(&mut answer).await.expect("read");
@@ -1037,6 +1068,11 @@ fn the_names_of_a_domain_are_followed_while_the_server_runs() {
 /// `site`, a certificate of `authority` for all its names and one for
 /// [`MAIL_HOST`].
 fn store_a_domain(site: &Site, authority: &Authority, client: &str) {
+    store_a_domain_until(site, authority, client, None);
+}
+
+/// The same, the certificate of the domain being one that expires in `left`.
+fn store_a_domain_until(site: &Site, authority: &Authority, client: &str, left: Option<Duration>) {
     let name = |text: &str| DomainName::parse(text).expect("a name");
     current_thread().block_on(async {
         let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
@@ -1060,7 +1096,9 @@ fn store_a_domain(site: &Site, authority: &Authority, client: &str) {
             client,
             &format!("mta-sts.{DOMAIN}"),
         ];
-        authority.store_one(&store, Some(DOMAIN), &names).await;
+        authority
+            .store_until(&store, Some(DOMAIN), &names, left)
+            .await;
         authority.store_one(&store, None, &[MAIL_HOST]).await;
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
@@ -1110,6 +1148,87 @@ fn the_certificate_of_a_domain_outlives_restarts_and_goes_with_the_domain() {
     });
     server.stop();
     assert_eq!(groups_stored(&site), "server");
+}
+
+/// The alert about a certificate, from the job to the list the Operator
+/// reads: nothing is ordered without a contact.
+#[test]
+fn a_certificate_near_its_end_has_one_alert_which_goes_with_its_domain() {
+    let site = Site::new();
+    site.configure(&listener("https", free_address()));
+    let authority = Authority::of(&site);
+    let left = Duration::from_secs(10 * 86_400);
+    store_a_domain_until(&site, &authority, "imap.example.org", Some(left));
+    let listed = || site.administer(&["alerts", "list"]);
+    let told = format!("the certificate {DOMAIN} of ");
+    let mut first = None;
+    for _ in 0..2 {
+        let mut server = site.serve();
+        server.wait_ready();
+        wait_until("the alert", || listed().contains(&told));
+        let listed = listed();
+        assert_eq!(listed.matches("the certificate ").count(), 1, "{listed}");
+        assert!(listed.contains("acme.contact"), "{listed}");
+        // The date it was raised at included.
+        assert_eq!(first.get_or_insert_with(|| listed.clone()), &listed);
+        server.stop();
+        let count = "SELECT count(*) || ' ' || count(cleared_at) FROM alerts
+                     WHERE kind = 'certificate-expiry'";
+        assert_eq!(stored(&site, count), "1 0");
+    }
+
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "remove", DOMAIN]);
+    wait_until("the alert is closed", || listed().starts_with("cleared "));
+    server.stop();
+    let count = "SELECT count(*) || ' ' || count(cleared_at) FROM alerts
+                 WHERE kind = 'certificate-expiry'";
+    assert_eq!(stored(&site, count), "1 1");
+}
+
+/// The policy of a domain as another mail server reads it, from the command
+/// that sets its mode to the document.
+#[test]
+fn the_mta_sts_policy_of_a_domain_follows_the_commands() {
+    const PATH: &str = "/.well-known/mta-sts.txt";
+    let site = Site::new();
+    let https = free_address();
+    site.configure(&listener("https", https));
+    let authority = Authority::of(&site);
+    store_a_domain(&site, &authority, "imap.example.org");
+    let mut server = site.serve();
+    server.wait_ready();
+    let host = format!("mta-sts.{DOMAIN}");
+    let policy = |mode: &str, max_age: u64| {
+        let answer = authority.asked_for(https, &host, &host, PATH);
+        let answer = answer.expect("a handshake");
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        let (_, document) = answer.split_once("\r\n\r\n").expect("a body");
+        let expected =
+            format!("version: STSv1\r\nmode: {mode}\r\nmx: {MAIL_HOST}\r\nmax_age: {max_age}\r\n");
+        assert_eq!(document, expected);
+    };
+    policy("testing", MTA_STS_MAX_AGE_DEFAULT.as_secs());
+    for mode in MtaStsMode::ALL {
+        let printed = site.administer(&["domain", "set-mta-sts", DOMAIN, mode.name()]);
+        assert!(printed.contains(mode.name()), "{printed}");
+        policy(mode.name(), MTA_STS_MAX_AGE_DEFAULT.as_secs());
+    }
+    site.administer(&["config", "set", "mta_sts.max_age", "24h"]);
+    policy(MtaStsMode::Enforce.name(), 86_400);
+
+    for (server_name, host, status) in [
+        (host.as_str(), MAIL_HOST, 421),
+        (MAIL_HOST, &host, 421),
+        (MAIL_HOST, MAIL_HOST, 404),
+    ] {
+        let answer = authority.asked_for(https, server_name, host, PATH);
+        let answer = answer.expect("a handshake");
+        let expected = format!("HTTP/1.1 {status} ");
+        assert!(answer.starts_with(&expected), "{server_name}: {answer}");
+    }
+    server.stop();
 }
 
 /// The mail host of the bootstrap file becomes a client host name a domain
@@ -1242,6 +1361,8 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
             ("acme.contact", ADDRESS),
             ("acme.directory", "https://ca.example.com/directory"),
             ("acme.key_type", "ecdsa-p384"),
+            ("acme.dns_names", "imap.example.org"),
+            ("mta_sts.max_age", "0s"),
         ] {
             let actor = Actor::new(Principal::System);
             settings
@@ -1258,6 +1379,7 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
         assert_eq!(source.contact, ADDRESS);
         assert_eq!(source.directory, "https://ca.example.com/directory");
         assert_eq!(source.key_type, "ecdsa-p384");
+        assert_eq!(source.dns_names, "imap.example.org");
         settings.finish().await;
 
         let audited: Vec<(String, Option<String>, bool)> = store
@@ -1284,6 +1406,8 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
                 true,
             ),
             ("acme.key_type", Some("ecdsa-p384"), false),
+            ("acme.dns_names", Some("imap.example.org"), false),
+            ("mta_sts.max_age", Some("0s"), true),
         ];
         let audited: Vec<_> = audited
             .iter()
@@ -1859,6 +1983,16 @@ fn domains_are_administered_from_the_command_line_and_outlive_a_kill() {
     let host_name = ["host-name", "add", DOMAIN, "imap.example.org"];
     let printed = domain(&[&host_name[..], &["--reason", "for phones"]].concat());
     assert_eq!(printed, "client host name imap.example.org added\n");
+    let mode = ["set-mta-sts", DOMAIN, "enforce", "--reason", "it is ready"];
+    let printed = domain(&mode);
+    let (set, then) = printed.split_once('\n').expect("two lines");
+    let is_set = "the MTA-STS policy of example.org has the mode enforce";
+    assert_eq!(set, is_set);
+    for part in ["`id`", "TXT record _mta-sts.example.org", "`max_age`"] {
+        assert!(then.contains(part), "{part}: {then}");
+    }
+    // Which leaves nothing in the audit log.
+    assert_eq!(domain(&mode), format!("{is_set} already\n"));
     for (arguments, named) in [
         (&["add", DOMAIN][..], "already"),
         (&["add", "192.0.2.1"], "the last label of a name"),
@@ -1866,6 +2000,10 @@ fn domains_are_administered_from_the_command_line_and_outlive_a_kill() {
         (&["remove", "a/b.example"], "a label holds"),
         (&["remove", "example.net"], "not a Hosted domain"),
         (&["verify", "example.net"], "not a Hosted domain"),
+        (
+            &["set-mta-sts", "example.net", "none"],
+            "not a Hosted domain",
+        ),
         (&["host-name", "add", DOMAIN, "imap.example.net"], "inside"),
         (
             &["host-name", "remove", DOMAIN, "smtp.example.org"],
@@ -1882,16 +2020,19 @@ fn domains_are_administered_from_the_command_line_and_outlive_a_kill() {
     server.wait_ready();
     let none =
         "    no postmaster account: its postmaster and abuse addresses refuse mail for now\n";
-    let listed =
-        format!("example.org\n    client host name imap.example.org\n{none}{SHOWN_DOMAIN}\n{none}");
+    let enforced = "example.org\n    MTA-STS mode enforce\n";
+    let listed = format!(
+        "{enforced}    client host name imap.example.org\n{none}\
+         {SHOWN_DOMAIN}\n    MTA-STS mode testing\n{none}"
+    );
     assert_eq!(domain(&["list"]), listed);
     let host_name = ["host-name", "remove", DOMAIN, "imap.example.org"];
     let printed = domain(&[&host_name[..], &["--reason", "no phones"]].concat());
     assert_eq!(printed, "client host name imap.example.org removed\n");
     let printed = domain(&["remove", UNICODE_DOMAIN, "--reason", "it moved"]);
     assert_eq!(printed, format!("Hosted domain {SHOWN_DOMAIN} removed\n"));
-    assert_eq!(domain(&["list"]), format!("example.org\n{none}"));
-    assert!(site.administer(VERIFY).contains("intact: 5 entries"));
+    assert_eq!(domain(&["list"]), format!("{enforced}{none}"));
+    assert!(site.administer(VERIFY).contains("intact: 6 entries"));
     server.stop();
     let reasons = stored(
         &site,
@@ -1901,7 +2042,8 @@ fn domains_are_administered_from_the_command_line_and_outlive_a_kill() {
     assert_eq!(
         reasons,
         "domain.create: it is added; domain.create: none; \
-         domain.host_name.add: for phones; domain.host_name.remove: no phones; \
+         domain.host_name.add: for phones; domain.mta_sts_mode.set: it is ready; \
+         domain.host_name.remove: no phones; \
          domain.remove: it moved"
     );
 }

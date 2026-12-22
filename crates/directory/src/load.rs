@@ -9,7 +9,8 @@ use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::ACCOUNT_QUOTA_MAX_BYTES;
 
 use crate::accounts::account_id;
-use crate::snapshot::{Account, Contents, Domains, is_reserved};
+use crate::mta_sts::MtaStsMode;
+use crate::snapshot::{Account, Contents, Domains, MtaStsModes, is_reserved};
 
 /// The directory cannot be loaded, so the server must not start.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +54,9 @@ pub enum RowProblem {
     /// It is about no Hosted domain.
     #[error("its Hosted domain is not stored")]
     NoDomain,
+    /// It is no mode of an MTA-STS policy.
+    #[error("it is no mode of an MTA-STS policy")]
+    Mode,
     /// It is a client host name outside its Hosted domain.
     #[error("it is not inside its Hosted domain")]
     OutsideDomain,
@@ -78,6 +82,7 @@ pub enum RowProblem {
 
 const DOMAIN_ROW: &str = "Hosted domain";
 const HOST_NAME_ROW: &str = "client host name";
+const MTA_STS_ROW: &str = "MTA-STS mode";
 const POSTMASTER_ROW: &str = "choice of a postmaster account for the Hosted domain";
 const ACCOUNT_ROW: &str = "account";
 const SEND_AS_ROW: &str = "Send-as grant of the account";
@@ -108,6 +113,7 @@ struct Stored {
     host_names: Rows,
     accounts: Vec<AccountRow>,
     send_as: Vec<SendAsRow>,
+    mta_sts: Rows,
     /// Domain and account.
     postmasters: Vec<(i64, i64)>,
 }
@@ -223,6 +229,9 @@ async fn read(store: &Store) -> Result<Stored, StoreError> {
                         })
                     })?
                     .collect::<Result<_, _>>()?,
+                mta_sts: rows(
+                    "SELECT CAST(mode AS BLOB), domain FROM domain_mta_sts ORDER BY domain",
+                )?,
                 postmasters: connection
                     .prepare("SELECT domain, account FROM domain_postmasters ORDER BY domain")?
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -272,6 +281,19 @@ pub(crate) async fn contents(store: &Store) -> Result<Contents, LoadError> {
             .send_as
             .insert(address);
     }
+    let mut mta_sts = MtaStsModes::new();
+    for (text, id) in stored.mta_sts {
+        let text = String::from_utf8_lossy(&text);
+        let refused = |problem| LoadError::Row {
+            what: MTA_STS_ROW,
+            text: text.clone().into_owned(),
+            problem,
+        };
+        let mode = MtaStsMode::from_name(&text).ok_or_else(|| refused(RowProblem::Mode))?;
+        let domain = names.get(&id);
+        let domain = domain.ok_or_else(|| refused(RowProblem::NoDomain))?;
+        mta_sts.insert(domain.clone(), mode);
+    }
     let mut postmasters = BTreeMap::new();
     for (domain, account) in stored.postmasters {
         let name = names.get(&domain);
@@ -290,6 +312,7 @@ pub(crate) async fn contents(store: &Store) -> Result<Contents, LoadError> {
         domains,
         postmasters,
         accounts,
+        mta_sts,
     })
 }
 

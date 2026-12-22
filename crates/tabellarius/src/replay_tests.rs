@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tabellarius_acme::{
-    AcmeFamily, AcmeOp, AttemptOutcome, RemoveAccount, RemoveAttempt, RemoveCertificate,
-    StoreAccount, StoreAttempt, StoreCertificate,
+    AcmeFamily, AcmeOp, AttemptOutcome, DnsRecord, RemoveAccount, RemoveAttempt, RemoveCertificate,
+    RemoveKeptCertificate, RemoveOrder, StoreAccount, StoreAttempt, StoreCertificate, StoreOrder,
 };
 use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert, RewordAlert};
 use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
-use tabellarius_directory::{AccountChange, Directory};
+use tabellarius_directory::{AccountChange, Directory, MtaStsMode};
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
     Batch, DatabaseKind, DatabaseName, KeyringFamily, KeyringOp, RetireAccountDek, SequenceFamily,
@@ -286,6 +286,7 @@ impl Run<'_> {
         let part = u32::try_from(self.generator.below(2)).expect("small");
         let directory = format!("https://ca{}.example.com/", self.generator.below(2));
         let removed = i64::from(part);
+        let issued_at = AT + i64::try_from(self.generator.below(2)).expect("small");
         match name {
             "RemoveCertificate" => {
                 let part = removed;
@@ -311,6 +312,35 @@ impl Run<'_> {
                     outcome,
                 });
             }
+            "RemoveKeptCertificate" => {
+                return AcmeOp::RemoveKeptCertificate(RemoveKeptCertificate {
+                    domain,
+                    part: removed,
+                    issued_at_unix_ms: issued_at,
+                });
+            }
+            "StoreOrder" => {
+                let hosts = (0..=self.generator.below(2)).map(|at| format!("host{at}.example.org"));
+                let names: Vec<_> = hosts.collect();
+                let records = names.iter().map(|host| DnsRecord {
+                    host: host.clone(),
+                    value: format!("value{}", self.generator.below(9)),
+                });
+                return AcmeOp::StoreOrder(StoreOrder {
+                    domain,
+                    part,
+                    url: format!("{directory}order"),
+                    directory,
+                    records: records.collect(),
+                    names,
+                    made_at_unix_ms: AT,
+                    replaces_records: self.generator.below(2) == 0,
+                });
+            }
+            "RemoveOrder" => {
+                let part = removed;
+                return AcmeOp::RemoveOrder(RemoveOrder { domain, part });
+            }
             _ => {}
         }
         let key_type = SigningKeyType::EcdsaP256;
@@ -322,17 +352,24 @@ impl Run<'_> {
                 key_generation: sealed.generation.get(),
                 sealed_key: sealed.sealed,
             }),
-            "StoreCertificate" => AcmeOp::StoreCertificate(StoreCertificate {
-                domain,
-                part,
-                names: vec![format!("host{}.example.org", self.generator.below(9))],
-                key_type: key_type.name().to_owned(),
-                key_generation: sealed.generation.get(),
-                sealed_key: sealed.sealed,
-                chain: format!("chain {}", self.generator.below(9)),
-                directory,
-                issued_at_unix_ms: AT,
-            }),
+            "StoreCertificate" | "KeepCertificate" => {
+                let certificate = StoreCertificate {
+                    domain,
+                    part,
+                    names: vec![format!("host{}.example.org", self.generator.below(9))],
+                    key_type: key_type.name().to_owned(),
+                    key_generation: sealed.generation.get(),
+                    sealed_key: sealed.sealed,
+                    chain: format!("chain {}", self.generator.below(9)),
+                    directory,
+                    issued_at_unix_ms: issued_at,
+                };
+                if name == "KeepCertificate" {
+                    AcmeOp::KeepCertificate(certificate)
+                } else {
+                    AcmeOp::StoreCertificate(certificate)
+                }
+            }
             _ => panic!("no generator for {name} of acme: add one here with the variant"),
         }
     }
@@ -523,6 +560,17 @@ impl Run<'_> {
                     .remove_host_name(&self.store, actor, AT, domain, host_name)
                     .await
                     .expect("removed");
+            }
+            ("directory", "SetMtaStsMode") => {
+                let (domain, _) = self.new_host_name().await;
+                let modes = MtaStsMode::ALL;
+                let picked = self.generator.below(modes.len() as u64);
+                let mode = modes[usize::try_from(picked).expect("small")];
+                let actor = self.actor();
+                self.directory
+                    .set_mta_sts_mode(&self.store, actor, AT, domain, mode)
+                    .await
+                    .expect("set");
             }
             ("directory", name) => self.submit_account(name).await,
             ("mailbox", "CreateRoleMailboxes") => {

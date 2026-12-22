@@ -1,9 +1,11 @@
 //! What a server finds of the one before it.
 
+use super::ca::LIFETIME;
+use super::published::{awaits, value_of};
 use super::*;
 use crate::ops::AttemptOutcome;
 
-async fn tamper(store: &Store, sql: &str) {
+pub(super) async fn tamper(store: &Store, sql: &str) {
     let changed = store.tamper(DatabaseName::Global, sql).await;
     changed.expect("changed");
 }
@@ -101,7 +103,7 @@ async fn only_what_did_not_end_well_waits_after_a_start() {
         tamper(&store, change).await;
         site.clock.elapse(later);
         let server = site.start_on(store, BOTH).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        site.settled().await;
         let is_due = site.orders() > 0;
         if !is_due {
             // No longer than the first wait, whatever the clock said.
@@ -147,7 +149,7 @@ async fn a_failure_of_every_group_is_stored_for_each() {
     server.stop().await;
     let asked = site.asked("");
     let server = site.start(BOTH).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    site.settled().await;
     assert_eq!(site.asked(""), asked);
     server.stop().await;
 }
@@ -206,6 +208,18 @@ fn the_contexts_of_the_sealed_keys_do_not_change() {
     assert_eq!(
         of(Some("example.org"), 12),
         b"acme_certificates\0example.org\x0012"
+    );
+    let kept = |domain: Option<&str>, part| {
+        let domain = domain.map(name);
+        stored::kept_context(&GroupId { domain, part }, AT)
+    };
+    assert_eq!(
+        kept(None, 0),
+        b"acme_kept_certificates\0\x000\x001796515200000"
+    );
+    assert_eq!(
+        kept(Some("example.org"), 12),
+        b"acme_kept_certificates\0example.org\x0012\x001796515200000"
     );
     assert_eq!(
         stored::account_context("https://acme.example.com/directory"),
@@ -332,7 +346,7 @@ async fn a_certificate_in_the_place_of_a_useless_row_is_not_deleted_with_it() {
     until_stored(&server.store).await;
     tamper(&server.store, "DROP TRIGGER keep").await;
     site.elapse(ACME_RETRY_MIN);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    site.settled().await;
     server.stop().await;
     let server = site.start(&[]).await;
     site.served(&server, MAIL).await.expect("still there");
@@ -384,5 +398,110 @@ async fn an_account_whose_key_is_damaged_is_made_again() {
     let server = site.start_on(store, BOTH).await;
     server.issued().await;
     assert_eq!(site.ca.state().accounts.len(), 2);
+    server.stop().await;
+}
+
+/// The damages to a row of `table` that make it of no use.
+fn damages(table: &str, columns: &[&str]) -> Vec<String> {
+    let of_group = ["part = -1", "domain = 'not_a_name'", "names = 'not_a_name'"];
+    let all = of_group.iter().chain(columns);
+    all.map(|damage| format!("UPDATE {table} SET {damage}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_damaged_row_costs_the_certificate_in_use_nothing() {
+    let (domain, imap, mta_sts) = ("example.org", "imap.example.org", "mta-sts.example.org");
+    for damage in damages("acme_kept_certificates", &["sealed_key = x'00'"]) {
+        let site = Site::new().await;
+        site.host(domain, &[imap]);
+        let server = site.start(BOTH).await;
+        server.issued().await;
+        let first = expiry(&server.once(domain, is_issued).await);
+        site.ca.state().forbids = vec![("order", imap)];
+        site.elapse(LIFETIME * 5 / 6);
+        server.once(domain, |group| expiry(group) > first).await;
+        server.issued().await;
+        let in_use = site.served(&server, mta_sts).await.expect("served");
+        site.settled().await;
+        server.stop().await;
+        let store = site.store().await;
+        tamper(&store, &damage).await;
+        let server = site.start_on(store, BOTH).await;
+        site.settled().await;
+        assert_eq!(site.served(&server, imap).await, None, "{damage}");
+        server.stop().await;
+        let store = site.store().await;
+        let stored = stored::certificates(&store).await.expect("read");
+        let left = (stored.held.len(), stored.kept.len(), stored.unusable.len());
+        assert_eq!(left, (2, 0, 0), "{damage}");
+        let server = site.start_on(store, &[]).await;
+        assert_eq!(site.served(&server, mta_sts).await, Some(in_use));
+        server.stop().await;
+    }
+    for damage in damages("acme_orders", &["records = ''"]) {
+        let site = Site::with_a_record().await;
+        let server = site.start(BOTH).await;
+        server.issued().await;
+        let group = server
+            .once(domain, |group| awaits(group) && group.certificate.is_some())
+            .await;
+        let value = value_of(&group);
+        let in_use = site.served(&server, mta_sts).await.expect("served");
+        site.settled().await;
+        server.stop().await;
+        let store = site.store().await;
+        tamper(&store, &damage).await;
+        let server = site.start_on(store, BOTH).await;
+        assert_eq!(server.group(domain).expect("it").records, [], "{damage}");
+        site.elapse(ACME_RETRY_MIN);
+        assert_ne!(value_of(&server.once(domain, awaits).await), value);
+        assert_eq!(
+            site.served(&server, mta_sts).await,
+            Some(in_use),
+            "{damage}"
+        );
+        site.settled().await;
+        let stored = stored::certificates(&server.store).await.expect("read");
+        let left = (
+            stored.held.len(),
+            stored.orders.len(),
+            stored.unusable.len(),
+        );
+        assert_eq!(left, (2, 1, 0), "{damage}");
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_and_the_one_kept_beside_it_are_stored_together_or_not_at_all() {
+    let (domain, imap) = ("example.org", "imap.example.org");
+    let site = Site::new().await;
+    site.host(domain, &[imap]);
+    let server = site.start(BOTH).await;
+    server.issued().await;
+    let first = expiry(&server.once(domain, is_issued).await);
+    site.settled().await;
+    let refuse = "CREATE TRIGGER full BEFORE INSERT ON acme_kept_certificates
+                  BEGIN SELECT RAISE(ABORT, 'full'); END";
+    tamper(&server.store, refuse).await;
+    site.ca.state().forbids = vec![("order", imap)];
+    site.elapse(LIFETIME * 5 / 6);
+    server.once(domain, |group| expiry(group) > first).await;
+    site.settled().await;
+    let expiries = async || {
+        let stored = stored::certificates(&server.store).await.expect("read");
+        let of = |held: &stored::Held| held.certificate.validity().not_after_unix_ms;
+        let of_domain = stored.held.iter().filter(|(id, _)| id.domain.is_some());
+        let held: Vec<i64> = of_domain.map(|(_, held)| of(held)).collect();
+        (held, stored.kept.values().map(of).collect::<Vec<i64>>())
+    };
+    assert_eq!(expiries().await, (vec![first], vec![]), "the one before");
+    tamper(&server.store, "DROP TRIGGER full").await;
+    site.elapse(ACME_NAME_RETRY_MAX);
+    site.settled().await;
+    let (held, kept) = expiries().await;
+    assert!(held[0] > first, "{held:?}");
+    assert_eq!(kept, [first]);
     server.stop().await;
 }

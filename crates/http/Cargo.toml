@@ -15,6 +15,7 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util.workspace = true
 serde_json.workspace = true
 tabellarius-acme.workspace = true
+tabellarius-directory.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }

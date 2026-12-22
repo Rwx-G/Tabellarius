@@ -44,6 +44,12 @@
 //! domain gives the binary a [`UsageHook`] reading them, so this crate
 //! depends on none of its users.
 //!
+//! # MTA-STS
+//!
+//! A Hosted domain has the mode of the policy it is served with (RFC 8461),
+//! [`MtaStsMode::Testing`] until somebody chooses another, and loses it with
+//! the domain.
+//!
 //! # Names of the server itself
 //!
 //! A name serves one thing. A domain is refused when a name derived from it
@@ -57,6 +63,7 @@
 mod account_store;
 mod accounts;
 mod load;
+mod mta_sts;
 mod ops;
 mod service;
 mod snapshot;
@@ -67,6 +74,7 @@ mod tests;
 pub use account_store::{CreateAccountStore, NewAccountStore};
 pub use accounts::{AccountChange, AccountState};
 pub use load::{LoadError, RowProblem};
+pub use mta_sts::MtaStsMode;
 pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses};
 pub use service::{ChangeError, Changed, Directory, NewAccount};
 pub use snapshot::{Account, RESERVED_LOCAL_PARTS, Resolution, Snapshot};

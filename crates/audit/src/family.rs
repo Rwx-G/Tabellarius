@@ -213,6 +213,11 @@ impl RecordEntry {
             Action::AccountSendAsRevoke { send_as } => {
                 (Some(names.of_address(send_as)?), None, false)
             }
+            Action::DomainMtaStsMode {
+                old,
+                new,
+                weakens_security,
+            } => (Some(old), Some(new), weakens_security),
         };
 
         let mut entry = PreparedEntry {

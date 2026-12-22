@@ -1,18 +1,25 @@
 //! The job over a real store and a certification authority of its own.
 
+mod alerts;
+mod blame;
 mod ca;
+mod clocks;
+mod dates;
 mod in_use;
+mod published;
 mod replies;
 mod restarts;
+mod waits;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tabellarius_crypto::SigningKeyType;
+use tabellarius_dns::{PublishedText, ServerSays, ServerText};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
     Batch, DatabaseName, KeyringFamily, OpFamily, Registry, SequenceFamily, Store, StoreError,
@@ -21,6 +28,7 @@ use tabellarius_tls::{
     Certificates, ClientTls, PolicySource, PolicyText, ServerTls, Serves, TrustAnchors,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink};
 use tabellarius_types::host::HostSet;
 use tabellarius_types::limits::{
     ACME_NAME_LOSS_INTERVAL, ACME_NAME_RETRY_MAX, ACME_RETRY_MAX, ACME_RETRY_MIN,
@@ -55,6 +63,55 @@ enum Dns {
     Panics,
 }
 
+/// The alerts of a host, which outlive its server as in the store.
+#[derive(Default)]
+struct Alerts(Mutex<AlertsOfHost>);
+
+#[derive(Default)]
+struct AlertsOfHost {
+    open: Vec<Alert>,
+    /// How many were raised, but for those that were open.
+    raised: usize,
+}
+
+impl Alerts {
+    fn open(&self, kind: AlertKind) -> Vec<Alert> {
+        let alerts = self.0.lock().expect("sound");
+        let open = alerts
+            .open
+            .iter()
+            .filter(|alert| alert.key().kind() == kind);
+        open.cloned().collect()
+    }
+
+    fn raised(&self) -> usize {
+        self.0.lock().expect("sound").raised
+    }
+}
+
+impl AlertSink for Alerts {
+    fn raise(&self, alert: Alert) {
+        let mut alerts = self.0.lock().expect("sound");
+        match alerts
+            .open
+            .iter_mut()
+            .find(|open| open.key() == alert.key())
+        {
+            Some(open) if alert.text_follows() => *open = alert,
+            Some(_) => {}
+            None => {
+                alerts.open.push(alert);
+                alerts.raised += 1;
+            }
+        }
+    }
+
+    fn clear(&self, key: &AlertKey) {
+        let mut alerts = self.0.lock().expect("sound");
+        alerts.open.retain(|open| open.key() != *key);
+    }
+}
+
 /// A host with its data directory, its DNS and its certification authority.
 struct Site {
     root: PathBuf,
@@ -68,6 +125,16 @@ struct Site {
     /// The addresses of the certification authority.
     ca_addresses: Arc<Mutex<Vec<IpAddr>>>,
     lookups: Arc<AtomicUsize>,
+    /// The looks at the nameservers of a DNS record.
+    looks: Arc<AtomicUsize>,
+    alerts: Arc<Alerts>,
+    /// The nameservers of these names do not answer for now.
+    silent: Arc<Mutex<BTreeSet<String>>>,
+    /// The last of `changes` before the job last read the settings, and
+    /// before it last looked at the alerts, which each pass does once or
+    /// twice.
+    read: Arc<AtomicU64>,
+    told: Arc<AtomicU64>,
     /// The attempts that gave a certificate, and the others.
     issued: Arc<AtomicUsize>,
     failed: Arc<AtomicUsize>,
@@ -100,7 +167,8 @@ impl Site {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("data")).expect("created");
-        let ca = Ca::start(&root.join("anchors.pem")).await;
+        let clock = Arc::new(ManualClock::new(AT));
+        let ca = Ca::start(&root.join("anchors.pem"), &clock).await;
         let hosts = Arc::new(HostSet::new(name(MAIL)).expect("short enough"));
         Self {
             ca_addresses: Arc::new(Mutex::new(vec![ca.address.ip()])),
@@ -108,10 +176,11 @@ impl Site {
                 contact: CONTACT.to_owned(),
                 directory: ca.directory(),
                 key_type: DEFAULT_KEY_TYPE.name().to_owned(),
+                dns_names: String::new(),
             })),
             root,
             ca,
-            clock: Arc::new(ManualClock::new(AT)),
+            clock,
             changes: watch::Sender::default(),
             hosts: watch::Sender::new(hosts),
             dns: Arc::new(Mutex::new(
@@ -120,6 +189,11 @@ impl Site {
                     .into(),
             )),
             lookups: Arc::default(),
+            looks: Arc::default(),
+            silent: Arc::default(),
+            read: Arc::default(),
+            told: Arc::default(),
+            alerts: Arc::default(),
             issued: Arc::default(),
             failed: Arc::default(),
         }
@@ -144,6 +218,21 @@ impl Site {
     }
 
     async fn start_on(&self, store: Arc<Store>, challenges: &[Challenge]) -> Server {
+        let (issuance, tls) = self.issuance(&store, challenges).await;
+        Server {
+            store,
+            tls,
+            status: issuance.status(),
+            job: tokio::spawn(issuance.run()),
+        }
+    }
+
+    /// The job of a server on `store`, before it begins.
+    async fn issuance(
+        &self,
+        store: &Arc<Store>,
+        challenges: &[Challenge],
+    ) -> (Issuance, Arc<ServerTls>) {
         let clock = Arc::clone(&self.clock) as Arc<dyn Clock>;
         let certificates = Arc::new(Certificates::default());
         let tls = Arc::new(ServerTls::new(
@@ -155,8 +244,12 @@ impl Site {
         let ca_addresses = Arc::clone(&self.ca_addresses);
         let settings = Arc::clone(&self.settings);
         let (issued, failed) = (Arc::clone(&self.issued), Arc::clone(&self.failed));
+        let (ca, open) = (Arc::clone(&self.ca), Arc::clone(&self.alerts));
+        let (looks, silent) = (Arc::clone(&self.looks), Arc::clone(&self.silent));
+        let (read, told) = (Arc::clone(&self.read), Arc::clone(&self.told));
+        let (at_read, at_told) = (self.changes.subscribe(), self.changes.subscribe());
         let environment = Environment {
-            store: Arc::clone(&store),
+            store: Arc::clone(store),
             lookup: Arc::new(move |name| {
                 let known = dns.lock().expect("sound").get(name.as_str()).copied();
                 let mut addresses = vec![IpAddr::from([192, 0, 2, 1])];
@@ -178,12 +271,43 @@ impl Site {
             client: ClientTls::new(policy(), Arc::clone(&clock)),
             certificates,
             clock,
-            settings: Arc::new(move || settings.lock().expect("sound").clone()),
+            settings: Arc::new(move || {
+                read.store(*at_read.borrow(), Ordering::Relaxed);
+                settings.lock().expect("sound").clone()
+            }),
             challenges: challenges.to_vec(),
             trust_anchors: Some(self.root.join("anchors.pem")),
             attempted: Box::new(move |gave| {
                 let counted = if gave { &issued } else { &failed };
                 counted.fetch_add(1, Ordering::Relaxed);
+            }),
+            published: Arc::new(move |name, _| {
+                looks.fetch_add(1, Ordering::Relaxed);
+                let (ca, silent) = (Arc::clone(&ca), Arc::clone(&silent));
+                Box::pin(async move {
+                    while silent.lock().expect("sound").contains(&name) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    let known = ca.state().records.get(&name).cloned();
+                    let known = known.unwrap_or_else(|| {
+                        let nothing = ServerSays::Values(Vec::new());
+                        vec![
+                            ("ns1.example.net", nothing.clone()),
+                            ("ns2.example.net", nothing),
+                        ]
+                    });
+                    let servers = known.into_iter().map(|(server, says)| ServerText {
+                        server: server.to_owned(),
+                        says,
+                    });
+                    let servers = servers.collect();
+                    Ok(PublishedText { name, servers })
+                })
+            }),
+            alerts: Arc::clone(&self.alerts) as Arc<dyn AlertSink>,
+            open_alerts: Box::new(move |kind| {
+                told.store(*at_told.borrow(), Ordering::Relaxed);
+                open.open(kind).iter().map(Alert::key).collect()
             }),
         };
         let issuance = Issuance::load(
@@ -195,12 +319,29 @@ impl Site {
         .expect("loaded");
         self.ca
             .verify_on(issuance.http_challenges(), Arc::clone(&tls));
-        Server {
-            store,
-            tls,
-            status: issuance.status(),
-            job: tokio::spawn(issuance.run()),
+        (issuance, tls)
+    }
+
+    /// Wakes the job, and waits until it has done all there is to do now.
+    async fn settled(&self) {
+        // A pass looks at the alerts once or twice: of five times in a row, a
+        // whole pass is between the first and the last.
+        for _ in 0..5 {
+            self.seen_by(&self.told).await;
         }
+    }
+
+    /// The same in the middle of an attempt, which looks at the settings.
+    async fn settings_seen(&self) {
+        for _ in 0..2 {
+            self.seen_by(&self.read).await;
+        }
+    }
+
+    async fn seen_by(&self, last: &AtomicU64) {
+        self.changes.send_modify(|count| *count += 1);
+        let change = *self.changes.borrow();
+        until(|| (last.load(Ordering::Relaxed) >= change).then_some(())).await;
     }
 
     fn set(&self, change: impl FnOnce(&mut Settings)) {
@@ -231,20 +372,27 @@ impl Site {
 
     /// The same, but for what the DNS has of `others`.
     fn host_but(&self, domain: &str, clients: &[&str], others: &[(&str, Dns)]) {
+        self.host_all(&[(domain, clients)], others);
+    }
+
+    /// The same with several domains.
+    fn host_all(&self, domains: &[(&str, &[&str])], others: &[(&str, Dns)]) {
         let mut hosts = HostSet::new(name(MAIL)).expect("short enough");
-        for name in ["mta-sts", "autoconfig"] {
-            self.has_address(&format!("{name}.{domain}"), true);
-        }
-        for client in clients {
-            self.has_address(client, true);
+        for (domain, clients) in domains {
+            for name in ["mta-sts", "autoconfig"] {
+                self.has_address(&format!("{name}.{domain}"), true);
+            }
+            for client in *clients {
+                self.has_address(client, true);
+            }
+            let clients = clients.iter().map(|client| name(client)).collect();
+            hosts
+                .add_domain(&name(domain), &clients)
+                .expect("short enough");
         }
         for (name, has) in others {
             self.dns(name, *has);
         }
-        let clients = clients.iter().map(|client| name(client)).collect();
-        hosts
-            .add_domain(&name(domain), &clients)
-            .expect("short enough");
         self.hosts.send_replace(Arc::new(hosts));
     }
 
@@ -275,7 +423,7 @@ impl Site {
         };
         let before = ended();
         self.elapse(wait - Duration::from_secs(1));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.settled().await;
         assert_eq!(ended(), before, "too early");
         self.elapse(Duration::from_secs(1));
     }
@@ -283,10 +431,15 @@ impl Site {
     /// Whether a client that trusts the certification authority gets a
     /// certificate for `host`, and which.
     async fn served(&self, server: &Server, host: &str) -> Option<Vec<u8>> {
+        self.served_at(server, host, self.clock.now_unix_ms()).await
+    }
+
+    /// The same for a client whose clock says `now_unix_ms`.
+    async fn served_at(&self, server: &Server, host: &str, now_unix_ms: i64) -> Option<Vec<u8>> {
         let anchors = TrustAnchors::read(&self.root.join("anchors.pem"))
             .await
             .expect("anchors");
-        let client = ClientTls::new(policy(), Arc::clone(&self.clock) as Arc<dyn Clock>);
+        let client = ClientTls::new(policy(), Arc::new(ManualClock::new(now_unix_ms)));
         let (near, far) = duplex(64 * 1024);
         let (_, connected) = tokio::join!(
             server.tls.accept(far, Serves::Https),
@@ -316,7 +469,14 @@ async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
 impl Server {
     /// The group `group` once `condition` holds for it.
     async fn once(&self, group: &str, condition: impl Fn(&GroupStatus) -> bool) -> GroupStatus {
-        until(|| self.group(group).filter(&condition)).await
+        let waiting = until(|| self.group(group).filter(&condition));
+        tokio::select! {
+            biased;
+            found = waiting => found,
+            () = tokio::time::sleep(Duration::from_secs(20)) => {
+                panic!("it does not come to hold: {:#?}", self.status.groups())
+            }
+        }
     }
 
     fn group(&self, group: &str) -> Option<GroupStatus> {
@@ -359,6 +519,16 @@ fn error_of(group: &GroupStatus) -> &str {
 fn has_failed(group: &GroupStatus) -> bool {
     let attempt = group.last_attempt.as_ref();
     attempt.is_some_and(|attempt| attempt.error.is_some())
+}
+
+/// Until when the certificate of `group` is valid.
+fn expiry(group: &GroupStatus) -> i64 {
+    let certificate = group.certificate.as_ref().expect("a certificate");
+    certificate.expires_at_unix_ms
+}
+
+fn is_issued(group: &GroupStatus) -> bool {
+    group.state == State::Issued
 }
 
 fn waits_for(group: &GroupStatus) -> &str {
@@ -425,7 +595,7 @@ async fn nobody_is_contacted_before_a_contact_is_set() {
     };
     assert!(reason.contains("acme.contact"), "{reason}");
     site.elapse(ACME_RETRY_MAX);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    site.settled().await;
     assert_eq!(site.ca.state().requests, [""; 0]);
     assert_eq!(site.lookups.load(Ordering::Relaxed), 0);
 
@@ -540,7 +710,7 @@ async fn a_name_the_authority_refuses_does_not_hold_the_mail_host_back() {
     assert_eq!(chains(&site), 1);
     let before = site.orders();
     site.elapse(ACME_RETRY_MIN);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    site.settled().await;
     assert_eq!(site.orders(), before, "the wait doubled");
 
     site.ca.state().unreachable.clear();
@@ -646,7 +816,6 @@ async fn a_refusal_keeps_the_certificate_in_use_and_is_tried_again_later() {
         (html(503, Some("7200")), "503", Duration::from_secs(7200)),
         (html(302, None), "redirection", ACME_RETRY_MIN),
         (limited, "too many", Duration::from_secs(7200)),
-        (problem("not this name"), "not this name", ACME_RETRY_MIN),
     ] {
         let site = Site::new().await;
         site.has_address(CONTENT, false);
@@ -674,7 +843,7 @@ async fn a_refusal_keeps_the_certificate_in_use_and_is_tried_again_later() {
         };
         let orders = asked(&site);
         site.elapse(wait - Duration::from_secs(1));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        site.settled().await;
         assert_eq!(asked(&site), orders, "{told}: too early");
         site.elapse(Duration::from_secs(1));
         failed(2).await;
@@ -710,7 +879,7 @@ async fn an_authority_that_is_down_is_one_failure_of_every_group() {
             .filter(|group| group.last_attempt.is_some())
     });
     assert_eq!(error_of(&other.await), error_of(&group));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    site.settled().await;
     assert_eq!(site.failed.load(Ordering::Relaxed), 1);
 
     // Another directory is tried at once, with an account of its own.
@@ -756,7 +925,7 @@ async fn another_type_of_key_is_for_the_next_certificate() {
     server.own(|group| group.certificate.is_some()).await;
     let other = SigningKeyType::EcdsaP384.name();
     site.set(|settings| settings.key_type = other.to_owned());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    site.settled().await;
     let key_type = |group: &GroupStatus| group.certificate.as_ref().expect("one").key_type;
     assert_eq!(
         key_type(&server.group("server").expect("it")),
@@ -919,6 +1088,20 @@ async fn nothing_stored_nor_logged_holds_a_key() {
     site.ca.state().refuses.clear();
     site.elapse(ACME_RETRY_MIN);
     server.issued().await;
+    // One that waits for a DNS record, beside a certificate kept for it.
+    let (domain, imap) = ("example.org", "imap.example.org");
+    site.host(domain, &[imap]);
+    server
+        .once(domain, |group| group.state == State::Issued)
+        .await;
+    site.ca.state().forgets_names = true;
+    site.set(|settings| settings.dns_names = imap.to_owned());
+    site.host(domain, &[imap, "smtp.example.org"]);
+    server
+        .once(domain, |group| {
+            !group.records.is_empty() && !names_of(group).contains(&imap)
+        })
+        .await;
     server.stop().await;
     let log = log.bytes();
     for told in [refusal, "a certificate was issued"] {
@@ -932,7 +1115,8 @@ async fn nothing_stored_nor_logged_holds_a_key() {
     let account = stored::account_key(&store, &directory, AT).await;
     let account = account.expect("stored");
     let certificates = stored::certificates(&store).await.expect("read");
-    let held = certificates.held.values().map(|held| &*held.key);
+    let held = certificates.held.values().chain(certificates.kept.values());
+    let held = held.map(|held| &*held.key);
     let keys: Vec<Vec<u8>> = held
         .chain([&account])
         .map(|key| {
@@ -945,8 +1129,10 @@ async fn nothing_stored_nor_logged_holds_a_key() {
             key.lend_pkcs8(scalar).expect("lent")
         })
         .collect();
-    assert_eq!(keys.len(), 2);
+    assert_eq!(keys.len(), 4);
     let stored = above_the_page_encryption(&store).await;
+    // The value of the record is public, what it is made from is not.
+    assert!(!contains(&stored, b"token-"), "the store holds an answer");
     assert!(
         contains(&stored, MAIL.as_bytes()),
         "the certificate is read"

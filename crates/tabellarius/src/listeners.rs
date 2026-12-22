@@ -18,7 +18,7 @@ use std::time::Duration;
 use axum::Router;
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
-use tabellarius_http::{ConnectionLimits, serve_connection};
+use tabellarius_http::{ConnectionLimits, SecureWeb, serve_connection};
 use tabellarius_tls::{Accepted, HandshakeError, ServerTls, Serves};
 use tabellarius_types::limits::{
     WEB_BODY_MAX_BYTES, WEB_CONNECTION_LIFE, WEB_CONNECTIONS_MAX, WEB_CONNECTIONS_PER_ADDRESS_MAX,
@@ -168,7 +168,7 @@ impl Listeners {
 /// What serving the web listeners needs.
 pub(crate) struct Web {
     /// What `https` serves.
-    pub(crate) secure: Router,
+    pub(crate) secure: SecureWeb,
     /// What `http` serves.
     pub(crate) plain: Router,
     pub(crate) tls: Arc<ServerTls>,
@@ -274,7 +274,10 @@ impl Web {
                 };
                 match accepted {
                     Ok(Accepted::Stream(stream)) => {
-                        converse(stream, self.secure.clone(), goodbye).await;
+                        let secure = self
+                            .secure
+                            .after_handshake(stream.get_ref().1.server_name());
+                        converse(stream, secure, goodbye).await;
                     }
                     Ok(Accepted::Challenge) => {
                         tracing::info!("a TLS-ALPN-01 challenge was answered")
@@ -418,8 +421,10 @@ fn network(address: IpAddr, prefix: u32) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use tabellarius_tls::PolicyText;
+    use tabellarius_types::host::{DomainName, HostSet};
     use tabellarius_types::{Clock, SystemClock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::watch;
 
     use super::*;
 
@@ -435,8 +440,10 @@ mod tests {
     async fn a_failed_handshake_and_a_refused_connection_are_counted() {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let metrics = Arc::new(Metrics::new());
+        let mail_host = DomainName::parse("mail.example.com").expect("a name");
+        let hosts = Arc::new(HostSet::new(mail_host).expect("short"));
         let web = Web {
-            secure: Router::new(),
+            secure: SecureWeb::new(watch::Sender::new(hosts).subscribe(), Arc::new(|_| None)),
             plain: Router::new(),
             tls: Arc::new(ServerTls::new(
                 Arc::new(PolicyText::default),

@@ -8,6 +8,7 @@ use tabellarius_types::host::{DomainName, HostSet, InvalidDomainName};
 use tabellarius_types::id::AccountId;
 
 use crate::accounts::AccountState;
+use crate::mta_sts::MtaStsMode;
 
 /// The local parts every Hosted domain has, which nobody can take away
 /// (RFC 5321, section 4.5.1; RFC 2142).
@@ -22,6 +23,9 @@ pub(crate) fn is_reserved(local_part: &str) -> bool {
 
 /// Each Hosted domain with its client host names.
 pub(crate) type Domains = BTreeMap<DomainName, BTreeSet<DomainName>>;
+
+/// The modes of the MTA-STS policies somebody chose, by Hosted domain.
+pub(crate) type MtaStsModes = BTreeMap<DomainName, MtaStsMode>;
 
 /// An account.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +68,7 @@ pub(crate) struct Contents {
     /// not.
     pub(crate) postmasters: BTreeMap<DomainName, AccountId>,
     pub(crate) accounts: BTreeMap<AccountId, Account>,
+    pub(crate) mta_sts: MtaStsModes,
 }
 
 /// The Hosted domains, the accounts and the host set derived from the
@@ -133,6 +138,15 @@ impl Snapshot {
 
     pub(crate) const fn contents(&self) -> &Contents {
         &self.contents
+    }
+
+    /// The mode of the MTA-STS policy of `domain`; nothing when it is not a
+    /// Hosted domain.
+    pub fn mta_sts_mode(&self, domain: &DomainName) -> Option<MtaStsMode> {
+        self.contents.domains.contains_key(domain).then(|| {
+            let chosen = self.contents.mta_sts.get(domain);
+            chosen.copied().unwrap_or_default()
+        })
     }
 
     /// Each Hosted domain with its client host names, in order.
