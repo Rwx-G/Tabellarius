@@ -535,6 +535,303 @@ pub mod vfs {
     }
 }
 
+/// The small directory of the `recipient` target, and what each address
+/// leads to there by a second implementation.
+pub mod recipients {
+    use std::sync::{Arc, OnceLock};
+
+    use tabellarius_audit::AuditFamily;
+    use tabellarius_directory::{
+        AccountChange, AccountState, CreateAccountStore, Directory, DirectoryFamily,
+        RESERVED_LOCAL_PARTS, Resolution, Snapshot, Step,
+    };
+    use tabellarius_store::{
+        IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily, Store,
+    };
+    use tabellarius_types::SystemClock;
+    use tabellarius_types::actor::{Actor, Principal};
+    use tabellarius_types::address::Address;
+    use tabellarius_types::host::{DomainName, HostSet};
+
+    use crate::{RECEIVED_AT_UNIX_MS, master_keys, runtime, scratch_dir};
+
+    /// A Hosted domain.
+    struct Domain {
+        name: &'static str,
+        /// Its accounts.
+        accounts: &'static [(&'static str, AccountState)],
+        /// The postmaster account chosen for it, which is its first account
+        /// otherwise.
+        postmaster: Option<&'static str>,
+        /// Its Aliases, with the addresses of the accounts they lead to.
+        aliases: &'static [(&'static str, &'static [&'static str])],
+        catch_all: Option<&'static str>,
+    }
+
+    const DOMAINS: &[Domain] = &[
+        Domain {
+            name: "example.org",
+            accounts: &[
+                ("alice", AccountState::Active),
+                ("bob", AccountState::Suspended),
+                ("carol", AccountState::Closed),
+            ],
+            postmaster: None,
+            aliases: &[
+                ("team", &["alice@example.org", "carol@example.org"]),
+                ("old", &["carol@example.org", "dave@example.net"]),
+            ],
+            catch_all: Some("bob@example.org"),
+        },
+        // Its postmaster account and its Catch-all are closed.
+        Domain {
+            name: "example.net",
+            accounts: &[("dave", AccountState::Closed)],
+            postmaster: None,
+            // Neither their order here nor that of their addresses is the
+            // one they were created in.
+            aliases: &[("all", &["alice@xn--bcher-kva.example", "bob@example.org"])],
+            catch_all: Some("dave@example.net"),
+        },
+        Domain {
+            name: "xn--bcher-kva.example",
+            accounts: &[("alice", AccountState::Active)],
+            postmaster: Some("bob@example.org"),
+            aliases: &[],
+            catch_all: None,
+        },
+    ];
+
+    /// What an address leads to.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Answer {
+        NotLocal,
+        Unknown,
+        NoPostmaster,
+        Found {
+            step: Step,
+            tag: Option<String>,
+            /// By their addresses, in the order they were created in.
+            accounts: Vec<(String, AccountState)>,
+        },
+    }
+
+    /// The directory of [`DOMAINS`], made by the changes an Administrator
+    /// asks for.
+    async fn directory() -> Arc<Snapshot> {
+        let registry = Registry::builder()
+            .family::<KeyringFamily>()
+            .family::<SequenceFamily>()
+            .family::<AuditFamily>()
+            .family::<DirectoryFamily>()
+            .family::<MailboxFamily>()
+            .build()
+            .expect("the families register");
+        let intents = IntentRegistry::builder()
+            .handler(CreateAccountStore)
+            .build()
+            .expect("the handler registers");
+        let store = Store::open_with_intents(
+            scratch_dir("recipient"),
+            Arc::new(master_keys()),
+            Arc::new(registry),
+            Arc::new(intents),
+            Arc::new(SystemClock),
+        )
+        .await
+        .expect("a fresh data directory is set up");
+        let store = Arc::new(store);
+        let mail_host = DomainName::parse("mail.example.com").expect("a name");
+        let server = HostSet::new(mail_host).expect("short enough");
+        let directory = Directory::load(server, Vec::new(), &store)
+            .await
+            .expect("an empty directory loads");
+        let at = RECEIVED_AT_UNIX_MS;
+        let actor = || Actor::new(Principal::System);
+        let address = |text: &str| Address::parse_typed(text).expect("an address");
+        let name = |domain: &Domain| DomainName::parse(domain.name).expect("a name");
+        for domain in DOMAINS {
+            directory
+                .create_domain(&store, actor(), at, name(domain), None)
+                .await
+                .expect("a domain is added");
+            for (local_part, _) in domain.accounts {
+                let address = address(&format!("{local_part}@{}", domain.name));
+                directory
+                    .create_account(&store, actor(), at, address)
+                    .await
+                    .expect("an account is created");
+            }
+        }
+        for domain in DOMAINS {
+            if let Some(account) = domain.postmaster {
+                directory
+                    .set_postmaster(&store, actor(), at, name(domain), address(account))
+                    .await
+                    .expect("a postmaster account is chosen");
+            }
+            for (local_part, targets) in domain.aliases {
+                let alias = address(&format!("{local_part}@{}", domain.name));
+                let targets = targets.iter().map(|target| address(target)).collect();
+                directory
+                    .create_alias(&store, actor(), at, alias, targets)
+                    .await
+                    .expect("an Alias is created");
+            }
+            if let Some(account) = domain.catch_all {
+                directory
+                    .set_catch_all(&store, actor(), at, name(domain), address(account))
+                    .await
+                    .expect("a Catch-all is chosen");
+            }
+        }
+        for domain in DOMAINS {
+            for (local_part, state) in domain.accounts {
+                let change = match state {
+                    AccountState::Active => continue,
+                    AccountState::Suspended => AccountChange::Suspend,
+                    AccountState::Closed => AccountChange::Delete,
+                };
+                let address = address(&format!("{local_part}@{}", domain.name));
+                directory
+                    .change_account(&store, actor(), at, address, change)
+                    .await
+                    .expect("an account changes its state");
+            }
+        }
+        directory.finish().await;
+        let snapshot = directory.snapshot();
+        drop(directory);
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("the store closes");
+        snapshot
+    }
+
+    fn split(recipient: &str) -> (&str, &str) {
+        recipient.rsplit_once('@').unwrap_or((recipient, ""))
+    }
+
+    /// What the directory says `recipient` leads to.
+    pub fn resolved(recipient: &str) -> Answer {
+        static DIRECTORY: OnceLock<Arc<Snapshot>> = OnceLock::new();
+        let directory = DIRECTORY.get_or_init(|| runtime().block_on(directory()));
+        let (local_part, domain) = split(recipient);
+        match directory.resolve(local_part, domain) {
+            Resolution::NotLocal => Answer::NotLocal,
+            Resolution::Unknown => Answer::Unknown,
+            Resolution::NoPostmaster => Answer::NoPostmaster,
+            Resolution::Found(found) => {
+                let accounts = found.accounts.iter().map(|recipient| {
+                    let account = directory.account(recipient.id).expect("an account");
+                    assert_eq!(account.state(), recipient.state);
+                    (account.address.to_string(), recipient.state)
+                });
+                Answer::Found {
+                    step: found.step,
+                    tag: found.tag,
+                    accounts: accounts.collect(),
+                }
+            }
+        }
+    }
+
+    /// The accounts at `addresses`, without the closed ones unless all are.
+    fn accounts_at(addresses: &[&str]) -> Vec<(String, AccountState)> {
+        let mut found = Vec::new();
+        for domain in DOMAINS {
+            for (local_part, state) in domain.accounts {
+                let address = format!("{local_part}@{}", domain.name);
+                if addresses.contains(&address.as_str()) {
+                    found.push((address, *state));
+                }
+            }
+        }
+        if found
+            .iter()
+            .any(|account| account.1 != AccountState::Closed)
+        {
+            found.retain(|account| account.1 != AccountState::Closed);
+        }
+        found
+    }
+
+    /// What `recipient` leads to, read from [`DOMAINS`]. No address there has
+    /// a `+`, so what is before the first one is looked up once, and the
+    /// Catch-all takes what is left. The forms of a domain are read by the
+    /// parser that the target `domain_name` runs, which takes the final dot
+    /// an envelope has not: a domain that ends with none takes one more.
+    pub fn expected(recipient: &str) -> Answer {
+        let (local_part, domain) = split(recipient);
+        let parsed = DomainName::parse_typed(domain)
+            .and_then(|_| DomainName::parse_typed(&format!("{domain}.")))
+            .map(|name| name.to_string());
+        let hosted = DOMAINS
+            .iter()
+            .find(|domain| parsed.as_ref().is_ok_and(|parsed| parsed == domain.name));
+        let Some(domain) = hosted else {
+            return Answer::NotLocal;
+        };
+
+        let mut local_part: Vec<char> = local_part.chars().collect();
+        if local_part.len() >= 2 && local_part[0] == '"' && local_part.last() == Some(&'"') {
+            let quoted: Vec<char> = local_part[1..local_part.len() - 1].to_vec();
+            local_part.clear();
+            let mut index = 0;
+            while index < quoted.len() {
+                if quoted[index] == '\\' && index + 1 < quoted.len() {
+                    index += 1;
+                }
+                local_part.push(quoted[index]);
+                index += 1;
+            }
+        }
+        let plus = local_part.iter().position(|character| *character == '+');
+        let (base, tag) = match plus {
+            Some(at) if at > 0 => (&local_part[..at], Some(local_part[at + 1..].iter())),
+            _ => (&local_part[..], None),
+        };
+        let base: String = base.iter().map(char::to_ascii_lowercase).collect();
+        let tag: Option<String> = tag.map(Iterator::collect);
+
+        if base.is_ascii() {
+            if RESERVED_LOCAL_PARTS.contains(&base.as_str()) {
+                let first = format!("{}@{}", domain.accounts[0].0, domain.name);
+                let accounts = accounts_at(&[domain.postmaster.unwrap_or(&first)]);
+                if accounts[0].1 == AccountState::Closed {
+                    return Answer::NoPostmaster;
+                }
+                return Answer::Found {
+                    step: Step::Reserved,
+                    tag,
+                    accounts,
+                };
+            }
+            if domain.accounts.iter().any(|account| account.0 == base) {
+                return Answer::Found {
+                    step: Step::Account,
+                    tag,
+                    accounts: accounts_at(&[&format!("{base}@{}", domain.name)]),
+                };
+            }
+            if let Some((_, targets)) = domain.aliases.iter().find(|alias| alias.0 == base) {
+                return Answer::Found {
+                    step: Step::Alias,
+                    tag,
+                    accounts: accounts_at(targets),
+                };
+            }
+        }
+        match domain.catch_all.map(|account| accounts_at(&[account])) {
+            Some(accounts) if accounts[0].1 != AccountState::Closed => Answer::Found {
+                step: Step::CatchAll,
+                tag: None,
+                accounts,
+            },
+            _ => Answer::Unknown,
+        }
+    }
+}
+
 /// A current-thread runtime for the store's async API.
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()

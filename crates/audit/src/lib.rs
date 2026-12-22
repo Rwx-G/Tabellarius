@@ -67,8 +67,19 @@
 //! account: the entry of the destruction, in the same batch or before it,
 //! is what tells that it happened.
 //!
+//! An Alias goes by a pseudonym made the same way, whose row, in a third
+//! table, holds the id of the Alias, never its address. It belongs to no
+//! account, so the row goes with the Alias itself: [`delete_alias_pseudonym`]
+//! stands after the entry of the deletion, in its batch. From then on the
+//! entries about it do not tell which address it had, and an Alias created
+//! again at that address has another pseudonym. An entry about a grant or a
+//! rename that names the same address keeps it, in the table of the
+//! addresses. The operation log keeps the id and the address until it is
+//! truncated, and nothing truncates it yet.
+//!
 //! No MAC covers those tables: whoever can write `global.db` can have an
-//! entry point to another account or address, and [`verify`] does not see it.
+//! entry point to another account, address or Alias, and [`verify`] does not
+//! see it.
 
 #![forbid(unsafe_code)]
 
@@ -83,9 +94,11 @@ mod tests;
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address::Address;
-use tabellarius_types::id::AccountId;
+use tabellarius_types::id::{AccountId, AliasId};
 
-pub use family::{AuditError, AuditFamily, AuditOp, DeletePseudonym, RecordEntry};
+pub use family::{
+    AuditError, AuditFamily, AuditOp, DeleteAliasPseudonym, DeletePseudonym, RecordEntry,
+};
 pub use verify::{Failure, Verification, end_verifies, verify};
 
 /// An address an entry names, by a pseudonym.
@@ -144,6 +157,18 @@ pub enum Action {
         /// The account that gets it.
         new: AccountId,
     },
+    /// The Catch-all of a Hosted domain was set. The entry holds pseudonyms.
+    DomainCatchAllSet {
+        /// The account that was the Catch-all before.
+        old: Option<AccountId>,
+        /// The account that is.
+        new: AccountId,
+    },
+    /// A Hosted domain has no Catch-all any more.
+    DomainCatchAllClear {
+        /// The account that was the Catch-all. The entry holds its pseudonym.
+        old: AccountId,
+    },
     /// An account was created.
     AccountCreate,
     /// An account was suspended.
@@ -187,6 +212,26 @@ pub enum Action {
         /// Whether mail to the domain is less protected with the new one.
         weakens_security: bool,
     },
+    /// An Alias was created. The entry holds the pseudonyms of the accounts.
+    AliasCreate {
+        /// The accounts it leads to.
+        accounts: Vec<AccountId>,
+    },
+    /// An Alias leads to one more account.
+    AliasTargetAdd {
+        /// That account. The entry holds its pseudonym.
+        account: AccountId,
+    },
+    /// An Alias no longer leads to an account.
+    AliasTargetRemove {
+        /// That account. The entry holds its pseudonym.
+        account: AccountId,
+    },
+    /// An Alias was deleted. The entry holds the pseudonyms of the accounts.
+    AliasDelete {
+        /// The accounts it led to.
+        accounts: Vec<AccountId>,
+    },
 }
 
 impl Action {
@@ -199,6 +244,8 @@ impl Action {
             Action::DomainHostNameAdd { .. } => "domain.host_name.add",
             Action::DomainHostNameRemove { .. } => "domain.host_name.remove",
             Action::DomainPostmasterSet { .. } => "domain.postmaster.set",
+            Action::DomainCatchAllSet { .. } => "domain.catch_all.set",
+            Action::DomainCatchAllClear { .. } => "domain.catch_all.clear",
             Action::AccountCreate => "account.create",
             Action::AccountSuspend => "account.suspend",
             Action::AccountResume => "account.resume",
@@ -209,6 +256,10 @@ impl Action {
             Action::AccountSendAsGrant { .. } => "account.send_as.grant",
             Action::AccountSendAsRevoke { .. } => "account.send_as.revoke",
             Action::DomainMtaStsMode { .. } => "domain.mta_sts_mode.set",
+            Action::AliasCreate { .. } => "alias.create",
+            Action::AliasTargetAdd { .. } => "alias.target.add",
+            Action::AliasTargetRemove { .. } => "alias.target.remove",
+            Action::AliasDelete { .. } => "alias.delete",
         }
     }
 }
@@ -222,6 +273,8 @@ pub enum Target {
     Account(AccountId),
     /// A Hosted domain, by its name in the form the DNS holds.
     Domain(String),
+    /// An Alias. The entry holds its pseudonym.
+    Alias(AliasId),
 }
 
 /// The op recording that `action` was done to `target`, for a batch of
@@ -236,6 +289,13 @@ pub fn entry(action: Action, target: Target) -> AuditOp {
 /// the op then changes nothing.
 pub fn delete_pseudonym(account: AccountId) -> AuditOp {
     AuditOp::DeletePseudonym(DeletePseudonym { account })
+}
+
+/// The op that forgets which Alias a pseudonym stands for, for the deletion
+/// of the Alias: it follows the entry of that deletion in its batch. An Alias
+/// no entry named has none, and the op then changes nothing.
+pub fn delete_alias_pseudonym(alias: AliasId) -> AuditOp {
+    AuditOp::DeleteAliasPseudonym(DeleteAliasPseudonym { alias })
 }
 
 /// An action was not recorded, so it must not run.

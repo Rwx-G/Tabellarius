@@ -22,7 +22,7 @@ use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAler
 use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
-use tabellarius_directory::{AccountChange, Directory, MtaStsMode};
+use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
     Batch, DatabaseKind, DatabaseName, KeyringFamily, KeyringOp, RetireAccountDek, SequenceFamily,
@@ -31,7 +31,7 @@ use tabellarius_store::{
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::id::{AccountId, AliasId, AllocatedId};
 use tabellarius_types::{Clock, ManualClock};
 
 use crate::registry::{assemble, intents, lifecycle};
@@ -133,6 +133,10 @@ async fn load_directory(store: &Store) -> Directory {
 
 fn account(number: u64) -> AccountId {
     AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
+}
+
+fn alias(number: u64) -> AliasId {
+    AliasId::from_allocated(NonZeroU64::new(number).expect("not zero"))
 }
 
 /// The account whose database is replayed too: the first one created.
@@ -435,6 +439,10 @@ impl Run<'_> {
                 }
                 changes
             }
+            name if name.contains("Alias") || name.contains("CatchAll") => {
+                self.submit_alias(name, &address).await;
+                vec![]
+            }
             "SetPostmaster" => {
                 let (domain, actor) = (self.new_domain().await, self.actor());
                 self.directory
@@ -447,6 +455,50 @@ impl Run<'_> {
         };
         for change in changes {
             self.change_account(&address, change).await;
+        }
+    }
+
+    /// Commits a random op of the variant `name` of `directory`, about an
+    /// Alias of the account at `address` or a domain it is the Catch-all of.
+    async fn submit_alias(&mut self, name: &str, address: &Address) {
+        let (domain, actor) = (self.new_domain().await, self.actor());
+        if name.contains("CatchAll") {
+            self.directory
+                .set_catch_all(&self.store, actor, AT, domain.clone(), address.clone())
+                .await
+                .expect("chosen");
+            if name == "ClearCatchAll" {
+                let actor = self.actor();
+                self.directory
+                    .clear_catch_all(&self.store, actor, AT, domain)
+                    .await
+                    .expect("cleared");
+            }
+            return;
+        }
+        let alias = Address::new("team", domain).expect("an address");
+        let targets = vec![address.clone()];
+        self.directory
+            .create_alias(&self.store, actor, AT, alias.clone(), targets)
+            .await
+            .expect("created");
+        let other = self.new_mailbox_account().await;
+        let changes = match name {
+            "CreateAlias" => vec![],
+            "AddAliasTarget" => vec![AliasChange::AddTarget(other)],
+            "RemoveAliasTarget" => vec![
+                AliasChange::AddTarget(other),
+                AliasChange::RemoveTarget(address.clone()),
+            ],
+            "DeleteAlias" => vec![AliasChange::Delete],
+            _ => panic!("no generator for {name} of directory: add one here with the variant"),
+        };
+        for change in changes {
+            let actor = self.actor();
+            self.directory
+                .change_alias(&self.store, actor, AT, alias.clone(), change)
+                .await
+                .expect("changed");
         }
     }
 
@@ -508,10 +560,10 @@ impl Run<'_> {
                         } else {
                             run.send_as_grant()
                         };
-                        let target = if run.generator.below(2) == 0 {
-                            Target::Account(run.any_account())
-                        } else {
-                            Target::Setting("a.setting".to_owned())
+                        let target = match run.generator.below(3) {
+                            0 => Target::Account(run.any_account()),
+                            1 => Target::Alias(alias(1 + run.generator.below(3))),
+                            _ => Target::Setting("a.setting".to_owned()),
                         };
                         batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
                     }
@@ -528,6 +580,17 @@ impl Run<'_> {
                     let target = Target::Account(account);
                     batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
                     batch.push::<AuditFamily>(tabellarius_audit::delete_pseudonym(account));
+                })
+                .await;
+            }
+            ("audit", "DeleteAliasPseudonym") => {
+                self.commit(GLOBAL, |run, batch| {
+                    let id = alias(1 + run.generator.below(3));
+                    let account = run.any_account();
+                    let action = Action::AliasTargetAdd { account };
+                    let target = Target::Alias(id);
+                    batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
+                    batch.push::<AuditFamily>(tabellarius_audit::delete_alias_pseudonym(id));
                 })
                 .await;
             }
@@ -628,6 +691,18 @@ async fn assert_replays(original: &Store, replayed: &Store, name: DatabaseName) 
     );
 }
 
+/// Whether two directories say the same.
+fn assert_same(one: &Snapshot, other: &Snapshot) {
+    assert_eq!(one.domains(), other.domains());
+    assert_eq!(one.accounts(), other.accounts());
+    assert_eq!(one.aliases(), other.aliases());
+    for domain in one.domains().keys() {
+        assert_eq!(one.postmaster(domain), other.postmaster(domain), "{domain}");
+        assert_eq!(one.catch_all(domain), other.catch_all(domain), "{domain}");
+        assert_eq!(one.mta_sts_mode(domain), other.mta_sts_mode(domain));
+    }
+}
+
 async fn run_case(generator: &mut Generator, scratch: &Path) {
     let variants = variants();
     let data = scratch.join("original");
@@ -675,6 +750,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     }
     run.settings.finish().await;
     run.directory.finish().await;
+    let snapshot = run.directory.snapshot();
     drop(run);
 
     let replayed = open(&scratch.join("replayed"), master_keys(scratch, 2)).await;
@@ -686,6 +762,9 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     ] {
         assert_replays(&store, &replayed, name).await;
     }
+    // A row an op leaves behind can be in both dumps and still stop a start.
+    let directory = load_directory(&replayed).await;
+    assert_same(&directory.snapshot(), &snapshot);
     let store = Arc::into_inner(store).expect("the last holder");
     store.close().await.expect("closed");
     replayed.close().await.expect("closed");

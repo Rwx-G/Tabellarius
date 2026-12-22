@@ -65,7 +65,7 @@ development_status:
   2-3-resolve-dns-through-one-dnssec-validating-resolver: review
   2-4-add-verify-and-remove-hosted-domains-from-the-cli: review
   2-5-manage-mailbox-accounts-from-the-cli: review
-  2-6-resolve-aliases-catch-all-and-plus-addresses: backlog
+  2-6-resolve-aliases-catch-all-and-plus-addresses: review
   2-7-obtain-certificates-for-the-host-set-with-acme: review
   2-8-renew-certificates-answer-dns-challenges-and-serve-the-mta-s: review
   2-9-deliver-a-message-durably-into-one-account: in-progress

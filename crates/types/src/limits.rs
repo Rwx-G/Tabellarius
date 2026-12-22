@@ -292,6 +292,26 @@ pub const ACCOUNTS_PER_PAGE_MAX: usize = 256;
 /// more is a Sending identity.
 pub const SEND_AS_GRANTS_MAX: usize = 64;
 
+/// The accounts one Alias leads to. An initial value: a message to the Alias
+/// is delivered to each, and an address for more people is a mailing list.
+/// The crate `admin` checks that an Alias with that many fits in
+/// [`ADMIN_REPLY_MAX_BYTES`], and the request for one in
+/// [`ADMIN_BODY_MAX_BYTES`] with each address in its stored form, which the
+/// command line sends. In Unicode the longest ones take more, and their
+/// request is refused as too large.
+pub const ALIAS_TARGETS_MAX: usize = 128;
+
+/// The Aliases in one page of their list. A page fits in
+/// [`ADMIN_REPLY_MAX_BYTES`] whatever the addresses, which the crate `admin`
+/// checks where it writes one.
+pub const ALIASES_PER_PAGE_MAX: usize = 256;
+
+/// What an answer to a change of the directory lists of one kind, such as the
+/// Aliases that no longer lead to a closed account; the rest is counted. The
+/// crate `admin` checks that an answer with every list full fits in
+/// [`ADMIN_REPLY_MAX_BYTES`].
+pub const LEADING_LISTED_MAX: usize = 128;
+
 /// The largest quota of an account, in bytes: 1 PiB, more than any host this
 /// server is made for holds. Past it a value is a mistake.
 pub const ACCOUNT_QUOTA_MAX_BYTES: u64 = 1 << 50;
@@ -342,7 +362,8 @@ pub const ADMIN_HEADER_MAX_BYTES: usize = 16 * KIB as usize;
 pub const ADMIN_HEADERS_MAX: usize = 32;
 
 /// The body of one admin request (AD-15): JSON a command writes, never a
-/// message.
+/// message. The largest one the command line sends creates an Alias with
+/// [`ALIAS_TARGETS_MAX`] targets, whose fitting the crate `admin` checks.
 pub const ADMIN_BODY_MAX_BYTES: usize = 64 * KIB as usize;
 
 /// The largest reply an admin command reads.

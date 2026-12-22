@@ -1,6 +1,6 @@
 //! The directory of Tabellarius (layer L2, AD-4): the Hosted domains with
-//! their client host names, the accounts, what an address leads to, and the
-//! one set of the names of the server (AD-16).
+//! their client host names, the accounts, the Aliases, what an address leads
+//! to, and the one set of the names of the server (AD-16).
 //!
 //! # Reading
 //!
@@ -38,11 +38,35 @@
 //! go on for the address of an account that never made it. It is created or
 //! renamed to once the grants are revoked.
 //!
+//! # Aliases and the Catch-all
+//!
+//! An Alias is an address that leads to accounts, held by their ids so that a
+//! rename changes nothing, and never to another Alias. An address has one
+//! holder, an account or an Alias: whatever gets one, created or renamed, is
+//! held to the same rules. The address of a deleted Alias is nobody's, and
+//! goes to a new holder once no account may send as it. The Catch-all of a
+//! domain is the one account that gets the mail for its addresses that lead
+//! nowhere else.
+//!
+//! A closed account stays the target or the Catch-all it was, and is passed
+//! over: it gets its mail again once it is undeleted. While every account of
+//! an Alias is closed, the Alias is as a closed account.
+//!
+//! # What an address leads to
+//!
+//! [`Snapshot::resolve`] reads an envelope address in any form an SMTP peer
+//! may write it in, on one snapshot, by the steps of [`Step::ORDER`]. What is
+//! after the first `+` of a plus-address is given back with the accounts. No
+//! account or Alias has a character outside ASCII in its local part, so an
+//! address with one before the `+` is nobody's: only the Catch-all gets its
+//! mail. A tag may hold any.
+//!
 //! # Uses of a domain
 //!
-//! A domain is removed only once nothing uses it. A crate whose rows name a
-//! domain gives the binary a [`UsageHook`] reading them, so this crate
-//! depends on none of its users.
+//! A domain is removed only once nothing uses it, and the refusal shows each
+//! kind of use ([`Uses`]). Its Catch-all is no use of it, and goes with it. A
+//! crate whose rows name a domain gives the binary a [`UsageHook`] reading
+//! them, so this crate depends on none of its users.
 //!
 //! # MTA-STS
 //!
@@ -62,6 +86,7 @@
 
 mod account_store;
 mod accounts;
+mod aliases;
 mod load;
 mod mta_sts;
 mod ops;
@@ -73,8 +98,11 @@ mod tests;
 
 pub use account_store::{CreateAccountStore, NewAccountStore};
 pub use accounts::{AccountChange, AccountState};
+pub use aliases::AliasChange;
 pub use load::{LoadError, RowProblem};
 pub use mta_sts::MtaStsMode;
 pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses};
-pub use service::{ChangeError, Changed, Directory, NewAccount};
-pub use snapshot::{Account, RESERVED_LOCAL_PARTS, Resolution, Snapshot};
+pub use service::{ChangeError, Changed, ChangedAccount, Directory, NewAccount};
+pub use snapshot::{
+    Account, Alias, RESERVED_LOCAL_PARTS, Recipient, Recipients, Resolution, Snapshot, Step,
+};

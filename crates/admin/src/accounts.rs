@@ -15,6 +15,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{ACCOUNTS_PER_PAGE_MAX, ADMIN_REPLY_MAX_BYTES, SEND_AS_GRANTS_MAX};
 
+use crate::aliases::Leading;
 use crate::domains::{Body, NameView, PathDomain, acting, failed, refusal};
 use crate::failure::{Refused, store_failure};
 use crate::page::page_start;
@@ -76,7 +77,7 @@ pub struct AccountSummary {
 }
 
 impl AccountSummary {
-    fn new(
+    pub(crate) fn new(
         id: AccountId,
         account: &directory::Account,
         without_store: &BTreeSet<AccountId>,
@@ -118,7 +119,7 @@ pub struct AccountView {
 
 /// The most bytes of an [`AddressView`] in JSON: no character of an address
 /// is escaped, and one of a Unicode domain takes four bytes at most.
-const ADDRESS_VIEW_MAX_BYTES: usize =
+pub(crate) const ADDRESS_VIEW_MAX_BYTES: usize =
     r#"{"address":"","unicode":""}"#.len() + (1 + 4) * Address::MAX_LEN;
 
 /// The most bytes of an [`AccountSummary`] in JSON.
@@ -128,7 +129,7 @@ pub(crate) const ACCOUNT_SUMMARY_MAX_BYTES: usize =
         + ADDRESS_VIEW_MAX_BYTES;
 
 /// More than the text of an id takes.
-const ID_MAX_BYTES: usize = 32;
+pub(crate) const ID_MAX_BYTES: usize = 32;
 
 /// The most bytes of an [`AccountPage`] in JSON.
 const ACCOUNT_PAGE_MAX_BYTES: usize = r#"{"accounts":[],"next":""}"#.len()
@@ -253,6 +254,10 @@ pub struct AccountChanged {
     pub address: AddressView,
     /// False when everything was as asked already.
     pub changed: bool,
+    /// After a deletion, what no longer leads to it; after an undeletion,
+    /// what does now. Empty after another change, and from an older server.
+    #[serde(default)]
+    pub leading: Leading,
 }
 
 /// The body that names the postmaster account of a Hosted domain. The answer
@@ -351,11 +356,7 @@ pub(crate) async fn show(
         Ok(without_store) => without_store,
         Err(failure) => return failure,
     };
-    let found = snapshot
-        .addresses()
-        .get(&address)
-        .and_then(|&id| snapshot.account(id).map(|account| (id, account)));
-    let Some((id, account)) = found else {
+    let Some((id, account)) = snapshot.account_at(&address) else {
         return refusal(&Refusal::NoSuchAccount { address });
     };
     Json(AccountView {
@@ -404,17 +405,26 @@ pub(crate) async fn change(
     let actor = acting(peer, &headers, reason)?;
     let at_unix_ms = admin.clock.now_unix_ms();
     let after = match &change {
-        directory::AccountChange::Rename(to) => to.into(),
-        _ => (&address).into(),
+        directory::AccountChange::Rename(to) => to.clone(),
+        _ => address.clone(),
     };
+    let moves_mail = matches!(
+        change,
+        directory::AccountChange::Delete | directory::AccountChange::Undelete
+    );
     let changed = admin
         .directory
         .change_account(&admin.store, actor, at_unix_ms, address, change)
         .await;
     Ok(match changed {
-        Ok(changed) => Json(AccountChanged {
-            address: after,
-            changed: changed == Changed::Made,
+        Ok(account) => Json(AccountChanged {
+            address: (&after).into(),
+            changed: account.changed == Changed::Made,
+            leading: if moves_mail {
+                Leading::to(&account.snapshot, account.id)
+            } else {
+                Leading::default()
+            },
         })
         .into_response(),
         Err(error) => failed(&error, NOT_CHANGED),
@@ -500,6 +510,18 @@ mod tests {
         }
         serde_json::from_value::<AccountChange>(json!({"set_quota": {}}))
             .expect_err("it says no quota");
+    }
+
+    /// A server of the version before says nothing of what leads to an
+    /// account.
+    #[test]
+    fn the_answer_of_an_older_server_is_read() {
+        let answer = json!({
+            "address": {"address": "a@example.org", "unicode": null},
+            "changed": true,
+        });
+        let read: AccountChanged = serde_json::from_value(answer).expect("read");
+        assert_eq!(read.leading, Leading::default());
     }
 
     /// As long as each part can be, or longer.

@@ -2,6 +2,7 @@
 //! it is refused for, what a start makes of what is stored.
 
 mod accounts;
+mod aliases;
 
 use std::io;
 use std::path::PathBuf;
@@ -448,31 +449,28 @@ async fn an_address_leads_where_its_domain_and_local_part_say() {
     let (store, directory) = site.start().await;
     add(&directory, &store, "example.org").await.expect("added");
     let snapshot = directory.snapshot();
-    let hosted = name("Example.Org");
+    let hosted = "Example.Org";
     for reserved in RESERVED_LOCAL_PARTS {
         let mut capitalized = reserved.to_uppercase();
         capitalized.replace_range(1.., &reserved[1..]);
-        for local_part in [*reserved, &reserved.to_uppercase(), &capitalized] {
-            let resolution = snapshot.resolve(local_part, &hosted);
-            assert_eq!(
-                resolution,
-                Resolution::Reserved { target: None },
-                "{local_part}"
-            );
+        let tagged = format!("{reserved}+tag");
+        for local_part in [*reserved, &reserved.to_uppercase(), &capitalized, &tagged] {
+            let resolution = snapshot.resolve(local_part, hosted);
+            assert_eq!(resolution, Resolution::NoPostmaster, "{local_part}");
             assert!(resolution.exempt_from_content_refusal());
             assert_eq!(
-                snapshot.resolve(local_part, &name("example.com")),
+                snapshot.resolve(local_part, "example.com"),
                 Resolution::NotLocal
             );
         }
     }
-    for local_part in ["alice", "", "postmaster+tag", "xpostmaster"] {
-        let resolution = snapshot.resolve(local_part, &hosted);
+    for local_part in ["alice", "", "+postmaster", "xpostmaster"] {
+        let resolution = snapshot.resolve(local_part, hosted);
         assert_eq!(resolution, Resolution::Unknown, "{local_part}");
         assert!(!resolution.exempt_from_content_refusal());
     }
     for other in ["sub.example.org", "org.example", MAIL_HOST] {
-        let resolution = snapshot.resolve("alice", &name(other));
+        let resolution = snapshot.resolve("alice", other);
         assert_eq!(resolution, Resolution::NotLocal, "{other}");
         assert!(!resolution.exempt_from_content_refusal());
     }
@@ -565,13 +563,19 @@ async fn a_used_domain_stays_and_its_uses_are_listed() {
     let last = format!("user {DOMAIN_USES_LISTED_MAX} and 3 more");
     assert!(refused.ends_with(&last), "{refused}");
 
-    // The uses that every hook finds count together.
+    // What each hook finds shows, with its own count.
     let both = load_as(MAIL_HOST, vec![users_of, endless_uses], &store)
         .await
         .expect("loaded");
     let refused = refusal(remove(&both, &store, "example.org").await).to_string();
-    assert!(refused.contains("user 1,"), "{refused}");
-    assert!(refused.ends_with("and 1000003 more"), "{refused}");
+    let each = DOMAIN_USES_LISTED_MAX / 2;
+    let users = format!(
+        "user {each} and {} more, list 1,",
+        DOMAIN_USES_LISTED_MAX + 3 - each
+    );
+    assert!(refused.contains(&users), "{refused}");
+    let lists = format!("list {each} and {} more", 1_000_000 - each);
+    assert!(refused.ends_with(&lists), "{refused}");
     both.finish().await;
     stop(store, directory).await;
 }
@@ -588,6 +592,46 @@ fn uses_are_a_short_list_and_a_count() {
     let two = ["a", "b"].map(str::to_owned);
     assert_eq!(Uses::new(2, two.clone()).to_string(), "a, b");
     assert_eq!(Uses::new(5, two).to_string(), "a, b and 3 more");
+}
+
+/// However many there are of one kind, each other kind shows.
+#[test]
+fn uses_of_several_kinds_show_one_of_each_at_least() {
+    let of_kind = |kind: &'static str, total: u64| {
+        Uses::new(total, (1..=total).map(move |id| format!("{kind} {id}")))
+    };
+    let together = |kinds: Vec<Uses>| {
+        let mut uses = Uses::default();
+        for kind in kinds {
+            uses.add(kind);
+        }
+        uses
+    };
+    let none = together(vec![Uses::new(0, []), of_kind("a", 0)]);
+    assert!(none.is_none());
+
+    let most = DOMAIN_USES_LISTED_MAX as u64;
+    let uses = together(vec![
+        of_kind("a", 10 * most),
+        of_kind("b", 1),
+        Uses::new(0, []),
+        of_kind("c", 2),
+        Uses::new(7, []),
+    ]);
+    let listed: Vec<String> = (1..=most - 3).map(|id| format!("a {id}")).collect();
+    assert_eq!(
+        uses.to_string(),
+        format!(
+            "{} and {} more, b 1, c 1, c 2, 7 that are not listed",
+            listed.join(", "),
+            10 * most - (most - 3)
+        )
+    );
+
+    // More kinds than are listed: one of each.
+    let kinds = 2 * DOMAIN_USES_LISTED_MAX;
+    let many = together((0..kinds).map(|_| of_kind("a", 2)).collect());
+    assert_eq!(many.to_string().matches("a 1 and 1 more").count(), kinds);
 }
 
 /// The hook runs in the writer: whichever comes first, no row is left using a
@@ -1112,8 +1156,8 @@ async fn a_reader_sees_a_change_whole_or_not_at_all() {
             while !done.load(Ordering::Relaxed) {
                 let snapshot = directory.snapshot();
                 let names = names_of(snapshot.hosts(), "example.org").len();
-                match snapshot.resolve("postmaster", &hosted) {
-                    Resolution::Reserved { .. } => {
+                match snapshot.resolve("postmaster", hosted.as_str()) {
+                    Resolution::NoPostmaster => {
                         let host_names = snapshot.domains()[&hosted].len();
                         assert_eq!(names, 2 + host_names);
                         with += 1;

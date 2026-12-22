@@ -13,16 +13,19 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tabellarius_admin::{
-    ACCOUNTS_PATH, AFTER_PARAMETER, ALERTS_PATH, API_PREFIX, AUDIT_VERIFY_PATH, AccountAddition,
-    AccountChange, AccountChangeRequest, AccountChanged, AccountCreated, AccountPage, AccountState,
-    AccountSummary, AccountView, AddressView, AlertList, AuditVerification, CERTIFICATES_PATH,
-    CHANGES_SEGMENT, CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH,
+    ACCOUNTS_PATH, AFTER_PARAMETER, ALERTS_PATH, ALIASES_PATH, API_PREFIX, AUDIT_VERIFY_PATH,
+    AccountAddition, AccountChange, AccountChangeRequest, AccountChanged, AccountCreated,
+    AccountPage, AccountState, AccountSummary, AccountView, AddressView, AlertList, AliasAddition,
+    AliasChanged, AliasPage, AliasSummary, AliasTargetAddition, AliasView, AuditVerification,
+    CATCH_ALL_SEGMENT, CERTIFICATES_PATH, CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen,
+    CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH,
     DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification, DomainView,
-    HOST_NAMES_SEGMENT, IssuanceState, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet,
-    NameAddition, NameView, POSTMASTER_SEGMENT, PostmasterChoice, PostmasterChosen, Removal,
-    SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged, SettingView, Status,
-    VERIFICATION_SEGMENT, WriterState,
+    HOST_NAMES_SEGMENT, IssuanceState, Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange,
+    MtaStsModeSet, NameAddition, NameView, POSTMASTER_SEGMENT, PostmasterChoice, PostmasterChosen,
+    Removal, SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged, SettingView, Status,
+    TARGETS_SEGMENT, VERIFICATION_SEGMENT, WriterState,
 };
+use tabellarius_types::address::Address;
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
 use tabellarius_types::utc::Utc;
 use tokio::net::UnixStream;
@@ -182,6 +185,105 @@ impl AdminClient {
         self.send(Method::PUT, &path, &choice)
     }
 
+    /// Makes the account at `account` the Catch-all of the Hosted domain
+    /// `domain` for `reason`.
+    pub(crate) fn set_catch_all(
+        &self,
+        domain: &str,
+        account: &str,
+        reason: Option<&str>,
+    ) -> Result<CatchAllChosen, ClientError> {
+        let choice = CatchAllChoice {
+            account: account.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{CATCH_ALL_SEGMENT}", domain_path(domain));
+        self.send(Method::PUT, &path, &choice)
+    }
+
+    /// Takes the Catch-all of the Hosted domain `domain` away for `reason`.
+    pub(crate) fn clear_catch_all(
+        &self,
+        domain: &str,
+        reason: Option<&str>,
+    ) -> Result<CatchAllChosen, ClientError> {
+        let path = format!("{}/{CATCH_ALL_SEGMENT}", domain_path(domain));
+        self.remove(&path, reason)
+    }
+
+    /// The Aliases, page after page, in the order of their addresses.
+    pub(crate) fn aliases(&self) -> Result<Vec<AliasSummary>, ClientError> {
+        let mut aliases = Vec::new();
+        let mut path = ALIASES_PATH.to_owned();
+        loop {
+            let page: AliasPage = self.call(Method::GET, &path, String::new())?;
+            aliases.extend(page.aliases);
+            let Some(next) = page.next else {
+                aliases.sort_by(|one, other| one.address.address.cmp(&other.address.address));
+                return Ok(aliases);
+            };
+            path = format!("{ALIASES_PATH}?{AFTER_PARAMETER}={next}");
+        }
+    }
+
+    /// The Alias at `address`.
+    pub(crate) fn alias(&self, address: &str) -> Result<AliasView, ClientError> {
+        self.call(Method::GET, &alias_path(address), String::new())
+    }
+
+    /// Creates an Alias at `address` that leads to `targets`, for `reason`.
+    pub(crate) fn create_alias(
+        &self,
+        address: &str,
+        targets: &[String],
+        reason: Option<&str>,
+    ) -> Result<AliasChanged, ClientError> {
+        let addition = AliasAddition {
+            address: stored_form(address),
+            targets: targets.iter().map(|target| stored_form(target)).collect(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, ALIASES_PATH, &addition)
+    }
+
+    /// Makes the Alias at `address` lead to the account at `target` too, for
+    /// `reason`.
+    pub(crate) fn add_alias_target(
+        &self,
+        address: &str,
+        target: &str,
+        reason: Option<&str>,
+    ) -> Result<AliasChanged, ClientError> {
+        let addition = AliasTargetAddition {
+            account: target.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{TARGETS_SEGMENT}", alias_path(address));
+        self.send(Method::POST, &path, &addition)
+    }
+
+    /// Makes the Alias at `address` lead to the account at `target` no
+    /// longer, for `reason`.
+    pub(crate) fn remove_alias_target(
+        &self,
+        address: &str,
+        target: &str,
+        reason: Option<&str>,
+    ) -> Result<AliasChanged, ClientError> {
+        let target = path_segment(target);
+        let path = format!("{}/{TARGETS_SEGMENT}/{target}", alias_path(address));
+        self.remove(&path, reason)
+    }
+
+    /// Deletes the Alias at `address` for `reason`.
+    pub(crate) fn delete_alias(
+        &self,
+        address: &str,
+        reason: Option<&str>,
+    ) -> Result<AliasChanged, ClientError> {
+        self.remove(&alias_path(address), reason)
+    }
+
     /// The accounts, page after page, in the order of their addresses.
     pub(crate) fn accounts(&self) -> Result<Vec<AccountSummary>, ClientError> {
         let mut accounts = Vec::new();
@@ -236,7 +338,7 @@ impl AdminClient {
         domain: &str,
         reason: Option<&str>,
     ) -> Result<NameView, ClientError> {
-        self.remove_name(&domain_path(domain), reason)
+        self.remove(&domain_path(domain), reason)
     }
 
     /// Has the server verify the DNS records of the Hosted domain `domain`.
@@ -270,7 +372,7 @@ impl AdminClient {
     ) -> Result<NameView, ClientError> {
         let host_name = path_segment(host_name);
         let path = format!("{}/{HOST_NAMES_SEGMENT}/{host_name}", domain_path(domain));
-        self.remove_name(&path, reason)
+        self.remove(&path, reason)
     }
 
     /// Sets the mode of the MTA-STS policy of `domain` for `reason`.
@@ -288,7 +390,11 @@ impl AdminClient {
         self.send(Method::PUT, &path, &change)
     }
 
-    fn remove_name(&self, path: &str, reason: Option<&str>) -> Result<NameView, ClientError> {
+    fn remove<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        reason: Option<&str>,
+    ) -> Result<T, ClientError> {
         let removal = Removal {
             reason: reason.map(str::to_owned),
         };
@@ -337,6 +443,17 @@ fn domain_path(domain: &str) -> String {
 /// The path of the account at `address`.
 fn account_path(address: &str) -> String {
     format!("{ACCOUNTS_PATH}/{}", path_segment(address))
+}
+
+/// The path of the Alias at `address`.
+fn alias_path(address: &str) -> String {
+    format!("{ALIASES_PATH}/{}", path_segment(address))
+}
+
+/// The address `typed` as the server stores it, which takes the least room in
+/// a request. One that is no address goes as it is, for the server to refuse.
+fn stored_form(typed: &str) -> String {
+    Address::parse_typed(typed).map_or_else(|_| typed.to_owned(), |address| address.to_string())
 }
 
 /// `text` as one segment of a URL path: a key somebody mistyped reaches the
@@ -560,6 +677,179 @@ impl fmt::Display for AccountReport<'_> {
     }
 }
 
+/// What no longer leads to an account that was just closed, or now leads to
+/// one that is open again: nothing is printed when there is none.
+pub(crate) struct LeadingReport<'a> {
+    pub(crate) closed: bool,
+    pub(crate) leading: &'a Leading,
+}
+
+impl fmt::Display for LeadingReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.leading == &Leading::default() {
+            return Ok(());
+        }
+        let Leading {
+            postmaster_of,
+            aliases,
+            aliases_refusing,
+            catch_all_of,
+        } = self.leading;
+        if self.closed {
+            writeln!(formatter, "no longer leading to it while it is closed:")?;
+        } else {
+            writeln!(formatter, "now leading to it:")?;
+        }
+        for domain in &postmaster_of.listed {
+            let domain = Name(domain);
+            writeln!(formatter, "    the {RESERVED_ADDRESSES} of {domain}")?;
+        }
+        if postmaster_of.more > 0 {
+            let more = postmaster_of.more;
+            writeln!(formatter, "    those of {more} more domains")?;
+        }
+        for alias in &aliases.listed {
+            write!(formatter, "    the Alias {}", Mailbox(&alias.address))?;
+            if alias.mail_refused {
+                write!(formatter, ": {ALL_CLOSED}, {REFUSES}")?;
+            }
+            writeln!(formatter)?;
+        }
+        if aliases.more > 0 {
+            write!(formatter, "    {} more Aliases", aliases.more)?;
+            let listed = aliases.listed.iter();
+            let refusing = listed.filter(|alias| alias.mail_refused).count();
+            let refusing = aliases_refusing.saturating_sub(refusing);
+            if refusing > 0 {
+                write!(formatter, ", {refusing} of which refuse mail")?;
+            }
+            writeln!(formatter)?;
+        }
+        for domain in &catch_all_of.listed {
+            writeln!(formatter, "    the Catch-all of {}", Name(domain))?;
+        }
+        if catch_all_of.more > 0 {
+            let more = catch_all_of.more;
+            writeln!(formatter, "    that of {more} more domains")?;
+        }
+        Ok(())
+    }
+}
+
+/// What mail to an address does while nothing it leads to is open.
+const REFUSES: &str = "mail to it is refused";
+
+/// Why, for an Alias.
+const ALL_CLOSED: &str = "every target is closed";
+
+/// What a change of the targets of an Alias left behind: nothing is printed
+/// while one of them is open.
+pub(crate) struct AliasLeft<'a>(pub(crate) &'a AliasChanged);
+
+impl fmt::Display for AliasLeft<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.mail_refused {
+            writeln!(formatter, "{ALL_CLOSED}: {REFUSES}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What still holds the address of an Alias that was deleted: nothing is
+/// printed when nothing does.
+pub(crate) struct AddressHeld<'a>(pub(crate) &'a AliasChanged);
+
+impl fmt::Display for AddressHeld<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Listed { listed, more } = &self.0.granted_to;
+        if listed.is_empty() {
+            return Ok(());
+        }
+        writeln!(
+            formatter,
+            "nobody gets its address while an account may send as it, which `tabellarius admin account revoke-send-as` takes back:"
+        )?;
+        for account in listed {
+            writeln!(formatter, "    {}", Mailbox(account))?;
+        }
+        if *more > 0 {
+            writeln!(formatter, "    {more} more accounts")?;
+        }
+        Ok(())
+    }
+}
+
+/// The Aliases as the command lists them, a line each.
+pub(crate) struct Aliases<'a>(pub(crate) &'a [AliasSummary]);
+
+impl fmt::Display for Aliases<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return writeln!(formatter, "no Aliases");
+        }
+        for alias in self.0 {
+            let AliasSummary {
+                id: _,
+                address,
+                targets,
+                closed_targets,
+            } = alias;
+            let accounts = if *targets == 1 { "account" } else { "accounts" };
+            write!(formatter, "{}  {targets} {accounts}", Mailbox(address))?;
+            if closed_targets == targets {
+                write!(formatter, ", all closed: {REFUSES}")?;
+            } else if *closed_targets > 0 {
+                write!(formatter, ", {closed_targets} closed")?;
+            }
+            writeln!(formatter)?;
+        }
+        Ok(())
+    }
+}
+
+/// An Alias as the command shows it.
+pub(crate) struct AliasReport<'a>(pub(crate) &'a AliasView);
+
+impl fmt::Display for AliasReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let AliasView { address, targets } = self.0;
+        writeln!(formatter, "address  {}", Mailbox(address))?;
+        for target in targets {
+            let state = state_name(target.state);
+            let address = Mailbox(&target.address);
+            writeln!(formatter, "target   {state:<9}  {address}")?;
+        }
+        let closed = |target: &AccountSummary| target.state == AccountState::Closed;
+        if targets.iter().all(closed) {
+            writeln!(formatter, "{ALL_CLOSED}: {REFUSES}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What a choice of the Catch-all of a Hosted domain came to.
+pub(crate) struct CatchAll<'a>(pub(crate) &'a CatchAllChosen);
+
+impl fmt::Display for CatchAll<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let CatchAllChosen {
+            domain,
+            account,
+            changed,
+        } = self.0;
+        let domain = Name(domain);
+        match (account, changed) {
+            (Some(account), changed) => {
+                let already = if *changed { "" } else { " already" };
+                let account = Mailbox(account);
+                writeln!(formatter, "{account} is the Catch-all of {domain}{already}")
+            }
+            (None, true) => writeln!(formatter, "{domain} has no Catch-all any more"),
+            (None, false) => writeln!(formatter, "{domain} had no Catch-all"),
+        }
+    }
+}
+
 /// The Hosted domain just added, and what is left to do for it.
 pub(crate) struct DomainAdded<'a>(pub(crate) &'a NameView);
 
@@ -574,11 +864,19 @@ impl fmt::Display for DomainAdded<'_> {
     }
 }
 
-/// What a Hosted domain without an open postmaster account does.
-const RESERVED_ADDRESSES_REFUSE: &str = "its postmaster and abuse addresses refuse mail for now";
+/// The addresses every Hosted domain has. A test holds it to
+/// [`RESERVED_LOCAL_PARTS`](tabellarius_directory::RESERVED_LOCAL_PARTS).
+const RESERVED_ADDRESSES: &str = "postmaster and abuse addresses";
+
+/// What those of a Hosted domain without an open postmaster account do.
+const REFUSE_FOR_NOW: &str = "refuse mail for now";
+
+/// What a Hosted domain does while its Catch-all is closed.
+const NOTHING_CAUGHT: &str = "addresses that lead nowhere refuse mail";
 
 /// The Hosted domains as the command lists them, each with the mode of its
-/// MTA-STS policy, its client host names and its postmaster account.
+/// MTA-STS policy, its client host names, its postmaster account and its
+/// Catch-all.
 pub(crate) struct Domains<'a>(pub(crate) &'a [DomainView]);
 
 impl fmt::Display for Domains<'_> {
@@ -592,6 +890,7 @@ impl fmt::Display for Domains<'_> {
                 host_names,
                 postmaster_account,
                 mta_sts_mode,
+                catch_all,
             } = view;
             writeln!(formatter, "{}", Name(domain))?;
             writeln!(formatter, "    MTA-STS mode {mta_sts_mode}")?;
@@ -603,14 +902,24 @@ impl fmt::Display for Domains<'_> {
                     write!(formatter, "    postmaster account ")?;
                     write!(formatter, "{}", Mailbox(&account.address))?;
                     if account.state == AccountState::Closed {
-                        write!(formatter, ", closed: {RESERVED_ADDRESSES_REFUSE}")?;
+                        write!(
+                            formatter,
+                            ", closed: its {RESERVED_ADDRESSES} {REFUSE_FOR_NOW}"
+                        )?;
                     }
                     writeln!(formatter)?;
                 }
                 None => writeln!(
                     formatter,
-                    "    no postmaster account: {RESERVED_ADDRESSES_REFUSE}"
+                    "    no postmaster account: its {RESERVED_ADDRESSES} {REFUSE_FOR_NOW}"
                 )?,
+            }
+            if let Some(account) = catch_all {
+                write!(formatter, "    Catch-all {}", Mailbox(&account.address))?;
+                if account.state == AccountState::Closed {
+                    write!(formatter, ", closed: {NOTHING_CAUGHT}")?;
+                }
+                writeln!(formatter)?;
             }
         }
         Ok(())
@@ -899,8 +1208,8 @@ impl fmt::Display for Uptime {
 #[cfg(test)]
 mod tests {
     use tabellarius_admin::{
-        Alert, CertificateInUse, DatabaseStatus, DomainCheck, IssuanceAttempt, NameLeftOut,
-        SettingSource,
+        Alert, CertificateInUse, DatabaseStatus, DomainCheck, IssuanceAttempt, LeadingAlias,
+        NameLeftOut, SettingSource,
     };
 
     use super::*;
@@ -913,6 +1222,19 @@ mod tests {
             ("\u{e9} %", "%C3%A9%20%25"),
         ] {
             assert_eq!(path_segment(key), segment);
+        }
+    }
+
+    #[test]
+    fn an_address_is_sent_as_stored_or_as_typed_when_it_is_none() {
+        for (typed, sent) in [
+            ("User01@B\u{fc}cher.example", "user01@xn--bcher-kva.example"),
+            ("user01@example.org.", "user01@example.org"),
+            ("User01+Tag@Example.org", "User01+Tag@Example.org"),
+            ("us\u{e9}r@Example.org", "us\u{e9}r@Example.org"),
+            ("User01", "User01"),
+        ] {
+            assert_eq!(stored_form(typed), sent);
         }
     }
 
@@ -1128,6 +1450,167 @@ mod tests {
     }
 
     #[test]
+    fn aliases_are_listed_and_shown() {
+        let alias = |address: &str, targets, closed_targets| AliasSummary {
+            id: "an-id".to_owned(),
+            address: AddressView {
+                address: address.to_owned(),
+                unicode: None,
+            },
+            targets,
+            closed_targets,
+        };
+        let list = [
+            alias("one@example.org", 1, 0),
+            alias("some@example.org", 3, 2),
+            alias("none@example.org", 2, 2),
+        ];
+        assert_eq!(
+            Aliases(&list).to_string(),
+            "one@example.org  1 account\n\
+             some@example.org  3 accounts, 2 closed\n\
+             none@example.org  2 accounts, all closed: mail to it is refused\n"
+        );
+        assert_eq!(Aliases(&[]).to_string(), "no Aliases\n");
+
+        let closed = account("b@example.org", None, AccountState::Closed);
+        let mut view = AliasView {
+            address: AddressView {
+                address: "team@xn--bcher-kva.example".to_owned(),
+                unicode: Some("team@b\u{fc}cher.example".to_owned()),
+            },
+            targets: vec![
+                account("a@example.org", None, AccountState::Suspended),
+                closed,
+            ],
+        };
+        assert_eq!(
+            AliasReport(&view).to_string(),
+            "address  team@xn--bcher-kva.example (team@b\u{fc}cher.example)\n\
+             target   suspended  a@example.org\n\
+             target   closed     b@example.org\n"
+        );
+        view.targets.remove(0);
+        assert_eq!(
+            AliasReport(&view).to_string(),
+            "address  team@xn--bcher-kva.example (team@b\u{fc}cher.example)\n\
+             target   closed     b@example.org\n\
+             every target is closed: mail to it is refused\n"
+        );
+    }
+
+    #[test]
+    fn what_leads_to_an_account_is_told_when_it_closes_and_opens() {
+        let alias = |text: &str, mail_refused| LeadingAlias {
+            address: account(text, None, AccountState::Active).address,
+            mail_refused,
+        };
+        let one = || Listed {
+            listed: vec![name("example.net", None)],
+            more: 0,
+        };
+        let mut leading = Leading {
+            postmaster_of: one(),
+            aliases: Listed {
+                listed: vec![
+                    alias("alone@example.org", true),
+                    alias("team@example.org", false),
+                ],
+                more: 0,
+            },
+            aliases_refusing: 1,
+            catch_all_of: one(),
+        };
+        let shown = |closed, leading: &Leading| LeadingReport { closed, leading }.to_string();
+        let list = "\x20   the postmaster and abuse addresses of example.net\n\
+                    \x20   the Alias alone@example.org: every target is closed, mail to it is refused\n\
+                    \x20   the Alias team@example.org\n\
+                    \x20   the Catch-all of example.net\n";
+        assert_eq!(
+            shown(true, &leading),
+            format!("no longer leading to it while it is closed:\n{list}")
+        );
+        assert_eq!(
+            shown(false, &leading),
+            format!("now leading to it:\n{list}")
+        );
+        assert_eq!(shown(true, &Leading::default()), "");
+
+        leading.postmaster_of.more = 2;
+        leading.aliases.more = 3;
+        leading.catch_all_of.more = 4;
+        let long = shown(true, &leading);
+        for line in [
+            "    those of 2 more domains",
+            "    3 more Aliases",
+            "    that of 4 more domains",
+        ] {
+            assert!(long.lines().any(|shown| shown == line), "{line}: {long}");
+        }
+        leading.aliases_refusing = 2;
+        let long = shown(true, &leading);
+        assert!(
+            long.contains("    3 more Aliases, 1 of which refuse mail\n"),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn the_reserved_addresses_are_named_as_they_are() {
+        let named = tabellarius_directory::RESERVED_LOCAL_PARTS.join(" and ");
+        assert_eq!(RESERVED_ADDRESSES, format!("{named} addresses"));
+    }
+
+    #[test]
+    fn what_holds_the_address_of_a_deleted_alias_is_told() {
+        let address = |text: &str| account(text, None, AccountState::Active).address;
+        let mut deleted = AliasChanged {
+            address: address("team@example.org"),
+            mail_refused: false,
+            granted_to: Listed::default(),
+        };
+        assert_eq!(AddressHeld(&deleted).to_string(), "");
+        deleted.granted_to = Listed {
+            listed: vec![address("a@example.org"), address("b@example.org")],
+            more: 3,
+        };
+        assert_eq!(
+            AddressHeld(&deleted).to_string(),
+            "nobody gets its address while an account may send as it, which \
+             `tabellarius admin account revoke-send-as` takes back:\n\
+             \x20   a@example.org\n\
+             \x20   b@example.org\n\
+             \x20   3 more accounts\n"
+        );
+    }
+
+    #[test]
+    fn a_choice_of_a_catch_all_says_what_it_came_to() {
+        let account = account("a@example.org", None, AccountState::Active).address;
+        for (account, changed, text) in [
+            (
+                Some(&account),
+                true,
+                "a@example.org is the Catch-all of example.net\n",
+            ),
+            (
+                Some(&account),
+                false,
+                "a@example.org is the Catch-all of example.net already\n",
+            ),
+            (None, true, "example.net has no Catch-all any more\n"),
+            (None, false, "example.net had no Catch-all\n"),
+        ] {
+            let chosen = CatchAllChosen {
+                domain: name("example.net", None),
+                account: account.cloned(),
+                changed,
+            };
+            assert_eq!(CatchAll(&chosen).to_string(), text);
+        }
+    }
+
+    #[test]
     fn domains_are_listed_in_both_their_forms() {
         let domains = [
             DomainView {
@@ -1135,18 +1618,21 @@ mod tests {
                 host_names: vec![name("imap.example.org", None)],
                 postmaster_account: Some(account("a@example.org", None, AccountState::Active)),
                 mta_sts_mode: "enforce".to_owned(),
+                catch_all: Some(account("b@example.net", None, AccountState::Suspended)),
             },
             DomainView {
                 domain: name("xn--bcher-kva.example", Some("b\u{fc}cher.example")),
                 host_names: Vec::new(),
                 postmaster_account: None,
                 mta_sts_mode: "testing".to_owned(),
+                catch_all: None,
             },
             DomainView {
                 domain: name("example.net", None),
                 host_names: Vec::new(),
                 postmaster_account: Some(account("b@example.org", None, AccountState::Closed)),
                 mta_sts_mode: "testing".to_owned(),
+                catch_all: Some(account("b@example.org", None, AccountState::Closed)),
             },
         ];
         assert_eq!(
@@ -1155,13 +1641,15 @@ mod tests {
              \x20   MTA-STS mode enforce\n\
              \x20   client host name imap.example.org\n\
              \x20   postmaster account a@example.org\n\
+             \x20   Catch-all b@example.net\n\
              xn--bcher-kva.example (b\u{fc}cher.example)\n\
              \x20   MTA-STS mode testing\n\
              \x20   no postmaster account: its postmaster and abuse addresses refuse mail for now\n\
              example.net\n\
              \x20   MTA-STS mode testing\n\
              \x20   postmaster account b@example.org, closed: its postmaster and abuse addresses \
-             refuse mail for now\n"
+             refuse mail for now\n\
+             \x20   Catch-all b@example.org, closed: addresses that lead nowhere refuse mail\n"
         );
         assert_eq!(Domains(&[]).to_string(), "no Hosted domains\n");
         assert_eq!(

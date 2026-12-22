@@ -26,7 +26,12 @@ pub(crate) struct DataDirectoryLock {
 
 impl Drop for DataDirectoryLock {
     fn drop(&mut self) {
-        drop(self.file.take());
+        if let Some(file) = self.file.take() {
+            // Closing the descriptor is not enough while a process this one
+            // is starting has a copy of it: the next open would be refused.
+            // Should this fail, the lock still goes with the last copy.
+            let _ = file.unlock();
+        }
         if let Some(released) = self.released.take() {
             // Nobody waits when the store was dropped without `close`.
             let _ = released.send(());
@@ -61,4 +66,32 @@ pub(crate) fn acquire(
         },
         on_release,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::acquire;
+    use crate::error::StoreError;
+    use crate::test_support::{Scratch, on_pool};
+    use crate::tree::running_user;
+
+    /// A process this one starts has a copy of every descriptor between its
+    /// fork and its exec, which stands for the one cloned here.
+    #[test]
+    fn the_lock_goes_with_its_holder_whoever_has_a_copy_of_its_descriptor() {
+        let scratch = Scratch::new("lock-copy");
+        let taken = || {
+            let directory = scratch.path().to_owned();
+            on_pool(move |pool| {
+                let user = running_user(pool)?;
+                acquire(pool, &directory, user)
+            })
+        };
+        let (held, _released) = taken().expect("free");
+        let copy = held.file.as_ref().expect("held").try_clone();
+        assert!(matches!(taken(), Err(StoreError::Locked { .. })));
+        drop(held);
+        taken().expect("free again");
+        drop(copy);
+    }
 }

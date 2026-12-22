@@ -1,7 +1,10 @@
 //! The address of somebody the server knows: a holder of it in a Hosted
-//! domain. The addresses of messages, which may take any form RFC 5321 and
-//! RFC 6531 allow, are not read here.
+//! domain. An envelope may write the address of a holder in other forms:
+//! [`unquoted`] and [`split_tag`] tell which local part each stands for. The
+//! other addresses of messages, which may take any form RFC 5321 and RFC 6531
+//! allow, are not read here.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::host::{DomainName, InvalidDomainName};
@@ -107,6 +110,54 @@ impl Address {
     }
 }
 
+/// The local part that `written` stands for: what is between its quotes,
+/// each character after a `\` as it is, or `written` itself when it is not
+/// quoted (RFC 5321, section 4.1.2). A `\` that quotes nothing stays, as do
+/// quotes that are not at both ends: no holder has either in its address.
+///
+/// ```
+/// use tabellarius_types::address::unquoted;
+///
+/// assert_eq!(unquoted("alice"), "alice");
+/// assert_eq!(unquoted(r#""alice""#), "alice");
+/// assert_eq!(unquoted(r#""al\ice""#), "alice");
+/// ```
+pub fn unquoted(written: &str) -> Cow<'_, str> {
+    let inside = written
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'));
+    let Some(inside) = inside else {
+        return Cow::Borrowed(written);
+    };
+    if !inside.contains('\\') {
+        return Cow::Borrowed(inside);
+    }
+    let mut read = String::with_capacity(inside.len());
+    let mut characters = inside.chars();
+    while let Some(character) = characters.next() {
+        let quoted = (character == '\\').then(|| characters.next()).flatten();
+        read.push(quoted.unwrap_or(character));
+    }
+    Cow::Owned(read)
+}
+
+/// The base and the tag of the plus-address whose local part, without quotes,
+/// is `local_part`: what is before the first `+` and all that is after it.
+/// None when there is no `+` or nothing before it.
+///
+/// ```
+/// use tabellarius_types::address::split_tag;
+///
+/// assert_eq!(split_tag("alice+shop+2026"), Some(("alice", "shop+2026")));
+/// assert_eq!(split_tag("alice"), None);
+/// assert_eq!(split_tag("+shop"), None);
+/// ```
+pub fn split_tag(local_part: &str) -> Option<(&str, &str)> {
+    local_part
+        .split_once(char::from(TAG_SEPARATOR))
+        .filter(|(base, _)| !base.is_empty())
+}
+
 fn check_local_part(text: &str) -> Result<(), InvalidAddress> {
     if text.is_empty() || text.len() > LOCAL_PART_MAX_LEN {
         return Err(InvalidAddress::LocalPartLength);
@@ -207,6 +258,41 @@ mod tests {
         let longest = Address::new(&part, domain("")).expect("short enough");
         assert_eq!(longest.to_string().len(), Address::MAX_LEN);
         assert_eq!(Address::new(&part, domain("a")), Err(TooLong));
+    }
+
+    #[test]
+    fn a_quoted_local_part_is_read_without_its_quotes() {
+        for (written, read) in [
+            (r#""a b""#, "a b"),
+            (r#""a\"b\\c""#, r#"a"b\c"#),
+            (r#""a\+b""#, "a+b"),
+            (r#""""#, ""),
+            ("\"\\\u{e9}\"", "\u{e9}"),
+            // What no parser lets through stays what no holder has.
+            ("", ""),
+            (r#"""#, r#"""#),
+            (r#""alice"#, r#""alice"#),
+            (r#"alice""#, r#"alice""#),
+            (r#"al\ice"#, r#"al\ice"#),
+            (r#""alice\""#, r#"alice\"#),
+            (r#""al"ice""#, r#"al"ice"#),
+        ] {
+            assert_eq!(unquoted(written), read, "{written}");
+        }
+    }
+
+    #[test]
+    fn the_first_separator_splits_the_tag() {
+        for (local_part, split) in [
+            ("alice+a+b", Some(("alice", "a+b"))),
+            ("alice+", Some(("alice", ""))),
+            ("Alice+Shop", Some(("Alice", "Shop"))),
+            ("+", None),
+            ("++a", None),
+            ("", None),
+        ] {
+            assert_eq!(split_tag(local_part), split, "{local_part}");
+        }
     }
 
     #[test]

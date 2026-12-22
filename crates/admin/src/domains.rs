@@ -16,6 +16,7 @@ use tabellarius_types::limits::{
 };
 
 use crate::accounts::{self, ACCOUNT_SUMMARY_MAX_BYTES, AccountSummary};
+use crate::aliases;
 use crate::failure::{Refused, store_failure};
 use crate::page::page_start;
 use crate::principal::actor;
@@ -51,6 +52,9 @@ pub struct DomainView {
     pub postmaster_account: Option<AccountSummary>,
     /// The mode of its MTA-STS policy, by its name there.
     pub mta_sts_mode: String,
+    /// The account that gets the mail for its addresses that lead nowhere
+    /// else. While it is closed, they are unknown as without one.
+    pub catch_all: Option<AccountSummary>,
 }
 
 /// A page of the Hosted domains, in the order of their names: at most
@@ -72,13 +76,14 @@ pub struct DomainPage {
 
 /// The most bytes of a [`NameView`] in JSON: no character of a name is
 /// escaped, and one takes four bytes at most.
-const NAME_VIEW_MAX_BYTES: usize =
+pub(crate) const NAME_VIEW_MAX_BYTES: usize =
     r#"{"name":"","unicode":""}"#.len() + (1 + 4) * DomainName::MAX_LEN;
 
 /// The most bytes of a [`DomainView`] in JSON, commas included.
 const DOMAIN_VIEW_MAX_BYTES: usize =
-    r#"{"domain":,"host_names":[],"postmaster_account":,"mta_sts_mode":"testing"}"#.len()
-        + ACCOUNT_SUMMARY_MAX_BYTES
+    r#"{"domain":,"host_names":[],"postmaster_account":,"mta_sts_mode":"testing","catch_all":}"#
+        .len()
+        + 2 * ACCOUNT_SUMMARY_MAX_BYTES
         + (1 + CLIENT_HOST_NAMES_MAX) * (NAME_VIEW_MAX_BYTES + 1);
 
 /// The most bytes of a [`DomainPage`] in JSON.
@@ -344,6 +349,7 @@ pub(crate) async fn list(
                 .mta_sts_mode(domain)
                 .unwrap_or_default()
                 .to_string(),
+            catch_all: aliases::catch_all(&snapshot, domain, &without_store),
         })
         .collect();
     let next = rest
@@ -522,7 +528,9 @@ pub(crate) fn refusal(reason: &Refusal) -> Response {
         Refusal::NotHosted { .. }
         | Refusal::NoSuchHostName { .. }
         | Refusal::NoSuchAccount { .. }
-        | Refusal::NotGranted { .. } => StatusCode::NOT_FOUND,
+        | Refusal::NotGranted { .. }
+        | Refusal::NoSuchAlias { .. }
+        | Refusal::NotTarget { .. } => StatusCode::NOT_FOUND,
         Refusal::AlreadyHosted { .. }
         | Refusal::DerivedNameOfServer { .. }
         | Refusal::DerivedNameTaken { .. }
@@ -535,12 +543,20 @@ pub(crate) fn refusal(reason: &Refusal) -> Response {
         | Refusal::AddressGranted { .. }
         | Refusal::ServesDomains { .. }
         | Refusal::GrantedAlready { .. }
-        | Refusal::TooManyGrants { .. } => StatusCode::CONFLICT,
+        | Refusal::TooManyGrants { .. }
+        | Refusal::AddressOfAlias { .. }
+        | Refusal::AlreadyTarget { .. }
+        | Refusal::LastTarget { .. }
+        | Refusal::TooManyTargets => StatusCode::CONFLICT,
         Refusal::NoDerivedName { .. }
         | Refusal::OutsideDomain { .. }
         | Refusal::ReservedAddress { .. }
         | Refusal::OwnAddress { .. }
-        | Refusal::QuotaTooLarge => StatusCode::UNPROCESSABLE_ENTITY,
+        | Refusal::QuotaTooLarge
+        | Refusal::ExternalTarget { .. }
+        | Refusal::NotAnAccount { .. }
+        | Refusal::NoTarget
+        | Refusal::TargetNamedTwice { .. } => StatusCode::UNPROCESSABLE_ENTITY,
     };
     problem(status, Some(&reason.to_string()))
 }
@@ -629,18 +645,20 @@ mod tests {
             unicode: Some("\u{20000}".repeat(DomainName::MAX_LEN)),
         };
         assert_eq!(bytes(&json!(name)), NAME_VIEW_MAX_BYTES);
+        let account = AccountSummary {
+            id: "x".repeat(ACCOUNT_SUMMARY_MAX_BYTES / 2),
+            address: AddressView {
+                address: String::new(),
+                unicode: None,
+            },
+            state: AccountState::Suspended,
+            store_ready: false,
+        };
         let domain = DomainView {
             domain: name.clone(),
             host_names: vec![name; CLIENT_HOST_NAMES_MAX],
-            postmaster_account: Some(AccountSummary {
-                id: "x".repeat(ACCOUNT_SUMMARY_MAX_BYTES / 2),
-                address: AddressView {
-                    address: String::new(),
-                    unicode: None,
-                },
-                state: AccountState::Suspended,
-                store_ready: false,
-            }),
+            postmaster_account: Some(account.clone()),
+            catch_all: Some(account),
             mta_sts_mode: MtaStsMode::ALL
                 .map(|mode| mode.to_string())
                 .into_iter()

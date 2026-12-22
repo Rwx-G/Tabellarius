@@ -55,8 +55,9 @@ use tabellarius_admin::{AccountChange, AuditVerification};
 
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
-    AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AuditCommand, CertificatesCommand,
-    Command, CommandLine, ConfigCommand, DnsCommand, DomainCommand, HostNameCommand,
+    AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AuditCommand,
+    CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand, DomainCommand,
+    HostNameCommand,
 };
 use crate::registry::{InvalidRegistry, Registries};
 
@@ -174,6 +175,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         } => print(admin_client::DnsReport(&server.dns_status()?)),
         AdminCommand::Domain { command } => administer_domains(&server, command),
         AdminCommand::Account { command } => administer_accounts(&server, command),
+        AdminCommand::Alias { command } => administer_aliases(&server, command),
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
@@ -203,6 +205,18 @@ fn administer_domains(server: &AdminClient, command: &DomainCommand) -> Result<(
                 admin_client::Mailbox(&chosen.account),
                 admin_client::Name(&chosen.domain),
             ))
+        }
+        DomainCommand::SetCatchAll {
+            domain,
+            account,
+            reason,
+        } => {
+            let chosen = server.set_catch_all(domain, account, reason.text.as_deref())?;
+            print(admin_client::CatchAll(&chosen))
+        }
+        DomainCommand::ClearCatchAll { domain, reason } => {
+            let chosen = server.clear_catch_all(domain, reason.text.as_deref())?;
+            print(admin_client::CatchAll(&chosen))
         }
         DomainCommand::List => print(admin_client::Domains(&server.domains()?)),
         DomainCommand::Remove { domain, reason } => {
@@ -325,7 +339,44 @@ fn administer_accounts(server: &AdminClient, command: &AccountCommand) -> Result
         server.change_account(&account.address, change, account.reason.text.as_deref())?;
     let already = if changed.changed { "" } else { " already" };
     let address = admin_client::Mailbox(&changed.address);
-    print(format_args!("{address} {done}{already}\n"))
+    print(format_args!("{address} {done}{already}\n"))?;
+    let closed = matches!(command, AccountCommand::Delete(_));
+    let leading = &changed.leading;
+    print(admin_client::LeadingReport { closed, leading })
+}
+
+fn administer_aliases(server: &AdminClient, command: &AliasCommand) -> Result<(), Failed> {
+    match command {
+        AliasCommand::Create { alias, targets } => {
+            let reason = alias.reason.text.as_deref();
+            let created = server.create_alias(&alias.address, targets, reason)?;
+            let address = admin_client::Mailbox(&created.address);
+            print(format_args!("Alias {address} created\n"))
+        }
+        AliasCommand::List => print(admin_client::Aliases(&server.aliases()?)),
+        AliasCommand::Show { address } => print(admin_client::AliasReport(&server.alias(address)?)),
+        AliasCommand::AddTarget { alias, target } => {
+            let reason = alias.reason.text.as_deref();
+            let changed = server.add_alias_target(&alias.address, target, reason)?;
+            let address = admin_client::Mailbox(&changed.address);
+            print(format_args!("Alias {address} leads to {target}\n"))
+        }
+        AliasCommand::RemoveTarget { alias, target } => {
+            let reason = alias.reason.text.as_deref();
+            let changed = server.remove_alias_target(&alias.address, target, reason)?;
+            let address = admin_client::Mailbox(&changed.address);
+            let left = admin_client::AliasLeft(&changed);
+            print(format_args!(
+                "Alias {address} no longer leads to {target}\n{left}"
+            ))
+        }
+        AliasCommand::Delete(alias) => {
+            let deleted = server.delete_alias(&alias.address, alias.reason.text.as_deref())?;
+            let address = admin_client::Mailbox(&deleted.address);
+            let held = admin_client::AddressHeld(&deleted);
+            print(format_args!("Alias {address} deleted\n{held}"))
+        }
+    }
 }
 
 /// Writes `answer` for the person or the script that asked: a failure to do

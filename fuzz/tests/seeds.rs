@@ -36,7 +36,8 @@ use tabellarius_crypto::{
     BlobId, CHUNK_LEN, KeyGeneration, KeyKind, Keyring, SigningKey, SigningKeyType, open_blob,
     open_item, open_queue_blob, seal_blob, seal_item, seal_queue_blob,
 };
-use tabellarius_directory::DirectoryFamily;
+use tabellarius_directory::{DirectoryFamily, RESERVED_LOCAL_PARTS, Step};
+use tabellarius_fuzz::recipients::{Answer, expected, resolved};
 use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
@@ -647,6 +648,75 @@ fn address_seeds() -> BTreeMap<String, Vec<u8>> {
     })
 }
 
+/// Recipients in each form a peer writes one: some for each step that finds
+/// accounts, with and without a tag, and one for each other answer.
+fn recipient_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut answers = BTreeSet::new();
+    let mut wanted = BTreeMap::new();
+    let reserved = RESERVED_LOCAL_PARTS[0];
+    let mut texts: Vec<(String, String)> = [
+        ("reserved", "@example.org"),
+        ("reserved-tag", "+x@example.org"),
+        ("reserved-tag-unicode", "+\u{e9}@example.org"),
+        ("reserved-closed", "@example.net"),
+        ("no-domain", ""),
+    ]
+    .map(|(name, rest)| (name.to_owned(), format!("{reserved}{rest}")))
+    .into();
+    // Each in the other case, where an account of another domain has them.
+    texts.extend(RESERVED_LOCAL_PARTS.iter().map(|local_part| {
+        let text = format!("{}@xn--bcher-kva.example", local_part.to_uppercase());
+        (format!("reserved-{local_part}"), text)
+    }));
+    texts.extend(
+        [
+            ("account", "ALICE@Example.ORG"),
+            ("account-closed", "carol@example.org"),
+            ("account-tag", "alice+a+B@example.org"),
+            ("quoted", "\"al\\ice\"@example.org"),
+            ("quoted-tag", "\"alice+a b\"@example.org"),
+            ("unicode-domain", "alice@b\u{fc}cher.example"),
+            ("a-label-domain", "alice@xn--bcher-kva.example"),
+            ("alias", "team@example.org"),
+            ("alias-closed", "old+x@example.org"),
+            ("alias-two", "all@example.net"),
+            ("catch-all", "nobody@example.org"),
+            ("catch-all-tag", "+x@example.org"),
+            ("catch-all-unicode", "alic\u{e9}+x@example.org"),
+            ("account-tag-unicode", "alice+\u{e9}@example.org"),
+            ("catch-all-closed", "nobody@example.net"),
+            ("unknown", "\"a b\"@xn--bcher-kva.example"),
+            ("literal", "alice@[192.0.2.1]"),
+            ("other-domain", "alice@example.com"),
+            ("final-dot", "alice@example.org."),
+            ("final-dot-mapped", "alice@example.org.\u{ad}"),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.to_owned())),
+    );
+    for (name, text) in texts {
+        let answer = resolved(&text);
+        assert_eq!(answer, expected(&text), "{text}");
+        if name.starts_with("final-dot") {
+            assert_eq!(answer, Answer::NotLocal, "{text}");
+        }
+        answers.insert(match answer {
+            Answer::Found { step, .. } => format!("{step:?}"),
+            other => format!("{other:?}"),
+        });
+        wanted.insert(name, text.into_bytes());
+    }
+    // A plus-address is found by the step that knows its base, and there is
+    // no Masked alias yet.
+    let steps = Step::ORDER
+        .iter()
+        .filter(|step| !matches!(step, Step::PlusAddress | Step::MaskedAlias))
+        .map(|step| format!("{step:?}"));
+    let others = [Answer::NotLocal, Answer::Unknown, Answer::NoPostmaster];
+    let others = others.iter().map(|answer| format!("{answer:?}"));
+    assert_eq!(answers, steps.chain(others).collect());
+    wanted
+}
+
 /// For each type of setting, texts that parse and one that does not.
 fn setting_seeds() -> BTreeMap<String, Vec<u8>> {
     let mut wanted = BTreeMap::new();
@@ -942,6 +1012,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("setting_value", &setting_seeds());
     derived_seeds("domain_name", &domain_name_seeds());
     derived_seeds("address", &address_seeds());
+    derived_seeds("recipient", &recipient_seeds());
     derived_seeds("smtp_commands", &smtp_command_seeds());
     derived_seeds("smtp_data", &smtp_data_seeds());
     derived_seeds("smtp_replies", &smtp_reply_seeds());

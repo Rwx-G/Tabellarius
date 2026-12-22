@@ -19,6 +19,7 @@
 2 sequence 3 RaiseAccountSequence does-not-grow
 3 audit 1 RecordEntry grows
 3 audit 2 DeletePseudonym does-not-grow
+3 audit 3 DeleteAliasPseudonym does-not-grow
 4 settings 1 StoreSetting grows
 5 alert 1 RaiseAlert grows
 5 alert 2 ClearAlert grows
@@ -39,6 +40,12 @@
 6 directory 13 RevokeSendAs does-not-grow
 6 directory 14 SetPostmaster grows
 6 directory 15 SetMtaStsMode grows
+6 directory 20 CreateAlias grows
+6 directory 21 AddAliasTarget grows
+6 directory 22 RemoveAliasTarget does-not-grow
+6 directory 23 DeleteAlias does-not-grow
+6 directory 24 SetCatchAll grows
+6 directory 25 ClearCatchAll does-not-grow
 7 acme 1 StoreAccount grows
 7 acme 2 StoreCertificate grows
 7 acme 3 RemoveCertificate does-not-grow

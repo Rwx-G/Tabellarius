@@ -146,6 +146,7 @@ async fn domains_and_their_host_names_are_added_listed_removed_and_audited() {
         host_names: Vec::new(),
         postmaster_account: None,
         mta_sts_mode: "testing".to_owned(),
+        catch_all: None,
     };
     let expected = [
         plain.clone(),
@@ -154,6 +155,7 @@ async fn domains_and_their_host_names_are_added_listed_removed_and_audited() {
             host_names: vec![stored.clone()],
             postmaster_account: None,
             mta_sts_mode: "enforce".to_owned(),
+            catch_all: None,
         },
     ];
     assert_eq!(listed, expected);
@@ -392,6 +394,7 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
         host_names: Vec::new(),
         postmaster_account: None,
         mta_sts_mode: "testing".to_owned(),
+        catch_all: None,
     };
     assert_eq!(listed, [expected]);
 }

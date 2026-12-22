@@ -168,6 +168,41 @@ impl FromStr for DomainId {
     }
 }
 
+/// The id of an Alias.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AliasId(NonZeroU64);
+
+impl AllocatedId for AliasId {
+    fn from_allocated(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    fn allocated(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl fmt::Display for AliasId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render(self.0, formatter)
+    }
+}
+
+impl fmt::Debug for AliasId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "AliasId({self})")
+    }
+}
+
+impl FromStr for AliasId {
+    type Err = IdParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        parse(text).map(Self)
+    }
+}
+
 /// The id of a Mailbox, among those of its account.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -416,6 +451,9 @@ mod tests {
             let domain = text.parse::<DomainId>().expect("the same form");
             assert_eq!(domain.allocated().get(), value);
             assert_eq!(domain.to_string(), text);
+            let alias = text.parse::<AliasId>().expect("the same form");
+            assert_eq!(alias.allocated().get(), value);
+            assert_eq!(alias.to_string(), text);
             let mailbox = text.parse::<MailboxId>().expect("the same form");
             assert_eq!(mailbox.allocated().get(), value);
             assert_eq!(mailbox.to_string(), text);

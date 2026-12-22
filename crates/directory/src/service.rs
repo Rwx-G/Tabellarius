@@ -11,18 +11,19 @@ use tabellarius_store::{
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostRole, HostSet};
-use tabellarius_types::id::AccountId;
+use tabellarius_types::id::{AccountId, AliasId};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::account_store::{CreateAccountStore, NewAccountStore, intent_id};
 use crate::accounts::{self, AccountChange, Asked, Next};
+use crate::aliases::{self, AliasChange};
 use crate::load::{self, LoadError};
 use crate::mta_sts::MtaStsMode;
 use crate::ops::{Change, DirectoryError, DirectoryFamily, DirectoryOp, Refusal, Rules, UsageHook};
 use crate::snapshot::{Account, Contents, Domains, Snapshot};
 
-/// The Hosted domains and the accounts of a running server.
+/// The Hosted domains, the accounts and the Aliases of a running server.
 pub struct Directory {
     state: Arc<State>,
     /// The changes under way, each in a task of its own.
@@ -84,6 +85,25 @@ pub enum Changed {
     Made,
     /// Everything was as asked: nothing was committed.
     AsItWas,
+}
+
+/// What came of a change, with the snapshot it was decided on and the one it
+/// left, which are the same when nothing was committed.
+struct Outcome {
+    before: Arc<Snapshot>,
+    after: Arc<Snapshot>,
+    changed: Changed,
+}
+
+/// An account a change was asked for.
+#[derive(Clone, Debug)]
+pub struct ChangedAccount {
+    /// Its id, which never changes.
+    pub id: AccountId,
+    /// What came of the change.
+    pub changed: Changed,
+    /// The directory as the change left it, whatever came after.
+    pub snapshot: Arc<Snapshot>,
 }
 
 /// An account that was created.
@@ -159,8 +179,10 @@ impl Directory {
         .map(drop)
     }
 
-    /// Removes the Hosted domain `domain` and its client host names, once
-    /// nothing uses it, as [`Directory::create_domain`] adds one.
+    /// Removes the Hosted domain `domain`, its client host names, the choice
+    /// of its postmaster account, the mode of its MTA-STS policy and its
+    /// Catch-all, once nothing uses it, as [`Directory::create_domain`] adds
+    /// one.
     pub async fn remove_domain(
         &self,
         store: &Arc<Store>,
@@ -236,7 +258,8 @@ impl Directory {
     ) -> Result<Changed, ChangeError> {
         self.change(store, actor, at_unix_ms, |before| {
             let serves = before.open_postmaster(&domain);
-            if serves.is_some() && serves == before.addresses().get(&address).copied() {
+            let asked = before.account_at(&address).map(|(id, _)| id);
+            if serves.is_some() && serves == asked {
                 return Ok(Vec::new());
             }
             Ok(vec![set_postmaster(before, domain, address)?])
@@ -289,9 +312,90 @@ impl Directory {
         at_unix_ms: i64,
         address: Address,
         change: AccountChange,
+    ) -> Result<ChangedAccount, ChangeError> {
+        let named = address.clone();
+        let outcome = self
+            .change_whole(store, actor, at_unix_ms, |before| {
+                change_account(before, address, change)
+            })
+            .await?;
+        Ok(ChangedAccount {
+            id: account_at(&outcome.before, &named)?,
+            changed: outcome.changed,
+            snapshot: outcome.after,
+        })
+    }
+
+    /// Creates an Alias at `address` that leads to the accounts whose primary
+    /// addresses are `targets`. Gives the directory as this left it, whatever
+    /// came after.
+    pub async fn create_alias(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        address: Address,
+        targets: Vec<Address>,
+    ) -> Result<Arc<Snapshot>, ChangeError> {
+        let state = Arc::clone(&self.state);
+        let store = Arc::clone(store);
+        self.to_its_end(async move {
+            let _turn = state.turn.lock().await;
+            let before = state.snapshot();
+            let alias = aliases::next_alias(&store).await?;
+            let change = aliases::create(&before, alias, address, targets)?;
+            let changes = vec![change];
+            state
+                .commit(&store, &before, actor, at_unix_ms, changes)
+                .await
+        })
+        .await
+    }
+
+    /// Makes `change` to the Alias whose address is `address`. Gives the
+    /// directory as this left it, whatever came after.
+    pub async fn change_alias(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        address: Address,
+        change: AliasChange,
+    ) -> Result<Arc<Snapshot>, ChangeError> {
+        self.change_whole(store, actor, at_unix_ms, |before| {
+            aliases::change(before, address, change)
+        })
+        .await
+        .map(|outcome| outcome.after)
+    }
+
+    /// Gives the mail for the addresses of the Hosted domain `domain` that
+    /// lead nowhere to the account whose address is `address`, in any Hosted
+    /// domain. It replaces the Catch-all the domain has.
+    pub async fn set_catch_all(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        domain: DomainName,
+        address: Address,
     ) -> Result<Changed, ChangeError> {
         self.change(store, actor, at_unix_ms, |before| {
-            change_account(before, address, change)
+            aliases::set_catch_all(before, domain, address)
+        })
+        .await
+    }
+
+    /// Takes the Catch-all of the Hosted domain `domain` away.
+    pub async fn clear_catch_all(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        domain: DomainName,
+    ) -> Result<Changed, ChangeError> {
+        self.change(store, actor, at_unix_ms, |before| {
+            aliases::clear_catch_all(before, domain)
         })
         .await
     }
@@ -304,6 +408,19 @@ impl Directory {
         at_unix_ms: i64,
         decide: impl FnOnce(&Snapshot) -> Result<Vec<Change>, Refusal> + Send + 'static,
     ) -> Result<Changed, ChangeError> {
+        self.change_whole(store, actor, at_unix_ms, decide)
+            .await
+            .map(|outcome| outcome.changed)
+    }
+
+    /// [`Directory::change`], with the snapshots around the change.
+    async fn change_whole(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        decide: impl FnOnce(&Snapshot) -> Result<Vec<Change>, Refusal> + Send + 'static,
+    ) -> Result<Outcome, ChangeError> {
         let state = Arc::clone(&self.state);
         let store = Arc::clone(store);
         self.to_its_end(async move { state.change(&store, actor, at_unix_ms, decide).await })
@@ -340,13 +457,14 @@ impl State {
         Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn publish(&self, after: Snapshot) {
+    fn publish(&self, after: Snapshot) -> Arc<Snapshot> {
         let hosts = Arc::clone(after.hosts());
+        let after = Arc::new(after);
         *self
             .snapshot
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(after);
-        // An account changes no name.
+            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&after);
+        // An account, an Alias or a mode changes no name.
         self.hosts.send_if_modified(|current| {
             let changed = **current != *hosts;
             if changed {
@@ -354,6 +472,7 @@ impl State {
             }
             changed
         });
+        after
     }
 
     /// The snapshot after `changes`, and the batch that makes them with their
@@ -374,6 +493,13 @@ impl State {
         }
         let after = Snapshot::new(&self.rules.server, contents)
             .map_err(|(domain, rule)| Refusal::NoDerivedName { domain, rule })?;
+        let deleted: Vec<AliasId> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Alias(asked) => asked.deleted(),
+                _ => None,
+            })
+            .collect();
 
         let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
         for change in changes {
@@ -382,7 +508,27 @@ impl State {
         for (action, target) in entries {
             batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
         }
+        // After the entry of the deletion, which names the Alias.
+        for alias in deleted {
+            batch.push::<AuditFamily>(tabellarius_audit::delete_alias_pseudonym(alias));
+        }
         Ok((after, batch))
+    }
+
+    /// Commits `changes`, decided on `before`, the snapshot in use, and
+    /// publishes the one after them, which it gives. The caller holds the
+    /// turn.
+    async fn commit(
+        &self,
+        store: &Store,
+        before: &Snapshot,
+        actor: Actor,
+        at_unix_ms: i64,
+        changes: Vec<Change>,
+    ) -> Result<Arc<Snapshot>, ChangeError> {
+        let (after, batch) = self.planned(before, actor, at_unix_ms, changes)?;
+        store.submit(DatabaseName::Global, batch).await?;
+        Ok(self.publish(after))
     }
 
     async fn change(
@@ -391,17 +537,23 @@ impl State {
         actor: Actor,
         at_unix_ms: i64,
         decide: impl FnOnce(&Snapshot) -> Result<Vec<Change>, Refusal>,
-    ) -> Result<Changed, ChangeError> {
+    ) -> Result<Outcome, ChangeError> {
         let _turn = self.turn.lock().await;
         let before = self.snapshot();
         let changes = decide(&before)?;
-        if changes.is_empty() {
-            return Ok(Changed::AsItWas);
-        }
-        let (after, batch) = self.planned(&before, actor, at_unix_ms, changes)?;
-        store.submit(DatabaseName::Global, batch).await?;
-        self.publish(after);
-        Ok(Changed::Made)
+        let (after, changed) = if changes.is_empty() {
+            (Arc::clone(&before), Changed::AsItWas)
+        } else {
+            let after = self
+                .commit(store, &before, actor, at_unix_ms, changes)
+                .await?;
+            (after, Changed::Made)
+        };
+        Ok(Outcome {
+            before,
+            after,
+            changed,
+        })
     }
 
     async fn create_account(
@@ -470,7 +622,7 @@ impl State {
 
 /// The id of the account whose primary address is `address`.
 fn account_at(snapshot: &Snapshot, address: &Address) -> Result<AccountId, Refusal> {
-    let found = snapshot.addresses().get(address).copied();
+    let found = snapshot.account_at(address).map(|(id, _)| id);
     found.ok_or_else(|| Refusal::NoSuchAccount {
         address: address.clone(),
     })
@@ -532,6 +684,7 @@ fn make(contents: &mut Contents, change: &Change, at_unix_ms: i64) {
             contents.domains.remove(domain);
             contents.postmasters.remove(domain);
             contents.mta_sts.remove(domain);
+            contents.catch_alls.remove(domain);
         }
         Change::AddHostName { domain, host_name } => {
             if let Some(host_names) = contents.domains.get_mut(domain) {
@@ -566,6 +719,7 @@ fn make(contents: &mut Contents, change: &Change, at_unix_ms: i64) {
                 contents.postmasters.insert(domain.clone(), account);
             }
         }
+        Change::Alias(asked) => asked.make(contents),
     }
 }
 
@@ -639,6 +793,7 @@ fn audited(change: &Change, contents: &Contents) -> Vec<(Action, Target)> {
             };
             (action, domain)
         }
+        Change::Alias(asked) => return vec![asked.audited()],
     };
     vec![(action, Target::Domain(domain.to_string()))]
 }

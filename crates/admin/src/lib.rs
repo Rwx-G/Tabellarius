@@ -13,6 +13,7 @@
 
 mod accounts;
 mod alerts;
+mod aliases;
 mod audit;
 mod certificates;
 mod domains;
@@ -41,6 +42,10 @@ pub use accounts::{
     PostmasterChosen,
 };
 pub use alerts::{Alert, AlertList};
+pub use aliases::{
+    AliasAddition, AliasChanged, AliasPage, AliasSummary, AliasTargetAddition, AliasView,
+    CatchAllChoice, CatchAllChosen, Leading, LeadingAlias, Listed,
+};
 pub use audit::AuditVerification;
 pub use certificates::{
     CertificateGroup, CertificateInUse, CertificatePage, DnsRecordToPublish, IssuanceAttempt,
@@ -95,6 +100,20 @@ pub const HOST_NAMES_SEGMENT: &str = "host-names";
 /// The segment below a Hosted domain where a [`PostmasterChoice`] is put.
 pub const POSTMASTER_SEGMENT: &str = "postmaster-account";
 
+/// The segment below a Hosted domain where a [`CatchAllChoice`] is put, and
+/// which a [`Removal`] deletes.
+pub const CATCH_ALL_SEGMENT: &str = "catch-all";
+
+/// The path of the Aliases, one [`AliasPage`] at a time, under
+/// [`API_PREFIX`], where an [`AliasAddition`] is posted. An Alias is one
+/// segment below, its address, with its [`AliasView`], which a [`Removal`]
+/// deletes.
+pub const ALIASES_PATH: &str = "/aliases";
+
+/// The segment below an Alias where an [`AliasTargetAddition`] is posted. Each
+/// target is one segment below, its address, which a [`Removal`] deletes.
+pub const TARGETS_SEGMENT: &str = "targets";
+
 /// The path of the accounts, one [`AccountPage`] at a time, under
 /// [`API_PREFIX`], where an [`AccountAddition`] is posted. An account is one
 /// segment below, its primary address, with its [`AccountView`].
@@ -135,6 +154,8 @@ pub fn router(admin: Admin) -> Router {
     let domain = format!("{DOMAINS_PATH}/{{domain}}");
     let host_names = format!("{domain}/{HOST_NAMES_SEGMENT}");
     let account = format!("{ACCOUNTS_PATH}/{{address}}");
+    let alias = format!("{ALIASES_PATH}/{{address}}");
+    let targets = format!("{alias}/{TARGETS_SEGMENT}");
     let api = Router::new()
         .route(STATUS_PATH, get(status::status))
         .route(SETTINGS_PATH, get(settings::list))
@@ -160,6 +181,17 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{domain}/{POSTMASTER_SEGMENT}"),
             put(accounts::set_postmaster),
+        )
+        .route(
+            &format!("{domain}/{CATCH_ALL_SEGMENT}"),
+            put(aliases::set_catch_all).delete(aliases::clear_catch_all),
+        )
+        .route(ALIASES_PATH, get(aliases::list).post(aliases::create))
+        .route(&alias, get(aliases::show).delete(aliases::delete))
+        .route(&targets, post(aliases::add_target))
+        .route(
+            &format!("{targets}/{{target}}"),
+            delete(aliases::remove_target),
         )
         .route(ACCOUNTS_PATH, get(accounts::list).post(accounts::create))
         .route(&account, get(accounts::show))

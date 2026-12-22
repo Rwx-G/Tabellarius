@@ -1360,7 +1360,7 @@ So that every address the server accepts maps predictably to the right accounts.
 **Acceptance Criteria:**
 
 **Given** accounts `alice@example.org` and `bob@example.org`
-**When** the Administrator runs `tabellarius admin alias create team@example.org --to alice@example.org --to bob@example.org`
+**When** the Administrator runs `tabellarius admin alias create team@example.org alice@example.org bob@example.org`
 **Then** a `CreateAlias` op and its audit entry commit together, and `team@example.org` resolves to both accounts
 **And** an Alias whose address is already an account or an Alias, or whose target is not a Mailbox account, is refused
 **And** the Aliases and the Catch-all of a domain count among its uses, so `domain remove` is refused and lists them (story 2.4)
@@ -1371,7 +1371,7 @@ So that every address the server accepts maps predictably to the right accounts.
 
 **Given** a Hosted domain
 **When** the Administrator sets its Catch-all to an account and later sets it again to another account
-**Then** the domain has exactly one Catch-all rule, the second replaces the first, and `catch-all clear` removes it
+**Then** the domain has exactly one Catch-all rule, the second replaces the first, and `domain clear-catch-all` removes it
 
 **Given** a table of recipient addresses covering every rule
 **When** each is resolved
@@ -1543,6 +1543,10 @@ So that real MTAs deliver to Hosted domains and no acknowledged message can be l
 **When** it sends `EHLO`
 **Then** the reply advertises `SIZE` with the current maximum, `PIPELINING`, `8BITMIME`, `SMTPUTF8`, `CHUNKING`, `DSN` and `ENHANCEDSTATUSCODES` [ASSUMPTION: enhanced status codes are offered], and never `AUTH` [ASSUMPTION: authentication is offered only on submission ports, epic 8]
 **And** the SMTP command parser comes from the `smtp-proto-tab` fork, vendored under `third_party/` with its provenance header and `THIRD_PARTY.md` row (AD-24)
+
+**Given** `RCPT TO:<postmaster>` without a domain, which every server must take (RFC 5321, section 4.5.1)
+**When** it is sent
+**Then** it is resolved as the `postmaster` of a Hosted domain the story chooses, and answered as that address is: `directory` resolves an address with a domain only (from story 2.6)
 
 **Given** `RCPT TO` for a domain that is not hosted
 **When** the server answers
@@ -4357,6 +4361,10 @@ So that forwarding keeps working with Gmail and Outlook.com and never relays spa
 **Then** the envelope sender is rewritten to an SRS address under the forwarding domain, with a MAC from a versioned SRS key ring owned by `identity` and a timestamp, and the null sender stays null
 **And** the body and existing headers are sent unchanged apart from added trace headers, so the original DKIM signature still verifies
 
+**Given** a stored Alias target that is an external address, which the server refuses to start with until this story
+**When** the server starts
+**Then** the target is loaded and forwarded to, and `alias create`, `add-target` and `remove-target` take such an address (from story 2.6)
+
 **Given** an RCPT to an SRS address
 **When** it arrives on port 25
 **Then** it is checked before recipient resolution: a valid MAC within its age limit `[ASSUMPTION: 21 days]` is accepted as a bounce for story 9.6, anything else is refused at RCPT
@@ -5477,6 +5485,7 @@ So that deleted Users' data is really gone and I can tell when it is gone from b
 **And** so are the mappings of its addresses, those included that entries about another account hold because that account was granted one of them to send as (from story 2.5)
 **And** queued outbound mail the account submitted is deleted without a report `[ASSUMPTION]`
 **And** the open alerts about its database are cleared, since nothing checks that database again (from story 2.3)
+**And** it is no longer the target of an Alias nor a Catch-all, and an Alias it was the last target of goes with it, since the server does not start with an Alias that has no target (from story 2.6)
 
 **Given** a destroyed account
 **When** the PR-tier test dumps every store and lists the data directory

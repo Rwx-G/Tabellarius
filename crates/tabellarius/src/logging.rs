@@ -3,9 +3,9 @@
 //!
 //! What goes in a line is chosen where it is written: a peer is logged by
 //! its pseudonym. [`Scrubber`] stands behind that on every line, at every
-//! level: an account id or an address that reaches it, inside the text of an
-//! error for instance, leaves as a pseudonym (NFR-24), and the message of a
-//! panic, which may carry anything, does not leave.
+//! level: an address or the id of an account or an Alias that reaches it,
+//! inside the text of an error for instance, leaves as a pseudonym (NFR-24),
+//! and the message of a panic, which may carry anything, does not leave.
 //!
 //! A line that cannot be written is lost and nothing else: a server whose
 //! standard error is gone keeps serving.
@@ -209,7 +209,7 @@ pub(crate) struct Scrubber {
 
 impl Scrubber {
     /// `line`, one line whatever its fields hold, without the message of a
-    /// panic, its addresses and account ids replaced by pseudonyms.
+    /// panic, its addresses and ids replaced by pseudonyms.
     fn line(&self, line: &str) -> String {
         let content = line.strip_suffix('\n').unwrap_or(line);
         let mut single = String::with_capacity(line.len());
@@ -225,10 +225,10 @@ impl Scrubber {
         scrubbed
     }
 
-    /// `text` without the message of a panic, its addresses and account ids
-    /// replaced by pseudonyms.
+    /// `text` without the message of a panic, its addresses and the ids of
+    /// accounts and Aliases replaced by pseudonyms.
     pub(crate) fn text(&self, text: &str) -> String {
-        self.accounts(&self.addresses(&without_panic_message(text)))
+        self.ids(&self.addresses(&without_panic_message(text)))
     }
 
     fn addresses(&self, text: &str) -> String {
@@ -253,7 +253,7 @@ impl Scrubber {
         scrubbed
     }
 
-    fn accounts(&self, text: &str) -> String {
+    fn ids(&self, text: &str) -> String {
         let mut scrubbed = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(start) = rest.find(|character: char| character.is_ascii_alphanumeric()) {
@@ -263,10 +263,9 @@ impl Scrubber {
                 .find(|character: char| !character.is_ascii_alphanumeric())
                 .unwrap_or(word_on.len());
             let (word, after) = word_on.split_at(end);
-            if is_account_id(&scrubbed, word) {
-                scrubbed.push_str(&self.pseudonyms.of(Kind::Account, word));
-            } else {
-                scrubbed.push_str(word);
+            match kind_of_id(&scrubbed, word) {
+                Some(kind) => scrubbed.push_str(&self.pseudonyms.of(kind, word)),
+                None => scrubbed.push_str(word),
             }
             rest = after;
         }
@@ -275,18 +274,21 @@ impl Scrubber {
     }
 }
 
-/// Whether `word`, found after `before`, is an account id. Some English
-/// words have the form of an id, so it must follow the word `account` or
-/// start as every id below 2^34 does.
-fn is_account_id(before: &str, word: &str) -> bool {
+/// What `word`, found after `before`, is the id of. The ids of accounts and
+/// of Aliases have one form, and some English words have it too, so it must
+/// follow the word `account` or `Alias`, or start as every id below 2^34
+/// does: it is then taken for the one of an account.
+fn kind_of_id(before: &str, word: &str) -> Option<Kind> {
     const SMALL_ID_PREFIX: &str = "aaaaaa";
-    let named = || {
-        let before = before.trim_end_matches(|character: char| !character.is_ascii_alphanumeric());
-        before.ends_with("account") || before.ends_with("accounts")
-    };
-    word.len() == ID_TEXT_LEN
-        && word.parse::<AccountId>().is_ok()
-        && (word.starts_with(SMALL_ID_PREFIX) || named())
+    if word.len() != ID_TEXT_LEN || word.parse::<AccountId>().is_err() {
+        return None;
+    }
+    let before = before.trim_end_matches(|character: char| !character.is_ascii_alphanumeric());
+    if before.ends_with("Alias") || before.ends_with("alias") {
+        return Some(Kind::Alias);
+    }
+    let named = before.ends_with("account") || before.ends_with("accounts");
+    (named || word.starts_with(SMALL_ID_PREFIX)).then_some(Kind::Account)
 }
 
 /// Where a quoted local part around the `@` at `inside` starts, and where the
@@ -419,7 +421,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_account_id_leaves_as_a_pseudonym_and_words_stay() {
+    fn an_id_leaves_as_a_pseudonym_and_words_stay() {
         let scrubber = scrubber();
         for number in [1, 42, 1 << 33, u64::MAX] {
             let id = account(number);
@@ -434,6 +436,17 @@ pub(crate) mod tests {
             }
         }
         assert!(!scrubber.line(&account(42)).contains(&account(42)));
+        for number in [1, u64::MAX] {
+            let id = account(number);
+            for text in [
+                format!("the stored Alias {id} is refused"),
+                format!("alias=\"{id}\""),
+            ] {
+                let scrubbed = scrubber.line(&text);
+                assert!(!scrubbed.contains(&id), "{scrubbed}");
+                assert!(scrubbed.contains("alias-withheld"), "{scrubbed}");
+            }
+        }
         let words = "automatically, unfortunately: a@ 13 letters\n";
         assert_eq!(scrubber.line(words), words);
     }

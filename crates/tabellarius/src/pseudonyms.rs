@@ -20,6 +20,7 @@ const SHOWN_BYTES: usize = 6;
 pub(crate) enum Kind {
     Peer,
     Account,
+    Alias,
     Address,
 }
 
@@ -28,6 +29,7 @@ impl Kind {
         match self {
             Kind::Peer => "peer",
             Kind::Account => "account",
+            Kind::Alias => "alias",
             Kind::Address => "address",
         }
     }
