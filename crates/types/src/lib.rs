@@ -11,5 +11,6 @@ pub mod id;
 pub mod intent;
 pub mod lifecycle;
 pub mod limits;
+pub mod text;
 
 pub use clock::{Clock, ManualClock, SystemClock};

@@ -29,7 +29,7 @@ use crate::intents::{IntentStep, record_step};
 use crate::ops::{BoxError, CodecError, OpFamily, Seq, Variant, encode_payload};
 use crate::pool::{OnPool, PoolHandle};
 use crate::registry::{DerivedEntry, OPLOG_TABLE, Registry, quoted};
-use crate::tx::{ConfinedAccess, Denial, DerivedTx, OwnedTables, Prepare, Scope, Tx};
+use crate::tx::{BatchContext, ConfinedAccess, Denial, DerivedTx, OwnedTables, Prepare, Scope, Tx};
 use crate::{OpenState, WriterStopped};
 
 /// The step of an op that failed.
@@ -610,7 +610,7 @@ fn run(on_pool: &OnPool, state: &OpenState, database: &Database, submission: Sub
     state.seams.pause_here(crate::PausePoint::WriterCommit);
     let records = freshness::due_in_commit(state, database);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        commit(on_pool, database, &state.registry, batch, &records)
+        commit(on_pool, state, database, batch, &records)
     }));
     let result = outcome.unwrap_or_else(|panic| {
         let reason = format!("the writer panicked: {}", panic_message(panic.as_ref()));
@@ -683,11 +683,12 @@ struct Logged {
 /// commits it with `synchronous = FULL` and notes the head it left.
 fn commit(
     on_pool: &OnPool,
+    state: &OpenState,
     database: &Database,
-    registry: &Registry,
     batch: Batch,
     records: &[(DatabaseName, freshness::Record)],
 ) -> Result<Committed, StoreError> {
+    let registry = &*state.registry;
     let Batch {
         actor,
         origin,
@@ -734,6 +735,11 @@ fn commit(
         check_rows_carried(database, op.family(), variant, &carried)?;
     }
     let principal = encode_payload(&actor.principal)?;
+    let context = BatchContext {
+        actor: &actor,
+        at_unix_ms,
+        server_deks: (database.name() == DatabaseName::Global).then_some(&state.server_deks),
+    };
     let (committed, head) = database.write(on_pool, |transaction| {
         // First, so a flow started or applied already runs none of its ops.
         if let Some(step) = &intent {
@@ -746,7 +752,9 @@ fn commit(
         for (index, op) in ops.into_iter().enumerate() {
             let seq = Seq(high_water.saturating_add(1));
             high_water = seq.get();
-            let (op, variant) = run_op(on_pool, database, registry, transaction, index, seq, op)?;
+            let place = Place { index, seq };
+            let (op, variant) =
+                run_op(on_pool, database, registry, transaction, context, place, op)?;
             if let Some(above) = op.raised_above() {
                 high_water = high_water.max(above);
             }
@@ -952,7 +960,14 @@ fn check_registered(
     Ok(spec)
 }
 
-/// Runs `prepare` then `apply` of op `index`, each in its scope, and
+/// Where an op stands: in its batch and in the `oplog`.
+#[derive(Clone, Copy)]
+struct Place {
+    index: usize,
+    seq: Seq,
+}
+
+/// Runs `prepare` then `apply` of the op at a place, each in its scope, and
 /// clears the collection marks of the blobs `prepare` checked; returns the
 /// prepared op with its registered variant. A blob `prepare` refused fails
 /// the op, whatever the family made of the refusal.
@@ -961,8 +976,8 @@ fn run_op(
     database: &Database,
     registry: &Registry,
     transaction: &Transaction<'_>,
-    index: usize,
-    seq: Seq,
+    context: BatchContext<'_>,
+    Place { index, seq }: Place,
     op: Box<dyn PendingOp>,
 ) -> Result<(Box<dyn PendingOp>, &'static Variant), StoreError> {
     let family = op.family();
@@ -987,6 +1002,7 @@ fn run_op(
             transaction,
             guard,
             seq,
+            context,
             &tables,
             on_pool,
             BlobScope::of(database),

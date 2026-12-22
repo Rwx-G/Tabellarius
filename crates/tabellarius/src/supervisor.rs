@@ -9,22 +9,25 @@
 //!
 //! One cancellation token stops everything: the admin socket stops
 //! accepting and says goodbye, the background tasks end, and the store
-//! closes last. A signal, a dead writer and a background task that ends on
-//! its own all go through that same drain; they differ by the exit status.
+//! closes last, within the setting `server.drain_deadline` as it is when
+//! the stop begins. A signal, a dead writer and a background task that ends
+//! on its own all go through that same drain; they differ by the exit
+//! status.
 
 use std::io;
 use std::path::Path;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
 use rustix::fs::Mode;
 use tabellarius_admin::Admin;
+use tabellarius_config::{Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
-use tabellarius_store::{Store, StoreError};
+use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_types::limits::{
-    DRAIN_DEADLINE, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
+    DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
     RUNTIME_WORKER_THREADS_MAX,
 };
 use tabellarius_types::{Clock, SystemClock};
@@ -40,6 +43,7 @@ use crate::logging::describe;
 use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
+use crate::settings::{Sections, ServerSettings};
 use crate::{exit_status, listeners, logging, maintenance, watchdog};
 
 /// Runs the server with the bootstrap file at `config` until it is told to
@@ -82,7 +86,13 @@ pub(crate) fn serve(
             return exit_status::FAILURE;
         }
     };
+    let Registries {
+        ops,
+        intents,
+        settings: Sections { registry, server },
+    } = registries;
     let server = Server {
+        settings: server,
         bootstrap,
         uid,
         clock,
@@ -90,7 +100,7 @@ pub(crate) fn serve(
         pseudonyms,
         metrics,
     };
-    let status = runtime.block_on(server.run(master_keys, registries, extend));
+    let status = runtime.block_on(server.run(master_keys, ops, intents, registry, extend));
     // What the drain cut does not hold the exit back.
     runtime.shutdown_background();
     status
@@ -141,6 +151,7 @@ impl StopSignals {
 }
 
 struct Server {
+    settings: ServerSettings,
     bootstrap: Bootstrap,
     uid: u32,
     clock: Arc<dyn Clock>,
@@ -152,6 +163,9 @@ struct Server {
 /// What a running server is made of, apart from the store.
 struct Running {
     stop: CancellationToken,
+    /// How long the stop may take, set before `stop` is cancelled.
+    drain_deadline: Arc<OnceLock<Duration>>,
+    settings: Arc<Settings>,
     socket: JoinSet<()>,
     background: JoinSet<()>,
     refused_listeners: usize,
@@ -161,7 +175,9 @@ impl Server {
     async fn run(
         self,
         master_keys: MasterKeys,
-        registries: Registries,
+        ops: Registry,
+        intents: IntentRegistry,
+        settings: SettingsRegistry,
         extend: impl FnOnce(Router, &Arc<Store>, &mut JoinSet<()>) -> Router,
     ) -> u8 {
         let mut signals = match StopSignals::listen() {
@@ -174,8 +190,8 @@ impl Server {
         let opening = Store::open_with_intents(
             &self.bootstrap.data_directory,
             Arc::new(master_keys),
-            Arc::new(registries.ops),
-            Arc::new(registries.intents),
+            Arc::new(ops),
+            Arc::new(intents),
             Arc::clone(&self.clock),
         );
         let opened = tokio::select! {
@@ -194,7 +210,14 @@ impl Server {
         };
         self.pseudonyms.use_store(&store);
         maintenance::log_sweep(store.intent_sweep());
-        let (running, status) = match self.start(&store, extend) {
+        let started = match load_settings(settings, &store).await {
+            Ok(settings) => {
+                log_broken_audit_end(&store).await;
+                self.start(&store, settings, extend)
+            }
+            Err(reason) => Err(reason),
+        };
+        let (running, status) = match started {
             Ok(mut running) => {
                 let status = match self.announce(&mut running, &store) {
                     Ok(()) => running.supervise(&store, &mut signals).await,
@@ -218,6 +241,7 @@ impl Server {
     fn start(
         &self,
         store: &Arc<Store>,
+        settings: Arc<Settings>,
         extend: impl FnOnce(Router, &Arc<Store>, &mut JoinSet<()>) -> Router,
     ) -> Result<Running, String> {
         let refused_listeners = listeners::refuse_unserved(&self.bootstrap.listeners);
@@ -227,6 +251,7 @@ impl Server {
         let metrics = Arc::clone(&self.metrics);
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
+            settings: Arc::clone(&settings),
             clock: Arc::clone(&self.clock),
             started: self.started,
             version: env!("CARGO_PKG_VERSION"),
@@ -241,11 +266,11 @@ impl Server {
         };
         let stop = CancellationToken::new();
         let mut socket = JoinSet::new();
-        socket.spawn(service.run(
-            admin_socket,
-            stop.child_token(),
-            DRAIN_DEADLINE - DRAIN_STORE_RESERVE,
-        ));
+        let drain_deadline = Arc::new(OnceLock::new());
+        let decided = Arc::clone(&drain_deadline);
+        socket.spawn(service.run(admin_socket, stop.child_token(), move || {
+            *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE
+        }));
         background.spawn(job(
             "maintenance",
             stop.child_token(),
@@ -253,6 +278,8 @@ impl Server {
         ));
         Ok(Running {
             stop,
+            drain_deadline,
+            settings,
             socket,
             background,
             refused_listeners,
@@ -284,15 +311,20 @@ impl Server {
     }
 
     /// Stops accepting, says goodbye to the connections, ends the background
-    /// tasks and closes the store, all within [`DRAIN_DEADLINE`]; returns
-    /// the exit status, `status` unless the store did not close cleanly.
+    /// tasks and closes the store, all within the drain deadline set when it
+    /// begins; returns the exit status, `status` unless the store did not
+    /// close cleanly.
     async fn drain(self, running: Option<Running>, store: Arc<Store>, status: u8) -> u8 {
-        let drained = timeout(DRAIN_DEADLINE - DRAIN_EXIT_RESERVE, async {
+        let deadline = self.settings.drain_deadline.get();
+        let drained = timeout(deadline - DRAIN_EXIT_RESERVE, async {
             if let Some(mut running) = running {
+                // A change of the setting from now on is for the next stop.
+                running.drain_deadline.get_or_init(|| deadline);
                 notify(sd_notify::NotifyState::Stopping);
                 running.stop.cancel();
                 while running.socket.join_next().await.is_some() {}
                 while running.background.join_next().await.is_some() {}
+                running.settings.finish().await;
             }
             self.pseudonyms.forget_store();
             match Arc::into_inner(store) {
@@ -348,6 +380,35 @@ impl Running {
             }
             _ = self.socket.join_next() => ended_early("admin socket"),
             _ = self.background.join_next() => ended_early("background"),
+        }
+    }
+}
+
+/// Puts the settings `store` holds in use and logs those it ignores.
+async fn load_settings(registry: SettingsRegistry, store: &Store) -> Result<Arc<Settings>, String> {
+    let (settings, ignored) = Settings::load(registry, store)
+        .await
+        .map_err(|error| format!("cannot read the settings: {}", describe(&error)))?;
+    for ignored in ignored {
+        tracing::warn!("{ignored}");
+    }
+    Ok(Arc::new(settings))
+}
+
+/// Says so when the end of the audit log was altered: every audited change
+/// will be refused. The server starts all the same, since only a running
+/// one can be asked what is wrong.
+async fn log_broken_audit_end(store: &Store) {
+    match tabellarius_audit::end_verifies(store).await {
+        Ok(true) => {}
+        Ok(false) => tracing::error!(
+            "the end of the audit log does not verify, so the changes it must record are refused: run `tabellarius admin audit verify`"
+        ),
+        Err(error) => {
+            tracing::error!(
+                "the end of the audit log cannot be read: {}",
+                describe(&error)
+            );
         }
     }
 }

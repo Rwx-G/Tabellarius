@@ -36,6 +36,8 @@ libfuzzer-sys = "=0.4.13"
 rusqlite = { version = "=0.43.0", default-features = false }
 # The parser of the bootstrap file.
 tabellarius = { path = "../crates/tabellarius" }
+tabellarius-audit = { path = "../crates/audit" }
+tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
 tabellarius-types = { path = "../crates/types" }
@@ -124,6 +126,13 @@ bench = false
 [[bin]]
 name = "bootstrap"
 path = "fuzz_targets/bootstrap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "setting_value"
+path = "fuzz_targets/setting_value.rs"
 test = false
 doc = false
 bench = false

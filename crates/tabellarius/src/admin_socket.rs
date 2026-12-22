@@ -128,12 +128,13 @@ pub(crate) struct Service {
 
 impl Service {
     /// Serves `socket` until `stop`, then says goodbye to each connection
-    /// and returns once all ended, cutting those left after `patience`.
+    /// and returns once all ended, cutting those left after `patience`, which
+    /// is asked for when `stop` comes.
     pub(crate) async fn run(
         self,
         socket: AdminSocket,
         stop: CancellationToken,
-        patience: Duration,
+        patience: impl FnOnce() -> Duration,
     ) {
         let AdminSocket { listener, path } = socket;
         let mut connections = JoinSet::new();
@@ -170,7 +171,7 @@ impl Service {
             tracing::warn!(%error, "the admin socket file stays behind");
         }
         drop(listener);
-        let ended = timeout(patience, async {
+        let ended = timeout(patience(), async {
             while connections.join_next().await.is_some() {}
         });
         if ended.await.is_err() {

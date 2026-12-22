@@ -788,12 +788,13 @@ fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
         (SealLabel::PageEncryption, EVERY_DEK, true),
         (SealLabel::BlobSealing, EVERY_DEK, true),
     ];
-    let mac_table: [(MacLabel, &[KeyKind], bool); 5] = [
+    let mac_table: [(MacLabel, &[KeyKind], bool); 6] = [
         (MacLabel::WalFrameMask, EVERY_DEK, true),
         (MacLabel::AuditMac, SERVER_DEK, false),
         (MacLabel::ServerTokenKey, SERVER_DEK, false),
         (MacLabel::ServerUrlKey, SERVER_DEK, false),
         (MacLabel::DailyLogPseudonym, SERVER_DEK, true),
+        (MacLabel::AuditPseudonym, SERVER_DEK, false),
     ];
     assert_eq!(
         seal_table.iter().map(|row| row.0).collect::<Vec<_>>(),
@@ -949,6 +950,9 @@ fn expected_working_key(rule: LabelRule) -> &'static str {
         }
         "tabellarius daily log pseudonym v1" => {
             "079bd746c2cd916c71ca04b7cdefb8d8b80023db3c64fd5da88e854a8e27723a"
+        }
+        "tabellarius audit pseudonym v1" => {
+            "73a897994c534c8b6a6c3782dbad2f29cb2661a9ab1096214f3123890fe14243"
         }
         other => panic!("no known answer for the label `{other}`"),
     }

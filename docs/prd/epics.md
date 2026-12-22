@@ -1404,6 +1404,10 @@ So that STARTTLS, IMAP and HTTPS present valid certificates without manual steps
 **Then** `tls` alone builds it from the protocol-version floor, groups and cipher suites held as audited runtime settings: TLS 1.2 minimum, 1.3 preferred, X25519MLKEM768 offered first, and the SMTP configuration never offering post-quantum groups alone
 **And** building a rustls configuration outside `tls` fails clippy in the PR tier, and a change to the groups or suites applies to new handshakes without a restart and is audited (NFR-18)
 
+**Given** a setting that holds a personal address, the ACME contact being the first (from story 2.2)
+**When** it is registered and changed
+**Then** its registration says so, its audit entry says that it changed without the old or new value (AD-18), the lifecycle registry gives the settings table that category, and the log never holds the address
+
 **Given** the ACME contact set with `tabellarius admin config set` (setup sets it from epic 7)
 **When** the `acme` crate first runs
 **Then** it creates the ACME account, whose key is sealed under the server DEK and held only as an opaque `crypto` handle, in the op-logged `acme` tables of `global.db`
@@ -1731,6 +1735,7 @@ So that slices 1 and 2 run on live traffic and the same host, key and data direc
 **Given** Lorica's `dist/lorica.service`
 **When** this story copies it to `dist/` as the Tabellarius unit, with a provenance header and a `THIRD_PARTY.md` row (AD-24)
 **Then** the unit sets `Type=notify`, `NotifyAccess=main`, `WatchdogSec=`, `LoadCredentialEncrypted=` for the Master key credential, `User=tabellarius`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `AmbientCapabilities=CAP_NET_BIND_SERVICE`, `MemoryMax=`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/tabellarius`, `NoNewPrivileges=yes`, `Restart=on-failure`, `RestartPreventExitStatus=` with the non-restartable exit status of story 1.11, `LogNamespace=tabellarius`, and Lorica's other hardening directives `[ASSUMPTION: WatchdogSec=30s, MemoryMax=1536M]`
+**And** its `TimeoutStopSec=` is above the upper bound of the `server.drain_deadline` setting (from story 2.2)
 **And** `dist/` also holds the sysusers and tmpfiles entries that create the `tabellarius` system user and `/var/lib/tabellarius` with mode 0700, and the journald namespace configuration whose `MaxRetentionSec=` matches the NFR-23 retention of the data the logs carry (NFR-24) `[ASSUMPTION: 30 days; bootstrap file at /etc/tabellarius/tabellarius.toml]`
 **And** `systemd-analyze security` rates the unit no worse than Lorica's `[ASSUMPTION: Lorica's score as the threshold]`
 
@@ -5506,6 +5511,11 @@ So that tampering is detectable, old entries do not outlive their retention, and
 **And** a checkpoint with any byte altered, or signed by a generation `server.keys` does not hold, fails verification naming that checkpoint
 **And** the Admin console audit log screen shows the latest checkpoint's time and the verification result from it
 
+**Given** an audit log whose end was altered, so that the server refuses every audited change (story 2.2)
+**When** the Operator runs the root-only command that starts a new chain, with a reason
+**Then** the broken entries stay as they are, a signed checkpoint names the break and what verified before it, the new chain starts from that checkpoint, and audited changes work again
+**And** `tabellarius admin audit verify` keeps reporting the break
+
 **Given** the Operator runs `tabellarius admin audit checkpoints export <dir>` `[ASSUMPTION: subcommand name]`
 **When** it completes
 **Then** every retained checkpoint is written to the directory as one self-contained file holding the checkpoint, its signature and its signing key generation, which is the input `tabellarius restore` takes as off-host checkpoints, and an existing file is never overwritten with different content
@@ -5652,13 +5662,13 @@ So that configuration lives in one audited place and no configuration, valid or 
 **And** a workspace test fails on any Cargo feature outside the allow-list of test and platform features, so no feature enables a product capability (AD-23, NFR-31)
 
 **Given** an Administrator session, an FR-23 token with a settings scope, or the CLI as `LocalPeer { uid }`
-**When** they list, read or change a setting through `/api/v1/admin/settings` or `tabellarius admin settings list|get|set|reset` `[ASSUMPTION: subcommand names]`
+**When** they list, read or change a setting through `/api/v1/admin/settings` or `tabellarius admin config list|get|set|reset` (`list`, `get` and `set` exist since story 2.2)
 **Then** each setting is returned with its value, default, bounds, reason, restart flag and weakens-security flag
 **And** a value outside its bounds is refused with a problem-details error naming the bound, and no op is written
 
 **Given** a valid setting change
 **When** it is applied
-**Then** it is one `config` op in `global.db` with an `audit::entry(actor, action, target, reason)` in the same batch, the typed handle of its section publishes the new value after commit, and no service queries the settings tables directly
+**Then** it is one `config` op in `global.db` with an `audit::entry(action, target)` in the same batch, the typed handle of its section publishes the new value after commit, and no service queries the settings tables directly
 **And** a change to a weakens-security setting (for example exposing the admin listener beyond loopback, FR-69) is marked as such in its audit entry and in the API listing of weakened settings
 
 **Given** a setting flagged as needing a restart
@@ -5704,7 +5714,7 @@ So that restarts and upgrades lose no acknowledged mail and a dead writer never 
 **And** SMTP transactions and submissions in DATA reach their durable commit and receive `250` if they complete within the drain deadline, queue workers stop between attempts, writers flush, and the process exits 0
 **And** a transaction that cannot reach its commit by the deadline is aborted without a `250`, so its sender retries and no acknowledged message is lost (NFR-11)
 
-**Given** the drain deadline setting (`process.drain_deadline`, default 1.5 seconds, FR-87) `[ASSUMPTION: key name and bounds of 1 to 30 seconds]`
+**Given** the drain deadline setting (`server.drain_deadline` since story 2.2, default 1.5 seconds, bounds of 1 to 30 seconds, FR-87)
 **When** a transaction outlives it
 **Then** the transaction is aborted as above with a temporary error, so its sender retries the transfer, and the drain, writer flush included, completes within the deadline, so the default drain plus the 3-second startup of NFR-7 keeps the worst-case interruption under 5 seconds (FR-87) `[ASSUMPTION: in-flight transactions are cut early enough to leave the writer flush inside the deadline]`
 

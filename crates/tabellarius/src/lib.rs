@@ -11,9 +11,11 @@
 //! Success is 0. A store whose `oplog` holds an op this build does not
 //! know exits with its own status, which the systemd unit must not
 //! restart on (`exit_status::UNKNOWN_OP`); a command line that does not
-//! parse exits with the parser's; every other failure exits with
-//! `exit_status::FAILURE`, as does a build that carries a test-only
-//! feature of the store (fault injection, pause seams), which never runs.
+//! parse exits with the parser's; `tabellarius admin audit verify` has a
+//! status for an altered log (`exit_status::AUDIT_LOG_ALTERED`); every
+//! other failure exits with `exit_status::FAILURE`, as does a build that
+//! carries a test-only feature of the store (fault injection, pause seams),
+//! which never runs.
 
 #![forbid(unsafe_code)]
 
@@ -29,19 +31,26 @@ mod maintenance;
 mod metrics;
 mod pseudonyms;
 mod registry;
+mod settings;
 mod supervisor;
 mod watchdog;
 
 #[cfg(test)]
 mod process_tests;
+#[cfg(test)]
+mod replay_tests;
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
 use clap::Parser;
+use tabellarius_admin::AuditVerification;
 
-use crate::command_line::{AdminCommand, Command, CommandLine};
+use crate::admin_client::{AdminClient, ClientError};
+use crate::command_line::{
+    AdminCommand, AdminOptions, AuditCommand, Command, CommandLine, ConfigCommand,
+};
 use crate::registry::{InvalidRegistry, Registries};
 
 /// Refuses a build that carries a test-only feature, `enabled`.
@@ -85,27 +94,74 @@ fn run(
     };
     match command {
         Command::Serve(options) => supervisor::serve(&options.config, registries, |api, _, _| api),
-        Command::Admin(options) => match options.command {
-            AdminCommand::Status => match admin_client::status(&options.socket_path()) {
-                Ok(status) => {
-                    let mut output = std::io::stdout();
-                    let written = write!(output, "{}", admin_client::Report(&status))
-                        .and_then(|()| output.flush());
-                    match written {
-                        Ok(()) => exit_status::SUCCESS,
-                        Err(error) => {
-                            complain(format_args!("cannot write the status: {error}"));
-                            exit_status::FAILURE
-                        }
-                    }
-                }
-                Err(error) => {
-                    complain(&error);
-                    exit_status::FAILURE
-                }
-            },
+        Command::Admin(options) => match administer(&options) {
+            Ok(()) => exit_status::SUCCESS,
+            Err(Failed { status, problem }) => {
+                complain(problem);
+                status
+            }
         },
     }
+}
+
+/// Why a command failed: what to say and the status to exit with.
+struct Failed {
+    status: u8,
+    problem: String,
+}
+
+impl From<ClientError> for Failed {
+    fn from(error: ClientError) -> Self {
+        Self {
+            status: exit_status::FAILURE,
+            problem: error.to_string(),
+        }
+    }
+}
+
+/// Runs one `tabellarius admin` command against the running server.
+fn administer(options: &AdminOptions) -> Result<(), Failed> {
+    let server = AdminClient::new(options.socket_path());
+    match &options.command {
+        AdminCommand::Status => print(admin_client::Report(&server.status()?)),
+        AdminCommand::Config { command } => match command {
+            ConfigCommand::List => print(admin_client::Settings(&server.settings()?)),
+            ConfigCommand::Get { key } => {
+                let setting = server.setting(key)?;
+                for note in admin_client::notes(&setting) {
+                    complain(note);
+                }
+                print(format_args!("{}\n", setting.value))
+            }
+            ConfigCommand::Set { key, value, reason } => {
+                let changed = server.change_setting(key, value, reason.as_deref())?;
+                print(admin_client::Changed { key, changed })
+            }
+        },
+        AdminCommand::Audit {
+            command: AuditCommand::Verify,
+        } => match server.verify_audit_log()? {
+            AuditVerification::Intact { entries } => {
+                print(format_args!("the audit log is intact: {entries} entries\n"))
+            }
+            AuditVerification::Broken { failure } => Err(Failed {
+                status: exit_status::AUDIT_LOG_ALTERED,
+                problem: format!("the audit log does not verify: {failure}"),
+            }),
+        },
+    }
+}
+
+/// Writes `answer` for the person or the script that asked: a failure to do
+/// so is one of the command.
+fn print(answer: impl std::fmt::Display) -> Result<(), Failed> {
+    let mut output = std::io::stdout();
+    write!(output, "{answer}")
+        .and_then(|()| output.flush())
+        .map_err(|error| Failed {
+            status: exit_status::FAILURE,
+            problem: format!("cannot write the answer: {error}"),
+        })
 }
 
 /// Tells the person at the terminal, or the journal before the log is set

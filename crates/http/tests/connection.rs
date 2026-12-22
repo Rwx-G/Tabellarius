@@ -203,16 +203,24 @@ async fn a_request_past_its_time_is_answered_with_a_problem() {
         request_timeout: SHORT / 4,
         ..LIMITS
     };
-    // A slow handler, and a body that never comes.
-    for request in [
-        "GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
-        "POST /length HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 5\r\n\r\n",
+    // A slow handler, and a body that never comes. A safe method has no
+    // effect to be unsure of.
+    for (request, may_have_effect) in [
+        (
+            "GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            false,
+        ),
+        (
+            "POST /length HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 5\r\n\r\n",
+            true,
+        ),
     ] {
         let mut connection = Connection::open(limits);
         connection.send(request).await;
         let received = connection.rest().await;
         assert!(received.starts_with("HTTP/1.1 503"), "{received}");
-        assert!(received.contains("is unknown"), "{received}");
+        assert!(received.contains("took too long"), "{received}");
+        assert_eq!(received.contains("effect"), may_have_effect, "{received}");
         assert!(received.contains("application/problem+json"), "{received}");
     }
 }

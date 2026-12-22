@@ -1,0 +1,713 @@
+//! The log over a real store: what it records, and what [`verify`] says of
+//! a store somebody changed behind the server's back.
+
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tabellarius_store::test_families::test_master_keys;
+use tabellarius_store::{KeyringFamily, LifecycleRegistry, Registry, SequenceFamily};
+use tabellarius_types::actor::Principal;
+use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::id::AllocatedId;
+use tabellarius_types::limits::AUDIT_VERIFY_PAGE_ENTRIES;
+use tabellarius_types::{Clock, ManualClock, SystemClock};
+
+use super::*;
+use crate::family::{END, ENTRIES, PSEUDONYMS};
+
+const AT: i64 = 1_796_515_200_000;
+const GLOBAL: DatabaseName = DatabaseName::Global;
+
+/// A store with the families the log needs, removed on drop.
+struct Site {
+    root: PathBuf,
+    registry: Arc<Registry>,
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Site {
+    async fn new(name: &str) -> (Self, Store) {
+        let root =
+            std::env::temp_dir().join(format!("tabellarius-audit-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(root.join("data")).expect("created");
+        let registry = Registry::builder()
+            .family::<KeyringFamily>()
+            .family::<SequenceFamily>()
+            .family::<AuditFamily>()
+            .build()
+            .expect("registry");
+        let site = Self {
+            root,
+            registry: Arc::new(registry),
+        };
+        let store = site.open().await;
+        (site, store)
+    }
+
+    async fn open(&self) -> Store {
+        Store::open(
+            self.root.join("data"),
+            test_master_keys(&self.root.join("credentials")).expect("KEK"),
+            Arc::clone(&self.registry),
+            Arc::new(ManualClock::new(AT)),
+        )
+        .await
+        .expect("opened")
+    }
+}
+
+fn account(number: u64) -> AccountId {
+    AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
+}
+
+fn change(new: &str) -> Action {
+    Action::SettingChange {
+        old: Some("old".to_owned()),
+        new: new.to_owned(),
+        weakens_security: false,
+    }
+}
+
+fn a_setting() -> Target {
+    Target::Setting("test.setting".to_owned())
+}
+
+async fn record_as(store: &Store, principal: Principal, new: &str, target: Target) {
+    let actor = Actor::new(principal)
+        .with_reason("a test")
+        .expect("short")
+        .with_client("tests");
+    record(store, actor, Origin::Administrator, AT, change(new), target)
+        .await
+        .expect("recorded");
+}
+
+async fn record_settings(store: &Store, count: usize) {
+    for number in 0..count {
+        let principal = Principal::LocalPeer { uid: 1000 };
+        record_as(store, principal, &number.to_string(), a_setting()).await;
+    }
+}
+
+async fn tamper(store: &Store, sql: &str) {
+    store.tamper(GLOBAL, sql).await.expect("tampered");
+}
+
+async fn verified(store: &Store) -> Verification {
+    verify(store).await.expect("read")
+}
+
+/// The column `column` of every entry, in order.
+async fn column(store: &Store, column: &'static str) -> Vec<Option<String>> {
+    store
+        .read(GLOBAL, move |connection| {
+            connection
+                .prepare(&format!(
+                    "SELECT CAST({column} AS TEXT) FROM {ENTRIES} ORDER BY position"
+                ))?
+                .query_map([], |row| row.get(0))?
+                .collect()
+        })
+        .await
+        .expect("read")
+}
+
+#[tokio::test]
+async fn an_empty_log_is_intact() {
+    let (_site, store) = Site::new("empty").await;
+    assert!(end_verifies(&store).await.expect("read"));
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 0 });
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn an_entry_holds_what_its_batch_says() {
+    let (_site, store) = Site::new("fields").await;
+    let peer = Principal::LocalPeer { uid: 1000 };
+    let mut batch = Batch::new(
+        Actor::new(peer).with_reason("why").expect("short"),
+        Origin::Administrator,
+        AT,
+    );
+    // The second sees the first, not committed yet.
+    batch.push::<AuditFamily>(entry(change("one"), a_setting()));
+    batch.push::<AuditFamily>(entry(
+        Action::SettingChange {
+            old: Some("one".to_owned()),
+            new: "two".to_owned(),
+            weakens_security: true,
+        },
+        a_setting(),
+    ));
+    store.submit(GLOBAL, batch).await.expect("committed");
+    record(
+        &store,
+        Actor::new(Principal::System).with_client("a client"),
+        Origin::System,
+        AT + 1,
+        Action::SettingChange {
+            old: None,
+            new: "three".to_owned(),
+            weakens_security: false,
+        },
+        a_setting(),
+    )
+    .await
+    .expect("recorded");
+
+    let at = AT.to_string();
+    let later = (AT + 1).to_string();
+    for (name, expected) in [
+        ("position", [Some("1"), Some("2"), Some("3")]),
+        ("at_unix_ms", [Some(&*at), Some(&*at), Some(&*later)]),
+        (
+            "actor_kind",
+            [Some("local_peer"), Some("local_peer"), Some("system")],
+        ),
+        ("actor", [Some("1000"), Some("1000"), None]),
+        ("reason", [Some("why"), Some("why"), None]),
+        ("client", [None, None, Some("a client")]),
+        ("action", [Some("setting.change"); 3]),
+        ("target_kind", [Some("setting"); 3]),
+        ("target", [Some("test.setting"); 3]),
+        ("old_value", [Some("old"), Some("one"), None]),
+        ("new_value", [Some("one"), Some("two"), Some("three")]),
+        ("weakens_security", [Some("0"), Some("1"), Some("0")]),
+    ] {
+        let found = column(&store, name).await;
+        assert_eq!(
+            found,
+            expected.map(|text| text.map(str::to_owned)),
+            "{name}"
+        );
+    }
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 3 });
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn a_log_of_several_pages_verifies() {
+    let (_site, store) = Site::new("pages").await;
+    let entries = u64::from(AUDIT_VERIFY_PAGE_ENTRIES) * 2 + 3;
+    let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
+    for number in 0..entries {
+        batch.push::<AuditFamily>(entry(change(&number.to_string()), a_setting()));
+    }
+    store.submit(GLOBAL, batch).await.expect("committed");
+    assert_eq!(verified(&store).await, Verification::Intact { entries });
+    let last_page = entries - 1;
+    tamper(
+        &store,
+        &format!("UPDATE {ENTRIES} SET new_value = 'x' WHERE position = {last_page}"),
+    )
+    .await;
+    assert_eq!(
+        verified(&store).await,
+        Verification::Broken(Failure::Altered { entry: last_page })
+    );
+    store.close().await.expect("closed");
+}
+
+/// Changes one byte, or one unit of a number, in each column of the table,
+/// whatever columns it has.
+#[tokio::test]
+async fn an_entry_altered_in_any_column_fails_at_its_position() {
+    const ALTERED: u64 = 2;
+    let (_site, store) = Site::new("altered").await;
+    record_settings(&store, 4).await;
+    tamper(
+        &store,
+        &format!("CREATE TABLE kept AS SELECT * FROM {ENTRIES}"),
+    )
+    .await;
+    let columns: Vec<(String, String)> = store
+        .read(GLOBAL, |connection| {
+            connection
+                .prepare("SELECT name, type FROM pragma_table_info(?1)")?
+                .query_map([ENTRIES], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .await
+        .expect("read");
+    assert!(!columns.is_empty());
+    for (name, kind) in columns {
+        let altered = match kind.as_str() {
+            // The last position is 4: no other entry is in the way.
+            "INTEGER" if name == "position" => "position + 10".to_owned(),
+            "INTEGER" => format!("{name} + 1"),
+            "TEXT" => format!("ifnull('~' || substr({name}, 2), '~')"),
+            "BLOB" => format!(
+                "CAST(CASE substr({name}, 1, 1) WHEN x'ff' THEN x'fe' ELSE x'ff' END
+                     || substr({name}, 2) AS BLOB)"
+            ),
+            other => panic!("no way to alter {name}, a {other}"),
+        };
+        tamper(
+            &store,
+            &format!("UPDATE {ENTRIES} SET {name} = {altered} WHERE position = {ALTERED}"),
+        )
+        .await;
+        let expected = match name.as_str() {
+            "position" => Failure::Missing {
+                first: ALTERED,
+                last: ALTERED,
+            },
+            "key_generation" => Failure::UnknownKey { entry: ALTERED },
+            _ => Failure::Altered { entry: ALTERED },
+        };
+        assert_eq!(
+            verified(&store).await,
+            Verification::Broken(expected),
+            "{name}"
+        );
+        assert!(expected.to_string().contains(&ALTERED.to_string()));
+        tamper(
+            &store,
+            &format!("DELETE FROM {ENTRIES}; INSERT INTO {ENTRIES} SELECT * FROM kept"),
+        )
+        .await;
+        assert_eq!(verified(&store).await, Verification::Intact { entries: 4 });
+    }
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn a_text_that_is_no_longer_utf8_is_an_altered_entry() {
+    let (_site, store) = Site::new("utf8").await;
+    record_settings(&store, 1).await;
+    tamper(
+        &store,
+        &format!("UPDATE {ENTRIES} SET reason = CAST(x'ff' AS TEXT)"),
+    )
+    .await;
+    assert_eq!(
+        verified(&store).await,
+        Verification::Broken(Failure::Altered { entry: 1 })
+    );
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn a_missing_entry_is_named_wherever_it_was() {
+    for (name, removed, first, last) in [
+        ("first", "position = 1", 1, 1),
+        ("middle", "position = 3", 3, 3),
+        ("run", "position IN (2, 3)", 2, 3),
+        ("last", "position = 5", 5, 5),
+        ("tail", "position >= 4", 4, 5),
+        ("all", "true", 1, 5),
+    ] {
+        let (_site, store) = Site::new(&format!("missing-{name}")).await;
+        record_settings(&store, 5).await;
+        tamper(&store, &format!("DELETE FROM {ENTRIES} WHERE {removed}")).await;
+        let expected = Verification::Broken(Failure::Missing { first, last });
+        assert_eq!(verified(&store).await, expected, "{name}");
+        // The next entry does not hide the gap.
+        record_settings(&store, 1).await;
+        assert_eq!(verified(&store).await, expected, "{name}");
+        store.close().await.expect("closed");
+    }
+}
+
+#[tokio::test]
+async fn an_end_that_does_not_match_is_found_and_nothing_is_appended_to_it() {
+    let end_altered = Failure::End { last_found: 3 };
+    for (name, sql, expected) in [
+        ("gone", format!("DELETE FROM {END}"), end_altered),
+        (
+            "moved",
+            format!("UPDATE {END} SET position = 2"),
+            end_altered,
+        ),
+        // What someone cutting the last entry off would have to forge.
+        (
+            "cut",
+            format!(
+                "DELETE FROM {ENTRIES} WHERE position = 3;
+                 UPDATE {END} SET position = 2,
+                     entry_mac = (SELECT mac FROM {ENTRIES} WHERE position = 2)"
+            ),
+            Failure::End { last_found: 2 },
+        ),
+        (
+            "emptied",
+            format!("DELETE FROM {ENTRIES}; UPDATE {END} SET position = 0"),
+            Failure::End { last_found: 0 },
+        ),
+        (
+            "unknown-key",
+            format!("UPDATE {END} SET key_generation = 9"),
+            end_altered,
+        ),
+    ] {
+        let (_site, store) = Site::new(&format!("end-{name}")).await;
+        record_settings(&store, 3).await;
+        assert!(end_verifies(&store).await.expect("read"), "{name}");
+        tamper(&store, &sql).await;
+        assert_eq!(
+            verified(&store).await,
+            Verification::Broken(expected),
+            "{name}"
+        );
+        assert!(!expected.to_string().contains("entry 0"), "{expected}");
+        assert_nothing_is_appended(&store).await;
+        assert_eq!(
+            verified(&store).await,
+            Verification::Broken(expected),
+            "{name}"
+        );
+        store.close().await.expect("closed");
+    }
+}
+
+async fn assert_nothing_is_appended(store: &Store) {
+    assert!(!end_verifies(store).await.expect("read"));
+    let NotRecorded(refused) = record(
+        store,
+        Actor::new(Principal::System),
+        Origin::System,
+        AT,
+        change("more"),
+        a_setting(),
+    )
+    .await
+    .expect_err("refused");
+    assert!(refuses_for_its_end(&refused), "{refused}");
+}
+
+/// The row of an older end verifies, but entries come after it: the next
+/// one would take the place of one of them.
+#[tokio::test]
+async fn an_older_end_before_later_entries_is_found_and_not_appended_to() {
+    let (_site, store) = Site::new("older-end").await;
+    record_settings(&store, 2).await;
+    tamper(&store, &format!("CREATE TABLE kept AS SELECT * FROM {END}")).await;
+    record_settings(&store, 2).await;
+    tamper(
+        &store,
+        &format!("DELETE FROM {END}; INSERT INTO {END} SELECT * FROM kept"),
+    )
+    .await;
+    assert_eq!(
+        verified(&store).await,
+        Verification::Broken(Failure::End { last_found: 4 })
+    );
+    assert_nothing_is_appended(&store).await;
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn an_entry_before_the_first_position_is_found() {
+    let (_site, store) = Site::new("before-first").await;
+    record_settings(&store, 2).await;
+    for position in [0, -7] {
+        tamper(
+            &store,
+            &format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 CREATE TABLE added AS SELECT * FROM {ENTRIES} WHERE position = 1;
+                 UPDATE added SET position = {position};
+                 INSERT INTO {ENTRIES} SELECT * FROM added;
+                 DROP TABLE added;
+                 PRAGMA ignore_check_constraints = OFF;"
+            ),
+        )
+        .await;
+        let failure = Failure::BeforeFirst { position };
+        assert_eq!(verified(&store).await, Verification::Broken(failure));
+        assert!(failure.to_string().contains(&position.to_string()));
+    }
+    store.close().await.expect("closed");
+}
+
+/// Reading the end of the log and its entries is not one transaction: an
+/// entry appended between two pages must not look like an alteration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_verifies_at_any_moment_while_entries_are_appended() {
+    const APPENDED: usize = 300;
+    let (_site, store) = Site::new("appending").await;
+    let store = Arc::new(store);
+    let appending = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { record_settings(&store, APPENDED).await }
+    });
+    let mut walks = 0;
+    let mut most = 0;
+    while !appending.is_finished() {
+        let found = verified(&store).await;
+        let Verification::Intact { entries } = found else {
+            panic!("walk {walks}: {found:?}");
+        };
+        assert!(entries >= most, "{entries} after {most}");
+        most = entries;
+        assert!(end_verifies(&store).await.expect("read"));
+        walks += 1;
+    }
+    appending.await.expect("appended");
+    assert!(walks > 10, "{walks} walks met no append");
+    let entries = u64::try_from(APPENDED).expect("small");
+    assert_eq!(verified(&store).await, Verification::Intact { entries });
+    let store = Arc::into_inner(store).expect("the last holder");
+    store.close().await.expect("closed");
+}
+
+/// The limits `docs/security/threat-model.md` states: without anything kept
+/// off the host, an earlier state of the log looks like the log.
+#[tokio::test]
+async fn an_earlier_state_put_back_whole_is_not_found() {
+    let (_site, store) = Site::new("earlier").await;
+    record_settings(&store, 2).await;
+    tamper(&store, &format!("CREATE TABLE kept AS SELECT * FROM {END}")).await;
+    record_settings(&store, 1).await;
+    tamper(
+        &store,
+        &format!(
+            "DELETE FROM {ENTRIES} WHERE position = 3; DELETE FROM {END};
+             INSERT INTO {END} SELECT * FROM kept"
+        ),
+    )
+    .await;
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 2 });
+    tamper(&store, &format!("DELETE FROM {ENTRIES}; DELETE FROM {END}")).await;
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 0 });
+    store.close().await.expect("closed");
+}
+
+/// Another limit the threat model states: the entries verify, and stand for
+/// another account.
+#[tokio::test]
+async fn a_pseudonym_given_to_another_account_is_not_found() {
+    let (_site, store) = Site::new("reassigned").await;
+    record_as(&store, Principal::System, "1", Target::Account(account(41))).await;
+    tamper(&store, &format!("UPDATE {PSEUDONYMS} SET account = 42")).await;
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 1 });
+    record_as(&store, Principal::System, "2", Target::Account(account(42))).await;
+    let targets = column(&store, "target").await;
+    assert_eq!(targets[0], targets[1]);
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn an_entry_added_by_hand_is_found() {
+    let (_site, store) = Site::new("added").await;
+    record_settings(&store, 2).await;
+    tamper(
+        &store,
+        &format!(
+            "CREATE TABLE added AS SELECT * FROM {ENTRIES} WHERE position = 2;
+             UPDATE added SET position = 3;
+             INSERT INTO {ENTRIES} SELECT * FROM added"
+        ),
+    )
+    .await;
+    assert_eq!(
+        verified(&store).await,
+        Verification::Broken(Failure::Altered { entry: 3 })
+    );
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn an_account_keeps_its_pseudonym_until_its_row_goes() {
+    let (_site, store) = Site::new("pseudonyms").await;
+    let (first, second) = (account(41), account(42));
+    record_as(
+        &store,
+        Principal::Account(first),
+        "1",
+        Target::Account(first),
+    )
+    .await;
+    record_as(
+        &store,
+        Principal::Account(first),
+        "2",
+        Target::Account(second),
+    )
+    .await;
+    store.rotate_server_dek().await.expect("rotated");
+    record_as(&store, Principal::System, "3", Target::Account(first)).await;
+
+    let actors = column(&store, "actor").await;
+    let targets = column(&store, "target").await;
+    assert_eq!(actors[0], targets[0]);
+    assert_eq!(actors[1], actors[0]);
+    assert_ne!(targets[1], targets[0]);
+    assert_eq!(targets[2], targets[0], "kept across a rotation of the key");
+
+    let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
+    batch.push::<AuditFamily>(delete_pseudonym(first));
+    batch.push::<AuditFamily>(delete_pseudonym(account(43)));
+    store.submit(GLOBAL, batch).await.expect("deleted");
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 3 });
+    record_as(&store, Principal::System, "4", Target::Account(first)).await;
+    record_as(&store, Principal::System, "5", Target::Account(second)).await;
+    let targets = column(&store, "target").await;
+    assert_ne!(targets[3], targets[0], "a forgotten account gets another");
+    assert_eq!(targets[4], targets[1]);
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 5 });
+    store.close().await.expect("closed");
+}
+
+/// Without the server DEK nobody can compute which account a pseudonym
+/// stands for: two servers give one account, first named by the entry of
+/// the same position, unrelated ones.
+#[tokio::test]
+async fn a_pseudonym_depends_on_the_key_of_the_server() {
+    let mut pseudonyms = Vec::new();
+    for name in ["keyed-1", "keyed-2"] {
+        let (_site, store) = Site::new(name).await;
+        record_as(&store, Principal::System, "1", Target::Account(account(41))).await;
+        pseudonyms.extend(column(&store, "target").await);
+        store.close().await.expect("closed");
+    }
+    assert_eq!(pseudonyms.len(), 2);
+    assert_ne!(pseudonyms[0], pseudonyms[1]);
+}
+
+/// The op log does hold the id, as the lifecycle registry declares: in the
+/// actor of the batch and beside the pseudonym the op created.
+#[tokio::test]
+async fn an_entry_never_holds_an_account_id() {
+    let (site, store) = Site::new("ids").await;
+    // Long enough that its digits are in no MAC by chance.
+    let named = account(0x0123_4567_89ab_cdef);
+    let id = named.allocated().to_string();
+    let hexadecimal = format!("{:x}", named.allocated());
+    record_as(
+        &store,
+        Principal::Account(named),
+        "1",
+        Target::Account(named),
+    )
+    .await;
+
+    let lifecycle = LifecycleRegistry::builder(&site.registry)
+        .build()
+        .expect("lifecycle");
+    let dump = store.logical_dump(GLOBAL, &lifecycle).await.expect("dump");
+    let table = |name: &str| {
+        let start = dump.find(&format!("table {name} ")).expect("dumped");
+        let rest = &dump[start + 1..];
+        &rest[..rest.find("\ntable ").unwrap_or(rest.len())]
+    };
+    for name in [ENTRIES, END] {
+        let table = table(name).to_lowercase();
+        assert!(!table.contains(&id), "{table}");
+        assert!(!table.contains(&hexadecimal), "{table}");
+    }
+    assert!(table(PSEUDONYMS).contains(&id), "{}", table(PSEUDONYMS));
+
+    let log = store.recorded_oplog(GLOBAL).await.expect("read");
+    let decoded = log.iter().any(|envelope| {
+        // The id as postcard writes it: seven bits a byte, the lowest first.
+        let mut encoded = Vec::new();
+        let mut rest = named.allocated().get();
+        while rest >= 0x80 {
+            encoded.push((rest & 0x7f) as u8 | 0x80);
+            rest >>= 7;
+        }
+        encoded.push(rest as u8);
+        envelope
+            .windows(encoded.len())
+            .any(|window| window == encoded)
+    });
+    assert!(decoded, "the residue the registry declares is there");
+    for name in [ENTRIES, PSEUDONYMS] {
+        let table = lifecycle
+            .table(tabellarius_store::DatabaseKind::Global, name)
+            .expect("registered");
+        let residue = table.registration.residue.as_ref().expect("declared");
+        assert!(residue.what.contains("id"), "{}", residue.what);
+    }
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn a_rotation_of_the_server_key_leaves_the_chain_whole_and_the_old_key_live() {
+    let (_site, store) = Site::new("rotation").await;
+    record_settings(&store, 2).await;
+    store.rotate_server_dek().await.expect("rotated");
+    record_settings(&store, 2).await;
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 4 });
+    let generations = column(&store, "key_generation").await;
+    assert_eq!(generations[0], generations[1]);
+    assert_ne!(generations[1], generations[2]);
+
+    // The log needs the old generation, which is no failure.
+    let report = store.maintain(&NoAlerts).await.expect("maintained");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert!(
+        report
+            .retirements_waiting
+            .iter()
+            .any(|waiting| matches!(waiting.reason, StoreError::ServerDekNamed { .. })),
+        "{:?}",
+        report.retirements_waiting
+    );
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 4 });
+    store.close().await.expect("closed");
+}
+
+#[tokio::test]
+async fn an_action_that_is_not_recorded_is_told_so() {
+    let (_site, store) = Site::new("refused").await;
+    store.stop_writer(GLOBAL, "a test").expect("stopped");
+    let mut acted = false;
+    let recorded = record(
+        &store,
+        Actor::new(Principal::System),
+        Origin::System,
+        AT,
+        change("new"),
+        a_setting(),
+    )
+    .await
+    .map(|()| acted = true);
+    assert!(matches!(
+        recorded,
+        Err(NotRecorded(StoreError::WriterStopped { .. }))
+    ));
+    assert!(!acted);
+    assert_eq!(verified(&store).await, Verification::Intact { entries: 0 });
+}
+
+/// Not a test: times [`verify`] on a large log, for the figure
+/// `docs/testing.md` gives.
+#[tokio::test]
+#[ignore = "a measurement, on a release build: see docs/testing.md"]
+async fn the_verification_of_a_large_log_is_timed() {
+    const ENTRIES: u64 = 100_000;
+    const BATCH: u64 = 1000;
+    let (site, store) = Site::new("large").await;
+    for first in (0..ENTRIES).step_by(usize::try_from(BATCH).expect("small")) {
+        let actor = Actor::new(Principal::LocalPeer { uid: 1000 })
+            .with_reason("a reason as long as the ones people write")
+            .expect("short")
+            .with_client("tabellarius/0.1.0");
+        let mut batch = Batch::new(actor, Origin::Administrator, AT);
+        for number in first..first + BATCH {
+            batch.push::<AuditFamily>(entry(change(&number.to_string()), a_setting()));
+        }
+        store.submit(GLOBAL, batch).await.expect("committed");
+    }
+    store.close().await.expect("closed");
+    // Opened again, so no page is in the cache of the store.
+    let store = site.open().await;
+    let clock = SystemClock;
+    let started = clock.monotonic();
+    let found = verified(&store).await;
+    let elapsed = clock.monotonic() - started;
+    assert_eq!(found, Verification::Intact { entries: ENTRIES });
+    println!(
+        "{ENTRIES} entries verified in {elapsed:?}, {:.0} a second",
+        f64::from(u32::try_from(ENTRIES).expect("small")) / elapsed.as_secs_f64()
+    );
+    store.close().await.expect("closed");
+}

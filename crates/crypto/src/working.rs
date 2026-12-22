@@ -110,6 +110,12 @@ closed_enum! {
             dek: DekRule::ServerDekOnly,
             scope: ScopeRule::Required,
         },
+        /// Pseudonyms in the audit log, from the server DEK.
+        AuditPseudonym => LabelRule {
+            info: "tabellarius audit pseudonym v1",
+            dek: DekRule::ServerDekOnly,
+            scope: ScopeRule::Optional,
+        },
     }
 }
 

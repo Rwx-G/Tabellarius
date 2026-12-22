@@ -139,6 +139,18 @@ pub const STORE_SUBMISSION_CHANNEL_DEPTH: u64 = 32;
 /// peer (an IMAP `ID`, a user agent) and is truncated to it.
 pub const ACTOR_TEXT_MAX_BYTES: usize = 256;
 
+/// Longest value of a text setting (AD-23), in UTF-8 bytes. A registration
+/// may set a lower bound. A change stores the value three times: in its
+/// row, and in the audit entry as the old and the new value.
+pub const SETTING_TEXT_MAX_BYTES: usize = 1024;
+
+/// Longest key of a setting (AD-23), in bytes.
+pub const SETTING_KEY_MAX_BYTES: usize = 128;
+
+/// Entries of the audit log (AD-18) its verification reads at once: a page
+/// is held in memory, and a read connection is given back after each.
+pub const AUDIT_VERIFY_PAGE_ENTRIES: u32 = 256;
+
 /// Journal writes (AD-17) one database buffers between two group commits;
 /// past it, a new one is refused until the next commit. It counts the
 /// caller's closures, each with its captures, not the rows a closure
@@ -221,17 +233,24 @@ pub const ADMIN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the server drains when it is told to stop, the store's close
-/// included (AD-30, FR-87): with the [`STARTUP_DEADLINE`] it bounds the
-/// interruption of a restart. A constant until the settings registry
-/// (story 2.2) takes it over.
-pub const DRAIN_DEADLINE: Duration = Duration::from_millis(1500);
+/// included (AD-30, FR-87), unless the setting `server.drain_deadline` says
+/// otherwise: with the [`STARTUP_DEADLINE`] it bounds the interruption of a
+/// restart.
+pub const DRAIN_DEADLINE_DEFAULT: Duration = Duration::from_millis(1500);
 
-/// The part of [`DRAIN_DEADLINE`] kept for the store's close: connections
-/// still open when only this much is left are cut, unacknowledged.
+/// The shortest drain an Operator can set: the reserves below fit in it.
+pub const DRAIN_DEADLINE_MIN: Duration = Duration::from_secs(1);
+
+/// The longest drain an Operator can set. A service manager must wait longer
+/// than this before it kills the server.
+pub const DRAIN_DEADLINE_MAX: Duration = Duration::from_secs(30);
+
+/// The part of the drain kept for the store's close: connections still open
+/// when only this much is left are cut, unacknowledged.
 pub const DRAIN_STORE_RESERVE: Duration = Duration::from_millis(500);
 
-/// The part of [`DRAIN_DEADLINE`] kept for the process to exit once the
-/// drain was cut.
+/// The part of the drain kept for the process to exit once the drain was
+/// cut.
 pub const DRAIN_EXIT_RESERVE: Duration = Duration::from_millis(100);
 
 /// NFR-7: from the start of the process to the first connection accepted,
@@ -615,7 +634,7 @@ pub const fn memory_budget_total() -> u64 {
 }
 
 const _: () = assert!(
-    DRAIN_STORE_RESERVE.as_millis() < DRAIN_DEADLINE.as_millis()
+    DRAIN_STORE_RESERVE.as_millis() < DRAIN_DEADLINE_MIN.as_millis()
         && DRAIN_EXIT_RESERVE.as_millis() < DRAIN_STORE_RESERVE.as_millis(),
     "the drain leaves no time for the connections or for the store"
 );

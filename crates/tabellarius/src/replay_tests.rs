@@ -1,0 +1,374 @@
+//! The replay property (AD-5 Proof) over the registry this binary
+//! assembles: random ops of every registered variant, replayed onto an
+//! empty store, give identical logical dumps. A variant nobody taught
+//! [`Run::submit`] to make fails the test, so a family cannot join the
+//! registry without it. The store's own suite runs the same property over
+//! its test families.
+
+use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::env::VarError;
+use std::fs;
+use std::hash::BuildHasher;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tabellarius_audit::{Action, AuditFamily, Target};
+use tabellarius_config::Settings;
+use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys};
+use tabellarius_store::test_families::{TEST_KEK_HEX, create_test_account};
+use tabellarius_store::{
+    Batch, DatabaseKind, DatabaseName, KeyringFamily, KeyringOp, RetireAccountDek, SequenceFamily,
+    SequenceOp, Store,
+};
+use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::{Clock, ManualClock};
+
+use crate::registry::{assemble, lifecycle};
+use crate::settings;
+
+const AT: i64 = 1_796_515_200_000;
+const GLOBAL: DatabaseName = DatabaseName::Global;
+
+/// The cases of a run: each opens three stores.
+const CASES: u64 = 6;
+/// The random ops of a case, beside one of each variant.
+const RANDOM_OPS: usize = 40;
+/// The variable naming the seed of a run to reproduce, as in the store's
+/// suite.
+const SEED_VARIABLE: &str = "TABELLARIUS_REPLAY_SEED";
+
+/// A small seeded generator (SplitMix64).
+struct Generator(u64);
+
+impl Generator {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+fn seed() -> u64 {
+    match std::env::var(SEED_VARIABLE) {
+        Ok(seed) => seed
+            .parse()
+            .unwrap_or_else(|error| panic!("{SEED_VARIABLE}={seed:?} is not a seed: {error}")),
+        Err(VarError::NotPresent) => RandomState::new().hash_one(SEED_VARIABLE),
+        Err(error) => panic!("{SEED_VARIABLE} is not a seed: {error}"),
+    }
+}
+
+/// Prints the seed when the case it guards panics.
+struct SeedReport(u64);
+
+impl Drop for SeedReport {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "the replay property failed for seed {seed}; rerun with {SEED_VARIABLE}={seed}",
+                seed = self.0
+            );
+        }
+    }
+}
+
+/// A scratch directory of its own, removed on drop.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The Master key of the test generations 1 to `newest`.
+fn master_keys(directory: &Path, newest: usize) -> Arc<MasterKeys> {
+    let directory = directory.join(format!("credentials-{newest}"));
+    fs::create_dir_all(&directory).expect("created");
+    let credential: String = (1..=newest)
+        .map(|generation| {
+            let mut key = TEST_KEK_HEX.to_owned();
+            key.replace_range(..2, &format!("{generation:02x}"));
+            format!("{generation} {key}\n")
+        })
+        .collect();
+    fs::write(directory.join(CREDENTIAL_NAME), credential).expect("written");
+    Arc::new(MasterKeys::load(Some(&directory), &CredentialName::default()).expect("test KEKs"))
+}
+
+async fn open(data: &Path, keys: Arc<MasterKeys>) -> Store {
+    fs::create_dir_all(data).expect("created");
+    let registry = Arc::new(assemble().expect("registry"));
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT));
+    Store::open(data, keys, registry, clock)
+        .await
+        .expect("opened")
+}
+
+fn account(number: u64) -> AccountId {
+    AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
+}
+
+/// The account whose database is replayed too.
+const HOME: u64 = 1;
+
+/// The store the ops go to, with what it takes to make valid ones.
+struct Run<'a> {
+    generator: &'a mut Generator,
+    store: Arc<Store>,
+    settings: Settings,
+    /// The newest DEK generation of each account but [`HOME`] and those a
+    /// retirement was recorded of, whose database no longer opens.
+    accounts: &'a mut BTreeMap<u64, u32>,
+    next_account: &'a mut u64,
+}
+
+impl Run<'_> {
+    fn actor(&mut self) -> Actor {
+        let principal = match self.generator.below(3) {
+            0 => Principal::System,
+            1 => Principal::LocalPeer { uid: 1000 },
+            _ => Principal::Account(self.any_account()),
+        };
+        let mut actor = Actor::new(principal);
+        if self.generator.below(2) == 0 {
+            actor = actor.with_reason("a reason").expect("short");
+        }
+        if self.generator.below(2) == 0 {
+            actor = actor.with_client("a client");
+        }
+        actor
+    }
+
+    fn any_account(&mut self) -> AccountId {
+        account(1 + self.generator.below(5))
+    }
+
+    async fn commit(&mut self, name: DatabaseName, fill: impl FnOnce(&mut Self, &mut Batch)) {
+        let at = AT + i64::try_from(self.generator.below(1000)).expect("small");
+        let mut batch = Batch::new(self.actor(), Origin::Administrator, at);
+        fill(self, &mut batch);
+        self.store.submit(name, batch).await.expect("committed");
+    }
+
+    async fn new_account(&mut self) -> u64 {
+        let number = *self.next_account;
+        *self.next_account += 1;
+        let keys = self.store.new_account_keys(account(number)).expect("keys");
+        self.commit(GLOBAL, |_, batch| {
+            batch.push::<KeyringFamily>(keys);
+        })
+        .await;
+        self.accounts.insert(number, 1);
+        number
+    }
+
+    async fn rotate(&mut self, number: u64) {
+        let actor = self.actor();
+        let generation = self
+            .store
+            .rotate_account_dek(account(number), actor, Origin::System, AT)
+            .await
+            .expect("rotated");
+        self.accounts.insert(number, generation.get());
+    }
+
+    async fn raise(&mut self, name: DatabaseName, kind: DatabaseKind) {
+        self.commit(name, |run, batch| {
+            let above = run.generator.below(4000);
+            batch.push::<SequenceFamily>(SequenceOp::raise(kind, above));
+        })
+        .await;
+    }
+
+    /// Commits a random op of the variant `name` of `family`.
+    async fn submit(&mut self, family: &str, name: &str) {
+        match (family, name) {
+            ("keyring", "CreateAccountKeys") => {
+                self.new_account().await;
+            }
+            ("keyring", "AddAccountDek") => {
+                let number = self.new_account().await;
+                self.rotate(number).await;
+            }
+            ("keyring", "AddShadowDek") => {
+                let actor = self.actor();
+                self.store
+                    .add_shadow_dek(actor, Origin::System, AT)
+                    .await
+                    .expect("added");
+            }
+            ("keyring", "RewrapKeys") => {
+                let actor = self.actor();
+                self.store
+                    .rewrap_keys(actor, Origin::System, AT)
+                    .await
+                    .expect("rewrapped");
+            }
+            ("keyring", "RetireAccountDek") => {
+                let number = self.new_account().await;
+                self.rotate(number).await;
+                let newest = self.accounts.remove(&number).expect("an account");
+                self.commit(GLOBAL, |_, batch| {
+                    batch.push::<KeyringFamily>(KeyringOp::RetireAccountDek(RetireAccountDek {
+                        account: account(number),
+                        generation: newest - 1,
+                    }));
+                })
+                .await;
+            }
+            ("sequence", "RaiseGlobalSequence") => self.raise(GLOBAL, DatabaseKind::Global).await,
+            ("sequence", "RaiseQueueSequence") => {
+                self.raise(DatabaseName::Queue, DatabaseKind::Queue).await;
+            }
+            ("sequence", "RaiseAccountSequence") => {
+                let home = DatabaseName::Account(account(HOME));
+                self.raise(home, DatabaseKind::Account).await;
+            }
+            ("audit", "RecordEntry") => {
+                self.commit(GLOBAL, |run, batch| {
+                    for _ in 0..=run.generator.below(3) {
+                        let action = Action::SettingChange {
+                            old: (run.generator.below(3) > 0)
+                                .then(|| format!("old {}", run.generator.below(9))),
+                            new: format!("new {}", run.generator.below(9)),
+                            weakens_security: run.generator.below(2) == 0,
+                        };
+                        let target = if run.generator.below(2) == 0 {
+                            Target::Account(run.any_account())
+                        } else {
+                            Target::Setting("a.setting".to_owned())
+                        };
+                        batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
+                    }
+                })
+                .await;
+            }
+            ("audit", "DeletePseudonym") => {
+                self.commit(GLOBAL, |run, batch| {
+                    let account = run.any_account();
+                    batch.push::<AuditFamily>(tabellarius_audit::delete_pseudonym(account));
+                })
+                .await;
+            }
+            ("settings", "StoreSetting") => {
+                let actor = self.actor();
+                let value = format!("{}ms", 1000 + self.generator.below(29_000));
+                self.settings
+                    .set(&self.store, actor, AT, "server.drain_deadline", &value)
+                    .await
+                    .expect("set");
+            }
+            _ => panic!("no generator for {name} of {family}: add one here with the variant"),
+        }
+    }
+}
+
+/// The family and name of every variant of this build.
+fn variants() -> Vec<(String, String)> {
+    let list = assemble().expect("registry").id_list();
+    list.lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split(' ').collect();
+            (fields[1].to_owned(), fields[3].to_owned())
+        })
+        .collect()
+}
+
+/// The recorded op log of `original` replayed onto `replayed`, which then
+/// dumps the same.
+async fn assert_replays(original: &Store, replayed: &Store, name: DatabaseName) {
+    let registry = assemble().expect("registry");
+    let lifecycle = lifecycle(&registry).expect("lifecycle");
+    let recorded = original.recorded_oplog(name).await.expect("read");
+    replayed
+        .replay(name, recorded.clone())
+        .await
+        .expect("replayed");
+    assert_eq!(
+        replayed.logical_dump(name, &lifecycle).await.expect("dump"),
+        original.logical_dump(name, &lifecycle).await.expect("dump"),
+        "{name}"
+    );
+    assert_eq!(
+        replayed.recorded_oplog(name).await.expect("read"),
+        recorded,
+        "{name}"
+    );
+}
+
+async fn run_case(generator: &mut Generator, scratch: &Path) {
+    let variants = variants();
+    let data = scratch.join("original");
+    let (mut accounts, mut next_account) = (BTreeMap::new(), HOME + 1);
+    let store = open(&data, master_keys(scratch, 1)).await;
+    create_test_account(&store, account(HOME))
+        .await
+        .expect("created");
+    store.close().await.expect("closed");
+
+    // Under a newer Master key, so a re-wrap has something to do.
+    let store = Arc::new(open(&data, master_keys(scratch, 2)).await);
+    let sections = settings::assemble().expect("settings");
+    let (loaded, _) = Settings::load(sections.registry, &store)
+        .await
+        .expect("loaded");
+    let mut run = Run {
+        generator,
+        store: Arc::clone(&store),
+        settings: loaded,
+        accounts: &mut accounts,
+        next_account: &mut next_account,
+    };
+    for (family, name) in &variants {
+        run.submit(family, name).await;
+    }
+    for _ in 0..RANDOM_OPS {
+        let picked = run.generator.below(variants.len() as u64);
+        let (family, name) = &variants[usize::try_from(picked).expect("small")];
+        run.submit(family, name).await;
+    }
+    run.settings.finish().await;
+    drop(run);
+
+    let replayed = open(&scratch.join("replayed"), master_keys(scratch, 2)).await;
+    // The keys of the account first: its database opens with them.
+    for name in [
+        GLOBAL,
+        DatabaseName::Queue,
+        DatabaseName::Account(account(HOME)),
+    ] {
+        assert_replays(&store, &replayed, name).await;
+    }
+    let store = Arc::into_inner(store).expect("the last holder");
+    store.close().await.expect("closed");
+    replayed.close().await.expect("closed");
+}
+
+#[test]
+fn random_ops_of_every_registered_variant_replay_to_the_same_dumps() {
+    let base = seed();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    for case in 0..CASES {
+        let seed = base.wrapping_add(case);
+        let _report = SeedReport(seed);
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "tabellarius-binary-replay-{}-{case}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&scratch.0).expect("scratch directory");
+        runtime.block_on(run_case(&mut Generator(seed), &scratch.0));
+    }
+}

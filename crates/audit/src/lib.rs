@@ -1,0 +1,168 @@
+//! The audit log of Tabellarius (layer L2, AD-18): who changed what, when
+//! and why, in entries of `global.db` nobody can alter or remove without it
+//! showing, short of holding the server DEK.
+//!
+//! # Writing entries
+//!
+//! This crate alone writes entries. An action that is an op of `global.db`
+//! adds [`entry`] to its own batch, so the action and its entry commit
+//! together or not at all. Any other action calls [`record`] first, which
+//! returns once the entry is durable; the action does not run when it fails.
+//! Either way the actor, its reason, its client and the time are those of
+//! the batch, so an entry never names another actor than the op beside it.
+//!
+//! ```
+//! use tabellarius_audit::{Action, AuditFamily, Target, entry};
+//! use tabellarius_store::Batch;
+//! use tabellarius_types::actor::{Actor, Origin, Principal};
+//!
+//! let actor = Actor::new(Principal::LocalPeer { uid: 0 });
+//! let mut batch = Batch::new(actor, Origin::Administrator, 0);
+//! // The op of the action itself goes in the same batch.
+//! batch.push::<AuditFamily>(entry(
+//!     Action::SettingChange {
+//!         old: Some("1500ms".to_owned()),
+//!         new: "3s".to_owned(),
+//!         weakens_security: false,
+//!     },
+//!     Target::Setting("server.drain_deadline".to_owned()),
+//! ));
+//! ```
+//!
+//! # The chain
+//!
+//! Entries are numbered from 1 without a gap. The MAC of each covers every
+//! field of it and the MAC of the one before, under the audit key of the
+//! newest server DEK generation, which the entry names and thereby keeps
+//! live. One more row records the last entry, under a MAC of its own, so a
+//! log cut short does not look like a shorter log. The writer computes both
+//! in the op's `prepare` and the logged op carries them: replay writes the
+//! same rows without a key.
+//!
+//! An entry is appended only behind an end that verifies: appending to a
+//! log someone cut would record the cut as its end. An audited action is
+//! then refused with it, which is the price of the guarantee:
+//! [`refuses_for_its_end`] tells that failure from the others, and
+//! [`end_verifies`] foresees it.
+//!
+//! [`verify`] walks the whole chain and names the first entry that fails.
+//! What it cannot see is stated in `docs/security/threat-model.md`.
+//!
+//! # Pseudonyms
+//!
+//! An entry never holds an account id. An account, as the actor or as the
+//! target, gets a keyed pseudonym the first time an entry names it, kept in
+//! a table of its own; deleting that row ([`delete_pseudonym`]) leaves the
+//! entries, and their MACs, as they are. The pseudonym also covers the
+//! position of the entry it was made for, so an account named again after
+//! its row went gets another one.
+//!
+//! [`delete_pseudonym`] belongs to the destruction of an account, and to
+//! nothing else. It records no entry of its own, which could not name the
+//! account: the entry of the destruction, in the same batch or before it,
+//! is what tells that it happened.
+//!
+//! No MAC covers that table: whoever can write `global.db` can have an
+//! entry point to another account, and [`verify`] does not see it.
+
+#![forbid(unsafe_code)]
+
+mod chain;
+mod end;
+mod family;
+mod verify;
+
+#[cfg(test)]
+mod tests;
+
+use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
+use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_types::id::AccountId;
+
+pub use family::{AuditError, AuditFamily, AuditOp, DeletePseudonym, RecordEntry};
+pub use verify::{Failure, Verification, end_verifies, verify};
+
+/// What was done. The list is closed: a service that audits something new
+/// adds its action here, so no two of them invent a format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// A setting got a new value.
+    SettingChange {
+        /// What the change overwrote: the text stored before, as it was,
+        /// even one the build refused and did not use. Nothing in it is
+        /// checked, so whoever shows it escapes it. None when nothing was
+        /// stored, which means the default of that build.
+        old: Option<String>,
+        /// The value after, in text form.
+        new: String,
+        /// Whether a change of this setting can weaken the security of the
+        /// server.
+        weakens_security: bool,
+    },
+}
+
+impl Action {
+    /// The name entries hold: stable, never reused for another action.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Action::SettingChange { .. } => "setting.change",
+        }
+    }
+}
+
+/// What it was done to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A setting, by its key.
+    Setting(String),
+    /// An account. The entry holds its pseudonym.
+    Account(AccountId),
+}
+
+/// The op recording that `action` was done to `target`, for a batch of
+/// `global.db`: the one that holds the op of the action.
+pub fn entry(action: Action, target: Target) -> AuditOp {
+    AuditOp::RecordEntry(RecordEntry::new(action, target))
+}
+
+/// The op that forgets which account a pseudonym stands for, for the
+/// destruction of the account alone, whose own entry records it. An account
+/// no entry named has none, and the op then changes nothing.
+pub fn delete_pseudonym(account: AccountId) -> AuditOp {
+    AuditOp::DeletePseudonym(DeletePseudonym { account })
+}
+
+/// An action was not recorded, so it must not run.
+#[derive(Debug, thiserror::Error)]
+#[error("the audit log did not record the action, which must not run: {0}")]
+pub struct NotRecorded(#[from] pub StoreError);
+
+/// Whether a batch failed with `error` because the end of the log was
+/// altered, so that nothing is added to it and no audited action runs. The
+/// caller should hear it: only `tabellarius admin audit verify` tells more.
+pub fn refuses_for_its_end(error: &StoreError) -> bool {
+    match error {
+        StoreError::OpFailed {
+            source: OpFailure::Prepare(source),
+            ..
+        } => matches!(source.downcast_ref(), Some(AuditError::EndAltered)),
+        _ => false,
+    }
+}
+
+/// Records, in a batch of its own, that `actor` is about to do `action` to
+/// `target`, and returns once the entry is durable. For an action that is
+/// not an op of `global.db`: the caller acts only after this succeeds.
+pub async fn record(
+    store: &Store,
+    actor: Actor,
+    origin: Origin,
+    at_unix_ms: i64,
+    action: Action,
+    target: Target,
+) -> Result<(), NotRecorded> {
+    let mut batch = Batch::new(actor, origin, at_unix_ms);
+    batch.push::<AuditFamily>(entry(action, target));
+    store.submit(DatabaseName::Global, batch).await?;
+    Ok(())
+}

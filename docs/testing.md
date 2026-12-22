@@ -42,7 +42,7 @@ Locally, build output, the crate registry and the advisory database persist in t
 - **Supply chain** (`crates/tabellarius/tests/supply_chain.rs`): `cargo deny` on the fixture crates of `tests/fixtures/` that must fail and the one wrapper that must pass; exact pins; action and image hash pins; the CI image's tools, each verified by SHA-256; Dependabot coverage of every committed lock file, Dockerfile and Compose file; `fuzz/deny.toml` differing from the root policy only by its fuzz-only exceptions; the crates both lock files hold resolving to the same versions; and `THIRD_PARTY.md` against the tree.
 - **`unsafe` register** (`crates/tabellarius/tests/unsafe_register.rs`): every item of `vfs` allowed `unsafe_code` has a row in `crates/vfs/UNSAFE.md`, and every row names an item that still has one.
 - **Process tests** (`crates/tabellarius/src/process_tests.rs`): the server started as a process, watched from outside (below).
-- **Replay property** (`crates/store`): random op sequences of every family, replayed onto empty `global.db`, `queue.db` and `account.db` stores, give identical logical dumps.
+- **Replay property** (`crates/store` over its own and the test families, `crates/tabellarius/src/replay_tests.rs` over every family the binary registers): random op sequences, replayed onto empty `global.db`, `queue.db` and `account.db` stores, give identical logical dumps. The binary's test fails when a registered variant has no generator.
 - **Golden fixtures and fuzz seeds**: every op variant and key format still encodes to its committed bytes, and every fuzz seed still parses as its target expects (below).
 - **`typos`**: over every file git does not ignore, hidden ones included. `_typos.toml` excludes only spike results, the generated sprint status and the binary fuzz inputs, and each ignored word or pattern names the false positive it covers.
 
@@ -50,10 +50,11 @@ Locally, build output, the crate registry and the advisory database persist in t
 
 Randomized tests print their seed when they fail and take it back from an environment variable, so a failure replays exactly.
 
-- **Replay property test.** It draws a random seed per run. On failure it prints `rerun with TABELLARIUS_REPLAY_SEED=<seed>`. Rerun it inside the CI image, or on a Linux host with its tools:
+- **Replay property tests.** Each draws a random seed per run. On failure it prints `rerun with TABELLARIUS_REPLAY_SEED=<seed>`. Rerun it inside the CI image, or on a Linux host with its tools:
 
   ```sh
   TABELLARIUS_REPLAY_SEED=<seed> cargo test -p tabellarius-store --lib --locked random_op_sequences_replayed_onto_empty_stores_give_identical_dumps
+  TABELLARIUS_REPLAY_SEED=<seed> cargo test -p tabellarius --lib --locked random_ops_of_every_registered_variant_replay_to_the_same_dumps
   ```
 
   A value that is not a number fails the run rather than running another seed.
@@ -76,7 +77,15 @@ The three durability tests are `#[ignore]`d in the pr tier and need the `test-fa
 - **What the binary must not be able to do.** An invalid registry, a stopped or blocked writer and a handler that panics are produced by the test executable starting itself again on an ignored test, which runs the binary's own code with injected registries and routes. The binary has no switch for any of it.
 - **The log scan.** The whole log of every server a test starts is scanned when the server ends: an address, the id of an account the tests create, their Master key or the payload of a panic on any line fails the test.
 
-`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys and an empty database, against `limits::STARTUP_DEADLINE`. The data set holds no mail, since nothing stores any yet; the story that adds a family adds its rows.
+`sh scripts/check.sh startup` times the release binary from its start to the first connection its admin socket accepts, on a data directory with the reference number of accounts (`limits::REFERENCE_ACCOUNTS`), each with its keys and an empty database, and one stored setting, against `limits::STARTUP_DEADLINE`. The data set holds no mail, since nothing stores any yet; the story that adds a family adds its rows.
+
+`admin audit verify` walks the whole audit log within one request, so its speed bounds the log it can check in `limits::ADMIN_REQUEST_TIMEOUT`. No tier times it; an ignored test does, on a release build, inside the CI image:
+
+```sh
+cargo test --release -p tabellarius-audit --lib --locked -- --ignored --nocapture the_verification_of_a_large_log_is_timed
+```
+
+On a development machine in December 2026 it verified 800,000 entries a second, and a log of 1,000,000 entries (the constant of the test raised for the run) in 1.2 seconds, with the files in the page cache of the system. A change that makes it far slower has to move the verification out of the request.
 
 ## Environment variables
 
@@ -84,7 +93,7 @@ Set by hand or by the workflows:
 
 | Variable | Read by | Effect |
 | --- | --- | --- |
-| `TABELLARIUS_REPLAY_SEED` | replay property test | Seed of the run; random when unset |
+| `TABELLARIUS_REPLAY_SEED` | replay property tests | Seed of the run; random when unset |
 | `TABELLARIUS_DURABILITY_SEED_OVERRIDE` | durability tests | Seed of a forced-kill or power-cut run; random when unset |
 | `TABELLARIUS_KILLS` | `forced_kills` | Number of forced kills; 20 when unset, 1,000 in the nightly job |
 | `TABELLARIUS_EXT4_FS` | `forced_kills` | Mount point of a small ext4 volume; the nearly full runs alternate between it and the tmpfs. `sh scripts/check.sh kills` loop-mounts a 64 MiB ext4 image there (privileged container) |
@@ -111,6 +120,7 @@ Committed fixtures pin formats that data on disk depends on. A test compares the
 - **Op envelopes** (`crates/store/tests/fixtures/<set>/<family>/<Variant>.v<version>.hex`): the encoded envelope of each variant's golden sample. The registry test checks that every variant encodes to its committed bytes and decodes them back; a missing fixture fails with the bytes to review and commit. Fixtures of earlier payload versions stay and must still decode.
 - **Replay corpus** (`crates/store/tests/fixtures/replay/`): a recorded `oplog` per kind of database and the logical dump replaying it must give. A new op kind is appended by the generator described in that directory's `README.md`; the envelopes already committed must stay byte for byte, and the dump may only gain the new kind's rows.
 - **Key formats** (`crates/crypto/tests/fixtures/`): a wrapped account DEK, a wrapped lookup key and a sealed blob of format version 1. The known answers are reproduced independently of the Rust code by `crates/crypto/tests/kat/kat.py` and `blob_kat.py` (Python 3 with pyca/cryptography), which print the values and write nothing.
+- **Audit entries** (`crates/audit/src/family.rs`): the canonical encoding of an entry, its MAC and the MAC of the record of the last entry, reproduced by `crates/audit/tests/kat/kat.py` (Python 3 alone). A change breaks the verification of every log kept.
 
 A fixture that no longer matches means a codec, an `apply` or a format changed. That is a compatibility break with stores and backups already written, so the fix is in the code, or a new variant or format version with its own fixture: an existing fixture is never regenerated to make a test pass. `.gitattributes` keeps the replay corpus in LF so its bytes compare on every platform.
 
@@ -131,6 +141,7 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 | `wrapped_key` | Wrapped keys (`crypto`): the decoder and the unwrapping of each kind, as `server.keys` and keyring rows hold them |
 | `master_key_credential` | The Master key credential file systemd passes to the service (`crypto`) |
 | `bootstrap` | The bootstrap file (the binary), the TOML an administrator writes; one that parses holds the invariants the start relies on |
+| `setting_value` | The value of a setting (`config`), as typed on the command line, for each type; one that parses is written back in a form that parses to it |
 | `server_keys` | `server.keys` (`store`), decoded as `Store::open` decodes it |
 | `op_envelope` | The postcard op envelope (`store`), as replay reads it; one that decodes re-encodes to a canonical form that decodes to itself |
 | `op_payload` | Each op family's payload decoder, for any variant and version; one that decodes survives a second round trip |
@@ -141,7 +152,7 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 
 The pr tier runs each target for 30 seconds; the fuzz tier runs each for `TABELLARIUS_FUZZ_SECONDS` (600 unless set), one after the other, every target listed by `cargo fuzz list` (an empty list fails). Each run starts from the committed seeds in `fuzz/seeds/<target>` and adds what it finds to `fuzz/corpus/<target>`, which git ignores; the nightly job carries that corpus from one night to the next in its cache. An input that crashes, or runs longer than 10 seconds, fails the tier once every target has run, and is saved under `fuzz/artifacts/<target>`; the pr gates and the nightly job upload those inputs as the `fuzz-artifacts` artifact, kept 30 days. To reproduce one, run `cargo fuzz run` on that input in the CI image with the nightly (`MIRI_TOOLCHAIN`) and the `--target x86_64-unknown-linux-gnu` that `scripts/check.sh` uses.
 
-The seeds are sealed with fixed keys and files under `fuzz/fixtures/`. `fuzz/tests/seeds.rs`, run by the pr tier, checks that the `[[bin]]` names, the `fuzz_targets/` files and the `seeds/` directories are the same set and every target has seeds, that sealed seeds still open, that the bootstrap seeds still parse or are refused as named, that the seeds derived from the code (golden envelopes, op samples, ids, wrapped keys, the credential, `blob_seal` inputs) are byte for byte what the code gives today, and that each `vfs` seed still holds its rows. When one of those checks fails after an intended change, rewrite the seeds and review the diff:
+The seeds are sealed with fixed keys and files under `fuzz/fixtures/`. `fuzz/tests/seeds.rs`, run by the pr tier, checks that the `[[bin]]` names, the `fuzz_targets/` files and the `seeds/` directories are the same set and every target has seeds, that sealed seeds still open, that the bootstrap seeds still parse or are refused as named, that the seeds derived from the code (golden envelopes, op samples, ids, wrapped keys, the credential, `blob_seal` inputs, setting values) are byte for byte what the code gives today, and that each `vfs` seed still holds its rows. When one of those checks fails after an intended change, rewrite the seeds and review the diff:
 
 - `TABELLARIUS_WRITE_SEEDS=derived cargo test --manifest-path fuzz/Cargo.toml` after a new op variant or golden envelope: it rewrites the derived seeds only.
 - `TABELLARIUS_WRITE_SEEDS=all cargo test --manifest-path fuzz/Cargo.toml` after a format change that leaves the sealed seeds unreadable: it also rewrites the fixture keys and the sealed seeds.

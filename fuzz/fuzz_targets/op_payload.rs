@@ -5,6 +5,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use tabellarius_audit::AuditFamily;
+use tabellarius_config::SettingsFamily;
 use tabellarius_fuzz::{PayloadFamily, PayloadInput};
 use tabellarius_store::{KeyringFamily, OpFamily, SequenceFamily};
 
@@ -30,5 +32,7 @@ fuzz_target!(|input: PayloadInput<'_>| {
     match input.family {
         PayloadFamily::Keyring => round_trip::<KeyringFamily>(&input),
         PayloadFamily::Sequence => round_trip::<SequenceFamily>(&input),
+        PayloadFamily::Audit => round_trip::<AuditFamily>(&input),
+        PayloadFamily::Settings => round_trip::<SettingsFamily>(&input),
     }
 });

@@ -2,97 +2,47 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use tabellarius_admin::{
-    API_PREFIX, Admin, STATUS_PATH, Status, WriterState, for_local_peer, router,
-};
+use common::{Scratch, load, open_store, uri};
+use tabellarius_admin::{Admin, STATUS_PATH, Status, WriterState, for_local_peer, router};
+use tabellarius_config::SettingsBuilder;
 use tabellarius_store::test_families::{
-    Alpha, AlphaOp, Beta, CreateWidget, GlobalNotes, NoteFanOut, create_test_account,
-    test_master_keys,
+    Alpha, AlphaOp, CreateWidget, GlobalNotes, NoteFanOut, create_test_account,
 };
-use tabellarius_store::{
-    Batch, DatabaseName, IntentId, IntentRegistry, KeyringFamily, Registry, SequenceFamily, Store,
-};
+use tabellarius_store::{Batch, DatabaseName, IntentId};
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId};
-use tower::ServiceExt;
 
 const UPTIME: Duration = Duration::from_millis(42_900);
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("tabellarius-admin-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(path.join("data")).expect("scratch directory");
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-async fn open_store(scratch: &Path, clock: Arc<ManualClock>) -> Store {
-    let keys = test_master_keys(&scratch.join("credentials")).expect("KEK");
-    let registry = Registry::builder()
-        .family::<KeyringFamily>()
-        .family::<SequenceFamily>()
-        .family::<Alpha>()
-        .family::<Beta>()
-        .build()
-        .expect("registry");
-    let intents = IntentRegistry::builder()
-        .handler(GlobalNotes)
-        .build()
-        .expect("intents");
-    Store::open_with_intents(
-        scratch.join("data"),
-        keys,
-        Arc::new(registry),
-        Arc::new(intents),
-        clock,
-    )
-    .await
-    .expect("opened")
-}
-
+/// `method` on `path` of the API.
 async fn call(router: Router, method: Method, path: &str) -> (StatusCode, String, Vec<u8>) {
     let request = Request::builder()
         .method(method)
-        .uri(format!("{API_PREFIX}{path}"))
+        .uri(uri(path))
         .body(Body::empty())
         .expect("request");
-    let response = router.oneshot(request).await.expect("infallible");
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .map(|value| value.to_str().expect("text").to_owned())
-        .unwrap_or_default();
-    let status = response.status();
-    let body = to_bytes(response.into_body(), 1 << 16).await.expect("body");
-    (status, content_type, body.to_vec())
+    common::call(router, request).await
 }
 
 #[tokio::test]
 async fn the_status_names_what_runs() {
     let scratch = Scratch::new("status");
     let clock = Arc::new(ManualClock::new(1_796_515_200_000));
-    let store = Arc::new(open_store(&scratch.0, Arc::clone(&clock)).await);
+    let store = open_store(&scratch, Arc::clone(&clock)).await;
     let started = Duration::ZERO;
     let api = router(Admin {
         store: Arc::clone(&store),
+        settings: load(SettingsBuilder::default(), &store).await,
         clock: Arc::clone(&clock) as _,
         started,
         version: "1.2.3",
@@ -149,7 +99,7 @@ async fn the_status_names_what_runs() {
 async fn the_status_counts_what_is_open_and_shows_a_stopped_writer() {
     let scratch = Scratch::new("counts");
     let clock = Arc::new(ManualClock::new(0));
-    let store = Arc::new(open_store(&scratch.0, Arc::clone(&clock)).await);
+    let store = open_store(&scratch, Arc::clone(&clock)).await;
     let account = AccountId::from_allocated(NonZeroU64::MIN);
     create_test_account(&store, account).await.expect("created");
     let actor = Actor {
@@ -179,6 +129,7 @@ async fn the_status_counts_what_is_open_and_shows_a_stopped_writer() {
 
     let api = router(Admin {
         store: Arc::clone(&store),
+        settings: load(SettingsBuilder::default(), &store).await,
         clock,
         started: Duration::ZERO,
         version: "1.2.3",

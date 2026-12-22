@@ -755,6 +755,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tabellarius-admin",
+ "tabellarius-audit",
+ "tabellarius-config",
  "tabellarius-crypto",
  "tabellarius-http",
  "tabellarius-store",
@@ -774,12 +776,38 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
+ "tabellarius-audit",
+ "tabellarius-config",
  "tabellarius-http",
  "tabellarius-store",
  "tabellarius-types",
  "tokio",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "tabellarius-audit"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabellarius-crypto",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "tabellarius-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabellarius-audit",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
