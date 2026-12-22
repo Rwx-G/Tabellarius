@@ -8,13 +8,13 @@ The supply-chain policy test (`crates/tabellarius/tests/supply_chain.rs`) checks
 
 ## Forks
 
-A fork lives in `third_party/<name>` with the upstream license file and a provenance header, and is used only by the crates its `layers.toml` row lists. A `pending` row is a fork the architecture plans and nobody has vendored yet; the story that vendors it creates the directory and marks the row `vendored`.
+A fork lives in `third_party/<name>` with the upstream license files and a provenance header at the top of its `README.md` (`Copied from:`, the `SHA-256:` of the archive, `License:` and `Changed for Tabellarius:`), and is used only by the crates its `layers.toml` row lists. A `pending` row is a fork the architecture plans and nobody has vendored yet; the story that vendors it creates the directory and marks the row `vendored`.
 
-Checked: every directory under `third_party/` has a row and a license file; a `vendored` row has its directory and a `pending` row has none; the rows are the forks of `layers.toml`; the license is allowed by `deny.toml`; the version is the one AD-24 records.
+Checked: every directory under `third_party/` has a row and a license file; a `vendored` row has its directory, whose header names the upstream, version and license of the row, and a `pending` row has none; the rows are the forks of `layers.toml`; the license is allowed by `deny.toml`; the version is the one AD-24 records.
 
 | Fork | Upstream | Version | License | Status |
 | --- | --- | --- | --- | --- |
-| `smtp-proto-tab` | `smtp-proto` | 0.2.5 | Apache-2.0 OR MIT | pending |
+| `smtp-proto-tab` | `smtp-proto` | 0.2.5 | Apache-2.0 OR MIT | vendored |
 | `calcard-tab` | `calcard` | 0.3.14 | Apache-2.0 OR MIT | pending |
 | `jmap-tools-tab` | `jmap-tools` | 0.1.8 | Apache-2.0 OR MIT | pending |
 | `mail-auth-reports-tab` | `mail-auth` (report module) | 0.13.3 | Apache-2.0 OR MIT | pending |

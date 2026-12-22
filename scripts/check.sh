@@ -312,14 +312,15 @@ case $TIER in
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose
-    # source file (SF) lies under crates/<name>/; the total counts every
-    # record. A report without a crate or without a line fails the tier.
+    # source file (SF) lies under crates/<name>/ or third_party/<name>/; the
+    # total counts every record. A report without a crate or without a line
+    # fails the tier.
     in_ci_image '
       derive_fuzz_lock
       mkdir -p target/coverage
       cargo llvm-cov --workspace --locked --lcov --output-path target/coverage/lcov.info
       rows='"'"'
-        /^SF:/ { crate = ""; if ($2 ~ /\/crates\//) { crate = $2; sub(/^.*\/crates\//, "", crate); sub(/\/.*$/, "", crate) } }
+        /^SF:/ { crate = ""; if ($2 ~ /\/(crates|third_party)\//) { crate = $2; sub(/^.*\/(crates|third_party)\//, "", crate); sub(/\/.*$/, "", crate) } }
         /^LF:/ { all_found += $2; if (crate != "") found[crate] += $2 }
         /^LH:/ { all_hit += $2; if (crate != "") hit[crate] += $2 }
         END {

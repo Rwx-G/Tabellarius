@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "third_party/*"]
 exclude = ["spikes", "tests/fixtures"]
 resolver = "3"
 
@@ -38,6 +38,7 @@ idna = { version = "1.1.0", default-features = false, features = ["alloc", "comp
 # `.cargo/config.toml`. `hooks` gives `vfs` the authorizer that refuses
 # attaching files; it adds no crate.
 libsqlite3-sys = { version = "=0.40.0", features = ["bundled"] }
+memchr = "2.8.4"
 # Declared only to give the copy in the tree of `hickory-resolver` its `std`
 # feature, without which that crate does not link.
 once_cell = { version = "1.21.4", default-features = false, features = ["std"] }
@@ -85,3 +86,7 @@ exact-pins = ["mail-parser", "mail-builder", "mail-auth", "imap-codec", "imap-ty
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+# Parsers of hostile input keep their overflow checks (AD-15).
+[profile.release.package.smtp-proto-tab]
+overflow-checks = true

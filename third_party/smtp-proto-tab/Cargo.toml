@@ -1,0 +1,14 @@
+[package]
+name = "smtp-proto-tab"
+description = "SMTP protocol parser: the fork of smtp-proto 0.2.5 of Tabellarius, with strict framing"
+# The version it was forked at.
+version = "0.2.5"
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0 OR MIT"
+authors = ["Stalwart Labs <hello@stalw.art>", "Romain G."]
+repository.workspace = true
+publish = false
+
+[dependencies]
+memchr.workspace = true

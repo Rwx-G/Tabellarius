@@ -80,6 +80,7 @@ Tabellarius is a Rust workspace of layered crates whose allowed dependencies are
 | `crates/vfs` | The encrypting SQLite VFS, the only crate with `unsafe` code (each site listed in `crates/vfs/UNSAFE.md`) |
 | `crates/store` | The locked data directory, `server.keys`, the databases and their writers, the op log, replay, consumers, blobs, intents and the lifecycle registry |
 | `crates/tabellarius` | The binary, which assembles and checks the registries, and the workspace, supply-chain and `unsafe` policy tests |
+| `third_party/` | The forks, crates of the workspace like the others, each with its upstream licenses and the origin of its source ([list](THIRD_PARTY.md)): `smtp-proto-tab`, the parser of SMTP commands, message data and replies, with strict framing |
 | `tests/e2e` | The end-to-end harness: an ACME test CA, a peer MTA, a signed DNS zone behind a validating resolver and the server under test, on an isolated Docker network |
 | `tests/fixtures` | Fixture crates the policy tests run `cargo deny` and clippy on: each must be refused, except the one allowed `store` wrapper |
 | `spikes/` | The six spikes of epic 1. Each `VERDICT.md` and its `results/` are the deliverable; the spike code was removed after the first commit and stays in the git history |

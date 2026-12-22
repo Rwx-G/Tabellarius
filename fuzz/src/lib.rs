@@ -13,11 +13,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use strict_reader::Limits;
 use tabellarius_config::Kind;
 use tabellarius_crypto::{
     CREDENTIAL_NAME, CredentialName, KeyKind, Keyring, MacKey, MasterKeys, WrappedKey,
 };
 use tabellarius_types::id::QueueBlobId;
+
+/// The reader the receivers of `smtp-proto-tab` are compared with, which its
+/// own tests use too.
+#[path = "../../third_party/smtp-proto-tab/tests/strict_reader/mod.rs"]
+pub mod strict_reader;
 
 /// The Master key credential of every target: two KEK generations, so a
 /// wrapped key naming the older one still has a key to open under. Test
@@ -231,6 +237,37 @@ impl SettingInput<'_> {
     pub fn to_seed(&self) -> Vec<u8> {
         let mut seed = vec![self.kind];
         seed.extend_from_slice(self.text.as_bytes());
+        seed
+    }
+}
+
+/// The longest lines of the `smtp_commands` and `smtp_data` targets, short
+/// enough that the fuzzer often reaches them.
+pub const SMTP_LIMITS: Limits = Limits {
+    command_line: 128,
+    text_line: 24,
+};
+
+/// One input of an SMTP target: what the peer sends, and the way it is cut
+/// into reads, a seed of [`strict_reader::divide`].
+#[derive(Debug, Clone, PartialEq, Eq, arbitrary::Arbitrary)]
+pub struct StreamInput<'a> {
+    pub division: u16,
+    pub stream: &'a [u8],
+}
+
+impl StreamInput<'_> {
+    /// The reads the stream comes in.
+    pub fn reads(&self) -> Vec<&[u8]> {
+        strict_reader::divide(self.stream, self.division)
+    }
+
+    /// The fuzz input `arbitrary` reads back as `self`: the division, then
+    /// the stream as the rest of the input. `tests/seeds.rs` checks the
+    /// inverse.
+    pub fn to_seed(&self) -> Vec<u8> {
+        let mut seed = self.division.to_le_bytes().to_vec();
+        seed.extend_from_slice(self.stream);
         seed
     }
 }
