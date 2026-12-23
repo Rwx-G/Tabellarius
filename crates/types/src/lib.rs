@@ -14,6 +14,7 @@ pub mod id;
 pub mod intent;
 pub mod lifecycle;
 pub mod limits;
+pub mod peer;
 pub mod text;
 pub mod utc;
 

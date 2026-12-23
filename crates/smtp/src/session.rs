@@ -224,7 +224,9 @@ impl Session {
             | Request::Etrn { .. }
             | Request::Atrn { .. }
             | Request::Burl { .. }
-            | Request::StartTls => Turn::ReplyNow(Reply::NOT_IMPLEMENTED),
+            | Request::StartTls
+            | Request::Xclient { .. }
+            | Request::Xforward { .. } => Turn::ReplyNow(Reply::NOT_IMPLEMENTED),
         })
     }
 

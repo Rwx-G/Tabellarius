@@ -1,7 +1,8 @@
 //! An SMTP session (`smtp-proto-tab`): the command lines a peer sends, and
 //! the message data and chunks they announce. The same session is read
 //! whole, cut into reads, and by a strict reader, which also checks that an
-//! address given out is the one between the brackets of its own line.
+//! address given out is the one between the brackets of its own line, and
+//! that a client given out is the one a relay named.
 
 #![no_main]
 
@@ -37,7 +38,15 @@ fuzz_target!(|input: StreamInput<'_>| {
             Event::Command(
                 Request::Ehlo { host } | Request::Helo { host } | Request::Lhlo { host },
             ) => assert!(is_one_line(&host)),
-            Event::Refused(refusal) => assert!(is_one_line(&refusal.to_string())),
+            Event::Command(
+                Request::Xclient {
+                    client: Err(refusal),
+                }
+                | Request::Xforward {
+                    client: Err(refusal),
+                },
+            )
+            | Event::Refused(refusal) => assert!(is_one_line(&refusal.to_string())),
             _ => {}
         }
     }

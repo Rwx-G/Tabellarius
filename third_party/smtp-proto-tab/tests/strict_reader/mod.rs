@@ -3,15 +3,19 @@
 //! whole stream. The two must agree.
 //!
 //! The strict reader finds by itself where each line, message and chunk ends,
-//! and reads `DATA` and `BDAT` by itself. What another command says is read by
-//! the parser alone, but for where its address comes from.
+//! and reads `DATA`, `BDAT`, `XCLIENT` and `XFORWARD` by itself. What another
+//! command says is read by the parser alone, but for where its address comes
+//! from.
 //!
 //! Shared by `tests/framing.rs` and by the fuzz targets of `fuzz/`.
 //!
 //! Author: Romain G.
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
 use smtp_proto_tab::request::receiver::{BdatReceiver, DataReceiver, RequestReceiver};
-use smtp_proto_tab::{Error, MailFrom, RcptTo, Request};
+use smtp_proto_tab::{Error, Forwarded, ForwardedClient, MailFrom, RcptTo, Request};
 
 const CRLF: &[u8] = b"\r\n";
 
@@ -292,9 +296,93 @@ fn read_line(limits: Limits, line: &[u8]) -> Result<Request<String>, Error> {
             "{address:?} is not what {:?} holds",
             line.escape_ascii().to_string()
         ),
+        Ok(Request::Xclient { client }) => {
+            assert_eq!(client.clone().ok(), read_client(command, "XCLIENT"));
+        }
+        Ok(Request::Xforward { client }) => {
+            assert_eq!(client.clone().ok(), read_client(command, "XFORWARD"));
+        }
+        Err(Error::UnknownCommand) => {
+            for verb in ["XCLIENT", "XFORWARD"] {
+                assert_eq!(read_client(command, verb), None);
+            }
+        }
         _ => {}
     }
     request
+}
+
+/// The client that `command` gives with `verb`, which is `XCLIENT` or
+/// `XFORWARD`, or `None` when it is another command or a refused one.
+fn read_client(command: &[u8], verb: &str) -> Option<ForwardedClient<String>> {
+    let command = str::from_utf8(command).ok()?;
+    let mut words = command.split(' ').filter(|word| !word.is_empty());
+    if !words.next()?.eq_ignore_ascii_case(verb) {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    let mut client = ForwardedClient::default();
+    for word in words {
+        let (name, value) = word.split_at(word.find('=')?);
+        let name = name.to_ascii_uppercase();
+        let sent = &value.as_bytes()[1..];
+        let is_too_long = sent.len() > 255;
+        let value = read_value(sent)?;
+        let is_unavailable = value.eq_ignore_ascii_case("[UNAVAILABLE]");
+        match (verb, name.as_str()) {
+            (_, "ADDR") if is_unavailable => client.address = Forwarded::Unavailable,
+            (_, "ADDR") => {
+                let address = match value.split_once(':') {
+                    Some((tag, address)) if tag.eq_ignore_ascii_case("IPv6") => {
+                        IpAddr::V6(address.parse().ok()?)
+                    }
+                    _ => IpAddr::V4(value.parse().ok()?),
+                };
+                client.address = Forwarded::Known(address);
+            }
+            (_, "HELO") => {
+                let is_usable = |ch| ('!'..='~').contains(&ch) && !"<>()\\\";@".contains(ch);
+                client.helo = if is_unavailable || is_too_long || !value.chars().all(is_usable) {
+                    Forwarded::Unavailable
+                } else {
+                    Forwarded::Known(value)
+                };
+            }
+            (_, "NAME" | "PORT" | "PROTO") | ("XFORWARD", "IDENT" | "SOURCE") => {
+                if is_too_long {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        if !names.insert(name) {
+            return None;
+        }
+    }
+    (!names.is_empty()).then_some(client)
+}
+
+/// The value of an attribute, or `None` where it is empty or not xtext. Each
+/// byte is a character.
+fn read_value(sent: &[u8]) -> Option<String> {
+    let mut value = String::new();
+    let mut rest = sent;
+    while let [first, after @ ..] = rest {
+        if !first.is_ascii_graphic() {
+            return None;
+        }
+        let (ch, after) = match (first, after) {
+            (b'+', [high, low, after @ ..]) => {
+                let digit = |ch: &u8| char::from(*ch).to_digit(16);
+                (char::from_u32(digit(high)? * 16 + digit(low)?)?, after)
+            }
+            (b'+', _) => return None,
+            _ => (char::from(*first), after),
+        };
+        value.push(ch);
+        rest = after;
+    }
+    (!sent.is_empty()).then_some(value)
 }
 
 /// A size in digits, then nothing or `LAST`.

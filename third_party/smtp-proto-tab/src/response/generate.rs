@@ -7,9 +7,11 @@
  * one, but the line ends of a message, each of which starts a line of the same
  * reply; a reply no client can read is refused; the enhanced code is written
  * only when there is one; the first line of an EHLO reply holds the host name
- * alone; the reader of the reply shares the keywords.
+ * alone; the reader of the reply shares the keywords; `XCLIENT` and
+ * `XFORWARD` are offered with their attributes.
  */
 
+use crate::request::forwarded::{XCLIENT_ATTRIBUTES, XFORWARD_ATTRIBUTES, attribute_names};
 use crate::*;
 use std::{
     fmt::{self, Display},
@@ -77,6 +79,8 @@ impl<T: Display> EhloResponse<T> {
             EXT_MT_PRIORITY => self.mt_priority.name().to_string(),
             EXT_NO_SOLICITING => self.no_soliciting.clone().unwrap_or_default(),
             EXT_SIZE if self.size > 0 => self.size.to_string(),
+            EXT_XCLIENT => attribute_names(XCLIENT_ATTRIBUTES),
+            EXT_XFORWARD => attribute_names(XFORWARD_ATTRIBUTES),
             _ => String::new(),
         };
         Some(if value.is_empty() {
@@ -123,6 +127,8 @@ pub(super) fn keyword(capability: u32) -> Option<&'static str> {
         EXT_SMTP_UTF8 => "SMTPUTF8",
         EXT_START_TLS => "STARTTLS",
         EXT_VERB => "VERB",
+        EXT_XCLIENT => "XCLIENT",
+        EXT_XFORWARD => "XFORWARD",
         _ => return None,
     })
 }

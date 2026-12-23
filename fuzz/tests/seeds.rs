@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use arbitrary::{Arbitrary, Unstructured};
 use rcgen::{CertificateParams, PublicKeyData, SignatureAlgorithm};
-use smtp_proto_tab::Error;
 use smtp_proto_tab::response::parser::ResponseReceiver;
+use smtp_proto_tab::{Error, Request};
 use tabellarius::bootstrap::{Bootstrap, BootstrapProblem};
 use tabellarius_acme::{AcmeFamily, retry_after};
 use tabellarius_alert::AlertFamily;
@@ -826,6 +826,15 @@ fn smtp_command_seeds() -> BTreeMap<String, Vec<u8>> {
               ETRN a\r\nATRN a,b\r\nBURL imap://a LAST\r\nSTARTTLS\r\n",
             0,
         ),
+        (
+            "relay",
+            b"XCLIENT NAME=[TEMPUNAVAIL] ADDR=IPV6:2001:db8::1 PORT=25 PROTO=SMTP HELO=a+2Bb\r\n\
+              XFORWARD NAME=a.example ADDR=192.0.2.1 PORT=52100\r\n\
+              XFORWARD PROTO=ESMTP HELO=[IPv6:2001:db8::1] IDENT=3CF6B2AAE8 SOURCE=REMOTE\r\n\
+              XFORWARD ADDR=[UNAVAILABLE] HELO=[UNAVAILABLE]\r\nXCLIENT ADDR=a LOGIN=b\r\n\
+              XFORWARD HELO=a HELO=b\r\nXFORWARD HELO=a+0Db\r\nXFORWARD NAME=a=b HELO=a+0\r\nXCLIENT\r\n",
+            4,
+        ),
         // Each ends its session, so there is one in each.
         ("line-ends", b"NOOP\r\nNOOP\nQUIT\r\nQUIT\r\n", 1),
         ("bare-cr", b"NOOP\rQUIT\r\nQUIT\r\n", 1),
@@ -835,7 +844,12 @@ fn smtp_command_seeds() -> BTreeMap<String, Vec<u8>> {
         let events = assert_read_strictly(SMTP_LIMITS, stream, &[stream]);
         let errors = events
             .iter()
-            .filter(|event| matches!(event, Event::Refused(_)));
+            .filter(|event| match event {
+                Event::Command(Request::Xclient { client } | Request::Xforward { client }) => {
+                    client.is_err()
+                }
+                event => matches!(event, Event::Refused(_)),
+            });
         assert_eq!(errors.count(), refused, "{name}: {events:?}");
         wanted.insert(name.to_owned(), stream_seed(stream));
     }
@@ -880,7 +894,7 @@ fn smtp_reply_seeds() -> BTreeMap<String, Vec<u8>> {
             "ehlo",
             &b"250-mail.example.com\r\n250-SIZE 1000\r\n250-AUTH PLAIN SCRAM-SHA-256-PLUS\r\n\
                250-DELIVERBY 240\r\n250-FUTURERELEASE 5 2026-08-10T03:00:00Z\r\n250-MT-PRIORITY NSEP\r\n\
-               250-NO-SOLICITING a\r\n250-ENHANCEDSTATUSCODES\r\n250 STARTTLS\r\n"[..],
+               250-NO-SOLICITING a\r\n250-XFORWARD NAME ADDR\r\n250-ENHANCEDSTATUSCODES\r\n250 STARTTLS\r\n"[..],
             Ok(()),
         ),
         (

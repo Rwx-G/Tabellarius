@@ -38,7 +38,7 @@ use tabellarius_admin::{
     VERIFICATION_SEGMENT,
 };
 use tabellarius_alert::Alerts;
-use tabellarius_config::{Range, Setting, Settings};
+use tabellarius_config::{Range, SetError, Setting, Settings, Value};
 use tabellarius_crypto::{CREDENTIAL_NAME, SigningKey, SigningKeyType};
 use tabellarius_directory::{Directory, MtaStsMode};
 use tabellarius_queue::{Envelope, InboundMessage, Outcome, Recipient, Target as InboundTarget};
@@ -1345,6 +1345,7 @@ fn one_peer_cannot_take_the_web_listeners() {
 /// audit log holds each change, that of the contact without its value.
 #[test]
 fn the_tls_and_acme_settings_are_followed_and_audited() {
+    const TRUSTED_RELAYS: &str = "smtp.inbound.trusted_relays";
     let site = Site::new();
     site.take_over_data();
     current_thread().block_on(async {
@@ -1357,6 +1358,21 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
         let (tls, acme) = (sections.tls.source(), sections.acme.source());
         let changes = settings.changes();
         assert_eq!(acme().contact, "");
+        let states = settings.list();
+        let relays = states.iter().find(|state| state.key == TRUSTED_RELAYS);
+        assert_eq!(
+            relays.expect("registered").value,
+            Value::Text(String::new())
+        );
+        // A network. The audit log below does not have it.
+        let actor = Actor::new(Principal::System);
+        let refused = settings
+            .set(&store, actor, 0, TRUSTED_RELAYS, "192.0.2.0/24")
+            .await;
+        assert!(
+            matches!(refused, Err(SetError::Refused { key, .. }) if key == TRUSTED_RELAYS),
+            "{refused:?}"
+        );
         for (key, value) in [
             ("tls.floor", "1.3"),
             ("tls.groups", "X25519"),
@@ -1366,6 +1382,7 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
             ("acme.key_type", "ecdsa-p384"),
             ("acme.dns_names", "imap.example.org"),
             ("mta_sts.max_age", "0s"),
+            (TRUSTED_RELAYS, "192.0.2.1, 2001:db8::1"),
         ] {
             let actor = Actor::new(Principal::System);
             settings
@@ -1411,6 +1428,7 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
             ("acme.key_type", Some("ecdsa-p384"), false),
             ("acme.dns_names", Some("imap.example.org"), false),
             ("mta_sts.max_age", Some("0s"), true),
+            (TRUSTED_RELAYS, Some("192.0.2.1, 2001:db8::1"), true),
         ];
         let audited: Vec<_> = audited
             .iter()

@@ -837,8 +837,22 @@ mod tests {
     /// A capability that lost its name would be left out of the test above.
     #[test]
     fn every_capability_has_a_name() {
-        let first_unnamed = EXT_VRFY << 1;
+        let first_unnamed = EXT_XFORWARD << 1;
         assert_eq!(full_offer().capabilities, first_unnamed - 1);
+    }
+
+    #[test]
+    fn the_commands_of_a_relay_are_offered_with_their_attributes() {
+        let mut offer = EhloResponse::new("mail.example.com");
+        offer.capabilities = EXT_XCLIENT | EXT_XFORWARD;
+        let mut bytes = Vec::new();
+        offer.write(&mut bytes).expect("a vector takes it");
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "250-mail.example.com\r\n\
+             250-XFORWARD NAME ADDR PORT PROTO HELO IDENT SOURCE\r\n\
+             250 XCLIENT NAME ADDR PORT PROTO HELO\r\n"
+        );
     }
 
     #[test]

@@ -8,7 +8,8 @@
  * are kept as they were written, and so is the whole name of EHLO; numbers
  * out of the range of their RFC, dates that are not whole, repeated or
  * contradictory parameters, broken xtext, open quotes and words no command
- * takes are refused; mechanisms are read by the names they are written with.
+ * takes are refused; mechanisms are read by the names they are written with;
+ * `XCLIENT` and `XFORWARD` are commands.
  */
 
 use std::borrow::Cow;
@@ -20,6 +21,7 @@ use crate::response::generate::BitToString;
 use crate::*;
 
 use super::address::{path_end, recipient, sender};
+use super::forwarded::{XCLIENT_ATTRIBUTES, XFORWARD_ATTRIBUTES, forwarded_client};
 use super::scan::{TOKEN_UPPER, find_non_atext};
 use super::*;
 
@@ -38,6 +40,8 @@ const ADDRESS_TYPE_UTF_8: &str = "utf-8";
 
 const MAIL_SYNTAX: &str = "MAIL FROM:<reverse-path> [parameters]";
 const RCPT_SYNTAX: &str = "RCPT TO:<forward-path> [parameters]";
+const XCLIENT_SYNTAX: &str = "XCLIENT attribute=value [attribute=value]";
+const XFORWARD_SYNTAX: &str = "XFORWARD attribute=value [attribute=value]";
 
 impl<'a> Request<Cow<'a, str>> {
     /// Parses the text of one command line, without its CRLF.
@@ -201,6 +205,12 @@ impl<'a> Request<Cow<'a, str>> {
                     syntax: "HELO domain",
                 }),
             },
+            XCLIENT => Ok(Request::Xclient {
+                client: forwarded_client(XCLIENT_ATTRIBUTES, XCLIENT_SYNTAX, parser.rest()),
+            }),
+            XFORWARD => Ok(Request::Xforward {
+                client: forwarded_client(XFORWARD_ATTRIBUTES, XFORWARD_SYNTAX, parser.rest()),
+            }),
             _ => Err(Error::UnknownCommand),
         }
     }
@@ -319,6 +329,12 @@ impl<'y> Rfc5321Parser<'y> {
         self.bytes = tail.get(1..).unwrap_or_default().iter();
         // Lossless for a command, which is UTF-8 and is cut at ASCII bytes.
         String::from_utf8_lossy(text)
+    }
+
+    /// What is left of the line.
+    fn rest(&self) -> &'y str {
+        // UTF-8 as the line is, which is cut at ASCII bytes.
+        str::from_utf8(self.bytes.as_slice()).unwrap_or_default()
     }
 
     fn skip_spaces(&mut self) {
@@ -796,27 +812,32 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Decodes xtext (RFC 3461, section 4), or `None` where a `+` is not
-/// followed by two hexadecimal digits, or where what comes out is not the
-/// printable ASCII the section asks for: a CR and an LF would end a line of
-/// the report the value goes into.
+/// Decodes xtext (RFC 3461, section 4), or `None` where [`decode_hexchars`]
+/// gives none, or where what comes out is not the printable ASCII the section
+/// asks for: a CR and an LF would end a line of the report the value goes
+/// into.
 fn decode_xtext(text: Cow<'_, str>) -> Option<Cow<'_, str>> {
-    let decoded = match text.split_once('+') {
-        None => text,
-        Some((head, encoded)) => {
-            let mut decoded = head.to_owned();
-            for part in encoded.split('+') {
-                let (code, rest) = part.split_at_checked(2)?;
-                decoded.push(char::from_u32(hexadecimal(code)?)?);
-                decoded.push_str(rest);
-            }
-            Cow::Owned(decoded)
-        }
-    };
+    let decoded = decode_hexchars(text)?;
     decoded
         .bytes()
         .all(|ch| matches!(ch, b' '..=b'~'))
         .then_some(decoded)
+}
+
+/// Decodes each `+` of xtext with the two hexadecimal digits after it, or
+/// `None` where one is without them. What comes out may be any character up
+/// to U+00FF, one for each byte.
+pub(super) fn decode_hexchars(text: Cow<'_, str>) -> Option<Cow<'_, str>> {
+    let Some((head, encoded)) = text.split_once('+') else {
+        return Some(text);
+    };
+    let mut decoded = head.to_owned();
+    for part in encoded.split('+') {
+        let (code, rest) = part.split_at_checked(2)?;
+        decoded.push(char::from_u32(hexadecimal(code)?)?);
+        decoded.push_str(rest);
+    }
+    Some(Cow::Owned(decoded))
 }
 
 /// Decodes the `\x{...}` of an address of type `utf-8` (RFC 6533, section

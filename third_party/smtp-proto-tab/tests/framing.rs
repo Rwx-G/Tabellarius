@@ -7,7 +7,7 @@
 
 mod strict_reader;
 
-use smtp_proto_tab::{Error, Request};
+use smtp_proto_tab::{Error, Forwarded, ForwardedClient, Request};
 use strict_reader::{Event, Limits, assert_read_strictly, divide};
 
 const LIMITS: Limits = Limits {
@@ -46,6 +46,9 @@ const PIECES: &[&[u8]] = &[
     b"MAIL FROM:<a@example.com>\r\n",
     b"RCPT TO:<\"a b\"@example.com>\r\n",
     b"RCPT TO:<@a,@b:\"a>b\"@example.com>  \t\r\n",
+    b"XCLIENT ADDR=IPV6:2001:db8::1 HELO=a+2Bb\r\n",
+    b"XFORWARD ADDR=192.0.2.1 HELO=",
+    b"XFORWARD NAME=a=b HELO=a+0Db\r\n",
     b"aaaaaaaaaaaaaaaaaaaaa",
     b"aaaaaaaaaaaaaaaaaaaaaa",
     b"aaaaaaaaaaaaaaaaaaaaaaa",
@@ -123,6 +126,47 @@ fn a_refused_recipient_leaves_the_others_theirs() {
         assert_eq!(events[0], Event::Refused(refusal));
         assert!(matches!(events[1], Event::Command(Request::Rcpt { .. })));
     }
+}
+
+/// As Postfix sends them for each message of a connection, one with a `HELO`
+/// name that cannot be used, and two that are refused, which leave the next
+/// ones as they are.
+#[test]
+fn the_clients_a_relay_speaks_for_are_read_the_same_in_every_division() {
+    let events = assert_strict_in_every_division(
+        b"XCLIENT ADDR=IPV6:2001:db8::1\r\nXFORWARD NAME=a.example ADDR=192.0.2.1 PORT=52100\r\n\
+          XFORWARD PROTO=ESMTP HELO=a+2Bb IDENT=3CF6B2AAE8 SOURCE=REMOTE\r\n\
+          XFORWARD ADDR=192.0.2.1 HELO=a+0Db\r\nXFORWARD ADDR=192.0.2.1 HELO=a+0\r\nXCLIENT\r\nRSET\r\n",
+    );
+    let address = |address: &str| Forwarded::Known(address.parse().expect("an address"));
+    let given = |address, helo| Ok(ForwardedClient { address, helo });
+    let refused = |param| Err(Error::InvalidParameter { param });
+    let syntax = "XCLIENT attribute=value [attribute=value]";
+    assert_eq!(
+        events,
+        [
+            Request::Xclient {
+                client: given(address("2001:db8::1"), Forwarded::NotGiven)
+            },
+            Request::Xforward {
+                client: given(address("192.0.2.1"), Forwarded::NotGiven)
+            },
+            Request::Xforward {
+                client: given(Forwarded::NotGiven, Forwarded::Known("a+b".to_owned()))
+            },
+            Request::Xforward {
+                client: given(address("192.0.2.1"), Forwarded::Unavailable)
+            },
+            Request::Xforward {
+                client: refused("HELO")
+            },
+            Request::Xclient {
+                client: Err(Error::SyntaxError { syntax })
+            },
+            Request::Rset,
+        ]
+        .map(Event::Command)
+    );
 }
 
 #[test]
