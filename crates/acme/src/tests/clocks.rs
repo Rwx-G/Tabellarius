@@ -97,6 +97,8 @@ async fn a_clock_ahead_for_a_moment_costs_no_certificate() {
         let orders = site.orders();
         site.jump(LIFETIME - DAY);
         until(|| (site.orders() > orders).then_some(())).await;
+        // The wait counts from the refusal, which comes after the order.
+        site.settled().await;
         site.elapse(ACME_RETRY_MIN * 8);
         until(|| (site.orders() > orders + 1).then_some(())).await;
         site.elapse(DAY);
