@@ -211,8 +211,8 @@ async fn fill(
     let stream = End::new(stream);
     let had_at_rest = stream.had_at_rest.clone();
     let peer_address = Peer::direct(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)));
-    let goodbye = CancellationToken::new();
-    sessions.spawn(serve(stream, peer_address, server.clone(), goodbye));
+    let (goodbye, cut) = (CancellationToken::new(), CancellationToken::new());
+    sessions.spawn(serve(stream, peer_address, server.clone(), goodbye, cut));
 
     let mut peer = End::new(peer);
     peer.write_all(b"EHLO a\r\nSTARTTLS\r\n")
@@ -283,7 +283,7 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
             clock.clone(),
             certificates,
         )),
-        guesses: Guesses::new(clock),
+        guesses: Arc::new(Guesses::new(clock)),
     });
     let sent = longest_session();
     let mut sessions = JoinSet::new();

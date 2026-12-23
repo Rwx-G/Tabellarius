@@ -154,6 +154,10 @@ impl Site {
         fs::set_permissions(self.data(), fs::Permissions::from_mode(0o700)).expect("mode");
     }
 
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn data(&self) -> PathBuf {
         self.root.join("data")
     }
@@ -410,6 +414,10 @@ impl Server {
             }
             assert!(now() < deadline, "not ready:\n{}", self.log());
         }
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub(super) fn signal(&self, signal: Signal) {

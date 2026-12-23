@@ -38,6 +38,7 @@ use tabellarius_types::limits::{
 use tabellarius_types::peer::{OriginalClient, Peer};
 use tabellarius_types::utc::Rfc5322;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio_util::sync::CancellationToken;
 
 /// Up to where a message may come.
 const READY: &str = "EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\n";
@@ -1949,6 +1950,87 @@ async fn a_server_that_stops_waits_for_nothing_but_a_message() {
     }
 }
 
+/// Past the deadline of a stop the server waits for no peer. One in the
+/// middle of a message is told so all the same.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_is_cut_tells_its_peer_and_waits_for_nothing() {
+    let scratch = Scratch::open("cut").await;
+    let refused = format!("{READY}{}BDAT 1\r\n", refused_chunk());
+    for (begun, reply, last) in [
+        (&*format!("{READY}DATA\r\na"), "354 ", "421 4.3.2"),
+        (&format!("{READY}BDAT 9\r\na"), "250 2.1.5", "421 4.3.2"),
+        (&format!("{READY}BDAT 1\r\na"), "Chunk", "421 4.3.2"),
+        // `421` would have it send the message again.
+        (
+            &format!("{READY}DATA\r\n{}", "a\r\n".repeat(MAX_SIZE)),
+            "354 ",
+            "552 5.3.4",
+        ),
+        // Nothing is received any more: it was told at once.
+        (&refused, "554 5.6.0", "421 4.3.2"),
+    ] {
+        let stage = Stage::new(scratch.store.spool().clone());
+        let (mut peer, stream) = tokio::io::duplex(1 << 16);
+        // The time of the tests moves by the second.
+        let patience = Duration::from_millis(20_500);
+        let talk = async {
+            peer.write_all(begun.as_bytes()).await.expect("sent");
+            read_until(&mut peer, reply).await;
+            stage.goodbye.cancel();
+            tokio::time::sleep(patience).await;
+            stage.cut.cancel();
+            // It never closes, and its side is still open.
+            (codes_to_the_end(&mut peer).await, peer)
+        };
+        let session = async { tokio::join!(stage.serve(stream, PEER), talk) };
+        let (((), (codes, _peer)), given) = timed(&stage, session).await;
+        assert_eq!(codes.last().expect("a reply"), last, "{begun:.60}");
+        assert_eq!(given.as_secs(), patience.as_secs(), "{begun:.60}");
+        assert_eq!(stage.delivery.delivered.lock().unwrap().len(), 0);
+        scratch.assert_spool_is_empty();
+    }
+
+    // One that does not read is not waited for either.
+    let stage = Stage::new(scratch.store.spool().clone());
+    let (_peer, stream) = tokio::io::duplex(4);
+    let stop = async {
+        stage.goodbye.cancel();
+        tokio::time::sleep(SMTP_LINGER / 4).await;
+        stage.cut.cancel();
+    };
+    let session = async { tokio::join!(stage.serve(stream, PEER), stop) };
+    let (_, given) = timed(&stage, session).await;
+    assert_eq!(given, Duration::ZERO, "less than a second");
+}
+
+/// The caller sees to it that the deliveries end, and what they say is true.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_is_cut_gives_the_answer_of_its_delivery() {
+    let scratch = Scratch::open("cut-delivery").await;
+    for (outcome, code) in [(Outcome::Stored, STORED), (Outcome::Temporary, "451 4.3.0")] {
+        let stage = Stage::new(scratch.store.spool().clone());
+        let gate = CancellationToken::new();
+        *stage.delivery.gate.lock().unwrap() = Some(gate.clone());
+        stage.answer_with(move |_| outcome);
+        let (mut peer, stream) = tokio::io::duplex(1 << 16);
+        let talk = async {
+            let sent = format!("{READY}DATA\r\na\r\n.\r\n");
+            peer.write_all(sent.as_bytes()).await.expect("sent");
+            read_until(&mut peer, "354 ").await;
+            while stage.delivery.waiting.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            stage.goodbye.cancel();
+            stage.cut.cancel();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            gate.cancel();
+            codes_to_the_end(&mut peer).await
+        };
+        let ((), codes) = tokio::join!(stage.serve(stream, PEER), talk);
+        assert_eq!(codes, [code, "421 4.3.2"]);
+    }
+}
+
 /// Nothing a session calls may take the server with it, whenever it fails.
 #[tokio::test]
 async fn a_site_that_panics_at_each_call_ends_its_session_alone() {
@@ -1999,7 +2081,7 @@ async fn a_session_that_fails_is_counted_even_if_it_cannot_be_logged() {
 
 /// The server may stop waiting for a session at any point.
 #[tokio::test]
-async fn a_session_that_is_dropped_leaves_no_message_and_one_line() {
+async fn a_session_that_is_dropped_leaves_no_message_and_says_what_it_knows() {
     let scratch = Scratch::open("dropped").await;
     let (lines, _guards) = Lines::capture();
     for text in ["a\r\n".to_owned(), large_text()] {
@@ -2029,6 +2111,11 @@ async fn a_session_that_is_dropped_leaves_no_message_and_one_line() {
             scratch.assert_spool_is_empty();
             assert_eq!(scratch.store.spool().memory_in_use(), 0);
             let logged = lines.take();
+            if is_whole {
+                // The delivery alone may know what becomes of it.
+                assert_eq!(logged, "");
+                continue;
+            }
             assert_eq!(logged.lines().count(), 1, "{logged}");
             assert!(logged.contains("given up"), "{logged}");
             assert!(logged.contains("id=") && logged.contains("pseudonym-of-peer"));

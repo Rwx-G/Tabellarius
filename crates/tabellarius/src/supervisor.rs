@@ -28,6 +28,7 @@ use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
+use tabellarius_delivery::Delivery;
 use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
@@ -48,12 +49,15 @@ use tracing::Instrument;
 
 use crate::admin_socket::{self, AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
-use crate::listeners::{Admission, Listeners, Protocol, Web};
+use crate::inbound::{Deliveries, InboundSite, Smtp};
+use crate::listeners::{Admission, Listeners, Protocol, Scheme, Web};
 use crate::logging::{Scrubber, describe};
 use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
-use crate::settings::{AcmeSettings, MtaStsSettings, Sections, ServerSettings, TlsSettings};
+use crate::settings::{
+    AcmeSettings, MtaStsSettings, Sections, ServerSettings, SmtpInboundSettings, TlsSettings,
+};
 use crate::{dns_status, exit_status, logging, maintenance, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
@@ -117,8 +121,7 @@ pub(crate) fn serve(
                 tls,
                 acme,
                 mta_sts,
-                // For the listener of port 25, which is not served yet.
-                smtp_inbound: _,
+                smtp_inbound,
             },
     } = registries;
     let server = Server {
@@ -126,6 +129,7 @@ pub(crate) fn serve(
         tls,
         acme,
         mta_sts,
+        smtp_inbound,
         bootstrap,
         resolv_conf: resolv_conf.to_owned(),
         uid,
@@ -189,6 +193,7 @@ struct Server {
     tls: TlsSettings,
     acme: AcmeSettings,
     mta_sts: MtaStsSettings,
+    smtp_inbound: SmtpInboundSettings,
     bootstrap: Bootstrap,
     resolv_conf: PathBuf,
     uid: u32,
@@ -319,8 +324,8 @@ impl Server {
             Arc::clone(&certificates),
         ));
         let challenges = [
-            (Protocol::Https, Challenge::TlsAlpn01),
-            (Protocol::Http, Challenge::Http01),
+            (Protocol::Web(Scheme::Https), Challenge::TlsAlpn01),
+            (Protocol::Web(Scheme::Http), Challenge::Http01),
         ];
         let environment = Environment {
             store: Arc::clone(store),
@@ -347,6 +352,7 @@ impl Server {
         let issuance = Issuance::load(environment, directory.hosts(), settings.changes())
             .await
             .map_err(|error| format!("cannot read the certificates: {}", describe(&error)))?;
+        let smtp_tls = Arc::clone(&tls);
         let web = Web {
             secure: SecureWeb::new(
                 directory.hosts(),
@@ -356,8 +362,29 @@ impl Server {
             tls,
             metrics: Arc::clone(&self.metrics),
             pseudonyms: Arc::clone(&self.pseudonyms),
-            admission: Admission::default(),
+            admission: Admission::of_the_web(),
         };
+        let drain_deadline = Arc::new(OnceLock::new());
+        let decided = Arc::clone(&drain_deadline);
+        // What the connections left at a stop have.
+        let patience =
+            move || *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE;
+        let smtp = Smtp::new(
+            InboundSite {
+                directory: Arc::clone(&directory),
+                settings: self.smtp_inbound.clone(),
+                pseudonyms: Arc::clone(&self.pseudonyms),
+                metrics: Arc::clone(&self.metrics),
+            },
+            Deliveries::new(
+                Arc::clone(store),
+                Arc::clone(&directory),
+                Arc::new(Delivery::new(Arc::clone(&self.clock))),
+            ),
+            smtp_tls,
+            Arc::clone(&self.clock),
+            patience.clone(),
+        );
         let admin_socket =
             AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
 
@@ -383,12 +410,8 @@ impl Server {
         };
         let stop = CancellationToken::new();
         let mut serving = JoinSet::new();
-        let drain_deadline = Arc::new(OnceLock::new());
-        let decided = Arc::clone(&drain_deadline);
-        serving.spawn(service.run(admin_socket, stop.child_token(), move || {
-            *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE
-        }));
-        listeners.start(web, &mut serving, &stop);
+        serving.spawn(service.run(admin_socket, stop.child_token(), patience));
+        listeners.start(web, smtp, &mut serving, &stop);
         background.spawn(job(
             "maintenance",
             stop.child_token(),

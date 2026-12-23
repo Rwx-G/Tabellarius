@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns|acme|host
+#   sh tests/e2e/run.sh smoke|dns|acme|mail|host
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -21,6 +21,12 @@
 #           with its port 80 alone; the domain serves its MTA-STS policy.
 #           A certificate that lasts two minutes is renewed, and a name is
 #           verified through a DNS record two nameservers get one by one.
+#   mail    the peer MTA finds the server by the MX record of a Hosted domain
+#           and relays messages to it, in plaintext, then over TLS once the
+#           server has a certificate; they are stored as they were sent. The
+#           client of OpenSSL sends one too. Messages that hide another one
+#           are sent to the server directly and through the peer, which also
+#           names its own client while it is a Trusted relay.
 #   host    docs/operations/interim-host.md, followed with the commands it
 #           gives on a host that runs systemd: the Master key, the checks of
 #           the host, which first do not pass, the service under its unit, a
@@ -33,13 +39,13 @@
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|host|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|host|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns | acme | host) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme | mail | host) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -62,7 +68,7 @@ teardown() {
   if [ "$status" -ne 0 ]; then
     compose logs --no-color --tail 50 >&2 || true
   fi
-  compose --profile runner down --volumes --remove-orphans --timeout 5 || true
+  compose --profile runner --profile mail down --volumes --remove-orphans --timeout 5 || true
   exit "$status"
 }
 
@@ -73,7 +79,7 @@ trap teardown EXIT
 trap 'exit 130' INT TERM
 
 # A run killed before its trap ran leaves its project behind.
-compose --profile runner down --volumes --remove-orphans --timeout 5
+compose --profile runner --profile mail down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
   compose build online
   compose run --rm online sh /sut/online.sh
@@ -113,6 +119,13 @@ case $COMMAND in
     done
     compose run --rm web sh /sut/published.sh
     compose run --rm web sh /sut/renewal.sh
+    ;;
+  mail)
+    compose build mail
+    compose run --rm mail | tee /dev/stderr | grep '^test result: ok\. [1-9][0-9]* passed' > /dev/null || {
+      echo "FAIL: the tests of the mail failed or did not run" >&2
+      exit 1
+    }
     ;;
   host)
     BUILD=$(sh "$HERE/host/step.sh" "$ROOT/docs/operations/interim-host.md" build)

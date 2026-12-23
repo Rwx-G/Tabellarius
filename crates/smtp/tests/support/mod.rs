@@ -337,6 +337,7 @@ pub struct Stage {
     pub relays: TrustedRelays,
     pub server: Arc<Server>,
     pub goodbye: CancellationToken,
+    pub cut: CancellationToken,
 }
 
 impl Stage {
@@ -363,7 +364,7 @@ impl Stage {
                 clock.clone(),
                 certificates.clone(),
             )),
-            guesses: Guesses::new(clock.clone()),
+            guesses: Arc::new(Guesses::new(clock.clone())),
         });
         Self {
             site,
@@ -374,6 +375,7 @@ impl Stage {
             relays: TrustedRelays::parse(&RELAY.to_string()).expect("a list"),
             server,
             goodbye: CancellationToken::new(),
+            cut: CancellationToken::new(),
         }
     }
 
@@ -392,7 +394,8 @@ impl Stage {
     /// The session over `stream` of a peer at the address `peer`.
     pub async fn serve(&self, stream: impl AsyncRead + AsyncWrite + Unpin, peer: IpAddr) {
         let peer = self.relays.peer(peer);
-        serve(stream, peer, self.server.clone(), self.goodbye.clone()).await;
+        let (goodbye, cut) = (self.goodbye.clone(), self.cut.clone());
+        serve(stream, peer, self.server.clone(), goodbye, cut).await;
     }
 
     /// Has a session with a peer that sends `reads` and leaves, or stays
@@ -452,12 +455,13 @@ impl Stage {
             spool: self.server.spool.clone(),
             clock: self.server.clock.clone(),
             tls: self.server.tls.clone(),
-            guesses: Guesses::new(self.server.clock.clone()),
+            guesses: Arc::new(Guesses::new(self.server.clock.clone())),
         });
         let script = Script::new(reads, false);
         let writes = script.writes.clone();
         let peer = self.relays.peer(peer);
-        serve(script, peer, server, self.goodbye.clone()).await;
+        let (goodbye, cut) = (self.goodbye.clone(), self.cut.clone());
+        serve(script, peer, server, goodbye, cut).await;
         let written = writes.lock().unwrap().concat();
         self.gather(written)
     }

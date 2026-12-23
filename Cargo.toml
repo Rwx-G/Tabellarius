@@ -78,6 +78,7 @@ tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-http = { path = "crates/http" }
 tabellarius-mime = { path = "crates/mime" }
 tabellarius-queue = { path = "crates/queue" }
+tabellarius-smtp = { path = "crates/smtp" }
 tabellarius-store = { path = "crates/store" }
 tabellarius-tls = { path = "crates/tls" }
 tabellarius-types = { path = "crates/types" }

@@ -148,6 +148,9 @@ pub(crate) struct Session {
     /// The id of the message whose reception started, until its line is in
     /// the logs.
     message_id: Option<String>,
+    /// Whether the delivery has the message: what becomes of it is not known
+    /// here if the session is dropped then.
+    is_with_the_delivery: bool,
     /// The commands since the last message that brought nothing.
     idle_commands: usize,
     /// The recipients refused for good in the session; for a Trusted relay,
@@ -174,6 +177,7 @@ impl Session {
             refused_chunks: None,
             make_id: tabellarius_crypto::new_queue_blob_id,
             message_id: None,
+            is_with_the_delivery: false,
             idle_commands: 0,
             refused_recipients: 0,
             unwanted_left: UNWANTED_BYTES_MAX,
@@ -209,16 +213,16 @@ impl Session {
         self.incoming().is_some()
     }
 
-    /// The last reply to a peer that took too long. When its message is
-    /// refused already, that is what it has to know: `421` would have it send
-    /// the message again.
-    pub(crate) fn time_out(&mut self) -> Reply {
+    /// The last reply to a peer whose message does not come to its end: `421`,
+    /// as `reply` has it. When the message is refused already, that is what the
+    /// peer has to know: `421` would have it send the message again.
+    pub(crate) fn last_reply(&mut self, reply: Reply) -> Reply {
         match self.incoming().and_then(Incoming::refusal_so_far) {
             Some(reply) => {
                 self.refuse_message(&reply);
                 reply
             }
-            None => Reply::TIMED_OUT,
+            None => reply,
         }
     }
 
@@ -778,7 +782,9 @@ impl Session {
         let size = text.size();
         // Not given up when the peer leaves: the message is stored whole or
         // not at all, and a peer that did not wait sends another copy.
+        self.is_with_the_delivery = true;
         let outcome = self.server.delivery.deliver(message).await;
+        self.is_with_the_delivery = false;
         // Before anything else is waited for: what ends the session from here
         // on changes nothing for the message.
         let turn = match outcome {
@@ -828,7 +834,7 @@ impl Session {
         self.transaction = None;
         self.forwarded = None;
         self.refused_chunks = None;
-        if self.message_id.is_some() {
+        if self.message_id.is_some() && !self.is_with_the_delivery {
             self.log_end(&End::GivenUp);
         }
     }

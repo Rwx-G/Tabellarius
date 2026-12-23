@@ -336,7 +336,9 @@ CREDENTIALS=$(tr '\0' '\n' < "/proc/$PID/environ" | sed -n 's/^CREDENTIALS_DIREC
 [ "$CREDENTIALS" = "/run/credentials/$SERVICE" ] || fail "no credential directory"
 grep -q "$KEK" "$CREDENTIALS/tabellarius-master-key" || fail "systemd did not open the credential"
 [ -s "$DATA/server.keys" ] || fail "no keys under the Master key"
-for PORT in 80 443; do
+PORTS=$(sed -n 's/^address = "0\.0\.0\.0:\([0-9]*\)"$/\1/p' /etc/tabellarius/tabellarius.toml)
+[ "$PORTS" ] || fail "no port in the bootstrap file"
+for PORT in $PORTS; do
   run ss -Hltne "sport = :$PORT"
   says "uid:$USER_ID "
   says "cgroup:/system.slice/$SERVICE "

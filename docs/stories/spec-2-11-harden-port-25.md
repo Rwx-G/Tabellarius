@@ -2,7 +2,7 @@
 title: 'Story 2.11: Harden port 25: STARTTLS, strict framing and connection limits'
 type: 'feature'
 created: '2026-12-22'
-status: 'in-progress'
+status: 'done'
 baseline_commit: 'a6f39ea'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -66,9 +66,9 @@ context:
 
 **Second half, once the session of story 2.10 is there:** the orchestrator says when.
 - [x] `crates/smtp` -- `STARTTLS`, the trace, the framing, the recipients guessed over several sessions, an `Event` for each limit; their tests, the fuzz target, `docs/testing.md`, the threat model, the spine.
-- [ ] `crates/tabellarius` -- what the notes below leave to the listener.
-- [ ] End to end -- the peer MTA sends under TLS and in plaintext; the smuggling vectors, directly and through it, in the nightly tier.
-- [ ] `CHANGELOG.md`, `docs/operations/`; `docs/testing.md` and the threat model for the listener and the end-to-end cases.
+- [x] `crates/tabellarius` -- what the notes below leave to the listener.
+- [x] End to end -- the peer MTA sends under TLS and in plaintext; the smuggling vectors, directly and through it, in the nightly tier.
+- [x] `CHANGELOG.md`, `docs/operations/`; `docs/testing.md` and the threat model for the listener and the end-to-end cases.
 
 **Acceptance Criteria:** those of story 2.11 in `docs/prd/epics.md`.
 
@@ -99,16 +99,21 @@ context:
 - **Handshakes that fail** are counted. Those that fail for the policy or for want of a certificate leave an error line too, without the peer: the server is what has to be mended.
 - **Memory:** measured on 2026-12-23, a session at its fullest took 232 KB with a record of data cut before its end, and 265 KB with a handshake message that does not end, under `SMTP_SESSION_BYTES`. `rustls` holds up to 64 KiB of the latter, after the handshake too.
 
-**What is left, for the listener and after it:**
-- The caps on connections, in all and per address, with `421 4.7.0`, and their counters: no session exists then, so no `Event` does. `types::peer::link` and `subscriber` give the networks to count an IPv6 address by; `crates/tabellarius/src/listeners.rs` has the same two prefixes of its own, and should take them from there.
-- One `Guesses` and one `ServerTls` for the process, both in `Server`. `serve` asks them all there is to ask.
-- A connection counts, for the caps, until `serve` returns: a guesser that left holds its place during the wait.
-- The metrics made from `Event`, and a gauge from `Guesses::counted`: at `SMTP_GUESSERS_MAX`, the addresses that are not in the table are not counted.
-- End to end: the peer MTA under TLS and in plaintext, another TLS client than `rustls`, the smuggling vectors through it.
-- `CHANGELOG.md` and the documents for the operator, once port 25 is open.
+**The listener (`crates/tabellarius/src/inbound.rs`).**
+
+- **Caps:** `421 4.7.0` past one, by one write, and a counter of its own: no session exists then, so no `Event` does. The networks an IPv6 address counts by are those of `types::peer`, for the web listeners too. A connection counts until `serve` returns, so a guesser that left holds its place during the wait.
+- One `Guesses` and one `ServerTls` for the process. The gauge `smtp_guessers` shows the first: at `SMTP_GUESSERS_MAX`, the addresses that are not in the table are not counted.
+- **Cut at the drain deadline:** `serve` has a second token, `cut`, for the moment the server waits for no peer any more. A session in the middle of a message then gives it up and says `421`, or the refusal the message has already, by one write that waits for nothing, over TLS too. When bytes are under way to a peer that does not read, that write is not possible, and the connection closes without a word: the sender keeps its message either way. A message handed to the delivery gets its answer first (story 2.10 says what the listener does for that).
+
+**End to end (`run.sh mail`).**
+
+- The Postfix of the harness relays in plaintext before the server has a certificate and over TLS once Pebble gave it one, which it finds by itself, and `openssl s_client` verifies that certificate and sends a message.
+- Postfix takes away the stray line ends by default. The harness has it take the messages, hide the lone dots as it does for its own safety, and pass on the stray CR (`smtpd_forbid_bare_newline=normalize`, `cleanup_replace_stray_cr_lf=no`), so that both sides are seen: what it hides is stored as one message, what it passes on is refused. A vector that holds a true end of message is sent to the server alone: for Postfix it is two messages, and rightly so.
 
 ## Spec Change Log
 
+- 2026-12-23: the criterion on the smuggling vectors in `epics.md` says what the harness can show: a peer MTA makes some of them harmless before they come here, and those with a true end are two messages for it. The specification was not changed for it.
+- 2026-12-23: the listener, the end-to-end cases and the documents are done. Nothing was changed in the specification.
 - 2026-12-23: after the review of the second half, an address past the limit of unknown recipients is slowed on its unknown recipients instead of refused. Large providers send for many people from few addresses, so a refusal would let any of their users stop their mail. Avoid: any limit across sessions that keeps known recipients from being served. The criterion in `epics.md` says the same.
 - 2026-12-23: a peer that leaves during its wait keeps its place until the wait is over, so that the criterion in `epics.md` holds for a guesser that does not wait for the refusal. The specification was not changed for it.
 - 2026-12-23: the findings of the triage of the second half are corrected; the notes above say how. The specification was not changed for it.

@@ -1,9 +1,94 @@
 //! The one metrics registry of the process. No route serves it yet: the
 //! admin listener will.
 
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
 use prometheus_client::metrics::counter::Counter;
-use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Registry;
+use tabellarius_delivery::Delivery;
+use tabellarius_smtp::{Event, Guesses};
+use tabellarius_store::Spool;
+
+/// The name of `event` in the metrics.
+const fn event_name(event: Event) -> &'static str {
+    match event {
+        Event::MessageStored => "message_stored",
+        Event::MessageRefused => "message_refused",
+        Event::MessageDeferred => "message_deferred",
+        Event::RecipientRefused => "recipient_refused",
+        Event::RecipientDeferred => "recipient_deferred",
+        Event::SessionPanicked => "session_panicked",
+        Event::TimedOut => "timed_out",
+        Event::TooManyCommands => "too_many_commands",
+        Event::TooManyRefusedRecipients => "too_many_refused_recipients",
+        Event::TooManyUnknownRecipients => "too_many_unknown_recipients",
+        Event::TooManyBytes => "too_many_bytes",
+        Event::InvalidFraming => "invalid_framing",
+        Event::BytesBeforeTls => "bytes_before_tls",
+        Event::HandshakeFailed => "handshake_failed",
+        Event::RelayCommandRefused => "relay_command_refused",
+    }
+}
+
+/// What the mail on its way in holds, asked for at each reading.
+pub(crate) struct Inbound {
+    pub(crate) spool: Spool,
+    pub(crate) delivery: Arc<Delivery>,
+    pub(crate) guesses: Arc<Guesses>,
+}
+
+/// [`Inbound`], once the server receives mail. None of its parts leads to the
+/// store, which could not be closed during a reading otherwise.
+#[derive(Clone, Default)]
+struct InboundUsage(Arc<OnceLock<Inbound>>);
+
+impl fmt::Debug for InboundUsage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InboundUsage")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Collector for InboundUsage {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), fmt::Error> {
+        let Some(inbound) = self.0.get() else {
+            return Ok(());
+        };
+        let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        for (name, help, in_use) in [
+            (
+                "smtp_spool_memory_bytes",
+                "Bytes of memory the messages being received hold",
+                count(inbound.spool.memory_in_use()),
+            ),
+            (
+                "smtp_spool_disk_bytes",
+                "Bytes of disk the messages being received hold",
+                count(inbound.spool.disk_in_use()),
+            ),
+            (
+                "delivery_memory_bytes",
+                "Bytes of memory counted for the messages being delivered",
+                inbound.delivery.memory_in_use(),
+            ),
+            (
+                "smtp_guessers",
+                "Addresses whose unknown recipients are counted",
+                count(inbound.guesses.counted()),
+            ),
+        ] {
+            let gauge = ConstGauge::new(i64::try_from(in_use).unwrap_or(i64::MAX));
+            gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
+        }
+        Ok(())
+    }
+}
 
 /// The metrics of the process, registered in its registry.
 pub(crate) struct Metrics {
@@ -29,6 +114,12 @@ pub(crate) struct Metrics {
     pub(crate) failed_tls_handshakes: Counter,
     acme_certificates: Counter,
     acme_failures: Counter,
+    /// The connections to port 25 turned away for the number of those open.
+    pub(crate) refused_smtp_connections: Counter,
+    /// What happened in the sessions of port 25, by kind, never by peer nor
+    /// account.
+    smtp_events: Family<[(&'static str, &'static str); 1], Counter>,
+    inbound_usage: InboundUsage,
 }
 
 impl Metrics {
@@ -76,6 +167,20 @@ impl Metrics {
             "Attempts at a certificate that failed",
             acme_failures.clone(),
         );
+        let refused_smtp_connections = Counter::default();
+        registry.register(
+            "smtp_refused_connections",
+            "Connections to port 25 refused because too many were open",
+            refused_smtp_connections.clone(),
+        );
+        let smtp_events = Family::default();
+        registry.register(
+            "smtp_events",
+            "What happened in the sessions of port 25",
+            smtp_events.clone(),
+        );
+        let inbound_usage = InboundUsage::default();
+        registry.register_collector(Box::new(inbound_usage.clone()));
         Self {
             registry,
             internal_failures,
@@ -85,7 +190,23 @@ impl Metrics {
             failed_tls_handshakes,
             acme_certificates,
             acme_failures,
+            refused_smtp_connections,
+            smtp_events,
+            inbound_usage,
         }
+    }
+
+    /// Counts what happened in a session of port 25.
+    pub(crate) fn count_smtp(&self, event: Event) {
+        self.smtp_events
+            .get_or_create(&[("event", event_name(event))])
+            .inc();
+    }
+
+    /// Shows from now on what `inbound` holds.
+    pub(crate) fn watch_inbound(&self, inbound: Inbound) {
+        // A process has one server, and each of its tests a registry.
+        let _ = self.inbound_usage.0.set(inbound);
     }
 
     /// Counts an attempt at a certificate, told whether it gave one.
@@ -148,5 +269,36 @@ mod tests {
         ] {
             assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
         }
+    }
+
+    /// `TimedOut` is `timed_out`: a name that is not the event's own, or that
+    /// two of them share, counts one thing as another.
+    #[test]
+    fn each_event_of_port_25_is_counted_under_its_own_name() {
+        let metrics = Metrics::new();
+        let mut expected = Vec::new();
+        for (times, &event) in (1..).zip(Event::ALL) {
+            for _ in 0..times {
+                metrics.count_smtp(event);
+            }
+            let mut name = String::new();
+            for letter in format!("{event:?}").chars() {
+                if letter.is_ascii_uppercase() && !name.is_empty() {
+                    name.push('_');
+                }
+                name.push(letter.to_ascii_lowercase());
+            }
+            expected.push(format!(
+                "tabellarius_smtp_events_total{{event=\"{name}\"}} {times}"
+            ));
+        }
+        let text = metrics.exposed();
+        let counted = text
+            .lines()
+            .filter(|line| line.contains("smtp_events_total{"));
+        let mut counted: Vec<_> = counted.collect();
+        counted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(counted, expected);
     }
 }

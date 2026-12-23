@@ -1,11 +1,14 @@
 # Nightly tier (architecture spine, Test tiers). Today it holds the e2e
 # harness smoke test, the DNSSEC states against the signed zones of that
-# harness, the procedure of the interim host under systemd, DNSSEC
+# harness, the mail its peer MTA relays, the procedure of the interim host
+# under systemd, DNSSEC
 # validation from the root keys over the Internet, Miri on the pure tests
 # of vfs, the forced-kill loop with the
 # recovery time of a 5 GB account (NFR-11), the longer fuzzing of every
 # fuzz target, the startup time of the server (NFR-7), the cost of reading
-# the largest messages, the deliveries two cores sustain (NFR-4) and the line coverage of the workspace tests; the other resource gates and the conformance
+# the largest messages, the deliveries two cores sustain (NFR-4), the memory
+# under a burst of mail (NFR-2) and the line coverage of the workspace
+# tests; the other resource gates and the conformance
 # suites join with the stories that create their subjects.
 # Every job runs in this repository only: a fork's schedule would spend its
 # owner's minutes.
@@ -56,6 +59,20 @@ jobs:
           persist-credentials: false
       - name: tests/e2e/run.sh dns
         run: sh tests/e2e/run.sh dns
+
+  e2e-mail:
+    name: Mail relayed by the peer MTA
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh mail
+        run: sh tests/e2e/run.sh mail
 
   e2e-host:
     name: The procedure of the interim host under systemd
@@ -128,10 +145,11 @@ jobs:
 
   # The first run on a hosted runner (2026-12-22) took 25 minutes: 21 for
   # 1,000 kills and 2 for the 5 GB account, for which the runner's disk has
-  # the room. 1,000 kills of account creations, of deliveries and of inbound
-  # messages came after it, for which 15, 15 and 5 more are estimates from a
-  # development machine, to be measured on the runner. The timeout leaves the
-  # test its own wait of up to 90 minutes for that account, and a cold cache.
+  # the room. 1,000 kills of account creations, of deliveries, of inbound
+  # messages and of the server while it receives mail came after it, for which
+  # 15, 15, 5 and 10 more are estimates from a development machine, to be
+  # measured on the runner. The timeout leaves the test its own wait of up to
+  # 90 minutes for that account, and a cold cache.
   forced-kills:
     name: Forced-kill loop and recovery time
     if: github.repository == 'Rwx-G/Tabellarius'
@@ -287,6 +305,30 @@ jobs:
         env:
           TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
         run: sh scripts/check.sh throughput
+
+  burst:
+    name: Memory under a burst of mail
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+          restore-keys: cargo-registry-
+      - name: scripts/check.sh burst
+        env:
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh burst
 
   # Reported, not gated: no threshold until a baseline is agreed.
   coverage:

@@ -62,9 +62,9 @@ context:
 
 **Second half, once the session of story 2.10 is there:** the orchestrator says when.
 - [x] `crates/smtp` -- the two commands in the session, the peer in the envelope; their tests, the fuzz target, `docs/testing.md`, the threat model, the spine.
-- [ ] `crates/tabellarius` -- what the notes below leave to the listener.
-- [ ] End to end -- the peer MTA of the harness, a Postfix or what stands for it, relays with its original client.
-- [ ] `CHANGELOG.md`, `docs/operations/`; `docs/testing.md` and the threat model for the end-to-end cases.
+- [x] `crates/tabellarius` -- what the notes below leave to the listener.
+- [x] End to end -- the peer MTA of the harness, a Postfix or what stands for it, relays with its original client.
+- [x] `CHANGELOG.md`, `docs/operations/`; `docs/testing.md` and the threat model for the end-to-end cases.
 
 **Acceptance Criteria:** those of story 2.13 in `docs/prd/epics.md`.
 
@@ -93,14 +93,17 @@ context:
 - **The one exemption of a relay from a limit:** the recipients refused for good in a session (`SMTP_RECIPIENTS_REFUSED_MAX`) are counted since the last message stored, not since the start of the session. Strangers name them, and a relay that keeps its session would lose it to them. Without a message in between, the limit is that of any peer.
 - What strangers guess through a relay is counted for the client it names, and never makes the relay wait: see the spec of story 2.11.
 
-**What is left, for the listener and after it:**
-- The handle of `smtp.inbound.trusted_relays`, read at each connection for `TrustedRelays::peer`.
-- What stores a message has to keep both parts of `Envelope::peer`, in the record of the queue and with a message delivered at once, where epic 4 reads them.
-- End to end: a Postfix with `smtp_send_xforward_command` relays with its client, then is taken off the list.
-- `CHANGELOG.md` and the documents for the operator. They have to say that a relay taken off the list keeps its right until its session ends, that a busy one may put that off as long as it brings messages, and that a restart ends it.
+**The listener.** `Smtp::admit` reads `smtp.inbound.trusted_relays` for each connection and gives `serve` the peer it makes. A test of the binary has a connection open on each side of two changes of the list.
+
+**End to end.** The Postfix of the harness has `smtp_send_xforward_command` on. While its address is in the list it sends `XFORWARD` with the address and the `HELO` name of its own client, and each command is taken; once the list is empty it is not offered the command and sends none, over a new connection. This is read in its log. What the server makes of the client is not seen there: no protocol shows it yet, and `crates/smtp/tests/relay.rs` holds it.
+
+**For the operator**, `docs/operations/interim-host.md` says how to name a relay, that one taken off the list keeps its right until its session ends, that a busy one may put that off, and that a restart ends it.
+
+**What is left, after the listener:** the last criterion. What stores a message has to keep the original client with it, for a message delivered at once and for one that goes through a record. It is done with the second half of story 2.12, which changes the same path.
 
 ## Spec Change Log
 
+- 2026-12-23: the listener, the end-to-end case and the documents are done. Nothing was changed in the specification. What stores a message keeps nothing of the client yet: the record of the queue is for story 2.12, a message delivered at once for epic 4.
 - 2026-12-23: after the review of the second half, the notes name the one limit that is another for a relay, and what the operator has to know of one taken off the list. The specification was not changed for it.
 - 2026-12-23: the session has its part of the second half. Nothing was changed in the specification.
 - 2026-12-23: first half done. The design note on what Postfix sends was checked in its source and holds: its SMTP client writes `XFORWARD` alone, and only when `smtp_send_xforward_command` is on, which it is not by default.

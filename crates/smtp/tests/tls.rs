@@ -7,6 +7,8 @@ mod client;
 mod logs;
 #[expect(dead_code, reason = "the tests of the session use the rest")]
 mod scratch;
+#[path = "support/smuggling.rs"]
+mod smuggling;
 #[expect(dead_code, reason = "the tests of the session use the rest")]
 mod support;
 
@@ -17,6 +19,7 @@ use std::time::Duration;
 use client::connect;
 use logs::Lines;
 use scratch::Scratch;
+use smuggling::{SMUGGLING, smuggled};
 use support::{DIALOGUES, Heard, MAIL_HOST, PEER, RELAY, Stage, account, certificate, timed};
 use tabellarius_smtp::{Event, Guesses, Server};
 use tabellarius_tls::{PolicySource, PolicyText, ServerTls};
@@ -451,7 +454,7 @@ fn use_policy(stage: &mut Stage, policy: PolicySource) {
             stage.clock.clone(),
             stage.certificates.clone(),
         )),
-        guesses: Guesses::new(stage.clock.clone()),
+        guesses: Arc::new(Guesses::new(stage.clock.clone())),
     });
 }
 
@@ -554,6 +557,37 @@ async fn a_server_that_stops_ends_an_encrypted_session() {
         let stored = stage.delivery.delivered.lock().unwrap().len();
         assert_eq!(stored, codes.len() - 1);
     }
+}
+
+/// The last word goes over TLS too, or the peer could not read it.
+#[tokio::test(start_paused = true)]
+async fn an_encrypted_session_that_is_cut_tells_its_peer() {
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let scratch = Scratch::open("tls-cut").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let given = time_of(&stage, async |mut peer| {
+        ask_for_tls(&mut peer, HELLO).await;
+        let connected = connect(&stage.certificate, peer).await;
+        let mut peer = connected.expect("the handshake is made");
+        let begun = format!("{READY}DATA\r\na");
+        peer.write_all(begun.as_bytes()).await.expect("sent");
+        peer.flush().await.expect("sent");
+        let mut heard = String::new();
+        let mut part = [0; 1 << 10];
+        while !heard.contains("354 ") {
+            let read = peer.read(&mut part).await.expect("read");
+            heard += std::str::from_utf8(&part[..read]).expect("text");
+        }
+        stage.goodbye.cancel();
+        sleep(PATIENCE).await;
+        stage.cut.cancel();
+        let mut heard = String::new();
+        peer.read_to_string(&mut heard).await.expect("told");
+        assert!(heard.starts_with("421 4.3.2 "), "{heard}");
+    })
+    .await;
+    assert_eq!(given, PATIENCE);
+    assert_eq!(stage.delivery.delivered.lock().unwrap().len(), 0);
 }
 
 /// `STARTTLS` is no way to have a limit forgotten.
@@ -672,39 +706,12 @@ async fn the_server_closes_the_tls_session_with_the_connection() {
     }
 }
 
-/// What a server may take for the end of a message, each published as a way
-/// to have a second one read out of the first: SEC Consult, "SMTP Smuggling"
-/// (2023-12-18), with the forms its tools and later advisories try.
-const SMUGGLING: &[&str] = &[
-    "\n.\n",
-    "\n.\r\n",
-    "\r.\r",
-    "\r.\n",
-    "\r.\r\n",
-    "\n.\r",
-    "\r\n.\n",
-    "\r\n.\r",
-    "\r\r\n.\r\n",
-    "\r\n.\r\r\n",
-    "\r\r\n.\r\r\n",
-    "\n\n.\r\n",
-    "\r\n\n.\n",
-];
-
-/// A message, `end`, and a second one that only a server fooled by it sees.
-fn smuggled(end: &str) -> String {
-    format!(
-        "Subject: a\r\n\r\na{end}MAIL FROM:<admin@example.org>\r\nRCPT TO:<user02@example.org>\r\n\
-         DATA\r\nSubject: b\r\n\r\nb\r\n.\r\n"
-    )
-}
-
 #[tokio::test]
 async fn no_smuggled_message_is_stored() {
     let scratch = Scratch::open("smuggling").await;
     let stage = Stage::new(scratch.store.spool().clone());
     for end in SMUGGLING {
-        let text = smuggled(end);
+        let text = smuggled(end, "user02@example.org");
         for sent in [
             format!("{READY}DATA\r\n{text}"),
             format!("{READY}BDAT {} LAST\r\n{text}", text.len()),
@@ -729,7 +736,7 @@ async fn no_smuggled_message_is_stored() {
 
     // A NUL is a byte of the text for this server: the message goes on, and
     // is one.
-    let text = smuggled("\r\n\0.\r\n");
+    let text = smuggled("\r\n\0.\r\n", "user02@example.org");
     let (first, _) = text.rsplit_once(".\r\n").expect("an end");
     let sent = format!("{READY}DATA\r\n{text}");
     for heard in [

@@ -1,16 +1,18 @@
 //! The files of `dist/` and the procedure that installs them, against what
 //! the server does.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::time::Duration;
 
 use tabellarius_crypto::CREDENTIAL_NAME;
 use tabellarius_types::limits::{
-    DRAIN_DEADLINE_MAX, SERVICE_LOG_RETENTION, SERVICE_WATCHDOG_PERIOD,
+    DRAIN_DEADLINE_MAX, SERVICE_LOG_RETENTION, SERVICE_WATCHDOG_PERIOD, SPOOL_FILES_BYTES,
 };
 
 use crate::admin_socket::DEFAULT_RUNTIME_DIRECTORY;
 use crate::bootstrap::{Bootstrap, DEFAULT_PATH};
+use crate::listeners::Protocol;
 use crate::{exit_status, keys};
 
 const UNIT: &str = include_str!("../../../dist/tabellarius.service");
@@ -136,6 +138,31 @@ fn the_unit_agrees_with_the_server_about_its_files() {
     }
 }
 
+/// And the procedure has its Operator open the ports.
+#[test]
+fn the_example_serves_every_protocol_on_its_port_of_each_family() {
+    let example = example();
+    let mut listed: Vec<_> = example
+        .listeners
+        .iter()
+        .map(|listener| (listener.protocol.as_str(), listener.address))
+        .collect();
+    let mut served = Vec::new();
+    for protocol in Protocol::ALL {
+        let (port, _) = protocol.public_port();
+        assert!(PROCEDURE.contains(&format!("**Port {port}**")), "{port}");
+        for any in [
+            IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            IpAddr::from(Ipv6Addr::UNSPECIFIED),
+        ] {
+            served.push((protocol.name(), (any, port).into()));
+        }
+    }
+    listed.sort();
+    served.sort();
+    assert_eq!(listed, served);
+}
+
 #[test]
 fn the_logs_are_kept_as_long_as_their_personal_data_may_be() {
     let namespace = value(UNIT, "LogNamespace");
@@ -161,6 +188,7 @@ fn the_procedure_names_what_the_code_does() {
         format!("systemd {} or later", keys::SYSTEMD_VERSION_MIN),
         format!("ends with status {}", exit_status::UNKNOWN_OP),
         format!("for {days} days"),
+        format!("{} GiB", SPOOL_FILES_BYTES >> 30),
         keys::HOST_SECRET.to_owned(),
         keys::MACHINE_ID.to_owned(),
         value(UNIT, "ReadWritePaths").to_owned(),

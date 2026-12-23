@@ -80,7 +80,8 @@
 //! refused or given up, with its id and the name [`Site`] gives to the peer.
 //! The line of a message that was stored has the name of the account too; no
 //! other one says whom the message was for. A session whose code failed has a
-//! line, and that is the one of its message.
+//! line, and that is the one of its message. A session dropped while its
+//! message is with the delivery leaves that line to it ([`Deliver`]).
 //!
 //! A fault of the spool has a line of its own, with the error and the id of
 //! the message: when the text cannot be kept any more, before the line of the
@@ -113,7 +114,7 @@ mod scratch;
 #[expect(dead_code, reason = "the integration tests use the rest")]
 mod support;
 
-pub use connection::serve;
+pub use connection::{TURNED_AWAY, serve};
 pub use guesses::Guesses;
 pub use server::{
     Deliver, Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, Returned,

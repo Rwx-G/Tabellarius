@@ -1,0 +1,304 @@
+//! Mail that comes through another mail server in wide use, the Postfix of
+//! the end-to-end harness, and from another TLS client. The other tests are
+//! their own peer.
+//!
+//! Each test serves port 25 at the address of the mail exchanger of a domain
+//! of the harness, so they run one at a time.
+
+use std::process::{Command, Stdio};
+
+use super::*;
+
+#[path = "../../../../smtp/tests/support/smuggling.rs"]
+mod smuggling;
+
+use smuggling::{SMUGGLED_SENDER, SMUGGLING, smuggled};
+
+/// Where the mail server of the harness takes mail.
+const PEER: &str = "TABELLARIUS_E2E_PEER";
+/// Its log, which shows its dialogues with this server.
+const PEER_LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
+
+const HOST_NAME: &str = "post.test";
+const RECIPIENT: &str = "user01@letters.test";
+/// How long a certificate may take, as the other tests of the harness wait
+/// for one.
+const ISSUED_WITHIN: Duration = Duration::from_secs(90);
+
+struct Harness {
+    site: Site,
+    server: Server,
+    account: AccountId,
+    relay: SocketAddr,
+}
+
+impl Harness {
+    fn start() -> Self {
+        let relay = std::env::var(PEER).expect("the address of the mail server");
+        let site = Site::new();
+        let everywhere = |port| (Ipv4Addr::UNSPECIFIED, port).into();
+        site.write_config(&format!(
+            "data_directory = \"{}\"\nhost_name = \"{HOST_NAME}\"\n{}{}",
+            site.data().display(),
+            listener("smtp", everywhere(25)),
+            listener("http", everywhere(80)),
+        ));
+        let mut server = site.serve();
+        server.wait_ready();
+        site.administer(&["domain", "add", "letters.test"]);
+        let account = printed_id(&site.administer(&["account", "create", RECIPIENT]));
+        Self {
+            site,
+            server,
+            account,
+            relay: relay.parse().expect("an address"),
+        }
+    }
+
+    /// Gives `data`, what follows the reply to `DATA`, to the other server.
+    /// It may defer it, as any server.
+    fn relay(&self, data: &str) {
+        wait_until("the mail server of the harness takes the message", || {
+            let peer = Peer::connect(self.relay);
+            let reply = peer.and_then(|mut peer| {
+                peer.begin(RECIPIENT)?;
+                peer.say(data)
+            });
+            reply.is_some_and(|reply| reply.starts_with("250 "))
+        });
+    }
+
+    /// Relays each of `texts`, and waits until this server has as many more.
+    fn relay_all(&self, texts: &[String]) {
+        let before = self.ended("stored");
+        for text in texts {
+            self.relay(&on_the_wire(text));
+        }
+        wait_until("the messages are stored", || {
+            self.ended("stored") >= before + texts.len()
+        });
+    }
+
+    /// The messages the log says were `how`: stored or refused.
+    fn ended(&self, how: &str) -> usize {
+        self.server.log().matches(&format!("message {how}")).count()
+    }
+
+    fn get_a_certificate(&self) {
+        for (name, value) in [
+            ("acme.directory", "https://pebble.test:14000/dir"),
+            ("acme.contact", "postmaster@post.test"),
+        ] {
+            self.site.administer(&["config", "set", name, value]);
+        }
+        let deadline = now() + ISSUED_WITHIN;
+        loop {
+            let certificates = self.site.administer(&["certificates", "list"]);
+            if certificates.contains("certificate   ecdsa-p256, issued") {
+                return;
+            }
+            assert!(now() < deadline, "{certificates}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Stops the server, and gives the mail of the account and of `others`.
+    fn stop<const OTHERS: usize>(
+        self,
+        others: [AccountId; OTHERS],
+    ) -> (Vec<String>, [Vec<String>; OTHERS]) {
+        self.server.stop();
+        let mail_of = |account| mail_in(&self.site.data(), account);
+        (mail_of(self.account), others.map(mail_of))
+    }
+}
+
+/// Sends `text` over TLS with the client of OpenSSL, which verifies the
+/// certificate against the authority of the harness.
+fn send_with_openssl(harness: &Harness, text: &str) {
+    let authority = harness.site.root().join("authority");
+    let fetched = Command::new("curl")
+        .args(["-fsS", "--max-time", "10"])
+        .args(["--cacert", "/etc/ssl/certs/ca-certificates.crt"])
+        .args(["https://pebble.test:15000/roots/0", "-o"])
+        .arg(&authority)
+        .status();
+    assert!(fetched.expect("curl runs").success());
+    let mut client = Command::new("timeout")
+        .args(["30", "openssl", "s_client", "-quiet", "-starttls", "smtp"])
+        .args(["-connect", "127.0.0.1:25", "-servername", HOST_NAME])
+        .args(["-verify_hostname", HOST_NAME, "-verify_return_error"])
+        .arg("-CAfile")
+        .arg(&authority)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("openssl runs");
+    let dialogue = format!(
+        "EHLO openssl.example.net\r\nMAIL FROM:<sender@example.net>\r\n\
+         RCPT TO:<{RECIPIENT}>\r\nDATA\r\n{}QUIT\r\n",
+        on_the_wire(text)
+    );
+    let mut input = client.stdin.take().expect("piped");
+    input.write_all(dialogue.as_bytes()).expect("sent");
+    let output = client.wait_with_output().expect("ended");
+    drop(input);
+    let replies = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(replies.contains("\r\n250 2.0.0 Message "), "{replies}");
+}
+
+#[test]
+#[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
+fn mail_is_relayed_in_plaintext_then_over_tls_and_stored_as_it_was_sent() {
+    let harness = Harness::start();
+    let dots = "Message-ID: <1@mail.example.net>\r\nSubject: Dots\r\n\r\n.\r\n..\r\n.end\r\n";
+    let in_plaintext = [dots.to_owned(), text_of(2, 2 * LONGEST)];
+    harness.relay_all(&in_plaintext);
+    harness.get_a_certificate();
+    let over_tls = [dots.replace("<1@", "<3@"), text_of(4, 2 * LONGEST)];
+    harness.relay_all(&over_tls);
+    let by_openssl = [text_of(5, 1_000)];
+    send_with_openssl(&harness, &by_openssl[0]);
+
+    let (mut mail, []) = harness.stop([]);
+    for (texts, from, transport) in [
+        (&in_plaintext[..], "peer.test", " with ESMTP id "),
+        (&over_tls[..], "peer.test", " with ESMTPS id "),
+        (&by_openssl[..], "openssl.example.net", " with ESMTPS id "),
+    ] {
+        for text in texts {
+            // A server that saw no answer brings its message again.
+            let copies: Vec<_> = mail
+                .extract_if(.., |stored| stored.ends_with(text))
+                .collect();
+            assert!(!copies.is_empty(), "{}", &text[..40]);
+            for stored in copies {
+                let trace = &stored[..stored.len() - text.len()];
+                let start =
+                    format!("Return-Path: <sender@example.net>\r\nReceived: from {from} ([");
+                assert!(trace.starts_with(&start), "{trace}");
+                assert!(trace.contains(transport), "{trace}");
+                assert_eq!(trace.contains(" tls TLS_"), transport.contains("ESMTPS"));
+            }
+        }
+    }
+    assert!(mail.is_empty(), "{} that nobody sent", mail.len());
+}
+
+/// The other server passes on the stray line ends that this one has to
+/// refuse, and hides the others.
+#[test]
+#[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
+fn no_second_message_is_smuggled_in_directly_or_through_another_server() {
+    const SMUGGLED_TO: &str = "user02@letters.test";
+    let harness = Harness::start();
+    let fooled = printed_id(&harness.site.administer(&["account", "create", SMUGGLED_TO]));
+    let own = (Ipv4Addr::LOCALHOST, 25).into();
+    for end in SMUGGLING {
+        let mut peer = Peer::connect(own).expect("connected");
+        peer.begin(RECIPIENT).expect("begun");
+        let reply = peer.say(&smuggled(end, SMUGGLED_TO)).expect("told");
+        assert!(reply.starts_with("554 5.6.0 "), "{end:?}: {reply}");
+        assert_eq!(peer.reply(), None, "{end:?}: closed");
+    }
+    assert_eq!(harness.ended("stored"), 0);
+
+    // The end that every server knows is in some: for the other server, what
+    // follows it is another message.
+    let hidden = SMUGGLING.iter().filter(|end| !end.contains("\r\n.\r\n"));
+    let mut relayed = 0;
+    for end in hidden {
+        harness.relay(&smuggled(end, SMUGGLED_TO));
+        relayed += 1;
+    }
+    let through_it = || harness.ended("refused") - SMUGGLING.len();
+    wait_until("the messages are stored or refused", || {
+        harness.ended("stored") + through_it() >= relayed
+    });
+    assert!(harness.ended("stored") > 0, "nothing was hidden");
+    assert!(through_it() > 0, "nothing was passed on");
+
+    let (mail, [smuggled]) = harness.stop([fooled]);
+    for stored in &mail {
+        assert!(
+            stored.starts_with("Return-Path: <sender@example.net>\r\n"),
+            "{stored}"
+        );
+        assert!(!stored.contains(&format!("\r\nReturn-Path: <{SMUGGLED_SENDER}>")));
+    }
+    assert_eq!(smuggled, Vec::<String>::new());
+}
+
+/// What the other server sent to this one and was answered since its log was
+/// `from` long, once it said goodbye: `>` and `<` begin the lines.
+fn dialogue_since(from: usize) -> Vec<String> {
+    let path = std::env::var(PEER_LOG).expect("the log of the mail server");
+    let mut dialogue = Vec::new();
+    wait_until("the mail server of the harness ends its session", || {
+        let log = std::fs::read(&path).expect("read");
+        let log = String::from_utf8_lossy(&log[from..]);
+        dialogue = log
+            .lines()
+            .filter_map(|line| {
+                let (_, said) = line.split_once("postfix/smtp[")?.1.split_once("]: ")?;
+                let (direction, rest) = said.split_at_checked(2)?;
+                let (_, text) = rest.strip_prefix(HOST_NAME)?.split_once(": ")?;
+                matches!(direction, "> " | "< ").then(|| format!("{direction}{text}"))
+            })
+            .collect();
+        dialogue.iter().any(|line| line == "> QUIT")
+    });
+    dialogue
+}
+
+fn length_of_the_log() -> usize {
+    let path = std::env::var(PEER_LOG).expect("the log of the mail server");
+    std::fs::read(path).expect("read").len()
+}
+
+/// The setting decides who is believed, and the other server says what it
+/// knows to whoever offers to hear it.
+#[test]
+#[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
+fn another_server_names_its_client_while_it_is_a_trusted_relay() {
+    let harness = Harness::start();
+    let relay = harness.relay.ip().to_string();
+    let client = Peer::connect(harness.relay).expect("connected");
+    let client = client.0.get_ref().local_addr().expect("connected").ip();
+    let mut texts = Vec::new();
+    for (number, relays) in [(1, &*relay), (2, "")] {
+        harness
+            .site
+            .administer(&["config", "set", TRUSTED_RELAYS, relays]);
+        let from = length_of_the_log();
+        texts.push(text_of(number, 1_000));
+        harness.relay_all(&texts[texts.len() - 1..]);
+        let dialogue = dialogue_since(from);
+        let said: Vec<_> = dialogue
+            .iter()
+            .filter_map(|line| line.strip_prefix("> XFORWARD "))
+            .collect();
+        let is_offered = dialogue
+            .iter()
+            .any(|line| line.starts_with("< 250-XFORWARD "));
+        assert_eq!(is_offered, !relays.is_empty(), "{dialogue:#?}");
+        assert_eq!(!said.is_empty(), !relays.is_empty(), "{dialogue:#?}");
+        if !relays.is_empty() {
+            let said = format!(" {} ", said.join(" "));
+            for attribute in [
+                format!(" ADDR={client} "),
+                " HELO=client.example.net ".into(),
+            ] {
+                assert!(said.contains(&attribute), "{said}");
+            }
+        }
+        let is_refused = |line: &&String| line.starts_with("< 4") || line.starts_with("< 5");
+        assert_eq!(dialogue.iter().find(is_refused), None);
+    }
+    let (mail, []) = harness.stop([]);
+    for text in &texts {
+        assert!(mail.iter().any(|stored| stored.ends_with(text)));
+    }
+}
