@@ -26,4 +26,4 @@ tokio-rustls.workspace = true
 [dev-dependencies]
 # The certificates of the tests.
 rcgen.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }

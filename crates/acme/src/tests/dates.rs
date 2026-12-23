@@ -253,7 +253,7 @@ async fn the_mail_host_is_given_up_last_and_only_for_the_others() {
 }
 
 #[tokio::test]
-async fn an_expired_certificate_is_shown_so_not_served_and_replaced_at_once() {
+async fn an_expired_certificate_is_shown_so_served_on_smtp_alone_and_replaced_at_once() {
     let site = Site::new().await;
     let server = site.start(BOTH).await;
     let first = expiry(&server.issued().await);
@@ -270,6 +270,10 @@ async fn an_expired_certificate_is_shown_so_not_served_and_replaced_at_once() {
     assert!(certificate.expired);
     assert_eq!(certificate.expires_at_unix_ms, first);
     assert_eq!(site.served_at(&server, MAIL, first).await, None);
+    let mail_host = &name(MAIL);
+    site.shown_at(&server, Serves::Smtp { mail_host }, MAIL, first)
+        .await
+        .expect("still in use on SMTP");
     until(|| (site.expiry_alerts().len() == 1).then_some(())).await;
     server.stop().await;
 

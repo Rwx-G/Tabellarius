@@ -6,11 +6,11 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rustls::ServerConfig;
 use rustls::pki_types::UnixTime;
 use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::time_provider::TimeProvider;
+use rustls::{CipherSuite, ProtocolVersion, ServerConfig};
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::TLS_HANDSHAKE_TIMEOUT;
@@ -27,11 +27,20 @@ const HTTP_1_1: &[u8] = b"http/1.1";
 
 /// What a listener serves behind TLS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Serves {
+pub enum Serves<'a> {
     /// HTTPS, and with it the TLS-ALPN-01 challenges.
     Https,
-    /// SMTP, whose peers may know no post-quantum group.
-    Smtp,
+    /// SMTP, whose peers may know no post-quantum group, and many of which
+    /// name no host.
+    Smtp {
+        /// The host whose certificate a peer gets that names none, or one
+        /// without a certificate valid now: refused, it would send its mail
+        /// in plaintext. It is served expired or not begun too. A sender that
+        /// checks it stops then, as it does without `STARTTLS`; one that does
+        /// not keeps its encryption; and one that compares it with a DANE-EE
+        /// record ignores the dates (RFC 7672, section 3.1.1).
+        mail_host: &'a DomainName,
+    },
 }
 
 /// A connection of a peer over TLS.
@@ -56,6 +65,10 @@ pub enum HandshakeError {
     /// not valid now.
     #[error("the peer named a host the server has no valid certificate for")]
     UnknownName,
+    /// On SMTP, the host the peer named has no certificate valid now, and
+    /// the mail host has none at all.
+    #[error("the server has no certificate for its mail host")]
+    NoCertificate,
     /// The peer asked for the answer to a challenge that is not in progress.
     #[error("no challenge is in progress for the host the peer named")]
     NoChallenge,
@@ -68,6 +81,47 @@ pub enum HandshakeError {
     /// The peer went away, or offered nothing the policy allows.
     #[error("the TLS handshake failed: {0}")]
     Failed(#[from] io::Error),
+}
+
+/// What a handshake settled, by the names a trace of it is written with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Negotiated {
+    /// The protocol version, such as `TLSv1.3`: no registry names them, and
+    /// other mail servers write this.
+    pub version: &'static str,
+    /// The cipher suite, by its name in the registry of the IANA, which the
+    /// `tls` clause of a `Received` header takes (RFC 8314, section 4.3).
+    pub cipher: String,
+}
+
+impl Negotiated {
+    /// What the handshake of `stream` settled; nothing before it is over.
+    pub fn of<S>(stream: &ServerStream<S>) -> Option<Self> {
+        let (_, connection) = stream.get_ref();
+        Some(Self {
+            version: version_name(connection.protocol_version()?)?,
+            cipher: cipher_name(connection.negotiated_cipher_suite()?.suite())?,
+        })
+    }
+}
+
+/// The name of a version this crate negotiates.
+fn version_name(version: ProtocolVersion) -> Option<&'static str> {
+    match version {
+        ProtocolVersion::TLSv1_2 => Some("TLSv1.2"),
+        ProtocolVersion::TLSv1_3 => Some("TLSv1.3"),
+        _ => None,
+    }
+}
+
+/// The name of `suite` in the registry of the IANA, which rustls changes for
+/// the suites of TLS 1.3 alone.
+pub(crate) fn cipher_name(suite: CipherSuite) -> Option<String> {
+    let name = suite.as_str()?;
+    Some(match name.strip_prefix("TLS13_") {
+        Some(rest) => format!("TLS_{rest}"),
+        None => name.to_owned(),
+    })
 }
 
 /// The server side of TLS.
@@ -83,7 +137,8 @@ pub struct ServerTls {
 struct Configurations {
     text: PolicyText,
     https: Arc<ServerConfig>,
-    smtp: Arc<ServerConfig>,
+    /// Without a certificate: each handshake adds its own.
+    smtp: ServerConfig,
     challenge: Arc<ServerConfig>,
 }
 
@@ -104,9 +159,25 @@ impl ServerTls {
         }
     }
 
+    /// Whether there is a certificate for `name`, be it expired or not begun:
+    /// for the mail host, whether a handshake on SMTP has one to show, which
+    /// the handshake asks again.
+    pub fn has_certificate_whatever_its_dates(&self, name: &DomainName) -> bool {
+        self.certificates.last(name.as_str()).is_some()
+    }
+
+    /// The certificate of `name`, lowercase, that is valid now.
+    fn valid_certificate(&self, name: &str) -> Option<Certificate> {
+        self.certificates.get(name, self.clock.now_unix_ms())
+    }
+
     /// Makes the handshake with the peer at the other end of `stream`, in
     /// the time [`TLS_HANDSHAKE_TIMEOUT`] gives it.
-    pub async fn accept<S>(&self, stream: S, serves: Serves) -> Result<Accepted<S>, HandshakeError>
+    pub async fn accept<S>(
+        &self,
+        stream: S,
+        serves: Serves<'_>,
+    ) -> Result<Accepted<S>, HandshakeError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -115,7 +186,11 @@ impl ServerTls {
             .unwrap_or(Err(HandshakeError::TimedOut))
     }
 
-    async fn handshake<S>(&self, stream: S, serves: Serves) -> Result<Accepted<S>, HandshakeError>
+    async fn handshake<S>(
+        &self,
+        stream: S,
+        serves: Serves<'_>,
+    ) -> Result<Accepted<S>, HandshakeError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -142,19 +217,33 @@ impl ServerTls {
                 Err(error) => Err(error.into()),
             };
         }
-        let refusal = match name {
-            None => Some(HandshakeError::NoName),
-            Some(name) => {
-                let certificate = self.certificates.get(&name, self.clock.now_unix_ms());
-                certificate.is_none().then_some(HandshakeError::UnknownName)
+        let certificate = name
+            .as_deref()
+            .and_then(|name| self.valid_certificate(name));
+        let (configuration, refusal) = match serves {
+            Serves::Https => {
+                let refusal = match (&name, &certificate) {
+                    (None, _) => Some(HandshakeError::NoName),
+                    (Some(_), None) => Some(HandshakeError::UnknownName),
+                    (Some(_), Some(_)) => None,
+                };
+                (Arc::clone(&configurations.https), refusal)
+            }
+            Serves::Smtp { mail_host } => {
+                let mail_host = mail_host.as_str();
+                let certificate = certificate
+                    .or_else(|| self.valid_certificate(mail_host))
+                    .or_else(|| self.certificates.last(mail_host));
+                let refusal = certificate
+                    .is_none()
+                    .then_some(HandshakeError::NoCertificate);
+                let mut configuration = configurations.smtp.clone();
+                configuration.cert_resolver = Arc::new(Chosen(certificate));
+                (Arc::new(configuration), refusal)
             }
         };
-        let configuration = match serves {
-            Serves::Https => &configurations.https,
-            Serves::Smtp => &configurations.smtp,
-        };
         // Refused or not, rustls answers the peer: with an alert, then.
-        match start.into_stream(Arc::clone(configuration)).await {
+        match start.into_stream(configuration).await {
             Ok(stream) => Ok(Accepted::Stream(Box::new(stream))),
             Err(error) => Err(refusal.unwrap_or(HandshakeError::Failed(error))),
         }
@@ -181,24 +270,19 @@ impl ServerTls {
         }
         let policy = Policy::read(&text)?;
         let build = |policy: &Policy, resolver, protocol| {
-            configuration(policy, &self.clock, resolver, protocol).map(Arc::new)
+            configuration(policy, &self.clock, resolver, protocol)
         };
-        let certificates = || {
-            Arc::new(ByName {
-                certificates: Arc::clone(&self.certificates),
-                clock: Arc::clone(&self.clock),
-            })
-        };
+        let certificates = Arc::new(ByName {
+            certificates: Arc::clone(&self.certificates),
+            clock: Arc::clone(&self.clock),
+        });
+        let challenges = Arc::new(OfChallenge(Arc::clone(&self.challenges)));
         let smtp = policy.clone().for_smtp();
         let configurations = Arc::new(Configurations {
             text,
-            https: build(&policy, certificates(), Some(HTTP_1_1))?,
-            smtp: build(&smtp, certificates(), None)?,
-            challenge: build(
-                &policy,
-                Arc::new(OfChallenge(Arc::clone(&self.challenges))),
-                Some(ACME_TLS),
-            )?,
+            https: Arc::new(build(&policy, certificates, Some(HTTP_1_1))?),
+            smtp: build(&smtp, Arc::new(Chosen(None)), None)?,
+            challenge: Arc::new(build(&policy, challenges, Some(ACME_TLS))?),
         });
         *built = Some(Arc::clone(&configurations));
         Ok(configurations)
@@ -266,6 +350,17 @@ impl ResolvesServerCert for ByName {
         let name = hello.server_name()?.to_ascii_lowercase();
         let certificate = self.certificates.get(&name, self.clock.now_unix_ms())?;
         Some(certificate.certified)
+    }
+}
+
+/// Gives the certificate chosen for one handshake, whatever the peer asks.
+#[derive(Debug)]
+struct Chosen(Option<Certificate>);
+
+impl ResolvesServerCert for Chosen {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let certificate = self.0.as_ref()?;
+        Some(Arc::clone(&certificate.certified))
     }
 }
 

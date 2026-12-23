@@ -16,8 +16,15 @@
 //! handshake takes its certificate and the key of it in one reading, so a
 //! replacement under way gives it the old pair or the new one. A peer that
 //! asks for another name, or for none, is refused: no certificate is made
-//! up for it. [`Certificate::validity`] gives its dates; comparing them with
-//! a clock is for who orders the certificates.
+//! up for it. On SMTP it gets the one of the mail host instead, expired or
+//! not, since a refusal would only make it send in plaintext
+//! ([`Serves::Smtp`]). [`ServerTls::has_certificate_whatever_its_dates`] says
+//! whether there is one to offer `STARTTLS` with. [`Certificate::validity`]
+//! gives its dates, for who orders the certificates.
+//!
+//! rustls reads the name a peer asks for before a certificate is chosen, on
+//! SMTP too. It drops one final dot, takes an IP address for no name, and
+//! refuses with an alert a name no host can have, such as one with a space.
 //!
 //! A key is an opaque handle of `crypto`, which rustls signs with through
 //! an adapter: its bytes never come here.
@@ -58,5 +65,7 @@ pub use policy::{
     DEFAULT_FLOOR, DEFAULT_GROUPS, DEFAULT_SUITES, InvalidPolicy, Policy, PolicySource, PolicyText,
     allows_floor, allows_groups, allows_suites, describe_floor, describe_groups, describe_suites,
 };
-pub use server::{Accepted, ChallengeAnswer, HandshakeError, ServerStream, ServerTls, Serves};
+pub use server::{
+    Accepted, ChallengeAnswer, HandshakeError, Negotiated, ServerStream, ServerTls, Serves,
+};
 pub use validity::Validity;

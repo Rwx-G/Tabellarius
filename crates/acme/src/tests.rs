@@ -436,13 +436,25 @@ impl Site {
 
     /// The same for a client whose clock says `now_unix_ms`.
     async fn served_at(&self, server: &Server, host: &str, now_unix_ms: i64) -> Option<Vec<u8>> {
+        self.shown_at(server, Serves::Https, host, now_unix_ms)
+            .await
+    }
+
+    /// The same for what the server `serves`.
+    async fn shown_at(
+        &self,
+        server: &Server,
+        serves: Serves<'_>,
+        host: &str,
+        now_unix_ms: i64,
+    ) -> Option<Vec<u8>> {
         let anchors = TrustAnchors::read(&self.root.join("anchors.pem"))
             .await
             .expect("anchors");
         let client = ClientTls::new(policy(), Arc::new(ManualClock::new(now_unix_ms)));
         let (near, far) = duplex(64 * 1024);
         let (_, connected) = tokio::join!(
-            server.tls.accept(far, Serves::Https),
+            server.tls.accept(far, serves),
             client.connect(&anchors, host, near)
         );
         let connected = connected.ok()?;
