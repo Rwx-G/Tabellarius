@@ -46,7 +46,13 @@
 //!   it goes on with what it has in hand, and is found to be made once it
 //!   ends. Until then no other copy begins for the same account, nor from the
 //!   same body, so what hangs takes one place however often it is tried.
-//! - An account that is closed or gone is an outcome of the record.
+//! - An account that is closed or gone is an outcome of the record. When none
+//!   takes mail already as the record is about to be made, there is no record:
+//!   the message is refused as one for a single account is.
+//! - While
+//!   [`INBOUND_OPEN_RECORDS_MAX`](tabellarius_types::limits::INBOUND_OPEN_RECORDS_MAX)
+//!   records are open, no other message for several accounts is taken, with an
+//!   alert. Mail for one account needs no record and goes on.
 //! - A record that lost its body stays open, with an alert, and so does one
 //!   that waits for longer than
 //!   [`INBOUND_WAIT_ALERT`](tabellarius_types::limits::INBOUND_WAIT_ALERT).
@@ -81,6 +87,6 @@ mod turns;
 pub use content::IncomingMessage;
 pub use fan_out::FanOut;
 pub use pipeline::{Delivered, Delivery, DeliveryError, Recipient};
-pub use reception::{Receipt, ReceiveError, ReceivedMail, Reception};
+pub use reception::{Destination, Receipt, ReceiveError, ReceivedMail, Reception};
 pub use steps::{Origin, Step};
 pub use trace::{ReturnPath, TraceError, TraceHeader};

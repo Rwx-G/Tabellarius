@@ -5,6 +5,7 @@ use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
 use tabellarius_store::OpFamily;
+use tabellarius_types::peer::OriginalClient;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
@@ -135,7 +136,7 @@ async fn the_envelope_of_a_row_keeps_its_first_form() {
         .await
         .expect("read");
     assert_eq!(row, ENVELOPE_V1.trim());
-    let expected = sample.map(RecordState::Open);
+    let expected = sample.map(|envelope| RecordState::Open(Box::new(envelope)));
     assert_eq!(Some(found(&store, id).await.state), expected);
 }
 
@@ -303,6 +304,10 @@ fn no_debug_output_shows_what_a_peer_wrote() {
     };
     let envelope = Envelope {
         hello: secret.to_owned(),
+        client: OriginalClient {
+            address: None,
+            helo: Some(secret.to_owned()),
+        },
         received_id: secret.to_owned(),
         received: vec![secret.to_owned()],
         sender: Some(secret.to_owned()),
@@ -311,7 +316,7 @@ fn no_debug_output_shows_what_a_peer_wrote() {
         ..envelope()
     };
     let target = Target {
-        tag: Some(secret.to_owned()),
+        tag: Some(secret.into()),
         ..target(1)
     };
     let shown = format!(
@@ -319,7 +324,7 @@ fn no_debug_output_shows_what_a_peer_wrote() {
         recipient.original,
         InboundRecord {
             accepted_at_unix_ms: AT,
-            state: RecordState::Open(envelope.clone()),
+            state: RecordState::Open(Box::new(envelope.clone())),
             targets: vec![crate::RecordedTarget {
                 target: target.clone(),
                 outcome: None,

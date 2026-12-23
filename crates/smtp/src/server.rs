@@ -177,9 +177,12 @@ events! {
 /// more of it: its line in the logs, and its [`Event`] if it was stored, are
 /// the implementation's then.
 pub trait Deliver: Send + Sync {
-    /// Stores `message` for its account and says what became of it. The
-    /// peer is told only then: [`Outcome::Stored`] means that the message is
-    /// on stable storage.
+    /// Stores `message` for the accounts its recipients lead to, each of
+    /// which gets one copy, and says what became of it. The peer is told only
+    /// then: [`Outcome::Stored`] means that the message is on stable storage,
+    /// and that one of the accounts at least took mail when it was about to be
+    /// stored. Each of them has its copy or will have it, whatever stops the
+    /// server, unless it is closed before.
     fn deliver(&self, message: Message) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>>;
 }
 
@@ -188,7 +191,7 @@ pub trait Deliver: Send + Sync {
 pub enum Outcome {
     /// It is on stable storage.
     Stored,
-    /// The account takes no mail any more.
+    /// Every account it is for was closed since its recipients were named.
     Refused,
     /// It is not stored, for a reason that may pass or that is no fault of
     /// its sender: the sender keeps it and tries again.
@@ -237,10 +240,19 @@ pub struct Envelope {
     pub returned: Option<Returned>,
     /// What a report calls the message (RFC 3461, section 4.4), decoded.
     pub id: Option<String>,
-    /// The account all of the recipients lead to: it gets one copy.
-    pub account: AccountId,
     /// The recipients taken, at least one, in the order they were named.
+    /// Several may lead to one account, which gets one copy.
     pub recipients: Vec<Recipient>,
+}
+
+impl Envelope {
+    /// The account every recipient leads to, or `None` when they lead to
+    /// several.
+    pub fn only_account(&self) -> Option<AccountId> {
+        let mut accounts = self.recipients.iter().flat_map(|to| &to.accounts);
+        let first = accounts.next()?;
+        accounts.all(|other| other == first).then_some(*first)
+    }
 }
 
 /// How much of a message a report about it returns.
@@ -259,6 +271,9 @@ pub struct Recipient {
     pub address: String,
     /// The tag of a plus-address.
     pub tag: Option<String>,
+    /// The accounts the address leads to that take mail: at least one, each
+    /// once, several for an Alias.
+    pub accounts: Vec<AccountId>,
     /// When the sender wants a report (RFC 3461, section 4.1), if it said.
     pub notify: Option<Notify>,
     /// The recipient as the first sender wrote it (RFC 3461, section 4.2).
@@ -313,6 +328,7 @@ impl fmt::Debug for Recipient {
         formatter
             .debug_struct("Recipient")
             .field("has_tag", &self.tag.is_some())
+            .field("accounts", &self.accounts.len())
             .field("notify", &self.notify)
             .field("has_original", &self.original.is_some())
             .finish_non_exhaustive()

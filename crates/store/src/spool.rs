@@ -49,6 +49,8 @@ struct Shared {
     one_message: usize,
     memory: Arc<Share>,
     files: Arc<Share>,
+    #[cfg(any(test, feature = "test-families"))]
+    hangs: Arc<crate::seams::Hangs>,
 }
 
 /// So many bytes for all the messages.
@@ -107,8 +109,22 @@ impl Drop for Taken {
 
 impl Spool {
     /// A spool in `directory`, under `key`, which is of this process alone.
-    pub(crate) fn new(directory: PathBuf, user: u32, pool: PoolHandle, key: SpoolKey) -> Self {
-        Self::with_shares(directory, user, pool, key, SHARES)
+    pub(crate) fn new(
+        directory: PathBuf,
+        user: u32,
+        pool: PoolHandle,
+        key: SpoolKey,
+        #[cfg(any(test, feature = "test-families"))] hangs: Arc<crate::seams::Hangs>,
+    ) -> Self {
+        Self::with_shares(
+            directory,
+            user,
+            pool,
+            key,
+            SHARES,
+            #[cfg(any(test, feature = "test-families"))]
+            hangs,
+        )
     }
 
     fn with_shares(
@@ -117,6 +133,7 @@ impl Spool {
         pool: PoolHandle,
         key: SpoolKey,
         shares: Shares,
+        #[cfg(any(test, feature = "test-families"))] hangs: Arc<crate::seams::Hangs>,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -127,6 +144,8 @@ impl Spool {
                 one_message: shares.one_message,
                 memory: Share::new(shares.all),
                 files: Share::new(shares.files),
+                #[cfg(any(test, feature = "test-families"))]
+                hangs,
             }),
         }
     }
@@ -198,6 +217,8 @@ struct SpoolFile {
     taken: Taken,
     pool: PoolHandle,
     is_removed: AtomicBool,
+    #[cfg(any(test, feature = "test-families"))]
+    hangs: Arc<crate::seams::Hangs>,
 }
 
 impl SpoolFile {
@@ -276,6 +297,8 @@ impl FileWriter {
             taken: Taken::nothing_of(&shared.files),
             pool: shared.pool.clone(),
             is_removed: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-families"))]
+            hangs: Arc::clone(&shared.hangs),
         };
         file.file = Some(tree::open_private_file(
             on_pool,
@@ -465,6 +488,8 @@ impl SpoolReader {
         let Contents::File { file, opener } = &*self.message.contents else {
             return Ok(());
         };
+        #[cfg(any(test, feature = "test-families"))]
+        file.hangs.hang_here(crate::seams::Hanging::Spool);
         let start = index * CHUNK_LEN;
         let plaintext = (self.message.size - start).min(CHUNK_LEN);
         let is_last = start + plaintext == self.message.size;
@@ -571,7 +596,14 @@ mod tests {
             let user = on_pool(tree::running_user).expect("uid");
             let directory = scratch.path().to_path_buf();
             let key = SpoolKey::generate().expect("a key");
-            let spool = Spool::with_shares(directory, user, pool.handle().clone(), key, shares);
+            let spool = Spool::with_shares(
+                directory,
+                user,
+                pool.handle().clone(),
+                key,
+                shares,
+                Arc::default(),
+            );
             Self {
                 scratch,
                 pool,

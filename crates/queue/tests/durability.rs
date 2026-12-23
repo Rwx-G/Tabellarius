@@ -36,6 +36,7 @@ use tabellarius_store::{DatabaseName, KeyringFamily, Registry, SequenceFamily, S
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::INBOUND_RECORD_RETENTION;
+use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
 /// The directory of the files of a child process; unset in the parent.
@@ -239,6 +240,7 @@ async fn accept_one(store: &Store, rng: &mut Rng) -> (InboundId, Vec<AccountId>)
         envelope: Envelope {
             peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             hello: "mx.example.net".to_owned(),
+            client: OriginalClient::default(),
             received_id: received_id(seed),
             received: Vec::new(),
             size: body(seed).len() as u64,

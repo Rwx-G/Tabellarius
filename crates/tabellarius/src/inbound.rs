@@ -4,16 +4,19 @@
 //!
 //! # A message and its delivery
 //!
-//! Each message received whole is delivered in a task of its own, which the
-//! end of its session does not drop. The sender waits for the answer no
-//! longer than
+//! Each message received whole is handed to the
+//! [`Reception`](tabellarius_delivery::Reception) in a task of its own, which
+//! the end of its session does not drop. It is stored once it is in its one
+//! account, or, for several, once it is in a durable record, from which each
+//! gets its copy: which of the two is not known here. The sender waits for
+//! the answer no longer than
 //! [`SMTP_SENDER_PATIENCE`](tabellarius_types::limits::SMTP_SENDER_PATIENCE),
 //! so a delivery whose text was not read to its end within
-//! [`SMTP_DELIVERY_TIMEOUT`] is given up: the answer
-//! is temporary, and nothing of the message can be stored afterwards, since
-//! its text can no longer be read. Once the text was read, the delivery goes
-//! to its commit however long that takes, and the answer says what became of
-//! it.
+//! [`SMTP_DELIVERY_TIMEOUT`] is given up: the answer is temporary, and
+//! nothing of the message can be stored afterwards, since its text can no
+//! longer be read, and no copy nor record is committed before all of it was.
+//! Once the text was read, the delivery goes to its commit however long that
+//! takes, and the answer says what became of it.
 //!
 //! One case stays uncertain, as SMTP has it (RFC 5321, section 4.5.3.2.6): a
 //! sender that leaves before the answer sends the message again, and a
@@ -28,14 +31,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tabellarius_delivery::{
-    Delivery, DeliveryError, IncomingMessage, Recipient, ReturnPath, TraceError, TraceHeader,
-};
+use tabellarius_delivery::{DeliveryError, Destination, ReceiveError, ReceivedMail, Reception};
 use tabellarius_directory::{Directory, Resolution};
 use tabellarius_smtp::{
-    Deliver, Event, Guesses, Message, Outcome, Server, Site, TURNED_AWAY, serve,
+    Deliver, Event, Guesses, Message, Outcome, Returned, Server, Site, TURNED_AWAY, serve,
 };
-use tabellarius_store::Store;
+use tabellarius_store::{SpoolReader, Store};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
@@ -102,8 +103,7 @@ impl Site for InboundSite {
 /// What the deliveries of the server share.
 pub(crate) struct Deliveries {
     store: Arc<Store>,
-    directory: Arc<Directory>,
-    pipeline: Arc<Delivery>,
+    reception: Arc<Reception>,
     /// How many are under way.
     under_way: Arc<watch::Sender<usize>>,
     /// Cancelled when the server does not wait any longer: a delivery whose
@@ -132,7 +132,8 @@ impl Drop for UnderWay {
 /// line and one count, whatever the order they end in.
 struct Fate {
     id: String,
-    account: AccountId,
+    /// The one it is for, unless there are several.
+    account: Option<AccountId>,
     size: usize,
     site: Arc<InboundSite>,
     outcome: OnceLock<Outcome>,
@@ -148,7 +149,10 @@ impl Drop for Fate {
         match self.outcome.get() {
             Some(Outcome::Stored) => {
                 self.site.count(Event::MessageStored);
-                let (account, size) = (self.site.account_pseudonym(self.account), self.size);
+                let account = self
+                    .account
+                    .map(|account| self.site.account_pseudonym(account));
+                let size = self.size;
                 tracing::info!(id, account, size, "message stored after its session ended");
             }
             Some(Outcome::Refused | Outcome::Temporary) => {
@@ -175,15 +179,10 @@ async fn deliver(
 }
 
 impl Deliveries {
-    pub(crate) fn new(
-        store: Arc<Store>,
-        directory: Arc<Directory>,
-        pipeline: Arc<Delivery>,
-    ) -> Self {
+    pub(crate) fn new(store: Arc<Store>, reception: Arc<Reception>) -> Self {
         Self {
             store,
-            directory,
-            pipeline,
+            reception,
             under_way: Arc::new(watch::Sender::new(0)),
             giving_up: CancellationToken::new(),
         }
@@ -196,21 +195,13 @@ impl Deliveries {
         let _ = under_way.wait_for(|count| *count == 0).await;
     }
 
-    /// Delivers `message`, or gives it up once it is too late.
+    /// Has `message` received, or gives it up once it is too late.
     async fn store(&self, message: Message) -> Outcome {
         let id = message.id.clone();
-        let text = Arc::new(TextGate::default());
-        let (incoming, recipients) = match incoming(message, &text) {
-            Ok(message) => message,
-            Err(error) => {
-                tracing::error!(id, %error, "a message has no trace headers and is not stored");
-                return Outcome::Temporary;
-            }
-        };
-        let delivery = self
-            .pipeline
-            .deliver(&self.store, &self.directory, incoming, &recipients);
-        match self.in_time(&text, delivery).await {
+        let gate = Arc::new(TextGate::default());
+        let mail = received(message, &gate);
+        let reception = self.reception.receive(&self.store, mail);
+        match self.in_time(&gate, reception).await {
             Some(Ok(_)) => Outcome::Stored,
             Some(Err(error)) => {
                 let outcome = outcome_of(&error);
@@ -252,56 +243,96 @@ impl Deliveries {
 }
 
 /// What the peer is told of `error`.
-fn outcome_of(error: &DeliveryError) -> Outcome {
+fn outcome_of(error: &ReceiveError) -> Outcome {
     match error {
-        // It was closed after the peer named it.
-        DeliveryError::AccountClosed => Outcome::Refused,
-        // The disk, the store, or a spool file that changed.
-        DeliveryError::Unreadable(_) | DeliveryError::NotStored(_) => Outcome::Temporary,
-        // An account is closed long before it is gone, and a closed one is
-        // refused when it is named: one that is missing here is a fault of
-        // the server, as is a message with no account or several. None of it
-        // is for the sender to mend.
-        DeliveryError::NoSuchAccount
-        | DeliveryError::NoRecipient
-        | DeliveryError::SeveralAccounts => Outcome::Temporary,
+        ReceiveError::NotDelivered(error) => match error {
+            // It was closed after the peer named it, or all of them were.
+            DeliveryError::AccountClosed => Outcome::Refused,
+            // The disk, the store, or a spool file that changed.
+            DeliveryError::Unreadable(_) | DeliveryError::NotStored(_) => Outcome::Temporary,
+            // An account is closed long before it is gone, and a closed one
+            // is refused when it is named: one that is missing here is a
+            // fault of the server, as is a delivery to no account or to
+            // several. None of it is for the sender to mend.
+            DeliveryError::NoSuchAccount
+            | DeliveryError::NoRecipient
+            | DeliveryError::SeveralAccounts => Outcome::Temporary,
+        },
+        // It is taken once some of those that wait have all their copies.
+        ReceiveError::TooManyOpenRecords => Outcome::Temporary,
+        // The disk, the store, a spool file that changed, or a fault of the
+        // server: the session takes nothing a header or a record cannot hold.
+        ReceiveError::Trace(_) | ReceiveError::NotRecorded(_) | ReceiveError::CutShort => {
+            Outcome::Temporary
+        }
     }
 }
 
-/// `message` for the pipeline, which reads its text through `gate`.
-fn incoming(
+/// `message` as the reception takes it, which reads its text through `gate`.
+fn received(
     message: Message,
     gate: &Arc<TextGate>,
-) -> Result<(IncomingMessage, Vec<Recipient>), TraceError> {
-    let return_path = match &message.envelope.sender {
-        Some(sender) => ReturnPath::to(sender)?,
-        None => ReturnPath::null(),
-    };
-    let received = message.received.each_ref().map(String::as_str);
-    let received = TraceHeader::new("Received", &received)?;
-    let account = message.envelope.account;
-    let recipients = message.envelope.recipients.into_iter();
-    let recipients = recipients.map(|recipient| Recipient {
-        account,
-        tag: recipient.tag,
-    });
-    let text = GatedText {
-        text: message.text.reader(),
-        gate: Arc::clone(gate),
-    };
-    let incoming = IncomingMessage::mail(
-        &return_path,
-        &[received],
-        message.received_at_unix_ms,
-        message.text.size(),
+) -> ReceivedMail<impl Fn() -> GatedText<SpoolReader> + Send + 'static> {
+    let Message {
+        id: received_id,
+        received_at_unix_ms,
+        received,
+        envelope,
         text,
-    );
-    Ok((incoming, recipients.collect()))
+    } = message;
+    let client = envelope.peer.original_client(&envelope.hello);
+    let (mut recipients, mut destinations) = (Vec::new(), Vec::new());
+    for recipient in envelope.recipients {
+        destinations.push(Destination {
+            accounts: recipient.accounts,
+            tag: recipient.tag,
+        });
+        recipients.push(tabellarius_queue::Recipient {
+            address: recipient.address,
+            notify: recipient.notify.map(|wanted| tabellarius_queue::Notify {
+                success: wanted.success,
+                failure: wanted.failure,
+                delay: wanted.delay,
+            }),
+            original: recipient
+                .original
+                .map(|original| tabellarius_queue::OriginalRecipient {
+                    kind: original.kind,
+                    address: original.address,
+                }),
+        });
+    }
+    let gate = Arc::clone(gate);
+    ReceivedMail {
+        envelope: tabellarius_queue::Envelope {
+            peer: envelope.peer.address(),
+            hello: envelope.hello,
+            client,
+            received_id,
+            received: received.into(),
+            size: text.size() as u64,
+            sender: envelope.sender,
+            smtputf8: envelope.smtputf8,
+            returned: envelope.returned.map(|returned| match returned {
+                Returned::Full => tabellarius_queue::Returned::Full,
+                Returned::Headers => tabellarius_queue::Returned::Headers,
+            }),
+            id: envelope.id,
+            recipients,
+        },
+        destinations,
+        received_at_unix_ms,
+        text: move || GatedText {
+            text: text.reader(),
+            gate: Arc::clone(&gate),
+        },
+    }
 }
 
-/// Whether the text of a message may be read. The pipeline stores nothing of
-/// a text it did not read to its end, so a delivery whose gate is closed in
-/// time stores nothing, wherever it is.
+/// Whether the text of a message may be read, by all of its readers: it is
+/// read again when it has to be written again. The reception commits nothing
+/// of a text it did not read to its end, so a delivery whose gate is closed
+/// in time stores nothing, wherever it is.
 #[derive(Default)]
 struct TextGate(Mutex<TextState>);
 
@@ -363,7 +394,7 @@ impl Deliver for Delivering {
     fn deliver(&self, message: Message) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>> {
         let fate = Arc::new(Fate {
             id: message.id.clone(),
-            account: message.envelope.account,
+            account: message.envelope.only_account(),
             size: message.text.size(),
             site: Arc::clone(&self.site),
             outcome: OnceLock::new(),
@@ -419,7 +450,7 @@ impl Smtp {
         let guesses = Arc::new(Guesses::new(Arc::clone(&clock)));
         metrics.watch_inbound(Inbound {
             spool: spool.clone(),
-            delivery: Arc::clone(&deliveries.pipeline),
+            reception: Arc::clone(&deliveries.reception),
             guesses: Arc::clone(&guesses),
         });
         let server = Arc::new(Server {

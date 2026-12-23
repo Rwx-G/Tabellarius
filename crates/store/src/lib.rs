@@ -977,7 +977,7 @@ struct OpenState {
     seams: seams::Seams,
     /// The parts of the disk the tests make hang.
     #[cfg(any(test, feature = "test-families"))]
-    hangs: seams::Hangs,
+    hangs: Arc<seams::Hangs>,
     /// The entries past which the maintenance call raises its alerts, for
     /// the tests to lower.
     #[cfg(any(test, feature = "test-families"))]
@@ -1227,6 +1227,8 @@ impl Store {
             opened.state.user,
             pool.handle().clone(),
             spool_key,
+            #[cfg(any(test, feature = "test-families"))]
+            Arc::clone(&opened.state.hangs),
         );
         Ok(Self {
             pool,
@@ -1626,7 +1628,7 @@ fn open_data_directory(
             #[cfg(any(test, feature = "test-families"))]
             seams: seams::Seams::default(),
             #[cfg(any(test, feature = "test-families"))]
-            hangs: seams::Hangs::default(),
+            hangs: Arc::default(),
             #[cfg(any(test, feature = "test-families"))]
             alert_thresholds: Mutex::new(retention::AlertThresholds::LIMITS),
             data_directory: data_directory.to_path_buf(),

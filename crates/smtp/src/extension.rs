@@ -4,7 +4,7 @@ use smtp_proto_tab::{
     EXT_8BIT_MIME, EXT_CHUNKING, EXT_DSN, EXT_ENHANCED_STATUS_CODES, EXT_PIPELINING, EXT_SIZE,
     EXT_SMTP_UTF8, EXT_START_TLS, EXT_XCLIENT, EXT_XFORWARD,
 };
-use tabellarius_types::limits::SMTP_COMMAND_LINE_BYTES;
+use tabellarius_types::limits::{INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, SMTP_COMMAND_LINE_BYTES};
 
 /// An extension offered.
 struct Extension {
@@ -72,3 +72,8 @@ pub(crate) const LONGEST_COMMAND_LINE: usize = {
     }
     longest
 };
+
+const _: () = assert!(
+    LONGEST_COMMAND_LINE <= INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES,
+    "a recipient may be taken whose `ORCPT` no record can hold"
+);

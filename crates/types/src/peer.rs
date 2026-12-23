@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 
+use serde::{Deserialize, Serialize};
+
 use crate::limits::TRUSTED_RELAYS_MAX;
 
 /// The peer of a connection. What limits, logs or traces the connection goes
@@ -52,6 +54,16 @@ impl Peer {
                 helo: client.helo,
             };
         }
+    }
+
+    /// The client a message of this peer came from, to keep with the message:
+    /// the peer itself, which called itself `hello`, or the one a Trusted
+    /// relay speaks for. What the relay does not know stays unknown.
+    pub fn original_client(&self, hello: &str) -> OriginalClient {
+        self.original.clone().unwrap_or_else(|| OriginalClient {
+            address: Some(self.address),
+            helo: Some(hello.to_owned()),
+        })
     }
 
     /// Whom to judge as the sender. The data of a relay never stand for what
@@ -113,9 +125,11 @@ impl fmt::Debug for SendingClient<'_> {
     }
 }
 
-/// What a Trusted relay says of the client it had a message from.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// The client a message comes from, as far as it is known: what a Trusted
+/// relay says of its own, or a peer that speaks for itself.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginalClient {
+    /// Where it connected from.
     pub address: Option<IpAddr>,
     /// The name it gave in `HELO` or `EHLO`, unchecked.
     pub helo: Option<String>,
@@ -273,6 +287,28 @@ mod tests {
         peer.speak_for(client(None, helo));
         assert!(peer.sending_client() == SendingClient::Unknown { helo });
         assert_eq!(peer.address(), ip(RELAY));
+    }
+
+    #[test]
+    fn what_is_kept_of_a_client_is_what_is_known_of_it() {
+        let hello = "relay.example.net";
+        let mut peer = Peer::direct(ip(RELAY));
+        let itself = client(Some(RELAY), Some(hello));
+        assert!(peer.original_client(hello) == itself);
+        // A peer that is no relay speaks for nobody.
+        peer.speak_for(client(Some("198.51.100.7"), None));
+        assert!(peer.original_client(hello) == itself);
+
+        let mut relay = relays(RELAY).peer(ip(RELAY));
+        assert!(relay.original_client(hello) == client(None, None));
+        for (address, helo) in [
+            (Some("198.51.100.7"), Some("client.example.org")),
+            (Some("198.51.100.7"), None),
+            (None, Some("client.example.org")),
+        ] {
+            relay.speak_for(client(address, helo));
+            assert!(relay.original_client(hello) == client(address, helo));
+        }
     }
 
     #[test]

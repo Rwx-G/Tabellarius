@@ -27,8 +27,8 @@ use tabellarius_types::SystemClock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    MESSAGE_SIZE_MAX_DEFAULT_BYTES, SESSION_READ_BUFFER_BYTES, SMTP_RECIPIENTS_MAX,
-    SMTP_SESSION_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
+    ALIAS_TARGETS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SESSION_READ_BUFFER_BYTES,
+    SMTP_RECIPIENTS_MAX, SMTP_SESSION_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -44,7 +44,8 @@ const TLS_RECORD_HEADER_BYTES: usize = 5;
 /// it refuses to read on.
 const RUSTLS_HANDSHAKE_BYTES: usize = 0xffff;
 
-/// Takes every address, the tag of which is all of its local part.
+/// Takes every address, the tag of which is all of its local part, for as
+/// many accounts as an Alias may lead to.
 struct Anybody;
 
 impl Site for Anybody {
@@ -56,10 +57,13 @@ impl Site for Anybody {
         Resolution::Found(Recipients {
             step: Step::Account,
             tag: Some(local_part.to_owned()),
-            accounts: vec![Recipient {
-                id: AccountId::from_allocated(NonZeroU64::MIN),
-                state: AccountState::Active,
-            }],
+            accounts: (1..=ALIAS_TARGETS_MAX as u64)
+                .filter_map(NonZeroU64::new)
+                .map(|number| Recipient {
+                    id: AccountId::from_allocated(number),
+                    state: AccountState::Active,
+                })
+                .collect(),
         })
     }
 
@@ -310,9 +314,10 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
     let [with_record, with_message] = measured[..] else {
         panic!("{measured:?}");
     };
-    // The envelope, and the cut record.
+    // The envelope with the accounts, and the cut record.
+    let accounts = SMTP_RECIPIENTS_MAX * ALIAS_TARGETS_MAX * size_of::<AccountId>();
     assert!(
-        with_record > 60_000 + TLS_RECORD_BYTES as u64,
+        with_record > (60_000 + accounts + TLS_RECORD_BYTES) as u64,
         "nothing was measured"
     );
     assert!(with_message > with_record, "the fullest is another one");

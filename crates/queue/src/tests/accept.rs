@@ -1,6 +1,7 @@
 //! What acceptance makes durable, refuses, and leaves when it fails.
 
 use std::io::{Read, Write};
+use std::net::Ipv6Addr;
 use std::pin::pin;
 
 use tabellarius_store::{OpFamily, StorageEffect, WalSync};
@@ -10,6 +11,7 @@ use tabellarius_types::limits::{
     INBOUND_HELLO_MAX_BYTES, INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES,
     INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX, TRACE_LINE_MAX_BYTES,
 };
+use tabellarius_types::peer::OriginalClient;
 
 use super::*;
 use crate::{
@@ -33,6 +35,10 @@ fn largest_envelope() -> Envelope {
     };
     Envelope {
         hello: "c".repeat(INBOUND_HELLO_MAX_BYTES),
+        client: OriginalClient {
+            address: Some(IpAddr::V6(Ipv6Addr::from_bits(u128::MAX))),
+            helo: Some("g".repeat(INBOUND_HELLO_MAX_BYTES)),
+        },
         received_id: "d".repeat(INBOUND_RECEIVED_ID_MAX_BYTES),
         received: vec!["f".repeat(TRACE_LINE_MAX_BYTES); INBOUND_RECEIVED_LINES_MAX],
         size: u64::MAX,
@@ -50,7 +56,7 @@ async fn a_message_for_two_accounts_is_whole_after_a_restart() {
     let site = Site::new("two");
     let store = site.open().await;
     let tagged = Target {
-        tag: Some("shop".to_owned()),
+        tag: Some("shop".into()),
         ..target(1)
     };
     let sent = InboundMessage {
@@ -73,7 +79,7 @@ async fn a_message_for_two_accounts_is_whole_after_a_restart() {
         found(&store, id).await,
         InboundRecord {
             accepted_at_unix_ms: AT,
-            state: RecordState::Open(expected),
+            state: RecordState::Open(Box::new(expected)),
             targets: vec![waiting(tagged), waiting(target(2))],
         },
         "in the order of the accounts"
@@ -90,7 +96,7 @@ async fn the_most_a_record_can_hold_is_accepted_and_closed() {
     let site = Site::new("most");
     let store = site.open().await;
     let numbers = 1..=INBOUND_TARGETS_MAX as u64;
-    let tag = Some("t".repeat(INBOUND_ADDRESS_MAX_BYTES));
+    let tag = Some("t".repeat(INBOUND_ADDRESS_MAX_BYTES).into());
     let sent = InboundMessage {
         envelope: largest_envelope(),
         ..message(
@@ -107,7 +113,7 @@ async fn the_most_a_record_can_hold_is_accepted_and_closed() {
     let expected = sent.envelope.clone();
     let id = accepted(&store, sent).await.expect("accepted");
     let stored = found(&store, id).await;
-    assert_eq!(stored.state, RecordState::Open(expected));
+    assert_eq!(stored.state, RecordState::Open(Box::new(expected)));
     assert_eq!(stored.targets.len(), INBOUND_TARGETS_MAX);
     assert!(stored.targets.iter().all(|target| target.target.tag == tag));
 
@@ -236,12 +242,16 @@ async fn a_message_a_record_cannot_hold_is_refused_before_anything_is_written() 
     assert_refused(&store, wordy, two(), &expected).await;
 
     type Lengthen = fn(&mut Envelope);
-    let fields: [(Lengthen, usize); 7] = [
+    let fields: [(Lengthen, usize); 8] = [
         (
             |envelope| envelope.received[1].push('x'),
             TRACE_LINE_MAX_BYTES,
         ),
         (|envelope| envelope.hello.push('x'), INBOUND_HELLO_MAX_BYTES),
+        (
+            |envelope| envelope.client.helo.as_mut().expect("one").push('x'),
+            INBOUND_HELLO_MAX_BYTES,
+        ),
         (
             |envelope| envelope.received_id.push('x'),
             INBOUND_RECEIVED_ID_MAX_BYTES,
@@ -272,7 +282,7 @@ async fn a_message_a_record_cannot_hold_is_refused_before_anything_is_written() 
         assert_too_long(&store, envelope, two(), limit).await;
     }
     let long_tag = Target {
-        tag: Some("t".repeat(INBOUND_ADDRESS_MAX_BYTES + 1)),
+        tag: Some("t".repeat(INBOUND_ADDRESS_MAX_BYTES + 1).into()),
         ..target(1)
     };
     assert_too_long(

@@ -26,7 +26,8 @@ use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_delivery::{
-    Delivery, FanOut, IncomingMessage, Receipt, ReceivedMail, Reception, Recipient, ReturnPath,
+    Delivery, Destination, FanOut, IncomingMessage, Receipt, ReceivedMail, Reception, Recipient,
+    ReturnPath,
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
 use tabellarius_queue::{
@@ -44,6 +45,7 @@ use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AliasId, AllocatedId};
 use tabellarius_types::limits::INBOUND_RECORD_RETENTION;
+use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
 
 use crate::registry::{assemble, intents, lifecycle};
@@ -425,7 +427,10 @@ impl Run<'_> {
         }
         let (size, received) = (received.len(), std::io::Cursor::new(received));
         let message = match self.generator.below(3) {
-            0 => IncomingMessage::mail(&ReturnPath::null(), &[], AT, size, received),
+            0 => {
+                let client = self.envelope().client;
+                IncomingMessage::mail(&ReturnPath::null(), &[], client, AT, size, received)
+            }
             1 => IncomingMessage::notification(AT, size, received),
             _ => IncomingMessage::import(AT, size, received),
         };
@@ -446,15 +451,16 @@ impl Run<'_> {
         let snapshot = self.directory.snapshot();
         let mut accounts = snapshot.accounts().iter();
         let other = accounts.find(|(_, account)| account.address == address);
-        let recipients = [account(HOME), *other.expect("it was created").0];
+        let accounts = [account(HOME), *other.expect("it was created").0];
         let mail = ReceivedMail {
             envelope: Envelope {
                 size: text.len() as u64,
                 ..self.envelope()
             },
-            recipients: recipients
-                .map(|account| Recipient { account, tag: None })
-                .to_vec(),
+            destinations: vec![Destination {
+                accounts: accounts.to_vec(),
+                tag: None,
+            }],
             received_at_unix_ms: AT,
             text: move || Cursor::new(text.clone()),
         };
@@ -481,7 +487,7 @@ impl Run<'_> {
         reception.finish().await;
         let found = tabellarius_queue::record(&self.store, record).await;
         let targets = found.expect("read").expect("it is kept").targets;
-        assert_eq!(targets.len(), recipients.len());
+        assert_eq!(targets.len(), accounts.len());
         for target in targets {
             assert_eq!(target.outcome, Some(Outcome::Delivered));
         }
@@ -611,9 +617,14 @@ impl Run<'_> {
                 address: "sales@example.com".to_owned(),
             }),
         };
+        let client = OriginalClient {
+            address: some().then_some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+            helo: some().then(|| "client.example.net".to_owned()),
+        };
         Envelope {
             peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             hello: "mx.example.net".to_owned(),
+            client,
             received_id: "a2b3c4d5e6f7".to_owned(),
             received: vec!["from mx.example.net".to_owned()],
             size: 18,
@@ -631,7 +642,7 @@ impl Run<'_> {
         let mut accounts: Vec<_> = (1..=1 + self.generator.below(3)).map(account).collect();
         let target = |&account| tabellarius_queue::Target {
             account,
-            tag: (self.generator.below(2) == 0).then(|| "shop".to_owned()),
+            tag: (self.generator.below(2) == 0).then(|| "shop".into()),
         };
         let targets = accounts.iter().map(target).collect();
         let message = InboundMessage {

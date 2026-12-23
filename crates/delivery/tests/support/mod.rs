@@ -18,6 +18,7 @@ use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::AccountId;
+use tabellarius_types::peer::OriginalClient;
 
 /// A splitmix64 generator: the tests need reproducible draws, not
 /// cryptographic ones.
@@ -130,6 +131,10 @@ pub fn envelope(size: usize) -> Envelope {
     Envelope {
         peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
         hello: "mx.example.net".to_owned(),
+        client: OriginalClient {
+            address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+            helo: Some("client.example.net".to_owned()),
+        },
         received_id: "a2b3c4d5e6f7".to_owned(),
         received: vec!["from mx.example.net".to_owned()],
         size: size as u64,

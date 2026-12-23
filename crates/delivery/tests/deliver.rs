@@ -26,10 +26,11 @@ use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    DELIVERIES_READ_AT_ONCE, DELIVERY_BLOB_WRITES_MAX, MESSAGE_METADATA_MAX_BYTES,
-    MIME_ADDRESSES_MAX, MIME_ENCODED_NESTING_MAX, MIME_HEADER_FIELDS_MAX,
-    mime_read_memory_max_bytes,
+    DELIVERIES_READ_AT_ONCE, DELIVERY_BLOB_WRITES_MAX, INBOUND_HELLO_MAX_BYTES,
+    MESSAGE_METADATA_MAX_BYTES, MIME_ADDRESSES_MAX, MIME_ENCODED_NESTING_MAX,
+    MIME_HEADER_FIELDS_MAX, mime_read_memory_max_bytes,
 };
+use tabellarius_types::peer::OriginalClient;
 
 #[path = "../../mime/tests/support/shapes.rs"]
 #[expect(dead_code, reason = "not every shape is of use here")]
@@ -211,9 +212,22 @@ fn to(account: AccountId) -> Recipient {
     Recipient { account, tag: None }
 }
 
-/// `size` bytes from `received`, with a null sender.
+/// The client of a message, whom a relay spoke for perhaps.
+fn client() -> OriginalClient {
+    OriginalClient {
+        address: Some("192.0.2.7".parse().expect("an address")),
+        helo: Some("client.example.net".to_owned()),
+    }
+}
+
+/// `size` bytes from `received`, with a null sender, and a client with the
+/// longest name.
 fn read_from(size: usize, received: impl io::Read + Send + 'static) -> IncomingMessage {
-    IncomingMessage::mail(&ReturnPath::null(), &[], AT, size, received)
+    let client = OriginalClient {
+        helo: Some("a".repeat(INBOUND_HELLO_MAX_BYTES)),
+        ..client()
+    };
+    IncomingMessage::mail(&ReturnPath::null(), &[], client, AT, size, received)
 }
 
 fn incoming(received: &[u8]) -> IncomingMessage {
@@ -236,7 +250,8 @@ async fn a_message_is_in_the_inbox_with_the_next_uid_and_its_bytes() {
         Subject: Lunch\r\nMessage-ID: <1@example.org>\r\n\r\nAt noon\n.\r\n\0\xff";
     let trace = TraceHeader::new("Received", &["from a", "by b"]).expect("two lines");
     let sender = ReturnPath::to("user02@example.org").expect("an address");
-    let message = IncomingMessage::mail(&sender, &[trace], AT - 7, received.len(), &received[..]);
+    let size = received.len();
+    let message = IncomingMessage::mail(&sender, &[trace], client(), AT - 7, size, &received[..]);
     let delivered = site
         .deliver_to(message, &[to(site.user)])
         .await
@@ -250,6 +265,7 @@ async fn a_message_is_in_the_inbox_with_the_next_uid_and_its_bytes() {
     stored.extend_from_slice(received);
     assert_eq!(site.body(&row).await, stored);
     assert_eq!(row.received_at_unix_ms, AT - 7);
+    assert!(row.client == client());
     assert_eq!(row.thread, delivered.place.thread);
     assert_eq!(row.fields.message_id.as_deref(), Some("1@example.org"));
     assert_eq!(row.fields.details.subject, "Lunch");
@@ -493,7 +509,7 @@ async fn the_op_log_tells_where_a_message_comes_from() {
     let below = |trace: &str| [trace.as_bytes(), received].concat();
     for (message, code, stored) in [
         (
-            IncomingMessage::mail(&sender, &[], AT, size, &received[..]),
+            IncomingMessage::mail(&sender, &[], client(), AT, size, &received[..]),
             3,
             below("Return-Path: <user02@example.org>\r\n"),
         ),
@@ -755,6 +771,30 @@ async fn a_delivery_keeps_its_place_until_its_blob_is_synced_and_its_memory_unti
     site.wait_idle().await;
 }
 
+/// The row and its op each have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_of_the_client_counts_in_the_memory_of_a_delivery() {
+    const NAME: u64 = 64 * 1024;
+    let site = Site::new("client-name").await;
+    let mut held = Vec::new();
+    for helo in [None, Some("a".repeat(NAME as usize))] {
+        let client = OriginalClient {
+            address: None,
+            helo,
+        };
+        let path = ReturnPath::null();
+        let message = IncomingMessage::mail(&path, &[], client, AT, 1, io::Cursor::new(b"x"));
+        site.arm(PausePoint::AccountWriterCommit);
+        let committing = site.spawn(message, site.user);
+        site.wait_paused(PausePoint::AccountWriterCommit).await;
+        held.push(site.delivery.memory_in_use());
+        site.release(PausePoint::AccountWriterCommit);
+        committing.await.expect("ran").expect("delivered");
+        site.wait_idle().await;
+    }
+    assert_eq!(held[1] - held[0], 2 * NAME);
+}
+
 /// The state that counts is the one at the time of the delivery, not the one
 /// when the caller asked.
 #[tokio::test(flavor = "multi_thread")]
@@ -792,7 +832,7 @@ async fn an_account_named_twice_gets_one_copy_and_two_accounts_get_none() {
 
     let tagged = Recipient {
         account: site.user,
-        tag: Some("shop".to_owned()),
+        tag: Some("shop".into()),
     };
     site.deliver_to(incoming(b"x"), &[to(site.user), tagged])
         .await
@@ -906,7 +946,7 @@ async fn no_error_tells_anything_of_the_message() {
     let gone = AccountId::from_allocated(NonZeroU64::new(99).expect("not zero"));
     let recipient = |account| Recipient {
         account,
-        tag: Some(TOLD.to_owned()),
+        tag: Some(TOLD.into()),
     };
     let message = |missing: usize| {
         let received = format!(
@@ -915,7 +955,11 @@ async fn no_error_tells_anything_of_the_message() {
         );
         let sender = ReturnPath::to(&format!("{TOLD}@example.org")).expect("an address");
         let size = received.len() + missing;
-        IncomingMessage::mail(&sender, &[], AT, size, io::Cursor::new(received))
+        let client = OriginalClient {
+            address: None,
+            helo: Some(TOLD.to_owned()),
+        };
+        IncomingMessage::mail(&sender, &[], client, AT, size, io::Cursor::new(received))
     };
     let failing = Failing(io::Error::other(TOLD));
     let mut errors = Vec::new();
@@ -1223,7 +1267,8 @@ async fn uids_and_modseqs_grow_when_the_clock_goes_back() {
     for hours in 1..4 {
         let earlier = AT - hours * 3_600_000;
         site.clock.set(earlier);
-        let message = IncomingMessage::mail(&ReturnPath::null(), &[], earlier, 1, &b"x"[..]);
+        let (path, client) = (ReturnPath::null(), OriginalClient::default());
+        let message = IncomingMessage::mail(&path, &[], client, earlier, 1, &b"x"[..]);
         let delivered = site
             .deliver_to(message, &[to(site.user)])
             .await
@@ -1408,6 +1453,8 @@ async fn the_row_of_a_message_stays_within_its_limit() {
         ),
     ] {
         let row = site.row(&site.deliver(received.as_bytes()).await).await;
+        let name = row.client.helo.as_ref().expect("it has one");
+        assert_eq!(name.len(), INBOUND_HELLO_MAX_BYTES);
         assert!(row.fields.details.partial.contains(&Partial::Row));
         assert!(site.body(&row).await.ends_with(received.as_bytes()));
     }

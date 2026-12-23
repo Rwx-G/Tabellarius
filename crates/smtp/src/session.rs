@@ -110,8 +110,6 @@ struct Transaction {
     returned: Option<Returned>,
     id: Option<String>,
     max_size: usize,
-    /// The account of the recipients taken, once there is one.
-    account: Option<AccountId>,
     recipients: Vec<Recipient>,
     /// The `RCPT` commands, whatever came of them.
     recipient_commands: usize,
@@ -122,7 +120,11 @@ struct Transaction {
 
 /// What became of a message, for its line in the logs.
 enum End<'end> {
-    Stored { account: AccountId, size: usize },
+    /// With the account, unless there are several.
+    Stored {
+        account: Option<AccountId>,
+        size: usize,
+    },
     Refused(&'end Reply),
     GivenUp,
     Failed,
@@ -474,7 +476,6 @@ impl Session {
             },
             id: env_id,
             max_size,
-            account: None,
             recipients: Vec::new(),
             recipient_commands: 0,
             is_recipient_refused: false,
@@ -536,26 +537,20 @@ impl Session {
                 accounts,
             }) => (accounts, tag),
         };
-        let taking: Vec<_> = accounts
-            .iter()
-            .filter(|account| takes_mail(account.state))
-            .map(|account| account.id)
-            .collect();
-        let account = match taking.as_slice() {
-            [] => return self.refuse_recipient(Reply::RECIPIENT_CLOSED),
-            [account] => *account,
-            // A copy for each of several accounts is not delivered at once
-            // yet: the sender would think that all of them have the message
-            // once the first has it.
-            [_, _, ..] => return self.defer_recipient(Reply::RECIPIENT_NOT_NOW),
-        };
-        if transaction.account.is_some_and(|taken| taken != account) {
-            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
+        let mut taking = Vec::with_capacity(accounts.len());
+        taking.extend(
+            accounts
+                .iter()
+                .filter(|account| takes_mail(account.state))
+                .map(|account| account.id),
+        );
+        if taking.is_empty() {
+            return self.refuse_recipient(Reply::RECIPIENT_CLOSED);
         }
-        transaction.account = Some(account);
         transaction.recipients.push(Recipient {
             address,
             tag,
+            accounts: taking,
             notify: (flags != 0).then_some(Notify {
                 success: flags & RCPT_NOTIFY_SUCCESS != 0,
                 failure: flags & RCPT_NOTIFY_FAILURE != 0,
@@ -730,7 +725,6 @@ impl Session {
             needs_utf8,
             returned,
             id: envelope_id,
-            account: Some(account),
             recipients,
             incoming: Some(incoming),
             ..
@@ -755,28 +749,29 @@ impl Session {
             (true, false) => Transport::Esmtp,
             (false, false) => Transport::Smtp,
         };
+        let envelope = Envelope {
+            peer,
+            hello: hello.to_owned(),
+            sender,
+            smtputf8: needs_utf8,
+            returned,
+            id: envelope_id,
+            recipients,
+        };
+        let account = envelope.only_account();
         let message = Message {
             id: id.clone(),
             received_at_unix_ms,
             received: trace::received(
                 hello,
-                peer.address(),
+                envelope.peer.address(),
                 self.server.site.mail_host().as_str(),
                 transport,
                 self.tls.as_ref(),
                 &id,
                 received_at_unix_ms,
             ),
-            envelope: Envelope {
-                peer,
-                hello: hello.to_owned(),
-                sender,
-                smtputf8: needs_utf8,
-                returned,
-                id: envelope_id,
-                account,
-                recipients,
-            },
+            envelope,
             text: text.clone(),
         };
         let size = text.size();
@@ -855,7 +850,7 @@ impl Session {
             _ => Some(name()),
         };
         let account = match end {
-            End::Stored { account, .. } => Some(site.account_pseudonym(*account)),
+            End::Stored { account, .. } => account.map(|account| site.account_pseudonym(account)),
             _ => None,
         };
         let id = self.message_id.take();

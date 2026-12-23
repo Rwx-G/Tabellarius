@@ -52,7 +52,7 @@ use tabellarius_store::test_families::{
     Zeta, create_test_account, test_master_keys,
 };
 use tabellarius_store::{
-    ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, IntentId, IntentRegistry, KeyringFamily,
+    ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, Hanging, IntentId, IntentRegistry, KeyringFamily,
     LifecycleRegistry, MailboxRole, OpenPause, PausePoint, Registry, Store,
 };
 use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors};
@@ -68,6 +68,7 @@ use tabellarius_types::limits::{
     REFERENCE_LARGEST_MAILBOX_MESSAGES, SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_MESSAGE_SIZE_MIN_BYTES,
     STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
 };
+use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -283,6 +284,7 @@ fn breakable(
     api: Router,
     store: &Arc<Store>,
     alerts: &Arc<Alerts>,
+    metrics: &Arc<Metrics>,
     background: &mut JoinSet<()>,
 ) -> Router {
     // Ends on a request, or with the API when the server drains.
@@ -313,6 +315,8 @@ fn breakable(
         })
     };
     let (raising, clearing) = (Arc::clone(alerts), Arc::clone(alerts));
+    let metrics = Arc::clone(metrics);
+    let (hanging, hung) = (Arc::clone(store), Arc::clone(store));
     let growth = || Alert::OpLogGrowthWithoutSnapshot {
         database: DatabaseName::Queue.to_string(),
         entries: 11,
@@ -338,6 +342,15 @@ fn breakable(
         .route("/stop-global", stopping(DatabaseName::Global))
         .route("/stop-account", stopping(DatabaseName::Account(account())))
         .route("/panic", get(panicking))
+        .route("/metrics", get(move || async move { metrics.exposed() }))
+        .route(
+            "/hang-the-spool",
+            post(move || async move { hanging.hang(Hanging::Spool).expect("open") }),
+        )
+        .route(
+            "/hung-in-the-spool",
+            get(move || async move { hung.stopped(Hanging::Spool).expect("open").to_string() }),
+        )
         .layer(from_fn(tell_a_waiting_change))
 }
 
@@ -1725,6 +1738,7 @@ async fn store_inbound_record(store: &Store, is_closed: bool) {
         envelope: Envelope {
             peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             hello: "mx.example.net".to_owned(),
+            client: OriginalClient::default(),
             received_id: "a2b3c4d5e6f7".to_owned(),
             received: vec!["from mx.example.net".to_owned()],
             size: 1_000,
@@ -1893,6 +1907,7 @@ async fn fill(store: &Arc<Store>, directory: &Arc<Directory>, accounts: Vec<Acco
                 let message = IncomingMessage::mail(
                     &ReturnPath::null(),
                     &[],
+                    OriginalClient::default(),
                     0,
                     received.len(),
                     std::io::Cursor::new(received),

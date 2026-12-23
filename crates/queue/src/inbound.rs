@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
@@ -159,13 +160,13 @@ where
     let record = InboundId::of_body(write_body(store, message.body).await?);
     let at = message.accepted_at_unix_ms;
     let mut batch = Batch::new(actor, Origin::Delivery, at);
-    batch.push::<QueueFamily>(QueueOp::AcceptInbound(AcceptInbound {
+    batch.push::<QueueFamily>(QueueOp::AcceptInbound(Box::new(AcceptInbound {
         position: None,
         record,
         accepted_at_unix_ms: at,
         envelope: message.envelope,
         targets,
-    }));
+    })));
     match commit(record, batch).await {
         Ok(committed) => match is_open(store, record).await {
             Ok(None) => {
@@ -356,7 +357,7 @@ pub struct InboundRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordState {
     /// It does, and has its envelope and its body until then.
-    Open(Envelope),
+    Open(Box<Envelope>),
     /// Every target has its outcome.
     Closed {
         /// When the last one was set, UTC Unix milliseconds.
@@ -379,7 +380,7 @@ struct Rows {
     closed_at_unix_ms: Option<i64>,
     envelope: Option<Vec<u8>>,
     /// The account, the outcome and the tag of each target.
-    targets: Vec<(i64, u8, Option<String>)>,
+    targets: Vec<(i64, u8, Option<Arc<str>>)>,
 }
 
 /// The record `record`, if there is one.
@@ -412,7 +413,7 @@ pub async fn record(store: &Store, record: InboundId) -> Result<Option<InboundRe
     let state = match rows.closed_at_unix_ms {
         Some(at_unix_ms) => RecordState::Closed { at_unix_ms },
         None => Envelope::from_row(&rows.envelope.unwrap_or_default())
-            .map(RecordState::Open)
+            .map(|envelope| RecordState::Open(Box::new(envelope)))
             .map_err(|source| QueueError::Envelope { record, source })?,
     };
     let targets = rows.targets.into_iter().map(|(account, outcome, tag)| {
@@ -483,7 +484,7 @@ pub async fn waiting(
             let Some((accepted_at, envelope)) = open else {
                 return Ok(None);
             };
-            let targets: Vec<(i64, Option<String>)> = connection
+            let targets: Vec<(i64, Option<Arc<str>>)> = connection
                 .prepare(sql::WAITING_TARGETS)?
                 .query_map((&id, after, limit), |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<_, _>>()?;

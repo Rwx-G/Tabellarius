@@ -111,6 +111,7 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
         | AlertKind::IntentsOpen
         | AlertKind::InboundRecords
         | AlertKind::InboundRecordsUnread
+        | AlertKind::InboundRecordsFull
         | AlertKind::DnsValidation
         | AlertKind::BlocklistCode
         | AlertKind::CertificateExpiry

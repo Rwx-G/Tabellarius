@@ -20,6 +20,7 @@ use tabellarius_store::{
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::peer::OriginalClient;
 
 use crate::{
     DropReason, Envelope, InboundId, InboundMessage, InboundRecord, Outcome, QueueError,
@@ -116,6 +117,10 @@ fn envelope() -> Envelope {
     Envelope {
         peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
         hello: "mx.example.net".to_owned(),
+        client: OriginalClient {
+            address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+            helo: Some("client.example.net".to_owned()),
+        },
         received_id: "a2b3c4d5e6f7".to_owned(),
         received: vec!["from mx.example.net".to_owned()],
         size: 1,

@@ -16,8 +16,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use tabellarius_delivery::{
-    Delivery, FanOut, IncomingMessage, Receipt, ReceiveError, ReceivedMail, Reception, Recipient,
-    ReturnPath, TraceHeader,
+    Delivery, DeliveryError, Destination, FanOut, IncomingMessage, Receipt, ReceiveError,
+    ReceivedMail, Reception, Recipient, ReturnPath, TraceHeader,
 };
 use tabellarius_directory::{AccountChange, Directory};
 use tabellarius_queue::{
@@ -33,10 +33,13 @@ use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
     ALERTS_OPEN_MAX, DELIVERIES_READ_AT_ONCE, FAN_OUT_COPIES_HELD_MAX, FAN_OUT_COPIES_PER_TURN,
     FAN_OUT_COPY_TIME_MAX, FAN_OUT_RETRY_MAX, FAN_OUTS_AT_ONCE, FAN_OUTS_QUEUED_MAX,
-    INBOUND_ACCEPTED_AT_ONCE, INBOUND_ALERTS_MAX, INBOUND_TARGETS_MAX, INBOUND_UNREAD_ALERT,
-    INBOUND_WAIT_ALERT, INTENT_APPLIED_RETENTION,
+    INBOUND_ACCEPTED_AT_ONCE, INBOUND_ALERTS_MAX, INBOUND_LARGE_ACCEPTED_AT_ONCE,
+    INBOUND_TARGETS_MAX, INBOUND_UNREAD_ALERT, INBOUND_WAIT_ALERT, INTENT_APPLIED_RETENTION,
+    MESSAGE_SIZE_MAX_DEFAULT_BYTES,
 };
+use tabellarius_types::peer::OriginalClient;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::timeout;
 
 mod support;
 
@@ -177,10 +180,10 @@ impl Site {
     async fn receive(
         &self,
         text: &'static [u8],
-        recipients: Vec<Recipient>,
+        destinations: Vec<Destination>,
     ) -> Result<Receipt, ReceiveError> {
         self.reception
-            .receive(&self.store, mail(text, recipients))
+            .receive(&self.store, mail(text, destinations))
             .await
     }
 
@@ -338,6 +341,12 @@ impl Site {
     /// The bytes of the messages of the account at `index`, with the time
     /// each was received at, in the order they were delivered.
     async fn copies(&self, index: usize) -> Vec<(Vec<u8>, i64)> {
+        let messages = self.messages(index).await.into_iter();
+        messages.map(|(bytes, at, _)| (bytes, at)).collect()
+    }
+
+    /// [`Site::copies`], with the client each message came from.
+    async fn messages(&self, index: usize) -> Vec<(Vec<u8>, i64, OriginalClient)> {
         let account = self.accounts[index];
         let ids: Vec<i64> = self
             .store
@@ -358,7 +367,7 @@ impl Site {
                 .store
                 .open_account_blob(account, message.blob, Vec::new());
             let (_, bytes) = blob.await.expect("opened");
-            copies.push((bytes, message.received_at_unix_ms));
+            copies.push((bytes, message.received_at_unix_ms, message.client));
         }
         copies
     }
@@ -492,14 +501,17 @@ async fn until(is_so: impl AsyncFn() -> bool) {
     .expect("it comes");
 }
 
-fn to(account: AccountId) -> Recipient {
-    Recipient { account, tag: None }
+fn to(account: AccountId) -> Destination {
+    Destination {
+        accounts: vec![account],
+        tag: None,
+    }
 }
 
-fn tagged(account: AccountId, tag: &str) -> Recipient {
-    Recipient {
-        account,
+fn tagged(account: AccountId, tag: &str) -> Destination {
+    Destination {
         tag: Some(tag.to_owned()),
+        ..to(account)
     }
 }
 
@@ -517,7 +529,7 @@ const RECEIVED: [&str; 2] = [
 
 fn mail(
     text: &'static [u8],
-    recipients: Vec<Recipient>,
+    destinations: Vec<Destination>,
 ) -> ReceivedMail<impl Fn() -> Cursor<&'static [u8]> + Send + 'static> {
     ReceivedMail {
         envelope: Envelope {
@@ -525,7 +537,7 @@ fn mail(
             sender: Some("ann@example.net".to_owned()),
             ..envelope(text.len())
         },
-        recipients,
+        destinations,
         received_at_unix_ms: AT - 7,
         text: move || Cursor::new(text),
     }
@@ -621,8 +633,11 @@ async fn a_copy_has_the_bytes_the_direct_way_stores() {
         }
     }
     site.run_to_the_end().await;
-    let direct_and_copies = site.copies(0).await;
-    let copies = site.copies(1).await;
+    let direct_and_copies = site.messages(0).await;
+    let copies = site.messages(1).await;
+    let client = envelope(0).client;
+    assert!(client != OriginalClient::default());
+    assert!(copies.iter().all(|(.., from)| *from == client));
     assert_eq!(copies.len(), 2 * texts.len());
     for (index, copy) in copies.iter().enumerate() {
         let same = direct_and_copies.iter().filter(|other| *other == copy);
@@ -631,17 +646,17 @@ async fn a_copy_has_the_bytes_the_direct_way_stores() {
     // And what the pipeline stores of it, without a reception.
     let trace = TraceHeader::new("Received", &RECEIVED).expect("two lines");
     let sender = ReturnPath::to("ann@example.net").expect("an address");
-    let message = IncomingMessage::mail(&sender, &[trace], AT - 7, HELLO.len(), HELLO);
+    let client = envelope(0).client;
+    let message = IncomingMessage::mail(&sender, &[trace], client, AT - 7, HELLO.len(), HELLO);
+    let recipient = Recipient {
+        account: site.accounts[1],
+        tag: None,
+    };
     Delivery::new(site.clock.clone())
-        .deliver(
-            &site.store,
-            &site.directory,
-            message,
-            &[to(site.accounts[1])],
-        )
+        .deliver(&site.store, &site.directory, message, &[recipient])
         .await
         .expect("delivered");
-    let copies = site.copies(1).await;
+    let copies = site.messages(1).await;
     assert!(copies[..copies.len() - 1].contains(&copies[copies.len() - 1]));
 }
 
@@ -689,13 +704,12 @@ async fn a_message_for_the_most_accounts_is_one_record_and_reaches_each() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn too_many_accounts_are_refused_for_good_and_a_trace_too() {
+async fn too_many_accounts_are_refused_and_a_trace_of_two_lines_in_one() {
     let site = Site::new("refused", 2).await;
     let recipients = (1..=INBOUND_TARGETS_MAX as u64 + 1)
         .map(|number| to(AccountId::from_allocated(number.try_into().expect("one"))));
     let refused = site.receive(HELLO, recipients.collect()).await;
     let refused = refused.expect_err("too many");
-    assert!(!refused.is_temporary());
     assert!(matches!(not_recorded(refused), QueueError::Invalid(_)));
 
     let mut mail = mail(HELLO, site.accounts.iter().copied().map(to).collect());
@@ -703,7 +717,6 @@ async fn too_many_accounts_are_refused_for_good_and_a_trace_too() {
     let refused = site.reception.receive(&site.store, mail).await;
     let refused = refused.expect_err("two lines in one");
     assert!(matches!(refused, ReceiveError::Trace(_)));
-    assert!(!refused.is_temporary());
     assert_eq!((site.open_flows().await, site.bodies()), (0, 0));
 }
 
@@ -716,7 +729,8 @@ async fn a_message_of_another_size_than_announced_is_not_recorded() {
         let mut mail = mail(HELLO, site.accounts.iter().copied().map(to).collect());
         mail.envelope.size = size as u64;
         let refused = site.reception.receive(&site.store, mail).await;
-        assert!(refused.expect_err("not kept").is_temporary());
+        let refused = not_recorded(refused.expect_err("not kept"));
+        assert!(!matches!(refused, QueueError::Invalid(_)), "{refused}");
     }
     assert_eq!((site.open_flows().await, site.bodies()), (0, 0));
 }
@@ -1058,16 +1072,15 @@ async fn a_record_that_is_not_committed_is_not_acknowledged() {
         .fail_wal_sync(DatabaseName::Queue, WalSync::File)
         .expect("open");
     let unknown = site.receive(HELLO, recipients()).await;
-    let unknown = unknown.expect_err("unknown");
-    assert!(unknown.is_temporary());
-    let unknown = not_recorded(unknown);
+    let unknown = not_recorded(unknown.expect_err("unknown"));
     assert!(
         matches!(unknown, QueueError::Store(StoreError::CommitUnknown { .. })),
         "{unknown}"
     );
     // The writer is stopped now, so the next one is refused for sure.
     let refused = site.receive(b"another", recipients()).await;
-    assert!(refused.expect_err("refused").is_temporary());
+    let refused = not_recorded(refused.expect_err("refused"));
+    assert!(matches!(refused, QueueError::Store(_)), "{refused}");
     assert_eq!(site.reception.open_records(), 0);
     assert!(site.bodies() >= 1, "that of the unknown one is kept");
 
@@ -1228,8 +1241,9 @@ async fn a_record_is_logged_when_it_is_accepted_and_when_it_is_done() {
     let lines = || captured().lines(&[&record.to_string()]);
     until(async || lines().len() > 1).await;
     stop(run).await;
+    let id = envelope(0).received_id;
     let ends = [
-        format!("inbound record accepted record={record} accounts=3 recipients=1"),
+        format!("inbound record accepted id=\"{id}\" record={record} accounts=3 recipients=1"),
         format!("inbound record done record={record} delivered=2 dropped=1"),
     ];
     let lines = lines();
@@ -1690,8 +1704,8 @@ async fn a_run_goes_on_from_one_that_was_dropped_in_a_copy() {
 }
 
 /// Accounts that are gone, from `first` on: they have their outcome without a
-/// copy, so a test may have many.
-fn gone(first: u64, count: usize) -> impl Iterator<Item = Recipient> {
+/// copy, so a test may have many. A message for no other one is not recorded.
+fn gone(first: u64, count: usize) -> impl Iterator<Item = Destination> {
     (first..).take(count).map(|number| {
         let number = NonZeroU64::new(number).expect("not zero");
         to(AccountId::from_allocated(number))
@@ -1709,6 +1723,7 @@ async fn a_small_record_ends_before_the_large_ones_it_came_after() {
     let mut records = Vec::new();
     for _ in 0..FAN_OUTS_AT_ONCE {
         let many = gone(NO_SUCH_ACCOUNT, TURNS * FAN_OUT_COPIES_PER_TURN);
+        let many = many.chain([to(site.accounts[0])]);
         match site.receive(HELLO, many.collect()).await {
             Ok(Receipt::Recorded(record)) => records.push(record),
             other => panic!("{other:?}"),
@@ -1776,18 +1791,18 @@ impl Read for Gated {
 /// [`mail`] with [`HELLO`], whose readers stop at `gate`.
 fn gated(
     gate: &Arc<Gate>,
-    recipients: Vec<Recipient>,
+    destinations: Vec<Destination>,
 ) -> ReceivedMail<impl Fn() -> Gated + Send + 'static> {
     let ReceivedMail {
         envelope,
-        recipients,
+        destinations,
         received_at_unix_ms,
         text,
-    } = mail(HELLO, recipients);
+    } = mail(HELLO, destinations);
     let gate = Arc::clone(gate);
     ReceivedMail {
         envelope,
-        recipients,
+        destinations,
         received_at_unix_ms,
         text: move || Gated {
             gate: Arc::clone(&gate),
@@ -1842,11 +1857,152 @@ async fn so_many_messages_are_recorded_at_once() {
     assert_eq!(site.open_flows().await, INBOUND_ACCEPTED_AT_ONCE + 1);
 }
 
+/// They wait for one another, and hold no turn meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_messages_being_recorded_do_not_keep_a_small_one_waiting() {
+    let site = Arc::new(Site::new("large", 2).await);
+    let gate = Arc::new(Gate::default());
+    let recipients = || site.accounts.iter().copied().map(to).collect();
+    let mut large = JoinSet::new();
+    for _ in 0..2 * INBOUND_ACCEPTED_AT_ONCE {
+        let mut mail = gated(&gate, recipients());
+        mail.envelope.size = MESSAGE_SIZE_MAX_DEFAULT_BYTES as u64;
+        let site = Arc::clone(&site);
+        large.spawn(async move { site.reception.receive(&site.store, mail).await });
+    }
+    until(async || gate.started() >= INBOUND_LARGE_ACCEPTED_AT_ONCE).await;
+    for _ in 0..INBOUND_ACCEPTED_AT_ONCE {
+        let small = timeout(WAIT, site.receive(HELLO, recipients())).await;
+        let small = small.expect("it has a turn");
+        assert!(matches!(small, Ok(Receipt::Recorded(_))), "{small:?}");
+    }
+    assert_eq!(gate.started(), INBOUND_LARGE_ACCEPTED_AT_ONCE);
+    gate.open();
+    while let Some(received) = large.join_next().await {
+        // They have not as many bytes as they said.
+        not_recorded(received.expect("no panic").expect_err("too short"));
+    }
+    assert_eq!(gate.started(), 2 * INBOUND_ACCEPTED_AT_ONCE);
+}
+
+/// Whoever sent it is told, as for one account: nobody would have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_recorded_only_if_an_account_takes_mail() {
+    let site = Site::new("none-takes-mail", 3).await;
+    let [open, first, second] = site.accounts[..] else {
+        unreachable!("three were added")
+    };
+    for user in ["user02", "user03"] {
+        site.change(user, AccountChange::Delete).await;
+    }
+    let missing = || gone(NO_SUCH_ACCOUNT, 1).next().expect("one");
+    let alias = |accounts: &[AccountId]| Destination {
+        accounts: accounts.to_vec(),
+        tag: None,
+    };
+    // With the reason: the one of a closed account is final.
+    let refused = [
+        (vec![to(first), to(second)], DeliveryError::AccountClosed),
+        (vec![alias(&[first, second])], DeliveryError::AccountClosed),
+        (vec![to(first), missing()], DeliveryError::NoSuchAccount),
+        (
+            vec![missing(), alias(&[first, second])],
+            DeliveryError::NoSuchAccount,
+        ),
+        (
+            gone(NO_SUCH_ACCOUNT, 2).collect(),
+            DeliveryError::NoSuchAccount,
+        ),
+    ];
+    for (recipients, reason) in refused {
+        match site.receive(HELLO, recipients).await {
+            Err(ReceiveError::NotDelivered(error)) => {
+                assert_eq!(error.to_string(), reason.to_string());
+            }
+            other => panic!("{reason}: {other:?}"),
+        }
+        assert_eq!((site.open_flows().await, site.bodies()), (0, 0));
+    }
+
+    let taken = [
+        vec![to(first), to(open)],
+        vec![alias(&[first, second, open])],
+        vec![missing(), to(open)],
+    ];
+    for recipients in taken {
+        let received = site.receive(HELLO, recipients).await;
+        assert!(matches!(received, Ok(Receipt::Recorded(_))), "{received:?}");
+    }
+    site.run_to_the_end().await;
+    assert_eq!(site.count(0).await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_closed_while_a_message_waits_for_its_turn_do_not_get_it() {
+    let site = Arc::new(Site::new("closed-waiting", 3).await);
+    let gate = Arc::new(Gate::default());
+    let mut others = JoinSet::new();
+    for _ in 0..INBOUND_ACCEPTED_AT_ONCE {
+        let mail = gated(&gate, site.accounts.iter().copied().map(to).collect());
+        let site = Arc::clone(&site);
+        others.spawn(async move { site.reception.receive(&site.store, mail).await });
+    }
+    until(async || gate.started() == INBOUND_ACCEPTED_AT_ONCE).await;
+    let mut waits = pin!(site.receive(HELLO, site.accounts[1..].iter().copied().map(to).collect()));
+    poll_fn(|context| {
+        assert!(waits.as_mut().poll(context).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    for user in ["user02", "user03"] {
+        site.change(user, AccountChange::Delete).await;
+    }
+    gate.open();
+    let refused = waits.await.expect_err("they are closed");
+    let ReceiveError::NotDelivered(DeliveryError::AccountClosed) = refused else {
+        panic!("{refused:?}");
+    };
+    while let Some(received) = others.join_next().await {
+        received.expect("no panic").expect("one of them takes mail");
+    }
+}
+
+/// Each gives its turn back: they are one more than there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_that_panics_is_told_and_leaves_nothing() {
+    let site = Site::new("panics", 2).await;
+    let recipients = || site.accounts.iter().copied().map(to).collect();
+    for _ in 0..=INBOUND_ACCEPTED_AT_ONCE {
+        let ReceivedMail {
+            envelope,
+            destinations,
+            received_at_unix_ms,
+            ..
+        } = mail(HELLO, recipients());
+        let mail = ReceivedMail {
+            envelope,
+            destinations,
+            received_at_unix_ms,
+            text: || -> Cursor<&'static [u8]> { panic!("no text") },
+        };
+        let received = timeout(WAIT, site.reception.receive(&site.store, mail)).await;
+        let error = received.expect("it has a turn").expect_err("no text");
+        assert!(matches!(error, ReceiveError::CutShort), "{error:?}");
+    }
+    assert_eq!((site.open_flows().await, site.bodies()), (0, 0));
+    assert_eq!(site.reception.open_records(), 0);
+    let received = timeout(WAIT, site.receive(HELLO, recipients())).await;
+    let received = received.expect("it has a turn");
+    assert!(matches!(received, Ok(Receipt::Recorded(_))), "{received:?}");
+    site.run_to_the_end().await;
+    assert_eq!((site.count(0).await, site.count(1).await), (1, 1));
+}
+
 /// Nobody takes a turn while they come, and the next pass is a day away.
 #[tokio::test(flavor = "multi_thread")]
 async fn more_records_than_there_is_room_for_end_without_the_next_pass() {
     const MORE: usize = 5;
-    let site = Site::new("no-room", 4).await;
+    let site = Site::new("no-room", 5).await;
     let run = site.run_once_a_day();
     for (point, indexes) in HELD.into_iter().zip([[0, 1], [2, 3]]) {
         site.hold_a_copy(point, &indexes).await;
@@ -1854,11 +2010,11 @@ async fn more_records_than_there_is_room_for_end_without_the_next_pass() {
     let mut left = FAN_OUTS_QUEUED_MAX + MORE;
     while left > 0 {
         let at_once = left.min(INBOUND_ACCEPTED_AT_ONCE);
-        let recipients = || gone(NO_SUCH_ACCOUNT, 2).collect();
+        let recipients = || gone(NO_SUCH_ACCOUNT, 1).chain([to(site.accounts[4])]);
         let mut receptions = JoinSet::new();
         for _ in 0..at_once {
             let (reception, store) = (Arc::clone(&site.reception), Arc::clone(&site.store));
-            let mail = mail(HELLO, recipients());
+            let mail = mail(HELLO, recipients().collect());
             receptions.spawn(async move { reception.receive(&store, mail).await });
         }
         while let Some(received) = receptions.join_next().await {
@@ -1866,6 +2022,8 @@ async fn more_records_than_there_is_room_for_end_without_the_next_pass() {
         }
         left -= at_once;
     }
+    // Every account of these has its outcome without a copy.
+    site.change("user05", AccountChange::Delete).await;
     for point in HELD {
         site.store.release_pause(point).expect("open");
     }
@@ -2123,7 +2281,8 @@ async fn the_gauge_is_exact_whenever_nothing_is_under_way() {
         let mut receptions = JoinSet::new();
         for _ in 0..INBOUND_ACCEPTED_AT_ONCE {
             let (reception, store) = (Arc::clone(&site.reception), Arc::clone(&site.store));
-            let mail = mail(HELLO, gone(NO_SUCH_ACCOUNT, 2).collect());
+            let gone = gone(NO_SUCH_ACCOUNT, 1);
+            let mail = mail(HELLO, gone.chain([to(site.accounts[0])]).collect());
             receptions.spawn(async move { reception.receive(&store, mail).await });
         }
         while let Some(received) = receptions.join_next().await {

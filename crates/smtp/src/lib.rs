@@ -9,7 +9,7 @@
 //!
 //! # No relay
 //!
-//! A recipient is taken only when the directory leads it to one account that
+//! A recipient is taken only when the directory leads it to an account that
 //! is not closed ([`resolve`]). There is no setting to take another one, and
 //! `VRFY` answers the same for every address. A peer that names more recipients
 //! that are refused than
@@ -26,10 +26,12 @@
 //! temporary refusal, so the sender keeps the message. A panic ends the one
 //! session it happens in.
 //!
-//! All the recipients of a message lead to one account. A recipient that
-//! leads to another is asked for again (`452`), and one that leads to several
-//! is refused for now: no reply says yet that some accounts have the message
-//! and others have not.
+//! The recipients of a message may lead to several accounts, and an Alias to
+//! all of its own that are not closed. SMTP has one reply for all of them:
+//! `250` once each will have its copy unless it is closed first, and a refusal
+//! when none takes mail any more ([`Deliver`]). A recipient past
+//! [`SMTP_RECIPIENTS_MAX`](tabellarius_types::limits::SMTP_RECIPIENTS_MAX) is
+//! asked for again (`452`), and the others are served.
 //!
 //! # TLS
 //!
@@ -78,10 +80,11 @@
 //!
 //! One line for each message whose reception started, once it is stored,
 //! refused or given up, with its id and the name [`Site`] gives to the peer.
-//! The line of a message that was stored has the name of the account too; no
-//! other one says whom the message was for. A session whose code failed has a
-//! line, and that is the one of its message. A session dropped while its
-//! message is with the delivery leaves that line to it ([`Deliver`]).
+//! The line of a message that was stored for one account has the name of that
+//! account too; no other one says whom the message was for. A session whose
+//! code failed has a line, and that is the one of its message. A session
+//! dropped while its message is with the delivery leaves that line to it
+//! ([`Deliver`]).
 //!
 //! A fault of the spool has a line of its own, with the error and the id of
 //! the message: when the text cannot be kept any more, before the line of the

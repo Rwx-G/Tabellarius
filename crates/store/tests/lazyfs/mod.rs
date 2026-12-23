@@ -72,7 +72,9 @@ impl LazyFs {
             .arg(&config)
             .args(["-o", "allow_other", "-o", "modules=subdir", "-o"])
             .arg(format!("subdir={}{owner}", root.display()))
-            .arg("-f")
+            // One request at a time: LazyFS 0.3.1 crashes now and then in the
+            // table of its cache when several threads serve them.
+            .args(["-f", "-s"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

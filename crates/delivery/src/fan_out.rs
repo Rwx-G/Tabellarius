@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -25,7 +26,7 @@ use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{
     FAN_OUT_COPIES_PER_TURN, FAN_OUT_COPY_TIME_MAX, FAN_OUTS_AT_ONCE, INBOUND_ALERTS_MAX,
-    INBOUND_UNREAD_ALERT, INBOUND_WAIT_ALERT,
+    INBOUND_OPEN_RECORDS_MAX, INBOUND_UNREAD_ALERT, INBOUND_WAIT_ALERT,
 };
 use tabellarius_types::utc::Utc;
 use tokio::time::timeout;
@@ -35,7 +36,7 @@ use crate::content::trace_of_mail;
 use crate::flows::{Flow, Flows, Line};
 use crate::gauge::{Change, Gauge};
 use crate::holds::{Hand, Hold, Holds, Thing};
-use crate::pipeline::{Delivery, Recipient, RecordedCopy};
+use crate::pipeline::{Delivery, Received, Recipient, RecordedCopy};
 use crate::tasks::Tasks;
 use crate::trace::{ReturnPath, TraceError, TraceHeader};
 use crate::tries::{LastEnd, Tries};
@@ -118,6 +119,9 @@ pub(crate) struct FanOuts {
     flows: Flows,
     tries: Mutex<Tries>,
     gauge: Gauge,
+    /// Whether a message was refused for the number of open records since the
+    /// last pass.
+    has_refused: AtomicBool,
     holds: Arc<Holds>,
     /// The copies under way, each of which owns what it has in hand. One that
     /// nobody waits for any more goes on here until it ends.
@@ -142,6 +146,7 @@ impl FanOuts {
             flows: Flows::default(),
             tries: Mutex::default(),
             gauge: Gauge::default(),
+            has_refused: AtomicBool::new(false),
             holds: Arc::default(),
             copies: Tasks::default(),
             alerted: Mutex::default(),
@@ -150,6 +155,22 @@ impl FanOuts {
 
     pub(crate) fn gauge(&self) -> &Gauge {
         &self.gauge
+    }
+
+    /// Whether one more record may be open. If not, the next pass has an alert
+    /// say so. A server that starts has not counted them before its first
+    /// pass, and those being accepted are not counted yet: there may be a few
+    /// more than [`INBOUND_OPEN_RECORDS_MAX`].
+    pub(crate) fn has_room(&self) -> bool {
+        let has_room = !self.is_full();
+        if !has_room {
+            self.has_refused.store(true, Ordering::Relaxed);
+        }
+        has_room
+    }
+
+    fn is_full(&self) -> bool {
+        self.gauge.read() >= INBOUND_OPEN_RECORDS_MAX
     }
 
     pub(crate) fn flows(&self) -> &Flows {
@@ -230,10 +251,16 @@ impl FanOuts {
         }
     }
 
-    /// Counts the open records, gives a turn to those it is time to try, and
-    /// raises the alerts of those that wait for too long.
+    /// Counts the open records, says whether they are too many, gives a turn
+    /// to those it is time to try, and raises the alerts of those that wait
+    /// for too long.
     async fn pass(&self, store: &Store, alerts: &dyn AlertSink) -> Result<(), StoreError> {
         self.gauge.recount(count_open(store)).await?;
+        if self.has_refused.swap(false, Ordering::Relaxed) || self.is_full() {
+            alerts.raise(Alert::InboundRecordsFull);
+        } else {
+            alerts.clear(&AlertKey::inbound_records_full());
+        }
         let now = self.clock.monotonic();
         let others_are_due = self.tries().others_are_due(now);
         // Until every record that is late was tried once in this run, what an
@@ -367,7 +394,10 @@ impl FanOuts {
                 flow: Arc::clone(&intent),
                 trace: Arc::clone(&trace),
                 size: usize::try_from(found.envelope.size).unwrap_or(usize::MAX),
-                received_at_unix_ms: found.accepted_at_unix_ms,
+                received: Received {
+                    client: found.envelope.client.clone(),
+                    at_unix_ms: found.accepted_at_unix_ms,
+                },
                 recipient: Recipient {
                     account,
                     tag: target.tag,

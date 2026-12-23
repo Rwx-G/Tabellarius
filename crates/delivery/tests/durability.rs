@@ -29,6 +29,7 @@ use std::time::Duration;
 use tabellarius_delivery::{Delivery, DeliveryError, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_store::{BlobRefusal, DatabaseName, Store, StoreError};
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
+use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
 mod support;
@@ -186,6 +187,7 @@ fn child_process() {
                         IncomingMessage::mail(
                             &ReturnPath::null(),
                             &[],
+                            OriginalClient::default(),
                             FIRST_RECEIVED_AT + number.cast_signed(),
                             received.len(),
                             Cursor::new(received.clone()),
