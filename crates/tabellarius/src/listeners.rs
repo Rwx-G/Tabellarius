@@ -21,7 +21,7 @@ use axum::Router;
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
 use tabellarius_http::{ConnectionLimits, SecureWeb, serve_connection};
-use tabellarius_tls::{Accepted, HandshakeError, ServerTls, Serves};
+use tabellarius_tls::{Accepted, ServerTls, Serves};
 use tabellarius_types::limits::{
     WEB_BODY_MAX_BYTES, WEB_CONNECTION_LIFE, WEB_CONNECTIONS_MAX, WEB_CONNECTIONS_PER_ADDRESS_MAX,
     WEB_CONNECTIONS_PER_NETWORK_MAX, WEB_DRAIN_PATIENCE, WEB_HEADER_MAX_BYTES, WEB_HEADERS_MAX,
@@ -374,8 +374,11 @@ impl Web {
                     }
                     Err(error) => {
                         self.metrics.failed_tls_handshakes.inc();
-                        if matches!(error, HandshakeError::Policy(_)) {
-                            tracing::error!(%error, "handshake refused");
+                        if self.tls.is_fault_to_log(Serves::Https, &error) {
+                            tracing::error!(
+                                %error,
+                                "a TLS handshake of HTTPS cannot be made; for a while, the metric of the failed handshakes alone counts the next ones"
+                            );
                         } else {
                             tracing::debug!(%error, "handshake refused");
                         }
@@ -513,13 +516,32 @@ impl Drop for Admitted {
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_tls::PolicyText;
+    use tabellarius_tls::verifier::connect_to_go_on_with_handshakes;
+    use tabellarius_tls::{PolicySource, PolicyText};
     use tabellarius_types::host::{DomainName, HostSet};
-    use tabellarius_types::{Clock, SystemClock};
+    use tabellarius_types::limits::TLS_FAULT_LOG_INTERVAL;
+    use tabellarius_types::{Clock, ManualClock, SystemClock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::watch;
 
     use super::*;
+    use crate::inbound::tests::capture;
+
+    const MAIL_HOST: &str = "mail.example.com";
+
+    /// The web listeners of a server without a certificate.
+    fn web(policy: PolicySource, clock: Arc<dyn Clock>) -> Web {
+        let mail_host = DomainName::parse(MAIL_HOST).expect("a name");
+        let hosts = Arc::new(HostSet::new(mail_host).expect("short"));
+        Web {
+            secure: SecureWeb::new(watch::Sender::new(hosts).subscribe(), Arc::new(|_| None)),
+            plain: Router::new(),
+            tls: Arc::new(ServerTls::new(policy, Arc::clone(&clock), Arc::default())),
+            metrics: Arc::new(Metrics::new()),
+            pseudonyms: Arc::new(Pseudonyms::new(clock)),
+            admission: Admission::of_the_web(),
+        }
+    }
 
     fn address(text: &str) -> IpAddr {
         text.parse().expect("an address")
@@ -531,22 +553,8 @@ mod tests {
         reason = "connects to an address, which resolves no name"
     )]
     async fn a_failed_handshake_and_a_refused_connection_are_counted() {
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let metrics = Arc::new(Metrics::new());
-        let mail_host = DomainName::parse("mail.example.com").expect("a name");
-        let hosts = Arc::new(HostSet::new(mail_host).expect("short"));
-        let web = Web {
-            secure: SecureWeb::new(watch::Sender::new(hosts).subscribe(), Arc::new(|_| None)),
-            plain: Router::new(),
-            tls: Arc::new(ServerTls::new(
-                Arc::new(PolicyText::default),
-                Arc::clone(&clock),
-                Arc::default(),
-            )),
-            metrics: Arc::clone(&metrics),
-            pseudonyms: Arc::new(Pseudonyms::new(clock)),
-            admission: Admission::of_the_web(),
-        };
+        let web = web(Arc::new(PolicyText::default), Arc::new(SystemClock));
+        let metrics = Arc::clone(&web.metrics);
         let admission = web.admission.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
         let at = listener.local_addr().expect("an address");
@@ -574,6 +582,47 @@ mod tests {
         assert_eq!(counted(), (1, 1));
         stop.cancel();
         serving.await.expect("ended");
+    }
+
+    /// Whoever connects again and again does not fill the log with it.
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "connects to an address, which resolves no name"
+    )]
+    async fn a_policy_that_is_none_is_an_error_logged_once_in_a_while() {
+        let (captured, _guard) = capture();
+        let clock = Arc::new(ManualClock::new(0));
+        let policy = || PolicyText {
+            groups: "none".to_owned(),
+            ..PolicyText::default()
+        };
+        let web = Arc::new(web(Arc::new(policy), clock.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
+        let at = listener.local_addr().expect("an address");
+
+        for (elapsed, expected) in [(Duration::ZERO, 1), (TLS_FAULT_LOG_INTERVAL, 2)] {
+            clock.elapse(elapsed);
+            for _ in 0..3 {
+                let connect = async {
+                    let stream = TcpStream::connect(at).await.expect("connected");
+                    connect_to_go_on_with_handshakes(MAIL_HOST, stream)
+                        .await
+                        .is_ok()
+                };
+                let serve = async {
+                    let (stream, _) = listener.accept().await.expect("accepted");
+                    web.serve(Scheme::Https, stream, CancellationToken::new())
+                        .await;
+                };
+                let (is_connected, ()) = tokio::join!(connect, serve);
+                assert!(!is_connected, "there is no policy");
+            }
+            let log = captured.text();
+            let logged = log.lines().filter(|line| line.contains("ERROR")).count();
+            assert_eq!(logged, expected, "{log}");
+        }
+        assert_eq!(web.metrics.failed_tls_handshakes.get(), 6);
     }
 
     #[test]
