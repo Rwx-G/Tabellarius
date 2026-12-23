@@ -1959,14 +1959,13 @@ I want my client to list my Mailboxes with their roles and fetch my messages,
 So that I read the mail the server received in Thunderbird, K-9 Mail and the Gmail app.
 
 **Covers:** FR-53 (LIST-EXTENDED, LIST-STATUS, SPECIAL-USE, QUOTA reporting, UIDVALIDITY stability, LIST patterns without backtracking, Gmail app folder mapping), FR-55, FR-60, AD-3, AD-7, NFR-9, CR-2, CR-3
-**Prerequisites:** S5 exit verdict on PRD §13 Q4 (whether a virtual `\All` Mailbox ships), listed in the spine's Deferred section
 
 **Acceptance Criteria:**
 
 **Given** a signed-in session
 **When** the client sends `LIST "" "*"` with and without the `LIST-EXTENDED` and `RETURN (SPECIAL-USE STATUS (...))` options
 **Then** the account's Mailboxes are listed with `\Junk`, `\Sent`, `\Drafts`, `\Trash` and `\Archive` on the role Mailboxes and the status items for each Mailbox (FR-55)
-**And** a `\All` Mailbox is listed only if the S5 verdict on §13 Q4 says so
+**And** no `\All` Mailbox is listed (PRD §13 Q4)
 
 **Given** a pathological pattern such as `*%*%*%*%*%*%*%*%a`
 **When** it is matched against a large Mailbox list
@@ -2033,7 +2032,7 @@ So that my folders behave the same in every client and later work as labels.
 
 **Given** a client saving a new version of a draft: it appends the new version to the Drafts-role Mailbox, then marks the old one `\Deleted` and expunges it
 **When** the old message carries `\Draft`, read as it was before the batch, its last membership is in the Drafts-role Mailbox, and the expunge comes within 60 seconds of a `\Draft` message being added to that Mailbox, measured by op `at` and resolved in the writer's `prepare` step
-**Then** it is destroyed rather than moved to Trash, its size leaves the quota counters, and Trash gains nothing, as JMAP does for a superseded draft in story 17.6 (AD-7 superseded-draft rule, owner decision; S5 may amend the 60-second window)
+**Then** it is destroyed rather than moved to Trash, its size leaves the quota counters, and Trash gains nothing, as JMAP does for a superseded draft in story 17.6 (AD-7 superseded-draft rule, owner decision)
 **And** the same expunge more than 60 seconds after the last `\Draft` addition to Drafts moves the message to Trash like any other message
 **And** a draft the User deletes (the client moves it to Trash with `MOVE`, or `COPY` then `EXPUNGE`) goes to Trash like any other message
 **And** an integration test with the manual `Clock` replays a Thunderbird draft autosave sequence ten times and finds one draft in Drafts and nothing added to Trash, then expunges the remaining draft 61 seconds after the last save and finds it in Trash `[ASSUMPTION: within the window an IMAP expunge cannot tell a draft save from a client set to delete without Trash; both destroy the old draft]`
@@ -2195,7 +2194,7 @@ So that large Mailboxes stay fast to browse and conversations look the same in e
 **Given** the release-tier CR-2 client matrix
 **When** Thunderbird desktop, Thunderbird for Android (K-9 Mail) and the Gmail app on Android are run against the server
 **Then** each reads, flags, moves to Junk and back, deletes and searches without a full resynchronization between sessions, and the results are recorded with the release
-**And** the S5 exit rule is completed on this server: the owner uses Thunderbird, iOS Mail and the Gmail app against a reachable host for one week following `spikes/s5-imap/RUNBOOK.md`, the findings are recorded in `spikes/s5-imap/VERDICT.md`, and the AD-7 60-second draft window is confirmed or amended in the spine (from story 1.17; owner decision 2026-12-21)
+**And** nobody has to use a client for a week: the owner withdrew that part of the S5 exit rule (2026-12-23), so this story rests on imaptest and scripted clients, and the CR-2 runs of this epic wait for the release tier, at the public release at the latest (story 16.11)
 
 ### Story 3.11: Refuse common and breached passwords from an embedded list
 
@@ -7564,7 +7563,7 @@ So that I can write mail and move messages into my account from any JMAP client.
 
 **Given** a draft superseded by a new draft, in one request or in two (create the new `$draft` message in Drafts, then destroy the old one)
 **When** the old draft carries `$draft` as it was before the batch, its last membership is the Drafts-role Mailbox, and the destroy comes within 60 seconds of a `$draft` message being added to that Mailbox, by op `at` resolved in the writer's `prepare` step
-**Then** it is destroyed rather than moved to Trash, so automatic draft saves never fill Trash (AD-7 superseded-draft rule, owner decision; the same rule as IMAP in story 3.7; S5 may amend the 60-second window)
+**Then** it is destroyed rather than moved to Trash, so automatic draft saves never fill Trash (AD-7 superseded-draft rule, owner decision; the same rule as IMAP in story 3.7)
 **And** the same holds when the old draft is removed by an `Email/set` update whose `mailboxIds` patch removes its Drafts membership within the window, whatever order the patch lists keyword and membership changes in (AD-7)
 **And** the same destroy or patch more than 60 seconds after the last `$draft` addition moves the draft to Trash, tested with the manual `Clock`
 **And** a draft the User deletes, which the Webmail and JMAP clients do by moving it to Trash, goes to Trash like any other message (story 18.4)

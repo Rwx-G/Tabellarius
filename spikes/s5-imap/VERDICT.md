@@ -5,7 +5,7 @@ imap-codec pin, and PRD §13 Q4 and Q5 (Q2 rides on the same client week).
 
 ## Result
 
-**AD-7 shared flags: holds against imaptest; the client week is pending.
+**AD-7 shared flags: holds against imaptest; the client week is withdrawn.
 Pins: `imap-codec =2.0.0-alpha.10` and `imap-types =2.0.0-alpha.8`
 confirmed. CONDSTORE: implemented, QRESYNC absent.** Every row of the
 story's matrix passes over IMAP. Every imaptest scripted test that runs
@@ -23,9 +23,9 @@ upstream PR open".
 | imaptest run, scripted and stress, against the prototype | met | `results/imaptest-scripted.*`, `results/imaptest-stress*`, `results/summary.json` |
 | Every imaptest failure classified | met: none unclassified | `results/imaptest-scripted.jsonl`, `results/imaptest-stress.jsonl` (`class`, `reason`), `imaptest/classification.tsv` |
 | Story matrix (FR-54, shared flag, last membership, Trash expunge, MOVE, restart) | met, every row | `results/matrix.jsonl` (verdict, detail and protocol transcript per row) |
-| Thunderbird for a week | **pending** (owner devices) | `RUNBOOK.md` |
-| iOS Mail for a week | **pending** (owner devices) | `RUNBOOK.md` |
-| Gmail app for a week | **pending** (owner devices) | `RUNBOOK.md` |
+| Thunderbird for a week | **withdrawn** (owner, 2026-12-23) | `RUNBOOK.md` |
+| iOS Mail for a week | **withdrawn** (owner, 2026-12-23) | `RUNBOOK.md` |
+| Gmail app for a week | **withdrawn** (owner, 2026-12-23) | `RUNBOOK.md` |
 | First upstream PR open | **pending** (outward-facing, owner) | `upstream/01-special-use.md` and `.patch`, ready |
 | No container, network, volume or image left | met | `results/teardown.jsonl` |
 
@@ -244,7 +244,10 @@ finding. No `chacha20` anywhere; `ring` is in `Cargo.lock` only as an
 optional dependency of `rustls-webpki` that nothing enables (`cargo tree
 -i ring` on the Linux x86_64 graph prints nothing).
 
-## Client cells (pending)
+## Client cells (not measured)
+
+The owner withdrew the client week on 2026-12-23. The runs with real clients
+before the public release fill these cells.
 
 | Question | Thunderbird | iOS Mail | Gmail app |
 | --- | --- | --- | --- |
@@ -261,8 +264,8 @@ answers each row.
 
 ## What remains of the spike
 
-- The client week (`RUNBOOK.md`), then the cells above and the §13 Q2, Q4
-  and Q5 answers.
+- The cells above and the §13 Q2 and Q5 answers, at the runs with real
+  clients before the public release. Q4 is settled: no `\All` Mailbox.
 - Opening `upstream/01-special-use` (exit rule) and, at the owner's
   choice, the three issues.
 - Removing the spike once the spine records the result, keeping this
