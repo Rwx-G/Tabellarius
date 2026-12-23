@@ -744,6 +744,31 @@ async fn a_refused_message_gives_its_memory_back_before_its_end() {
     }
 }
 
+/// Nobody is believed about another peer yet.
+#[tokio::test]
+async fn a_peer_cannot_speak_for_another_one() {
+    let scratch = Scratch::open("relay").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let heard = stage
+        .say(
+            "EHLO a\r\nXFORWARD ADDR=198.51.100.7\r\nXCLIENT ADDR=198.51.100.7\r\n\
+             MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nDATA\r\na\r\n.\r\n",
+        )
+        .await;
+    let expected = [
+        "220",
+        "250",
+        "502 5.5.1",
+        "502 5.5.1",
+        "250 2.1.0",
+        "250 2.1.5",
+        "354",
+        STORED,
+    ];
+    assert_eq!(heard.codes(), expected);
+    assert_eq!(heard.delivered[0].envelope.peer, PEER);
+}
+
 /// `VRFY` and `EXPN` say the same of every address.
 #[tokio::test]
 async fn no_command_but_a_message_tells_which_addresses_exist() {

@@ -16,6 +16,7 @@ use tabellarius_types::limits::{
     MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES,
     SMTP_MESSAGE_SIZE_MIN_BYTES,
 };
+use tabellarius_types::peer::TrustedRelays;
 
 const DRAIN_DEADLINE: Setting<Duration> = Setting {
     key: "server.drain_deadline",
@@ -242,6 +243,17 @@ const SMTP_INBOUND_MAX_MESSAGE_SIZE: Setting<i64> = Setting {
     personal: false,
 };
 
+const SMTP_INBOUND_TRUSTED_RELAYS: Setting<String> = Setting {
+    key: "smtp.inbound.trusted_relays",
+    reason: "the addresses of the mail servers believed when they say, with XFORWARD or XCLIENT, which client a message comes from: list the previous server while it still relays mail to this one, and remove it afterwards; a change holds for the connections opened after it",
+    default: "",
+    bounds: TextBounds::rule(TrustedRelays::allows, TrustedRelays::describe),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
 /// The `smtp.inbound` section: the mail that comes from other servers.
 pub(crate) struct SmtpInboundSettings {
     /// Read at each `MAIL`.
@@ -254,6 +266,7 @@ pub(crate) struct SmtpInboundSettings {
 
 impl SmtpInboundSettings {
     fn register(settings: &mut SettingsBuilder) -> Self {
+        settings.register(SMTP_INBOUND_TRUSTED_RELAYS);
         Self {
             max_message_size: settings.register(SMTP_INBOUND_MAX_MESSAGE_SIZE),
         }

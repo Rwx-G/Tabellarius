@@ -7,7 +7,7 @@
  * derives are gone; errors of framing, of characters, of a chunk size and of
  * a repeated parameter; the type of `ORCPT` and the parameter of `VRFY` and
  * `EXPN` are kept; an enhanced code holds three digits in each part;
- * `IntoString` is internal.
+ * `XCLIENT` and `XFORWARD`; `IntoString` is internal.
  */
 
 #![doc = include_str!("../README.md")]
@@ -15,7 +15,8 @@
 #![deny(rust_2018_idioms)]
 
 use std::borrow::Cow;
-use std::fmt::Display;
+use std::fmt::{self, Display};
+use std::net::IpAddr;
 
 pub mod request;
 pub mod response;
@@ -77,6 +78,16 @@ pub enum Request<T> {
         uri: T,
         is_last: bool,
     },
+    /// The client a relay speaks for from now on, or why the command is
+    /// refused: whoever may not send it is answered as for a command nobody
+    /// knows, whatever it says. The same holds for `Xforward`.
+    Xclient {
+        client: Result<ForwardedClient<T>, Error>,
+    },
+    /// The client that gave the next message to the relay.
+    Xforward {
+        client: Result<ForwardedClient<T>, Error>,
+    },
     StartTls,
     Data,
     Rset,
@@ -102,6 +113,8 @@ impl<T> Request<T> {
             Request::Etrn { .. } => "ETRN",
             Request::Atrn { .. } => "ATRN",
             Request::Burl { .. } => "BURL",
+            Request::Xclient { .. } => "XCLIENT",
+            Request::Xforward { .. } => "XFORWARD",
             Request::StartTls => "STARTTLS",
             Request::Rset => "RSET",
             Request::Quit => "QUIT",
@@ -164,6 +177,12 @@ impl Request<Cow<'_, str>> {
             Request::Burl { uri, is_last } => Request::Burl {
                 uri: uri.into_owned(),
                 is_last,
+            },
+            Request::Xclient { client } => Request::Xclient {
+                client: client.map(ForwardedClient::into_owned),
+            },
+            Request::Xforward { client } => Request::Xforward {
+                client: client.map(ForwardedClient::into_owned),
             },
             Request::StartTls => Request::StartTls,
             Request::Data => Request::Data,
@@ -248,6 +267,53 @@ impl OriginalRecipient<Cow<'_, str>> {
             kind: self.kind.into_owned(),
             address: self.address.into_owned(),
         }
+    }
+}
+
+/// What one `XCLIENT` or `XFORWARD` says of the client a relay had the mail
+/// from. The other attributes of the two commands are left out, whatever they
+/// say. Shown by `Debug` without its content.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ForwardedClient<T> {
+    pub address: Forwarded<IpAddr>,
+    /// Decoded: printable ASCII without a space or a character that has a
+    /// meaning in a header. Unchecked otherwise, as that of `Ehlo`.
+    pub helo: Forwarded<T>,
+}
+
+impl ForwardedClient<Cow<'_, str>> {
+    pub fn into_owned(self) -> ForwardedClient<String> {
+        ForwardedClient {
+            address: self.address,
+            helo: match self.helo {
+                Forwarded::NotGiven => Forwarded::NotGiven,
+                Forwarded::Unavailable => Forwarded::Unavailable,
+                Forwarded::Known(helo) => Forwarded::Known(helo.into_owned()),
+            },
+        }
+    }
+}
+
+/// The value of an attribute of `XCLIENT` or `XFORWARD`.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub enum Forwarded<V> {
+    /// Not in this command.
+    #[default]
+    NotGiven,
+    /// Not known to the relay, or not usable.
+    Unavailable,
+    Known(V),
+}
+
+/// Shows which one it is: the client of a relay is somebody, who has no
+/// place in a log.
+impl<V> fmt::Debug for Forwarded<V> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Forwarded::NotGiven => "NotGiven",
+            Forwarded::Unavailable => "Unavailable",
+            Forwarded::Known(_) => "Known",
+        })
     }
 }
 
@@ -357,6 +423,9 @@ pub const EXT_START_TLS: u32 = 1 << 24;
 pub const EXT_VERB: u32 = 1 << 25;
 pub const EXT_EXPN: u32 = 1 << 26;
 pub const EXT_VRFY: u32 = 1 << 27;
+/// This one and the next are written with every attribute the parser takes.
+pub const EXT_XCLIENT: u32 = 1 << 28;
+pub const EXT_XFORWARD: u32 = 1 << 29;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MtPriority {

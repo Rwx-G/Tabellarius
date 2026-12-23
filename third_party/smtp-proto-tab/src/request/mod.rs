@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  *
  * Changed for Tabellarius: the parser is internal, reached through the
- * receiver; the `address` module; no token for an address type nor for a
+ * receiver; the `address` and `forwarded` modules; no token for an address type nor for a
  * mechanism, which are read by their names.
  */
 
 use crate::tokens::{define_tokens_64, define_tokens_128};
 
 mod address;
+pub(crate) mod forwarded;
 pub(crate) mod parser;
 pub mod receiver;
 mod scan;
@@ -38,6 +39,8 @@ define_tokens_64! {
     ATRN,
     BURL,
     STARTTLS,
+    XCLIENT,
+    XFORWARD,
 
     // Arguments
     FROM,

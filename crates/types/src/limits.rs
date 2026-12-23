@@ -148,6 +148,17 @@ pub const ACTOR_TEXT_MAX_BYTES: usize = 256;
 /// row, and in the audit entry as the old and the new value.
 pub const SETTING_TEXT_MAX_BYTES: usize = 1024;
 
+/// Most Trusted relays. They are the servers mail comes through while a
+/// domain moves here, so a few, and whoever holds one of these addresses is
+/// believed about who sends.
+pub const TRUSTED_RELAYS_MAX: usize = 16;
+
+/// The longest text of an address, an IPv4 one mapped into IPv6, with its
+/// comma and a space.
+const RELAY_TEXT_MAX_BYTES: usize = "0000:0000:0000:0000:0000:ffff:255.255.255.255, ".len();
+
+const _: () = assert!(TRUSTED_RELAYS_MAX * RELAY_TEXT_MAX_BYTES <= SETTING_TEXT_MAX_BYTES);
+
 /// Longest key of a setting (AD-23), in bytes.
 pub const SETTING_KEY_MAX_BYTES: usize = 128;
 

@@ -15,7 +15,7 @@ It is a fork of [`smtp-proto`](https://crates.io/crates/smtp-proto) 0.2.5 by Sta
 
 ## Provenance
 
-The header of this file gives the SHA-256 of the archive on crates.io, which is the one of the registry's index, and the commit of <https://github.com/stalwartlabs/smtp-proto> the archive names. `LICENSES/` is the directory of that archive. `src/tokens.rs` is as released; every other source file says at its top what was changed, but `src/request/address.rs`, written for the fork.
+The header of this file gives the SHA-256 of the archive on crates.io, which is the one of the registry's index, and the commit of <https://github.com/stalwartlabs/smtp-proto> the archive names. `LICENSES/` is the directory of that archive. `src/tokens.rs` is as released; every other source file says at its top what was changed, but `src/request/address.rs` and `src/request/forwarded.rs`, written for the fork.
 
 ## What the caller must know
 
@@ -42,6 +42,16 @@ The header of this file gives the SHA-256 of the archive on crates.io, which is 
 - Whether an address may hold UTF-8 depends on the `SMTPUTF8` parameter, which `RCPT TO` does not carry, so the parser takes one without it. A label that is not ASCII is not converted, so whether its `xn--` form exists and fits in 63 bytes is for whoever converts it.
 - The name of `EHLO`, `HELO` and `LHLO` is the rest of the line, unchecked, since some devices send names with spaces. `request::is_domain_or_literal` says whether it is what RFC 5321 asks for.
 - `ORCPT` keeps its type as it was sent, whatever it is.
+
+### The client a relay speaks for
+
+- `XCLIENT` and `XFORWARD` are two extensions of Postfix, read as its [`XCLIENT_README`](https://www.postfix.org/XCLIENT_README.html) and [`XFORWARD_README`](https://www.postfix.org/XFORWARD_README.html) describe them. What refuses a whole command: a value that is not xtext, an address that is none, an attribute that is unknown, given twice or without a value, a value longer than 255 bytes, but for a `HELO` name, and no attribute at all. A `=` in a value is taken as it is, since Postfix does not encode it, though RFC 3461 asks for it.
+- Anybody can send them, and they say who the client is: **believe them from a relay the server was told to trust, and answer anybody else as for a command nobody knows.** That is why what is wrong with one is inside its `Request`, and not an `Error` of the receiver: a peer nobody trusts learns nothing from it.
+- Of what they say, the address and the `HELO` name are given out. The other attributes `EhloResponse` offers are left out, whatever they say. The ones that would name a login, or the address the client connected to, are refused like unknown ones.
+- `Forwarded::Unavailable` is what the relay does not know, or a `HELO` name that is well encoded and cannot be used: one that is too long, that is not ASCII, or that holds a control character, a space or a character that Postfix would mask. Whoever talks to the relay chooses that name, and a refusal would lose the address beside it.
+- `Forwarded::NotGiven` is what is not in this command, no more. How long what is given holds is for the caller, and differs. **`XCLIENT` replaces all that was known of the client: what it does not give is not known.** It holds until the next one. **`XFORWARD` commands add up until the transaction that follows them ends, then all they said is forgotten**: Postfix sends the address and the `HELO` name of one client in two commands, before each message.
+- `Debug` shows which values are there, never what they are.
+- An address is given as it was sent: one that is IPv4 mapped into IPv6 is not converted.
 
 ### Replies
 
