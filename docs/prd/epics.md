@@ -4709,6 +4709,7 @@ So that a stolen account password alone no longer opens my account on any protoc
 **Then** `auth::authenticate` refuses it with the same reply and timing as a wrong password
 **And** an App password scoped to that protocol still succeeds
 **And** the integration test covers all three protocols before and after enabling 2FA
+**And** the sessions of these protocols that the account password had opened before 2FA was turned on end with the commit, through their grants (story 3.3), and those of App passwords go on
 
 **Given** an Administrator resets a User's 2FA (FR-10)
 **When** the reset op commits
