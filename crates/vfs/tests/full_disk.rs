@@ -12,8 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use common::Fixture;
-use rusqlite::ErrorCode;
-use tabellarius_vfs::{EncryptedDatabase, OpenOptions, VfsError};
+use tabellarius_vfs::{EncryptedDatabase, OpenOptions};
 
 /// The environment variable naming a size-capped file system;
 /// `scripts/check.sh` mounts one.
@@ -40,14 +39,6 @@ fn fill(directory: &Path) -> PathBuf {
     file.set_len(written).expect("filler length");
     file.sync_all().expect("filler synced");
     filler
-}
-
-fn is_disk_full(error: &VfsError) -> bool {
-    matches!(
-        error,
-        VfsError::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
-            if failure.code == ErrorCode::DiskFull
-    )
 }
 
 #[test]
@@ -84,7 +75,7 @@ fn the_first_open_on_a_full_disk_reports_a_full_disk_and_opens_once_there_is_spa
             .connect()
             .and_then(|connection| Ok(connection.execute_batch("CREATE TABLE t (v TEXT)")?));
         let error = refused.expect_err("no space left for page 1");
-        assert!(is_disk_full(&error), "{error} ({:?})", error.page_failure());
+        assert!(error.is_disk_full(), "{error} ({:?})", error.page_failure());
         assert_eq!(error.page_failure(), None, "{error}");
 
         fs::remove_file(filler).expect("space back");

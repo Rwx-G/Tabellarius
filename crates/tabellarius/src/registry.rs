@@ -20,6 +20,7 @@ use tabellarius_acme::AcmeFamily;
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_config::{SettingsFamily, SettingsRegistryError};
+use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, DirectoryFamily};
 use tabellarius_queue::QueueFamily;
 use tabellarius_store::{
@@ -99,7 +100,7 @@ pub(crate) fn assemble() -> Result<Registry, RegistryError> {
 
 /// Adds the handler of every intent kind of this build to `builder`.
 pub(crate) fn handlers(builder: IntentRegistryBuilder) -> IntentRegistryBuilder {
-    builder.handler(CreateAccountStore)
+    builder.handler(CreateAccountStore).owned_flow::<FanOut>()
 }
 
 /// The handler of every intent kind of this build, refused when a kind has

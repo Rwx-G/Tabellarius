@@ -11,8 +11,8 @@ use tabellarius_store::{CodecError, decode_payload, encode_payload};
 use tabellarius_types::id::{AccountId, Id256Error, QueueBlobId};
 use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, INBOUND_ENVELOPE_ID_MAX_BYTES, INBOUND_HELLO_MAX_BYTES,
-    INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES, INBOUND_RECIPIENTS_MAX,
-    INBOUND_TARGETS_MAX,
+    INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES,
+    INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX, TRACE_LINE_MAX_BYTES,
 };
 
 /// The id of an inbound record: that of its body, drawn at random when the
@@ -62,6 +62,12 @@ pub struct Envelope {
     pub hello: String,
     /// The id in the `Received` header the server puts above the message.
     pub received_id: String,
+    /// The lines of the value of that header as they were when the message
+    /// came: every copy has the same ones, whenever it is delivered.
+    pub received: Vec<String>,
+    /// The size of the message as it came, in bytes: that of the body, known
+    /// before it is read.
+    pub size: u64,
     /// The sender, as the peer wrote it; `None` for the null reverse path.
     pub sender: Option<String>,
     /// Whether the peer said `SMTPUTF8`.
@@ -234,6 +240,12 @@ pub enum InvalidMessage {
         /// How many.
         count: usize,
     },
+    /// Its `Received` header has more lines than a record may hold.
+    #[error("a trace header has {count} lines, and at most {INBOUND_RECEIVED_LINES_MAX}")]
+    TooManyLines {
+        /// How many.
+        count: usize,
+    },
     /// A value is longer than a record may hold.
     #[error("the {field} has {bytes} bytes, and at most {limit}")]
     TooLong {
@@ -307,6 +319,13 @@ impl Envelope {
             self.received_id.len(),
             INBOUND_RECEIVED_ID_MAX_BYTES,
         )?;
+        let lines = self.received.len();
+        if lines > INBOUND_RECEIVED_LINES_MAX {
+            return Err(InvalidMessage::TooManyLines { count: lines });
+        }
+        for line in &self.received {
+            bounded("received line", line.len(), TRACE_LINE_MAX_BYTES)?;
+        }
         bounded("sender", length(&self.sender), INBOUND_ADDRESS_MAX_BYTES)?;
         bounded(
             "envelope id",

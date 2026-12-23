@@ -5391,6 +5391,11 @@ So that I know the store is sound after a crash, a disk incident or a restore.
 **Then** it reports each: the missing blob and the failed authentication as unrepairable with the account and message named, the index rows rebuilt, the unreferenced blob left to the 24-hour blob collection, the counter corrected by an op [ASSUMPTION: a `store` repair op]
 **And** a second run reports the store clean apart from the unrepairable items
 
+**Given** an inbound record that is open and whose body or envelope is damaged or missing, so that its accounts can never get their copies (from story 2.12)
+**When** the check runs
+**Then** it reports the record as unrepairable, with the accounts that still wait
+**And** a command of the Operator ends it, with an audit entry: the accounts that wait get the outcome of a copy that was lost, the intent is completed, the alert ends, and the record no longer makes a replay refused
+
 **Given** the decryption sample
 **When** the check runs
 **Then** it decrypts a random sample of blobs and pages per account through `crypto` handles and reports any authentication failure `[ASSUMPTION: sample size is a setting; a full mode decrypts every blob]`

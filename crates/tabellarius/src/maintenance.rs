@@ -431,6 +431,8 @@ mod tests {
                     peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
                     hello: String::new(),
                     received_id: String::new(),
+                    received: Vec::new(),
+                    size: 0,
                     sender: None,
                     smtputf8: false,
                     returned: None,

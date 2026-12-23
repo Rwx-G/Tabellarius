@@ -14,7 +14,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tabellarius_crypto::{BlobError, BlobHeader, BlobId, KeyKind};
+use tabellarius_crypto::{BlobError, BlobHeader, BlobId, CryptoError, IntegrityError, KeyKind};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, QueueBlobId};
@@ -1560,6 +1560,58 @@ fn is_storage_full(error: &StoreError) -> bool {
         _ => return false,
     };
     io_error.kind() == io::ErrorKind::StorageFull
+}
+
+/// What a commit really meets there, through the encrypting VFS.
+#[test]
+fn a_commit_on_a_full_disk_says_that_the_disk_is_full() {
+    let Some(small_fs) = std::env::var_os(SMALL_FS) else {
+        let required =
+            std::env::var_os(REQUIRE_SMALL_FS).is_some() || std::env::var_os("CI").is_some();
+        assert!(
+            !required,
+            "{SMALL_FS} must name a size-capped file system: scripts/check.sh mounts one"
+        );
+        eprintln!("skipped: {SMALL_FS} is not set; scripts/check.sh runs this test");
+        return;
+    };
+    let base = PathBuf::from(small_fs).join(format!("full-commit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("test directory on the small file system");
+    let keys = Scratch::new("blobs-full-commit-keys");
+    let fixture = Fixture::open_in(None, base.join("data"), keys.path());
+    let blob = fixture.account_blob(b"stored before");
+    let filler = fill(&base, 0);
+    let commit = || fixture.submit(account_database(), BlobOp::KeepAccountBlob(named(blob.id)));
+    // What is left of the last pages takes some of them.
+    let error = (0..1_000).find_map(|_| commit().err());
+    let error = error.expect("no space left");
+    assert!(matches!(error, StoreError::Vfs { .. }), "{error:?}");
+    assert!(error.is_disk_full(), "{error:?}");
+    fs::remove_file(filler).expect("space back");
+    commit().expect("committed once there is space");
+    drop(fixture);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A key may come back and a newer build may start: that is no damage.
+#[test]
+fn a_blob_is_damaged_when_it_is_not_what_was_sealed_and_only_then() {
+    let of = |source| StoreError::Blob {
+        path: PathBuf::from("a blob"),
+        source,
+    };
+    assert!(of(BlobError::Integrity(IntegrityError::NoChunk)).is_blob_damaged());
+    for source in [
+        BlobError::Key(CryptoError::EmptyKeyring(KeyKind::ServerDek)),
+        BlobError::UnknownVersion(9),
+        BlobError::UnknownAlgorithm(9),
+        BlobError::UnknownKind(9),
+        BlobError::Io(io::ErrorKind::NotFound.into()),
+    ] {
+        let error = of(source);
+        assert!(!error.is_blob_damaged(), "{error:?}");
+    }
 }
 
 /// A plaintext longer than the space the filler leaves.

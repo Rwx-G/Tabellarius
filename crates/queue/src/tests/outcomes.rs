@@ -14,7 +14,8 @@ use tabellarius_types::limits::{
 
 use super::*;
 use crate::{
-    OutcomeRefused, QueueOp, UnknownOutcome, delete_released_body, outcome_op, prune, sql,
+    OutcomeRefused, QueueOp, UnknownOutcome, count_open, delete_released_body, outcome_op, prune,
+    sql, waiting,
 };
 
 const GONE: Outcome = Outcome::Dropped(DropReason::NoSuchAccount);
@@ -359,6 +360,21 @@ async fn the_open_records_are_listed_in_order_by_pages() {
     assert_eq!(all_open(&store).await, expected);
 }
 
+/// What closed the record says so itself: here the record is gone when it is
+/// looked for after the commit.
+#[tokio::test]
+async fn a_call_that_closed_a_record_says_so_whatever_is_read_after_it() {
+    let site = Site::new("said");
+    let store = site.open().await;
+    let record = for_two(&store, b"x").await;
+    let gone = "CREATE TRIGGER gone AFTER UPDATE OF closed_at ON inbound_records
+                BEGIN DELETE FROM inbound_records WHERE position = NEW.position; END";
+    store.tamper(QUEUE, gone).await.expect("open");
+    let outcomes = [1, 2].map(|number| (account(number), Outcome::Delivered));
+    let closed = set_outcomes(&store, system(), AT, record, outcomes).await;
+    assert!(closed.expect("set"));
+}
+
 #[tokio::test]
 async fn closed_records_are_pruned_once_their_time_has_passed() {
     let site = Site::new("prune");
@@ -584,4 +600,44 @@ async fn a_record_keeps_an_account_that_was_deleted_meanwhile() {
     let closed = set_outcomes(&store, system(), AT, id, outcomes).await;
     assert!(closed.expect("set"));
     directory.finish().await;
+}
+
+/// What the flow of a record asks for: the accounts without an outcome, a
+/// part at a time, and what their copies are made of.
+#[tokio::test]
+async fn an_open_record_gives_what_waits_a_part_at_a_time() {
+    let site = Site::new("waiting");
+    let store = site.open().await;
+    let tagged = Target {
+        tag: Some("shop".to_owned()),
+        ..target(5)
+    };
+    let targets = vec![tagged.clone(), target(1), target(2), target(3), target(4)];
+    let id = accepted(&store, message(b"x", targets))
+        .await
+        .expect("accepted");
+    set(&store, id, 2, CLOSED).await.expect("set");
+    let part = async |after: Option<u64>| {
+        let found = waiting(&store, id, after.map(account), 2).await;
+        let found = found.expect("read").expect("open");
+        assert_eq!(found.accepted_at_unix_ms, AT);
+        assert_eq!(found.envelope, envelope());
+        found.targets
+    };
+    assert_eq!(part(None).await, [target(1), target(3)]);
+    assert_eq!(part(Some(3)).await, [target(4), tagged]);
+    assert_eq!(part(Some(5)).await, []);
+
+    let other = for_two(&store, b"x").await;
+    assert_eq!(count_open(&store).await.expect("read"), 2);
+    for number in [1, 2] {
+        set(&store, other, number, CLOSED).await.expect("set");
+    }
+    assert_eq!(count_open(&store).await.expect("read"), 1);
+    let closed = waiting(&store, other, None, 2).await.expect("read");
+    assert_eq!(closed, None);
+    let retention = i64::try_from(INBOUND_RECORD_RETENTION.as_millis()).expect("small");
+    prune(&store, AT + retention + 1).await.expect("pruned");
+    let pruned = waiting(&store, other, None, 2).await.expect("read");
+    assert_eq!(pruned, None);
 }

@@ -73,8 +73,17 @@ impl IntentKind {
         name: "create-account-store",
     };
 
+    /// The kind of `delivery` that gives every account a message leads to its
+    /// copy: from `queue.db`, where the message is recorded, to the
+    /// `account.db` of each.
+    pub const FAN_OUT_MAIL: IntentKind = IntentKind {
+        code: 0x0101,
+        name: "fan-out-mail",
+    };
+
     /// Every kind of production code.
-    pub const REGISTERED: &'static [IntentKind] = &[IntentKind::CREATE_ACCOUNT_STORE];
+    pub const REGISTERED: &'static [IntentKind] =
+        &[IntentKind::CREATE_ACCOUNT_STORE, IntentKind::FAN_OUT_MAIL];
 
     /// A test kind of `store`: notes fanned out from `global.db` to
     /// account databases and `queue.db`.

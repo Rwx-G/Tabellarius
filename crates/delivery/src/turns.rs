@@ -34,6 +34,17 @@ fn units_of(bytes: usize) -> Option<u32> {
     u32::try_from(bytes.div_ceil(UNIT_BYTES)).ok()
 }
 
+/// The memory a message of `size` bytes needs while it is read.
+fn needed_for(size: usize) -> usize {
+    size.saturating_add(mime_read_memory_max_bytes(size))
+}
+
+/// Whether a message of `size` bytes is one of the large ones, which have a
+/// share of their own.
+pub(crate) fn is_large(size: usize) -> bool {
+    needed_for(size) as u64 > DELIVERY_SMALL_NEED_MAX_BYTES
+}
+
 /// Memory counted for a message, given back when it is dropped.
 pub(crate) struct Memory(OwnedSemaphorePermit);
 
@@ -75,9 +86,8 @@ impl Turns {
     /// more memory than there is for the large ones waits for all of it.
     /// `None` never comes: nothing closes the semaphores.
     pub(crate) async fn next(&self, size: usize) -> Option<(Memory, Place)> {
-        let needed = size.saturating_add(mime_read_memory_max_bytes(size));
-        let units = units_of(needed);
-        let is_small = needed as u64 <= DELIVERY_SMALL_NEED_MAX_BYTES;
+        let units = units_of(needed_for(size));
+        let is_small = !is_large(size);
         let (share, most) = if is_small {
             (&self.small_memory, SMALL_UNITS)
         } else {
@@ -99,6 +109,10 @@ impl Turns {
         Some((Memory(memory), place))
     }
 
+    pub(crate) fn places_in_use(&self) -> usize {
+        DELIVERIES_READ_AT_ONCE - self.places.available_permits()
+    }
+
     pub(crate) fn memory_in_use(&self) -> u64 {
         let free = self.small_memory.available_permits() + self.large_memory.available_permits();
         ((SMALL_UNITS + LARGE_UNITS) as usize - free) as u64 * UNIT_BYTES as u64
@@ -107,21 +121,12 @@ impl Turns {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
     use tabellarius_types::limits::{DELIVERY_MEMORY_BYTES, MESSAGE_SIZE_MAX_DEFAULT_BYTES};
 
     use super::*;
-
-    /// What `future` gives without waiting.
-    fn at_once<T>(future: impl Future<Output = T>) -> Option<T> {
-        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(value) => Some(value),
-            Poll::Pending => None,
-        }
-    }
+    use crate::flows::tests::at_once;
 
     fn turn(turns: &Turns, size: usize) -> Option<(Memory, Place)> {
         at_once(turns.next(size)).flatten()
@@ -129,13 +134,9 @@ mod tests {
 
     /// The size of the largest small message.
     fn largest_small() -> usize {
-        let is_small = |size: &usize| {
-            let needed = size + mime_read_memory_max_bytes(*size);
-            needed as u64 <= DELIVERY_SMALL_NEED_MAX_BYTES
-        };
         (0..MESSAGE_SIZE_MAX_DEFAULT_BYTES)
             .rev()
-            .find(is_small)
+            .find(|size| !is_large(*size))
             .expect("an empty message is small")
     }
 

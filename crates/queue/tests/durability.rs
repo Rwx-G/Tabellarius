@@ -240,6 +240,8 @@ async fn accept_one(store: &Store, rng: &mut Rng) -> (InboundId, Vec<AccountId>)
             peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             hello: "mx.example.net".to_owned(),
             received_id: received_id(seed),
+            received: Vec::new(),
+            size: body(seed).len() as u64,
             sender: None,
             smtputf8: false,
             returned: None,

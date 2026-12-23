@@ -41,10 +41,11 @@ use tabellarius_admin::{
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, SetError, Setting, Settings, Value};
 use tabellarius_crypto::{CREDENTIAL_NAME, SigningKey, SigningKeyType};
-use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
+use tabellarius_delivery::{Delivery, FanOut, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_directory::{Directory, MtaStsMode};
 use tabellarius_queue::{
-    Envelope, InboundMessage, Outcome, Recipient as EnvelopeRecipient, Target as InboundTarget,
+    Envelope, InboundId, InboundMessage, Outcome, Recipient as EnvelopeRecipient,
+    Target as InboundTarget,
 };
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
@@ -1725,6 +1726,8 @@ async fn store_inbound_record(store: &Store, is_closed: bool) {
             peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             hello: "mx.example.net".to_owned(),
             received_id: "a2b3c4d5e6f7".to_owned(),
+            received: vec!["from mx.example.net".to_owned()],
+            size: 1_000,
             sender: Some("user03@example.net".to_owned()),
             smtputf8: false,
             returned: None,
@@ -1742,16 +1745,113 @@ async fn store_inbound_record(store: &Store, is_closed: bool) {
         accepted_at_unix_ms: at,
         body: || std::io::Cursor::new([b'x'; 1_000]),
     };
-    let (record, _) = tabellarius_queue::accept(store, system(), message, |_, batch| {
-        store.submit(DatabaseName::Queue, batch)
-    })
-    .await
-    .expect("accepted");
+    let flow_of = |record: InboundId| IntentId::new(record.to_string()).expect("an id");
+    let (record, _) =
+        tabellarius_queue::accept(store, system(), message, |record, batch| async move {
+            let flow = flow_of(record);
+            store.start_owned::<FanOut>(flow, &record, batch).await
+        })
+        .await
+        .expect("accepted");
     if is_closed {
         let outcomes = accounts.map(|account| (account, Outcome::Delivered));
         let closed = tabellarius_queue::set_outcomes(store, system(), at, record, outcomes).await;
         assert!(closed.expect("set"));
+        let flow = store.owned_flow::<FanOut>(&flow_of(record)).await;
+        let flow = flow.expect("read").expect("open");
+        store.complete_owned(&flow).await.expect("completed");
     }
+}
+
+/// Has an earlier run of the server leave the record of a message for two
+/// accounts, and returns these.
+fn leave_a_record(site: &Site) -> [AccountId; 2] {
+    let accounts =
+        [1, 2].map(|number| AccountId::from_allocated(NonZeroU64::new(number).expect("not zero")));
+    current_thread().block_on(async {
+        let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let store = Arc::new(store);
+        let mail_host = DomainName::parse("mail.example.com").expect("a name");
+        let server = HostSet::new(mail_host).expect("short enough");
+        let directory = Directory::load(server, Vec::new(), &store).await;
+        let directory = directory.expect("loaded");
+        let system = || Actor::new(Principal::System);
+        let domain = DomainName::parse("example.org").expect("a name");
+        directory
+            .create_domain(&store, system(), 0, domain.clone(), None)
+            .await
+            .expect("added");
+        for (local_part, account) in ["user01", "user02"].into_iter().zip(accounts) {
+            let address = Address::new(local_part, domain.clone()).expect("an address");
+            let created = directory.create_account(&store, system(), 0, address).await;
+            assert_eq!(created.expect("created").id, account);
+        }
+        directory.finish().await;
+        store_inbound_record(&store, false).await;
+        assert_eq!(copies(&store, accounts).await, [0, 0]);
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+    accounts
+}
+
+/// How many messages each of `accounts` has.
+async fn copies(store: &Store, accounts: [AccountId; 2]) -> Vec<i64> {
+    let mut copies = Vec::new();
+    for account in accounts {
+        let count: i64 = store
+            .read(DatabaseName::Account(account), |reader| {
+                reader.query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            })
+            .await
+            .expect("read");
+        copies.push(count);
+    }
+    copies
+}
+
+/// The start goes on with it.
+#[test]
+fn a_message_recorded_before_the_start_reaches_its_accounts() {
+    let site = Site::new();
+    let accounts = leave_a_record(&site);
+    let mut server = site.serve();
+    server.wait_ready();
+    server.wait_for_log("inbound record done");
+    server.stop();
+    current_thread().block_on(async {
+        let copy = copy_of(&site);
+        let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
+        assert_eq!(copies(&store, accounts).await, [1, 1]);
+        store.close().await.expect("closed");
+    });
+}
+
+#[test]
+fn a_record_without_its_body_has_an_alert_the_administrator_reads() {
+    let site = Site::new();
+    leave_a_record(&site);
+    let bodies = std::fs::read_dir(site.data().join("queue/blobs")).expect("listed");
+    let bodies: Vec<_> = bodies.map(|body| body.expect("an entry").path()).collect();
+    assert_eq!(bodies.len(), 1);
+    let record = bodies[0].file_name().expect("a name").to_str();
+    let record = record.expect("text").to_owned();
+    std::fs::remove_file(&bodies[0]).expect("removed");
+    let mut server = site.serve();
+    server.wait_ready();
+    let alerts = || site.administer(&["alerts", "list"]);
+    wait_until("the alert", || alerts().contains("its body is missing"));
+    let shown = alerts();
+    assert!(shown.contains(&record), "{shown}");
+    assert_no_personal_data(&shown);
+    let log = server.stop();
+    let line = log
+        .lines()
+        .find(|line| line.contains("inbound record left open"))
+        .expect("logged");
+    assert!(line.contains(&record), "{line}");
+    assert_no_personal_data(line);
 }
 
 /// The messages of each account of the startup gate but one, which has

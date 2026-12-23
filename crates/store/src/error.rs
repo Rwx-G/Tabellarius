@@ -1106,6 +1106,14 @@ pub enum StoreError {
         kind: IntentKind,
     },
 
+    /// [`Store::run_intent`](crate::Store::run_intent) named a kind whose
+    /// flows the crate that owns it runs ([`OwnedFlow`](crate::OwnedFlow)).
+    #[error("the flows of intent kind {kind} are run by their owner")]
+    IntentRunByItsOwner {
+        /// The kind.
+        kind: IntentKind,
+    },
+
     /// A replay was refused, nothing written: an open intent could still
     /// apply a follow-up in the target, whose applied record the replay
     /// would not restore, or the target is the home of open intents.
@@ -1189,7 +1197,8 @@ impl StoreError {
     }
 
     /// Whether a file could not grow because the disk, or the share of it
-    /// this user or the spool has, is full.
+    /// this user or the spool has, is full: a blob, a file of the spool or a
+    /// database.
     pub fn is_disk_full(&self) -> bool {
         let source = match self {
             StoreError::Io { source, .. }
@@ -1198,11 +1207,26 @@ impl StoreError {
                 ..
             } => source,
             StoreError::SpoolFull => return true,
+            StoreError::Vfs { source, .. } => return source.is_disk_full(),
             _ => return false,
         };
         matches!(
             source.kind(),
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        )
+    }
+
+    /// Whether a stored blob is not what was sealed, which no later try
+    /// changes. A key this server does not have, or a format it does not
+    /// know, is no damage: it may have them later.
+    pub fn is_blob_damaged(&self) -> bool {
+        matches!(
+            self,
+            StoreError::NotARegularFile { .. }
+                | StoreError::Blob {
+                    source: BlobError::Integrity(_),
+                    ..
+                }
         )
     }
 

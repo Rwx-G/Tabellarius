@@ -146,15 +146,16 @@ jobs:
   # The first run on a hosted runner (2026-12-22) took 25 minutes: 21 for
   # 1,000 kills and 2 for the 5 GB account, for which the runner's disk has
   # the room. 1,000 kills of account creations, of deliveries, of inbound
-  # messages and of the server while it receives mail came after it, for which
-  # 15, 15, 5 and 10 more are estimates from a development machine, to be
-  # measured on the runner. The timeout leaves the test its own wait of up to
-  # 90 minutes for that account, and a cold cache.
+  # messages, of their fan-out and of the server while it receives mail came
+  # after it, for which 15, 15, 5, 30 and 10 more are estimates from a
+  # development machine, to be measured on the runner: 100 minutes together.
+  # The timeout leaves the test its own wait of up to 90 minutes for that
+  # account, and a cold cache.
   forced-kills:
     name: Forced-kill loop and recovery time
     if: github.repository == 'Rwx-G/Tabellarius'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     permissions:
       contents: read
     steps:

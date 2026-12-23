@@ -117,6 +117,8 @@ fn envelope() -> Envelope {
         peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
         hello: "mx.example.net".to_owned(),
         received_id: "a2b3c4d5e6f7".to_owned(),
+        received: vec!["from mx.example.net".to_owned()],
+        size: 1,
         sender: Some("user03@example.net".to_owned()),
         smtputf8: false,
         returned: None,

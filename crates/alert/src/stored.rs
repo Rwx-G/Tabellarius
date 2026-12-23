@@ -109,6 +109,8 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
         AlertKind::IntentOpen => key.intent().is_some(),
         AlertKind::OpLogGrowth
         | AlertKind::IntentsOpen
+        | AlertKind::InboundRecords
+        | AlertKind::InboundRecordsUnread
         | AlertKind::DnsValidation
         | AlertKind::BlocklistCode
         | AlertKind::CertificateExpiry

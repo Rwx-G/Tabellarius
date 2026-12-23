@@ -12,7 +12,8 @@
 //! # The life of a record
 //!
 //! - It is open while an account waits for its [`Outcome`]. [`open_records`]
-//!   lists the open ones, [`record`] and [`read_body`] read one.
+//!   lists the open ones and [`count_open`] counts them. [`waiting`] gives the
+//!   targets of one that still wait, [`record`] and [`read_body`] read one.
 //! - An outcome is set once. The same one again changes nothing, so a flow
 //!   that a crash cut short is run again as a whole; another one is refused.
 //! - The commit of the last outcome closes the record, which loses its
@@ -62,8 +63,9 @@ mod sql;
 mod tests;
 
 pub use inbound::{
-    InboundMessage, InboundRecord, OpenRecord, QueueError, RecordState, RecordedTarget, accept,
-    delete_released_body, open_records, outcome_op, prune, read_body, record, set_outcomes,
+    InboundMessage, InboundRecord, OpenRecord, QueueError, RecordState, RecordedTarget, Waiting,
+    accept, count_open, delete_released_body, open_records, outcome_op, prune, read_body, record,
+    set_outcomes, waiting,
 };
 pub use message::{
     DropReason, Envelope, EnvelopeError, InboundId, InvalidMessage, Notify, OriginalRecipient,

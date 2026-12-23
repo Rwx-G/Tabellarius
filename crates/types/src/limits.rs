@@ -1046,6 +1046,10 @@ pub const INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES: usize = 500;
 /// The id the server gave an inbound message in its `Received` header.
 pub const INBOUND_RECEIVED_ID_MAX_BYTES: usize = 64;
 
+/// The lines of that header: more than the server writes, so that one more
+/// thing to say in it changes no limit.
+pub const INBOUND_RECEIVED_LINES_MAX: usize = 8;
+
 /// How many times the acceptance of an inbound message writes its body: the
 /// key one was sealed under may retire before it is stored. Each time needs
 /// a retirement to pass at that very moment, so a second one is rare already.
@@ -1435,6 +1439,103 @@ const _: () = assert!(
 /// one was sealed under may retire. Each needs a collection or a retirement
 /// to pass at that very moment, so a second time is rare already.
 pub const DELIVERY_BLOB_WRITES_MAX: usize = 3;
+
+/// The messages for several accounts whose body and record are written at
+/// once; the others wait, without a thread. A capacity chosen by story 2.12,
+/// not measured.
+pub const INBOUND_ACCEPTED_AT_ONCE: usize = 4;
+
+const _: () = assert!(
+    2 * (DELIVERIES_READ_AT_ONCE + INBOUND_ACCEPTED_AT_ONCE) <= STORE_BLOCKING_THREADS,
+    "the mail that comes in leaves too few threads to the commits and the readers"
+);
+
+/// The inbound records whose copies are made at once, one copy at a time for
+/// each: so many deliveries of the fan-out have or await a turn, however many
+/// records there are, and a delivery that comes after them is next. A capacity
+/// chosen by story 2.12, not measured.
+pub const FAN_OUTS_AT_ONCE: usize = 2;
+
+const _: () = assert!(
+    FAN_OUTS_AT_ONCE > 1,
+    "the records just accepted and those tried again need one each that prefers them"
+);
+
+/// The copies of inbound records made at once, those included that ran out of
+/// [`FAN_OUT_COPY_TIME_MAX`] and are not over: they keep their place until
+/// they end, and one place is left to direct mail. No two of them are for one
+/// account, nor read one body. So an account or a body that hangs takes one
+/// place, and three distinct ones at once stop the fan-out: that is a disk
+/// that does not answer. The records are then left open at each try, and have
+/// their alert after [`INBOUND_WAIT_ALERT`].
+pub const FAN_OUT_COPIES_HELD_MAX: usize = DELIVERIES_READ_AT_ONCE - 1;
+
+const _: () = assert!(
+    FAN_OUTS_AT_ONCE <= FAN_OUT_COPIES_HELD_MAX,
+    "the fan-outs wait for each other"
+);
+
+/// How many of [`FAN_OUT_COPIES_HELD_MAX`] may be of large messages: a place
+/// is left to those that come directly.
+pub const FAN_OUT_LARGE_COPIES_HELD_MAX: usize = DELIVERIES_LARGE_READ_AT_ONCE - 1;
+
+const _: () = assert!(
+    FAN_OUT_LARGE_COPIES_HELD_MAX > 0,
+    "no large message for several accounts is ever delivered"
+);
+
+/// How long the fan-out waits for the copy of one account, once it has its
+/// turn, before it goes on to the next one and comes back to this one later:
+/// far more than the largest message takes on a slow disk. A value chosen by
+/// story 2.12, not measured.
+pub const FAN_OUT_COPY_TIME_MAX: Duration = Duration::from_secs(60);
+
+/// How long an inbound record left open waits before it is tried again; each
+/// time after that it waits twice as long, up to [`FAN_OUT_RETRY_MAX`].
+pub const FAN_OUT_RETRY_FIRST: Duration = Duration::from_secs(10);
+
+/// The longest an inbound record waits between two tries, so also how late a
+/// copy may come once its account takes mail again.
+pub const FAN_OUT_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+
+const _: () = assert!(
+    FAN_OUT_RETRY_FIRST.as_secs() <= FAN_OUT_RETRY_MAX.as_secs()
+        && FAN_OUT_RETRY_MAX.as_secs() < INBOUND_WAIT_ALERT.as_secs(),
+    "an alert comes before a record was tried again"
+);
+
+/// The open inbound records whose tries are remembered, some hundred bytes
+/// each. The others are all tried every [`FAN_OUT_RETRY_MAX`], and their wait
+/// is measured by the wall clock alone.
+pub const FAN_OUTS_REMEMBERED_MAX: usize = 16 * 1024;
+
+/// The copies of one inbound record made before those of the next one: a
+/// message for the most accounts keeps one for two waiting that long, not
+/// until it is done. Their outcomes are one commit of `queue.db`.
+pub const FAN_OUT_COPIES_PER_TURN: usize = 16;
+
+/// The inbound records in memory that wait for their turn to be fanned out,
+/// some bytes each: so many that were just accepted, and so many others. Past
+/// it they are found again in `queue.db`, once these had their turn.
+pub const FAN_OUTS_QUEUED_MAX: usize = 1024;
+
+/// How long an inbound record may wait for its last account before an alert
+/// says so: long enough for the most accounts there can be on a busy server.
+/// A value chosen by story 2.12, not measured.
+pub const INBOUND_WAIT_ALERT: Duration = Duration::from_secs(15 * 60);
+
+/// How long the open inbound records may not be readable in `queue.db` before
+/// an alert says so.
+pub const INBOUND_UNREAD_ALERT: Duration = Duration::from_secs(60);
+
+/// The inbound records an alert names one by one; the others are counted in
+/// one more.
+pub const INBOUND_ALERTS_MAX: usize = 64;
+
+const _: () = assert!(
+    INBOUND_ALERTS_MAX + INTENT_SWEEP_FAILURES_REPORTED < ALERTS_OPEN_MAX,
+    "the flows left open leave no room for the other alerts"
+);
 
 /// One line of the memory budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

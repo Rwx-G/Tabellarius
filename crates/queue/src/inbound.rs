@@ -126,8 +126,10 @@ pub struct InboundMessage<S> {
 /// `commit` gets the id of the record and the batch that adds it, to which
 /// it may add ops of `queue.db` or an intent, and commits it: with
 /// [`Store::submit`] or [`Store::start_intent`]. What it returns comes back
-/// beside the id. When it succeeds and the record is not there, as when the
-/// intent existed already, that is [`QueueError::NotCommitted`].
+/// beside the id. When it succeeds and the record is known not to be there,
+/// as when the intent existed already, that is [`QueueError::NotCommitted`].
+/// When that cannot be known, `commit` is believed: one that may succeed
+/// without its batch says so by an error of its own.
 ///
 /// On an error the message must not be acknowledged, but its record may
 /// exist: `commit` may fail after it committed, or without knowing whether it
@@ -165,12 +167,14 @@ where
         targets,
     }));
     match commit(record, batch).await {
-        Ok(committed) => match is_open(store, record).await? {
-            Some(_) => Ok((record, committed)),
-            None => {
+        Ok(committed) => match is_open(store, record).await {
+            Ok(None) => {
                 release(store, record).await;
                 Err(QueueError::NotCommitted { record })
             }
+            // A commit that succeeded is not a failure because its record
+            // cannot be read now.
+            Ok(Some(_)) | Err(_) => Ok((record, committed)),
         },
         Err(error) => {
             // The deletion asks the rows again: `commit` may have failed
@@ -238,6 +242,8 @@ pub fn outcome_op(record: InboundId, account: AccountId, outcome: Outcome) -> Qu
 ///
 /// [`INBOUND_TARGETS_PER_COMMIT`] outcomes go in one commit, all or none of
 /// them. When there are more, an error leaves those of the commits before.
+/// Once all are set, a call that closed the record says so whatever cannot be
+/// read afterwards.
 pub async fn set_outcomes(
     store: &Store,
     actor: Actor,
@@ -246,17 +252,27 @@ pub async fn set_outcomes(
     outcomes: impl IntoIterator<Item = (AccountId, Outcome)>,
 ) -> Result<bool, QueueError> {
     let outcomes: Vec<_> = outcomes.into_iter().collect();
+    let mut closed = false;
     for part in outcomes.chunks(INBOUND_TARGETS_PER_COMMIT) {
         let mut batch = Batch::new(actor.clone(), Origin::Delivery, at_unix_ms);
         for &(account, outcome) in part {
             batch.push::<QueueFamily>(outcome_op(record, account, outcome));
         }
-        store.submit(QUEUE, batch).await?;
+        let committed = store.submit(QUEUE, batch).await?;
+        closed |= (0..part.len()).any(|index| {
+            matches!(
+                committed.op::<QueueFamily>(index),
+                Some(QueueOp::SetInboundOutcome(set)) if set.closed_record()
+            )
+        });
     }
-    let closed = match is_open(store, record).await? {
-        Some(is_open) => !is_open,
-        None => return Err(QueueError::NoSuchRecord { record }),
-    };
+    if !closed {
+        closed = match is_open(store, record).await {
+            Ok(Some(is_open)) => !is_open,
+            Ok(None) => return Err(QueueError::NoSuchRecord { record }),
+            Err(error) => return Err(error.into()),
+        };
+    }
     if closed {
         release(store, record).await;
     }
@@ -418,6 +434,76 @@ pub async fn record(store: &Store, record: InboundId) -> Result<Option<InboundRe
         accepted_at_unix_ms: rows.accepted_at_unix_ms,
         state,
         targets: targets.collect::<Result<_, QueueError>>()?,
+    }))
+}
+
+/// How many records wait for an outcome.
+pub async fn count_open(store: &Store) -> Result<u64, StoreError> {
+    let count: i64 = store
+        .read(QUEUE, |connection| {
+            connection
+                .prepare(sql::COUNT_OPEN)?
+                .query_row([], |row| row.get(0))
+        })
+        .await?;
+    Ok(count.cast_unsigned())
+}
+
+/// What an open record still waits for, a part at a time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// When the message was accepted, UTC Unix milliseconds.
+    pub accepted_at_unix_ms: i64,
+    /// What the peer said of it.
+    pub envelope: Envelope,
+    /// The targets without an outcome that come after the account asked for,
+    /// in the order of their accounts.
+    pub targets: Vec<Target>,
+}
+
+/// The first `limit` targets of `record` that wait for an outcome, or as many
+/// after the account `after`, with what a copy is made of. `None` when the
+/// record is closed, or was pruned since: nothing is left to do for it.
+pub async fn waiting(
+    store: &Store,
+    record: InboundId,
+    after: Option<AccountId>,
+    limit: usize,
+) -> Result<Option<Waiting>, QueueError> {
+    let id = record.to_string();
+    let after = after.map_or(0, stored);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let found = store
+        .read(QUEUE, move |connection| {
+            let open: Option<(i64, Vec<u8>)> = connection
+                .prepare(sql::OPEN_RECORD)?
+                .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .next()
+                .transpose()?;
+            let Some((accepted_at, envelope)) = open else {
+                return Ok(None);
+            };
+            let targets: Vec<(i64, Option<String>)> = connection
+                .prepare(sql::WAITING_TARGETS)?
+                .query_map((&id, after, limit), |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            Ok(Some((accepted_at, envelope, targets)))
+        })
+        .await?;
+    let Some((accepted_at_unix_ms, envelope, targets)) = found else {
+        return Ok(None);
+    };
+    let targets = targets.into_iter().map(|(account, tag)| {
+        Ok::<_, QueueError>(Target {
+            account: allocated(account)?,
+            tag,
+        })
+    });
+    Ok(Some(Waiting {
+        accepted_at_unix_ms,
+        envelope: Envelope::from_row(&envelope)
+            .map_err(|source| QueueError::Envelope { record, source })?,
+        targets: targets.collect::<Result<_, _>>()?,
     }))
 }
 

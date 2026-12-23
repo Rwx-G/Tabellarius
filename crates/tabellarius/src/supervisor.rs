@@ -28,7 +28,7 @@ use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
-use tabellarius_delivery::Delivery;
+use tabellarius_delivery::{Delivery, Reception};
 use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
@@ -210,6 +210,7 @@ struct Running {
     drain_deadline: Arc<OnceLock<Duration>>,
     settings: Arc<Settings>,
     directory: Arc<Directory>,
+    reception: Arc<Reception>,
     /// The admin socket and the network listeners.
     listeners: JoinSet<()>,
     background: JoinSet<()>,
@@ -431,12 +432,26 @@ impl Server {
         background.spawn(job("dns", stop.child_token(), async move {
             dns.watch().await;
         }));
+        let delivery = Arc::new(Delivery::new(Arc::clone(&self.clock)));
+        let reception = Arc::new(Reception::new(
+            Arc::clone(&self.clock),
+            delivery,
+            Arc::clone(&directory),
+        ));
+        let (fan_out, delivered_in) = (Arc::clone(&reception), Arc::clone(store));
+        let raised_to = Arc::clone(alerts);
+        background.spawn(job("fan-out", stop.child_token(), async move {
+            fan_out
+                .run(&delivered_in, &*raised_to, MAINTENANCE_INTERVAL)
+                .await;
+        }));
         background.spawn(job("acme", stop.child_token(), issuance.run()));
         Ok(Running {
             stop,
             drain_deadline,
             settings,
             directory,
+            reception,
             listeners: serving,
             background,
             refused_listeners,
@@ -481,6 +496,7 @@ impl Server {
                 running.stop.cancel();
                 while running.listeners.join_next().await.is_some() {}
                 while running.background.join_next().await.is_some() {}
+                running.reception.finish().await;
                 running.settings.finish().await;
                 running.directory.finish().await;
             }
