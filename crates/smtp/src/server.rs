@@ -30,7 +30,7 @@ pub struct Server {
     /// for [`Site::mail_host`].
     pub tls: Arc<ServerTls>,
     /// Who guesses recipients: one for the process.
-    pub guesses: Guesses,
+    pub guesses: Arc<Guesses>,
 }
 
 /// What a session asks of the server it runs in. It keeps no answer: a
@@ -100,9 +100,23 @@ pub fn postmaster_domain<'hosted>(
         .or(Some(first))
 }
 
-/// What happened in a session, to be counted. None says of whom.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Event {
+/// Declares [`Event`] with the list of its values, which cannot miss one.
+macro_rules! events {
+    ($($(#[$about:meta])* $event:ident,)*) => {
+        /// What happened in a session, to be counted. None says of whom.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Event {
+            $($(#[$about])* $event,)*
+        }
+
+        impl Event {
+            /// Every one of them.
+            pub const ALL: &[Self] = &[$(Self::$event,)*];
+        }
+    };
+}
+
+events! {
     /// A message was acknowledged.
     MessageStored,
     /// A message was refused for good.
@@ -159,7 +173,9 @@ pub enum Event {
 ///
 /// The session waits for the answer as long as it takes: the time limit is the
 /// implementation's. Whoever drops the session drops the future with it, and
-/// the message is then stored whole or not at all.
+/// the message is then stored whole or not at all. The session says nothing
+/// more of it: its line in the logs, and its [`Event`] if it was stored, are
+/// the implementation's then.
 pub trait Deliver: Send + Sync {
     /// Stores `message` for its account and says what became of it. The
     /// peer is told only then: [`Outcome::Stored`] means that the message is

@@ -9,6 +9,14 @@ host_name = "mail.example.com"
 # One table per address the server listens on. An IPv6 address takes IPv6
 # alone, so both families are listed.
 [[listeners]]
+protocol = "smtp"
+address = "0.0.0.0:25"
+
+[[listeners]]
+protocol = "smtp"
+address = "[::]:25"
+
+[[listeners]]
 protocol = "https"
 address = "0.0.0.0:443"
 

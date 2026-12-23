@@ -24,6 +24,8 @@ volumes:
   # The certificate of the directory of pebble and the certification
   # authority it comes from, made by the service `certificates`.
   certs: {}
+  # The log of the peer MTA, for the tests of the mail.
+  peer-log: {}
 
 services:
   # Authoritative server for the `test.` zones: `secure.test` is signed,
@@ -126,6 +128,10 @@ services:
   peer-mta:
     build: ./peer-mta
     hostname: peer
+    volumes:
+      # It relays mail by the MX records of `test.`.
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - peer-log:/var/log/peer
     networks:
       e2e:
         # The mail exchanger of the providers in the zones of the harness.
@@ -181,6 +187,34 @@ services:
     networks:
       e2e:
         ipv4_address: 10.253.53.80
+
+  # The tests that have the peer MTA relay mail to the server under test, at the
+  # address of the mail exchanger of `letters.test`, where the server gets a
+  # certificate too. They start the server as another user, so they run as
+  # root.
+  mail:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      target: mail
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["mail"]
+    user: "0"
+    environment:
+      TABELLARIUS_E2E_PEER: 10.253.53.125:25
+      TABELLARIUS_E2E_PEER_LOG: /var/log/peer/mail.log
+    volumes:
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - certs:/etc/ssl/certs:ro
+      - peer-log:/var/log/peer:ro
+    depends_on:
+      knot:
+        condition: service_healthy
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.81
 
   # A host whose first process is systemd, on which run.sh follows
   # docs/operations/interim-host.md.

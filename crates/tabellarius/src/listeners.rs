@@ -2,14 +2,15 @@
 //! says it is ready. A listener whose protocol this build does not serve is
 //! refused alone and in the log; one that cannot be opened stops the start.
 //!
-//! The web listeners, `https` and `http`, share their limits: the
-//! connections open at once, and those of one address or network. A
-//! connection past one of them is closed unanswered and counted, and each
-//! has a longest life.
+//! The web listeners, `https` and `http`, share their limits, and those of
+//! `smtp` have others: the connections open at once, and those of one address
+//! or network ([`Admission`]). A web connection past one of them is closed
+//! unanswered and counted, and each has a longest life. What becomes of a
+//! connection to `smtp` is in [`crate::inbound`].
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,6 +26,7 @@ use tabellarius_types::limits::{
     WEB_CONNECTIONS_PER_NETWORK_MAX, WEB_DRAIN_PATIENCE, WEB_HEADER_MAX_BYTES, WEB_HEADERS_MAX,
     WEB_IDLE_TIMEOUT, WEB_REQUEST_TIMEOUT,
 };
+use tabellarius_types::peer::{link, subscriber};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -33,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::bootstrap::Listener;
+use crate::inbound::Smtp;
 use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
 
@@ -53,38 +56,61 @@ const LIMITS: ConnectionLimits = ConnectionLimits {
     write_stall: WEB_IDLE_TIMEOUT,
 };
 
+const WEB_CAPS: Caps = Caps {
+    all: WEB_CONNECTIONS_MAX,
+    per_address: WEB_CONNECTIONS_PER_ADDRESS_MAX,
+    per_network: WEB_CONNECTIONS_PER_NETWORK_MAX,
+};
+
 /// A protocol a network listener of this build serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Protocol {
+    Web(Scheme),
+    /// The mail that comes from other servers.
+    Smtp,
+}
+
+/// A protocol of the web listeners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scheme {
     Https,
     Http,
 }
 
 impl Protocol {
     /// Every one of them.
-    const ALL: [Self; 2] = [Self::Https, Self::Http];
+    pub(crate) const ALL: [Self; 3] = [
+        Self::Web(Scheme::Https),
+        Self::Web(Scheme::Http),
+        Self::Smtp,
+    ];
 
     /// Its name in the bootstrap file and in the logs.
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
-            Self::Https => "https",
-            Self::Http => "http",
+            Self::Web(Scheme::Https) => "https",
+            Self::Web(Scheme::Http) => "http",
+            Self::Smtp => "smtp",
         }
     }
 
-    /// The port a certification authority verifies its challenge on
-    /// (RFC 8737, section 3, and RFC 8555, section 8.3).
-    const fn challenge_port(self) -> u16 {
+    /// The port whoever has to reach it from outside connects to, and what
+    /// is lost when it is not reached there: a certification authority
+    /// verifies its challenge on this port alone (RFC 8737, section 3, and
+    /// RFC 8555, section 8.3), and mail comes to port 25 alone.
+    pub(crate) const fn public_port(self) -> (u16, &'static str) {
+        const CHALLENGE: &str = "a certification authority verifies the names of the server";
         match self {
-            Self::Https => 443,
-            Self::Http => 80,
+            Self::Web(Scheme::Https) => (443, CHALLENGE),
+            Self::Web(Scheme::Http) => (80, CHALLENGE),
+            Self::Smtp => (25, "the other mail servers bring their mail"),
         }
     }
 
-    /// Whether a certification authority can reach a listener on `address`
-    /// without something that forwards to it.
-    fn is_verified_on(self, address: &SocketAddr) -> bool {
-        address.port() == self.challenge_port() && !address.ip().to_canonical().is_loopback()
+    /// Whether a listener on `address` is reached from outside without
+    /// something that forwards to it.
+    fn is_reached_on(self, address: &SocketAddr) -> bool {
+        address.port() == self.public_port().0 && !address.ip().to_canonical().is_loopback()
     }
 }
 
@@ -138,12 +164,12 @@ impl Listeners {
             let listener = listen(*address).map_err(|error| {
                 format!("cannot open the listener {protocol} on {address}: {error}")
             })?;
-            if !served.is_verified_on(address) {
+            if !served.is_reached_on(address) {
+                let (port, what) = served.public_port();
                 tracing::warn!(
                     %protocol,
                     %address,
-                    "a certification authority verifies the names of the server on port {} of its public addresses: this listener answers it only behind a forward from there",
-                    served.challenge_port()
+                    "{what} on port {port} of its public addresses: this listener is reached only behind a forward from there"
                 );
             }
             opened.open.push((served, listener));
@@ -156,13 +182,95 @@ impl Listeners {
         self.open.iter().any(|(served, _)| *served == protocol)
     }
 
-    /// Serves each of them with `web`, in a task of `tasks`, until `stop`.
-    pub(crate) fn start(self, web: Web, tasks: &mut JoinSet<()>, stop: &CancellationToken) {
-        let web = Arc::new(web);
+    /// Serves each of them, in a task of `tasks`, until `stop`.
+    pub(crate) fn start(
+        self,
+        web: Web,
+        smtp: Smtp,
+        tasks: &mut JoinSet<()>,
+        stop: &CancellationToken,
+    ) {
+        let (web, smtp) = (Arc::new(web), Arc::new(smtp));
         for (protocol, listener) in self.open {
-            tasks.spawn(Arc::clone(&web).run(protocol, listener, stop.child_token()));
+            let stop = stop.child_token();
+            match protocol {
+                Protocol::Web(scheme) => {
+                    tasks.spawn(Arc::clone(&web).run(scheme, listener, stop));
+                }
+                Protocol::Smtp => {
+                    tasks.spawn(Arc::clone(&smtp).run(listener, stop));
+                }
+            }
         }
     }
+}
+
+/// Hands each connection of `listener` to `admit`, which may serve it in a
+/// task of the set, until `stop`. The listener is closed by then; the tasks
+/// are given back.
+pub(crate) async fn accept(
+    protocol: Protocol,
+    listener: TcpListener,
+    stop: &CancellationToken,
+    mut admit: impl FnMut(TcpStream, SocketAddr, &mut JoinSet<()>),
+) -> JoinSet<()> {
+    let mut connections = JoinSet::new();
+    let mut refused = false;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            // The panic hook counted and logged one that panicked.
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    if std::mem::take(&mut refused) {
+                        tracing::info!(protocol = protocol.name(), "the listener accepts again");
+                    }
+                    admit(stream, peer, &mut connections);
+                }
+                // The peer left before its connection was accepted.
+                Err(error) if is_of_the_peer(&error) => {}
+                Err(error) => {
+                    if !std::mem::replace(&mut refused, true) {
+                        tracing::error!(protocol = protocol.name(), %error, "the listener cannot accept");
+                    }
+                    tokio::select! {
+                        () = stop.cancelled() => break,
+                        () = sleep(ACCEPT_RETRY) => {}
+                    }
+                }
+            },
+        }
+    }
+    connections
+}
+
+/// Gives `connections` as long as `patience` to end, then cuts those left.
+pub(crate) async fn end_within(connections: &mut JoinSet<()>, patience: Duration) {
+    let ended = timeout(patience, async {
+        while connections.join_next().await.is_some() {}
+    });
+    if ended.await.is_err() {
+        connections.shutdown().await;
+    }
+}
+
+/// The span of a new connection of `peer`. It is at the level of an error, so
+/// every line of the connection carries it whatever the configured level.
+pub(crate) fn connection_span(
+    pseudonyms: &Pseudonyms,
+    protocol: Protocol,
+    peer: SocketAddr,
+) -> tracing::Span {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let conn_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let peer = pseudonyms.of(Kind::Peer, &peer.ip().to_canonical().to_string());
+    tracing::error_span!(
+        "connection",
+        conn_id,
+        protocol = protocol.name(),
+        %peer
+    )
 }
 
 /// What serving the web listeners needs.
@@ -181,81 +289,39 @@ impl Web {
     /// Serves the connections of `listener` until `stop`, then gives those
     /// left [`WEB_DRAIN_PATIENCE`] to end: a peer that sends its request
     /// slowly does not hold the drain.
-    async fn run(
-        self: Arc<Self>,
-        protocol: Protocol,
-        listener: TcpListener,
-        stop: CancellationToken,
-    ) {
-        let mut connections = JoinSet::new();
-        let mut refused = false;
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => break,
-                // The panic hook counted and logged one that panicked.
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, peer)) => {
-                        if std::mem::take(&mut refused) {
-                            tracing::info!(protocol = protocol.name(), "the listener accepts again");
-                        }
-                        self.admit(protocol, stream, peer, &mut connections, &stop);
-                    }
-                    // The peer left before its connection was accepted.
-                    Err(error) if is_of_the_peer(&error) => {}
-                    Err(error) => {
-                        if !std::mem::replace(&mut refused, true) {
-                            tracing::error!(protocol = protocol.name(), %error, "the listener cannot accept");
-                        }
-                        tokio::select! {
-                            () = stop.cancelled() => break,
-                            () = sleep(ACCEPT_RETRY) => {}
-                        }
-                    }
-                },
-            }
-        }
-        drop(listener);
-        let ended = timeout(WEB_DRAIN_PATIENCE, async {
-            while connections.join_next().await.is_some() {}
-        });
-        if ended.await.is_err() {
-            connections.shutdown().await;
-        }
+    async fn run(self: Arc<Self>, scheme: Scheme, listener: TcpListener, stop: CancellationToken) {
+        let mut connections = accept(
+            Protocol::Web(scheme),
+            listener,
+            &stop,
+            |stream, peer, connections| {
+                self.admit(scheme, stream, peer, connections, &stop);
+            },
+        )
+        .await;
+        end_within(&mut connections, WEB_DRAIN_PATIENCE).await;
     }
 
     /// Starts serving `stream`, whose peer is at `peer`, unless too many
     /// connections are open.
     fn admit(
         self: &Arc<Self>,
-        protocol: Protocol,
+        scheme: Scheme,
         stream: TcpStream,
         peer: SocketAddr,
         connections: &mut JoinSet<()>,
         stop: &CancellationToken,
     ) {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let Some(admitted) = self.admission.admit(peer.ip()) else {
             self.metrics.refused_web_connections.inc();
             return;
         };
-        let conn_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let peer = self
-            .pseudonyms
-            .of(Kind::Peer, &peer.ip().to_canonical().to_string());
-        // At the level of an error, so every line of the connection carries
-        // it whatever the configured level.
-        let span = tracing::error_span!(
-            "connection",
-            conn_id,
-            protocol = protocol.name(),
-            %peer
-        );
+        let span = connection_span(&self.pseudonyms, Protocol::Web(scheme), peer);
         let web = Arc::clone(self);
         let goodbye = stop.child_token();
         connections.spawn(
             async move {
-                let served = web.serve(protocol, stream, goodbye.clone());
+                let served = web.serve(scheme, stream, goodbye.clone());
                 for_a_life(served, goodbye).await;
                 drop(admitted);
             }
@@ -263,11 +329,11 @@ impl Web {
         );
     }
 
-    async fn serve(&self, protocol: Protocol, stream: TcpStream, goodbye: CancellationToken) {
+    async fn serve(&self, scheme: Scheme, stream: TcpStream, goodbye: CancellationToken) {
         tracing::debug!("connection accepted");
-        match protocol {
-            Protocol::Http => converse(stream, self.plain.clone(), goodbye).await,
-            Protocol::Https => {
+        match scheme {
+            Scheme::Http => converse(stream, self.plain.clone(), goodbye).await,
+            Scheme::Https => {
                 let accepted = tokio::select! {
                     () = goodbye.cancelled() => return,
                     accepted = self.tls.accept(stream, Serves::Https) => accepted,
@@ -343,26 +409,51 @@ fn is_of_the_peer(error: &io::Error) -> bool {
     Errno::from_io_error(error).is_some_and(|error| ERRORS_OF_THE_PEER.contains(&error))
 }
 
+/// How many connections may be open at once.
+#[derive(Clone, Copy)]
+pub(crate) struct Caps {
+    pub(crate) all: usize,
+    /// From one address, as [`link`] counts them.
+    pub(crate) per_address: usize,
+    /// From one network, as [`subscriber`] counts them.
+    pub(crate) per_network: usize,
+}
+
 /// The connections open, by address: one place for each, given back when its
 /// [`Admitted`] is dropped.
-#[derive(Clone, Default)]
-pub(crate) struct Admission(Arc<Mutex<HashMap<IpAddr, usize>>>);
+#[derive(Clone)]
+pub(crate) struct Admission {
+    caps: Caps,
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
 
 impl Admission {
+    pub(crate) fn new(caps: Caps) -> Self {
+        Self {
+            caps,
+            open: Arc::default(),
+        }
+    }
+
+    /// That of the web listeners.
+    pub(crate) fn of_the_web() -> Self {
+        Self::new(WEB_CAPS)
+    }
+
     /// A place for a connection from `peer`, if there is one.
-    fn admit(&self, peer: IpAddr) -> Option<Admitted> {
-        let origin = origin(peer);
-        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn admit(&self, peer: IpAddr) -> Option<Admitted> {
+        let origin = link(peer);
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let here = open.get(&origin).copied().unwrap_or_default();
-        let network = network(origin, SUBSCRIBER_PREFIX);
+        let network = subscriber(origin);
         let nearby = open
             .iter()
-            .filter(|(other, _)| self::network(**other, SUBSCRIBER_PREFIX) == network)
+            .filter(|(other, _)| subscriber(**other) == network)
             .map(|(_, connections)| connections)
             .sum::<usize>();
-        if here >= WEB_CONNECTIONS_PER_ADDRESS_MAX
-            || nearby >= WEB_CONNECTIONS_PER_NETWORK_MAX
-            || open.values().sum::<usize>() >= WEB_CONNECTIONS_MAX
+        if here >= self.caps.per_address
+            || nearby >= self.caps.per_network
+            || open.values().sum::<usize>() >= self.caps.all
         {
             return None;
         }
@@ -375,7 +466,7 @@ impl Admission {
 }
 
 /// The place of one connection.
-struct Admitted {
+pub(crate) struct Admitted {
     admission: Admission,
     origin: IpAddr,
 }
@@ -384,7 +475,7 @@ impl Drop for Admitted {
     fn drop(&mut self) {
         let mut open = self
             .admission
-            .0
+            .open
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(here) = open.get_mut(&self.origin) {
@@ -393,28 +484,6 @@ impl Drop for Admitted {
                 open.remove(&self.origin);
             }
         }
-    }
-}
-
-/// The bits of an IPv6 address that are the least a subscriber gets.
-const LINK_PREFIX: u32 = 64;
-/// Those of the most a subscriber usually gets (RFC 6177).
-const SUBSCRIBER_PREFIX: u32 = 48;
-
-/// What counts as one address: an IPv4 address, or an IPv6 network of
-/// [`LINK_PREFIX`].
-fn origin(peer: IpAddr) -> IpAddr {
-    network(peer.to_canonical(), LINK_PREFIX)
-}
-
-/// The network of `prefix` bits `address` is in, when it is of IPv6; an
-/// IPv4 address is one of its own.
-fn network(address: IpAddr, prefix: u32) -> IpAddr {
-    match address {
-        IpAddr::V4(address) => IpAddr::V4(address),
-        IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(
-            address.to_bits() & (u128::MAX << (u128::BITS - prefix)),
-        )),
     }
 }
 
@@ -452,13 +521,13 @@ mod tests {
             )),
             metrics: Arc::clone(&metrics),
             pseudonyms: Arc::new(Pseudonyms::new(clock)),
-            admission: Admission::default(),
+            admission: Admission::of_the_web(),
         };
         let admission = web.admission.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
         let at = listener.local_addr().expect("an address");
         let stop = CancellationToken::new();
-        let serving = tokio::spawn(Arc::new(web).run(Protocol::Https, listener, stop.clone()));
+        let serving = tokio::spawn(Arc::new(web).run(Scheme::Https, listener, stop.clone()));
         let counted = || {
             (
                 metrics.failed_tls_handshakes.get(),
@@ -485,7 +554,7 @@ mod tests {
 
     #[test]
     fn one_address_has_its_share_of_the_connections_and_gives_it_back() {
-        let admission = Admission::default();
+        let admission = Admission::of_the_web();
         for (one, same, other) in [
             ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"),
             ("2001:db8::1", "2001:db8::ffff:0:0:1", "2001:db8:0:1::1"),
@@ -499,12 +568,12 @@ mod tests {
             open.pop();
             assert!(admission.admit(address(same)).is_some(), "{same}");
         }
-        assert!(admission.0.lock().expect("unpoisoned").is_empty());
+        assert!(admission.open.lock().expect("unpoisoned").is_empty());
     }
 
     #[test]
     fn the_networks_of_one_subscriber_share_a_limit() {
-        let admission = Admission::default();
+        let admission = Admission::of_the_web();
         let peer = |link: usize| address(&format!("2001:db8:1:{link:x}::1"));
         let mut open: Vec<_> = (0..WEB_CONNECTIONS_PER_NETWORK_MAX)
             .map(|link| admission.admit(peer(link)).expect("a place"))
@@ -555,18 +624,20 @@ mod tests {
     }
 
     #[test]
-    fn a_challenge_is_verified_on_its_port_of_a_public_address() {
-        for (protocol, at, is_verified) in [
-            (Protocol::Https, "0.0.0.0:443", true),
-            (Protocol::Https, "[::]:443", true),
-            (Protocol::Http, "192.0.2.1:80", true),
-            (Protocol::Https, "0.0.0.0:80", false),
-            (Protocol::Http, "0.0.0.0:8080", false),
-            (Protocol::Https, "127.0.0.1:443", false),
-            (Protocol::Http, "[::1]:80", false),
+    fn a_listener_is_reached_on_its_port_of_a_public_address() {
+        for (protocol, at, is_reached) in [
+            (Protocol::Web(Scheme::Https), "0.0.0.0:443", true),
+            (Protocol::Web(Scheme::Https), "[::]:443", true),
+            (Protocol::Web(Scheme::Http), "192.0.2.1:80", true),
+            (Protocol::Web(Scheme::Https), "0.0.0.0:80", false),
+            (Protocol::Web(Scheme::Http), "0.0.0.0:8080", false),
+            (Protocol::Web(Scheme::Https), "127.0.0.1:443", false),
+            (Protocol::Web(Scheme::Http), "[::1]:80", false),
+            (Protocol::Smtp, "[::]:25", true),
+            (Protocol::Smtp, "0.0.0.0:2525", false),
         ] {
             let at: SocketAddr = at.parse().expect("an address");
-            assert_eq!(protocol.is_verified_on(&at), is_verified, "{at}");
+            assert_eq!(protocol.is_reached_on(&at), is_reached, "{at}");
         }
     }
 
@@ -601,7 +672,7 @@ mod tests {
 
     #[test]
     fn the_connections_of_all_addresses_have_a_limit() {
-        let admission = Admission::default();
+        let admission = Admission::of_the_web();
         let peer = |index: usize| {
             let index = u32::try_from(index).expect("small");
             IpAddr::from((u32::from_be_bytes([192, 0, 2, 0]) + index).to_be_bytes())

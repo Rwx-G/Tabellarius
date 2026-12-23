@@ -43,6 +43,7 @@
 #![forbid(unsafe_code)]
 
 mod common;
+mod lazyfs;
 #[allow(
     dead_code,
     reason = "this binary writes through the owners' ops and uses only part of their helpers"
@@ -53,7 +54,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU64;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -74,6 +74,7 @@ use tabellarius_types::{Clock, SystemClock};
 use tabellarius_vfs::faults::tear_write;
 use tabellarius_vfs::{FileRole, VfsError};
 
+use lazyfs::{DEFAULT_POWER_CUTS, LazyFs, POWER_CUTS};
 use owners::delta::{self, Delta};
 use owners::epsilon::{self, Epsilon};
 use owners::eta::{AddRow, Eta, EtaOp, MESSAGES, QUEUE_ENTRIES, RemoveRow, RowId};
@@ -98,18 +99,12 @@ const CHILD_TEAR: &str = "TABELLARIUS_DURABILITY_TEAR";
 /// The number of forced kills.
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
-/// The number of power cuts.
-const POWER_CUTS: &str = "TABELLARIUS_POWER_CUTS";
-const DEFAULT_POWER_CUTS: u64 = 5;
 /// The blob bytes of the account whose recovery is timed; the nightly job
 /// sets 5 GB (NFR-11).
 const RECOVERY_BYTES: &str = "TABELLARIUS_RECOVERY_BYTES";
 const DEFAULT_RECOVERY_BYTES: u64 = 32 * 1024 * 1024;
 /// The seed of a run, printed so a failure can be replayed.
 const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
-/// The LazyFS binary of the power cuts.
-const LAZYFS: &str = "TABELLARIUS_LAZYFS";
-const DEFAULT_LAZYFS: &str = "/usr/local/bin/lazyfs";
 /// A size-capped file system for the nearly full runs; `scripts/check.sh`
 /// mounts one.
 const SMALL_FS: &str = "TABELLARIUS_SMALL_FS";
@@ -194,8 +189,6 @@ const NEAR_FULL_EVERY: u64 = 4;
 /// growth would otherwise leave no room to fail in.
 const NEAR_FULL_RESET_BYTES: u64 = 16 * 1024 * 1024;
 const FILL_BLOCK: usize = 1024 * 1024;
-/// `O_NONBLOCK` on Linux.
-const O_NONBLOCK: i32 = 0o4000;
 
 /// A splitmix64 generator: the test needs reproducible draws, not
 /// cryptographic ones.
@@ -1905,161 +1898,17 @@ fn the_recovery_time_of_a_large_account_is_reported() {
     assert!(checked.acknowledged > 0);
 }
 
-/// A running LazyFS mount (spike S1's harness): `mount` is the FUSE view
-/// the store uses over a backing directory, the faults fifo takes the
-/// power cut.
-struct LazyFs {
-    process: Child,
-    mount: PathBuf,
-    faults: PathBuf,
-    /// The lines LazyFS writes to its completion fifo, held open for
-    /// reading for the mount's whole life: LazyFS drops a completion it
-    /// writes while no reader is open, and a waiter would hang.
-    done: Receiver<String>,
-}
-
-impl LazyFs {
-    fn start(binary: &Path, root: &Path, mount: &Path, scratch: &Path) -> Self {
-        for directory in [root, mount, scratch] {
-            fs::create_dir_all(directory).expect("LazyFS directory");
-        }
-        let faults = scratch.join("faults.fifo");
-        let done_fifo = scratch.join("done.fifo");
-        let config = scratch.join("lazyfs.toml");
-        fs::write(
-            &config,
-            format!(
-                "[faults]\nfifo_path=\"{}\"\nfifo_path_completed=\"{}\"\n\n[cache]\n\
-                 apply_eviction=false\n\n[cache.simple]\ncustom_size=\"2gb\"\n\
-                 blocks_per_page=1\n\n[filesystem]\nlog_all_operations=false\nlogfile=\"\"\n",
-                faults.display(),
-                done_fifo.display()
-            ),
-        )
-        .expect("LazyFS configuration");
-        let mut process = Command::new(binary)
-            .arg(mount)
-            .arg("--config-path")
-            .arg(&config)
-            .args(["-o", "allow_other", "-o", "modules=subdir", "-o"])
-            .arg(format!("subdir={}", root.display()))
-            .arg("-f")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|error| panic!("LazyFS at {} starts: {error}", binary.display()));
-        let started = monotonic();
-        loop {
-            let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-            if mounts.contains(&format!(" {} fuse", mount.display())) && done_fifo.exists() {
-                break;
-            }
-            if monotonic() - started > Duration::from_secs(30) {
-                let _ = process.kill();
-                let _ = process.wait();
-                panic!("LazyFS did not mount within 30 s");
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        // Read and write: opening a fifo that way never blocks on Linux.
-        let reader = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&done_fifo)
-            .expect("completion fifo");
-        let (sender, done) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(reader).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            process,
-            mount: mount.to_path_buf(),
-            faults,
-            done,
-        }
-    }
-
-    /// Drops every write LazyFS holds that was not fsynced: the power cut.
-    fn cut_power(&mut self) {
-        if let Some(status) = self.process.try_wait().expect("LazyFS status") {
-            panic!("LazyFS exited: {status}");
-        }
-        while self.done.try_recv().is_ok() {}
-        // Non-blocking: with LazyFS gone the open fails instead of waiting
-        // for a reader forever.
-        OpenOptions::new()
-            .write(true)
-            .custom_flags(O_NONBLOCK)
-            .open(&self.faults)
-            .and_then(|mut fifo| fifo.write_all(b"lazyfs::clear-cache\n"))
-            .expect("power cut requested");
-        let reply = self
-            .done
-            .recv_timeout(Duration::from_secs(300))
-            .expect("LazyFS completes the power cut");
-        assert_eq!(reply.trim(), "finished::clear-cache", "LazyFS reply");
-    }
-}
-
-impl Drop for LazyFs {
-    fn drop(&mut self) {
-        let _ = Command::new("fusermount3")
-            .args(["-u", "-z"])
-            .arg(&self.mount)
-            .status();
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
-
 #[test]
 #[ignore = "the release-tier power-loss test: sh scripts/check.sh powerloss"]
 fn power_cuts_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
     let runs = count(POWER_CUTS, DEFAULT_POWER_CUTS);
     let seed = seed();
     println!("power cuts: {runs} runs, seed {seed} (replay with {SEED}={seed})");
-    let binary =
-        std::env::var_os(LAZYFS).map_or_else(|| PathBuf::from(DEFAULT_LAZYFS), PathBuf::from);
-    assert!(
-        binary.is_file(),
-        "LazyFS is not at {}: sh scripts/check.sh powerloss runs this test",
-        binary.display()
-    );
     let fixture = common::Fixture::new("power-cuts");
     let credentials = fixture.credentials(&[1]);
-    let mut lazy = LazyFs::start(
-        &binary,
-        &fixture.root().join("lazy-root"),
-        &fixture.root().join("lazy"),
-        &fixture.root().join("lazy-control"),
-    );
+    let mut lazy = LazyFs::start(fixture.root(), None);
 
-    // The harness control: a cut drops the data that was not synced and
-    // keeps what was, or the runs below could not see a loss. LazyFS drops
-    // file contents only: a name created or renamed reaches the backing
-    // directory at once, so an unsynced file survives the cut, empty.
-    let synced = lazy.mount.join("control-synced");
-    let unsynced = lazy.mount.join("control-unsynced");
-    let mut file = File::create(&synced).expect("control file");
-    file.write_all(b"synced").expect("written");
-    file.sync_all().expect("synced");
-    file.write_all(b" and never synced").expect("written");
-    drop(file);
-    fs::write(&unsynced, b"never synced").expect("written");
-    lazy.cut_power();
-    assert_eq!(fs::read(&synced).expect("synced control"), b"synced");
-    assert!(
-        fs::read(&unsynced).map_or(true, |bytes| bytes.is_empty()),
-        "LazyFS kept data that was never synced"
-    );
-    for control in [synced, unsynced] {
-        fs::remove_file(control).expect("control file removed");
-    }
+    lazy.assert_that_cuts_lose_what_was_not_synced();
 
     let mut subject = Subject::create(
         &fixture,

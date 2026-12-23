@@ -8,6 +8,7 @@
 ; `mx` and `bare` are names of the server under test that gets certificates
 ; from `pebble` or `brief`, and `club` a Hosted domain of it; `bare` has no `content`
 ; below it. `late` is another Hosted domain of it, on two nameservers.
+; `letters` is the Hosted domain whose mail the peer MTA relays to `post`.
 $ORIGIN test.
 $TTL 300
 @         SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
@@ -39,6 +40,8 @@ bare      A    10.253.53.80
 mta-sts.club    A     10.253.53.80
 autoconfig.club CNAME mx
 imap.club       A     10.253.53.80
+letters   MX   10 post
+post      A    10.253.53.81
 late      NS   ns1.late
 late      NS   ns2.late
 ns1.late  A    10.253.53.53

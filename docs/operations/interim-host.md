@@ -11,7 +11,8 @@ The end-to-end harness runs every command block below, as it stands and in this 
 - A Linux x86_64 host with **systemd 251 or later** and glibc 2.36 or later, such as Debian 12, Debian 13 or Ubuntu 24.04. The unit names its credential without a path, which older versions of systemd do not look for. Ubuntu 22.04 is too old.
 - An `/etc/machine-id` that is final, and `/var/lib` on a disk: see [step 4](#4-create-the-master-key).
 - A public address, IPv4 at least, with outgoing port 25 open and the reverse DNS set to the mail host. Many hosting providers block that port until they are asked.
-- Ports 80 and 443 reachable from outside, for the certificates.
+- Reachable from outside: **Port 25**, where the other mail servers bring the mail, and for the certificates **Port 443** and **Port 80**.
+- Room on the disk of `/var/lib/tabellarius` for the mail to keep, and up to 4 GiB beside it: the messages being received wait there, in the directory `spool`, until each is stored or refused. When that share or the disk is full, the server answers with a temporary error and the senders come back later.
 - A time service that keeps the clock, such as `systemd-timesyncd` or `chrony`.
 - For a host with a TPM2, the libraries by which systemd reaches it. Debian and Ubuntu do not install them with systemd: they are the packages whose names start with `libtss2-esys`, `libtss2-mu`, `libtss2-rc` and `libtss2-tcti-device`.
 - A name for the mail host, with an `A` record, and an `AAAA` record when the host has a public IPv6 address.
@@ -57,7 +58,7 @@ This creates the user `tabellarius` and its data directory, `/var/lib/tabellariu
 install -D -m 644 tabellarius.toml /etc/tabellarius/tabellarius.toml
 ```
 
-Then edit it: `host_name` is the name of the mail host. Leave `data_directory` as it is, since the unit lets the service write there alone. Remove the listeners of a family the host does not have, and add none for mail yet: this version serves no mail protocol, and refuses such a listener alone.
+Then edit it: `host_name` is the name of the mail host. Leave `data_directory` as it is, since the unit lets the service write there alone. Remove the listeners of a family the host does not have. The `smtp` listeners take the mail of the Hosted domains; nobody can read or send mail through this version yet. They offer `STARTTLS` once the mail host has a certificate, which the server asks for when its setting `acme.contact` has an address. Until then, and from a server that does not use it, mail comes in plaintext: its `Received` header says `ESMTPS` when it was encrypted.
 
 ## 4. Create the Master key
 
@@ -93,7 +94,7 @@ tabellarius preflight
 
 Each line says `pass`, `warning`, `fail` or `not run`, with the cause, and what to do. The command changes nothing, and can be run again at any time, also while the server runs. When it is not satisfied, it ends with a status other than 0: follow what stands beside `fix`, and run it again.
 
-It looks at what the host needs to **send** mail: outgoing port 25, the reverse DNS of its addresses, its clock, DNSSEC validation, and the blocklists you name. It does not see the host from outside: whether ports 80 and 443 are reached, or whether the `A` and `AAAA` records of the mail host are complete, is yours to check.
+It looks at what the host needs to **send** mail: outgoing port 25, the reverse DNS of its addresses, its clock, DNSSEC validation, and the blocklists you name. It does not see the host from outside: whether its ports are reached, or whether the `A` and `AAAA` records of the mail host are complete, is yours to check.
 
 - **Behind address translation**, the host does not see its public address: name it, once per address, with `--address 192.0.2.25`. A public address that the host does see is checked as well.
 - **Blocklists** are asked only when they are named, with `--blocklist bl.example.org`, once per list. Name those whose terms cover this use. A list that documents several codes needs every one of them, as in `--blocklist bl.example.org=127.0.0.2,127.0.0.3`: with a code missing it is reported as unavailable. So are most lists when the questions come through a public resolver, which they refuse, and a list about the addresses of a family it does not hold.
@@ -124,6 +125,16 @@ systemctl show --property NRestarts tabellarius.service
 ```
 
 The journal says why it ends.
+
+### Mail that comes through another server
+
+When a server you run passes on the mail of a domain, as the old one does while a domain moves, the address that connects is that of the relay. Name it, and it may say who brought it each message:
+
+- `tabellarius admin config set smtp.inbound.trusted_relays "192.0.2.10, 2001:db8::10"` replaces the whole list. It takes single addresses, no names or networks. An empty text empties it.
+- The relay has to say it. Postfix does with `smtp_send_xforward_command = yes`.
+- Name only a server you run: what it says of its clients is believed.
+
+The list is read when a connection opens. A relay you take off it keeps its right until its session ends, and one that goes on bringing messages can put that off without limit. To end it at once, restart the service, if it runs: `systemctl try-restart tabellarius.service`.
 
 ## Replace the binary
 

@@ -1787,6 +1787,7 @@ dependencies = [
  "tabellarius-dnscheck",
  "tabellarius-http",
  "tabellarius-queue",
+ "tabellarius-smtp",
  "tabellarius-store",
  "tabellarius-tls",
  "tabellarius-types",

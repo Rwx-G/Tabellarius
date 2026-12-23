@@ -17,7 +17,7 @@ Tabellarius receives, filters, stores, serves and sends mail, with calendars, co
 
 It is built for control. One person can run their own mail properly on a small VPS, with spam filtering that learns from every correction, a clear answer when an automated email never arrives, and a phone that just connects. A small company can make it its main mail server. Every feature is in this repository under Apache-2.0, with no paid edition, no license key and no contributor agreement.
 
-**Status:** early development. The first of 18 epics is built: the encrypted, crash-safe storage foundation every later feature writes through, and six spikes whose verdicts settled the storage engine, page encryption, TLS, the memory budget, IMAP flag semantics and mail authentication. The second has started: `tabellarius serve` runs that store as one supervised process with a local administration socket. No mail protocol is served yet, so nothing is installable. The first milestone is concrete: the author's Modoboa server is shut down and all of the author's mail runs on Tabellarius.
+**Status:** early development. The first of 18 epics is built: the encrypted, crash-safe storage foundation every later feature writes through, and six spikes whose verdicts settled the storage engine, page encryption, TLS, the memory budget, IMAP flag semantics and mail authentication. The second has started: `tabellarius serve` runs that store as one supervised process with a local administration socket, and takes the mail that other servers bring on port 25, over TLS once it has a certificate. No protocol reads that mail yet, so nothing is installable. The first milestone is concrete: the author's Modoboa server is shut down and all of the author's mail runs on Tabellarius.
 
 ## Principles
 
@@ -25,7 +25,7 @@ It is built for control. One person can run their own mail properly on a small V
 - **No CLA.** Contributions are accepted under the Developer Certificate of Origin (`Signed-off-by:`). Nothing allows the project to be relicensed later.
 - **One binary, embedded storage.** A working server needs nothing else installed: no external database, cache or daemon.
 - **Good defaults over configurability.** Spam filtering, TLS, ACME certificates and DNS checks work at install time without tuning.
-- **Resource friendly.** Memory and CPU budgets are part of the success criteria: under 256 MB of memory and 2 percent of one core at idle on the reference load, under 1 GB during an import or an inbound burst. These are targets today: spike S4 measured 81.7 MiB of anonymous memory at idle on a skeleton holding every listener, 150 TLS sessions and 50 encrypted accounts, and the nightly memory gate arrives with the server.
+- **Resource friendly.** Memory and CPU budgets are part of the success criteria: under 256 MB of memory and 2 percent of one core at idle on the reference load, under 1 GB during an import or an inbound burst. These are targets today: spike S4 measured 81.7 MiB of anonymous memory at idle on a skeleton holding every listener, 150 TLS sessions and 50 encrypted accounts, and the nightly run holds the server under 1 GB during a burst of 50 messages a second. The gate for the idle server is still to come.
 
 ## Features
 

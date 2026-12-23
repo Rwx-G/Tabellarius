@@ -1633,8 +1633,8 @@ So that mail arrives encrypted whenever the peer can, SMTP smuggling cannot inje
 **And** the connection is closed after that reply, and after a `BDAT` line that is refused, since what follows could be read as commands; the server does not wait for the end of a message it refuses already, which a malformed end would keep from coming
 
 **Given** the published SMTP smuggling vectors
-**When** the e2e Docker harness sends each one through a peer MTA and directly
-**Then** every vector is rejected and no second message is ever stored (nightly tier, CR-3)
+**When** the e2e Docker harness sends each one directly, and through a peer MTA those that are one message for it
+**Then** every one this server receives is rejected, one the peer MTA made harmless is stored as the one message it is, and no second message is ever stored (nightly tier, CR-3)
 
 **Given** the SMTP command parser and the DATA framing code
 **When** CI runs

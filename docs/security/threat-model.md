@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its DNS resolver, its web listeners, its certificates, the SMTP session of port 25 and the delivery of messages. Each protocol epic will add its own sections: IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its DNS resolver, its web listeners, its certificates, the mail it receives on port 25 and the delivery of messages. Each protocol epic will add its own sections: IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -175,16 +175,21 @@ The attackers are someone on the path to the certification authority, the author
 
 Not protected: whoever controls the DNS of a name, or the path between the authority and the server, can obtain a certificate for that name. An administrator can point `acme.directory` at any host, which the audit log shows.
 
-## SMTP on port 25
+## Mail from other servers
 
-The attackers are anyone who can connect, whoever writes or reads on the path between two servers, and a stranger whose mail comes through another server. This section is about the session (`crates/smtp`); the listener that opens it comes with story 2.10.
+The attackers are anyone on the Internet who reaches port 25, whoever writes a message or its envelope, whoever writes or reads on the path between two servers, and a stranger whose mail comes through another server.
 
-- **No relay.** A recipient is taken only when it leads to an account of this server, from a Trusted relay as from anybody. No setting changes that.
+- **No relay.** A recipient is taken only when the directory leads its address to an account that is not closed, from a Trusted relay as from anybody. No setting, no error and no empty directory leads to another answer. `VRFY` and `EXPN` tell nothing.
 - **Smuggling.** Only CRLF ends a line, and only CRLF `.` CRLF ends a message. A bare CR or LF, in a command or in a message, gets a permanent refusal and the connection closes at once, as it does after a `BDAT` that cannot be read. So a message never ends where the server that sent it did not mean it to, and nothing that follows is read as commands. A NUL in a message is an ordinary byte of it, and never makes an end of one.
 - **`STARTTLS`.** No byte written in plaintext after `STARTTLS` is read as a command. The server closes the connection on those it finds before its reply. It may miss some that a socket does not show yet: they go to the handshake, which fails on them. The encrypted session starts with none of what was said before: not the name of the peer, not a transaction, not the client a relay spoke for. A handshake that fails ends the connection.
 - **Trusted relays.** `XCLIENT` and `XFORWARD` are believed from the addresses of `smtp.inbound.trusted_relays` alone. Anybody else is answered `502`, as for a command that is not implemented, right or malformed, and is not offered them. The address that connected and the one a relay gives are apart in one type, and the limits, the logs and the `Received` header use the first. A relay gets no other right.
-- **Guessing addresses.** A session is closed after `SMTP_RECIPIENTS_REFUSED_MAX` refused recipients. Those that are unknown are counted for the address over its sessions too, an IPv6 one by its /64 and its /48. Past the limit, and until an hour after the first one, each further refusal of an unknown recipient comes after `SMTP_GUESS_WAIT`. Nobody is turned away for it, and known recipients are answered at once, since many senders share the address of a large provider. The table is bounded, forgets nobody to make room, is in memory alone and is in no log. A Trusted relay never waits for what strangers guess through it: the client it names is counted in its place. For a relay, the refused recipients of a session are counted since its last message, since it may keep one session for the mail of everybody.
+- **Guessing addresses.** An address nobody has is refused while its sender waits, so whoever asks learns which addresses exist, as on any mail server that sends no reports later. A session is closed after `SMTP_RECIPIENTS_REFUSED_MAX` refused recipients. Those that are unknown are counted for the address over its sessions too, an IPv6 one by its /64 and its /48. Past the limit, and until an hour after the first one, each further refusal of an unknown recipient comes after `SMTP_GUESS_WAIT`. Nobody is turned away for it, and known recipients are answered at once, since many senders share the address of a large provider. The table is bounded, forgets nobody to make room, is in memory alone and is in no log. A Trusted relay never waits for what strangers guess through it: the client it names is counted in its place. For a relay, the refused recipients of a session are counted since its last message, since it may keep one session for the mail of everybody.
 - **Bounds.** Commands that bring no message, bytes past the largest message, recipients, the time of a command, of a handshake, of a read and of a session without a message all have limits (`crates/types/src/limits.rs`), counted by kind. `STARTTLS` and `XCLIENT` start none of them again.
+- **What a peer holds.** Connections are capped in all, per address, where an IPv6 address is its /64, and per IPv6 /48; past a cap a connection gets a `421` and is counted. A session has a bounded memory. The messages being received share `SPOOL_MEMORY_BYTES` of memory, then `SPOOL_FILES_BYTES` of the disk, past which they get a temporary error; what one network may send at once fits in that share. The sessions and the deliveries that can run at once are part of the memory budget the build checks.
+- **The spool.** What does not fit in memory waits in a file of the data directory, sealed under a key made at the start of the process and never stored. The file goes with its message, and those a kill left are removed by the next start, which nobody could open.
+- **What is acknowledged.** The `250` comes after the message is on stable storage. When the server stops, a message no delivery has read by the end of the drain gets a temporary error, and one that is on its way to its commit gets its answer; if the process ends before that commit, the sender hears nothing and brings the message again. A message whose text was not read by a delivery within `SMTP_DELIVERY_TIMEOUT` gets a temporary error, and is not stored afterwards. A fault of the server is a temporary error, never a refusal: the sender keeps the message.
+- **A failure in one session.** A panic while a message is received or delivered ends that session alone, with a `421` where it can be told, and is counted. The others go on.
+- **What is shown.** The logs name peers and accounts by pseudonym, one line for each message, without a subject, an address or content. The metrics count by kind of event, never by account or address. The `Received` header tells the recipient the address of the peer, the name the peer gave and that of the server.
 
 Not protected:
 
@@ -193,6 +198,9 @@ Not protected:
 - **Guessing from many addresses.** Each IPv4 address and each IPv6 /48 has its own count. Whoever fills the table (`SMTP_GUESSERS_MAX`) frees every address that is not in it from the wait until there is room again: only the limit of a session holds for them. The gauge of the table shows it.
 - **Neighbours of a guesser.** Whoever shares the address of a guesser past the limit, or its /48 once several networks of it guess, waits as it does for the refusal of an unknown recipient. A stranger who has an account at a large provider can also have the sessions of one of its outgoing addresses wait, up to all it may have at once, and its other mail then finds the cap on connections: a temporary refusal, for as long as the stranger goes on.
 - **A Trusted relay that lies.** What it says of its client is believed, so it can have an address of its choice counted as a guesser, or judged as the sender. One that is taken off the list is believed until its session ends, which it can put off as long as it brings messages; a restart of the server ends it.
+- Nothing checks the sender: the envelope and the `From` header may name anyone, and no message is refused for what it is.
+- A peer with many addresses can take every connection, or fill the share of the spool, and take each again when it ends. Mail then waits at its senders.
+- A sender that leaves before the answer, since a commit may take longer than the ten minutes it waits, or whose connection breaks then, does not know that its message was stored and sends it again: the User has it twice.
 
 ## Delivery of messages
 
@@ -214,8 +222,9 @@ Not protected: until the op log is pruned, the entry of a deleted message still 
 - `crates/dns/src/lib.rs`: what each kind of answer means.
 - `crates/smtp/src/lib.rs`: what ends a session, what a reply promises, what is logged.
 - `crates/tls/src/lib.rs`: the policy, how a certificate is chosen, outgoing connections.
+- `crates/tabellarius/src/inbound.rs`: the time limit of a delivery, and what a stop does with those under way.
 - `crates/acme/src/lib.rs`: how certificates are asked for and what is kept.
 - `crates/store/src/lib.rs`: stale copies, restore epoch contract, blob collection, intents, maintenance and wall-clock handling.
 - `crates/audit/src/lib.rs`: what an entry covers, the chain and its end, pseudonyms.
-- `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-10, AD-15, AD-18, AD-27, AD-29.
+- `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-10, AD-15, AD-18, AD-27, AD-28, AD-29.
 - `SECURITY.md`: how to report a vulnerability.

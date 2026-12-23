@@ -1,9 +1,11 @@
 # Server under test of the e2e harness: the release binary on the CI image.
 # CI_IMAGE is the tag scripts/ci-image.sh prints; run.sh passes it. The
 # target `signed-zone` holds the tests of the crates `dns` and `dnscheck`
-# against the zones of the harness instead. The target `host-files` is what
-# docs/operations/interim-host.md copies to a host, and `host` such a host:
-# systemd, without those files, which `run.sh host` gives it.
+# against the zones of the harness instead, and `mail` the server with the
+# tests of the binary that have the peer MTA send to it. The target
+# `host-files` is what docs/operations/interim-host.md copies to a host, and
+# `host` such a host: systemd, without those files, which `run.sh host` gives
+# it.
 ARG CI_IMAGE
 
 # The cache of builds is the same for every copy of the repository on a
@@ -30,6 +32,24 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         "/usr/local/bin/signed-zone-$package" \
       || exit 1; \
     done
+
+# The tests alone are built without optimization: the server they start is the
+# release binary.
+FROM build AS build-mail
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/work/target,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch {} + && \
+    cargo test --locked -p tabellarius --lib --no-run --message-format=json > /tmp/messages.json \
+    && cp "$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/messages.json)" \
+      /usr/local/bin/tabellarius-tests
+
+FROM ${CI_IMAGE} AS mail
+COPY --from=build /usr/local/bin/tabellarius /usr/local/bin/tabellarius
+COPY --from=build-mail /usr/local/bin/tabellarius-tests /usr/local/bin/tabellarius-tests
+ENV TABELLARIUS_SERVER_BINARY=/usr/local/bin/tabellarius
+# One at a time: each has port 25.
+CMD ["tabellarius-tests", "--ignored", "--nocapture", "--test-threads=1", \
+    "process_tests::inbound::relayed::"]
 
 FROM scratch AS host-files
 COPY --from=build /usr/local/bin/tabellarius /work/dist/ /

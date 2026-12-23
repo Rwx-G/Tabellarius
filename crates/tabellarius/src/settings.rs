@@ -255,21 +255,25 @@ const SMTP_INBOUND_TRUSTED_RELAYS: Setting<String> = Setting {
 };
 
 /// The `smtp.inbound` section: the mail that comes from other servers.
+#[derive(Clone)]
 pub(crate) struct SmtpInboundSettings {
     /// Read at each `MAIL`.
-    #[expect(
-        dead_code,
-        reason = "read by the listener of port 25, which is not served yet"
-    )]
     pub(crate) max_message_size: Handle<i64>,
+    trusted_relays: Handle<String>,
 }
 
 impl SmtpInboundSettings {
     fn register(settings: &mut SettingsBuilder) -> Self {
-        settings.register(SMTP_INBOUND_TRUSTED_RELAYS);
         Self {
             max_message_size: settings.register(SMTP_INBOUND_MAX_MESSAGE_SIZE),
+            trusted_relays: settings.register(SMTP_INBOUND_TRUSTED_RELAYS),
         }
+    }
+
+    /// The Trusted relays, read at each connection.
+    pub(crate) fn trusted_relays(&self) -> TrustedRelays {
+        // The registry takes no other text. Nobody is trusted for one.
+        TrustedRelays::parse(&self.trusted_relays.get()).unwrap_or_default()
     }
 }
 
@@ -295,7 +299,6 @@ pub(crate) struct Sections {
     pub(crate) tls: TlsSettings,
     pub(crate) acme: AcmeSettings,
     pub(crate) mta_sts: MtaStsSettings,
-    #[expect(dead_code, reason = "as its field")]
     pub(crate) smtp_inbound: SmtpInboundSettings,
 }
 

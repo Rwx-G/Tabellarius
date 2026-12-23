@@ -413,6 +413,11 @@ pub const DRAIN_DEADLINE_MAX: Duration = Duration::from_secs(30);
 /// when only this much is left are cut, unacknowledged.
 pub const DRAIN_STORE_RESERVE: Duration = Duration::from_millis(500);
 
+/// How long before the connections of port 25 are cut the messages that still
+/// wait to be read by a delivery are given up: their sessions have this long
+/// to tell the peers so. An initial value, not measured.
+pub const DRAIN_ANSWER_RESERVE: Duration = Duration::from_millis(100);
+
 /// The part of the drain kept for the process to exit once the drain was
 /// cut.
 pub const DRAIN_EXIT_RESERVE: Duration = Duration::from_millis(100);
@@ -694,8 +699,7 @@ pub const SMTP_RECEIVED_HEADERS_MAX: usize = 100;
 pub const SMTP_MESSAGE_SIZE_MIN_BYTES: usize = 1_000_000;
 
 /// The most an Operator may set the largest message to: what the memory of
-/// one delivery allows, by the assertion on
-/// [`PEAK_MEMORY_CEILING_BYTES`] below.
+/// the deliveries allows, by the assertion on [`INBOUND_DELIVERIES_BYTES`].
 pub const SMTP_MESSAGE_SIZE_MAX_BYTES: usize = 150_000_000;
 
 /// What is read of a message past the largest one, so that its sender gets
@@ -753,21 +757,6 @@ const _: () = assert!(
 pub const SMTP_SESSIONS_BYTES: u64 = SMTP_CONNECTIONS_MAX as u64 * SMTP_SESSION_BYTES;
 
 const _: () = assert!(
-    IDLE_ANON_MEMORY_CEILING_BYTES
-        + SMTP_SESSIONS_BYTES
-        + SMTP_GUESSERS_BYTES
-        // The delivery of the largest message, which is read whole: its
-        // bytes, what reading any message may take, and what the parts of
-        // the bytes past the default size may decode to.
-        + SMTP_MESSAGE_SIZE_MAX_BYTES as u64
-        + MIME_READ_MEMORY_MAX_BYTES as u64
-        + (MIME_DECODED_SIZE_FACTOR
-            * (SMTP_MESSAGE_SIZE_MAX_BYTES - MESSAGE_SIZE_MAX_DEFAULT_BYTES)) as u64
-        <= PEAK_MEMORY_CEILING_BYTES,
-    "receiving and delivering the largest message takes the server over the NFR-2 ceiling"
-);
-
-const _: () = assert!(
     SMTP_MESSAGE_SIZE_MIN_BYTES < MESSAGE_SIZE_MAX_DEFAULT_BYTES
         && MESSAGE_SIZE_MAX_DEFAULT_BYTES <= SMTP_MESSAGE_SIZE_MAX_BYTES
         && SMTP_MESSAGE_SIZE_MAX_BYTES + SMTP_EXCESS_BYTES_MAX <= MIME_SOURCE_MAX_BYTES,
@@ -821,6 +810,58 @@ const _: () = {
         "the waits of a session leave no time to its known recipients"
     );
 };
+
+/// The connections of [`SMTP_CONNECTIONS_MAX`] one IPv6 network of 48 bits
+/// may have, the most a subscriber usually gets, as
+/// [`WEB_CONNECTIONS_PER_NETWORK_MAX`] for the web. An initial value, not
+/// measured.
+pub const SMTP_CONNECTIONS_PER_NETWORK_MAX: usize = 25;
+
+const _: () = assert!(
+    SMTP_CONNECTIONS_PER_ADDRESS_MAX <= SMTP_CONNECTIONS_PER_NETWORK_MAX
+        && SMTP_CONNECTIONS_PER_NETWORK_MAX <= SMTP_CONNECTIONS_MAX
+        && SMTP_CONNECTIONS_PER_NETWORK_MAX * SMTP_MESSAGE_SIZE_MAX_BYTES < SPOOL_FILES_BYTES,
+    "one network has more than its share, or fills the spool with the largest messages"
+);
+
+/// How long a sender waits for the reply to the end of a message
+/// (RFC 5321, section 4.5.3.2.6). Past it, it sends the message again.
+pub const SMTP_SENDER_PATIENCE: Duration = Duration::from_secs(10 * 60);
+
+/// How long a message received on port 25 may wait to be read by a delivery.
+/// Past it the peer is told to come back, and nothing is stored. A message
+/// that was read whole by then goes to its commit, for which the rest of
+/// [`SMTP_SENDER_PATIENCE`] is left. An initial value, not measured.
+pub const SMTP_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+const _: () = assert!(
+    2 * SMTP_DELIVERY_TIMEOUT.as_secs() <= SMTP_SENDER_PATIENCE.as_secs(),
+    "a sender would be gone before a message read at the last moment is stored"
+);
+
+/// The most memory the deliveries of the mail received on port 25 hold
+/// together, as many as run at once: the share of the small messages, and
+/// that of the large ones or the largest message an Operator may allow, which
+/// takes more than this share and is then the only large one.
+pub const INBOUND_DELIVERIES_BYTES: u64 = {
+    let largest =
+        SMTP_MESSAGE_SIZE_MAX_BYTES + mime_read_memory_max_bytes(SMTP_MESSAGE_SIZE_MAX_BYTES);
+    let large = if largest as u64 > DELIVERY_LARGE_MEMORY_BYTES {
+        largest as u64
+    } else {
+        DELIVERY_LARGE_MEMORY_BYTES
+    };
+    DELIVERY_SMALL_MEMORY_BYTES + large
+};
+
+const _: () = assert!(
+    IDLE_ANON_MEMORY_CEILING_BYTES
+        + SMTP_SESSIONS_BYTES
+        + SMTP_GUESSERS_BYTES
+        + INBOUND_DELIVERIES_BYTES
+        <= PEAK_MEMORY_CEILING_BYTES,
+    "receiving and delivering mail takes the server over the NFR-2 ceiling"
+);
 
 /// NFR-7: from the start of the process to the first connection accepted,
 /// on the reference load.
@@ -1524,6 +1565,9 @@ const _: () = assert!(
     DRAIN_STORE_RESERVE.as_millis() < DRAIN_DEADLINE_MIN.as_millis()
         && DRAIN_EXIT_RESERVE.as_millis() < DRAIN_STORE_RESERVE.as_millis()
         && WEB_DRAIN_PATIENCE.as_millis() + DRAIN_STORE_RESERVE.as_millis()
+            < DRAIN_DEADLINE_MIN.as_millis()
+        && !DRAIN_ANSWER_RESERVE.is_zero()
+        && DRAIN_ANSWER_RESERVE.as_millis() + DRAIN_STORE_RESERVE.as_millis()
             < DRAIN_DEADLINE_MIN.as_millis(),
     "the drain leaves no time for the connections or for the store"
 );

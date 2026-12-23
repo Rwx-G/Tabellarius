@@ -8,6 +8,7 @@
 //! and routes.
 
 mod harness;
+mod inbound;
 
 use std::ffi::OsString;
 use std::future::poll_fn;
@@ -95,7 +96,7 @@ const BREAKABLE: &str = "breakable";
 const HELD_OPEN: &str = "held-open";
 const EXTRA_SETTING: &str = "extra-setting";
 
-const LISTENER: &str = "[[listeners]]\nprotocol = \"smtp\"\naddress = \"127.0.0.1:2525\"\n";
+const LISTENER: &str = "[[listeners]]\nprotocol = \"imaps\"\naddress = \"127.0.0.1:9993\"\n";
 
 /// The name of the server in the bootstrap files of the tests.
 const MAIL_HOST: &str = "mail.example.com";
@@ -687,7 +688,7 @@ fn a_listener_of_an_unserved_protocol_is_refused_alone() {
     let mut server = site.serve();
     server.wait_ready();
     server.wait_for_log("listener refused");
-    assert!(server.log().contains("protocol=smtp"), "{}", server.log());
+    assert!(server.log().contains("protocol=imaps"), "{}", server.log());
     status_of(server.request("GET", &status_path()));
     server.stop();
 }

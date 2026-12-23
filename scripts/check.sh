@@ -26,6 +26,9 @@
 #   sh scripts/check.sh throughput
 #                                 the deliveries two cores sustain, against
 #                                 the rate of NFR-4 (the nightly workflow)
+#   sh scripts/check.sh burst     the memory of the release binary under a
+#                                 burst of mail on port 25, against the
+#                                 ceiling of NFR-2 (the nightly workflow)
 #   sh scripts/check.sh cov       line coverage of the workspace tests,
 #                                 written to target/coverage/ (the nightly
 #                                 workflow)
@@ -56,11 +59,12 @@
 # makes them fail rather than skip without it.
 #
 # The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) of
-# mixed writes, as many of account creations, of deliveries and of inbound
-# messages, and times the recovery of an account of
-# TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB unless set); the powerloss
-# tier runs TABELLARIUS_POWER_CUTS power
-# cuts (5 unless set) in a privileged container of the image built from
+# mixed writes, as many of account creations, of deliveries, of inbound
+# messages and of the server while it receives mail on port 25, and times the
+# recovery of an account of TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB
+# unless set); the powerloss tier runs TABELLARIUS_POWER_CUTS power cuts (5
+# unless set) of mixed writes, and as many of the server while it receives
+# mail, in a privileged container of the image built from
 # docker/powerloss.Dockerfile, which adds LazyFS to the CI image.
 # TABELLARIUS_DURABILITY_SEED_OVERRIDE replays the draws of an earlier run.
 #
@@ -108,6 +112,12 @@ THROUGHPUT_CPUS=2
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
+# Followed by two colons and the name of a test: these start the server and
+# send mail to its port 25.
+MAIL_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::inbound'
+MAIL_KILLS=received_mail_survives_forced_kills
+MAIL_POWER_CUTS=received_mail_survives_power_cuts
+MAIL_BURST=a_burst_of_mail_stays_within_the_memory_ceiling
 PR_FUZZ_SECONDS=30
 # libFuzzer reports an input running longer than this many seconds as a
 # timeout, a failure with the input saved. Its default, 1200, would let one
@@ -292,9 +302,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|cov]" >&2
     exit 2
     ;;
 esac
@@ -336,7 +346,8 @@ case $TIER in
         $DURABILITY_TEST forced_kills the_recovery_time
       run_tests_named $ACCOUNT_KILLS -- $ACCOUNT_KILLS_TEST $ACCOUNT_KILLS
       run_tests_named $QUEUE_KILLS -- $QUEUE_KILLS_TEST $QUEUE_KILLS
-      run_tests_named $DELIVERY_KILLS -- $DELIVERY_KILLS_TEST $DELIVERY_KILLS" \
+      run_tests_named $DELIVERY_KILLS -- $DELIVERY_KILLS_TEST $DELIVERY_KILLS
+      run_tests_named $MAIL_KILLS -- $MAIL_TEST::$MAIL_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES
     ;;
@@ -346,7 +357,9 @@ case $TIER in
     docker build --platform linux/amd64 --build-arg "BUILD_IMAGE=$IMAGE" \
       -t "$POWERLOSS_IMAGE" -f "$DOCKER_DIR/powerloss.Dockerfile" "$DOCKER_DIR" >&2
     IMAGE=$POWERLOSS_IMAGE
-    in_ci_image "run_tests_named power_cuts -- $DURABILITY_TEST power_cuts" \
+    in_ci_image "
+      run_tests_named power_cuts -- $DURABILITY_TEST power_cuts
+      run_tests_named $MAIL_POWER_CUTS -- $MAIL_TEST::$MAIL_POWER_CUTS" \
       --privileged --device /dev/fuse -e TABELLARIUS_POWER_CUTS
     ;;
   fuzz)
@@ -381,6 +394,12 @@ case $TIER in
         cargo test -p tabellarius-delivery --release --test throughput --locked -- \
           --ignored --nocapture --exact $THROUGHPUT_TEST" \
       --cpus "$THROUGHPUT_CPUS"
+    ;;
+  burst)
+    in_ci_image "
+      cargo build -p tabellarius --release --locked
+      export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
+      run_tests_named $MAIL_BURST -- $MAIL_TEST::$MAIL_BURST"
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose

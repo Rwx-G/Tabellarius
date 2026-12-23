@@ -25,10 +25,21 @@ use crate::reply::Reply;
 use crate::server::{Event, Server};
 use crate::session::{Place, Session, Turn, contain};
 
+/// What a peer is told, and nothing else, when the server has no room for its
+/// connection.
+pub const TURNED_AWAY: &[u8] = b"421 4.7.0 Too many connections; come back later\r\n";
+
 /// Serves the session of `peer` over `stream` until one of them ends it, or
 /// `goodbye` is cancelled: a message under way is then received and answered
 /// first, nothing else is, and the peer is told. A TLS handshake under way is
 /// dropped.
+///
+/// `cut` is cancelled after `goodbye`, when the caller waits for no peer any
+/// more. A message whose end did not come is then given up, and the peer told
+/// so by one write that waits for nothing: one that has bytes under way may
+/// find the connection closed instead. A message handed to the delivery still
+/// gets the answer of the delivery, so whoever cancels `cut` sees to it that
+/// the deliveries end.
 ///
 /// `stream` is the connection in plaintext. After `STARTTLS` the session goes
 /// on over TLS on it, for the whole of what is left; a handshake that fails
@@ -53,20 +64,32 @@ use crate::session::{Place, Session, Turn, contain};
 /// [`SMTP_GUESS_WAIT`]: tabellarius_types::limits::SMTP_GUESS_WAIT
 /// [`SMTP_SESSION_BYTES`]: tabellarius_types::limits::SMTP_SESSION_BYTES
 /// [`TrustedRelays::peer`]: tabellarius_types::peer::TrustedRelays::peer
-pub async fn serve<S>(stream: S, peer: Peer, server: Arc<Server>, goodbye: CancellationToken)
-where
+pub async fn serve<S>(
+    stream: S,
+    peer: Peer,
+    server: Arc<Server>,
+    goodbye: CancellationToken,
+    cut: CancellationToken,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     server.guesses.forget();
     let session = Session::new(server, peer);
     let session_deadline = Box::pin(sleep(SMTP_SESSION_TIMEOUT));
-    let connection = Connection::new(stream, session, session_deadline, goodbye);
+    let stop = Stop { goodbye, cut };
+    let connection = Connection::new(stream, session, session_deadline, stop);
     if let Some(connection) = connection.run().await
         && let Some(encrypted) = connection.encrypt().await
     {
         // `STARTTLS` is refused from here on.
         encrypted.run().await;
     }
+}
+
+/// How the server stops, as [`serve`] says.
+struct Stop {
+    goodbye: CancellationToken,
+    cut: CancellationToken,
 }
 
 /// How a session ended.
@@ -118,16 +141,11 @@ struct Connection<S> {
     line_deadline: Option<Pin<Box<Sleep>>>,
     /// When the next message has to be stored.
     session_deadline: Pin<Box<Sleep>>,
-    goodbye: CancellationToken,
+    stop: Stop,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
-    fn new(
-        stream: S,
-        session: Session,
-        session_deadline: Pin<Box<Sleep>>,
-        goodbye: CancellationToken,
-    ) -> Self {
+    fn new(stream: S, session: Session, session_deadline: Pin<Box<Sleep>>, stop: Stop) -> Self {
         Self {
             stream,
             session,
@@ -135,7 +153,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             output: Vec::new(),
             line_deadline: None,
             session_deadline,
-            goodbye,
+            stop,
         }
     }
 
@@ -170,7 +188,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             stream,
             mut session,
             mut session_deadline,
-            goodbye,
+            stop,
             ..
         } = self;
         let server = session.server.clone();
@@ -181,7 +199,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             };
             tokio::select! {
                 biased;
-                () = goodbye.cancelled() => Err(None),
+                () = stop.goodbye.cancelled() => Err(None),
                 () = &mut session_deadline => Err(Some(Event::TimedOut)),
                 accepted = server.tls.accept(stream, serves) => match accepted {
                     Ok(Accepted::Stream(stream)) => {
@@ -196,7 +214,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         let event = match unless_panic(handshake).await {
             Some(Ok((stream, tls))) => {
                 session.encrypt(tls);
-                let encrypted = Connection::new(stream, session, session_deadline, goodbye);
+                let encrypted = Connection::new(stream, session, session_deadline, stop);
                 return Some(encrypted);
             }
             Some(Err(event)) => event,
@@ -225,13 +243,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 Waited::Read(0) => return Ok(Ended::ByPeer),
                 Waited::Read(read) => read,
                 Waited::TooLong => return self.close_late(),
-                Waited::Stopping => return self.stop(),
+                Waited::Stopping => return self.say_goodbye(),
             };
             let mut bytes = buffer[..read].iter();
             while !bytes.as_slice().is_empty() {
                 // The commands sent ahead start nothing any more.
-                if self.goodbye.is_cancelled() && !self.session.is_receiving() {
-                    return self.stop();
+                if self.stop.goodbye.is_cancelled() && !self.session.is_receiving() {
+                    return self.say_goodbye();
                 }
                 let turn = self.take(&mut bytes).await?;
                 if std::mem::take(&mut self.session.has_to_wait) {
@@ -242,7 +260,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     match self.hold().await {
                         Held::Out => {}
                         Held::TooLong => return self.close_late(),
-                        Held::Stopping => return self.stop(),
+                        Held::Stopping => return self.say_goodbye(),
                     }
                 }
                 let is_waited_for = match turn {
@@ -277,13 +295,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
     }
 
-    fn stop(&mut self) -> io::Result<Ended> {
-        Reply::STOPPING.write(&mut self.output)?;
+    fn say_goodbye(&mut self) -> io::Result<Ended> {
+        let reply = self.session.last_reply(Reply::STOPPING);
+        reply.write(&mut self.output)?;
         Ok(Ended::ByServer)
     }
 
     fn close_late(&mut self) -> io::Result<Ended> {
-        let reply = self.session.time_out();
+        let reply = self.session.last_reply(Reply::TIMED_OUT);
         self.close_with(&reply, Event::TimedOut)
     }
 
@@ -299,7 +318,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     async fn hold(&mut self) -> Held {
         tokio::select! {
             biased;
-            () = self.goodbye.cancelled() => Held::Stopping,
+            () = self.stop.goodbye.cancelled() => Held::Stopping,
             () = &mut self.session_deadline => Held::TooLong,
             () = sleep(SMTP_GUESS_WAIT) => Held::Out,
         }
@@ -373,7 +392,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     /// Waits for the peer to send something. Only a message under way goes on
-    /// once the server stops. The read comes last: a peer whose bytes are
+    /// once the server stops, up to the cut. The read comes last: a peer whose bytes are
     /// always there would have neither the stop nor a deadline looked at.
     async fn wait(&mut self, buffer: &mut [u8]) -> io::Result<Waited> {
         let is_receiving = self.session.is_receiving();
@@ -385,7 +404,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         };
         tokio::select! {
             biased;
-            () = self.goodbye.cancelled(), if !is_receiving => Ok(Waited::Stopping),
+            () = self.stop.goodbye.cancelled(), if !is_receiving => Ok(Waited::Stopping),
+            () = self.stop.cut.cancelled() => Ok(Waited::Stopping),
             () = next => Ok(Waited::TooLong),
             () = &mut self.session_deadline => Ok(Waited::TooLong),
             read = self.stream.read(buffer) => Ok(Waited::Read(read?)),
@@ -402,7 +422,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             &mut self.stream,
             &mut self.output,
             SMTP_COMMAND_TIMEOUT,
-            &self.goodbye,
+            &self.stop,
         );
         tokio::select! {
             biased;
@@ -415,12 +435,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         if ended == Ended::ByPeer {
             return;
         }
-        let sent = send(
-            &mut self.stream,
-            &mut self.output,
-            SMTP_LINGER,
-            &self.goodbye,
-        );
+        let sent = send(&mut self.stream, &mut self.output, SMTP_LINGER, &self.stop);
         if !matches!(sent.await, Ok(Flushed::InTime)) {
             return;
         }
@@ -433,8 +448,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             let mut unread = vec![0; READ_BUFFER];
             while matches!(self.stream.read(&mut unread).await, Ok(1..)) {}
         };
-        // The peer has had its time.
-        let _ = timeout(SMTP_LINGER, farewell).await;
+        // The peer has had its time, or as much as is there at the cut.
+        tokio::select! {
+            biased;
+            _ = timeout(SMTP_LINGER, farewell) => {}
+            () = self.stop.cut.cancelled() => {}
+        }
     }
 }
 
@@ -457,13 +476,14 @@ fn event_of_failure(error: &HandshakeError) -> Event {
 
 /// Writes `output` to `stream`, and takes what was written off it, so that
 /// another reply can still follow when this is given up. The peer has `limit`
-/// to read it. Once the server stops it has [`SMTP_LINGER`], and past it the
-/// stream counts as failed: the stop is why, not the peer.
+/// to read it. Once the server stops it has [`SMTP_LINGER`], and at the cut
+/// no time but for what is written at once: past that the stream counts as
+/// failed, since the stop is why, not the peer.
 async fn send<S: AsyncWrite + Unpin>(
     stream: &mut S,
     output: &mut Vec<u8>,
     limit: Duration,
-    goodbye: &CancellationToken,
+    stop: &Stop,
 ) -> io::Result<Flushed> {
     let sent = async {
         while !output.is_empty() {
@@ -476,8 +496,11 @@ async fn send<S: AsyncWrite + Unpin>(
         stream.flush().await
     };
     let stopped = async {
-        goodbye.cancelled().await;
-        sleep(SMTP_LINGER).await;
+        stop.goodbye.cancelled().await;
+        tokio::select! {
+            () = stop.cut.cancelled() => {}
+            () = sleep(SMTP_LINGER) => {}
+        }
     };
     tokio::select! {
         biased;

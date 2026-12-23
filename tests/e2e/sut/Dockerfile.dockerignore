@@ -8,6 +8,8 @@
 !crates/
 crates/*/target/
 !dist/
+# The tests of the binary read it.
+!docs/operations/interim-host.md
 !tests/e2e/host/tabellarius
 !third_party/
 third_party/*/target/
