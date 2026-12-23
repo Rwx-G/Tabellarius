@@ -57,3 +57,7 @@ Author: Romain G.
 - Mail in Japanese, Chinese and Korean charsets (Shift_JIS, ISO-2022-JP, EUC-JP, GB2312, GBK, GB18030, Big5, EUC-KR) shows its subject, its names, its file names and the start of its text as they were written, not as replacement characters. The message stored stays the bytes received.
 - Structured logs on standard error for the journal, in which peers, accounts, Aliases and addresses appear only as pseudonyms that change every day, and the message of a panic never appears.
 - The verdicts of six spikes under `spikes/`: SQLite with FTS5 as the storage engine, the page cipher, TLS with post-quantum key exchange, the idle memory budget (81.7 MiB measured), IMAP shared-flag semantics and mail authentication.
+
+### Fixed
+
+- A fault of the server that makes TLS handshakes fail on port 25 or on an `https` listener, such as a TLS setting it cannot use, is an error in the log once an hour for each kind, not at every handshake, so whoever connects again and again cannot fill the log with it. The metrics count every one.

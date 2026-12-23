@@ -207,7 +207,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                         Ok((stream, tls))
                     }
                     Ok(Accepted::Challenge) => Err(Some(Event::HandshakeFailed)),
-                    Err(error) => Err(Some(event_of_failure(&error))),
+                    Err(error) => {
+                        if server.tls.is_fault_to_log(serves, &error) {
+                            // It names no peer: whoever connects runs into it.
+                            tracing::error!(
+                                %error,
+                                "a TLS handshake of SMTP cannot be made; for a while, the metric of the failed handshakes alone counts the next ones"
+                            );
+                        }
+                        Err(Some(event_of_failure(&error)))
+                    }
                 },
             }
         };
@@ -457,21 +466,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 }
 
-/// What to count for a handshake that did not succeed; it is logged when the
-/// server is at fault. The line is not about the peer.
+/// What to count for a handshake that did not succeed.
 fn event_of_failure(error: &HandshakeError) -> Event {
     match error {
-        HandshakeError::TimedOut => return Event::TimedOut,
-        HandshakeError::Policy(_) | HandshakeError::NoCertificate => {
-            tracing::error!(%error, "a TLS handshake of SMTP cannot be made");
-        }
+        HandshakeError::TimedOut => Event::TimedOut,
         // Named one by one: another reason has to be thought about here.
-        HandshakeError::NoName
+        HandshakeError::Policy(_)
+        | HandshakeError::NoCertificate
+        | HandshakeError::NoName
         | HandshakeError::UnknownName
         | HandshakeError::NoChallenge
-        | HandshakeError::Failed(_) => {}
+        | HandshakeError::Failed(_) => Event::HandshakeFailed,
     }
-    Event::HandshakeFailed
 }
 
 /// Writes `output` to `stream`, and takes what was written off it, so that

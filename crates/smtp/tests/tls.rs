@@ -27,7 +27,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     SMTP_COMMAND_TIMEOUT, SMTP_EXCESS_BYTES_MAX, SMTP_IDLE_COMMANDS_MAX, SMTP_LINGER,
     SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
-    TLS_HANDSHAKE_TIMEOUT,
+    TLS_FAULT_LOG_INTERVAL, TLS_HANDSHAKE_TIMEOUT,
 };
 use tabellarius_types::utc::Rfc5322;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
@@ -420,15 +420,22 @@ async fn a_handshake_that_fails_ends_the_connection() {
         ..PolicyText::default()
     };
     use_policy(&mut stage, Arc::new(policy));
-    let (mut peer, stream) = duplex(1 << 16);
-    let talk = async {
-        ask_for_tls(&mut peer, HELLO).await;
-        connect(&stage.certificate, peer).await.map(|_| ())
-    };
-    let ((), connected) = tokio::join!(stage.serve(stream, PEER), talk);
-    connected.expect_err("no policy");
-    assert_eq!(events(&stage), [Event::HandshakeFailed]);
-    assert_is_error(&lines.take(), "handshake");
+    // Every one is counted, and one in a while logged: whoever connects again
+    // and again does not fill the log.
+    for elapsed in [Duration::ZERO, TLS_FAULT_LOG_INTERVAL] {
+        stage.clock.elapse(elapsed);
+        for _ in 0..3 {
+            let (mut peer, stream) = duplex(1 << 16);
+            let talk = async {
+                ask_for_tls(&mut peer, HELLO).await;
+                connect(&stage.certificate, peer).await.map(|_| ())
+            };
+            let ((), connected) = tokio::join!(stage.serve(stream, PEER), talk);
+            connected.expect_err("no policy");
+            assert_eq!(events(&stage), [Event::HandshakeFailed]);
+        }
+        assert_is_error(&lines.take(), "handshake");
+    }
 }
 
 /// One line, of what the server has to mend, which holds `what` and names
