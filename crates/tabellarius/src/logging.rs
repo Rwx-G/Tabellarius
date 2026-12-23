@@ -352,19 +352,35 @@ pub(crate) mod tests {
     use super::*;
 
     /// Keeps what is written, for the tests that read a log.
-    #[derive(Clone, Default)]
-    pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
+    #[derive(Clone)]
+    pub(crate) struct Captured {
+        written: Arc<Mutex<Vec<u8>>>,
+        /// With one subscriber alive, `tracing` disables for good a log line
+        /// that a thread without it, that of another test, comes to first.
+        _second_subscriber: tracing::Dispatch,
+    }
+
+    impl Default for Captured {
+        fn default() -> Self {
+            Self {
+                written: Arc::default(),
+                _second_subscriber: tracing::Dispatch::new(
+                    tracing::subscriber::NoSubscriber::default(),
+                ),
+            }
+        }
+    }
 
     impl Captured {
         pub(crate) fn text(&self) -> String {
-            let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let bytes = self.written.lock().unwrap_or_else(PoisonError::into_inner);
             String::from_utf8(bytes.clone()).expect("text")
         }
     }
 
     impl Write for Captured {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0
+            self.written
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend_from_slice(bytes);

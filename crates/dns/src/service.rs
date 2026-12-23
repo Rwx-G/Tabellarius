@@ -599,6 +599,9 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        // With one subscriber alive, `tracing` disables for good a log line that a
+        // thread without it, that of another test, comes to first.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _logging = tracing::subscriber::set_default(subscriber);
         let file = std::env::temp_dir().join(format!("tabellarius-dns-{}", std::process::id()));
         let dns = dns(file.clone());
