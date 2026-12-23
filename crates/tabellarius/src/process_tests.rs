@@ -1190,15 +1190,23 @@ fn a_certificate_near_its_end_has_one_alert_which_goes_with_its_domain() {
     let authority = Authority::of(&site);
     let left = Duration::from_secs(10 * 86_400);
     store_a_domain_until(&site, &authority, "imap.example.org", Some(left));
-    let listed = || site.administer(&["alerts", "list"]);
     let told = format!("the certificate {DOMAIN} of ");
+    // Its dates and its text. An alert about the DNS of the machine the test
+    // runs on may stand beside it.
+    let listed = || {
+        let shown = site.administer(&["alerts", "list"]);
+        let entries = shown.lines().zip(shown.lines().skip(1));
+        let mut about = entries.filter(|(_, text)| text.contains("the certificate "));
+        let entry = about.next().map(|(dates, text)| format!("{dates}\n{text}"));
+        assert!(about.next().is_none(), "{shown}");
+        entry.unwrap_or_default()
+    };
     let mut first = None;
     for _ in 0..2 {
         let mut server = site.serve();
         server.wait_ready();
         wait_until("the alert", || listed().contains(&told));
         let listed = listed();
-        assert_eq!(listed.matches("the certificate ").count(), 1, "{listed}");
         assert!(listed.contains("acme.contact"), "{listed}");
         // The date it was raised at included.
         assert_eq!(first.get_or_insert_with(|| listed.clone()), &listed);
