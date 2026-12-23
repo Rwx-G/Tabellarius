@@ -84,7 +84,7 @@ development_status:
   3-6-browse-mailboxes-and-read-messages-in-thunderbird: backlog
   3-7-flag-copy-move-and-delete-messages-across-mailboxes: in-progress
   3-8-stay-in-sync-with-idle-condstore-and-qresync: backlog
-  3-9-search-mail-through-the-full-text-index: backlog
+  3-9-search-mail-through-the-full-text-index: in-progress
   3-10-sort-and-thread-messages-and-pass-the-imap-conformance-gate: backlog
   3-11-refuse-common-and-breached-passwords-from-an-embedded-list: in-progress
   epic-3-retrospective: optional
