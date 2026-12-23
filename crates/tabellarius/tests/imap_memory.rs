@@ -6,7 +6,7 @@
 #[path = "../../smtp/tests/support/certificate.rs"]
 mod certificate;
 
-use std::future::ready;
+use std::future::{pending, ready};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use tabellarius_imap::{
-    Credential, Event, Server, SignIn, SignInFailure, SigningIn, Site, Visit, serve,
+    Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Visit, serve,
 };
 use tabellarius_tls::verifier::{KEY_UPDATE, connect_to_go_on_with_handshakes};
 use tabellarius_tls::{Accepted, Certificates, PolicyText, ServerTls, Serves};
@@ -50,7 +50,11 @@ impl SignIn for Anybody {
     fn sign_in(&self, _: Credential, _: Peer) -> SigningIn<'_> {
         let number = 1 + self.0.fetch_add(1, Ordering::Relaxed);
         let account = NonZeroU64::new(number).map(AccountId::from_allocated);
-        Box::pin(ready(account.ok_or(SignInFailure::Refused)))
+        let signed_in = account.map(|account| SignedIn {
+            account,
+            until: Box::pin(pending()),
+        });
+        Box::pin(ready(signed_in.ok_or(SignInFailure::Refused)))
     }
 }
 

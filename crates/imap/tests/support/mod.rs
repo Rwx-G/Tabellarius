@@ -15,7 +15,7 @@ use std::time::Duration;
 use imap_codec::ResponseCodec;
 use imap_codec::decode::Decoder;
 use tabellarius_imap::{
-    Credential, Event, Server, SignIn, SignInFailure, SigningIn, Site, Visit, serve,
+    Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Visit, serve,
     serve_plaintext,
 };
 use tabellarius_types::id::{AccountId, AllocatedId};
@@ -37,6 +37,9 @@ pub const UNKNOWN_FOR_NOW: &str = "unknown-for-now";
 /// The user whose name in the logs panics, once signed in.
 pub const HAS_NO_PSEUDONYM: u64 = 666;
 
+/// The user whose sign-in is taken back before its answer is sent.
+pub const TAKEN_BACK: u64 = 667;
+
 /// What the server is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Over {
@@ -50,6 +53,9 @@ pub enum Over {
 pub struct Accounts {
     /// The user names and passwords that were asked about.
     pub asked: Mutex<Vec<(String, String)>>,
+    /// Those of the sessions opened, in order: each ends once its own is
+    /// cancelled.
+    pub grants: Mutex<Vec<CancellationToken>>,
 }
 
 impl SignIn for Accounts {
@@ -71,9 +77,18 @@ impl SignIn for Accounts {
                 other => other,
             };
             let account = username.parse().ok().map(AccountId::from_allocated);
-            account
+            let account = account
                 .filter(|_| password == PASSWORD)
-                .ok_or(SignInFailure::Refused)
+                .ok_or(SignInFailure::Refused)?;
+            let grant = CancellationToken::new();
+            if account.allocated().get() == TAKEN_BACK {
+                grant.cancel();
+            }
+            self.grants.lock().unwrap().push(grant.clone());
+            Ok(SignedIn {
+                account,
+                until: Box::pin(grant.cancelled_owned()),
+            })
         })
     }
 }

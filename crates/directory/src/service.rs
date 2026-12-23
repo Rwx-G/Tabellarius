@@ -16,7 +16,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::account_store::{CreateAccountStore, NewAccountStore, intent_id};
-use crate::accounts::{self, AccountChange, Asked, Next};
+use crate::accounts::{self, AccountChange, AccountState, Asked, Next};
 use crate::aliases::{self, AliasChange};
 use crate::load::{self, LoadError};
 use crate::mta_sts::MtaStsMode;
@@ -37,7 +37,11 @@ struct State {
     /// Held from the reading of a snapshot to the publication of the one
     /// after it, so they are published in the order of the commits.
     turn: tokio::sync::Mutex<()>,
+    on_stop: RwLock<Vec<OnStop>>,
 }
+
+/// What is told of an account that stops being active.
+type OnStop = Box<dyn Fn(AccountId) + Send + Sync>;
 
 /// Why another crate has nothing to join to the batch of an account.
 pub type JoinError = Box<dyn std::error::Error + Send + Sync>;
@@ -143,6 +147,7 @@ impl Directory {
                 snapshot: RwLock::new(Arc::new(snapshot)),
                 hosts,
                 turn: tokio::sync::Mutex::new(()),
+                on_stop: RwLock::default(),
             }),
             changes: Mutex::new(JoinSet::new()),
         })
@@ -151,6 +156,17 @@ impl Directory {
     /// The directory in use.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.state.snapshot()
+    }
+
+    /// Calls `told` with each account that is suspended or closed from now on,
+    /// once [`Directory::snapshot`] says so and before the change is answered.
+    /// The other changes wait while it runs, so it does nothing long.
+    pub fn on_stop(&self, told: impl Fn(AccountId) + Send + Sync + 'static) {
+        self.state
+            .on_stop
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(told));
     }
 
     /// The names of the server, now and after each change. The value of a
@@ -474,10 +490,14 @@ impl State {
     fn publish(&self, after: Snapshot) -> Arc<Snapshot> {
         let hosts = Arc::clone(after.hosts());
         let after = Arc::new(after);
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&after);
+        let before = std::mem::replace(
+            &mut *self
+                .snapshot
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            Arc::clone(&after),
+        );
+        self.tell_of_stops(&before, &after);
         // An account, an Alias or a mode changes no name.
         self.hosts.send_if_modified(|current| {
             let changed = **current != *hosts;
@@ -487,6 +507,19 @@ impl State {
             changed
         });
         after
+    }
+
+    fn tell_of_stops(&self, before: &Snapshot, after: &Snapshot) {
+        let is_active = |account: &Account| account.state() == AccountState::Active;
+        let stopped = before.accounts().iter().filter(|(id, account)| {
+            is_active(account) && !after.account(**id).is_some_and(is_active)
+        });
+        let on_stop = self.on_stop.read().unwrap_or_else(PoisonError::into_inner);
+        for (id, _) in stopped {
+            for told in on_stop.iter() {
+                told(*id);
+            }
+        }
     }
 
     /// The snapshot after `changes`, and the batch that makes them with their

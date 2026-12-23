@@ -192,8 +192,8 @@
 //!
 //! A [`RandomToken`] is a secret a person is handed once, of which the
 //! server keeps a keyed hash under a [`CredentialLabel`]. Its text can be
-//! read, since somebody has to be told it, and is wiped on drop.
-//! [`password_salt`] draws the salts of the password hashes, which are no
+//! read, since somebody has to be told it, and is wiped on drop. So can that
+//! of an [`AppPasswordSecret`], which is made to be typed. [`password_salt`] draws the salts of the password hashes, which are no
 //! secret.
 //!
 //! # No asymmetric wrapping
@@ -232,6 +232,7 @@
 
 #![forbid(unsafe_code)]
 
+mod app_password;
 mod blob;
 mod blob_id;
 mod closed;
@@ -248,6 +249,7 @@ mod spool;
 mod working;
 mod wrapped;
 
+pub use app_password::AppPasswordSecret;
 pub use blob::{
     BLOB_HEADER_LEN, BLOB_SALT_LEN, BlobHeader, BlobSealer, CHUNK_LEN, QueueBlobSealer,
     new_queue_blob_id, open_blob, open_item, open_queue_blob, reseal_blob, seal_blob, seal_item,

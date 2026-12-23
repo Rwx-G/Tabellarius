@@ -377,6 +377,12 @@ pub(crate) enum AccountCommand {
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         send_as: String,
     },
+    /// Create, list and revoke the App passwords of an account: a secret for
+    /// one device, which opens what it was made for and nothing else.
+    AppPassword {
+        #[command(subcommand)]
+        command: AppPasswordCommand,
+    },
     /// Take back what `grant-send-as` gave.
     RevokeSendAs {
         #[command(flatten)]
@@ -384,6 +390,46 @@ pub(crate) enum AccountCommand {
         /// The address to send as.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         send_as: String,
+    },
+}
+
+/// Every change goes to the audit log, which names the App password by its id
+/// and never has its label.
+#[derive(Debug, Subcommand)]
+pub(crate) enum AppPasswordCommand {
+    /// Create an App password. The answer has its secret, which is shown this
+    /// once.
+    Create {
+        #[command(flatten)]
+        account: OfAccount,
+        /// What tells it from the others for its holder, such as the name of
+        /// the device.
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+        label: String,
+        /// The protocol it opens, given once for each.
+        #[arg(
+            long = "scope",
+            value_name = "SCOPE",
+            required = true,
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        scopes: Vec<String>,
+    },
+    /// List the App passwords of an account with what each opens and its last
+    /// use. No secret is shown.
+    List {
+        /// The address of the account.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        address: String,
+    },
+    /// Revoke an App password: nothing signs in with it any more, and the
+    /// sessions it opened end.
+    Revoke {
+        #[command(flatten)]
+        account: OfAccount,
+        /// Its id, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        id: String,
     },
 }
 
@@ -798,6 +844,17 @@ mod tests {
                 AccountCommand::SetQuota { account, quota } => {
                     (account, Some(format!("{:?}", quota.0)))
                 }
+                AccountCommand::AppPassword {
+                    command:
+                        AppPasswordCommand::Create {
+                            account,
+                            label,
+                            scopes,
+                        },
+                } => (account, Some(format!("{label}: {}", scopes.join(", ")))),
+                AccountCommand::AppPassword {
+                    command: AppPasswordCommand::Revoke { account, id },
+                } => (account, Some(id)),
                 other => panic!("{other:?} changes nothing"),
             };
             let given = std::iter::once(account.address).chain(more);
@@ -821,6 +878,21 @@ mod tests {
                 &["revoke-send-as", user, "v@a.example"],
                 Some("v@a.example"),
             ),
+            (
+                &[
+                    "app-password",
+                    "create",
+                    user,
+                    "--label",
+                    "a phone",
+                    "--scope",
+                    "imap",
+                    "--scope",
+                    "dav",
+                ],
+                Some("a phone: imap, dav"),
+            ),
+            (&["app-password", "revoke", user, "an-id"], Some("an-id")),
             (&["set-quota", user, "42"], Some("Some(42)")),
             (&["set-quota", user, "none"], Some("None")),
         ] {
@@ -928,6 +1000,27 @@ mod tests {
             &["admin", "account"],
             &["admin", "account", "create"],
             &["admin", "account", "create", ""],
+            &["admin", "account", "app-password", "create", "u@a.example"],
+            &[
+                "admin",
+                "account",
+                "app-password",
+                "create",
+                "u@a.example",
+                "--label",
+                "a phone",
+            ],
+            &[
+                "admin",
+                "account",
+                "app-password",
+                "create",
+                "u@a.example",
+                "--scope",
+                "imap",
+            ],
+            &["admin", "account", "app-password", "list"],
+            &["admin", "account", "app-password", "revoke", "u@a.example"],
             &["admin", "account", "rename", "u@a.example"],
             &["admin", "account", "set-quota", "u@a.example"],
             &["admin", "account", "set-quota", "u@a.example", ""],

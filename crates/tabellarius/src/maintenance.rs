@@ -232,7 +232,7 @@ impl Repeats {
 /// The credentials of a server without accounts.
 #[cfg(test)]
 pub(crate) fn auth_of_nobody() -> Arc<Auth> {
-    use tabellarius_auth::{Accounts, Principal};
+    use tabellarius_auth::{Accounts, OnStop, Principal};
     use tabellarius_types::address::Address;
     use tabellarius_types::id::AccountId;
 
@@ -246,6 +246,8 @@ pub(crate) fn auth_of_nobody() -> Arc<Auth> {
         fn of(&self, _: AccountId) -> Option<Principal> {
             None
         }
+
+        fn on_stop(&self, _: OnStop) {}
     }
 
     Arc::new(Auth::new(Arc::new(Nobody), |_| ()))

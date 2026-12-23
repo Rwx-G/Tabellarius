@@ -76,3 +76,6 @@
 10 auth 4 PruneActivationLinks does-not-grow
 10 auth 5 StoreSecondFactor grows
 10 auth 6 RevokePassword does-not-grow
+10 auth 7 CreateAppPassword grows
+10 auth 8 RevokeAppPassword does-not-grow
+10 auth 9 RehashAppPassword grows

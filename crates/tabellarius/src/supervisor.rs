@@ -529,6 +529,7 @@ impl Server {
                 running.reception.finish().await;
                 running.settings.finish().await;
                 running.directory.finish().await;
+                running.auth.finish().await;
                 if let Err(error) = running.auth.flush(&store).await {
                     tracing::error!(
                         "the last failed sign-ins are not in the journal: {}",

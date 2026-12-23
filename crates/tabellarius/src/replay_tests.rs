@@ -24,8 +24,9 @@ use tabellarius_acme::{
 use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert, RewordAlert};
 use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_auth::{
-    AuthFamily, AuthOp, IssueActivationLink, PrincipalType, PruneActivationLinks,
-    RedeemActivationLink, ReplacePasswordHash, RevokePassword, SecondFactorKind, StoreSecondFactor,
+    AuthFamily, AuthOp, CreateAppPassword, IssueActivationLink, PrincipalType, Protocol,
+    PruneActivationLinks, RedeemActivationLink, RehashAppPassword, ReplacePasswordHash,
+    RevokeAppPassword, RevokePassword, Scopes, SecondFactorKind, StoreSecondFactor,
 };
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
@@ -47,7 +48,7 @@ use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::id::{AccountId, AliasId, AllocatedId, MailboxId};
+use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId};
 use tabellarius_types::limits::INBOUND_RECORD_RETENTION;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
@@ -175,6 +176,8 @@ struct Run<'a> {
     /// opens.
     accounts: &'a mut BTreeMap<u64, u32>,
     next_account: &'a mut u64,
+    /// The id of the App password created last.
+    last_app_password: &'a mut u64,
 }
 
 impl Run<'_> {
@@ -343,6 +346,37 @@ impl Run<'_> {
                     generation: (self.generator.below(2) == 0).then_some(generation),
                     secret: hash.to_vec(),
                 })]
+            }
+            "CreateAppPassword" | "RevokeAppPassword" | "RehashAppPassword" => {
+                *self.last_app_password += 1;
+                let id = NonZeroU64::new(*self.last_app_password).expect("not zero");
+                let id = AppPasswordId::from_allocated(id);
+                let protocol = Protocol::ALL[usize::from(self.generator.below(2) == 0)];
+                let create = AuthOp::CreateAppPassword(CreateAppPassword {
+                    id,
+                    account,
+                    scopes: Scopes::of(protocol),
+                    generation,
+                    hash,
+                    label: format!("device {}", self.generator.below(9)),
+                    created_at_unix_ms: AT + lifetime,
+                });
+                let then = match name {
+                    "RevokeAppPassword" => {
+                        Some(AuthOp::RevokeAppPassword(RevokeAppPassword { id, account }))
+                    }
+                    "RehashAppPassword" => {
+                        hash.reverse();
+                        Some(AuthOp::RehashAppPassword(RehashAppPassword {
+                            id,
+                            account,
+                            generation,
+                            hash,
+                        }))
+                    }
+                    _ => None,
+                };
+                std::iter::once(create).chain(then).collect()
             }
             _ => panic!("no generator for {name} of auth: add one here with the variant"),
         }
@@ -1123,6 +1157,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     let variants = variants();
     let data = scratch.join("original");
     let (mut accounts, mut next_account) = (BTreeMap::new(), FIRST_KEYS_ONLY);
+    let mut last_app_password = 0;
     let store = Arc::new(open(&data, master_keys(scratch, 1)).await);
     let directory = load_directory(&store).await;
     let domain = DomainName::parse("example.org").expect("a name");
@@ -1155,6 +1190,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         directory,
         accounts: &mut accounts,
         next_account: &mut next_account,
+        last_app_password: &mut last_app_password,
     };
     for (family, name) in &variants {
         run.submit(family, name).await;

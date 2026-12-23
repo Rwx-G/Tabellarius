@@ -1,8 +1,9 @@
 #!/bin/sh
 # Run in a container of the server under test: an account is created, its
 # holder sets a password with the Activation link, an Administrator has it
-# reset, and the holder sets another, across a stop of the server. Neither the
-# files of the data directory nor the log then hold a password or a token. The
+# reset, and the holder sets another, across a stop of the server. An App
+# password outlives both, and another one is revoked. Neither the files of the
+# data directory nor the log then hold a password, a secret or a token. The
 # databases are sealed: a test of the binary searches what they say.
 set -eu
 
@@ -19,7 +20,16 @@ admin account show user01@example.com | grep -q '^link  *one is pending' \
   || fail "the pending link is not shown"
 activate "$CREATED" "$FIRST" || fail "the first password was not set"
 if activate "$CREATED" "$SECOND" 2> /dev/null; then fail "a link worked twice"; fi
-RESET=$(link_of "$(admin account reset-password user01@example.com --revoke-password)")
+PHONE=$(app_password user01@example.com Pixel)
+TABLET=$(app_password user01@example.com Tablet)
+PHONE_ID=$(id_of "$PHONE")
+PHONE_SECRET=$(secret_of "$PHONE")
+TABLET_SECRET=$(secret_of "$TABLET")
+RESET=$(admin account reset-password user01@example.com --revoke-password)
+printf '%s\n' "$RESET" | grep -q 'it keeps 2 App passwords' \
+  || fail "the reset does not say what is left"
+RESET=$(link_of "$RESET")
+admin account app-password revoke user01@example.com "$PHONE_ID" > /dev/null
 stop_server
 
 start_server
@@ -28,13 +38,19 @@ activate "$RESET" "$SECOND" || fail "the second password was not set"
 if admin account show user01@example.com | grep -q '^link'; then
   fail "a used link is still pending"
 fi
+LISTED=$(admin account app-password list user01@example.com)
+printf '%s\n' "$LISTED" | grep -q 'Tablet$' || fail "an App password is gone"
+if printf '%s\n' "$LISTED" | grep -q 'Pixel$'; then fail "a revoked App password is there"; fi
 admin audit verify || fail "the audit log does not verify"
 stop_server
 echo "ok: a password is set and reset with Activation links, across a stop"
+echo "ok: an App password outlives the reset, and a revoked one is gone"
 
 secrets() {
   printf '%s\n' "$FIRST" "$SECOND" "${CREATED#*#}" "${RESET#*#}"
+  printf '%s\n' "$PHONE_SECRET" "$TABLET_SECRET"
+  printf '%s\n' "$PHONE_SECRET" "$TABLET_SECRET" | tr -d '-'
 }
 
 no_secret_is_kept
-echo "ok: no password nor token is in the clear in the data directory or in the log"
+echo "ok: no password, secret nor token is in the clear in the data directory or in the log"

@@ -12,9 +12,11 @@
 # Commands:
 #   smoke   every service answers; the server under test printed its
 #           version and is still running. Another one, without a network,
-#           has the password of an account set and reset, and keeps no secret
-#           in its files nor in its log. A third one gets a certificate, and
-#           the client of OpenSSL signs in on ports 993 and 143.
+#           has the password of an account set and reset and App passwords
+#           created and revoked, and keeps no secret in its files nor in its
+#           log. A third one gets a certificate, and the client of OpenSSL
+#           signs in on ports 993 and 143, with an App password too, whose
+#           revocation ends the session.
 #   dns     the crate `dns` tells the zones of the knot service apart, the
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC

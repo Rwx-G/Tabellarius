@@ -14,17 +14,19 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tabellarius_admin::{
     ACCOUNTS_PATH, ACTIVATION_PATH, AFTER_PARAMETER, ALERTS_PATH, ALIASES_PATH, API_PREFIX,
-    AUDIT_VERIFY_PATH, AccountAddition, AccountChange, AccountChangeRequest, AccountChanged,
-    AccountCreated, AccountPage, AccountState, AccountSummary, AccountView, Activated, Activation,
-    AddressView, AlertList, AliasAddition, AliasChanged, AliasPage, AliasSummary,
-    AliasTargetAddition, AliasView, AuditVerification, CATCH_ALL_SEGMENT, CERTIFICATES_PATH,
-    CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen, CertificateGroup, CertificatePage,
-    CheckOutcome, CheckSubject, DOMAINS_PATH, DnsRecordToPublish, DnssecState, DomainAddition,
-    DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState, IssuedLink,
-    Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
-    PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued,
-    PostmasterChoice, PostmasterChosen, Removal, SETTINGS_PATH, STATUS_PATH, SettingChange,
-    SettingChanged, SettingView, Status, TARGETS_SEGMENT, VERIFICATION_SEGMENT, WriterState,
+    APP_PASSWORDS_SEGMENT, AUDIT_VERIFY_PATH, AccountAddition, AccountChange, AccountChangeRequest,
+    AccountChanged, AccountCreated, AccountPage, AccountState, AccountSummary, AccountView,
+    Activated, Activation, AddressView, AlertList, AliasAddition, AliasChanged, AliasPage,
+    AliasSummary, AliasTargetAddition, AliasView, AppPasswordAddition, AppPasswordCreated,
+    AppPasswordList, AppPasswordRevoked, AppPasswordView, AuditVerification, CATCH_ALL_SEGMENT,
+    CERTIFICATES_PATH, CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen, CertificateGroup,
+    CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH, DnsRecordToPublish, DnssecState,
+    DomainAddition, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState,
+    IssuedLink, Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet,
+    NameAddition, NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset,
+    PasswordResetIssued, PostmasterChoice, PostmasterChosen, Removal, SETTINGS_PATH, STATUS_PATH,
+    SettingChange, SettingChanged, SettingView, Status, TARGETS_SEGMENT, VERIFICATION_SEGMENT,
+    WriterState,
 };
 use tabellarius_types::address::Address;
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
@@ -335,6 +337,39 @@ impl AdminClient {
         self.send(Method::POST, &path, &request)
     }
 
+    /// Creates an App password of the account at `address` that `label` names
+    /// and that opens `scopes`, for `reason`.
+    pub(crate) fn create_app_password(
+        &self,
+        address: &str,
+        label: &str,
+        scopes: &[String],
+        reason: Option<&str>,
+    ) -> Result<AppPasswordCreated, ClientError> {
+        let addition = AppPasswordAddition {
+            label: label.to_owned(),
+            scopes: scopes.to_vec(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, &app_passwords_path(address), &addition)
+    }
+
+    /// The App passwords of the account at `address`.
+    pub(crate) fn app_passwords(&self, address: &str) -> Result<AppPasswordList, ClientError> {
+        self.call(Method::GET, &app_passwords_path(address), Bytes::new())
+    }
+
+    /// Revokes the App password `id` of the account at `address` for `reason`.
+    pub(crate) fn revoke_app_password(
+        &self,
+        address: &str,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<AppPasswordRevoked, ClientError> {
+        let path = format!("{}/{}", app_passwords_path(address), path_segment(id));
+        self.remove(&path, reason)
+    }
+
     /// Sets `password` for the account that `link` is of.
     pub(crate) fn activate(&self, link: &str, password: &str) -> Result<Activated, ClientError> {
         let request = Activation {
@@ -494,6 +529,11 @@ fn domain_path(domain: &str) -> String {
 /// The path of the account at `address`.
 fn account_path(address: &str) -> String {
     format!("{ACCOUNTS_PATH}/{}", path_segment(address))
+}
+
+/// The path of the App passwords of the account at `address`.
+fn app_passwords_path(address: &str) -> String {
+    format!("{}/{APP_PASSWORDS_SEGMENT}", account_path(address))
 }
 
 /// The path of the Alias at `address`.
@@ -730,6 +770,83 @@ impl fmt::Display for AccountReport<'_> {
             writeln!(formatter, "link     one is pending, until {until}")?;
         }
         Ok(())
+    }
+}
+
+/// An App password as the command that created it prints it, its secret on a
+/// line of its own.
+pub(crate) struct NewAppPassword<'a>(pub(crate) &'a AppPasswordCreated);
+
+impl fmt::Display for NewAppPassword<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let AppPasswordCreated {
+            address,
+            id,
+            label,
+            scopes,
+            secret,
+        } = self.0;
+        let (address, scopes) = (Mailbox(address), scopes.join(", "));
+        writeln!(
+            formatter,
+            "App password {id} of {address} created, for {scopes}: {label}"
+        )?;
+        writeln!(formatter, "Its secret, shown this once:")?;
+        writeln!(formatter, "{}", secret.expose())
+    }
+}
+
+/// The App passwords of an account as the command shows them: the label comes
+/// last, since it may hold anything.
+pub(crate) struct AppPasswords<'a>(pub(crate) &'a AppPasswordList);
+
+impl fmt::Display for AppPasswords<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let AppPasswordList {
+            address,
+            app_passwords,
+        } = self.0;
+        if app_passwords.is_empty() {
+            return writeln!(formatter, "{} has no App passwords", Mailbox(address));
+        }
+        for app_password in app_passwords {
+            let AppPasswordView {
+                id,
+                label,
+                scopes,
+                created_at_unix_ms,
+                last_use,
+            } = app_password;
+            let (scopes, created) = (scopes.join(", "), Utc(*created_at_unix_ms));
+            write!(formatter, "{id}  {scopes}  created {created}, ")?;
+            match last_use {
+                Some(last) => {
+                    let (at, protocol) = (Utc(last.at_unix_ms), &last.protocol);
+                    write!(formatter, "last used {at} through {protocol}")?;
+                }
+                None => write!(formatter, "never used")?,
+            }
+            writeln!(formatter, "  {label}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What a password reset says of the App passwords it left alone.
+pub(crate) struct AppPasswordsLeft(pub(crate) usize);
+
+impl fmt::Display for AppPasswordsLeft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.0;
+        let them = match count {
+            0 => return Ok(()),
+            1 => "1 App password, which works",
+            _ => &format!("{count} App passwords, which work"),
+        };
+        writeln!(
+            formatter,
+            "it keeps {them} whatever its password is: `admin account app-password list` shows what it has"
+        )
     }
 }
 
@@ -1279,8 +1396,8 @@ impl fmt::Display for Uptime {
 #[cfg(test)]
 mod tests {
     use tabellarius_admin::{
-        Alert, CertificateInUse, DatabaseStatus, DomainCheck, IssuanceAttempt, LeadingAlias,
-        NameLeftOut, SettingSource,
+        Alert, AppPasswordUse, CertificateInUse, DatabaseStatus, DomainCheck, IssuanceAttempt,
+        LeadingAlias, NameLeftOut, SettingSource,
     };
 
     use super::*;
@@ -1532,6 +1649,57 @@ mod tests {
             AccountReport(&view).to_string(),
             "address  a@example.org\nid       an-id\nstate    active\nquota    none\n"
         );
+    }
+
+    #[test]
+    fn app_passwords_are_listed_and_the_secret_is_shown_once() {
+        let address = AddressView {
+            address: "u@example.org".to_owned(),
+            unicode: None,
+        };
+        let created = AppPasswordCreated {
+            address: address.clone(),
+            id: "an-id".to_owned(),
+            label: "a phone".to_owned(),
+            scopes: vec!["imap".to_owned(), "dav".to_owned()],
+            secret: "a secret".to_owned().into(),
+        };
+        assert_eq!(
+            NewAppPassword(&created).to_string(),
+            "App password an-id of u@example.org created, for imap, dav: a phone\n\
+             Its secret, shown this once:\n\
+             a secret\n"
+        );
+        let view = |last_use| AppPasswordView {
+            id: "an-id".to_owned(),
+            label: "a phone".to_owned(),
+            scopes: vec!["imap".to_owned(), "dav".to_owned()],
+            created_at_unix_ms: 1_796_515_200_000,
+            last_use,
+        };
+        let used = AppPasswordUse {
+            at_unix_ms: 1_796_515_260_000,
+            protocol: "dav".to_owned(),
+        };
+        let mut list = AppPasswordList {
+            address,
+            app_passwords: vec![view(None), view(Some(used))],
+        };
+        assert_eq!(
+            AppPasswords(&list).to_string(),
+            "an-id  imap, dav  created 2026-12-06 00:00:00 UTC, never used  a phone\n\
+             an-id  imap, dav  created 2026-12-06 00:00:00 UTC, \
+             last used 2026-12-06 00:01:00 UTC through dav  a phone\n"
+        );
+        list.app_passwords.clear();
+        assert_eq!(
+            AppPasswords(&list).to_string(),
+            "u@example.org has no App passwords\n"
+        );
+        let left = |count| AppPasswordsLeft(count).to_string();
+        assert_eq!(left(0), "");
+        assert!(left(1).starts_with("it keeps 1 App password, which works whatever"));
+        assert!(left(2).starts_with("it keeps 2 App passwords, which work whatever"));
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub enum LifecycleEvent {
     SettingChanged,
     /// An Administrator deletes the Alias.
     AliasDeleted,
+    /// An App password is revoked.
+    AppPasswordRevoked,
     /// The last account of an inbound record has its outcome, and
     /// [`INBOUND_RECORD_RETENTION`](crate::limits::INBOUND_RECORD_RETENTION)
     /// passes (AD-8). The envelope and the body go at once.

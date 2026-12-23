@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 
 use imap_types::utils::indicators::is_atom_char;
 use support::{
-    HAS_NO_PSEUDONYM, Heard, Over, PANICS, PASSWORD, Stage, UNKNOWN_FOR_NOW, assert_same,
+    HAS_NO_PSEUDONYM, Heard, Over, PANICS, PASSWORD, Stage, TAKEN_BACK, UNKNOWN_FOR_NOW,
+    assert_same,
 };
 use tabellarius_imap::{Capability, Event};
 use tabellarius_types::limits::{
@@ -491,6 +492,7 @@ async fn the_places_of_an_account_are_free_once_its_sessions_end() {
         (of(7, &"a X\r\n".repeat(IMAP_BAD_COMMANDS_MAX)), false),
         (of(7, "a NO"), true),
         (of(HAS_NO_PSEUDONYM, ""), false),
+        (of(TAKEN_BACK, ""), true),
     ] {
         // More than there are places, if one was kept.
         for _ in 0..=IMAP_SESSIONS_PER_ACCOUNT_MAX {

@@ -166,6 +166,11 @@ allocated_id! {
 }
 
 allocated_id! {
+    /// The id of an App password, among those of the server.
+    AppPasswordId
+}
+
+allocated_id! {
     /// The id of a thread, a conversation, among those of its account.
     ThreadId
 }
@@ -390,6 +395,7 @@ mod tests {
             assert!(text.bytes().all(|byte| ALPHABET.contains(&byte)), "{text}");
             assert_eq!(text.parse::<AccountId>(), Ok(id(value)), "{text}");
             same_form::<AliasId>(&text, value);
+            same_form::<AppPasswordId>(&text, value);
             same_form::<DomainId>(&text, value);
             same_form::<MailboxId>(&text, value);
             same_form::<MessageId>(&text, value);

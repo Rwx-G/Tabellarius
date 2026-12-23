@@ -132,6 +132,17 @@ impl Client {
             .await;
         self.line().await
     }
+
+    async fn assert_goes_on(&mut self) {
+        self.send("n NOOP\r\n").await;
+        assert_eq!(self.line().await, "n OK Done\r\n");
+    }
+
+    async fn assert_signed_out(&mut self) {
+        let told = "* BYE This sign-in was taken back\r\n";
+        assert_eq!(self.line().await, told);
+        assert_eq!(self.line().await, "", "closed");
+    }
 }
 
 /// Each success and the count of the failures the journal of `site` has.
@@ -167,6 +178,74 @@ fn an_account_signs_in_on_both_ports_with_the_password_its_holder_chose() {
         assert!(!log.contains(secret), "{log}");
     }
     assert_eq!(journal(&stage.site), "2 signed in, 3 failed");
+}
+
+/// A session ends with what it was opened with, whatever command takes it
+/// back, and no other session does.
+#[test]
+fn a_session_ends_when_its_sign_in_is_taken_back() {
+    let (stage, server) = Stage::new();
+    let site = &stage.site;
+    let (phone_id, phone) = create_app_password(site, "Pixel", "imap");
+    let (_, tablet) = create_app_password(site, "Tablet", "imap");
+    let (_, calendar) = create_app_password(site, "Calendar", "dav");
+    let another = "the second passphrase";
+    current_thread().block_on(async {
+        let open = async |password: &str| {
+            let mut client = stage.client().await;
+            let answer = client.sign_in(password).await;
+            assert!(answer.starts_with("s OK "), "{answer}");
+            client
+        };
+        let account = |change: &[&str]| site.administer(&[&["account"], change].concat());
+        let set = |issued: &str, password: &str| {
+            let input = format!("{}\n{password}\n", printed_link(issued));
+            assert!(activate(site, &input).status.success());
+        };
+        let refused = "s NO [AUTHENTICATIONFAILED] Sign-in failed\r\n";
+        let answer = stage.client().await.sign_in(&calendar).await;
+        assert_eq!(answer, refused, "it is not for IMAP");
+
+        let mut on_phone = [open(&phone).await, stage.client_of_starttls().await];
+        assert!(on_phone[1].sign_in(&phone).await.starts_with("s OK "));
+        let mut on_tablet = open(&tablet).await;
+        let mut by_password = open(PASSWORD).await;
+        // It is in the middle of a command.
+        on_phone[0].send("a ID (\"name\"").await;
+        account(&["app-password", "revoke", USER, &phone_id]);
+        for client in &mut on_phone {
+            client.assert_signed_out().await;
+        }
+        assert_eq!(stage.client().await.sign_in(&phone).await, refused);
+        on_tablet.assert_goes_on().await;
+        by_password.assert_goes_on().await;
+
+        let revoked = account(&["reset-password", USER, "--revoke-password"]);
+        by_password.assert_signed_out().await;
+        on_tablet.assert_goes_on().await;
+
+        set(&revoked, PASSWORD);
+        let mut by_password = open(PASSWORD).await;
+        let reset = account(&["reset-password", USER]);
+        by_password.assert_goes_on().await;
+        set(&reset, another);
+        by_password.assert_signed_out().await;
+        on_tablet.assert_goes_on().await;
+
+        for (stop, start) in [("suspend", "resume"), ("delete", "undelete")] {
+            let mut both = [open(&tablet).await, open(another).await];
+            account(&[stop, USER]);
+            for client in &mut both {
+                client.assert_signed_out().await;
+            }
+            account(&[start, USER]);
+        }
+        on_tablet.assert_signed_out().await;
+    });
+    let log = server.stop();
+    for secret in [&phone, &tablet, &calendar] {
+        assert!(!log.contains(secret.as_str()), "a secret is in the log");
+    }
 }
 
 /// Each is answered before it is told goodbye, and in the journal.

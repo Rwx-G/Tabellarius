@@ -5,7 +5,7 @@ use tabellarius_directory::{AccountState, Directory};
 use tabellarius_types::address::Address;
 use tabellarius_types::id::AccountId;
 
-use crate::PrincipalType;
+use crate::{PrincipalType, Scopes};
 
 /// An account as sign-in sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,9 @@ pub struct Principal {
     pub state: AccountState,
 }
 
+/// What is told of an account that stops being active.
+pub type OnStop = Box<dyn Fn(AccountId) + Send + Sync>;
+
 /// Where the accounts are looked up, from memory: asked twice in a sign-in,
 /// it answers with what is so at each moment.
 pub trait Accounts: Send + Sync {
@@ -26,6 +29,11 @@ pub trait Accounts: Send + Sync {
 
     /// The account `id`.
     fn of(&self, id: AccountId) -> Option<Principal>;
+
+    /// Calls `told` with each account that stops being active from now on, by
+    /// a suspension or its closing, once [`Accounts::at`] and
+    /// [`Accounts::of`] say so. The sessions of the account end by it.
+    fn on_stop(&self, told: OnStop);
 }
 
 /// Every account of the directory is the one of a User.
@@ -48,6 +56,10 @@ impl Accounts for Directory {
             principal: PrincipalType::User,
             state,
         })
+    }
+
+    fn on_stop(&self, told: OnStop) {
+        Directory::on_stop(self, told);
     }
 }
 
@@ -83,6 +95,23 @@ impl Protocol {
             Protocol::Dav => "dav",
         }
     }
+
+    /// The protocol whose name is `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|protocol| protocol.name() == name)
+    }
+
+    /// Its bit in the scopes of an App password, never given to another.
+    pub(crate) const fn bit(self) -> u32 {
+        match self {
+            Protocol::Imap => 1,
+            Protocol::Submission => 1 << 1,
+            Protocol::Jmap => 1 << 2,
+            Protocol::Dav => 1 << 3,
+        }
+    }
 }
 
 /// Whether the password of `principal` signs in through `protocol`, its
@@ -96,7 +125,20 @@ fn accepts_password(protocol: Protocol, principal: PrincipalType, second_factor:
     )
 }
 
+/// Whether an App password of `principal` that has `scopes` signs in through
+/// `protocol`. A second factor changes nothing: the secret is drawn, for a
+/// device that cannot prove one. The web is no protocol of a scope.
+fn accepts_app_password(protocol: Protocol, principal: PrincipalType, scopes: Scopes) -> bool {
+    principal == PrincipalType::User && scopes.contains(protocol)
+}
+
 impl Principal {
+    /// Whether it may sign in through `protocol` with an App password that has
+    /// `scopes`.
+    pub(crate) fn may_use_app_password(&self, protocol: Protocol, scopes: Scopes) -> bool {
+        self.state == AccountState::Active && accepts_app_password(protocol, self.principal, scopes)
+    }
+
     /// Whether it may sign in through `protocol` with its password.
     pub(crate) fn may_sign_in(&self, protocol: Protocol, second_factor: bool) -> bool {
         self.state == AccountState::Active
@@ -107,6 +149,9 @@ impl Principal {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
+
+    use tabellarius_types::id::AllocatedId;
 
     use super::*;
 
@@ -126,8 +171,43 @@ mod tests {
     }
 
     #[test]
+    fn an_app_password_opens_its_scopes_to_an_active_user_and_nothing_else() {
+        for scope in Protocol::ALL {
+            let scopes = Scopes::new([scope]).expect("one");
+            for protocol in Protocol::ALL {
+                for principal in PrincipalType::ALL {
+                    for state in [
+                        AccountState::Active,
+                        AccountState::Suspended,
+                        AccountState::Closed,
+                    ] {
+                        let account = AccountId::from_allocated(NonZeroU64::MIN);
+                        let of = Principal {
+                            account,
+                            principal,
+                            state,
+                        };
+                        let expected = protocol == scope
+                            && principal == PrincipalType::User
+                            && state == AccountState::Active;
+                        assert_eq!(
+                            of.may_use_app_password(protocol, scopes),
+                            expected,
+                            "{scope:?} {protocol:?} {of:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_two_protocols_have_one_name() {
         let names: BTreeSet<_> = Protocol::ALL.map(Protocol::name).into();
         assert_eq!(names.len(), Protocol::ALL.len());
+        for protocol in Protocol::ALL {
+            assert_eq!(Protocol::from_name(protocol.name()), Some(protocol));
+        }
+        assert_eq!(Protocol::from_name("web"), None);
     }
 }

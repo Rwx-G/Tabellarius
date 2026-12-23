@@ -1013,6 +1013,42 @@ async fn a_state_takes_the_changes_that_make_sense_in_it() {
     stop(store, directory).await;
 }
 
+/// Whoever is told finds the new state in the directory.
+#[tokio::test]
+async fn an_account_that_stops_being_active_is_told_once() {
+    use AccountChange::{Delete, Resume, SetQuota, Suspend, Undelete};
+    let site = Site::new("account-told");
+    let (store, directory) = with_domains(&site, &["example.org"]).await;
+    let directory = Arc::new(directory);
+    let one = "user01@example.org";
+    let account = created(&directory, &store, one).await;
+    let told = Arc::new(Mutex::new(Vec::new()));
+    directory.on_stop({
+        let (directory, told) = (Arc::downgrade(&directory), Arc::clone(&told));
+        move |id| {
+            let directory = directory.upgrade().expect("in use");
+            let state = directory.snapshot().account(id).expect("there").state();
+            told.lock().expect("sound").push((id, state));
+        }
+    });
+    for (made, state) in [
+        (SetQuota(Some(42)), None),
+        (Suspend, Some(AccountState::Suspended)),
+        // Nobody was signed in to it any more.
+        (Delete, None),
+        (Undelete, None),
+        (Resume, None),
+        (Delete, Some(AccountState::Closed)),
+    ] {
+        change(&directory, &store, one, made.clone())
+            .await
+            .expect("changed");
+        let told = std::mem::take(&mut *told.lock().expect("sound"));
+        let expected: Vec<_> = state.map(|state| (account, state)).into_iter().collect();
+        assert_eq!(told, expected, "{made:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_closed_account_keeps_its_address_and_takes_no_attribute() {
     let site = Site::new("account-closed");

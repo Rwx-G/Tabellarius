@@ -42,8 +42,12 @@ impl SignIn for Accounts {
                 _ => {}
             }
             let account = AccountId::from_allocated(NonZeroU64::new(7).expect("not zero"));
+            let signed_in = SignedIn {
+                account,
+                until: Box::pin(pending()),
+            };
             (*credential.password == "right")
-                .then_some(account)
+                .then_some(signed_in)
                 .ok_or(SignInFailure::Refused)
         })
     }

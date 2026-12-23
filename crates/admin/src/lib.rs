@@ -15,6 +15,7 @@ mod accounts;
 mod activation;
 mod alerts;
 mod aliases;
+mod app_passwords;
 mod audit;
 mod certificates;
 mod domains;
@@ -50,6 +51,10 @@ pub use alerts::{Alert, AlertList};
 pub use aliases::{
     AliasAddition, AliasChanged, AliasPage, AliasSummary, AliasTargetAddition, AliasView,
     CatchAllChoice, CatchAllChosen, Leading, LeadingAlias, Listed,
+};
+pub use app_passwords::{
+    AppPasswordAddition, AppPasswordCreated, AppPasswordList, AppPasswordRevoked, AppPasswordUse,
+    AppPasswordView,
 };
 pub use audit::AuditVerification;
 pub use certificates::{
@@ -130,6 +135,11 @@ pub const CHANGES_SEGMENT: &str = "changes";
 /// The segment below an account where a [`PasswordReset`] is posted.
 pub const PASSWORD_RESET_SEGMENT: &str = "password-reset";
 
+/// The segment below an account with its [`AppPasswordList`], where an
+/// [`AppPasswordAddition`] is posted. Each is one segment below, its id, which
+/// a [`Removal`] deletes.
+pub const APP_PASSWORDS_SEGMENT: &str = "app-passwords";
+
 /// Where an [`Activation`] is posted, under [`API_PREFIX`]: the link says of
 /// which account it is.
 pub const ACTIVATION_PATH: &str = "/activation";
@@ -168,6 +178,7 @@ pub fn router(admin: Admin) -> Router {
     let domain = format!("{DOMAINS_PATH}/{{domain}}");
     let host_names = format!("{domain}/{HOST_NAMES_SEGMENT}");
     let account = format!("{ACCOUNTS_PATH}/{{address}}");
+    let app_passwords = format!("{account}/{APP_PASSWORDS_SEGMENT}");
     let alias = format!("{ALIASES_PATH}/{{address}}");
     let targets = format!("{alias}/{TARGETS_SEGMENT}");
     let api = Router::new()
@@ -216,6 +227,14 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{account}/{PASSWORD_RESET_SEGMENT}"),
             post(activation::reset_password),
+        )
+        .route(
+            &app_passwords,
+            get(app_passwords::list).post(app_passwords::create),
+        )
+        .route(
+            &format!("{app_passwords}/{{id}}"),
+            delete(app_passwords::revoke),
         )
         .route(ACTIVATION_PATH, post(activation::activate))
         .with_state(Arc::new(admin));

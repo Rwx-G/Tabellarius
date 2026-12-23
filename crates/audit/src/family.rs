@@ -255,6 +255,12 @@ impl RecordEntry {
             | Action::AccountActivationLinkIssue
             | Action::AccountPasswordSet
             | Action::AccountPasswordRevoke => (None, None, false),
+            Action::AccountAppPasswordCreate { app_password } => {
+                (None, Some(app_password.to_string()), false)
+            }
+            Action::AccountAppPasswordRevoke { app_password } => {
+                (Some(app_password.to_string()), None, false)
+            }
             Action::AccountRename { old, new } => {
                 let old = names.of_address(old)?;
                 (Some(old), Some(names.of_address(new)?), false)
