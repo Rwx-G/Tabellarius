@@ -298,6 +298,7 @@ fn an_account_journal_commits_at_idle_close_and_its_failures_outlive_the_databas
         .block_on(store.journal(name, sign_in(AT + 2)))
         .expect("buffered");
 
+    store.wait_released(id);
     fixture.clock.elapse(ACCOUNT_IDLE_CLOSE);
     let closed = fixture
         .runtime
