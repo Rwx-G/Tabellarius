@@ -236,6 +236,7 @@ The Administrator can create, suspend, rename and delete Mailbox accounts, set t
 - Creating a Mailbox account, or resetting its password, issues an Activation link instead of a password: single-use, valid 72 hours `[ASSUMPTION: 72 hours]`, shown once to the Administrator, who can also have it sent to an external address they type. The User opens it, chooses a password (FR-17), is offered 2FA (FR-18), and is signed in to the Account portal.
 - When the Administrator has the link sent to an external address, the server sends it as system mail from the `postmaster` address of the account's Hosted domain; the audit log records the target address, never the link.
 - Issuing a new Activation link for an account invalidates the previous one; until the link is used, the Admin console shows the account as pending with the link's expiry.
+- A password reset leaves the current password working until the link is used, unless the Administrator chooses to revoke it at once, which the audit log records.
 - When links are issued for several accounts at once (an import, FR-72, or a forced reset of legacy hashes, FR-17), they are delivered as one list, shown once.
 - When the account has 2FA on, the Activation link only sets the password: the User then signs in with the password and the second factor, unless an Administrator also reset the account's 2FA. A reset link never opens a session on its own.
 - An Activation link is deleted when it is redeemed and purged when it expires (NFR-23), so the server keeps no record of who issued a spent link.

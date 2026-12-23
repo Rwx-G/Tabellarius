@@ -6,29 +6,31 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tabellarius_admin::{
-    ACCOUNTS_PATH, AFTER_PARAMETER, ALERTS_PATH, ALIASES_PATH, API_PREFIX, AUDIT_VERIFY_PATH,
-    AccountAddition, AccountChange, AccountChangeRequest, AccountChanged, AccountCreated,
-    AccountPage, AccountState, AccountSummary, AccountView, AddressView, AlertList, AliasAddition,
-    AliasChanged, AliasPage, AliasSummary, AliasTargetAddition, AliasView, AuditVerification,
-    CATCH_ALL_SEGMENT, CERTIFICATES_PATH, CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen,
-    CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH,
-    DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification, DomainView,
-    HOST_NAMES_SEGMENT, IssuanceState, Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange,
-    MtaStsModeSet, NameAddition, NameView, POSTMASTER_SEGMENT, PostmasterChoice, PostmasterChosen,
-    Removal, SETTINGS_PATH, STATUS_PATH, SettingChange, SettingChanged, SettingView, Status,
-    TARGETS_SEGMENT, VERIFICATION_SEGMENT, WriterState,
+    ACCOUNTS_PATH, ACTIVATION_PATH, AFTER_PARAMETER, ALERTS_PATH, ALIASES_PATH, API_PREFIX,
+    AUDIT_VERIFY_PATH, AccountAddition, AccountChange, AccountChangeRequest, AccountChanged,
+    AccountCreated, AccountPage, AccountState, AccountSummary, AccountView, Activated, Activation,
+    AddressView, AlertList, AliasAddition, AliasChanged, AliasPage, AliasSummary,
+    AliasTargetAddition, AliasView, AuditVerification, CATCH_ALL_SEGMENT, CERTIFICATES_PATH,
+    CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen, CertificateGroup, CertificatePage,
+    CheckOutcome, CheckSubject, DOMAINS_PATH, DnsRecordToPublish, DnssecState, DomainAddition,
+    DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState, IssuedLink,
+    Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
+    PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued,
+    PostmasterChoice, PostmasterChosen, Removal, SETTINGS_PATH, STATUS_PATH, SettingChange,
+    SettingChanged, SettingView, Status, TARGETS_SEGMENT, VERIFICATION_SEGMENT, WriterState,
 };
 use tabellarius_types::address::Address;
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
 use tabellarius_types::utc::Utc;
 use tokio::net::UnixStream;
+use zeroize::Zeroizing;
 
 use crate::dns_status::{DNS_STATUS_PATH, DnsStatus, DnsValidation};
 
@@ -78,12 +80,12 @@ impl AdminClient {
 
     /// The status of the server.
     pub(crate) fn status(&self) -> Result<Status, ClientError> {
-        self.call(Method::GET, STATUS_PATH, String::new())
+        self.call(Method::GET, STATUS_PATH, Bytes::new())
     }
 
     /// Every setting of the server.
     pub(crate) fn settings(&self) -> Result<Vec<SettingView>, ClientError> {
-        self.call(Method::GET, SETTINGS_PATH, String::new())
+        self.call(Method::GET, SETTINGS_PATH, Bytes::new())
     }
 
     /// The setting `key`.
@@ -111,17 +113,17 @@ impl AdminClient {
 
     /// Has the server verify its audit log.
     pub(crate) fn verify_audit_log(&self) -> Result<AuditVerification, ClientError> {
-        self.call(Method::GET, AUDIT_VERIFY_PATH, String::new())
+        self.call(Method::GET, AUDIT_VERIFY_PATH, Bytes::new())
     }
 
     /// The alerts of the server.
     pub(crate) fn alerts(&self) -> Result<AlertList, ClientError> {
-        self.call(Method::GET, ALERTS_PATH, String::new())
+        self.call(Method::GET, ALERTS_PATH, Bytes::new())
     }
 
     /// How the server resolves names.
     pub(crate) fn dns_status(&self) -> Result<DnsStatus, ClientError> {
-        self.call(Method::GET, DNS_STATUS_PATH, String::new())
+        self.call(Method::GET, DNS_STATUS_PATH, Bytes::new())
     }
 
     /// The names of the server by certificate, page after page.
@@ -129,7 +131,7 @@ impl AdminClient {
         let mut groups = Vec::new();
         let mut path = CERTIFICATES_PATH.to_owned();
         loop {
-            let page: CertificatePage = self.call(Method::GET, &path, String::new())?;
+            let page: CertificatePage = self.call(Method::GET, &path, Bytes::new())?;
             groups.extend(page.groups);
             let Some(next) = page.next else {
                 return Ok(groups);
@@ -144,7 +146,7 @@ impl AdminClient {
         let mut domains = Vec::new();
         let mut path = DOMAINS_PATH.to_owned();
         loop {
-            let page: DomainPage = self.call(Method::GET, &path, String::new())?;
+            let page: DomainPage = self.call(Method::GET, &path, Bytes::new())?;
             domains.extend(page.domains);
             let Some(next) = page.next else {
                 return Ok(domains);
@@ -216,7 +218,7 @@ impl AdminClient {
         let mut aliases = Vec::new();
         let mut path = ALIASES_PATH.to_owned();
         loop {
-            let page: AliasPage = self.call(Method::GET, &path, String::new())?;
+            let page: AliasPage = self.call(Method::GET, &path, Bytes::new())?;
             aliases.extend(page.aliases);
             let Some(next) = page.next else {
                 aliases.sort_by(|one, other| one.address.address.cmp(&other.address.address));
@@ -228,7 +230,7 @@ impl AdminClient {
 
     /// The Alias at `address`.
     pub(crate) fn alias(&self, address: &str) -> Result<AliasView, ClientError> {
-        self.call(Method::GET, &alias_path(address), String::new())
+        self.call(Method::GET, &alias_path(address), Bytes::new())
     }
 
     /// Creates an Alias at `address` that leads to `targets`, for `reason`.
@@ -289,7 +291,7 @@ impl AdminClient {
         let mut accounts = Vec::new();
         let mut path = ACCOUNTS_PATH.to_owned();
         loop {
-            let page: AccountPage = self.call(Method::GET, &path, String::new())?;
+            let page: AccountPage = self.call(Method::GET, &path, Bytes::new())?;
             accounts.extend(page.accounts);
             let Some(next) = page.next else {
                 accounts.sort_by(|one, other| one.address.address.cmp(&other.address.address));
@@ -301,7 +303,7 @@ impl AdminClient {
 
     /// The account at `address`.
     pub(crate) fn account(&self, address: &str) -> Result<AccountView, ClientError> {
-        self.call(Method::GET, &account_path(address), String::new())
+        self.call(Method::GET, &account_path(address), Bytes::new())
     }
 
     /// Creates an account at `address` for `reason`.
@@ -315,6 +317,31 @@ impl AdminClient {
             reason: reason.map(str::to_owned),
         };
         self.send(Method::POST, ACCOUNTS_PATH, &addition)
+    }
+
+    /// Has a new Activation link issued for the account at `address`, for
+    /// `reason`, and its password revoked if `revoke_password`.
+    pub(crate) fn reset_password(
+        &self,
+        address: &str,
+        revoke_password: bool,
+        reason: Option<&str>,
+    ) -> Result<PasswordResetIssued, ClientError> {
+        let request = PasswordReset {
+            reason: reason.map(str::to_owned),
+            revoke_password,
+        };
+        let path = format!("{}/{PASSWORD_RESET_SEGMENT}", account_path(address));
+        self.send(Method::POST, &path, &request)
+    }
+
+    /// Sets `password` for the account that `link` is of.
+    pub(crate) fn activate(&self, link: &str, password: &str) -> Result<Activated, ClientError> {
+        let request = Activation {
+            link: link.to_owned().into(),
+            password: password.to_owned().into(),
+        };
+        self.send(Method::POST, ACTIVATION_PATH, &request)
     }
 
     /// Makes `change` to the account at `address` for `reason`.
@@ -344,7 +371,7 @@ impl AdminClient {
     /// Has the server verify the DNS records of the Hosted domain `domain`.
     pub(crate) fn verify_domain(&self, domain: &str) -> Result<DomainVerification, ClientError> {
         let path = format!("{}/{VERIFICATION_SEGMENT}", domain_path(domain));
-        self.call(Method::GET, &path, String::new())
+        self.call(Method::GET, &path, Bytes::new())
     }
 
     /// Adds `host_name` to the client host names of `domain` for `reason`.
@@ -401,15 +428,16 @@ impl AdminClient {
         self.send(Method::DELETE, path, &removal)
     }
 
-    /// [`AdminClient::call`] with `body` as JSON.
+    /// [`AdminClient::call`] with `body` as JSON, which is wiped once sent: it
+    /// may hold a password.
     fn send<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
         body: &impl Serialize,
     ) -> Result<T, ClientError> {
-        let body = serde_json::to_string(body).map_err(|_| ClientError::Unreadable)?;
-        self.call(method, path, body)
+        let body = json(body).map_err(|_| ClientError::Unreadable)?;
+        self.call(method, path, Bytes::from_owner(body))
     }
 
     /// Sends one request with the JSON `body` and reads the answer.
@@ -417,7 +445,7 @@ impl AdminClient {
         &self,
         method: Method,
         path: &str,
-        body: String,
+        body: Bytes,
     ) -> Result<T, ClientError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -433,6 +461,29 @@ impl AdminClient {
         })?;
         serde_json::from_slice(&answer).map_err(|_| ClientError::Unreadable)
     }
+}
+
+/// `value` as JSON, in memory that is wiped.
+fn json(value: &impl Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    struct Length(usize);
+
+    impl io::Write for Length {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, value)?;
+    // Never grown, so no copy is left behind unzeroized.
+    let mut text = Zeroizing::new(Vec::with_capacity(length.0));
+    serde_json::to_writer(&mut *text, value)?;
+    Ok(text)
 }
 
 /// The path of the Hosted domain `domain`.
@@ -473,8 +524,8 @@ async fn exchange(
     socket: &Path,
     method: Method,
     path: &str,
-    body: String,
-) -> Result<Vec<u8>, ClientError> {
+    body: Bytes,
+) -> Result<Bytes, ClientError> {
     let stream = UnixStream::connect(socket)
         .await
         .map_err(|source| match source.kind() {
@@ -512,7 +563,7 @@ async fn exchange(
             .await
             .map_err(|_| ClientError::Unreadable)?;
         if status.is_success() {
-            return Ok(body.to_vec());
+            return Ok(body);
         }
         let problem: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         Err(ClientError::Refused {
@@ -655,6 +706,7 @@ impl fmt::Display for AccountReport<'_> {
             closed_at_unix_ms,
             quota_bytes,
             send_as,
+            activation_link_expires_at_unix_ms,
         } = self.0;
         writeln!(formatter, "address  {}", Mailbox(&account.address))?;
         writeln!(formatter, "id       {}", account.id)?;
@@ -673,7 +725,26 @@ impl fmt::Display for AccountReport<'_> {
         for address in send_as {
             writeln!(formatter, "send as  {}", Mailbox(address))?;
         }
+        if let Some(at) = activation_link_expires_at_unix_ms {
+            let until = Utc(*at);
+            writeln!(formatter, "link     one is pending, until {until}")?;
+        }
         Ok(())
+    }
+}
+
+/// An Activation link as the command that issued it prints it, on a line of
+/// its own.
+pub(crate) struct LinkReport<'a>(pub(crate) &'a IssuedLink);
+
+impl fmt::Display for LinkReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let until = Utc(self.0.expires_at_unix_ms);
+        writeln!(
+            formatter,
+            "Activation link, shown this once, which works once until {until}:"
+        )?;
+        writeln!(formatter, "{}", self.0.url.expose())
     }
 }
 
@@ -1215,6 +1286,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_body_is_written_once_in_memory_of_its_size() {
+        let body = Activation {
+            link: "a \"link\"".to_owned().into(),
+            password: "\u{e9}".repeat(500).into(),
+        };
+        let written = json(&body).expect("written");
+        assert_eq!(written.capacity(), written.len());
+        assert_eq!(*written, serde_json::to_vec(&body).expect("written"));
+    }
+
+    #[test]
     fn a_key_is_one_path_segment_whatever_was_typed() {
         for (key, segment) in [
             ("server.drain_deadline", "server.drain_deadline"),
@@ -1415,6 +1497,7 @@ mod tests {
             closed_at_unix_ms: Some(1_796_515_200_000),
             quota_bytes: Some(42),
             send_as: vec![list[0].address.clone(), list[1].address.clone()],
+            activation_link_expires_at_unix_ms: Some(1_796_515_200_000),
         };
         assert_eq!(
             AccountReport(&view).to_string(),
@@ -1423,7 +1506,8 @@ mod tests {
              state    closed since 2026-12-06 00:00:00 UTC\n\
              quota    42 bytes\n\
              send as  a@example.org\n\
-             send as  b@example.org\n"
+             send as  b@example.org\n\
+             link     one is pending, until 2026-12-06 00:00:00 UTC\n"
         );
         let without_store = AccountSummary {
             store_ready: false,
@@ -1443,6 +1527,7 @@ mod tests {
         view.closed_at_unix_ms = None;
         view.quota_bytes = None;
         view.send_as.clear();
+        view.activation_link_expires_at_unix_ms = None;
         assert_eq!(
             AccountReport(&view).to_string(),
             "address  a@example.org\nid       an-id\nstate    active\nquota    none\n"

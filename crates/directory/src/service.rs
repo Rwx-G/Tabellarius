@@ -39,6 +39,9 @@ struct State {
     turn: tokio::sync::Mutex<()>,
 }
 
+/// Why another crate has nothing to join to the batch of an account.
+pub type JoinError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Why the directory was not changed.
 #[derive(Debug, thiserror::Error)]
 pub enum ChangeError {
@@ -58,6 +61,10 @@ pub enum ChangeError {
     /// get, though no account had it.
     #[error("the store of the account was asked for before the account")]
     StoreAskedBefore,
+    /// What another crate joins to the creation of an account failed:
+    /// nothing was committed.
+    #[error("what goes with the account could not be made: {0}")]
+    Joined(#[source] JoinError),
     /// The task making the change died; whether it was committed is not
     /// known here.
     #[error("the change did not come to its end")]
@@ -287,18 +294,25 @@ impl Directory {
     /// Creates an account whose primary address is `address`, with its store
     /// and its Mailboxes. It exists once its batch is committed: what fails
     /// after that is told in the answer and made up for later.
+    ///
+    /// `join` adds what other crates keep of an account to that batch, once
+    /// its id is known: the ops commit with the account or not at all. When
+    /// it fails, or the writer refuses one of its ops, there is no account,
+    /// and the id goes to the next one. The other changes wait while it
+    /// runs, so it does nothing long.
     pub async fn create_account(
         &self,
         store: &Arc<Store>,
         actor: Actor,
         at_unix_ms: i64,
         address: Address,
+        join: impl FnOnce(AccountId, &mut Batch) -> Result<(), JoinError> + Send + 'static,
     ) -> Result<NewAccount, ChangeError> {
         let state = Arc::clone(&self.state);
         let store = Arc::clone(store);
         self.to_its_end(async move {
             state
-                .create_account(&store, actor, at_unix_ms, address)
+                .create_account(&store, actor, at_unix_ms, address, join)
                 .await
         })
         .await
@@ -562,6 +576,7 @@ impl State {
         actor: Actor,
         at_unix_ms: i64,
         address: Address,
+        join: impl FnOnce(AccountId, &mut Batch) -> Result<(), JoinError>,
     ) -> Result<NewAccount, ChangeError> {
         let turn = self.turn.lock().await;
         let before = self.snapshot();
@@ -580,6 +595,7 @@ impl State {
         });
         let (after, mut batch) = self.planned(&before, actor, at_unix_ms, vec![change])?;
         batch.push::<KeyringFamily>(store.new_account_keys(account)?);
+        join(account, &mut batch).map_err(ChangeError::Joined)?;
         let flow = NewAccountStore {
             account,
             first_uid_validity,

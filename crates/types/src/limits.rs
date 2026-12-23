@@ -74,6 +74,90 @@ pub const CONCURRENT_PASSWORD_HASHES: usize = 2;
 /// moves with it. A capacity, not measured by S4.
 pub const PASSWORD_HASH_MEMORY_BYTES: u64 = 19 * MIB;
 
+/// Password hashes that wait for one of the [`CONCURRENT_PASSWORD_HASHES`]
+/// places; whoever comes after them is refused at once (FR-17). A hash takes
+/// some tens of milliseconds, so the last of them waits a second or two,
+/// which a mail client bears, and longer would only serve a flood. What
+/// waits holds a password and no memory for its hash. An initial value, not
+/// measured.
+pub const PASSWORD_HASHES_WAITING_MAX: usize = 64;
+
+/// The shortest password somebody may choose (FR-17), in code points after
+/// normalization.
+pub const PASSWORD_MIN_CODE_POINTS: usize = 15;
+
+/// The longest password somebody may choose (FR-17), in code points after
+/// normalization. No longer one is stored, so none is hashed at a sign-in.
+pub const PASSWORD_MAX_CODE_POINTS: usize = 128;
+
+/// The longest text that is normalized as a password. A password of
+/// [`PASSWORD_MAX_CODE_POINTS`] typed in its decomposed form takes at most
+/// four code points of four bytes for each of its own; what is longer is
+/// refused before any work is done on it.
+pub const PASSWORD_TEXT_MAX_BYTES: usize = PASSWORD_MAX_CODE_POINTS * 4 * 4;
+
+/// How long an Activation link can be used (FR-10).
+pub const ACTIVATION_LINK_LIFETIME: Duration = Duration::from_secs(72 * 60 * 60);
+
+/// How far ahead of the clock an Activation link may have been issued and
+/// still work: the steps of a time synchronisation. One from further ahead
+/// was issued while the clock was wrong, and would outlive
+/// [`ACTIVATION_LINK_LIFETIME`]. A value chosen here, not measured.
+pub const ACTIVATION_LINK_ISSUED_AHEAD_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// The rows the failed sign-ins of one journal interval take at most, one
+/// for each account, protocol and peer; past it they are counted together
+/// (AD-12), so a guess at one account from a few addresses keeps its rows. An
+/// initial value, not measured.
+pub const SIGN_IN_FAILURE_ROWS_PER_INTERVAL: usize = 16;
+
+/// The memory the counts of [`SIGN_IN_FAILURE_ROWS_PER_INTERVAL`] take at
+/// most, an upper estimate that `auth` holds its entries to. No line of
+/// [`MEMORY_BUDGET`]: it is lost in the rounding of the process baseline.
+pub const SIGN_IN_FAILURE_COUNTS_BYTES: usize = 4 * 1024;
+
+/// The rows the failed sign-ins of one hour take at most; past it they are
+/// counted together, in one more row for the hour. It is the budget of a day
+/// given out by the hour, so that a flood in the morning does not leave the
+/// whole day without an address. An initial value, not measured.
+pub const SIGN_IN_FAILURE_ROWS_PER_HOUR: u32 = 400;
+
+/// What a row of the journal of sign-ins takes on the disk with its indexes,
+/// an upper estimate that a test of `auth` holds it to.
+pub const SIGN_IN_ROW_BYTES: u64 = 128;
+
+/// What the failed sign-ins take on the disk at most, when a flood lasts as
+/// long as they are kept: 401 rows for each of the 4,392 hours of
+/// [`SECURITY_EVENTS_RETENTION`] are 1.76 million rows, 225 MB.
+pub const SIGN_IN_FAILURES_DISK_BYTES: u64 = 256 * MIB;
+
+const _: () = assert!(
+    (SIGN_IN_FAILURE_ROWS_PER_HOUR as u64 + 1)
+        * (SECURITY_EVENTS_RETENTION.as_secs() / (60 * 60))
+        * SIGN_IN_ROW_BYTES
+        <= SIGN_IN_FAILURES_DISK_BYTES,
+    "a flood of failed sign-ins fills more of the disk than its bound"
+);
+
+/// The least time a password hash takes on any processor: it fills and reads
+/// [`PASSWORD_HASH_MEMORY_BYTES`] twice. An estimate, not measured.
+pub const PASSWORD_HASH_SHORTEST: Duration = Duration::from_millis(10);
+
+/// The sign-in events one prune deletes at most, and those whose address it
+/// makes a pseudonym of, so that it does not hold the writer for long.
+pub const SIGN_IN_EVENTS_PER_PRUNE: u32 = 4096;
+
+// The most rows that come between two prunes: a success for each hash there
+// is time for, and the failures of each second, the interval of the journal.
+const _: () = assert!(
+    MAINTENANCE_INTERVAL.as_secs()
+        * (1000 / PASSWORD_HASH_SHORTEST.as_millis() as u64 * CONCURRENT_PASSWORD_HASHES as u64
+            + SIGN_IN_FAILURE_ROWS_PER_INTERVAL as u64
+            + 1)
+        <= SIGN_IN_EVENTS_PER_PRUNE as u64,
+    "sign-ins are written faster than they are pruned"
+);
+
 /// AD-3: read connections of one database's read pool, beside its one
 /// write connection. S4 measured one read connection of an account in
 /// ordinary use at 0.6 MiB with

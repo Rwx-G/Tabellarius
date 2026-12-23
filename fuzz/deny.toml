@@ -118,7 +118,7 @@ deny = [
     { crate = "bcrypt", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
     { crate = "blowfish", wrappers = ["bcrypt"], reason = "AD-10: reached only through the bcrypt verifier" },
     { crate = "md-5", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
-    { crate = "password-hash", wrappers = ["tabellarius-auth"], reason = "AD-10: password hashing lives in auth only" },
+    { crate = "password-hash", wrappers = ["argon2"], reason = "AD-10: reached only through argon2, which auth alone uses" },
     { crate = "sha-crypt", wrappers = ["tabellarius-auth"], reason = "AD-10: imported legacy hash verifiers live in auth only" },
 
     { crate = "rustls", wrappers = ["tabellarius-tls", "tokio-rustls"], reason = "AD-10: only tls builds TLS configurations" },

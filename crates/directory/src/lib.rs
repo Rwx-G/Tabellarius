@@ -23,7 +23,9 @@
 //! and a closed one keeps its address from any other. The batch that creates
 //! it wraps its keys and starts the flow that creates its store
 //! ([`CreateAccountStore`]), so an account that exists has its store or is
-//! about to. Addresses stay in the tables, the snapshot and the answers: the
+//! about to. Other crates join what an account is to have from the start to
+//! that batch ([`Directory::create_account`]), so there is never one without
+//! it. Addresses stay in the tables, the snapshot and the answers: the
 //! audit entries name accounts, and the addresses they are given, by
 //! pseudonyms.
 //!
@@ -102,7 +104,7 @@ pub use aliases::AliasChange;
 pub use load::{LoadError, RowProblem};
 pub use mta_sts::MtaStsMode;
 pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses};
-pub use service::{ChangeError, Changed, ChangedAccount, Directory, NewAccount};
+pub use service::{ChangeError, Changed, ChangedAccount, Directory, JoinError, NewAccount};
 pub use snapshot::{
     Account, Alias, RESERVED_LOCAL_PARTS, Recipient, Recipients, Resolution, Snapshot, Step,
 };

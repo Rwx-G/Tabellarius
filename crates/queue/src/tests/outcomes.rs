@@ -572,7 +572,7 @@ async fn a_record_keeps_an_account_that_was_deleted_meanwhile() {
     let mut accounts = Vec::new();
     for name in ["user01", "user02"] {
         let created = directory
-            .create_account(&store, system(), AT, address(name))
+            .create_account(&store, system(), AT, address(name), |_, _| Ok(()))
             .await
             .expect("created");
         accounts.push(created.id);

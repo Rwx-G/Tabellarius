@@ -1319,6 +1319,13 @@ impl Store {
             .await
     }
 
+    /// The wall time of the store (UTC Unix milliseconds): the clock, never
+    /// before the high-water mark `global.db` records. What must not become
+    /// valid again when the clock is set back is measured against it.
+    pub fn wall_time_unix_ms(&self) -> Result<i64, StoreError> {
+        Ok(self.state()?.wall.now_unix_ms())
+    }
+
     /// Runs `work`, which blocks or takes long, on the blocking pool. When
     /// the caller stops waiting, it runs to its end all the same, and what
     /// it gives is dropped there.

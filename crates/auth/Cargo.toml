@@ -1,0 +1,34 @@
+[package]
+name = "tabellarius-auth"
+description = "Credentials and sign-in of Tabellarius: passwords, Activation links and who may use what"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+argon2.workspace = true
+icu_normalizer.workspace = true
+serde.workspace = true
+tabellarius-audit.workspace = true
+tabellarius-crypto.workspace = true
+tabellarius-directory.workspace = true
+tabellarius-store.workspace = true
+tabellarius-tls.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The certificate of the connections of the tests.
+rcgen.workspace = true
+# The test KEK, the pause seams and the check of a key rotation.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+# The client of those connections.
+tabellarius-tls = { workspace = true, features = ["test-verifier"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

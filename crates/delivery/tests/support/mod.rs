@@ -118,7 +118,7 @@ pub async fn add_account(
     }
     let address = Address::new(local_part, domain()).expect("an address");
     let created = directory
-        .create_account(store, system(), now, address)
+        .create_account(store, system(), now, address, |_, _| Ok(()))
         .await
         .expect("created");
     assert!(created.store_ready);

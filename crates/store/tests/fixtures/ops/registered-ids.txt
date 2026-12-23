@@ -61,3 +61,9 @@
 9 queue 1 AcceptInbound grows
 9 queue 2 SetInboundOutcome does-not-grow
 9 queue 3 PruneInbound does-not-grow
+10 auth 1 IssueActivationLink grows
+10 auth 2 RedeemActivationLink grows
+10 auth 3 ReplacePasswordHash grows
+10 auth 4 PruneActivationLinks does-not-grow
+10 auth 5 StoreSecondFactor grows
+10 auth 6 RevokePassword does-not-grow

@@ -15,7 +15,8 @@ use super::*;
 use crate::accounts::Asked;
 use crate::ops::{Change, DirectoryError, DirectoryOp, Rules};
 use crate::{
-    Account, AccountChange, AccountState, Alias, Changed, NewAccount, Recipient, Recipients, Step,
+    Account, AccountChange, AccountState, Alias, Changed, JoinError, NewAccount, Recipient,
+    Recipients, Step,
 };
 
 pub(super) fn address(text: &str) -> Address {
@@ -28,7 +29,7 @@ pub(super) async fn create(
     text: &str,
 ) -> Result<NewAccount, ChangeError> {
     directory
-        .create_account(store, peer(), AT, address(text))
+        .create_account(store, peer(), AT, address(text), |_, _| Ok(()))
         .await
 }
 
@@ -454,7 +455,9 @@ async fn no_two_accounts_share_a_uid_validity() {
             AT - 60_000
         };
         let text = address(&format!("user{index}@example.org"));
-        let account = directory.create_account(&store, peer(), at, text).await;
+        let account = directory
+            .create_account(&store, peer(), at, text, |_, _| Ok(()))
+            .await;
         let id = account.expect("created").id;
         given.extend(validities(&mailboxes(&store, id).await));
     }
@@ -579,7 +582,13 @@ async fn create_blocked(
     let id = account_number(1);
     let place = block_store(site, id);
     let account = directory
-        .create_account(store, peer(), LATER, address("user01@example.org"))
+        .create_account(
+            store,
+            peer(),
+            LATER,
+            address("user01@example.org"),
+            |_, _| Ok(()),
+        )
         .await
         .expect("the account exists");
     assert_eq!(
@@ -781,6 +790,102 @@ async fn an_account_the_audit_log_refuses_is_not_created_at_all() {
     assert_eq!(store.open_intents().await.expect("read"), 0);
     assert_eq!(account_directories(&site), 0);
     assert!(Arc::ptr_eq(&snapshot, &directory.snapshot()));
+    stop(store, directory).await;
+}
+
+/// The domains the rows of [`Users`] name.
+async fn used(store: &Store) -> Vec<String> {
+    store
+        .read(GLOBAL, |connection| {
+            connection
+                .prepare("SELECT domain FROM test_users ORDER BY rowid")?
+                .query_map([], |row| row.get(0))?
+                .collect()
+        })
+        .await
+        .expect("read")
+}
+
+#[tokio::test]
+async fn what_is_joined_to_an_account_is_stored_with_it() {
+    let site = Site::new("account-joined");
+    let (store, directory) = with_domains(&site, &["example.org"]).await;
+    let (told, id) = std::sync::mpsc::channel();
+    let account = directory
+        .create_account(
+            &store,
+            peer(),
+            AT,
+            address("user01@example.org"),
+            move |account, batch| {
+                batch.push::<Users>("example.org".to_owned());
+                Ok(told.send(account)?)
+            },
+        )
+        .await
+        .expect("created");
+    assert_eq!(id.try_recv(), Ok(account.id));
+    assert_eq!(used(&store).await, ["example.org"]);
+    assert_whole(&store, account.id).await;
+    stop(store, directory).await;
+}
+
+/// What joins an account fails before the batch, is refused by the writer, or
+/// panics: there is no account, and the next one is created as if nobody had
+/// asked.
+#[tokio::test]
+async fn an_account_whose_joined_part_fails_is_not_created_at_all() {
+    type Join = fn(AccountId, &mut Batch) -> Result<(), JoinError>;
+    type Expected = fn(&ChangeError) -> bool;
+    let cases: [(Join, Expected); 3] = [
+        (
+            |_, batch| {
+                batch.push::<Users>("example.org".to_owned());
+                Err("it has none".into())
+            },
+            |error| matches!(error, ChangeError::Joined(why) if why.to_string() == "it has none"),
+        ),
+        (
+            |_, batch| {
+                batch.push::<Users>("example.net".to_owned());
+                Ok(())
+            },
+            |error| {
+                matches!(
+                    error,
+                    ChangeError::Store(StoreError::OpFailed {
+                        source: OpFailure::Prepare(source),
+                        ..
+                    }) if matches!(source.downcast_ref(), Some(UsersError::NoDomain))
+                )
+            },
+        ),
+        (
+            |_, _| panic!("a join that panics"),
+            |error| matches!(error, ChangeError::Died),
+        ),
+    ];
+    let site = Site::new("account-not-joined");
+    let (store, directory) = with_domains(&site, &["example.org"]).await;
+    let before = log_length(&store).await;
+    let snapshot = directory.snapshot();
+    for (join, expected) in cases {
+        let asked = address("user01@example.org");
+        let failed = directory
+            .create_account(&store, peer(), AT, asked, join)
+            .await
+            .expect_err("not created");
+        assert!(expected(&failed), "{failed:?}");
+        assert_eq!(log_length(&store).await, before);
+        assert_eq!(store.open_intents().await.expect("read"), 0);
+        assert_eq!(account_directories(&site), 0);
+        assert!(Arc::ptr_eq(&snapshot, &directory.snapshot()));
+    }
+    assert_eq!(used(&store).await, [""; 0]);
+    let next = create(&directory, &store, "user01@example.org");
+    let next = tokio::time::timeout(Duration::from_secs(30), next).await;
+    let next = next.expect("nobody holds the turn").expect("created");
+    assert_eq!(next.id, account_number(1));
     stop(store, directory).await;
 }
 

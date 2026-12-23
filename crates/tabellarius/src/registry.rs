@@ -19,6 +19,7 @@
 use tabellarius_acme::AcmeFamily;
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
+use tabellarius_auth::AuthFamily;
 use tabellarius_config::{SettingsFamily, SettingsRegistryError};
 use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, DirectoryFamily};
@@ -91,6 +92,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<AcmeFamily>()
         .family::<MailboxFamily>()
         .family::<QueueFamily>()
+        .family::<AuthFamily>()
 }
 
 /// Every op family of this build.

@@ -1380,7 +1380,7 @@ fn a_waiting_retirement_is_tried_again_only_after_its_interval() {
     let fixture = Fixture::new("maintain-retry-interval");
     let store = fixture.open();
     let (first, hash) = store
-        .keyed_hasher(GammaTokens::SCOPE)
+        .keyed_hasher(GammaTokens::LABEL, GammaTokens::SCOPE)
         .expect("hasher")
         .newest(b"a live token");
     let expires_at = fixture.clock.now_unix_ms() + millis(RETIREMENT_RETRY_INTERVAL * 100);
@@ -1942,6 +1942,9 @@ fn an_operator_reset_records_the_clock_as_the_mark() {
         maintain(&store).wall_clock_high_water_unix_ms,
         Some(AT_UNIX_MS)
     );
+    // A clock set back does not set back the time of the store.
+    clock.set(AT_UNIX_MS - 60_000);
+    assert_eq!(store.wall_time_unix_ms().expect("open"), AT_UNIX_MS);
     // A jump the store refuses, while the clock is in fact right.
     let right = AT_UNIX_MS + millis(Duration::from_secs(40 * 86_400));
     clock.set(right);

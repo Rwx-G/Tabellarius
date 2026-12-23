@@ -25,6 +25,7 @@ tabellarius-acme.workspace = true
 tabellarius-admin.workspace = true
 tabellarius-alert.workspace = true
 tabellarius-audit.workspace = true
+tabellarius-auth.workspace = true
 tabellarius-config.workspace = true
 tabellarius-crypto.workspace = true
 tabellarius-delivery.workspace = true

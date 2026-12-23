@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its DNS resolver, its web listeners, its certificates, the mail it receives on port 25 and the delivery of messages. Each protocol epic will add its own sections: IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its passwords, its DNS resolver, its web listeners, its certificates, the mail it receives on port 25 and the delivery of messages. Each protocol epic will add its own sections: IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -123,6 +123,21 @@ Accounts appear in entries only as pseudonyms, an HMAC under a key derived from 
 
 Each entry keeps the generation of the server data key it names live, since it could not be checked without it. So a rotation does not get rid of the old generations, one rotated away because it may have been exposed included: they stay in `server.keys`, and whoever has one can still compute the MACs of the entries it covers, until entries are pruned (story 12.8).
 
+## Passwords and Activation links
+
+The attacker guesses passwords from outside, or reads what the server stores or writes about them.
+
+- **What is stored.** A password is an argon2id hash with a salt of its own, a token of an Activation link an HMAC under a key derived from the server data key, so neither can be read back from the database. The passwords a holder may choose have a least length and no other rule.
+- **One refusal.** An unknown address, a wrong password, an account without one, suspended or closed, and one that has a second factor are refused alike, each after a hash of the same cost. What an attacker measures does not tell which it was, as long as every stored hash has the parameters of today: the hash made for an account that has none has those, so an account with a weaker one would answer faster until its next sign-in renews it. No version has stored another. Somebody who knew a password that was replaced during their very sign-in is refused after a second hash.
+- **What guessing costs.** Hashes run a few at a time, in memory that is counted (`CONCURRENT_PASSWORD_HASHES`), and a bounded number of attempts wait (`PASSWORD_HASHES_WAITING_MAX`). Beyond it an attempt is refused at once, which reveals the load of the server and nothing about the account.
+- **In clear, nowhere.** The code that verifies a password takes a proof that the connection is encrypted, which only an accepted TLS connection gives. Passwords and tokens are arguments of no command, and go into no log, error, audit entry nor journal of sign-ins.
+- **An Administrator** has a link issued and never learns the password. One who keeps the link can use it before the holder does: the link of the holder is then refused, and the audit log has both the issue and the use.
+- **A stolen password** works until the holder uses the link of a reset, unless the reset revokes it: its hash is then deleted with the commit of the link, and a sign-in or a renewal of the hash that was under way neither succeeds nor brings it back. Nothing closes a session that is open; no protocol opens one yet.
+- **The journal of sign-ins** keeps the address of a peer for `SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER`, then a pseudonym under a key of that day that is held in memory alone, so the address cannot be found again, nor one day linked to another. A restart loses that key, and one address then has two pseudonyms for the same day: less can be told from the journal, never more. A failure keeps the network of 64 bits of an IPv6 address, not the address. So many failures of an hour name their peer (`SIGN_IN_FAILURE_ROWS_PER_HOUR`), however often the server starts; the others are counted in one row, so a flood that lasts as long as the journal keeps it takes `SIGN_IN_FAILURES_DISK_BYTES` at most, and hides from the journal, until the next hour, who else guesses.
+- **A clock that is wrong.** An Activation link expires by the clock of the store, which does not go back once the store trusts it, so a clock set back gives a link no more time. One issued while the clock was ahead does not work once the clock is right, and is deleted.
+
+Not protected: nothing slows down the guesses against one account yet, and a flood that fills the queue has legitimate sign-ins refused as well. The operation log keeps the hashes of earlier passwords, sealed like everything else, until it is truncated. The libraries for HTTP and JSON keep what they read and write in buffers nobody wipes, so a password or a link can stay in the memory of the server, or of the command, after its request.
+
 ## Logs
 
 The attacker is someone who reads the journal, or a copy of it, without access to the store.
@@ -221,6 +236,7 @@ Not protected: until the op log is pruned, the entry of a deleted message still 
 
 - `crates/crypto/src/lib.rs`: key hierarchy, sealing format, what zeroization covers, what blob ids reveal.
 - `crates/vfs/src/lib.rs`: page and WAL sealing, "What is not protected".
+- `crates/auth/src/lib.rs`: what a sign-in, a link and the journal promise.
 - `crates/dns/src/lib.rs`: what each kind of answer means.
 - `crates/smtp/src/lib.rs`: what ends a session, what a reply promises, what is logged.
 - `crates/tls/src/lib.rs`: the policy, how a certificate is chosen, outgoing connections.

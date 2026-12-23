@@ -16,6 +16,7 @@ serde_json.workspace = true
 tabellarius-acme.workspace = true
 tabellarius-alert.workspace = true
 tabellarius-audit.workspace = true
+tabellarius-auth.workspace = true
 tabellarius-config.workspace = true
 tabellarius-directory.workspace = true
 tabellarius-dnscheck.workspace = true
@@ -23,6 +24,7 @@ tabellarius-http.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 # The test KEK, and the seams that stop a writer and change rows behind the

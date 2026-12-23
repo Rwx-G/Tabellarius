@@ -103,7 +103,7 @@ may_depend_on = ["auth", "directory", "audit", "store", "crypto"]
 
 [crates.auth]
 layer = 2
-may_depend_on = ["directory", "audit", "store", "crypto"]
+may_depend_on = ["directory", "audit", "store", "tls", "crypto"]
 
 [crates.directory]
 layer = 2

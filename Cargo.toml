@@ -15,6 +15,8 @@ repository = "https://github.com/Rwx-G/Tabellarius"
 
 [workspace.dependencies]
 arc-swap = "1.9.5"
+# Password hashes, named by `auth` alone (AD-10).
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 # Only the aws-lc-sys backend: nothing here uses the other default features.
 # hickory-resolver turns `ring-io` on for itself.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
@@ -31,6 +33,9 @@ hyper = { version = "1.13.1", default-features = false }
 # `tokio` only: the I/O and timer adapters. Its client stays out of the
 # graph (AD-14).
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+# The Unicode form passwords are hashed in (owner decision 2026-12-23), at the
+# version `idna` brings.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # Internationalized domain names (owner decision 2026-12-22), at the version
 # hickory-resolver brings.
 idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
@@ -58,7 +63,7 @@ prometheus-client = "0.26.0"
 # of `crypto`.
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks"] }
-rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "net", "process", "termios"] }
 # Named by `tls` alone (AD-10), like tokio-rustls.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sd-notify = "0.5.0"
@@ -69,6 +74,7 @@ tabellarius-acme = { path = "crates/acme" }
 tabellarius-admin = { path = "crates/admin" }
 tabellarius-alert = { path = "crates/alert" }
 tabellarius-audit = { path = "crates/audit" }
+tabellarius-auth = { path = "crates/auth" }
 tabellarius-config = { path = "crates/config" }
 tabellarius-crypto = { path = "crates/crypto" }
 tabellarius-delivery = { path = "crates/delivery" }
@@ -102,6 +108,14 @@ zeroize = "1.9.2"
 # this list, and this list against the AD-24 rule of the spine.
 [workspace.metadata.tabellarius]
 exact-pins = ["mail-parser", "mail-builder", "mail-auth", "imap-codec", "imap-types", "postcard"]
+
+# A password hash is memory-hard: without optimization one takes a second, and
+# the tests run many.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "fat"

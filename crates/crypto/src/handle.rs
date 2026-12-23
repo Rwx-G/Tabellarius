@@ -10,6 +10,7 @@
 
 use aws_lc_rs::aead::{AES_256_GCM, AES_256_GCM_SIV, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::{hmac, rand};
+use zeroize::Zeroizing;
 
 use crate::closed::closed_enum;
 use crate::error::CryptoError;
@@ -244,6 +245,14 @@ impl MacKey {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, bytes),
         }
+    }
+
+    /// Draws a key that is derived from nothing and stored nowhere: once it
+    /// is dropped, nobody can compute its tags again.
+    pub fn ephemeral() -> Result<Self, CryptoError> {
+        let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
+        rand::fill(bytes.as_mut())?;
+        Ok(Self::new(&bytes))
     }
 
     /// The HMAC-SHA-256 tag of `data`.

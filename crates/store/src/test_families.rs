@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tabellarius_crypto::{
-    CREDENTIAL_NAME, CredentialError, CredentialName, KeyGeneration, MasterKeys,
+    CREDENTIAL_NAME, CredentialError, CredentialLabel, CredentialName, KeyGeneration, MasterKeys,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::family::FamilyId;
@@ -670,6 +670,8 @@ impl OpFamily for Gamma {
 pub trait KeyedLookupCase {
     /// The database holding the rows.
     const DATABASE: DatabaseName;
+    /// The label of the case's keyed hasher.
+    const LABEL: CredentialLabel;
     /// The scope of the case's keyed hasher.
     const SCOPE: &'static [u8];
     /// Counts the bounded-life rows with `generation = ?1 AND hash = ?2`.
@@ -708,6 +710,7 @@ fn check_batch() -> Batch {
 
 impl KeyedLookupCase for GammaTokens {
     const DATABASE: DatabaseName = DatabaseName::Global;
+    const LABEL: CredentialLabel = CredentialLabel::ServerToken;
     const SCOPE: &'static [u8] = b"gamma token";
     const FIND_BOUNDED: &'static str =
         "SELECT count(*) FROM gamma_tokens WHERE generation = ?1 AND hash = ?2";
@@ -759,7 +762,7 @@ async fn find_bounded<C: KeyedLookupCase>(
     store: &Store,
     secret: &'static [u8],
 ) -> Result<Option<(KeyGeneration, Vec<u8>)>, StoreError> {
-    let hasher = store.keyed_hasher(C::SCOPE)?;
+    let hasher = store.keyed_hasher(C::LABEL, C::SCOPE)?;
     for (generation, hash) in hasher.candidates(secret) {
         let hash = hash.to_vec();
         let probe = hash.clone();
@@ -803,7 +806,7 @@ pub async fn keyed_lookups_survive_rotation<C: KeyedLookupCase>(
     const BOUNDED: &[u8] = b"a session token";
     const PERMANENT: &[u8] = b"a deleted masked alias";
     let broken = KeyedLookupCheckFailed::Broken;
-    let (first, hash) = store.keyed_hasher(C::SCOPE)?.newest(BOUNDED);
+    let (first, hash) = store.keyed_hasher(C::LABEL, C::SCOPE)?.newest(BOUNDED);
     store
         .submit(
             C::DATABASE,
@@ -827,7 +830,7 @@ pub async fn keyed_lookups_survive_rotation<C: KeyedLookupCase>(
     if found_under != first {
         return Err(broken("the bounded row matched under another generation"));
     }
-    let (newest, new_hash) = store.keyed_hasher(C::SCOPE)?.newest(BOUNDED);
+    let (newest, new_hash) = store.keyed_hasher(C::LABEL, C::SCOPE)?.newest(BOUNDED);
     if newest != rotated {
         return Err(broken("the newest generation is not the rotated one"));
     }

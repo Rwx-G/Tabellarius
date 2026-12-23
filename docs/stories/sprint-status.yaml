@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-06-2026 23:30
-last_updated: 12-23-2026 16:55
+last_updated: 12-23-2026 21:04
 project: Tabellarius
 project_key: NOKEY
 tracking_system: file-system
@@ -77,7 +77,7 @@ development_status:
   epic-2-retrospective: optional
 
   epic-3: in-progress
-  3-1-sign-in-with-a-password-stored-as-an-argon2id-hash: in-progress
+  3-1-sign-in-with-a-password-stored-as-an-argon2id-hash: review
   3-3-create-scope-and-revoke-app-passwords: backlog
   3-4-rate-limit-authentication-with-one-limiter-for-every-protoco: backlog
   3-5-connect-over-imap-on-ports-993-and-143-and-sign-in: in-progress

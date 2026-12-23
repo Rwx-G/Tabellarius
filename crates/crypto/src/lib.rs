@@ -1,7 +1,7 @@
 //! Key hierarchy of Tabellarius (layer L2, AD-9 and AD-10).
 //!
 //! Only this crate ever holds key bytes, but for a new Master key on its way
-//! to `systemd-creds` ([`NewMasterKey`]). Everything else it hands out is
+//! to `systemd-creds` ([`NewMasterKey`]). Every other key it hands out is
 //! either a wrapped key, which is ciphertext and safe to store, or an opaque
 //! handle that exposes no bytes, implements neither `Debug` nor `Clone`,
 //! and zeroizes its key on drop.
@@ -188,6 +188,14 @@
 //! a key of its own is lent the PKCS#8 form in a buffer wiped after the
 //! call ([`SigningKey::lend_pkcs8`]).
 //!
+//! # Secrets that are no keys
+//!
+//! A [`RandomToken`] is a secret a person is handed once, of which the
+//! server keeps a keyed hash under a [`CredentialLabel`]. Its text can be
+//! read, since somebody has to be told it, and is wiped on drop.
+//! [`password_salt`] draws the salts of the password hashes, which are no
+//! secret.
+//!
 //! # No asymmetric wrapping
 //!
 //! This crate offers no asymmetric key-wrapping API: every stored key is
@@ -234,6 +242,7 @@ mod keyring;
 mod master_key;
 mod new_master_key;
 mod page_key;
+mod random;
 mod signing;
 mod spool;
 mod working;
@@ -257,9 +266,10 @@ pub use master_key::{
 };
 pub use new_master_key::NewMasterKey;
 pub use page_key::{NONCE_POOL_BATCH, NoncePool, PageKey, PageSeal, SealCeiling};
+pub use random::{PASSWORD_SALT_LEN, RANDOM_TOKEN_LEN, RandomToken, password_salt};
 pub use signing::{SigningKey, SigningKeyType};
 pub use spool::{SpoolKey, SpoolOpener, SpoolSealer};
-pub use working::{Dek, MacLabel, SealLabel};
+pub use working::{CredentialLabel, Dek, MacLabel, SealLabel};
 pub use wrapped::{KEY_GENERATION_BYTES, KeyGeneration, KeyKind, WRAPPED_KEY_LEN, WrappedKey};
 
 #[cfg(test)]

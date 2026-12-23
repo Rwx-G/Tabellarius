@@ -11,7 +11,9 @@
 #
 # Commands:
 #   smoke   every service answers; the server under test printed its
-#           version and is still running.
+#           version and is still running. Another one, without a network,
+#           has the password of an account set and reset, and keeps no secret
+#           in its files nor in its log.
 #   dns     the crate `dns` tells the zones of the knot service apart, the
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC
@@ -103,6 +105,7 @@ case $COMMAND in
       exit 1
     }
     echo "ok: the server under test printed its version and is running"
+    compose run --rm offline sh /sut/password.sh
     ;;
   dns)
     compose run --rm signed-zone

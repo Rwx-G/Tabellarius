@@ -203,6 +203,14 @@ pub enum Action {
         /// That address.
         send_as: OwnedAddress,
     },
+    /// An Activation link was issued for an account, and the one before
+    /// stopped working. The entry holds nothing of the link.
+    AccountActivationLinkIssue,
+    /// The password of an account was set. The entry holds nothing of it.
+    AccountPasswordSet,
+    /// The password of an account, if it had one, was revoked: none works
+    /// until its holder sets another.
+    AccountPasswordRevoke,
     /// The mode of the MTA-STS policy of a Hosted domain was set.
     DomainMtaStsMode {
         /// The mode before, by its name in a policy.
@@ -255,6 +263,9 @@ impl Action {
             Action::AccountQuotaSet { .. } => "account.quota.set",
             Action::AccountSendAsGrant { .. } => "account.send_as.grant",
             Action::AccountSendAsRevoke { .. } => "account.send_as.revoke",
+            Action::AccountActivationLinkIssue => "account.activation_link.issue",
+            Action::AccountPasswordSet => "account.password.set",
+            Action::AccountPasswordRevoke => "account.password.revoke",
             Action::DomainMtaStsMode { .. } => "domain.mta_sts_mode.set",
             Action::AliasCreate { .. } => "alias.create",
             Action::AliasTargetAdd { .. } => "alias.target.add",

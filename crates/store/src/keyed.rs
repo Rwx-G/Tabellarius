@@ -6,7 +6,9 @@
 //! DEK, and so do the keys that check the audit log. The signing keys of
 //! the server are sealed under it: a row names the generation the same way.
 
-use tabellarius_crypto::{BlobHeader, KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel, SigningKey};
+use tabellarius_crypto::{
+    BlobHeader, CredentialLabel, KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel, SigningKey,
+};
 
 use crate::Store;
 use crate::database::lock;
@@ -129,16 +131,40 @@ impl Store {
             .map_err(StoreError::Key)
     }
 
-    /// The keyed-hash keys of `scope` (a non-empty name of what is hashed,
-    /// such as a token kind), derived from every live server DEK
-    /// generation.
-    pub fn keyed_hasher(&self, scope: &[u8]) -> Result<KeyedHasher, StoreError> {
+    /// The keyed-hash keys of the credentials of `label` within `scope` (a
+    /// non-empty name of what is hashed, such as a token kind), derived from
+    /// every live server DEK generation.
+    ///
+    /// The keys of the other uses of the server DEK cannot be asked for:
+    ///
+    /// ```
+    /// use tabellarius_crypto::CredentialLabel;
+    /// use tabellarius_store::{KeyedHasher, Store, StoreError};
+    ///
+    /// fn hasher(store: &Store) -> Result<KeyedHasher, StoreError> {
+    ///     store.keyed_hasher(CredentialLabel::ServerToken, b"session")
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use tabellarius_crypto::MacLabel;
+    /// use tabellarius_store::{KeyedHasher, Store, StoreError};
+    ///
+    /// fn hasher(store: &Store) -> Result<KeyedHasher, StoreError> {
+    ///     store.keyed_hasher(MacLabel::AuditMac, b"session")
+    /// }
+    /// ```
+    pub fn keyed_hasher(
+        &self,
+        label: CredentialLabel,
+        scope: &[u8],
+    ) -> Result<KeyedHasher, StoreError> {
         let state = self.state()?;
         let server_deks = lock(&state.server_deks);
         let key = |generation| {
             server_deks
                 .get(generation)
-                .and_then(|dek| dek.mac_key(MacLabel::ServerTokenKey, scope))
+                .and_then(|dek| dek.mac_key(label.mac_label(), scope))
                 .map(|key| (generation, key))
                 .map_err(StoreError::Key)
         };

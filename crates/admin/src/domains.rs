@@ -516,6 +516,14 @@ pub(crate) fn failed(error: &ChangeError, what: &str) -> Response {
                 Some(&format!("{what}: {error}")),
             )
         }
+        ChangeError::Joined(source) => {
+            let error: &(dyn std::error::Error + 'static) = source.as_ref();
+            tracing::error!(error, "{what}");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&format!("{what}; the log of the server says why")),
+            )
+        }
         ChangeError::Died => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some("the change failed; whether it took effect is unknown"),
@@ -711,6 +719,11 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "were not changed",
             ),
+            (
+                ChangeError::Joined("for the log alone".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "were not changed; the log",
+            ),
             // It may have been committed: the answer must not deny it.
             (
                 ChangeError::Died,
@@ -723,6 +736,7 @@ mod tests {
             let body = to_bytes(response.into_body(), 1 << 16).await.expect("body");
             let body = String::from_utf8(body.to_vec()).expect("text");
             assert!(body.contains(named), "{named}: {body}");
+            assert!(!body.contains("for the log alone"), "{body}");
         }
     }
 }

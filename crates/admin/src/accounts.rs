@@ -8,6 +8,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer, Serialize};
+use tabellarius_auth::PrincipalType;
 use tabellarius_directory as directory;
 use tabellarius_directory::{Changed, Refusal};
 use tabellarius_types::address::Address;
@@ -15,6 +16,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{ACCOUNTS_PER_PAGE_MAX, ADMIN_REPLY_MAX_BYTES, SEND_AS_GRANTS_MAX};
 
+use crate::activation::{IssuedLink, not_stored, unavailable};
 use crate::aliases::Leading;
 use crate::domains::{Body, NameView, PathDomain, acting, failed, refusal};
 use crate::failure::{Refused, store_failure};
@@ -115,6 +117,10 @@ pub struct AccountView {
     pub quota_bytes: Option<u64>,
     /// The addresses it may send as beside its own, in order.
     pub send_as: Vec<AddressView>,
+    /// When its pending Activation link stops working (UTC Unix
+    /// milliseconds), if it has one. The link itself is shown nowhere.
+    #[serde(default)]
+    pub activation_link_expires_at_unix_ms: Option<i64>,
 }
 
 /// The most bytes of an [`AddressView`] in JSON: no character of an address
@@ -139,8 +145,9 @@ const ACCOUNT_PAGE_MAX_BYTES: usize = r#"{"accounts":[],"next":""}"#.len()
 /// The most bytes of an [`AccountView`] in JSON, its numbers written with as
 /// many digits as they can have.
 const ACCOUNT_VIEW_MAX_BYTES: usize =
-    r#"{"account":,"closed_at_unix_ms":,"quota_bytes":,"send_as":[]}"#.len()
-        + 2 * 20
+    r#"{"account":,"closed_at_unix_ms":,"quota_bytes":,"send_as":[],"activation_link_expires_at_unix_ms":}"#
+        .len()
+        + 3 * 20
         + ACCOUNT_SUMMARY_MAX_BYTES
         + SEND_AS_GRANTS_MAX * (ADDRESS_VIEW_MAX_BYTES + 1);
 
@@ -171,6 +178,8 @@ pub struct AccountCreated {
     /// Whether its store holds its Mailboxes. If not, the server completes it
     /// later by itself.
     pub store_ready: bool,
+    /// The link its holder sets the first password with.
+    pub activation_link: IssuedLink,
 }
 
 /// A change of an account.
@@ -295,7 +304,7 @@ pub(crate) fn typed(what: &str, text: &str) -> Result<Address, Refused> {
 }
 
 /// The account a path names by its primary address.
-pub(crate) struct PathAccount(Address);
+pub(crate) struct PathAccount(pub(crate) Address);
 
 impl<S: Send + Sync> FromRequestParts<S> for PathAccount {
     type Rejection = Refused;
@@ -359,11 +368,16 @@ pub(crate) async fn show(
     let Some((id, account)) = snapshot.account_at(&address) else {
         return refusal(&Refusal::NoSuchAccount { address });
     };
+    let pending = match admin.auth.pending_link(&admin.store, id).await {
+        Ok(pending) => pending,
+        Err(error) => return store_failure(&error, "the account cannot be read"),
+    };
     Json(AccountView {
         account: AccountSummary::new(id, account, &without_store),
         closed_at_unix_ms: account.closed_at_unix_ms,
         quota_bytes: account.quota_bytes,
         send_as: account.send_as.iter().map(AddressView::from).collect(),
+        activation_link_expires_at_unix_ms: pending,
     })
     .into_response()
 }
@@ -379,17 +393,30 @@ pub(crate) async fn create(
     let address = typed("address", &address)?;
     let actor = acting(peer, &headers, reason)?;
     let at_unix_ms = admin.clock.now_unix_ms();
+    let (link, record) = match admin.auth.new_link(&admin.store, PrincipalType::User) {
+        Ok(drawn) => drawn,
+        Err(error) => return Ok(unavailable(&error, NOT_CHANGED)),
+    };
     let created = admin
         .directory
-        .create_account(&admin.store, actor, at_unix_ms, address.clone())
+        .create_account(
+            &admin.store,
+            actor,
+            at_unix_ms,
+            address.clone(),
+            move |account, batch| {
+                record.add_to(account, batch);
+                Ok(())
+            },
+        )
         .await;
     Ok(match created {
-        Ok(account) => Json(AccountCreated {
+        Ok(account) => not_stored(AccountCreated {
             id: account.id.to_string(),
             address: (&address).into(),
             store_ready: account.store_ready,
-        })
-        .into_response(),
+            activation_link: IssuedLink::new(&admin, &link),
+        }),
         Err(error) => failed(&error, NOT_CHANGED),
     })
 }
@@ -552,6 +579,7 @@ mod tests {
                 closed_at_unix_ms: Some(i64::MIN),
                 quota_bytes: Some(u64::MAX),
                 send_as: vec![address.clone(); SEND_AS_GRANTS_MAX],
+                activation_link_expires_at_unix_ms: Some(i64::MIN),
             };
             assert!(json!(view).to_string().len() <= ACCOUNT_VIEW_MAX_BYTES);
         }
