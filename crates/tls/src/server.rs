@@ -92,6 +92,10 @@ pub struct Negotiated {
     /// The cipher suite, by its name in the registry of the IANA, which the
     /// `tls` clause of a `Received` header takes (RFC 8314, section 4.3).
     pub cipher: String,
+    /// The group of the key exchange, by the name the settings have for it,
+    /// for the `group` of that clause. A session of TLS 1.2 that is resumed
+    /// has none.
+    pub group: Option<&'static str>,
 }
 
 impl Negotiated {
@@ -101,6 +105,9 @@ impl Negotiated {
         Some(Self {
             version: version_name(connection.protocol_version()?)?,
             cipher: cipher_name(connection.negotiated_cipher_suite()?.suite())?,
+            group: connection
+                .negotiated_key_exchange_group()
+                .and_then(|group| group.name().as_str()),
         })
     }
 }

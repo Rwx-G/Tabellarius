@@ -50,8 +50,9 @@ pub(crate) fn word(name: &str) -> String {
 }
 
 /// The lines of the value of a `Received` header, in the order they are
-/// written; `hello` is a [`word`]. The cipher of `tls` has the clause of RFC
-/// 8314 (section 4.3), and its version, which has none, the comment after it.
+/// written; `hello` is a [`word`]. The cipher and the group of `tls` have the
+/// clause of RFC 8314 (section 4.3), and its version, which has none, the
+/// comment after it.
 pub(crate) fn received(
     hello: &str,
     peer: IpAddr,
@@ -66,8 +67,10 @@ pub(crate) fn received(
         IpAddr::V6(address) => format!("[IPv6:{address}]"),
     };
     let transport = transport.name(tls.is_some());
-    let tls = tls.map_or_else(String::new, |Negotiated { version, cipher }| {
-        format!(" tls {cipher} ({version})")
+    let tls = tls.map_or_else(String::new, |tls| {
+        let group = tls.group.map(|group| format!(" group {group}"));
+        let group = group.unwrap_or_default();
+        format!(" tls {}{group} ({})", tls.cipher, tls.version)
     });
     [
         format!("from {hello} ({literal})"),
@@ -180,15 +183,16 @@ mod tests {
 
     #[test]
     fn the_header_says_how_the_message_was_encrypted() {
-        let tls = Negotiated {
-            version: "TLSv1.3",
-            cipher: "TLS_AES_256_GCM_SHA384".to_owned(),
-        };
-        for (transport, name) in [
-            (Transport::Smtp, "SMTP"),
-            (Transport::Esmtp, "ESMTPS"),
-            (Transport::Utf8Smtp, "UTF8SMTPS"),
+        for (transport, name, group, clause) in [
+            (Transport::Smtp, "SMTP", Some("X25519"), " group X25519"),
+            (Transport::Esmtp, "ESMTPS", Some("X25519"), " group X25519"),
+            (Transport::Utf8Smtp, "UTF8SMTPS", None, ""),
         ] {
+            let tls = Negotiated {
+                version: "TLSv1.3",
+                cipher: "TLS_AES_256_GCM_SHA384".to_owned(),
+                group,
+            };
             let peer = "192.0.2.1".parse().expect("an address");
             let [_, by, _] = received(
                 "a",
@@ -200,7 +204,7 @@ mod tests {
                 0,
             );
             let expected = format!(
-                "by mail.example.org with {name} id abc tls TLS_AES_256_GCM_SHA384 (TLSv1.3);"
+                "by mail.example.org with {name} id abc tls TLS_AES_256_GCM_SHA384{clause} (TLSv1.3);"
             );
             assert_eq!(by, expected);
         }
