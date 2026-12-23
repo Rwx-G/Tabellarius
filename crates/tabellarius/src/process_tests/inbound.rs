@@ -414,44 +414,46 @@ fn a_message_for_several_accounts_is_fanned_out_as_soon_as_it_is_accepted() {
 /// all the same, in time.
 #[test]
 fn a_recording_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
-    let site = Site::new();
-    let (at, accounts) = prepare(&site);
-    let server = breakable_server(&site, None);
-    let mut peer = Peer::connect(at).expect("connected");
-    assert_eq!(
-        server
-            .request("POST", "/hang-the-spool")
-            .map(|(code, _)| code),
-        Some(200)
-    );
-    peer.begin(&[TEAM]).expect("begun");
-    let text = on_the_wire(&text_of(1, LONGEST));
-    peer.0.get_mut().write_all(text.as_bytes()).expect("sent");
-    wait_until("the recording hangs", || {
-        let hung = server
-            .request("GET", "/hung-in-the-spool")
-            .expect("an answer");
-        hung == (200, "1".to_owned())
+    assert_a_cut_drain_ends_in_time(|| {
+        let site = Site::new();
+        let (at, accounts) = prepare(&site);
+        let server = breakable_server(&site, None);
+        let mut peer = Peer::connect(at).expect("connected");
+        assert_eq!(
+            server
+                .request("POST", "/hang-the-spool")
+                .map(|(code, _)| code),
+            Some(200)
+        );
+        peer.begin(&[TEAM]).expect("begun");
+        let text = on_the_wire(&text_of(1, LONGEST));
+        peer.0.get_mut().write_all(text.as_bytes()).expect("sent");
+        wait_until("the recording hangs", || {
+            let hung = server
+                .request("GET", "/hung-in-the-spool")
+                .expect("an answer");
+            hung == (200, "1".to_owned())
+        });
+        let signalled = now();
+        server.signal(Signal::TERM);
+        for code in ["451 4.3.0 ", "421 4.3.2 "] {
+            let reply = peer.reply().expect("told");
+            assert!(reply.starts_with(code), "{reply}");
+        }
+        let (status, log) = server.wait_exit();
+        let elapsed = now() - signalled;
+        assert_eq!(status.code(), Some(0), "{log}");
+        for line in [
+            "a message waited too long to be stored and is given up",
+            "stopped at the drain deadline, before the store closed",
+        ] {
+            assert!(log.contains(line), "{line}: {log}");
+        }
+        let found = found_by(test_registries(), &site.data(), &accounts);
+        assert_eq!(found.open_records, 0);
+        assert_eq!(found.mail(), vec![Vec::<String>::new(); accounts.len()]);
+        elapsed
     });
-    let signalled = now();
-    server.signal(Signal::TERM);
-    for code in ["451 4.3.0 ", "421 4.3.2 "] {
-        let reply = peer.reply().expect("told");
-        assert!(reply.starts_with(code), "{reply}");
-    }
-    let (status, log) = server.wait_exit();
-    let elapsed = now() - signalled;
-    assert_eq!(status.code(), Some(0), "{log}");
-    assert!(elapsed < DRAIN_DEADLINE_DEFAULT, "drained in {elapsed:?}");
-    for line in [
-        "a message waited too long to be stored and is given up",
-        "stopped at the drain deadline, before the store closed",
-    ] {
-        assert!(log.contains(line), "{line}: {log}");
-    }
-    let found = found_by(test_registries(), &site.data(), &accounts);
-    assert_eq!(found.open_records, 0);
-    assert_eq!(found.mail(), vec![Vec::<String>::new(); accounts.len()]);
 }
 
 #[test]
