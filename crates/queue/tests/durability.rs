@@ -200,18 +200,21 @@ impl SideChannel {
     }
 }
 
-/// Gives every target of `record` its outcome, one commit each, in an order
-/// drawn from `rng`: a flow cut short does not know which it set.
+/// Gives every target of a record its outcome, one commit each, in an order
+/// drawn from `rng`: a flow cut short does not know which it set. The side
+/// channel is told before the commit that closes the record, which is the one
+/// of the last of those `waiting`, wherever it comes in that order.
 async fn end(
     store: &Store,
     side_channel: &SideChannel,
     rng: &mut Rng,
     id: InboundId,
     mut targets: Vec<AccountId>,
+    mut waiting: BTreeSet<AccountId>,
 ) {
     rng.shuffle(&mut targets);
-    for (index, &account) in targets.iter().enumerate() {
-        if index + 1 == targets.len() {
+    for account in targets {
+        if waiting.remove(&account) && waiting.is_empty() {
             side_channel.record(&format!("closing {id}"));
         }
         let outcomes = [(account, outcome(account))];
@@ -299,7 +302,14 @@ fn child_process() {
     runtime().block_on(async {
         let store = Arc::new(open(&root).await);
         for (id, found) in all_open(&store).await {
-            end(&store, &side_channel, &mut seeds, id, accounts(&found)).await;
+            let waiting = found
+                .targets
+                .iter()
+                .filter(|target| target.outcome.is_none())
+                .map(|target| target.target.account)
+                .collect();
+            let targets = accounts(&found);
+            end(&store, &side_channel, &mut seeds, id, targets, waiting).await;
         }
         println!("{READY}");
         let mut flows = tokio::task::JoinSet::new();
@@ -311,7 +321,8 @@ fn child_process() {
                     let (id, targets) = accept_one(&store, &mut rng).await;
                     let accounts: Vec<String> = targets.iter().map(ToString::to_string).collect();
                     side_channel.record(&format!("accepted {id} {}", accounts.join(",")));
-                    end(&store, &side_channel, &mut rng, id, targets).await;
+                    let waiting = targets.iter().copied().collect();
+                    end(&store, &side_channel, &mut rng, id, targets, waiting).await;
                 }
             });
         }
@@ -389,14 +400,14 @@ fn a_line_that_a_kill_cut_is_dropped() {
 }
 
 /// What the children were told of one record.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Answered {
     /// The accounts it leads to, once a child knew that it was accepted.
     targets: Option<Vec<AccountId>>,
     /// The accounts whose outcome is set.
     set: BTreeSet<AccountId>,
-    /// Whether a child asked for the last outcome: the record may be closed,
-    /// and pruned.
+    /// Whether a child asked for the last outcome that was not set: the
+    /// record may be closed, and pruned.
     closing: bool,
 }
 
@@ -463,7 +474,7 @@ async fn check(root: &Path) -> Left {
     }
     for (id, told) in answered(root) {
         let Some(found) = record(&store, id).await.expect("read") else {
-            assert!(told.closing, "{id} was answered and is lost");
+            assert!(told.closing, "{id} was answered and is lost: {told:?}");
             continue;
         };
         let is_open = matches!(found.state, RecordState::Open(_));
