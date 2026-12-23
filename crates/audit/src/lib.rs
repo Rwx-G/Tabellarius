@@ -91,10 +91,12 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
+
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address::Address;
-use tabellarius_types::id::{AccountId, AliasId};
+use tabellarius_types::id::{AccountId, AliasId, AppPasswordId};
 
 pub use family::{
     AuditError, AuditFamily, AuditOp, DeleteAliasPseudonym, DeletePseudonym, RecordEntry,
@@ -108,6 +110,22 @@ pub struct OwnedAddress {
     pub account: AccountId,
     /// The address, which may be another's.
     pub address: Address,
+}
+
+/// An App password as an entry names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPasswordNamed {
+    /// Its id, never given to another.
+    pub id: AppPasswordId,
+    /// The names of the protocols it opens, in order.
+    pub scopes: Vec<&'static str>,
+}
+
+/// `<id> <scope>, <scope>`: the id is of a fixed length and has no space.
+impl fmt::Display for AppPasswordNamed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} {}", self.id, self.scopes.join(", "))
+    }
 }
 
 /// What was done. The list is closed: a service that audits something new
@@ -211,6 +229,17 @@ pub enum Action {
     /// The password of an account, if it had one, was revoked: none works
     /// until its holder sets another.
     AccountPasswordRevoke,
+    /// An App password was created for an account. The entry holds neither its
+    /// label nor its secret.
+    AccountAppPasswordCreate {
+        /// Which one, and what it opens.
+        app_password: AppPasswordNamed,
+    },
+    /// An App password of an account was revoked.
+    AccountAppPasswordRevoke {
+        /// Which one, and what it opened.
+        app_password: AppPasswordNamed,
+    },
     /// The mode of the MTA-STS policy of a Hosted domain was set.
     DomainMtaStsMode {
         /// The mode before, by its name in a policy.
@@ -266,6 +295,8 @@ impl Action {
             Action::AccountActivationLinkIssue => "account.activation_link.issue",
             Action::AccountPasswordSet => "account.password.set",
             Action::AccountPasswordRevoke => "account.password.revoke",
+            Action::AccountAppPasswordCreate { .. } => "account.app_password.create",
+            Action::AccountAppPasswordRevoke { .. } => "account.app_password.revoke",
             Action::DomainMtaStsMode { .. } => "domain.mta_sts_mode.set",
             Action::AliasCreate { .. } => "alias.create",
             Action::AliasTargetAdd { .. } => "alias.target.add",

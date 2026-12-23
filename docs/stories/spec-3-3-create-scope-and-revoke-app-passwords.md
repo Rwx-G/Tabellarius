@@ -2,7 +2,7 @@
 title: 'Story 3.3: Create, scope and revoke App passwords'
 type: 'feature'
 created: '2026-12-23'
-status: 'ready-for-dev'
+status: 'done'
 baseline_commit: '0246347'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -70,13 +70,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/crypto` -- label with its known answer; the text form of the secret
-- [ ] `crates/types/src/limits.rs` -- the limits above, and the memory of the grants
-- [ ] `crates/auth` -- ops to create and revoke, table, lifecycle entries, journal of the last use, lookup, matrix, grant
-- [ ] `crates/admin`, `crates/tabellarius` -- routes; `admin account app-password create|list|revoke`; `reset-password` says how many App passwords go on working
-- [ ] tests -- each row of the matrix; every protocol iterated, never listed; a sign-in with every argon2id turn held; races of a revocation, a suspension and a new password with a sign-in; replay, golden fixtures, fuzz seeds, kill loop if the ops need it; e2e smoke creates, lists and revokes
-- [ ] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-12 -- what is stored, what ends a session
-- [ ] `crates/imap`, `crates/tabellarius` -- once 3.5 is merged: a session ends with `BYE` when its grant does
+- [x] `crates/crypto` -- label with its known answer; the text form of the secret
+- [x] `crates/types/src/limits.rs` -- the limits above, and the memory of the grants
+- [x] `crates/auth` -- ops to create and revoke, table, lifecycle entries, journal of the last use, lookup, matrix, grant
+- [x] `crates/admin`, `crates/tabellarius` -- routes; `admin account app-password create|list|revoke`; `reset-password` says how many App passwords go on working
+- [x] tests -- each row of the matrix; every protocol iterated, never listed; a sign-in with every argon2id turn held; races of a revocation, a suspension and a new password with a sign-in; replay, golden fixtures, fuzz seeds, kill loop if the ops need it; e2e smoke creates, lists and revokes
+- [x] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-12 -- what is stored, what ends a session
+- [x] `crates/imap`, `crates/tabellarius` -- once 3.5 is merged: a session ends with `BYE` when its grant does
 
 **Acceptance Criteria:**
 - Given a flood of wrong passwords that fills the queue, when a device signs in with its App password, then it is answered without waiting for a hash
@@ -85,9 +85,40 @@ context:
 
 ## Implementation Notes
 
+**Choices**
+
+- The secret has 28 characters of an alphabet of 31, without `0`, `1`, `i`, `l`, `o`, in groups of four. The hash is keyed for the account, as the scope of the label, and the lookup also asks that the row be of that account.
+- How `auth` learns of a suspension or a closing: `Accounts::on_stop`, which the directory answers with `Directory::on_stop`. It calls once the snapshot has the new state and before the change is answered. The edges of `layers.toml` stay as they are.
+- A grant rests on the App password, or on the hash the password was checked against. A new password and its revocation take a mark, read the hash there is now, and end the grants opened before the mark that rest on another password. So a change told late ends no session opened with the newer password, and a rehash ends nothing.
+- A creation, a revocation, a reset and a redemption run in a task of their own: whoever asked can leave, and the sessions end all the same. This is why these functions take an `Arc<Store>`, and why the stop of the server waits with `Auth::finish`. When it is not known whether a commit was made, the sessions end.
+- The id is read before the batch, for the audit entry, and the writer refuses another. Creations take turns, so none is refused for that.
+- The last use is a conditional upsert in the journal. A journal transaction sees its own table alone, so the last use of a revoked App password is deleted by a sweep, after the revocation and in the prune.
+- `imap` depends on neither `auth` nor `tls`: its `SignIn` gives the account and a future that completes when the session has to end, which owns the grant. The session is told with `BYE`, and the event `signed_out` counts it. A client that reads nothing has `IMAP_LINGER`, as when the server stops, and is then cut without a word.
+
+**Surprises**
+
+- A password reset or a redemption that ends sessions reads the hash after its commit. If that read fails, every session opened with a password ends.
+
+**Limits**
+
+- Turning on a second factor ends no session. The story that brings it decides that.
+- An App password that is never used again keeps an earlier generation of the server data key from retiring, until it is revoked.
+- Each sign-in with an App password is a success in the journal of sign-ins, and no hash slows it down: a device that signs in without end writes rows without end. The spec of story 3.4 says what bounds them.
+- The server looks at the grant between two commands and while it waits for the peer. No command of IMAP takes long yet: one that does, as reading many messages will, has to look at it too between two of its answers.
+- The kill loop has no case of its own: each change is one batch, whose atomicity the loop of the store covers.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+Independent review of the whole change, 2026-12-23. It found no way for a secret to open what it must not, nor for a session to outlast it.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | Right after a rotation of the server key, a valid App password is refused when another connection of the device renews its hash between two lookups | patch | The lookups are of one snapshot |
+| 2 | The same when the key is drawn, and the hash renewed, before the lookups | patch | A miss is looked for again when the newest key changed |
+| 3 | No test signs in while another does after a rotation | patch | One for each of the two, that fails without its fix |
+| 4 | The threat model says that a flood of guesses keeps no device out, which the places of IMAP for strangers contradict | patch | It speaks of the queue of the hashes alone; the places are under "Not protected" of IMAP already |
 
 ## Verification
 

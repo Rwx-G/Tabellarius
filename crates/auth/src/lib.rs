@@ -10,6 +10,13 @@
 //! many wait to hash is somebody refused without one. Who knew the password that
 //! was replaced a moment ago is refused after a second one.
 //!
+//! What has the shape of an App password is looked up as one first, and signs
+//! in without a hash. When it is none that works there, it goes on as a wrong
+//! password does.
+//!
+//! A sign-in gives a [`Grant`], which ends when what it rests on is taken back:
+//! whoever serves the session closes it then.
+//!
 //! No Administrator sets or reads a password. [`Auth::issue_link`] makes a
 //! link its holder sets one with, through [`Auth::activate`], and what is
 //! stored of the link is a keyed hash.
@@ -41,6 +48,9 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+mod app_password;
+mod changes;
+mod grant;
 mod hashing;
 mod journal;
 mod link;
@@ -68,14 +78,22 @@ use tabellarius_types::limits::{
 use tabellarius_types::peer::Peer;
 use tokio::sync::Notify;
 
-pub use crate::accounts::{Accounts, Principal, Protocol};
+pub use crate::accounts::{Accounts, OnStop, Principal, Protocol};
+pub use crate::app_password::{
+    AppPassword, CreateAppPasswordError, LabelRule, LastUse, NewAppPassword,
+    RevokeAppPasswordError, Scopes,
+};
+use crate::changes::Changes;
+pub use crate::grant::Grant;
+use crate::grant::{Basis, Grants};
 use crate::hashing::Hashing;
 pub use crate::hashing::Unavailable;
 use crate::journal::{Failures, Pseudonyms};
 pub use crate::link::{ActivationLink, LinkRecord};
 pub use crate::ops::{
-    AuthError, AuthFamily, AuthOp, IssueActivationLink, PrincipalType, PruneActivationLinks,
-    RedeemActivationLink, ReplacePasswordHash, RevokePassword, SecondFactorKind, StoreSecondFactor,
+    AuthError, AuthFamily, AuthOp, CreateAppPassword, IssueActivationLink, PrincipalType,
+    PruneActivationLinks, RedeemActivationLink, RehashAppPassword, ReplacePasswordHash,
+    RevokeAppPassword, RevokePassword, SecondFactorKind, StoreSecondFactor,
 };
 use crate::ops::{issued_by, number};
 pub use crate::password::{Password, PasswordRule};
@@ -85,17 +103,19 @@ pub use crate::password::{Password, PasswordRule};
 pub struct Credential<'a> {
     /// The address, as it was typed.
     pub login: &'a str,
-    /// The password.
+    /// The password, or an App password.
     pub password: Password,
 }
 
 /// Who signed in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Authenticated {
     /// The account.
     pub account: AccountId,
     /// Its type.
     pub principal: PrincipalType,
+    /// What the session goes on by: it is to be closed once this ends.
+    pub grant: Grant,
 }
 
 /// Why nobody signed in.
@@ -194,8 +214,9 @@ type OnFailure = Box<dyn Fn(Protocol) + Send + Sync>;
 
 /// Signs people in, and gives them the means to.
 ///
-/// It keeps no store: each call is given the one to use, so that whoever
-/// closes the store has no holder to wait for here.
+/// It keeps no store: each call is given the one to use. A change that ends
+/// sessions goes to its end without its caller, and holds the store until
+/// then: whoever closes the store waits with [`Auth::finish`] first.
 pub struct Auth {
     accounts: Arc<dyn Accounts>,
     hashing: Hashing,
@@ -204,6 +225,13 @@ pub struct Auth {
     failed: Notify,
     on_failure: OnFailure,
     pseudonyms: Pseudonyms,
+    /// What the open sessions go on by.
+    grants: Grants,
+    /// The changes under way that end sessions, or number something.
+    changes: Changes,
+    /// Held from the reading of the id of the next App password to the commit
+    /// that takes it.
+    numbering: Arc<tokio::sync::Mutex<()>>,
     /// The redemptions and new hashes that were handed to the writer.
     #[cfg(test)]
     submitted: std::sync::atomic::AtomicUsize,
@@ -239,6 +267,9 @@ impl Auth {
         accounts: Arc<dyn Accounts>,
         on_failure: impl Fn(Protocol) + Send + Sync + 'static,
     ) -> Self {
+        let grants = Grants::default();
+        let of_stopped = grants.clone();
+        accounts.on_stop(Box::new(move |account| of_stopped.end_account(account)));
         Self {
             accounts,
             hashing: Hashing::new(),
@@ -246,6 +277,9 @@ impl Auth {
             failed: Notify::new(),
             on_failure: Box::new(on_failure),
             pseudonyms: Pseudonyms::default(),
+            grants,
+            changes: Changes::default(),
+            numbering: Arc::default(),
             #[cfg(test)]
             submitted: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -272,9 +306,14 @@ impl Auth {
             at_unix_ms: store.wall_time_unix_ms()?,
             failed: true,
         };
-        let outcome = self
-            .check(store, principal, credential.password, protocol)
+        let password = credential.password;
+        let by_app_password = self
+            .check_app_password(store, principal, &password, protocol)
             .await;
+        let outcome = match by_app_password.transpose() {
+            Some(answer) => answer,
+            None => self.check(store, principal, password, protocol).await,
+        };
         // Nobody failed but the server when it cannot tell.
         attempt.failed = matches!(outcome, Err(SignInError::Refused));
         if let Ok(signed_in) = &outcome {
@@ -321,11 +360,18 @@ impl Auth {
             {
                 good = Some(upgraded);
             }
+            // Before the read below: a password taken back after it ends the
+            // grant.
+            let grant = permitted
+                .filter(|_| verified.matches)
+                .zip(good.as_deref())
+                .map(|(permitted, hash)| {
+                    let basis = Basis::Password(hash.into());
+                    self.grants.open(permitted.account, basis)
+                });
             // Read again for whoever is refused too, so that all wait as long.
             let (stored, second_factor) = stored_credentials(store, account).await?;
-            let permitted = permitted
-                .filter(|_| verified.matches)
-                .ok_or(SignInError::Refused)?;
+            let (permitted, grant) = permitted.zip(grant).ok_or(SignInError::Refused)?;
             if stored != good {
                 continue;
             }
@@ -338,6 +384,7 @@ impl Auth {
                 .map(|principal| Authenticated {
                     account: principal.account,
                     principal: principal.principal,
+                    grant,
                 })
                 .ok_or(SignInError::Refused);
         }
@@ -382,10 +429,52 @@ impl Auth {
     }
 
     async fn submit(&self, store: &Store, batch: Batch) -> Result<(), StoreError> {
+        self.count_submission();
+        store.submit(DatabaseName::Global, batch).await.map(|_| ())
+    }
+
+    fn count_submission(&self) {
         #[cfg(test)]
         self.submitted
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        store.submit(DatabaseName::Global, batch).await.map(|_| ())
+    }
+
+    /// Commits `batch`, which replaces or revokes the password of `account`,
+    /// and ends the sessions that rest on the one it had.
+    async fn submit_new_password(
+        &self,
+        store: &Arc<Store>,
+        account: AccountId,
+        batch: Batch,
+    ) -> Result<Result<(), StoreError>, Unavailable> {
+        self.count_submission();
+        let (store, grants) = (Arc::clone(store), self.grants.clone());
+        self.changes
+            .run(async move {
+                let outcome = store.submit(DatabaseName::Global, batch).await;
+                // Also when it is not known whether it was committed.
+                if !matches!(&outcome, Err(error) if error.nothing_persists()) {
+                    let mark = grants.mark();
+                    let current = match stored_credentials(&store, number(account)).await {
+                        Ok((current, _)) => current,
+                        Err(error) => {
+                            tracing::error!(
+                                "every session opened with a password of account {account} ends, since the new one cannot be read: {error}"
+                            );
+                            None
+                        }
+                    };
+                    grants.end_passwords(account, mark, current.as_deref());
+                }
+                outcome.map(drop)
+            })
+            .await
+    }
+
+    /// Waits for the changes whose caller went away. Afterwards nothing here
+    /// holds the store, provided no caller is left to start another.
+    pub async fn finish(&self) {
+        self.changes.finish().await;
     }
 
     /// Draws a link for an account that does not exist yet. It works once its
@@ -399,11 +488,12 @@ impl Auth {
     }
 
     /// Issues a link to set the password of `account` with, and does with the
-    /// password it has what `current` says. The link it had stops working. A
-    /// suspended account gets one too, which works once it is active again.
+    /// password it has what `current` says: the sessions opened with one that
+    /// is revoked end. The link it had stops working. A suspended account gets
+    /// one too, which works once it is active again.
     pub async fn issue_link(
         &self,
-        store: &Store,
+        store: &Arc<Store>,
         account: AccountId,
         current: CurrentPassword,
         actor: Actor,
@@ -423,7 +513,12 @@ impl Auth {
             ));
         }
         record.add_to(account, &mut batch);
-        store.submit(DatabaseName::Global, batch).await?;
+        match current {
+            CurrentPassword::Kept => {
+                store.submit(DatabaseName::Global, batch).await?;
+            }
+            CurrentPassword::Revoked => self.submit_new_password(store, account, batch).await??,
+        }
         Ok(link)
     }
 
@@ -448,11 +543,12 @@ impl Auth {
     }
 
     /// Sets `password` for the account that `link` was issued for, and spends
-    /// the link. `surface` is the type of principal that sets passwords where
+    /// the link. The sessions opened with the password it had end; its App
+    /// passwords go on working. `surface` is the type of principal that sets passwords where
     /// the link was presented: a link for another type is refused there.
     pub async fn activate(
         &self,
-        store: &Store,
+        store: &Arc<Store>,
         link: &str,
         password: &Password,
         surface: PrincipalType,
@@ -504,7 +600,7 @@ impl Auth {
             Action::AccountPasswordSet,
             Target::Account(account),
         ));
-        self.submit(store, batch).await?;
+        self.submit_new_password(store, account, batch).await??;
         Ok(account)
     }
 
@@ -535,8 +631,9 @@ impl Auth {
     }
 
     /// Deletes the links that expired or were issued while the clock was
-    /// ahead, and the sign-ins past their retention, and puts pseudonyms in
-    /// the place of the addresses that are due.
+    /// ahead, the sign-ins past their retention and the last uses of App
+    /// passwords that are gone, and puts pseudonyms in the place of the
+    /// addresses that are due.
     pub async fn prune(&self, store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
         // By the clock links are issued and used by: `now_unix_ms` may be the
         // mark of a store that does not trust that clock, and a link would
@@ -574,7 +671,7 @@ impl Auth {
         ] {
             store.journal(DatabaseName::Global, rows).await?;
         }
-        Ok(())
+        app_password::forget_uses(store).await
     }
 }
 

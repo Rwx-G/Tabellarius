@@ -19,6 +19,21 @@ activate() {
   printf '%s\n%s\n' "$1" "$2" | tabellarius account activate
 }
 
+# Creates an App password of the account $1 for IMAP, with the label $2, and
+# shows the answer.
+app_password() {
+  admin account app-password create "$1" --label "$2" --scope imap
+}
+
+# The id and the secret in the answer $1.
+id_of() {
+  printf '%s\n' "$1" | sed -n '1s/^App password \([^ ]*\) of .*/\1/p' | grep . \
+    || fail "no id was shown"
+}
+secret_of() {
+  printf '%s\n' "$1" | sed -n 3p | grep -- - || fail "no secret was shown"
+}
+
 # Fails when the data directory or the log holds in the clear what the function
 # `secrets` of the script prints, one to a line; the pipe keeps it out of the
 # files searched.
@@ -27,7 +42,7 @@ no_secret_is_kept() {
   secrets | (cat; echo data_directory) | grep -q -a -F -f - "$SITE/tabellarius.toml" \
     || fail "the search finds nothing"
   FOUND=$(secrets | grep -r -l -a -F -f - "$SITE/data" "$SITE/log" || true)
-  [ -z "$FOUND" ] || fail "a password or a token is in $FOUND"
+  [ -z "$FOUND" ] || fail "a password, a secret or a token is in $FOUND"
 }
 
 answers() {

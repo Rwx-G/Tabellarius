@@ -106,6 +106,25 @@ pub const ACTIVATION_LINK_LIFETIME: Duration = Duration::from_secs(72 * 60 * 60)
 /// [`ACTIVATION_LINK_LIFETIME`]. A value chosen here, not measured.
 pub const ACTIVATION_LINK_ISSUED_AHEAD_MAX: Duration = Duration::from_secs(5 * 60);
 
+/// The App passwords one account may have. An initial value: a person has one
+/// for each program on each device, and what is left over is revoked.
+pub const APP_PASSWORDS_PER_ACCOUNT_MAX: usize = 64;
+
+/// The longest label of an App password, in code points. An initial value: a
+/// device and a program, on one line of a list.
+pub const APP_PASSWORD_LABEL_MAX_CODE_POINTS: usize = 64;
+
+/// How long the last use of an App password stays as it was written while its
+/// device signs in again and again: a client that opens a connection for each
+/// folder makes one write of them. The time a list shows is late by as much.
+/// An initial value, not measured.
+pub const APP_PASSWORD_USE_WRITTEN_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// What the grant of one open session takes: the handle of the session, its
+/// entry among the grants and the password hash the entry may hold, which
+/// `auth` holds its types to. An upper estimate.
+pub const SIGN_IN_GRANT_BYTES: u64 = 512;
+
 /// The rows the failed sign-ins of one journal interval take at most, one
 /// for each account, protocol and peer; past it they are counted together
 /// (AD-12), so a guess at one account from a few addresses keeps its rows. An
@@ -150,6 +169,8 @@ pub const SIGN_IN_EVENTS_PER_PRUNE: u32 = 4096;
 
 // The most rows that come between two prunes: a success for each hash there
 // is time for, and the failures of each second, the interval of the journal.
+// An App password is not hashed so, and nothing here bounds how often one that
+// is right signs in.
 const _: () = assert!(
     MAINTENANCE_INTERVAL.as_secs()
         * (1000 / PASSWORD_HASH_SHORTEST.as_millis() as u64 * CONCURRENT_PASSWORD_HASHES as u64
@@ -1902,6 +1923,10 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         ADMIN_CONNECTIONS_MAX as u64 * ADMIN_CONNECTION_BYTES,
     ),
     line("TLS sessions", REFERENCE_SESSIONS * TLS_SESSION_BYTES),
+    line(
+        "grants of the open sessions",
+        REFERENCE_SESSIONS * SIGN_IN_GRANT_BYTES,
+    ),
     line("certificates in use", CERTIFICATES_BYTES),
     line(
         "selected mailboxes",

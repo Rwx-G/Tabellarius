@@ -21,6 +21,13 @@
 //! dropped or outgrown: the codec, which reads the others, would leave copies
 //! behind. What the TLS session deciphered is out of its reach.
 //!
+//! # How long a sign-in lasts
+//!
+//! [`SignedIn::until`] says when a session has to end because what it was
+//! opened with was taken back. The peer is then told and no command starts
+//! any more, those already sent included. A peer that reads nothing is cut
+//! after [`IMAP_LINGER`](tabellarius_types::limits::IMAP_LINGER).
+//!
 //! # Where a command ends
 //!
 //! Only CRLF ends a line ([`wire::CommandReceiver`]). A bare CR or LF, and a
@@ -52,7 +59,7 @@ mod session;
 pub use capability::{Capability, Stage};
 pub use connection::{TURNED_AWAY, Visit, serve, serve_plaintext};
 pub use credential::Credential;
-pub use server::{Event, Server, SignIn, SignInFailure, SigningIn, Site};
+pub use server::{Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Until};
 
 /// Cuts a stream into commands and reads them, without a session: what the
 /// fuzz targets look at.

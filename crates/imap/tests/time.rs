@@ -12,7 +12,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use support::{
-    HAS_NO_PSEUDONYM, NEVER, Over, PANICS, PASSWORD, SLOW, SLOW_SIGN_IN, Script, Stage,
+    HAS_NO_PSEUDONYM, NEVER, Over, PANICS, PASSWORD, SLOW, SLOW_SIGN_IN, Script, Stage, TAKEN_BACK,
     UNKNOWN_FOR_NOW,
 };
 use tabellarius_imap::{Event, serve, serve_plaintext};
@@ -246,6 +246,89 @@ async fn a_sign_in_under_way_is_answered_before_the_end_unless_it_is_cut() {
     }
 }
 
+const SIGNED_OUT: &str = "* BYE This sign-in was taken back";
+
+fn take_back(stage: &Stage, at: usize) {
+    stage.accounts.grants.lock().unwrap()[at].cancel();
+}
+
+/// Wherever it is in a command, and another session of its account goes on.
+#[tokio::test(start_paused = true)]
+async fn a_session_ends_at_once_when_its_sign_in_is_taken_back() {
+    let (long, _) = long_command();
+    for sent in [
+        "",
+        "a NO",
+        "a LOGIN {3}\r\n",
+        "a ID ({9}\r\n",
+        "a ID ({9+}\r\nxx",
+        &long,
+    ] {
+        let stage = Stage::default();
+        let (mut peer, session) = say(&stage, 7, sent).await;
+        let (mut other, _other_session) = say(&stage, 7, "").await;
+        sleep(SOON).await;
+        let start = now();
+        take_back(&stage, 0);
+        read_until(&mut peer, SIGNED_OUT).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "{sent}");
+        // What is sent from now on is read by nobody.
+        let _ = peer.write_all(b"\r\nb NOOP\r\n").await;
+        let mut heard = Vec::new();
+        peer.read_to_end(&mut heard).await.expect("closed");
+        assert_eq!(heard, b"", "{sent}");
+        drop(peer);
+        session.await.expect("no panic");
+        assert_eq!(*stage.site.events.lock().unwrap(), [Event::SignedOut]);
+        other.write_all(b"a NOOP\r\n").await.expect("sent");
+        read_until(&mut other, "a OK Done").await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_command_that_waits_for_its_room_does_not_outlive_its_sign_in() {
+    let stage = Stage::default();
+    let open = take_every_place(&stage).await;
+    let (mut last, _session) = say(&stage, ANOTHER, &long_command().0).await;
+    let start = now();
+    take_back(&stage, open.len());
+    read_until(&mut last, SIGNED_OUT).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+/// They are there before the end of the sign-in is.
+#[tokio::test(start_paused = true)]
+async fn the_commands_sent_ahead_do_not_start_once_the_sign_in_is_taken_back() {
+    let stage = Stage::default();
+    let sent = format!("s LOGIN {TAKEN_BACK} \"{PASSWORD}\"\r\na NOOP\r\nb NOOP\r\n");
+    let heard = stage.hear(Over::Tls, &[sent.as_bytes()], true).await;
+    assert!(heard.lines[1].starts_with("s OK "), "{:?}", heard.lines);
+    assert_eq!(heard.lines[2..], [SIGNED_OUT]);
+    assert_eq!(heard.events, [Event::SignedOut]);
+}
+
+/// The answer it does not read would hold the session for minutes.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_reads_nothing_does_not_put_off_the_end_of_its_sign_in() {
+    let stage = Stage::default();
+    let (mut peer, session) = say(&stage, 7, "").await;
+    let ended = async {
+        // Its answers fill the stream meanwhile.
+        sleep(SOON).await;
+        take_back(&stage, 0);
+        assert_lasts(async { session.await.expect("no panic") }, IMAP_LINGER).await;
+    };
+    let flood = async {
+        while peer.write_all(b"a CAPABILITY\r\n").await.is_ok() {}
+        pending().await
+    };
+    tokio::select! {
+        () = ended => {}
+        () = flood => {}
+    }
+    assert_eq!(*stage.site.events.lock().unwrap(), [Event::SignedOut]);
+}
+
 /// The start of a command longer than a stranger may send, enough to need a
 /// place, and what it lacks.
 fn long_command() -> (String, String) {
@@ -401,6 +484,10 @@ async fn every_event_happens() {
         (Over::Tls, "\n".to_owned()),
         (Over::Plaintext, "a STARTTLS\r\n\r\n".to_owned()),
         (Over::Tls, format!("a LOGIN {PANICS} x\r\n")),
+        (
+            Over::Tls,
+            format!("a LOGIN {TAKEN_BACK} \"{PASSWORD}\"\r\n"),
+        ),
         (Over::Tls, String::new()),
     ] {
         seen.extend(stage.hear(over, &[sent.as_bytes()], true).await.events);

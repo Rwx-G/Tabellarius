@@ -560,6 +560,7 @@ fn id_seeds() -> BTreeMap<String, Vec<u8>> {
         ("blob-id", blob_id.to_string().into_bytes()),
         ("queue-blob-id", QUEUE_BLOB_ID.to_string().into_bytes()),
         ("intent-id", intent.as_str().as_bytes().to_vec()),
+        ("app-password", b"2345-6789-ABCD efgh jkmnpqrstuvw".to_vec()),
     ])
 }
 

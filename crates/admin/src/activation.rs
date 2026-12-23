@@ -111,6 +111,9 @@ pub struct PasswordResetIssued {
     /// Whether the password it had stopped working. It works until the link
     /// is used otherwise.
     pub password_revoked: bool,
+    /// How many App passwords the account has, which this left alone.
+    #[serde(default)]
+    pub app_passwords: usize,
 }
 
 /// The body that sets a password with an Activation link. The answer is an
@@ -194,6 +197,11 @@ pub(crate) async fn reset_password(
     } else {
         CurrentPassword::Kept
     };
+    // Read first: a link that was issued is not lost to a failure of this.
+    let app_passwords = match admin.auth.app_passwords(&admin.store, account).await {
+        Ok(listed) => listed.len(),
+        Err(error) => return Ok(store_failure(&error, "no link was issued")),
+    };
     let issued = admin
         .auth
         .issue_link(&admin.store, account, current, actor, Origin::Administrator)
@@ -203,6 +211,7 @@ pub(crate) async fn reset_password(
             address: (&address).into(),
             activation_link: IssuedLink::new(&admin, &link),
             password_revoked: revoke_password,
+            app_passwords,
         }),
         Err(IssueError::NoAccount) => refusal(&Refusal::NoSuchAccount { address }),
         Err(error @ IssueError::Closed) => problem(StatusCode::CONFLICT, Some(&error.to_string())),

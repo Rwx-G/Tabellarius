@@ -2921,6 +2921,89 @@ fn a_password_is_set_and_reset_with_a_link_and_outlives_a_kill() {
     }
 }
 
+/// The id and the secret of a new App password of [`USER`] for `scope`.
+fn create_app_password(site: &Site, label: &str, scope: &str) -> (String, String) {
+    let line = ["account", "app-password", "create", USER, "--label", label];
+    let created = site.administer(&[&line[..], &["--scope", scope]].concat());
+    let lines: Vec<&str> = created.lines().collect();
+    let [said, _, secret] = lines[..] else {
+        panic!("{} lines", lines.len());
+    };
+    let expected = format!("for {scope}: {label}");
+    assert!(said.ends_with(&expected), "{said}");
+    let id = said.split(' ').nth(2).expect("an id").to_owned();
+    (id, secret.to_owned())
+}
+
+const APP_PASSWORDS: &str = "SELECT coalesce(group_concat(hex(hash)), '') FROM auth_app_passwords";
+
+#[test]
+fn an_app_password_is_created_listed_and_revoked_and_its_secret_is_nowhere() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    site.administer(&["account", "create", USER]);
+    let [(first, one), (second, two)] =
+        ["Pixel", "Tablet"].map(|label| create_app_password(&site, label, "imap"));
+    let list = || site.administer(&["account", "app-password", "list", USER]);
+    let listed = list();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    for (line, (id, label)) in listed.lines().zip([(&first, "Pixel"), (&second, "Tablet")]) {
+        assert!(line.starts_with(&format!("{id}  imap  created ")), "{line}");
+        assert!(line.ends_with(&format!(", never used  {label}")), "{line}");
+    }
+    let reset = site.administer(&["account", "reset-password", USER, "--revoke-password"]);
+    assert!(reset.contains("it keeps 2 App passwords"), "{reset}");
+    let revoke = ["account", "app-password", "revoke", USER, &first];
+    let line = [&revoke[..], &["--reason", "it is lost"]].concat();
+    let revoked = site.administer(&line);
+    assert_eq!(revoked, format!("App password {first} of {USER} revoked\n"));
+    let again = site.administer_refused(&revoke);
+    assert!(again.contains("no such App password"), "{again}");
+    let line = ["account", "app-password", "create", USER, "--label", "a"];
+    let unknown = site.administer_refused(&[&line[..], &["--scope", "web"]].concat());
+    assert!(unknown.contains("there is no scope `web`"), "{unknown}");
+    let mut log = server.stop();
+
+    let mut server = site.serve();
+    server.wait_ready();
+    let kept = list();
+    assert!(
+        kept.starts_with(&second) && kept.lines().count() == 1,
+        "{kept}"
+    );
+    log.push_str(&server.stop());
+    assert_eq!(stored(&site, APP_PASSWORDS).len(), 64, "one hash is left");
+    let entries = stored(
+        &site,
+        "SELECT group_concat(concat_ws(' ', action, reason, old_value, new_value), ';')
+         FROM audit_entries",
+    );
+    for said in [
+        format!("account.app_password.create {first} imap"),
+        format!("account.app_password.create {second} imap"),
+        format!("account.app_password.revoke it is lost {first} imap"),
+    ] {
+        assert_eq!(entries.matches(&said).count(), 1, "{entries}");
+    }
+    assert!(!entries.contains("Pixel") && !entries.contains("Tablet"));
+
+    let global = decrypted(&site, DatabaseName::Global);
+    let holds = |found: &[u8], text: &str| {
+        found
+            .windows(text.len())
+            .any(|bytes| bytes == text.as_bytes())
+    };
+    assert!(holds(&global, "Tablet"), "the search finds nothing");
+    for secret in [&one, &two] {
+        for form in [secret.clone(), secret.replace('-', "")] {
+            assert!(!log.contains(&form) && !listed.contains(&form));
+            assert!(!holds(&global, &form), "a secret is stored");
+        }
+    }
+}
+
 /// When the server ends, beside a redemption.
 #[derive(Clone, Copy, Debug)]
 enum Cut {

@@ -11,10 +11,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use tabellarius_auth::{Auth, Password, SignInError, TlsProof};
+use tabellarius_auth::{Auth, Authenticated, Password, SignInError, TlsProof};
 use tabellarius_imap::{
-    Credential, Event, Server, SignIn, SignInFailure, SigningIn, Site, TURNED_AWAY, Visit, serve,
-    serve_plaintext,
+    Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, TURNED_AWAY,
+    Visit, serve, serve_plaintext,
 };
 use tabellarius_store::Store;
 use tabellarius_tls::{Accepted, ServerStream, ServerTls, Serves};
@@ -88,7 +88,10 @@ impl SignIn for StoredCredentials {
                 self.auth
                     .authenticate(&self.store, presented, protocol, &peer, &self.over_tls);
             match asked.await {
-                Ok(signed_in) => Ok(signed_in.account),
+                Ok(Authenticated { account, grant, .. }) => Ok(SignedIn {
+                    account,
+                    until: Box::pin(async move { grant.ended().await }),
+                }),
                 Err(SignInError::Refused) => Err(SignInFailure::Refused),
                 Err(SignInError::Unavailable(error)) => {
                     tracing::error!("a sign-in cannot be judged: {}", describe(&error));

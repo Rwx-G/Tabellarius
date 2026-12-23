@@ -4,6 +4,7 @@
 use std::fmt;
 
 use icu_normalizer::ComposingNormalizerBorrowed;
+use tabellarius_crypto::AppPasswordSecret;
 use tabellarius_types::limits::{
     PASSWORD_MAX_CODE_POINTS, PASSWORD_MIN_CODE_POINTS, PASSWORD_TEXT_MAX_BYTES,
 };
@@ -37,6 +38,11 @@ impl Password {
     /// it is longer than any that is stored.
     pub(crate) fn presented(&self) -> Option<Normalized> {
         self.normalize().map(|(normalized, _)| normalized)
+    }
+
+    /// The secret of an App password, when it has the shape of one.
+    pub(crate) fn app_password(&self) -> Option<AppPasswordSecret> {
+        AppPasswordSecret::parse_typed(&self.0)
     }
 
     /// The normalized form with its code points, none past the longest.

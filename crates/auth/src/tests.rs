@@ -40,6 +40,8 @@ use crate::*;
 #[path = "../../smtp/tests/support/certificate.rs"]
 mod certificate;
 
+mod app_passwords;
+
 const GLOBAL: DatabaseName = DatabaseName::Global;
 const AT: i64 = 1_796_515_200_000;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -51,24 +53,48 @@ const NEW: &str = "the new password of an account";
 
 /// The accounts of a test, by address.
 #[derive(Default)]
-struct Roster(Mutex<BTreeMap<String, Principal>>);
+struct Roster {
+    accounts: Mutex<BTreeMap<String, Principal>>,
+    on_stop: Mutex<Vec<OnStop>>,
+    /// Runs once an account was looked up by its id, before the answer: what
+    /// comes after the last look of a sign-in.
+    after_the_next_look: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
 
 impl Roster {
     fn set_state(&self, address: &str, state: AccountState) {
-        let mut roster = self.0.lock().expect("sound");
-        roster.get_mut(address).expect("there").state = state;
+        let mut roster = self.accounts.lock().expect("sound");
+        let changed = roster.get_mut(address).expect("there");
+        let before = std::mem::replace(&mut changed.state, state);
+        let account = changed.account;
+        drop(roster);
+        if before == AccountState::Active && state != AccountState::Active {
+            for told in self.on_stop.lock().expect("sound").iter() {
+                told(account);
+            }
+        }
     }
 }
 
 impl Accounts for Roster {
     fn at(&self, address: &Address) -> Option<Principal> {
-        let roster = self.0.lock().expect("sound");
+        let roster = self.accounts.lock().expect("sound");
         roster.get(&address.to_string()).copied()
     }
 
     fn of(&self, id: AccountId) -> Option<Principal> {
-        let roster = self.0.lock().expect("sound");
-        roster.values().find(|found| found.account == id).copied()
+        let roster = self.accounts.lock().expect("sound");
+        let found = roster.values().find(|found| found.account == id).copied();
+        drop(roster);
+        let after = self.after_the_next_look.lock().expect("sound").take();
+        if let Some(after) = after {
+            after();
+        }
+        found
+    }
+
+    fn on_stop(&self, told: OnStop) {
+        self.on_stop.lock().expect("sound").push(told);
     }
 }
 
@@ -76,7 +102,7 @@ fn id(number: u64) -> AccountId {
     AccountId::from_allocated(number.try_into().expect("not 0"))
 }
 
-struct Site {
+pub(crate) struct Site {
     root: PathBuf,
     clock: Arc<ManualClock>,
     roster: Arc<Roster>,
@@ -92,7 +118,7 @@ impl Drop for Site {
 
 impl Site {
     /// A User and an Administrator, neither with a password.
-    async fn new(name: &str) -> Self {
+    pub(crate) async fn new(name: &str) -> Self {
         let root =
             std::env::temp_dir().join(format!("tabellarius-auth-{}-{name}", std::process::id()));
         std::fs::create_dir_all(root.join("data")).expect("created");
@@ -106,7 +132,7 @@ impl Site {
                 principal,
                 state: AccountState::Active,
             };
-            let mut accounts = roster.0.lock().expect("sound");
+            let mut accounts = roster.accounts.lock().expect("sound");
             accounts.insert(address.to_owned(), principal);
         }
         Self {
@@ -118,7 +144,7 @@ impl Site {
         }
     }
 
-    async fn open(&self) -> Arc<Store> {
+    pub(crate) async fn open(&self) -> Arc<Store> {
         let registry = Registry::builder()
             .family::<KeyringFamily>()
             .family::<SequenceFamily>()
@@ -288,7 +314,7 @@ async fn submit(store: &Store, ops: impl IntoIterator<Item = AuthOp>) {
 }
 
 /// The text of a new link of `account`.
-async fn issue(auth: &Auth, store: &Store, account: AccountId) -> String {
+async fn issue(auth: &Auth, store: &Arc<Store>, account: AccountId) -> String {
     let link = auth
         .issue_link(
             store,
@@ -303,7 +329,7 @@ async fn issue(auth: &Auth, store: &Store, account: AccountId) -> String {
 }
 
 /// A link that takes the password of `account` away at once.
-async fn issue_and_revoke(auth: &Auth, store: &Store, account: AccountId) -> String {
+async fn issue_and_revoke(auth: &Auth, store: &Arc<Store>, account: AccountId) -> String {
     let revoked = CurrentPassword::Revoked;
     let link = auth
         .issue_link(store, account, revoked, actor(), Origin::Administrator)
@@ -319,7 +345,7 @@ fn typed(link: &ActivationLink) -> String {
 
 async fn activate(
     auth: &Auth,
-    store: &Store,
+    store: &Arc<Store>,
     link: &str,
     password: &str,
     surface: PrincipalType,
@@ -356,7 +382,7 @@ async fn set_hash(store: &Store, account: AccountId, hash: &str) {
     .await;
 }
 
-async fn set_password(auth: &Auth, store: &Store, account: AccountId, password: &str) {
+async fn set_password(auth: &Auth, store: &Arc<Store>, account: AccountId, password: &str) {
     let surface = auth.accounts.of(account).expect("there").principal;
     let link = issue(auth, store, account).await;
     activate(auth, store, &link, password, surface)
@@ -570,9 +596,13 @@ async fn a_rehash_never_undoes_a_revocation_nor_signs_in_after_it() {
         store.wait_paused(POINT, Duration::ZERO).expect("open")
     })
     .await;
+    let before = submitted(&auth);
     let sign_in = site.imap(&auth, &store, OLD);
     let release = async {
-        until("the new hash is handed over", || submitted(&auth) == 1).await;
+        until("the new hash is handed over", || {
+            submitted(&auth) == before + 1
+        })
+        .await;
         store.release_pause(POINT).expect("released");
     };
     let (signed_in, ()) = tokio::join!(sign_in, release);
@@ -1429,5 +1459,6 @@ fn an_op_shows_nothing_of_a_credential() {
         let shown = format!("{op:?}");
         // Neither a PHC string nor the bytes of a keyed hash.
         assert!(!shown.contains('$') && !shown.contains('['), "{shown}");
+        assert!(!shown.contains("a phone"), "a label: {shown}");
     }
 }

@@ -1,11 +1,11 @@
 //! Reads what a peer sends, writes the answers, and ends the session.
 
-use std::future::{Future, poll_fn};
+use std::future::{Future, pending, poll_fn};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tabellarius_types::limits::{
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::capability::Stage;
 use crate::credential::SignInAttempt;
 use crate::receiver::{CommandReceiver, ReadBuffer, Received};
-use crate::server::{Event, Server, SignIn, SignInFailure};
+use crate::server::{Event, Server, SignIn, SignInFailure, SignedIn, Until};
 use crate::session::{Session, Turn, line};
 
 /// What a peer is told, and nothing else, when the server has no room for its
@@ -39,6 +39,7 @@ pub struct Visit {
     is_greeted: bool,
     /// When the peer has to have signed in, then sent its next command.
     deadline: Pin<Box<Sleep>>,
+    access: Access,
     stop: Stop,
 }
 
@@ -63,6 +64,7 @@ impl Visit {
             session: Session::new(),
             is_greeted: false,
             deadline: Box::pin(sleep(IMAP_SIGN_IN_TIMEOUT)),
+            access: Access::None,
             stop: Stop { goodbye, cut },
         }
     }
@@ -145,6 +147,31 @@ struct Stop {
     cut: CancellationToken,
 }
 
+/// Whether a session may go on with what its peer signed in with.
+enum Access {
+    /// The peer did not sign in: there is nothing to take back.
+    None,
+    Until(Until),
+    Over,
+}
+
+impl Access {
+    /// Waits until it is over. Nothing is lost when this is dropped.
+    async fn over(&mut self) {
+        match self {
+            Access::None => pending().await,
+            Access::Until(until) => until.await,
+            Access::Over => return,
+        }
+        *self = Access::Over;
+    }
+
+    fn is_over(&mut self) -> bool {
+        let mut context = Context::from_waker(Waker::noop());
+        pin!(self.over()).poll(&mut context).is_ready()
+    }
+}
+
 /// How a session ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ended {
@@ -163,6 +190,7 @@ enum Waited {
     /// So many bytes; none once the peer closed its side.
     Read(usize),
     TooLong,
+    SignedOut,
     Stopping,
 }
 
@@ -244,6 +272,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                 Waited::Read(0) => return Ok(Ended::ByPeer),
                 Waited::Read(read) => read,
                 Waited::TooLong => return Ok(self.close_late()),
+                Waited::SignedOut => return Ok(self.sign_out()),
                 Waited::Stopping => return Ok(self.say_goodbye()),
             };
             let mut bytes = buffer.read(read);
@@ -252,6 +281,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                 // The commands sent ahead start nothing any more.
                 if self.visit.stop.goodbye.is_cancelled() {
                     return Ok(self.say_goodbye());
+                }
+                if self.visit.access.is_over() {
+                    return Ok(self.sign_out());
                 }
                 let received = self.commands.receive(&mut bytes);
                 if received == Received::More {
@@ -386,6 +418,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         let places = tokio::select! {
             biased;
             () = self.visit.stop.goodbye.cancelled() => return Ok(Some(self.say_goodbye())),
+            () = self.visit.access.over() => return Ok(Some(self.sign_out())),
             () = sleep(IMAP_COMMAND_TIMEOUT) => return Ok(Some(self.close_late())),
             places = places => places,
         };
@@ -422,8 +455,8 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             (SignInAttempt::Hopeless, _) | (_, None) => Err(SignInFailure::Refused),
         };
         let session = &mut self.visit.session;
-        let account = match answer {
-            Ok(account) => account,
+        let SignedIn { account, until } = match answer {
+            Ok(signed_in) => signed_in,
             Err(SignInFailure::Refused) => {
                 self.server.site.count(Event::SignInRefused);
                 return Ok(Ok(session.fail_sign_in(tag, &mut self.output)));
@@ -436,6 +469,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         let turn = session.sign_in(tag, self.server.sessions.enter(account), &mut self.output);
         if session.stage() == Stage::SignedIn {
             self.visit.stranger = None;
+            self.visit.access = Access::Until(until);
         }
         Ok(Ok(turn))
     }
@@ -443,6 +477,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
     fn say_goodbye(&mut self) -> Ended {
         line(&mut self.output, "* BYE The server is stopping");
         Ended::ByServer
+    }
+
+    fn sign_out(&mut self) -> Ended {
+        self.close_with(Event::SignedOut, "This sign-in was taken back")
     }
 
     fn close_late(&mut self) -> Ended {
@@ -502,13 +540,14 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
     }
 
     /// Waits for the peer to send something. The read comes last: a peer whose
-    /// bytes are always there would have neither the stop nor its deadline
-    /// looked at.
+    /// bytes are always there would have neither the stop, nor the end of its
+    /// sign-in, nor its deadline looked at.
     async fn wait(&mut self, buffer: &mut [u8]) -> io::Result<Waited> {
         self.time_command();
         tokio::select! {
             biased;
             () = self.visit.stop.goodbye.cancelled() => Ok(Waited::Stopping),
+            () = self.visit.access.over() => Ok(Waited::SignedOut),
             () = &mut self.visit.deadline => Ok(Waited::TooLong),
             read = self.stream.read(buffer) => Ok(Waited::Read(read?)),
         }
@@ -525,12 +564,18 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             &mut self.output,
             IMAP_COMMAND_TIMEOUT,
             &self.visit.stop,
+            &mut self.visit.access,
         );
-        let flushed = tokio::select! {
+        let sent = tokio::select! {
             biased;
             () = &mut self.visit.deadline => return Ok(Flushed::Late),
-            sent = sent => sent?,
+            sent = sent => sent,
         };
+        // A peer that reads nothing is cut without a word.
+        if sent.is_err() && !self.visit.stop.goodbye.is_cancelled() && self.visit.access.is_over() {
+            self.server.site.count(Event::SignedOut);
+        }
+        let flushed = sent?;
         if self.output.is_empty() {
             // A session that waits keeps no room for answers.
             self.output = Vec::new();
@@ -542,8 +587,17 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         if ended == Ended::ByPeer {
             return;
         }
+        // The time to read the last answer is the same for every end.
+        self.visit.access = Access::Over;
         let stop = &self.visit.stop;
-        let sent = send(&mut self.stream, &mut self.output, IMAP_LINGER, stop);
+        let access = &mut self.visit.access;
+        let sent = send(
+            &mut self.stream,
+            &mut self.output,
+            IMAP_LINGER,
+            stop,
+            access,
+        );
         if !matches!(sent.await, Ok(Flushed::InTime)) {
             return;
         }
@@ -567,14 +621,15 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
 
 /// Writes `output` to `stream`, and takes what was written off it, so that
 /// another answer can still follow when this is given up. The peer has
-/// `limit` to read it. Once the server stops it has [`IMAP_LINGER`], and at
-/// the cut no time but for what is written at once: past that the stream
-/// counts as failed, since the stop is why, not the peer.
+/// `limit` to read it. Once the server stops or `access` is over it has
+/// [`IMAP_LINGER`], and at the cut no time but for what is written at once:
+/// past that the stream counts as failed, since the end is why, not the peer.
 async fn send<S: AsyncWrite + Unpin>(
     stream: &mut S,
     output: &mut Vec<u8>,
     limit: Duration,
     stop: &Stop,
+    access: &mut Access,
 ) -> io::Result<Flushed> {
     let sent = async {
         while !output.is_empty() {
@@ -587,7 +642,10 @@ async fn send<S: AsyncWrite + Unpin>(
         stream.flush().await
     };
     let stopped = async {
-        stop.goodbye.cancelled().await;
+        tokio::select! {
+            () = stop.goodbye.cancelled() => {}
+            () = access.over() => {}
+        }
         tokio::select! {
             () = stop.cut.cancelled() => {}
             () = sleep(IMAP_LINGER) => {}

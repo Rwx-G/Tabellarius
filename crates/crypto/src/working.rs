@@ -124,6 +124,14 @@ closed_enum! {
             dek: DekRule::ServerDekOnly,
             scope: ScopeRule::Required,
         },
+        /// Hashes of the App passwords, from the server DEK (AD-12); the
+        /// scope names the account, so the hash of one matches nothing for
+        /// another account.
+        AppPassword => LabelRule {
+            info: "tabellarius app password v1",
+            dek: DekRule::ServerDekOnly,
+            scope: ScopeRule::Required,
+        },
     }
 }
 
@@ -137,6 +145,8 @@ closed_enum! {
         ServerToken => MacLabel::ServerTokenKey,
         /// The Activation links.
         ActivationLink => MacLabel::ActivationLink,
+        /// The App passwords.
+        AppPassword => MacLabel::AppPassword,
     }
 }
 

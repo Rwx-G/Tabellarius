@@ -37,6 +37,7 @@ LABELS = [
     "tabellarius daily log pseudonym v1",
     "tabellarius audit pseudonym v1",
     "tabellarius activation link v1",
+    "tabellarius app password v1",
 ]
 DEK = bytes(range(0x20, 0x40))
 SCOPE = b"kat scope"

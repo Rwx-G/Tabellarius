@@ -67,9 +67,9 @@ use tabellarius_admin::{AccountChange, AuditVerification, IssuedLink};
 
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
-    AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AuditCommand,
-    CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand, DomainCommand,
-    HolderCommand, HolderOptions, HostNameCommand, KeysCommand,
+    AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
+    AuditCommand, CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand,
+    DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -394,10 +394,14 @@ fn administer_accounts(server: &AdminClient, command: &AccountCommand) -> Result
             } else {
                 "keeps its password until the link is used"
             };
+            let left = admin_client::AppPasswordsLeft(issued.app_passwords);
             return print_link(
-                format_args!("{address} {password}\n"),
+                format_args!("{address} {password}\n{left}"),
                 &issued.activation_link,
             );
+        }
+        AccountCommand::AppPassword { command } => {
+            return administer_app_passwords(server, command);
         }
         AccountCommand::List => return print(admin_client::Accounts(&server.accounts()?)),
         AccountCommand::Show { address } => {
@@ -446,6 +450,42 @@ fn administer_accounts(server: &AdminClient, command: &AccountCommand) -> Result
     let closed = matches!(command, AccountCommand::Delete(_));
     let leading = &changed.leading;
     print(admin_client::LeadingReport { closed, leading })
+}
+
+fn administer_app_passwords(
+    server: &AdminClient,
+    command: &AppPasswordCommand,
+) -> Result<(), Failed> {
+    match command {
+        AppPasswordCommand::Create {
+            account,
+            label,
+            scopes,
+        } => {
+            let reason = account.reason.text.as_deref();
+            let created = server.create_app_password(&account.address, label, scopes, reason)?;
+            let report = admin_client::NewAppPassword(&created);
+            print(report).map_err(|Failed { status, problem }| Failed {
+                status,
+                problem: format!(
+                    "{problem}; the secret of App password {} is lost: revoke it and create another",
+                    created.id
+                ),
+            })
+        }
+        AppPasswordCommand::List { address } => {
+            print(admin_client::AppPasswords(&server.app_passwords(address)?))
+        }
+        AppPasswordCommand::Revoke { account, id } => {
+            let reason = account.reason.text.as_deref();
+            let revoked = server.revoke_app_password(&account.address, id, reason)?;
+            let address = admin_client::Mailbox(&revoked.address);
+            print(format_args!(
+                "App password {} of {address} revoked\n",
+                revoked.id
+            ))
+        }
+    }
 }
 
 fn administer_aliases(server: &AdminClient, command: &AliasCommand) -> Result<(), Failed> {

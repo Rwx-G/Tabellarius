@@ -46,7 +46,7 @@ pub trait Site: Send + Sync {
 /// Says whose a credential is, for one connection protected by TLS: whoever
 /// makes it holds the proof of that.
 pub trait SignIn: Send + Sync {
-    /// The account `credential` signs `peer` in to.
+    /// The account `credential` signs `peer` in to, and until when.
     ///
     /// The future is dropped, and the session closed, once the peer had its
     /// time to sign in or the server waits no more.
@@ -54,8 +54,21 @@ pub trait SignIn: Send + Sync {
 }
 
 /// What becomes of a credential.
-pub type SigningIn<'a> =
-    Pin<Box<dyn Future<Output = Result<AccountId, SignInFailure>> + Send + 'a>>;
+pub type SigningIn<'a> = Pin<Box<dyn Future<Output = Result<SignedIn, SignInFailure>> + Send + 'a>>;
+
+/// Whom a credential signs in, and for how long.
+pub struct SignedIn {
+    /// The account.
+    pub account: AccountId,
+    /// Completes once the session has to end, because what it was opened with
+    /// was taken back. The session keeps it until then or until it ends by
+    /// itself, and starts no command once it completed.
+    pub until: Until,
+}
+
+/// See [`SignedIn::until`]. It is polled now and then with a waker that wakes
+/// nobody, and has to wake the last one it was polled with.
+pub type Until = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Why nobody is signed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +187,9 @@ events! {
     /// A session was closed for the time its peer took: to sign in, to send a
     /// command or the next one, or to read an answer.
     TimedOut,
+    /// A session was closed because what its peer signed in with was taken
+    /// back, or its account is no longer active.
+    SignedOut,
     /// A session ended because the code failed.
     SessionPanicked,
 }

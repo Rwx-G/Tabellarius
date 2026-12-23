@@ -43,6 +43,10 @@ pub enum Unavailable {
     /// A password was not hashed.
     #[error("the password cannot be hashed: {0}")]
     Hash(String),
+    /// The task making a change died; whether it was committed is not known
+    /// here.
+    #[error("the change did not come to its end")]
+    Died,
 }
 
 impl From<password_hash::Error> for Unavailable {
