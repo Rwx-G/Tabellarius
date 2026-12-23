@@ -98,7 +98,7 @@ It looks at what the host needs to **send** mail: outgoing port 25, the reverse 
 
 - **Behind address translation**, the host does not see its public address: name it, once per address, with `--address 192.0.2.25`. A public address that the host does see is checked as well.
 - **Blocklists** are asked only when they are named, with `--blocklist bl.example.org`, once per list. Name those whose terms cover this use. A list that documents several codes needs every one of them, as in `--blocklist bl.example.org=127.0.0.2,127.0.0.3`: with a code missing it is reported as unavailable. So are most lists when the questions come through a public resolver, which they refuse, and a list about the addresses of a family it does not hold.
-- **DNSSEC** needs nameservers that hand over signatures. A resolver on the host, such as Unbound, does.
+- **DNSSEC** needs nameservers that hand over signatures. A resolver on the host, such as Unbound, does. The stub of `systemd-resolved`, at `127.0.0.53`, did not on a Debian 13 host: the check of DNSSEC had no answer in time, and that of the reverse DNS failed too, since the stub gives the name of the host its local address. Both passed once the server read a `resolv.conf` that names the nameserver of the provider itself.
 
 ## 6. Start the service
 
