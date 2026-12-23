@@ -168,6 +168,7 @@ fn an_account_database_opens_on_first_use_under_its_own_dek_and_closes_when_idle
         [generation(1)]
     );
 
+    store.wait_released(id);
     fixture
         .clock
         .elapse(ACCOUNT_IDLE_CLOSE - Duration::from_secs(1));
@@ -238,13 +239,13 @@ fn a_probe_reaches_an_open_account_and_does_not_keep_it_open() {
             .block_on(probe.answered())
             .expect("a working writer");
     }
-    // The step that answered may still be on its way out.
-    let closed = (0..1000).any(|_| {
-        std::thread::sleep(Duration::from_millis(1));
-        let swept = fixture.runtime.block_on(store.close_idle_accounts());
-        swept.expect("swept").closed == [id]
-    });
-    assert!(closed, "a probe counted as a use");
+    store.wait_released(id);
+    let swept = fixture.runtime.block_on(store.close_idle_accounts());
+    assert_eq!(
+        swept.expect("swept").closed,
+        [id],
+        "a probe counted as a use"
+    );
     fixture.close(store);
 }
 
@@ -272,6 +273,7 @@ fn an_account_database_in_use_is_not_closed() {
     drop(held);
     // Idle time counts from the end of the last use.
     fixture.keep_note(&store, id, "used again");
+    store.wait_released(id);
     assert_eq!(
         fixture
             .runtime
@@ -391,11 +393,10 @@ fn a_rotation_of_a_closed_account_is_learned_at_its_next_open() {
     let id = account(12);
     fixture.create_account(&store, id);
     fixture.keep_note(&store, id, "before");
+    store.wait_released(id);
     fixture.clock.elapse(ACCOUNT_IDLE_CLOSE);
-    fixture
-        .runtime
-        .block_on(store.close_idle_accounts())
-        .expect("closed");
+    let swept = fixture.runtime.block_on(store.close_idle_accounts());
+    assert_eq!(swept.expect("swept").closed, [id]);
     let before = snapshot(&fixture.data().join("accounts"));
     fixture
         .runtime
@@ -669,6 +670,7 @@ fn the_blob_id_key_survives_a_close_an_idle_close_and_a_kek_rewrap() {
             .sign(b"a blob")
     };
     let first = tag(&store);
+    store.wait_released(id);
     fixture.clock.elapse(ACCOUNT_IDLE_CLOSE);
     assert_eq!(
         fixture

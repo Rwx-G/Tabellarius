@@ -735,6 +735,7 @@ fn the_maintenance_call_closes_idle_accounts_and_never_keeps_one_open() {
     fixture.keep_note(&store, id, "a note");
     clean(maintain(&fixture, &store, never_rotating()));
     assert_eq!(store.open_accounts().expect("open"), [id]);
+    store.wait_released(id);
     fixture.clock.elapse(crate::ACCOUNT_IDLE_CLOSE);
     let report = clean(maintain(&fixture, &store, never_rotating()));
     assert_eq!(report.accounts_closed, [id]);
@@ -1807,6 +1808,7 @@ fn an_account_an_intent_retry_opens_closes_once_idle() {
         )
     };
 
+    store.wait_released(first);
     clock.elapse(crate::ACCOUNT_IDLE_CLOSE);
     let report = maintain();
     assert_eq!(report.intents.failed.len(), 1);
@@ -1815,6 +1817,7 @@ fn an_account_an_intent_retry_opens_closes_once_idle() {
     let report = maintain();
     assert_eq!(report.intents.failed.len(), 1);
     assert_eq!(store.open_accounts().expect("open"), [first]);
+    store.wait_released(first);
     clock.elapse(crate::ACCOUNT_IDLE_CLOSE);
     assert_eq!(maintain().accounts_closed, [first]);
     assert_eq!(account_notes(&fixture, &store, 1), 1);
