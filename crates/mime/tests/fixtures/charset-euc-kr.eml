@@ -1,0 +1,22 @@
+Message-ID: <euc-kr@example.com>
+From: =?EUC-KR?B?segguc689g==?= <sender@example.com>
+To: reader@example.org
+Subject: =?EUC-KR?B?yLjA?=
+ =?EUC-KR?Q?=C7=20=C0=DA?=
+ =?EUC-KR?B?t+G/zSDHpQ==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=EUC-KR
+Content-Transfer-Encoding: base64
+
+w7e6zsfRIMbEwM/AuyDIrsDOx9ggwda8vL/kLg0KPEFTQ0lJPg==
+--b
+Content-Type: application/octet-stream; name="=?EUC-KR?B?yLjAx7fPLnR4dA==?="
+Content-Disposition: attachment;
+ filename*0*=EUC-KR''%C8%B8%C0;
+ filename*1*=%C7%B7%CF.txt
+
+the file
+--b--

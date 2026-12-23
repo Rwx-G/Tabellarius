@@ -43,10 +43,10 @@ instant-acme = { version = "0.8.6", default-features = false, features = ["aws-l
 # attaching files; it adds no crate.
 libsqlite3-sys = { version = "=0.40.0", features = ["bundled"] }
 memchr = "2.8.4"
-# Named by `mime` alone, behind its own types. No default feature: the
-# charsets of several bytes per character (`full_encoding`) would add
-# `encoding_rs`. Not older than 1.0.6, the first with limits on headers.
-mail-parser = { version = "=1.0.6", default-features = false }
+# Named by `mime` alone, behind its own types. `full_encoding` reads the
+# charsets of several bytes per character, with `encoding_rs`. Not older than
+# 1.0.6, the first with limits on headers.
+mail-parser = { version = "=1.0.6", default-features = false, features = ["full_encoding"] }
 # Declared only to give the copy in the tree of `hickory-resolver` its `std`
 # feature, without which that crate does not link.
 once_cell = { version = "1.21.4", default-features = false, features = ["std"] }

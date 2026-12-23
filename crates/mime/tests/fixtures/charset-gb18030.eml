@@ -1,0 +1,23 @@
+Message-ID: <gb18030@example.com>
+From: =?GB18030?B?zfUg0KHD9w==?= <sender@example.com>
+To: reader@example.org
+Subject: =?GB18030?B?u+HS?=
+ =?GB18030?Q?=E9=952?=
+ =?GB18030?B?gjbXysHP?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=GB18030
+Content-Transfer-Encoding: 8bit
+
+请查收 𠀀㑇 附件。
+<ASCII>
+--b
+Content-Type: application/octet-stream; name="=?GB18030?B?u+HS6bzHwrwudHh0?="
+Content-Disposition: attachment;
+ filename*0*=GB18030''%BB%E1%D2;
+ filename*1*=%E9%BC%C7%C2%BC.txt
+
+the file
+--b--

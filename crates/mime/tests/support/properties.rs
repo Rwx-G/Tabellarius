@@ -2,6 +2,7 @@
 //! and by its fuzz target.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use mail_parser::{HeaderForm, MessageParser};
 use tabellarius_mime::{
@@ -30,8 +31,97 @@ pub fn check(bytes: &[u8]) -> Message {
     if message.is_whole() {
         check_closed(&message, bytes);
         check_structure(&message, bytes);
+        check_labels(&message, bytes);
     }
     message
+}
+
+/// Charsets the encoding standard of the WHATWG names and does not decode:
+/// the parser reads one U+FFFD for any text in them.
+pub const UNDECODED: &[&str] = &[
+    "iso-2022-kr",
+    "iso-2022-cn",
+    "iso-2022-cn-ext",
+    "csiso2022kr",
+    "hz-gb-2312",
+    "replacement",
+];
+
+/// Nothing is lost for a label alone: what is read of a message that is
+/// whole is what is read of it with charsets nobody knows in the place of
+/// those the parser knows and does not decode.
+///
+/// A boundary the parser would lose is hidden, so a message with one is not
+/// whole.
+fn check_labels(message: &Message, bytes: &[u8]) {
+    /// Reading a longer message once more would take too long.
+    const READ_AGAIN: usize = 1 << 16;
+    let mut lines = bytes.split(|&byte| byte == b'\n');
+    if bytes.len() > READ_AGAIN || lines.any(may_be_no_label) {
+        return;
+    }
+    let others = with_unknown_labels(bytes);
+    if others == bytes {
+        return;
+    }
+    let other = read(&others);
+    if !other.is_whole() {
+        return;
+    }
+    let shown = |message: &Message| {
+        let parts = message.parts.iter();
+        let parts = parts.filter(|part| part.source == Source::Message);
+        let parts: Vec<_> = parts
+            .map(|part| {
+                let names = (&part.charset, &part.file_name, part.file_names_differ);
+                (&part.header, &part.body, names)
+            })
+            .collect();
+        let senders = (&message.from, &message.sender, &message.reply_to);
+        let recipients = (&message.to, &message.cc, &message.bcc);
+        let texts = (&message.subject, senders, recipients);
+        let shown = format!("{texts:?} {parts:#?}");
+        // A label in a text is another one there.
+        let shown = with_unknown_labels(shown.as_bytes());
+        String::from_utf8_lossy(&shown).into_owned()
+    };
+    assert_eq!(shown(message), shown(&other), "lost for a label");
+}
+
+/// Every place of one of [`UNDECODED`] in `line`, and its end.
+fn labels(line: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    UNDECODED.iter().flat_map(|label| {
+        let label = label.as_bytes();
+        let pieces = line.windows(label.len()).enumerate();
+        pieces
+            .filter(|(_, piece)| piece.eq_ignore_ascii_case(label))
+            .map(|(at, piece)| at..at + piece.len())
+    })
+}
+
+/// Whether what looks like a label in `line` may be something else: a part
+/// of a text in base64, or of a boundary.
+fn may_be_no_label(line: &[u8]) -> bool {
+    let is_base64 = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=');
+    let is_boundary = line.trim_ascii_start().starts_with(b"--");
+    labels(line).any(|label| {
+        let before = &line[..label.start];
+        is_boundary
+            || line.get(label.end).is_some_and(is_base64)
+            || before.last().is_some_and(u8::is_ascii_alphanumeric)
+            || before.ends_with(b"?b?")
+            || before.ends_with(b"?B?")
+    })
+}
+
+/// `text` with the last letter of each of [`UNDECODED`] another one: then
+/// nobody knows it.
+fn with_unknown_labels(text: &[u8]) -> Vec<u8> {
+    let mut others = text.to_vec();
+    for label in labels(text) {
+        others[label.end - 1] = b'x';
+    }
+    others
 }
 
 /// The parts of a message that is whole are those the parser finds alone,

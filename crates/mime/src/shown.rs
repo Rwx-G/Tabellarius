@@ -1,11 +1,12 @@
 //! What a person sees of a message in a list: whether it has a file, and how
 //! its text starts.
 
-use mail_parser::{Charset, html_to_text};
+use mail_parser::html_to_text;
 use tabellarius_types::limits::{MIME_PREVIEW_MAX_CHARS, MIME_PREVIEW_SOURCE_MAX_BYTES};
 use tabellarius_types::text::{one_line, shows_nothing};
 
 use crate::bodies::Budget;
+use crate::charset;
 use crate::kept::Stops;
 use crate::message::{Content, Disposition, Limit, Part};
 
@@ -88,17 +89,8 @@ pub(crate) fn preview(
             stops.add(Limit::DecodedBytes);
             return String::new();
         };
-        let charset = part
-            .charset
-            .as_deref()
-            .and_then(|label| Charset::from_label(label.as_bytes()))
-            .unwrap_or_default();
-        let mut text = charset.decode(&decoded);
-        if start.len() < body.len() {
-            // The last character may be cut in the middle.
-            let whole = text.trim_end_matches(char::REPLACEMENT_CHARACTER).len();
-            text.to_mut().truncate(whole);
-        }
+        let is_cut = start.len() < body.len();
+        let text = charset::body(part.charset.as_deref(), &decoded, is_cut);
         let shown = if part.media_subtype == "html" {
             start_of(&html_to_text(&text))
         } else {

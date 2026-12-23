@@ -24,7 +24,8 @@ use std::ops::Range;
 use mail_parser::{HeaderForm, HeaderName, MessageParser, MessagePart, PartFlags, PartKind};
 use tabellarius_types::limits::{
     MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX, MIME_HEADER_BLOCK_MAX_BYTES, MIME_HEADER_FIELDS_MAX,
-    MIME_HEADER_ITEMS_MAX, MIME_HEADER_TEXT_MAX_BYTES, MIME_PARTS_MAX, MIME_SOURCE_MAX_BYTES,
+    MIME_HEADER_ITEMS_MAX, MIME_HEADER_TEXT_MAX_BYTES, MIME_HEADER_VALUE_MAX_BYTES, MIME_PARTS_MAX,
+    MIME_SOURCE_MAX_BYTES,
 };
 
 use crate::bodies::Budget;
@@ -36,6 +37,7 @@ use crate::kept::{self, Stops};
 use crate::message::{
     Content, Disposition, Header, Limit, Message, Part, Source, TransferEncoding,
 };
+use crate::parameters;
 use crate::shown;
 
 /// The headers `mail-parser` knows, and keeps or parses unless told
@@ -481,7 +483,12 @@ impl Reading {
             media_subtype,
             charset: content_type
                 .and_then(|given| given.attribute("charset"))
-                .map(|charset| kept::text(charset, stops))
+                .map(|charset| {
+                    let not_lost = charset
+                        .contains(char::REPLACEMENT_CHARACTER)
+                        .then(|| charset_not_lost(describing.media_type.last, stops));
+                    kept::text(not_lost.flatten().as_deref().unwrap_or(charset), stops)
+                })
                 .filter(|charset| !charset.is_empty()),
             encoding: TransferEncoding::of(describing.encoding.last.unwrap_or_default(), stops),
             disposition: found.content_disposition().map(|given| {
@@ -506,6 +513,19 @@ impl Reading {
             body: found.offset_body() as usize..found.offset_end() as usize,
         }
     }
+}
+
+/// The `charset` in a raw `media_type` that the parser lost a part of, when
+/// that is for the charset it is written in itself.
+fn charset_not_lost(media_type: Option<&[u8]>, stops: &mut Stops) -> Option<String> {
+    let media_type = media_type?;
+    // What the parser copied of the message is still there: one more copy has
+    // to be a small part of that.
+    if media_type.len() > MIME_HEADER_VALUE_MAX_BYTES {
+        stops.add(Limit::HeaderValues);
+        return None;
+    }
+    parameters::not_lost(media_type, "charset")
 }
 
 fn range_of(field: &mail_parser::Header<'_>) -> Range<usize> {
@@ -577,6 +597,7 @@ fn holds_encoded_message(found: &MessagePart<'_>, part: &Part) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choice::Choice;
 
     #[test]
     fn a_message_longer_than_the_parser_can_read_is_read_up_to_there() {
@@ -591,17 +612,7 @@ mod tests {
         assert_eq!(start.preview, "first");
     }
 
-    /// A deterministic choice (xorshift), so that a failure comes back.
-    struct Choice(u64);
-
     impl Choice {
-        fn below(&mut self, bound: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            usize::try_from(self.0 % bound as u64).expect("below a usize")
-        }
-
         /// A multipart of lines that may be a boundary, a field that is
         /// hidden, or both.
         fn mail(&mut self) -> Vec<u8> {

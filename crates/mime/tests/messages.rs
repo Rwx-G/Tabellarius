@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "support/choice.rs"]
+mod choice;
+#[path = "support/hostile.rs"]
+mod hostile;
 #[path = "support/properties.rs"]
 mod properties;
 #[path = "support/shapes.rs"]
@@ -12,7 +16,10 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use properties::check;
+use choice::{Choice, replaced};
+use hostile::{TEXTS, list};
+use mail_parser::{Charset, HeaderForm};
+use properties::{UNDECODED, check};
 use tabellarius_mime::{
     Bodies, BodyError, Content, Disposition, Header, Limit, Mailbox, Message, Part, Source,
     TransferEncoding,
@@ -825,7 +832,12 @@ fn a_field_that_costs_far_more_than_its_length_is_lost_in_any_message() {
 }
 
 #[test]
-fn a_boundary_with_a_line_break_is_lost() {
+fn a_boundary_that_cannot_be_compared_is_lost() {
+    // One that names such a charset is not looked at when it is this long.
+    let too_long = format!(
+        "boundary=a; x={}; y*=replacement''z",
+        "x".repeat(MIME_HEADER_VALUE_MAX_BYTES)
+    );
     // The parser would compare it with all that follows each line of
     // dashes.
     for boundary in [
@@ -836,6 +848,18 @@ fn a_boundary_with_a_line_break_is_lost() {
         "boundary=\"=?utf-8?q?a=0Ab?=\"",
         "boundary=\"a\n \\b\"",
         "BOUNDARY=\"=?utf-8?b?YQpi?=\"",
+        // Nor does it decode these, which another reader may.
+        "boundary*=iso-2022-kr''a",
+        "boundary*=\"x\\iso-2022-kr''a\"",
+        "boundary*=\"\r\n iso-2022-kr''a\"",
+        "boundary*='iso-2022-kr'a",
+        "boundary*0*x=iso-2022-kr''a",
+        "boundary*=\"\\hz-gb-2312''a\"",
+        "boundary=\"=?iso-2022-cn?q?a?=\"",
+        // UTF-16 for the parser, and a character nobody compares.
+        "boundary*=gb2312''%FF%FEa%00",
+        "boundary*=shift_jis''%95%5C",
+        &too_long,
     ] {
         for place in Place::ALL {
             let (message, parts) = place.read(&format!(
@@ -854,10 +878,31 @@ fn a_boundary_with_a_line_break_is_lost() {
         "boundary*=''a%20b",
         "boundary=\"=?utf-8?q?a_b?=\"",
         "boundary=\"a\\ b\"",
+        "boundary*=shift_jis''a%20b",
     ] {
         let mail = format!("Content-Type: multipart/mixed; {boundary}\n\n--a b\n\none\n--a b--\n");
         let message = check(mail.as_bytes());
         assert!(message.is_whole());
+        assert_eq!(tree(&message), ["multipart/mixed", "  text/plain"]);
+    }
+    // So is one with the name of such a charset somewhere else in its field.
+    for (parameters, line) in [
+        ("boundary=b; name=\"=?iso-2022-kr?q?a?=\"", "b"),
+        (
+            "boundary*=\"utf-8''b%EF%BF%BD\"; x=replacement",
+            "b\u{fffd}",
+        ),
+        (
+            "boundary=\"b\u{fffd}\"; name=\"\\my replacement\"",
+            "b\u{fffd}",
+        ),
+        ("boundary*=utf-8''a%FF", "a\u{fffd}"),
+        ("boundary=replacement", "replacement"),
+    ] {
+        let mail =
+            format!("Content-Type: multipart/mixed; {parameters}\n\n--{line}\n\none\n--{line}--\n");
+        let message = check(mail.as_bytes());
+        assert!(message.is_whole(), "{parameters:?}");
         assert_eq!(tree(&message), ["multipart/mixed", "  text/plain"]);
     }
     // In a text, it is a text.
@@ -971,6 +1016,215 @@ fn encoded_text_is_decoded_or_replaced() {
         TransferEncoding::Other("x-unknown".to_owned())
     );
     assert_eq!(decoded(&message, &mail, 3), b"as it is");
+}
+
+/// What a fixture in a charset of several bytes per character says.
+struct Several {
+    fixture: &'static str,
+    subject: &'static str,
+    sender: &'static str,
+    /// The first line of the text, and its bytes.
+    text: &'static str,
+    bytes: &'static [u8],
+    file: &'static str,
+}
+
+const JAPANESE: Several = Several {
+    fixture: "charset-shift-jis.eml",
+    subject: "\u{4f1a}\u{8b70}\u{306e}\u{8cc7}\u{6599}\u{3068}\u{8868}",
+    sender: "\u{4f50}\u{85e4} \u{82b1}\u{5b50}",
+    text: "\u{8868}\u{3068}\u{30bd}\u{30d5}\u{30c8}\u{3092}\u{9001}\u{308a}\u{307e}\u{3059}\u{3002}",
+    bytes: b"\x95\x5c\x82\xc6\x83\x5c\x83t\x83g\x82\xf0\x91\x97\x82\xe8\x82\xdc\x82\xb7\x81B",
+    file: "\u{8b70}\u{4e8b}\u{9332}.txt",
+};
+
+const CHINESE: Several = Several {
+    fixture: "charset-gb2312.eml",
+    subject: "\u{4f1a}\u{8bae}\u{8d44}\u{6599}\u{548c}\u{8868}\u{683c}",
+    sender: "\u{738b} \u{5c0f}\u{660e}",
+    text: "\u{8bf7}\u{67e5}\u{6536}\u{9644}\u{4ef6}\u{4e2d}\u{7684}\u{6587}\u{4ef6}\u{3002}",
+    bytes: b"\xc7\xeb\xb2\xe9\xca\xd5\xb8\xbd\xbc\xfe\xd6\xd0\xb5\xc4\xce\xc4\xbc\xfe\xa1\xa3",
+    file: "\u{4f1a}\u{8bae}\u{8bb0}\u{5f55}.txt",
+};
+
+/// In each, the subject is in three encoded words and the file name in two
+/// sections, both cut inside a character.
+const SEVERAL_BYTES: &[Several] = &[
+    JAPANESE,
+    Several {
+        fixture: "charset-iso-2022-jp.eml",
+        bytes: b"\x1b$BI=$H%=%U%H$rAw$j$^$9!#\x1b(B",
+        ..JAPANESE
+    },
+    Several {
+        fixture: "charset-euc-jp.eml",
+        bytes: b"\xc9\xbd\xa4\xc8\xa5\xbd\xa5\xd5\xa5\xc8\xa4\xf2\xc1\xf7\xa4\xea\xa4\xde\xa4\xb9\xa1\xa3",
+        ..JAPANESE
+    },
+    CHINESE,
+    Several {
+        fixture: "charset-gbk.eml",
+        sender: "\u{9ec4} \u{9555}\u{9ad8}",
+        ..CHINESE
+    },
+    // With a character of four bytes in the subject and in the text.
+    Several {
+        fixture: "charset-gb18030.eml",
+        subject: "\u{4f1a}\u{8bae}\u{20000}\u{8d44}\u{6599}",
+        text: "\u{8bf7}\u{67e5}\u{6536} \u{20000}\u{3447} \u{9644}\u{4ef6}\u{3002}",
+        bytes: b"\xc7\xeb\xb2\xe9\xca\xd5 \x952\x826\xfeV \xb8\xbd\xbc\xfe\xa1\xa3",
+        ..CHINESE
+    },
+    Several {
+        fixture: "charset-big5.eml",
+        subject: "\u{6703}\u{8b70}\u{6210}\u{529f}\u{7684}\u{8cc7}\u{6599}",
+        sender: "\u{8a31} \u{529f}\u{84cb}",
+        text: "\u{8acb}\u{67e5}\u{6536}\u{9644}\u{4ef6}\u{4e2d}\u{7684}\u{6587}\u{4ef6}\u{3002}",
+        bytes: b"\xbd\xd0\xacd\xa6\xac\xaa\xfe\xa5\xf3\xa4\xa4\xaa\xba\xa4\xe5\xa5\xf3\xa1C",
+        file: "\u{6703}\u{8b70}\u{8a18}\u{9304}.txt",
+    },
+    Several {
+        fixture: "charset-euc-kr.eml",
+        subject: "\u{d68c}\u{c758} \u{c790}\u{b8cc}\u{c640} \u{d45c}",
+        sender: "\u{ae40} \u{bbfc}\u{c218}",
+        text: "\u{cca8}\u{bd80}\u{d55c} \u{d30c}\u{c77c}\u{c744} \u{d655}\u{c778}\u{d574} \u{c8fc}\u{c138}\u{c694}.",
+        bytes: b"\xc3\xb7\xba\xce\xc7\xd1 \xc6\xc4\xc0\xcf\xc0\xbb \xc8\xae\xc0\xce\xc7\xd8 \xc1\xd6\xbc\xbc\xbf\xe4.",
+        file: "\u{d68c}\u{c758}\u{b85d}.txt",
+    },
+];
+
+#[test]
+fn charsets_of_several_bytes_are_read_as_the_text_they_are() {
+    for wanted in SEVERAL_BYTES {
+        let name = wanted.fixture;
+        let mail = fixture(name);
+        let message = check(&mail);
+        assert!(message.is_whole(), "{name}");
+        assert_eq!(message.subject, wanted.subject, "{name}");
+        assert_eq!(
+            message.from[0].mailboxes,
+            one_mailbox(Some(wanted.sender), "sender@example.com"),
+            "{name}"
+        );
+        assert_eq!(
+            message.preview,
+            format!("{} <ASCII>", wanted.text),
+            "{name}"
+        );
+        assert_eq!(name_of(&message.parts[2]), Some(wanted.file), "{name}");
+        // `name` and `filename` say the same, each in its own way.
+        assert!(!message.parts[2].file_names_differ, "{name}");
+        // The body is given as it came, in its charset.
+        assert_eq!(
+            decoded(&message, &mail, 1),
+            [wanted.bytes, b"\r\n<ASCII>"].concat(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_preview_in_a_charset_of_several_bytes_ends_with_a_character() {
+    for wanted in SEVERAL_BYTES {
+        let message = check(&fixture(wanted.fixture));
+        let charset = message.parts[1].charset.as_deref().expect("a charset");
+        let mut previews = Vec::new();
+        for read in 0..=wanted.bytes.len() {
+            let start = " ".repeat(MIME_PREVIEW_SOURCE_MAX_BYTES - read);
+            let mail = [
+                format!("Content-Type: text/plain; charset={charset}\n\n{start}").as_bytes(),
+                wanted.bytes,
+                b"more",
+            ]
+            .concat();
+            let preview = check(&mail).preview;
+            assert!(
+                wanted.text.starts_with(&preview),
+                "{charset} {read}: {preview:?}"
+            );
+            previews.push(preview);
+        }
+        assert_eq!(previews.last().map(String::as_str), Some(wanted.text));
+        // Each character that shows is the last one of a cut: none waits for
+        // the next.
+        previews.dedup();
+        let shown = wanted.text.chars().filter(|letter| *letter != ' ').count();
+        assert_eq!(previews.len(), 1 + shown, "{charset}: {previews:?}");
+    }
+    let long = "\u{3042}".repeat(MIME_PREVIEW_MAX_CHARS + 1);
+    let mail = [
+        &b"Content-Type: text/plain; charset=shift_jis\n\n"[..],
+        &b"\x82\xa0".repeat(MIME_PREVIEW_MAX_CHARS + 1),
+    ]
+    .concat();
+    let preview = check(&mail).preview;
+    assert_eq!(preview.chars().count(), MIME_PREVIEW_MAX_CHARS);
+    assert!(long.starts_with(&preview));
+}
+
+#[test]
+fn texts_in_charsets_that_are_not_decoded_are_read_wherever_they_are() {
+    let message = check(&fixture("undecoded-charsets.eml"));
+    assert!(message.is_whole());
+    assert_eq!(message.subject, "Invoice of March");
+    assert_eq!(
+        message.from[0].mailboxes,
+        one_mailbox(Some("Ann Example"), "ann@example.com")
+    );
+    assert_eq!(message.preview, "the text");
+    assert_eq!(message.parts[1].charset.as_deref(), Some("us-ascii"));
+    let names: Vec<_> = message.parts.iter().filter_map(name_of).collect();
+    assert_eq!(names, ["folded.exe", "in sections.exe", "in words.exe"]);
+}
+
+#[test]
+fn a_charset_written_in_one_that_is_not_decoded_is_read() {
+    for charset in [
+        "charset*=iso-2022-kr''shift_jis",
+        "charset=\"=?iso-2022-kr?q?shift=5Fjis?=\"",
+    ] {
+        let mail = [
+            format!("Content-Type: text/plain; {charset}\n\n").as_bytes(),
+            b"\x95\x5c",
+        ]
+        .concat();
+        let message = check(&mail);
+        assert!(message.is_whole());
+        assert_eq!(message.parts[0].charset.as_deref(), Some("shift_jis"));
+        assert_eq!(message.preview, "\u{8868}", "{charset}");
+    }
+    // One in a long field is lost, and told.
+    let mail = format!(
+        "Content-Type: a/b; x={}; charset*=iso-2022-kr''shift_jis\n\n",
+        "x".repeat(MIME_HEADER_VALUE_MAX_BYTES)
+    );
+    let message = check(mail.as_bytes());
+    assert_eq!(message.parts[0].charset.as_deref(), Some("\u{fffd}"));
+    assert_eq!(message.stopped_by, [Limit::HeaderValues]);
+}
+
+#[test]
+fn markup_after_a_byte_that_is_wrong_is_markup() {
+    for (charset, wrong) in [
+        ("shift_jis", &b"\x83"[..]),
+        ("euc-jp", b"\x8f\xb0"),
+        ("gb2312", b"\xb1"),
+        ("gbk", b"\x81"),
+        ("gb18030", b"\x81\x30\x81"),
+        ("big5", b"\xa5"),
+        ("euc-kr", b"\xc7"),
+        ("iso-2022-jp", b"\x1b$BI\n"),
+    ] {
+        let mail = [
+            format!("Content-Type: text/html; charset={charset}\n\n<p>").as_bytes(),
+            wrong,
+            b"<style>hidden</style> <b>shown</b>",
+        ]
+        .concat();
+        let preview = check(&mail).preview;
+        assert!(preview.ends_with("shown"), "{charset}: {preview:?}");
+        assert!(!preview.contains("hidden"), "{charset}: {preview:?}");
+    }
 }
 
 #[test]
@@ -1310,6 +1564,7 @@ fn a_header_with_openings_never_closed_is_read_in_one_pass() {
         ("(", "(\\", ""),
         ("\"", "\\\" ", ""),
         ("<\"", "<\\\"", ""),
+        ("", "\\\r\\\"", ""),
         ("", "<\\\"", "\"<"),
         ("", "<\"\\", "\"<"),
         ("", "<(\")", "\"<"),
@@ -1489,4 +1744,66 @@ fn damaged_messages_are_read() {
         }
         check(&mail);
     }
+}
+
+/// [`check`] reads each message again with charsets nobody knows, and what
+/// is lost of the first alone was lost for a label.
+#[test]
+fn nothing_is_lost_in_silence_for_a_label() {
+    const NAMES: [&[&[u8]]; 3] = [
+        &[b"boundary", b"Boundary ", b"name", b"x"],
+        &[b"charset", b"Charset", b"name", b"x"],
+        &[b"filename", b"filename ", b"FileName", b"x"],
+    ];
+    for label in UNDECODED {
+        assert_eq!(
+            Charset::from_label(label.as_bytes()),
+            Some(Charset::Replacement)
+        );
+    }
+    let mut choice = Choice(0x2545_f491_4f6c_dd1d);
+    let (mut whole, mut named, mut parted) = (0, 0, 0);
+    for _ in 0..30_000 {
+        let is_valid = choice.below(2) == 0;
+        let [boundary, charset, name] =
+            NAMES.map(|names| list(&mut choice, names, TEXTS, is_valid));
+        let written = |label: &[u8]| {
+            let boundary = [&b"multipart/mixed; "[..], &boundary].concat();
+            // What the lines between the parts hold: the boundary the parser
+            // finds with a charset nobody knows.
+            let line = replaced(&boundary, b"BOUNDARY", b"iso-2022-kx");
+            let line = replaced(&line, b"OTHER", b"iso-2022-kx");
+            let parsed = HeaderForm::ContentType.parse(&line);
+            let line = parsed
+                .value()
+                .as_content_type()
+                .and_then(|parsed| parsed.attribute("boundary"))
+                .unwrap_or("b");
+            let line = replaced(line.as_bytes(), b"iso-2022-kx", label);
+            let mail = [
+                b"Content-Type: ",
+                &boundary[..],
+                b"\n\n--",
+                &line,
+                b"\nContent-Type: text/plain; ",
+                &charset,
+                b"\nContent-Disposition: attachment; ",
+                &name,
+                b"\n\ntext\n--",
+                &line,
+                b"--\n",
+            ]
+            .concat();
+            replaced(&replaced(&mail, b"BOUNDARY", label), b"OTHER", label)
+        };
+        let label = choice.below(UNDECODED.len());
+        let message = check(&written(UNDECODED[label].as_bytes()));
+        whole += usize::from(message.is_whole());
+        parted += usize::from(message.is_whole() && message.parts.len() > 1);
+        named += usize::from(message.parts.iter().any(|part| name_of(part).is_some()));
+    }
+    assert!(
+        whole > 5_000 && named > 5_000 && parted > 1_000,
+        "{whole} {named} {parted}"
+    );
 }

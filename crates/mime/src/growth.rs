@@ -19,13 +19,14 @@
 //!
 //! Beside the copies, the parser keeps the buffers it decoded the longest
 //! field in until the end of the parse. They are no part of the sum: they
-//! take twelve times the length of that field at most, and
-//! `MIME_HEADER_BLOCK_MAX_BYTES` bounds it.
+//! take some times the length of that field, which
+//! `MIME_HEADER_BLOCK_MAX_BYTES` bounds, and the tests count them.
 //!
 //! A boundary with a line break is hidden too, whatever it costs here. The
 //! parser compares the boundary with the text after each line that starts
 //! with dashes, which costs one pass as long as the boundary ends where the
-//! line does.
+//! line does. So is a boundary the parser reads otherwise than others do, for
+//! the charset it names: see [`depends_on_a_charset`].
 
 use std::ops::Range;
 
@@ -34,6 +35,8 @@ use tabellarius_types::limits::{
     MIME_HEADER_BLOCK_MAX_BYTES, MIME_HEADER_FIELD_GROWTH_MAX, MIME_HEADER_FIELDS_MAX,
     MIME_HEADER_TEXT_MAX_BYTES,
 };
+
+use crate::parameters::depends_on_a_charset;
 
 /// The most bytes of UTF-8 a byte becomes when it is decoded: U+FFFD when it
 /// does not decode, or a character of a charset of one byte.
@@ -86,14 +89,10 @@ impl Text {
     }
 
     /// The same for what is decoded from that copy, in the charset a
-    /// parameter names. Every byte that is not ASCII may become the longest
-    /// character; those of ASCII only in charsets that shift, which take
-    /// several for one.
+    /// parameter names. Every byte may become the longest character, those of
+    /// ASCII too: ISO-2022-JP has katakana of one byte.
     const fn decoded(self) -> usize {
-        match self {
-            Self::Ascii => 2,
-            Self::Utf8 | Self::Other => self.copied() * DECODED,
-        }
+        self.copied() * DECODED
     }
 }
 
@@ -146,18 +145,20 @@ impl Costly {
         })
     }
 
-    /// Whether the parser may decode a line break in it.
-    fn may_decode_breaks(&self) -> bool {
+    /// Whether what the parser takes from it may not be what is written, a
+    /// line break for instance.
+    fn may_be_decoded(&self) -> bool {
         self.parsed
             .as_ref()
             .is_some_and(|parsed| parsed.is_extended || parsed.has_escapes || parsed.words > 0)
     }
 
-    /// Whether the parser would take a boundary with a line break from it.
+    /// Whether the parser would take a boundary with a line break from it, or
+    /// one that others read otherwise.
     fn breaks_a_boundary(&self, source: &[u8]) -> bool {
         const BOUNDARY: &str = "boundary";
         let text = &source[self.lines.clone()];
-        if !self.may_decode_breaks()
+        if !self.may_be_decoded()
             || !text
                 .windows(BOUNDARY.len())
                 .any(|name| name.eq_ignore_ascii_case(BOUNDARY.as_bytes()))
@@ -170,12 +171,13 @@ impl Costly {
         }
         let blank = blanks(text);
         let value = &text[blank + name(&text[blank..]).len() + 1..];
-        let parsed = HeaderForm::ContentType.parse(value);
-        parsed
-            .value()
-            .as_content_type()
-            .and_then(|parsed| parsed.attribute(BOUNDARY))
-            .is_some_and(|boundary| boundary.contains('\n'))
+        depends_on_a_charset(value, BOUNDARY)
+            || HeaderForm::ContentType
+                .parse(value)
+                .value()
+                .as_content_type()
+                .and_then(|parsed| parsed.attribute(BOUNDARY))
+                .is_some_and(|boundary| boundary.contains('\n'))
     }
 
     /// Calls `mark` for every byte to write to hide it, in order.
@@ -392,7 +394,7 @@ impl Hidden {
         // Those that may be hidden whatever the others cost.
         let mut apart = 0;
         costs(source, |field| {
-            if field.is_absurd() || field.may_decode_breaks() {
+            if field.is_absurd() || field.may_be_decoded() {
                 apart += field.marks;
             }
             if field.cost() > SMALL && !field.is_absurd() {
@@ -509,6 +511,7 @@ mod tests {
     use tabellarius_types::limits::{MIME_DEPTH_MAX, MIME_PARTS_MAX};
 
     use super::*;
+    use crate::choice::Choice;
 
     /// The length of the sources that are measured: a mebibyte of memory is
     /// a small part of what one of them may take.
@@ -528,8 +531,10 @@ mod tests {
             if let Some(parsed) = &field.parsed {
                 // They take no memory.
                 copies -= WORD * parsed.words;
+                // Twice: `encoding_rs` is given room for the longest text
+                // beside the one that is there.
                 let decoded = if parsed.is_extended {
-                    parsed.text.decoded()
+                    2 * parsed.text.decoded()
                 } else {
                     0
                 };
@@ -568,6 +573,36 @@ mod tests {
         vec![
             parts_with(PART, &undecodable),
             parts_with(MESSAGE, &undecodable),
+            // ASCII that is katakana, and the same after escapes the parser
+            // takes out of a copy. In quotes, since the escape has the start
+            // of a comment.
+            parts_with(
+                PART,
+                &field(
+                    b"Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(I",
+                    b"1",
+                    900_000,
+                    b"\"; a*1*=b",
+                ),
+            ),
+            parts_with(
+                PART,
+                &field(
+                    b"Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(B\x1b(I",
+                    b"1",
+                    900_000,
+                    b"\"; a*1*=b",
+                ),
+            ),
+            parts_with(
+                PART,
+                &field(
+                    b"Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(B\x1b(I",
+                    &[&[0xff; 50][..], b";"].concat(),
+                    900_000 / 51,
+                    b"\"; a*1*=b",
+                ),
+            ),
             // One whose text is on the line after its name.
             parts_with(
                 PART,
@@ -600,6 +635,26 @@ mod tests {
                     b"\"; a*1*=b",
                 ),
             ),
+            // The same in ASCII, all of it katakana.
+            parts_with(
+                PART,
+                &field(
+                    b"Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(I",
+                    format!("{};", "1".repeat(50)).as_bytes(),
+                    400,
+                    b"\"; a*1*=b",
+                ),
+            ),
+            // And with nothing in it that decodes.
+            parts_with(
+                PART,
+                &field(
+                    b"Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(I",
+                    &[&[0xff; 50][..], b";"].concat(),
+                    400,
+                    b"\"; a*1*=b",
+                ),
+            ),
             // Headers that end at a line folded onto a blank one.
             parts_with(MESSAGE, &[&undecodable[..], b"foo\n \n"].concat()),
             parts_with(
@@ -622,21 +677,7 @@ mod tests {
         ]
     }
 
-    /// A deterministic choice (xorshift), so that a failure comes back.
-    struct Choice(u64);
-
     impl Choice {
-        fn below(&mut self, bound: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            usize::try_from(self.0 % bound as u64).expect("below a usize")
-        }
-
-        fn of<'x>(&mut self, list: &[&'x [u8]]) -> &'x [u8] {
-            list[self.below(list.len())]
-        }
-
         fn repeated(&mut self, pieces: &[&[u8]], longest: usize) -> Vec<u8> {
             let piece = self.of(pieces);
             let length = 1 << self.below(longest.ilog2() as usize + 1);
@@ -666,6 +707,10 @@ mod tests {
                 "\\\u{e9}".as_bytes(),
                 b"=?tis-620?b?////////////////?=",
                 b"=?utf-8?q?=ff=ff=ff?= ",
+                b"1",
+                b"\x1b(B\x1b(I1",
+                b"\x0e",
+                b"\x81",
             ];
             let mut field = self
                 .of(&[
@@ -681,18 +726,19 @@ mod tests {
             let mut parameters = Vec::new();
             for _ in 0..1 + self.below(3) {
                 let name = self.repeated(&[b"a", b"A", b"\xff"], longest);
-                let form = self.of(&[
-                    b"=",
-                    b"*0=",
-                    b"*=tis-620''",
-                    b"*0*=tis-620''",
-                    b"*0*=utf-7''",
-                    b"*0*=x'y'",
-                    b"*=x'y'",
+                let form = self.of(&[b"=", b"*0=", b"*=", b"*0*="]);
+                let start = self.of(&[
+                    b"",
+                    b"tis-620''",
+                    b"utf-7''",
+                    b"iso-2022-jp''\x1b(I",
+                    b"shift_jis''",
+                    b"gb18030''",
+                    b"x'y'",
                 ]);
                 let quote = self.of(&[b"", b"\""]);
                 let text = self.repeated(TEXTS, longest);
-                parameters.extend([&b"; "[..], &name, form, quote, &text, quote].concat());
+                parameters.extend([&b"; "[..], &name, form, quote, start, &text, quote].concat());
                 match self.below(4) {
                     0 => parameters.extend(self.repeated(&[b";=y'y'"], 1 << 12)),
                     1 => parameters.extend([&b"; "[..], &name, b"*1*=b"].concat()),
@@ -752,6 +798,9 @@ mod tests {
                 b"tis-620''",
                 b"utf-7''",
                 b"utf-16''",
+                b"iso-2022-jp''\x1b(I",
+                b"\x1b(I1",
+                b"big5''",
                 b"=?tis-620?b?////////////////?=",
                 b"=?utf-8?q?=ff=ff=ff?=",
                 b"\n Content-Type:",

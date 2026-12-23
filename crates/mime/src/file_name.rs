@@ -1,16 +1,10 @@
 //! The name a part gives its file.
 
-use mail_parser::HeaderForm;
-use tabellarius_types::limits::MIME_TEXT_MAX_BYTES;
-
 use crate::kept::{self, Stops};
 use crate::message::{FileName, Limit};
+use crate::parameters::{self, Parameter, Section, Sections, parameters};
 use crate::read::PARAMETERS_READ;
-use crate::scan::Openings;
-
-/// The bytes read of one name as it is written: several for each of those
-/// that are kept, since an encoded one is longer.
-const WRITTEN_MAX_BYTES: usize = 16 * MIME_TEXT_MAX_BYTES;
+use crate::words::Word;
 
 /// The file name in the raw values of `Content-Disposition` and
 /// `Content-Type`, and whether another reader may take a different one.
@@ -21,8 +15,8 @@ const WRITTEN_MAX_BYTES: usize = 16 * MIME_TEXT_MAX_BYTES;
 ///
 /// Readers do not agree on headers that are not valid, so a name is found
 /// wherever one of them may see it, and it is told when they may see several.
-/// Each name is given to the parser alone: it would join the sections of one
-/// to the text of the other, and miss those a comment or a quote is beside.
+/// Each name is read alone: the parser would join the sections of one to the
+/// text of the other, and miss those a comment or a quote is beside.
 pub(crate) fn file_name(
     disposition: Option<&[u8]>,
     media_type: Option<&[u8]>,
@@ -35,7 +29,7 @@ pub(crate) fn file_name(
         parameters(value.unwrap_or_default(), |parameter| {
             found.take(parameter, stops)
         });
-        found.end_sections(stops);
+        found.end(stops);
         differ |= found.differ;
         for name in [found.encoded, found.plain].into_iter().flatten() {
             match &first {
@@ -47,50 +41,35 @@ pub(crate) fn file_name(
     (first.map(FileName), differ)
 }
 
-/// One parameter as it is written.
-enum Parameter<'x> {
-    Value {
-        /// Its name, in lower case, without what stands around it.
-        name: &'x [u8],
-        value: &'x [u8],
-        is_quoted: bool,
-    },
-    /// Text after the end of a quoted value.
-    Rest,
-}
-
 /// The names one header gives a file.
-struct Found {
+struct Found<'x> {
     name: &'static str,
     /// The first of each kind that is not blank.
     encoded: Option<String>,
     plain: Option<String>,
     differ: bool,
-    /// The sections of the name that is being read (RFC 2231), as the parser
-    /// takes them, and their numbers.
-    sections: Vec<u8>,
-    numbers: Vec<u32>,
+    /// The name that is being read (RFC 2231).
+    open: Sections<'x>,
     count: usize,
     /// Whether the last parameter was a name between quotes.
     was_quoted_name: bool,
 }
 
-impl Found {
+impl<'x> Found<'x> {
     fn of(name: &'static str) -> Self {
         Self {
             name,
             encoded: None,
             plain: None,
             differ: false,
-            sections: Vec::new(),
-            numbers: Vec::new(),
+            open: Sections::default(),
             count: 0,
             was_quoted_name: false,
         }
     }
 
     /// `false` when there are more names than are read.
-    fn take(&mut self, parameter: Parameter<'_>, stops: &mut Stops) -> bool {
+    fn take(&mut self, parameter: Parameter<'_, 'x>, stops: &mut Stops) -> bool {
         let was_quoted_name = std::mem::take(&mut self.was_quoted_name);
         let Parameter::Value {
             name,
@@ -111,69 +90,31 @@ impl Found {
         }
         self.count += 1;
         self.was_quoted_name = is_quoted;
-        // Where a value without quotes ends is not agreed on.
-        self.differ |= !is_quoted
-            && value
-                .iter()
-                .any(|byte| byte.is_ascii_whitespace() || *byte == b'(');
-        match section(form) {
-            Some(number) => {
-                // Two sections with one number are of two names.
-                if self.numbers.contains(&number) {
-                    self.end_sections(stops);
-                }
-                self.numbers.push(number);
-                if self.sections.len() + value.len() > WRITTEN_MAX_BYTES {
-                    stops.add(Limit::HeaderValues);
-                } else {
-                    write(&mut self.sections, self.name, form, value, is_quoted);
-                }
-            }
-            None => {
-                let mut written = Vec::new();
-                match value.len().checked_sub(WRITTEN_MAX_BYTES) {
-                    None | Some(0) => write(&mut written, self.name, form, value, is_quoted),
-                    Some(_) => {
-                        // Its end stays, with the extension.
-                        stops.add(Limit::HeaderValues);
-                        let half = WRITTEN_MAX_BYTES / 2;
-                        let mut start = &value[..half];
-                        // An escape cut in two would leave them all as
-                        // they are.
-                        if let Some(cut) = start[half - 2..].iter().position(|&byte| byte == b'%') {
-                            start = &start[..half - 2 + cut];
-                        }
-                        let ends = [start, &value[value.len() - half..]].concat();
-                        write(&mut written, self.name, form, &ends, is_quoted);
-                    }
-                }
-                let found = self.read(&written, stops);
-                self.add(found, !form.is_empty());
-            }
-        }
+        self.differ |= !is_quoted && may_end_early(value);
+        let ended = self.open.add(Section::of(form, value, is_quoted));
+        self.add(ended, !form.is_empty(), stops);
         true
     }
 
-    fn end_sections(&mut self, stops: &mut Stops) {
-        self.numbers.clear();
-        let sections = std::mem::take(&mut self.sections);
-        if !sections.is_empty() {
-            let found = self.read(&sections, stops);
-            self.add(found, true);
-        }
+    fn end(&mut self, stops: &mut Stops) {
+        let ended = self.open.end();
+        self.add(ended, true, stops);
     }
 
-    fn read(&self, parameters: &[u8], stops: &mut Stops) -> Option<String> {
-        let value = [b"x/x", parameters].concat();
-        let parsed = HeaderForm::ContentType.parse(&value);
-        let parsed = parsed.value().as_content_type()?;
-        Some(kept::file_name(parsed.attribute(self.name)?, stops)).filter(|name| !name.is_empty())
-    }
-
-    fn add(&mut self, found: Option<String>, is_encoded: bool) {
-        let Some(found) = found else {
+    fn add(&mut self, sections: Vec<Section<'_>>, is_encoded: bool, stops: &mut Stops) {
+        if sections.is_empty() {
             return;
-        };
+        }
+        let read = parameters::read(sections);
+        if read.is_cut {
+            stops.add(Limit::HeaderValues);
+        }
+        // Also when nothing is left of it here: others may find a name.
+        self.differ |= read.is_disputed;
+        let found = kept::file_name(&read.text, stops);
+        if found.is_empty() {
+            return;
+        }
         let known = [&self.encoded, &self.plain].into_iter().flatten().next();
         self.differ |= known.is_some_and(|known| *known != found);
         let first = if is_encoded {
@@ -185,130 +126,26 @@ impl Found {
     }
 }
 
-/// The number in the `form` of a name, what follows it, when the parameter
-/// is a section: `*1` or `*1*`.
-fn section(form: &[u8]) -> Option<u32> {
-    let digits = form.strip_prefix(b"*")?;
-    let digits = digits.strip_suffix(b"*").unwrap_or(digits);
-    std::str::from_utf8(digits).ok()?.parse().ok()
-}
-
-/// Writes one parameter as the parser reads it without a doubt: between
-/// quotes, and a value without any on one line, each character as it is.
-fn write(to: &mut Vec<u8>, name: &str, form: &[u8], value: &[u8], is_quoted: bool) {
-    to.push(b';');
-    to.extend_from_slice(name.as_bytes());
-    to.extend_from_slice(form);
-    to.extend_from_slice(b"=\"");
-    if is_quoted {
-        to.extend_from_slice(value);
-    } else {
-        for &byte in value {
-            match byte {
-                b'\r' | b'\n' => {}
-                b'"' | b'\\' => to.extend([b'\\', byte]),
-                _ => to.push(byte),
-            }
-        }
-    }
-    to.push(b'"');
-}
-
-/// Calls `each` for the parameters in a raw `value`, until it says `false`.
+/// Whether some readers end this `value` without quotes before its end: at
+/// white space, or at a character that needs quotes.
 ///
-/// Blanks, comments, quotes and backslashes around a name are left out, and
-/// a parameter may follow another without a semicolon, as the parser has it.
-/// A quote opens at the start of a value alone, and only one that is closed.
-fn parameters(value: &[u8], mut each: impl FnMut(Parameter<'_>) -> bool) {
-    let mut openings = Openings::default();
-    let mut name: Vec<u8> = Vec::new();
-    // Whether a blank follows the name: what comes next is another word.
-    let mut is_over = false;
-    let mut at = 0;
-    while let Some(&byte) = value.get(at) {
-        match byte {
-            b'=' if !name.is_empty() => {
-                let start = at + 1 + blanks(&value[at + 1..]);
-                let quoted = value[start..]
-                    .starts_with(b"\"")
-                    .then(|| openings.after_quoted(&value[start..]))
-                    .flatten();
-                let end = start + quoted.unwrap_or_else(|| unquoted(&value[start..]));
-                let written = match quoted {
-                    Some(_) => &value[start + 1..end - 1],
-                    None => value[start..end].trim_ascii_end(),
-                };
-                if !each(Parameter::Value {
-                    name: &name,
-                    value: written,
-                    is_quoted: quoted.is_some(),
-                }) {
-                    return;
-                }
-                name.clear();
-                at = end;
-                continue;
-            }
-            b';' => {
-                if !name.is_empty() && !each(Parameter::Rest) {
-                    return;
-                }
-                name.clear();
-            }
-            b'(' => {
-                is_over = true;
-                at += openings.after_comment(&value[at..]).unwrap_or(1);
-                continue;
-            }
-            b'"' | b'\\' => {}
-            _ if byte.is_ascii_whitespace() => is_over = true,
-            _ => {
-                if is_over && byte != b'*' && name.last() != Some(&b'*') {
-                    name.clear();
-                }
-                is_over = false;
-                name.push(byte.to_ascii_lowercase());
-            }
-        }
-        at += 1;
+/// Encoded words at its start hold such characters and are let be: many
+/// senders write names so, and nothing in one hides the rest of the name.
+fn may_end_early(value: &[u8]) -> bool {
+    /// The `tspecials` of RFC 2045, section 5.1.
+    const SPECIALS: &[u8] = b"()<>@,;:\\\"/[]?=";
+    let mut rest = value;
+    while let Some(word) = Word::at_start_of(rest) {
+        rest = &rest[word.length..];
     }
-    if !name.is_empty() {
-        each(Parameter::Rest);
-    }
-}
-
-fn blanks(text: &[u8]) -> usize {
-    text.iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
-        .count()
-}
-
-/// The length of the value without quotes that starts `text`: up to a
-/// semicolon, or to a line that holds another parameter.
-fn unquoted(text: &[u8]) -> usize {
-    let mut at = 0;
-    loop {
-        let rest = &text[at..];
-        let ends = |byte: &u8| matches!(byte, b';' | b'\n');
-        let Some(end) = rest.iter().position(ends) else {
-            return text.len();
-        };
-        at += end;
-        if text[at] == b';' {
-            return at;
-        }
-        let next = &text[at + 1..];
-        let line = &next[..next.iter().position(ends).unwrap_or(next.len())];
-        if line.contains(&b'=') {
-            return at;
-        }
-        at += 1;
-    }
+    rest.iter()
+        .any(|byte| byte.is_ascii_whitespace() || SPECIALS.contains(byte))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parameters::DECODED_MAX_BYTES;
 
     fn read(disposition: &str, media_type: &str) -> (Option<String>, bool) {
         let mut stops = Stops::default();
@@ -456,7 +293,7 @@ mod tests {
                 "attachment; filename=C:\\dir\\a.txt",
                 "a/b",
                 "C:\\dir\\a.txt",
-                false,
+                true,
             ),
         ] {
             assert_eq!(
@@ -468,6 +305,112 @@ mod tests {
         assert_eq!(read("attachment", "a/b"), (None, false));
         assert_eq!(read("attachment; filenames=a", "a/b"), (None, false));
         assert_eq!(read("", ""), (None, false));
+    }
+
+    /// Names other readers may see otherwise, though there is one only.
+    #[test]
+    fn a_name_that_readers_take_otherwise_is_told() {
+        for (parameters, name) in [
+            // Some stop at a section that is missing.
+            ("filename*0=evil.exe; filename*2=.txt", "evil.exe.txt"),
+            (
+                "filename*0*=utf-8''evil; filename*1*=%2Eexe; filename*3=.txt",
+                "evil.exe.txt",
+            ),
+            ("filename*1=evil.exe; filename*2=.txt", "evil.exe.txt"),
+            ("filename*1=evil.exe", "evil.exe"),
+            // Some look for a charset in each section.
+            (
+                "filename*0*=utf-8''evil.exe; filename*1*=.txt''",
+                "evil.exe.txt''",
+            ),
+            (
+                "filename*0=evil.exe; filename*1*=utf-8''.txt",
+                "evil.exe.txt",
+            ),
+            // A sign makes no section: these are two names.
+            ("filename*+1=.txt; filename*0=evil.exe", ".txt"),
+            // Some decode what they can of a word.
+            (
+                "filename=\"=?utf-8?b?ZXZpbC5leGU$?=\"",
+                "=?utf-8?b?ZXZpbC5leGU$?=",
+            ),
+            (
+                "filename=\"=?utf-8?q?evil=zz=2Eexe?=\"",
+                "=?utf-8?q?evil=zz=2Eexe?=",
+            ),
+            (
+                "filename=\"x=?utf-8?q?evil=2Eexe?=\"",
+                "x=?utf-8?q?evil=2Eexe?=",
+            ),
+            (
+                "filename*0=\"=?utf-8?b?ZXZpbC5l\"; filename*1=\"eGU=?=\"",
+                "=?utf-8?b?ZXZpbC5leGU=?=",
+            ),
+            // What stands for a charset may be the name to some.
+            ("filename*=evil.exe''; filename=ok.txt", "ok.txt"),
+            ("filename*=evil.exe''.txt", ".txt"),
+            ("filename*0*=evil.exe''; filename*1=ok.txt", "ok.txt"),
+            // Some decode what is not decoded here.
+            ("filename*=iso-2022-kr'ko'a.pdf", "a.pdf"),
+            // Some end a name at a NUL.
+            ("filename*=utf-8''evil.exe%00.txt", "evil.exe\u{fffd}.txt"),
+            ("filename=\"evil.exe\0.txt\"", "evil.exe\u{fffd}.txt"),
+        ] {
+            assert_eq!(
+                read(&format!("attachment; {parameters}"), "a/b"),
+                (Some(name.to_owned()), true),
+                "{parameters:?}"
+            );
+        }
+        // Each character that needs quotes. A semicolon ends the value.
+        for special in "()<>@,:\\\"/[]?= ".chars() {
+            for (quote, differ) in [("", true), ("\"", false)] {
+                let name = format!("evil.exe{special}x.txt");
+                let written = match (quote, special) {
+                    ("\"", '\\' | '"') => format!("evil.exe\\{special}x.txt"),
+                    _ => name.clone(),
+                };
+                let value = format!("attachment; filename={quote}{written}{quote}");
+                assert_eq!(read(&value, "a/b"), (Some(name), differ), "{value:?}");
+            }
+        }
+    }
+
+    /// What ordinary mail holds, with the small mistakes of many senders.
+    #[test]
+    fn an_ordinary_name_is_not_told() {
+        for (parameters, name) in [
+            ("filename=report-2026_v1.2.pdf", "report-2026_v1.2.pdf"),
+            ("filename=o'brien.pdf", "o'brien.pdf"),
+            (
+                "filename=\"a=?b, [c] (d): e@f.pdf\"",
+                "a=?b, [c] (d): e@f.pdf",
+            ),
+            ("filename*0=\"a \"; filename*1=\"b.pdf\"", "a b.pdf"),
+            ("filename*1=\"b.pdf\"; filename*0=\"a \"", "a b.pdf"),
+            ("filename*0*=utf-8''a; filename*1*=o'b.pdf", "ao'b.pdf"),
+            (
+                "filename*0*=utf-8''a%20; filename*1=\"''b.pdf\"",
+                "a ''b.pdf",
+            ),
+            ("filename*=utf-8''100%.pdf", "100%.pdf"),
+            // A charset that is not given, and others than the usual one.
+            ("filename*=''a.pdf", "a.pdf"),
+            ("filename*=cp932''a.pdf", "a.pdf"),
+            ("filename*=iso-8859-1'fr'a.pdf", "a.pdf"),
+            ("filename*=utf-8''; filename=a.pdf", "a.pdf"),
+            // Encoded words, which have no place there.
+            ("filename=\"=?utf-8?q?a=2Epdf?=\"", "a.pdf"),
+            ("filename==?utf-8?q?a=2Epdf?=", "a.pdf"),
+            ("filename==?utf-8?b?YQ==?==?utf-8?q?b?=.pdf", "ab.pdf"),
+        ] {
+            assert_eq!(
+                read(&format!("attachment; {parameters}"), "a/b"),
+                (Some(name.to_owned()), false),
+                "{parameters:?}"
+            );
+        }
     }
 
     /// What is read of a disposition, and whether a limit was reached.
@@ -487,21 +430,104 @@ mod tests {
 
         // Marks of direction are read and not kept, so what is kept is
         // short.
-        let marks = "%E2%80%8E".repeat(WRITTEN_MAX_BYTES / 9);
+        let marks = |bytes: usize| "%E2%80%8E".repeat(bytes / 3);
         let start = "; filename*=utf-8''";
         for before in ["", "a", "ab"] {
+            let marks = marks(DECODED_MAX_BYTES + 3);
             let (name, is_stopped) = read_start(&format!("{start}{before}{marks}.pdf"));
-            let name = name.expect("a name");
-            assert!(name.ends_with(".pdf") && !name.contains('%'), "{name:?}");
+            assert_eq!(name, Some(format!("{before}.pdf")));
             assert!(is_stopped);
         }
-        let start = "; filename*0*=utf-8''";
-        let whole = format!("{start}{marks}; filename*1=a");
-        assert_eq!(read_start(&whole), (None, true));
-        let marks = &marks[..marks.len() / 2 / 9 * 9];
-        assert_eq!(
-            read_start(&format!("{start}{marks}; filename*1=a")),
-            (Some("a".to_owned()), false)
-        );
+        // In sections or not, the limit is that of the name.
+        let sections = |marks: &str| {
+            let half = marks.len() / 2 / 9 * 9;
+            let (start, end) = marks.split_at(half);
+            read_start(&format!(
+                "; filename*0*=utf-8''{start}; filename*1*={end}; filename*2=a"
+            ))
+        };
+        let name = Some("a".to_owned());
+        assert_eq!(sections(&marks(DECODED_MAX_BYTES)), (name.clone(), false));
+        assert_eq!(sections(&marks(DECODED_MAX_BYTES + 3)), (name, true));
+    }
+
+    /// The names that are too long to be decoded whole, by the text in front
+    /// of the escapes and by the end.
+    #[test]
+    fn the_end_of_a_long_name_is_read_whatever_is_cut_before_it() {
+        const HALF: usize = DECODED_MAX_BYTES / 2;
+        let ends_well = |disposition: &str| {
+            let (name, is_stopped) = read_start(disposition);
+            let name = name.expect("a name");
+            assert!(name.ends_with("aaa.exe"), "{}", &name[name.len() - 80..]);
+            assert!(is_stopped);
+            name
+        };
+        // Kanji up to the extension, or up to a cut that is before, inside
+        // and after the escape back to ASCII. The label is where the parser
+        // finds it, in the first section or not.
+        let kanji = "I%3D".repeat(DECODED_MAX_BYTES / 2);
+        for start in [
+            "; filename*=iso-2022-jp''",
+            "; filename*=\"\r\n iso-2022-jp''",
+            "; filename*=\"'iso-2022-jp'",
+            "; filename*=\"x\\iso-2022-jp''",
+            "; filename*0*=iso-2022-jp''%1B%24B; filename*1*=\"",
+            "; filename*1*=\"",
+        ] {
+            let quote = if start.contains('"') { "\"" } else { "" };
+            let after = if start.contains("*0") {
+                ""
+            } else if start.contains("*1") {
+                "; filename*0*=iso-2022-jp''%1B%24B"
+            } else {
+                ""
+            };
+            for before in 0..=10 {
+                let text = format!("{}%1B%24B{kanji}", "b".repeat(before));
+                ends_well(&format!("{start}{text}%1B%28Baaa.exe{quote}{after}"));
+            }
+            for cut in 0..6 {
+                let end = "a".repeat(HALF - ".exe".len() - cut);
+                ends_well(&format!(
+                    "{start}%1B%24B{kanji}%1B%28B{end}.exe{quote}{after}"
+                ));
+            }
+        }
+        // Two bytes for each character, whatever is before.
+        for label in ["utf-16le", "utf-16be", "utf-16"] {
+            let wide = |text: &str| -> String {
+                let units = text.encode_utf16();
+                let pairs = units.map(|unit| match label {
+                    "utf-16be" => unit.to_be_bytes(),
+                    _ => unit.to_le_bytes(),
+                });
+                pairs
+                    .map(|[one, two]| format!("%{one:02X}%{two:02X}"))
+                    .collect()
+            };
+            for name in ["aaa.exe", "aaa.exe1"] {
+                let long = wide(&format!("{}{name}", "a".repeat(DECODED_MAX_BYTES)));
+                let (read, _) = read_start(&format!("; filename*={label}''{long}"));
+                assert!(read.is_some_and(|read| read.ends_with(name)), "{label}");
+            }
+            // One byte more is a wrong character at the end, not all of them.
+            let long = wide(&format!("{}aaa.exe", "a".repeat(DECODED_MAX_BYTES)));
+            let (read, _) = read_start(&format!("; filename*={label}''{long}%00"));
+            assert!(read.is_some_and(|read| read.ends_with("aaa.exe\u{fffd}")));
+        }
+        let long = "%00a".repeat(DECODED_MAX_BYTES);
+        ends_well(&format!("; filename*=utf-16''%FE%FF{long}%00.%00e%00x%00e"));
+        // Nothing is added where the others are cut.
+        for (label, character) in [("utf-8", "%E8%A1%A8"), ("shift_jis", "%95%5C")] {
+            for before in 0..=4 {
+                let text = format!("{}{}", "b".repeat(before), character.repeat(HALF));
+                let name = ends_well(&format!("; filename*={label}''{text}aaa.exe"));
+                let shown = name.trim_start_matches('b').trim_end_matches("aaa.exe");
+                let is_whole = shown.chars().all(|character| character == '\u{8868}');
+                assert!(is_whole || label != "utf-8", "{label} {before}");
+                assert!(!shown.contains("(B"), "{label} {before}");
+            }
+        }
     }
 }

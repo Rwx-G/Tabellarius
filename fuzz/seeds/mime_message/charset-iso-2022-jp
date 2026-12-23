@@ -1,0 +1,23 @@
+Message-ID: <iso-2022-jp@example.com>
+From: =?ISO-2022-JP?Q?=1B=24B=3A4F=23=1B=28B=20=1B=24B2V=3BR=1B=28B?= <sender@example.com>
+To: reader@example.org
+Subject: =?ISO-2022-JP?B?GyRCMnE1?=
+ =?ISO-2022-JP?Q?D=24N=3B?=
+ =?ISO-2022-JP?B?cU5BJEhJPRsoQg==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=ISO-2022-JP
+Content-Transfer-Encoding: 7bit
+
+表とソフトを送ります。
+<ASCII>
+--b
+Content-Type: application/octet-stream; name="=?ISO-2022-JP?B?GyRCNUQ7dk8/GyhCLnR4dA==?="
+Content-Disposition: attachment;
+ filename*0*=ISO-2022-JP''%1B%24B5D%3B;
+ filename*1*=vO%3F%1B%28B.txt
+
+the file
+--b--
