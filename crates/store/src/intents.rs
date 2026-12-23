@@ -1123,12 +1123,18 @@ impl Store {
         let state = Arc::clone(self.state()?);
         let database = state.open_database(home.database())?;
         let run_here = state.intents.run_by_the_store();
+        let permit = Arc::clone(&database.read_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Closed)?;
         let page = self
             .pool
             .run(move |on_pool| {
-                database.read(on_pool, |connection| {
+                let page = database.read(on_pool, |connection| {
                     open_intents_after(connection, after, &run_here)
-                })
+                });
+                drop(permit);
+                page
             })
             .await?;
         let mut last = None;

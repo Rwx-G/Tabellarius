@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 use tabellarius_crypto::{BlobId, CryptoError, KeyGeneration, Keyring, MacKey, MacLabel};
-use tabellarius_types::actor::Actor;
+use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::id::{AllocatedId, QueueBlobId};
 use tabellarius_vfs::refuse_attaching_files;
 
@@ -654,6 +654,17 @@ impl Sql<'_> {
             .map_err(|error| self.error(error))
     }
 
+    fn statement(&self, sql: &str) -> Result<Statement<'_>, TxError> {
+        let statement = self
+            .connection
+            .prepare(sql)
+            .map_err(|error| self.error(error))?;
+        Ok(Statement {
+            statement,
+            guard: self.guard,
+        })
+    }
+
     fn query_optional<T>(
         &self,
         sql: &str,
@@ -683,6 +694,55 @@ impl Sql<'_> {
     }
 }
 
+/// A statement run several times with other parameters. It borrows the
+/// handle that prepared it, so it never outlives the step, and thus the
+/// scope, it was authorized in.
+pub struct Statement<'a> {
+    statement: rusqlite::Statement<'a>,
+    guard: &'a WriteGuard,
+}
+
+impl Statement<'_> {
+    fn error(&self, error: rusqlite::Error) -> TxError {
+        match self.guard.denial() {
+            Some(denial) => TxError::Refused(denial),
+            None => TxError::Sql(error),
+        }
+    }
+
+    /// Runs it and returns the number of rows it changed.
+    pub fn execute(&mut self, params: impl Params) -> Result<usize, TxError> {
+        self.statement
+            .execute(params)
+            .map_err(|error| self.error(error))
+    }
+
+    /// The first row it gives, mapped by `map`, if there is one.
+    pub fn query_optional<T>(
+        &mut self,
+        params: impl Params,
+        map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>, TxError> {
+        self.statement
+            .query_row(params, map)
+            .optional()
+            .map_err(|error| self.error(error))
+    }
+
+    /// Every row it gives, mapped by `map`.
+    pub fn query_rows<T>(
+        &mut self,
+        params: impl Params,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, TxError> {
+        let rows = self
+            .statement
+            .query_map(params, map)
+            .and_then(|rows| rows.collect());
+        rows.map_err(|error| self.error(error))
+    }
+}
+
 /// The transaction a family's `apply` writes through: SQL on the write
 /// transaction of one database, holding no clock, randomness, network,
 /// blob, setting or other store. Only the store's writer makes one, and it
@@ -697,6 +757,11 @@ impl<'a> Tx<'a> {
         Self {
             sql: Sql { connection, guard },
         }
+    }
+
+    /// Prepares a statement to run for each of many rows.
+    pub fn statement(&self, sql: &str) -> Result<Statement<'_>, TxError> {
+        self.sql.statement(sql)
     }
 
     /// Runs one statement and returns the number of rows it changed.
@@ -807,13 +872,14 @@ impl<'a> JournalTx<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct BatchContext<'a> {
     pub(crate) actor: &'a Actor,
+    pub(crate) origin: Origin,
     pub(crate) at_unix_ms: i64,
     /// The live server DEK generations, for a batch of `global.db`.
     pub(crate) server_deks: Option<&'a Mutex<Arc<Keyring>>>,
 }
 
 /// What a family's `prepare` may do: read the database inside the write
-/// transaction, learn the op's [`Seq`] and the actor and time of its batch,
+/// transaction, learn the op's [`Seq`] and the actor, origin and time of its batch,
 /// allocate ids, check the blobs the op names and, in `global.db`, compute
 /// MACs under the server DEK. It sees the effects of the ops before it in
 /// the same batch.
@@ -890,6 +956,16 @@ impl<'a> Prepare<'a> {
     /// Who makes the batch, as its envelopes record it.
     pub fn actor(&self) -> &Actor {
         self.context.actor
+    }
+
+    /// The path the batch came through, as its envelopes record it.
+    pub fn origin(&self) -> Origin {
+        self.context.origin
+    }
+
+    /// Prepares a query to run for each of many rows.
+    pub fn statement(&self, sql: &str) -> Result<Statement<'_>, TxError> {
+        self.sql.statement(sql)
     }
 
     /// When the batch was made, as its envelopes record it (UTC Unix

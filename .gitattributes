@@ -28,6 +28,9 @@ crates/store/tests/fixtures/replay/** text eol=lf
 *.ics -text
 *.vcf -text
 
+# The data directory an older build wrote: databases, keys and blobs.
+crates/delivery/tests/fixtures/account-before-usage/data/** binary
+
 # Fuzz seeds and the key material they were sealed with are raw bytes.
 fuzz/seeds/** binary
 fuzz/fixtures/** binary

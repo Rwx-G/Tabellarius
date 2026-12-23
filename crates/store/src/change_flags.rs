@@ -1,0 +1,209 @@
+//! `ChangeFlags`, the op that sets and clears flags. Keywords are those of
+//! the message, whatever Mailbox it was named through; `\Deleted` is the mark
+//! of one membership.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use tabellarius_types::id::{AllocatedId, MailboxId, MessageId};
+
+use crate::keyword::{Keyword, fit_one_message};
+use crate::mail_change::{Change, Changes, FoundMailbox, distinct, id_at, number};
+use crate::mailbox::MailboxError;
+use crate::stage::Stage;
+use crate::tx::{Prepare, Tx};
+
+/// What becomes of the flags a [`FlagChange`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagAction {
+    /// The messages have them beside those they had.
+    Add,
+    /// The messages have them no more.
+    Remove,
+    /// The messages have them and no other.
+    Replace,
+}
+
+/// A change of flags, the same for every message it is made to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlagChange {
+    /// What is done.
+    pub action: FlagAction,
+    /// With these keywords.
+    pub keywords: BTreeSet<Keyword>,
+    /// And with `\Deleted`, when it is named.
+    pub deleted: bool,
+}
+
+impl FlagChange {
+    /// The keywords of a message that had `before`.
+    fn keywords_after(&self, before: &BTreeSet<Keyword>) -> BTreeSet<Keyword> {
+        match self.action {
+            FlagAction::Add => before | &self.keywords,
+            FlagAction::Remove => before - &self.keywords,
+            FlagAction::Replace => self.keywords.clone(),
+        }
+    }
+
+    fn deleted_after(&self, before: bool) -> bool {
+        match self.action {
+            FlagAction::Add => before || self.deleted,
+            FlagAction::Remove => before && !self.deleted,
+            FlagAction::Replace => self.deleted,
+        }
+    }
+}
+
+/// Changes the flags of messages of a Mailbox. One that has the flags asked
+/// for already is left as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChangeFlags(Stage<Asked, Prepared>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Asked {
+    mailbox: MailboxId,
+    uids: Vec<u32>,
+    change: FlagChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Prepared {
+    modseq: u64,
+    changed_at_unix_ms: i64,
+    messages: Vec<KeywordChange>,
+    mailbox: MailboxId,
+    marks: Vec<Mark>,
+}
+
+/// The keywords one message gets and loses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KeywordChange {
+    id: MessageId,
+    added: Vec<Keyword>,
+    removed: Vec<Keyword>,
+}
+
+/// The mark `\Deleted` of one membership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Mark {
+    uid: u32,
+    deleted: bool,
+}
+
+impl ChangeFlags {
+    pub(crate) fn asked(mailbox: MailboxId, uids: Vec<u32>, change: FlagChange) -> Self {
+        Self(Stage::Asked(Asked {
+            mailbox,
+            uids,
+            change,
+        }))
+    }
+
+    pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {
+        let Asked {
+            mailbox,
+            uids,
+            change,
+        } = self.0.asked()?;
+        let uids = distinct(uids)?;
+        FoundMailbox::find(prepare, mailbox)?;
+        let mut membership = prepare.statement(MEMBERSHIP)?;
+        let mut keywords = prepare.statement(KEYWORDS_OF)?;
+        let (mut messages, mut marks) = (Vec::new(), Vec::new());
+        for uid in uids {
+            let found = membership.query_optional((number(mailbox), uid), |row| {
+                Ok((id_at::<MessageId>(row, 0)?, row.get::<_, bool>(1)?))
+            })?;
+            let Some((id, was_deleted)) = found else {
+                continue;
+            };
+            let deleted = change.deleted_after(was_deleted);
+            if deleted != was_deleted {
+                marks.push(Mark { uid, deleted });
+            }
+            let before = keywords.query_rows([number(id)], |row| row.get::<_, String>(0))?;
+            let before = before.into_iter().map(Keyword::from_stored).collect();
+            let after = change.keywords_after(&before);
+            let added: Vec<_> = (&after - &before).into_iter().collect();
+            let removed: Vec<_> = (&before - &after).into_iter().collect();
+            if !added.is_empty() && !fit_one_message(&after) {
+                return Err(MailboxError::TooManyKeywords);
+            }
+            if !(added.is_empty() && removed.is_empty()) {
+                messages.push(KeywordChange { id, added, removed });
+            }
+        }
+        Ok(Self(Stage::Prepared(Prepared {
+            modseq: prepare.seq().get(),
+            changed_at_unix_ms: prepare.at_unix_ms(),
+            messages,
+            mailbox,
+            marks,
+        })))
+    }
+
+    pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), MailboxError> {
+        let prepared = self.0.prepared()?;
+        let mut changes = Changes::new(prepared.modseq, prepared.changed_at_unix_ms);
+        let mut add = tx.statement("INSERT INTO keywords (message_id, keyword) VALUES (?1, ?2)")?;
+        let mut remove =
+            tx.statement("DELETE FROM keywords WHERE message_id = ?1 AND keyword = ?2")?;
+        let mut mailboxes = tx.statement(MAILBOXES_OF)?;
+        let mut bump = tx.statement(BUMP_MEMBERSHIPS)?;
+        for message in &prepared.messages {
+            let id = number(message.id);
+            for keyword in &message.added {
+                add.execute((id, keyword.as_str()))?;
+            }
+            for keyword in &message.removed {
+                remove.execute((id, keyword.as_str()))?;
+            }
+            for mailbox in mailboxes.query_rows([id], |row| id_at(row, 0))? {
+                changes.memberships_of(mailbox);
+            }
+            bump.execute((id, changes.modseq()))?;
+            changes.message(message.id, Change::Updated);
+        }
+        let mut membership = tx.statement(MEMBERSHIP)?;
+        let mut mark = tx.statement(
+            "UPDATE memberships SET deleted = ?3, modseq = ?4 WHERE mailbox_id = ?1 AND uid = ?2",
+        )?;
+        for &Mark { uid, deleted } in &prepared.marks {
+            let mailbox = number(prepared.mailbox);
+            mark.execute((mailbox, uid, deleted, changes.modseq()))?;
+            let message = membership.query_optional((mailbox, uid), |row| id_at(row, 0))?;
+            if let Some(message) = message {
+                changes.message(message, Change::Updated);
+            }
+            changes.memberships_of(prepared.mailbox);
+        }
+        changes.write(tx)
+    }
+
+    pub(crate) fn golden_sample() -> Self {
+        let first = std::num::NonZeroU64::MIN;
+        Self(Stage::Prepared(Prepared {
+            modseq: 7,
+            changed_at_unix_ms: 1_796_515_203_000,
+            messages: vec![KeywordChange {
+                id: MessageId::from_allocated(first.saturating_add(1)),
+                added: vec![Keyword::SEEN],
+                removed: vec![Keyword::DRAFT],
+            }],
+            mailbox: MailboxId::from_allocated(first),
+            marks: vec![Mark {
+                uid: 2,
+                deleted: true,
+            }],
+        }))
+    }
+}
+
+/// The statements run for each message, whose plans a test reads.
+pub(crate) const MEMBERSHIP: &str =
+    "SELECT message_id, deleted FROM memberships WHERE mailbox_id = ?1 AND uid = ?2";
+pub(crate) const KEYWORDS_OF: &str = "SELECT keyword FROM keywords WHERE message_id = ?1";
+pub(crate) const MAILBOXES_OF: &str = "SELECT mailbox_id FROM memberships WHERE message_id = ?1";
+pub(crate) const BUMP_MEMBERSHIPS: &str =
+    "UPDATE memberships SET modseq = ?2 WHERE message_id = ?1";

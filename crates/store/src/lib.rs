@@ -680,6 +680,17 @@
 //! `prepare` of [`DeliverMessage`], so two deliveries at once never get the
 //! same one.
 //!
+//! The other ops of the family add a message a client hands over, change
+//! flags, copy, move and remove messages, and create, rename, delete and
+//! subscribe Mailboxes ([`MailboxOp`]). Their `prepare` settles what becomes of
+//! each message, its new UID among it, and the op holds the result: replay
+//! decides nothing again. An op takes a bounded number of messages
+//! ([`MAIL_OP_MESSAGES_MAX`](tabellarius_types::limits::MAIL_OP_MESSAGES_MAX)),
+//! and what it does for each is a search of an index. The bytes of the
+//! messages are counted as they come and go ([`Store::mail_usage`]), and the
+//! UIDs a Mailbox lost are kept for the clients that were away
+//! ([`Store::vanished`]).
+//!
 //! # Maintenance
 //!
 //! The store runs no timer: the server's tick calls [`Store::maintain`],
@@ -754,7 +765,9 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+mod append_message;
 mod blobs;
+mod change_flags;
 mod consumers;
 mod database;
 mod deliver_message;
@@ -768,15 +781,21 @@ mod intents;
 mod journal;
 mod keyed;
 mod keyring;
+mod keyword;
 mod lifecycle;
 mod lock;
+mod mail_change;
+mod mail_reads;
 mod mailbox;
+mod mailbox_change;
+mod mailbox_name;
 mod maintenance;
 mod message;
 mod ops;
 mod owned_flows;
 mod pool;
 mod registry;
+mod remove_messages;
 mod replay;
 mod retention;
 mod rotation;
@@ -797,6 +816,8 @@ pub const SERVER_KEYS_FILE: &str = tree::SERVER_KEYS;
 mod sequence;
 mod server_keys;
 mod spool;
+mod stage;
+mod transfer_messages;
 mod tree;
 mod tx;
 mod wall_clock;
@@ -820,7 +841,9 @@ use tabellarius_types::limits::STORE_BLOCKING_THREADS;
 use tokio::sync::{oneshot, watch};
 
 pub use accounts::{ACCOUNT_IDLE_CLOSE, ClosedAccounts};
+pub use append_message::{AppendMessage, AppendedMessage};
 pub use blobs::{BlobRefusal, WrittenBlob};
+pub use change_flags::{ChangeFlags, FlagAction, FlagChange};
 pub use consumers::{Consumer, LoggedOp};
 pub use database::{
     CLEAN_CLOSE_MARGIN, DatabaseName, MIN_READER_VERSION, PageKeyState, SCHEMA_VERSION,
@@ -840,11 +863,15 @@ pub use keyring::{
     AddAccountDek, AddShadowDek, CreateAccountKeys, KeyCopy, KeyOwner, KeyringError, KeyringFamily,
     KeyringOp, RetireAccountDek, RewrapKeys,
 };
+pub use keyword::{Keyword, KeywordError};
 pub use lifecycle::{
     FileKind, GapProblem, LifecycleError, LifecycleGap, LifecycleRegistry,
     LifecycleRegistryBuilder, LogStream, RegisteredTable, TableLifecycle, TableOwner,
 };
+pub use mail_reads::{ChangePosition, Mailbox, MailboxCounts, Membership, VanishedUid};
 pub use mailbox::{CreateRoleMailboxes, MailboxError, MailboxFamily, MailboxOp, MailboxRole};
+pub use mailbox_change::{CreateMailbox, RenameMailbox, SubscribeMailbox};
+pub use mailbox_name::{MailboxName, MailboxNameError};
 pub use maintenance::{MaintenanceFailure, MaintenanceReport, MaintenanceStep, RetirementWaiting};
 pub use message::{
     AddressGroup, Correspondent, MessageDetails, MessageFields, MessageMetadata, MessagePart,
@@ -856,10 +883,12 @@ pub use ops::{
 };
 pub use owned_flows::{OpenFlow, OpenFlows, OwnedFlow};
 pub use registry::{GoldenProblem, Registry, RegistryBuilder, RegistryError};
+pub use remove_messages::{DeleteMailbox, RemoveMessages};
 pub use retention::Retained;
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
-pub use tx::{Denial, DerivedTx, JournalTx, Prepare, Tx, TxError};
+pub use transfer_messages::TransferMessages;
+pub use tx::{Denial, DerivedTx, JournalTx, Prepare, Statement, Tx, TxError};
 pub use wall_clock::WallClockAnomaly;
 pub use writer::{Batch, Committed, OpFailure, Step};
 
@@ -1690,6 +1719,12 @@ mod intent_tests;
 mod journal_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod mail_model_tests;
+#[cfg(test)]
+mod mail_ops_tests;
+#[cfg(test)]
+mod mail_test_support;
 #[cfg(test)]
 mod maintenance_tests;
 #[cfg(test)]

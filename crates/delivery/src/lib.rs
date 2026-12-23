@@ -1,5 +1,5 @@
 //! Local delivery (AD-28): the one way a message gets into an account,
-//! whoever hands it over, so that none skips a step of the pipeline.
+//! whoever hands it over, so that none skips a step it must take.
 //!
 //! [`Delivery::deliver`] takes a message to one account and answers once it
 //! is on stable storage, or that it was not delivered. Its steps:
@@ -21,6 +21,11 @@
 //! caller that drops its future stops the delivery between two steps: a
 //! message is then in the account whole or not at all, and a blob nothing
 //! names is collected.
+//!
+//! A message a session of the User puts in a Mailbox itself is not a delivery:
+//! [`Delivery::append`] stores it as it is, where the User said, and runs none
+//! of the steps of [`Step`]. It waits for the same turns, is read the same way
+//! and is as durable once answered.
 //!
 //! # Mail for several accounts
 //!
@@ -69,6 +74,7 @@
 #[cfg(test)]
 extern crate self as tabellarius_delivery;
 
+mod append;
 mod causes;
 mod content;
 mod fan_out;
@@ -84,6 +90,7 @@ mod trace;
 mod tries;
 mod turns;
 
+pub use append::{AppendError, AppendTarget, AppendedBytes};
 pub use content::IncomingMessage;
 pub use fan_out::FanOut;
 pub use pipeline::{Delivered, Delivery, DeliveryError, Recipient};

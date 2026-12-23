@@ -19,7 +19,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
+use serde::{Deserialize, Serialize};
 use tabellarius_crypto::BlobId;
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId, MessageId, ThreadId};
 use tabellarius_types::lifecycle::{
@@ -33,9 +33,11 @@ use crate::blobs::WrittenBlob;
 use crate::database::DatabaseName;
 use crate::error::StoreError;
 use crate::lifecycle::TableLifecycle;
+use crate::mail_change::{Additions, Change, Changes, FoundMailbox, change_usage, id_at, number};
 use crate::mailbox::{MailboxError, MailboxRole};
 use crate::message::{MessageDetails, MessageFields, MessageMetadata};
 use crate::ops::{BlobKind, BlobReference, DatabaseKind, Table};
+use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
 
 const MESSAGES: &str = "messages";
@@ -109,14 +111,9 @@ pub struct DeliveredMessage {
 
 /// Puts a message in the Inbox of an account. Its `prepare` finds its place,
 /// so it has a payload only once prepared.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeliverMessage(Stage);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Stage {
-    Asked(Box<NewMessage>),
-    Prepared(Box<Prepared>),
-}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeliverMessage(Stage<Box<NewMessage>, Box<Prepared>>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Prepared {
@@ -131,21 +128,6 @@ struct Prepared {
     changed_at_unix_ms: i64,
     client: OriginalClient,
     metadata: MessageMetadata,
-}
-
-impl Serialize for DeliverMessage {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.0 {
-            Stage::Asked(_) => Err(ser::Error::custom(MailboxError::NotPrepared)),
-            Stage::Prepared(prepared) => prepared.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for DeliverMessage {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Box::deserialize(deserializer).map(|prepared| Self(Stage::Prepared(prepared)))
-    }
 }
 
 /// The thread of the first of `answers` the account has a message of with
@@ -167,6 +149,94 @@ fn thread_answered(
     Ok(None)
 }
 
+/// The place a new message gets.
+pub(crate) struct Placed {
+    pub(crate) place: DeliveredMessage,
+    /// Whether its thread starts with it.
+    pub(crate) new_thread: bool,
+}
+
+impl Placed {
+    /// The place `message` gets as the next one of `mailbox`.
+    pub(crate) fn find(
+        prepare: &mut Prepare<'_>,
+        mailbox: &FoundMailbox,
+        message: &NewMessage,
+    ) -> Result<Self, MailboxError> {
+        let uid = mailbox.next_uids(1)?.start;
+        let base_subject = &message.metadata.fields().base_subject;
+        let answered = thread_answered(&message.answers, base_subject, prepare)?;
+        let thread = match answered {
+            Some(thread) => thread,
+            None => prepare.allocate(THREADS)?,
+        };
+        Ok(Self {
+            place: DeliveredMessage {
+                id: prepare.allocate(MESSAGES)?,
+                thread,
+                mailbox: mailbox.id,
+                uid,
+                modseq: prepare.seq().get(),
+            },
+            new_thread: answered.is_none(),
+        })
+    }
+}
+
+/// A new message as its op holds it.
+pub(crate) struct MessageRow<'a> {
+    pub(crate) placed: Placed,
+    pub(crate) blob: &'a str,
+    pub(crate) size: u64,
+    pub(crate) received_at_unix_ms: i64,
+    pub(crate) client: &'a OriginalClient,
+    pub(crate) metadata: &'a MessageMetadata,
+    /// Whether it is marked `\Deleted` in its Mailbox.
+    pub(crate) deleted: bool,
+}
+
+impl MessageRow<'_> {
+    /// Writes the message at its place and counts its bytes.
+    pub(crate) fn insert(&self, tx: &Tx<'_>, changes: &mut Changes) -> Result<(), MailboxError> {
+        let Placed { place, new_thread } = &self.placed;
+        let thread = number(place.thread);
+        if *new_thread {
+            tx.execute("INSERT INTO threads (id) VALUES (?1)", [thread])?;
+        }
+        let fields = self.metadata.fields();
+        tx.execute(
+            "INSERT INTO messages (id, thread_id, blob_id, size, received_at,
+                                   client_address, client_name,
+                                   header_message_id, base_subject, details)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            (
+                number(place.id),
+                thread,
+                self.blob,
+                self.size.cast_signed(),
+                self.received_at_unix_ms,
+                self.client.address.map(|address| address.to_string()),
+                &self.client.helo,
+                &fields.message_id,
+                &fields.base_subject,
+                fields.details.to_stored()?,
+            ),
+        )?;
+        change_usage(tx, self.size.cast_signed())?;
+        let mut additions = Additions::new(tx, place.mailbox)?;
+        additions.add(place.id, place.uid, self.deleted, changes)?;
+        additions.finish(tx)?;
+        changes.message(place.id, Change::Created);
+        let thread_change = if *new_thread {
+            Change::Created
+        } else {
+            Change::Updated
+        };
+        changes.thread(place.thread, thread_change);
+        Ok(())
+    }
+}
+
 impl DeliverMessage {
     pub(crate) fn asked(message: NewMessage) -> Self {
         Self(Stage::Asked(Box::new(message)))
@@ -174,44 +244,20 @@ impl DeliverMessage {
 
     /// Where the message was put, once the op is prepared.
     pub fn place(&self) -> Option<DeliveredMessage> {
-        match &self.0 {
-            Stage::Asked(_) => None,
-            Stage::Prepared(prepared) => Some(prepared.place),
-        }
+        self.0.prepared().ok().map(|prepared| prepared.place)
     }
 
     pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {
-        let Stage::Asked(message) = self.0 else {
-            return Err(MailboxError::DeliveredAlready);
+        let message = match self.0 {
+            Stage::Asked(message) => message,
+            Stage::Prepared(_) => return Err(MailboxError::DeliveredAlready),
         };
         prepare.reference_account_blob(&message.blob.id)?;
-        let (mailbox, uid) = prepare
-            .query_optional(
-                "SELECT id, uid_next FROM mailboxes WHERE role = ?1",
-                [MailboxRole::Inbox.as_str()],
-                |row| Ok((id_at(row, 0)?, row.get::<_, u32>(1)?)),
-            )?
-            .ok_or(MailboxError::NoMailboxes)?;
-        // The last value stays the next UID of a full Mailbox: giving it
-        // would leave none to announce.
-        if uid == u32::MAX {
-            return Err(MailboxError::UidsExhausted);
-        }
-        let base_subject = &message.metadata.fields().base_subject;
-        let answered = thread_answered(&message.answers, base_subject, prepare)?;
-        let thread = match answered {
-            Some(thread) => thread,
-            None => prepare.allocate(THREADS)?,
-        };
+        let inbox = FoundMailbox::of_role(prepare, MailboxRole::Inbox)?;
+        let Placed { place, new_thread } = Placed::find(prepare, &inbox, &message)?;
         Ok(Self(Stage::Prepared(Box::new(Prepared {
-            place: DeliveredMessage {
-                id: prepare.allocate(MESSAGES)?,
-                thread,
-                mailbox,
-                uid,
-                modseq: prepare.seq().get(),
-            },
-            new_thread: answered.is_none(),
+            place,
+            new_thread,
             blob: message.blob.id.to_string(),
             size: message.blob.length,
             received_at_unix_ms: message.received_at_unix_ms,
@@ -222,67 +268,22 @@ impl DeliverMessage {
     }
 
     pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), MailboxError> {
-        let Stage::Prepared(prepared) = &self.0 else {
-            return Err(MailboxError::NotPrepared);
+        let prepared = self.0.prepared()?;
+        let mut changes = Changes::new(prepared.place.modseq, prepared.changed_at_unix_ms);
+        let row = MessageRow {
+            placed: Placed {
+                place: prepared.place,
+                new_thread: prepared.new_thread,
+            },
+            blob: &prepared.blob,
+            size: prepared.size,
+            received_at_unix_ms: prepared.received_at_unix_ms,
+            client: &prepared.client,
+            metadata: &prepared.metadata,
+            deleted: false,
         };
-        let place = &prepared.place;
-        let (id, thread) = (number(place.id), number(place.thread));
-        let mailbox = number(place.mailbox);
-        let modseq = place.modseq.cast_signed();
-        if prepared.new_thread {
-            tx.execute("INSERT INTO threads (id) VALUES (?1)", [thread])?;
-        }
-        let fields = prepared.metadata.fields();
-        tx.execute(
-            "INSERT INTO messages (id, thread_id, blob_id, size, received_at,
-                                   client_address, client_name,
-                                   header_message_id, base_subject, details)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            (
-                id,
-                thread,
-                &prepared.blob,
-                prepared.size.cast_signed(),
-                prepared.received_at_unix_ms,
-                prepared.client.address.map(|address| address.to_string()),
-                &prepared.client.helo,
-                &fields.message_id,
-                &fields.base_subject,
-                fields.details.to_stored()?,
-            ),
-        )?;
-        tx.execute(
-            "INSERT INTO memberships (mailbox_id, uid, message_id, modseq, received_at, deleted)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-            (mailbox, place.uid, id, modseq, prepared.received_at_unix_ms),
-        )?;
-        tx.execute(
-            "UPDATE mailboxes SET uid_next = ?2 + 1, highest_modseq = ?3 WHERE id = ?1",
-            (mailbox, place.uid, modseq),
-        )?;
-        let thread_change = if prepared.new_thread {
-            Change::Created
-        } else {
-            Change::Updated
-        };
-        for (kind, object, change) in [
-            (ObjectType::Email, id, Change::Created),
-            (ObjectType::Thread, thread, thread_change),
-            (ObjectType::Mailbox, mailbox, Change::Updated),
-        ] {
-            tx.execute(
-                "INSERT INTO changelog (seq, type, object_id, change, changed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                (
-                    modseq,
-                    kind.as_str(),
-                    object,
-                    change.as_str(),
-                    prepared.changed_at_unix_ms,
-                ),
-            )?;
-        }
-        Ok(())
+        row.insert(tx, &mut changes)?;
+        changes.write(tx)
     }
 
     pub(crate) fn golden_sample() -> Self {
@@ -316,52 +317,6 @@ impl DeliverMessage {
             }),
         })))
     }
-}
-
-/// The types of object the change log names, as JMAP calls them (RFC 8621).
-#[derive(Clone, Copy)]
-enum ObjectType {
-    Email,
-    Thread,
-    Mailbox,
-}
-
-impl ObjectType {
-    const fn as_str(self) -> &'static str {
-        match self {
-            ObjectType::Email => "Email",
-            ObjectType::Thread => "Thread",
-            ObjectType::Mailbox => "Mailbox",
-        }
-    }
-}
-
-/// What happened to an object, in the words of RFC 8620 (section 5.2).
-#[derive(Clone, Copy)]
-enum Change {
-    Created,
-    Updated,
-}
-
-impl Change {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Change::Created => "created",
-            Change::Updated => "updated",
-        }
-    }
-}
-
-fn number(id: impl AllocatedId) -> i64 {
-    id.allocated().get().cast_signed()
-}
-
-fn id_at<Id: AllocatedId>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Id> {
-    row.get::<_, i64>(index).and_then(|value| {
-        std::num::NonZeroU64::new(value.cast_unsigned())
-            .map(Id::from_allocated)
-            .ok_or(rusqlite::Error::IntegralValueOutOfRange(index, value))
-    })
 }
 
 fn unreadable(
@@ -528,7 +483,7 @@ pub(crate) const TABLES: [Table; 5] = [
 ];
 
 /// What a user keeps until it is deleted, or goes with the account.
-const fn mail(personal_data: PersonalData) -> Lifecycle {
+pub(crate) const fn mail(personal_data: PersonalData) -> Lifecycle {
     Lifecycle {
         personal_data,
         retention: Retention::UntilUserDeletes,
@@ -536,7 +491,7 @@ const fn mail(personal_data: PersonalData) -> Lifecycle {
     }
 }
 
-const fn op_logged(
+pub(crate) const fn op_logged(
     table: &'static str,
     lifecycle: Lifecycle,
     residue: Option<&'static str>,
@@ -562,13 +517,13 @@ pub(crate) const LIFECYCLE: [TableLifecycle; 5] = [
         MESSAGES,
         mail(PersonalData::Content),
         Some(
-            "the op that delivered a deleted message, with what its row held: the client it came from, correspondents, subject, start of the text, names of the files; never the message",
+            "the op that added a deleted message, with what its row held: the client it came from, correspondents, subject, start of the text, names of the files; never the message",
         ),
     ),
     op_logged(
         MEMBERSHIPS,
         mail(PersonalData::Metadata),
-        Some("the op that delivered a deleted message, with its Mailbox and UID"),
+        Some("the ops that added a deleted message and moved it, with its Mailboxes and UIDs"),
     ),
     op_logged(
         KEYWORDS,

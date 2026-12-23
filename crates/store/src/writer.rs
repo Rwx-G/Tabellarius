@@ -744,6 +744,7 @@ fn commit(
     let principal = encode_payload(&actor.principal)?;
     let context = BatchContext {
         actor: &actor,
+        origin,
         at_unix_ms,
         server_deks: (database.name() == DatabaseName::Global).then_some(&state.server_deks),
     };

@@ -61,3 +61,4 @@ Author: Romain G.
 ### Fixed
 
 - A fault of the server that makes TLS handshakes fail on port 25 or on an `https` listener, such as a TLS setting it cannot use, is an error in the log once an hour for each kind, not at every handshake, so whoever connects again and again cannot fill the log with it. The metrics count every one.
+- The maintenance no longer fails, nor makes a session fail, when every read connection of a database is in use: it waits for its turn, and it lists the blobs before it takes a connection.

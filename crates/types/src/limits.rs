@@ -1597,6 +1597,50 @@ const _: () = assert!(
     "the texts and the addresses of a message leave no room for its parts"
 );
 
+/// The messages one op of the Mailboxes copies, moves, removes or changes the
+/// flags of. What is asked of more is several ops: in one batch when it must
+/// be whole, as a COPY, whose writer then does nothing else meanwhile. A
+/// capacity chosen by story 3.7, for what an op holds in memory and in the
+/// log.
+pub const MAIL_OP_MESSAGES_MAX: usize = 1_000;
+
+/// The messages, or the UIDs that vanished, of a Mailbox that are read at
+/// once. A capacity chosen by story 3.7.
+pub const MAIL_PAGE_MESSAGES_MAX: usize = 1_000;
+
+/// The longest keyword, in bytes: the bound RFC 8621 (section 4.1.1) sets for
+/// JMAP.
+pub const KEYWORD_MAX_BYTES: usize = 255;
+
+/// The keywords of one message together, in bytes. A client chooses them, and
+/// an op holds those it changes for each of [`MAIL_OP_MESSAGES_MAX`] messages.
+/// A capacity chosen by story 3.7: a hundred labels fit.
+pub const MESSAGE_KEYWORDS_MAX_BYTES: usize = 2 * 1024;
+
+/// The keywords of one message: each costs memory and a row whatever its
+/// length, which the bound on their bytes leaves free. A capacity chosen by
+/// story 3.7.
+pub const MESSAGE_KEYWORDS_MAX: usize = 128;
+
+const _: () = assert!(KEYWORD_MAX_BYTES <= MESSAGE_KEYWORDS_MAX_BYTES);
+
+/// The longest name of a Mailbox with those of the ones above it, in bytes. A
+/// capacity chosen by story 3.7.
+pub const MAILBOX_NAME_MAX_BYTES: usize = 512;
+
+/// The levels of the name of a Mailbox: creating one creates those above it.
+/// A capacity chosen by story 3.7.
+pub const MAILBOX_LEVELS_MAX: usize = 32;
+
+/// The Mailboxes of one account: renaming one may rename nearly all of them
+/// in one op. A capacity chosen by story 3.7.
+pub const MAILBOXES_PER_ACCOUNT_MAX: usize = 2_000;
+
+/// How long after a draft was added to Drafts the removal of another one there
+/// takes it for the version before, which is destroyed and not moved to Trash
+/// (AD-7). The owner confirmed it on 2026-12-23.
+pub const SUPERSEDED_DRAFT_WINDOW: Duration = Duration::from_secs(60);
+
 /// The longest line of a header the server adds to a message, in bytes: a
 /// line of RFC 5322 (section 2.1.1).
 pub const TRACE_LINE_MAX_BYTES: usize = 998;

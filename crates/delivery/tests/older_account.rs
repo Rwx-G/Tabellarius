@@ -1,0 +1,177 @@
+//! An account written by the build before the mail of an account was counted:
+//! its database has none of the tables that came with that. Its files are in
+//! `fixtures/account-before-usage/`, whose `README.md` tells how they were
+//! made.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
+use tabellarius_store::{
+    ChangePosition, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, Store,
+};
+use tabellarius_types::id::AccountId;
+use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::{Clock, ManualClock};
+
+mod support;
+
+use support::{change, check_mail, mailbox_of, start};
+
+/// When the account was written.
+const AT: i64 = 1_796_515_200_000;
+/// The bodies of its messages: the last is that of the first.
+const LENGTHS: [usize; 5] = [0, 100, 200, 300, 0];
+
+/// A copy of the files, removed on drop.
+struct Copy(PathBuf);
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copies a tree with the modes a data directory has, which git and some
+/// mounts do not keep.
+fn copy_tree(from: &Path, to: &Path) {
+    let set = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(to, mode).expect("set");
+    };
+    if from.is_dir() {
+        std::fs::create_dir_all(to).expect("created");
+        for entry in std::fs::read_dir(from).expect("listed") {
+            let entry = entry.expect("an entry");
+            copy_tree(&entry.path(), &to.join(entry.file_name()));
+        }
+        set(0o700);
+    } else {
+        std::fs::write(to, std::fs::read(from).expect("read")).expect("written");
+        set(0o600);
+    }
+}
+
+fn copy(label: &str) -> Copy {
+    let name = format!("tabellarius-older-{label}-{}", std::process::id());
+    let copy = Copy(std::env::temp_dir().join(name));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/account-before-usage");
+    copy_tree(&fixture.join("data"), &copy.0.join("data"));
+    copy
+}
+
+fn text(number: i64, length: usize) -> String {
+    let answered = number - 1;
+    let body = "x".repeat(length);
+    format!(
+        "Message-ID: <{number}@example.org>\r\nReferences: <{answered}@example.org>\r\n\
+         Subject: old mail\r\n\r\n{body}\r\n"
+    )
+}
+
+/// The sizes of the messages the older build delivered.
+fn sizes() -> Vec<u64> {
+    let stored =
+        |(number, length)| ("Return-Path: <>\r\n".len() + text(number, length).len()) as u64;
+    [0, 1, 2, 3, 0]
+        .into_iter()
+        .zip(LENGTHS)
+        .map(stored)
+        .collect()
+}
+
+async fn the_account(store: &Store, directory: &tabellarius_directory::Directory) -> AccountId {
+    let accounts = directory.snapshot().accounts().clone();
+    let account = *accounts.keys().next().expect("the one account");
+    let members = store
+        .memberships(
+            account,
+            mailbox_of(store, account, MailboxRole::Inbox).await,
+            1..=u32::MAX,
+        )
+        .await
+        .expect("read");
+    let found: Vec<u64> = members.iter().map(|member| member.size).collect();
+    assert_eq!(found, sizes());
+    account
+}
+
+/// What a session reads before any op wrote with this build.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mail_is_there_and_is_counted_before_anything_changes() {
+    let copy = copy("read");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT));
+    let (store, directory) = start(&copy.0, clock).await;
+    let account = the_account(&store, &directory).await;
+    assert_eq!(check_mail(&store, account).await, LENGTHS.len());
+    let total: u64 = sizes().iter().sum();
+    assert_eq!(store.mail_usage(account).await.expect("read"), total);
+    let inbox = mailbox_of(&store, account, MailboxRole::Inbox).await;
+    let mailboxes = store.mailboxes(account).await.expect("read");
+    assert!(mailboxes.iter().all(|mailbox| mailbox.subscribed));
+    let gone = store.vanished(account, inbox, ChangePosition::after_modseq(0));
+    assert_eq!(gone.await.expect("read"), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_counts_the_messages_that_were_there() {
+    let copy = copy("delivery");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT + 1_000));
+    let (store, directory) = start(&copy.0, Arc::clone(&clock)).await;
+    let account = the_account(&store, &directory).await;
+    let received = text(4, 10);
+    let message = IncomingMessage::mail(
+        &ReturnPath::null(),
+        &[],
+        OriginalClient::default(),
+        AT + 1_000,
+        received.len(),
+        Cursor::new(received),
+    );
+    let delivered = Delivery::new(clock)
+        .deliver(
+            &store,
+            &directory,
+            message,
+            &[Recipient { account, tag: None }],
+        )
+        .await
+        .expect("delivered");
+    assert_eq!(delivered.place.uid, 6);
+    assert_eq!(check_mail(&store, account).await, 6);
+}
+
+/// Every op takes mail that the older build stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mail_is_changed_like_any_other() {
+    let copy = copy("changes");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT + 1_000));
+    let (store, directory) = start(&copy.0, clock).await;
+    let account = the_account(&store, &directory).await;
+    let inbox = mailbox_of(&store, account, MailboxRole::Inbox).await;
+    let archive = mailbox_of(&store, account, MailboxRole::Archive).await;
+    let trash = mailbox_of(&store, account, MailboxRole::Trash).await;
+    let seen = FlagChange {
+        action: FlagAction::Add,
+        keywords: BTreeSet::from([Keyword::SEEN]),
+        deleted: true,
+    };
+    for op in [
+        MailboxOp::change_flags(inbox, vec![1, 2], seen),
+        MailboxOp::copy_messages(inbox, archive, vec![2]),
+        MailboxOp::expunge(inbox, vec![1, 2, 3]),
+        MailboxOp::move_messages(inbox, archive, vec![4]),
+        // The first one, whose bytes the last one shares.
+        MailboxOp::remove_messages(trash, vec![1]),
+    ] {
+        change(&store, account, AT + 1_000, op).await;
+    }
+    assert_eq!(check_mail(&store, account).await, 4);
+    let left: u64 = sizes()[1..].iter().sum();
+    assert_eq!(store.mail_usage(account).await.expect("read"), left);
+}

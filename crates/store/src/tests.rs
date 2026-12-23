@@ -3,10 +3,13 @@
 //! reservation and the closing checkpoint.
 
 use std::fs::{File, TryLockError};
+use std::future::poll_fn;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -16,6 +19,8 @@ use tabellarius_types::limits::STORE_READ_POOL_CONNECTIONS;
 use tabellarius_vfs::VfsError;
 
 use crate::database::{lock as lock_mutex, room};
+use crate::intents::{IntentHome, IntentSweep};
+use crate::seams::PausePoint;
 use crate::test_support::{Scratch, empty_registry, master_keys, runtime, snapshot, system_clock};
 use crate::{DatabaseName, PageKeyState, SCHEMA_VERSION, SEAL_RESERVATION, Store, StoreError};
 
@@ -597,6 +602,76 @@ fn every_database_has_its_read_pool() {
         );
     }
     drop(state);
+    fixture.close(store);
+}
+
+/// The maintenance reads with the connections the sessions have. It waits for
+/// one when they are all in use: with none it would fail, and with one it took
+/// unasked, the session that has its turn would.
+#[test]
+fn the_maintenance_waits_for_a_read_connection() {
+    let fixture = Fixture::new("read-pool-turns");
+    let store = fixture.open().expect("opened");
+    let queue = Arc::clone(&store.state().expect("open").queue);
+    fixture.runtime.block_on(async {
+        let every = u32::try_from(STORE_READ_POOL_CONNECTIONS).expect("few");
+        let permits = Arc::clone(&queue.read_permits).acquire_many_owned(every);
+        let permits = permits.await.expect("open");
+        let readers = std::mem::take(&mut *lock_mutex(&queue.readers));
+        let mut sweep = IntentSweep::default();
+        let mut collection = pin!(store.collect_blobs(DatabaseName::Queue));
+        let mut intents = pin!(store.run_open_intents(IntentHome::Queue, 0, 1, &mut sweep));
+        // One that did not wait has failed by the second look.
+        for pause in [Duration::ZERO, Duration::from_millis(100)] {
+            std::thread::sleep(pause);
+            poll_fn(|context| {
+                assert!(collection.as_mut().poll(context).is_pending());
+                assert!(intents.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        *lock_mutex(&queue.readers) = readers;
+        drop(permits);
+        collection.await.expect("collected");
+        intents.await.expect("read");
+    });
+    assert_eq!(
+        queue.read_permits.available_permits(),
+        STORE_READ_POOL_CONNECTIONS
+    );
+    drop(queue);
+    fixture.close(store);
+}
+
+/// Listing the directories of the blobs takes long in a large account: the
+/// sessions have every connection meanwhile, and a blob whose row came after
+/// the listing is no candidate.
+#[test]
+fn a_collection_lists_the_blobs_before_it_takes_a_read_connection() {
+    let fixture = Fixture::new("listed-before-read");
+    let store = fixture.open().expect("opened");
+    let queue = Arc::clone(&store.state().expect("open").queue);
+    fixture.runtime.block_on(async {
+        store.arm_pause(PausePoint::BlobsListed).expect("armed");
+        let mut collection = pin!(store.collect_blobs(DatabaseName::Queue));
+        poll_fn(|context| {
+            assert!(collection.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let is_paused = store.wait_paused(PausePoint::BlobsListed, Duration::from_secs(120));
+        assert!(is_paused.expect("open"), "it lists the blobs first");
+        assert_eq!(
+            queue.read_permits.available_permits(),
+            STORE_READ_POOL_CONNECTIONS
+        );
+        store
+            .release_pause(PausePoint::BlobsListed)
+            .expect("released");
+        collection.await.expect("collected");
+    });
+    drop(queue);
     fixture.close(store);
 }
 
