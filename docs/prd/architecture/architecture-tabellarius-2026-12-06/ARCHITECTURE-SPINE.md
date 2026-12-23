@@ -457,13 +457,13 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | Rust toolchain (pinned, edition 2024) | 1.100.1 |
 | tokio | 1.55.0 |
 | tokio-util (cancellation) | 0.7.20 |
-| hyper | 1.13.0 |
-| hyper-util (Tokio adapters; client behind `fetch`) | 0.1.21 |
+| hyper | 1.13.1 |
+| hyper-util (Tokio adapters; client behind `fetch`) | 0.1.22 |
 | axum | 0.8.9 |
 | serde | 1.0.230 (1.0.229 yanked, moved 2026-12-20) |
 | serde_json | 1.0.157 |
 | tower | 0.5.3 |
-| rustls | 0.23.48 |
+| rustls | 0.23.49 |
 | tokio-rustls | 0.26.6 |
 | aws-lc-rs (sole crypto provider) | 1.20.0 |
 | instant-acme (`aws-lc-rs` feature) | 0.8.6 |
@@ -498,8 +498,8 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | thiserror | 2.0.21 |
 | toml | 1.2.3 |
 | sd-notify | 0.5.0 |
-| tracing | 0.1.44 |
-| tracing-subscriber | 0.3.23 |
+| tracing | 0.1.45 |
+| tracing-subscriber | 0.3.24 |
 | prometheus-client | 0.26.0 |
 | rust-embed | 8.14.0 |
 | Node.js (LTS) | 26.14.0 |
