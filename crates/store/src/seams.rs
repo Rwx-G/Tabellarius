@@ -54,6 +54,8 @@ pub enum Hanging {
     AccountBlobs(AccountId),
     /// One queue blob: a read stops before its first byte.
     QueueBlob(QueueBlobId),
+    /// The files of the spool: a read stops at each chunk.
+    Spool,
 }
 
 /// What hangs, with the jobs stopped there. Unlike an armed [`PausePoint`],

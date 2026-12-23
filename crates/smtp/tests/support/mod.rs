@@ -507,11 +507,11 @@ impl Stage {
                 let Resolution::Found(found) = self.site.resolve(local_part, Some(domain)) else {
                     panic!("taken for {}: {shown}", recipient.address);
                 };
-                let account = Recipient {
-                    id: message.envelope.account,
-                    state: AccountState::Active,
-                };
-                assert_eq!(found.accounts, [account], "{shown}");
+                let taking = found.accounts.iter();
+                let taking = taking.filter(|account| account.state != AccountState::Closed);
+                let taking: Vec<_> = taking.map(|account| account.id).collect();
+                assert!(!taking.is_empty(), "{shown}");
+                assert_eq!(recipient.accounts, taking, "{shown}");
             }
         }
         heard

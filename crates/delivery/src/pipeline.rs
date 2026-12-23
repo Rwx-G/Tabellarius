@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use tabellarius_directory::{AccountState, Directory};
+use tabellarius_directory::{AccountState, Directory, Snapshot};
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
 use tabellarius_store::{
     Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp, MessageMetadata,
@@ -14,6 +14,7 @@ use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{DELIVERY_BLOB_WRITES_MAX, MESSAGE_METADATA_MAX_BYTES};
+use tabellarius_types::peer::OriginalClient;
 
 use crate::content::{Assembly, IncomingMessage, StoredBytes, stored_size};
 use crate::fan_out::FanOut;
@@ -29,7 +30,7 @@ pub struct Recipient {
     pub account: AccountId,
     /// What stood after the `+` in the address, for the filters of the User
     /// ([`Step::Filters`](crate::Step::Filters)).
-    pub tag: Option<String>,
+    pub tag: Option<Arc<str>>,
 }
 
 /// Without the tag, which is part of an address.
@@ -100,10 +101,17 @@ impl DeliveryError {
     }
 }
 
+/// From whom a message came, and when.
+#[derive(Clone)]
+pub(crate) struct Received {
+    pub(crate) client: OriginalClient,
+    pub(crate) at_unix_ms: i64,
+}
+
 /// A message once it was read.
 struct ReadMessage {
     origin: Origin,
-    received_at_unix_ms: i64,
+    received: Received,
     bytes: StoredBytes,
     metadata: MessageMetadata,
     answers: Vec<String>,
@@ -111,14 +119,14 @@ struct ReadMessage {
 
 impl ReadMessage {
     /// Reads what the bytes to store say, for which `memory` was counted.
-    fn of(bytes: Vec<u8>, mut memory: Memory, origin: Origin, received_at_unix_ms: i64) -> Self {
+    fn of(bytes: Vec<u8>, mut memory: Memory, origin: Origin, received: Received) -> Self {
         let mut message = tabellarius_mime::read(&bytes);
         let answers = metadata::take_answers(&mut message);
         let metadata = metadata::metadata(message);
-        memory.shrink_to(bytes.len() + kept_beside_the_bytes(&answers));
+        memory.shrink_to(bytes.len() + kept_beside_the_bytes(&answers, &received.client));
         Self {
             origin,
-            received_at_unix_ms,
+            received,
             bytes: StoredBytes::new(bytes, memory),
             metadata,
             answers,
@@ -134,7 +142,7 @@ pub(crate) struct RecordedCopy {
     pub(crate) trace: Arc<str>,
     /// The size of its body.
     pub(crate) size: usize,
-    pub(crate) received_at_unix_ms: i64,
+    pub(crate) received: Received,
     pub(crate) recipient: Recipient,
 }
 
@@ -226,14 +234,15 @@ impl Delivery {
         // After the wait, which may be long: the state of the account is the
         // one it has now.
         let account = one_account(directory, recipients)?;
-        let (origin, received_at_unix_ms) = (message.origin, message.received_at_unix_ms);
+        let origin = message.origin;
+        let received = Received {
+            client: message.client.clone(),
+            at_unix_ms: message.received_at_unix_ms,
+        };
         let (message, place) = store
             .run_blocking(move || {
                 let bytes = message.read()?;
-                Ok((
-                    ReadMessage::of(bytes, memory, origin, received_at_unix_ms),
-                    place,
-                ))
+                Ok((ReadMessage::of(bytes, memory, origin, received), place))
             })
             .await?
             .map_err(unreadable)?;
@@ -259,7 +268,7 @@ impl Delivery {
         account: AccountId,
     ) -> Result<Option<Outcome>, StoreError> {
         let target = DatabaseName::Account(account);
-        let state = state_of(directory, account);
+        let state = state_of(&directory.snapshot(), account);
         match store.owned_applied(flow, target).await {
             Ok(true) => return Ok(Some(Outcome::Delivered)),
             Ok(false) => {}
@@ -314,12 +323,11 @@ impl Delivery {
     ) -> Result<(), CopyError> {
         let (_, reading) = read_body(store, copy.flow.payload, reading).await?;
         drop(body);
-        let received_at_unix_ms = copy.received_at_unix_ms;
+        let received = copy.received;
         let (message, _place) = store
             .run_blocking(move || {
                 let bytes = reading.assembly.finish()?;
-                let message =
-                    ReadMessage::of(bytes, reading.memory, Origin::Mail, received_at_unix_ms);
+                let message = ReadMessage::of(bytes, reading.memory, Origin::Mail, received);
                 Ok((message, reading.place))
             })
             .await
@@ -363,7 +371,8 @@ impl Delivery {
                 Ok(blob) => {
                     let new = NewMessage {
                         blob,
-                        received_at_unix_ms: message.received_at_unix_ms,
+                        received_at_unix_ms: message.received.at_unix_ms,
+                        client: message.received.client.clone(),
                         metadata: message.metadata.clone(),
                         answers: message.answers.clone(),
                     };
@@ -424,11 +433,13 @@ fn unreadable(error: io::Error) -> DeliveryError {
 }
 
 /// The memory of what the op of a message is made of, beside the bytes of
-/// its blob: the row, and the identifiers it `answers`. Each is there twice,
-/// for the op has a copy: another one may have to follow it.
-fn kept_beside_the_bytes(answers: &[String]) -> usize {
+/// its blob: the row, with the name of its `client`, and the identifiers it
+/// `answers`. Each is there twice, for the op has a copy: another one may have
+/// to follow it.
+fn kept_beside_the_bytes(answers: &[String], client: &OriginalClient) -> usize {
     let of_answers = answers.iter().map(|id| size_of::<String>() + id.len());
-    2 * (MESSAGE_METADATA_MAX_BYTES + of_answers.sum::<usize>())
+    let of_client = client.helo.as_ref().map_or(0, String::len);
+    2 * (MESSAGE_METADATA_MAX_BYTES + of_client + of_answers.sum::<usize>())
 }
 
 /// The account of every recipient, as one snapshot of the directory has it
@@ -441,12 +452,30 @@ fn one_account(
     if others.iter().any(|other| other.account != first.account) {
         return Err(DeliveryError::SeveralAccounts);
     }
-    state_of(directory, first.account).map(|()| first.account)
+    state_of(&directory.snapshot(), first.account).map(|()| first.account)
 }
 
-/// Whether `account` takes mail now.
-fn state_of(directory: &Directory, account: AccountId) -> Result<(), DeliveryError> {
+/// Whether one of `accounts` takes mail now, as one snapshot of the directory
+/// has them. If none does, the error is the final one of a closed account only
+/// when all of them are closed.
+pub(crate) fn one_takes_mail(
+    directory: &Directory,
+    accounts: impl Iterator<Item = AccountId>,
+) -> Result<(), DeliveryError> {
     let snapshot = directory.snapshot();
+    let mut refusal = DeliveryError::AccountClosed;
+    for account in accounts {
+        match state_of(&snapshot, account) {
+            Ok(()) => return Ok(()),
+            Err(DeliveryError::AccountClosed) => {}
+            Err(error) => refusal = error,
+        }
+    }
+    Err(refusal)
+}
+
+/// Whether `account` takes mail in `snapshot`.
+fn state_of(snapshot: &Snapshot, account: AccountId) -> Result<(), DeliveryError> {
     let account = snapshot
         .account(account)
         .ok_or(DeliveryError::NoSuchAccount)?;
@@ -467,5 +496,25 @@ struct Sealed {
 impl io::Read for Sealed {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.bytes.read(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name is what a stranger chose.
+    #[test]
+    fn the_name_of_the_client_is_counted_in_both_copies_of_the_op() {
+        let named = |name: &str| {
+            let client = OriginalClient {
+                address: None,
+                helo: Some(name.to_owned()),
+            };
+            kept_beside_the_bytes(&[], &client)
+        };
+        assert_eq!(named("client.example.net") - named(""), 2 * 18);
+        let nobody = kept_beside_the_bytes(&[], &OriginalClient::default());
+        assert_eq!(named(""), nobody);
     }
 }

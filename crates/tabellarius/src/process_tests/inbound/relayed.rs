@@ -57,11 +57,11 @@ impl Harness {
 
     /// Gives `data`, what follows the reply to `DATA`, to the other server.
     /// It may defer it, as any server.
-    fn relay(&self, data: &str) {
+    fn relay(&self, recipients: &[&str], data: &str) {
         wait_until("the mail server of the harness takes the message", || {
             let peer = Peer::connect(self.relay);
             let reply = peer.and_then(|mut peer| {
-                peer.begin(RECIPIENT)?;
+                peer.begin(recipients)?;
                 peer.say(data)
             });
             reply.is_some_and(|reply| reply.starts_with("250 "))
@@ -72,7 +72,7 @@ impl Harness {
     fn relay_all(&self, texts: &[String]) {
         let before = self.ended("stored");
         for text in texts {
-            self.relay(&on_the_wire(text));
+            self.relay(&[RECIPIENT], &on_the_wire(text));
         }
         wait_until("the messages are stored", || {
             self.ended("stored") >= before + texts.len()
@@ -198,7 +198,7 @@ fn no_second_message_is_smuggled_in_directly_or_through_another_server() {
     let own = (Ipv4Addr::LOCALHOST, 25).into();
     for end in SMUGGLING {
         let mut peer = Peer::connect(own).expect("connected");
-        peer.begin(RECIPIENT).expect("begun");
+        peer.begin(&[RECIPIENT]).expect("begun");
         let reply = peer.say(&smuggled(end, SMUGGLED_TO)).expect("told");
         assert!(reply.starts_with("554 5.6.0 "), "{end:?}: {reply}");
         assert_eq!(peer.reply(), None, "{end:?}: closed");
@@ -210,7 +210,7 @@ fn no_second_message_is_smuggled_in_directly_or_through_another_server() {
     let hidden = SMUGGLING.iter().filter(|end| !end.contains("\r\n.\r\n"));
     let mut relayed = 0;
     for end in hidden {
-        harness.relay(&smuggled(end, SMUGGLED_TO));
+        harness.relay(&[RECIPIENT], &smuggled(end, SMUGGLED_TO));
         relayed += 1;
     }
     let through_it = || harness.ended("refused") - SMUGGLING.len();
@@ -297,8 +297,62 @@ fn another_server_names_its_client_while_it_is_a_trusted_relay() {
         let is_refused = |line: &&String| line.starts_with("< 4") || line.starts_with("< 5");
         assert_eq!(dialogue.iter().find(is_refused), None);
     }
-    let (mail, []) = harness.stop([]);
-    for text in &texts {
-        assert!(mail.iter().any(|stored| stored.ends_with(text)));
+    harness.server.stop();
+    let found = found_in(&harness.site.data(), &[harness.account]);
+    let of_the_client = (client.to_string(), "client.example.net");
+    let of_the_relay = (relay, "peer.test");
+    for (text, (address, helo)) in texts.iter().zip([of_the_client, of_the_relay]) {
+        // A server that saw no answer brings its message again.
+        let copies = found.messages[0].iter();
+        let copies: Vec<_> = copies
+            .filter(|(_, stored)| stored.ends_with(text))
+            .collect();
+        assert!(!copies.is_empty(), "{address}");
+        for (message, stored) in copies {
+            let known = message.client.address.map(|address| address.to_string());
+            assert_eq!(known.as_ref(), Some(&address));
+            assert_eq!(message.client.helo.as_deref(), Some(helo));
+            // Whoever sent it, the relay is what connected.
+            assert!(
+                stored.contains("\r\nReceived: from peer.test (["),
+                "{stored}"
+            );
+        }
+    }
+}
+
+/// The other server gives a message once, with all of its recipients. One that
+/// saw no answer brings it again, so an account may have several copies: that
+/// the server makes one for each `250` is in the loops of kills.
+#[test]
+#[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
+fn a_message_relayed_for_several_accounts_is_in_each_of_them() {
+    const OTHERS: [&str; 2] = ["user02@letters.test", "user03@letters.test"];
+    const TEAM: &str = "team@letters.test";
+    let harness = Harness::start();
+    let others =
+        OTHERS.map(|address| printed_id(&harness.site.administer(&["account", "create", address])));
+    let alias = [&["alias", "create", TEAM], &OTHERS[..]].concat();
+    harness.site.administer(&alias);
+    let to_two = text_of(1, 1_000);
+    // One that waits in a file.
+    let to_the_alias = text_of(2, 2 * LONGEST);
+    harness.relay(&[RECIPIENT, OTHERS[0]], &on_the_wire(&to_two));
+    harness.relay(&[TEAM], &on_the_wire(&to_the_alias));
+    let done = || harness.server.log().matches("inbound record done").count();
+    wait_until("each account has its copy", || done() >= 2);
+
+    let (mail, [second, third]) = harness.stop(others);
+    for (mail, expected) in [
+        (mail, vec![&to_two]),
+        (second, vec![&to_two, &to_the_alias]),
+        (third, vec![&to_the_alias]),
+    ] {
+        for text in &expected {
+            assert!(mail.iter().any(|stored| stored.ends_with(*text)));
+        }
+        for stored in &mail {
+            assert!(expected.iter().any(|text| stored.ends_with(*text)));
+        }
     }
 }

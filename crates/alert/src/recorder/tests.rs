@@ -335,6 +335,7 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
         AlertKind::InboundRecordsUnread => Some(Alert::InboundRecordsUnread {
             since_unix_ms: START_UNIX_MS,
         }),
+        AlertKind::InboundRecordsFull => Some(Alert::InboundRecordsFull),
         AlertKind::DnsValidation => Some(Alert::DnsValidationUnavailable {
             reason: "a reason".to_owned(),
         }),

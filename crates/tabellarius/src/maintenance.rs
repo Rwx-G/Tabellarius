@@ -240,6 +240,7 @@ mod tests {
     use tabellarius_types::actor::{Actor, Origin, Principal};
     use tabellarius_types::id::{AccountId, AllocatedId};
     use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_OPEN_MAX, INBOUND_RECORD_RETENTION};
+    use tabellarius_types::peer::OriginalClient;
     use tabellarius_types::{Clock, ManualClock};
 
     use super::*;
@@ -430,6 +431,7 @@ mod tests {
                 envelope: Envelope {
                     peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
                     hello: String::new(),
+                    client: OriginalClient::default(),
                     received_id: String::new(),
                     received: Vec::new(),
                     size: 0,

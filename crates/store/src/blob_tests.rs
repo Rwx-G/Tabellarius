@@ -9,7 +9,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -1523,11 +1523,29 @@ fn blob_references_on_derived_or_journal_tables_are_refused() {
 // Full disk
 
 /// The environment variable naming a size-capped file system for the
-/// full-disk test; `scripts/check.sh` mounts one.
+/// full-disk tests; `scripts/check.sh` mounts one.
 const SMALL_FS: &str = "TABELLARIUS_SMALL_FS";
-/// Set by `scripts/check.sh` so the full-disk test fails, rather than
-/// skips, without [`SMALL_FS`]; the `CI` variable has the same effect.
+/// Set by `scripts/check.sh` so the full-disk tests fail, rather than
+/// skip, without [`SMALL_FS`]; the `CI` variable has the same effect.
 const REQUIRE_SMALL_FS: &str = "TABELLARIUS_REQUIRE_SMALL_FS";
+
+/// The size-capped file system, for as long as the guard is held: a test
+/// that fills it would leave no room to another. `None` skips the test.
+fn small_fs() -> Option<(PathBuf, MutexGuard<'static, ()>)> {
+    static IN_USE: Mutex<()> = Mutex::new(());
+    let Some(small_fs) = std::env::var_os(SMALL_FS) else {
+        let required =
+            std::env::var_os(REQUIRE_SMALL_FS).is_some() || std::env::var_os("CI").is_some();
+        assert!(
+            !required,
+            "{SMALL_FS} must name a size-capped file system: scripts/check.sh mounts one"
+        );
+        eprintln!("skipped: {SMALL_FS} is not set; scripts/check.sh runs this test");
+        return None;
+    };
+    let alone = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+    Some((small_fs.into(), alone))
+}
 
 /// Fills the file system holding `directory` until a write fails with no
 /// space left, then frees the last `leave` bytes; returns the filler.
@@ -1565,17 +1583,10 @@ fn is_storage_full(error: &StoreError) -> bool {
 /// What a commit really meets there, through the encrypting VFS.
 #[test]
 fn a_commit_on_a_full_disk_says_that_the_disk_is_full() {
-    let Some(small_fs) = std::env::var_os(SMALL_FS) else {
-        let required =
-            std::env::var_os(REQUIRE_SMALL_FS).is_some() || std::env::var_os("CI").is_some();
-        assert!(
-            !required,
-            "{SMALL_FS} must name a size-capped file system: scripts/check.sh mounts one"
-        );
-        eprintln!("skipped: {SMALL_FS} is not set; scripts/check.sh runs this test");
+    let Some((small_fs, _alone)) = small_fs() else {
         return;
     };
-    let base = PathBuf::from(small_fs).join(format!("full-commit-{}", std::process::id()));
+    let base = small_fs.join(format!("full-commit-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).expect("test directory on the small file system");
     let keys = Scratch::new("blobs-full-commit-keys");
@@ -1621,17 +1632,10 @@ fn large_plaintext() -> impl Read + Send + 'static {
 
 #[test]
 fn a_blob_write_on_a_full_disk_fails_typed_and_leaves_nothing() {
-    let Some(small_fs) = std::env::var_os(SMALL_FS) else {
-        let required =
-            std::env::var_os(REQUIRE_SMALL_FS).is_some() || std::env::var_os("CI").is_some();
-        assert!(
-            !required,
-            "{SMALL_FS} must name a size-capped file system: scripts/check.sh mounts one"
-        );
-        eprintln!("skipped: {SMALL_FS} is not set; scripts/check.sh runs this test");
+    let Some((small_fs, _alone)) = small_fs() else {
         return;
     };
-    let base = PathBuf::from(small_fs).join(format!("full-disk-{}", std::process::id()));
+    let base = small_fs.join(format!("full-disk-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).expect("test directory on the small file system");
     let keys = Scratch::new("blobs-full-disk-keys");

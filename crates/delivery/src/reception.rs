@@ -1,7 +1,6 @@
 //! What a message that comes in takes: the direct way into its one account,
 //! or a record for several. The choice is made here and nowhere else.
 
-use std::collections::HashSet;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,29 +11,41 @@ use tabellarius_store::{IntentStart, OwnedFlow, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::alert::AlertSink;
-use tabellarius_types::limits::INBOUND_ACCEPTED_AT_ONCE;
+use tabellarius_types::id::AccountId;
+use tabellarius_types::limits::{INBOUND_ACCEPTED_AT_ONCE, INBOUND_LARGE_ACCEPTED_AT_ONCE};
 use tokio::sync::Semaphore;
 
 use crate::content::{Announced, IncomingMessage};
 use crate::fan_out::{FanOut, FanOuts, intent_id, trace_of};
-use crate::pipeline::{Delivered, Delivery, DeliveryError, Recipient};
+use crate::pipeline::{Delivered, Delivery, DeliveryError, Recipient, one_takes_mail};
 use crate::tasks::Tasks;
 use crate::trace::TraceError;
+use crate::turns::is_large;
 
 /// Mail somebody sent to accounts of the server.
 pub struct ReceivedMail<S> {
     /// What the peer said of it, its size, and the lines of the `Received`
     /// header to put above it.
     pub envelope: Envelope,
-    /// The accounts its recipients lead to, in the order the recipients were
-    /// named. One that is there several times gets one copy, with the tag it
-    /// has the first time.
-    pub recipients: Vec<Recipient>,
+    /// Where its recipients lead, in the order they were named. An account
+    /// that is there several times gets one copy, with the tag it has the
+    /// first time.
+    pub destinations: Vec<Destination>,
     /// When its end was read, UTC Unix milliseconds.
     pub received_at_unix_ms: i64,
     /// Makes a reader of its bytes, from the first one each time it is
     /// called: bytes the server has already, in memory or on disk.
     pub text: S,
+}
+
+/// Where one recipient leads. A message is kept so until it has its turn: an
+/// account takes no more than its id then, whatever the tag is.
+#[derive(Clone)]
+pub struct Destination {
+    /// The accounts, each once.
+    pub accounts: Vec<AccountId>,
+    /// The tag of the plus-address, for each of them.
+    pub tag: Option<String>,
 }
 
 /// Where a message is that may be acknowledged. It is on stable storage.
@@ -52,9 +63,17 @@ pub enum ReceiveError {
     /// The sender or the `Received` header cannot be written above it.
     #[error(transparent)]
     Trace(#[from] TraceError),
-    /// It leads to one account, which did not get it.
+    /// The one account it leads to did not get it. Or it leads to several, of
+    /// which none takes mail any more, and it has no record: they are all
+    /// closed ([`DeliveryError::AccountClosed`]), or one is missing at least
+    /// ([`DeliveryError::NoSuchAccount`]).
     #[error(transparent)]
     NotDelivered(#[from] DeliveryError),
+    /// It leads to several accounts, and
+    /// [`INBOUND_OPEN_RECORDS_MAX`](tabellarius_types::limits::INBOUND_OPEN_RECORDS_MAX)
+    /// messages wait for theirs already. Nothing was written.
+    #[error("too many recorded messages wait for their accounts")]
+    TooManyOpenRecords,
     /// It leads to several accounts and has no record, but for one case: the
     /// disk failed at the very end of the commit
     /// ([`StoreError::CommitUnknown`]), and only the next start tells whether
@@ -68,19 +87,6 @@ pub enum ReceiveError {
     CutShort,
 }
 
-impl ReceiveError {
-    /// Whether the same message may be taken later. The sender keeps it then;
-    /// otherwise it is refused for good.
-    pub fn is_temporary(&self) -> bool {
-        match self {
-            ReceiveError::Trace(_) => false,
-            ReceiveError::NotDelivered(error) => error.is_temporary(),
-            ReceiveError::NotRecorded(error) => !matches!(**error, QueueError::Invalid(_)),
-            ReceiveError::CutShort => true,
-        }
-    }
-}
-
 /// The mail that comes in: one for the server, like its [`Delivery`].
 ///
 /// [`Reception::receive`] is all a session calls. The server has
@@ -90,6 +96,8 @@ pub struct Reception {
     delivery: Arc<Delivery>,
     directory: Arc<Directory>,
     fan_outs: Arc<FanOuts>,
+    /// Taken before one of `turns`, by the large messages.
+    large_turns: Arc<Semaphore>,
     turns: Arc<Semaphore>,
     /// The messages being recorded.
     recordings: Tasks,
@@ -104,6 +112,7 @@ impl Reception {
             delivery,
             directory,
             fan_outs: Arc::new(fan_outs),
+            large_turns: Arc::new(Semaphore::new(INBOUND_LARGE_ACCEPTED_AT_ONCE)),
             turns: Arc::new(Semaphore::new(INBOUND_ACCEPTED_AT_ONCE)),
             recordings: Tasks::default(),
         }
@@ -115,7 +124,15 @@ impl Reception {
     /// One account gets it before this returns. For several, this returns once
     /// the message is recorded, and waits for none of them: each gets its
     /// copy afterwards, or none if it is closed by then, and the sender is
-    /// told nothing more.
+    /// told nothing more. So one of them at least takes mail when the message
+    /// has its turn to be recorded, or it is not: whoever sent it would hear
+    /// that it is stored, and nobody would have it.
+    ///
+    /// A message that waits for its turn holds what `mail` does and nothing
+    /// more. What a record is made of is there for
+    /// [`INBOUND_ACCEPTED_AT_ONCE`] messages at once, within
+    /// [`INBOUND_RECORDING_BYTES`](tabellarius_types::limits::INBOUND_RECORDING_BYTES)
+    /// each.
     ///
     /// Dropping the future stops the delivery to one account, with what
     /// [`Delivery::deliver`] says of that. It does not stop the recording for
@@ -133,14 +150,17 @@ impl Reception {
         R: Read + Send + 'static,
     {
         let (return_path, received) = trace_of(&mail.envelope)?;
-        let recipients = each_once(mail.recipients);
-        if recipients.len() > 1 {
-            let mail = ReceivedMail { recipients, ..mail };
+        if lead_to_several(&mail.destinations) {
             return self.record(store, mail).await.map(Receipt::Recorded);
         }
+        let recipients: Vec<_> = each_once(mail.destinations)
+            .into_iter()
+            .map(|Target { account, tag }| Recipient { account, tag })
+            .collect();
         let message = IncomingMessage::mail(
             &return_path,
             &[received],
+            mail.envelope.client,
             mail.received_at_unix_ms,
             usize::try_from(mail.envelope.size).unwrap_or(usize::MAX),
             (mail.text)(),
@@ -163,11 +183,21 @@ impl Reception {
         R: Read + Send + 'static,
     {
         // A caller that leaves while it waits leaves nothing behind.
+        let large_turn = if is_large(usize::try_from(mail.envelope.size).unwrap_or(usize::MAX)) {
+            Some(Arc::clone(&self.large_turns).acquire_owned().await)
+        } else {
+            None
+        };
         let turn = Arc::clone(&self.turns).acquire_owned().await;
+        // After the wait, which may be long: what is so now counts.
+        one_takes_mail(&self.directory, accounts_of(&mail.destinations))?;
+        if !self.fan_outs.has_room() {
+            return Err(ReceiveError::TooManyOpenRecords);
+        }
         let (store, fan_outs) = (Arc::clone(store), Arc::clone(&self.fan_outs));
         let recording = async move {
             let recorded = record(&store, &fan_outs, mail).await;
-            drop(turn);
+            drop((turn, large_turn));
             recorded
         };
         let recorded = self.recordings.start(recording).await;
@@ -186,6 +216,12 @@ impl Reception {
     /// One runs at a time.
     pub async fn run(&self, store: &Arc<Store>, alerts: &dyn AlertSink, interval: Duration) {
         self.fan_outs.run(store, alerts, interval).await;
+    }
+
+    /// The gauge of the bytes of memory counted for the messages being
+    /// delivered, copies included.
+    pub fn memory_in_use(&self) -> u64 {
+        self.delivery.memory_in_use()
     }
 
     /// The gauge of the recorded messages that wait for an account. It is
@@ -218,11 +254,34 @@ impl Reception {
     }
 }
 
-/// `recipients` without those whose account came before.
-fn each_once(mut recipients: Vec<Recipient>) -> Vec<Recipient> {
-    let mut seen = HashSet::new();
-    recipients.retain(|recipient| seen.insert(recipient.account));
-    recipients
+/// The accounts of `destinations`, some of them several times perhaps.
+fn accounts_of(destinations: &[Destination]) -> impl Iterator<Item = AccountId> {
+    let accounts = destinations.iter().map(|destination| &destination.accounts);
+    accounts.flatten().copied()
+}
+
+fn lead_to_several(destinations: &[Destination]) -> bool {
+    let mut accounts = accounts_of(destinations);
+    let first = accounts.next();
+    accounts.any(|account| Some(account) != first)
+}
+
+/// The accounts of `destinations` once each, with the tag of the first
+/// destination that leads to it.
+fn each_once(destinations: Vec<Destination>) -> Vec<Target> {
+    let mut targets = Vec::with_capacity(accounts_of(&destinations).count());
+    for Destination { accounts, tag } in destinations {
+        let tag: Option<Arc<str>> = tag.map(Arc::from);
+        targets.extend(accounts.into_iter().map(|account| Target {
+            account,
+            tag: tag.clone(),
+        }));
+    }
+    // Those of one account stay in their order.
+    targets.sort_by_key(|target| target.account);
+    targets.dedup_by_key(|target| target.account);
+    targets.shrink_to_fit();
+    targets
 }
 
 /// Makes the record of `mail` durable, with the intent of its flow in the
@@ -236,15 +295,13 @@ where
     S: Fn() -> R + Send + 'static,
     R: Read + Send + 'static,
 {
-    let (accounts, recipients) = (mail.recipients.len(), mail.envelope.recipients.len());
+    let targets = each_once(mail.destinations);
+    let (accounts, recipients) = (targets.len(), mail.envelope.recipients.len());
     let (size, text) = (mail.envelope.size, mail.text);
-    let targets = mail.recipients.into_iter().map(|recipient| Target {
-        account: recipient.account,
-        tag: recipient.tag,
-    });
+    let id = mail.envelope.received_id.clone();
     let message = InboundMessage {
         envelope: mail.envelope,
-        targets: targets.collect(),
+        targets,
         accepted_at_unix_ms: mail.received_at_unix_ms,
         body: move || Announced::new(text(), size),
     };
@@ -269,6 +326,48 @@ where
         .await
         .map_err(|error| ReceiveError::NotRecorded(Box::new(error)))?;
     fan_outs.begin(record, change);
-    tracing::info!(%record, accounts, recipients, "inbound record accepted");
+    tracing::info!(id, %record, accounts, recipients, "inbound record accepted");
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use tabellarius_types::id::AllocatedId;
+
+    use super::*;
+
+    fn account(number: u64) -> AccountId {
+        AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
+    }
+
+    #[test]
+    fn an_account_is_a_target_once_with_the_first_tag_and_no_room_is_left() {
+        let destination = |accounts: &[u64], tag: Option<&str>| Destination {
+            accounts: accounts.iter().copied().map(account).collect(),
+            tag: tag.map(str::to_owned),
+        };
+        let targets = each_once(vec![
+            destination(&[3, 1], Some("shop")),
+            destination(&[1, 2, 3], None),
+            destination(&[2, 4, 1], Some("list")),
+        ]);
+        let found: Vec<_> = targets
+            .iter()
+            .map(|target| (target.account, target.tag.as_deref()))
+            .collect();
+        let expected = [
+            (account(1), Some("shop")),
+            (account(2), None),
+            (account(3), Some("shop")),
+            (account(4), Some("list")),
+        ];
+        assert_eq!(found, expected);
+        assert_eq!(targets.capacity(), expected.len());
+        let (Some(first), Some(third)) = (&targets[0].tag, &targets[2].tag) else {
+            unreachable!("they have one")
+        };
+        assert!(Arc::ptr_eq(first, third), "one text for one recipient");
+    }
 }

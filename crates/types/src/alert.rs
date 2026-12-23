@@ -30,6 +30,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, PoisonError};
 
 use crate::intent::IntentKind;
+use crate::limits::INBOUND_OPEN_RECORDS_MAX;
 use crate::utc::Utc;
 
 /// An event a crate reports to the Administrator. Later stories add the
@@ -89,6 +90,10 @@ pub enum Alert {
         /// Since when, UTC Unix milliseconds.
         since_unix_ms: i64,
     },
+    /// As many messages for several accounts wait for one of them as may
+    /// ([`INBOUND_OPEN_RECORDS_MAX`]), so whoever sends another one is told to
+    /// come back later. Mail for one account is taken as ever.
+    InboundRecordsFull,
     /// DNSSEC validation is not proven to work, so no DNS answer counts as
     /// authenticated and DANE is disabled (AD-29).
     DnsValidationUnavailable {
@@ -157,6 +162,7 @@ impl Alert {
             Alert::IntentsLeftOpen { .. } => AlertKey::intents_open(),
             Alert::InboundRecordsWait { .. } => AlertKey::inbound_records(),
             Alert::InboundRecordsUnread { .. } => AlertKey::inbound_records_unread(),
+            Alert::InboundRecordsFull => AlertKey::inbound_records_full(),
             Alert::DnsValidationUnavailable { .. } => AlertKey::dns_validation(),
             Alert::UndocumentedBlocklistCode { zone, .. } => AlertKey::blocklist_code(zone),
             Alert::CertificateExpiring {
@@ -186,6 +192,7 @@ impl Alert {
             | Alert::IntentsLeftOpen { .. }
             | Alert::InboundRecordsWait { .. }
             | Alert::InboundRecordsUnread { .. }
+            | Alert::InboundRecordsFull
             | Alert::DnsValidationUnavailable { .. }
             | Alert::UndocumentedBlocklistCode { .. } => false,
         }
@@ -228,6 +235,10 @@ impl fmt::Display for Alert {
                 formatter,
                 "the messages for several accounts that wait cannot be read from queue.db since {}",
                 Utc(*since_unix_ms)
+            ),
+            Alert::InboundRecordsFull => write!(
+                formatter,
+                "{INBOUND_OPEN_RECORDS_MAX} messages for several accounts are not in all of them yet, so other servers are told to send more of them later"
             ),
             Alert::DnsValidationUnavailable { reason } => write!(
                 formatter,
@@ -305,6 +316,8 @@ pub enum AlertKind {
     InboundRecords,
     /// [`Alert::InboundRecordsUnread`].
     InboundRecordsUnread,
+    /// [`Alert::InboundRecordsFull`].
+    InboundRecordsFull,
     /// [`Alert::DnsValidationUnavailable`].
     DnsValidation,
     /// [`Alert::UndocumentedBlocklistCode`].
@@ -317,13 +330,14 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 10] = [
+    pub const ALL: [AlertKind; 11] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
         AlertKind::IntentsOpen,
         AlertKind::InboundRecords,
         AlertKind::InboundRecordsUnread,
+        AlertKind::InboundRecordsFull,
         AlertKind::DnsValidation,
         AlertKind::BlocklistCode,
         AlertKind::CertificateExpiry,
@@ -339,6 +353,7 @@ impl AlertKind {
             AlertKind::IntentsOpen => "intents-open",
             AlertKind::InboundRecords => "inbound-records",
             AlertKind::InboundRecordsUnread => "inbound-records-unread",
+            AlertKind::InboundRecordsFull => "inbound-records-full",
             AlertKind::DnsValidation => "dns-validation",
             AlertKind::BlocklistCode => "blocklist-code",
             AlertKind::CertificateExpiry => "certificate-expiry",
@@ -426,6 +441,11 @@ impl AlertKey {
     /// The reading of the messages for several accounts that wait.
     pub fn inbound_records_unread() -> Self {
         Self::new(AlertKind::InboundRecordsUnread, "")
+    }
+
+    /// The number of messages for several accounts that wait.
+    pub fn inbound_records_full() -> Self {
+        Self::new(AlertKind::InboundRecordsFull, "")
     }
 
     /// The state of DNSSEC validation.

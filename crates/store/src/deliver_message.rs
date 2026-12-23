@@ -17,6 +17,7 @@
 //! [`THREAD_CANDIDATES_MAX`].
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
 use tabellarius_crypto::BlobId;
@@ -25,6 +26,7 @@ use tabellarius_types::lifecycle::{
     DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
 };
 use tabellarius_types::limits::{CHANGE_LOG_RETENTION, MIME_IDENTIFIERS_MAX};
+use tabellarius_types::peer::OriginalClient;
 
 use crate::Store;
 use crate::blobs::WrittenBlob;
@@ -59,6 +61,10 @@ pub struct NewMessage {
     pub blob: WrittenBlob<BlobId>,
     /// When the server received it (UTC Unix milliseconds).
     pub received_at_unix_ms: i64,
+    /// The client it came from, as far as it is known, for the checks of the
+    /// sender. Nothing is known for what no client sent. Whoever received the
+    /// message bounded the name.
+    pub client: OriginalClient,
     /// What its row says of it.
     pub metadata: MessageMetadata,
     /// The identifiers of the messages it answers, the likeliest first: only
@@ -71,6 +77,7 @@ impl fmt::Debug for NewMessage {
         let Self {
             blob,
             received_at_unix_ms,
+            client,
             metadata,
             answers,
         } = self;
@@ -78,6 +85,7 @@ impl fmt::Debug for NewMessage {
             .debug_struct("NewMessage")
             .field("blob", blob)
             .field("received_at_unix_ms", received_at_unix_ms)
+            .field("client", client)
             .field("metadata", metadata)
             .field("answers", &answers.len())
             .finish()
@@ -121,6 +129,7 @@ struct Prepared {
     received_at_unix_ms: i64,
     /// When the change was made, which its entries in the change log keep.
     changed_at_unix_ms: i64,
+    client: OriginalClient,
     metadata: MessageMetadata,
 }
 
@@ -207,6 +216,7 @@ impl DeliverMessage {
             size: message.blob.length,
             received_at_unix_ms: message.received_at_unix_ms,
             changed_at_unix_ms: prepare.at_unix_ms(),
+            client: message.client,
             metadata: message.metadata,
         }))))
     }
@@ -225,14 +235,17 @@ impl DeliverMessage {
         let fields = prepared.metadata.fields();
         tx.execute(
             "INSERT INTO messages (id, thread_id, blob_id, size, received_at,
+                                   client_address, client_name,
                                    header_message_id, base_subject, details)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             (
                 id,
                 thread,
                 &prepared.blob,
                 prepared.size.cast_signed(),
                 prepared.received_at_unix_ms,
+                prepared.client.address.map(|address| address.to_string()),
+                &prepared.client.helo,
                 &fields.message_id,
                 &fields.base_subject,
                 fields.details.to_stored()?,
@@ -292,6 +305,10 @@ impl DeliverMessage {
             size: 75_000,
             received_at_unix_ms: 1_796_515_200_000, // 2026-12-06T00:00:00Z
             changed_at_unix_ms: 1_796_515_201_000,
+            client: OriginalClient {
+                address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+                helo: Some("client.example.net".to_owned()),
+            },
             metadata: MessageMetadata::fit(MessageFields {
                 message_id: Some("2@example.org".to_owned()),
                 base_subject: "lunch".to_owned(),
@@ -366,6 +383,8 @@ pub struct StoredMessage {
     pub size: u64,
     /// When the server received it (UTC Unix milliseconds).
     pub received_at_unix_ms: i64,
+    /// The client it came from, as far as it is known.
+    pub client: OriginalClient,
     /// What it says about itself.
     pub fields: MessageFields,
 }
@@ -384,12 +403,14 @@ impl Store {
             connection
                 .query_row(
                     "SELECT thread_id, blob_id, size, received_at, header_message_id,
-                            base_subject, details
+                            base_subject, details, client_address, client_name
                      FROM messages WHERE id = ?1",
                     [number(id)],
                     |row| {
                         let blob: String = row.get(1)?;
                         let details: Vec<u8> = row.get(6)?;
+                        let address: Option<String> = row.get(7)?;
+                        let address = address.map(|address| address.parse()).transpose();
                         Ok(StoredMessage {
                             thread: id_at(row, 0)?,
                             blob: blob
@@ -397,6 +418,11 @@ impl Store {
                                 .map_err(|error| unreadable(1, Type::Text, error))?,
                             size: row.get::<_, i64>(2)?.cast_unsigned(),
                             received_at_unix_ms: row.get(3)?,
+                            client: OriginalClient {
+                                address: address
+                                    .map_err(|error| unreadable(7, Type::Text, error))?,
+                                helo: row.get(8)?,
+                            },
                             fields: MessageFields {
                                 message_id: row.get(4)?,
                                 base_subject: row.get(5)?,
@@ -438,6 +464,8 @@ pub(crate) const TABLES: [Table; 5] = [
                      blob_id TEXT NOT NULL,
                      size INTEGER NOT NULL CHECK (size >= 0),
                      received_at INTEGER NOT NULL,
+                     client_address TEXT,
+                     client_name TEXT,
                      header_message_id TEXT,
                      base_subject TEXT NOT NULL,
                      details BLOB NOT NULL
@@ -534,7 +562,7 @@ pub(crate) const LIFECYCLE: [TableLifecycle; 5] = [
         MESSAGES,
         mail(PersonalData::Content),
         Some(
-            "the op that delivered a deleted message, with what its row held: correspondents, subject, start of the text, names of the files; never the message",
+            "the op that delivered a deleted message, with what its row held: the client it came from, correspondents, subject, start of the text, names of the files; never the message",
         ),
     ),
     op_logged(

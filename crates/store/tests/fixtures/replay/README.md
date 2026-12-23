@@ -32,7 +32,8 @@ version of one) adds its ops:
 3. Review the diff: the envelopes already committed must be unchanged, byte
    for byte, and the dump may only gain the new op kind's tables and rows. A
    change to anything already there is a codec or `apply` change, which is
-   refused like a golden fixture change: the files are never regenerated.
+   refused like a golden fixture change: what is on `main` is never
+   regenerated. What only a branch holds is, when its format changes there.
 
 The files are written by the generator only, never edited by hand, and kept
 with LF line endings (`.gitattributes`).

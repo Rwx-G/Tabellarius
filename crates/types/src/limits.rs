@@ -714,12 +714,13 @@ const _: () = assert!(
 
 /// The memory one session may hold, the text of its message excluded, which
 /// counts in [`SPOOL_MEMORY_BYTES`]: its buffers, the longest command, the
-/// envelope of [`SMTP_RECIPIENTS_MAX`] recipients with their DSN parameters,
-/// the chunk of a spool file, and its TLS session. That one holds the most
-/// with a handshake message the peer starts after the handshake and does not
-/// end, more than with a record of data cut before its end.
+/// envelope of [`SMTP_RECIPIENTS_MAX`] recipients with their DSN parameters
+/// and the [`ALIAS_TARGETS_MAX`] accounts each may lead to, the chunk of a
+/// spool file, and its TLS session. That one holds the most with a handshake
+/// message the peer starts after the handshake and does not end, more than
+/// with a record of data cut before its end.
 /// `crates/smtp/tests/memory.rs` measures both.
-pub const SMTP_SESSION_BYTES: u64 = 320 * KIB;
+pub const SMTP_SESSION_BYTES: u64 = 448 * KIB;
 
 /// The messages held in memory while they are received, all sessions
 /// together; a message that finds no room goes to a file of the spool
@@ -859,6 +860,7 @@ const _: () = assert!(
         + SMTP_SESSIONS_BYTES
         + SMTP_GUESSERS_BYTES
         + INBOUND_DELIVERIES_BYTES
+        + INBOUND_RECORDINGS_BYTES
         <= PEAK_MEMORY_CEILING_BYTES,
     "receiving and delivering mail takes the server over the NFR-2 ceiling"
 );
@@ -1028,6 +1030,11 @@ pub const INBOUND_RECIPIENTS_MAX: usize = 100;
 /// taken is refused for the accounts they lead to.
 pub const INBOUND_TARGETS_MAX: usize = INBOUND_RECIPIENTS_MAX * ALIAS_TARGETS_MAX;
 
+const _: () = assert!(
+    SMTP_RECIPIENTS_MAX <= INBOUND_RECIPIENTS_MAX,
+    "a session takes recipients no record can hold"
+);
+
 /// An address of the envelope of an inbound record, as the peer wrote it, or
 /// the tag that was part of one: the longest path of RFC 5321 (section
 /// 4.5.3.1.3).
@@ -1040,8 +1047,10 @@ pub const INBOUND_HELLO_MAX_BYTES: usize = 255;
 /// The `ENVID` of an inbound message, decoded (RFC 3461, section 4.4).
 pub const INBOUND_ENVELOPE_ID_MAX_BYTES: usize = 100;
 
-/// The `ORCPT` of one recipient, its type included (RFC 3461, section 4.2).
-pub const INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES: usize = 500;
+/// The `ORCPT` of one recipient, its type included (RFC 3461, section 4.2):
+/// RFC 3461 bounds the address to 500 bytes and nothing the type, but a
+/// command line, which `smtp` checks to be no longer than this.
+pub const INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES: usize = 1_100;
 
 /// The id the server gave an inbound message in its `Received` header.
 pub const INBOUND_RECEIVED_ID_MAX_BYTES: usize = 64;
@@ -1450,6 +1459,40 @@ const _: () = assert!(
     "the mail that comes in leaves too few threads to the commits and the readers"
 );
 
+/// How many of [`INBOUND_ACCEPTED_AT_ONCE`] may be of large messages, the
+/// same ones as for [`DELIVERIES_LARGE_READ_AT_ONCE`]: the other turns are left
+/// to the small ones.
+pub const INBOUND_LARGE_ACCEPTED_AT_ONCE: usize = INBOUND_ACCEPTED_AT_ONCE / 2;
+
+const _: () = assert!(
+    0 < INBOUND_LARGE_ACCEPTED_AT_ONCE && INBOUND_LARGE_ACCEPTED_AT_ONCE < INBOUND_ACCEPTED_AT_ONCE
+);
+
+/// The memory one of the [`INBOUND_ACCEPTED_AT_ONCE`] takes: its accounts, the
+/// op of its record and the encoding of that op, which has the tag of a
+/// recipient for each account it leads to, and what SQLite holds of it. The
+/// largest there can be take two thirds of it, as the test of `delivery` that
+/// is alone in its process measures: some 5.5 MB each. A message that waits
+/// for its turn has nothing of it yet.
+pub const INBOUND_RECORDING_BYTES: u64 = 8 * MIB;
+
+/// [`INBOUND_RECORDING_BYTES`] of all the messages recorded at once. No line
+/// of [`MEMORY_BUDGET`]: an idle server records nothing.
+pub const INBOUND_RECORDINGS_BYTES: u64 = INBOUND_ACCEPTED_AT_ONCE as u64 * INBOUND_RECORDING_BYTES;
+
+/// The inbound records that may wait for an account before the server takes no
+/// other message for several accounts, and tells whoever sends one to come
+/// back later. A few more may be open: those accepted at the same moment, and
+/// those a server that starts did not count yet.
+///
+/// A capacity chosen by story 2.12. The whole burst of NFR-2 fits, 3,000
+/// messages, even if each of them is for several accounts. For four accounts
+/// each, the fan-out has made the copies of all of them after 18 minutes at
+/// the slowest that the test of that burst showed, 15 copies a second beside
+/// the direct mail: about [`INBOUND_WAIT_ALERT`], so what is accepted last is
+/// not late for the number of those before it.
+pub const INBOUND_OPEN_RECORDS_MAX: u64 = 4 * 1024;
+
 /// The inbound records whose copies are made at once, one copy at a time for
 /// each: so many deliveries of the fan-out have or await a turn, however many
 /// records there are, and a delivery that comes after them is next. A capacity
@@ -1508,6 +1551,11 @@ const _: () = assert!(
 /// each. The others are all tried every [`FAN_OUT_RETRY_MAX`], and their wait
 /// is measured by the wall clock alone.
 pub const FAN_OUTS_REMEMBERED_MAX: usize = 16 * 1024;
+
+const _: () = assert!(
+    4 * INBOUND_OPEN_RECORDS_MAX <= FAN_OUTS_REMEMBERED_MAX as u64,
+    "the server takes more records than it remembers the tries of"
+);
 
 /// The copies of one inbound record made before those of the next one: a
 /// message for the most accounts keeps one for two waiting that long, not

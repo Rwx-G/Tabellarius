@@ -5,6 +5,7 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{CodecError, decode_payload, encode_payload};
@@ -14,6 +15,7 @@ use tabellarius_types::limits::{
     INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES,
     INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX, TRACE_LINE_MAX_BYTES,
 };
+use tabellarius_types::peer::OriginalClient;
 
 /// The id of an inbound record: that of its body, drawn at random when the
 /// body was written, so it is known before the record commits and never
@@ -60,6 +62,9 @@ pub struct Envelope {
     pub peer: IpAddr,
     /// The name the peer gave itself.
     pub hello: String,
+    /// The client the message came from: the peer again, or the one a Trusted
+    /// relay speaks for, as far as it is known.
+    pub client: OriginalClient,
     /// The id in the `Received` header the server puts above the message.
     pub received_id: String,
     /// The lines of the value of that header as they were when the message
@@ -126,8 +131,30 @@ pub struct OriginalRecipient {
 pub struct Target {
     /// The account.
     pub account: AccountId,
-    /// The tag of the plus-address it was reached by.
-    pub tag: Option<String>,
+    /// The tag of the plus-address it was reached by: one text for all the
+    /// accounts one address leads to, since they may be many.
+    #[serde(with = "tag_text")]
+    pub tag: Option<Arc<str>>,
+}
+
+/// A tag as an op holds it: its text, for each target.
+mod tag_text {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        tag: &Option<Arc<str>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        tag.as_deref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<str>>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.map(Arc::from))
+    }
 }
 
 impl fmt::Debug for Envelope {
@@ -315,6 +342,11 @@ impl Envelope {
         let length = |text: &Option<String>| text.as_ref().map_or(0, String::len);
         bounded("peer name", self.hello.len(), INBOUND_HELLO_MAX_BYTES)?;
         bounded(
+            "client name",
+            length(&self.client.helo),
+            INBOUND_HELLO_MAX_BYTES,
+        )?;
+        bounded(
             "received id",
             self.received_id.len(),
             INBOUND_RECEIVED_ID_MAX_BYTES,
@@ -371,7 +403,7 @@ pub(crate) fn checked_targets(mut targets: Vec<Target>) -> Result<Vec<Target>, I
         });
     }
     for target in &targets {
-        let tag = target.tag.as_ref().map_or(0, String::len);
+        let tag = target.tag.as_ref().map_or(0, |tag| tag.len());
         bounded("tag", tag, INBOUND_ADDRESS_MAX_BYTES)?;
     }
     Ok(targets)

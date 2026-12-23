@@ -15,7 +15,7 @@ use tabellarius_audit::AuditFamily;
 use tabellarius_directory::{
     AccountChange, CreateAccountStore, Directory, DirectoryFamily, Resolution, Snapshot,
 };
-use tabellarius_smtp::{Recipient, resolve};
+use tabellarius_smtp::resolve;
 use tabellarius_store::{IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address::Address;
@@ -23,6 +23,9 @@ use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::AccountId;
 
 const TAKEN: &str = "250 2.1.5";
+
+/// The accounts a recipient leads to, and its tag.
+type Taken = (Vec<AccountId>, Option<String>);
 
 fn name(text: &str) -> DomainName {
     DomainName::parse_typed(text).expect("a domain name")
@@ -112,9 +115,9 @@ impl Site {
             .expect("an Alias");
     }
 
-    /// The code the peer gets for `recipient`, and the account and the tag
+    /// The code the peer gets for `recipient`, and the accounts and the tag
     /// its message is delivered with when it is taken.
-    async fn answer(&self, recipient: &str) -> (String, Option<(AccountId, Option<String>)>) {
+    async fn answer(&self, recipient: &str) -> (String, Option<Taken>) {
         let stage = Stage::new(self.scratch.store.spool().clone());
         let snapshot: Arc<Snapshot> = self.directory.snapshot();
         stage.resolve_with(move |local_part, domain| resolve(&snapshot, local_part, domain));
@@ -124,11 +127,11 @@ impl Site {
             ))
             .await;
         let delivered = heard.delivered.first().map(|message| {
-            let [Recipient { address, tag, .. }] = message.envelope.recipients.as_slice() else {
+            let [taken] = message.envelope.recipients.as_slice() else {
                 panic!("one recipient: {message:?}");
             };
-            assert_eq!(address, recipient);
-            (message.envelope.account, tag.clone())
+            assert_eq!(taken.address, recipient);
+            (taken.accounts.clone(), taken.tag.clone())
         });
         let code = heard.codes()[3].clone();
         assert_eq!(delivered.is_some(), code == TAKEN, "{recipient}: {code}");
@@ -190,38 +193,37 @@ async fn each_kind_of_address_has_its_reply() {
         .await;
 
     const CLOSED: &str = "550 5.2.1";
-    const LATER: &str = "451 4.3.0";
     const UNKNOWN: &str = "550 5.1.1";
     const NO_RELAY: &str = "550 5.7.1";
-    for (recipient, code, account, tag) in [
-        ("user01@example.org", TAKEN, Some(first), None),
-        ("USER01@Example.ORG", TAKEN, Some(first), None),
-        ("\"user01\"@example.org", TAKEN, Some(first), None),
+    for (recipient, code, accounts, tag) in [
+        ("user01@example.org", TAKEN, vec![first], None),
+        ("USER01@Example.ORG", TAKEN, vec![first], None),
+        ("\"user01\"@example.org", TAKEN, vec![first], None),
         // Suspended.
-        ("user02@example.org", TAKEN, Some(second), None),
-        ("closed1@example.org", CLOSED, None, None),
-        ("one@example.org", TAKEN, Some(second), None),
-        ("several@example.org", LATER, None, None),
-        ("gone@example.org", CLOSED, None, None),
-        ("mix@example.org", TAKEN, Some(second), None),
-        ("large-mix@example.org", LATER, None, None),
-        ("user01+Shop@example.org", TAKEN, Some(first), Some("Shop")),
-        ("one+Shop@example.org", TAKEN, Some(second), Some("Shop")),
-        ("closed1+Shop@example.org", CLOSED, None, None),
-        ("nobody+Shop@example.org", UNKNOWN, None, None),
-        ("nobody@example.org", UNKNOWN, None, None),
+        ("user02@example.org", TAKEN, vec![second], None),
+        ("closed1@example.org", CLOSED, vec![], None),
+        ("one@example.org", TAKEN, vec![second], None),
+        ("several@example.org", TAKEN, vec![first, second], None),
+        ("gone@example.org", CLOSED, vec![], None),
+        ("mix@example.org", TAKEN, vec![second], None),
+        ("large-mix@example.org", TAKEN, vec![first, second], None),
+        ("user01+Shop@example.org", TAKEN, vec![first], Some("Shop")),
+        ("one+Shop@example.org", TAKEN, vec![second], Some("Shop")),
+        ("closed1+Shop@example.org", CLOSED, vec![], None),
+        ("nobody+Shop@example.org", UNKNOWN, vec![], None),
+        ("nobody@example.org", UNKNOWN, vec![], None),
         // The domain is after the last at sign.
-        ("\"user01@example.net\"@example.org", UNKNOWN, None, None),
-        ("user01@caf\u{e9}.example", TAKEN, Some(other), None),
-        ("user01@xn--caf-dma.example", TAKEN, Some(other), None),
-        ("nobody@caf\u{e9}.example", UNKNOWN, None, None),
-        ("abuse@example.org", TAKEN, Some(first), None),
-        ("user01@example.net", NO_RELAY, None, None),
-        ("user01@sub.example.org", NO_RELAY, None, None),
-        ("user01@[192.0.2.1]", NO_RELAY, None, None),
-        ("\"user01@example.org\"@example.net", NO_RELAY, None, None),
+        ("\"user01@example.net\"@example.org", UNKNOWN, vec![], None),
+        ("user01@caf\u{e9}.example", TAKEN, vec![other], None),
+        ("user01@xn--caf-dma.example", TAKEN, vec![other], None),
+        ("nobody@caf\u{e9}.example", UNKNOWN, vec![], None),
+        ("abuse@example.org", TAKEN, vec![first], None),
+        ("user01@example.net", NO_RELAY, vec![], None),
+        ("user01@sub.example.org", NO_RELAY, vec![], None),
+        ("user01@[192.0.2.1]", NO_RELAY, vec![], None),
+        ("\"user01@example.org\"@example.net", NO_RELAY, vec![], None),
     ] {
-        let expected = account.map(|account| (account, tag.map(str::to_owned)));
+        let expected = (code == TAKEN).then(|| (accounts, tag.map(str::to_owned)));
         let answered = site.answer(recipient).await;
         assert_eq!(answered, (code.to_owned(), expected), "{recipient}");
     }
@@ -237,15 +239,15 @@ async fn each_kind_of_address_has_its_reply() {
         )
         .await
         .expect("a Catch-all");
-    for (recipient, code, account) in [
-        ("nobody@example.org", TAKEN, Some(second)),
-        ("user01@example.org", TAKEN, Some(first)),
-        ("closed1@example.org", CLOSED, None),
-        ("nobody@caf\u{e9}.example", UNKNOWN, None),
-        ("nobody@example.net", NO_RELAY, None),
+    for (recipient, code, accounts) in [
+        ("nobody@example.org", TAKEN, vec![second]),
+        ("user01@example.org", TAKEN, vec![first]),
+        ("closed1@example.org", CLOSED, vec![]),
+        ("nobody@caf\u{e9}.example", UNKNOWN, vec![]),
+        ("nobody@example.net", NO_RELAY, vec![]),
     ] {
         let answered = site.answer(recipient).await;
-        let expected = account.map(|account| (account, None));
+        let expected = (code == TAKEN).then_some((accounts, None));
         assert_eq!(answered, (code.to_owned(), expected), "{recipient}");
     }
     // One whose account is closed takes nothing.
@@ -258,7 +260,7 @@ async fn each_kind_of_address_has_its_reply() {
 #[tokio::test]
 async fn postmaster_without_a_domain_is_that_of_one_hosted_domain() {
     let later = || ("451 4.3.0".to_owned(), None);
-    let taken = |account| (TAKEN.to_owned(), Some((account, None)));
+    let taken = |account| (TAKEN.to_owned(), Some((vec![account], None)));
 
     // In the domain of the mail host, though another one comes before it.
     let site = Site::new("postmaster-hosted", "mail.example.org").await;

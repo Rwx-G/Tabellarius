@@ -1,6 +1,6 @@
 //! The `queue` op family and its tables in `queue.db`.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use tabellarius_types::lifecycle::{
     DeletionHook, Lifecycle, LifecycleClass, LifecycleEvent, OpLogResidue, PersonalData,
     ResidueBound, Retention,
 };
+use tabellarius_types::peer::OriginalClient;
 
 use crate::message::{
     DropReason, Envelope, InboundId, Notify, OriginalRecipient, Outcome, Recipient, Returned,
@@ -142,7 +143,7 @@ pub struct PruneInbound {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueOp {
     /// Variant 1.
-    AcceptInbound(AcceptInbound),
+    AcceptInbound(Box<AcceptInbound>),
     /// Variant 2.
     SetInboundOutcome(SetInboundOutcome),
     /// Variant 3.
@@ -286,10 +287,10 @@ impl OpFamily for QueueFamily {
         Ok(match op {
             QueueOp::AcceptInbound(accept) => {
                 prepare.reference_queue_blob(&accept.record.body())?;
-                QueueOp::AcceptInbound(AcceptInbound {
+                QueueOp::AcceptInbound(Box::new(AcceptInbound {
                     position: Some(prepare.allocate(RECORDS)?),
-                    ..accept
-                })
+                    ..*accept
+                }))
             }
             QueueOp::SetInboundOutcome(set) => {
                 let is_last = is_last_outcome(&set, prepare)?;
@@ -314,13 +315,17 @@ impl OpFamily for QueueFamily {
         let record = InboundId::of_body(QueueBlobId::from_bytes([0x2d; QUEUE_BLOB_ID_BYTES]));
         let account = |number| AccountId::from_allocated(NonZeroU64::MIN.saturating_add(number));
         vec![
-            QueueOp::AcceptInbound(AcceptInbound {
+            QueueOp::AcceptInbound(Box::new(AcceptInbound {
                 position: Some(Position(NonZeroU64::MIN)),
                 record,
                 accepted_at_unix_ms: 1_796_515_200_000,
                 envelope: Envelope {
                     peer: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x19)),
                     hello: "mx.example.net".to_owned(),
+                    client: OriginalClient {
+                        address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+                        helo: Some("client.example.net".to_owned()),
+                    },
                     received_id: "a2b3c4d5e6f7".to_owned(),
                     received: vec![
                         "from mx.example.net ([IPv6:2001:db8::19])".to_owned(),
@@ -355,14 +360,14 @@ impl OpFamily for QueueFamily {
                 targets: vec![
                     Target {
                         account: account(0),
-                        tag: Some("shop".to_owned()),
+                        tag: Some("shop".into()),
                     },
                     Target {
                         account: account(1),
                         tag: None,
                     },
                 ],
-            }),
+            })),
             QueueOp::SetInboundOutcome(SetInboundOutcome {
                 record,
                 account: account(1),

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::peer::OriginalClient;
 
 use crate::deliver_message::{THREAD_CANDIDATES_MAX, THREAD_OF};
 use crate::test_families::{create_test_account, test_master_keys};
@@ -107,6 +108,7 @@ impl Site {
         Ok(NewMessage {
             blob,
             received_at_unix_ms: AT,
+            client: OriginalClient::default(),
             metadata: MessageMetadata::fit(MessageFields {
                 message_id: message_id.map(str::to_owned),
                 ..MessageFields::default()
@@ -204,6 +206,29 @@ fn a_mailbox_gives_no_uid_past_the_last_one() {
         ));
         let count = site.rows("SELECT count(*) FROM messages").await;
         assert_eq!(count, [["1"]]);
+    });
+}
+
+/// What is not known of the client is not made up.
+#[test]
+fn a_message_keeps_what_is_known_of_its_client() {
+    run(async {
+        let site = Site::open("client").await;
+        site.submit(MailboxOp::create_role_mailboxes(1))
+            .await
+            .expect("created");
+        let addresses = [None, Some("192.0.2.7"), Some("2001:db8::7")];
+        for address in addresses.map(|text| text.map(|text| text.parse().expect("an address"))) {
+            for helo in [None, Some("client.example.net".to_owned())] {
+                let client = OriginalClient { address, helo };
+                let mut message = site.message(None, Vec::new()).await.expect("written");
+                message.client = client.clone();
+                let place = site.submit(MailboxOp::deliver_message(message)).await;
+                let id = place.expect("delivered").expect("prepared").id;
+                let stored = site.store().message(account(), id).await;
+                assert!(stored.expect("read").expect("it is there").client == client);
+            }
+        }
     });
 }
 

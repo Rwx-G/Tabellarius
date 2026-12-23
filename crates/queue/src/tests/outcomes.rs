@@ -84,7 +84,7 @@ async fn the_last_outcome_closes_the_record_and_its_body_goes() {
     let site = Site::new("close");
     let store = site.open().await;
     let tagged = Target {
-        tag: Some("shop".to_owned()),
+        tag: Some("shop".into()),
         ..target(1)
     };
     let id = accepted(&store, message(b"x", vec![tagged.clone(), target(2)]))
@@ -94,7 +94,7 @@ async fn the_last_outcome_closes_the_record_and_its_body_goes() {
 
     assert!(!set(&store, id, 1, CLOSED).await.expect("set"));
     let half = found(&store, id).await;
-    assert_eq!(half.state, RecordState::Open(envelope()));
+    assert_eq!(half.state, RecordState::Open(Box::new(envelope())));
     let outcomes = |record: &InboundRecord| {
         let of = |target: &crate::RecordedTarget| (target.target.clone(), target.outcome);
         record.targets.iter().map(of).collect::<Vec<_>>()
@@ -609,7 +609,7 @@ async fn an_open_record_gives_what_waits_a_part_at_a_time() {
     let site = Site::new("waiting");
     let store = site.open().await;
     let tagged = Target {
-        tag: Some("shop".to_owned()),
+        tag: Some("shop".into()),
         ..target(5)
     };
     let targets = vec![tagged.clone(), target(1), target(2), target(3), target(4)];

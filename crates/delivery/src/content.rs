@@ -3,6 +3,8 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+use tabellarius_types::peer::OriginalClient;
+
 use crate::steps::Origin;
 use crate::trace::{ReturnPath, TraceHeader};
 use crate::turns::Memory;
@@ -23,6 +25,8 @@ const EMPTY_LINE: &[u8] = b"\r\n";
 pub struct IncomingMessage {
     pub(crate) origin: Origin,
     trace: String,
+    /// The client it came from, as far as it is known.
+    pub(crate) client: OriginalClient,
     pub(crate) received_at_unix_ms: i64,
     size: usize,
     received: Box<dyn Read + Send>,
@@ -32,7 +36,9 @@ impl IncomingMessage {
     /// Mail somebody sent: the `size` bytes that `received` gives, stored as
     /// they are below `return_path`, then `trace`, in order. A `Return-Path`
     /// among the bytes is only one more header the sender wrote. The server
-    /// received them at `received_at_unix_ms` (UTC Unix milliseconds).
+    /// received them at `received_at_unix_ms` (UTC Unix milliseconds) from
+    /// `client`, which is kept beside the message: neither a header nor an
+    /// error names it.
     ///
     /// When the bytes begin with a space or a tab, an empty line goes
     /// between the two: they would continue the last trace header otherwise,
@@ -40,6 +46,7 @@ impl IncomingMessage {
     pub fn mail(
         return_path: &ReturnPath,
         trace: &[TraceHeader],
+        client: OriginalClient,
         received_at_unix_ms: i64,
         size: usize,
         received: impl Read + Send + 'static,
@@ -47,6 +54,7 @@ impl IncomingMessage {
         Self {
             origin: Origin::Mail,
             trace: trace_of_mail(return_path, trace),
+            client,
             received_at_unix_ms,
             size,
             received: Box::new(received),
@@ -62,7 +70,11 @@ impl IncomingMessage {
     ) -> Self {
         Self {
             origin: Origin::Notification,
-            ..Self::mail(&ReturnPath::null(), &[], written_at_unix_ms, size, written)
+            trace: trace_of_mail(&ReturnPath::null(), &[]),
+            client: OriginalClient::default(),
+            received_at_unix_ms: written_at_unix_ms,
+            size,
+            received: Box::new(written),
         }
     }
 
@@ -78,6 +90,7 @@ impl IncomingMessage {
         Self {
             origin: Origin::Import,
             trace: String::new(),
+            client: OriginalClient::default(),
             received_at_unix_ms,
             size,
             received: Box::new(source),
@@ -231,7 +244,8 @@ mod tests {
     use super::*;
 
     fn message(size: usize, received: &'static [u8]) -> IncomingMessage {
-        IncomingMessage::mail(&ReturnPath::null(), &[], 0, size, received)
+        let (path, client) = (ReturnPath::null(), OriginalClient::default());
+        IncomingMessage::mail(&path, &[], client, 0, size, received)
     }
 
     /// The bytes stored of `message`, which the memory was counted for.
@@ -251,7 +265,8 @@ mod tests {
         ];
         let received = b"Return-Path: <user02@example.org>\r\n\r\nHello";
         let size = received.len();
-        let message = IncomingMessage::mail(&ReturnPath::null(), &trace, 0, size, &received[..]);
+        let (path, client) = (ReturnPath::null(), OriginalClient::default());
+        let message = IncomingMessage::mail(&path, &trace, client, 0, size, &received[..]);
         assert_eq!(
             stored(message),
             "Return-Path: <>\r\nReceived: by b\r\nX-Second: c\r\n\
@@ -276,7 +291,8 @@ mod tests {
             let below = format!("Return-Path: <>\r\n\r\n{text}");
             let size = received.len();
             assert_eq!(stored(message(size, received)), below);
-            let slow = IncomingMessage::mail(&ReturnPath::null(), &[], 0, size, OneByOne(received));
+            let (path, client) = (ReturnPath::null(), OriginalClient::default());
+            let slow = IncomingMessage::mail(&path, &[], client, 0, size, OneByOne(received));
             assert_eq!(stored(slow), below);
             let notification = IncomingMessage::notification(0, size, received);
             assert_eq!(stored(notification), below);

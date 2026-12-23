@@ -222,8 +222,8 @@ async fn a_reset_and_a_second_hello_leave_nothing_of_a_transaction() {
             assert_eq!(text_of(&heard), b"b");
             let envelope = &heard.delivered[0].envelope;
             assert_eq!(envelope.sender.as_deref(), Some("s@example.net"));
-            assert_eq!(envelope.account, account(2));
             assert_eq!(envelope.recipients.len(), 1);
+            assert_eq!(envelope.recipients[0].accounts, [account(2)]);
         }
     }
 }
@@ -307,7 +307,7 @@ async fn a_message_without_a_recipient_is_refused_as_they_were() {
     let scratch = Scratch::open("no-recipient").await;
     let stage = Stage::new(scratch.store.spool().clone());
     let unknown = "RCPT TO:<nobody@example.org>\r\n";
-    let later = "RCPT TO:<team@example.org>\r\n";
+    let later = "RCPT TO:<abuse@example.org>\r\n";
     for (recipients, code) in [
         ("", "503 5.5.1"),
         ("NOOP\r\n", "503 5.5.1"),
@@ -343,25 +343,31 @@ async fn a_message_without_a_recipient_is_refused_as_they_were() {
 }
 
 #[tokio::test]
-async fn only_an_address_that_leads_to_one_open_account_is_taken() {
+async fn only_an_address_that_leads_to_an_open_account_is_taken() {
     let scratch = Scratch::open("recipients").await;
     let stage = Stage::new(scratch.store.spool().clone());
-    for (recipient, code, tag) in [
-        ("user01@example.org", "250 2.1.5", None),
-        ("user01@EXAMPLE.ORG", "250 2.1.5", None),
-        ("\"user 01\"@example.org", "250 2.1.5", None),
-        ("user01+Shop@example.org", "250 2.1.5", Some("Shop")),
-        ("info@example.org", "250 2.1.5", None),
-        ("user01@caf\u{e9}.example", "250 2.1.5", None),
-        ("nobody@example.org", "550 5.1.1", None),
-        ("closed@example.org", "550 5.2.1", None),
-        ("abuse@example.org", "451 4.3.0", None),
-        ("team@example.org", "451 4.3.0", None),
-        ("user01@example.net", "550 5.7.1", None),
-        ("user01@[192.0.2.1]", "550 5.7.1", None),
-        ("user01%example.net@example.org", "550 5.1.1", None),
-        ("\"user01@example.org\"@example.net", "550 5.7.1", None),
-        ("postmaster", "451 4.3.0", None),
+    const TAKEN: &str = "250 2.1.5";
+    for (recipient, code, accounts, tag) in [
+        ("user01@example.org", TAKEN, vec![1], None),
+        ("user01@EXAMPLE.ORG", TAKEN, vec![1], None),
+        ("\"user 01\"@example.org", TAKEN, vec![1], None),
+        ("user01+Shop@example.org", TAKEN, vec![1], Some("Shop")),
+        ("info@example.org", TAKEN, vec![2], None),
+        ("team@example.org", TAKEN, vec![1, 2], None),
+        ("user01@caf\u{e9}.example", TAKEN, vec![1], None),
+        ("nobody@example.org", "550 5.1.1", vec![], None),
+        ("closed@example.org", "550 5.2.1", vec![], None),
+        ("abuse@example.org", "451 4.3.0", vec![], None),
+        ("user01@example.net", "550 5.7.1", vec![], None),
+        ("user01@[192.0.2.1]", "550 5.7.1", vec![], None),
+        ("user01%example.net@example.org", "550 5.1.1", vec![], None),
+        (
+            "\"user01@example.org\"@example.net",
+            "550 5.7.1",
+            vec![],
+            None,
+        ),
+        ("postmaster", "451 4.3.0", vec![], None),
     ] {
         let heard = stage
             .say(&format!(
@@ -375,6 +381,7 @@ async fn only_an_address_that_leads_to_one_open_account_is_taken() {
             let expected = Recipient {
                 address: recipient.to_owned(),
                 tag: tag.map(str::to_owned),
+                accounts: accounts.into_iter().map(account).collect(),
                 notify: None,
                 original: None,
             };
@@ -426,49 +433,56 @@ async fn a_change_of_the_directory_is_seen_by_the_next_recipient() {
 }
 
 #[tokio::test]
-async fn no_account_misses_its_copy_and_none_gets_two() {
+async fn one_message_leads_to_every_account_of_its_recipients() {
     let scratch = Scratch::open("accounts").await;
     let stage = Stage::new(scratch.store.spool().clone());
     let heard = stage
         .say(&format!(
             "{READY}RCPT TO:<user01+Shop@example.org>\r\nRCPT TO:<user02@example.org>\r\n\
-             RCPT TO:<user01@example.org>\r\nDATA\r\n.\r\n"
+             RCPT TO:<team@example.org>\r\nDATA\r\n.\r\n"
         ))
         .await;
-    let expected = ["250 2.1.5", "452 4.5.3", "250 2.1.5", "354", STORED];
+    let expected = ["250 2.1.5", "250 2.1.5", "250 2.1.5", "354", STORED];
     assert_eq!(after_ready(&heard), expected);
     let [message] = heard.delivered.as_slice() else {
-        panic!("one copy: {:?}", heard.delivered);
+        panic!("one message: {:?}", heard.delivered);
     };
-    assert_eq!(message.envelope.account, account(1));
-    let addresses = message.envelope.recipients.iter();
-    let addresses: Vec<_> = addresses.map(|recipient| &*recipient.address).collect();
+    let recipients = message.envelope.recipients.iter();
+    let recipients: Vec<_> = recipients
+        .map(|to| (&*to.address, to.tag.as_deref(), &*to.accounts))
+        .collect();
+    let (first, second) = (account(1), account(2));
     let taken = [
-        "user01@example.org",
-        "user01+Shop@example.org",
-        "user01@example.org",
+        ("user01@example.org", None, &[first][..]),
+        ("user01+Shop@example.org", Some("Shop"), &[first]),
+        ("user02@example.org", None, &[second]),
+        ("team@example.org", None, &[first, second]),
     ];
-    assert_eq!(addresses, taken);
+    assert_eq!(recipients, taken);
+    assert_eq!(message.envelope.only_account(), None);
 }
 
 #[tokio::test]
 async fn a_recipient_past_the_limit_is_asked_for_again() {
     let scratch = Scratch::open("many-recipients").await;
     let stage = Stage::new(scratch.store.spool().clone());
-    let recipient = "RCPT TO:<user01@example.org>\r\n";
-    let recipients = recipient.repeat(SMTP_RECIPIENTS_MAX + 2);
-    let heard = stage
-        .say(&format!(
-            "EHLO a\r\nMAIL FROM:<>\r\n{recipients}DATA\r\n.\r\n"
-        ))
-        .await;
-    let codes = heard.codes();
-    let of = |code: &str| codes.iter().filter(|heard| *heard == code).count();
-    assert_eq!(of("250 2.1.5"), SMTP_RECIPIENTS_MAX);
-    assert_eq!(of("452 4.5.3"), 2);
-    let taken = &heard.delivered[0].envelope.recipients;
-    assert_eq!(taken.len(), SMTP_RECIPIENTS_MAX);
+    // The accounts an Alias leads to are not what counts.
+    for recipient in ["user01@example.org", "team@example.org"] {
+        let recipients = format!("RCPT TO:<{recipient}>\r\n").repeat(SMTP_RECIPIENTS_MAX + 2);
+        let heard = stage
+            .say(&format!(
+                "EHLO a\r\nMAIL FROM:<>\r\n{recipients}DATA\r\n.\r\n"
+            ))
+            .await;
+        let codes = heard.codes();
+        let of = |code: &str| codes.iter().filter(|heard| *heard == code).count();
+        assert_eq!(of("250 2.1.5"), SMTP_RECIPIENTS_MAX);
+        assert_eq!(of("452 4.5.3"), 2);
+        let taken = &heard.delivered[0].envelope.recipients;
+        assert_eq!(taken.len(), SMTP_RECIPIENTS_MAX);
+    }
 
+    let recipient = "RCPT TO:<user01@example.org>\r\n";
     let recipients = recipient.repeat(SMTP_RECIPIENT_COMMANDS_MAX + 1);
     let heard = stage
         .say(&format!("EHLO a\r\nMAIL FROM:<>\r\n{recipients}NOOP\r\n"))
@@ -724,7 +738,7 @@ async fn commands_that_bring_no_message_have_a_limit() {
         ),
         ("EHLO a\r\nMAIL FROM:<>\r\n".to_owned(), "BDAT 1\r\na"),
         (
-            "EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<team@example.org>\r\n".to_owned(),
+            "EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<abuse@example.org>\r\n".to_owned(),
             "BDAT 1\r\na",
         ),
     ] {
@@ -2167,6 +2181,7 @@ async fn the_debug_form_of_a_message_shows_nothing_the_peer_said() {
         let recipient = Recipient {
             address: marker(),
             tag: Some(marker()),
+            accounts: vec![account(1)],
             notify: None,
             original: Some(original.clone()),
         };
@@ -2177,7 +2192,6 @@ async fn the_debug_form_of_a_message_shows_nothing_the_peer_said() {
             smtputf8: true,
             returned: None,
             id: Some(marker()),
-            account: account(1),
             recipients: vec![recipient.clone(); 3],
         };
         let full = Message {
@@ -2238,6 +2252,7 @@ async fn each_message_has_one_line_in_the_logs_which_names_nobody() {
              RCPT TO:<user01+secret@example.org>\r\nRCPT TO:<user01@example.org>\r\n"
         )
     };
+    const STORED_FOR_SEVERAL: &str = "RCPT TO:<user02@example.org>\r\nDATA\r\nprivate\r\n.\r\n";
     // Who connected, whomever it speaks for.
     let sessions = [
         (PEER, "pseudonym-of-peer", begin(xclient, xforward)),
@@ -2246,12 +2261,13 @@ async fn each_message_has_one_line_in_the_logs_which_names_nobody() {
         (RELAY, "pseudonym-of-relay", begin("", xforward)),
         (RELAY, "pseudonym-of-relay", begin(xclient, xforward)),
     ];
-    let cases: [(&str, Option<Outcome>, &str); 6] = [
+    let cases: [(&str, Option<Outcome>, &str); 7] = [
         (
             "DATA\r\nSubject: private\r\n.\r\n",
             Some(Outcome::Stored),
             "message stored",
         ),
+        (STORED_FOR_SEVERAL, Some(Outcome::Stored), "message stored"),
         (
             "DATA\r\nSubject: private\r\n.\r\n",
             Some(Outcome::Refused),
@@ -2293,9 +2309,14 @@ async fn each_message_has_one_line_in_the_logs_which_names_nobody() {
         if let Some(id) = id.lock().unwrap().as_deref() {
             assert!(logged.contains(id), "{logged}");
         }
-        // Only a message that is stored says whom it was for.
-        let names_account = logged.contains("account-pseudonym");
-        assert_eq!(names_account, expected == "message stored", "{logged}");
+        // Only a message that is stored says whom it was for, when that is
+        // one account.
+        let names_account = expected == "message stored" && sent != STORED_FOR_SEVERAL;
+        assert_eq!(
+            logged.contains("account-pseudonym"),
+            names_account,
+            "{logged}"
+        );
         let account = account(1).to_string();
         for secret in [
             &account, "192.0.2", "198.51", "example", "user01", "sender", "Subject", "private",

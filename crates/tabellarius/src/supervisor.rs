@@ -61,14 +61,17 @@ use crate::settings::{
 use crate::{dns_status, exit_status, logging, maintenance, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
-/// the store and the alerts it acts on and the background tasks of the
-/// server, and returns the API served.
+/// the store and the alerts it acts on, the metrics and the background tasks of
+/// the server, and returns the API served.
 pub(crate) trait Extend:
-    FnOnce(Router, &Arc<Store>, &Arc<Alerts>, &mut JoinSet<()>) -> Router
+    FnOnce(Router, &Arc<Store>, &Arc<Alerts>, &Arc<Metrics>, &mut JoinSet<()>) -> Router
 {
 }
 
-impl<F> Extend for F where F: FnOnce(Router, &Arc<Store>, &Arc<Alerts>, &mut JoinSet<()>) -> Router {}
+impl<F> Extend for F where
+    F: FnOnce(Router, &Arc<Store>, &Arc<Alerts>, &Arc<Metrics>, &mut JoinSet<()>) -> Router
+{
+}
 
 /// Runs the server with the bootstrap file at `config`, asking the
 /// nameservers `resolv_conf` names, until it is told to stop or fails, and
@@ -370,6 +373,12 @@ impl Server {
         // What the connections left at a stop have.
         let patience =
             move || *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE;
+        // The only ones of the server: their limits are those of all the mail.
+        let reception = Arc::new(Reception::new(
+            Arc::clone(&self.clock),
+            Arc::new(Delivery::new(Arc::clone(&self.clock))),
+            Arc::clone(&directory),
+        ));
         let smtp = Smtp::new(
             InboundSite {
                 directory: Arc::clone(&directory),
@@ -377,11 +386,7 @@ impl Server {
                 pseudonyms: Arc::clone(&self.pseudonyms),
                 metrics: Arc::clone(&self.metrics),
             },
-            Deliveries::new(
-                Arc::clone(store),
-                Arc::clone(&directory),
-                Arc::new(Delivery::new(Arc::clone(&self.clock))),
-            ),
+            Deliveries::new(Arc::clone(store), Arc::clone(&reception)),
             smtp_tls,
             Arc::clone(&self.clock),
             patience.clone(),
@@ -404,7 +409,7 @@ impl Server {
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();
         let service = Service {
-            api: extend(api, store, alerts, &mut background),
+            api: extend(api, store, alerts, &self.metrics, &mut background),
             metrics: Arc::clone(&self.metrics),
             pseudonyms: Arc::clone(&self.pseudonyms),
             uid: self.uid,
@@ -432,12 +437,6 @@ impl Server {
         background.spawn(job("dns", stop.child_token(), async move {
             dns.watch().await;
         }));
-        let delivery = Arc::new(Delivery::new(Arc::clone(&self.clock)));
-        let reception = Arc::new(Reception::new(
-            Arc::clone(&self.clock),
-            delivery,
-            Arc::clone(&directory),
-        ));
         let (fan_out, delivered_in) = (Arc::clone(&reception), Arc::clone(store));
         let raised_to = Arc::clone(alerts);
         background.spawn(job("fan-out", stop.child_token(), async move {

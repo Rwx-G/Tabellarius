@@ -10,7 +10,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Registry;
-use tabellarius_delivery::Delivery;
+use tabellarius_delivery::Reception;
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_store::Spool;
 
@@ -38,7 +38,7 @@ const fn event_name(event: Event) -> &'static str {
 /// What the mail on its way in holds, asked for at each reading.
 pub(crate) struct Inbound {
     pub(crate) spool: Spool,
-    pub(crate) delivery: Arc<Delivery>,
+    pub(crate) reception: Arc<Reception>,
     pub(crate) guesses: Arc<Guesses>,
 }
 
@@ -75,7 +75,17 @@ impl Collector for InboundUsage {
             (
                 "delivery_memory_bytes",
                 "Bytes of memory counted for the messages being delivered",
-                inbound.delivery.memory_in_use(),
+                inbound.reception.memory_in_use(),
+            ),
+            (
+                "inbound_records_open",
+                "Messages for several accounts one of which waits for its copy",
+                inbound.reception.open_records(),
+            ),
+            (
+                "inbound_copies_in_hand",
+                "Copies of such messages being made, those of a disk that hangs included",
+                count(inbound.reception.copies_in_hand()),
             ),
             (
                 "smtp_guessers",

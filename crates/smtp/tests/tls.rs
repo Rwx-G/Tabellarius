@@ -126,7 +126,7 @@ async fn the_session_after_the_handshake_is_a_new_one() {
         panic!("{heard:?}");
     };
     assert_eq!(message.text, b"a\r\n");
-    assert_eq!(message.envelope.account, account(2));
+    assert_eq!(message.envelope.only_account(), Some(account(2)));
     assert_eq!(heard.events, [Event::MessageStored]);
 }
 
@@ -747,7 +747,7 @@ async fn no_smuggled_message_is_stored() {
             panic!("{heard:?}");
         };
         assert_eq!(message.text, first.as_bytes());
-        assert_eq!(message.envelope.account, account(1));
+        assert_eq!(message.envelope.only_account(), Some(account(1)));
     }
 }
 

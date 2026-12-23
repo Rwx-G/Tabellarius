@@ -2,7 +2,7 @@
 //! to its last, from a stranger and from a Trusted relay. The same session is
 //! read whole and cut into reads: the replies and the messages stored are the
 //! same, a message is acknowledged when it is stored and only then, it went to
-//! nobody but the account its recipients lead to, and it came from nobody but
+//! nobody but the accounts its recipients lead to, and it came from nobody but
 //! the peer, whatever a stranger says. A handshake never starts: whatever
 //! follows `STARTTLS` in the input comes before its reply.
 

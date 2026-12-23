@@ -2,7 +2,7 @@
 title: 'Story 2.13: Accept mail from a Trusted relay with the original client data'
 type: 'feature'
 created: '2026-12-22'
-status: 'in-progress'
+status: 'done'
 baseline_commit: 'a6f39ea'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -95,14 +95,15 @@ context:
 
 **The listener.** `Smtp::admit` reads `smtp.inbound.trusted_relays` for each connection and gives `serve` the peer it makes. A test of the binary has a connection open on each side of two changes of the list.
 
-**End to end.** The Postfix of the harness has `smtp_send_xforward_command` on. While its address is in the list it sends `XFORWARD` with the address and the `HELO` name of its own client, and each command is taken; once the list is empty it is not offered the command and sends none, over a new connection. This is read in its log. What the server makes of the client is not seen there: no protocol shows it yet, and `crates/smtp/tests/relay.rs` holds it.
+**End to end.** The Postfix of the harness has `smtp_send_xforward_command` on. While its address is in the list it sends `XFORWARD` with the address and the `HELO` name of its own client, and each command is taken; once the list is empty it is not offered the command and sends none, over a new connection. This is read in its log. No protocol shows yet what the server makes of the client, so the test reads it in the account database; `crates/smtp/tests/relay.rs` holds the rest.
 
 **For the operator**, `docs/operations/interim-host.md` says how to name a relay, that one taken off the list keeps its right until its session ends, that a busy one may put that off, and that a restart ends it.
 
-**What is left, after the listener:** the last criterion. What stores a message has to keep the original client with it, for a message delivered at once and for one that goes through a record. It is done with the second half of story 2.12, which changes the same path.
+**The last criterion** came with the second half of story 2.12, which changes the same path: the row of a message has the address and the `HELO` name of the client, whether it was delivered at once or went through a record, whose envelope has them too. Of a peer that is no relay they are its own, and no field says which of the two it is. What a relay did not name stays not known.
 
 ## Spec Change Log
 
+- 2026-12-23: the last criterion is done, with story 2.12. Nothing was changed in the specification. The end-to-end check of the stored client is written and was not run yet.
 - 2026-12-23: the listener, the end-to-end case and the documents are done. Nothing was changed in the specification. What stores a message keeps nothing of the client yet: the record of the queue is for story 2.12, a message delivered at once for epic 4.
 - 2026-12-23: after the review of the second half, the notes name the one limit that is another for a relay, and what the operator has to know of one taken off the list. The specification was not changed for it.
 - 2026-12-23: the session has its part of the second half. Nothing was changed in the specification.

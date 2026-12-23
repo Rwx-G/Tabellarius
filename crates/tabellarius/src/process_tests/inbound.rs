@@ -3,16 +3,23 @@
 //!
 //! Every message has a number, which its text tells. In the loops, the peer
 //! notes a number before it sends the message, and notes the `250` when it
-//! has read it: a message acknowledged is in the account once, and any other
-//! at most once. The peer is this process, which nobody kills.
+//! has read it: a message acknowledged is once in each account its recipients
+//! lead to, one or several, and any other is so too or is nowhere. The peer is
+//! this process, which nobody kills.
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
+use tabellarius_delivery::Reception;
+use tabellarius_store::StoredMessage;
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::id::MessageId;
-use tabellarius_types::limits::{PEAK_MEMORY_CEILING_BYTES, SMTP_CONNECTIONS_PER_ADDRESS_MAX};
+use tabellarius_types::limits::{
+    INBOUND_OPEN_RECORDS_MAX, MAINTENANCE_INTERVAL, PEAK_MEMORY_CEILING_BYTES,
+    SMTP_CONNECTIONS_PER_ADDRESS_MAX,
+};
 
 use super::*;
 
@@ -43,6 +50,25 @@ const IN_THE_SPOOL_FROM_KILLS: u64 = 40;
 const PEERS: usize = 4;
 /// The longest text of a loop, which goes to a file of the spool.
 const LONGEST: u64 = 1_500_000;
+
+/// From this many kills or power cuts on, one of them must have left a record
+/// open: more than one in three does.
+const OPEN_RECORD_FROM_CUTS: u64 = 40;
+
+/// The accounts of a loop, and an Alias of all of them.
+const USERS: [&str; 3] = [USER, "user02@example.org", "user03@example.org"];
+const TEAM: &str = "team@example.org";
+
+/// The recipients of message `number` of a loop, and which of [`USERS`] they
+/// lead to: one, some or all.
+fn recipients_of(number: u64) -> (&'static [&'static str], &'static [usize]) {
+    match number % 4 {
+        0 => (&USERS[..1], &[0]),
+        1 => (&USERS[1..2], &[1]),
+        2 => (&USERS[..2], &[0, 1]),
+        _ => (&[TEAM], &[0, 1, 2]),
+    }
+}
 
 const LARGEST_SETTING: &str = "smtp.inbound.max_message_size";
 const TRUSTED_RELAYS: &str = "smtp.inbound.trusted_relays";
@@ -134,14 +160,17 @@ impl Peer {
         self.reply()
     }
 
-    /// Comes to where the text of a message for `recipient` is waited for;
+    /// Comes to where the text of a message for `recipients` is waited for;
     /// `None` when the server defers it.
-    fn begin(&mut self, recipient: &str) -> Option<()> {
-        for (command, code) in [
-            ("MAIL FROM:<sender@example.net>\r\n".to_owned(), "250 "),
-            (format!("RCPT TO:<{recipient}>\r\n"), "250 "),
-            ("DATA\r\n".to_owned(), "354 "),
-        ] {
+    fn begin(&mut self, recipients: &[&str]) -> Option<()> {
+        let mut commands = vec![("MAIL FROM:<sender@example.net>\r\n".to_owned(), "250 ")];
+        commands.extend(
+            recipients
+                .iter()
+                .map(|recipient| (format!("RCPT TO:<{recipient}>\r\n"), "250 ")),
+        );
+        commands.push(("DATA\r\n".to_owned(), "354 "));
+        for (command, code) in commands {
             let reply = self.say(&command)?;
             if reply.starts_with('4') {
                 return None;
@@ -153,37 +182,77 @@ impl Peer {
 
     /// Sends `text` to `recipient`, and gives the reply to its end.
     fn send(&mut self, recipient: &str, text: &str) -> Option<String> {
-        self.begin(recipient)?;
+        self.begin(&[recipient])?;
         self.say(&on_the_wire(text))
     }
 }
 
-/// Has the server of `site` listen at the address given, with the account
-/// [`USER`], and stops it.
-fn prepare(site: &Site) -> (SocketAddr, AccountId) {
+/// Has the server of `site` listen at the address given, with the accounts of
+/// a loop, and stops it.
+fn prepare(site: &Site) -> (SocketAddr, Vec<AccountId>) {
     let at = free_address();
     site.configure(&listener("smtp", at));
-    (at, add_user(site))
+    (at, add_users(site))
 }
 
-fn add_user(site: &Site) -> AccountId {
+/// Adds the accounts of [`USERS`], and [`TEAM`].
+fn add_users(site: &Site) -> Vec<AccountId> {
     let mut server = site.serve();
     server.wait_ready();
     site.administer(&["domain", "add", DOMAIN]);
-    let account = printed_id(&site.administer(&["account", "create", USER]));
+    let accounts = USERS.map(|user| printed_id(&site.administer(&["account", "create", user])));
+    site.administer(&[&["alias", "create", TEAM], &USERS[..]].concat());
     server.stop();
-    account
+    accounts.into()
 }
 
-/// The messages of `account` in the data directory `data`, whose server
-/// ended, once its databases passed their checks.
+/// What a data directory whose server ended holds.
+struct Found {
+    /// The records some account of which had no copy.
+    open_records: usize,
+    /// The messages of each account asked for, with their bytes, once every
+    /// record had its copies made.
+    messages: Vec<Vec<(StoredMessage, String)>>,
+}
+
+impl Found {
+    /// The bytes of the messages of each account.
+    fn mail(self) -> Vec<Vec<String>> {
+        let bytes = |messages: Vec<(_, String)>| messages.into_iter().map(|(_, bytes)| bytes);
+        let mail = self.messages.into_iter();
+        mail.map(|messages| bytes(messages).collect()).collect()
+    }
+}
+
+/// The messages of `account` in the data directory `data`.
 fn mail_in(data: &Path, account: AccountId) -> Vec<String> {
+    found_in(data, &[account]).mail().remove(0)
+}
+
+/// What a copy of the data directory `data` holds, whose server ended, once
+/// its databases passed their checks. The copies its records promise are made
+/// first, as the next start of the server does.
+fn found_in(data: &Path, accounts: &[AccountId]) -> Found {
+    found_by(Registries::assemble(), data, accounts)
+}
+
+/// [`found_in`], for a server that had other `registries`.
+fn found_by(
+    registries: Result<Registries, InvalidRegistry>,
+    data: &Path,
+    accounts: &[AccountId],
+) -> Found {
     let copy = Site::new();
     copy_files(data, &copy.data());
     current_thread().block_on(async {
-        let store = open_store(&copy, Registries::assemble(), Arc::new(SystemClock)).await;
-        let name = DatabaseName::Account(account);
-        for database in [DatabaseName::Global, DatabaseName::Queue, name] {
+        let store = open_store(&copy, registries, Arc::new(SystemClock)).await;
+        let of_accounts = accounts
+            .iter()
+            .map(|&account| DatabaseName::Account(account));
+        for database in [DatabaseName::Global, DatabaseName::Queue]
+            .into_iter()
+            .chain(of_accounts)
+        {
             let found: Vec<String> = store
                 .read(database, |reader| {
                     reader
@@ -195,27 +264,179 @@ fn mail_in(data: &Path, account: AccountId) -> Vec<String> {
                 .expect("read");
             assert_eq!(found, ["ok"], "{database}");
         }
-        let ids: Vec<i64> = store
-            .read(name, |reader| {
-                reader
-                    .prepare("SELECT id FROM messages ORDER BY id")?
-                    .query_map([], |row| row.get(0))?
-                    .collect()
-            })
-            .await
-            .expect("read");
-        let mut mail = Vec::new();
-        for id in ids {
-            let id = NonZeroU64::new(id.cast_unsigned()).expect("not zero");
-            let message = store.message(account, MessageId::from_allocated(id)).await;
-            let blob = message.expect("read").expect("it is there").blob;
-            let opened = store.open_account_blob(account, blob, Vec::new()).await;
-            let (_, bytes) = opened.expect("every message has its blob");
-            mail.push(String::from_utf8(bytes).expect("text"));
+        let store = Arc::new(store);
+        let open_records = make_the_copies(&store).await;
+        let mut messages = Vec::new();
+        for &account in accounts {
+            messages.push(messages_of(&store, account).await);
         }
+        let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
-        mail
+        Found {
+            open_records,
+            messages,
+        }
     })
+}
+
+/// Has every record of `store` make its copies, and says how many had some to
+/// make.
+async fn make_the_copies(store: &Arc<Store>) -> usize {
+    let open = async || {
+        let page = store.owned_flows::<FanOut>(None).await.expect("read");
+        assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
+        page.flows.len()
+    };
+    let open_records = open().await;
+    let host = HostSet::new(DomainName::parse(MAIL_HOST).expect("a name")).expect("short");
+    let directory = Directory::load(host, Vec::new(), store).await;
+    let directory = Arc::new(directory.expect("loaded"));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let delivery = Arc::new(Delivery::new(Arc::clone(&clock)));
+    let reception = Reception::new(clock, delivery, Arc::clone(&directory));
+    let are_made = async {
+        while open().await > 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let made = async {
+        tokio::select! {
+            () = reception.run(store, &NoAlerts, Duration::from_millis(10)) => {
+                unreachable!("it never ends")
+            }
+            () = are_made => {}
+        }
+    };
+    timeout(harness::PATIENCE, made)
+        .await
+        .expect("the copies are made");
+    reception.finish().await;
+    directory.finish().await;
+    open_records
+}
+
+/// The messages of `account`, with their bytes.
+async fn messages_of(store: &Store, account: AccountId) -> Vec<(StoredMessage, String)> {
+    let ids: Vec<i64> = store
+        .read(DatabaseName::Account(account), |reader| {
+            reader
+                .prepare("SELECT id FROM messages ORDER BY id")?
+                .query_map([], |row| row.get(0))?
+                .collect()
+        })
+        .await
+        .expect("read");
+    let mut messages = Vec::new();
+    for id in ids {
+        let id = NonZeroU64::new(id.cast_unsigned()).expect("not zero");
+        let message = store.message(account, MessageId::from_allocated(id)).await;
+        let message = message.expect("read").expect("it is there");
+        let opened = store
+            .open_account_blob(account, message.blob, Vec::new())
+            .await;
+        let (_, bytes) = opened.expect("every message has its blob");
+        messages.push((message, String::from_utf8(bytes).expect("text")));
+    }
+    messages
+}
+
+/// The mail of port 25 and the fan-out go through one reception. With two, a
+/// message would have its copies at the next pass only, and the gauge, which is
+/// that of port 25, would count every one of them for ever.
+#[test]
+fn a_message_for_several_accounts_is_fanned_out_as_soon_as_it_is_accepted() {
+    // More than a machine that is busy for a moment makes slow.
+    const TRIES: usize = 6;
+    // The second one is this same server, which also shows its metrics.
+    for shows_metrics in [false, true] {
+        let site = Site::new();
+        let (at, _) = prepare(&site);
+        let server = if shows_metrics {
+            breakable_server(&site, None)
+        } else {
+            let mut server = site.serve();
+            server.wait_ready();
+            server
+        };
+        let mut peer = Peer::connect(at).expect("connected");
+        let mut sent = 0;
+        let mut send = || {
+            let reply = peer.send(TEAM, &text_of(1, 1_000)).expect("a reply");
+            assert!(reply.starts_with("250 "), "{reply}");
+            sent += 1;
+            wait_until("the copies are made", || {
+                server.log().matches("inbound record done").count() == sent
+            });
+        };
+        // The first pass is over then, and the next one an interval away.
+        send();
+        let took = (0..TRIES).map(|_| {
+            let begun = now();
+            send();
+            now() - begun
+        });
+        let quickest = took.min().expect("some");
+        assert!(quickest < MAINTENANCE_INTERVAL / 2, "{quickest:?}");
+        if shows_metrics {
+            let metrics = server.request("GET", "/metrics");
+            let (code, metrics) = metrics.expect("an answer");
+            assert_eq!(code, 200);
+            for line in [
+                "tabellarius_inbound_records_open 0",
+                "tabellarius_inbound_copies_in_hand 0",
+            ] {
+                assert!(metrics.lines().any(|shown| shown == line), "{metrics}");
+            }
+        }
+        drop(peer);
+        server.stop();
+    }
+}
+
+/// The disk does not give what the spool has of a message for several
+/// accounts, which is being recorded. Its peer is told to come back. The
+/// reading cannot be ended, so the store is not closed, and the process ends
+/// all the same, in time.
+#[test]
+fn a_recording_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
+    let site = Site::new();
+    let (at, accounts) = prepare(&site);
+    let server = breakable_server(&site, None);
+    let mut peer = Peer::connect(at).expect("connected");
+    assert_eq!(
+        server
+            .request("POST", "/hang-the-spool")
+            .map(|(code, _)| code),
+        Some(200)
+    );
+    peer.begin(&[TEAM]).expect("begun");
+    let text = on_the_wire(&text_of(1, LONGEST));
+    peer.0.get_mut().write_all(text.as_bytes()).expect("sent");
+    wait_until("the recording hangs", || {
+        let hung = server
+            .request("GET", "/hung-in-the-spool")
+            .expect("an answer");
+        hung == (200, "1".to_owned())
+    });
+    let signalled = now();
+    server.signal(Signal::TERM);
+    for code in ["451 4.3.0 ", "421 4.3.2 "] {
+        let reply = peer.reply().expect("told");
+        assert!(reply.starts_with(code), "{reply}");
+    }
+    let (status, log) = server.wait_exit();
+    let elapsed = now() - signalled;
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(elapsed < DRAIN_DEADLINE_DEFAULT, "drained in {elapsed:?}");
+    for line in [
+        "a message waited too long to be stored and is given up",
+        "stopped at the drain deadline, before the store closed",
+    ] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
+    let found = found_by(test_registries(), &site.data(), &accounts);
+    assert_eq!(found.open_records, 0);
+    assert_eq!(found.mail(), vec![Vec::<String>::new(); accounts.len()]);
 }
 
 #[test]
@@ -268,26 +489,32 @@ fn port_25_follows_the_directory_and_the_settings() {
 #[test]
 fn a_message_under_way_at_the_signal_is_stored_and_acknowledged() {
     let site = Site::new();
-    let (at, account) = prepare(&site);
+    let (at, accounts) = prepare(&site);
     let mut server = site.serve();
     server.wait_ready();
     // Enough for any machine.
     site.administer(&["config", "set", DRAIN, "20s"]);
     let mut peer = Peer::connect(at).expect("connected");
     let mut idle = Peer::connect(at).expect("connected");
-    peer.begin(USER).expect("begun");
+    let mut to_several = Peer::connect(at).expect("connected");
+    peer.begin(&[USER]).expect("begun");
+    to_several.begin(&[TEAM]).expect("begun");
     server.signal(Signal::TERM);
     assert!(idle.reply().expect("told").starts_with("421 "));
     // Past what a stop leaves unless the setting says more.
     std::thread::sleep(DRAIN_DEADLINE_DEFAULT);
-    let reply = peer.say(&format!("{}.\r\n", text_of(1, 1_000)));
-    assert!(reply.expect("a reply").starts_with("250 "));
-    assert!(peer.reply().expect("told").starts_with("421 "));
-    drop((peer, idle));
+    for peer in [&mut peer, &mut to_several] {
+        let reply = peer.say(&format!("{}.\r\n", text_of(1, 1_000)));
+        assert!(reply.expect("a reply").starts_with("250 "));
+        assert!(peer.reply().expect("told").starts_with("421 "));
+    }
+    drop((peer, idle, to_several));
     let (status, log) = server.wait_exit();
     assert_eq!(status.code(), Some(0), "{log}");
     assert!(!log.contains("drain deadline"), "{log}");
-    assert_eq!(mail_in(&site.data(), account).len(), 1);
+    let mail = found_in(&site.data(), &accounts).mail();
+    let counts: Vec<_> = mail.iter().map(Vec::len).collect();
+    assert_eq!(counts, [2, 1, 1]);
 }
 
 /// The list is asked once, when a connection opens. That it is audited is in
@@ -345,6 +572,8 @@ struct Seen {
     lost: usize,
     /// Cuts that left a file in the spool: a long message was on its way.
     in_the_spool: usize,
+    /// Cuts that left a record open: some account had no copy yet.
+    in_the_fan_out: usize,
 }
 
 impl Seen {
@@ -389,7 +618,7 @@ impl Ledger {
             let text = on_the_wire(&text_in_loop(number));
             // Before the message can be stored.
             self.note(number, Known::Begun);
-            peer.begin(USER)?;
+            peer.begin(recipients_of(number).0)?;
             self.note(number, Known::UnderWay);
             let reply = peer.say(&text)?;
             assert!(reply.starts_with("250 "), "{reply}");
@@ -397,19 +626,24 @@ impl Ledger {
         }
     }
 
-    /// Fails unless `mail` is what the ledger says.
-    fn check(&self, mail: &[String]) -> Seen {
+    /// Fails unless `mail`, that of each of [`USERS`], is what the ledger says.
+    fn check(&self, mail: &[Vec<String>]) -> Seen {
         let messages = self.messages.lock().expect("no peer panicked");
-        let mut stored = BTreeMap::new();
-        for text in mail {
-            let number = number_of(text);
-            assert!(messages.contains_key(&number), "nobody sent {number}");
-            assert!(
-                text.ends_with(&text_in_loop(number)),
-                "the text of {number}"
-            );
-            let other = stored.insert(number, ());
-            assert!(other.is_none(), "message {number} is there twice");
+        let mut stored: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (user, mail) in mail.iter().enumerate() {
+            for text in mail {
+                let number = number_of(text);
+                assert!(messages.contains_key(&number), "nobody sent {number}");
+                assert!(
+                    text.ends_with(&text_in_loop(number)),
+                    "the text of {number}"
+                );
+                stored.entry(number).or_default().push(user);
+            }
+        }
+        for (&number, users) in &stored {
+            // Once each, and all of them if one.
+            assert_eq!(users, recipients_of(number).1, "who has message {number}");
         }
         let mut seen = Seen::default();
         for (number, known) in &*messages {
@@ -485,7 +719,7 @@ fn received_mail_survives_forced_kills() {
     let mut kill = 0;
     while kill < kills {
         let site = Site::new();
-        let (at, account) = prepare(&site);
+        let (at, accounts) = prepare(&site);
         let ledger = Arc::new(Ledger::default());
         let mut seen = Seen::default();
         let until = kills.min(kill + KILLS_PER_DIRECTORY);
@@ -495,19 +729,25 @@ fn received_mail_survives_forced_kills() {
             if run_and_kill(&site, at, &ledger, &site.data(), after) {
                 total.in_the_spool += 1;
             }
-            seen = ledger.check(&mail_in(&site.data(), account));
+            let found = found_in(&site.data(), &accounts);
+            total.in_the_fan_out += usize::from(found.open_records > 0);
+            seen = ledger.check(&found.mail());
             kill += 1;
         }
         total.add(&seen);
     }
     println!(
         "received mail: {kills} kills, {} messages acknowledged and there; {} cut in their \
-         text or before the answer are there, {} are not; {} kills left a file in the spool",
-        total.acknowledged, total.committed, total.lost, total.in_the_spool
+         text or before the answer are there, {} are not; {} kills left a file in the spool, \
+         {} a record with copies to make",
+        total.acknowledged, total.committed, total.lost, total.in_the_spool, total.in_the_fan_out
     );
     total.assert_worth(kills);
     if kills >= IN_THE_SPOOL_FROM_KILLS {
         assert!(total.in_the_spool > 0, "no kill left a file in the spool");
+    }
+    if kills >= OPEN_RECORD_FROM_CUTS {
+        assert!(total.in_the_fan_out > 0, "no kill left a record open");
     }
 }
 
@@ -532,7 +772,7 @@ fn received_mail_survives_power_cuts() {
             data.display(),
             listener("smtp", at)
         ));
-        let account = add_user(&site);
+        let accounts = add_users(&site);
         lazy.cut_power();
         let ledger = Arc::new(Ledger::default());
         let mut seen = Seen::default();
@@ -542,7 +782,9 @@ fn received_mail_survives_power_cuts() {
             println!("cut {cut}: after {after:?}");
             run_and_kill(&site, at, &ledger, &data, after);
             lazy.cut_power();
-            seen = ledger.check(&mail_in(&data, account));
+            let found = found_in(&data, &accounts);
+            total.in_the_fan_out += usize::from(found.open_records > 0);
+            seen = ledger.check(&found.mail());
             cut += 1;
         }
         total.add(&seen);
@@ -550,19 +792,31 @@ fn received_mail_survives_power_cuts() {
     }
     println!(
         "received mail: {cuts} power cuts, {} messages acknowledged and there; {} cut in \
-         their text or before the answer are there, {} are not",
-        total.acknowledged, total.committed, total.lost
+         their text or before the answer are there, {} are not; {} cuts left a record with \
+         copies to make",
+        total.acknowledged, total.committed, total.lost, total.in_the_fan_out
     );
     total.assert_worth(cuts);
+    if cuts >= OPEN_RECORD_FROM_CUTS {
+        assert!(total.in_the_fan_out > 0, "no cut left a record open");
+    }
 }
 
 /// The burst of NFR-2.
 const BURST_PER_SECOND: u32 = 50;
 const BURST_SECONDS: u32 = 60;
+const _: () = assert!(
+    (BURST_PER_SECOND * BURST_SECONDS) as u64 <= INBOUND_OPEN_RECORDS_MAX,
+    "a burst of mail for several accounts is put off"
+);
 /// The sizes of the burst, each as often as the others: this one, then each
 /// twice the one before.
 const SMALLEST: u64 = 4_000;
 const DOUBLINGS: u64 = 9;
+/// One message in so many is for an Alias of [`BURST_TEAM`] accounts. Every
+/// size comes, for this has no divisor in common with the number of sizes.
+const TO_SEVERAL_EVERY: u64 = 7;
+const BURST_TEAM: usize = 4;
 /// How long a peer that is turned away waits before it comes back.
 const COMES_BACK_AFTER: Duration = Duration::from_secs(1);
 /// How long the server may take for all of it, from the first message on. One
@@ -648,6 +902,13 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
     for address in &addresses {
         site.administer(&["account", "create", address]);
     }
+    let mut teams = Vec::new();
+    for (number, targets) in addresses.as_chunks::<BURST_TEAM>().0.iter().enumerate() {
+        let team = format!("team{number:02}@{DOMAIN}");
+        let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+        site.administer(&[&["alias", "create", &team], &targets[..]].concat());
+        teams.push(team);
+    }
     let pid = server.pid();
     let idle = anonymous_memory(pid).expect("it runs");
     let is_over = Arc::new(AtomicBool::new(false));
@@ -675,7 +936,12 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
         let mut messages = JoinSet::new();
         for number in 0..count {
             ticks.tick().await;
-            let address = addresses[number as usize % addresses.len()].clone();
+            let of = if number.is_multiple_of(TO_SEVERAL_EVERY) {
+                &teams
+            } else {
+                &addresses
+            };
+            let address = of[number as usize % of.len()].clone();
             let brought_again = Arc::clone(&brought_again);
             messages.spawn(async move {
                 while bring(number, at, &address).await.is_none() {
@@ -695,22 +961,55 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
         (offered_in, brought_again.load(Ordering::Relaxed))
     });
     let taken_in = now() - begun;
+    let ended = |how: &str| {
+        server
+            .log()
+            .matches(&format!("inbound record {how}"))
+            .count()
+    };
+    // The copies may come after the burst, but one after the other.
+    let (mut done, mut since) = (0, now());
+    while done < ended("accepted") {
+        std::thread::sleep(Duration::from_millis(100));
+        let before = std::mem::replace(&mut done, ended("done"));
+        if done > before {
+            since = now();
+        }
+        assert!(
+            now() - since < harness::PATIENCE,
+            "{done} of {} records are done and no other one comes: {}",
+            ended("accepted"),
+            server.log()
+        );
+    }
+    let (recorded, copied_in) = (ended("done") as u64, now() - begun);
     is_over.store(true, Ordering::Relaxed);
     let peak = watching.join().expect("watched");
     println!(
         "burst: {count} messages offered in {offered_in:?} and taken in {taken_in:?}, \
-         {brought_again} brought again; anonymous memory {idle} bytes before, {peak} at most, \
+         {brought_again} brought again; {recorded} of them for {BURST_TEAM} accounts, which had \
+         their copies after {copied_in:?}; anonymous memory {idle} bytes before, {peak} at most, \
          for a ceiling of {PEAK_MEMORY_CEILING_BYTES}"
     );
     let log = server.stop();
     let stored = log.matches("message stored").count() as u64;
     assert!(stored >= count, "{stored} stored");
+    assert!(recorded >= count / TO_SEVERAL_EVERY, "{recorded} recorded");
     let most = count as f64 * BROUGHT_AGAIN_AT_MOST;
     assert!(
         (brought_again as f64) < most,
         "{brought_again} brought again"
     );
     assert!(peak < PEAK_MEMORY_CEILING_BYTES, "{peak} bytes");
+}
+
+#[test]
+fn the_messages_of_the_burst_for_several_accounts_have_every_size() {
+    let sizes = (0..u64::from(BURST_PER_SECOND * BURST_SECONDS))
+        .step_by(TO_SEVERAL_EVERY as usize)
+        .map(|number| number % (DOUBLINGS + 1));
+    let sizes: std::collections::BTreeSet<_> = sizes.collect();
+    assert_eq!(sizes.len() as u64, DOUBLINGS + 1);
 }
 
 /// Or the peers of the burst would be turned away for their address.

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use tabellarius_delivery::{Delivery, FanOut, Receipt, ReceivedMail, Reception, Recipient};
+use tabellarius_delivery::{Delivery, Destination, FanOut, Receipt, ReceivedMail, Reception};
 use tabellarius_directory::Directory;
 use tabellarius_store::{DatabaseName, Store};
 use tabellarius_types::alert::RecordingAlerts;
@@ -134,13 +134,13 @@ fn mail(
     accounts: &[AccountId],
 ) -> ReceivedMail<impl Fn() -> Cursor<Vec<u8>> + Send + 'static> {
     let text = text_of(number);
-    let recipients = accounts_of(number).into_iter().map(|index| Recipient {
-        account: accounts[index],
+    let destinations = accounts_of(number).into_iter().map(|index| Destination {
+        accounts: vec![accounts[index]],
         tag: None,
     });
     ReceivedMail {
         envelope: envelope(text.len()),
-        recipients: recipients.collect(),
+        destinations: destinations.collect(),
         received_at_unix_ms: FIRST_RECEIVED_AT + number.cast_signed(),
         text: move || Cursor::new(text.clone()),
     }

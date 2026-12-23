@@ -9,11 +9,13 @@ use tabellarius_store::{DatabaseName, Hanging};
 use tabellarius_types::ManualClock;
 use tabellarius_types::alert::RecordingAlerts;
 use tabellarius_types::id::AccountId;
-use tabellarius_types::limits::{FAN_OUT_RETRY_MAX, FAN_OUTS_REMEMBERED_MAX};
+use tabellarius_types::limits::{
+    FAN_OUT_RETRY_MAX, FAN_OUTS_REMEMBERED_MAX, INBOUND_OPEN_RECORDS_MAX,
+};
 
 use super::*;
 use crate::flows::tests::record as other_record;
-use crate::reception::{Receipt, ReceivedMail, Reception};
+use crate::reception::{Destination, Receipt, ReceivedMail, Reception};
 
 #[path = "../tests/support/mod.rs"]
 #[expect(dead_code, reason = "the integration tests use the rest")]
@@ -70,10 +72,10 @@ impl Site {
         const TEXT: &[u8] = b"Subject: Hello\r\n\r\nAt noon\r\n";
         let mail = ReceivedMail {
             envelope: support::envelope(TEXT.len()),
-            recipients: self
-                .accounts
-                .map(|account| Recipient { account, tag: None })
-                .to_vec(),
+            destinations: vec![Destination {
+                accounts: self.accounts.to_vec(),
+                tag: None,
+            }],
             received_at_unix_ms: AT,
             text: || Cursor::new(TEXT),
         };
@@ -182,4 +184,43 @@ async fn nothing_is_remembered_of_a_record_that_ended() {
     let turn = site.fan_outs.turn(&site.store, &mut flow).await;
     assert!(matches!(turn, Ok(Turn::Gone)));
     assert_eq!(site.last_end(record), LastEnd::Unknown);
+}
+
+/// The number of open records is what `queue.db` has at the pass; a message
+/// that was refused since the one before is no less a reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alert_says_that_mail_for_several_accounts_is_put_off() {
+    let site = Site::new("full").await;
+    let clears = || {
+        let cleared = site.alerts.cleared();
+        let full = AlertKey::inbound_records_full();
+        cleared.iter().filter(|key| **key == full).count()
+    };
+    let full = || Alert::InboundRecordsFull;
+    let open = async |count: u64| {
+        let sql = format!(
+            "DELETE FROM inbound_records;
+             INSERT INTO inbound_records (id, accepted_at, body, envelope)
+             WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter)
+             SELECT 'record ' || n, 0, 'body ' || n, x'' FROM counter LIMIT {count}"
+        );
+        let tampered = site.store.tamper(DatabaseName::Queue, sql).await;
+        tampered.expect("open");
+    };
+    assert!(site.fan_outs.has_room());
+    open(INBOUND_OPEN_RECORDS_MAX - 1).await;
+    site.pass().await.expect("read");
+    assert_eq!((site.alerts.raised(), clears()), (vec![], 1));
+    assert!(site.fan_outs.has_room());
+
+    open(INBOUND_OPEN_RECORDS_MAX).await;
+    site.pass().await.expect("read");
+    assert_eq!((site.alerts.raised(), clears()), (vec![full()], 1));
+    assert!(!site.fan_outs.has_room());
+
+    open(INBOUND_OPEN_RECORDS_MAX - 1).await;
+    site.pass().await.expect("read");
+    assert_eq!((site.alerts.raised(), clears()), (vec![full(), full()], 1));
+    site.pass().await.expect("read");
+    assert_eq!((site.alerts.raised(), clears()), (vec![full(), full()], 2));
 }

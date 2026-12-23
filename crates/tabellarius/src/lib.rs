@@ -119,7 +119,7 @@ fn run(
             &options.config,
             Path::new(RESOLV_CONF),
             registries,
-            |api, _, _, _| api,
+            |api, _, _, _, _| api,
         ),
         Command::Admin(options) => status_of(administer(&options)),
         Command::Preflight(options) => {

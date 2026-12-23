@@ -2,7 +2,7 @@
 title: 'Story 2.12, part 2: Fan out a message to every account it leads to'
 type: 'feature'
 created: '2026-12-23'
-status: 'in-progress'
+status: 'done'
 baseline_commit: '02cdb62'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -69,9 +69,9 @@ context:
 - [x] Tests -- one per matrix row that needs no session, the kill loop of the nightly tier with the fan-out, the replay.
 
 **Second half, once port 25 is served:** the orchestrator says when.
-- [ ] `crates/smtp`, `crates/tabellarius` -- several accounts in a transaction.
-- [ ] The kill loop with a peer that sends to one and to several accounts; end to end with the peer MTA.
-- [ ] `CHANGELOG.md`, `docs/testing.md`, `docs/security/threat-model.md`, spine.
+- [x] `crates/smtp`, `crates/tabellarius` -- several accounts in a transaction.
+- [x] The kill loop with a peer that sends to one and to several accounts; end to end with the peer MTA.
+- [x] `CHANGELOG.md`, `docs/testing.md`, `docs/security/threat-model.md`, spine.
 
 **Acceptance Criteria:** those of story 2.12 in `docs/prd/epics.md`.
 
@@ -79,7 +79,7 @@ context:
 
 First half.
 
-- **One thing to call.** `Reception::receive` chooses between the direct way and the record, and nothing else does. It returns `Receipt`, after which the message may be acknowledged, or an error whose `is_temporary` tells `451` from a refusal. `Delivery::deliver` stays for what has one account by nature (notifications, imports).
+- **One thing to call.** `Reception::receive` chooses between the direct way and the record, and nothing else does. It returns `Receipt`, after which the message may be acknowledged, or an error; what each error is to the peer is for port 25 to say (second half). `Delivery::deliver` stays for what has one account by nature (notifications, imports).
 - **The copy and the applied step in one commit.** An `IntentHandler` gives ops made from its payload and runs before the store is open; a copy takes reading a body, reading its MIME and writing a blob. Rather than hand the building of `DeliverMessage` to the store, the store got a second sort of kind, `OwnedFlow`: it keeps the intent and the applied records, and `delivery` runs the flow. The one private `commit` of the pipeline submits either the batch alone or the batch with the applied step, so `delivery` stays the only builder (AD-28).
 - **Same bytes.** Both ways put a message together with the same code, from the same trace. The lines of `Received` are kept in the envelope, not computed again: what TLS was and when the message came are known only then. The size is there too, so that the memory of a copy is counted before its body is read. The version of the envelope stays 1, nothing being released.
 - **A body that is not of the size announced is refused** when it is recorded, so what is acknowledged is what was sent.
@@ -101,7 +101,29 @@ First half.
 - **The turn of an acceptance** is waited for in the future of the caller; the task starts with it.
 - **The startup gate** has real open flows among its records now, so it is timed with the first fan-outs running.
 
+Second half.
+
+- **The session names the accounts of each recipient** and refuses nobody for their number. `SMTP_RECIPIENTS_MAX` recipients of `ALIAS_TARGETS_MAX` accounts each are the most a session takes, and the build checks that a record holds as many. So the temporary refusal of a recipient past the limit is that of the 101st, which was there.
+- **An account named by several recipients** gets one copy, from the `Reception`, on both ways. The accounts are looked at once the recording has its turn: all closed is a refusal, none that takes mail otherwise is a temporary error, and one that takes mail is enough for a record, whose fan-out leaves out those that are closed.
+- **What an error is to the peer** is one exhaustive match in the binary (`outcome_of`). `ReceiveError::is_temporary` is gone: it said otherwise of an account that is missing, and only tests asked it.
+- **The promises of port 25 on the way of the record.** One gate stands before all the readers of a text: the body of the record is read to its end before the record commits, so a gate that closes first makes the recording fail, and one that finds the text read waits for the verdict. The task of the message holds its place until then, whether the session is there or not, and a stop waits for it within its deadline as for a delivery.
+- **One difference.** A recording that is stuck in a read of the spool that no signal ends keeps the store until that read returns; a direct delivery does not. The deadline of the stop bounds both.
+- **The logs of a record** are two lines more: accepted, with the id of its message, which ties it to the line of the session, and done.
+- **The client a message came from** (last criterion of story 2.13) is a value of its own, `OriginalClient`, in the envelope of the record and in the row of the message. `Peer::original_client` makes it, for a peer of either sort. Nothing being released, the formats stay at version 1. An `ORCPT` whose type is long did not fit in the envelope of a record: `INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES` is now the length of a command line.
+- **The memory of a session** went from 320 to 448 KiB, for the accounts of 100 recipients that are Aliases of 128: it took 374 KB at its fullest when it was measured (2026-12-23). The sum the build checked against NFR-2 was 942 MB of 1,000 MB.
+- **The memory of a recording.** A tag is shared by the accounts of its recipient, and the accounts become targets only once the message has its turn, so one that waits holds what its session is counted for. What is then taken (targets, op, encoding, what SQLite holds) was some 5.5 MB for the largest message there can be (2026-12-23); `INBOUND_RECORDING_BYTES` counts 8 MiB for each of the four, 33.5 MB. No line of the budget gives anything up: the margin pays, and the sum is 976 MB of 1,000 MB.
+- **Two of the four turns** are never given to large messages (`INBOUND_LARGE_ACCEPTED_AT_ONCE`), as on the direct way.
+- **At most 4,096 open records** (`INBOUND_OPEN_RECORDS_MAX`), read from the gauge once the message has its turn and before anything is written. The burst of NFR-2 fits, all of it for several accounts, and the copies of so many are made in about `INBOUND_WAIT_ALERT` at the slowest rate seen. It is a quarter of the records whose tries are remembered, so the rule for those past that number is only met by a server that finds more at its start than it would accept. The limit has an alert of its own, raised by the next pass when a message was put off or the gauge is at the limit, and cleared by the first pass that finds neither.
+- **The kill loop** draws the recipients from the number of the message. The check makes the copies the records still promise before it looks, as a start does, and counts the kills that left some.
+
 ## Spec Change Log
+
+- 2026-12-23, second half, review: `inbound-records-full` is an alert of its own. `Store::hang` can also hold the reads of the files of the spool.
+- 2026-12-23, second half, review: a client name of a relay that is too long is not refused by the session but counts as unknown, as story 2.13 has it, and the message is stored without it. So it never ends in a `451` either.
+- 2026-12-23, second half, review: the shipped binary shows its metrics nowhere yet, so the test reads the gauge in the child server, which runs the same supervisor with routes of its own.
+- 2026-12-23, second half: the gauges are in the metrics, `inbound_records_open` and `inbound_copies_in_hand`.
+- 2026-12-23, second half: LazyFS serves one request at a time in the power cuts (`crates/store/tests/lazyfs/`). With several threads it crashed once in its own library, which failed the run without a loss to show.
+- 2026-12-23, second half: the end-to-end tests with the peer MTA were run last, after the review, once another lane had left the harness.
 
 - 2026-12-23: the spec asks for a handler of the intent. There is none: the kind is registered as an `OwnedFlow` (Implementation Notes). The test that no kind is without a handler counts it as one.
 - 2026-12-23: "at each run of the maintenance" is a job beside it, at the same interval, so that a long fan-out does not hold the maintenance and is not held by it.
@@ -150,6 +172,29 @@ First half, 2026-12-23 (B: blind, E: edge cases, V: verification). No reader fou
 | V3 to V9 | Behaviors no test holds | patch | The drain comes with port 25 |
 | V10 | The nightly job was not given the time | patch | |
 | V | `cut` may meet a file that goes; AD-27 on the startup; "as a power cut" | patch | |
+
+### Second half, 2026-12-23
+
+Three readers: one with the diff alone (B), one for the edge cases (E), one for what no test holds (V).
+
+| Finding | Decision |
+| --- | --- |
+| S1 (B1, E1): every account of the message closed before its record, the peer hears `250` and nobody has it | patch: asked once the recording has its turn. All closed is the refusal of one closed account, none that takes mail otherwise is a temporary error; one that takes mail is enough for a record, and the others are dropped as now. An account that closes after the record is an outcome, as AD-8 has it |
+| S2 (B3, E2, V7): the targets of messages that wait for a turn take memory no limit counts, with a copy of the tag for each | patch: one tag for all the accounts of a recipient, and the memory of the targets, of the op and of its encoding counted before it is taken, within a line of the budget |
+| S3 (E3): nothing slows the peers when records come faster than the copies are made | patch: past a number of open records, a message for several accounts gets a temporary refusal; mail for one account goes on. The bytes on disk are the reserve of epic 12 |
+| S4 (E4): four large recordings hold the small ones | patch: a turn no large one takes, as on the direct way |
+| S5 (V1): no test holds that port 25 and the fan-out share the one `Reception` of the binary | patch |
+| S6 (V2): the power cuts do not say whether one landed on an open record | patch |
+| S7 (V3): `success` and `delay`, `Full` and `Headers` can be exchanged unseen | patch |
+| S8 (V4): a panic while a message is recorded | patch: `451`, nothing stored, the turn given back |
+| S9 (V5): the line of a message that is not stored | patch: there once, with its cause and no address |
+| S10 (V6): a second reader of a text | patch |
+| S11 (B4): the longest names a relay gives, through to the record | patch: a case; the parser's bounds hold by reading |
+| S12 (B5, B7, B9, V8 and the rule on fixtures): texts that say more than is done, among them that a fixture is never made again | patch: a fixture is final once it is on `main`, and nothing is released before |
+| S13 (B6, B8): a recording that hangs at a stop; gauges read right after the last commit | patch: a case for the first within the drain deadline; the tests wait for the gauge |
+| S14 (B2): the formats change in place at version 1 | no: nothing is released, no data directory is kept from an earlier commit |
+| S15 (B10): the lock of the small file system holds within one process | no: `cargo test` runs these tests in one |
+| S16 (B): copies and direct mail share the turns | no: one turn is given to each in the order they ask, two copies at most, tested in the first half |
 
 ## Design Notes
 

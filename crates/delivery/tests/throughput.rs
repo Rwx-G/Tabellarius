@@ -20,6 +20,7 @@ use tabellarius_delivery::{
 use tabellarius_directory::Directory;
 use tabellarius_store::Store;
 use tabellarius_types::id::AccountId;
+use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
 mod support;
@@ -81,6 +82,7 @@ impl Site {
         let message = IncomingMessage::mail(
             &ReturnPath::to("user01@example.org").expect("an address"),
             &[],
+            OriginalClient::default(),
             SystemClock.now_unix_ms(),
             received.len(),
             Cursor::new(received),
