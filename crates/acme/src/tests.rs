@@ -1132,9 +1132,11 @@ async fn nothing_stored_nor_logged_holds_a_key() {
     let keys: Vec<Vec<u8>> = held
         .chain([&account])
         .map(|key| {
-            // The scalar, which follows the head of the PKCS#8 form.
+            // The scalar, which follows the head of the PKCS#8 form. The head
+            // is the same for every key, what comes after it can hold any two
+            // bytes.
             let scalar = |pkcs8: &[u8]| {
-                let at = pkcs8.windows(2).rposition(|head| head == [4, 32]);
+                let at = pkcs8.windows(2).position(|head| head == [4, 32]);
                 let start = at.expect("a P-256 key") + 2;
                 pkcs8[start..start + 32].to_vec()
             };
