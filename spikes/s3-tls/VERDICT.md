@@ -7,9 +7,8 @@ Author: Romain G. Date: 2026-12-20. Story 1.3, decides AD-10.
 **AD-10 confirmed, with one refinement of the classical retry rule (below).**
 The exit rule is met for the build, for Postfix in both directions and for
 outbound delivery to the major MX. Inbound delivery *from* the major
-providers was not run: the owner dropped the live VPS window, so those
-cells moved to story 2.14 (interim host on live traffic), which already
-covers AD-10.
+providers was measured later, on 2026-12-23 (story 2.14), for those the
+owner has an account with.
 
 Exit rule (spine, spike table): "aws-lc-sys builds in the Docker image;
 handshake matrix against major MX and Postfix versions green with the
@@ -21,8 +20,8 @@ classical and plaintext fallbacks".
 | Postfix versions, both directions | met | `results/local.jsonl` |
 | Classical fallback | met | `results/local.jsonl` (middlebox cells) |
 | Plaintext fallback, never under a TLS requirement | met | `results/local.jsonl` (old-peer cells) |
-| Major MX, outbound | met for 6 of 8; Orange and Free not reached at the TLS step | `results/pc-outbound.jsonl` |
-| Major MX, inbound | not measured yet, see [the live measures](#live-measures-from-the-interim-host) | none |
+| Major MX, outbound | met for 7 of 8; Free answers `502` to EHLO, before TLS | `results/pc-outbound.jsonl`, `results/live-outbound.jsonl` |
+| Major MX, inbound | met for the 3 senders measured: Gmail, Outlook.com and the owner's Modoboa; no account with the 6 others | [the live measures](#live-measures-from-the-interim-host) |
 | TLS 1.0 and 1.1 never negotiated | met in every cell | all results |
 | No post-quantum group offered alone | met | `results/local.jsonl` (`offered-groups`) |
 
@@ -77,8 +76,8 @@ the evidence is redacted to `192.0.2.10`.
 | Free | not reached | | `502` to EHLO before STARTTLS |
 
 No provider needed a retry. The two that were not reached failed for
-reasons unrelated to TLS. They are to be measured from the interim host,
-whose address and reverse DNS are those of a real MX (below).
+reasons unrelated to TLS. They were tried again from a rented host (below):
+Orange was reached, Free was not.
 
 ## Findings
 
@@ -112,34 +111,46 @@ whose address and reverse DNS are those of a real MX (below).
    ClientHello on the server side, and a TLS 1.1-capped peer answers the
    rustls ClientHello with `protocol_version`. The NFR-18 floor needs no
    configuration beyond the rustls defaults.
+6. **Large senders do not all offer the hybrid group yet.** Gmail came in
+   with X25519, although its own MX takes X25519MLKEM768. Outlook.com came
+   in with secp384r1, the group its MX asks for too.
+7. **Free refuses EHLO.** It answered `502` to both addresses it was tried
+   from. A client may go on with HELO then (RFC 5321, section 3.2), where
+   there is no STARTTLS: a point for the outbound client of epic 5, for
+   opportunistic destinations. Whether Free takes mail that way was not
+   tried.
 
 ## Live measures, from the interim host
 
-Story 2.14. Nothing in this section is measured yet: the steps are the
-owner's, on a host installed by `docs/operations/interim-host.md`. A cell is
-filled from what the steps show, or says why the peer was not reached.
+Story 2.14, measured on 2026-12-23 with commit `eba7768f`, on a rented
+Debian 13 host installed by the commands of
+`docs/operations/interim-host.md`, with a certificate from Let's Encrypt. A
+script followed the steps below. A cell that is not measured says why.
 
 ### Inbound
 
 | From | Version | Key exchange | Cipher | Date |
 | --- | --- | --- | --- | --- |
-| Gmail | not measured | not measured | not measured | not measured |
-| Outlook.com | not measured | not measured | not measured | not measured |
-| Yahoo | not measured | not measured | not measured | not measured |
-| iCloud | not measured | not measured | not measured | not measured |
-| Proton | not measured | not measured | not measured | not measured |
-| GMX | not measured | not measured | not measured | not measured |
-| Orange | not measured | not measured | not measured | not measured |
-| Free | not measured | not measured | not measured | not measured |
-| The owner's Modoboa | not measured | not measured | not measured | not measured |
+| Gmail | TLSv1.3 | X25519 | TLS_AES_256_GCM_SHA384 | 2026-12-23 |
+| Outlook.com | TLSv1.3 | secp384r1 | TLS_AES_256_GCM_SHA384 | 2026-12-23 |
+| Yahoo | not measured (no account there) | not measured | not measured | not measured |
+| iCloud | not measured (no account there) | not measured | not measured | not measured |
+| Proton | not measured (no account there) | not measured | not measured | not measured |
+| GMX | not measured (no account there) | not measured | not measured | not measured |
+| Orange | not measured (no account there) | not measured | not measured | not measured |
+| Free | not measured (no account there) | not measured | not measured | not measured |
+| The owner's Modoboa | TLSv1.3 | X25519 | TLS_AES_256_GCM_SHA384 | 2026-12-23 |
+
+Microsoft 365 sends through the servers of Outlook.com, and Google Workspace
+through those of Gmail: their rows hold for both.
 
 ### Outbound
 
 | To | Version | Key exchange | Cipher | Date |
 | --- | --- | --- | --- | --- |
-| Orange | not measured | not measured | not measured | not measured |
-| Free | not measured | not measured | not measured | not measured |
-| The owner's Modoboa | not measured | not measured | not measured | not measured |
+| Orange | TLSv1.3 | X25519 | TLS_AES_128_GCM_SHA256 | 2026-12-23 |
+| Free | not measured (`502` to EHLO before STARTTLS) | not measured | not measured | 2026-12-23 |
+| The owner's Modoboa | TLSv1.3 | X25519 | TLS_AES_256_GCM_SHA384 | 2026-12-23 |
 
 ### Steps
 

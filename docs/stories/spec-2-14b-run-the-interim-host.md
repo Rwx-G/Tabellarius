@@ -80,7 +80,7 @@ context:
 
 **Live TLS**
 - `Received` names the group of the key exchange after the cipher (`tls <cipher> group <group> (<version>)`): the table asks for it, and no other place shows it for mail that comes in. The clause is the one of RFC 8314, section 4.3.
-- The steps and the tables are in `spikes/s3-tls/VERDICT.md`. Every cell says "not measured".
+- The steps and the tables are in `spikes/s3-tls/VERDICT.md`. The cells were measured on 2026-12-23, on a rented host: Gmail, Outlook.com and the owner's Modoboa inbound, Orange and the Modoboa outbound, all in TLS 1.3. The other senders are not measured, for want of an account, and Free refuses `EHLO`.
 
 **The nightly job** of the procedure has 75 minutes instead of 45: the server is built twice there, and its tests once.
 
