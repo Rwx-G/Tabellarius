@@ -236,10 +236,10 @@ The Administrator can create, suspend, rename and delete Mailbox accounts, set t
 - Creating a Mailbox account, or resetting its password, issues an Activation link instead of a password: single-use, valid 72 hours `[ASSUMPTION: 72 hours]`, shown once to the Administrator, who can also have it sent to an external address they type. The User opens it, chooses a password (FR-17), is offered 2FA (FR-18), and is signed in to the Account portal.
 - When the Administrator has the link sent to an external address, the server sends it as system mail from the `postmaster` address of the account's Hosted domain; the audit log records the target address, never the link.
 - Issuing a new Activation link for an account invalidates the previous one; until the link is used, the Admin console shows the account as pending with the link's expiry.
-- When links are issued for several accounts at once (a forced reset of legacy hashes, FR-17), they are delivered as one list, shown once.
+- When links are issued for several accounts at once (an import, FR-72, or a forced reset of legacy hashes, FR-17), they are delivered as one list, shown once.
 - When the account has 2FA on, the Activation link only sets the password: the User then signs in with the password and the second factor, unless an Administrator also reset the account's 2FA. A reset link never opens a session on its own.
 - An Activation link is deleted when it is redeemed and purged when it expires (NFR-23), so the server keeps no record of who issued a spent link.
-- Mailbox accounts imported from Modoboa keep their imported password hashes (FR-72) and receive no Activation link; an imported account whose hash scheme the system cannot verify gets one (§13 Q1).
+- A Mailbox account imported from Modoboa has no password until its User redeems an Activation link (FR-72). `MVP-A+`: it keeps its imported hash and receives no link, unless the system cannot verify the hash scheme.
 - A suspended account refuses every sign-in and keeps receiving mail.
 - Deletion follows FR-61: the account is closed at once and destroyed after a grace period, during which the deletion can be canceled. Unlike a suspended account, a closed account refuses inbound mail with a permanent "mailbox disabled" answer, so senders are told and nothing accepted is destroyed later.
 - The Administrator can grant a Mailbox account additional Send-as addresses within Hosted domains.
@@ -297,17 +297,17 @@ Forwarding rewrites the envelope sender with SRS, and does not forward what the 
 
 ### 4.3 Authentication and account security
 
-**Description:** One authentication service covers every protocol. Passwords imported from Modoboa keep working and are upgraded silently; every other password is chosen by its owner, never by an Administrator. Users can turn on 2FA; once on, legacy protocols only accept App passwords. Every way an attacker could keep access (sessions, App passwords, Forwarding, filtering redirects) is visible and revocable in one place, whatever channel created it. Realizes UJ-3, UJ-7.
+**Description:** One authentication service covers every protocol. Every password is chosen by its owner, never by an Administrator; from `MVP-A+`, passwords imported from Modoboa keep working and are upgraded silently. Users can turn on 2FA; once on, legacy protocols only accept App passwords. Every way an attacker could keep access (sessions, App passwords, Forwarding, filtering redirects) is visible and revocable in one place, whatever channel created it. Realizes UJ-3, UJ-7.
 
 #### FR-17: Password storage and rules `MVP-A`
 
-The system stores passwords as self-describing hashes with a memory-hard algorithm at no less than the OWASP baseline parameters, and accepts imported Modoboa hashes.
+The system stores passwords as self-describing hashes with a memory-hard algorithm at no less than the OWASP baseline parameters. `MVP-A+`: it accepts imported Modoboa hashes (owner, 2026-12-23: the author's own Cutover does not need them).
 
-- An imported hash, or a hash with parameters below the current defaults, is replaced on the next successful sign-in.
+- A hash with parameters below the current defaults and, from `MVP-A+`, an imported hash, is replaced on the next successful sign-in.
 - Hash computations run under a concurrency cap so a sign-in flood cannot exhaust memory (NFR-2).
-- Imported hashes in weak schemes are accepted but flagged; the Admin console shows how many accounts still use legacy hashes and can force a reset, which issues Activation links (FR-10).
-- Password rules follow NIST SP 800-63B revision 4 and apply whenever a User or an Administrator chooses or changes a password: at least 15 and at most 128 characters; no composition rules; no periodic change; spaces and any Unicode character allowed. A password found in a list of breached passwords embedded in the binary is refused: the list is derived from Have I Been Pwned Pwned Passwords and holds only hashes of the most prevalent breached passwords, never plaintext breach data; the check makes no outside contact (NFR-22) and matches exactly (no fuzzy matching). A password that contains or equals the account address, its local part, the Hosted domain or the product name, compared case-insensitively after normalization, is also refused. Most listed passwords are short ones the length rule already refuses, so the list's coverage of long passwords is limited.
-- Passwords are normalized to Unicode NFKC, as NIST SP 800-63B recommends, before the length check, the list lookup and hashing, so a password typed with composed or decomposed accents signs in alike. A Modoboa-imported hash (FR-72) is verified against the password as typed, and the password is rehashed in its normalized form after the first successful sign-in.
+- `MVP-A+` Imported hashes in weak schemes are accepted but flagged; the Admin console shows how many accounts still use legacy hashes and can force a reset, which issues Activation links (FR-10).
+- Password rules follow NIST SP 800-63B revision 4 and apply whenever a User or an Administrator chooses or changes a password: at least 15 and at most 128 characters; no composition rules; no periodic change; spaces and any Unicode character allowed. A password found in a list of breached passwords embedded in the binary is refused: the list is derived from Have I Been Pwned Pwned Passwords and holds only hashes of the most prevalent breached passwords, never plaintext breach data; the check makes no outside contact (NFR-22) and matches exactly (no fuzzy matching). A password that contains or equals the account address, its local part of at least 4 characters, the Hosted domain or the product name, compared case-insensitively after normalization, is also refused; a shorter local part is ignored, since it occurs by chance in most passphrases. Most listed passwords are short ones the length rule already refuses, so the list's coverage of long passwords is limited.
+- Passwords are normalized to Unicode NFKC, as NIST SP 800-63B recommends, before the length check, the list lookup and hashing, so a password typed with composed or decomposed accents signs in alike. `MVP-A+`: a Modoboa-imported hash (FR-72) is verified against the password as typed, and the password is rehashed in its normalized form after the first successful sign-in.
 - Passwords already stored, imported ones included (FR-72), keep working at sign-in; the rules apply when a password is chosen.
 - Password and code fields accept paste and support password managers; no sign-in or password page uses a CAPTCHA or cognitive test (FR-20).
 
@@ -760,14 +760,15 @@ A User can manage, in the Account portal: password, 2FA, App passwords, the Secu
 
 ### 4.12 Modoboa migration and Cutover
 
-**Description:** The importer moves a Modoboa installation without forcing clients to resynchronize, DNS to change or Users to reset passwords. The Cutover follows a checked sequence with no window where a message can be lost or numbered twice, and it can be rolled back until the post-Cutover measurement ends. Realizes UJ-2.
+**Description:** The importer moves a Modoboa installation without forcing clients to resynchronize or DNS to change; each User chooses a new password once, until imported hashes are accepted (`MVP-A+`). The Cutover follows a checked sequence with no window where a message can be lost or numbered twice, and it can be rolled back until the post-Cutover measurement ends. Realizes UJ-2.
 
 #### FR-72: Directory import `MVP-A`
 
-The Operator can import Hosted domains, Mailbox accounts, Aliases, quotas, password hashes and DKIM keys with their selectors from a Modoboa installation, from the command line, with the report viewable in the Admin console.
+The Operator can import Hosted domains, Mailbox accounts, Aliases, quotas and DKIM keys with their selectors from a Modoboa installation, from the command line, with the report viewable in the Admin console.
 
-- The importer reports every password hash scheme it found and which ones are weak.
-- An account whose hash scheme the system cannot verify is imported without a usable password and flagged for a forced reset, which issues its Activation link (FR-10, FR-17).
+- Imported accounts have no password; one command issues their Activation links as one list (FR-10).
+- `MVP-A+` The importer also imports password hashes, and reports every hash scheme it found and which ones are weak.
+- `MVP-A+` An account whose hash scheme the system cannot verify is imported without a usable password and flagged for a forced reset, which issues its Activation link (FR-10, FR-17).
 
 #### FR-73: Mail, filters, calendars and contacts import `MVP-A`
 
@@ -1134,7 +1135,7 @@ The brief's risks stand (ActiveSync patents and client churn, upstream relicensi
 
 ## 13. Open Questions
 
-1. **Modoboa hash schemes.** Which password hash schemes are in the author's Modoboa database? Decides whether any User must reset a password at Cutover (FR-17, FR-72); an account whose scheme cannot be verified gets an Activation link (FR-10). Needs the owner's answer before story 3.2 (slice 1), which builds the imported-hash verifiers.
+1. **Modoboa hash schemes.** Settled by the owner on 2026-12-23: the author's Cutover does not import password hashes, each User gets an Activation link (FR-10, FR-72). The verifiers move to `MVP-A+` (story 15.26), which takes the list of schemes from the source of the Modoboa versions it supports.
 2. **Gmail app Junk behavior.** Does "Report spam" in the Gmail app on an IMAP account move the message to the server's Junk Mailbox? To verify on a device during MVP-A interop testing (FR-31, SM-4).
 3. **Gmail app autoconfiguration.** Does the Gmail app read Mozilla autoconfig, SRV records or Autodiscover for personal accounts? To verify on a device (FR-56).
 4. **Gmail app All Mail.** Which Mailbox does the Gmail app treat as All Mail, and should a virtual `\All` Mailbox ship in MVP-A? To verify with Q2 and Q3 (FR-55).

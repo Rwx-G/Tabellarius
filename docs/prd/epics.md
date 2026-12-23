@@ -40,7 +40,7 @@ This document provides the complete epic and story breakdown for Tabellarius, de
 - **FR-14: Masked aliases `MVP-A+`** A User can create a Masked alias with a label, disable it, re-enable it and delete it from the Account portal, and send or reply from it.
 - **FR-15: Quotas `MVP-A`** The Administrator can set a storage quota per Mailbox account.
 - **FR-16: Forwarding `MVP-A`** Forwarding rewrites the envelope sender with SRS, and does not forward what the filter judged to be spam.
-- **FR-17: Password storage and rules `MVP-A`** The system stores passwords as self-describing hashes with a memory-hard algorithm at no less than the OWASP baseline parameters, and accepts imported Modoboa hashes. New passwords follow NIST SP 800-63B rev 4: 15 to 128 characters after Unicode NFKC normalization, no composition rules, no periodic change, checked against an embedded list of breached password hashes derived from Have I Been Pwned (no plaintext breach data) and refused when they contain the account address, its local part, the Hosted domain or the product name.
+- **FR-17: Password storage and rules `MVP-A`** The system stores passwords as self-describing hashes with a memory-hard algorithm at no less than the OWASP baseline parameters, and from `MVP-A+` accepts imported Modoboa hashes. New passwords follow NIST SP 800-63B rev 4: 15 to 128 characters after Unicode NFKC normalization, no composition rules, no periodic change, checked against an embedded list of breached password hashes derived from Have I Been Pwned (no plaintext breach data) and refused when they contain the account address, its local part of at least 4 characters, the Hosted domain or the product name.
 - **FR-18: 2FA `MVP-A`** A User can enable TOTP for the Account portal and, in MVP-B, the Webmail. 2FA is offered to every User, encouraged, and mandatory for Administrator accounts.
 - **FR-19: App passwords `MVP-A`** A User can create App passwords, each scoped to one or more protocols and labeled by device, and revoke them.
 - **FR-20: Authentication rate limiting `MVP-A`** The system applies one rate limiter to authentication across every protocol, keyed by source network and by account.
@@ -95,7 +95,7 @@ This document provides the complete epic and story breakdown for Tabellarius, de
 - **FR-69: Admin console exposure `MVP-A`** The Admin console listens on the loopback interface only by default; exposing it elsewhere requires an explicit setting, and remote access is documented through an SSH tunnel or a reverse proxy (FR-8).
 - **FR-70: Administrator access to mail content `MVP-A+`** An Administrator can open the content of a User's mail, export it, or preview it during a restore only through an explicit action that states its reason; every such action, from the Admin console or the command line, is written to the audit log and shown on the User's Security page.
 - **FR-71: Account portal scope `MVP-A`** A User can manage, in the Account portal: password, 2FA, App passwords, the Security page (FR-21), vacation responder, Forwarding, filtering rules and their Spam metric.
-- **FR-72: Directory import `MVP-A`** The Operator can import Hosted domains, Mailbox accounts, Aliases, quotas, password hashes and DKIM keys with their selectors from a Modoboa installation, from the command line, with the report viewable in the Admin console.
+- **FR-72: Directory import `MVP-A`** The Operator can import Hosted domains, Mailbox accounts, Aliases, quotas and DKIM keys with their selectors, and from `MVP-A+` password hashes, from a Modoboa installation, from the command line, with the report viewable in the Admin console.
 - **FR-73: Mail, filters, calendars and contacts import `MVP-A`** The Operator can import stored mail with flags, keywords, UIDVALIDITY and UIDs, Sieve scripts, and Radicale calendars and contacts.
 - **FR-74: Spam bootstrap from import `MVP-A`** The importer trains each Mailbox account's statistics from its Junk Mailbox (spam) and recent Inbox and Archive (not spam), and seeds Known correspondents from Sent.
 - **FR-75: Dry run and delta import `MVP-A`** The Operator can run the import as a dry run that writes a report without changing anything, and re-run it as many times as needed; each re-run imports only what changed.
@@ -184,11 +184,11 @@ Requirements from `ARCHITECTURE-SPINE.md` (AD ids are stable and cited by storie
 - **Packaging:** hardened systemd unit from Lorica (`Type=notify`, `WatchdogSec=`, `LoadCredentialEncrypted`), landed with the interim host of story 2.14 and packaged unchanged; signed `.deb` with SBOM at MVP-A, `.rpm` and repositories at `MVP-A+` (FR-86, AD-30).
 - **Interim host:** from slice 1 the owner's host runs the binary under the final unit and credential layout, with the Master key created by a minimal `tabellarius keys init` and a Preflight run before start; the host carries over to the Cutover unchanged (story 2.14, spine Deployment and environments).
 - **Delivery slices:** week 8, week 16, Cutover, public release (`MVP-A+`), MVP-B, as fixed in the spine; the per-slice effort estimate is produced in this workflow.
-- **Owner items pending** (spine Deferred): PRD §13 Q1 Modoboa hash schemes (before story 3.2), MPL-2.0 `webauthn-rs` (before the passkey story 15.22), AD-22 refinement of FR-87, UIDVALIDITY change at a full restore epoch. Stories touching them carry the item as a prerequisite. The AD-10 one-provider reading, the AD-10 plaintext retry, the AD-9 `queue/blobs/` reading and PRD §13 Q11 (password list source: Have I Been Pwned Pwned Passwords, story 3.11) are settled by the owner and gate no story.
+- **Owner items pending** (spine Deferred): MPL-2.0 `webauthn-rs` (before the passkey story 15.22), AD-22 refinement of FR-87, UIDVALIDITY change at a full restore epoch. Stories touching them carry the item as a prerequisite. The AD-10 one-provider reading, the AD-10 plaintext retry, the AD-9 `queue/blobs/` reading and PRD §13 Q11 (password list source: Have I Been Pwned Pwned Passwords, story 3.11) are settled by the owner and gate no story.
 
 ### UX Design Requirements
 
-The `bmad-ux` contract is `docs/prd/ux-designs/ux-tabellarius-2026-12-06/DESIGN.md` (look) and `EXPERIENCE.md` (behavior), with PRD section 7 and NFR-27 to NFR-29. Its intended changes (EXPERIENCE.md, Foundation) are absorbed in the PRD and in the stories they touch: Activation links instead of Administrator-set passwords (stories 2.5, 3.1, 3.2, 6.1, 11.4, 11.7, 11.10, 11.11), password rules (stories 3.1, 3.2, 3.11, 7.7, 7.8, 11.4, 11.7, 11.10, 18.12), phone layouts from 360 CSS pixels (stories 11.7, 11.8, 11.9, 12.7, 18.1, 18.2, 18.15), reflow to 320 CSS pixels on every MVP-A screen (stories 4.16, 7.8, 11.7 to 11.13, 12.3, 12.5, 12.7, 14.3, then 16.9 for every view and 18.15 for the Webmail), the calm-contemporary console with a neutral grey unknown status (stories 11.10, 14.3, 16.9), the 2-minute idle warning, the absolute-limit warning and activity reporting (stories 11.4, 11.10), the 5 to 60 second undo window (story 18.8), the single-key shortcut switch (story 18.9), the accessibility statement URL (stories 16.9, 18.15) and the formal French register (stories 16.10, 18.15). Every MVP-A screen story carries its NFR-28 criterion; other details are refined against the contract when a story is picked up.
+The `bmad-ux` contract is `docs/prd/ux-designs/ux-tabellarius-2026-12-06/DESIGN.md` (look) and `EXPERIENCE.md` (behavior), with PRD section 7 and NFR-27 to NFR-29. Its intended changes (EXPERIENCE.md, Foundation) are absorbed in the PRD and in the stories they touch: Activation links instead of Administrator-set passwords (stories 2.5, 3.1, 6.1, 15.26, 11.4, 11.7, 11.10, 11.11), password rules (stories 3.1, 3.2, 3.11, 7.7, 7.8, 11.4, 11.7, 11.10, 18.12), phone layouts from 360 CSS pixels (stories 11.7, 11.8, 11.9, 12.7, 18.1, 18.2, 18.15), reflow to 320 CSS pixels on every MVP-A screen (stories 4.16, 7.8, 11.7 to 11.13, 12.3, 12.5, 12.7, 14.3, then 16.9 for every view and 18.15 for the Webmail), the calm-contemporary console with a neutral grey unknown status (stories 11.10, 14.3, 16.9), the 2-minute idle warning, the absolute-limit warning and activity reporting (stories 11.4, 11.10), the 5 to 60 second undo window (story 18.8), the single-key shortcut switch (story 18.9), the accessibility statement URL (stories 16.9, 18.15) and the formal French register (stories 16.10, 18.15). Every MVP-A screen story carries its NFR-28 criterion; other details are refined against the contract when a story is picked up.
 
 ### FR Coverage Map
 
@@ -299,10 +299,10 @@ Five delivery slices from the architecture spine order the epics. Each epic buil
 
 | Slice | Epics | Stories | Estimate | Pace the estimate needs | Cumulative |
 | --- | --- | --- | --- | --- | --- |
-| 1. Week 8 | 1 to 3 | 46 | 8 weeks (the epic estimates sum to 7.5 to 9) | 5.8 stories a week | 8 weeks |
+| 1. Week 8 | 1 to 3 | 45 | 8 weeks (the epic estimates sum to 7.5 to 9) | 5.6 stories a week | 8 weeks |
 | 2. Week 16 | 4 to 6 | 34 | 8 weeks | 4.2 stories a week | 16 weeks |
 | 3. Cutover (`MVP-A`) | 7 to 14 | 60 | 8.5 to 14 weeks | 4.3 to 7.1 stories a week | 24.5 to 30 weeks (5.5 to 7 months) |
-| 4. Public release (`MVP-A+`) | 15 and 16 | 37 | 6 to 10 weeks | 3.7 to 6.2 stories a week | 30.5 to 40 weeks |
+| 4. Public release (`MVP-A+`) | 15 and 16 | 38 | 6 to 10 weeks | 3.8 to 6.3 stories a week | 30.5 to 40 weeks |
 | 5. MVP-B | 17 and 18 | 28 | 6 to 9 weeks | 3.1 to 4.7 stories a week | 36.5 to 49 weeks |
 
 The brief's checkpoint applies at the end of slice 1: if epics 1 to 3 take more than eight active weeks, the plan is redone against the research estimate (85 to 114 owner-weeks to Cutover), or CalDAV, CardDAV and List identities move out of `MVP-A`. The research estimate stays the fallback scenario; the Lorica-calibrated one is the plan. The breakdown holds 205 stories, each sized for one dev-agent session of one to three days. The plan therefore needs about 5 stories a week from slice 1; at 3 to 4 stories a week slice 1 alone takes 10 to 14 weeks. The pace measured over the first three weeks of slice 1 is the earliest reading of the checkpoint.
@@ -325,7 +325,7 @@ The owner can point the MX of a test domain at the server and mail is accepted o
 
 A User reads, flags, moves and searches their mail from Thunderbird and K-9 Mail over IMAP with a password or an App password, protected by rate limiting.
 **FRs covered:** FR-10 (Activation links), FR-17, FR-19, FR-20, FR-53, FR-54, FR-55, FR-62
-**Estimate:** 2 to 2.5 weeks (11 stories)
+**Estimate:** 2 to 2.5 weeks (10 stories)
 
 ### Slice 2: Week 16
 
@@ -403,7 +403,7 @@ The owner moves their real domain from Modoboa within a bounded window, with a r
 
 Masked aliases, received and sent aggregate reports, delivery history for Users, client autoconfiguration, local mail injection, audited Administrator access to mail content, passkeys and the remaining `MVP-A+` bullets of earlier FRs.
 **FRs covered:** FR-14, FR-28, FR-44, FR-46, FR-56, FR-57, FR-70, and the `MVP-A+` bullets of FR-6, FR-18, FR-63, FR-86, FR-87, FR-88, CR-4
-**Estimate:** 4 to 6 weeks (25 stories)
+**Estimate:** 4 to 6 weeks (26 stories)
 
 #### Epic 16: Ready for public release
 
@@ -1781,7 +1781,7 @@ So that slices 1 and 2 run on live traffic and the same host, key and data direc
 
 ## Epic 3: Read mail in Thunderbird
 
-A User reads, flags, moves and searches their mail from Thunderbird and K-9 Mail over IMAP with a password or an App password, through one authentication service protected by one rate limiter. This epic closes the week 8 checkpoint: mail received on port 25 is read in Thunderbird. Story 3.11 is not part of that checkpoint criterion. Story 3.2 needs the owner's answer to PRD §13 Q1 (Modoboa hash schemes) before it starts.
+A User reads, flags, moves and searches their mail from Thunderbird and K-9 Mail over IMAP with a password or an App password, through one authentication service protected by one rate limiter. This epic closes the week 8 checkpoint: mail received on port 25 is read in Thunderbird. Story 3.11 is not part of that checkpoint criterion. Story 3.2 moved to story 15.26, and its number is not used again.
 
 **Estimate:** 2 to 2.5 weeks
 
@@ -1838,39 +1838,6 @@ So that a stolen database does not reveal my password and no protocol accepts a 
 **Given** a sign-in attempt
 **When** it succeeds or fails
 **Then** an authentication event is written to the `auth` journal table with the protocol and the pseudonymized peer, the failure counter metric increments on failure without per-account labels (NFR-26), and the events follow the NFR-23 retention of 6 months with IP addresses pseudonymized after 30 days, through a prune with an explicit cutoff
-
-### Story 3.2: Accept imported Modoboa hashes and upgrade them on sign-in
-
-As a User moving from Modoboa,
-I want my existing password to keep working after import and be upgraded silently,
-So that the Cutover does not force me to reset my password, and weak legacy hashes disappear as I sign in.
-
-**Covers:** FR-17 (imported Modoboa hashes, replacement on next sign-in, weak schemes flagged with a count and a forced reset that issues Activation links; the Admin console view is epic 11), FR-10 (links for several accounts delivered as one list), AD-12 (typed imported hashes)
-**Prerequisites:** owner answer to PRD §13 Q1 (which hash schemes the Modoboa database holds), due before this story starts (PRD §13, spine Deferred)
-
-**Acceptance Criteria:**
-
-**Given** the schemes listed in the §13 Q1 answer
-**When** a credential is imported through the `auth` op that the epic 6 importer will emit (exercised in this story by test fixtures)
-**Then** each hash is stored typed by its scheme, an unsupported scheme is refused with a reason that the importer can report, and nothing is stored for it
-
-**Given** an account holding an imported hash
-**When** the User signs in successfully on IMAP
-**Then** the password is verified with the legacy verifier against the input as typed, not normalized, since Modoboa hashed it that way, and the stored credential is replaced by an argon2id hash of its NFKC-normalized form in the same flow (FR-17), so the next sign-in no longer uses the legacy verifier
-**And** a test with an accented password imported in decomposed form signs in, then signs in again with the composed form after the upgrade
-
-**Given** an imported hash in a scheme the project classifies as weak
-**When** it is stored
-**Then** it is flagged, and `tabellarius admin auth legacy-hashes` reports the number of accounts per legacy scheme and which accounts they are [ASSUMPTION: CLI report until the Admin console view of epic 11]
-
-**Given** an account with a legacy hash
-**When** the Administrator forces a reset with `tabellarius admin account force-password-reset`, for one account or for every account with a legacy hash
-**Then** the legacy hash is no longer accepted on any protocol, each account gets an Activation link (story 3.1) through which its User chooses a new password, and the action is audited [ASSUMPTION: forcing a reset disables the legacy hash at once]
-**And** a reset of several accounts prints their links as one list, once (FR-10)
-
-**Given** a sign-in against a legacy hash
-**When** its verification runs
-**Then** it goes through the same `auth::authenticate` path, rate limiter and acceptance matrix as any password
 
 ### Story 3.3: Create, scope and revoke App passwords
 
@@ -2266,14 +2233,14 @@ So that the passwords people choose resist guessing and credential stuffing with
 **Then** it is normalized to NFKC (story 3.1), then accepted from 15 to 128 characters, each Unicode code point of the normalized form counted as one character, with spaces and any Unicode character allowed, and no rule on character classes
 **And** the SHA-1 of the normalized form is computed, and its 64-bit prefix is looked up by binary search in the embedded list; a match refuses the password with a catalog reason code that the interfaces render as a rule not met, and the check never logs the password or its hash
 **And** the lookup is an exact match on the prefix only, with no fuzzy, substring, case-folded or edit-distance matching and no probabilistic structure such as a Bloom filter; the 64-bit truncation makes a false refusal negligible, and a test password one character away from a listed one is accepted
-**And** a password that contains or equals the account address, its local part, the Hosted domain or the product name, compared case-insensitively after NFKC normalization, is refused with its own catalog reason code (NIST SP 800-63B context-specific words)
+**And** a password that contains or equals the account address, its local part of at least 4 characters, the Hosted domain or the product name, compared case-insensitively after NFKC normalization, is refused with its own catalog reason code (NIST SP 800-63B context-specific words)
 **And** the same rules apply to Mailbox account and Administrator account passwords (test per account type)
 
 **Given** the check
 **When** it runs in a test with networking disabled
 **Then** it succeeds, and no request leaves the process (NFR-22)
 
-**Given** a password stored before it was chosen under these rules, such as an imported Modoboa hash (story 3.2)
+**Given** a password stored before it was chosen under these rules, such as an imported Modoboa hash (story 15.26)
 **When** its owner signs in
 **Then** it is accepted whatever its length, its presence in the list or the words it contains, since the rules apply only when a password is chosen
 **And** no setting or code path expires a password after a period of time
@@ -3302,11 +3269,10 @@ The owner imports their Modoboa directory, mail, filters, calendars and contacts
 ### Story 6.1: Import the Modoboa directory with a dry run and delta re-runs
 
 As an Operator,
-I want to import Hosted domains, Mailbox accounts, Aliases, quotas, password hashes and DKIM keys from Modoboa, first as a dry run and then as often as needed,
-So that Users keep their passwords and DNS keeps its DKIM selectors at Cutover.
+I want to import Hosted domains, Mailbox accounts, Aliases, quotas and DKIM keys from Modoboa, first as a dry run and then as often as needed,
+So that each User only has to choose a new password and DNS keeps its DKIM selectors at Cutover.
 
-**Covers:** FR-72 (all bullets; the console view of the report is FR-68 in epic 11), FR-75 (dry run and delta for the directory), FR-17 (imported hashes typed and flagged), FR-40 (imported keys keep their selectors), NFR-3, AD-2, AD-12, AD-17, AD-18, AD-30
-**Prerequisites:** owner answer to PRD §13 Q1 (the password hash schemes present in the owner's Modoboa database), from the spine's Deferred list
+**Covers:** FR-72 (its `MVP-A` bullets; the console view of the report is FR-68 in epic 11), FR-75 (dry run and delta for the directory), FR-10 (links for several accounts delivered as one list), FR-40 (imported keys keep their selectors), NFR-3, AD-2, AD-12, AD-17, AD-18, AD-30
 
 **Acceptance Criteria:**
 
@@ -3326,8 +3292,8 @@ So that Users keep their passwords and DNS keeps its DKIM selectors at Cutover.
 
 **Given** password hashes in the source
 **When** they are imported
-**Then** each is stored verbatim as a typed legacy credential through `auth`, verified and replaced on the next sign-in by the FR-17 machinery of epic 3, and weak schemes are flagged
-**And** the report lists every hash scheme found, how many accounts use it and which are weak; an account whose scheme has no verifier is imported without a usable password and flagged for a forced reset, which issues its Activation link (story 3.2, FR-10) [ASSUMPTION: the Q1 answer is expected to make this case empty]
+**Then** none of it is stored, and the report says so: each account is imported without a password
+**And** the links are issued by an explicit command, not by the import, so that a delta import repeated before the Cutover neither issues nor replaces one: `tabellarius admin account issue-links` issues an Activation link to every account that has no password and prints them once as one list (FR-10)
 
 **Given** a domain with DKIM enabled in Modoboa
 **When** it is imported
@@ -5151,10 +5117,10 @@ So that I run the server from one place and can prove who changed what.
 ### Story 11.11: Manage domains, accounts, Aliases and Catch-all in the Admin console
 
 As an Administrator,
-I want to manage Hosted domains, Mailbox accounts, quotas, Aliases, Catch-all rules and legacy password hashes from the console,
+I want to manage Hosted domains, Mailbox accounts, quotas, Aliases and Catch-all rules from the console,
 So that day-to-day directory work needs no command line.
 
-**Covers:** FR-68 (Hosted domains, Mailbox accounts, Aliases, Catch-all rules, quotas, legacy-hash status), FR-9, FR-10 (Activation links in the console), FR-12, FR-15 (setting the quota), FR-17 (legacy-hash bullet), AD-12 (link in the URL fragment), AD-13 (Activation link mail through `delivery::send_system`), AD-18 (pseudonymized target address), NFR-24, NFR-28
+**Covers:** FR-68 (Hosted domains, Mailbox accounts, Aliases, Catch-all rules, quotas), FR-9, FR-10 (Activation links in the console), FR-12, FR-15 (setting the quota), AD-12 (link in the URL fragment), AD-13 (Activation link mail through `delivery::send_system`), AD-18 (pseudonymized target address), NFR-24, NFR-28
 **Prerequisites:** bmad-ux contract (DESIGN.md, EXPERIENCE.md)
 
 **Acceptance Criteria:**
@@ -5188,10 +5154,9 @@ So that day-to-day directory work needs no command line.
 **When** an Administrator creates an Alias with local or external targets, or a Catch-all rule
 **Then** an Alias with an external target is marked as Forwarding, and a second Catch-all rule for one domain is refused
 
-**Given** the legacy-hash view
-**When** it loads
-**Then** it shows how many accounts still use imported or weak hashes, lists them, and a forced reset for one or all of them is audited
-**And** the forced reset shows the issued Activation links once: one panel for one account, one list for several accounts with Copy per row and a download of the list (FR-10)
+**Given** several selected accounts
+**When** the Administrator resets their passwords
+**Then** the action is audited and the console shows the issued Activation links once: one panel for one account, one list for several accounts with Copy per row and a download of the list (FR-10)
 
 **Given** every screen of this story in the browser end-to-end suite
 **When** it is rendered at 320 CSS pixels wide
@@ -5274,7 +5239,7 @@ So that I can follow the Cutover gate and the filter's health without the comman
 
 **Given** the import reports screen
 **When** it loads
-**Then** each import job shows its report, including every password hash scheme found and which are weak (FR-72)
+**Then** each import job shows its report, including the accounts that still have no password (FR-72)
 
 **Given** every screen of this story in the browser end-to-end suite
 **When** it is rendered at 320 CSS pixels wide
@@ -6088,7 +6053,7 @@ So that I switch the MX records only when every gate condition holds, without tr
 
 **Given** the item "dry-run import clean"
 **When** it is evaluated
-**Then** it passes only when the latest dry-run report (FR-75) has no error; warnings such as weak hash schemes or unsupported Sieve scripts are listed without failing the item `[ASSUMPTION: clean means no error]`
+**Then** it passes only when the latest dry-run report (FR-75) has no error; warnings such as unsupported Sieve scripts are listed without failing the item `[ASSUMPTION: clean means no error]`
 
 **Given** the item "off-host backup present and restore verified on a fresh host"
 **When** it is evaluated
@@ -6975,6 +6940,40 @@ So that I never need the command line for day-to-day administration.
 **Given** a CI parity test
 **When** it enumerates every `/api/v1/admin` operation
 **Then** each one is reachable from a console view, except a listed set of root-only or offline actions that stay on the command line by design `[ASSUMPTION: Administrator 2FA reset (FR-11), Master key creation, rotation and TPM binding (AD-30), setup, full restore and offline check (AD-30 lock)]`, and adding an operation without a view or an exception fails the test
+
+### Story 15.26: Accept imported Modoboa hashes and upgrade them on sign-in
+
+As a User moving from Modoboa,
+I want my existing password to keep working after import and be upgraded silently,
+So that the Cutover does not force me to reset my password, and weak legacy hashes disappear as I sign in.
+
+**Covers:** FR-17 (imported Modoboa hashes, replacement on next sign-in, weak schemes flagged with a count and a forced reset that issues Activation links; the Admin console view included), FR-10 (links for several accounts delivered as one list), AD-12 (typed imported hashes)
+Moved here from story 3.2 (owner, 2026-12-23): until it lands, an imported account chooses a new password through an Activation link (story 6.1).
+
+**Acceptance Criteria:**
+
+**Given** the schemes the supported Modoboa versions can write, taken from their source when this story starts
+**When** the epic 6 importer imports a credential
+**Then** each hash is stored typed by its scheme and the account gets no Activation link; for an unsupported scheme nothing is stored and the account gets its link as before
+**And** the import report lists every scheme found, how many accounts use it and which are weak (FR-72)
+
+**Given** an account holding an imported hash
+**When** the User signs in successfully on IMAP
+**Then** the password is verified with the legacy verifier against the input as typed, not normalized, since Modoboa hashed it that way, and the stored credential is replaced by an argon2id hash of its NFKC-normalized form in the same flow (FR-17), so the next sign-in no longer uses the legacy verifier
+**And** a test with an accented password imported in decomposed form signs in, then signs in again with the composed form after the upgrade
+
+**Given** an imported hash in a scheme the project classifies as weak
+**When** it is stored
+**Then** it is flagged, and `tabellarius admin auth legacy-hashes` reports the number of accounts per legacy scheme and which accounts they are, and the Admin console shows the same, with a forced reset for one or all of them, audited, whose links are shown once as one list (FR-10)
+
+**Given** an account with a legacy hash
+**When** the Administrator forces a reset with `tabellarius admin account force-password-reset`, for one account or for every account with a legacy hash
+**Then** the legacy hash is no longer accepted on any protocol, each account gets an Activation link (story 3.1) through which its User chooses a new password, and the action is audited [ASSUMPTION: forcing a reset disables the legacy hash at once]
+**And** a reset of several accounts prints their links as one list, once (FR-10)
+
+**Given** a sign-in against a legacy hash
+**When** its verification runs
+**Then** it goes through the same `auth::authenticate` path, rate limiter and acceptance matrix as any password
 
 ## Epic 16: Ready for public release
 
