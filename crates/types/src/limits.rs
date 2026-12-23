@@ -352,7 +352,10 @@ pub const SANDBOX_CHILD_ANON_BYTES: u64 = 8 * MIB;
 /// full and the server idle, glibc held 162 MiB of anonymous memory with
 /// its default arena count (78 MiB of it free in its arenas) and 116 MiB
 /// with the arenas capped at this value; jemalloc held 121 MiB and
-/// mimalloc 237 MiB. Not measured under load.
+/// mimalloc 237 MiB. Under load the cap costs up to about 8% of the messages
+/// a second flat out, and takes at least 40% off the peak then, and about 12%
+/// under the burst of NFR-2 (story 2.14). The owner accepted that cost, and
+/// `docs/testing.md` has the figures.
 pub const GLIBC_MALLOC_ARENAS: u64 = 2;
 
 /// Free memory one glibc arena holds beyond what is in use (fragmentation

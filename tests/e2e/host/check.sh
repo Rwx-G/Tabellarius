@@ -8,6 +8,9 @@ set -euo pipefail
 PROCEDURE=/procedure/interim-host.md
 FILES=/srv/host-files
 SERVICE=tabellarius.service
+MAIL_READER=/opt/mail-reader
+READER=tabellarius-read-mail.service
+MAIL=/run/harness/mail
 CREDENTIAL=/etc/credstore.encrypted/tabellarius-master-key
 STORE=$(dirname "$CREDENTIAL")
 HOST_SECRET=/var/lib/systemd/credential.secret
@@ -67,6 +70,11 @@ shown() { systemctl show --property "$1" --value "$SERVICE"; }
 seconds() { shown "$1" | sed -n 's/^\([0-9]*\)s$/\1/p'; }
 
 is_empty() { [ -z "$(ls -A "$1")" ]; }
+
+is_running() { [ "$(shown SubState)" = running ]; }
+
+# Whether the reader of the mail is at work, a unit that runs once.
+reads() { [ "$(systemctl show --property ActiveState --value "$READER")" = activating ]; }
 
 # Waits up to $1 seconds for a command to succeed.
 within() {
@@ -332,6 +340,9 @@ PID=$(shown MainPID)
 USER_ID=$(id -u tabellarius)
 [ "$(awk '$1 == "Uid:" { print $2, $3, $4, $5 }' "/proc/$PID/status")" = \
   "$USER_ID $USER_ID $USER_ID $USER_ID" ] || fail "the service runs as another user"
+ARENAS=$(shown Environment)
+case $ARENAS in MALLOC_ARENA_MAX=*) ;; *) fail "the unit does not cap the arenas" ;; esac
+tr '\0' '\n' < "/proc/$PID/environ" | grep -qxF "$ARENAS" || fail "the service is not told $ARENAS"
 CREDENTIALS=$(tr '\0' '\n' < "/proc/$PID/environ" | sed -n 's/^CREDENTIALS_DIRECTORY=//p')
 [ "$CREDENTIALS" = "/run/credentials/$SERVICE" ] || fail "no credential directory"
 grep -q "$KEK" "$CREDENTIALS/tabellarius-master-key" || fail "systemd did not open the credential"
@@ -350,6 +361,14 @@ ok "the service is ready, runs as its user, and has its key and its ports"
 
 run tabellarius admin domain add example.com || fail "no domain"
 run tabellarius admin account create user@example.com || fail "no account"
+ACCOUNT=$(sed -n 's/^account \([^ ]*\) .*/\1/p' <<< "$SAID" | head -n 1)
+[ "$ACCOUNT" ] || fail "no id: $SAID"
+run tabellarius admin account create other@example.com || fail "no second account"
+OTHER=$(sed -n 's/^account \([^ ]*\) .*/\1/p' <<< "$SAID" | head -n 1)
+[ "$OTHER" ] || fail "no id: $SAID"
+run tabellarius admin alias create team@example.com user@example.com other@example.com || fail "no Alias"
+ALIAS=$(tabellarius admin alias show team@example.com)
+[[ $ALIAS == *user@example.com* && $ALIAS == *other@example.com* ]] || fail "not an Alias of both: $ALIAS"
 DOMAINS=$(tabellarius admin domain list)
 ACCOUNTS=$(tabellarius admin account list)
 [[ $ACCOUNTS == *user@example.com* ]] || fail "the account is not listed"
@@ -358,10 +377,102 @@ KEYS_DIGEST=$(sha256sum "$DATA/server.keys")
 same_data() {
   [ "$(tabellarius admin domain list)" = "$DOMAINS" ] || fail "other domains $1"
   [ "$(tabellarius admin account list)" = "$ACCOUNTS" ] || fail "other accounts $1"
+  [ "$(tabellarius admin alias show team@example.com)" = "$ALIAS" ] || fail "another Alias $1"
   [ "$(sha256sum "$DATA/server.keys")" = "$KEYS_DIGEST" ] || fail "other keys $1"
   [ "$(sha256sum "$CREDENTIAL")" = "$CREDENTIAL_DIGEST" ] || fail "another credential $1"
   [ "$(ls -A "$STORE")" = "$(basename "$CREDENTIAL")" ] || fail "one more credential $1"
 }
+
+# Sends some messages to the address $2 on port 25, and keeps those that were
+# acknowledged in $MAIL/sent for each of the accounts named after it, their
+# names beginning with $1.
+send_mail_to() {
+  local name=$1 recipient=$2 account text
+  shift 2
+  run env "TABELLARIUS_HOST_RECIPIENT=$recipient" "TABELLARIUS_HOST_MAIL=$MAIL/new" \
+    "$MAIL_READER/tabellarius-tests" --ignored --exact --nocapture \
+    process_tests::inbound::kept::mail_is_sent_to_this_host || fail "the mail is not taken"
+  for text in "$MAIL/new"/*; do
+    for account; do
+      mkdir -p "$MAIL/sent/$account"
+      cp "$text" "$MAIL/sent/$account/$name-$(basename "$text")" || fail "no message was sent"
+    done
+    rm "$text"
+  done
+}
+
+# Mail for one account, and mail for both through the Alias.
+send_mail() {
+  send_mail_to "$1-alone" user@example.com "$ACCOUNT"
+  send_mail_to "$1-both" team@example.com "$ACCOUNT" "$OTHER"
+}
+
+# Reads the mail of the host in $MAIL/$1. Each message that was sent has to be
+# there once in each of its accounts, with its bytes below what the server
+# wrote above them, and nothing else.
+read_mail() {
+  local account
+  run sh "$MAIL_READER/read-mail.sh" "$MAIL/$1" || fail "the mail cannot be read $1"
+  [ "$(shown SubState)" = running ] || fail "the service does not run after its mail was read"
+  for account in "$ACCOUNT" "$OTHER"; do holds_what_was_sent "$1" "$account"; done
+}
+
+holds_what_was_sent() {
+  local text stored found left
+  left=$(ls "$MAIL/$1/$2" | wc -l)
+  for text in "$MAIL/sent/$2"/*; do
+    found=0
+    for stored in "$MAIL/$1/$2"/*; do
+      if tail -c "$(stat -c %s "$text")" "$stored" | cmp -s - "$text"; then
+        [ "$(head -c 13 "$stored")" = "Return-Path: " ] || fail "no trace above the text of $stored"
+        found=$((found + 1))
+      fi
+    done
+    [ "$found" -eq 1 ] || fail "$(basename "$text") is $found times in the account $2 $1"
+    left=$((left - 1))
+  done
+  [ "$left" -eq 0 ] || fail "$left messages nobody sent are in the account $2 $1"
+}
+
+# The mail read in $MAIL/$1 is in $MAIL/$2 as it was, whole, under the same
+# keys.
+kept_mail() {
+  local stored account
+  cmp "$MAIL/$1/keys" "$MAIL/$2/keys" || fail "other account keys in $2 than in $1"
+  for account in "$ACCOUNT" "$OTHER"; do
+    for stored in "$MAIL/$1/$account"/*; do
+      cmp "$stored" "$MAIL/$2/$account/$(basename "$stored")" || fail "a message of $1 is another in $2"
+    done
+  done
+}
+
+# Interrupts the reader twice while it reads, as the keys of a terminal do:
+# every process of its group is told. $1 seconds are between the two.
+interrupt_the_reader() {
+  local reading status=0 deadline=$((SECONDS + 60))
+  # The shell has what it starts in the background ignore the first signal.
+  setsid env --default-signal=INT sh "$MAIL_READER/read-mail.sh" "$MAIL/interrupted-$1" >> "$OUTPUT" 2>&1 &
+  reading=$!
+  # Without a pause: the reading may be short.
+  until reads; do ((SECONDS < deadline)) || fail "the reader does not read"; done
+  kill -INT -- "-$reading"
+  sleep "$1"
+  kill -INT -- "-$reading" 2>> "$OUTPUT" || true
+  wait "$reading" || status=$?
+  [ "$status" -eq 130 ] || fail "status $status of a reader that is interrupted"
+  within 30 is_running || fail "the service is left stopped by a reader interrupted twice"
+  ! reads || fail "the reader goes on"
+  [ ! -e "/run/systemd/system/$READER" ] || fail "the unit of the reader is left"
+  [ -z "$(find /var/tmp -maxdepth 1 -name 'tabellarius-read-mail.*')" ] || fail "a copy of the data is left"
+}
+
+send_mail first
+read_mail before
+ok "the mail that comes in on port 25 is stored as it was sent, in each account it is for"
+for PAUSE in 0 0.05 0.3; do interrupt_the_reader "$PAUSE"; done
+same_data "after the reader was interrupted"
+ok "a reader that is interrupted twice gives the service back and leaves nothing"
+PID=$(shown MainPID)
 
 run tabellarius preflight || fail "the checks do not pass beside the server"
 [ "$(shown MainPID)" = "$PID" ] || fail "the checks stopped the server"
@@ -396,7 +507,6 @@ within 30 tried_again || fail "not started again without its address"
 step restarts || fail "the restarts are not counted"
 [ "${SAID#NRestarts=}" -ge 2 ] || fail "$SAID after several starts"
 ip address add 192.0.2.77/32 dev lo
-is_running() { [ "$(shown SubState)" = running ]; }
 within 30 is_running || fail "the service does not come back once its address is there"
 systemctl stop "$SERVICE"
 ip address del 192.0.2.77/32 dev lo
@@ -420,15 +530,12 @@ ok "status $FORBIDDING forbids a restart"
 
 # --- Another binary -----------------------------------------------------------
 
-# The same binary, but for the version it says it is.
+# Another build, of the same sources under another version.
 OLD=$FILES
 NEW=/opt/new-files
-VERSION=$("$BINARY" --version | sed -n 's/^tabellarius \([0-9.]*[0-9]\)$/\1/p')
-[ "$VERSION" ] || fail "no version in $("$BINARY" --version)"
-OTHER=$(sed 's/.$//' <<< "$VERSION")$(((${VERSION: -1} + 1) % 10))
 cp -r "$OLD" "$NEW"
-LC_ALL=C sed -i "s/${VERSION//./\\.}/$OTHER/g" "$NEW/tabellarius"
-[ "$("$NEW/tabellarius" --version)" = "tabellarius $OTHER" ] || fail "no other version"
+cp /opt/next/tabellarius "$NEW/tabellarius"
+[ "$("$NEW/tabellarius" --version)" != "$("$BINARY" --version)" ] || fail "no other version"
 
 # The service runs $1, and the version kept beside it is $2.
 runs() {
@@ -451,12 +558,23 @@ for TIME in first second; do
 done
 ok "a new version, replaced twice, opens the same data and leaves the old one"
 
+read_mail replaced
+kept_mail before replaced
+send_mail second
+read_mail continued
+kept_mail replaced continued
+runs "$NEW" "$OLD"
+same_data "after the new version took mail"
+ok "a new version keeps the mail of the old one whole, under the same keys, and takes more"
+
 for TIME in first second; do
   step rollback || fail "the old version cannot be put back a $TIME time"
   runs "$OLD" "$OLD"
   same_data "after the old version was put back a $TIME time"
 done
-ok "the old version is put back, with the same data"
+read_mail back
+kept_mail continued back
+ok "the old version is put back, with the same data and the mail of both"
 
 # One that was cut short before the restart: the file is new, and the version
 # that runs is not.

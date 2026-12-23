@@ -5,7 +5,7 @@
 # tests of the binary that have the peer MTA send to it. The target
 # `host-files` is what docs/operations/interim-host.md copies to a host, and
 # `host` such a host: systemd, without those files, which `run.sh host` gives
-# it.
+# it. `mail-reader` is what writes out the mail such a host holds.
 ARG CI_IMAGE
 
 # The cache of builds is the same for every copy of the repository on a
@@ -18,6 +18,17 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/target,sharing=locked \
     find . -path ./target -prune -o -type f -exec touch {} + && \
+    cargo build --release --locked --bin tabellarius \
+    && cp target/release/tabellarius /usr/local/bin/tabellarius
+
+# The next version of the server: the same sources under another version
+# number, which every crate has in it, built again.
+FROM build AS build-next
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/work/target,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch {} + && \
+    sed -i 's/^version = "\([0-9]*\.[0-9]*\)\.[0-9]*"$/version = "\1.999"/' Cargo.toml && \
+    sed -i '/^name = "tabellarius/ { n; s/\.[0-9]*"$/.999"/ }' Cargo.lock && \
     cargo build --release --locked --bin tabellarius \
     && cp target/release/tabellarius /usr/local/bin/tabellarius
 
@@ -54,6 +65,10 @@ CMD ["tabellarius-tests", "--ignored", "--nocapture", "--test-threads=1", \
 FROM scratch AS host-files
 COPY --from=build /usr/local/bin/tabellarius /work/dist/ /
 
+FROM scratch AS mail-reader
+COPY --from=build-mail /usr/local/bin/tabellarius-tests /
+COPY tests/e2e/host/read-mail.sh /
+
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS host
 # The sysctls a container could set are those of the machine under it.
 RUN set -eu; \
@@ -62,6 +77,8 @@ RUN set -eu; \
     rm -rf /var/lib/apt/lists/*; \
     systemctl mask systemd-sysctl.service systemd-binfmt.service
 COPY --from=build-signed-zone /usr/local/bin/signed-zone-dnscheck /usr/local/bin/
+COPY --from=mail-reader / /opt/mail-reader/
+COPY --from=build-next /usr/local/bin/tabellarius /opt/next/
 COPY --chmod=755 tests/e2e/host/tabellarius /usr/local/bin/tabellarius
 ENV container=docker
 STOPSIGNAL SIGRTMIN+3
@@ -78,5 +95,7 @@ CMD ["sh", "-c", "signed-zone-dns --ignored --nocapture && signed-zone-dnscheck 
 FROM ${CI_IMAGE}
 COPY --from=build /usr/local/bin/tabellarius /usr/local/bin/tabellarius
 RUN useradd --system --uid 10001 tabellarius
+# As the unit of dist/ sets it.
+ENV MALLOC_ARENA_MAX=2
 USER 10001
 CMD ["sh", "-c", "tabellarius --version && exec sleep infinity"]

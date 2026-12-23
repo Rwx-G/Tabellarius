@@ -18,6 +18,7 @@ use std::process::Command;
 
 use serde::Deserialize;
 use tabellarius_types::egress::Egress;
+use tabellarius_types::limits::GLIBC_MALLOC_ARENAS;
 
 mod common;
 #[path = "common/emoji_data.rs"]
@@ -1358,6 +1359,18 @@ fn the_image_of_the_server_under_test_gets_every_member() {
         &members_outside_the_build_context(&metadata, &without),
         "smtp-proto-tab",
     );
+}
+
+/// What it holds is then what the server holds under the unit of `dist/`.
+#[test]
+fn the_image_of_the_server_under_test_caps_the_arenas_of_the_allocator() {
+    let stages = read(&workspace_root().join("tests/e2e/sut/Dockerfile"));
+    let (_, last) = stages.rsplit_once("\nFROM ").expect("a stage");
+    let told: Vec<&str> = last
+        .lines()
+        .filter_map(|line| line.strip_prefix("ENV MALLOC_ARENA_MAX="))
+        .collect();
+    assert_eq!(told, [GLIBC_MALLOC_ARENAS.to_string()]);
 }
 
 // ---------------------------------------------------------------------------

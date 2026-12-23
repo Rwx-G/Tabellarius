@@ -40,7 +40,7 @@ use tabellarius_admin::{
 };
 use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, SetError, Setting, Settings, Value};
-use tabellarius_crypto::{CREDENTIAL_NAME, SigningKey, SigningKeyType};
+use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_delivery::{Delivery, FanOut, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_directory::{Directory, MtaStsMode};
 use tabellarius_queue::{
@@ -462,8 +462,18 @@ async fn open_store(
     registries: Result<Registries, InvalidRegistry>,
     clock: Arc<dyn Clock>,
 ) -> Store {
-    site.take_over_data();
     let keys = test_master_keys(&site.credentials()).expect("the test KEK");
+    open_store_under(keys, site, registries, clock).await
+}
+
+/// [`open_store`], for data under other Master keys than those of the tests.
+async fn open_store_under(
+    keys: Arc<MasterKeys>,
+    site: &Site,
+    registries: Result<Registries, InvalidRegistry>,
+    clock: Arc<dyn Clock>,
+) -> Store {
+    site.take_over_data();
     let registries = registries.unwrap_or_else(|error| panic!("{error}"));
     Store::open_with_intents(
         site.data(),

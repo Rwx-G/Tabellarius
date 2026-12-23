@@ -78,7 +78,8 @@ jobs:
     name: The procedure of the interim host under systemd
     if: github.repository == 'Rwx-G/Tabellarius'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The server is built twice, for the upgrade, and its tests once.
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:

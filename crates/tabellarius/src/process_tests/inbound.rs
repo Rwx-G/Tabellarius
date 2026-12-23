@@ -28,6 +28,10 @@ mod lazyfs;
 
 use lazyfs::{DEFAULT_POWER_CUTS, LazyFs, POWER_CUTS};
 
+#[path = "inbound/arenas.rs"]
+mod arenas;
+#[path = "inbound/kept.rs"]
+mod kept;
 #[path = "inbound/relayed.rs"]
 mod relayed;
 
@@ -156,7 +160,11 @@ impl Peer {
     }
 
     fn say(&mut self, text: &str) -> Option<String> {
-        self.0.get_mut().write_all(text.as_bytes()).ok()?;
+        self.say_bytes(text.as_bytes())
+    }
+
+    fn say_bytes(&mut self, bytes: &[u8]) -> Option<String> {
+        self.0.get_mut().write_all(bytes).ok()?;
         self.reply()
     }
 
@@ -246,29 +254,15 @@ fn found_by(
     copy_files(data, &copy.data());
     current_thread().block_on(async {
         let store = open_store(&copy, registries, Arc::new(SystemClock)).await;
-        let of_accounts = accounts
-            .iter()
-            .map(|&account| DatabaseName::Account(account));
-        for database in [DatabaseName::Global, DatabaseName::Queue]
-            .into_iter()
-            .chain(of_accounts)
-        {
-            let found: Vec<String> = store
-                .read(database, |reader| {
-                    reader
-                        .prepare("SELECT * FROM pragma_integrity_check")?
-                        .query_map([], |row| row.get(0))?
-                        .collect()
-                })
-                .await
-                .expect("read");
-            assert_eq!(found, ["ok"], "{database}");
-        }
         let store = Arc::new(store);
+        check_databases(&store, accounts).await;
         let open_records = make_the_copies(&store).await;
         let mut messages = Vec::new();
         for &account in accounts {
-            messages.push(messages_of(&store, account).await);
+            let of_account = messages_of(&store, account).await.into_iter();
+            let with_text = of_account
+                .map(|(_, message, bytes)| (message, String::from_utf8(bytes).expect("text")));
+            messages.push(with_text.collect());
         }
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
@@ -277,6 +271,27 @@ fn found_by(
             messages,
         }
     })
+}
+
+/// Fails unless the databases of the server and those of `accounts` pass the
+/// checks of SQLite.
+async fn check_databases(store: &Store, accounts: &[AccountId]) {
+    let of_accounts = accounts
+        .iter()
+        .map(|&account| DatabaseName::Account(account));
+    let of_server = [DatabaseName::Global, DatabaseName::Queue];
+    for database in of_server.into_iter().chain(of_accounts) {
+        let found: Vec<String> = store
+            .read(database, |reader| {
+                reader
+                    .prepare("SELECT * FROM pragma_integrity_check")?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
+            .await
+            .expect("read");
+        assert_eq!(found, ["ok"], "{database}");
+    }
 }
 
 /// Has every record of `store` make its copies, and says how many had some to
@@ -315,8 +330,8 @@ async fn make_the_copies(store: &Arc<Store>) -> usize {
     open_records
 }
 
-/// The messages of `account`, with their bytes.
-async fn messages_of(store: &Store, account: AccountId) -> Vec<(StoredMessage, String)> {
+/// The messages of `account`, with their numbers and their bytes.
+async fn messages_of(store: &Store, account: AccountId) -> Vec<(u64, StoredMessage, Vec<u8>)> {
     let ids: Vec<i64> = store
         .read(DatabaseName::Account(account), |reader| {
             reader
@@ -335,7 +350,7 @@ async fn messages_of(store: &Store, account: AccountId) -> Vec<(StoredMessage, S
             .open_account_blob(account, message.blob, Vec::new())
             .await;
         let (_, bytes) = opened.expect("every message has its blob");
-        messages.push((message, String::from_utf8(bytes).expect("text")));
+        messages.push((id.get(), message, bytes));
     }
     messages
 }
@@ -849,15 +864,14 @@ fn connect_from(from: Ipv4Addr, to: SocketAddr) -> std::io::Result<tokio::net::T
     tokio::net::TcpStream::from_std(stream)
 }
 
-/// Sends message `number` to `address` over a connection of its own, from
-/// one of many addresses. `None` when the server does not take it now.
-async fn bring(number: u64, to: SocketAddr, address: &str) -> Option<()> {
+/// Sends `text` to `address` over a connection of its own, from one of many
+/// addresses. `None` when the server does not take it now.
+async fn bring(text: &str, to: SocketAddr, address: &str) -> Option<()> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     // Each address has fewer connections than it may have.
     let peer = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
     let from = Ipv4Addr::new(127, 200, peer[3], 1);
     let mut stream = tokio::io::BufReader::new(connect_from(from, to).ok()?);
-    let text = text_of(number, SMALLEST << (number % (DOUBLINGS + 1)));
     let commands = [
         (String::new(), "220 "),
         ("EHLO client.example.net\r\n".to_owned(), "250 "),
@@ -886,15 +900,9 @@ async fn bring(number: u64, to: SocketAddr, address: &str) -> Option<()> {
     Some(())
 }
 
-/// NFR-2: what a burst of mail has the server hold.
-#[test]
-#[ignore = "takes minutes, on a release build: sh scripts/check.sh burst"]
-fn a_burst_of_mail_stays_within_the_memory_ceiling() {
-    let site = Site::new();
-    let at = free_address();
-    site.configure(&listener("smtp", at));
-    let mut server = site.serve();
-    server.wait_ready();
+/// Has the server of `site` host [`DOMAIN`] with the accounts of the
+/// reference load, and gives their addresses.
+fn add_the_reference_accounts(site: &Site) -> Vec<String> {
     site.administer(&["domain", "add", DOMAIN]);
     let addresses: Vec<String> = (1..=REFERENCE_ACCOUNTS)
         .map(|number| format!("user{number:02}@{DOMAIN}"))
@@ -902,6 +910,12 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
     for address in &addresses {
         site.administer(&["account", "create", address]);
     }
+    addresses
+}
+
+/// Adds an Alias for each [`BURST_TEAM`] of `addresses`, and gives those of
+/// the Aliases.
+fn add_the_teams(site: &Site, addresses: &[String]) -> Vec<String> {
     let mut teams = Vec::new();
     for (number, targets) in addresses.as_chunks::<BURST_TEAM>().0.iter().enumerate() {
         let team = format!("team{number:02}@{DOMAIN}");
@@ -909,8 +923,12 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
         site.administer(&[&["alias", "create", &team], &targets[..]].concat());
         teams.push(team);
     }
-    let pid = server.pid();
-    let idle = anonymous_memory(pid).expect("it runs");
+    teams
+}
+
+/// Runs `load`, and gives what it gives with the most anonymous memory the
+/// process `pid` had meanwhile.
+fn with_peak_memory<T>(pid: u32, load: impl FnOnce() -> T) -> (T, u64) {
     let is_over = Arc::new(AtomicBool::new(false));
     let watched_until = Arc::clone(&is_over);
     let watching = std::thread::spawn(move || {
@@ -921,14 +939,45 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
         }
         peak
     });
+    let given = load();
+    is_over.store(true, Ordering::Relaxed);
+    (given, watching.join().expect("watched"))
+}
 
+/// NFR-2: what a burst of mail has the server hold.
+#[test]
+#[ignore = "takes minutes, on a release build: sh scripts/check.sh burst"]
+fn a_burst_of_mail_stays_within_the_memory_ceiling() {
+    let site = Site::new();
+    let peak = bring_the_burst(&site, site.serve_command()).peak;
+    assert!(peak < PEAK_MEMORY_CEILING_BYTES, "{peak} bytes");
+}
+
+/// The anonymous memory of a server, in bytes.
+struct BurstMemory {
+    before: u64,
+    peak: u64,
+    after: u64,
+}
+
+/// Brings the burst to the server `command` starts on `site`, and fails when
+/// it was not carried: the memory is then not that of the burst.
+fn bring_the_burst(site: &Site, command: Command) -> BurstMemory {
+    let at = free_address();
+    site.configure(&listener("smtp", at));
+    let mut server = site.start(command);
+    server.wait_ready();
+    let addresses = add_the_reference_accounts(site);
+    let teams = add_the_teams(site, &addresses);
+    let pid = server.pid();
+    let before = anonymous_memory(pid).expect("it runs");
     let count = u64::from(BURST_PER_SECOND * BURST_SECONDS);
     let begun = now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("runtime");
-    let (offered_in, brought_again) = runtime.block_on(async {
+    let burst = async {
         let brought_again = Arc::new(AtomicU64::new(0));
         let mut ticks = tokio::time::interval(Duration::from_secs(1) / BURST_PER_SECOND);
         // A tick that comes late does not move the next ones.
@@ -944,7 +993,8 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
             let address = of[number as usize % of.len()].clone();
             let brought_again = Arc::clone(&brought_again);
             messages.spawn(async move {
-                while bring(number, at, &address).await.is_none() {
+                let text = text_of(number, SMALLEST << (number % (DOUBLINGS + 1)));
+                while bring(&text, at, &address).await.is_none() {
                     brought_again.fetch_add(1, Ordering::Relaxed);
                     sleep(COMES_BACK_AFTER).await;
                 }
@@ -959,15 +1009,45 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
         });
         taken.await.expect("the burst is taken");
         (offered_in, brought_again.load(Ordering::Relaxed))
-    });
-    let taken_in = now() - begun;
-    let ended = |how: &str| {
-        server
-            .log()
-            .matches(&format!("inbound record {how}"))
-            .count()
     };
-    // The copies may come after the burst, but one after the other.
+    let load = || {
+        let (offered_in, brought_again) = runtime.block_on(burst);
+        let taken_in = now() - begun;
+        let recorded = wait_for_the_copies(&server);
+        (offered_in, taken_in, brought_again, recorded, now() - begun)
+    };
+    let ((offered_in, taken_in, brought_again, recorded, copied_in), peak) =
+        with_peak_memory(pid, load);
+    let after = anonymous_memory(pid).expect("it runs");
+    println!(
+        "burst: {count} messages offered in {offered_in:?} and taken in {taken_in:?}, \
+         {brought_again} brought again; {recorded} of them for {BURST_TEAM} accounts, which had \
+         their copies after {copied_in:?}; anonymous memory {before} bytes before, {peak} at \
+         most, {after} after, for a ceiling of {PEAK_MEMORY_CEILING_BYTES}"
+    );
+    let log = server.stop();
+    let stored = log.matches("message stored").count() as u64;
+    assert!(stored >= count, "{stored} stored");
+    assert!(recorded >= count / TO_SEVERAL_EVERY, "{recorded} recorded");
+    let most = count as f64 * BROUGHT_AGAIN_AT_MOST;
+    assert!(
+        (brought_again as f64) < most,
+        "{brought_again} brought again"
+    );
+    BurstMemory {
+        before,
+        peak,
+        after,
+    }
+}
+
+/// Waits until `server` made the copies of every message it recorded, and says
+/// how many it did. They may come after the burst, but one after the other.
+fn wait_for_the_copies(server: &Server) -> u64 {
+    let ended = |how: &str| {
+        let line = format!("inbound record {how}");
+        server.log().matches(&line).count()
+    };
     let (mut done, mut since) = (0, now());
     while done < ended("accepted") {
         std::thread::sleep(Duration::from_millis(100));
@@ -982,25 +1062,7 @@ fn a_burst_of_mail_stays_within_the_memory_ceiling() {
             server.log()
         );
     }
-    let (recorded, copied_in) = (ended("done") as u64, now() - begun);
-    is_over.store(true, Ordering::Relaxed);
-    let peak = watching.join().expect("watched");
-    println!(
-        "burst: {count} messages offered in {offered_in:?} and taken in {taken_in:?}, \
-         {brought_again} brought again; {recorded} of them for {BURST_TEAM} accounts, which had \
-         their copies after {copied_in:?}; anonymous memory {idle} bytes before, {peak} at most, \
-         for a ceiling of {PEAK_MEMORY_CEILING_BYTES}"
-    );
-    let log = server.stop();
-    let stored = log.matches("message stored").count() as u64;
-    assert!(stored >= count, "{stored} stored");
-    assert!(recorded >= count / TO_SEVERAL_EVERY, "{recorded} recorded");
-    let most = count as f64 * BROUGHT_AGAIN_AT_MOST;
-    assert!(
-        (brought_again as f64) < most,
-        "{brought_again} brought again"
-    );
-    assert!(peak < PEAK_MEMORY_CEILING_BYTES, "{peak} bytes");
+    done as u64
 }
 
 #[test]
