@@ -29,6 +29,7 @@ context:
 - **Rate.** A burst, then one more attempt each interval. Defaults in `types::limits`, with their reason: 20 then one a minute for a source; 50 then one a minute for an account. Settings change them within bounds, and are marked as weakening security.
 - **Known sources.** A source with a success for the account within 30 days (a setting, no longer than the journal keeps addresses) is spared the limit of the account, not that of the source. They are read back from the journal of sign-ins at start. A success with an App password makes a source known too.
 - **App passwords** are looked up before the limiter is asked, and a hit is never limited. A miss is charged like a wrong password.
+- **Successes** cost a write each, and an App password costs no hash: a client that signs in again and again could fill the journal and keep the writer busy. The sign-ins that succeed for one account from one source, through one protocol, are one row for each hour, with their number and the time of the last. Past a rate no client needs, they are limited like the others, in a count of their own that no wrong password feeds.
 - **Answer.** A limited sign-in is told so, with how long to wait: another error than a refusal, so that a client does not ask its owner for another password. It is given without a hash and without looking at the password, and is the same for an address without an account.
 - **Bounded memory.** Tables of a fixed size, in the budget of `types::limits`, under keys made with a random key of the process. A full table drops the key nearest to being forgotten, so many new sources do not free one that is limited.
 - **Ephemeral.** Nothing of the limiter is written. A limited attempt is counted by a metric (protocol, source or account; no account label) and as a failure of the journal.
@@ -69,6 +70,7 @@ context:
 
 **Execution:**
 - [ ] `crates/types` -- limits, IPv4 prefix, budget line
+- [ ] `crates/auth` -- the journal of the sign-ins that succeed, by the hour (question of 3.3)
 - [ ] `crates/auth` -- limiter as a module of its own, known sources, new error, property tests of the rate against a simple model
 - [ ] `crates/tabellarius` -- settings, metrics, wiring; `crates/imap` -- the answer, with a response code
 - [ ] `crates/tabellarius/src/imap.rs` -- a sign-in that cannot be judged is an error in the log once in a while, not each time: any peer can repeat it while the store fails (review of 3.5)
