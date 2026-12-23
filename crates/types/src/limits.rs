@@ -671,7 +671,8 @@ pub const SMTP_RECIPIENTS_MAX: usize = 100;
 /// The recipients one session may name that are refused for good, before it
 /// is closed: whoever guesses addresses pays a connection for so many. A
 /// sender with a stale list has a final answer for as many at each try, so
-/// it comes to the end of it.
+/// it comes to the end of it. For a Trusted relay the count starts again with
+/// each message stored: strangers name the recipients, in as many messages.
 pub const SMTP_RECIPIENTS_REFUSED_MAX: usize = 20;
 
 /// The `RCPT` commands of one transaction, those past
@@ -710,8 +711,10 @@ const _: () = assert!(
 /// The memory one session may hold, the text of its message excluded, which
 /// counts in [`SPOOL_MEMORY_BYTES`]: its buffers, the longest command, the
 /// envelope of [`SMTP_RECIPIENTS_MAX`] recipients with their DSN parameters,
-/// the chunk of a spool file, and room for the TLS session of
-/// [`TLS_SESSION_BYTES`]. `crates/smtp/tests/memory.rs` measures it.
+/// the chunk of a spool file, and its TLS session. That one holds the most
+/// with a handshake message the peer starts after the handshake and does not
+/// end, more than with a record of data cut before its end.
+/// `crates/smtp/tests/memory.rs` measures both.
 pub const SMTP_SESSION_BYTES: u64 = 320 * KIB;
 
 /// The messages held in memory while they are received, all sessions
@@ -752,6 +755,7 @@ pub const SMTP_SESSIONS_BYTES: u64 = SMTP_CONNECTIONS_MAX as u64 * SMTP_SESSION_
 const _: () = assert!(
     IDLE_ANON_MEMORY_CEILING_BYTES
         + SMTP_SESSIONS_BYTES
+        + SMTP_GUESSERS_BYTES
         // The delivery of the largest message, which is read whole: its
         // bytes, what reading any message may take, and what the parts of
         // the bytes past the default size may decode to.
@@ -769,6 +773,54 @@ const _: () = assert!(
         && SMTP_MESSAGE_SIZE_MAX_BYTES + SMTP_EXCESS_BYTES_MAX <= MIME_SOURCE_MAX_BYTES,
     "the bounds of the largest message do not hold together"
 );
+
+/// The unknown recipients one address may name within
+/// [`SMTP_GUESSES_PERIOD`], all its sessions together. An IPv6 network of 64
+/// bits counts as one address. Past it, the refusal of each further one waits
+/// for [`SMTP_GUESS_WAIT`] until the period is over: more than the stale list
+/// of a sender, and nothing beside the addresses a guesser has to try. An
+/// initial value.
+pub const SMTP_GUESSES_MAX: usize = 100;
+
+/// Those of one IPv6 network of 48 bits, what a subscriber may have. Several
+/// subscribers may share one, so it takes more than one of its networks at
+/// the limit above to have the others wait.
+pub const SMTP_GUESSES_PER_NETWORK_MAX: usize = 4 * SMTP_GUESSES_MAX;
+
+/// How long the unknown recipients of an address are remembered, from the
+/// first one.
+pub const SMTP_GUESSES_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+/// The addresses, and IPv6 networks, whose unknown recipients are counted at
+/// once. Past it no other one is counted, and none is forgotten: whoever
+/// fills the table wins nothing for an address that is in it.
+pub const SMTP_GUESSERS_MAX: usize = 4_096;
+
+/// What counting them takes at most; nothing on an idle server.
+pub const SMTP_GUESSERS_BYTES: u64 = 512 * KIB;
+
+/// How long the refusal of an unknown recipient waits once its address is
+/// past [`SMTP_GUESSES_MAX`]. A peer that leaves keeps its place among
+/// [`SMTP_CONNECTIONS_PER_ADDRESS_MAX`] until then: an address learns of that
+/// many unknown recipients in each wait. An initial value.
+pub const SMTP_GUESS_WAIT: Duration = Duration::from_secs(30);
+
+const _: () = {
+    assert!(
+        SMTP_RECIPIENTS_REFUSED_MAX < SMTP_GUESSES_MAX,
+        "one session of a sender with a stale list slows its address"
+    );
+    // RFC 5321, section 4.5.3.2.3: a sender waits five minutes for it.
+    assert!(
+        SMTP_GUESS_WAIT.as_secs() * 2 <= 5 * 60,
+        "a sender leaves before the refusal"
+    );
+    assert!(
+        SMTP_GUESS_WAIT.as_secs() * SMTP_RECIPIENTS_REFUSED_MAX as u64
+            <= SMTP_SESSION_TIMEOUT.as_secs() / 2,
+        "the waits of a session leave no time to its known recipients"
+    );
+};
 
 /// NFR-7: from the start of the process to the first connection accepted,
 /// on the reference load.

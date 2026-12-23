@@ -3,12 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+mod logs;
 mod scratch;
 #[expect(dead_code, reason = "the tests of the directory use the rest")]
 mod support;
 
 use std::io::Write;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -16,21 +16,26 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use logs::Lines;
 use scratch::Scratch;
 use support::{
-    DIALOGUES, Heard, MAIL_HOST, MAX_SIZE, NOW_UNIX_MS, PEER, Script, Stage, account, found,
+    DIALOGUES, Heard, MAIL_HOST, MAX_SIZE, NOW_UNIX_MS, PEER, RELAY, Script, Stage, account, found,
+    timed,
 };
 use tabellarius_crypto::{CHUNK_LEN, TAG_LEN};
 use tabellarius_directory::AccountState;
 use tabellarius_smtp::{
     Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, Returned,
 };
+use tabellarius_types::Clock;
 use tabellarius_types::limits::{
-    SMTP_COMMAND_TIMEOUT, SMTP_DATA_READ_TIMEOUT, SMTP_EXCESS_BYTES_MAX, SMTP_IDLE_COMMANDS_MAX,
-    SMTP_LINGER, SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECEIVED_HEADERS_MAX,
-    SMTP_RECIPIENT_COMMANDS_MAX, SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX,
-    SMTP_SESSION_TIMEOUT, SMTP_TEXT_LINE_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
+    SESSION_READ_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT, SMTP_DATA_READ_TIMEOUT, SMTP_EXCESS_BYTES_MAX,
+    SMTP_GUESS_WAIT, SMTP_GUESSES_MAX, SMTP_GUESSES_PERIOD, SMTP_IDLE_COMMANDS_MAX, SMTP_LINGER,
+    SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECEIVED_HEADERS_MAX, SMTP_RECIPIENT_COMMANDS_MAX,
+    SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
+    SMTP_TEXT_LINE_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
+use tabellarius_types::peer::{OriginalClient, Peer};
 use tabellarius_types::utc::Rfc5322;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
@@ -39,6 +44,17 @@ const READY: &str = "EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\n"
 /// The codes of the replies to [`READY`], the greeting included.
 const READY_CODES: [&str; 4] = ["220", "250", "250 2.1.0", "250 2.1.5"];
 const STORED: &str = "250 2.0.0";
+
+/// A message refused at its end, and a chunk refused at its own, whatever
+/// comes next: they hold a line too long.
+fn refused_message() -> String {
+    format!("DATA\r\n{}\r\n.\r\n", "x".repeat(SMTP_TEXT_LINE_MAX_BYTES))
+}
+
+fn refused_chunk() -> String {
+    let line = "x".repeat(SMTP_TEXT_LINE_MAX_BYTES);
+    format!("BDAT {}\r\n{line}", line.len())
+}
 
 /// The codes that follow those of [`READY`].
 #[track_caller]
@@ -245,7 +261,7 @@ async fn the_chunk_of_a_refused_bdat_is_read_and_is_no_command() {
 async fn the_chunks_after_one_that_was_refused_get_the_same_answer() {
     let scratch = Scratch::open("chunks-after").await;
     let stage = Stage::new(scratch.store.spool().clone());
-    let refused = format!("{READY}BDAT 3\r\na\nb");
+    let refused = format!("{READY}{}", refused_chunk());
     let more = "BDAT 6\r\nQUIT\r\n".repeat(SMTP_IDLE_COMMANDS_MAX + 1);
     let next = "MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nBDAT 1 LAST\r\nd";
     let heard = stage
@@ -268,7 +284,7 @@ async fn the_chunks_after_one_that_was_refused_get_the_same_answer() {
 
     // Nor after a message that did not come in chunks.
     let heard = stage
-        .say(&format!("{READY}DATA\r\na\nb\r\n.\r\nBDAT 1\r\na"))
+        .say(&format!("{READY}{}BDAT 1\r\na", refused_message()))
         .await;
     assert_eq!(after_ready(&heard), ["354", "554 5.6.0", "503 5.5.1"]);
 
@@ -277,10 +293,12 @@ async fn the_chunks_after_one_that_was_refused_get_the_same_answer() {
     let stream = format!("{refused}BDAT {}\r\nNOOP\r\n", unwanted + 1);
     let heard = stage.say(&stream).await;
     assert_eq!(after_ready(&heard), ["554 5.6.0"; 2]);
-    assert_eq!(heard.events, [Event::MessageRefused, Event::SessionClosed]);
+    assert_eq!(heard.events, [Event::MessageRefused, Event::TooManyBytes]);
     let empty = "BDAT 0\r\n".repeat(SMTP_IDLE_COMMANDS_MAX);
     let heard = stage.say(&format!("{refused}{empty}")).await;
     assert_eq!(heard.codes().last().expect("a reply"), "421 4.7.0");
+    let expected = [Event::MessageRefused, Event::TooManyCommands];
+    assert_eq!(heard.events, expected);
 }
 
 #[tokio::test]
@@ -456,6 +474,7 @@ async fn a_recipient_past_the_limit_is_asked_for_again() {
         .await;
     assert_eq!(heard.codes().last().expect("a reply"), "421 4.7.0");
     assert_eq!(heard.codes().len(), 3 + SMTP_RECIPIENT_COMMANDS_MAX + 1);
+    assert_eq!(heard.events.last(), Some(&Event::TooManyCommands));
 }
 
 #[tokio::test]
@@ -478,8 +497,201 @@ async fn guessing_addresses_costs_the_session() {
             .iter()
             .filter(|code| code.starts_with("55") || code.starts_with("501"));
         assert_eq!(of_refusals.count(), SMTP_RECIPIENTS_REFUSED_MAX);
-        assert_eq!(heard.events.last(), Some(&Event::SessionClosed));
+        assert_eq!(heard.events.last(), Some(&Event::TooManyRefusedRecipients));
+        // Those of other servers are no guesses.
+        let is_unknown = refused.contains("nobody");
+        assert_eq!(stage.server.guesses.counted(), usize::from(is_unknown));
+        stage.clock.elapse(SMTP_GUESSES_PERIOD);
     }
+}
+
+const UNKNOWN: &str = "RCPT TO:<nobody@example.org>\r\n";
+const KNOWN: &str = "RCPT TO:<user01@example.org>\r\n";
+
+/// Many senders may share the address of who guesses: nothing but an unknown
+/// recipient waits for its reply.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_recipient_waits_once_its_address_named_too_many() {
+    let scratch = Scratch::open("guesses").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let guess = format!("EHLO a\r\nMAIL FROM:<>\r\n{UNKNOWN}");
+    // In a session each: the address is what counts.
+    for _ in 0..SMTP_GUESSES_MAX {
+        let (heard, given) = timed(&stage, stage.say(&guess)).await;
+        assert_eq!(heard.codes()[3], "550 5.1.1");
+        assert_eq!(heard.events, [Event::RecipientRefused]);
+        assert_eq!(given, Duration::ZERO);
+    }
+
+    let (lines, _guards) = Lines::capture();
+    let (mut peer, stream) = tokio::io::duplex(1 << 16);
+    let foreign = "RCPT TO:<user01@example.net>\r\n";
+    let message = format!("MAIL FROM:<>\r\n{KNOWN}DATA\r\na\r\n.\r\n");
+    let sent = format!(
+        "EHLO a\r\n{message}MAIL FROM:<>\r\n{KNOWN}{foreign}{UNKNOWN}{KNOWN}{UNKNOWN}\
+         DATA\r\nb\r\n.\r\n{message}QUIT\r\n"
+    );
+    let now = || stage.clock.monotonic();
+    let talk = async {
+        let start = now();
+        peer.write_all(sent.as_bytes()).await.expect("sent");
+        // All there is to say before is said before.
+        read_until(&mut peer, "550 5.7.1").await;
+        assert_eq!(now(), start);
+        let heard = read_until(&mut peer, "550 5.1.1").await;
+        assert!(heard.starts_with("550 5.1.1"), "{heard}");
+        let first = now() - start;
+        let codes = codes_to_the_end(&mut peer).await;
+        assert_eq!(codes[..2], ["550 5.1.1", "354 Send "]);
+        assert_eq!(codes.last().expect("a reply"), "221 2.0.0");
+        [first, now() - start]
+    };
+    let session = async { tokio::join!(stage.serve(stream, PEER), talk) };
+    let (((), [first, both]), _) = timed(&stage, session).await;
+    let slack = Duration::from_secs(1);
+    assert!(first.abs_diff(SMTP_GUESS_WAIT) <= slack, "{first:?}");
+    assert!(both.abs_diff(2 * SMTP_GUESS_WAIT) <= 2 * slack, "{both:?}");
+    assert_eq!(stage.delivery.delivered.lock().unwrap().len(), 3);
+    let events = std::mem::take(&mut *stage.site.events.lock().unwrap());
+    let waits = events
+        .iter()
+        .filter(|event| **event == Event::TooManyUnknownRecipients);
+    assert_eq!(waits.count(), 2, "{events:?}");
+    // The three messages, and nothing about who guesses.
+    let logged = lines.take();
+    let is_of_message = |line: &str| line.contains("message stored");
+    assert_eq!(logged.lines().count(), 3, "{logged}");
+    assert!(logged.lines().all(is_of_message), "{logged}");
+
+    stage.clock.elapse(SMTP_GUESSES_PERIOD);
+    let (heard, given) = timed(&stage, stage.say(&guess)).await;
+    assert_eq!(heard.codes()[3], "550 5.1.1");
+    assert_eq!(given, Duration::ZERO);
+}
+
+/// More than a read of commands comes while a reply waits.
+#[tokio::test(start_paused = true)]
+async fn what_the_peer_sends_during_a_wait_is_answered_after_it() {
+    let scratch = Scratch::open("guess-ahead").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let commands = KNOWN.repeat(3 * SESSION_READ_BUFFER_BYTES as usize / KNOWN.len());
+    let sent = format!("EHLO a\r\nMAIL FROM:<>\r\n{UNKNOWN}{commands}DATA\r\na\r\n.\r\nQUIT\r\n");
+    let at_once = stage.say(&sent).await;
+    assert_eq!(at_once.codes().last().expect("a reply"), "221 2.0.0");
+    stage.use_up_guesses(PEER).await;
+    for size in [1, 100, sent.len()] {
+        let (mut peer, stream) = tokio::io::duplex(1 << 16);
+        let talk = async {
+            for part in sent.as_bytes().chunks(size) {
+                peer.write_all(part).await.expect("sent");
+                tokio::task::yield_now().await;
+            }
+            let mut heard = Vec::new();
+            peer.read_to_end(&mut heard).await.expect("read");
+            heard
+        };
+        let ((), heard) = tokio::join!(stage.serve(stream, PEER), talk);
+        let heard = stage.gather(heard);
+        assert_eq!(heard.lines, at_once.lines, "{size}");
+        assert_eq!(heard.delivered, at_once.delivered, "{size}");
+    }
+}
+
+/// The silence tells a guesser enough, so leaving must not end the wait.
+#[tokio::test(start_paused = true)]
+async fn who_leaves_during_a_wait_keeps_its_place_until_it_is_over() {
+    const LEFT: Duration = Duration::from_secs(5);
+    let scratch = Scratch::open("guess-left").await;
+    let guess = format!("EHLO a\r\nMAIL FROM:<>\r\n{UNKNOWN}");
+    let slack = Duration::from_secs(1);
+    for closes_whole in [true, false] {
+        for stops in [true, false] {
+            let stage = Stage::new(scratch.store.spool().clone());
+            stage.use_up_guesses(PEER).await;
+            let (mut peer, stream) = tokio::io::duplex(1 << 16);
+            let talk = async {
+                peer.write_all(guess.as_bytes()).await.expect("sent");
+                read_until(&mut peer, "250 2.1.0").await;
+                let kept = if closes_whole {
+                    drop(peer);
+                    None
+                } else {
+                    peer.shutdown().await.expect("closed");
+                    Some(peer)
+                };
+                tokio::time::sleep(LEFT).await;
+                if stops {
+                    stage.goodbye.cancel();
+                }
+                match kept {
+                    Some(mut peer) => codes_to_the_end(&mut peer).await,
+                    None => Vec::new(),
+                }
+            };
+            let session = async { tokio::join!(stage.serve(stream, PEER), talk) };
+            let (((), codes), given) = timed(&stage, session).await;
+            let shown = format!("{closes_whole} {stops}: {given:?}");
+            let (last, expected) = if stops {
+                ("421 4.3.2", LEFT)
+            } else {
+                ("550 5.1.1", SMTP_GUESS_WAIT)
+            };
+            assert!(given.abs_diff(expected) <= slack, "{shown}");
+            let last = (!closes_whole).then_some(last);
+            assert_eq!(codes, Vec::from_iter(last), "{shown}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_with_the_session() {
+    const TOLD: Duration = Duration::from_secs(5);
+    let scratch = Scratch::open("guess-ends").await;
+    let guess = format!("EHLO a\r\nMAIL FROM:<>\r\n{UNKNOWN}");
+    let slack = Duration::from_secs(2);
+    let waiting = async |stage: &Stage| {
+        stage.use_up_guesses(PEER).await;
+        let (mut peer, stream) = tokio::io::duplex(1 << 16);
+        peer.write_all(guess.as_bytes()).await.expect("sent");
+        (peer, stream)
+    };
+
+    let stage = Stage::new(scratch.store.spool().clone());
+    let (mut peer, stream) = waiting(&stage).await;
+    let talk = async {
+        read_until(&mut peer, "250 2.1.0").await;
+        tokio::time::sleep(TOLD).await;
+        stage.goodbye.cancel();
+        codes_to_the_end(&mut peer).await
+    };
+    let session = async { tokio::join!(stage.serve(stream, PEER), talk) };
+    let (((), codes), given) = timed(&stage, session).await;
+    assert_eq!(codes, ["421 4.3.2"]);
+    assert!(given <= TOLD + SMTP_LINGER + slack, "{given:?}");
+
+    // The session is over first.
+    let stage = Stage::new(scratch.store.spool().clone());
+    let (mut peer, stream) = waiting(&stage).await;
+    let talk = async {
+        read_until(&mut peer, "550 5.1.1").await;
+        // The commands that come in time, to where half a wait is left.
+        let pause = SMTP_COMMAND_TIMEOUT / 2;
+        let mut left = SMTP_SESSION_TIMEOUT - SMTP_GUESS_WAIT * 3 / 2;
+        while left > Duration::ZERO {
+            tokio::time::sleep(left.min(pause)).await;
+            left = left.saturating_sub(pause);
+            peer.write_all(b"NOOP\r\n").await.expect("sent");
+            read_until(&mut peer, STORED).await;
+        }
+        let again = format!("RSET\r\nMAIL FROM:<>\r\n{UNKNOWN}");
+        peer.write_all(again.as_bytes()).await.expect("sent");
+        read_until(&mut peer, "250 2.1.0").await;
+        codes_to_the_end(&mut peer).await
+    };
+    let ((), codes) = tokio::join!(stage.serve(stream, PEER), talk);
+    assert_eq!(codes, ["421 4.4.2"]);
+    let events = stage.site.events.lock().unwrap();
+    assert_eq!(events.last(), Some(&Event::TimedOut));
 }
 
 #[tokio::test]
@@ -619,18 +831,20 @@ async fn a_message_without_end_is_answered_and_closed() {
     reads.push(b".\r\nNOOP\r\n");
     let heard = stage.hear(&reads, false).await;
     assert_eq!(after_ready(&heard), ["354", "552 5.3.4"]);
-    assert_eq!(heard.events, [Event::MessageRefused, Event::SessionClosed]);
+    assert_eq!(heard.events, [Event::MessageRefused, Event::TooManyBytes]);
 
     // A chunk says its size before.
     for size in [MAX_SIZE + SMTP_EXCESS_BYTES_MAX + 1, usize::MAX] {
         let heard = stage.say(&format!("{READY}BDAT {size}\r\nNOOP\r\n")).await;
         assert_eq!(after_ready(&heard), ["552 5.3.4"]);
+        assert_eq!(heard.events, [Event::MessageRefused, Event::TooManyBytes]);
     }
     let unwanted = SMTP_MESSAGE_SIZE_MAX_BYTES + SMTP_EXCESS_BYTES_MAX;
     let heard = stage
         .say(&format!("BDAT {}\r\nNOOP\r\n", unwanted + 1))
         .await;
     assert_eq!(heard.codes(), ["220", "503 5.5.1"]);
+    assert_eq!(heard.events, [Event::TooManyBytes]);
     let stream = format!("BDAT 1\r\naBDAT {unwanted}\r\nNOOP\r\n");
     assert_eq!(
         stage.say(&stream).await.codes(),
@@ -639,22 +853,61 @@ async fn a_message_without_end_is_answered_and_closed() {
 }
 
 #[tokio::test]
-async fn a_malformed_message_is_refused_at_its_end() {
-    let scratch = Scratch::open("malformed").await;
+async fn a_message_with_a_line_too_long_is_refused_at_its_end() {
+    let scratch = Scratch::open("long-text-line").await;
     let stage = Stage::new(scratch.store.spool().clone());
     let longest = "x".repeat(SMTP_TEXT_LINE_MAX_BYTES - 2);
     *stage.site.max_message_size.lock().unwrap() = 2 * SMTP_TEXT_LINE_MAX_BYTES;
     for (text, code) in [
         (longest.clone(), STORED),
         (format!("{longest}x"), "554 5.6.0"),
-        ("a\rb".to_owned(), "554 5.6.0"),
-        ("a\nb".to_owned(), "554 5.6.0"),
-        ("a\n.\nMAIL FROM:<>".to_owned(), "554 5.6.0"),
     ] {
         let heard = stage
             .say(&format!("{READY}DATA\r\n{text}\r\n.\r\nNOOP\r\n"))
             .await;
         assert_eq!(after_ready(&heard), ["354", code, "250 2.0.0"]);
+        let refusal = "554 5.6.0 The message has a line too long";
+        let is_told = heard.lines.iter().any(|line| line == refusal);
+        assert_eq!(is_told, code != STORED, "{:?}", heard.lines);
+    }
+}
+
+/// The end of such a message, or line, may never come, and what follows it
+/// may be a command for one server and not for the next.
+#[tokio::test(start_paused = true)]
+async fn a_bare_cr_or_lf_is_answered_at_once_and_closes() {
+    let scratch = Scratch::open("malformed").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let too_long = "x".repeat(SMTP_TEXT_LINE_MAX_BYTES);
+    *stage.site.max_message_size.lock().unwrap() = 2 * SMTP_TEXT_LINE_MAX_BYTES;
+    for (sent, codes) in [
+        ("DATA\r\na\rb".to_owned(), vec!["354", "554 5.6.0"]),
+        ("DATA\r\na\n".to_owned(), vec!["354", "554 5.6.0"]),
+        ("DATA\r\n\n".to_owned(), vec!["354", "554 5.6.0"]),
+        ("DATA\r\na\r\r\n.\r\n".to_owned(), vec!["354", "554 5.6.0"]),
+        ("DATA\r\n.\rb".to_owned(), vec!["354", "554 5.6.0"]),
+        // Refused already for another reason, which the end would tell.
+        (format!("DATA\r\n{too_long}\n"), vec!["354", "554 5.6.0"]),
+        ("BDAT 1000\r\na\n".to_owned(), vec!["554 5.6.0"]),
+        (
+            "BDAT 2\r\na\rBDAT 1\r\nb".to_owned(),
+            vec![STORED, "554 5.6.0"],
+        ),
+        // The CR has nothing after it.
+        ("BDAT 2 LAST\r\na\r".to_owned(), vec!["554 5.6.0"]),
+    ] {
+        let sent = format!("{READY}{sent}");
+        // The peer waits: only the server can end the session.
+        let heard = stage.hear(&[sent.as_bytes()], true).await;
+        assert_eq!(after_ready(&heard), codes, "{sent:?}");
+        let refusal = "554 5.6.0 The message has a bare CR or a bare LF";
+        assert_eq!(heard.lines.last().expect("a reply"), refusal, "{sent:?}");
+        let expected = [Event::MessageRefused, Event::InvalidFraming];
+        assert_eq!(heard.events, expected, "{sent:?}");
+        assert_eq!(heard.delivered, []);
+        let more = stage.say(&format!("{sent}x\r\n.\r\nNOOP\r\n")).await;
+        assert_eq!(more, heard, "{sent:?}");
+        assert_eq!(scratch.store.spool().memory_in_use(), 0);
     }
 }
 
@@ -718,7 +971,11 @@ async fn a_refused_message_gives_its_memory_back_before_its_end() {
     for (max_size, rest, code) in [
         (MAX_SIZE, "a\r\n".repeat(MAX_SIZE / 3 + 1), "552 5.3.4"),
         (1 << 16, received, "554 5.4.6"),
-        (1 << 16, "a\nb\r\n".to_owned(), "554 5.6.0"),
+        (
+            1 << 20,
+            format!("{}\r\n", "x".repeat(SMTP_TEXT_LINE_MAX_BYTES)),
+            "554 5.6.0",
+        ),
     ] {
         *stage.site.max_message_size.lock().unwrap() = max_size;
         let (mut peer, stream) = tokio::io::duplex(1 << 16);
@@ -742,31 +999,6 @@ async fn a_refused_message_gives_its_memory_back_before_its_end() {
         };
         tokio::join!(stage.serve(stream, PEER), talk);
     }
-}
-
-/// Nobody is believed about another peer yet.
-#[tokio::test]
-async fn a_peer_cannot_speak_for_another_one() {
-    let scratch = Scratch::open("relay").await;
-    let stage = Stage::new(scratch.store.spool().clone());
-    let heard = stage
-        .say(
-            "EHLO a\r\nXFORWARD ADDR=198.51.100.7\r\nXCLIENT ADDR=198.51.100.7\r\n\
-             MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nDATA\r\na\r\n.\r\n",
-        )
-        .await;
-    let expected = [
-        "220",
-        "250",
-        "502 5.5.1",
-        "502 5.5.1",
-        "250 2.1.0",
-        "250 2.1.5",
-        "354",
-        STORED,
-    ];
-    assert_eq!(heard.codes(), expected);
-    assert_eq!(heard.delivered[0].envelope.peer, PEER);
 }
 
 /// `VRFY` and `EXPN` say the same of every address.
@@ -891,6 +1123,7 @@ async fn the_server_offers_what_it_does_and_names_the_mail_host() {
         "PIPELINING",
         &size,
         "SMTPUTF8",
+        "STARTTLS",
     ];
     assert_eq!(offered, expected);
 }
@@ -952,13 +1185,14 @@ async fn the_received_header_tells_the_peer_from_the_server() {
         ];
         assert_eq!(message.received, expected);
         let envelope = &message.envelope;
-        assert_eq!((envelope.peer, &*envelope.hello), (PEER, from));
+        assert_eq!(envelope.peer, Peer::direct(PEER));
+        assert_eq!(envelope.hello, from);
         assert_eq!(envelope.smtputf8, transport == "UTF8SMTP");
         assert_eq!(message.received_at_unix_ms, NOW_UNIX_MS);
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreadable_line_ends_the_session() {
     let scratch = Scratch::open("framing").await;
     let stage = Stage::new(scratch.store.spool().clone());
@@ -967,10 +1201,17 @@ async fn an_unreadable_line_ends_the_session() {
         ("NO\rOP", "500 5.5.2"),
         ("NOOP\0", "500 5.5.2"),
         ("BDAT x", "501 5.5.4"),
+        (&format!("BDAT {}", "1".repeat(2_000)), "501 5.5.4"),
+        (&format!("NOOP {}\n", "a".repeat(2_000)), "500 5.5.2"),
     ] {
         let heard = stage.say(&format!("{line}\r\nNOOP\r\n")).await;
         assert_eq!(heard.codes(), ["220", code], "{line:?}");
-        assert_eq!(heard.events, [Event::SessionClosed]);
+        assert_eq!(heard.events, [Event::InvalidFraming]);
+    }
+    // Of a line that never ends, too.
+    for line in ["NOOP\n", "NO\rO", "\0"] {
+        let heard = stage.hear(&[line.as_bytes()], true).await;
+        assert_eq!(heard.codes(), ["220", "500 5.5.2"], "{line:?}");
     }
 }
 
@@ -1275,31 +1516,12 @@ async fn time_given(stage: &Stage, reads: &[&[u8]]) -> (Heard, Duration) {
     timed(stage, stage.hear(reads, true)).await
 }
 
-/// What `talk` gives, and how long it takes.
-async fn timed<T>(stage: &Stage, talk: impl Future<Output = T>) -> (T, Duration) {
-    let time = stage.clock.clone();
-    let ticks = async {
-        // The time of the tests moves on when nothing else can.
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            time.elapse(Duration::from_secs(1));
-        }
-    };
-    let start = tabellarius_types::Clock::monotonic(&*stage.clock);
-    let heard = tokio::select! {
-        heard = talk => heard,
-        () = ticks => unreachable!("it has no end"),
-    };
-    let end = tabellarius_types::Clock::monotonic(&*stage.clock);
-    (heard, end - start)
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_says_nothing_loses_its_session() {
     let scratch = Scratch::open("silence").await;
     let stage = Stage::new(scratch.store.spool().clone());
     let slack = Duration::from_secs(5);
-    let malformed = format!("{READY}DATA\r\na\r\r\n.\r\n");
+    let refused = format!("{READY}{}", refused_message().trim_end_matches(".\r\n"));
     let unwanted = "BDAT 10\r\nabc".to_owned();
     let in_data = format!("{READY}DATA\r\nab");
     let in_chunk = format!("{READY}BDAT 10\r\nab");
@@ -1309,8 +1531,8 @@ async fn a_peer_that_says_nothing_loses_its_session() {
         (&in_data, "421 4.4.2", SMTP_DATA_READ_TIMEOUT),
         (&in_chunk, "421 4.4.2", SMTP_DATA_READ_TIMEOUT),
         (&unwanted, "421 4.4.2", SMTP_DATA_READ_TIMEOUT),
-        // It has sent what it takes for the end, and waits.
-        (&malformed, "554 5.6.0", SMTP_DATA_READ_TIMEOUT),
+        // It would send the message again for nothing.
+        (&refused, "554 5.6.0", SMTP_DATA_READ_TIMEOUT),
     ] {
         let reads: Vec<&[u8]> = if sent.is_empty() {
             vec![]
@@ -1324,7 +1546,7 @@ async fn a_peer_that_says_nothing_loses_its_session() {
             "{sent:?}: {given:?}"
         );
         assert!(heard.delivered.is_empty());
-        let mut events = vec![Event::SessionClosed];
+        let mut events = vec![Event::TimedOut];
         if code.starts_with('5') {
             events.insert(0, Event::MessageRefused);
         }
@@ -1385,7 +1607,7 @@ async fn a_byte_now_and_then_does_not_keep_a_session() {
         (READY.to_owned(), "BDAT 1\r\na", often, SMTP_SESSION_TIMEOUT),
         // After a message that was refused.
         (
-            format!("{READY}BDAT 3\r\na\nb"),
+            format!("{READY}{}", refused_chunk()),
             "BDAT 1\r\na",
             often,
             SMTP_SESSION_TIMEOUT,
@@ -1407,7 +1629,10 @@ async fn a_byte_now_and_then_does_not_keep_a_session() {
 #[tokio::test(start_paused = true)]
 async fn a_session_goes_on_as_long_as_it_brings_messages() {
     const MESSAGE: &str = "MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nDATA\r\na\r\n.\r\n";
-    const REFUSED: &str = "MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nDATA\r\na\n\r\n.\r\n";
+    let refused = format!(
+        "MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\n{}",
+        refused_message()
+    );
     let scratch = Scratch::open("long-session").await;
     let stage = Stage::new(scratch.store.spool().clone());
     let pause = SMTP_COMMAND_TIMEOUT - Duration::from_secs(60);
@@ -1416,7 +1641,11 @@ async fn a_session_goes_on_as_long_as_it_brings_messages() {
     let (mut peer, stream) = tokio::io::duplex(1 << 16);
     let talk = async {
         peer.write_all(b"EHLO a\r\n").await.expect("sent");
-        for (message, code) in [(MESSAGE, STORED), (MESSAGE, STORED), (REFUSED, "554 5.6.0")] {
+        for (message, code) in [
+            (MESSAGE, STORED),
+            (MESSAGE, STORED),
+            (&refused, "554 5.6.0"),
+        ] {
             for _ in 0..pauses {
                 tokio::time::sleep(pause).await;
                 peer.write_all(b"NOOP\r\n").await.expect("sent");
@@ -1511,7 +1740,7 @@ async fn flood_each_limit() {
     *stage.site.max_message_size.lock().unwrap() = SMTP_MESSAGE_SIZE_MAX_BYTES;
     let step = SMTP_COMMAND_TIMEOUT / 5;
     let stopped_at = 3 * step;
-    let malformed = format!("{READY}DATA\r\na\nb");
+    let refused = format!("{READY}DATA\r\n{}", "x".repeat(SMTP_TEXT_LINE_MAX_BYTES));
     for (start, rest, stops, code, limit) in [
         ("", "N", false, "421 4.4.2", SMTP_COMMAND_TIMEOUT),
         (
@@ -1523,13 +1752,7 @@ async fn flood_each_limit() {
         ),
         // Refused at its start, so that none of it is kept, and no reply is
         // due before its end.
-        (
-            &malformed,
-            "a\r\n",
-            false,
-            "554 5.6.0",
-            SMTP_SESSION_TIMEOUT,
-        ),
+        (&refused, "a\r\n", false, "554 5.6.0", SMTP_SESSION_TIMEOUT),
         ("", "N", true, "421 4.3.2", stopped_at),
     ] {
         let written = Arc::new(Mutex::new(Vec::new()));
@@ -1601,6 +1824,17 @@ async fn a_peer_that_does_not_read_loses_its_session() {
     // It returns, whatever the peer does.
     let served = tokio::time::timeout(2 * SMTP_COMMAND_TIMEOUT, stage.serve(stream, PEER));
     served.await.expect("closed");
+    let events = |stage: &Stage| std::mem::take(&mut *stage.site.events.lock().unwrap());
+    assert_eq!(events(&stage), [Event::TimedOut]);
+
+    // One whose connection fails did not take its time.
+    let (peer, stream) = tokio::io::duplex(4);
+    let leave = async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(peer);
+    };
+    tokio::join!(stage.serve(stream, PEER), leave);
+    assert_eq!(events(&stage), []);
 
     // A server that stops does not wait for it, whenever it was told to.
     for told in [Duration::from_secs(30), Duration::ZERO] {
@@ -1614,6 +1848,7 @@ async fn a_peer_that_does_not_read_loses_its_session() {
         let (_, given) = timed(&stage, session).await;
         let slack = Duration::from_secs(2);
         assert!(given <= told + SMTP_LINGER + slack, "{told:?}: {given:?}");
+        assert_eq!(events(&stage), []);
     }
 }
 
@@ -1645,12 +1880,13 @@ async fn what_the_peer_still_sends_is_read_for_a_while_after_the_last_reply() {
 async fn a_server_that_stops_ends_a_message_first() {
     const NEXT: &str = "MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nBDAT 1 LAST\r\nc";
     let scratch = Scratch::open("drain").await;
+    let refused = refused_chunk();
     for (begun, reply, end, text) in [
         ("DATA\r\na", "354 ", "b\r\n.\r\n", "ab\r\n"),
         ("BDAT 1\r\na", "Chunk", "BDAT 1 LAST\r\nb", "ab"),
         ("BDAT 1\r\naBDAT 2\r\nb", "Chunk", "cBDAT 0 LAST\r\n", "abc"),
         // A refusal is an end too.
-        ("BDAT 1\r\na", "Chunk", "BDAT 1 LAST\r\n\n", ""),
+        ("BDAT 1\r\na", "Chunk", &refused, ""),
     ] {
         let stage = Stage::new(scratch.store.spool().clone());
         let (mut peer, stream) = tokio::io::duplex(1 << 16);
@@ -1685,7 +1921,7 @@ async fn a_server_that_stops_ends_a_message_first() {
 #[tokio::test(start_paused = true)]
 async fn a_server_that_stops_waits_for_nothing_but_a_message() {
     let scratch = Scratch::open("drain-idle").await;
-    let refused = format!("{READY}BDAT 3\r\na\nbBDAT 1000\r\nabc");
+    let refused = format!("{READY}{}BDAT 1000\r\nabc", refused_chunk());
     for (begun, last) in [
         ("", "220 "),
         ("NO", "220 "),
@@ -1795,7 +2031,7 @@ async fn a_session_that_is_dropped_leaves_no_message_and_one_line() {
             let logged = lines.take();
             assert_eq!(logged.lines().count(), 1, "{logged}");
             assert!(logged.contains("given up"), "{logged}");
-            assert!(logged.contains("id=") && logged.contains("peer-pseudonym"));
+            assert!(logged.contains("id=") && logged.contains("pseudonym-of-peer"));
         }
     }
 }
@@ -1831,6 +2067,11 @@ async fn the_debug_form_of_a_message_shows_nothing_the_peer_said() {
     let scratch = Scratch::open("debug").await;
     let stage = Stage::new(scratch.store.spool().clone());
     let marker = || "marker".to_owned();
+    let mut stage_relay = stage.relays.peer(RELAY);
+    stage_relay.speak_for(OriginalClient {
+        address: Some(PEER),
+        helo: Some(marker()),
+    });
     stage.answer_with(move |message| {
         let original = OriginalRecipient {
             kind: marker(),
@@ -1843,7 +2084,7 @@ async fn the_debug_form_of_a_message_shows_nothing_the_peer_said() {
             original: Some(original.clone()),
         };
         let envelope = Envelope {
-            peer: PEER,
+            peer: stage_relay.clone(),
             hello: marker(),
             sender: Some(marker()),
             smtputf8: true,
@@ -1866,7 +2107,7 @@ async fn the_debug_form_of_a_message_shows_nothing_the_peer_said() {
             format!("{envelope:?}"),
             format!("{full:?}"),
         ] {
-            for secret in ["marker", &account, &PEER.to_string()] {
+            for secret in ["marker", &account, "192.0.2"] {
                 assert!(!shown.contains(secret), "{shown}");
             }
         }
@@ -1885,49 +2126,14 @@ async fn the_replies_do_not_depend_on_how_the_stream_is_cut() {
     for (name, stream) in DIALOGUES {
         let stream = stream.as_bytes();
         let by_byte: Vec<_> = stream.chunks(1).collect();
-        let heard = stage.assert_sound(stream, &by_byte).await;
-        assert!(heard.lines.len() > 1, "{name}");
-        for at in 1..stream.len() {
-            let (first, second) = stream.split_at(at);
-            stage.assert_sound(stream, &[first, second]).await;
+        for peer in [PEER, RELAY] {
+            let heard = stage.assert_sound(peer, stream, &by_byte).await;
+            assert!(heard.lines.len() > 1, "{name}");
+            for at in 1..stream.len() {
+                let (first, second) = stream.split_at(at);
+                stage.assert_sound(peer, stream, &[first, second]).await;
+            }
         }
-    }
-}
-
-/// Lines a subscriber writes.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl Lines {
-    /// What this thread logs, as long as the guards live.
-    fn capture() -> (Self, (tracing::Dispatch, tracing::subscriber::DefaultGuard)) {
-        let lines = Self::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        // With one subscriber alive, `tracing` disables for good a log line
-        // that a thread without it, that of another test, comes to first.
-        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let guard = tracing::subscriber::set_default(subscriber);
-        (lines, (second, guard))
-    }
-
-    /// The lines since the last call.
-    fn take(&self) -> String {
-        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).expect("text")
-    }
-}
-
-impl Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -1936,9 +2142,23 @@ async fn each_message_has_one_line_in_the_logs_which_names_nobody() {
     let scratch = Scratch::open("logs").await;
     let stage = Stage::new(scratch.store.spool().clone());
     let (lines, _guards) = Lines::capture();
-    let begin = "EHLO client.example.net\r\nMAIL FROM:<sender@example.net>\r\n\
-                 RCPT TO:<user01+secret@example.org>\r\nRCPT TO:<user01@example.org>\r\n";
-    let peer: IpAddr = "192.0.2.77".parse().expect("an address");
+    let xclient = "XCLIENT ADDR=198.51.100.7 HELO=client.example.net\r\n";
+    let xforward = "XFORWARD ADDR=198.51.100.8 HELO=client.example.net\r\n";
+    let begin = |before: &str, after: &str| {
+        format!(
+            "EHLO client.example.net\r\n{before}EHLO relay.example.net\r\n{after}\
+             MAIL FROM:<sender@example.net>\r\n\
+             RCPT TO:<user01+secret@example.org>\r\nRCPT TO:<user01@example.org>\r\n"
+        )
+    };
+    // Who connected, whomever it speaks for.
+    let sessions = [
+        (PEER, "pseudonym-of-peer", begin(xclient, xforward)),
+        (RELAY, "pseudonym-of-relay", begin("", "")),
+        (RELAY, "pseudonym-of-relay", begin(xclient, "")),
+        (RELAY, "pseudonym-of-relay", begin("", xforward)),
+        (RELAY, "pseudonym-of-relay", begin(xclient, xforward)),
+    ];
     let cases: [(&str, Option<Outcome>, &str); 6] = [
         (
             "DATA\r\nSubject: private\r\n.\r\n",
@@ -1963,7 +2183,10 @@ async fn each_message_has_one_line_in_the_logs_which_names_nobody() {
         ),
         ("BDAT 1\r\nSRSET\r\n", Some(Outcome::Stored), "given up"),
     ];
-    for (sent, outcome, expected) in cases {
+    let cases = cases.iter();
+    for ((sent, outcome, expected), (peer, pseudonym, begin)) in
+        cases.flat_map(|case| sessions.iter().map(|session| (*case, session)))
+    {
         let id = Arc::new(Mutex::new(None));
         let seen = id.clone();
         stage.answer_with(move |message| {
@@ -1972,13 +2195,13 @@ async fn each_message_has_one_line_in_the_logs_which_names_nobody() {
         });
         let stream = format!("{begin}{sent}");
         let script = Script::new(&[stream.as_bytes()], false);
-        stage.serve(script, peer).await;
+        stage.serve(script, *peer).await;
         let logged = lines.take();
         assert_eq!(logged.lines().count(), 1, "{logged}");
         assert!(logged.contains(expected), "{logged}");
         assert!(
-            logged.contains("id=") && logged.contains("peer-pseudonym"),
-            "{logged}"
+            logged.contains("id=") && logged.contains(pseudonym),
+            "{pseudonym}: {logged}"
         );
         if let Some(id) = id.lock().unwrap().as_deref() {
             assert!(logged.contains(id), "{logged}");
@@ -1988,7 +2211,7 @@ async fn each_message_has_one_line_in_the_logs_which_names_nobody() {
         assert_eq!(names_account, expected == "message stored", "{logged}");
         let account = account(1).to_string();
         for secret in [
-            &account, "192.0.2", "example", "user01", "sender", "Subject", "private",
+            &account, "192.0.2", "198.51", "example", "user01", "sender", "Subject", "private",
         ] {
             assert!(!logged.contains(secret), "{logged}");
         }

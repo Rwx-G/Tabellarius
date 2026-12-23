@@ -42,6 +42,8 @@ impl Reply {
     pub(crate) const SENDER_TAKEN: Self = fixed(250, 1, 0, "Sender taken");
     pub(crate) const RECIPIENT_TAKEN: Self = fixed(250, 1, 5, "Recipient taken");
     pub(crate) const CHUNK_TAKEN: Self = fixed(250, 0, 0, "Chunk taken");
+    pub(crate) const CLIENT_NOTED: Self = fixed(250, 0, 0, "Client noted");
+    pub(crate) const START_TLS: Self = fixed(220, 0, 0, "Start the TLS handshake");
     pub(crate) const GOODBYE: Self = fixed(221, 0, 0, "Goodbye");
     pub(crate) const SEND_MESSAGE: Self = Self {
         code: 354,
@@ -71,6 +73,8 @@ impl Reply {
     pub(crate) const TOO_MANY_RECIPIENTS: Self =
         fixed(452, 5, 3, "Send the message again for this recipient");
 
+    pub(crate) const NO_TLS_NOW: Self = fixed(454, 7, 0, "TLS is not available now");
+
     pub(crate) const UNREADABLE_LINE: Self =
         fixed(500, 5, 2, "A bare CR, a bare LF or a NUL in the line");
     pub(crate) const LINE_TOO_LONG: Self = fixed(500, 5, 2, "Line too long");
@@ -96,12 +100,10 @@ impl Reply {
     pub(crate) const TOO_LARGE: Self = fixed(552, 3, 4, "Message too large");
     pub(crate) const NO_RECIPIENT_LEFT: Self = fixed(554, 5, 1, "No recipient was taken");
     pub(crate) const LOOP: Self = fixed(554, 4, 6, "Too many hops: the message goes in circles");
-    pub(crate) const MALFORMED_MESSAGE: Self = fixed(
-        554,
-        6,
-        0,
-        "The message has a bare CR or LF, or a line too long",
-    );
+    pub(crate) const MALFORMED_MESSAGE: Self =
+        fixed(554, 6, 0, "The message has a bare CR or a bare LF");
+    pub(crate) const TEXT_LINE_TOO_LONG: Self = fixed(554, 6, 0, "The message has a line too long");
+    pub(crate) const BYTES_BEFORE_TLS: Self = fixed(554, 5, 1, "Wait for the reply to STARTTLS");
 
     /// The first words of the server `mail_host`.
     pub(crate) fn greeting(mail_host: &str) -> Self {

@@ -61,9 +61,10 @@ context:
 - [x] Spine, AD-16.
 
 **Second half, once the session of story 2.10 is there:** the orchestrator says when.
-- [ ] `crates/smtp`, `crates/tabellarius` -- the rest.
+- [x] `crates/smtp` -- the two commands in the session, the peer in the envelope; their tests, the fuzz target, `docs/testing.md`, the threat model, the spine.
+- [ ] `crates/tabellarius` -- what the notes below leave to the listener.
 - [ ] End to end -- the peer MTA of the harness, a Postfix or what stands for it, relays with its original client.
-- [ ] `CHANGELOG.md`, `docs/testing.md`, `docs/security/threat-model.md`, `docs/operations/`.
+- [ ] `CHANGELOG.md`, `docs/operations/`; `docs/testing.md` and the threat model for the end-to-end cases.
 
 **Acceptance Criteria:** those of story 2.13 in `docs/prd/epics.md`.
 
@@ -81,8 +82,27 @@ context:
 - **Setting:** registered, checked and audited. Nothing reads it before the session does: its handle is not kept yet.
 - No page of `docs/` lists the settings.
 
+**Second half, the session (`crates/smtp`).**
+
+- **The peer is given when the connection opens:** the caller of `serve` makes it with `TrustedRelays::peer` from the list in force then, and the session never asks the list. So a relay removed while it is connected keeps its right until it leaves.
+- **Lifetimes:** as said above. `XFORWARD` is taken with the `MAIL` that is accepted, so a refused `MAIL` leaves it for the next one; `RSET`, `EHLO` and `HELO` forget it. For its message it stands in the place of the client of `XCLIENT` whole: a name of one is never put beside an address of the other.
+- **`XCLIENT` replaces.** Postfix keeps over several `XCLIENT` commands what the last one does not give, and advises to send `HELO` first and `ADDR` last. Here a client sent that way loses its `HELO` name and keeps its address: not known is safer than the name of another client.
+- **`XCLIENT`** answers `220` with the greeting, and the peer says `EHLO` again. The TLS session stays, and so does all that limits the peer. `STARTTLS` after it forgets the client.
+- **Anybody else** gets `502 5.5.1` for a malformed command as for a right one, counted as `Event::RelayCommandRefused` and as an idle command.
+- `Envelope::peer` is the `Peer`; `Peer::address` is the relay, `Peer::sending_client` whom to judge. `Received` names the relay and what it said in `EHLO`. No log line has an address: `Site` gives the pseudonym of the relay.
+- **The one exemption of a relay from a limit:** the recipients refused for good in a session (`SMTP_RECIPIENTS_REFUSED_MAX`) are counted since the last message stored, not since the start of the session. Strangers name them, and a relay that keeps its session would lose it to them. Without a message in between, the limit is that of any peer.
+- What strangers guess through a relay is counted for the client it names, and never makes the relay wait: see the spec of story 2.11.
+
+**What is left, for the listener and after it:**
+- The handle of `smtp.inbound.trusted_relays`, read at each connection for `TrustedRelays::peer`.
+- What stores a message has to keep both parts of `Envelope::peer`, in the record of the queue and with a message delivered at once, where epic 4 reads them.
+- End to end: a Postfix with `smtp_send_xforward_command` relays with its client, then is taken off the list.
+- `CHANGELOG.md` and the documents for the operator. They have to say that a relay taken off the list keeps its right until its session ends, that a busy one may put that off as long as it brings messages, and that a restart ends it.
+
 ## Spec Change Log
 
+- 2026-12-23: after the review of the second half, the notes name the one limit that is another for a relay, and what the operator has to know of one taken off the list. The specification was not changed for it.
+- 2026-12-23: the session has its part of the second half. Nothing was changed in the specification.
 - 2026-12-23: first half done. The design note on what Postfix sends was checked in its source and holds: its SMTP client writes `XFORWARD` alone, and only when `smtp_send_xforward_command` is on, which it is not by default.
 - 2026-12-23: after the review, the value of an attribute nothing uses is not judged, and a `HELO` name that cannot be used is not known.
 

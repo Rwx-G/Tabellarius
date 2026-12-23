@@ -2,14 +2,13 @@
 
 use std::net::IpAddr;
 
+use tabellarius_tls::Negotiated;
 use tabellarius_types::utc::Rfc5322;
 
 /// The longest name RFC 5321 (section 4.5.3.1.2) has.
 const LONGEST_NAME: usize = 255;
 
-/// What a session used to send a message, as RFC 5321 (section 4.4) and
-/// RFC 6531 (section 4.3) name it. None of them is said of a session under
-/// TLS.
+/// What a session used to send a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transport {
     Smtp,
@@ -18,11 +17,16 @@ pub(crate) enum Transport {
 }
 
 impl Transport {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Smtp => "SMTP",
-            Self::Esmtp => "ESMTP",
-            Self::Utf8Smtp => "UTF8SMTP",
+    /// Its name in RFC 5321 (section 4.4), RFC 3848 and RFC 6531 (section
+    /// 4.3). After `HELO` no name says that there was TLS: the `tls` clause
+    /// alone does.
+    const fn name(self, is_encrypted: bool) -> &'static str {
+        match (self, is_encrypted) {
+            (Self::Smtp, _) => "SMTP",
+            (Self::Esmtp, false) => "ESMTP",
+            (Self::Esmtp, true) => "ESMTPS",
+            (Self::Utf8Smtp, false) => "UTF8SMTP",
+            (Self::Utf8Smtp, true) => "UTF8SMTPS",
         }
     }
 }
@@ -46,12 +50,14 @@ pub(crate) fn word(name: &str) -> String {
 }
 
 /// The lines of the value of a `Received` header, in the order they are
-/// written; `hello` is a [`word`].
+/// written; `hello` is a [`word`]. The cipher of `tls` has the clause of RFC
+/// 8314 (section 4.3), and its version, which has none, the comment after it.
 pub(crate) fn received(
     hello: &str,
     peer: IpAddr,
     mail_host: &str,
     transport: Transport,
+    tls: Option<&Negotiated>,
     id: &str,
     unix_ms: i64,
 ) -> [String; 3] {
@@ -59,9 +65,13 @@ pub(crate) fn received(
         IpAddr::V4(address) => format!("[{address}]"),
         IpAddr::V6(address) => format!("[IPv6:{address}]"),
     };
+    let transport = transport.name(tls.is_some());
+    let tls = tls.map_or_else(String::new, |Negotiated { version, cipher }| {
+        format!(" tls {cipher} ({version})")
+    });
     [
         format!("from {hello} ({literal})"),
-        format!("by {mail_host} with {} id {id};", transport.name()),
+        format!("by {mail_host} with {transport} id {id}{tls};"),
         Rfc5322(unix_ms).to_string(),
     ]
 }
@@ -153,6 +163,7 @@ mod tests {
                 peer.parse().expect("an address"),
                 "mail.example.org",
                 Transport::Esmtp,
+                None,
                 "abc",
                 0,
             );
@@ -164,6 +175,34 @@ mod tests {
                     "Thu, 01 Jan 1970 00:00:00 +0000".to_owned(),
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn the_header_says_how_the_message_was_encrypted() {
+        let tls = Negotiated {
+            version: "TLSv1.3",
+            cipher: "TLS_AES_256_GCM_SHA384".to_owned(),
+        };
+        for (transport, name) in [
+            (Transport::Smtp, "SMTP"),
+            (Transport::Esmtp, "ESMTPS"),
+            (Transport::Utf8Smtp, "UTF8SMTPS"),
+        ] {
+            let peer = "192.0.2.1".parse().expect("an address");
+            let [_, by, _] = received(
+                "a",
+                peer,
+                "mail.example.org",
+                transport,
+                Some(&tls),
+                "abc",
+                0,
+            );
+            let expected = format!(
+                "by mail.example.org with {name} id abc tls TLS_AES_256_GCM_SHA384 (TLSv1.3);"
+            );
+            assert_eq!(by, expected);
         }
     }
 

@@ -10,8 +10,8 @@ repository.workspace = true
 publish = false
 
 [features]
-# The verifier of TLS-ALPN-01 challenges (`verifier`), for the tests of the
-# crates that answer one; never on in a release build.
+# The clients no policy makes (`verifier`), for the tests of the crates that
+# serve them; never on in a release build.
 test-verifier = []
 
 [dependencies]

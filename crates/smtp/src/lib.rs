@@ -1,17 +1,23 @@
 //! The SMTP server: the session of port 25 (FR-24, AD-15).
 //!
-//! [`serve`] speaks SMTP (RFC 5321) over any byte stream. What it needs from
-//! the server is behind two traits: [`Site`] says what a recipient leads to,
-//! and [`Deliver`] stores a message.
+//! [`serve`] speaks SMTP (RFC 5321) over any byte stream, in plaintext and,
+//! after `STARTTLS`, over TLS. What it needs from the server is in
+//! [`Server`]: [`Site`] says what a recipient leads to, [`Deliver`] stores a
+//! message, and `tabellarius-tls` makes the handshake.
+//!
+//! What a listener has to do is in the documentation of [`serve`].
 //!
 //! # No relay
 //!
 //! A recipient is taken only when the directory leads it to one account that
 //! is not closed ([`resolve`]). There is no setting to take another one, and
-//! `VRFY` answers the same for every address. A peer that names more unknown
-//! recipients than
+//! `VRFY` answers the same for every address. A peer that names more recipients
+//! that are refused than
 //! [`SMTP_RECIPIENTS_REFUSED_MAX`](tabellarius_types::limits::SMTP_RECIPIENTS_REFUSED_MAX)
-//! loses its session.
+//! loses its session, but for a Trusted relay, whose count starts again with
+//! each message stored. [`Guesses`] counts the unknown ones over all the
+//! sessions of an address: past a limit, the refusal of each further one
+//! waits, and nothing else does.
 //!
 //! # A message is acknowledged once stored
 //!
@@ -25,19 +31,43 @@
 //! is refused for now: no reply says yet that some accounts have the message
 //! and others have not.
 //!
+//! # TLS
+//!
+//! `STARTTLS` is offered while there is a certificate for the mail host, asked
+//! at each `EHLO`; without one, and for a peer that does not use it, mail
+//! comes in plaintext, and its `Received` header says so. The session after
+//! the handshake is a new one: of what was said before it, only what limits
+//! the peer is left. No byte sent in plaintext after `STARTTLS` is ever a
+//! command: what is found before the reply closes the connection, and what a
+//! socket did not show by then goes to the handshake, which fails on it. A
+//! handshake that fails ends the connection.
+//!
+//! # Trusted relays
+//!
+//! `XCLIENT` and `XFORWARD` are offered to a peer that
+//! [`TrustedRelays`](tabellarius_types::peer::TrustedRelays) lists, and to
+//! nobody else. The client of an `XCLIENT` holds until the next one, or until
+//! `STARTTLS`; that of the `XFORWARD` commands before a message, for this
+//! message in place of the other. [`Envelope::peer`] has the relay and its
+//! client; the limits, the logs and the `Received` header go by the relay. It
+//! has no other right than to be believed about its client.
+//!
 //! # Bytes
 //!
-//! Only CRLF ends a line, and a message with a bare CR or LF is refused
-//! (`smtp-proto-tab`). The replies are the same whatever the reads the stream
-//! comes in. The message is given as it came; the server adds one `Received`
-//! header, in which the name the peer gave itself is one word of plain
-//! letters.
+//! Only CRLF ends a line. A bare CR or LF, in a command or in a message, gets
+//! its refusal and closes the connection at once, as does a `BDAT` nobody can
+//! read: servers disagree on where such a line or message ends, so what
+//! follows could be a message for one and commands for another. The replies
+//! are the same whatever the reads the stream comes in. The message is given
+//! as it came; the server adds one `Received` header, in which the name the
+//! peer gave itself is one word of plain letters.
 //!
 //! # Limits
 //!
 //! Every limit is one of [`tabellarius_types::limits`], with a name in
-//! `SMTP_`. What is wrong with a message does not stop the reading, since its
-//! rest would be taken for commands, but nothing more of it is kept; past
+//! `SMTP_`, and has its own [`Event`]. A message that is too large, or has a
+//! line too long, does not stop the reading, since its rest would be taken for
+//! commands, but nothing more of it is kept; past
 //! [`SMTP_EXCESS_BYTES_MAX`](tabellarius_types::limits::SMTP_EXCESS_BYTES_MAX)
 //! the session is closed. A session that brings no message within
 //! [`SMTP_SESSION_TIMEOUT`](tabellarius_types::limits::SMTP_SESSION_TIMEOUT)
@@ -54,7 +84,9 @@
 //!
 //! A fault of the spool has a line of its own, with the error and the id of
 //! the message: when the text cannot be kept any more, before the line of the
-//! refusal, and when a file cannot be removed.
+//! refusal, and when a file cannot be removed. So has a TLS handshake that
+//! fails for the settings or the certificate of the server; one that fails
+//! otherwise has none, nor has a peer that guesses recipients.
 
 #![forbid(unsafe_code)]
 
@@ -65,6 +97,7 @@ extern crate self as tabellarius_smtp;
 
 mod connection;
 mod extension;
+mod guesses;
 mod incoming;
 mod reply;
 mod server;
@@ -81,6 +114,7 @@ mod scratch;
 mod support;
 
 pub use connection::serve;
+pub use guesses::Guesses;
 pub use server::{
     Deliver, Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, Returned,
     Server, Site, postmaster_domain, resolve,
