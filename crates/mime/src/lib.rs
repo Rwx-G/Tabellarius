@@ -12,26 +12,37 @@
 //! HTML: a text it gives is safe to show on one line, not to put in a page
 //! without escaping it.
 //!
-//! Text in a charset of several bytes per character other than UTF-8 and
-//! UTF-16 is read as UTF-8: `mail-parser` needs one more dependency for
-//! those. Most of it is replaced by U+FFFD (Shift_JIS, GB18030), but
-//! ISO-2022-JP is made of ASCII: it gives ordinary letters that mean
-//! nothing, and only the escapes between them are replaced.
+//! Text is read in the charset it names, those of several bytes per
+//! character included, which `mail-parser` leaves to `encoding_rs`. One in a
+//! charset nobody knows, or that the encoding standard of the WHATWG does not
+//! decode on purpose (ISO-2022-KR, HZ), is read as UTF-8: it shows the
+//! letters it is written with. What does not decode is replaced by U+FFFD. What is stored is never the text: the ranges
+//! of a message are those of its bytes as they came.
 
 #![forbid(unsafe_code)]
 
 mod addresses;
 mod bodies;
+mod charset;
 mod file_name;
 mod growth;
 mod headers;
 mod identifiers;
 mod kept;
 mod message;
+mod parameters;
 mod read;
 mod scan;
 mod shown;
 mod subject;
+mod words;
+
+#[cfg(test)]
+#[path = "../tests/support/choice.rs"]
+mod choice;
+#[cfg(test)]
+#[path = "../tests/support/hostile.rs"]
+mod hostile;
 
 pub use bodies::{Bodies, BodyError};
 pub use message::{

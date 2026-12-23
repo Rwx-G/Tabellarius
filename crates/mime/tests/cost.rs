@@ -206,6 +206,34 @@ fn texts_that_grow(count: usize) -> Vec<u8> {
     part.repeat(count)
 }
 
+/// Parts with this `field` in a message in a message, after
+/// [`texts_that_grow`].
+fn after_texts_that_grow(size: usize, field: &[u8]) -> Vec<u8> {
+    let texts = texts_that_grow(MIME_PARTS_MAX - 50);
+    let size = size - texts.len() - 2 * ESCAPES;
+    quoted(&texts, &quoted(b"", &in_parts(size, field)))
+}
+
+/// The longest field with a parameter called `name` in sections, whose escapes
+/// the parser takes out and which does not decode. With semicolons: without,
+/// it would be hidden for what may be a long name in it.
+fn japanese(name: &str) -> Vec<u8> {
+    let start = format!("Content-Type: a/b; {name}*0*=\"iso-2022-jp''\x1b(B\x1b(I");
+    let piece = [&[0xff; 50][..], b";"].concat();
+    field_of(&start, &piece, &format!("\"; {name}*1*=b"))
+}
+
+/// The longest field that is read once more for a parameter called `name`
+/// in a charset that is not decoded.
+fn field_in_undecoded(name: &str) -> Vec<u8> {
+    let start = format!("Content-Type: a/b; {name}*0*=\"iso-2022-kr''");
+    let end = format!("\"; {name}*1*=b");
+    let piece = [&[0xff; 50][..], b";"].concat();
+    let room = MIME_HEADER_VALUE_MAX_BYTES - start.len() - end.len();
+    let text = piece.repeat(room / piece.len());
+    [start.as_bytes(), &text, end.as_bytes(), b"\n"].concat()
+}
+
 /// As many parts as are read, whose texts are all as long as those kept.
 fn long_texts(_size: usize) -> Vec<u8> {
     let text = "x".repeat(MIME_TEXT_MAX_BYTES);
@@ -265,6 +293,10 @@ fn value_of(size: usize, start: &str, piece: &[u8], end: &str) -> Vec<u8> {
         &[start.as_bytes(), &value, end.as_bytes(), b"\n"].concat(),
     )
 }
+
+/// A quote that one part of the parser sees, and that the search for the end
+/// of a quoted local part does not.
+const QUOTE_BEHIND_RETURN: &[u8] = b"\\\r\\\"";
 
 /// Names that are not UTF-8, each on a line folded into one field.
 fn folded_names(size: usize, name: &[u8]) -> Vec<u8> {
@@ -544,6 +576,22 @@ const SHAPES: &[Shape] = &[
     ("brackets and comments with a quote", |size| {
         value_of(size, "To: ", b"<(\")", "\"<")
     }),
+    ("quotes behind a bare carriage return", |size| {
+        value_of(size, "From: ", QUOTE_BEHIND_RETURN, " <a@b>")
+    }),
+    ("the same quotes in every list of addresses", |size| {
+        let lists: Vec<u8> = ["From", "Sender", "Reply-To", "To", "Cc", "Bcc"]
+            .iter()
+            .flat_map(|name| {
+                let start = format!("{name}: ");
+                let end = b" <a@b>\n";
+                let room = MIME_HEADER_VALUE_MAX_BYTES - start.len() - end.len();
+                let quotes = QUOTE_BEHIND_RETURN.repeat(room / QUOTE_BEHIND_RETURN.len());
+                [start.as_bytes(), &quotes, end].concat()
+            })
+            .collect();
+        headed(size, &lists)
+    }),
     ("what looks like encoded words", |size| {
         value_of(size, "To: ", b"=?<>", "")
     }),
@@ -634,6 +682,94 @@ const SHAPES: &[Shape] = &[
             b"caf\xe9: d\xe9j\xe0 vu\n",
             size,
         )
+    }),
+    // Charsets of several bytes per character.
+    ("text in Shift_JIS", |size| {
+        let line = b"\x95\x5c\x82\xc6\x83\x5c\x83t\x83g\x82\xf0\x91\x97\x82\xe8\n";
+        filled(
+            "Content-Type: text/plain; charset=shift_jis\n\n",
+            line,
+            size,
+        )
+    }),
+    ("HTML without text in ISO-2022-JP", |size| {
+        filled(
+            "Content-Type: text/html; charset=iso-2022-jp\n\n",
+            b"\x1b(B\x1b(I<1>\n",
+            size,
+        )
+    }),
+    ("lines that are blank in ISO-2022-JP", |size| {
+        filled(
+            "Content-Type: text/plain; charset=iso-2022-jp\n\n",
+            b"\n",
+            size,
+        )
+    }),
+    ("a subject in ISO-2022-JP", |size| {
+        let word = b"=?iso-2022-jp?q?=1B(B=1B(I11111111?= ";
+        value_of(size, "Subject: ", word, "")
+    }),
+    ("a subject in charsets that are not decoded", |size| {
+        value_of(size, "Subject: ", b"=?iso-2022-kr?q?a?= ", "")
+    }),
+    // In quotes, since the escape has the start of a comment.
+    ("katakana of one byte in the parts", |size| {
+        let start = "Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(I";
+        in_parts(size, &field_of(start, b"1", "\"; a*1*=b"))
+    }),
+    ("the same katakana, twice in quoted-printable", |size| {
+        quoted_twice(size, |size| {
+            let start = "Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(B\x1b(I";
+            in_parts(size, &field_of(start, b"1", "\"; a*1*=b"))
+        })
+    }),
+    (
+        "escapes the parser takes out, that do not decode, in the parts",
+        |size| {
+            let start = "Content-Type: a/b; a*0*=\"iso-2022-jp''\x1b(B\x1b(I";
+            in_parts(size, &field_of(start, b"\xff", "\"; a*1*=b"))
+        },
+    ),
+    ("such fields that are read, in the parts", |size| {
+        in_parts(size, &japanese("a"))
+    }),
+    ("the same fields, after texts that grow", |size| {
+        after_texts_that_grow(size, &japanese("a"))
+    }),
+    ("file names in such fields, after texts that grow", |size| {
+        after_texts_that_grow(size, &japanese("name"))
+    }),
+    ("boundaries in such fields, after texts that grow", |size| {
+        after_texts_that_grow(size, &japanese("boundary"))
+    }),
+    ("the longest boundaries that are looked at", |size| {
+        after_texts_that_grow(size, &field_in_undecoded("boundary"))
+    }),
+    ("katakana that is read, after texts that grow", |size| {
+        let start = "Content-Type: a/b; name*0*=\"iso-2022-jp''\x1b(B\x1b(I";
+        let piece = format!("{};", "1".repeat(50));
+        let field = field_of(start, piece.as_bytes(), "\"; name*1*=b");
+        after_texts_that_grow(size, &field)
+    }),
+    (
+        "charsets written in one that is not decoded, in the parts",
+        |size| in_parts(size, &field_in_undecoded("charset")),
+    ),
+    ("the same charsets, after texts that grow", |size| {
+        after_texts_that_grow(size, &field_in_undecoded("charset"))
+    }),
+    ("a file name in many encoded words in the parts", |size| {
+        let word = b"=?iso-2022-jp?b?GyhJMTExMTExMTEx?= ";
+        in_parts(size, &field_of("Content-Type: a/b; name=\"", word, "\""))
+    }),
+    ("escapes alone in the parts", |size| {
+        let start = "Content-Type: a/b; a*0*=\"iso-2022-jp''";
+        in_parts(size, &field_of(start, b"\x1b(B", "\"; a*1*=b"))
+    }),
+    ("file names in GB18030 in the parts", |size| {
+        let start = "Content-Type: a/b; name*0*=gb18030''";
+        in_parts(size, &field_of(start, b"\x81", "; name*1*=b"))
     }),
     ("bytes that are not a text", |size| {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;

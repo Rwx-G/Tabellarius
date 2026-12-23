@@ -1258,7 +1258,7 @@ const _: () = assert!(MIME_HEADER_BLOCK_MAX_BYTES >= 4 * MIME_HEADER_VALUE_MAX_B
 /// AD-15: the memory reading a message of the default size limit (50 MB,
 /// FR-24) may take, the message excluded: one message must not take a small
 /// host down. `crates/mime/tests/cost.rs` holds the worst messages known to
-/// it; the worst took 106 MB (story 2.9).
+/// it.
 ///
 /// Most of that is encoded messages, held decoded while they are read. It
 /// grows with the size: at most twice the message. The rest does not:

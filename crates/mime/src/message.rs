@@ -278,8 +278,12 @@ pub struct Part {
     /// one is cut before its end, so it keeps its extension.
     pub file_name: Option<FileName>,
     /// Whether another reader may take another name: two of these parameters
-    /// differ, or a name without quotes holds a space or a parenthesis, where
-    /// some readers cut it. Many senders write such names, or add one without
+    /// differ, or the one there is is not well written and readers do not
+    /// agree on it. A name without quotes may be cut at a character that
+    /// needs them, one in sections where a number is missing or a charset is
+    /// named again, any one at a NUL; a charset that is not decoded here may
+    /// be by others, or be taken for the name; and what is left of an encoded
+    /// word may be decoded. Some senders write such names, or add one without
     /// accents to the encoded one; it can also hide what a file is.
     pub file_names_differ: bool,
     /// `Content-ID`, without its angle brackets.

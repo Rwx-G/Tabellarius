@@ -1,0 +1,23 @@
+Message-ID: <big5@example.com>
+From: =?Big5?B?s1wgpVy7XA==?= <sender@example.com>
+To: reader@example.org
+Subject: =?Big5?B?t3zE?=
+ =?Big5?Q?=B3=A6=A8=A5?=
+ =?Big5?B?XKq6uOquxg==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=Big5
+Content-Transfer-Encoding: 8bit
+
+請查收附件中的文件。
+<ASCII>
+--b
+Content-Type: application/octet-stream; name="=?Big5?B?t3zEs7BPv/0udHh0?="
+Content-Disposition: attachment;
+ filename*0*=Big5''%B7%7C%C4;
+ filename*1*=%B3%B0O%BF%FD.txt
+
+the file
+--b--

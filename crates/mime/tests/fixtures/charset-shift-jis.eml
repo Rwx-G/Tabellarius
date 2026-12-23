@@ -1,0 +1,23 @@
+Message-ID: <shift-jis@example.com>
+From: =?Shift_JIS?B?jbKToSCJ1I5x?= <sender@example.com>
+To: reader@example.org
+Subject: =?Shift_JIS?B?ie+L?=
+ =?Shift_JIS?Q?c=82=CC=8E?=
+ =?Shift_JIS?B?kZe/gsaVXA==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=Shift_JIS
+Content-Transfer-Encoding: 8bit
+
+表とソフトを送ります。
+<ASCII>
+--b
+Content-Type: application/octet-stream; name="=?Shift_JIS?B?i2OOlpheLnR4dA==?="
+Content-Disposition: attachment;
+ filename*0*=Shift_JIS''%8Bc%8E;
+ filename*1*=%96%98%5E.txt
+
+the file
+--b--

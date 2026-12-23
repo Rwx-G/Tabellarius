@@ -9,6 +9,7 @@ use crate::kept::{self, Stops};
 use crate::message::{AddressGroup, Date, Header, Limit, Message};
 use crate::scan::Openings;
 use crate::subject::base_subject;
+use crate::words::readable_text;
 
 impl Header {
     pub(crate) fn of(name: &HeaderName<'_>) -> Option<Self> {
@@ -61,7 +62,8 @@ fn read_value(header: Header, value: &[u8], message: &mut Message, stops: &mut S
         Header::References => message.references = identifiers(value, stops),
         Header::Subject => {
             let (value, _) = within_limit(value, stops);
-            let parsed = HeaderForm::Text.parse(value);
+            let value = readable_text(value);
+            let parsed = HeaderForm::Text.parse(&value);
             message.subject = kept::text(parsed.value().as_text().unwrap_or_default(), stops);
             message.base_subject = base_subject(&message.subject);
         }

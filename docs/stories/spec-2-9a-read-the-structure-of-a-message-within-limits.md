@@ -78,7 +78,7 @@ context:
 - **Memory:** no limit of the parser bounds the sum of the headers. It copies the parameters of `Content-Type` and `Content-Disposition` that do not decode or are extended (RFC 2231, up to 21 times their length), the name of a parameter for each language it is given (the square of its length), and field names that are not UTF-8 (3 times). `growth.rs` counts, in one pass before each parse, what each field may take. A field that may take more than `MIME_HEADER_FIELD_GROWTH_MAX` times its length is hidden from the parser in a message of any size; then the most expensive ones are, until the others fit in `MIME_HEADER_TEXT_MAX_BYTES`. Values, bodies and the preview are read from the bytes as they were. The part keeps its place without its type, and the result names `HeaderValues`. The cheaper fields stay wherever they are in the message, so a short honest one survives a flood of expensive ones. After more than 24 MiB of fields that cost as much as it does, an honest one is hidden too.
 - **Hiding** changes one or two bytes of a name, in a copy of the message or in the decoded body, so every offset stays right. The pass knows nothing of where headers end, so a name may stand on the line of a boundary (`--b \xff:`). What is written over is never part of a boundary, which is UTF-8 after two dashes: the first letter of a name, or bytes that do not decode. The one thing it can do is end a boundary that has a colon: the result then names `HeaderValues`. Tests compare messages read with and without hiding, and `tests/support/properties.rs` compares the parts of every whole message with those the parser finds alone.
 - The list of what is hidden takes five bytes for each byte written, in vectors sized before they are filled. Names too short to matter (as many as are read take less than a quarter of the limit) are not counted, so a flood of them makes no list.
-- **Time:** three things in the parser or here read far ahead from many places. A boundary that decodes to line breaks is compared with all that follows each line of dashes: the parser is asked for the boundary of any field that could have one, and the field is hidden. A start of an encoded word without an end is looked at for a thousand bytes: each counts as 256 bytes in the sum above. Brackets with quotes and escapes follow one rule in `addresses.rs` and `scan.rs`, which makes the pass over them linear.
+- **Time:** three things in the parser or here read far ahead from many places. A boundary that decodes to line breaks is compared with all that follows each line of dashes: the parser is asked for the boundary of any field that could have one, and the field is hidden. A start of an encoded word without an end is looked at for a thousand bytes: each counts as 256 bytes in the sum above. Brackets with quotes and escapes follow one rule in `addresses.rs` and `scan.rs`, which makes the pass over them linear. A fourth is in the parser alone: at each quote in a list of addresses it looks for the end of a quoted local part, and a bare carriage return after a backslash makes that search miss the quotes the parser itself stops at. Such a carriage return, which says nothing, is left out of what the parser is given.
 - This replaces the ladder of lengths and parts, which could not hold a field whose cost is the square of its length, and cut honest headers with the others.
 - The count is checked against the memory the parser takes, on the worst fields known and on random ones, in a process of its own (`/proc`): a counting allocator needs `unsafe`, which the workspace allows in `vfs` only (AD-15). The fuzz target has one. The first measure found what the count had missed: the parser keeps the two buffers it decodes in until the end of the parse, 12 bytes for each byte of the longest field, so 12 MiB at most.
 - The parser is told to ignore every header name it knows, not only those it parses. A test reads the names from the parser, so a version that knows more fails.
@@ -89,105 +89,139 @@ context:
 - An address without a domain (`<root>`) is no address: nobody can answer it, and no check of a sender applies to it. It is the name of the mailbox when there is no other, so `ENVELOPE` can show it.
 - `Message-ID` and `Content-ID` give the first identifier in brackets, or the whole value when it has neither a bracket nor white space.
 - The preview is read by the crate, from the first 256 KiB of each candidate (`MIME_PREVIEW_SOURCE_MAX_BYTES`). `has_attachment` follows the rule written on the field.
-- File names (`file_name.rs`): each parameter is found here and given to the parser alone, since it joins the sections of `filename*` to the text of `filename` and misses a name beside a comment. A name is found wherever some reader may see it. `Part::file_names_differ` says that another one may be taken: two names differ, or one without quotes holds a space or a parenthesis, where readers cut it in different places. It is a field of its own: `repeated` is about headers, and such names are in ordinary mail.
+- File names (`file_name.rs`): each parameter is found here and given to the parser alone, since it joins the sections of `filename*` to the text of `filename` and misses a name beside a comment. A name is found wherever some reader may see it. `Part::file_names_differ` says that another one may be taken: two names differ, or the one there is is not well written and readers do not agree on it. Without quotes, white space or a character that RFC 2045 wants in quotes is where some cut it. In sections, some stop at a number that is missing, and some look for a charset in each. Any name may end at a NUL for some, and what is left of an encoded word may be decoded by others. Encoded words without quotes raise nothing: many senders write them so, and nothing in one hides the rest of the name. It is a field of its own: `repeated` is about headers, and some of these names are in ordinary mail.
 - A type without a subtype, or with a character that shows nothing in it, gives `text/plain` (the fuzz target found `message/rfc822` followed by a form feed, which the crate named a message and the parser did not open), except `multipart`, which the parser opens: it gives `multipart/mixed`.
 - Dates: the parser folds a zone that is out of range into one that is not, so the raw zone is checked.
 - Duplicates: the last occurrence counts, as DKIM signs from the last one up (RFC 6376, section 5.4.2). `Message::repeated` names the headers, `Part::repeated` marks a part whose `Content-*` headers repeat.
 - An identifier or an address past its limit is left out, never cut: a cut one could be another.
-- Charsets of several bytes per character other than UTF-8 and UTF-16 are read as UTF-8: Shift_JIS, GB18030, Big5 and EUC are mostly replaced by U+FFFD; ISO-2022-JP is made of ASCII and gives ordinary letters that mean nothing. `mail-parser` needs `encoding_rs` for them (`full_encoding`), a dependency this story may not add. Open for the owner.
+- Charsets of several bytes per character are read since 2026-12-23, by `encoding_rs` through the feature `full_encoding` of `mail-parser`; before, they were read as UTF-8. So are IBM866, x-mac-cyrillic and x-user-defined, of one byte, which the feature adds. Every other label the parser knows gives the text it gave: each was compared, with the feature and without, on every pair of bytes and on random text. The parser reads UTF-7 by itself and did so before.
+- What the feature reads otherwise than it is written is corrected in `crates/mime/src/charset.rs`:
+  - The labels the WHATWG does not decode on purpose (ISO-2022-KR, ISO-2022-CN, HZ) would give one U+FFFD for a whole text, so `filename*=iso-2022-kr''evil.exe` would lose its name. They are read as UTF-8, like a charset nobody knows: a text in ISO-2022-KR or HZ shows the letters it is written with, and not the ones they stand for.
+  - A byte order mark of UTF-16 at the start of a text in another charset does not make it UTF-16, in a body or in a header. It would hide the ASCII after it.
+  - In ISO-2022-JP, ASCII after an escape is something else until the next one. A body starts each line in ASCII, where RFC 1468 has it end. In a header, encoded words in a row with the same label are one text, and the next one goes on where the first stopped; one with another label starts in ASCII. The end of a file name too long to be decoded whole starts in ASCII too.
+  - A few names that mail has and the standard has not (`cp932`, `iso-2022-jp-ms`) are those of a charset the parser knows: the table `ALIASES`, which says where each comes from.
+- Which charset the parser takes has one answer in each place, and random hostile values compare it with the parser: it starts a value again at a backslash, takes a charset after a fold or in the place of the language, and lets one parameter leak into the next.
+  - The words of a subject and of a name are found as the parser finds them (`words.rs`). Only those it would misread are written again for it, in UTF-8.
+  - A file name is read and decoded here, from what is written (`parameters.rs`). Encoded words in a row are one text, as in a subject. The charset is that of the first section (RFC 2231): the parser takes an apostrophe in a later one for the end of another. An escape that is none stays as it is written and the others are decoded, where the parser would decode none. As many bytes are decoded as `DECODED_MAX_BYTES` says; of a longer name both ends are, and `HeaderValues` is named.
+  - A boundary is left to the parser, which is asked twice: when it is another text with charsets nobody knows in the place of those of several bytes, its field is hidden and `HeaderValues` is named. So is one that names such a charset in a field longer than `MIME_HEADER_VALUE_MAX_BYTES`, which is not parsed twice more.
+  - A `charset` that the parser lost is asked of it again in the same way, up to the same length.
+  - The property that nothing is lost for a label alone is in `tests/support/properties.rs`: a message that is whole is read once more with the labels nobody decodes made unknown, and both readings are the same.
+- In the others, a byte that is wrong never takes the ASCII after it when that is a quote, an angle bracket, a space, a line end or a separator of parameters: none of these is in a character of several bytes. It may take what the second byte of a character may be: a letter, `@`, `[`, a backslash, `|`, and a digit in GB18030.
+- A byte becomes three at most in each of them. That holds for ASCII too, in ISO-2022-JP (katakana of one byte), so the count of `growth.rs` for an extended parameter in ASCII goes from five times its length to seven. No limit moved, and fewer of these parameters fit in `MIME_HEADER_TEXT_MAX_BYTES`. The buffers the parser decodes the longest field in are beside that sum. `encoding_rs` asks for room for the longest text beside the one that is there, so they take 21 times the length of the field at most instead of twelve, and `MIME_HEADER_BLOCK_MAX_BYTES` bounds that length: the worst message went from 106 to 117 MB, of the 134 allowed.
 - Every guard was broken once and a test failed, or, for the check in `Bodies` against a tree that goes round in circles, ran without end and filled its memory.
 - Measured by `crates/mime/tests/cost.rs` (release build, CI image, December 2026), each message in a process of its own; the memory excludes the message:
 
   | Message | Size, MB | Read, ms | Memory, MB | Stopped by |
   | --- | --- | --- | --- | --- |
-  | a text | 50.0 | 28.4 | 0.2 | whole |
-  | a base64 attachment | 49.3 | 32.2 | 0.3 | whole |
-  | messages in base64, 3 deep | 47.8 | 112.5 | 60.3 | whole |
-  | a text of white space | 50.0 | 34.5 | 0.3 | whole |
-  | a base64 text with stray bytes | 50.0 | 30.2 | 0.2 | whole |
-  | HTML without text | 50.0 | 27.7 | 0.2 | whole |
-  | HTML never closed | 50.0 | 27.1 | 0.3 | whole |
-  | message/rfc822 chain | 27.8 | 24.1 | 0.4 | Depth |
-  | multipart chain | 36.8 | 40.2 | 0.7 | Depth, Parts |
-  | nested multiparts | 47.8 | 153.2 | 0.3 | Depth |
-  | many parts | 51.1 | 63.7 | 0.8 | Parts |
-  | one header of short fields | 50.0 | 34.4 | 4.1 | HeaderFields |
-  | one header of names that do not decode | 50.0 | 34.1 | 4.1 | whole |
-  | one header of parameters | 50.0 | 33.4 | 4.7 | whole |
-  | one header of extended parameters | 50.0 | 62.2 | 0.4 | whole |
-  | one header of parameters that do not decode | 50.0 | 82.4 | 49.9 | HeaderValues |
-  | addresses | 50.0 | 27.9 | 1.3 | HeaderValues |
-  | nested comments in addresses | 50.0 | 27.8 | 1.3 | HeaderValues |
-  | references | 50.0 | 28.4 | 1.3 | HeaderValues |
-  | references never closed | 50.0 | 29.4 | 1.4 | HeaderValues |
-  | comments never closed | 50.0 | 29.1 | 1.3 | whole |
-  | encoded words | 50.0 | 28.3 | 1.3 | HeaderValues |
-  | subject prefixes | 50.0 | 28.4 | 1.3 | HeaderValues |
-  | header fields of three bytes | 50.0 | 239.0 | 2.6 | HeaderFields |
-  | the same in a base64 message | 49.3 | 217.5 | 38.6 | HeaderFields |
-  | the same in messages in base64, side by side | 49.3 | 341.6 | 38.7 | whole |
-  | the same in the parts | 49.3 | 230.6 | 3.4 | HeaderFields |
-  | names that do not decode in the parts | 49.3 | 134.5 | 76.4 | whole |
-  | parameters in the parts | 49.1 | 211.1 | 58.0 | HeaderFields |
-  | parameters that do not decode in the parts | 49.3 | 151.0 | 49.0 | HeaderValues |
-  | the same in short headers | 50.0 | 142.7 | 70.0 | Parts, HeaderValues |
-  | the same in as many parts as are read | 50.0 | 144.3 | 70.0 | Parts, HeaderValues |
-  | the same, as much as is read | 50.0 | 139.5 | 70.0 | Parts, HeaderValues |
-  | the same in a message in quoted-printable | 49.0 | 152.5 | 69.0 | Parts, HeaderValues |
-  | the same twice in quoted-printable | 48.0 | 191.7 | 96.0 | Parts, HeaderValues |
-  | the same after texts that grow | 48.0 | 233.4 | 104.3 | Parts, HeaderValues |
-  | texts that grow | 7.9 | 70.8 | 47.1 | whole |
-  | base64 words in an extended parameter in the parts | 49.3 | 143.1 | 49.0 | HeaderValues |
-  | UTF-8 in an extended parameter in the parts | 49.3 | 151.4 | 60.8 | HeaderValues |
-  | sections that do not decode in the parts | 49.3 | 125.5 | 59.7 | HeaderValues |
-  | a plain parameter that does not decode in the parts | 49.3 | 150.9 | 75.5 | HeaderValues |
-  | escaped text in the parts | 49.3 | 211.1 | 63.9 | HeaderValues |
-  | escaped text without quotes in the parts | 49.3 | 215.3 | 77.5 | HeaderValues |
-  | comments in the parts | 49.3 | 177.0 | 49.1 | HeaderValues |
-  | names in capitals in the parts | 49.3 | 182.0 | 76.4 | HeaderValues |
-  | a folded parameter in the parts | 49.3 | 354.2 | 67.3 | HeaderValues |
-  | languages in the parts | 50.0 | 146.5 | 53.1 | HeaderValues |
-  | texts as long as those kept | 24.7 | 97.0 | 29.5 | Parts |
-  | a name copied for each language in the parts | 49.9 | 123.5 | 49.8 | HeaderValues |
-  | the same name, twice in quoted-printable | 48.1 | 171.3 | 95.9 | HeaderValues |
-  | headers that end at a folded blank line | 50.0 | 135.3 | 70.0 | Parts, HeaderValues |
-  | the same headers, twice in quoted-printable | 48.0 | 193.8 | 96.0 | Parts, HeaderValues |
-  | known names whose value does not decode | 49.3 | 17.2 | 1.3 | whole |
-  | the same values, twice in quoted-printable | 47.2 | 89.4 | 95.4 | whole |
-  | HTML without text in a charset of one byte | 50.0 | 27.3 | 0.3 | whole |
-  | the same HTML, twice in quoted-printable | 48.0 | 119.5 | 96.1 | whole |
-  | HTML without text that does not decode | 50.0 | 27.0 | 0.3 | whole |
-  | names of senders that do not decode | 50.0 | 26.4 | 1.4 | HeaderValues |
-  | one sender in many pieces | 50.0 | 29.5 | 1.3 | HeaderValues |
-  | a boundary of line breaks | 50.0 | 112.0 | 51.7 | HeaderValues |
-  | a boundary of line breaks in encoded words | 50.0 | 110.0 | 50.5 | HeaderValues |
-  | boundaries that start alike | 50.0 | 51.1 | 0.5 | whole |
-  | brackets behind escaped quotes | 50.0 | 27.3 | 0.5 | whole |
-  | brackets and comments with a quote | 50.0 | 27.8 | 0.6 | whole |
-  | what looks like encoded words | 50.0 | 29.0 | 0.5 | whole |
-  | words that never end in the parts | 49.3 | 128.1 | 49.2 | HeaderValues |
-  | words that never end in a file name in the parts | 49.3 | 132.6 | 49.0 | HeaderValues |
-  | words that never end in a boundary in the parts | 49.3 | 125.7 | 49.2 | HeaderValues |
-  | semicolons in the parts | 49.3 | 200.4 | 50.1 | HeaderValues |
-  | file names in the parts | 49.3 | 173.7 | 50.1 | HeaderValues |
-  | file names written in two ways in the parts | 49.3 | 175.7 | 49.5 | HeaderValues |
-  | sections of a file name in the parts | 49.3 | 142.4 | 50.2 | HeaderValues |
-  | file names that do not decode in the parts | 49.3 | 121.6 | 49.2 | HeaderValues |
-  | the same names, twice in quoted-printable | 47.2 | 173.5 | 95.4 | HeaderValues |
-  | accents and an escape in the parts | 49.3 | 154.0 | 63.8 | HeaderValues |
-  | names of one byte on folded lines | 50.0 | 32.6 | 0.3 | whole |
-  | names that are hidden on folded lines | 50.0 | 122.4 | 60.8 | whole |
-  | the same names after texts that grow | 48.0 | 321.1 | 97.3 | HeaderValues |
-  | all of it: copies, kept texts and hidden lines | 48.0 | 361.5 | 99.0 | Parts, HeaderValues |
-  | lines that are all hidden | 50.0 | 251.3 | 66.7 | whole |
-  | names in a text that do not decode | 50.0 | 116.6 | 59.7 | whole |
-  | text in Latin-1 | 50.0 | 31.4 | 0.2 | whole |
-  | bytes that are not a text | 50.0 | 64.9 | 49.9 | whole |
-  | encoded words in a parameter in the parts | 49.3 | 144.7 | 49.9 | HeaderValues |
-  | lines that look like boundaries | 50.0 | 1077.4 | 0.3 | whole |
-  | dashes | 50.0 | 32.6 | 0.3 | whole |
+  | a text | 50.0 | 26.9 | 0.3 | whole |
+  | a base64 attachment | 49.3 | 30.1 | 0.3 | whole |
+  | messages in base64, 3 deep | 47.8 | 110.3 | 60.4 | whole |
+  | a text of white space | 50.0 | 33.0 | 0.4 | whole |
+  | a base64 text with stray bytes | 50.0 | 25.8 | 0.3 | whole |
+  | HTML without text | 50.0 | 25.6 | 0.3 | whole |
+  | HTML never closed | 50.0 | 24.4 | 0.3 | whole |
+  | message/rfc822 chain | 27.8 | 27.5 | 0.4 | Depth |
+  | multipart chain | 36.8 | 44.8 | 0.9 | Depth, Parts |
+  | nested multiparts | 47.8 | 152.6 | 0.5 | Depth |
+  | many parts | 51.1 | 75.1 | 0.9 | Parts |
+  | one header of short fields | 50.0 | 32.1 | 4.3 | HeaderFields |
+  | one header of names that do not decode | 50.0 | 28.6 | 4.1 | whole |
+  | one header of parameters | 50.0 | 30.0 | 4.7 | whole |
+  | one header of extended parameters | 50.0 | 55.2 | 0.6 | whole |
+  | one header of parameters that do not decode | 50.0 | 73.2 | 50.1 | HeaderValues |
+  | addresses | 50.0 | 25.0 | 1.4 | HeaderValues |
+  | nested comments in addresses | 50.0 | 26.5 | 1.4 | HeaderValues |
+  | references | 50.0 | 26.2 | 1.4 | HeaderValues |
+  | references never closed | 50.0 | 26.9 | 1.4 | HeaderValues |
+  | comments never closed | 50.0 | 24.1 | 1.4 | whole |
+  | encoded words | 50.0 | 26.0 | 1.4 | HeaderValues |
+  | subject prefixes | 50.0 | 25.8 | 1.4 | HeaderValues |
+  | header fields of three bytes | 50.0 | 229.6 | 2.6 | HeaderFields |
+  | the same in a base64 message | 49.3 | 205.9 | 38.7 | HeaderFields |
+  | the same in messages in base64, side by side | 49.3 | 320.6 | 38.7 | whole |
+  | the same in the parts | 49.3 | 227.4 | 3.5 | HeaderFields |
+  | names that do not decode in the parts | 49.3 | 114.8 | 76.6 | whole |
+  | parameters in the parts | 49.1 | 141.9 | 57.8 | HeaderFields |
+  | parameters that do not decode in the parts | 49.3 | 121.9 | 49.4 | HeaderValues |
+  | the same in short headers | 50.0 | 144.0 | 70.2 | Parts, HeaderValues |
+  | the same in as many parts as are read | 50.0 | 140.3 | 70.0 | Parts, HeaderValues |
+  | the same, as much as is read | 50.0 | 143.8 | 70.1 | Parts, HeaderValues |
+  | the same in a message in quoted-printable | 49.0 | 162.5 | 69.1 | Parts, HeaderValues |
+  | the same twice in quoted-printable | 48.0 | 194.7 | 96.3 | Parts, HeaderValues |
+  | the same after texts that grow | 48.0 | 260.2 | 104.1 | Parts, HeaderValues |
+  | texts that grow | 7.9 | 92.1 | 47.1 | whole |
+  | base64 words in an extended parameter in the parts | 49.3 | 146.5 | 49.1 | HeaderValues |
+  | UTF-8 in an extended parameter in the parts | 49.3 | 149.8 | 60.6 | HeaderValues |
+  | sections that do not decode in the parts | 49.3 | 127.4 | 59.7 | HeaderValues |
+  | a plain parameter that does not decode in the parts | 49.3 | 150.5 | 75.7 | HeaderValues |
+  | escaped text in the parts | 49.3 | 214.5 | 63.8 | HeaderValues |
+  | escaped text without quotes in the parts | 49.3 | 211.9 | 77.7 | HeaderValues |
+  | comments in the parts | 49.3 | 175.7 | 49.3 | HeaderValues |
+  | names in capitals in the parts | 49.3 | 192.7 | 76.7 | HeaderValues |
+  | a folded parameter in the parts | 49.3 | 353.2 | 67.5 | HeaderValues |
+  | languages in the parts | 50.0 | 155.7 | 52.8 | HeaderValues |
+  | texts as long as those kept | 24.7 | 105.4 | 29.6 | Parts |
+  | a name copied for each language in the parts | 49.9 | 131.7 | 49.9 | HeaderValues |
+  | the same name, twice in quoted-printable | 48.1 | 179.1 | 96.2 | HeaderValues |
+  | headers that end at a folded blank line | 50.0 | 143.7 | 70.2 | Parts, HeaderValues |
+  | the same headers, twice in quoted-printable | 48.0 | 198.6 | 96.3 | Parts, HeaderValues |
+  | known names whose value does not decode | 49.3 | 16.7 | 1.4 | whole |
+  | the same values, twice in quoted-printable | 47.2 | 88.3 | 95.6 | whole |
+  | HTML without text in a charset of one byte | 50.0 | 28.2 | 0.3 | whole |
+  | the same HTML, twice in quoted-printable | 48.0 | 123.1 | 96.2 | whole |
+  | HTML without text that does not decode | 50.0 | 26.9 | 0.5 | whole |
+  | names of senders that do not decode | 50.0 | 26.8 | 1.5 | HeaderValues |
+  | one sender in many pieces | 50.0 | 27.4 | 1.4 | HeaderValues |
+  | a boundary of line breaks | 50.0 | 120.8 | 51.9 | HeaderValues |
+  | a boundary of line breaks in encoded words | 50.0 | 120.9 | 50.7 | HeaderValues |
+  | boundaries that start alike | 50.0 | 47.5 | 0.5 | whole |
+  | brackets behind escaped quotes | 50.0 | 26.7 | 0.3 | whole |
+  | brackets and comments with a quote | 50.0 | 27.9 | 0.4 | whole |
+  | quotes behind a bare carriage return | 50.0 | 28.8 | 1.6 | HeaderValues |
+  | the same quotes in every list of addresses | 50.0 | 36.1 | 2.2 | HeaderFields, HeaderValues |
+  | what looks like encoded words | 50.0 | 25.7 | 0.4 | whole |
+  | words that never end in the parts | 49.3 | 132.4 | 49.2 | HeaderValues |
+  | words that never end in a file name in the parts | 49.3 | 129.9 | 49.5 | HeaderValues |
+  | words that never end in a boundary in the parts | 49.3 | 132.1 | 49.4 | HeaderValues |
+  | semicolons in the parts | 49.3 | 208.7 | 50.3 | HeaderValues |
+  | file names in the parts | 49.3 | 176.3 | 50.2 | HeaderValues |
+  | file names written in two ways in the parts | 49.3 | 180.6 | 49.6 | HeaderValues |
+  | sections of a file name in the parts | 49.3 | 137.5 | 50.4 | HeaderValues |
+  | file names that do not decode in the parts | 49.3 | 119.6 | 49.2 | HeaderValues |
+  | the same names, twice in quoted-printable | 47.2 | 157.2 | 95.2 | HeaderValues |
+  | accents and an escape in the parts | 49.3 | 156.3 | 63.8 | HeaderValues |
+  | names of one byte on folded lines | 50.0 | 37.3 | 0.5 | whole |
+  | names that are hidden on folded lines | 50.0 | 114.2 | 61.0 | whole |
+  | the same names after texts that grow | 48.0 | 320.2 | 97.4 | HeaderValues |
+  | all of it: copies, kept texts and hidden lines | 48.0 | 400.8 | 99.1 | Parts, HeaderValues |
+  | lines that are all hidden | 50.0 | 300.5 | 66.8 | whole |
+  | names in a text that do not decode | 50.0 | 129.6 | 59.9 | whole |
+  | text in Latin-1 | 50.0 | 32.9 | 0.3 | whole |
+  | text in Shift_JIS | 50.0 | 29.2 | 1.0 | whole |
+  | HTML without text in ISO-2022-JP | 50.0 | 41.7 | 0.8 | whole |
+  | lines that are blank in ISO-2022-JP | 50.0 | 119.4 | 0.4 | whole |
+  | a subject in ISO-2022-JP | 50.0 | 25.8 | 1.0 | HeaderValues |
+  | a subject in charsets that are not decoded | 50.0 | 26.9 | 0.4 | HeaderValues |
+  | katakana of one byte in the parts | 49.3 | 143.5 | 64.1 | HeaderValues |
+  | the same katakana, twice in quoted-printable | 47.2 | 187.5 | 95.4 | HeaderValues |
+  | escapes the parser takes out, that do not decode, in the parts | 49.3 | 124.8 | 49.2 | HeaderValues |
+  | such fields that are read, in the parts | 49.3 | 191.9 | 96.0 | HeaderValues |
+  | the same fields, after texts that grow | 47.7 | 296.6 | 113.7 | HeaderValues |
+  | file names in such fields, after texts that grow | 47.7 | 312.5 | 116.6 | HeaderValues |
+  | boundaries in such fields, after texts that grow | 47.7 | 249.4 | 103.8 | HeaderValues |
+  | the longest boundaries that are looked at | 48.0 | 263.7 | 104.1 | Parts, HeaderValues |
+  | katakana that is read, after texts that grow | 47.7 | 281.7 | 104.6 | HeaderValues |
+  | charsets written in one that is not decoded, in the parts | 49.8 | 164.3 | 66.9 | HeaderValues |
+  | the same charsets, after texts that grow | 48.0 | 266.9 | 104.0 | Parts, HeaderValues |
+  | a file name in many encoded words in the parts | 49.3 | 174.6 | 54.7 | HeaderValues |
+  | escapes alone in the parts | 49.3 | 151.2 | 51.3 | HeaderValues |
+  | file names in GB18030 in the parts | 49.3 | 126.8 | 49.1 | HeaderValues |
+  | bytes that are not a text | 50.0 | 58.2 | 50.1 | whole |
+  | encoded words in a parameter in the parts | 49.3 | 134.5 | 50.5 | HeaderValues |
+  | lines that look like boundaries | 50.0 | 949.4 | 0.4 | whole |
+  | dashes | 50.0 | 27.6 | 0.4 | whole |
 
-  The worst takes 106 MB. A message whose fields are hidden is copied for its parse, which is the 50 MB most of the lines above 49 MB show.
+  The worst takes 117 MB. All lines are of 2026-12-23, with the charsets of several bytes. A message whose fields are hidden is copied for its parse, which is the 50 MB most of the lines above 49 MB show.
 
 ## Spec Change Log
 
@@ -195,6 +229,9 @@ context:
 - 2026-12-22, after the review: the pass that bounds the memory of the headers hides the fields that cost too much instead of lowering the limits of the parser on every header, and its count is checked against measured memory.
 - 2026-12-22, after the review: a `cost` tier runs `cost.rs` every night, and a policy test requires that every tier of `scripts/check.sh` is documented and run by a workflow.
 - 2026-12-22, after the second look: hiding a field leaves the lines of boundaries; three quadratic headers are bounded; an address has a domain; the fuzz crate takes `mail-parser`, at the version of the workspace, to compare the parts with.
+- 2026-12-23, charsets of several bytes per character: the owner approved `encoding_rs`, which the frozen text excluded ("no dependency besides `mail-parser`"), through a feature of the parser. Three crates enter the graph: `encoding_rs`, and `core_detect` and `multiversion_no_op`, which it brings. A name, a subject and a preview in Shift_JIS, ISO-2022-JP, EUC-JP, GB2312, GBK, GB18030, Big5 or EUC-KR is the text it is, and so is one in IBM866, x-mac-cyrillic or x-user-defined, which the same feature reads.
+- 2026-12-23, after the review of these charsets: the charset of a word, of a file name, of a boundary and of a `charset` is the one the parser takes, held to it by random comparison, and no other text is changed; a mark of UTF-16 changes no charset in a header either; encoded words in a row in a file name are one text.
+- 2026-12-23, after the second look at them: an address header with bare carriage returns is read in one pass; `Part::file_names_differ` tells the names of one parameter that readers do not agree on; one percent sign that is no escape hides no other one.
 
 ## Review Triage Log
 
@@ -230,6 +267,41 @@ Loop 2 (2026-12-22): a second look (S) at the rewritten reader.
 | S9: file names that differ or that a comment hides | patch |
 | S10: a quoted `@` in a name alone | patch with S8 |
 | S10: the flags of the parser on parts that never end, a part without a body | reject: nobody reads them, and the bytes are stored whole |
+
+### Charsets of several bytes per character, 2026-12-23
+
+Three readers: one with the diff alone (B), one for the edge cases, who ran them (E), one for what no test holds (V).
+
+| Finding | Decision |
+| --- | --- |
+| C1 (E1, E2, E8, B4, V5): the label is looked for at the start of the raw text, the parser takes it after a fold, a CR, an empty charset or a backslash. A boundary or a file name is lost and nothing says so | patch: one finder that takes the label the parser takes, for file names, boundaries, `charset` and ISO-2022-JP alike |
+| C2 (B1, B3, E10, V8): text that names no charset is changed: the second section of a parameter, a plain name, a word that is no encoded word | patch: nothing but a label the parser uses is ever changed |
+| C3 (E13, V1): a boundary that can be read is hidden for a label somewhere else in the field | patch |
+| C4 (E3, B5): a mark of UTF-16 after a label of another charset hides `.exe` in a file name, or changes a boundary | patch for file names and boundaries; for a subject and a name of a person the same if it follows from the same code, otherwise it is said, since a word in UTF-16 can do as much |
+| C5 (E5): a `charset` parameter written in a charset that is not decoded gives U+FFFD as the charset | patch, by C1 |
+| C6 (E6): a file name in several encoded words has spaces nobody wrote, and loses a character cut between two of them | patch, for every charset: many clients write names so |
+| C7 (E7): `cp932`, `cp950`, `iso-2022-jp-ms`, `-1`, `-2`, `cp50220`, `cp50221` are not known to the parser | patch, in headers and bodies |
+| C8 (B2): the end of a long ISO-2022-JP name whose long section is not the first | patch |
+| C9 (E9): a long name in UTF-16 is cut on an odd byte | patch |
+| C10 (E12): a line of an ISO-2022-JP body that starts with the mark of UTF-8 | patch: that mark counts at the start of a body alone, where ASCII stays ASCII whatever it says |
+| C11 (E4): the shapes for katakana of one byte end at their parenthesis, so they measure nothing | patch: quoted, in `growth.rs`, `cost.rs` and the table; the measured figures again |
+| C12 (E11, B6): the comment on two words of ISO-2022-JP says the contrary of what is done and wanted | patch: the comment, the name of the test, a case for each |
+| C13 (V2, V3, V4, V6, V7, V9, B7, B8): tests that do not hold what they name | patch, each |
+| C14 (B9, B10, B11, B12, V): texts that say too much or too little: the ASCII a wrong byte may take, HZ and ISO-2022-KR shown as letters, the bound of the buffers, the three crates, 106 MB in `limits.rs` | patch |
+
+Second look at the corrections, 2026-12-23. The earlier inputs hold, ordinary mail reads as before or better, and nothing new is more than linear. What it found, most of it older than the charsets:
+
+| Finding | Decision |
+| --- | --- |
+| D1: an address header with bare CRs takes time that is quadratic in its length, in the parser (10 s for 260 kB). Port 25 refuses a bare CR, an importer does not | patch: linear for any bytes, with a shape in the `cost` tier |
+| D2: sections whose numbers have a gap are joined, and nothing says that others stop there | patch: `file_names_differ` |
+| D3: a name without quotes that holds a special character of RFC 2045 | patch: `file_names_differ` |
+| D4: one percent sign that is not valid leaves every escape as written | patch: those that are valid are decoded |
+| D5: a later section with a charset of its own | patch: read as text, as RFC 2231 has it, and `file_names_differ` |
+| D6: `*+1` is taken for a number of section | patch: digits alone |
+| D7: an encoded word in a name that does not decode is shown as written | patch: `file_names_differ` |
+| D8: a NUL in a name, where some readers stop | patch: `file_names_differ` |
+| D9: `filename*=evil.exe''; filename=ok.txt` shows `ok.txt` and tells nothing | patch: a charset that is not decoded here raises `file_names_differ`, also when the name it gives is blank |
 
 ## Design Notes
 

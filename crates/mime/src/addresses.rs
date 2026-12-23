@@ -5,12 +5,15 @@
 //! and an address is always one piece of the header as it was written. The
 //! parser only decodes the names shown.
 
+use std::borrow::Cow;
+
 use mail_parser::{Address, HeaderForm};
 use tabellarius_types::limits::MIME_ADDRESSES_MAX;
 
 use crate::kept::{self, Stops};
 use crate::message::{AddressGroup, Limit, Mailbox};
 use crate::scan::Openings;
+use crate::words::readable_name;
 
 /// The mailboxes of a raw `value`, whose end is missing when it was `cut`.
 pub(crate) fn addresses(value: &[u8], cut: bool, stops: &mut Stops) -> Vec<AddressGroup> {
@@ -289,14 +292,42 @@ fn name_of(text: &[u8], stops: &mut Stops) -> Option<String> {
     display_name(&[text, b" <a@b>"].concat(), stops)
 }
 
+/// `text` without the carriage returns that end no line and follow a
+/// backslash.
+///
+/// The parser passes them by, and lets the backslash hide what comes next.
+/// But when it looks for the end of a quoted local part, at each quote, the
+/// backslash hides the carriage return. So one part of it would see quotes
+/// where the other sees none, and would read the rest of the text again for
+/// each of them.
+fn without_hidden_returns(text: &[u8]) -> Cow<'_, [u8]> {
+    if !text.windows(2).any(|pair| pair == b"\\\r") {
+        return Cow::Borrowed(text);
+    }
+    let mut kept = Vec::with_capacity(text.len());
+    let mut is_escaped = false;
+    for (at, &byte) in text.iter().enumerate() {
+        let ends_line = text.get(at + 1) == Some(&b'\n');
+        if byte == b'\r' && !ends_line && is_escaped {
+            continue;
+        }
+        is_escaped = byte == b'\\' && !is_escaped;
+        kept.push(byte);
+    }
+    Cow::Owned(kept)
+}
+
 fn display_name(text: &[u8], stops: &mut Stops) -> Option<String> {
-    let parsed = HeaderForm::Addresses.parse(text);
+    let text = without_hidden_returns(text);
+    let text = readable_name(&text);
+    let parsed = HeaderForm::Addresses.parse(&text);
     let name = parsed.value().as_address()?.first()?.name()?;
     Some(kept::text(name, stops)).filter(|name| !name.is_empty())
 }
 
 fn group_name(text: &[u8], stops: &mut Stops) -> String {
-    let group = [text, b":;"].concat();
+    let text = without_hidden_returns(text);
+    let group = [&readable_name(&text), &b":;"[..]].concat();
     let parsed = HeaderForm::Addresses.parse(&group);
     let name = parsed.value().as_address().and_then(|list| {
         list.iter().find_map(|item| match item {
@@ -310,6 +341,7 @@ fn group_name(text: &[u8], stops: &mut Stops) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choice::Choice;
 
     fn read(value: &str) -> Vec<AddressGroup> {
         let mut stops = Stops::default();
@@ -328,6 +360,71 @@ mod tests {
             panic!("{value:?}: {groups:?}");
         };
         (mailbox.name.clone(), mailbox.address.clone())
+    }
+
+    /// What is left out of a text changes nothing the parser reads in it, but
+    /// for where a quoted local part ends: the two parts of the parser that
+    /// see quotes agree on it from then on.
+    #[test]
+    fn a_carriage_return_a_backslash_hides_says_nothing() {
+        const PIECES: &[&[u8]] = &[
+            b"\\\r",
+            b"\\\r\r",
+            b"\r",
+            b"\\\r\n ",
+            b"\r\n ",
+            b"\\",
+            b"\"",
+            b"@",
+            b"a",
+            b" ",
+            b"(",
+            b")",
+            b"<",
+            b">",
+            b",",
+            b":",
+            b";",
+            b"=?utf-8?q?b?=",
+            b"\xc3\xa9",
+        ];
+        let mut choice = Choice(0x2545_f491_4f6c_dd1d);
+        let mut changed = 0;
+        for _ in 0..200_000 {
+            let text = [&choice.row(PIECES, 9), &b" <a@b>"[..]].concat();
+            let without = without_hidden_returns(&text);
+            // Outside quotes the parser takes a backslash past a separator or
+            // a fold, so another one after them hides nothing. The carriage
+            // return after that one is left out all the same.
+            let is_other = |pair: &[u8]| match pair {
+                [b'"', b'@'] => true,
+                [b'\\', next] => b",;<>\r".contains(next),
+                _ => false,
+            };
+            if without.len() == text.len() || without.windows(2).any(is_other) {
+                continue;
+            }
+            let shown = |text: &[u8]| {
+                let parsed = HeaderForm::Addresses.parse(text);
+                format!("{:?}", parsed.value()).replace("\\r", "")
+            };
+            let before = shown(&text);
+            // The parser gives nothing of a mailbox whose address holds a
+            // control character. Such an address is refused before its name
+            // is asked for.
+            if before.contains("name: None, address: None") {
+                continue;
+            }
+            assert_eq!(shown(&without), before, "{}", text.escape_ascii());
+            changed += 1;
+        }
+        assert!(changed > 10_000, "{changed}");
+        // One that ends a line stays, and one that no backslash is before.
+        for text in [&b"\\\r\n a"[..], b"a\rb", b"\\a\r", b"\\\\\r"] {
+            assert_eq!(without_hidden_returns(text), text);
+        }
+        assert_eq!(without_hidden_returns(b"\\\r\r\r\n a"), &b"\\\r\n a"[..]);
+        assert_eq!(without_hidden_returns(b"\\\r\\\"\r"), &b"\\\\\"\r"[..]);
     }
 
     #[test]

@@ -1,0 +1,24 @@
+Message-ID: <euc-jp@example.com>
+From: =?EUC-JP?B?urTGoyCy1rvS?= <sender@example.com>
+To: reader@example.org
+Subject: =?EUC-JP?B?svG1?=
+ =?EUC-JP?Q?=C4=A4=CE=BB?=
+ =?EUC-JP?B?8c7BpMjJvQ==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=EUC-JP
+Content-Transfer-Encoding: quoted-printable
+
+=C9=BD=A4=
+=C8=A5=BD=A5=D5=A5=C8=A4=F2=C1=F7=A4=EA=A4=DE=A4=B9=A1=A3
+<ASCII>
+--b
+Content-Type: application/octet-stream; name="=?EUC-JP?B?tcS79s+/LnR4dA==?="
+Content-Disposition: attachment;
+ filename*0*=EUC-JP''%B5%C4%BB;
+ filename*1*=%F6%CF%BF.txt
+
+the file
+--b--

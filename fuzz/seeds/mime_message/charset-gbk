@@ -1,0 +1,22 @@
+Message-ID: <gbk@example.com>
+From: =?GBK?B?u8Yg6Ua43w==?= <sender@example.com>
+To: reader@example.org
+Subject: =?GBK?B?u+HS?=
+ =?GBK?Q?=E9=D7=CA=C1?=
+ =?GBK?B?z7rNse248Q==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=GBK
+Content-Transfer-Encoding: base64
+
+x+uy6crVuL28/tbQtcTOxLz+oaMNCjxBU0NJST4=
+--b
+Content-Type: application/octet-stream; name="=?GBK?B?u+HS6bzHwrwudHh0?="
+Content-Disposition: attachment;
+ filename*0*=GBK''%BB%E1%D2;
+ filename*1*=%E9%BC%C7%C2%BC.txt
+
+the file
+--b--

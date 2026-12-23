@@ -474,7 +474,8 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | rusqlite (bundled, FTS5) | 0.43.0 |
 | libsqlite3-sys (SQLite 3.54.1) | 0.40.0 |
 | postcard (op payload codec, exact pin `=1.2.0`; 2.0 re-checked against the golden fixtures at its final release) | 1.2.0 |
-| mail-parser (exact pin) | 1.0.6 |
+| mail-parser (exact pin, `default-features = false`, `full_encoding`) | 1.0.6 |
+| encoding_rs (charsets of several bytes per character, through mail-parser alone, owner decision of 2026-12-23) | 0.8.44 |
 | mail-builder (exact pin) | 2.0.1 |
 | mail-auth (exact pin, `default-features = false`, `features = ["aws-lc-rs", "arc"]`; no root store, since it resolves only through `dns`) | 0.17.0 |
 | imap-codec (exact pin) | 2.0.0-alpha.10 |

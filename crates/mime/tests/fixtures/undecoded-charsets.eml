@@ -1,0 +1,30 @@
+Message-ID: <undecoded@example.com>
+From: =?iso-2022-kr?q?Ann?= =?iso-2022-kr?q?_Example?= <ann@example.com>
+To: reader@example.org
+Subject: =?iso-2022-cn?q?Invoice?= of
+ =?hz-gb-2312?q?March?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset*=iso-2022-kr''us-ascii
+
+the text
+--b
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*="
+ iso-2022-kr''folded%2Eexe"
+
+one
+--b
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*0*='replacement'in%20;
+ filename*1*=sections%2Eexe
+
+two
+--b
+Content-Type: application/octet-stream;
+ name="=?iso-2022-cn-ext?q?in_?= =?iso-2022-cn-ext?q?words=2Eexe?="
+
+three
+--b--

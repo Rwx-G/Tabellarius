@@ -1,0 +1,23 @@
+Message-ID: <gb2312@example.com>
+From: =?gb2312?B?zfUg0KHD9w==?= <sender@example.com>
+To: reader@example.org
+Subject: =?gb2312?B?u+HS?=
+ =?gb2312?Q?=E9=D7=CA=C1?=
+ =?gb2312?B?z7rNse248Q==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=gb2312
+Content-Transfer-Encoding: 8bit
+
+请查收附件中的文件。
+<ASCII>
+--b
+Content-Type: application/octet-stream; name="=?gb2312?B?u+HS6bzHwrwudHh0?="
+Content-Disposition: attachment;
+ filename*0*=gb2312''%BB%E1%D2;
+ filename*1*=%E9%BC%C7%C2%BC.txt
+
+the file
+--b--
