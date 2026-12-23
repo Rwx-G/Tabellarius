@@ -74,6 +74,7 @@ context:
 
 **Execution, pass B (after 3.6 and 3.7):**
 - [ ] `crates/imap` -- IDLE, `ENABLE`, CONDSTORE, QRESYNC, capabilities
+- [ ] `crates/imap` -- `* OK [CLOSED]` when a selection replaces another, once CONDSTORE or QRESYNC is enabled (RFC 7162, 3.2.11)
 - [ ] tests -- each row of the matrix; several clients that only use QRESYNC end with the state of the store, whatever the order
 - [ ] nightly -- imaptest scripts; the `latency` tier has an incremental resynchronization of 50,000 messages, 99th percentile under 50 ms
 - [ ] `docs/operations`, `docs/prd/epics.md`, spine AD-6, `CHANGELOG.md`
