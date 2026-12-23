@@ -117,6 +117,11 @@ zeroize = "1.9.2"
 [workspace.metadata.tabellarius]
 exact-pins = ["mail-parser", "mail-builder", "mail-auth", "imap-codec", "imap-types", "postcard"]
 
+# A backtrace names its lines; nobody runs a debugger here. The whole debug
+# information takes more room than all the rest of a build, and time to link.
+[profile.dev]
+debug = "line-tables-only"
+
 # A password hash is memory-hard: without optimization one takes a second, and
 # the tests run many.
 [profile.dev.package.argon2]
