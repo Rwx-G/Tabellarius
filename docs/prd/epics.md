@@ -2370,6 +2370,7 @@ So that forged senders are refused or filed to Junk and the results travel with 
 **When** the nightly tier runs (CR-3)
 **Then** every vector yields the expected policy and result
 **And** a policy discovered through the tree walk is applied with its `np` value for non-existent subdomains
+**And** the vectors of spike S6 run first against the `mail-auth` release that holds upstream commit `a71e8be17c29` (2026-12-23, not in 0.17.3), which corrects the four divergences the spike found (stalwartlabs/mail-auth issues 81 and 82): when all of them pass, the own DMARC policy layer of the spike's verdict is not built, and `mail-auth` decides (from story 1.18)
 
 **Given** a message that fails DMARC under a `p=reject` policy, with no trusted ARC chain and no `List-Id` exception
 **When** the end of DATA is received
