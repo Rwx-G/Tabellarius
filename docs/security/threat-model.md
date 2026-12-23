@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its passwords, its DNS resolver, its web listeners, its certificates, the mail it receives on port 25 and the delivery of messages. Each protocol epic will add its own sections: IMAP, JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its passwords, its DNS resolver, its web listeners, its certificates, the mail it receives on port 25, the sessions of mail clients on ports 993 and 143 and the delivery of messages. Each protocol epic will add its own sections: JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -129,14 +129,14 @@ The attacker guesses passwords from outside, or reads what the server stores or 
 
 - **What is stored.** A password is an argon2id hash with a salt of its own, a token of an Activation link an HMAC under a key derived from the server data key, so neither can be read back from the database. The passwords a holder may choose have a least length and no other rule.
 - **One refusal.** An unknown address, a wrong password, an account without one, suspended or closed, and one that has a second factor are refused alike, each after a hash of the same cost. What an attacker measures does not tell which it was, as long as every stored hash has the parameters of today: the hash made for an account that has none has those, so an account with a weaker one would answer faster until its next sign-in renews it. No version has stored another. Somebody who knew a password that was replaced during their very sign-in is refused after a second hash.
-- **What guessing costs.** Hashes run a few at a time, in memory that is counted (`CONCURRENT_PASSWORD_HASHES`), and a bounded number of attempts wait (`PASSWORD_HASHES_WAITING_MAX`). Beyond it an attempt is refused at once, which reveals the load of the server and nothing about the account.
+- **What guessing costs.** Hashes run a few at a time, in memory that is counted (`CONCURRENT_PASSWORD_HASHES`), and a bounded number of attempts wait (`PASSWORD_HASHES_WAITING_MAX`). Beyond it an attempt is refused at once, which reveals the load of the server and nothing about the account. The connections that may sign in over IMAP at once are no more than may wait, so none of them is refused for that.
 - **In clear, nowhere.** The code that verifies a password takes a proof that the connection is encrypted, which only an accepted TLS connection gives. Passwords and tokens are arguments of no command, and go into no log, error, audit entry nor journal of sign-ins.
 - **An Administrator** has a link issued and never learns the password. One who keeps the link can use it before the holder does: the link of the holder is then refused, and the audit log has both the issue and the use.
-- **A stolen password** works until the holder uses the link of a reset, unless the reset revokes it: its hash is then deleted with the commit of the link, and a sign-in or a renewal of the hash that was under way neither succeeds nor brings it back. Nothing closes a session that is open; no protocol opens one yet.
+- **A stolen password** works until the holder uses the link of a reset, unless the reset revokes it: its hash is then deleted with the commit of the link, and a sign-in or a renewal of the hash that was under way neither succeeds nor brings it back. Nothing closes an IMAP session that is open: whoever signed in with it before keeps that session until it leaves, or until the server restarts.
 - **The journal of sign-ins** keeps the address of a peer for `SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER`, then a pseudonym under a key of that day that is held in memory alone, so the address cannot be found again, nor one day linked to another. A restart loses that key, and one address then has two pseudonyms for the same day: less can be told from the journal, never more. A failure keeps the network of 64 bits of an IPv6 address, not the address. So many failures of an hour name their peer (`SIGN_IN_FAILURE_ROWS_PER_HOUR`), however often the server starts; the others are counted in one row, so a flood that lasts as long as the journal keeps it takes `SIGN_IN_FAILURES_DISK_BYTES` at most, and hides from the journal, until the next hour, who else guesses.
 - **A clock that is wrong.** An Activation link expires by the clock of the store, which does not go back once the store trusts it, so a clock set back gives a link no more time. One issued while the clock was ahead does not work once the clock is right, and is deleted.
 
-Not protected: nothing slows down the guesses against one account yet, and a flood that fills the queue has legitimate sign-ins refused as well. The operation log keeps the hashes of earlier passwords, sealed like everything else, until it is truncated. The libraries for HTTP and JSON keep what they read and write in buffers nobody wipes, so a password or a link can stay in the memory of the server, or of the command, after its request.
+Not protected: nothing slows down the guesses against one account yet, and a flood makes everybody wait for their turn to be hashed. The operation log keeps the hashes of earlier passwords, sealed like everything else, until it is truncated. The libraries for HTTP and JSON keep what they read and write in buffers nobody wipes, so a password or a link can stay in the memory of the server, or of the command, after its request.
 
 ## Logs
 
@@ -218,6 +218,23 @@ Not protected:
 - Nothing checks the sender: the envelope and the `From` header may name anyone, and no message is refused for what it is.
 - A peer with many addresses can take every connection, or fill the share of the spool, and take each again when it ends. Mail then waits at its senders.
 - A sender that leaves before the answer, since a commit may take longer than the ten minutes it waits, or whose connection breaks then, does not know that its message was stored and sends it again: the User has it twice.
+
+## Mail clients
+
+The attackers are anyone on the Internet who reaches ports 993 and 143, whoever reads or writes on the path of a client, and a User who tries to take more than their share.
+
+- **No password in plaintext.** On port 143, `LOGIN` and `AUTHENTICATE` are refused before `STARTTLS`, and nothing they hold is read. The greeting never says that a client is signed in already. What verifies a password takes the proof of the handshake of that very connection.
+- **`STARTTLS`.** No byte written in plaintext after `STARTTLS` is read as a command: the server closes on those it finds, and those it does not see yet make the handshake fail.
+- **Framing.** Only CRLF ends a line. A bare CR or LF, and a command too long whose client does not wait, close the session, since what follows could be taken for commands.
+- **One refusal.** Every failed sign-in has the same answer, and a session ends after `IMAP_FAILED_SIGN_INS_MAX` of them. A fault of the server is told as one, `NO [UNAVAILABLE]`, and is no failure: it says nothing about the account, for the server could not look at it.
+- **What leaves during a sign-in.** A client that closes its connection keeps its place until its password was judged, and is counted like any other, so leaving gains no more guesses. One that is cut, by a stop or at the end of its time, counts as failed.
+- **What a client holds.** Connections are capped in all, per address and per IPv6 /48; those that did not sign in have far fewer places, so whoever has no account leaves the rest to those who have one. An account has `IMAP_SESSIONS_PER_ACCOUNT_MAX` sessions. A command, its literals, the time to sign in, to send a command and to stay idle are bounded (`crates/types/src/limits.rs`), and the memory of all the sessions is part of the budget the build checks.
+- **What is shown.** One line of the log at the end of a session names the account by pseudonym, with the name and the version the client gave of itself. No command is logged, at any level. The metrics count by kind of event.
+
+Not protected:
+
+- A peer with many addresses can take every place of those that did not sign in, and take each again when it ends: nobody else then signs in, and the sessions that are open go on.
+- On port 143, whoever can change the traffic can remove `STARTTLS` from what the server offers. The server still takes no password, but a client that is set to go on without TLS sends it all the same, and it is read on the way. Port 993 has no such step.
 
 ## Delivery of messages
 

@@ -71,6 +71,7 @@ context:
 - [ ] `crates/types` -- limits, IPv4 prefix, budget line
 - [ ] `crates/auth` -- limiter as a module of its own, known sources, new error, property tests of the rate against a simple model
 - [ ] `crates/tabellarius` -- settings, metrics, wiring; `crates/imap` -- the answer, with a response code
+- [ ] `crates/tabellarius/src/imap.rs` -- a sign-in that cannot be judged is an error in the log once in a while, not each time: any peer can repeat it while the store fails (review of 3.5)
 - [ ] `scripts/check.sh`, nightly workflow -- a tier for the flood (1,000 attempts a second for a minute, 2 cores: memory, answers of a session within a second) and for the timing of an unknown address against a wrong password
 - [ ] spine AD-12 and Stack, `docs/prd/epics.md`, threat model, `docs/operations`, `CHANGELOG.md`
 

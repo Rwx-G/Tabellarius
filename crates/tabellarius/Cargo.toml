@@ -33,6 +33,7 @@ tabellarius-directory.workspace = true
 tabellarius-dns.workspace = true
 tabellarius-dnscheck.workspace = true
 tabellarius-http.workspace = true
+tabellarius-imap.workspace = true
 tabellarius-queue.workspace = true
 tabellarius-smtp.workspace = true
 tabellarius-store.workspace = true
@@ -54,4 +55,6 @@ rcgen.workspace = true
 # The test op families, opened with this build's families by the
 # fresh-store lifecycle check.
 tabellarius-store = { workspace = true, features = ["test-families"] }
+# The peer that sends handshake messages of its own.
+tabellarius-tls = { workspace = true, features = ["test-verifier"] }
 tokio = { workspace = true, features = ["test-util"] }

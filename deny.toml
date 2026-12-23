@@ -44,7 +44,9 @@
 targets = [{ triple = "x86_64-unknown-linux-gnu" }]
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, no vulnerability known; temporary exception the owner accepted on 2026-12-23. Path: imap-codec and imap-types, which tabellarius-imap alone names. Exposure: the codec checks the dates in the arguments of a command with it, those of APPEND and SEARCH, and the server gives the codec neither yet; neither crate enables the features that read the clock or the local time zone. Trigger: the first release of imap-codec and imap-types without chrono (duesee/imap-codec issue 752, pull request 755)" },
+]
 
 [licenses]
 allow = [

@@ -11,7 +11,7 @@ The end-to-end harness runs every command block below, as it stands and in this 
 - A Linux x86_64 host with **systemd 251 or later** and glibc 2.36 or later, such as Debian 12, Debian 13 or Ubuntu 24.04. The unit names its credential without a path, which older versions of systemd do not look for. Ubuntu 22.04 is too old.
 - An `/etc/machine-id` that is final, and `/var/lib` on a disk: see [step 4](#4-create-the-master-key).
 - A public address, IPv4 at least, with outgoing port 25 open and the reverse DNS set to the mail host. Many hosting providers block that port until they are asked.
-- Reachable from outside: **Port 25**, where the other mail servers bring the mail, and for the certificates **Port 443** and **Port 80**.
+- Reachable from outside: **Port 25**, where the other mail servers bring the mail, **Port 993** and **Port 143**, where the mail clients of the accounts connect, and for the certificates **Port 443** and **Port 80**.
 - Room on the disk of `/var/lib/tabellarius` for the mail to keep, and up to 4 GiB beside it: the messages being received wait there, in the directory `spool`, until each is stored or refused. When that share or the disk is full, the server answers with a temporary error and the senders come back later.
 - A time service that keeps the clock, such as `systemd-timesyncd` or `chrony`.
 - For a host with a TPM2, the libraries by which systemd reaches it. Debian and Ubuntu do not install them with systemd: they are the packages whose names start with `libtss2-esys`, `libtss2-mu`, `libtss2-rc` and `libtss2-tcti-device`.
@@ -58,7 +58,7 @@ This creates the user `tabellarius` and its data directory, `/var/lib/tabellariu
 install -D -m 644 tabellarius.toml /etc/tabellarius/tabellarius.toml
 ```
 
-Then edit it: `host_name` is the name of the mail host. Leave `data_directory` as it is, since the unit lets the service write there alone. Remove the listeners of a family the host does not have. The `smtp` listeners take the mail of the Hosted domains; nobody can read or send mail through this version yet. They offer `STARTTLS` once the mail host has a certificate, which the server asks for when its setting `acme.contact` has an address. Until then, and from a server that does not use it, mail comes in plaintext: its `Received` header says `ESMTPS` when it was encrypted.
+Then edit it: `host_name` is the name of the mail host. Leave `data_directory` as it is, since the unit lets the service write there alone. Remove the listeners of a family the host does not have. The `imaps` and `imap` listeners are for the mail clients of the accounts, which sign in there and can do no more in this version: nobody can read or send mail through it yet. They need the certificate of the mail host: until it is there, no client can sign in, since a password is taken over TLS alone. The `smtp` listeners take the mail of the Hosted domains. They offer `STARTTLS` once the mail host has a certificate, which the server asks for when its setting `acme.contact` has an address. Until then, and from a server that does not use it, mail comes in plaintext: its `Received` header says `ESMTPS` when it was encrypted.
 
 ## 4. Create the Master key
 
@@ -133,10 +133,18 @@ The journal says why it ends.
 - Until the server has a page for the link, the password is set on the host, as root or as the service user: `tabellarius account activate` asks for the link, then twice for the password, and shows none of them. In a script, give both on its standard input, one to a line. A password has 15 characters or more.
 - `tabellarius admin account reset-password user01@example.com --reason "..."` issues another link in the place of any earlier one. The password in use goes on working until the holder uses that link.
 - When somebody else has the password, add `--revoke-password`: the password stops working at once, and nobody signs in with one until the holder uses the link. If the account itself must stop while you look into it, run `tabellarius admin account suspend user01@example.com` first, then the reset with `--revoke-password`, then `account resume` when the holder is ready: the stolen password works at no moment, and the link works once the account is resumed.
-- Neither closes what is open already. No protocol of this version signs anybody in, so nothing is; this will matter once one does.
+- Neither closes what is open already: a mail client that signed in with the stolen password keeps its session until it leaves. To end it at once, restart the service after the command, which ends the sessions of everybody: `systemctl try-restart tabellarius.service`.
 - `tabellarius admin account show` says until when a link is pending, never the link.
 
-The password is stored as an argon2id hash, in the encrypted database. The attempts to sign in are kept six months, with the address they came from for 30 days; no protocol of this version takes a password yet.
+The password is stored as an argon2id hash, in the encrypted database. The attempts to sign in are kept six months, with the address they came from for 30 days.
+
+### Mail clients
+
+A client connects to the mail host on port 993 with TLS, or on port 143 with `STARTTLS`, and signs in with the whole address of the account and its password. `autoconfig` does not serve these settings yet.
+
+- `NO [AUTHENTICATIONFAILED]` is the one answer to a wrong password, an unknown address and an account that is suspended or has no password. `NO [UNAVAILABLE]` says that the server could not tell: the password is not to be changed, and the journal of the service says why.
+- A client on port 993 that is cut before any answer found the server without a certificate, or without room: `tabellarius admin certificates list` shows the first.
+- A host whose bootstrap file was written for an earlier version has no such listeners. Copy the tables of `imaps` and `imap` from `tabellarius.toml` into `/etc/tabellarius/tabellarius.toml`, open both ports from outside, and restart the service.
 
 ### Mail that comes through another server
 

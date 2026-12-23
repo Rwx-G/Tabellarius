@@ -9,6 +9,27 @@ certificates() {
   admin certificates list
 }
 
+# The link the text $1 shows, which has one.
+link_of() {
+  printf '%s\n' "$1" | grep '^https://.*#' || fail "no Activation link was shown"
+}
+
+# Sets the password $2 with the link $1.
+activate() {
+  printf '%s\n%s\n' "$1" "$2" | tabellarius account activate
+}
+
+# Fails when the data directory or the log holds in the clear what the function
+# `secrets` of the script prints, one to a line; the pipe keeps it out of the
+# files searched.
+no_secret_is_kept() {
+  secrets | grep -q -a -F -f - "$SITE/tabellarius.toml" && fail "the search finds anything"
+  secrets | (cat; echo data_directory) | grep -q -a -F -f - "$SITE/tabellarius.toml" \
+    || fail "the search finds nothing"
+  FOUND=$(secrets | grep -r -l -a -F -f - "$SITE/data" "$SITE/log" || true)
+  [ -z "$FOUND" ] || fail "a password or a token is in $FOUND"
+}
+
 answers() {
   timeout 10 sh -c 'until tabellarius admin status > /dev/null 2>&1; do sleep 0.1; done' \
     || fail "the server does not answer"

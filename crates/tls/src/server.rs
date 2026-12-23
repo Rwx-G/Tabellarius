@@ -18,12 +18,15 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::LazyConfigAcceptor;
 
 use crate::certificates::{Certificate, Certificates};
+use crate::faults::LoggedFaults;
 use crate::policy::{InvalidPolicy, Policy, PolicySource, PolicyText};
 
 /// The protocol a certification authority offers to verify a TLS-ALPN-01
 /// challenge (RFC 8737, section 6.2).
 const ACME_TLS: &[u8] = b"acme-tls/1";
 const HTTP_1_1: &[u8] = b"http/1.1";
+/// The protocol a client of IMAP may offer (RFC 9051, section 11.1).
+const IMAP: &[u8] = b"imap";
 
 /// What a listener serves behind TLS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +42,12 @@ pub enum Serves<'a> {
         /// checks it stops then, as it does without `STARTTLS`; one that does
         /// not keeps its encryption; and one that compares it with a DANE-EE
         /// record ignores the dates (RFC 7672, section 3.1.1).
+        mail_host: &'a DomainName,
+    },
+    /// IMAP, whose peers sign in: a client that does not take the certificate
+    /// stops there, so it is a valid one or none.
+    Imap {
+        /// The host whose certificate a peer gets that names none.
         mail_host: &'a DomainName,
     },
 }
@@ -66,7 +75,8 @@ pub enum HandshakeError {
     #[error("the peer named a host the server has no valid certificate for")]
     UnknownName,
     /// On SMTP, the host the peer named has no certificate valid now, and
-    /// the mail host has none at all.
+    /// the mail host has none at all; on IMAP, the peer named the mail host or
+    /// none, and the mail host has no certificate valid now.
     #[error("the server has no certificate for its mail host")]
     NoCertificate,
     /// The peer asked for the answer to a challenge that is not in progress.
@@ -134,9 +144,10 @@ pub(crate) fn cipher_name(suite: CipherSuite) -> Option<String> {
 /// The server side of TLS.
 pub struct ServerTls {
     policy: PolicySource,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     certificates: Arc<Certificates>,
     challenges: Arc<Challenges>,
+    pub(crate) logged_faults: LoggedFaults,
     /// The configurations of the policy last seen.
     built: Mutex<Option<Arc<Configurations>>>,
 }
@@ -146,6 +157,8 @@ struct Configurations {
     https: Arc<ServerConfig>,
     /// Without a certificate: each handshake adds its own.
     smtp: ServerConfig,
+    /// The same, under the policy of HTTPS.
+    imap: ServerConfig,
     challenge: Arc<ServerConfig>,
 }
 
@@ -162,6 +175,7 @@ impl ServerTls {
             clock,
             certificates,
             challenges: Arc::default(),
+            logged_faults: LoggedFaults::default(),
             built: Mutex::new(None),
         }
     }
@@ -248,6 +262,20 @@ impl ServerTls {
                 configuration.cert_resolver = Arc::new(Chosen(certificate));
                 (Arc::new(configuration), refusal)
             }
+            Serves::Imap { mail_host } => {
+                let mail_host = mail_host.as_str();
+                let (certificate, missing) = match name.as_deref() {
+                    Some(name) if name != mail_host => (certificate, HandshakeError::UnknownName),
+                    _ => (
+                        self.valid_certificate(mail_host),
+                        HandshakeError::NoCertificate,
+                    ),
+                };
+                let refusal = certificate.is_none().then_some(missing);
+                let mut configuration = configurations.imap.clone();
+                configuration.cert_resolver = Arc::new(Chosen(certificate));
+                (Arc::new(configuration), refusal)
+            }
         };
         // Refused or not, rustls answers the peer: with an alert, then.
         match start.into_stream(configuration).await {
@@ -289,6 +317,7 @@ impl ServerTls {
             text,
             https: Arc::new(build(&policy, certificates, Some(HTTP_1_1))?),
             smtp: build(&smtp, Arc::new(Chosen(None)), None)?,
+            imap: build(&policy, Arc::new(Chosen(None)), Some(IMAP))?,
             challenge: Arc::new(build(&policy, challenges, Some(ACME_TLS))?),
         });
         *built = Some(Arc::clone(&configurations));

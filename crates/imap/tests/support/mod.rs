@@ -1,0 +1,265 @@
+//! A server whose accounts are made up, and peers that say what they were
+//! told to.
+
+use std::collections::VecDeque;
+use std::future::pending;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU64;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use imap_codec::ResponseCodec;
+use imap_codec::decode::Decoder;
+use tabellarius_imap::{
+    Credential, Event, Server, SignIn, SignInFailure, SigningIn, Site, Visit, serve,
+    serve_plaintext,
+};
+use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::peer::Peer;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::sync::CancellationToken;
+
+/// The password of every account.
+pub const PASSWORD: &str = "correct horse";
+/// The user whose sign-in takes [`SLOW_SIGN_IN`].
+pub const SLOW: &str = "slow";
+pub const SLOW_SIGN_IN: Duration = Duration::from_secs(4);
+/// The user whose sign-in never ends.
+pub const NEVER: &str = "never";
+/// The user whose sign-in panics.
+pub const PANICS: &str = "panics";
+/// The user nobody can tell anything about for now.
+pub const UNKNOWN_FOR_NOW: &str = "unknown-for-now";
+/// The user whose name in the logs panics, once signed in.
+pub const HAS_NO_PSEUDONYM: u64 = 666;
+
+/// What the server is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    Plaintext,
+    /// What a handshake gave, for all the session knows.
+    Tls,
+}
+
+/// The accounts are numbers, which are their user names too.
+#[derive(Default)]
+pub struct Accounts {
+    /// The user names and passwords that were asked about.
+    pub asked: Mutex<Vec<(String, String)>>,
+}
+
+impl SignIn for Accounts {
+    fn sign_in(&self, credential: Credential, peer: Peer) -> SigningIn<'_> {
+        assert_eq!(peer, Peer::direct(PEER));
+        let username = credential.username.to_string();
+        let password = credential.password.to_string();
+        let mut asked = self.asked.lock().unwrap();
+        asked.push((username.clone(), password.clone()));
+        Box::pin(async move {
+            let username = match username.as_str() {
+                SLOW => {
+                    tokio::time::sleep(SLOW_SIGN_IN).await;
+                    "7"
+                }
+                NEVER => pending().await,
+                UNKNOWN_FOR_NOW => return Err(SignInFailure::Unavailable),
+                PANICS => panic!("a sign-in that fails on purpose"),
+                other => other,
+            };
+            let account = username.parse().ok().map(AccountId::from_allocated);
+            account
+                .filter(|_| password == PASSWORD)
+                .ok_or(SignInFailure::Refused)
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub events: Mutex<Vec<Event>>,
+    /// Whether counting panics.
+    pub is_broken: AtomicBool,
+}
+
+impl Site for Counters {
+    fn account_pseudonym(&self, account: AccountId) -> String {
+        let unnamed = NonZeroU64::new(HAS_NO_PSEUDONYM).expect("a number");
+        assert_ne!(account, AccountId::from_allocated(unnamed));
+        "account-pseudonym".to_owned()
+    }
+
+    fn count(&self, event: Event) {
+        assert!(!self.is_broken.load(Ordering::Relaxed), "broken on purpose");
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+pub const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+
+/// What a peer and the server had to say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heard {
+    pub lines: Vec<String>,
+    pub events: Vec<Event>,
+    /// The credentials the server looked at.
+    pub asked: Vec<(String, String)>,
+    /// Whether the stream was given back for a handshake.
+    pub is_given_back: bool,
+}
+
+pub struct Stage {
+    pub accounts: Arc<Accounts>,
+    pub site: Arc<Counters>,
+    pub server: Arc<Server>,
+    pub goodbye: CancellationToken,
+    pub cut: CancellationToken,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        let accounts = Arc::new(Accounts::default());
+        let site = Arc::new(Counters::default());
+        Self {
+            server: Arc::new(Server::new(site.clone())),
+            accounts,
+            site,
+            goodbye: CancellationToken::new(),
+            cut: CancellationToken::new(),
+        }
+    }
+}
+
+impl Stage {
+    pub fn visit(&self, stranger: impl Send + 'static) -> Visit {
+        let (goodbye, cut) = (self.goodbye.clone(), self.cut.clone());
+        Visit::new(Peer::direct(PEER), stranger, goodbye, cut)
+    }
+
+    /// Serves `stream` to the end. Says whether it was given back.
+    pub async fn serve(&self, over: Over, stream: impl AsyncRead + AsyncWrite + Unpin) -> bool {
+        let visit = self.visit(());
+        match over {
+            Over::Plaintext => serve_plaintext(stream, visit, &self.server).await.is_some(),
+            Over::Tls => {
+                serve(stream, visit, &self.server, &*self.accounts).await;
+                false
+            }
+        }
+    }
+
+    /// Has a session with a peer that sends `reads`, then leaves, or `stays`
+    /// silent.
+    pub async fn hear(&self, over: Over, reads: &[&[u8]], stays: bool) -> Heard {
+        let script = Script::new(reads, stays);
+        let writes = script.writes.clone();
+        let is_given_back = self.serve(over, script).await;
+        let written = writes.lock().unwrap().concat();
+        self.gather(&written, is_given_back)
+    }
+
+    /// What the peer read of the server, every line of which has to be one a
+    /// client can read.
+    pub fn gather(&self, written: &[u8], is_given_back: bool) -> Heard {
+        Heard {
+            lines: lines(written),
+            events: std::mem::take(&mut *self.site.events.lock().unwrap()),
+            asked: std::mem::take(&mut *self.accounts.asked.lock().unwrap()),
+            is_given_back,
+        }
+    }
+}
+
+/// The lines of `written`, each a response the codec reads whole.
+pub fn lines(written: &[u8]) -> Vec<String> {
+    let mut rest = written;
+    while !rest.is_empty() {
+        let read = ResponseCodec::new().decode(rest);
+        let Ok((after, response)) = read else {
+            panic!("no response: {}", rest.escape_ascii());
+        };
+        let is_preauth = format!("{response:?}").contains("PreAuth");
+        assert!(!is_preauth, "{response:?}");
+        rest = after;
+    }
+    let written = std::str::from_utf8(written).expect("answers are text");
+    let mut lines: Vec<_> = written.split("\r\n").map(str::to_owned).collect();
+    assert_eq!(lines.pop().as_deref(), Some(""), "an answer is cut");
+    lines
+}
+
+/// Fails unless a new server answers `stream` the same whole and in `reads`.
+pub async fn assert_same(over: Over, stream: &[u8], reads: &[&[u8]]) -> Heard {
+    let heard = Stage::default().hear(over, &[stream], false).await;
+    let cut = Stage::default().hear(over, reads, false).await;
+    assert_eq!(cut, heard, "{}", stream.escape_ascii());
+    heard
+}
+
+/// A peer that sends what it was told to, whatever it is answered.
+pub struct Script {
+    reads: VecDeque<Vec<u8>>,
+    stays: bool,
+    /// What each write of the server held.
+    pub writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Script {
+    pub fn new(reads: &[&[u8]], stays: bool) -> Self {
+        Self {
+            reads: reads
+                .iter()
+                // One of no byte would be the end.
+                .filter(|read| !read.is_empty())
+                .map(|read| read.to_vec())
+                .collect(),
+            stays,
+            writes: Arc::default(),
+        }
+    }
+}
+
+impl AsyncRead for Script {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some(mut read) = self.reads.pop_front() else {
+            // Nothing wakes the session but its own timers.
+            return if self.stays {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            };
+        };
+        let rest = read.split_off(read.len().min(buffer.remaining()));
+        buffer.put_slice(&read);
+        if !rest.is_empty() {
+            self.reads.push_front(rest);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Script {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.writes.lock().unwrap().push(bytes.to_vec());
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}

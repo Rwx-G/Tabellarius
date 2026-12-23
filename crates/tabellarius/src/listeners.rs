@@ -6,7 +6,8 @@
 //! `smtp` have others: the connections open at once, and those of one address
 //! or network ([`Admission`]). A web connection past one of them is closed
 //! unanswered and counted, and each has a longest life. What becomes of a
-//! connection to `smtp` is in [`crate::inbound`].
+//! connection to `smtp` is in [`crate::inbound`], and to `imaps` and `imap` in
+//! [`crate::imap`].
 
 use std::collections::HashMap;
 use std::io;
@@ -35,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::bootstrap::Listener;
+use crate::imap::Imap;
 use crate::inbound::Smtp;
 use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
@@ -62,12 +64,23 @@ const WEB_CAPS: Caps = Caps {
     per_network: WEB_CONNECTIONS_PER_NETWORK_MAX,
 };
 
-/// A protocol a network listener of this build serves.
+/// A protocol a network listener has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Protocol {
     Web(Scheme),
     /// The mail that comes from other servers.
     Smtp,
+    /// The mail clients of the accounts.
+    Imap(ImapPort),
+}
+
+/// How a connection of IMAP comes to be protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImapPort {
+    /// It starts with a handshake.
+    Tls,
+    /// It starts in plaintext, up to `STARTTLS`.
+    StartTls,
 }
 
 /// A protocol of the web listeners.
@@ -79,10 +92,12 @@ pub(crate) enum Scheme {
 
 impl Protocol {
     /// Every one of them.
-    pub(crate) const ALL: [Self; 3] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Web(Scheme::Https),
         Self::Web(Scheme::Http),
         Self::Smtp,
+        Self::Imap(ImapPort::Tls),
+        Self::Imap(ImapPort::StartTls),
     ];
 
     /// Its name in the bootstrap file and in the logs.
@@ -91,6 +106,8 @@ impl Protocol {
             Self::Web(Scheme::Https) => "https",
             Self::Web(Scheme::Http) => "http",
             Self::Smtp => "smtp",
+            Self::Imap(ImapPort::Tls) => "imaps",
+            Self::Imap(ImapPort::StartTls) => "imap",
         }
     }
 
@@ -100,10 +117,13 @@ impl Protocol {
     /// RFC 8555, section 8.3), and mail comes to port 25 alone.
     pub(crate) const fn public_port(self) -> (u16, &'static str) {
         const CHALLENGE: &str = "a certification authority verifies the names of the server";
+        const CLIENTS: &str = "the mail clients of the accounts read their mail";
         match self {
             Self::Web(Scheme::Https) => (443, CHALLENGE),
             Self::Web(Scheme::Http) => (80, CHALLENGE),
             Self::Smtp => (25, "the other mail servers bring their mail"),
+            Self::Imap(ImapPort::Tls) => (993, CLIENTS),
+            Self::Imap(ImapPort::StartTls) => (143, CLIENTS),
         }
     }
 
@@ -187,10 +207,11 @@ impl Listeners {
         self,
         web: Web,
         smtp: Smtp,
+        imap: Imap,
         tasks: &mut JoinSet<()>,
         stop: &CancellationToken,
     ) {
-        let (web, smtp) = (Arc::new(web), Arc::new(smtp));
+        let (web, smtp, imap) = (Arc::new(web), Arc::new(smtp), Arc::new(imap));
         for (protocol, listener) in self.open {
             let stop = stop.child_token();
             match protocol {
@@ -199,6 +220,9 @@ impl Listeners {
                 }
                 Protocol::Smtp => {
                     tasks.spawn(Arc::clone(&smtp).run(listener, stop));
+                }
+                Protocol::Imap(port) => {
+                    tasks.spawn(Arc::clone(&imap).run(port, listener, stop));
                 }
             }
         }
@@ -635,6 +659,9 @@ mod tests {
             (Protocol::Web(Scheme::Http), "[::1]:80", false),
             (Protocol::Smtp, "[::]:25", true),
             (Protocol::Smtp, "0.0.0.0:2525", false),
+            (Protocol::Imap(ImapPort::Tls), "0.0.0.0:993", true),
+            (Protocol::Imap(ImapPort::Tls), "0.0.0.0:143", false),
+            (Protocol::Imap(ImapPort::StartTls), "[::]:143", true),
         ] {
             let at: SocketAddr = at.parse().expect("an address");
             assert_eq!(protocol.is_reached_on(&at), is_reached, "{at}");
@@ -683,6 +710,19 @@ mod tests {
         assert!(admission.admit(peer(WEB_CONNECTIONS_MAX)).is_none());
         open.pop();
         assert!(admission.admit(peer(WEB_CONNECTIONS_MAX)).is_some());
+    }
+
+    #[tokio::test]
+    async fn every_protocol_has_its_listener_opened() {
+        for protocol in Protocol::ALL {
+            let listener = Listener {
+                protocol: protocol.name().to_owned(),
+                address: "127.0.0.1:0".parse().expect("an address"),
+            };
+            let opened = Listeners::open(&[listener]).expect("no failure");
+            assert!(opened.serve(protocol));
+            assert_eq!(opened.refused, 0);
+        }
     }
 
     #[test]
