@@ -8,9 +8,13 @@ use std::sync::Arc;
 
 use tabellarius_directory::{Resolution, Snapshot};
 use tabellarius_store::{Spool, Spooled};
+use tabellarius_tls::ServerTls;
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
+use tabellarius_types::peer::Peer;
+
+use crate::guesses::Guesses;
 
 /// What the sessions of a server share.
 pub struct Server {
@@ -22,6 +26,11 @@ pub struct Server {
     pub spool: Spool,
     /// Dates the messages.
     pub clock: Arc<dyn Clock>,
+    /// Makes the handshakes. `STARTTLS` is offered while it has a certificate
+    /// for [`Site::mail_host`].
+    pub tls: Arc<ServerTls>,
+    /// Who guesses recipients: one for the process.
+    pub guesses: Guesses,
 }
 
 /// What a session asks of the server it runs in. It keeps no answer: a
@@ -91,7 +100,7 @@ pub fn postmaster_domain<'hosted>(
         .or(Some(first))
 }
 
-/// What happened in a session, to be counted.
+/// What happened in a session, to be counted. None says of whom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Event {
     /// A message was acknowledged.
@@ -106,9 +115,31 @@ pub enum Event {
     RecipientDeferred,
     /// A session ended because the code failed.
     SessionPanicked,
-    /// A session was closed for what its peer did: a limit passed, or lines
-    /// nobody can read.
-    SessionClosed,
+    /// A session was closed for the time its peer took: over a command, a
+    /// message, a handshake, a reply it did not read, or without a message.
+    TimedOut,
+    /// A session was closed for the commands that brought no message.
+    TooManyCommands,
+    /// A session was closed for the recipients it named that were refused.
+    TooManyRefusedRecipients,
+    /// The refusal of an unknown recipient had to wait, for those the
+    /// address of the peer named before, over its sessions ([`Guesses`]).
+    TooManyUnknownRecipients,
+    /// A session was closed for the bytes sent past the largest message, or
+    /// in chunks nobody asked for.
+    TooManyBytes,
+    /// A session was closed for a bare CR or LF, or for a `BDAT` nobody can
+    /// read: what follows could be taken for commands.
+    InvalidFraming,
+    /// A session was closed for bytes found after `STARTTLS` before its
+    /// reply. Those a socket did not have yet when it was looked at make the
+    /// handshake fail instead ([`Event::HandshakeFailed`]).
+    BytesBeforeTls,
+    /// A TLS handshake failed, and the connection with it.
+    HandshakeFailed,
+    /// `XCLIENT` or `XFORWARD` was refused to a peer that is no Trusted
+    /// relay.
+    RelayCommandRefused,
 }
 
 /// Takes the messages received whole.
@@ -173,9 +204,11 @@ pub struct Message {
 /// most.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Envelope {
-    /// The address the peer came from.
-    pub peer: IpAddr,
-    /// The name the peer gave itself, as it stands in the `Received` header.
+    /// The peer and, when it is a Trusted relay, the client it spoke for:
+    /// [`Peer::sending_client`] says whom to judge as the sender.
+    pub peer: Peer,
+    /// The name the peer gave itself, as it stands in the `Received` header:
+    /// that of the relay, for a message that came through one.
     pub hello: String,
     /// The sender, as the peer wrote it between the angle brackets; `None`
     /// for the null reverse path, that of a message nobody wants a report

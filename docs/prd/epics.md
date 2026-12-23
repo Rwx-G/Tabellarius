@@ -1644,7 +1644,7 @@ So that mail arrives encrypted whenever the peer can, SMTP smuggling cannot inje
 **Given** the NFR-9 defaults (20 concurrent connections per address, a global cap, a 5-minute command timeout)
 **When** a peer exceeds a cap or idles past the timeout
 **Then** the server answers `421` and closes, and a metric counts each limit hit without per-account labels
-**And** the recipients refused as unknown are counted for each address across its sessions: past a limit in `types::limits`, its connections get `421` for a time, so that guessing addresses costs more than a new connection (from story 2.10)
+**And** the recipients refused as unknown are counted for each address across its sessions: past a limit in `types::limits`, the refusal of each further one comes after a wait, so that guessing addresses costs more than a new connection; known recipients are served as before, since many senders share the address of a large provider (from story 2.10)
 
 **Given** the server is stopping
 **When** a session is open

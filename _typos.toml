@@ -49,6 +49,9 @@ extend-ignore-re = [
     # The `pn` (pane) class of a UX mockup's stylesheet.
     "\\.pn\\b",
     "class=\"pn\"",
+    # A trait of rustls and the method that gives one.
+    "\\bMessageEncrypter\\b",
+    "\\bencrypter\\(",
     # The plural of Catch-all, which typos splits at the hyphen.
     "(?i)catch[-_]alls",
     # "Nd left", N days left, in a UX extract of Lorica's dashboard.

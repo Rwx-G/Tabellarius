@@ -33,6 +33,9 @@ arbitrary = { version = "=1.5.0", features = ["derive"] }
 libfuzzer-sys = "=0.4.13"
 # `mime_message` compares the parts it reads with those the parser finds.
 mail-parser = { version = "=1.0.6", default-features = false }
+# Issues the certificate of the server of `smtp_session`, and that of the
+# `ca_reply` seed.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 # `vfs_pages` turns off the defensive flag to write `sqlite_dbpage`, as the
 # VFS sweep does; the policy tests hold it to the root lock's version.
 rusqlite = { version = "=0.43.0", default-features = false }
@@ -57,10 +60,6 @@ tabellarius-vfs = { path = "../crates/vfs" }
 tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"] }
 # The token a session of SMTP is told to stop with.
 tokio-util = { version = "0.7.20", default-features = false }
-
-[dev-dependencies]
-# Issues the certificate of the `ca_reply` seed.
-rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 
 [[bin]]
 name = "blob_open"

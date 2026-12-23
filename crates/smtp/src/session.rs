@@ -2,24 +2,25 @@
 //! each command. Reading and writing are in `connection.rs`.
 
 use std::io;
-use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use smtp_proto_tab::{
-    EhloResponse, Error, MAIL_BODY_7BIT, MAIL_BODY_8BITMIME, MAIL_RET_FULL, MAIL_RET_HDRS,
-    MAIL_SMTPUTF8, MailFrom, RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE, RCPT_NOTIFY_NEVER,
-    RCPT_NOTIFY_SUCCESS, RcptTo, Request,
+    EhloResponse, Error, Forwarded, ForwardedClient, MAIL_BODY_7BIT, MAIL_BODY_8BITMIME,
+    MAIL_RET_FULL, MAIL_RET_HDRS, MAIL_SMTPUTF8, MailFrom, RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE,
+    RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS, RcptTo, Request,
 };
 use tabellarius_crypto::CryptoError;
 use tabellarius_directory::{AccountState, Recipients, Resolution};
+use tabellarius_tls::Negotiated;
 use tabellarius_types::id::{AccountId, QueueBlobId};
 use tabellarius_types::limits::{
     SMTP_EXCESS_BYTES_MAX, SMTP_IDLE_COMMANDS_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES,
     SMTP_RECIPIENT_COMMANDS_MAX, SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX,
 };
+use tabellarius_types::peer::{OriginalClient, Peer};
 
-use crate::extension::CAPABILITIES;
+use crate::extension::capabilities;
 use crate::incoming::{Incoming, Progress};
 use crate::reply::Reply;
 use crate::server::{
@@ -33,6 +34,20 @@ const MESSAGE_ID_LETTERS: usize = 16;
 /// The bytes of chunks sent where none was asked for that a session reads
 /// since its last message: one of the largest, sent for nothing.
 const UNWANTED_BYTES_MAX: usize = SMTP_MESSAGE_SIZE_MAX_BYTES + SMTP_EXCESS_BYTES_MAX;
+
+/// Adds to `known` what a relay says of its client in one command.
+fn learn(known: &mut OriginalClient, said: ForwardedClient<String>) {
+    fn learn_one<T>(known: &mut Option<T>, said: Forwarded<T>) {
+        match said {
+            Forwarded::NotGiven => {}
+            Forwarded::Unavailable => *known = None,
+            Forwarded::Known(value) => *known = Some(value),
+        }
+    }
+    let ForwardedClient { address, helo } = said;
+    learn_one(&mut known.address, address);
+    learn_one(&mut known.helo, helo);
+}
 
 /// Whether mail arrives in an account in `state`.
 const fn takes_mail(state: AccountState) -> bool {
@@ -69,8 +84,11 @@ pub(crate) enum Turn {
     Written,
     /// The same, for a message that was stored.
     Stored(Reply),
-    /// The last reply: the server closes the session.
-    Close(Reply),
+    /// The last reply: the server closes the session, for what the event
+    /// counts.
+    Close(Reply, Event),
+    /// `STARTTLS` is accepted: the handshake follows its reply.
+    StartTls,
     /// The reply to `QUIT`.
     Quit,
 }
@@ -84,6 +102,9 @@ struct Introduction {
 
 /// What came since `MAIL`.
 struct Transaction {
+    /// The peer of the session, speaking for the client it named for this
+    /// message.
+    peer: Peer,
     sender: Option<String>,
     needs_utf8: bool,
     returned: Option<Returned>,
@@ -110,7 +131,12 @@ enum End<'end> {
 /// The state of a session.
 pub(crate) struct Session {
     pub(crate) server: Arc<Server>,
-    peer: IpAddr,
+    /// The peer, speaking for the client of its last `XCLIENT`.
+    peer: Peer,
+    /// What the peer said in `XFORWARD` of the client of the next message.
+    forwarded: Option<OriginalClient>,
+    /// Once the session is encrypted.
+    tls: Option<Negotiated>,
     pub(crate) place: Place,
     introduction: Option<Introduction>,
     transaction: Option<Transaction>,
@@ -124,15 +150,24 @@ pub(crate) struct Session {
     message_id: Option<String>,
     /// The commands since the last message that brought nothing.
     idle_commands: usize,
+    /// The recipients refused for good in the session; for a Trusted relay,
+    /// since its last message.
     refused_recipients: usize,
     unwanted_left: usize,
+    /// Whether the peer waits for [`SMTP_GUESS_WAIT`] before it has the reply
+    /// to its last command. Who writes the reply takes it.
+    ///
+    /// [`SMTP_GUESS_WAIT`]: tabellarius_types::limits::SMTP_GUESS_WAIT
+    pub(crate) has_to_wait: bool,
 }
 
 impl Session {
-    pub(crate) fn new(server: Arc<Server>, peer: IpAddr) -> Self {
+    pub(crate) fn new(server: Arc<Server>, peer: Peer) -> Self {
         Self {
             server,
             peer,
+            forwarded: None,
+            tls: None,
             place: Place::Command,
             introduction: None,
             transaction: None,
@@ -142,6 +177,7 @@ impl Session {
             idle_commands: 0,
             refused_recipients: 0,
             unwanted_left: UNWANTED_BYTES_MAX,
+            has_to_wait: false,
         }
     }
 
@@ -149,14 +185,33 @@ impl Session {
         Reply::greeting(self.server.site.mail_host().as_str())
     }
 
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Starts the session again after a handshake, without anything the peer
+    /// said before it, which somebody else may have written (RFC 3207,
+    /// section 4.2). What limits the peer goes on.
+    pub(crate) fn encrypt(&mut self, tls: Negotiated) {
+        self.start_afresh(OriginalClient::default());
+        self.tls = Some(tls);
+    }
+
+    /// Leaves nothing of what the peer said but the client it speaks for.
+    fn start_afresh(&mut self, client: OriginalClient) {
+        self.give_up();
+        self.introduction = None;
+        self.peer.speak_for(client);
+    }
+
     /// Whether a message is under way, between two of its chunks too.
     pub(crate) fn is_receiving(&self) -> bool {
         self.incoming().is_some()
     }
 
-    /// The last reply to a peer that took too long. When its
-    /// message is refused already, that is what it has to know: it may have
-    /// sent an end that is none, and wait.
+    /// The last reply to a peer that took too long. When its message is
+    /// refused already, that is what it has to know: `421` would have it send
+    /// the message again.
     pub(crate) fn time_out(&mut self) -> Reply {
         match self.incoming().and_then(Incoming::refusal_so_far) {
             Some(reply) => {
@@ -180,7 +235,10 @@ impl Session {
         if self.is_idle(&line) {
             self.idle_commands += 1;
             if self.idle_commands > SMTP_IDLE_COMMANDS_MAX {
-                return Ok(Turn::Close(Reply::TOO_MANY_COMMANDS));
+                return Ok(Turn::Close(
+                    Reply::TOO_MANY_COMMANDS,
+                    Event::TooManyCommands,
+                ));
             }
         }
         let request = match line {
@@ -192,7 +250,8 @@ impl Session {
                 self.introduce(&host, true);
                 let mail_host = self.server.site.mail_host();
                 let mut reply = EhloResponse::new(mail_host.as_str());
-                reply.capabilities = CAPABILITIES;
+                let may_start_tls = !self.is_encrypted() && self.has_certificate();
+                reply.capabilities = capabilities(may_start_tls, self.peer.is_trusted_relay());
                 reply.size = self.server.site.max_message_size();
                 reply.write(&mut *output)?;
                 Turn::Written
@@ -215,6 +274,9 @@ impl Session {
             Request::Noop { .. } => Turn::ReplyNow(Reply::NOTHING_DONE),
             Request::Vrfy { .. } => Turn::ReplyNow(Reply::NOT_VERIFIED),
             Request::Quit => Turn::Quit,
+            Request::StartTls => self.start_tls(),
+            Request::Xclient { client } => self.xclient(client),
+            Request::Xforward { client } => self.xforward(client),
             // Named one by one: a command the parser learns has to be
             // thought about here.
             Request::Expn { .. }
@@ -223,10 +285,7 @@ impl Session {
             | Request::Auth { .. }
             | Request::Etrn { .. }
             | Request::Atrn { .. }
-            | Request::Burl { .. }
-            | Request::StartTls
-            | Request::Xclient { .. }
-            | Request::Xforward { .. } => Turn::ReplyNow(Reply::NOT_IMPLEMENTED),
+            | Request::Burl { .. } => Turn::ReplyNow(Reply::NOT_IMPLEMENTED),
         })
     }
 
@@ -259,8 +318,8 @@ impl Session {
             self.note_refused_recipient();
         }
         match error {
-            Error::InvalidFraming => Turn::Close(Reply::UNREADABLE_LINE),
-            Error::InvalidChunk => Turn::Close(Reply::INVALID_CHUNK),
+            Error::InvalidFraming => Turn::Close(Reply::UNREADABLE_LINE, Event::InvalidFraming),
+            Error::InvalidChunk => Turn::Close(Reply::INVALID_CHUNK, Event::InvalidFraming),
             Error::LineTooLong => Turn::Reply(Reply::LINE_TOO_LONG),
             Error::InvalidCharacter => Turn::Reply(Reply::INVALID_CHARACTER),
             Error::InvalidSenderAddress => Turn::Reply(Reply::INVALID_SENDER),
@@ -284,6 +343,69 @@ impl Session {
             name: trace::word(name),
             is_extended,
         });
+    }
+
+    /// Whether a handshake has a certificate to show.
+    fn has_certificate(&self) -> bool {
+        let mail_host = self.server.site.mail_host();
+        self.server
+            .tls
+            .has_certificate_whatever_its_dates(&mail_host)
+    }
+
+    /// Without `EHLO` nothing was offered, and after `HELO` nothing is.
+    fn start_tls(&self) -> Turn {
+        let is_extended = self
+            .introduction
+            .as_ref()
+            .is_some_and(|introduction| introduction.is_extended);
+        if !is_extended || self.is_encrypted() || self.transaction.is_some() {
+            Turn::ReplyNow(Reply::OUT_OF_ORDER)
+        } else if self.has_certificate() {
+            Turn::StartTls
+        } else {
+            Turn::ReplyNow(Reply::NO_TLS_NOW)
+        }
+    }
+
+    /// The refusal of a command that says for whom the peer speaks, if it may
+    /// not say it, or not now.
+    fn refuse_relay_command(&self) -> Option<Reply> {
+        if !self.peer.is_trusted_relay() {
+            self.server.site.count(Event::RelayCommandRefused);
+            Some(Reply::NOT_IMPLEMENTED)
+        } else if self.transaction.is_some() {
+            Some(Reply::OUT_OF_ORDER)
+        } else {
+            None
+        }
+    }
+
+    /// The relay starts afresh as another client would, but for the TLS
+    /// session, which cannot be undone, and for what limits it.
+    fn xclient(&mut self, client: Result<ForwardedClient<String>, Error>) -> Turn {
+        if let Some(refusal) = self.refuse_relay_command() {
+            return Turn::ReplyNow(refusal);
+        }
+        let Ok(client) = client else {
+            return Turn::ReplyNow(Reply::INVALID_ARGUMENT);
+        };
+        let mut original = OriginalClient::default();
+        learn(&mut original, client);
+        self.start_afresh(original);
+        Turn::ReplyNow(self.greeting())
+    }
+
+    /// Several of them add up until the next message takes them with it.
+    fn xforward(&mut self, client: Result<ForwardedClient<String>, Error>) -> Turn {
+        if let Some(refusal) = self.refuse_relay_command() {
+            return Turn::Reply(refusal);
+        }
+        let Ok(client) = client else {
+            return Turn::Reply(Reply::INVALID_ARGUMENT);
+        };
+        learn(self.forwarded.get_or_insert_default(), client);
+        Turn::Reply(Reply::CLIENT_NOTED)
     }
 
     fn mail(&mut self, from: MailFrom<String>) -> Reply {
@@ -330,7 +452,13 @@ impl Session {
             self.server.site.count(Event::MessageRefused);
             return Reply::TOO_LARGE;
         }
+        let mut peer = self.peer.clone();
+        // In place of the client of `XCLIENT`: the two are never mixed.
+        if let Some(client) = self.forwarded.take() {
+            peer.speak_for(client);
+        }
         self.transaction = Some(Transaction {
+            peer,
             sender: Some(address).filter(|address| !address.is_empty()),
             needs_utf8,
             returned: if flags & MAIL_RET_FULL != 0 {
@@ -368,7 +496,7 @@ impl Session {
         }
         transaction.recipient_commands += 1;
         if transaction.recipient_commands > SMTP_RECIPIENT_COMMANDS_MAX {
-            return Turn::Close(Reply::TOO_MANY_COMMANDS);
+            return Turn::Close(Reply::TOO_MANY_COMMANDS, Event::TooManyCommands);
         }
         let notify = RCPT_NOTIFY_SUCCESS | RCPT_NOTIFY_FAILURE | RCPT_NOTIFY_DELAY;
         if flags & !(notify | RCPT_NOTIFY_NEVER) != 0 {
@@ -390,7 +518,13 @@ impl Session {
         // thought about here.
         let (accounts, tag) = match self.server.site.resolve(local_part, domain) {
             Resolution::NotLocal => return self.refuse_recipient(Reply::NO_RELAY),
-            Resolution::Unknown => return self.refuse_recipient(Reply::NO_SUCH_RECIPIENT),
+            Resolution::Unknown => {
+                if self.server.guesses.note(&transaction.peer) {
+                    self.server.site.count(Event::TooManyUnknownRecipients);
+                    self.has_to_wait = true;
+                }
+                return self.refuse_recipient(Reply::NO_SUCH_RECIPIENT);
+            }
             Resolution::NoPostmaster => return self.defer_recipient(Reply::RECIPIENT_NOT_NOW),
             Resolution::Found(Recipients {
                 step: _,
@@ -435,7 +569,7 @@ impl Session {
     /// named too many of them.
     fn refuse_recipient(&mut self, reply: Reply) -> Turn {
         if self.refused_recipients == SMTP_RECIPIENTS_REFUSED_MAX {
-            return Turn::Close(Reply::TOO_MANY_REFUSED);
+            return Turn::Close(Reply::TOO_MANY_REFUSED, Event::TooManyRefusedRecipients);
         }
         self.refused_recipients += 1;
         self.note_refused_recipient();
@@ -503,7 +637,7 @@ impl Session {
             .and_then(|transaction| transaction.incoming.as_mut());
         if let Some(Err(reply)) = incoming.map(|incoming| incoming.start_chunk(size, is_last)) {
             self.refuse_message(&reply);
-            return Turn::Close(reply);
+            return Turn::Close(reply, Event::TooManyBytes);
         }
         Turn::Quiet
     }
@@ -512,7 +646,7 @@ impl Session {
     /// sends it without waiting for the reply.
     fn throw_away(&mut self, size: usize, reply: Reply) -> Turn {
         let Some(left) = self.unwanted_left.checked_sub(size) else {
-            return Turn::Close(reply);
+            return Turn::Close(reply, Event::TooManyBytes);
         };
         self.unwanted_left = left;
         self.place = Place::Unwanted { left: size, reply };
@@ -561,9 +695,9 @@ impl Session {
         };
         match incoming.take(bytes).await {
             Progress::More => return Turn::Quiet,
-            Progress::Endless(reply) => {
+            Progress::Closed(reply, event) => {
                 self.refuse_message(&reply);
-                return Turn::Close(reply);
+                return Turn::Close(reply, event);
             }
             // The transaction ends with its message, and with a chunk that
             // is refused.
@@ -587,6 +721,7 @@ impl Session {
     async fn deliver(&mut self) -> Turn {
         let received_at_unix_ms = self.server.clock.now_unix_ms();
         let Some(Transaction {
+            peer,
             sender,
             needs_utf8,
             returned,
@@ -621,14 +756,15 @@ impl Session {
             received_at_unix_ms,
             received: trace::received(
                 hello,
-                self.peer,
+                peer.address(),
                 self.server.site.mail_host().as_str(),
                 transport,
+                self.tls.as_ref(),
                 &id,
                 received_at_unix_ms,
             ),
             envelope: Envelope {
-                peer: self.peer,
+                peer,
                 hello: hello.to_owned(),
                 sender,
                 smtputf8: needs_utf8,
@@ -649,6 +785,12 @@ impl Session {
             Outcome::Stored => {
                 self.idle_commands = 0;
                 self.unwanted_left = UNWANTED_BYTES_MAX;
+                // Strangers named them, in as many messages. A relay that
+                // keeps its session would lose it to them, with the mail of
+                // everybody.
+                if self.peer.is_trusted_relay() {
+                    self.refused_recipients = 0;
+                }
                 self.server.site.count(Event::MessageStored);
                 self.log_end(&End::Stored { account, size });
                 Turn::Stored(Reply::stored(&id))
@@ -684,6 +826,7 @@ impl Session {
     /// Leaves nothing of the transaction, if there is one.
     pub(crate) fn give_up(&mut self) {
         self.transaction = None;
+        self.forwarded = None;
         self.refused_chunks = None;
         if self.message_id.is_some() {
             self.log_end(&End::GivenUp);
@@ -699,7 +842,7 @@ impl Session {
     /// Writes the one line the logs have of a message.
     fn log_end(&mut self, end: &End<'_>) {
         let site = &self.server.site;
-        let name = || site.peer_pseudonym(self.peer);
+        let name = || site.peer_pseudonym(self.peer.address());
         let peer = match end {
             // It may be what failed.
             End::Failed => contain(name),
@@ -748,7 +891,7 @@ mod tests {
 
     /// A session that has taken a recipient, and can make no id.
     fn without_ids(stage: &Stage) -> Session {
-        let mut session = Session::new(stage.server.clone(), PEER);
+        let mut session = Session::new(stage.server.clone(), Peer::direct(PEER));
         session.make_id = || Err(CryptoError::SealCeilingReached { ceiling: 0 });
         let host = "a".to_owned();
         answer(&mut session, Request::Helo { host });

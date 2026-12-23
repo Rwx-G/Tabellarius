@@ -10,6 +10,7 @@ use tabellarius_types::limits::{
 };
 
 use crate::reply::Reply;
+use crate::server::Event;
 use crate::trace::ReceivedCounter;
 
 /// How the peer sends the message.
@@ -36,8 +37,9 @@ pub(crate) enum Progress {
     More,
     /// The message ended, or its chunk; the refusal if there is one already.
     Ended(Option<Reply>),
-    /// It is refused, its end did not come, and no more of it is read.
-    Endless(Reply),
+    /// It is refused and no more of it is read, for the limit or the fault
+    /// the event counts: what comes next is no command.
+    Closed(Reply, Event),
 }
 
 /// Why the text of a message is not kept any more.
@@ -49,13 +51,16 @@ enum Lost {
     Failed,
 }
 
-/// A message being received: what is wrong with it does not stop the reading,
-/// since the rest would be taken for commands, but nothing more is kept.
+/// A message being received. What is wrong with it does not stop the reading,
+/// since the rest would be taken for commands, but nothing more is kept. A
+/// bare CR or LF does stop it: servers disagree on where such a message ends,
+/// and its end may never come.
 ///
-/// The verdict is the same whatever the reads the stream was cut into: it is
-/// given at the end of the message, of a chunk, or of the bytes that may be
-/// read at most, and each of its causes is a property of the bytes up to
-/// there.
+/// The verdict is the same whatever the reads the stream was cut into: a bare
+/// CR or LF outranks every other cause and ends the session wherever it is
+/// seen; the others are given at the end of the message, of a chunk, or of
+/// the bytes that may be read at most, and each is a property of the bytes up
+/// to there.
 pub(crate) struct Incoming {
     pub(crate) id: String,
     lines: Lines,
@@ -122,13 +127,21 @@ impl Incoming {
         self.headers.read(&self.part);
         self.size += self.part.len();
         self.keep().await;
-        match verdict {
-            Err(Error::NeedsMoreData) if self.left > 0 => Progress::More,
-            Err(Error::NeedsMoreData) => {
-                let malformed = self.lines.refusal();
-                Progress::Endless(self.refusal(malformed).unwrap_or(Reply::TOO_LARGE))
-            }
-            verdict => Progress::Ended(self.refusal(verdict.err().as_ref())),
+        let has_ended = verdict != Err(Error::NeedsMoreData);
+        let malformed = if has_ended {
+            verdict.as_ref().err()
+        } else {
+            self.lines.refusal()
+        };
+        if malformed == Some(&Error::InvalidFraming) {
+            Progress::Closed(Reply::MALFORMED_MESSAGE, Event::InvalidFraming)
+        } else if has_ended {
+            Progress::Ended(self.refusal(malformed))
+        } else if self.left > 0 {
+            Progress::More
+        } else {
+            let reply = self.refusal(malformed).unwrap_or(Reply::TOO_LARGE);
+            Progress::Closed(reply, Event::TooManyBytes)
         }
     }
 
@@ -149,11 +162,12 @@ impl Incoming {
     }
 
     /// What the message is refused with, `malformed` being what is wrong
-    /// with its lines. What the sender can never mend comes before a fault
+    /// with its lines: one of them is too long, since a bare CR or LF never
+    /// comes here. What the sender can never mend comes before a fault
     /// of the server, which it would take for a reason to try again.
     fn refusal(&self, malformed: Option<&Error>) -> Option<Reply> {
         if malformed.is_some() {
-            Some(Reply::MALFORMED_MESSAGE)
+            Some(Reply::TEXT_LINE_TOO_LONG)
         } else if self.size > self.max_size {
             Some(Reply::TOO_LARGE)
         } else if self.headers.count() > SMTP_RECEIVED_HEADERS_MAX {

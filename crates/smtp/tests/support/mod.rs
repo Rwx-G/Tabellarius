@@ -2,6 +2,8 @@
 //! addresses. Shared by the tests of `crates/smtp` and by a fuzz target of
 //! `fuzz/`.
 
+pub mod certificate;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::{self, Read};
@@ -11,18 +13,24 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
-use tabellarius_smtp::{Deliver, Envelope, Event, Message, Outcome, Server, Site, serve};
+use tabellarius_smtp::{Deliver, Envelope, Event, Guesses, Message, Outcome, Server, Site, serve};
 use tabellarius_store::Spool;
-use tabellarius_types::ManualClock;
+use tabellarius_tls::{Certificates, PolicyText, ServerTls};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::limits::SMTP_GUESSES_MAX;
+use tabellarius_types::peer::{Peer, TrustedRelays};
+use tabellarius_types::{Clock, ManualClock};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 pub const MAIL_HOST: &str = "mail.example.org";
 pub const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+/// The Trusted relay of a [`Stage`].
+pub const RELAY: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 25));
 /// 2026-12-06 00:00:00 UTC.
 pub const NOW_UNIX_MS: i64 = 1_796_515_200_000;
 /// The largest message a [`Stage`] takes, unless told otherwise.
@@ -64,7 +72,35 @@ pub const DIALOGUES: &[(&str, &str)] = &[
     (
         "malformed-message",
         "EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nDATA\r\na\nb\r\n.\r\n\
-         MAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nBDAT 2\r\na\nBDAT 2 LAST\r\nbcNOOP\r\n",
+         NOOP\r\n",
+    ),
+    (
+        "malformed-chunk",
+        "EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nBDAT 2\r\na\rBDAT 2\r\nbc\
+         BDAT 0 LAST\r\nNOOP\r\n",
+    ),
+    ("malformed-line", "EHLO a\r\nNOOP\nQUIT\r\nNOOP\r\n"),
+    (
+        "starttls",
+        "STARTTLS\r\nEHLO a\r\nMAIL FROM:<>\r\nSTARTTLS\r\nRSET\r\nSTARTTLS now\r\nSTARTTLS\r\n",
+    ),
+    (
+        "starttls-injected",
+        "EHLO a\r\nSTARTTLS\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nDATA\r\n.\r\n",
+    ),
+    (
+        "xclient",
+        "EHLO a\r\nXCLIENT ADDR=198.51.100.7 HELO=client.example\r\nEHLO a\r\nMAIL FROM:<>\r\n\
+         XCLIENT ADDR=198.51.100.8\r\nRCPT TO:<user01@example.org>\r\nDATA\r\n.\r\n\
+         XCLIENT ADDR=client.example\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\n\
+         BDAT 0 LAST\r\nXCLIENT HELO=[UNAVAILABLE]\r\nMAIL FROM:<>\r\n",
+    ),
+    (
+        "xforward",
+        "EHLO a\r\nXFORWARD NAME=client.example ADDR=IPV6:2001:db8::7 PORT=25\r\n\
+         XFORWARD PROTO=ESMTP HELO=client.example IDENT=1 SOURCE=REMOTE\r\nMAIL FROM:<>\r\n\
+         XFORWARD ADDR=198.51.100.8\r\nRCPT TO:<user01@example.org>\r\nDATA\r\n.\r\n\
+         XFORWARD\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\nBDAT 0 LAST\r\n",
     ),
     (
         "smuggled",
@@ -184,9 +220,15 @@ impl Site for FakeSite {
         *self.max_message_size.lock().unwrap()
     }
 
-    fn peer_pseudonym(&self, _: IpAddr) -> String {
+    /// Tells whom it was asked about.
+    fn peer_pseudonym(&self, peer: IpAddr) -> String {
         self.check();
-        "peer-pseudonym".to_owned()
+        let name = match peer {
+            PEER => "pseudonym-of-peer",
+            RELAY => "pseudonym-of-relay",
+            _ => "pseudonym-of-another",
+        };
+        name.to_owned()
     }
 
     fn account_pseudonym(&self, _: AccountId) -> String {
@@ -288,6 +330,11 @@ pub struct Stage {
     pub site: Arc<FakeSite>,
     pub delivery: Arc<FakeDelivery>,
     pub clock: Arc<ManualClock>,
+    /// What the server has: one for [`MAIL_HOST`], that of `certificate`.
+    pub certificates: Arc<Certificates>,
+    /// In PEM.
+    pub certificate: String,
+    pub relays: TrustedRelays,
     pub server: Arc<Server>,
     pub goodbye: CancellationToken,
 }
@@ -302,16 +349,29 @@ impl Stage {
             waiting: AtomicUsize::new(0),
         });
         let clock = Arc::new(ManualClock::new(NOW_UNIX_MS));
+        let certificates = Arc::new(Certificates::default());
+        let mail_host = DomainName::parse(MAIL_HOST).expect("a domain name");
+        let (issued, certificate) = certificate::issue(&mail_host);
+        certificates.replace([(mail_host, issued)]);
         let server = Arc::new(Server {
             site: site.clone(),
             delivery: delivery.clone(),
             spool,
             clock: clock.clone(),
+            tls: Arc::new(ServerTls::new(
+                Arc::new(PolicyText::default),
+                clock.clone(),
+                certificates.clone(),
+            )),
+            guesses: Guesses::new(clock.clone()),
         });
         Self {
             site,
             delivery,
             clock,
+            certificates,
+            certificate,
+            relays: TrustedRelays::parse(&RELAY.to_string()).expect("a list"),
             server,
             goodbye: CancellationToken::new(),
         }
@@ -329,17 +389,23 @@ impl Stage {
         *self.site.resolve.lock().unwrap() = Some(Box::new(resolve));
     }
 
-    /// The session of `peer` over `stream`.
+    /// The session over `stream` of a peer at the address `peer`.
     pub async fn serve(&self, stream: impl AsyncRead + AsyncWrite + Unpin, peer: IpAddr) {
+        let peer = self.relays.peer(peer);
         serve(stream, peer, self.server.clone(), self.goodbye.clone()).await;
     }
 
     /// Has a session with a peer that sends `reads` and leaves, or stays
     /// without a word if `stays`. Takes what the stage gathered.
     pub async fn hear(&self, reads: &[&[u8]], stays: bool) -> Heard {
+        self.hear_from(PEER, reads, stays).await
+    }
+
+    /// The same with a peer at the address `peer`.
+    pub async fn hear_from(&self, peer: IpAddr, reads: &[&[u8]], stays: bool) -> Heard {
         let script = Script::new(reads, stays);
         let writes = script.writes.clone();
-        self.serve(script, PEER).await;
+        self.serve(script, peer).await;
         let written = writes.lock().unwrap().concat();
         self.gather(written)
     }
@@ -349,7 +415,17 @@ impl Stage {
         self.hear(&[stream.as_bytes()], false).await
     }
 
-    fn gather(&self, written: Vec<u8>) -> Heard {
+    /// Has the peer at the address `peer` name unknown recipients, up to
+    /// where the next one waits. Leaves nothing else.
+    pub async fn use_up_guesses(&self, peer: IpAddr) {
+        let guess = b"EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<nobody@example.org>\r\n";
+        for _ in 0..SMTP_GUESSES_MAX {
+            self.hear_from(peer, &[guess], false).await;
+        }
+    }
+
+    /// What the peer read of the server, and what the stage gathered.
+    pub fn gather(&self, written: Vec<u8>) -> Heard {
         let written = String::from_utf8(written).expect("replies are text");
         let mut delivered = std::mem::take(&mut *self.delivery.delivered.lock().unwrap());
         let mut lines: Vec<_> = written.split("\r\n").map(str::to_owned).collect();
@@ -367,12 +443,31 @@ impl Stage {
         }
     }
 
-    /// Fails unless the session `stream` is the same whole and as `reads`,
-    /// and one no peer can take advantage of.
-    pub async fn assert_sound(&self, stream: &[u8], reads: &[&[u8]]) -> Heard {
-        let heard = self.hear(&[stream], false).await;
+    /// Has a session with a peer that leaves, on a server that counted
+    /// nobody's guesses yet.
+    async fn hear_anew(&self, peer: IpAddr, reads: &[&[u8]]) -> Heard {
+        let server = Arc::new(Server {
+            site: self.server.site.clone(),
+            delivery: self.server.delivery.clone(),
+            spool: self.server.spool.clone(),
+            clock: self.server.clock.clone(),
+            tls: self.server.tls.clone(),
+            guesses: Guesses::new(self.server.clock.clone()),
+        });
+        let script = Script::new(reads, false);
+        let writes = script.writes.clone();
+        let peer = self.relays.peer(peer);
+        serve(script, peer, server, self.goodbye.clone()).await;
+        let written = writes.lock().unwrap().concat();
+        self.gather(written)
+    }
+
+    /// Fails unless the session `stream` of the peer at the address `peer` is
+    /// the same whole and as `reads`, and one no peer can take advantage of.
+    pub async fn assert_sound(&self, peer: IpAddr, stream: &[u8], reads: &[&[u8]]) -> Heard {
+        let heard = self.hear_anew(peer, &[stream]).await;
         let shown = stream.escape_ascii();
-        assert_eq!(self.hear(reads, false).await, heard, "{shown}");
+        assert_eq!(self.hear_anew(peer, reads).await, heard, "{shown}");
         assert!(!heard.events.contains(&Event::SessionPanicked), "{shown}");
         for line in &heard.lines {
             assert!(line.len() <= 510, "{line}");
@@ -386,6 +481,14 @@ impl Stage {
         let acknowledged = heard.lines.iter().filter(|line| line.contains(SOME_ID));
         assert_eq!(acknowledged.count(), heard.delivered.len(), "{shown}");
         for message in &heard.delivered {
+            // Whatever a relay says, and nothing anybody else does.
+            let sender = &message.envelope.peer;
+            assert_eq!(sender.address(), peer, "{shown}");
+            if peer != RELAY {
+                assert_eq!(*sender, Peer::direct(peer), "{shown}");
+            }
+            let named = format!("([{peer}])");
+            assert!(message.received[0].ends_with(&named), "{shown}");
             assert!(message.text.len() <= self.site.max_message_size());
             let lines = message.text.split(|&byte| byte == b'\n');
             let mut lines: Vec<_> = lines.collect();
@@ -409,6 +512,26 @@ impl Stage {
         }
         heard
     }
+}
+
+/// What `talk` gives, and how long it takes in the time of the tests, which
+/// has to be paused.
+pub async fn timed<T>(stage: &Stage, talk: impl Future<Output = T>) -> (T, Duration) {
+    let time = stage.clock.clone();
+    let ticks = async {
+        // The time of the tests moves on when nothing else can.
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            time.elapse(Duration::from_secs(1));
+        }
+    };
+    let start = stage.clock.monotonic();
+    let heard = tokio::select! {
+        heard = talk => heard,
+        () = ticks => unreachable!("it has no end"),
+    };
+    let end = stage.clock.monotonic();
+    (heard, end - start)
 }
 
 /// A peer that sends what it was told to, whatever it is answered.

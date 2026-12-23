@@ -2,7 +2,6 @@
 
 use std::future::{Future, poll_fn};
 use std::io;
-use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -11,11 +10,13 @@ use std::time::Duration;
 
 use smtp_proto_tab::request::receiver::RequestReceiver;
 use smtp_proto_tab::{Error, Request};
+use tabellarius_tls::{Accepted, HandshakeError, Negotiated, ServerStream, Serves};
 use tabellarius_types::limits::{
     SESSION_READ_BUFFER_BYTES, SESSION_WRITE_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT,
-    SMTP_DATA_READ_TIMEOUT, SMTP_LINGER, SMTP_SESSION_TIMEOUT,
+    SMTP_DATA_READ_TIMEOUT, SMTP_GUESS_WAIT, SMTP_LINGER, SMTP_SESSION_TIMEOUT,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tabellarius_types::peer::Peer;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Sleep, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -26,7 +27,21 @@ use crate::session::{Place, Session, Turn, contain};
 
 /// Serves the session of `peer` over `stream` until one of them ends it, or
 /// `goodbye` is cancelled: a message under way is then received and answered
-/// first, nothing else is, and the peer is told.
+/// first, nothing else is, and the peer is told. A TLS handshake under way is
+/// dropped.
+///
+/// `stream` is the connection in plaintext. After `STARTTLS` the session goes
+/// on over TLS on it, for the whole of what is left; a handshake that fails
+/// ends it.
+///
+/// `peer` is what [`TrustedRelays::peer`] says of the address of the
+/// connection with the list in force when it opened. The caps on connections
+/// are looked at before; the session holds every other limit.
+///
+/// The caller counts the connection until this returns, not until the peer
+/// leaves: a peer whose refusal waits ([`SMTP_GUESS_WAIT`]) keeps its place to
+/// the end of the wait, there or not. Guessing would else cost it a
+/// connection and no time.
 ///
 /// It returns for a panic too, once the peer has a `421`: only this session
 /// ends. When the future is dropped, a message under way is not stored,
@@ -35,36 +50,23 @@ use crate::session::{Place, Session, Turn, contain};
 /// The session holds [`SMTP_SESSION_BYTES`] at most, the text of its message
 /// aside.
 ///
+/// [`SMTP_GUESS_WAIT`]: tabellarius_types::limits::SMTP_GUESS_WAIT
 /// [`SMTP_SESSION_BYTES`]: tabellarius_types::limits::SMTP_SESSION_BYTES
-pub async fn serve<S>(stream: S, peer: IpAddr, server: Arc<Server>, goodbye: CancellationToken)
+/// [`TrustedRelays::peer`]: tabellarius_types::peer::TrustedRelays::peer
+pub async fn serve<S>(stream: S, peer: Peer, server: Arc<Server>, goodbye: CancellationToken)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut connection = Connection {
-        stream,
-        session: Session::new(server, peer),
-        commands: RequestReceiver::new(LONGEST_COMMAND_LINE),
-        output: Vec::new(),
-        line_deadline: None,
-        session_deadline: Box::pin(sleep(SMTP_SESSION_TIMEOUT)),
-        goodbye,
-    };
-    let ended = match unless_panic(connection.converse()).await {
-        Some(Ok(ended)) => ended,
-        // The stream failed: nobody is left to answer.
-        Some(Err(_)) => Ended::ByPeer,
-        None => {
-            // The counters or the logs may be what fails.
-            contain(|| connection.session.panicked());
-            contain(|| connection.session.server.site.count(Event::SessionPanicked));
-            match Reply::BROKEN.write(&mut connection.output) {
-                Ok(()) => Ended::ByServer,
-                Err(_) => Ended::ByPeer,
-            }
-        }
-    };
-    contain(|| connection.session.give_up());
-    connection.close(ended).await;
+    server.guesses.forget();
+    let session = Session::new(server, peer);
+    let session_deadline = Box::pin(sleep(SMTP_SESSION_TIMEOUT));
+    let connection = Connection::new(stream, session, session_deadline, goodbye);
+    if let Some(connection) = connection.run().await
+        && let Some(encrypted) = connection.encrypt().await
+    {
+        // `STARTTLS` is refused from here on.
+        encrypted.run().await;
+    }
 }
 
 /// How a session ended.
@@ -76,6 +78,8 @@ enum Ended {
     WithQuit,
     /// The server closes: the peer may be sending still.
     ByServer,
+    /// The peer was told to start the handshake.
+    InPlaintext,
 }
 
 /// What came of waiting for the peer.
@@ -86,11 +90,19 @@ enum Waited {
     Stopping,
 }
 
-/// Whether the replies went before the session came to its end.
+/// Whether the peer read the replies in time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flushed {
     InTime,
     Late,
+}
+
+/// What ended the wait before a reply.
+enum Held {
+    /// The wait is over.
+    Out,
+    TooLong,
+    Stopping,
 }
 
 const READ_BUFFER: usize = SESSION_READ_BUFFER_BYTES as usize;
@@ -110,8 +122,99 @@ struct Connection<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+    fn new(
+        stream: S,
+        session: Session,
+        session_deadline: Pin<Box<Sleep>>,
+        goodbye: CancellationToken,
+    ) -> Self {
+        Self {
+            stream,
+            session,
+            commands: RequestReceiver::new(LONGEST_COMMAND_LINE),
+            output: Vec::new(),
+            line_deadline: None,
+            session_deadline,
+            goodbye,
+        }
+    }
+
+    /// Serves the peer to the end, or gives the connection back once the
+    /// peer was told to start the handshake.
+    async fn run(mut self) -> Option<Self> {
+        let ended = match unless_panic(self.converse()).await {
+            Some(Ok(Ended::InPlaintext)) => return Some(self),
+            Some(Ok(ended)) => ended,
+            // The stream failed: nobody is left to answer.
+            Some(Err(_)) => Ended::ByPeer,
+            None => {
+                // The counters or the logs may be what fails.
+                contain(|| self.session.panicked());
+                contain(|| self.session.server.site.count(Event::SessionPanicked));
+                match Reply::BROKEN.write(&mut self.output) {
+                    Ok(()) => Ended::ByServer,
+                    Err(_) => Ended::ByPeer,
+                }
+            }
+        };
+        contain(|| self.session.give_up());
+        self.close(ended).await;
+        None
+    }
+
+    /// Makes the handshake. Only the session and its deadline go on after
+    /// it: nothing read in plaintext does. One that fails is not answered:
+    /// the peer does not read plaintext any more.
+    async fn encrypt(self) -> Option<Connection<Box<ServerStream<S>>>> {
+        let Self {
+            stream,
+            mut session,
+            mut session_deadline,
+            goodbye,
+            ..
+        } = self;
+        let server = session.server.clone();
+        let handshake = async {
+            let mail_host = server.site.mail_host();
+            let serves = Serves::Smtp {
+                mail_host: &mail_host,
+            };
+            tokio::select! {
+                biased;
+                () = goodbye.cancelled() => Err(None),
+                () = &mut session_deadline => Err(Some(Event::TimedOut)),
+                accepted = server.tls.accept(stream, serves) => match accepted {
+                    Ok(Accepted::Stream(stream)) => {
+                        let tls = Negotiated::of(&stream).ok_or(Some(Event::HandshakeFailed))?;
+                        Ok((stream, tls))
+                    }
+                    Ok(Accepted::Challenge) => Err(Some(Event::HandshakeFailed)),
+                    Err(error) => Err(Some(event_of_failure(&error))),
+                },
+            }
+        };
+        let event = match unless_panic(handshake).await {
+            Some(Ok((stream, tls))) => {
+                session.encrypt(tls);
+                let encrypted = Connection::new(stream, session, session_deadline, goodbye);
+                return Some(encrypted);
+            }
+            Some(Err(event)) => event,
+            None => {
+                contain(|| session.panicked());
+                Some(Event::SessionPanicked)
+            }
+        };
+        if let Some(event) = event {
+            contain(|| server.site.count(event));
+        }
+        None
+    }
+
     async fn converse(&mut self) -> io::Result<Ended> {
-        self.session.greeting().write(&mut self.output)?;
+        if !self.session.is_encrypted() {
+            self.session.greeting().write(&mut self.output)?;
+        }
         let mut buffer = vec![0; READ_BUFFER];
         loop {
             let waited = match self.flush().await? {
@@ -130,7 +233,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 if self.goodbye.is_cancelled() && !self.session.is_receiving() {
                     return self.stop();
                 }
-                let is_waited_for = match self.take(&mut bytes).await? {
+                let turn = self.take(&mut bytes).await?;
+                if std::mem::take(&mut self.session.has_to_wait) {
+                    // The replies before are not what has to wait.
+                    if self.flush().await? == Flushed::Late {
+                        return self.close_late();
+                    }
+                    match self.hold().await {
+                        Held::Out => {}
+                        Held::TooLong => return self.close_late(),
+                        Held::Stopping => return self.stop(),
+                    }
+                }
+                let is_waited_for = match turn {
                     Turn::Quiet => false,
                     Turn::Written => true,
                     Turn::Reply(reply) => {
@@ -146,7 +261,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                         reply.write(&mut self.output)?;
                         true
                     }
-                    Turn::Close(reply) => return self.close_with(reply),
+                    Turn::Close(reply, event) => return self.close_with(&reply, event),
+                    Turn::StartTls => return self.start_tls(bytes.as_slice().is_empty()).await,
                     Turn::Quit => {
                         Reply::GOODBYE.write(&mut self.output)?;
                         return Ok(Ended::WithQuit);
@@ -168,13 +284,70 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
     fn close_late(&mut self) -> io::Result<Ended> {
         let reply = self.session.time_out();
-        self.close_with(reply)
+        self.close_with(&reply, Event::TimedOut)
     }
 
-    fn close_with(&mut self, reply: Reply) -> io::Result<Ended> {
-        self.session.server.site.count(Event::SessionClosed);
+    fn close_with(&mut self, reply: &Reply, event: Event) -> io::Result<Ended> {
+        self.session.server.site.count(event);
         reply.write(&mut self.output)?;
         Ok(Ended::ByServer)
+    }
+
+    /// Lets [`SMTP_GUESS_WAIT`] go by before the next reply. Nothing is read
+    /// meanwhile, so a peer that leaves does not end it: the silence told it
+    /// as much as the reply would, and its place is what it pays.
+    async fn hold(&mut self) -> Held {
+        tokio::select! {
+            biased;
+            () = self.goodbye.cancelled() => Held::Stopping,
+            () = &mut self.session_deadline => Held::TooLong,
+            () = sleep(SMTP_GUESS_WAIT) => Held::Out,
+        }
+    }
+
+    /// Tells the peer to start the handshake, unless bytes of it are there
+    /// already: they were not protected, whoever wrote them, and are no
+    /// handshake.
+    ///
+    /// This finds what a peer that does not wait usually sends, not all of
+    /// it: a socket may have bytes it does not show yet. Whatever is missed
+    /// here goes to the handshake, which fails on it, and never to the
+    /// commands: that is what keeps them from running, not this check.
+    async fn start_tls(&mut self, is_all_read: bool) -> io::Result<Ended> {
+        // Those to the commands before are due whatever comes next.
+        if self.flush().await? == Flushed::Late {
+            return self.close_late();
+        }
+        let more = if is_all_read {
+            self.read_at_once().await?
+        } else {
+            None
+        };
+        if more == Some(0) {
+            return Ok(Ended::ByPeer);
+        }
+        if !is_all_read || more.is_some() {
+            return self.close_with(&Reply::BYTES_BEFORE_TLS, Event::BytesBeforeTls);
+        }
+        Reply::START_TLS.write(&mut self.output)?;
+        if self.flush().await? == Flushed::Late {
+            return self.close_late();
+        }
+        Ok(Ended::InPlaintext)
+    }
+
+    /// Reads a byte if the stream shows one now, or its end.
+    async fn read_at_once(&mut self) -> io::Result<Option<usize>> {
+        let mut byte = [0];
+        let mut read = ReadBuf::new(&mut byte);
+        poll_fn(|context| {
+            let polled = Pin::new(&mut self.stream).poll_read(context, &mut read);
+            Poll::Ready(match polled {
+                Poll::Ready(result) => result.map(|()| Some(read.filled().len())),
+                Poll::Pending => Ok(None),
+            })
+        })
+        .await
     }
 
     /// Takes one command from `bytes`, with the chunk it announces, or more
@@ -182,7 +355,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     async fn take(&mut self, bytes: &mut std::slice::Iter<'_, u8>) -> io::Result<Turn> {
         if self.session.place == Place::Command {
             let line = match self.commands.ingest(bytes).map(Request::into_owned) {
-                Err(Error::NeedsMoreData) => return Ok(Turn::Quiet),
+                Err(Error::NeedsMoreData) => match self.commands.refusal() {
+                    // The end of such a line may never come.
+                    Some(Error::InvalidFraming) => Err(Error::InvalidFraming),
+                    _ => return Ok(Turn::Quiet),
+                },
                 line => line,
             };
             self.line_deadline = None;
@@ -230,7 +407,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         tokio::select! {
             biased;
             () = &mut self.session_deadline => Ok(Flushed::Late),
-            sent = sent => sent.map(|()| Flushed::InTime),
+            sent = sent => sent,
         }
     }
 
@@ -244,7 +421,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             SMTP_LINGER,
             &self.goodbye,
         );
-        if sent.await.is_err() {
+        if !matches!(sent.await, Ok(Flushed::InTime)) {
             return;
         }
         let farewell = async {
@@ -261,15 +438,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 }
 
+/// What to count for a handshake that did not succeed; it is logged when the
+/// server is at fault. The line is not about the peer.
+fn event_of_failure(error: &HandshakeError) -> Event {
+    match error {
+        HandshakeError::TimedOut => return Event::TimedOut,
+        HandshakeError::Policy(_) | HandshakeError::NoCertificate => {
+            tracing::error!(%error, "a TLS handshake of SMTP cannot be made");
+        }
+        // Named one by one: another reason has to be thought about here.
+        HandshakeError::NoName
+        | HandshakeError::UnknownName
+        | HandshakeError::NoChallenge
+        | HandshakeError::Failed(_) => {}
+    }
+    Event::HandshakeFailed
+}
+
 /// Writes `output` to `stream`, and takes what was written off it, so that
 /// another reply can still follow when this is given up. The peer has `limit`
-/// to read it, or [`SMTP_LINGER`] once the server stops.
+/// to read it. Once the server stops it has [`SMTP_LINGER`], and past it the
+/// stream counts as failed: the stop is why, not the peer.
 async fn send<S: AsyncWrite + Unpin>(
     stream: &mut S,
     output: &mut Vec<u8>,
     limit: Duration,
     goodbye: &CancellationToken,
-) -> io::Result<()> {
+) -> io::Result<Flushed> {
     let sent = async {
         while !output.is_empty() {
             let written = stream.write(output).await?;
@@ -286,7 +481,10 @@ async fn send<S: AsyncWrite + Unpin>(
     };
     tokio::select! {
         biased;
-        sent = timeout(limit, sent) => sent?,
+        sent = timeout(limit, sent) => match sent {
+            Ok(sent) => sent.map(|()| Flushed::InTime),
+            Err(_) => Ok(Flushed::Late),
+        },
         () = stopped => Err(io::ErrorKind::TimedOut.into()),
     }
 }

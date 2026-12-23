@@ -5,8 +5,8 @@
  *
  * Changed for Tabellarius: rewritten so that only CRLF ends a line, that a
  * bare CR or LF is reported wherever it is, that a refused `BDAT` is told
- * apart, that a message tells its refusal before its end, and that the caller
- * gives the longest line; the receivers that discard, and the one of a plain
+ * apart, that a line and a message tell their refusal before their end, and
+ * that the caller gives the longest line; the receivers that discard, and the one of a plain
  * line, are gone.
  */
 
@@ -64,6 +64,12 @@ impl RequestReceiver {
             bdat_letters: Some(0),
             refusal: None,
         }
+    }
+
+    /// Why the line is refused already, though its end is not read. Bad
+    /// framing may yet take the place of a line too long.
+    pub fn refusal(&self) -> Option<&Error> {
+        self.refusal.as_ref()
     }
 
     /// Reads to the end of one line, or takes in all there is.
@@ -822,6 +828,28 @@ mod tests {
                 ),
                 "{stream:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_refusal_of_a_line_is_told_before_its_end() {
+        let mut receiver = RequestReceiver::new(COMMAND_LINE);
+        let long = "a".repeat(COMMAND_LINE);
+        // A CR may yet have its LF, and bad framing outranks the length.
+        for (part, refusal) in [
+            ("NOOP\r", None),
+            ("\nNOOP", None),
+            ("\0", Some(Error::InvalidFraming)),
+            ("\r\nNOOP", None),
+            (&*long, Some(Error::LineTooLong)),
+            ("\r", Some(Error::LineTooLong)),
+            ("a", Some(Error::InvalidFraming)),
+            ("\r\nNOOP", None),
+            ("\n", Some(Error::InvalidFraming)),
+        ] {
+            let mut bytes = part.as_bytes().iter();
+            while receiver.ingest(&mut bytes) != Err(Error::NeedsMoreData) {}
+            assert_eq!(receiver.refusal(), refusal.as_ref(), "{part:?}");
         }
     }
 

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use crate::limits::TRUSTED_RELAYS_MAX;
 
@@ -180,6 +180,33 @@ impl TrustedRelays {
     }
 }
 
+/// The bits of an IPv6 address that are the least a subscriber gets.
+const LINK_PREFIX: u32 = 64;
+/// Those of the most a subscriber usually gets (RFC 6177).
+const SUBSCRIBER_PREFIX: u32 = 48;
+
+/// What counts as one address where peers are limited: an IPv4 address, or
+/// the IPv6 network of 64 bits `address` is in, any address of which a host
+/// can take.
+pub fn link(address: IpAddr) -> IpAddr {
+    network(address, LINK_PREFIX)
+}
+
+/// What one subscriber may have at most: an IPv4 address, or the IPv6 network
+/// of 48 bits `address` is in.
+pub fn subscriber(address: IpAddr) -> IpAddr {
+    network(address, SUBSCRIBER_PREFIX)
+}
+
+fn network(address: IpAddr, prefix: u32) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V4(address) => IpAddr::V4(address),
+        IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(
+            address.to_bits() & (u128::MAX << (u128::BITS - prefix)),
+        )),
+    }
+}
+
 /// Whether no single host has `address`, which is not an IPv4 one mapped into
 /// IPv6.
 fn is_of_no_host(address: &IpAddr) -> bool {
@@ -205,6 +232,22 @@ mod tests {
         OriginalClient {
             address: address.map(ip),
             helo: helo.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn an_ipv6_address_is_counted_by_its_networks() {
+        for (address, of_link, of_subscriber) in [
+            ("192.0.2.1", "192.0.2.1", "192.0.2.1"),
+            ("::ffff:192.0.2.1", "192.0.2.1", "192.0.2.1"),
+            (
+                "2001:db8:1:8003:8003::6",
+                "2001:db8:1:8003::",
+                "2001:db8:1::",
+            ),
+        ] {
+            assert_eq!(link(ip(address)), ip(of_link));
+            assert_eq!(subscriber(ip(address)), ip(of_subscriber));
         }
     }
 

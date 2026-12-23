@@ -1983,11 +1983,13 @@ dependencies = [
 name = "tabellarius-smtp"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
  "smtp-proto-tab",
  "tabellarius-audit",
  "tabellarius-crypto",
  "tabellarius-directory",
  "tabellarius-store",
+ "tabellarius-tls",
  "tabellarius-types",
  "tokio",
  "tokio-util",

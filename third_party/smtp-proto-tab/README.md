@@ -23,6 +23,7 @@ The header of this file gives the SHA-256 of the archive on crates.io, which is 
 
 - `RequestReceiver` reads command lines, `DataReceiver` the message after `DATA`, `BdatReceiver` the chunks after `BDAT`. Each gives the same results whatever the way the stream was cut into reads, and holds at most one command line.
 - Only CRLF ends a line. A line with a bare CR, a bare LF or a NUL is an error of its own, `Error::InvalidFraming`, and never a command.
+- `RequestReceiver::refusal` tells that a line is refused before its end, which may never come: a peer that ends its lines with a bare LF sends none.
 - **Close the connection after `Error::InvalidFraming` and `Error::InvalidChunk` of `RequestReceiver`, and go on after any other error.** After these two nobody can say what the next byte is. `InvalidChunk` is every line that starts with `BDAT` and is refused, for its size, its length or its characters: its chunk follows all the same. A long or badly encoded `RCPT` costs its sender that recipient alone.
 - The longest command line is 512 bytes, plus what each extension the server offers adds. RFC 3461 (`DSN`) asks for at least 1036, and the RFC of every other extension says what it adds to `MAIL` or `RCPT`; RFC 4954 (`AUTH`) counts 12288 as enough for an initial response.
 - What is read after `STARTTLS` in the same read was not protected: close the connection if there is anything. After the handshake a new `RequestReceiver` starts, so that nothing of the plain text is left in it.
