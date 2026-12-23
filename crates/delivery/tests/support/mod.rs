@@ -1,11 +1,14 @@
 //! What the tests of deliveries share: the store and the directory of a
 //! data directory, started as a server starts them.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 
 use tabellarius_audit::AuditFamily;
+use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily};
+use tabellarius_queue::{Envelope, QueueFamily, Recipient};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
     IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily, Store,
@@ -71,10 +74,12 @@ pub async fn start(root: &Path, clock: Arc<dyn Clock>) -> (Arc<Store>, Directory
         .family::<AuditFamily>()
         .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
+        .family::<QueueFamily>()
         .build()
         .expect("registry");
     let intents = IntentRegistry::builder()
         .handler(CreateAccountStore)
+        .owned_flow::<FanOut>()
         .build()
         .expect("handlers");
     let data = root.join("data");
@@ -117,4 +122,25 @@ pub async fn add_account(
         .expect("created");
     assert!(created.store_ready);
     created.id
+}
+
+/// What a peer says of a message of `size` bytes to one address.
+#[allow(dead_code, reason = "each test binary uses what it needs of it")]
+pub fn envelope(size: usize) -> Envelope {
+    Envelope {
+        peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        hello: "mx.example.net".to_owned(),
+        received_id: "a2b3c4d5e6f7".to_owned(),
+        received: vec!["from mx.example.net".to_owned()],
+        size: size as u64,
+        sender: None,
+        smtputf8: false,
+        returned: None,
+        id: None,
+        recipients: vec![Recipient {
+            address: "team@example.org".to_owned(),
+            notify: None,
+            original: None,
+        }],
+    }
 }

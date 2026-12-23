@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tabellarius_acme::{
     AcmeFamily, AcmeOp, AttemptOutcome, DnsRecord, RemoveAccount, RemoveAttempt, RemoveCertificate,
@@ -24,7 +25,9 @@ use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAler
 use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
-use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
+use tabellarius_delivery::{
+    Delivery, FanOut, IncomingMessage, Receipt, ReceivedMail, Reception, Recipient, ReturnPath,
+};
 use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
 use tabellarius_queue::{
     DropReason, Envelope, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
@@ -37,6 +40,7 @@ use tabellarius_store::{
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AliasId, AllocatedId};
 use tabellarius_types::limits::INBOUND_RECORD_RETENTION;
@@ -159,7 +163,7 @@ struct Run<'a> {
     generator: &'a mut Generator,
     store: Arc<Store>,
     settings: Settings,
-    directory: Directory,
+    directory: Arc<Directory>,
     /// The newest DEK generation of each account from [`FIRST_KEYS_ONLY`]
     /// but those a retirement was recorded of, whose database no longer
     /// opens.
@@ -402,8 +406,11 @@ impl Run<'_> {
     }
 
     /// Delivers a message to the first account, of which others may be
-    /// answers and which may be there already.
+    /// answers and which may be there already: straight into it, or from a
+    /// record that leads to another account too.
     async fn deliver(&mut self) {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT));
+        let delivery = Delivery::new(Arc::clone(&clock));
         let received = format!(
             "Message-ID: <{}@example.org>\r\nIn-Reply-To: <{}@example.org>\r\n\
              Subject: Re: subject {}\r\nTo: user01@example.org\r\n\r\nA text.\r\n",
@@ -411,6 +418,11 @@ impl Run<'_> {
             self.generator.below(5),
             self.generator.below(2)
         );
+        if self.generator.below(3) == 0 {
+            let directory = Arc::clone(&self.directory);
+            let reception = Reception::new(clock, Arc::new(delivery), directory);
+            return self.fan_out(&reception, received).await;
+        }
         let (size, received) = (received.len(), std::io::Cursor::new(received));
         let message = match self.generator.below(3) {
             0 => IncomingMessage::mail(&ReturnPath::null(), &[], AT, size, received),
@@ -421,10 +433,58 @@ impl Run<'_> {
             account: account(HOME),
             tag: None,
         };
-        Delivery::new(Arc::new(ManualClock::new(AT)))
+        delivery
             .deliver(&self.store, &self.directory, message, &[recipient])
             .await
             .expect("delivered");
+    }
+
+    /// Receives `text` for the first account and another one, and has both
+    /// get their copies.
+    async fn fan_out(&mut self, reception: &Reception, text: String) {
+        let address = self.new_mailbox_account().await;
+        let snapshot = self.directory.snapshot();
+        let mut accounts = snapshot.accounts().iter();
+        let other = accounts.find(|(_, account)| account.address == address);
+        let recipients = [account(HOME), *other.expect("it was created").0];
+        let mail = ReceivedMail {
+            envelope: Envelope {
+                size: text.len() as u64,
+                ..self.envelope()
+            },
+            recipients: recipients
+                .map(|account| Recipient { account, tag: None })
+                .to_vec(),
+            received_at_unix_ms: AT,
+            text: move || Cursor::new(text.clone()),
+        };
+        let receipt = reception.receive(&self.store, mail).await;
+        let Ok(Receipt::Recorded(record)) = receipt else {
+            panic!("{receipt:?}");
+        };
+        let is_done = async {
+            while !self
+                .store
+                .owned_flows::<FanOut>(None)
+                .await
+                .expect("read")
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        let interval = Duration::from_millis(10);
+        tokio::select! {
+            () = reception.run(&self.store, &NoAlerts, interval) => unreachable!("it never ends"),
+            () = is_done => {}
+        }
+        reception.finish().await;
+        let found = tabellarius_queue::record(&self.store, record).await;
+        let targets = found.expect("read").expect("it is kept").targets;
+        assert_eq!(targets.len(), recipients.len());
+        for target in targets {
+            assert_eq!(target.outcome, Some(Outcome::Delivered));
+        }
     }
 
     async fn change_account(&mut self, address: &Address, change: AccountChange) {
@@ -536,9 +596,8 @@ impl Run<'_> {
         }
     }
 
-    /// Accepts a message with what a peer may leave out there or not, and
-    /// returns its record with the accounts it leads to, in any order.
-    async fn new_record(&mut self) -> (InboundId, Vec<AccountId>) {
+    /// What a peer says, with what it may leave out there or not.
+    fn envelope(&mut self) -> Envelope {
         let mut some = || self.generator.below(2) == 0;
         let recipient = EnvelopeRecipient {
             address: "team+shop@example.org".to_owned(),
@@ -552,24 +611,32 @@ impl Run<'_> {
                 address: "sales@example.com".to_owned(),
             }),
         };
-        let envelope = Envelope {
+        Envelope {
             peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             hello: "mx.example.net".to_owned(),
             received_id: "a2b3c4d5e6f7".to_owned(),
+            received: vec!["from mx.example.net".to_owned()],
+            size: 18,
             sender: some().then(|| "user03@example.net".to_owned()),
             smtputf8: some(),
             returned: some().then_some(Returned::Headers),
             id: some().then(|| "report-1".to_owned()),
             recipients: vec![recipient],
-        };
+        }
+    }
+
+    /// Accepts a message and returns its record with the accounts it leads to,
+    /// in any order.
+    async fn new_record(&mut self) -> (InboundId, Vec<AccountId>) {
         let mut accounts: Vec<_> = (1..=1 + self.generator.below(3)).map(account).collect();
         let target = |&account| tabellarius_queue::Target {
             account,
             tag: (self.generator.below(2) == 0).then(|| "shop".to_owned()),
         };
+        let targets = accounts.iter().map(target).collect();
         let message = InboundMessage {
-            envelope,
-            targets: accounts.iter().map(target).collect(),
+            envelope: self.envelope(),
+            targets,
             accepted_at_unix_ms: AT,
             body: || Cursor::new(b"Subject: hello\r\n\r\n"),
         };
@@ -861,7 +928,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     let (loaded, _) = Settings::load(sections.registry, &store)
         .await
         .expect("loaded");
-    let directory = load_directory(&store).await;
+    let directory = Arc::new(load_directory(&store).await);
     let mut run = Run {
         generator,
         store: Arc::clone(&store),

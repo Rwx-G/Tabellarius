@@ -6,7 +6,7 @@
 //! it again changes nothing. Once every follow-up is applied, the intent is
 //! marked complete in its home. Both tables are bookkeeping (AD-17): the
 //! writer keeps them in the transactions of the flow, never in the
-//! `oplog`.
+//! `oplog`. The flows a crate runs itself are in `owned_flows.rs`.
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,7 @@ use tabellarius_types::limits::{
 use crate::database::{Database, DatabaseName};
 use crate::error::StoreError;
 use crate::ops::{CodecError, DatabaseKind, decode_payload, encode_payload};
+use crate::owned_flows::OwnedFlow;
 use crate::writer::{Batch, Committed, panic_message};
 use crate::{OpenState, Store};
 
@@ -107,7 +108,7 @@ impl IntentHome {
     }
 
     /// The code an applied record stores.
-    const fn code(self) -> u8 {
+    pub(crate) const fn code(self) -> u8 {
         match self {
             IntentHome::Global => 1,
             IntentHome::Queue => 2,
@@ -163,6 +164,11 @@ impl IntentId {
             return Err(IntentIdError::NotPrintableAscii);
         }
         Ok(Self(id))
+    }
+
+    /// The id a home records as `id`.
+    pub(crate) fn recorded(id: String) -> Self {
+        Self(id)
     }
 
     /// The id's text.
@@ -358,7 +364,6 @@ impl IntentSweep {
 
 /// A handler with its payload type erased.
 trait ErasedHandler: Send + Sync {
-    fn authoritative(&self) -> DatabaseKind;
     /// The targets of `payload`.
     fn targets(&self, payload: &[u8]) -> Result<Vec<DatabaseName>, IntentFailure>;
     /// The follow-up batch of each target of `payload`, each made by
@@ -388,10 +393,6 @@ impl<H: IntentHandler> Erased<H> {
 }
 
 impl<H: IntentHandler> ErasedHandler for Erased<H> {
-    fn authoritative(&self) -> DatabaseKind {
-        H::AUTHORITATIVE
-    }
-
     fn targets(&self, payload: &[u8]) -> Result<Vec<DatabaseName>, IntentFailure> {
         let payload: H::Payload = decode_payload(payload).map_err(IntentFailure::Record)?;
         self.decoded_targets(&payload)
@@ -448,9 +449,32 @@ pub enum IntentRegistryError {
 struct RegisteredHandler {
     kind: IntentKind,
     home: IntentHome,
-    expires: bool,
+    authoritative: DatabaseKind,
     handler_type: TypeId,
+    runner: Runner,
+}
+
+/// Who runs the flows of a kind.
+enum Runner {
+    /// The store, with the kind's [`IntentHandler`].
+    Store(StoreRun),
+    /// The crate that owns the kind ([`OwnedFlow`]).
+    Owner,
+}
+
+struct StoreRun {
+    expires: bool,
     handler: Box<dyn ErasedHandler>,
+}
+
+impl RegisteredHandler {
+    /// How the store runs the flows of the kind, unless their owner does.
+    fn store_run(&self) -> Option<&StoreRun> {
+        match &self.runner {
+            Runner::Store(run) => Some(run),
+            Runner::Owner => None,
+        }
+    }
 }
 
 /// The intent kinds a store runs, one handler each (AD-27): the binary
@@ -472,9 +496,25 @@ impl IntentRegistryBuilder {
         self.handlers.push(RegisteredHandler {
             kind: H::KIND,
             home: H::HOME,
-            expires: H::EXPIRES,
+            authoritative: H::AUTHORITATIVE,
             handler_type: TypeId::of::<H>(),
-            handler: Box::new(Erased(handler)),
+            runner: Runner::Store(StoreRun {
+                expires: H::EXPIRES,
+                handler: Box::new(Erased(handler)),
+            }),
+        });
+        self
+    }
+
+    /// Adds the kind of `F`, whose flows the crate that owns it runs. It
+    /// counts as the handler of its kind.
+    pub fn owned_flow<F: OwnedFlow>(mut self) -> Self {
+        self.handlers.push(RegisteredHandler {
+            kind: F::KIND,
+            home: F::HOME,
+            authoritative: F::AUTHORITATIVE,
+            handler_type: TypeId::of::<F>(),
+            runner: Runner::Owner,
         });
         self
     }
@@ -533,11 +573,49 @@ impl IntentRegistry {
     /// has a handler.
     pub fn authoritative(&self, kind: IntentKind) -> Option<DatabaseKind> {
         self.registered(kind.code())
-            .map(|registered| registered.handler.authoritative())
+            .map(|registered| registered.authoritative)
     }
 
     fn registered(&self, code: u16) -> Option<&RegisteredHandler> {
         self.handlers.get(&code)
+    }
+
+    /// Refuses to start a flow of `kind` for a handler or an owner that is
+    /// not the registered one, of the type `handler_type`.
+    pub(crate) fn check_start(
+        &self,
+        kind: IntentKind,
+        home: IntentHome,
+        handler_type: TypeId,
+    ) -> Result<(), StoreError> {
+        match self.registered(kind.code()) {
+            None => Err(StoreError::NoIntentHandler {
+                home,
+                code: kind.code(),
+            }),
+            Some(registered) if registered.handler_type != handler_type => {
+                Err(StoreError::IntentHandlerMismatch { kind })
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// A condition on a row of [`INTENTS_TABLE`]: that the store runs its
+    /// flow.
+    fn run_by_the_store(&self) -> String {
+        let owned = self
+            .handlers
+            .values()
+            .filter(|registered| matches!(registered.runner, Runner::Owner));
+        let codes: Vec<String> = owned.map(|owned| owned.kind.code().to_string()).collect();
+        format!("kind NOT IN ({})", codes.join(", "))
+    }
+
+    /// How the store runs the flows of the kind `code`; `None` when it has
+    /// no handler, or an owner that runs them.
+    fn run_of(&self, code: u16) -> Option<(&RegisteredHandler, &StoreRun)> {
+        let registered = self.registered(code)?;
+        Some((registered, registered.store_run()?))
     }
 
     /// The handler of `kind`, refused when it has none.
@@ -766,7 +844,7 @@ fn stored_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredIntent> {
     Ok(StoredIntent {
         ordinal: row.get(0)?,
         code: row.get(1)?,
-        id: IntentId(row.get(2)?),
+        id: IntentId::recorded(row.get(2)?),
         payload: row.get(3)?,
         actor: row.get(4)?,
         at: row.get(5)?,
@@ -774,12 +852,18 @@ fn stored_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredIntent> {
     })
 }
 
-/// The open intents past `after`, in creation order, at most a page.
-fn open_intents_after(connection: &Connection, after: i64) -> rusqlite::Result<Vec<StoredIntent>> {
+/// The open intents past `after` for which `condition` holds, in creation
+/// order, at most a page.
+fn open_intents_after(
+    connection: &Connection,
+    after: i64,
+    condition: &str,
+) -> rusqlite::Result<Vec<StoredIntent>> {
     connection
         .prepare(&format!(
             "SELECT {STORED_COLUMNS} FROM store_intents
-             WHERE completed_at IS NULL AND ordinal > ?1 ORDER BY ordinal LIMIT ?2"
+             WHERE completed_at IS NULL AND ordinal > ?1 AND {condition}
+             ORDER BY ordinal LIMIT ?2"
         ))?
         .query_map((after, row_limit()), stored_intent)?
         .collect()
@@ -812,29 +896,32 @@ impl Store {
         &self,
         id: IntentId,
         payload: &H::Payload,
+        batch: Batch,
+    ) -> Result<IntentStart, StoreError> {
+        let intents = &self.state()?.intents;
+        intents.check_start(H::KIND, H::HOME, TypeId::of::<H>())?;
+        let payload = encode_payload(payload)?;
+        self.start_recorded(H::KIND, H::HOME, id, payload, batch)
+            .await
+    }
+
+    /// Commits `batch` in `home` with a new intent `id` of `kind`.
+    pub(crate) async fn start_recorded(
+        &self,
+        kind: IntentKind,
+        home: IntentHome,
+        id: IntentId,
+        payload: Vec<u8>,
         mut batch: Batch,
     ) -> Result<IntentStart, StoreError> {
-        let state = self.state()?;
-        match state.intents.registered(H::KIND.code()) {
-            None => {
-                return Err(StoreError::NoIntentHandler {
-                    home: H::HOME,
-                    code: H::KIND.code(),
-                });
-            }
-            Some(registered) if registered.handler_type != TypeId::of::<H>() => {
-                return Err(StoreError::IntentHandlerMismatch { kind: H::KIND });
-            }
-            Some(_) => {}
-        }
         batch.intent = Some(IntentStep::Start {
-            home: H::HOME,
-            kind: H::KIND,
+            home,
+            kind,
             id,
-            payload: encode_payload(payload)?,
-            clock: Arc::clone(&state.wall) as Arc<dyn Clock>,
+            payload,
+            clock: Arc::clone(&self.state()?.wall) as Arc<dyn Clock>,
         });
-        match self.submit(H::HOME.database(), batch).await {
+        match self.submit(home.database(), batch).await {
             Ok(committed) => Ok(IntentStart::Started(committed)),
             Err(StoreError::IntentStartedAlready { record, .. }) => {
                 Ok(IntentStart::Existing(record))
@@ -850,7 +937,8 @@ impl Store {
     /// committed stay applied and are not applied again. A kind without a
     /// handler is refused ([`StoreError::UnregisteredIntentKind`]), and an
     /// intent the home does not record, never started or pruned, too
-    /// ([`StoreError::IntentNotFound`]).
+    /// ([`StoreError::IntentNotFound`]). So is a kind whose flows its owner
+    /// runs ([`StoreError::IntentRunByItsOwner`]).
     pub async fn run_intent(
         &self,
         kind: IntentKind,
@@ -858,6 +946,9 @@ impl Store {
     ) -> Result<IntentRun, StoreError> {
         let state = Arc::clone(self.state()?);
         let registered = state.intents.registered_kind(kind)?;
+        let run = registered
+            .store_run()
+            .ok_or(StoreError::IntentRunByItsOwner { kind })?;
         let home = registered.home;
         let looked_up = id.clone();
         let stored = self
@@ -882,7 +973,7 @@ impl Store {
             }),
             Some((_, true)) => Ok(IntentRun::AlreadyCompleted),
             Some((stored, false)) => {
-                self.run_stored(&state, home, registered, stored, true)
+                self.run_stored(&state, registered, run, stored, true)
                     .await
                     .map_err(|failed| StoreError::IntentFailed(Box::new(failed)))?;
                 Ok(IntentRun::Completed)
@@ -926,17 +1017,18 @@ impl Store {
             .collect()
     }
 
-    /// How many intents are open, in every home.
+    /// How many intents the store runs are open, in every home. Those of an
+    /// [`OwnedFlow`] are for its owner to count.
     pub async fn open_intents(&self) -> Result<u64, StoreError> {
+        let run_here = self.state()?.intents.run_by_the_store();
         let mut open: u64 = 0;
         for home in IntentHome::ALL {
+            let sql = format!(
+                "SELECT count(*) FROM store_intents WHERE completed_at IS NULL AND {run_here}"
+            );
             let found: i64 = self
-                .read(home.database(), |connection| {
-                    connection.query_row(
-                        "SELECT count(*) FROM store_intents WHERE completed_at IS NULL",
-                        [],
-                        |row| row.get(0),
-                    )
+                .read(home.database(), move |connection| {
+                    connection.query_row(&sql, [], |row| row.get(0))
                 })
                 .await?;
             open = open.saturating_add(u64::try_from(found).unwrap_or(0));
@@ -1030,10 +1122,13 @@ impl Store {
     ) -> Result<Option<i64>, StoreError> {
         let state = Arc::clone(self.state()?);
         let database = state.open_database(home.database())?;
+        let run_here = state.intents.run_by_the_store();
         let page = self
             .pool
             .run(move |on_pool| {
-                database.read(on_pool, |connection| open_intents_after(connection, after))
+                database.read(on_pool, |connection| {
+                    open_intents_after(connection, after, &run_here)
+                })
             })
             .await?;
         let mut last = None;
@@ -1041,11 +1136,11 @@ impl Store {
             last = Some(stored.ordinal);
             // The open refused an open intent of a kind without a handler,
             // and a start of such a kind is refused, so none is found here.
-            let Some(registered) = state.intents.registered(stored.code) else {
+            let Some((registered, run)) = state.intents.run_of(stored.code) else {
                 continue;
             };
             match self
-                .run_stored(&state, home, registered, stored, false)
+                .run_stored(&state, registered, run, stored, false)
                 .await
             {
                 Ok(()) => sweep.completed += 1,
@@ -1055,8 +1150,8 @@ impl Store {
         Ok(last)
     }
 
-    /// The startup sweep: completes every open intent of each home in
-    /// creation order, reading them a page at a time. An open intent of a
+    /// The startup sweep: completes every open intent the store runs of each
+    /// home in creation order, reading them a page at a time. An open intent of a
     /// kind without a handler refuses the whole open before anything runs.
     pub(crate) async fn sweep_intents(&self) -> Result<IntentSweep, StoreError> {
         let state = Arc::clone(self.state()?);
@@ -1070,12 +1165,14 @@ impl Store {
             }
         }
         let mut sweep = IntentSweep::default();
+        let run_here = state.intents.run_by_the_store();
         for home in IntentHome::ALL {
             let mut after = 0;
             loop {
+                let run_here = run_here.clone();
                 let page = self
                     .read(home.database(), move |connection| {
-                        open_intents_after(connection, after)
+                        open_intents_after(connection, after, &run_here)
                     })
                     .await?;
                 let Some(last) = page.last() else { break };
@@ -1084,13 +1181,10 @@ impl Store {
                     // Every open kind has a handler, checked above, and the
                     // store is not handed out before the sweep ends, so no
                     // intent of another kind can have started since.
-                    let Some(registered) = state.intents.registered(stored.code) else {
+                    let Some((registered, run)) = state.intents.run_of(stored.code) else {
                         continue;
                     };
-                    match self
-                        .run_stored(&state, home, registered, stored, true)
-                        .await
-                    {
+                    match self.run_stored(&state, registered, run, stored, true).await {
                         Ok(()) => sweep.completed += 1,
                         Err(failed) => sweep.left_open(failed),
                     }
@@ -1105,7 +1199,8 @@ impl Store {
     /// restore, or while `target` is a home holding open intents
     /// ([`StoreError::ReplayIntentOpen`]). An open intent whose targets
     /// cannot be read (no handler, a payload that does not decode, a
-    /// failing handler) is taken to name `target`.
+    /// failing handler, a flow only its owner knows the targets of) is taken
+    /// to name `target`.
     pub(crate) async fn refuse_replay_under_open_intents(
         &self,
         target: DatabaseName,
@@ -1116,22 +1211,19 @@ impl Store {
             loop {
                 let page = self
                     .read(home.database(), move |connection| {
-                        open_intents_after(connection, after)
+                        open_intents_after(connection, after, "TRUE")
                     })
                     .await?;
                 let Some(last) = page.last() else { break };
                 after = last.ordinal;
                 for stored in page {
                     let names_target = home.database() == target
-                        || state
-                            .intents
-                            .registered(stored.code)
-                            .is_none_or(|registered| {
-                                guarded(registered.handler.as_ref(), |handler| {
-                                    handler.targets(&stored.payload)
-                                })
-                                .map_or(true, |targets| targets.contains(&target))
-                            });
+                        || state.intents.run_of(stored.code).is_none_or(|(_, run)| {
+                            guarded(run.handler.as_ref(), |handler| {
+                                handler.targets(&stored.payload)
+                            })
+                            .map_or(true, |targets| targets.contains(&target))
+                        });
                     if names_target {
                         return Err(StoreError::ReplayIntentOpen {
                             target,
@@ -1152,12 +1244,12 @@ impl Store {
     async fn run_stored(
         &self,
         state: &OpenState,
-        home: IntentHome,
         registered: &RegisteredHandler,
+        run: &StoreRun,
         stored: StoredIntent,
         counts_as_use: bool,
     ) -> Result<(), IntentFailed> {
-        let kind = registered.kind;
+        let (kind, home) = (registered.kind, registered.home);
         let StoredIntent {
             ordinal,
             id,
@@ -1174,7 +1266,7 @@ impl Store {
             failure,
         };
         let age = state.wall.now_unix_ms().saturating_sub(created_at);
-        if registered.expires && age > millis(INTENT_RUN_WINDOW) {
+        if run.expires && age > millis(INTENT_RUN_WINDOW) {
             return Err(failed(IntentFailure::Expired {
                 created_at_unix_ms: created_at,
             }));
@@ -1195,7 +1287,7 @@ impl Store {
         let (actor, origin): (Actor, Origin) =
             decode_payload(&actor).map_err(|error| failed(IntentFailure::Record(error)))?;
         let new_batch = || Batch::new(actor.clone(), origin, at);
-        let follow_ups = guarded(registered.handler.as_ref(), |handler| {
+        let follow_ups = guarded(run.handler.as_ref(), |handler| {
             handler.follow_ups(&payload, &new_batch)
         })
         .map_err(failed)?;
@@ -1219,20 +1311,29 @@ impl Store {
                 }
             }
         }
-        let completed = async {
-            let database = self.database(home.database()).await?;
-            let now = state.wall.now_unix_ms();
-            self.pool
-                .run(move |on_pool| {
-                    database.write(on_pool, |transaction| {
-                        complete(transaction, ordinal, now, prune_at)
-                            .map_err(StoreError::sql(database.path()))
-                    })
-                })
-                .await
-        };
-        completed
+        self.complete_recorded(state, home, ordinal, prune_at)
             .await
             .map_err(|error| failed(IntentFailure::Completion(Box::new(error))))
+    }
+
+    /// Marks the intent `ordinal` of `home` complete, and prunes up to
+    /// `prune_at` as [`complete`] does.
+    pub(crate) async fn complete_recorded(
+        &self,
+        state: &OpenState,
+        home: IntentHome,
+        ordinal: i64,
+        prune_at: i64,
+    ) -> Result<(), StoreError> {
+        let database = self.database(home.database()).await?;
+        let now = state.wall.now_unix_ms();
+        self.pool
+            .run(move |on_pool| {
+                database.write(on_pool, |transaction| {
+                    complete(transaction, ordinal, now, prune_at)
+                        .map_err(StoreError::sql(database.path()))
+                })
+            })
+            .await
     }
 }

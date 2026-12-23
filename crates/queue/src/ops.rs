@@ -322,6 +322,12 @@ impl OpFamily for QueueFamily {
                     peer: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x19)),
                     hello: "mx.example.net".to_owned(),
                     received_id: "a2b3c4d5e6f7".to_owned(),
+                    received: vec![
+                        "from mx.example.net ([IPv6:2001:db8::19])".to_owned(),
+                        "by mail.example.com with UTF8SMTP id a2b3c4d5e6f7;".to_owned(),
+                        "Sun, 6 Dec 2026 00:00:00 +0000".to_owned(),
+                    ],
+                    size: 1_234,
                     sender: Some("user03@example.net".to_owned()),
                     smtputf8: true,
                     returned: Some(Returned::Headers),

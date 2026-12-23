@@ -335,6 +335,16 @@
 //! refused while an open intent may still apply a follow-up in its target
 //! ([`StoreError::ReplayIntentOpen`]).
 //!
+//! A handler gives ops made from its payload, and does nothing else. A flow
+//! whose follow-ups take more than that, reading and writing blobs for one,
+//! is run by the crate that owns it, which registers its kind as an
+//! [`OwnedFlow`]. The store then keeps the same two records for it, and
+//! neither the sweep nor the maintenance runs it: the owner lists its open
+//! flows ([`Store::owned_flows`]), commits the follow-ups
+//! ([`Store::follow_up_owned`]) and completes each flow
+//! ([`Store::complete_owned`]). A replay is refused while one is open, since
+//! only the owner knows where it goes.
+//!
 //! # Retention
 //!
 //! [`Store::retain_oplog`] truncates a database's `oplog` strictly below the
@@ -764,6 +774,7 @@ mod mailbox;
 mod maintenance;
 mod message;
 mod ops;
+mod owned_flows;
 mod pool;
 mod registry;
 mod replay;
@@ -843,6 +854,7 @@ pub use ops::{
     BlobKind, BlobReference, CodecError, DatabaseKind, DerivedTable, JournalTable,
     KeyedHashColumns, OpFamily, Seq, StorageEffect, Table, Variant, decode_payload, encode_payload,
 };
+pub use owned_flows::{OpenFlow, OpenFlows, OwnedFlow};
 pub use registry::{GoldenProblem, Registry, RegistryBuilder, RegistryError};
 pub use retention::Retained;
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
@@ -852,7 +864,7 @@ pub use wall_clock::WallClockAnomaly;
 pub use writer::{Batch, Committed, OpFailure, Step};
 
 #[cfg(any(test, feature = "test-families"))]
-pub use seams::{OpenPause, PausePoint};
+pub use seams::{Hanging, OpenPause, PausePoint};
 #[cfg(feature = "test-families")]
 pub use tabellarius_vfs::faults::WalSync;
 
@@ -963,6 +975,9 @@ struct OpenState {
     /// The pause points armed by the tests.
     #[cfg(any(test, feature = "test-families"))]
     seams: seams::Seams,
+    /// The parts of the disk the tests make hang.
+    #[cfg(any(test, feature = "test-families"))]
+    hangs: seams::Hangs,
     /// The entries past which the maintenance call raises its alerts, for
     /// the tests to lower.
     #[cfg(any(test, feature = "test-families"))]
@@ -1611,6 +1626,8 @@ fn open_data_directory(
             #[cfg(any(test, feature = "test-families"))]
             seams: seams::Seams::default(),
             #[cfg(any(test, feature = "test-families"))]
+            hangs: seams::Hangs::default(),
+            #[cfg(any(test, feature = "test-families"))]
             alert_thresholds: Mutex::new(retention::AlertThresholds::LIMITS),
             data_directory: data_directory.to_path_buf(),
             user,
@@ -1668,6 +1685,8 @@ mod lifecycle_tests;
 mod maintenance_tests;
 #[cfg(test)]
 mod oplog_test_support;
+#[cfg(test)]
+mod owned_flow_tests;
 #[cfg(test)]
 mod prepare_tests;
 #[cfg(test)]

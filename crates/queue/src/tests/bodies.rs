@@ -304,6 +304,7 @@ fn no_debug_output_shows_what_a_peer_wrote() {
     let envelope = Envelope {
         hello: secret.to_owned(),
         received_id: secret.to_owned(),
+        received: vec![secret.to_owned()],
         sender: Some(secret.to_owned()),
         id: Some(secret.to_owned()),
         recipients: vec![recipient.clone()],

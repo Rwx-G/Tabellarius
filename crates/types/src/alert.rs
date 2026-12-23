@@ -77,6 +77,18 @@ pub enum Alert {
         /// How many it did not name.
         unnamed: u64,
     },
+    /// More messages for several accounts wait for longer than they should than
+    /// are named one by one, each with an [`Alert::IntentLeftOpen`].
+    InboundRecordsWait {
+        /// How many are not named.
+        unnamed: u64,
+    },
+    /// The messages for several accounts that wait cannot be read, so no
+    /// account gets its copy but of those that just came.
+    InboundRecordsUnread {
+        /// Since when, UTC Unix milliseconds.
+        since_unix_ms: i64,
+    },
     /// DNSSEC validation is not proven to work, so no DNS answer counts as
     /// authenticated and DANE is disabled (AD-29).
     DnsValidationUnavailable {
@@ -143,6 +155,8 @@ impl Alert {
             } => AlertKey::consumer_lag(consumer, source, target),
             Alert::IntentLeftOpen { kind, id, .. } => AlertKey::intent_open(*kind, id),
             Alert::IntentsLeftOpen { .. } => AlertKey::intents_open(),
+            Alert::InboundRecordsWait { .. } => AlertKey::inbound_records(),
+            Alert::InboundRecordsUnread { .. } => AlertKey::inbound_records_unread(),
             Alert::DnsValidationUnavailable { .. } => AlertKey::dns_validation(),
             Alert::UndocumentedBlocklistCode { zone, .. } => AlertKey::blocklist_code(zone),
             Alert::CertificateExpiring {
@@ -170,6 +184,8 @@ impl Alert {
             Alert::OpLogGrowthWithoutSnapshot { .. }
             | Alert::ConsumerLagging { .. }
             | Alert::IntentsLeftOpen { .. }
+            | Alert::InboundRecordsWait { .. }
+            | Alert::InboundRecordsUnread { .. }
             | Alert::DnsValidationUnavailable { .. }
             | Alert::UndocumentedBlocklistCode { .. } => false,
         }
@@ -204,6 +220,15 @@ impl fmt::Display for Alert {
             Alert::IntentsLeftOpen { unnamed } => {
                 write!(formatter, "{unnamed} more intents are not completed")
             }
+            Alert::InboundRecordsWait { unnamed } => write!(
+                formatter,
+                "{unnamed} more messages for several accounts are not in all of them yet"
+            ),
+            Alert::InboundRecordsUnread { since_unix_ms } => write!(
+                formatter,
+                "the messages for several accounts that wait cannot be read from queue.db since {}",
+                Utc(*since_unix_ms)
+            ),
             Alert::DnsValidationUnavailable { reason } => write!(
                 formatter,
                 "DNSSEC validation is unavailable and DANE is disabled (`tabellarius admin dns status` gives the current reason): {reason}"
@@ -276,6 +301,10 @@ pub enum AlertKind {
     IntentOpen,
     /// [`Alert::IntentsLeftOpen`].
     IntentsOpen,
+    /// [`Alert::InboundRecordsWait`].
+    InboundRecords,
+    /// [`Alert::InboundRecordsUnread`].
+    InboundRecordsUnread,
     /// [`Alert::DnsValidationUnavailable`].
     DnsValidation,
     /// [`Alert::UndocumentedBlocklistCode`].
@@ -288,11 +317,13 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 8] = [
+    pub const ALL: [AlertKind; 10] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
         AlertKind::IntentsOpen,
+        AlertKind::InboundRecords,
+        AlertKind::InboundRecordsUnread,
         AlertKind::DnsValidation,
         AlertKind::BlocklistCode,
         AlertKind::CertificateExpiry,
@@ -306,6 +337,8 @@ impl AlertKind {
             AlertKind::ConsumerLag => "consumer-lag",
             AlertKind::IntentOpen => "intent-open",
             AlertKind::IntentsOpen => "intents-open",
+            AlertKind::InboundRecords => "inbound-records",
+            AlertKind::InboundRecordsUnread => "inbound-records-unread",
             AlertKind::DnsValidation => "dns-validation",
             AlertKind::BlocklistCode => "blocklist-code",
             AlertKind::CertificateExpiry => "certificate-expiry",
@@ -383,6 +416,16 @@ impl AlertKey {
     /// The intents left open past those named.
     pub fn intents_open() -> Self {
         Self::new(AlertKind::IntentsOpen, "")
+    }
+
+    /// The messages for several accounts that wait, past those named.
+    pub fn inbound_records() -> Self {
+        Self::new(AlertKind::InboundRecords, "")
+    }
+
+    /// The reading of the messages for several accounts that wait.
+    pub fn inbound_records_unread() -> Self {
+        Self::new(AlertKind::InboundRecordsUnread, "")
     }
 
     /// The state of DNSSEC validation.

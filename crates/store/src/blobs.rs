@@ -687,6 +687,10 @@ fn write_account_blob_file(
     state
         .seams
         .pause_here(crate::seams::PausePoint::AccountBlobSealed);
+    #[cfg(any(test, feature = "test-families"))]
+    state
+        .hangs
+        .hang_here(crate::seams::Hanging::AccountBlobs(account));
     let _publishing = state
         .account_blob_writes
         .read()
@@ -1569,6 +1573,8 @@ impl Store {
             .join(id.to_string());
         self.pool
             .run(move |on_pool| {
+                #[cfg(any(test, feature = "test-families"))]
+                state.hangs.hang_here(crate::seams::Hanging::QueueBlob(id));
                 let file = tree::open_private_file(on_pool, &path, state.user, FileAccess::Read)?;
                 let keyring = Arc::clone(&lock(&state.server_deks));
                 let mut output = output;

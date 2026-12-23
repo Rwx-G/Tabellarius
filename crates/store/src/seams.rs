@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
+use tabellarius_types::id::{AccountId, QueueBlobId};
 #[cfg(feature = "test-families")]
 use tabellarius_vfs::faults::WalSync;
 
@@ -44,6 +45,39 @@ pub enum PausePoint {
     WriterCommit,
     /// The same, of the writer of an account database only.
     AccountWriterCommit,
+}
+
+/// A part of the disk that can be made not to answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Hanging {
+    /// The blobs of an account: a write stops where it syncs its file.
+    AccountBlobs(AccountId),
+    /// One queue blob: a read stops before its first byte.
+    QueueBlob(QueueBlobId),
+}
+
+/// What hangs, with the jobs stopped there. Unlike an armed [`PausePoint`],
+/// it stops every job that comes, as a disk that does not answer does.
+#[derive(Debug, Default)]
+pub(crate) struct Hangs {
+    stopped: Mutex<BTreeMap<Hanging, usize>>,
+    ended: Condvar,
+}
+
+impl Hangs {
+    /// Stops the calling job while `part` hangs.
+    pub(crate) fn hang_here(&self, part: Hanging) {
+        let mut stopped = lock(&self.stopped);
+        if let Some(jobs) = stopped.get_mut(&part) {
+            *jobs += 1;
+        }
+        while stopped.contains_key(&part) {
+            stopped = self
+                .ended
+                .wait(stopped)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// Where an armed point stands.
@@ -147,6 +181,28 @@ impl Store {
     /// job reached it.
     pub fn release_pause(&self, point: PausePoint) -> Result<(), StoreError> {
         self.state()?.seams.release(&point);
+        Ok(())
+    }
+
+    /// Makes `part` not answer until [`Store::answer`]. For the tests only.
+    pub fn hang(&self, part: Hanging) -> Result<(), StoreError> {
+        let hangs = &self.state()?.hangs;
+        lock(&hangs.stopped).entry(part).or_default();
+        Ok(())
+    }
+
+    /// How many jobs, each on a thread of the blocking pool, are stopped
+    /// where `part` hangs.
+    pub fn stopped(&self, part: Hanging) -> Result<usize, StoreError> {
+        let stopped = lock(&self.state()?.hangs.stopped);
+        Ok(stopped.get(&part).copied().unwrap_or_default())
+    }
+
+    /// Makes `part` answer again: the jobs stopped there go on.
+    pub fn answer(&self, part: Hanging) -> Result<(), StoreError> {
+        let hangs = &self.state()?.hangs;
+        lock(&hangs.stopped).remove(&part);
+        hangs.ended.notify_all();
         Ok(())
     }
 

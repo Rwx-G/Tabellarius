@@ -22,6 +22,35 @@
 //! message is then in the account whole or not at all, and a blob nothing
 //! names is collected.
 //!
+//! # Mail for several accounts
+//!
+//! [`Reception::receive`] is what a session calls for the mail it takes, and
+//! the one place that chooses its way: a message for one account goes through
+//! [`Delivery::deliver`], one for several is first made durable as a record of
+//! `queue.db` ([`tabellarius_queue`]), so that the sender waits for one commit
+//! and not for each account. The intent [`FanOut`] starts in that commit, and
+//! [`Reception::run`] makes the copies:
+//!
+//! - Each copy is a delivery like another: same bytes, same steps, same turns.
+//!   [`FAN_OUTS_AT_ONCE`](tabellarius_types::limits::FAN_OUTS_AT_ONCE) records
+//!   have a copy made at once, one each, so direct mail waits for so many
+//!   copies at most before it has its turn.
+//! - The commit that adds a copy records there that the flow was applied to
+//!   the account, so a copy made before a stop is not made again.
+//! - An account that takes no mail for now is tried again later, and the
+//!   others get their copies meanwhile. The pause doubles after each try, up
+//!   to [`FAN_OUT_RETRY_MAX`](tabellarius_types::limits::FAN_OUT_RETRY_MAX),
+//!   and a server that starts tries at once. So it is for a copy that takes
+//!   longer than
+//!   [`FAN_OUT_COPY_TIME_MAX`](tabellarius_types::limits::FAN_OUT_COPY_TIME_MAX):
+//!   it goes on with what it has in hand, and is found to be made once it
+//!   ends. Until then no other copy begins for the same account, nor from the
+//!   same body, so what hangs takes one place however often it is tried.
+//! - An account that is closed or gone is an outcome of the record.
+//! - A record that lost its body stays open, with an alert, and so does one
+//!   that waits for longer than
+//!   [`INBOUND_WAIT_ALERT`](tabellarius_types::limits::INBOUND_WAIT_ALERT).
+//!
 //! Each error may be logged: none holds an address, a subject, a file name
 //! or other text of a message. Those of the store may name an account, a
 //! blob, an op or a file of the data directory, by the ids the server gave
@@ -29,14 +58,29 @@
 
 #![forbid(unsafe_code)]
 
+// The helpers of the integration tests, which some tests of the modules use,
+// name the crate.
+#[cfg(test)]
+extern crate self as tabellarius_delivery;
+
+mod causes;
 mod content;
+mod fan_out;
+mod flows;
+mod gauge;
+mod holds;
 mod metadata;
 mod pipeline;
+mod reception;
 mod steps;
+mod tasks;
 mod trace;
+mod tries;
 mod turns;
 
 pub use content::IncomingMessage;
+pub use fan_out::FanOut;
 pub use pipeline::{Delivered, Delivery, DeliveryError, Recipient};
+pub use reception::{Receipt, ReceiveError, ReceivedMail, Reception};
 pub use steps::{Origin, Step};
 pub use trace::{ReturnPath, TraceError, TraceHeader};

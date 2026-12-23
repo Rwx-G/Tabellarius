@@ -60,11 +60,12 @@
 #
 # The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) of
 # mixed writes, as many of account creations, of deliveries, of inbound
-# messages and of the server while it receives mail on port 25, and times the
-# recovery of an account of TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB
-# unless set); the powerloss tier runs TABELLARIUS_POWER_CUTS power cuts (5
-# unless set) of mixed writes, and as many of the server while it receives
-# mail, in a privileged container of the image built from
+# messages, of their fan-out and of the server while it receives mail on
+# port 25, and times the recovery of an account of TABELLARIUS_RECOVERY_BYTES
+# of blobs (32 MiB unless set); the powerloss tier runs
+# TABELLARIUS_POWER_CUTS power cuts (5 unless set) of mixed writes, and as
+# many of the server while it receives mail, in a privileged container of the
+# image built from
 # docker/powerloss.Dockerfile, which adds LazyFS to the CI image.
 # TABELLARIUS_DURABILITY_SEED_OVERRIDE replays the draws of an earlier run.
 #
@@ -104,6 +105,8 @@ ACCOUNT_KILLS_TEST='cargo test -p tabellarius-directory --test durability --lock
 ACCOUNT_KILLS=accounts_survive_forced_kills
 DELIVERY_KILLS_TEST='cargo test -p tabellarius-delivery --test durability --locked -- --ignored --nocapture --exact'
 DELIVERY_KILLS=deliveries_survive_forced_kills
+FAN_OUT_KILLS_TEST='cargo test -p tabellarius-delivery --test fan_out_durability --locked -- --ignored --nocapture --exact'
+FAN_OUT_KILLS=fanned_out_mail_survives_forced_kills
 # The room for the data set of the startup tier.
 STARTUP_DATA_BYTES=8589934592
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
@@ -347,6 +350,7 @@ case $TIER in
       run_tests_named $ACCOUNT_KILLS -- $ACCOUNT_KILLS_TEST $ACCOUNT_KILLS
       run_tests_named $QUEUE_KILLS -- $QUEUE_KILLS_TEST $QUEUE_KILLS
       run_tests_named $DELIVERY_KILLS -- $DELIVERY_KILLS_TEST $DELIVERY_KILLS
+      run_tests_named $FAN_OUT_KILLS -- $FAN_OUT_KILLS_TEST $FAN_OUT_KILLS
       run_tests_named $MAIL_KILLS -- $MAIL_TEST::$MAIL_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES

@@ -12,11 +12,15 @@ publish = false
 [dependencies]
 tabellarius-directory.workspace = true
 tabellarius-mime.workspace = true
+tabellarius-queue.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
-# `sync`: the semaphores that bound the messages read at once.
-tokio = { workspace = true, features = ["sync"] }
+# `sync`: the semaphores that bound the messages read at once. `rt`: a message
+# for several accounts is accepted in a task of its own, which the end of the
+# session does not stop. `time`: the pause between two passes of the fan-out.
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 # The families and the intent a data directory with accounts needs.
@@ -24,3 +28,5 @@ tabellarius-audit.workspace = true
 # The test KEK and the seams that hold a writer and stop it.
 tabellarius-store = { workspace = true, features = ["test-families"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# The log of the fan-out is read.
+tracing-subscriber.workspace = true

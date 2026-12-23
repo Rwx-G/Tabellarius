@@ -338,6 +338,14 @@ impl From<rusqlite::Error> for VfsError {
 }
 
 impl VfsError {
+    /// Whether a file could not grow because the disk is full.
+    pub fn is_disk_full(&self) -> bool {
+        let (VfsError::Sqlite(source) | VfsError::Page { source, .. }) = self else {
+            return false;
+        };
+        source.sqlite_error_code() == Some(ErrorCode::DiskFull)
+    }
+
     /// The typed reason the VFS gave, when it caused this error.
     pub fn page_failure(&self) -> Option<PageFailure> {
         match self {

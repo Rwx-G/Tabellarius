@@ -1,6 +1,6 @@
 //! The bytes of a message: those the caller hands over, then those stored.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use crate::steps::Origin;
@@ -44,13 +44,9 @@ impl IncomingMessage {
         size: usize,
         received: impl Read + Send + 'static,
     ) -> Self {
-        let headers = [return_path.as_text()];
-        let headers = headers
-            .into_iter()
-            .chain(trace.iter().map(TraceHeader::as_text));
         Self {
             origin: Origin::Mail,
-            trace: headers.collect(),
+            trace: trace_of_mail(return_path, trace),
             received_at_unix_ms,
             size,
             received: Box::new(received),
@@ -88,39 +84,128 @@ impl IncomingMessage {
         }
     }
 
-    /// How many bytes are stored at most: an empty line may go below the
-    /// trace headers.
+    /// How many bytes are stored at most.
     pub(crate) fn stored_size(&self) -> usize {
-        let trace = match self.trace.len() {
-            0 => 0,
-            trace => trace + EMPTY_LINE.len(),
-        };
-        trace.saturating_add(self.size)
+        stored_size(&self.trace, self.size)
     }
 
     /// The bytes to store. Fails when there are not as many as announced:
     /// the memory was counted for that number.
     pub(crate) fn read(self) -> io::Result<Vec<u8>> {
-        let mut stored = Vec::new();
-        stored.try_reserve_exact(self.stored_size())?;
-        stored.extend_from_slice(self.trace.as_bytes());
-        let size = u64::try_from(self.size).unwrap_or(u64::MAX);
+        let mut assembly = Assembly::new(&self.trace, self.size)?;
         let mut received = self.received;
-        let mut announced = received.by_ref().take(size);
-        let mut first = Vec::new();
-        announced.by_ref().take(1).read_to_end(&mut first)?;
-        if !self.trace.is_empty() && matches!(first[..], [b' ' | b'\t']) {
-            stored.extend_from_slice(EMPTY_LINE);
-        }
-        stored.append(&mut first);
-        announced.read_to_end(&mut stored)?;
-        if announced.limit() > 0 {
+        io::copy(&mut received, &mut assembly)?;
+        assembly.finish()
+    }
+}
+
+/// The trace headers of mail, in order.
+pub(crate) fn trace_of_mail(return_path: &ReturnPath, trace: &[TraceHeader]) -> String {
+    let headers = trace.iter().map(TraceHeader::as_text);
+    std::iter::once(return_path.as_text())
+        .chain(headers)
+        .collect()
+}
+
+/// How many bytes are stored at most of a message of `size` bytes below
+/// `trace`: an empty line may go between the two.
+pub(crate) fn stored_size(trace: &str, size: usize) -> usize {
+    let trace = match trace.len() {
+        0 => 0,
+        trace => trace + EMPTY_LINE.len(),
+    };
+    trace.saturating_add(size)
+}
+
+/// Puts the bytes to store together from those of a message, wherever they
+/// are read from: every copy of a message is made here.
+pub(crate) struct Assembly {
+    stored: Vec<u8>,
+    has_trace: bool,
+    is_begun: bool,
+    /// The bytes of the message still to come.
+    left: usize,
+}
+
+impl Assembly {
+    /// For a message of `size` bytes, below `trace`. Takes all the memory it
+    /// needs.
+    pub(crate) fn new(trace: &str, size: usize) -> io::Result<Self> {
+        let mut stored = Vec::new();
+        stored.try_reserve_exact(stored_size(trace, size))?;
+        stored.extend_from_slice(trace.as_bytes());
+        Ok(Self {
+            stored,
+            has_trace: !trace.is_empty(),
+            is_begun: false,
+            left: size,
+        })
+    }
+
+    /// The bytes to store, once the whole message was written.
+    pub(crate) fn finish(self) -> io::Result<Vec<u8>> {
+        if self.left > 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if received.take(1).read_to_end(&mut Vec::new())? > 0 {
-            return Err(io::ErrorKind::InvalidData.into());
+        Ok(self.stored)
+    }
+}
+
+impl Write for Assembly {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.left = self
+            .left
+            .checked_sub(bytes.len())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if let (false, [first, ..]) = (self.is_begun, bytes) {
+            self.is_begun = true;
+            if self.has_trace && matches!(first, b' ' | b'\t') {
+                self.stored.extend_from_slice(EMPTY_LINE);
+            }
         }
-        Ok(stored)
+        self.stored.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads as many bytes as were announced, and fails when there are fewer or
+/// more: a message is kept whole or not at all.
+pub(crate) struct Announced<R> {
+    received: R,
+    left: u64,
+}
+
+impl<R> Announced<R> {
+    pub(crate) fn new(received: R, size: u64) -> Self {
+        Self {
+            received,
+            left: size,
+        }
+    }
+}
+
+impl<R: Read> Read for Announced<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        // One more than announced is enough to know.
+        let most = usize::try_from(self.left.max(1)).unwrap_or(usize::MAX);
+        let most = most.min(buffer.len());
+        let read = self.received.read(&mut buffer[..most])?;
+        match (read, self.left) {
+            (0, 0) => Ok(0),
+            (0, _) => Err(io::ErrorKind::UnexpectedEof.into()),
+            (_, 0) => Err(io::ErrorKind::InvalidData.into()),
+            (read, left) => {
+                self.left = left.saturating_sub(read as u64);
+                Ok(read)
+            }
+        }
     }
 }
 
@@ -220,5 +305,23 @@ mod tests {
         assert!(message(5, b"Hello").read().is_ok());
         let error = message(1, b"").read().expect_err("refused");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn what_is_kept_until_the_copies_are_made_has_the_size_announced() {
+        let read = |size| {
+            let mut read = Vec::new();
+            Announced::new(OneByOne(b"Hello"), size)
+                .read_to_end(&mut read)
+                .map(|_| read)
+        };
+        assert_eq!(read(5).expect("read"), b"Hello");
+        for (size, kind) in [
+            (0, io::ErrorKind::InvalidData),
+            (4, io::ErrorKind::InvalidData),
+            (6, io::ErrorKind::UnexpectedEof),
+        ] {
+            assert_eq!(read(size).expect_err("refused").kind(), kind);
+        }
     }
 }

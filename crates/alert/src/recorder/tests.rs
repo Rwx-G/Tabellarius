@@ -331,6 +331,10 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
         AlertKind::OpLogGrowth => Some(growth_of("global.db")),
         AlertKind::IntentOpen => Some(left_open("a reason")),
         AlertKind::IntentsOpen => Some(Alert::IntentsLeftOpen { unnamed: 1 }),
+        AlertKind::InboundRecords => Some(Alert::InboundRecordsWait { unnamed: 1 }),
+        AlertKind::InboundRecordsUnread => Some(Alert::InboundRecordsUnread {
+            since_unix_ms: START_UNIX_MS,
+        }),
         AlertKind::DnsValidation => Some(Alert::DnsValidationUnavailable {
             reason: "a reason".to_owned(),
         }),

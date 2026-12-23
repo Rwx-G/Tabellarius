@@ -8,7 +8,7 @@ use tabellarius_types::actor::Origin;
 use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, INBOUND_BODY_WRITES_MAX, INBOUND_ENVELOPE_ID_MAX_BYTES,
     INBOUND_HELLO_MAX_BYTES, INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES,
-    INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX,
+    INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX, TRACE_LINE_MAX_BYTES,
 };
 
 use super::*;
@@ -34,6 +34,8 @@ fn largest_envelope() -> Envelope {
     Envelope {
         hello: "c".repeat(INBOUND_HELLO_MAX_BYTES),
         received_id: "d".repeat(INBOUND_RECEIVED_ID_MAX_BYTES),
+        received: vec!["f".repeat(TRACE_LINE_MAX_BYTES); INBOUND_RECEIVED_LINES_MAX],
+        size: u64::MAX,
         sender: Some(address()),
         smtputf8: true,
         returned: Some(Returned::Full),
@@ -225,8 +227,20 @@ async fn a_message_a_record_cannot_hold_is_refused_before_anything_is_written() 
     let expected = InvalidMessage::TooManyRecipients { count };
     assert_refused(&store, crowded, two(), &expected).await;
 
+    let count = INBOUND_RECEIVED_LINES_MAX + 1;
+    let wordy = Envelope {
+        received: vec!["by mail.example.com".to_owned(); count],
+        ..envelope()
+    };
+    let expected = InvalidMessage::TooManyLines { count };
+    assert_refused(&store, wordy, two(), &expected).await;
+
     type Lengthen = fn(&mut Envelope);
-    let fields: [(Lengthen, usize); 6] = [
+    let fields: [(Lengthen, usize); 7] = [
+        (
+            |envelope| envelope.received[1].push('x'),
+            TRACE_LINE_MAX_BYTES,
+        ),
         (|envelope| envelope.hello.push('x'), INBOUND_HELLO_MAX_BYTES),
         (
             |envelope| envelope.received_id.push('x'),
@@ -436,6 +450,26 @@ async fn a_commit_that_added_no_record_accepts_nothing() {
     assert_eq!(all_open(&store).await, [id]);
     assert_eq!(site.files(), [id.to_string()], "its body is gone");
     accept_in("flow-2").await.expect("a flow of its own");
+}
+
+/// The record is there and cannot be read back.
+#[tokio::test]
+async fn a_commit_that_succeeded_is_a_success_whatever_is_read_after_it() {
+    let site = Site::new("unread");
+    let store = site.open().await;
+    let sent = message(b"x", vec![target(1), target(2)]);
+    let accepted = accept(&store, system(), sent, async |_, batch| {
+        store.submit(QUEUE, batch).await?;
+        let away = "ALTER TABLE inbound_records RENAME TO away";
+        store.tamper(QUEUE, away).await
+    });
+    let (record, ()) = accepted.await.expect("accepted");
+    let failed = open_records(&store, None).await;
+    assert!(matches!(failed, Err(QueueError::Store(_))), "{failed:?}");
+    let back = "ALTER TABLE away RENAME TO inbound_records";
+    store.tamper(QUEUE, back).await.expect("open");
+    assert_eq!(all_open(&store).await, [record]);
+    assert_eq!(body_of(&store, record).await.expect("read"), b"x");
 }
 
 #[tokio::test]

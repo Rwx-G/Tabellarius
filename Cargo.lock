@@ -1897,10 +1897,13 @@ dependencies = [
  "tabellarius-audit",
  "tabellarius-directory",
  "tabellarius-mime",
+ "tabellarius-queue",
  "tabellarius-store",
  "tabellarius-types",
  "thiserror",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

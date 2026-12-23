@@ -30,6 +30,16 @@ statements! {
     OPEN_RECORDS = "SELECT position, id, accepted_at FROM inbound_records
          WHERE closed_at IS NULL AND position > ?1 ORDER BY position LIMIT ?2";
 
+    /// How many records are open.
+    COUNT_OPEN = "SELECT count(*) FROM inbound_records WHERE closed_at IS NULL";
+    /// An open record.
+    OPEN_RECORD = "SELECT accepted_at, envelope FROM inbound_records
+         WHERE id = ?1 AND closed_at IS NULL";
+    /// The targets of a record that wait, after an account, in order.
+    WAITING_TARGETS = "SELECT account, tag FROM inbound_targets
+         WHERE record = (SELECT position FROM inbound_records WHERE id = ?1)
+               AND account > ?2 AND outcome = 0 ORDER BY account LIMIT ?3";
+
     /// The outcome of a target.
     OUTCOME = "SELECT outcome FROM inbound_targets WHERE record = ?1 AND account = ?2";
     /// Whether another account than `?2` still waits.
