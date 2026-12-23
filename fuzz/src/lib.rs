@@ -187,10 +187,11 @@ pub enum PayloadFamily {
     Acme,
     Mailbox,
     Queue,
+    Auth,
 }
 
 impl PayloadFamily {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Keyring,
         Self::Sequence,
         Self::Audit,
@@ -200,6 +201,7 @@ impl PayloadFamily {
         Self::Acme,
         Self::Mailbox,
         Self::Queue,
+        Self::Auth,
     ];
 }
 
@@ -664,7 +666,7 @@ pub mod recipients {
             for (local_part, _) in domain.accounts {
                 let address = address(&format!("{local_part}@{}", domain.name));
                 directory
-                    .create_account(&store, actor(), at, address)
+                    .create_account(&store, actor(), at, address, |_, _| Ok(()))
                     .await
                     .expect("an account is created");
             }

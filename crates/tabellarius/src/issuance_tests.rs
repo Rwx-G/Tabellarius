@@ -126,7 +126,7 @@ async fn a_domain_wakes_the_issuance_and_an_account_does_not() {
 
     let (first, second) = (address("user01@example.org"), address("user02@example.org"));
     for address in [&first, &second] {
-        let created = directory.create_account(&store, actor(), AT, address.clone());
+        let created = directory.create_account(&store, actor(), AT, address.clone(), |_, _| Ok(()));
         assert!(created.await.expect("created").store_ready);
     }
     for change in [

@@ -26,6 +26,7 @@ use rustix::fs::Mode;
 use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, published_through};
 use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
+use tabellarius_auth::Auth;
 use tabellarius_config::{Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
 use tabellarius_delivery::{Delivery, Reception};
@@ -213,6 +214,7 @@ struct Running {
     drain_deadline: Arc<OnceLock<Duration>>,
     settings: Arc<Settings>,
     directory: Arc<Directory>,
+    auth: Arc<Auth>,
     reception: Arc<Reception>,
     /// The admin socket and the network listeners.
     listeners: JoinSet<()>,
@@ -394,11 +396,16 @@ impl Server {
         let admin_socket =
             AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
 
+        let auth = Arc::new(Auth::new(
+            Arc::clone(&directory) as Arc<dyn tabellarius_auth::Accounts>,
+            self.metrics.failed_sign_ins(),
+        ));
         let metrics = Arc::clone(&self.metrics);
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
             settings: Arc::clone(&settings),
             directory: Arc::clone(&directory),
+            auth: Arc::clone(&auth),
             verifier: Verifier::of(Arc::clone(&dns)),
             clock: Arc::clone(&self.clock),
             started: self.started,
@@ -424,6 +431,7 @@ impl Server {
             maintenance::run(
                 Arc::clone(store),
                 Arc::clone(alerts),
+                Arc::clone(&auth),
                 Scrubber {
                     pseudonyms: Arc::clone(&self.pseudonyms),
                 },
@@ -433,6 +441,10 @@ impl Server {
         let (recorder, recorded_in) = (Arc::clone(alerts), Arc::clone(store));
         background.spawn(job("alerts", stop.child_token(), async move {
             recorder.record(recorded_in).await;
+        }));
+        let (counting, counted_in) = (Arc::clone(&auth), Arc::clone(store));
+        background.spawn(job("sign-ins", stop.child_token(), async move {
+            counting.run(&counted_in).await;
         }));
         background.spawn(job("dns", stop.child_token(), async move {
             dns.watch().await;
@@ -450,6 +462,7 @@ impl Server {
             drain_deadline,
             settings,
             directory,
+            auth,
             reception,
             listeners: serving,
             background,
@@ -498,6 +511,12 @@ impl Server {
                 running.reception.finish().await;
                 running.settings.finish().await;
                 running.directory.finish().await;
+                if let Err(error) = running.auth.flush(&store).await {
+                    tracing::error!(
+                        "the last failed sign-ins are not in the journal: {}",
+                        describe(&error)
+                    );
+                }
             }
             self.pseudonyms.forget_store();
             match Arc::into_inner(store) {

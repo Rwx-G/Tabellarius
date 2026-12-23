@@ -251,7 +251,10 @@ impl RecordEntry {
             | Action::AccountSuspend
             | Action::AccountResume
             | Action::AccountDelete
-            | Action::AccountUndelete => (None, None, false),
+            | Action::AccountUndelete
+            | Action::AccountActivationLinkIssue
+            | Action::AccountPasswordSet
+            | Action::AccountPasswordRevoke => (None, None, false),
             Action::AccountRename { old, new } => {
                 let old = names.of_address(old)?;
                 (Some(old), Some(names.of_address(new)?), false)

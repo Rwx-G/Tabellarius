@@ -82,7 +82,13 @@ impl Site {
 
     async fn account(&self, text: &str) -> AccountId {
         self.directory
-            .create_account(&self.scratch.store, operator(), NOW_UNIX_MS, address(text))
+            .create_account(
+                &self.scratch.store,
+                operator(),
+                NOW_UNIX_MS,
+                address(text),
+                |_, _| Ok(()),
+            )
             .await
             .expect("an account")
             .id

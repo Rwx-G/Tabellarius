@@ -27,6 +27,8 @@ pub(crate) enum Command {
     Serve(ServeOptions),
     /// Administer the running server, as root or the service user.
     Admin(AdminOptions),
+    /// Use an account of the running server as its holder.
+    Account(HolderOptions),
     /// Check what this host needs to send mail: outgoing port 25, reverse
     /// DNS, its clock, DNSSEC and blocklists. Whether mail from outside
     /// reaches it is not checked. It changes nothing, and runs before the
@@ -87,19 +89,44 @@ pub(crate) struct ServeOptions {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct AdminOptions {
+pub(crate) struct SocketOption {
     /// The admin socket of the server [default: admin.sock in
     /// $RUNTIME_DIRECTORY, or in /run/tabellarius].
     #[arg(long, value_name = "SOCKET", global = true)]
     socket: Option<PathBuf>,
+}
+
+impl SocketOption {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.socket.clone().unwrap_or_else(admin_socket::path)
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct AdminOptions {
+    #[command(flatten)]
+    pub(crate) socket: SocketOption,
     #[command(subcommand)]
     pub(crate) command: AdminCommand,
 }
 
-impl AdminOptions {
-    pub(crate) fn socket_path(&self) -> PathBuf {
-        self.socket.clone().unwrap_or_else(admin_socket::path)
-    }
+#[derive(Debug, Args)]
+pub(crate) struct HolderOptions {
+    #[command(flatten)]
+    pub(crate) socket: SocketOption,
+    #[command(subcommand)]
+    pub(crate) command: HolderCommand,
+}
+
+/// The portal takes the place of these commands once it has a page for each.
+#[derive(Debug, Subcommand)]
+pub(crate) enum HolderCommand {
+    /// Set the password of an account with its Activation link, as root or
+    /// the service user. The link then the password are read from the
+    /// standard input, one to a line, or asked for on a terminal, which shows
+    /// neither: they are never given as arguments, where every user of the
+    /// host could read them.
+    Activate,
 }
 
 #[derive(Debug, Subcommand)]
@@ -292,8 +319,20 @@ pub(crate) struct OfAccount {
 /// pseudonym.
 #[derive(Debug, Subcommand)]
 pub(crate) enum AccountCommand {
-    /// Create an account and its Mailboxes.
+    /// Create an account and its Mailboxes. The answer has the Activation
+    /// link its holder sets a password with, which is shown this once.
     Create(OfAccount),
+    /// Issue a new Activation link for an account, in the place of any
+    /// earlier one. It is shown this once. The password of the account works
+    /// until its holder sets another with the link, unless it is revoked.
+    ResetPassword {
+        #[command(flatten)]
+        account: OfAccount,
+        /// Revoke the password of the account at once, for one somebody else
+        /// has: nobody signs in with a password until the link is used.
+        #[arg(long)]
+        revoke_password: bool,
+    },
     /// List the accounts: their id, their state and their address.
     List,
     /// Show an account with its quota and the addresses it may send as.
@@ -587,7 +626,7 @@ mod tests {
             let Ok(Command::Admin(options)) = parse(arguments) else {
                 panic!("{arguments:?} is not admin");
             };
-            assert_eq!(options.socket_path(), PathBuf::from("/tmp/a.sock"));
+            assert_eq!(options.socket.path(), PathBuf::from("/tmp/a.sock"));
         }
     }
 
@@ -737,6 +776,13 @@ mod tests {
                 | AccountCommand::Resume(account)
                 | AccountCommand::Delete(account)
                 | AccountCommand::Undelete(account) => (account, None),
+                AccountCommand::ResetPassword {
+                    account,
+                    revoke_password,
+                } => (
+                    account,
+                    revoke_password.then(|| "its password too".to_owned()),
+                ),
                 AccountCommand::Rename {
                     account,
                     new_address: address,
@@ -764,6 +810,11 @@ mod tests {
             (&["resume", user], None),
             (&["delete", user], None),
             (&["undelete", user], None),
+            (&["reset-password", user], None),
+            (
+                &["reset-password", user, "--revoke-password"],
+                Some("its password too"),
+            ),
             (&["rename", user, "v@a.example"], Some("v@a.example")),
             (&["grant-send-as", user, "v@a.example"], Some("v@a.example")),
             (

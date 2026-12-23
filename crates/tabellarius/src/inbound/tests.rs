@@ -180,7 +180,7 @@ impl Stage {
         let users = [user(), address("user02")];
         let mut accounts = Vec::new();
         for user in users.clone() {
-            let created = directory.create_account(&store, system(), 0, user);
+            let created = directory.create_account(&store, system(), 0, user, |_, _| Ok(()));
             accounts.push(created.await.expect("created").id);
         }
         directory
@@ -934,7 +934,7 @@ async fn a_message_whose_accounts_are_all_closed_is_refused() {
     // An account that serves a domain is not closed.
     let (domain, keeper) = (user().domain().clone(), address("user03"));
     let (directory, store) = (&stage.directory, &stage.store);
-    let created = directory.create_account(store, system(), 0, keeper.clone());
+    let created = directory.create_account(store, system(), 0, keeper.clone(), |_, _| Ok(()));
     created.await.expect("created");
     let set = directory.set_postmaster(store, system(), 0, domain, keeper);
     set.await.expect("set");

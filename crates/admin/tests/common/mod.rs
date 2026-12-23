@@ -12,6 +12,7 @@ use axum::response::Response;
 use tabellarius_admin::{API_PREFIX, Admin};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
+use tabellarius_auth::{Auth, AuthFamily};
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
@@ -50,6 +51,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<AlertFamily>()
         .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
+        .family::<AuthFamily>()
         .family::<Alpha>()
         .family::<Beta>()
         .build()
@@ -97,10 +99,12 @@ pub async fn admin(
 ) -> Admin {
     let registry = settings.build().expect("valid");
     let (settings, _) = Settings::load(registry, store).await.expect("loaded");
+    let directory = directory(Vec::new(), store).await;
     Admin {
         store: Arc::clone(store),
         settings: Arc::new(settings),
-        directory: directory(Vec::new(), store).await,
+        auth: Arc::new(Auth::new(directory.clone(), |_| ())),
+        directory,
         verifier: Verifier::new(|| Arc::new(Down)),
         clock,
         started: Duration::ZERO,

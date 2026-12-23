@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+mod activation;
 mod alerts;
 mod aliases;
 mod audit;
@@ -29,6 +30,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
+use tabellarius_auth::Auth;
 use tabellarius_config::Settings;
 use tabellarius_directory::Directory;
 use tabellarius_dnscheck::Verifier;
@@ -40,6 +42,9 @@ pub use accounts::{
     AccountAddition, AccountChange, AccountChangeRequest, AccountChanged, AccountCreated,
     AccountPage, AccountState, AccountSummary, AccountView, AddressView, PostmasterChoice,
     PostmasterChosen,
+};
+pub use activation::{
+    Activated, Activation, IssuedLink, PasswordReset, PasswordResetIssued, SecretText,
 };
 pub use alerts::{Alert, AlertList};
 pub use aliases::{
@@ -122,6 +127,13 @@ pub const ACCOUNTS_PATH: &str = "/accounts";
 /// The segment below an account where an [`AccountChangeRequest`] is posted.
 pub const CHANGES_SEGMENT: &str = "changes";
 
+/// The segment below an account where a [`PasswordReset`] is posted.
+pub const PASSWORD_RESET_SEGMENT: &str = "password-reset";
+
+/// Where an [`Activation`] is posted, under [`API_PREFIX`]: the link says of
+/// which account it is.
+pub const ACTIVATION_PATH: &str = "/activation";
+
 /// The segment below a Hosted domain where the mode of its MTA-STS policy is
 /// put as a [`MtaStsModeChange`].
 pub const MTA_STS_MODE_SEGMENT: &str = "mta-sts-mode";
@@ -134,6 +146,8 @@ pub struct Admin {
     pub settings: Arc<Settings>,
     /// The Hosted domains and the accounts `store` holds.
     pub directory: Arc<Directory>,
+    /// The credentials of these accounts.
+    pub auth: Arc<Auth>,
     /// Verifies the DNS records of a Hosted domain.
     pub verifier: Verifier,
     /// The process clock.
@@ -199,6 +213,11 @@ pub fn router(admin: Admin) -> Router {
             &format!("{account}/{CHANGES_SEGMENT}"),
             post(accounts::change),
         )
+        .route(
+            &format!("{account}/{PASSWORD_RESET_SEGMENT}"),
+            post(activation::reset_password),
+        )
+        .route(ACTIVATION_PATH, post(activation::activate))
         .with_state(Arc::new(admin));
     Router::new()
         .nest(API_PREFIX, api)

@@ -23,6 +23,10 @@ use tabellarius_acme::{
 };
 use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert, RewordAlert};
 use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
+use tabellarius_auth::{
+    AuthFamily, AuthOp, IssueActivationLink, PrincipalType, PruneActivationLinks,
+    RedeemActivationLink, ReplacePasswordHash, RevokePassword, SecondFactorKind, StoreSecondFactor,
+};
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_delivery::{
@@ -273,6 +277,77 @@ impl Run<'_> {
         }
     }
 
+    /// Ops the last of which is of the variant `name`, after those it needs,
+    /// about one of a few accounts.
+    fn auth(&mut self, name: &str) -> Vec<AuthOp> {
+        let account = account(1 + self.generator.below(3));
+        let principals = PrincipalType::ALL;
+        let principal = principals[usize::from(self.generator.below(2) == 0)];
+        let generation = self.store.newest_server_dek_generation();
+        let generation = generation.expect("a key").get();
+        let mut hash = [0; 32];
+        for part in hash.chunks_mut(8) {
+            part.copy_from_slice(&self.generator.next().to_le_bytes());
+        }
+        let lifetime = i64::try_from(self.generator.below(1000)).expect("small");
+        let issue = |expires_at_unix_ms| {
+            AuthOp::IssueActivationLink(IssueActivationLink {
+                account,
+                principal,
+                generation,
+                hash,
+                issued_at_unix_ms: AT,
+                expires_at_unix_ms,
+            })
+        };
+        let first = format!("a hash {}", self.generator.below(9));
+        let redeem = AuthOp::RedeemActivationLink(RedeemActivationLink {
+            account,
+            principal,
+            generation,
+            hash,
+            password: first.clone(),
+        });
+        match name {
+            "IssueActivationLink" => vec![issue(AT + lifetime)],
+            "RedeemActivationLink" => vec![issue(AT + 1000 + lifetime), redeem],
+            "ReplacePasswordHash" => {
+                let replace = ReplacePasswordHash {
+                    account,
+                    verified: Some(first),
+                    password: format!("another hash {}", self.generator.below(9)),
+                };
+                let replace = AuthOp::ReplacePasswordHash(replace);
+                vec![issue(AT + 1000 + lifetime), redeem, replace]
+            }
+            "RevokePassword" => {
+                let revoke = AuthOp::RevokePassword(RevokePassword { account });
+                vec![issue(AT + 1000 + lifetime), redeem, revoke]
+            }
+            "PruneActivationLinks" => {
+                let prune = PruneActivationLinks {
+                    expired_by_unix_ms: AT
+                        + i64::try_from(self.generator.below(1000)).expect("small"),
+                    // Some were issued later than that.
+                    issued_by_unix_ms: AT - 1
+                        + i64::try_from(self.generator.below(2)).expect("small"),
+                };
+                vec![issue(AT + lifetime), AuthOp::PruneActivationLinks(prune)]
+            }
+            "StoreSecondFactor" => {
+                let kind = SecondFactorKind::ALL[usize::from(self.generator.below(2) == 0)];
+                vec![AuthOp::StoreSecondFactor(StoreSecondFactor {
+                    account,
+                    kind,
+                    slot: u16::try_from(self.generator.below(3)).expect("small"),
+                    generation: (self.generator.below(2) == 0).then_some(generation),
+                    secret: hash.to_vec(),
+                })]
+            }
+            _ => panic!("no generator for {name} of auth: add one here with the variant"),
+        }
+    }
+
     /// Adds a Hosted domain and returns its name.
     async fn new_domain(&mut self) -> DomainName {
         let domain = format!("d{:x}.example", self.generator.next());
@@ -400,7 +475,7 @@ impl Run<'_> {
         let actor = self.actor();
         let created = self
             .directory
-            .create_account(&self.store, actor, AT, address.clone())
+            .create_account(&self.store, actor, AT, address.clone(), |_, _| Ok(()))
             .await
             .expect("created");
         assert!(created.store_ready);
@@ -861,6 +936,14 @@ impl Run<'_> {
                 })
                 .await;
             }
+            ("auth", name) => {
+                self.commit(GLOBAL, |run, batch| {
+                    for op in run.auth(name) {
+                        batch.push::<AuthFamily>(op);
+                    }
+                })
+                .await;
+            }
             _ => panic!("no generator for {name} of {family}: add one here with the variant"),
         }
     }
@@ -925,7 +1008,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         .expect("added");
     let address = Address::new("user01", domain).expect("an address");
     let home = directory
-        .create_account(&store, system(), AT, address)
+        .create_account(&store, system(), AT, address, |_, _| Ok(()))
         .await
         .expect("created");
     assert_eq!((home.id, home.store_ready), (account(HOME), true));

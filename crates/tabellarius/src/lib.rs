@@ -4,7 +4,8 @@
 //!
 //! `tabellarius serve` runs the server: one process under one cancellation
 //! tree, holding the data directory, with the admin API on a local Unix
-//! socket. `tabellarius admin` calls that socket and never opens a store.
+//! socket. `tabellarius admin` and `tabellarius account` call that socket and
+//! never open a store.
 //! `tabellarius preflight` and `tabellarius keys init` prepare the host, and
 //! open none either.
 //!
@@ -39,6 +40,7 @@ mod logging;
 mod maintenance;
 mod metrics;
 mod preflight;
+mod prompt;
 mod pseudonyms;
 mod registry;
 mod settings;
@@ -60,14 +62,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use tabellarius_admin::{AccountChange, AuditVerification};
+use tabellarius_admin::{AccountChange, AuditVerification, IssuedLink};
 
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AuditCommand,
     CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand, DomainCommand,
-    HostNameCommand, KeysCommand,
+    HolderCommand, HolderOptions, HostNameCommand, KeysCommand,
 };
+use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
 
 /// Where the host names its nameservers (`resolv.conf(5)`).
@@ -122,6 +125,7 @@ fn run(
             |api, _, _, _, _| api,
         ),
         Command::Admin(options) => status_of(administer(&options)),
+        Command::Account(options) => status_of(act_as_holder(&options)),
         Command::Preflight(options) => {
             status_of(preflight::check_host(&options, Path::new(RESOLV_CONF)))
         }
@@ -178,7 +182,7 @@ impl From<ClientError> for Failed {
 
 /// Runs one `tabellarius admin` command against the running server.
 fn administer(options: &AdminOptions) -> Result<(), Failed> {
-    let server = AdminClient::new(options.socket_path());
+    let server = AdminClient::new(options.socket.path());
     match &options.command {
         AdminCommand::Status => print(admin_client::Report(&server.status()?)),
         AdminCommand::Config { command } => match command {
@@ -219,6 +223,45 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
     }
+}
+
+/// Runs one `tabellarius account` command against the running server.
+fn act_as_holder(options: &HolderOptions) -> Result<(), Failed> {
+    match options.command {
+        HolderCommand::Activate => {
+            let not_set = |error: PromptError| Failed {
+                status: exit_status::FAILURE,
+                problem: format!("no password was set: {error}"),
+            };
+            let mut interruptions = Interruptions::watch().map_err(not_set)?;
+            let given = prompt::link_and_password(&mut interruptions).map_err(not_set)?;
+            let server = AdminClient::new(options.socket.path());
+            let activated = interruptions
+                .unless(move || server.activate(&given.link, &given.password))
+                .map_err(|error| Failed {
+                    status: exit_status::FAILURE,
+                    problem: format!("it is not known whether the password was set: {error}"),
+                })??;
+            match &activated.address {
+                Some(address) => print(format_args!(
+                    "the password of {} is set\n",
+                    admin_client::Mailbox(address)
+                )),
+                None => print("the password is set\n"),
+            }
+        }
+    }
+}
+
+/// Writes the answer that holds `link`, which nobody can ask for again.
+fn print_link(answer: impl std::fmt::Display, link: &IssuedLink) -> Result<(), Failed> {
+    let link = admin_client::LinkReport(link);
+    print(format_args!("{answer}{link}")).map_err(|Failed { status, problem }| Failed {
+        status,
+        problem: format!(
+            "{problem}; the Activation link is lost: `admin account reset-password` issues another"
+        ),
+    })
 }
 
 fn administer_domains(server: &AdminClient, command: &DomainCommand) -> Result<(), Failed> {
@@ -327,13 +370,33 @@ fn administer_accounts(server: &AdminClient, command: &AccountCommand) -> Result
             let reason = account.reason.text.as_deref();
             let created = server.create_account(&account.address, reason)?;
             let address = admin_client::Mailbox(&created.address);
-            print(format_args!("account {} created: {address}\n", created.id))?;
+            print_link(
+                format_args!("account {} created: {address}\n", created.id),
+                &created.activation_link,
+            )?;
             if !created.store_ready {
                 complain(
                     "the store of the account could not be created yet: the server goes on trying, and its log says why",
                 );
             }
             return Ok(());
+        }
+        AccountCommand::ResetPassword {
+            account,
+            revoke_password,
+        } => {
+            let reason = account.reason.text.as_deref();
+            let issued = server.reset_password(&account.address, *revoke_password, reason)?;
+            let address = admin_client::Mailbox(&issued.address);
+            let password = if issued.password_revoked {
+                "has no password any more, until the link is used"
+            } else {
+                "keeps its password until the link is used"
+            };
+            return print_link(
+                format_args!("{address} {password}\n"),
+                &issued.activation_link,
+            );
         }
         AccountCommand::List => return print(admin_client::Accounts(&server.accounts()?)),
         AccountCommand::Show { address } => {

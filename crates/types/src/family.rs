@@ -81,6 +81,13 @@ impl FamilyId {
         name: "queue",
     };
 
+    /// The credentials and the Activation links of `auth` in `global.db`
+    /// (AD-12).
+    pub const AUTH: FamilyId = FamilyId {
+        code: 10,
+        name: "auth",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -92,6 +99,7 @@ impl FamilyId {
         FamilyId::ACME,
         FamilyId::MAILBOX,
         FamilyId::QUEUE,
+        FamilyId::AUTH,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

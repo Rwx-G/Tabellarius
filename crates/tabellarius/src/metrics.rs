@@ -10,6 +10,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Registry;
+use tabellarius_auth::Protocol;
 use tabellarius_delivery::Reception;
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_store::Spool;
@@ -129,6 +130,9 @@ pub(crate) struct Metrics {
     /// What happened in the sessions of port 25, by kind, never by peer nor
     /// account.
     smtp_events: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The sign-ins that failed, by protocol, never by peer nor account
+    /// (NFR-26).
+    failed_sign_ins: Family<[(&'static str, &'static str); 1], Counter>,
     inbound_usage: InboundUsage,
 }
 
@@ -189,6 +193,12 @@ impl Metrics {
             "What happened in the sessions of port 25",
             smtp_events.clone(),
         );
+        let failed_sign_ins = Family::default();
+        registry.register(
+            "auth_failed_sign_ins",
+            "Sign-ins that were refused",
+            failed_sign_ins.clone(),
+        );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
         Self {
@@ -202,6 +212,7 @@ impl Metrics {
             acme_failures,
             refused_smtp_connections,
             smtp_events,
+            failed_sign_ins,
             inbound_usage,
         }
     }
@@ -211,6 +222,14 @@ impl Metrics {
         self.smtp_events
             .get_or_create(&[("event", event_name(event))])
             .inc();
+    }
+
+    /// Counts a sign-in that failed, told its protocol.
+    pub(crate) fn failed_sign_ins(&self) -> impl Fn(Protocol) + Send + Sync + 'static {
+        let failed = self.failed_sign_ins.clone();
+        move |protocol| {
+            failed.get_or_create(&[("protocol", protocol.name())]).inc();
+        }
     }
 
     /// Shows from now on what `inbound` holds.
@@ -261,6 +280,10 @@ mod tests {
         for obtained in [false, true, false] {
             acme_attempts(obtained);
         }
+        let failed_sign_ins = metrics.failed_sign_ins();
+        for protocol in [Protocol::Imap, Protocol::Dav, Protocol::Imap] {
+            failed_sign_ins(protocol);
+        }
         let text = metrics.exposed();
         assert!(
             text.contains("tabellarius_process_internal_failures_total 1"),
@@ -276,6 +299,8 @@ mod tests {
             "tabellarius_tls_failed_handshakes_total 4",
             "tabellarius_acme_certificates_total 1",
             "tabellarius_acme_failures_total 2",
+            "tabellarius_auth_failed_sign_ins_total{protocol=\"imap\"} 2",
+            "tabellarius_auth_failed_sign_ins_total{protocol=\"dav\"} 1",
         ] {
             assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
         }

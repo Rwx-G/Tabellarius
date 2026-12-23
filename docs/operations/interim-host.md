@@ -126,6 +126,18 @@ systemctl show --property NRestarts tabellarius.service
 
 The journal says why it ends.
 
+### Accounts and their passwords
+
+`tabellarius admin account create user01@example.com` creates an account and shows an Activation link, which works once, for the time the command states. It is shown this once and kept nowhere: send it to the holder of the account over a channel you trust, since whoever has it chooses the password. No command shows or sets the password of someone else.
+
+- Until the server has a page for the link, the password is set on the host, as root or as the service user: `tabellarius account activate` asks for the link, then twice for the password, and shows none of them. In a script, give both on its standard input, one to a line. A password has 15 characters or more.
+- `tabellarius admin account reset-password user01@example.com --reason "..."` issues another link in the place of any earlier one. The password in use goes on working until the holder uses that link.
+- When somebody else has the password, add `--revoke-password`: the password stops working at once, and nobody signs in with one until the holder uses the link. If the account itself must stop while you look into it, run `tabellarius admin account suspend user01@example.com` first, then the reset with `--revoke-password`, then `account resume` when the holder is ready: the stolen password works at no moment, and the link works once the account is resumed.
+- Neither closes what is open already. No protocol of this version signs anybody in, so nothing is; this will matter once one does.
+- `tabellarius admin account show` says until when a link is pending, never the link.
+
+The password is stored as an argon2id hash, in the encrypted database. The attempts to sign in are kept six months, with the address they came from for 30 days; no protocol of this version takes a password yet.
+
 ### Mail that comes through another server
 
 When a server you run passes on the mail of a domain, as the old one does while a domain moves, the address that connects is that of the relay. Name it, and it may say who brought it each message:

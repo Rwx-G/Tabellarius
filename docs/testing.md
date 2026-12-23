@@ -20,7 +20,7 @@ Author: Romain G.
 | throughput | `sh scripts/check.sh throughput` | `nightly.yml` | the deliveries two cores sustain, against the rate of NFR-4 (Delivery tests, below) |
 | burst | `sh scripts/check.sh burst` | `nightly.yml` | the memory of the release binary under a burst of mail on port 25, against the ceiling of NFR-2, and whether the burst was carried (Tests of port 25, below) |
 | cov | `sh scripts/check.sh cov` | `nightly.yml` | line coverage of the workspace tests with `cargo llvm-cov`, reported without a threshold (below) |
-| e2e | `sh tests/e2e/run.sh smoke` | `nightly.yml` | the end-to-end harness: every service answers and the server under test runs |
+| e2e | `sh tests/e2e/run.sh smoke` | `nightly.yml` | the end-to-end harness: every service answers, the server under test runs, and a password is set and reset with Activation links |
 | e2e | `sh tests/e2e/run.sh dns` | `nightly.yml` | the resolver and the verification of Hosted domains against the signed zones of the harness, and the server without a network (End-to-end harness, below) |
 | e2e | `sh tests/e2e/run.sh acme` | `nightly.yml` | the server gets its certificate, and the one of a Hosted domain, from an ACME test CA over port 443 alone, then its own over port 80 alone; it serves the MTA-STS policy of the domain, verifies a name through a DNS record and renews a certificate that lasts two minutes (End-to-end harness, below) |
 | e2e | `sh tests/e2e/run.sh mail` | `nightly.yml` | the peer MTA relays messages to the server in plaintext and over TLS, some of which hide another, and names its client as a Trusted relay; the client of OpenSSL sends one (End-to-end harness, below) |

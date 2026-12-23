@@ -397,7 +397,7 @@ impl Site {
         let address = Address::new(&local_part, domain()).expect("an address");
         let created = self
             .directory
-            .create_account(&self.store, system(), AT, address);
+            .create_account(&self.store, system(), AT, address, |_, _| Ok(()));
         let created = created.await.expect("it exists");
         assert_eq!((created.id, created.store_ready), (next, false));
         self.accounts.push(next);

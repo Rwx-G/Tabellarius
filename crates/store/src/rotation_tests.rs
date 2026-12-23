@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use tabellarius_crypto::{KekGeneration, KeyGeneration, KeyKind};
+use tabellarius_crypto::{CredentialLabel, KekGeneration, KeyGeneration, KeyKind};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::Origin;
 use tabellarius_types::family::FamilyId;
@@ -79,11 +79,51 @@ fn keyed_lookups_survive_a_server_dek_rotation_and_retirement() {
     fixture.close(store);
 }
 
+/// The keys of a label are its own, whatever the generation: a hash made for
+/// one credential never matches another.
+#[test]
+fn each_credential_label_has_its_own_hashes_under_every_live_generation() {
+    const SCOPE: &[u8] = b"one scope";
+    const SECRET: &[u8] = b"one secret";
+    let fixture = Fixture::new("credential-labels");
+    let store = fixture.open();
+    let hashes = |label: CredentialLabel| -> Vec<_> {
+        let hasher = store.keyed_hasher(label, SCOPE).expect("hasher");
+        hasher.candidates(SECRET).collect()
+    };
+    let before: Vec<_> = CredentialLabel::ALL
+        .iter()
+        .map(|&label| hashes(label))
+        .collect();
+    let newest = fixture
+        .runtime
+        .block_on(store.rotate_server_dek())
+        .expect("rotated");
+    let mut distinct = BTreeSet::new();
+    for (&label, before) in CredentialLabel::ALL.iter().zip(before) {
+        let after = hashes(label);
+        assert_eq!(after[0].0, newest, "{label:?}");
+        assert_eq!(after[1..], before, "{label:?}");
+        let deks = crate::database::lock(&store.state().expect("open").server_deks).clone();
+        for (generation, hash) in after {
+            let key = deks
+                .get(generation)
+                .and_then(|dek| dek.mac_key(label.mac_label(), SCOPE))
+                .expect("a key");
+            assert_eq!(hash, key.sign(SECRET), "{label:?}");
+            assert!(distinct.insert(hash), "{label:?} shares a hash");
+        }
+    }
+    fixture.close(store);
+}
+
 #[test]
 fn an_expired_bounded_row_does_not_hold_a_generation() {
     let fixture = Fixture::new("expired-row");
     let store = fixture.open();
-    let hasher = store.keyed_hasher(GammaTokens::SCOPE).expect("hasher");
+    let hasher = store
+        .keyed_hasher(GammaTokens::LABEL, GammaTokens::SCOPE)
+        .expect("hasher");
     let (first, hash) = hasher.newest(b"an expired token");
     let mut expired = batch();
     expired.push::<Gamma>(GammaOp::RecordToken(RecordToken {
@@ -111,7 +151,7 @@ fn a_named_generation_is_refused_naming_it() {
     let fixture = Fixture::new("named-generation");
     let store = fixture.open();
     let (first, hash) = store
-        .keyed_hasher(GammaTokens::SCOPE)
+        .keyed_hasher(GammaTokens::LABEL, GammaTokens::SCOPE)
         .expect("hasher")
         .newest(b"a live token");
     fixture
@@ -149,7 +189,7 @@ fn a_row_expiry_is_judged_by_the_recorded_mark_whatever_the_clock_jumps() {
     let fixture = Fixture::new("expiry-by-mark");
     let store = fixture.open();
     let (first, hash) = store
-        .keyed_hasher(GammaTokens::SCOPE)
+        .keyed_hasher(GammaTokens::LABEL, GammaTokens::SCOPE)
         .expect("hasher")
         .newest(b"a token for an hour");
     let start = fixture.clock.now_unix_ms();

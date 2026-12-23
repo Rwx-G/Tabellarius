@@ -36,6 +36,11 @@
 //! the challenge in progress for the name it asks, and the connection ends
 //! with the handshake; without one it is refused.
 //!
+//! # The proof of a connection
+//!
+//! [`TlsProof`] comes from a connection whose handshake is over and from
+//! nothing else: what asks for one is not reached in plaintext.
+//!
 //! # Clients
 //!
 //! [`ClientTls`] connects under the same policy, trusting the certification
@@ -46,6 +51,7 @@
 mod certificates;
 mod client;
 mod policy;
+mod proof;
 mod server;
 mod signer;
 mod validity;
@@ -65,6 +71,7 @@ pub use policy::{
     DEFAULT_FLOOR, DEFAULT_GROUPS, DEFAULT_SUITES, InvalidPolicy, Policy, PolicySource, PolicyText,
     allows_floor, allows_groups, allows_suites, describe_floor, describe_groups, describe_suites,
 };
+pub use proof::TlsProof;
 pub use server::{
     Accepted, ChallengeAnswer, HandshakeError, Negotiated, ServerStream, ServerTls, Serves,
 };

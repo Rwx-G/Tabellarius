@@ -155,6 +155,7 @@ async fn an_account_is_created_shown_and_changed() {
         closed_at_unix_ms: None,
         quota_bytes: None,
         send_as: Vec::new(),
+        activation_link_expires_at_unix_ms: Some(created.activation_link.expires_at_unix_ms),
     };
     assert_eq!(shown, new);
 
@@ -177,6 +178,7 @@ async fn an_account_is_created_shown_and_changed() {
             closed_at_unix_ms: Some(AT),
             quota_bytes: Some(5),
             send_as: vec![view("sales@example.org")],
+            activation_link_expires_at_unix_ms: Some(created.activation_link.expires_at_unix_ms),
         }
     );
     change(&peer, segment, json!("undelete")).await;
@@ -205,8 +207,11 @@ async fn an_account_is_created_shown_and_changed() {
         })
         .await
         .expect("read");
-    let last = entries.last().expect("an entry");
-    assert!(last.starts_with("account.create 1000 why "), "{last}");
+    let [.., created, linked] = &entries[..] else {
+        panic!("{entries:?}")
+    };
+    assert!(created.starts_with("account.create 1000 why "));
+    assert!(linked.starts_with("account.activation_link.issue 1000 why "));
     assert!(!entries.concat().contains('@'), "{entries:?}");
 }
 
@@ -230,6 +235,7 @@ async fn an_account_of_an_internationalized_domain_is_shown_in_both_forms() {
             id: created.id.clone(),
             address: both("user01"),
             store_ready: true,
+            activation_link: created.activation_link.clone(),
         }
     );
     let path = account(&format!("user01@{A_LABELS}"));
@@ -250,6 +256,7 @@ async fn an_account_of_an_internationalized_domain_is_shown_in_both_forms() {
             closed_at_unix_ms: None,
             quota_bytes: None,
             send_as: vec![both("sales")],
+            activation_link_expires_at_unix_ms: Some(created.activation_link.expires_at_unix_ms),
         }
     );
     let encoded = "user01%40b%C3%BCcher.example";

@@ -21,7 +21,8 @@ use tokio::net::TcpListener;
 use crate::verifier::{challenge_certificate, client_config};
 use crate::{
     Accepted, Certificate, Certificates, ClientStream, ClientTls, ConnectError, HandshakeError,
-    Negotiated, PolicySource, PolicyText, ServerTls, Serves, TrustAnchors, TrustAnchorsError,
+    Negotiated, PolicySource, PolicyText, ServerTls, Serves, TlsProof, TrustAnchors,
+    TrustAnchorsError,
 };
 
 const AT: i64 = 1_796_515_200_000;
@@ -317,6 +318,29 @@ async fn a_hybrid_client_gets_the_hybrid_group_and_a_classical_one_x25519() {
             connected.read_to_string(&mut read).await.expect("read");
             assert_eq!(read, "hello");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_connection_proves_tls_once_its_handshake_is_over_and_not_before() {
+    let site = Site::new().await;
+    for version in [&TLS12, &TLS13] {
+        let (near, far) = duplex(64 * 1024);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config(&[version])));
+        let host = ServerName::try_from(MAIL).expect("a name");
+        let (accepted, connected) = tokio::join!(
+            site.server.accept(far, Serves::Https),
+            connector.connect(host, near)
+        );
+        connected.expect("connected");
+        let Ok(Accepted::Stream(mut stream)) = accepted else {
+            panic!("{accepted:?}")
+        };
+        let negotiated = stream.get_ref().1.protocol_version();
+        assert_eq!(negotiated, Some(version.version));
+        assert!(TlsProof::of(&stream).is_some(), "{version:?}");
+        *stream.get_mut().1 = crate::server::tests::before_its_handshake();
+        assert!(TlsProof::of(&stream).is_none(), "{version:?}");
     }
 }
 

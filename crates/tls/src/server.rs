@@ -411,18 +411,29 @@ impl Drop for ChallengeAnswer {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use rustls::ServerConnection;
     use tabellarius_types::ManualClock;
 
     use super::*;
 
     /// Checks that a server configuration can be made of `policy`.
     pub(crate) fn builds(policy: &Policy) {
+        built(policy);
+    }
+
+    /// A connection no peer has said anything on.
+    pub(crate) fn before_its_handshake() -> ServerConnection {
+        let policy = Policy::read(&PolicyText::default()).expect("the defaults");
+        ServerConnection::new(Arc::new(built(&policy))).expect("a connection")
+    }
+
+    fn built(policy: &Policy) -> ServerConfig {
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
         let resolver = Arc::new(ByName {
             certificates: Arc::default(),
             clock: Arc::clone(&clock),
         });
         configuration(policy, &clock, resolver, None)
-            .unwrap_or_else(|error| panic!("{policy:?}: {error}"));
+            .unwrap_or_else(|error| panic!("{policy:?}: {error}"))
     }
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_alert::Alerts;
+use tabellarius_auth::Auth;
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
@@ -18,11 +19,13 @@ use crate::logging::{Scrubber, describe};
 
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
-/// prunes the alerts and the closed inbound records past their retention.
+/// prunes the alerts, the closed inbound records, the Activation links and the
+/// sign-ins past their retention.
 /// `scrubber` makes what the alerts quote fit to be stored and shown.
 pub(crate) async fn run(
     store: Arc<Store>,
     alerts: Arc<Alerts>,
+    auth: Arc<Auth>,
     scrubber: Scrubber,
     interval: Duration,
 ) {
@@ -52,6 +55,10 @@ pub(crate) async fn run(
                 (
                     "inbound records",
                     tabellarius_queue::prune(&store, now).await,
+                ),
+                (
+                    "Activation links and sign-ins",
+                    auth.prune(&store, now).await,
                 ),
             ] {
                 if let Err(error) = pruned {
@@ -222,6 +229,28 @@ impl Repeats {
     }
 }
 
+/// The credentials of a server without accounts.
+#[cfg(test)]
+pub(crate) fn auth_of_nobody() -> Arc<Auth> {
+    use tabellarius_auth::{Accounts, Principal};
+    use tabellarius_types::address::Address;
+    use tabellarius_types::id::AccountId;
+
+    struct Nobody;
+
+    impl Accounts for Nobody {
+        fn at(&self, _: &Address) -> Option<Principal> {
+            None
+        }
+
+        fn of(&self, _: AccountId) -> Option<Principal> {
+            None
+        }
+    }
+
+    Arc::new(Auth::new(Arc::new(Nobody), |_| ()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{self, Cursor};
@@ -229,6 +258,7 @@ mod tests {
     use std::path::PathBuf;
 
     use tabellarius_alert::{AlertFamily, StoredAlert};
+    use tabellarius_auth::{AuthFamily, AuthOp, IssueActivationLink, PrincipalType};
     use tabellarius_queue::{Envelope, InboundId, InboundMessage, Outcome, QueueFamily, Target};
     use tabellarius_store::test_families::{
         Alpha, AlphaOp, Beta, CreateWidget, GlobalNotes, NoteFanOut, test_master_keys,
@@ -377,6 +407,7 @@ mod tests {
                 .family::<SequenceFamily>()
                 .family::<AlertFamily>()
                 .family::<QueueFamily>()
+                .family::<AuthFamily>()
                 .family::<Alpha>()
                 .family::<Beta>();
             let handlers = IntentRegistry::builder().handler(GlobalNotes);
@@ -421,6 +452,30 @@ mod tests {
                 .await
                 .expect("started");
             id
+        }
+
+        /// Issues an Activation link that expired when the clock started.
+        async fn expired_link(&self) {
+            let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 0);
+            let issue = IssueActivationLink {
+                account: AccountId::from_allocated(std::num::NonZeroU64::MIN),
+                principal: PrincipalType::User,
+                generation: 1,
+                hash: [1; 32],
+                issued_at_unix_ms: 0,
+                expires_at_unix_ms: 0,
+            };
+            batch.push::<AuthFamily>(AuthOp::IssueActivationLink(issue));
+            let issued = self.store.submit(DatabaseName::Global, batch).await;
+            issued.expect("issued");
+        }
+
+        async fn links(&self) -> i64 {
+            let count = self.store.read(DatabaseName::Global, |connection| {
+                let count = "SELECT count(*) FROM auth_activation_links";
+                connection.query_row(count, [], |row| row.get(0))
+            });
+            count.await.expect("read")
         }
 
         /// Accepts a message for one account, whose copy is delivered at the
@@ -610,6 +665,8 @@ mod tests {
         let old = site.closed_record(0).await;
         let now = i64::try_from(elapsed.as_millis()).expect("small");
         let recent = site.closed_record(now).await;
+        site.expired_link().await;
+        assert_eq!(site.links().await, 1);
 
         let recording = alerts.record(Arc::clone(&site.store));
         let rounds = async {
@@ -622,6 +679,7 @@ mod tests {
             run(
                 Arc::clone(&site.store),
                 Arc::clone(&alerts),
+                auth_of_nobody(),
                 scrubber(),
                 Duration::from_millis(1),
             )
@@ -641,7 +699,7 @@ mod tests {
                 let found = tabellarius_queue::record(&site.store, record).await;
                 found.expect("read").is_some()
             };
-            while is_there(old).await {
+            while is_there(old).await || site.links().await > 0 {
                 sleep(Duration::from_millis(1)).await;
             }
             assert!(is_there(recent).await, "its time has not passed");
@@ -670,6 +728,7 @@ mod tests {
         let rounds = run(
             Arc::clone(&site.store),
             alerts,
+            auth_of_nobody(),
             scrubber(),
             Duration::from_millis(1),
         );

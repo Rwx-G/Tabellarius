@@ -31,6 +31,7 @@ use tabellarius::bootstrap::{Bootstrap, BootstrapProblem};
 use tabellarius_acme::{AcmeFamily, retry_after};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
+use tabellarius_auth::AuthFamily;
 use tabellarius_config::{Kind, SettingsFamily, Value};
 use tabellarius_crypto::{
     BlobId, CHUNK_LEN, KeyGeneration, KeyKind, Keyring, SigningKey, SigningKeyType, open_blob,
@@ -542,6 +543,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<AcmeFamily>(PayloadFamily::Acme, &mut wanted);
     payload_seeds_of::<MailboxFamily>(PayloadFamily::Mailbox, &mut wanted);
     payload_seeds_of::<QueueFamily>(PayloadFamily::Queue, &mut wanted);
+    payload_seeds_of::<AuthFamily>(PayloadFamily::Auth, &mut wanted);
     wanted
 }
 

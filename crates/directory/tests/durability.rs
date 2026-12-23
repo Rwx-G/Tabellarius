@@ -180,7 +180,7 @@ fn child_process() {
             record(format!("asked {local_part}"));
             let address = Address::new(&local_part, domain.clone()).expect("an address");
             let created = directory
-                .create_account(&store, actor(), now(), address)
+                .create_account(&store, actor(), now(), address, |_, _| Ok(()))
                 .await
                 .expect("created");
             assert!(created.store_ready, "nothing keeps it from its store");

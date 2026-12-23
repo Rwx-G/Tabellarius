@@ -195,7 +195,7 @@ impl TrustedRelays {
 }
 
 /// The bits of an IPv6 address that are the least a subscriber gets.
-const LINK_PREFIX: u32 = 64;
+pub const LINK_PREFIX: u32 = 64;
 /// Those of the most a subscriber usually gets (RFC 6177).
 const SUBSCRIBER_PREFIX: u32 = 48;
 

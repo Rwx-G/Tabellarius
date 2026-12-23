@@ -116,6 +116,34 @@ closed_enum! {
             dek: DekRule::ServerDekOnly,
             scope: ScopeRule::Optional,
         },
+        /// Hashes of the Activation links, from the server DEK (AD-12); the
+        /// scope names the type of principal a link is for, so the hash of
+        /// a link for one type matches no link for another.
+        ActivationLink => LabelRule {
+            info: "tabellarius activation link v1",
+            dek: DekRule::ServerDekOnly,
+            scope: ScopeRule::Required,
+        },
+    }
+}
+
+closed_enum! {
+    /// The secrets looked up by a keyed hash under the server DEK (AD-9
+    /// Keyed lookups), each with the label of its keys. It is a type of its
+    /// own so that no key of another use can be asked for in its place.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CredentialLabel: MacLabel {
+        /// The tokens the server hands out.
+        ServerToken => MacLabel::ServerTokenKey,
+        /// The Activation links.
+        ActivationLink => MacLabel::ActivationLink,
+    }
+}
+
+impl CredentialLabel {
+    /// The label its keys are derived with.
+    pub const fn mac_label(self) -> MacLabel {
+        self.value()
     }
 }
 

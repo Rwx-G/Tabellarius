@@ -1815,7 +1815,9 @@ fn leave_a_record(site: &Site) -> [AccountId; 2] {
             .expect("added");
         for (local_part, account) in ["user01", "user02"].into_iter().zip(accounts) {
             let address = Address::new(local_part, domain.clone()).expect("an address");
-            let created = directory.create_account(&store, system(), 0, address).await;
+            let created = directory
+                .create_account(&store, system(), 0, address, |_, _| Ok(()))
+                .await;
             assert_eq!(created.expect("created").id, account);
         }
         directory.finish().await;
@@ -1980,7 +1982,7 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
                 .expect("added");
             let address = Address::new("user01", domain).expect("an address");
             let created = directory
-                .create_account(&store, actor(), 0, address)
+                .create_account(&store, actor(), 0, address, |_, _| Ok(()))
                 .await
                 .expect("created");
             assert!(created.store_ready);
@@ -2574,7 +2576,8 @@ fn accounts_are_administered_from_the_command_line_and_outlive_a_kill() {
     domain(&["add", DOMAIN]);
     let printed = account(&["create", "User01@Example.org", "--reason", "it is new"]);
     let id = printed_id(&printed);
-    assert_eq!(printed, format!("account {id} created: {USER}\n"));
+    let created = format!("account {id} created: {USER}\nActivation link, ");
+    assert!(printed.starts_with(&created), "{printed}");
     let other = printed_id(&account(&["create", "a/b@example.org"]));
     killed.signal(Signal::KILL);
     killed.wait_exit();
@@ -2692,10 +2695,11 @@ fn accounts_are_administered_from_the_command_line_and_outlive_a_kill() {
     ] {
         account(arguments);
     }
-    assert_eq!(
-        account(&["show", moved]),
-        format!("address  {moved}\nid       {id}\nstate    active\nquota    none\n")
-    );
+    // The link it was created with is still good.
+    let shown = account(&["show", moved]);
+    let state =
+        format!("address  {moved}\nid       {id}\nstate    active\nquota    none\nlink     ");
+    assert!(shown.starts_with(&state), "{shown}");
     let listed = domain(&["list"]);
     assert_eq!(
         listed.matches("postmaster account a/b@example.org").count(),
@@ -2725,6 +2729,389 @@ fn accounts_are_administered_from_the_command_line_and_outlive_a_kill() {
     let found = mailboxes(&site, id);
     let roles: Vec<&str> = found.iter().map(|mailbox| mailbox.0.as_str()).collect();
     assert_eq!(roles, MailboxRole::ALL.map(MailboxRole::as_str));
+}
+
+/// What `tabellarius account activate` answers to `input` on its standard
+/// input.
+fn activate(site: &Site, input: &str) -> std::process::Output {
+    start_activating(site, input)
+        .wait_with_output()
+        .expect("ended")
+}
+
+fn start_activating(site: &Site, input: &str) -> std::process::Child {
+    let mut activating = site
+        .command(harness::server_binary(), SERVICE_UID)
+        .args(["account", "activate"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("started");
+    let mut stdin = activating.stdin.take().expect("piped");
+    stdin.write_all(input.as_bytes()).expect("written");
+    drop(stdin);
+    activating
+}
+
+/// The Activation link a command printed, on a line of its own.
+fn printed_link(printed: &str) -> &str {
+    let mut links = printed
+        .lines()
+        .filter(|line| line.starts_with("https://mail.example.com/activate#"));
+    let link = links.next().unwrap_or_else(|| panic!("no link: {printed}"));
+    assert_eq!(links.next(), None);
+    link
+}
+
+/// Every text and blob in the tables of `database` of `site`, whose server
+/// ended, the op log and the journals included, as they are once decrypted.
+fn decrypted(site: &Site, database: DatabaseName) -> Vec<u8> {
+    let copy = copy_of(site);
+    current_thread().block_on(async {
+        let store = open_store(&copy, test_registries(), Arc::new(SystemClock)).await;
+        let found = store
+            .read(database, |reader| {
+                let tables: Vec<String> = reader
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let mut found = Vec::new();
+                for table in tables {
+                    let mut select = reader.prepare(&format!("SELECT * FROM \"{table}\""))?;
+                    let columns = select.column_count();
+                    let mut rows = select.query([])?;
+                    while let Some(row) = rows.next()? {
+                        for column in 0..columns {
+                            if let Ok(bytes) = row.get_ref(column)?.as_bytes() {
+                                found.extend_from_slice(bytes);
+                                found.push(b'\n');
+                            }
+                        }
+                    }
+                }
+                Ok(found)
+            })
+            .await
+            .expect("read");
+        store.close().await.expect("closed");
+        found
+    })
+}
+
+const PASSWORD_HASHES: &str = "SELECT coalesce(group_concat(hash), '') FROM auth_passwords";
+
+#[test]
+fn a_password_is_set_and_reset_with_a_link_and_outlives_a_kill() {
+    let password = "the first passphrase";
+    let another = "the second passphrase";
+    let site = Site::new();
+    let mut killed = site.serve();
+    killed.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let created = site.administer(&["account", "create", USER]);
+    let first = printed_link(&created);
+    let show = || site.administer(&["account", "show", USER]);
+    assert!(show().contains("link     one is pending, until "));
+    assert!(!show().contains("activate#"));
+
+    let refused = |input: &str| {
+        let output = activate(&site, input);
+        assert_eq!(output.status.code(), FAILED, "{output:?}");
+        assert_eq!(output.stdout, b"");
+        String::from_utf8(output.stderr).expect("text")
+    };
+    let short = refused(&format!("{first}\ntoo short\n"));
+    assert!(short.contains("at least 15 characters"), "{short}");
+    assert!(refused("").contains("ends before the link"));
+    assert!(refused(first).contains("ends before the password"));
+    let set = activate(&site, &format!("{first}\n{password}\n"));
+    assert!(set.status.success(), "{set:?}");
+    let said = String::from_utf8(set.stdout).expect("text");
+    assert_eq!(said, format!("the password of {USER} is set\n"));
+    assert!(!show().contains("link "));
+    killed.signal(Signal::KILL);
+    let (_, log) = killed.wait_exit();
+    assert_eq!(log.matches("activate#").count(), 0, "{log}");
+    let hash = stored(&site, PASSWORD_HASHES);
+    assert!(
+        hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+        "{hash}"
+    );
+
+    let mut server = site.serve();
+    server.wait_ready();
+    let used = refused(&format!("{first}\n{another}\n"));
+    let reset = ["account", "reset-password", USER, "--reason", "it is lost"];
+    let [second, third] = [(); 2].map(|()| site.administer(&reset));
+    let [second, third] = [&second, &third].map(|printed| printed_link(printed));
+    let replaced = refused(&format!("{second}\n{another}\n"));
+    assert_eq!(used, replaced, "one answer for every link that is not good");
+    assert_eq!(refused(&format!("a link\n{another}\n")), used);
+    // The token alone will do.
+    let token = third.rsplit_once('#').expect("a token").1;
+    assert!(
+        activate(&site, &format!("{token}\n{another}\n"))
+            .status
+            .success()
+    );
+    let complaint = site.administer_refused(&["account", "reset-password", "u@example.org"]);
+    assert!(complaint.contains("no account has"), "{complaint}");
+    let kept = site.administer(&["account", "reset-password", USER]);
+    assert!(kept.contains("keeps its password"), "{kept}");
+    let mut log = server.stop();
+    let reset = stored(&site, PASSWORD_HASHES);
+    assert!(reset.starts_with("$argon2id$") && reset != hash);
+
+    // The steps the manual gives for a password somebody else has.
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["account", "suspend", USER]);
+    let revoke = ["account", "reset-password", USER, "--revoke-password"];
+    let revoked = site.administer(&revoke);
+    assert!(revoked.contains("has no password any more"), "{revoked}");
+    site.administer(&["account", "resume", USER]);
+    log.push_str(&server.stop());
+    assert_eq!(stored(&site, PASSWORD_HASHES), "");
+    let mut server = site.serve();
+    server.wait_ready();
+    let input = format!("{}\n{another}\n", printed_link(&revoked));
+    assert!(activate(&site, &input).status.success());
+    log.push_str(&server.stop());
+    assert!(stored(&site, PASSWORD_HASHES).starts_with("$argon2id$"));
+
+    let entries = stored(
+        &site,
+        "SELECT group_concat(concat_ws(' ', actor, action, reason, target, old_value,
+                                       new_value, client), ';')
+         FROM audit_entries",
+    );
+    for (action, count) in [
+        ("account.activation_link.issue", 5),
+        ("account.password.set", 3),
+        ("account.password.revoke", 1),
+        ("it is lost", 2),
+    ] {
+        assert_eq!(entries.matches(action).count(), count, "{entries}");
+    }
+    for secret in [password, another, "passphrase", "argon2", "too short"]
+        .into_iter()
+        .chain([first, second, third].map(|link| link.rsplit_once('#').expect("a token").1))
+    {
+        assert!(
+            !log.contains(secret) && !entries.contains(secret),
+            "{secret}"
+        );
+    }
+    // The files are sealed: what is stored is searched as the server reads it.
+    let holds = |found: &[u8], text: &str| {
+        found
+            .windows(text.len())
+            .any(|bytes| bytes == text.as_bytes())
+    };
+    let global = decrypted(&site, DatabaseName::Global);
+    for stored in [DOMAIN, "it is lost", &hash, &reset] {
+        assert!(holds(&global, stored), "the search finds nothing");
+    }
+    for found in [global, decrypted(&site, DatabaseName::Queue)] {
+        for secret in [password, another, "too short"]
+            .into_iter()
+            .chain([first, second, third].map(|link| link.rsplit_once('#').expect("a token").1))
+        {
+            assert!(!holds(&found, secret), "a secret is stored");
+        }
+    }
+}
+
+/// When the server ends, beside a redemption.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// Before it reads the request.
+    Before,
+    /// So long after the command started.
+    After(Duration),
+    /// Once the command has the answer.
+    Answered,
+}
+
+/// The server is killed or stopped at one moment after another of a
+/// redemption: the link is spent and the new password set, or neither.
+#[test]
+fn a_redemption_cut_short_is_whole_or_did_not_happen() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    site.administer(&["account", "create", USER]);
+    let mut before = String::new();
+    let mut spent_after = Vec::new();
+    let within = (0..160)
+        .step_by(20)
+        .map(Duration::from_millis)
+        .map(Cut::After);
+    let cuts = [Cut::Before]
+        .into_iter()
+        .chain(within)
+        .chain([Cut::Answered]);
+    for (round, cut) in cuts.enumerate() {
+        let reset = site.administer(&["account", "reset-password", USER]);
+        let input = format!(
+            "{}\nthe passphrase of round {round}\n",
+            printed_link(&reset)
+        );
+        if matches!(cut, Cut::Before) {
+            server.signal(Signal::STOP);
+        }
+        let mut activating = start_activating(&site, &input);
+        match cut {
+            Cut::Before => {}
+            Cut::After(time) => std::thread::sleep(time),
+            Cut::Answered => assert!(activating.wait().expect("ended").success()),
+        }
+        // A process that is halted ends by nothing else.
+        if round % 2 == 0 {
+            server.signal(Signal::KILL);
+            server.wait_exit();
+        } else {
+            server.stop();
+        }
+        let answered = activating.wait_with_output().expect("ended");
+        let links = "SELECT CAST(count(*) AS TEXT) FROM auth_activation_links";
+        let spent = stored(&site, links) == "0";
+        let after = stored(&site, PASSWORD_HASHES);
+        assert_eq!(spent, after != before, "{cut:?}");
+        assert!(spent || !answered.status.success(), "{cut:?}");
+        spent_after.push(spent);
+        before = after;
+        server = site.serve();
+        server.wait_ready();
+    }
+    assert_eq!(spent_after.first(), Some(&false), "it did not happen");
+    assert_eq!(spent_after.last(), Some(&true), "it is whole");
+    server.stop();
+}
+
+/// A command on a terminal of its own, whose keys and screen the test has.
+struct Terminal {
+    script: std::process::Child,
+    screen: Arc<Mutex<String>>,
+}
+
+impl Terminal {
+    /// Runs the activation, then a command that shows its status and how the
+    /// terminal was left.
+    fn activating(site: &Site, socket: &Path) -> Self {
+        let (binary, socket) = (harness::server_binary().display(), socket.display());
+        let commands = format!(
+            "trap : INT; {binary} account activate --socket {socket}; echo status=$?; stty -a"
+        );
+        let mut script = site
+            .command("script", SERVICE_UID)
+            .args(["-q", "-f", "-E", "always", "-c", &commands, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("started");
+        let screen = Arc::new(Mutex::new(String::new()));
+        let (mut shown, written) = (script.stdout.take().expect("piped"), Arc::clone(&screen));
+        std::thread::spawn(move || {
+            let mut bytes = [0; 1024];
+            while let Ok(count @ 1..) = shown.read(&mut bytes) {
+                let text = String::from_utf8_lossy(&bytes[..count]);
+                written.lock().expect("sound").push_str(&text);
+            }
+        });
+        Self { script, screen }
+    }
+
+    fn screen(&self) -> String {
+        self.screen.lock().expect("sound").clone()
+    }
+
+    fn wait_for(&self, text: &str) {
+        wait_until(&format!("`{text}` on the screen"), || {
+            self.screen().contains(text)
+        });
+    }
+
+    fn press(&mut self, keys: &str) {
+        let keyboard = self.script.stdin.as_mut().expect("piped");
+        keyboard.write_all(keys.as_bytes()).expect("written");
+        keyboard.flush().expect("written");
+    }
+
+    /// The screen at the end, whose terminal shows what is typed again.
+    fn end(mut self) -> String {
+        self.wait_for("status=");
+        self.wait_for("echonl");
+        drop(self.script.stdin.take());
+        self.script.wait().expect("ended");
+        let screen = self.screen();
+        let modes = screen.split_once("status=").expect("the status").1;
+        let modes: Vec<&str> = modes.split_whitespace().collect();
+        assert!(modes.contains(&"echo"), "{screen}");
+        assert!(modes.contains(&"-echonl"), "{screen}");
+        assert!(screen.contains("susp = ^Z;"), "{screen}");
+        screen
+    }
+}
+
+#[test]
+fn a_terminal_shows_no_secret_and_is_left_as_it_was() {
+    let password = "the first passphrase";
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let created = site.administer(&["account", "create", USER]);
+    let link = printed_link(&created);
+    let typed_at = |socket: &Path, chosen: &str, again: &str, once_typed: &dyn Fn()| {
+        let mut terminal = Terminal::activating(&site, socket);
+        terminal.wait_for("Activation link: ");
+        terminal.press(&format!("{link}\r"));
+        terminal.wait_for("New password: ");
+        terminal.press(&format!("{chosen}\r"));
+        terminal.wait_for("New password again: ");
+        terminal.press(again);
+        once_typed();
+        terminal.press(if socket == site.socket() { "" } else { "\u{3}" });
+        let screen = terminal.end();
+        for secret in [link, password, "another phrase"] {
+            assert!(!screen.contains(secret), "{screen}");
+        }
+        screen
+    };
+    let typed = |again: &str| typed_at(&site.socket(), password, again, &|| ());
+    let interrupted = typed("\u{3}");
+    assert!(interrupted.contains("interrupted"), "{interrupted}");
+    assert!(interrupted.contains("status=1"), "{interrupted}");
+    let mistyped = typed("another phrase of words\r");
+    assert!(mistyped.contains("are not the same"), "{mistyped}");
+    assert!(mistyped.contains("status=1"), "{mistyped}");
+    // Ctrl-Z is a character like others: it would leave a silent terminal.
+    let suspended = format!("\u{1a}{password}");
+    let suspended = typed_at(&site.socket(), &suspended, &format!("{password}\r"), &|| ());
+    assert!(suspended.contains("are not the same"), "{suspended}");
+
+    // A server that never answers, and Ctrl-C once it has the request.
+    let silent = site.runtime().join("silent.sock");
+    let listener = UnixListener::bind(&silent).expect("bound");
+    std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    let connection = Mutex::new(None);
+    let accept = || {
+        let (accepted, _) = listener.accept().expect("connected");
+        *connection.lock().expect("sound") = Some(accepted);
+    };
+    let left = typed_at(&silent, password, &format!("{password}\r"), &accept);
+    let unknown = "it is not known whether the password was set: interrupted";
+    assert!(left.contains(unknown), "{left}");
+    assert!(left.contains("status=1"), "{left}");
+    assert_eq!(stored(&site, PASSWORD_HASHES), "");
+    let set = typed(&format!("{password}\r"));
+    assert!(set.contains("is set"), "{set}");
+    assert!(set.contains("status=0"), "{set}");
+    server.stop();
 }
 
 /// An Alias and a Catch-all from their creation to their end, over a kill.
@@ -3282,7 +3669,7 @@ fn a_start_completes_the_store_of_an_account_once() {
         std::fs::write(accounts.join(first.to_string()), "in the way").expect("written");
         let address = Address::parse_typed(USER).expect("an address");
         let created = directory
-            .create_account(&store, actor(), 5_000, address)
+            .create_account(&store, actor(), 5_000, address, |_, _| Ok(()))
             .await
             .expect("created");
         assert!(!created.store_ready);
@@ -3889,6 +4276,7 @@ fn the_maintenance_job_closes_an_idle_account_database() {
         let maintaining = tokio::spawn(crate::maintenance::run(
             Arc::clone(&store),
             Arc::new(alerts),
+            crate::maintenance::auth_of_nobody(),
             scrubber(),
             Duration::from_millis(5),
         ));

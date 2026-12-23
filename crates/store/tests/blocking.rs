@@ -17,8 +17,13 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::{Future, poll_fn};
+use std::sync::mpsc;
+use std::task::Poll;
+use std::thread;
+use std::time::Duration;
 
-use tabellarius_store::{DatabaseName, Store};
+use tabellarius_store::{DatabaseName, Store, StoreError};
 use tabellarius_types::limits::SPOOL_MEMORY_PER_MESSAGE_BYTES;
 
 use common::Fixture;
@@ -96,6 +101,50 @@ fn the_store_never_blocks_its_current_thread_runtime() {
     let after = io_counters(&thread);
     assert_eq!(before.len(), COUNTERS.len(), "{before:?}");
     assert_eq!(after, before, "the runtime thread made I/O system calls");
+}
+
+#[test]
+fn work_of_a_caller_runs_on_the_pool_and_its_panic_is_an_error() {
+    let fixture = Fixture::new("caller-work");
+    let store = fixture.open().expect("opened");
+    let runtime = common::runtime();
+    let ran_on = runtime
+        .block_on(store.run_blocking(|| thread::current().id()))
+        .expect("it ran");
+    assert_ne!(ran_on, thread::current().id());
+    let panicked = runtime.block_on(store.run_blocking(|| -> u8 { panic!("work that panics") }));
+    assert!(
+        matches!(panicked, Err(StoreError::BlockingJobPanicked)),
+        "{panicked:?}"
+    );
+    let after = runtime.block_on(store.run_blocking(|| 7));
+    assert_eq!(after.expect("the pool goes on"), 7);
+    fixture.close(store);
+}
+
+/// What the work holds, such as a permit, is then held until it ends.
+#[test]
+fn work_goes_on_without_its_caller() {
+    // For a test that fails: it would wait for ever.
+    const LONG: Duration = Duration::from_secs(60);
+    let fixture = Fixture::new("caller-gone");
+    let store = fixture.open().expect("opened");
+    let (release, released) = mpsc::channel::<()>();
+    let (report, reports) = mpsc::channel();
+    common::runtime().block_on(async {
+        let mut work = Box::pin(store.run_blocking(move || {
+            let released = released.recv_timeout(LONG);
+            let _ = report.send(released.is_ok());
+        }));
+        poll_fn(|context| {
+            assert!(work.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    });
+    release.send(()).expect("the work still waits");
+    assert_eq!(reports.recv_timeout(LONG), Ok(true));
+    fixture.close(store);
 }
 
 #[test]

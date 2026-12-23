@@ -45,6 +45,7 @@ tabellarius = { path = "../crates/tabellarius" }
 tabellarius-acme = { path = "../crates/acme" }
 tabellarius-alert = { path = "../crates/alert" }
 tabellarius-audit = { path = "../crates/audit" }
+tabellarius-auth = { path = "../crates/auth" }
 tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-directory = { path = "../crates/directory" }

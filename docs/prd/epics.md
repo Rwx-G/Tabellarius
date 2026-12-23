@@ -1806,6 +1806,7 @@ So that a stolen database does not reveal my password and no protocol accepts a 
 **And** the keyed hash is computed under the closed HKDF label `activation-link` (AD-9), the pending link sits in the op-logged `auth` credentials group of `global.db` (AD-4), and the record is bound to the principal type it was issued for (User or Administrator) (AD-12)
 **And** an Activation link is never a protocol credential: `auth::authenticate` refuses it on every protocol, tested on each acceptance matrix entry, and only the redemption path of the matching principal's surface accepts it; the other surface answers as for an unknown link (AD-12)
 **And** no command or route lets an Administrator set or read a User's password (FR-10)
+**And** a reset with `--revoke-password` (`revoke_password` on the admin route) deletes the current password hash in the batch of the new link, with an audit entry of its own, on a suspended account too; without it the current password works until the link is redeemed (FR-10)
 
 **Given** an unused, unexpired Activation link
 **When** its holder redeems it with a chosen password, through `auth::activate` and, until the activation page of story 11.7 exists, through `tabellarius account activate`, which reads the link and the password from the terminal or standard input, never from the command line arguments

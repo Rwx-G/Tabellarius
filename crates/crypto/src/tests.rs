@@ -788,13 +788,14 @@ fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
         (SealLabel::PageEncryption, EVERY_DEK, true),
         (SealLabel::BlobSealing, EVERY_DEK, true),
     ];
-    let mac_table: [(MacLabel, &[KeyKind], bool); 6] = [
+    let mac_table: [(MacLabel, &[KeyKind], bool); 7] = [
         (MacLabel::WalFrameMask, EVERY_DEK, true),
         (MacLabel::AuditMac, SERVER_DEK, false),
         (MacLabel::ServerTokenKey, SERVER_DEK, false),
         (MacLabel::ServerUrlKey, SERVER_DEK, false),
         (MacLabel::DailyLogPseudonym, SERVER_DEK, true),
         (MacLabel::AuditPseudonym, SERVER_DEK, false),
+        (MacLabel::ActivationLink, SERVER_DEK, true),
     ];
     assert_eq!(
         seal_table.iter().map(|row| row.0).collect::<Vec<_>>(),
@@ -953,6 +954,9 @@ fn expected_working_key(rule: LabelRule) -> &'static str {
         }
         "tabellarius audit pseudonym v1" => {
             "73a897994c534c8b6a6c3782dbad2f29cb2661a9ab1096214f3123890fe14243"
+        }
+        "tabellarius activation link v1" => {
+            "f2d687e460d8615c33cb27b40b89d1cce247655f4de5d85748eb1810d23a401e"
         }
         other => panic!("no known answer for the label `{other}`"),
     }
@@ -1166,4 +1170,14 @@ fn a_credential_name_is_a_single_path_component() {
     ] {
         assert!(CredentialName::new(refused).is_err(), "{refused:?}");
     }
+}
+
+#[test]
+fn an_ephemeral_key_is_like_no_other() {
+    let keys = [(); 2].map(|()| crate::MacKey::ephemeral().expect("drawn"));
+    let [first, second] = keys.each_ref().map(|key| key.sign(b"data"));
+    assert_ne!(first, second);
+    keys[0].verify(b"data", &first).expect("its own tag");
+    let zero = crate::MacKey::new(&[0; 32]);
+    assert_ne!(zero.sign(b"data"), first, "it was drawn");
 }
