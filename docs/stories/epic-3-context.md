@@ -27,7 +27,7 @@ A User reads, flags, moves and searches their mail over IMAP from Thunderbird an
 - **Latency:** p99 on 50,000 messages: resync 50 ms; full-text search 200 ms in use, 500 ms after an idle hour.
 - **IMAP limits:** connection caps per address and global, 20 sessions per account, 30-minute idle timeout, each hit counted. SEARCH, SORT, THREAD and LIST patterns have cost budgets and fail with a tagged `NO`; LIST matching never backtracks.
 - **Retention:** change and deletion records 30 days; authentication events 6 months, addresses pseudonymized after 30.
-- **Gates:** nightly imaptest with each shared-flags divergence listed with its reason; IMAP and `query` parsers fuzzed; kill loop covers expunges and index writes; client matrix at release.
+- **Gates:** nightly imaptest with each shared-flags divergence listed with its reason; IMAP and `query` parsers fuzzed; kill loop covers expunges and index writes; runs with real clients wait for the public release.
 
 ## Technical Decisions
 
@@ -47,6 +47,6 @@ A User reads, flags, moves and searches their mail over IMAP from Thunderbird an
 ## Cross-Story Dependencies
 
 - 3.1 precedes 3.3, 3.4 and 3.11; 3.1 and 3.3 to 3.5 precede 3.6, then 3.7 to 3.10. 3.9 adds index rows to the delivery step slot and to the 3.7 APPEND path.
-- Owner input: whether a virtual `\All` Mailbox ships (3.6), which depends on the client week that 3.10 runs.
+- No virtual `\All` Mailbox ships, and no test by a person is planned: imaptest and scripted clients cover the epic.
 - 3.8 moves the memory gate script out of `spikes/s4-memory`; 3.9 must confirm the 512 KiB page cache on a cold cache with concurrent readers.
 - Left to later epics: import (6), imported Modoboa hashes (15), submission (8), 2FA, portal and web sessions (11), quota enforcement (12), metrics endpoint (13).

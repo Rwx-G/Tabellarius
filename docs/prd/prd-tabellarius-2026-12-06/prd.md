@@ -629,7 +629,7 @@ A message can belong to several Mailboxes. Copying adds a membership, moving cha
 
 The system uses the registered names for keywords and Mailbox attributes (RFC 9979: `$muted`, `$canunsubscribe`, `$unsubscribed`, `$new`, `$memo` and others; `Scheduled`, `Snoozed`, `Memos`) and the standard roles Inbox, Junk, Sent, Drafts, Trash and Archive.
 
-- Whether a virtual `\All` Mailbox is offered is decided by §13 Q4.
+- No virtual `\All` Mailbox is offered (§13 Q4).
 
 #### FR-56: Client autoconfiguration `MVP-A+`
 
@@ -1138,7 +1138,7 @@ The brief's risks stand (ActiveSync patents and client churn, upstream relicensi
 1. **Modoboa hash schemes.** Settled by the owner on 2026-12-23: the author's Cutover does not import password hashes, each User gets an Activation link (FR-10, FR-72). The verifiers move to `MVP-A+` (story 15.26), which takes the list of schemes from the source of the Modoboa versions it supports.
 2. **Gmail app Junk behavior.** Does "Report spam" in the Gmail app on an IMAP account move the message to the server's Junk Mailbox? To verify on a device during MVP-A interop testing (FR-31, SM-4).
 3. **Gmail app autoconfiguration.** Does the Gmail app read Mozilla autoconfig, SRV records or Autodiscover for personal accounts? To verify on a device (FR-56).
-4. **Gmail app All Mail.** Which Mailbox does the Gmail app treat as All Mail, and should a virtual `\All` Mailbox ship in MVP-A? To verify with Q2 and Q3 (FR-55).
+4. **Gmail app All Mail.** Settled on 2026-12-23: no virtual `\All` Mailbox ships. The client week that was to inform it is withdrawn by the owner, and a client that lacks the Mailbox still sees every message in its folders. A public-release client run that shows a need reopens it (FR-55).
 5. **Client junk keywords.** Which clients set `$Junk` or `$NotJunk` without a human action (Thunderbird's adaptive filter is the usual suspect)? Decides whether keyword-only changes train (FR-31).
 6. **Modoboa extras.** Do Modoboa forwards, auto-replies and per-user Rspamd settings need importing? The sources do not mention them (FR-72, FR-73).
 7. **ActiveSync IP review.** Outcome of the MS-AS* IP review and patent expiry check, before P2 commits (FR-91).
