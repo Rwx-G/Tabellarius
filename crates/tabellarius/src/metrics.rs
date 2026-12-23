@@ -12,6 +12,7 @@ use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Registry;
 use tabellarius_auth::Protocol;
 use tabellarius_delivery::Reception;
+use tabellarius_imap::Event as ImapEvent;
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_store::Spool;
 
@@ -33,6 +34,23 @@ const fn event_name(event: Event) -> &'static str {
         Event::BytesBeforeTls => "bytes_before_tls",
         Event::HandshakeFailed => "handshake_failed",
         Event::RelayCommandRefused => "relay_command_refused",
+    }
+}
+
+/// The name of `event`, of a session of IMAP, in the metrics.
+const fn imap_event_name(event: ImapEvent) -> &'static str {
+    match event {
+        ImapEvent::SignInRefused => "sign_in_refused",
+        ImapEvent::SignInUnavailable => "sign_in_unavailable",
+        ImapEvent::TooManyFailedSignIns => "too_many_failed_sign_ins",
+        ImapEvent::TooManyBadCommands => "too_many_bad_commands",
+        ImapEvent::TooManySessions => "too_many_sessions",
+        ImapEvent::LiteralTooLarge => "literal_too_large",
+        ImapEvent::CommandTooLong => "command_too_long",
+        ImapEvent::InvalidFraming => "invalid_framing",
+        ImapEvent::BytesBeforeTls => "bytes_before_tls",
+        ImapEvent::TimedOut => "timed_out",
+        ImapEvent::SessionPanicked => "session_panicked",
     }
 }
 
@@ -133,6 +151,12 @@ pub(crate) struct Metrics {
     /// The sign-ins that failed, by protocol, never by peer nor account
     /// (NFR-26).
     failed_sign_ins: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The connections to a listener of IMAP turned away for the number of
+    /// those open, or of those whose peer has not signed in.
+    pub(crate) refused_imap_connections: Counter,
+    /// What happened in the sessions of IMAP, by kind, never by peer nor
+    /// account.
+    imap_events: Family<[(&'static str, &'static str); 1], Counter>,
     inbound_usage: InboundUsage,
 }
 
@@ -199,6 +223,18 @@ impl Metrics {
             "Sign-ins that were refused",
             failed_sign_ins.clone(),
         );
+        let refused_imap_connections = Counter::default();
+        registry.register(
+            "imap_refused_connections",
+            "Connections to the listeners of IMAP refused because too many were open",
+            refused_imap_connections.clone(),
+        );
+        let imap_events = Family::default();
+        registry.register(
+            "imap_events",
+            "What happened in the sessions of IMAP",
+            imap_events.clone(),
+        );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
         Self {
@@ -213,6 +249,8 @@ impl Metrics {
             refused_smtp_connections,
             smtp_events,
             failed_sign_ins,
+            refused_imap_connections,
+            imap_events,
             inbound_usage,
         }
     }
@@ -230,6 +268,13 @@ impl Metrics {
         move |protocol| {
             failed.get_or_create(&[("protocol", protocol.name())]).inc();
         }
+    }
+
+    /// Counts what happened in a session of IMAP.
+    pub(crate) fn count_imap(&self, event: ImapEvent) {
+        self.imap_events
+            .get_or_create(&[("event", imap_event_name(event))])
+            .inc();
     }
 
     /// Shows from now on what `inbound` holds.
@@ -308,13 +353,16 @@ mod tests {
 
     /// `TimedOut` is `timed_out`: a name that is not the event's own, or that
     /// two of them share, counts one thing as another.
-    #[test]
-    fn each_event_of_port_25_is_counted_under_its_own_name() {
+    fn assert_counted_under_their_names<E: Copy + fmt::Debug>(
+        metric: &str,
+        events: &[E],
+        count: impl Fn(&Metrics, E),
+    ) {
         let metrics = Metrics::new();
         let mut expected = Vec::new();
-        for (times, &event) in (1..).zip(Event::ALL) {
+        for (times, &event) in (1..).zip(events) {
             for _ in 0..times {
-                metrics.count_smtp(event);
+                count(&metrics, event);
             }
             let mut name = String::new();
             for letter in format!("{event:?}").chars() {
@@ -324,16 +372,22 @@ mod tests {
                 name.push(letter.to_ascii_lowercase());
             }
             expected.push(format!(
-                "tabellarius_smtp_events_total{{event=\"{name}\"}} {times}"
+                "tabellarius_{metric}_total{{event=\"{name}\"}} {times}"
             ));
         }
         let text = metrics.exposed();
         let counted = text
             .lines()
-            .filter(|line| line.contains("smtp_events_total{"));
+            .filter(|line| line.contains(&format!("{metric}_total{{")));
         let mut counted: Vec<_> = counted.collect();
         counted.sort_unstable();
         expected.sort_unstable();
         assert_eq!(counted, expected);
+    }
+
+    #[test]
+    fn each_event_of_a_session_is_counted_under_its_own_name() {
+        assert_counted_under_their_names("smtp_events", Event::ALL, Metrics::count_smtp);
+        assert_counted_under_their_names("imap_events", ImapEvent::ALL, Metrics::count_imap);
     }
 }

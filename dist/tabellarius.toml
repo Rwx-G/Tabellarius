@@ -16,6 +16,23 @@ address = "0.0.0.0:25"
 protocol = "smtp"
 address = "[::]:25"
 
+# IMAP over TLS, then IMAP that starts it with STARTTLS.
+[[listeners]]
+protocol = "imaps"
+address = "0.0.0.0:993"
+
+[[listeners]]
+protocol = "imaps"
+address = "[::]:993"
+
+[[listeners]]
+protocol = "imap"
+address = "0.0.0.0:143"
+
+[[listeners]]
+protocol = "imap"
+address = "[::]:143"
+
 [[listeners]]
 protocol = "https"
 address = "0.0.0.0:443"

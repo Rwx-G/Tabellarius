@@ -1916,13 +1916,13 @@ As a User,
 I want my mail client to connect over implicit TLS on 993 or STARTTLS on 143 and sign in,
 So that every IMAP session is encrypted and authenticated before it can touch my mail.
 
-**Covers:** FR-53 (ports, IMAP4rev1 and IMAP4rev2, ID, ENABLE, NAMESPACE, LITERAL+), FR-25 (port 143, no authentication before TLS, no `PREAUTH`), AD-12, AD-15, AD-24 (exact pins), AD-30 (drain), NFR-9, NFR-14, NFR-17 (IMAP parser), NFR-18
+**Covers:** FR-53 (ports, IMAP4rev1, ID, ENABLE, NAMESPACE, LITERAL+), FR-25 (port 143, no authentication before TLS, no `PREAUTH`), AD-12, AD-15, AD-24 (exact pins), AD-30 (drain), NFR-9, NFR-14, NFR-17 (IMAP parser), NFR-18
 
 **Acceptance Criteria:**
 
 **Given** the `imap` crate with `imap-codec` and `imap-types` at their exact `=` pins
 **When** a client connects to port 993
-**Then** TLS is negotiated through the `tls` configuration (TLS 1.2 minimum, 1.3 preferred) before the greeting, and the capability list includes `IMAP4rev1`, `IMAP4rev2`, `ID`, `ENABLE`, `NAMESPACE`, `LITERAL+` and `SASL-IR` with `AUTH=PLAIN`
+**Then** TLS is negotiated through the `tls` configuration (TLS 1.2 minimum, 1.3 preferred) before the greeting, and the capability list includes `IMAP4rev1`, `ID`, `ENABLE`, `NAMESPACE`, `LITERAL+` and `SASL-IR` with `AUTH=PLAIN`; `IMAP4rev2` waits for story 3.9, since it promises `ESEARCH` and `SEARCHRES`
 
 **Given** a client on port 143 before STARTTLS
 **When** it asks for capabilities or tries `LOGIN` or `AUTHENTICATE`
@@ -1934,7 +1934,7 @@ So that every IMAP session is encrypted and authenticated before it can touch my
 
 **Given** a TLS session
 **When** the client signs in with `LOGIN` or `AUTHENTICATE PLAIN`
-**Then** the credential goes through `auth::authenticate` with the `Imap` protocol and the transport proof, and failures return the same tagged `NO` whatever the cause
+**Then** the credential goes through `auth::authenticate` with the `Imap` protocol and the transport proof, and failures return the same tagged `NO` whatever the cause; a server that cannot tell answers `NO [UNAVAILABLE]`, which is no failure
 **And** `ID` stores the client identification on the session for later ops and logs, `ENABLE` records the enabled extensions, and `NAMESPACE` answers the personal namespace only
 
 **Given** literals and command lines
@@ -1943,7 +1943,7 @@ So that every IMAP session is encrypted and authenticated before it can touch my
 
 **Given** the NFR-9 defaults (per-address and global connection caps, 20 sessions per account, a 30-minute idle timeout)
 **When** a client exceeds a cap or idles past the timeout
-**Then** it receives `BYE` and is disconnected, and each limit hit is counted in a metric
+**Then** it receives `BYE` and is disconnected, and each limit hit is counted in a metric; past a connection cap, port 993 closes without a handshake, so without a word
 
 **Given** a panic while one IMAP command runs
 **When** it occurs
@@ -2120,7 +2120,7 @@ As a User,
 I want my client's search to find messages by subject, people, body text and attachment names regardless of case and accents,
 So that I find any message quickly from any IMAP client.
 
-**Covers:** FR-62 (IMAP part; the Webmail is MVP-B), FR-53 (SEARCH through the index, ESEARCH, complexity budgets), FR-60 (index encrypted), AD-17 (derived rows), AD-21, AD-28, NFR-6, NFR-17
+**Covers:** FR-62 (IMAP part; the Webmail is MVP-B), FR-53 (IMAP4rev2, SEARCH through the index, ESEARCH, SEARCHRES, complexity budgets), FR-60 (index encrypted), AD-17 (derived rows), AD-21, AD-28, NFR-6, NFR-17
 
 **Acceptance Criteria:**
 
@@ -2149,6 +2149,10 @@ So that I find any message quickly from any IMAP client.
 **Given** `ESEARCH`
 **When** the client sends `SEARCH RETURN (MIN MAX COUNT ALL)`
 **Then** the answer is an `ESEARCH` response with those items
+
+**Given** `SEARCHRES` (RFC 5182)
+**When** the client sends `SEARCH RETURN (SAVE)`, then names `$` in a sequence set
+**Then** the saved result is used, and `IMAP4rev2` joins the capabilities now that all it promises is served
 
 **Given** a search whose cost exceeds its complexity budget
 **When** it runs

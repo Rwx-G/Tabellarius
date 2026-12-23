@@ -1,7 +1,7 @@
 //! The committed seeds and fixtures still mean what the targets expect:
 //! every target has seeds, sealed seeds open under the fixture keys, and
 //! seeds derived from the code (golden envelopes, op samples, ids, SMTP
-//! sessions, the credential) or from the mail fixtures are byte for byte what they give
+//! and IMAP sessions, the credential) or from the mail fixtures are byte for byte what they give
 //! today.
 //!
 //! `TABELLARIUS_WRITE_SEEDS=derived cargo test --manifest-path fuzz/Cargo.toml`
@@ -42,11 +42,11 @@ use tabellarius_fuzz::recipients::{Answer, expected, resolved};
 use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
-    BLOB_PLAINTEXT, CERTIFICATE_NAME, CREDENTIAL, ITEM_CONTEXT, Keys, MAX_EXTRA_CHUNKS, PageInput,
-    PayloadFamily, PayloadInput, QUEUE_BLOB_ID, RECEIVED_AT_UNIX_MS, SERVER_DEK_CONTEXT,
+    BLOB_PLAINTEXT, CERTIFICATE_NAME, CREDENTIAL, ITEM_CONTEXT, ImapEnd, Keys, MAX_EXTRA_CHUNKS,
+    PageInput, PayloadFamily, PayloadInput, QUEUE_BLOB_ID, RECEIVED_AT_UNIX_MS, SERVER_DEK_CONTEXT,
     SIGNING_KEY, SIGNING_KEY_CONTEXT, SMTP_LIMITS, SealInput, SealedKind, SettingInput,
-    StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, master_keys, runtime,
-    scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
+    StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, imap_commands, imap_stage,
+    master_keys, runtime, scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
 };
 use tabellarius_queue::QueueFamily;
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
@@ -58,7 +58,10 @@ use tabellarius_types::SystemClock;
 use tabellarius_types::address::Address;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
-use tabellarius_types::limits::{MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX, MIME_PARTS_MAX};
+use tabellarius_types::limits::{
+    IMAP_BAD_COMMANDS_MAX, IMAP_COMMAND_MAX_BYTES, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
+    MIME_PARTS_MAX,
+};
 
 const WRITE_SEEDS: &str = "TABELLARIUS_WRITE_SEEDS";
 const WRITE_DERIVED: &str = "derived";
@@ -888,6 +891,108 @@ fn smtp_session_seeds() -> BTreeMap<String, Vec<u8>> {
     seeds.collect()
 }
 
+/// Streams of IMAP, with the commands each holds.
+fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (name, stream, commands, end) in [
+        (
+            "session",
+            &b"a1 CAPABILITY\r\na2 ID (\"name\" \"x\" \"version\" NIL)\r\na3 LOGIN user01 \"p\\\"w\"\r\n\
+               a4 ENABLE CONDSTORE X\r\na5 namespace\r\na6 LOGOUT\r\n"[..],
+            6,
+            ImapEnd::OfStream,
+        ),
+        (
+            "literals",
+            b"a LOGIN {6}\r\nuser01 {4+}\r\n\r\nb \r\nb ID ({1+}\r\nx {0}\r\n)\r\n",
+            2,
+            ImapEnd::OfStream,
+        ),
+        (
+            "authenticate",
+            b"a AUTHENTICATE PLAIN\r\nAHgAeA==\r\nb AUTHENTICATE PLAIN AHgAeA==\r\n\
+              c AUTHENTICATE PLAIN =\r\nd AUTHENTICATE LOGIN\r\n",
+            5,
+            ImapEnd::OfStream,
+        ),
+        (
+            "not-served",
+            b"a SELECT \"INBOX\"\r\nb UID FETCH 1:* (FLAGS)\r\nc STARTTLS\r\n",
+            3,
+            ImapEnd::OfStream,
+        ),
+        (
+            "brace-in-quotes",
+            b"a LOGIN \"x {3+}\r\nabc\" y\r\n",
+            1,
+            ImapEnd::OfStream,
+        ),
+        ("bare-lf", b"a NOOP\r\nb NOOP\nc NOOP\r\n", 1, ImapEnd::InvalidFraming),
+        ("bare-cr", b"a NOOP\r\r\n", 0, ImapEnd::InvalidFraming),
+        (
+            "large-literal",
+            b"a ID ({200}\r\n",
+            0,
+            ImapEnd::TooLong {
+                needed: 215,
+                waits: true,
+            },
+        ),
+        (
+            "huge-literal",
+            b"a ID ({99999999999999999999+}\r\n",
+            0,
+            ImapEnd::TooLong {
+                needed: usize::MAX,
+                waits: false,
+            },
+        ),
+    ] {
+        let read = imap_commands(&[stream]);
+        assert_eq!((read.0.len(), read.1), (commands, end), "{name}");
+        wanted.insert(name.to_owned(), stream_seed(stream));
+    }
+    wanted
+}
+
+/// What a peer may say before TLS, with how often the server answers `BYE`.
+fn imap_session_seeds() -> BTreeMap<String, Vec<u8>> {
+    let bad = "a X\r\n".repeat(IMAP_BAD_COMMANDS_MAX);
+    let large = format!("a ID ({{{IMAP_COMMAND_MAX_BYTES}}}\r\nb NOOP\r\n");
+    let mut wanted = BTreeMap::new();
+    for (name, stream, ends) in [
+        (
+            "any-state",
+            "a CAPABILITY\r\nb NOOP\r\nc ID (\"name\" \"x\")\r\nd LOGOUT\r\n",
+            1,
+        ),
+        (
+            "credentials",
+            "a LOGIN user01 {4}\r\nb LOGIN user01 {4+}\r\npass\r\nc AUTHENTICATE PLAIN\r\n\
+             AHgAeA==\r\nd AUTHENTICATE PLAIN AHgAeA==\r\n",
+            0,
+        ),
+        ("after-starttls", "a STARTTLS\r\nb NOOP\r\n", 1),
+        ("starttls", "a STARTTLS\r\n", 0),
+        (
+            "signed-in-only",
+            "a ENABLE X\r\nb NAMESPACE\r\nc SELECT INBOX\r\n",
+            0,
+        ),
+        ("bad-commands", bad.as_str(), 1),
+        ("large-literal", large.as_str(), 0),
+        ("bare-lf", "a NOOP\n", 1),
+    ] {
+        let heard = imap_stage::Stage::default();
+        let reads = [stream.as_bytes()];
+        let heard = runtime().block_on(heard.hear(imap_stage::Over::Plaintext, &reads, false));
+        let byes = heard.lines.iter().filter(|line| line.starts_with("* BYE "));
+        assert_eq!(byes.count(), ends, "{name}: {:?}", heard.lines);
+        wanted.insert(name.to_owned(), stream_seed(stream.as_bytes()));
+    }
+    wanted
+}
+
 /// Replies, with whether the first is whole.
 fn smtp_reply_seeds() -> BTreeMap<String, Vec<u8>> {
     let mut wanted = BTreeMap::new();
@@ -1043,6 +1148,8 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("smtp_data", &smtp_data_seeds());
     derived_seeds("smtp_replies", &smtp_reply_seeds());
     derived_seeds("smtp_session", &smtp_session_seeds());
+    derived_seeds("imap_commands", &imap_command_seeds());
+    derived_seeds("imap_session", &imap_session_seeds());
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());

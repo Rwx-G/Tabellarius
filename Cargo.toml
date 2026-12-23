@@ -17,6 +17,9 @@ repository = "https://github.com/Rwx-G/Tabellarius"
 arc-swap = "1.9.5"
 # Password hashes, named by `auth` alone (AD-10).
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+# The version imap-codec brings; `imap` decodes credentials with it into
+# buffers it can wipe.
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # Only the aws-lc-sys backend: nothing here uses the other default features.
 # hickory-resolver turns `ring-io` on for itself.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
@@ -39,6 +42,10 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 # Internationalized domain names (owner decision 2026-12-22), at the version
 # hickory-resolver brings.
 idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
+# The commands of IMAP (AD-24), named by `imap` alone. No default feature: the
+# quirks accept what the grammar does not.
+imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_id", "ext_namespace", "starttls"] }
+imap-types = { version = "=2.0.0-alpha.8", default-features = false }
 # The ACME protocol over an HTTP client `acme` gives it: without the default
 # features it brings no client of its own.
 instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs"] }
@@ -82,6 +89,7 @@ tabellarius-directory = { path = "crates/directory" }
 tabellarius-dns = { path = "crates/dns" }
 tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-http = { path = "crates/http" }
+tabellarius-imap = { path = "crates/imap" }
 tabellarius-mime = { path = "crates/mime" }
 tabellarius-queue = { path = "crates/queue" }
 tabellarius-smtp = { path = "crates/smtp" }
@@ -124,6 +132,12 @@ panic = "unwind"
 
 # Parsers of hostile input keep their overflow checks (AD-15).
 [profile.release.package.smtp-proto-tab]
+overflow-checks = true
+
+[profile.release.package.imap-codec]
+overflow-checks = true
+
+[profile.release.package.tabellarius-imap]
 overflow-checks = true
 
 [profile.release.package.tabellarius-mime]

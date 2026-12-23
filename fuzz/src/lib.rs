@@ -18,6 +18,7 @@ use tabellarius_config::Kind;
 use tabellarius_crypto::{
     CREDENTIAL_NAME, CredentialName, KeyKind, Keyring, MacKey, MasterKeys, SigningKey, WrappedKey,
 };
+use tabellarius_imap::wire::{CommandBytes, CommandReceiver, Received};
 use tabellarius_types::id::QueueBlobId;
 
 /// The reader the receivers of `smtp-proto-tab` are compared with, which its
@@ -28,6 +29,10 @@ pub mod strict_reader;
 /// The peer and the server the tests of `tabellarius-smtp` use.
 #[path = "../../crates/smtp/tests/support/mod.rs"]
 pub mod smtp_stage;
+
+/// The peer and the server the tests of `tabellarius-imap` use.
+#[path = "../../crates/imap/tests/support/mod.rs"]
+pub mod imap_stage;
 
 /// The Master key credential of every target: two KEK generations, so a
 /// wrapped key naming the older one still has a key to open under. Test
@@ -273,7 +278,45 @@ pub const SMTP_LIMITS: Limits = Limits {
     text_line: 24,
 };
 
-/// One input of an SMTP target: what the peer sends, and the way it is cut
+/// The longest command of the `imap_commands` target, short enough that the
+/// fuzzer often reaches it.
+pub const IMAP_COMMAND_LIMIT: usize = 200;
+
+/// What ends the reading of a stream of IMAP.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImapEnd {
+    /// The stream did, maybe within a command.
+    OfStream,
+    TooLong {
+        needed: usize,
+        waits: bool,
+    },
+    InvalidFraming,
+}
+
+/// The commands `reads` hold for a server that has every literal sent, and
+/// what ends them.
+pub fn imap_commands(reads: &[&[u8]]) -> (Vec<CommandBytes>, ImapEnd) {
+    let mut receiver = CommandReceiver::new(IMAP_COMMAND_LIMIT);
+    let mut commands = Vec::new();
+    for mut read in reads.iter().copied() {
+        loop {
+            match receiver.receive(&mut read) {
+                Received::More => break,
+                Received::Command(command) => commands.push(command),
+                Received::Literal => receiver.accept_literal(),
+                Received::Full { needed, waits } => {
+                    return (commands, ImapEnd::TooLong { needed, waits });
+                }
+                Received::InvalidFraming => return (commands, ImapEnd::InvalidFraming),
+            }
+        }
+        assert_eq!(read, b"", "bytes are left behind");
+    }
+    (commands, ImapEnd::OfStream)
+}
+
+/// One input of a target of a protocol: what the peer sends, and the way it is cut
 /// into reads, a seed of [`strict_reader::divide`].
 #[derive(Debug, Clone, PartialEq, Eq, arbitrary::Arbitrary)]
 pub struct StreamInput<'a> {

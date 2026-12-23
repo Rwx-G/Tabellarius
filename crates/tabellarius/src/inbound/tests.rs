@@ -35,7 +35,7 @@ use crate::logging::tests::Captured;
 use crate::registry::Registries;
 
 #[path = "../../../smtp/tests/support/certificate.rs"]
-mod certificate;
+pub(crate) mod certificate;
 
 const MAIL_HOST: &str = "mail.example.com";
 const TEXT: &str = "Subject: Hello\r\n\r\nThe text.\r\n";
@@ -1257,7 +1257,7 @@ async fn a_message_keeps_the_client_it_came_from_and_the_logs_do_not() {
 }
 
 /// Has the logs of this thread kept, for as long as the guard is.
-fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+pub(crate) fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()

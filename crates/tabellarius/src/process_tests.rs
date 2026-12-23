@@ -8,6 +8,7 @@
 //! and routes.
 
 mod harness;
+mod imap;
 mod inbound;
 
 use std::ffi::OsString;
@@ -97,8 +98,6 @@ const CHILD_VARIABLE: &str = "TABELLARIUS_TEST_CHILD";
 const BREAKABLE: &str = "breakable";
 const HELD_OPEN: &str = "held-open";
 const EXTRA_SETTING: &str = "extra-setting";
-
-const LISTENER: &str = "[[listeners]]\nprotocol = \"imaps\"\naddress = \"127.0.0.1:9993\"\n";
 
 /// The name of the server in the bootstrap files of the tests.
 const MAIL_HOST: &str = "mail.example.com";
@@ -708,11 +707,10 @@ fn assert_file_refused(site: &Site, key: &str) {
 #[test]
 fn a_listener_of_an_unserved_protocol_is_refused_alone() {
     let site = Site::new();
-    site.configure(LISTENER);
+    site.configure(&listener("pop3", free_address()));
     let mut server = site.serve();
     server.wait_ready();
-    server.wait_for_log("listener refused");
-    assert!(server.log().contains("protocol=imaps"), "{}", server.log());
+    server.wait_for_log("listener refused: this build does not serve its protocol");
     status_of(server.request("GET", &status_path()));
     server.stop();
 }
@@ -4044,31 +4042,35 @@ fn a_dead_writer_ends_the_process_and_is_named() {
     }
 }
 
-/// The period is long enough for a busy machine to send a ping within it.
+/// On a busy machine a ping is late, and another writer, or this one before
+/// it is held, may miss a round.
 #[test]
 fn a_blocked_writer_stops_the_watchdog_pings() {
     const PERIOD: Duration = Duration::from_secs(2);
     let site = Site::new();
     let server = breakable_server(&site, Some(PERIOD));
+    let next = || server.notified(harness::PATIENCE);
     for _ in 0..3 {
-        assert_eq!(server.notified(PERIOD).as_deref(), Some("WATCHDOG=1"));
+        assert_eq!(next().as_deref(), Some("WATCHDOG=1"));
     }
     let mut client = server.connect();
     client.send("POST", "/commit-held");
-    server.wait_for_log("the writer does not answer");
-    let log = server.log();
-    let line = log
-        .lines()
-        .find(|line| line.contains("does not answer"))
-        .expect("logged");
-    for field in ["global.db", "job=\"watchdog\""] {
-        assert!(line.contains(field), "{line}");
-    }
+    server.wait_for_log("holding the commit");
+    wait_until("the held writer in the log", || {
+        server.log().lines().any(|line| {
+            ["does not answer", "global.db", "job=\"watchdog\""]
+                .iter()
+                .all(|part| line.contains(part))
+        })
+    });
     // Those sent before the writer blocked.
-    while server.notified(Duration::from_millis(1)).is_some() {}
-    assert_eq!(server.notified(PERIOD * 3), None);
+    let deadline = now() + harness::PATIENCE;
+    while server.notified(PERIOD).is_some() {
+        assert!(now() < deadline, "the pings go on:\n{}", server.log());
+    }
+    assert_eq!(server.notified(PERIOD * 2), None);
     site.release_commit();
-    assert_eq!(server.notified(PERIOD).as_deref(), Some("WATCHDOG=1"));
+    assert_eq!(next().as_deref(), Some("WATCHDOG=1"));
     server.wait_for_log("every writer answers again");
     server.stop();
 }

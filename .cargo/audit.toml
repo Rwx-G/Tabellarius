@@ -9,4 +9,15 @@
 # compares the two lists.
 
 [advisories]
-ignore = []
+ignore = [
+    # chrono is unmaintained; no vulnerability is known. Temporary exception
+    # the owner accepted on 2026-12-23.
+    # Path: imap-codec and imap-types, which `tabellarius-imap` alone names.
+    # Exposure: the codec checks the dates in the arguments of a command with
+    # it, those of APPEND and SEARCH, and the server gives the codec neither
+    # yet. Neither crate enables the features that read the clock or the local
+    # time zone.
+    # Trigger: the first release of imap-codec and imap-types without chrono
+    # (duesee/imap-codec issue 752, pull request 755).
+    "RUSTSEC-2026-0543",
+]

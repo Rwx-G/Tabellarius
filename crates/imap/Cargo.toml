@@ -1,0 +1,24 @@
+[package]
+name = "tabellarius-imap"
+description = "The IMAP server of Tabellarius: its session, up to the sign-in"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+imap-codec.workspace = true
+imap-types.workspace = true
+tabellarius-types.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "test-util"] }
+tracing-subscriber.workspace = true

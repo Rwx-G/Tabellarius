@@ -410,6 +410,82 @@ async fn on_smtp_a_peer_gets_the_certificate_of_the_name_it_asks_or_of_the_mail_
     }
 }
 
+/// A client of IMAP is about to send a password: it gets a certificate it can
+/// take, or none.
+#[tokio::test]
+async fn on_imap_a_client_gets_a_valid_certificate_or_none() {
+    let site = Site::new().await;
+    let over = "over.example.org";
+    let of_mail_host = site.certificate(MAIL, (1, 20));
+    let of_client_host = site.certificate(CLIENT_HOST, (1, 31));
+    site.certificates.replace([
+        of_mail_host.clone(),
+        of_client_host.clone(),
+        site.certificate(over, (1, 5)),
+    ]);
+    let mail_host = &of_mail_host.0;
+    let imap = Serves::Imap { mail_host };
+    for version in [&TLS12, &TLS13] {
+        site.clock.set(AT);
+        for (host, expected) in [
+            (NO_NAME, &of_mail_host.1),
+            (MAIL, &of_mail_host.1),
+            (CLIENT_HOST, &of_client_host.1),
+        ] {
+            let (accepted, shown) = site.shown(imap, version, host).await;
+            accepted.expect(host);
+            assert_eq!(shown.expect(host), der(expected), "{host}");
+        }
+        for host in ["example.net", over] {
+            let (refused, shown) = site.shown(imap, version, host).await;
+            let is_unknown = matches!(refused, Err(HandshakeError::UnknownName));
+            assert!(is_unknown, "{host}: {refused:?}");
+            shown.expect_err(host);
+        }
+        // That of the mail host is over, which only mail between servers may
+        // be shown.
+        site.clock.set(december(21));
+        for host in [NO_NAME, MAIL] {
+            let (refused, shown) = site.shown(imap, version, host).await;
+            let has_none = matches!(refused, Err(HandshakeError::NoCertificate));
+            assert!(has_none, "{host}: {refused:?}");
+            shown.expect_err("over");
+        }
+        let (accepted, _) = site.shown(imap, version, CLIENT_HOST).await;
+        accepted.expect("valid still");
+    }
+}
+
+/// The policy is that of the web, and the protocol the one of IMAP.
+#[tokio::test]
+async fn on_imap_the_protocol_offered_is_that_of_imap() {
+    let site = Site::new().await;
+    let mail_host = &name(MAIL);
+    for (serves, offered, expected) in [
+        (Serves::Imap { mail_host }, Some("imap"), Some("imap")),
+        (Serves::Imap { mail_host }, None, None),
+        (Serves::Imap { mail_host }, Some("http/1.1"), None),
+        (Serves::Https, Some("http/1.1"), Some("http/1.1")),
+    ] {
+        let (near, far) = duplex(64 * 1024);
+        let mut config = client_config(&[&TLS13]);
+        config.alpn_protocols = offered.map(|name| name.into()).into_iter().collect();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let host = ServerName::try_from(MAIL).expect("a name");
+        let (accepted, connected) = tokio::join!(
+            site.server.accept(far, serves),
+            connector.connect(host, near)
+        );
+        let is_refused = offered.is_some() && expected.is_none();
+        assert_eq!(accepted.is_err(), is_refused, "{serves:?}: {offered:?}");
+        if !is_refused {
+            let connected = connected.expect("connected");
+            let negotiated = connected.get_ref().1.alpn_protocol();
+            assert_eq!(negotiated, expected.map(str::as_bytes));
+        }
+    }
+}
+
 /// What the server offers and what its handshake does agree at each moment.
 #[tokio::test]
 async fn on_smtp_the_mail_host_is_served_before_and_after_its_certificate_is_valid() {

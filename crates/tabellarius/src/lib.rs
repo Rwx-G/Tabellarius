@@ -33,6 +33,7 @@ mod admin_socket;
 mod command_line;
 mod dns_status;
 mod exit_status;
+mod imap;
 mod inbound;
 mod keys;
 mod listeners;

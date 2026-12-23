@@ -50,6 +50,7 @@ use tracing::Instrument;
 
 use crate::admin_socket::{self, AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
+use crate::imap::{Imap, StoredCredentials};
 use crate::inbound::{Deliveries, InboundSite, Smtp};
 use crate::listeners::{Admission, Listeners, Protocol, Scheme, Web};
 use crate::logging::{Scrubber, describe};
@@ -358,7 +359,7 @@ impl Server {
         let issuance = Issuance::load(environment, directory.hosts(), settings.changes())
             .await
             .map_err(|error| format!("cannot read the certificates: {}", describe(&error)))?;
-        let smtp_tls = Arc::clone(&tls);
+        let (smtp_tls, imap_tls) = (Arc::clone(&tls), Arc::clone(&tls));
         let web = Web {
             secure: SecureWeb::new(
                 directory.hosts(),
@@ -393,13 +394,28 @@ impl Server {
             Arc::clone(&self.clock),
             patience.clone(),
         );
-        let admin_socket =
-            AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
-
         let auth = Arc::new(Auth::new(
             Arc::clone(&directory) as Arc<dyn tabellarius_auth::Accounts>,
             self.metrics.failed_sign_ins(),
         ));
+        let (imap_auth, imap_store) = (Arc::clone(&auth), Arc::clone(store));
+        let imap = Imap::new(
+            move |over_tls| {
+                Box::new(StoredCredentials {
+                    auth: Arc::clone(&imap_auth),
+                    store: Arc::clone(&imap_store),
+                    over_tls,
+                })
+            },
+            imap_tls,
+            directory.hosts(),
+            Arc::clone(&self.metrics),
+            Arc::clone(&self.pseudonyms),
+            patience.clone(),
+        );
+        let admin_socket =
+            AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
+
         let metrics = Arc::clone(&self.metrics);
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
@@ -424,7 +440,7 @@ impl Server {
         let stop = CancellationToken::new();
         let mut serving = JoinSet::new();
         serving.spawn(service.run(admin_socket, stop.child_token(), patience));
-        listeners.start(web, smtp, &mut serving, &stop);
+        listeners.start(web, smtp, imap, &mut serving, &stop);
         background.spawn(job(
             "maintenance",
             stop.child_token(),
@@ -506,6 +522,8 @@ impl Server {
                 running.drain_deadline.get_or_init(|| deadline);
                 notify(sd_notify::NotifyState::Stopping);
                 running.stop.cancel();
+                // The sign-ins end with them, before their failures are written
+                // below.
                 while running.listeners.join_next().await.is_some() {}
                 while running.background.join_next().await.is_some() {}
                 running.reception.finish().await;

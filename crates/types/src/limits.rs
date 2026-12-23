@@ -76,11 +76,12 @@ pub const PASSWORD_HASH_MEMORY_BYTES: u64 = 19 * MIB;
 
 /// Password hashes that wait for one of the [`CONCURRENT_PASSWORD_HASHES`]
 /// places; whoever comes after them is refused at once (FR-17). A hash takes
-/// some tens of milliseconds, so the last of them waits a second or two,
-/// which a mail client bears, and longer would only serve a flood. What
-/// waits holds a password and no memory for its hash. An initial value, not
-/// measured.
-pub const PASSWORD_HASHES_WAITING_MAX: usize = 64;
+/// some tens of milliseconds, so the last of them waits a few seconds, which
+/// a mail client bears, and longer would only serve a flood. What waits holds
+/// a password and no memory for its hash. As many as [`IMAP_STRANGERS_MAX`]:
+/// after a restart every client signs in at once, and none may be told that
+/// its password is wrong for that. An initial value, not measured.
+pub const PASSWORD_HASHES_WAITING_MAX: usize = 128;
 
 /// The shortest password somebody may choose (FR-17), in code points after
 /// normalization.
@@ -538,6 +539,11 @@ pub const WEB_CONNECTION_LIFE: Duration = Duration::from_secs(10 * 60);
 /// handshake.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a kind of fault of the server that makes the TLS handshakes of a
+/// protocol impossible is not logged again: any peer can run into it, as
+/// often as it connects.
+pub const TLS_FAULT_LOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 /// The request line and headers of one web request, and the size of each of
 /// its connection's two buffers (AD-15).
 pub const WEB_HEADER_MAX_BYTES: usize = 16 * KIB as usize;
@@ -807,7 +813,7 @@ const _: () = assert!(
 /// message the peer starts after the handshake and does not end, more than
 /// with a record of data cut before its end.
 /// `crates/smtp/tests/memory.rs` measures both.
-pub const SMTP_SESSION_BYTES: u64 = 448 * KIB;
+pub const SMTP_SESSION_BYTES: u64 = 384 * KIB;
 
 /// The messages held in memory while they are received, all sessions
 /// together; a message that finds no room goes to a file of the spool
@@ -912,6 +918,125 @@ const _: () = assert!(
     "one network has more than its share, or fills the spool with the largest messages"
 );
 
+/// The connections IMAP serves at once on all its listeners (NFR-9): a few
+/// for each device of the users of one host.
+pub const IMAP_CONNECTIONS_MAX: usize = 512;
+
+/// The connections of [`IMAP_CONNECTIONS_MAX`] one address may have, or one
+/// IPv6 network of 48 bits: the devices of a whole office may share one.
+pub const IMAP_CONNECTIONS_PER_ADDRESS_MAX: usize = 200;
+
+/// The connections of [`IMAP_CONNECTIONS_MAX`] whose peer has not signed in:
+/// whoever has no account leaves the rest to those who have one.
+pub const IMAP_STRANGERS_MAX: usize = 128;
+
+/// The connections of [`IMAP_STRANGERS_MAX`] one address may have, or one
+/// IPv6 network of 48 bits.
+pub const IMAP_STRANGERS_PER_ADDRESS_MAX: usize = 20;
+
+/// The sessions one account may have at once (NFR-9).
+pub const IMAP_SESSIONS_PER_ACCOUNT_MAX: usize = 20;
+
+const _: () = assert!(
+    IMAP_STRANGERS_PER_ADDRESS_MAX <= IMAP_STRANGERS_MAX
+        && IMAP_STRANGERS_MAX < IMAP_CONNECTIONS_MAX
+        && IMAP_CONNECTIONS_PER_ADDRESS_MAX < IMAP_CONNECTIONS_MAX
+        && IMAP_SESSIONS_PER_ACCOUNT_MAX <= IMAP_CONNECTIONS_PER_ADDRESS_MAX,
+    "one address, one account or those who never sign in take every connection of IMAP"
+);
+
+// A session has one sign-in at a time, and the hash of one that was given up
+// keeps a place of those that run.
+const _: () = assert!(
+    IMAP_STRANGERS_MAX <= PASSWORD_HASHES_WAITING_MAX,
+    "those who sign in over IMAP at once are refused for being many"
+);
+
+/// How long a peer may take to sign in, from its connection on, its TLS
+/// handshake included.
+pub const IMAP_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
+/// How long a peer that signed in may send nothing between two commands
+/// (NFR-9): the least RFC 3501 (section 5.4) lets a server wait.
+pub const IMAP_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long a peer may take to send a command it began, its literals
+/// included, and to read an answer.
+pub const IMAP_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long a peer has to read the last answer once the server closes a
+/// session or stops, as [`SMTP_LINGER`] for SMTP.
+pub const IMAP_LINGER: Duration = Duration::from_secs(2);
+
+/// The longest command of a peer that has not signed in, its line ends and
+/// its literals included.
+pub const IMAP_STRANGER_COMMAND_MAX_BYTES: usize = 8 * KIB as usize;
+
+/// The longest command of a peer that signed in, its line ends and its
+/// literals included.
+pub const IMAP_COMMAND_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// The commands longer than [`IMAP_STRANGER_COMMAND_MAX_BYTES`] held at once,
+/// all sessions together. One more is not read until another ends, for
+/// [`IMAP_COMMAND_TIMEOUT`] at most, which its own time to come does not
+/// count. An initial value, not measured.
+pub const IMAP_LONG_COMMANDS_MAX: usize = 32;
+
+/// The commands of [`IMAP_LONG_COMMANDS_MAX`] one account may have. One more
+/// waits for another of the account, and takes no turn from the others.
+pub const IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX: usize = 4;
+
+const _: () = assert!(
+    IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX * 8 <= IMAP_LONG_COMMANDS_MAX,
+    "a few accounts keep the others from sending a long command"
+);
+
+/// How long a long command has to come once it has its place, short since
+/// others may wait for it: the longest one takes it at 1.1 KB/s, about what
+/// a phone gets from one timeslot of GPRS, the slowest link of a phone still
+/// in use.
+pub const IMAP_LONG_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+const _: () = assert!(
+    IMAP_COMMAND_MAX_BYTES as u64 / IMAP_LONG_COMMAND_TIMEOUT.as_secs() <= 1_100
+        && IMAP_LONG_COMMAND_TIMEOUT.as_secs() < IMAP_COMMAND_TIMEOUT.as_secs(),
+    "a poor link has no time to send the longest command"
+);
+
+/// The commands in a row a session may have refused with `BAD` before it is
+/// closed.
+pub const IMAP_BAD_COMMANDS_MAX: usize = 10;
+
+/// The failed sign-ins of one session before it is closed.
+pub const IMAP_FAILED_SIGN_INS_MAX: usize = 5;
+
+/// The longest tag of a command. Each answer repeats it, and no client comes
+/// near.
+pub const IMAP_TAG_MAX_BYTES: usize = 128;
+
+/// The fields of one `ID` (RFC 2971, section 3.3).
+pub const IMAP_ID_FIELDS_MAX: usize = 30;
+
+/// The capabilities one `ENABLE` may name: more than there are.
+pub const IMAP_ENABLE_NAMES_MAX: usize = 100;
+
+/// The memory one session of IMAP may hold, what a long command takes past
+/// [`IMAP_STRANGER_COMMAND_MAX_BYTES`] excluded: its buffers, a command and
+/// its TLS session, which holds the most as that of [`SMTP_SESSION_BYTES`]
+/// does. `crates/tabellarius/tests/imap_memory.rs` measures it.
+pub const IMAP_SESSION_BYTES: u64 = 96 * KIB;
+
+/// The memory of every session IMAP serves at once, those of the reference
+/// load excluded, which [`MEMORY_BUDGET`] has.
+///
+/// This holds as long as all [`REFERENCE_SESSIONS`] are sessions of IMAP. A
+/// push session of the web would not be one of [`IMAP_CONNECTIONS_MAX`]: the
+/// change that brings the first has to subtract here the sessions of IMAP
+/// alone, and to find room for the difference.
+pub const IMAP_SESSIONS_BYTES: u64 = IMAP_CONNECTIONS_MAX as u64 * IMAP_SESSION_BYTES
+    + (IMAP_LONG_COMMANDS_MAX * IMAP_COMMAND_MAX_BYTES) as u64
+    - REFERENCE_SESSIONS * TLS_SESSION_BYTES;
+
 /// How long a sender waits for the reply to the end of a message
 /// (RFC 5321, section 4.5.3.2.6). Past it, it sends the message again.
 pub const SMTP_SENDER_PATIENCE: Duration = Duration::from_secs(10 * 60);
@@ -948,8 +1073,9 @@ const _: () = assert!(
         + SMTP_GUESSERS_BYTES
         + INBOUND_DELIVERIES_BYTES
         + INBOUND_RECORDINGS_BYTES
+        + IMAP_SESSIONS_BYTES
         <= PEAK_MEMORY_CEILING_BYTES,
-    "receiving and delivering mail takes the server over the NFR-2 ceiling"
+    "receiving, delivering and reading mail takes the server over the NFR-2 ceiling"
 );
 
 /// NFR-7: from the start of the process to the first connection accepted,

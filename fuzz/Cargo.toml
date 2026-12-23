@@ -30,6 +30,10 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
+# `imap_commands` compares the commands with those the codec reads, as
+# `tabellarius-imap` has it.
+imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_id", "ext_namespace", "starttls"] }
+imap-types = { version = "=2.0.0-alpha.8", default-features = false }
 libfuzzer-sys = "=0.4.13"
 # `mime_message` compares the parts it reads with those the parser finds.
 mail-parser = { version = "=1.0.6", default-features = false, features = ["full_encoding"] }
@@ -49,6 +53,7 @@ tabellarius-auth = { path = "../crates/auth" }
 tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-directory = { path = "../crates/directory" }
+tabellarius-imap = { path = "../crates/imap" }
 tabellarius-mime = { path = "../crates/mime" }
 tabellarius-queue = { path = "../crates/queue" }
 tabellarius-smtp = { path = "../crates/smtp" }
@@ -59,7 +64,7 @@ tabellarius-vfs = { path = "../crates/vfs" }
 # The store's API is async; the targets drive it from a current-thread
 # runtime.
 tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"] }
-# The token a session of SMTP is told to stop with.
+# The token a session of SMTP or IMAP is told to stop with.
 tokio-util = { version = "0.7.20", default-features = false }
 
 [[bin]]
@@ -205,6 +210,20 @@ bench = false
 [[bin]]
 name = "smtp_session"
 path = "fuzz_targets/smtp_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imap_commands"
+path = "fuzz_targets/imap_commands.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imap_session"
+path = "fuzz_targets/imap_session.rs"
 test = false
 doc = false
 bench = false
