@@ -673,7 +673,10 @@ async fn a_message_is_encrypted_on_its_way_once_there_is_a_certificate() {
     let by = format!("\tby {MAIL_HOST} with ESMTPS id ");
     assert!(received.starts_with(&by), "{received}");
     assert!(received.contains(" tls TLS_"), "{received}");
-    assert!(received.ends_with(" (TLSv1.3);"), "{received}");
+    assert!(
+        received.ends_with(" group X25519MLKEM768 (TLSv1.3);"),
+        "{received}"
+    );
     listening.stop().await;
     stage.close().await;
 }

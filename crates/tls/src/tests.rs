@@ -308,6 +308,8 @@ async fn a_hybrid_client_gets_the_hybrid_group_and_a_classical_one_x25519() {
             let Ok(Accepted::Stream(mut stream)) = accepted else {
                 panic!("{accepted:?}")
             };
+            let negotiated = Negotiated::of(&stream).expect("the handshake is over");
+            assert_eq!(negotiated.group, expected.as_str(), "{offered:?}");
             stream.write_all(b"hello").await.expect("written");
             stream.shutdown().await.expect("closed");
             let mut read = String::new();

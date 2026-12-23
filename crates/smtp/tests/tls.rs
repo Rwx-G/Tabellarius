@@ -143,9 +143,10 @@ async fn the_received_header_says_how_the_message_was_encrypted() {
             "{hello} a\r\nMAIL FROM:<>{mail}\r\nRCPT TO:<user01@example.org>\r\nDATA\r\n.\r\n"
         );
         let heard = say_over_tls(&stage, HELLO, &sent).await;
-        // The first suite and the last version of the default policy.
+        // The first suite and group and the last version of the default policy.
         let by = format!(
-            "by {MAIL_HOST} with {transport} id <id> tls TLS_AES_256_GCM_SHA384 (TLSv1.3);"
+            "by {MAIL_HOST} with {transport} id <id> tls TLS_AES_256_GCM_SHA384 \
+             group X25519MLKEM768 (TLSv1.3);"
         );
         let expected = [
             format!("from a ([{PEER}])"),
