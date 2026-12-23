@@ -274,6 +274,9 @@ async fn a_body_that_cannot_be_deleted_is_logged_by_its_id_alone() {
         .with_writer(captured.clone())
         .without_time()
         .finish();
+    // With one subscriber alive, `tracing` disables for good a log line that a
+    // thread without it, that of another test, comes to first.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let guard = tracing::subscriber::set_default(subscriber);
     set(&store, id, 1, CLOSED).await.expect("set");
     assert!(
