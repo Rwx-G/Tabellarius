@@ -40,8 +40,8 @@
 //! every order, or cannot be reached, lets them all expire, with an alert.
 //!
 //! The dates are those of the certificate, on the clock of the server, and
-//! each handshake looks at them: an expired certificate is not served, and
-//! its group has none. One that comes expired is refused. One that begins
+//! each handshake looks at them: an expired certificate is not served, but
+//! that of the mail host on SMTP, and its group has none. One that comes expired is refused. One that begins
 //! more than
 //! [`CERTIFICATE_CLOCK_TOLERANCE`](tabellarius_types::limits::CERTIFICATE_CLOCK_TOLERANCE)
 //! later is stored and used from then on, the one before it until then.

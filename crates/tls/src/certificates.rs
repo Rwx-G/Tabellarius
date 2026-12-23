@@ -120,7 +120,8 @@ pub struct Certificates(ArcSwap<HashMap<String, Vec<Certificate>>>);
 impl Certificates {
     /// Puts `certificates` in use in the place of all those before, from the
     /// next handshake on. Of several for a name, a handshake is answered with
-    /// the last one that is valid then.
+    /// the last one that is valid then, and on SMTP, when there is none,
+    /// with the last one of the mail host.
     pub fn replace(&self, certificates: impl IntoIterator<Item = (DomainName, Certificate)>) {
         let mut by_name: HashMap<String, Vec<Certificate>> = HashMap::new();
         for (name, certificate) in certificates {
@@ -128,6 +129,12 @@ impl Certificates {
             of_name.push(certificate);
         }
         self.0.store(Arc::new(by_name));
+    }
+
+    /// The last certificate given for `name`, lowercase, be it expired or not
+    /// begun.
+    pub(crate) fn last(&self, name: &str) -> Option<Certificate> {
+        self.0.load().get(name)?.last().cloned()
     }
 
     /// The certificate in use for `name`, lowercase, at `now_unix_ms`.
