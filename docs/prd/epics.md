@@ -2032,9 +2032,10 @@ So that my folders behave the same in every client and later work as labels.
 **Then** the message moves to Trash with a new UID there instead of being destroyed
 
 **Given** a client saving a new version of a draft: it appends the new version to the Drafts-role Mailbox, then marks the old one `\Deleted` and expunges it
-**When** the old message carries `\Draft`, read as it was before the batch, its last membership is in the Drafts-role Mailbox, and the expunge comes within 60 seconds of a `\Draft` message being added to that Mailbox, measured by op `at` and resolved in the writer's `prepare` step
+**When** the old message carries `\Draft` as the op finds it, its last membership is in the Drafts-role Mailbox, it is the only draft the op removes, and the expunge comes within 60 seconds of the append of the new version, measured by op `at` and resolved in the writer's `prepare` step
+**And** the new version is the latest draft saved there, has replaced no other, and has the same Message-ID, or the same `In-Reply-To` and base subject
 **Then** it is destroyed rather than moved to Trash, its size leaves the quota counters, and Trash gains nothing, as JMAP does for a superseded draft in story 17.6 (AD-7 superseded-draft rule, owner decision)
-**And** the same expunge more than 60 seconds after the last `\Draft` addition to Drafts moves the message to Trash like any other message
+**And** the same expunge more than 60 seconds after the last save of a draft in Drafts moves the message to Trash like any other message
 **And** a draft the User deletes (the client moves it to Trash with `MOVE`, or `COPY` then `EXPUNGE`) goes to Trash like any other message
 **And** an integration test with the manual `Clock` replays a Thunderbird draft autosave sequence ten times and finds one draft in Drafts and nothing added to Trash, then expunges the remaining draft 61 seconds after the last save and finds it in Trash `[ASSUMPTION: within the window an IMAP expunge cannot tell a draft save from a client set to delete without Trash; both destroy the old draft]`
 
@@ -7567,10 +7568,11 @@ So that I can write mail and move messages into my account from any JMAP client.
 **And** a header value containing CR or LF, or a `blobId` of another account, returns `invalidProperties`
 
 **Given** a draft superseded by a new draft, in one request or in two (create the new `$draft` message in Drafts, then destroy the old one)
-**When** the old draft carries `$draft` as it was before the batch, its last membership is the Drafts-role Mailbox, and the destroy comes within 60 seconds of a `$draft` message being added to that Mailbox, by op `at` resolved in the writer's `prepare` step
+**When** the old draft carries `$draft` as the op finds it, its last membership is the Drafts-role Mailbox, it is the only draft the op removes, and the destroy comes within 60 seconds of the creation of the new one, by op `at` resolved in the writer's `prepare` step
+**And** the new draft is the latest one saved there, has replaced no other, and has the same Message-ID, or the same `In-Reply-To` and base subject
 **Then** it is destroyed rather than moved to Trash, so automatic draft saves never fill Trash (AD-7 superseded-draft rule, owner decision; the same rule as IMAP in story 3.7)
-**And** the same holds when the old draft is removed by an `Email/set` update whose `mailboxIds` patch removes its Drafts membership within the window, whatever order the patch lists keyword and membership changes in (AD-7)
-**And** the same destroy or patch more than 60 seconds after the last `$draft` addition moves the draft to Trash, tested with the manual `Clock`
+**And** the same holds when the old draft is removed by an `Email/set` update whose `mailboxIds` patch removes its Drafts membership within the window, whatever order the patch lists keyword and membership changes in: the removal is resolved on the flags the draft had before the patch, so its op comes first (AD-7)
+**And** the same destroy or patch more than 60 seconds after the last save of a draft in Drafts moves the draft to Trash, tested with the manual `Clock`
 **And** a draft the User deletes, which the Webmail and JMAP clients do by moving it to Trash, goes to Trash like any other message (story 18.4)
 **And** `Email/import` and `Email/set` ops carry a User origin, never `Import`, so the AD-7 Import exception (destroy on removal) applies only to `migrate` (story 6.2)
 

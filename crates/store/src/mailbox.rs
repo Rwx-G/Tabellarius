@@ -1,9 +1,9 @@
 //! The mailbox family (AD-7), owned by the store: the Mailboxes of an
 //! account and the messages in them, in its `account.db`. One op gives a new
-//! account the Mailboxes that have a role, the other puts a message in one
-//! of them ([`DeliverMessage`]).
+//! account the Mailboxes that have a role; the others are each in the module
+//! named after what they do.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
+use serde::{Deserialize, Serialize};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId};
 use tabellarius_types::lifecycle::{
@@ -11,22 +11,30 @@ use tabellarius_types::lifecycle::{
 };
 
 use crate::Store;
+use crate::append_message::{AppendMessage, AppendedMessage};
+use crate::change_flags::{ChangeFlags, FlagChange};
 use crate::database::DatabaseName;
 use crate::deliver_message::{self, DeliverMessage, NewMessage};
 use crate::error::StoreError;
 use crate::lifecycle::TableLifecycle;
+use crate::mail_change;
+use crate::mailbox_change::{CreateMailbox, RenameMailbox, SubscribeMailbox};
+use crate::mailbox_name::{MailboxName, MailboxNameError};
 use crate::ops::{
     BlobReference, CodecError, DatabaseKind, OpFamily, StorageEffect, Table, Variant,
     decode_payload, encode_payload,
 };
+use crate::remove_messages::{DeleteMailbox, RemoveMessages};
+use crate::stage::Stage;
+use crate::transfer_messages::{Transfer, TransferMessages};
 use crate::tx::{Prepare, Tx, TxError};
 
-const MAILBOXES: &str = "mailboxes";
+pub(crate) const MAILBOXES: &str = "mailboxes";
 /// The one row holding the last UIDVALIDITY given in the account.
 const UID_VALIDITY: &str = "mailbox_uid_validity";
 
 /// The UID the first message of a Mailbox gets (RFC 9051, section 2.3.1.1).
-const FIRST_UID: u32 = 1;
+pub(crate) const FIRST_UID: u32 = 1;
 
 /// What a Mailbox is for, which clients read to find it whatever its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -94,32 +102,13 @@ struct NewMailbox {
 
 /// Creates a Mailbox of each [`MailboxRole`] in an account that has none.
 /// Its `prepare` resolves them, so it has a payload only once prepared.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CreateRoleMailboxes(Stage);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Stage {
-    Asked {
-        first_uid_validity: u32,
-    },
-    /// None when the account got them from the same request before.
-    Prepared(Vec<NewMailbox>),
-}
-
-impl Serialize for CreateRoleMailboxes {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.0 {
-            Stage::Asked { .. } => Err(ser::Error::custom(MailboxError::NotPrepared)),
-            Stage::Prepared(mailboxes) => mailboxes.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for CreateRoleMailboxes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::deserialize(deserializer).map(|mailboxes| Self(Stage::Prepared(mailboxes)))
-    }
-}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CreateRoleMailboxes(
+    /// The first UIDVALIDITY, then the Mailboxes: none when the account got
+    /// them from the same request before.
+    Stage<u32, Vec<NewMailbox>>,
+);
 
 /// The ops of [`MailboxFamily`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +117,24 @@ pub enum MailboxOp {
     CreateRoleMailboxes(CreateRoleMailboxes),
     /// Variant 2.
     DeliverMessage(DeliverMessage),
+    /// Variant 3.
+    AppendMessage(AppendMessage),
+    /// Variant 4.
+    ChangeFlags(ChangeFlags),
+    /// Variant 5.
+    CopyMessages(TransferMessages),
+    /// Variant 6.
+    MoveMessages(TransferMessages),
+    /// Variant 7.
+    RemoveMessages(RemoveMessages),
+    /// Variant 8.
+    CreateMailbox(CreateMailbox),
+    /// Variant 9.
+    RenameMailbox(RenameMailbox),
+    /// Variant 10.
+    DeleteMailbox(DeleteMailbox),
+    /// Variant 11.
+    SubscribeMailbox(SubscribeMailbox),
 }
 
 impl MailboxOp {
@@ -136,7 +143,7 @@ impl MailboxOp {
     /// before. Asked again of the same account with the same value, it
     /// changes nothing.
     pub fn create_role_mailboxes(first_uid_validity: u32) -> Self {
-        MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Asked { first_uid_validity }))
+        MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Asked(first_uid_validity)))
     }
 
     /// The op that puts `message` in the Inbox of the account. Only the
@@ -144,6 +151,66 @@ impl MailboxOp {
     /// the pipeline: a policy test finds any other caller.
     pub fn deliver_message(message: NewMessage) -> Self {
         MailboxOp::DeliverMessage(DeliverMessage::asked(message))
+    }
+
+    /// The op that puts `message` in a Mailbox of the account. Only the crate
+    /// `delivery` calls it, as for [`MailboxOp::deliver_message`].
+    pub fn append_message(message: AppendedMessage) -> Self {
+        MailboxOp::AppendMessage(AppendMessage::asked(message))
+    }
+
+    /// The op that makes `change` to the messages `uids` of `mailbox`.
+    ///
+    /// Here and in every op that takes UIDs, one that names no message is
+    /// passed over, one named twice counts once, and more than
+    /// [`MAIL_OP_MESSAGES_MAX`](tabellarius_types::limits::MAIL_OP_MESSAGES_MAX)
+    /// are refused ([`MailboxError::TooManyMessages`]): the caller pushes an
+    /// op for each slice of them, in one batch when all or none must be done.
+    pub fn change_flags(mailbox: MailboxId, uids: Vec<u32>, change: FlagChange) -> Self {
+        MailboxOp::ChangeFlags(ChangeFlags::asked(mailbox, uids, change))
+    }
+
+    /// The op that puts the messages `uids` of `from` in `to` too.
+    pub fn copy_messages(from: MailboxId, to: MailboxId, uids: Vec<u32>) -> Self {
+        MailboxOp::CopyMessages(TransferMessages::asked(from, to, uids))
+    }
+
+    /// The op that puts the messages `uids` of `from` in `to` instead.
+    pub fn move_messages(from: MailboxId, to: MailboxId, uids: Vec<u32>) -> Self {
+        MailboxOp::MoveMessages(TransferMessages::asked(from, to, uids))
+    }
+
+    /// The op that takes out of `mailbox` those of the messages `uids` that
+    /// are marked `\Deleted` there.
+    pub fn expunge(mailbox: MailboxId, uids: Vec<u32>) -> Self {
+        MailboxOp::RemoveMessages(RemoveMessages::asked(mailbox, uids, true))
+    }
+
+    /// The op that takes the messages `uids` out of `mailbox`, marked or not.
+    pub fn remove_messages(mailbox: MailboxId, uids: Vec<u32>) -> Self {
+        MailboxOp::RemoveMessages(RemoveMessages::asked(mailbox, uids, false))
+    }
+
+    /// The op that creates the Mailbox `name`, and those above it.
+    pub fn create_mailbox(name: MailboxName) -> Self {
+        MailboxOp::CreateMailbox(CreateMailbox::asked(name))
+    }
+
+    /// The op that calls `mailbox` `name`, and those below it accordingly.
+    pub fn rename_mailbox(mailbox: MailboxId, name: MailboxName) -> Self {
+        MailboxOp::RenameMailbox(RenameMailbox::asked(mailbox, name))
+    }
+
+    /// The op that deletes `mailbox`. While it has more messages than one op
+    /// takes, the caller first pushes a [`MailboxOp::remove_messages`] for
+    /// each slice of them in the same batch.
+    pub fn delete_mailbox(mailbox: MailboxId) -> Self {
+        MailboxOp::DeleteMailbox(DeleteMailbox::asked(mailbox))
+    }
+
+    /// The op that subscribes the User to `mailbox`, or no longer.
+    pub fn subscribe_mailbox(mailbox: MailboxId, subscribed: bool) -> Self {
+        MailboxOp::SubscribeMailbox(SubscribeMailbox::asked(mailbox, subscribed))
     }
 }
 
@@ -175,6 +242,46 @@ pub enum MailboxError {
     /// The Mailbox gave its last UID, which has 32 bits.
     #[error("the Mailbox has no UID left to give")]
     UidsExhausted,
+    /// An op read from a log was submitted as a new one.
+    #[error("the change was made already")]
+    ChangedAlready,
+    /// The account has no such Mailbox, or no longer.
+    #[error("the account has no Mailbox {mailbox}")]
+    NoSuchMailbox {
+        /// The one that was named.
+        mailbox: MailboxId,
+    },
+    /// Another Mailbox has the name.
+    #[error("a Mailbox has this name already")]
+    MailboxExists,
+    /// A Mailbox with a role is not deleted.
+    #[error("a Mailbox with a role cannot be deleted")]
+    MailboxHasRole,
+    /// A Mailbox with others below it is not deleted.
+    #[error("the Mailbox has others below it")]
+    MailboxHasChildren,
+    /// The Inbox keeps its name.
+    #[error("the Inbox cannot be renamed")]
+    InboxRenamed,
+    /// A Mailbox cannot go below itself.
+    #[error("a Mailbox cannot be moved below itself")]
+    RenamedBelowItself,
+    /// A Mailbox with a role would be below Trash, where what is expunged is
+    /// destroyed.
+    #[error("a Mailbox with a role cannot be below Trash")]
+    RoleBelowTrash,
+    /// A Mailbox below the one renamed would have a name it cannot have.
+    #[error(transparent)]
+    Name(#[from] MailboxNameError),
+    /// The account has as many Mailboxes as it may.
+    #[error("the account has as many Mailboxes as it may")]
+    TooManyMailboxes,
+    /// The op names more messages than one may.
+    #[error("the op names more messages than one may")]
+    TooManyMessages,
+    /// A message would have more keywords than it may.
+    #[error("the message would have more keywords than it may")]
+    TooManyKeywords,
     /// What the row of a message holds could not be encoded.
     #[error(transparent)]
     Codec(#[from] CodecError),
@@ -182,7 +289,7 @@ pub enum MailboxError {
 
 /// The UIDVALIDITY to give when `wanted` is asked for: that one, or the first
 /// above `last`, the last one given in the account, when it is not above it.
-fn next_uid_validity(wanted: u32, last: Option<u32>) -> Option<u32> {
+pub(crate) fn next_uid_validity(wanted: u32, last: Option<u32>) -> Option<u32> {
     let above_last = last.unwrap_or(0).checked_add(1)?;
     Some(wanted.max(above_last))
 }
@@ -219,6 +326,36 @@ fn prepare_role_mailboxes(
         });
     }
     Ok(mailboxes)
+}
+
+impl CreateRoleMailboxes {
+    fn apply(&self, tx: &Tx<'_>) -> Result<(), MailboxError> {
+        let mailboxes = self.0.prepared()?;
+        let last = mailboxes.iter().map(|mailbox| mailbox.uid_validity).max();
+        let Some(last) = last else {
+            return Ok(());
+        };
+        for mailbox in mailboxes {
+            tx.execute(
+                "INSERT INTO mailboxes (id, name, role, uid_validity, uid_next, highest_modseq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (
+                    mailbox.id.allocated().get().cast_signed(),
+                    &mailbox.name,
+                    &mailbox.role,
+                    mailbox.uid_validity,
+                    FIRST_UID,
+                    mailbox.highest_modseq.cast_signed(),
+                ),
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO mailbox_uid_validity (id, last) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET last = excluded.last",
+            [last],
+        )?;
+        Ok(())
+    }
 }
 
 impl Store {
@@ -280,10 +417,10 @@ const MAILBOX_LIFECYCLE: [TableLifecycle; 2] = [
         lifecycle: Lifecycle {
             personal_data: PersonalData::Content,
             retention: Retention::WhileAccountExists,
-            deletion: &[DeletionHook::AccountDestruction],
+            deletion: &[DeletionHook::OwningOp, DeletionHook::AccountDestruction],
         },
         residue: Some(OpLogResidue {
-            what: "the op that created the Mailboxes of a destroyed account, with their names",
+            what: "the ops that created and renamed the Mailboxes of a destroyed account, and deleted Mailboxes, with their names",
             bounded_by: &ResidueBound::REQUIRED,
         }),
     },
@@ -315,33 +452,46 @@ const fn joined<T: Copy, const FIRST: usize, const SECOND: usize, const ALL: usi
     all
 }
 
+/// Every op of the family grows storage: even a removal adds the UIDs that
+/// vanished.
+const fn variant(number: u16, name: &'static str) -> Variant {
+    Variant {
+        number,
+        name,
+        version: 1,
+        database: DatabaseKind::Account,
+        storage: StorageEffect::Grows,
+        derived: &[],
+    }
+}
+
 /// The store's mailbox family.
 pub struct MailboxFamily;
 
 impl OpFamily for MailboxFamily {
     const ID: FamilyId = FamilyId::MAILBOX;
     const VARIANTS: &'static [Variant] = &[
-        Variant {
-            number: 1,
-            name: "CreateRoleMailboxes",
-            version: 1,
-            database: DatabaseKind::Account,
-            storage: StorageEffect::Grows,
-            derived: &[],
-        },
-        Variant {
-            number: 2,
-            name: "DeliverMessage",
-            version: 1,
-            database: DatabaseKind::Account,
-            storage: StorageEffect::Grows,
-            derived: &[],
-        },
+        variant(1, "CreateRoleMailboxes"),
+        variant(2, "DeliverMessage"),
+        variant(3, "AppendMessage"),
+        variant(4, "ChangeFlags"),
+        variant(5, "CopyMessages"),
+        variant(6, "MoveMessages"),
+        variant(7, "RemoveMessages"),
+        variant(8, "CreateMailbox"),
+        variant(9, "RenameMailbox"),
+        variant(10, "DeleteMailbox"),
+        variant(11, "SubscribeMailbox"),
     ];
     const BLOB_REFERENCES: &'static [BlobReference] = deliver_message::BLOB_REFERENCES;
-    const TABLES: &'static [Table] = &joined::<_, 2, 5, 7>(MAILBOX_TABLES, deliver_message::TABLES);
-    const LIFECYCLE: &'static [TableLifecycle] =
-        &joined::<_, 2, 5, 7>(MAILBOX_LIFECYCLE, deliver_message::LIFECYCLE);
+    const TABLES: &'static [Table] = &joined::<_, 7, 4, 11>(
+        joined::<_, 2, 5, 7>(MAILBOX_TABLES, deliver_message::TABLES),
+        mail_change::TABLES,
+    );
+    const LIFECYCLE: &'static [TableLifecycle] = &joined::<_, 7, 4, 11>(
+        joined::<_, 2, 5, 7>(MAILBOX_LIFECYCLE, deliver_message::LIFECYCLE),
+        mail_change::LIFECYCLE,
+    );
 
     type Op = MailboxOp;
     type Error = MailboxError;
@@ -350,6 +500,15 @@ impl OpFamily for MailboxFamily {
         match op {
             MailboxOp::CreateRoleMailboxes(_) => 1,
             MailboxOp::DeliverMessage(_) => 2,
+            MailboxOp::AppendMessage(_) => 3,
+            MailboxOp::ChangeFlags(_) => 4,
+            MailboxOp::CopyMessages(_) => 5,
+            MailboxOp::MoveMessages(_) => 6,
+            MailboxOp::RemoveMessages(_) => 7,
+            MailboxOp::CreateMailbox(_) => 8,
+            MailboxOp::RenameMailbox(_) => 9,
+            MailboxOp::DeleteMailbox(_) => 10,
+            MailboxOp::SubscribeMailbox(_) => 11,
         }
     }
 
@@ -357,6 +516,15 @@ impl OpFamily for MailboxFamily {
         match op {
             MailboxOp::CreateRoleMailboxes(payload) => encode_payload(payload),
             MailboxOp::DeliverMessage(payload) => encode_payload(payload),
+            MailboxOp::AppendMessage(payload) => encode_payload(payload),
+            MailboxOp::ChangeFlags(payload) => encode_payload(payload),
+            MailboxOp::CopyMessages(payload) => encode_payload(payload),
+            MailboxOp::MoveMessages(payload) => encode_payload(payload),
+            MailboxOp::RemoveMessages(payload) => encode_payload(payload),
+            MailboxOp::CreateMailbox(payload) => encode_payload(payload),
+            MailboxOp::RenameMailbox(payload) => encode_payload(payload),
+            MailboxOp::DeleteMailbox(payload) => encode_payload(payload),
+            MailboxOp::SubscribeMailbox(payload) => encode_payload(payload),
         }
     }
 
@@ -364,60 +532,60 @@ impl OpFamily for MailboxFamily {
         match (variant, version) {
             (1, 1) => decode_payload(payload).map(MailboxOp::CreateRoleMailboxes),
             (2, 1) => decode_payload(payload).map(MailboxOp::DeliverMessage),
+            (3, 1) => decode_payload(payload).map(MailboxOp::AppendMessage),
+            (4, 1) => decode_payload(payload).map(MailboxOp::ChangeFlags),
+            (5, 1) => decode_payload(payload).map(MailboxOp::CopyMessages),
+            (6, 1) => decode_payload(payload).map(MailboxOp::MoveMessages),
+            (7, 1) => decode_payload(payload).map(MailboxOp::RemoveMessages),
+            (8, 1) => decode_payload(payload).map(MailboxOp::CreateMailbox),
+            (9, 1) => decode_payload(payload).map(MailboxOp::RenameMailbox),
+            (10, 1) => decode_payload(payload).map(MailboxOp::DeleteMailbox),
+            (11, 1) => decode_payload(payload).map(MailboxOp::SubscribeMailbox),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
 
     fn prepare(op: MailboxOp, prepare: &mut Prepare<'_>) -> Result<MailboxOp, MailboxError> {
-        match op {
-            MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Asked {
-                first_uid_validity,
-            })) => {
-                let mailboxes = prepare_role_mailboxes(first_uid_validity, prepare)?;
+        Ok(match op {
+            MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Asked(first))) => {
+                let mailboxes = prepare_role_mailboxes(first, prepare)?;
                 let prepared = CreateRoleMailboxes(Stage::Prepared(mailboxes));
-                Ok(MailboxOp::CreateRoleMailboxes(prepared))
+                MailboxOp::CreateRoleMailboxes(prepared)
             }
             MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Prepared(_))) => {
-                Err(MailboxError::CreatedAlready)
+                return Err(MailboxError::CreatedAlready);
             }
-            MailboxOp::DeliverMessage(delivery) => {
-                delivery.prepare(prepare).map(MailboxOp::DeliverMessage)
+            MailboxOp::DeliverMessage(op) => MailboxOp::DeliverMessage(op.prepare(prepare)?),
+            MailboxOp::AppendMessage(op) => MailboxOp::AppendMessage(op.prepare(prepare)?),
+            MailboxOp::ChangeFlags(op) => MailboxOp::ChangeFlags(op.prepare(prepare)?),
+            MailboxOp::CopyMessages(op) => {
+                MailboxOp::CopyMessages(op.prepare(Transfer::Copy, prepare)?)
             }
-        }
+            MailboxOp::MoveMessages(op) => {
+                MailboxOp::MoveMessages(op.prepare(Transfer::Move, prepare)?)
+            }
+            MailboxOp::RemoveMessages(op) => MailboxOp::RemoveMessages(op.prepare(prepare)?),
+            MailboxOp::CreateMailbox(op) => MailboxOp::CreateMailbox(op.prepare(prepare)?),
+            MailboxOp::RenameMailbox(op) => MailboxOp::RenameMailbox(op.prepare(prepare)?),
+            MailboxOp::DeleteMailbox(op) => MailboxOp::DeleteMailbox(op.prepare(prepare)?),
+            MailboxOp::SubscribeMailbox(op) => MailboxOp::SubscribeMailbox(op.prepare(prepare)?),
+        })
     }
 
     fn apply(op: &MailboxOp, tx: &Tx<'_>) -> Result<(), MailboxError> {
-        let stage = match op {
-            MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(stage)) => stage,
-            MailboxOp::DeliverMessage(delivery) => return delivery.apply(tx),
-        };
-        let Stage::Prepared(mailboxes) = stage else {
-            return Err(MailboxError::NotPrepared);
-        };
-        let last = mailboxes.iter().map(|mailbox| mailbox.uid_validity).max();
-        let Some(last) = last else {
-            return Ok(());
-        };
-        for mailbox in mailboxes {
-            tx.execute(
-                "INSERT INTO mailboxes (id, name, role, uid_validity, uid_next, highest_modseq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (
-                    mailbox.id.allocated().get().cast_signed(),
-                    &mailbox.name,
-                    &mailbox.role,
-                    mailbox.uid_validity,
-                    FIRST_UID,
-                    mailbox.highest_modseq.cast_signed(),
-                ),
-            )?;
+        match op {
+            MailboxOp::CreateRoleMailboxes(op) => op.apply(tx),
+            MailboxOp::DeliverMessage(op) => op.apply(tx),
+            MailboxOp::AppendMessage(op) => op.apply(tx),
+            MailboxOp::ChangeFlags(op) => op.apply(tx),
+            MailboxOp::CopyMessages(op) => op.apply(Transfer::Copy, tx),
+            MailboxOp::MoveMessages(op) => op.apply(Transfer::Move, tx),
+            MailboxOp::RemoveMessages(op) => op.apply(tx),
+            MailboxOp::CreateMailbox(op) => op.apply(tx),
+            MailboxOp::RenameMailbox(op) => op.apply(tx),
+            MailboxOp::DeleteMailbox(op) => op.apply(tx),
+            MailboxOp::SubscribeMailbox(op) => op.apply(tx),
         }
-        tx.execute(
-            "INSERT INTO mailbox_uid_validity (id, last) VALUES (1, ?1)
-             ON CONFLICT (id) DO UPDATE SET last = excluded.last",
-            [last],
-        )?;
-        Ok(())
     }
 
     fn golden_samples() -> Vec<MailboxOp> {
@@ -436,6 +604,15 @@ impl OpFamily for MailboxFamily {
         vec![
             MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Prepared(mailboxes))),
             MailboxOp::DeliverMessage(DeliverMessage::golden_sample()),
+            MailboxOp::AppendMessage(AppendMessage::golden_sample()),
+            MailboxOp::ChangeFlags(ChangeFlags::golden_sample()),
+            MailboxOp::CopyMessages(TransferMessages::golden_sample(Transfer::Copy)),
+            MailboxOp::MoveMessages(TransferMessages::golden_sample(Transfer::Move)),
+            MailboxOp::RemoveMessages(RemoveMessages::golden_sample()),
+            MailboxOp::CreateMailbox(CreateMailbox::golden_sample()),
+            MailboxOp::RenameMailbox(RenameMailbox::golden_sample()),
+            MailboxOp::DeleteMailbox(DeleteMailbox::golden_sample()),
+            MailboxOp::SubscribeMailbox(SubscribeMailbox::golden_sample()),
         ]
     }
 }

@@ -10,6 +10,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# The form the names of Mailboxes are compared in.
+icu_normalizer.workspace = true
 # The op payload and envelope codec (AD-5, exact pin).
 postcard.workspace = true
 rusqlite.workspace = true

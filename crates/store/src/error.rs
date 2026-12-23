@@ -13,6 +13,7 @@ use tabellarius_vfs::VfsError;
 use crate::blobs::BlobRefusal;
 use crate::database::DatabaseName;
 use crate::intents::{IntentFailed, IntentHome, IntentId, IntentRecord};
+use crate::mailbox::MailboxError;
 use crate::ops::{CodecError, Seq};
 use crate::server_keys::FORMAT_VERSION;
 use crate::tx::TxError;
@@ -1194,6 +1195,17 @@ impl StoreError {
                 | StoreError::IntentStartedAlready { .. }
                 | StoreError::IntentPayloadMismatch { .. }
         )
+    }
+
+    /// Why an op of the Mailboxes was refused, when that is what failed.
+    pub fn mailbox_refusal(&self) -> Option<&MailboxError> {
+        match self {
+            StoreError::OpFailed {
+                source: OpFailure::Prepare(source),
+                ..
+            } => source.downcast_ref(),
+            _ => None,
+        }
     }
 
     /// Whether a file could not grow because the disk, or the share of it

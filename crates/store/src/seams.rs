@@ -37,6 +37,9 @@ pub enum PausePoint {
     /// An account blob the walk re-sealed and found still stored, holding
     /// the publishing lock of its directory, before it renames over it.
     AccountBlobResealChecked,
+    /// A collection pass that listed the blobs, before it waits for a read
+    /// connection to learn which ones the rows name.
+    BlobsListed,
     /// A DEK retirement of a database whose checkpoint is done, its write
     /// connection released, before it counts the pages of the file.
     RetirementCounting,

@@ -12,6 +12,12 @@
 //! be, that no delivery left two, that every message there has its blob, its
 //! bytes, its place in the Inbox and its entries in the change log, and that
 //! the database passes its integrity checks.
+//!
+//! Beside them the child changes the mail of a second account, as sessions of
+//! its User do: each message it appends goes through every op that puts a
+//! message somewhere or takes it away, and one in two is destroyed at the end.
+//! The parent checks what must hold of any account, that each message appended
+//! is there unless it was being destroyed, and that none destroyed came back.
 
 #![forbid(unsafe_code)]
 
@@ -26,15 +32,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use tabellarius_delivery::{Delivery, DeliveryError, IncomingMessage, Recipient, ReturnPath};
-use tabellarius_store::{BlobRefusal, DatabaseName, Store, StoreError};
+use tabellarius_delivery::{
+    AppendError, AppendTarget, AppendedBytes, Delivery, DeliveryError, IncomingMessage, Recipient,
+    ReturnPath,
+};
+use tabellarius_store::{
+    BlobRefusal, DatabaseName, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, Store,
+    StoreError,
+};
+use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
 mod support;
 
-use support::{Rng, add_account, start};
+use support::{Rng, add_account, change, check_mail, mailbox_of, start};
 
 /// The directory of the files of a child process; unset in the parent.
 const CHILD: &str = "TABELLARIUS_DELIVERY_DURABILITY_CHILD";
@@ -63,6 +76,8 @@ const FIRST_RECEIVED_AT: i64 = 1_796_515_200_000;
 
 /// The deliveries a child makes at once.
 const AT_ONCE: usize = 4;
+/// The sessions that change the mail of the second account at once.
+const SESSIONS: usize = 2;
 /// One message in this many has the bytes of the one before.
 const REPEATED_EVERY: u64 = 5;
 const LONGEST: usize = 300_000;
@@ -82,12 +97,30 @@ impl Site {
         let site = Self(std::env::temp_dir().join(name));
         std::fs::create_dir_all(&site.0).expect("created");
         File::create(acknowledgements(&site.0)).expect("side channel");
+        File::create(changes(&site.0)).expect("side channel");
         site
     }
 }
 
 fn acknowledgements(root: &Path) -> PathBuf {
     root.join("acknowledgements")
+}
+
+/// The side channel of the changes to the second account.
+fn changes(root: &Path) -> PathBuf {
+    root.join("changes")
+}
+
+/// Appends lines to a side channel, each on the disk before it returns.
+fn recorder(side_channel: &Path) -> impl Fn(String) + Clone + Send + 'static {
+    let file = OpenOptions::new().append(true).open(side_channel);
+    let file = Arc::new(Mutex::new(file.expect("side channel")));
+    move |line| {
+        let mut file = file.lock().expect("no writer panicked");
+        file.write_all(format!("{line}\n").as_bytes())
+            .expect("written");
+        file.sync_data().expect("synced");
+    }
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -127,13 +160,17 @@ fn received(number: u64) -> Vec<u8> {
     message
 }
 
-/// The User of the site, created the first time.
-async fn user(store: &Arc<Store>, directory: &tabellarius_directory::Directory) -> AccountId {
-    let known = directory.snapshot().accounts().keys().next().copied();
-    match known {
-        Some(account) => account,
-        None => add_account(store, directory, SystemClock.now_unix_ms(), "user01").await,
+/// The Users of the site, created the first time: the one who gets mail, then
+/// the one whose sessions change it.
+async fn users(store: &Arc<Store>, directory: &tabellarius_directory::Directory) -> [AccountId; 2] {
+    let known: Vec<AccountId> = directory.snapshot().accounts().keys().copied().collect();
+    if let [first, second] = known[..] {
+        return [first, second];
     }
+    let now = SystemClock.now_unix_ms();
+    let first = add_account(store, directory, now, "user01").await;
+    let second = add_account(store, directory, now, "user02").await;
+    [first, second]
 }
 
 /// Whether the blob of the delivery was collected each time it was written:
@@ -148,6 +185,76 @@ fn lost_its_blob(error: &DeliveryError) -> bool {
     )
 }
 
+/// Appends a message to the Inbox of `account` and takes it through every op
+/// that puts a message somewhere or takes it away. One in two is destroyed.
+async fn change_mail(
+    store: &Store,
+    directory: &tabellarius_directory::Directory,
+    delivery: &Delivery,
+    account: AccountId,
+    rng: &mut Rng,
+    record: &impl Fn(String),
+) {
+    let mailbox = async |role| mailbox_of(store, account, role).await;
+    let inbox = mailbox(MailboxRole::Inbox).await;
+    let [archive, junk, trash] = [
+        mailbox(MailboxRole::Archive).await,
+        mailbox(MailboxRole::Junk).await,
+        mailbox(MailboxRole::Trash).await,
+    ];
+    let now = SystemClock.now_unix_ms();
+    // Few enough lengths that some messages have one blob.
+    let length = rng.below(20) * 500;
+    let text = format!("Subject: changes\r\n\r\n{}", "x".repeat(length));
+    let appended = loop {
+        let target = AppendTarget {
+            actor: Actor::new(Principal::Account(account)),
+            account,
+            mailbox: inbox,
+            keywords: BTreeSet::from([Keyword::SEEN]),
+            deleted: false,
+        };
+        let bytes = AppendedBytes {
+            received_at_unix_ms: now,
+            size: text.len(),
+            bytes: Box::new(Cursor::new(text.clone())),
+        };
+        let appended = delivery.append(store, directory, target, bytes, text.len());
+        match appended.await {
+            Err(AppendError::Delivery(error)) if lost_its_blob(&error) => {}
+            appended => break appended.expect("appended"),
+        }
+    };
+    record(format!("appended {}", appended.id));
+    let change = async |op| change(store, account, now, op).await;
+    let transfer = async |op| match change(op).await {
+        MailboxOp::CopyMessages(op) | MailboxOp::MoveMessages(op) => {
+            op.uids().next().expect("one message").1
+        }
+        op => panic!("{op:?}"),
+    };
+    let archived = transfer(MailboxOp::move_messages(inbox, archive, vec![appended.uid])).await;
+    let copied = transfer(MailboxOp::copy_messages(archive, junk, vec![archived])).await;
+    let mark = FlagChange {
+        action: FlagAction::Replace,
+        keywords: BTreeSet::new(),
+        deleted: true,
+    };
+    change(MailboxOp::change_flags(archive, vec![archived], mark)).await;
+    change(MailboxOp::expunge(archive, vec![archived])).await;
+    change(MailboxOp::remove_messages(junk, vec![copied])).await;
+    if rng.below(2) == 0 {
+        return;
+    }
+    let trashed = store.memberships(account, trash, 1..=u32::MAX).await;
+    let trashed = trashed.expect("read");
+    let trashed = trashed.iter().find(|member| member.message == appended.id);
+    let uid = trashed.expect("the last copy goes there").uid;
+    record(format!("destroying {}", appended.id));
+    change(MailboxOp::remove_messages(trash, vec![uid])).await;
+    record(format!("destroyed {}", appended.id));
+}
+
 /// Not a test on its own: the process the loop starts and kills.
 #[test]
 fn child_process() {
@@ -156,21 +263,11 @@ fn child_process() {
     };
     let next = asked(&root).keys().next_back().map_or(0, |last| last + 1);
     let next = Arc::new(AtomicU64::new(next));
-    let side_channel = OpenOptions::new()
-        .append(true)
-        .open(acknowledgements(&root))
-        .expect("side channel");
-    let side_channel = Arc::new(Mutex::new(side_channel));
-    let record = move |line: String| {
-        let mut side_channel = side_channel.lock().expect("no writer panicked");
-        side_channel
-            .write_all(format!("{line}\n").as_bytes())
-            .expect("written");
-        side_channel.sync_data().expect("synced");
-    };
+    let record = recorder(&acknowledgements(&root));
+    let record_change = recorder(&changes(&root));
     runtime().block_on(async {
         let (store, directory) = start(&root, Arc::new(SystemClock)).await;
-        let account = user(&store, &directory).await;
+        let [account, changed] = users(&store, &directory).await;
         let directory = Arc::new(directory);
         let delivery = Arc::new(Delivery::new(Arc::new(SystemClock)));
         println!("{READY}");
@@ -209,15 +306,26 @@ fn child_process() {
                 }
             });
         }
+        for session in 0..SESSIONS {
+            let (store, directory) = (Arc::clone(&store), Arc::clone(&directory));
+            let (delivery, record) = (Arc::clone(&delivery), record_change.clone());
+            let mut rng = Rng(SystemClock.now_unix_ms().cast_unsigned() + session as u64);
+            deliveries.spawn(async move {
+                loop {
+                    change_mail(&store, &directory, &delivery, changed, &mut rng, &record).await;
+                }
+            });
+        }
         // Without a grace period, so that it takes blobs a delivery is about
         // to name.
-        let name = DatabaseName::Account(account);
         deliveries.spawn(async move {
             loop {
-                store
-                    .collect_blobs_for_tests(name, Duration::ZERO, Duration::ZERO)
-                    .await
-                    .expect("collected");
+                for name in [account, changed].map(DatabaseName::Account) {
+                    store
+                        .collect_blobs_for_tests(name, Duration::ZERO, Duration::ZERO)
+                        .await
+                        .expect("collected");
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
@@ -388,11 +496,37 @@ struct Seen {
     committed: usize,
     /// And those whose message is not.
     lost: usize,
+    /// Messages of the second account that were destroyed.
+    destroyed: usize,
+}
+
+/// Checks the mail of the account that sessions changed, and gives how many
+/// messages were destroyed.
+async fn check_changes(root: &Path, store: &Store, account: AccountId) -> usize {
+    check_mail(store, account).await;
+    let text = std::fs::read_to_string(changes(root)).expect("side channel");
+    // What was last said of each message.
+    let mut last: BTreeMap<MessageId, &str> = BTreeMap::new();
+    for line in text.lines() {
+        let (what, id) = line.split_once(' ').expect("two words");
+        last.insert(id.parse().expect("an id"), what);
+    }
+    for (&id, &what) in &last {
+        let is_there = store.message(account, id).await.expect("read").is_some();
+        match what {
+            "appended" => assert!(is_there, "{id} was appended and is lost"),
+            "destroying" => {}
+            "destroyed" => assert!(!is_there, "{id} was destroyed and is back"),
+            _ => panic!("{what}"),
+        }
+    }
+    last.values().filter(|&&what| what == "destroyed").count()
 }
 
 async fn check(root: &Path) -> Seen {
     let (store, directory) = start(root, Arc::new(SystemClock)).await;
-    let account = user(&store, &directory).await;
+    let [account, changed] = users(&store, &directory).await;
+    let destroyed = check_changes(root, &store, changed).await;
     let rows = inbox(&store, account).await;
 
     let asked = asked(root);
@@ -437,6 +571,7 @@ async fn check(root: &Path) -> Seen {
         delivered: rows.len(),
         committed: rows.len() - answered,
         lost: asked.len() - rows.len(),
+        destroyed,
     };
 
     directory.finish().await;
@@ -472,13 +607,16 @@ fn deliveries_survive_forced_kills() {
         total.delivered += seen.delivered;
         total.committed += seen.committed;
         total.lost += seen.lost;
+        total.destroyed += seen.destroyed;
     }
     println!(
-        "deliveries: {kills} kills, {} messages, {} of them never answered, {} deliveries cut",
-        total.delivered, total.committed, total.lost
+        "deliveries: {kills} kills, {} messages, {} of them never answered, {} deliveries cut, \
+         {} messages of the other account destroyed",
+        total.delivered, total.committed, total.lost, total.destroyed
     );
     if kills >= IN_DELIVERY_FROM_KILLS {
         assert!(total.delivered > 0, "nothing was delivered");
         assert!(total.lost > 0, "no kill landed in a delivery");
+        assert!(total.destroyed > 0, "no message was destroyed");
     }
 }

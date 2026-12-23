@@ -28,6 +28,7 @@ use tabellarius_types::id::{AccountId, QueueBlobId};
 use tabellarius_types::limits::{
     BLOB_COLLECTION_FILES_PER_TRANSACTION, BLOB_COLLECTION_GRACE, BLOB_COLLECTION_MIN_INTERVAL,
 };
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::database::{BLOB_MARKS_TABLE, Database, DatabaseName, lock};
 use crate::error::StoreError;
@@ -1310,9 +1311,18 @@ fn referenced_and_marked(
     Ok((referenced, marked))
 }
 
-/// One collection pass over the blob directory `root` of `database`. The
-/// directory is listed, and the referenced blobs and the marks read,
-/// outside the writer; then writer transactions of at most
+/// What a pass found in the blob directory `root` of a database naming blobs
+/// of `kind`.
+struct Listing {
+    kind: BlobKind,
+    root: PathBuf,
+    listed: Vec<Listed>,
+}
+
+/// One collection pass over the blob directory `root` of `database`, whose
+/// files were `listed` before: a blob whose row came after the listing is
+/// then among the referenced ones. These and the marks are read outside the
+/// writer; then writer transactions of at most
 /// `files_per_transaction` files re-check each file that looked
 /// unreferenced against the rows before marking or deleting it. A file is
 /// deleted only when its mark is older than the grace by the wall clock
@@ -1322,17 +1332,17 @@ fn referenced_and_marked(
 fn collect(
     on_pool: &OnPool,
     database: &Database,
+    read_permit: OwnedSemaphorePermit,
     state: &OpenState,
-    kind: BlobKind,
-    root: &Path,
+    Listing { kind, root, listed }: Listing,
     settings: CollectionSettings,
 ) -> Result<CollectedBlobs, StoreError> {
     let registry = state.registry.as_ref();
     let clock = state.clock.as_ref();
-    let listed = list_blob_directory(on_pool, root, kind)?;
     let (referenced_ids, marked) = database.read(on_pool, |connection| {
         referenced_and_marked(connection, registry, kind)
     })?;
+    drop(read_permit);
     let mut collected = CollectedBlobs::default();
     let mut work = Vec::new();
     let mut present = BTreeSet::new();
@@ -1458,7 +1468,7 @@ fn collect(
                         let seen_before =
                             seen_in < pass && now.saturating_sub(seen_at) >= settings.min_interval;
                         if past_grace && seen_before {
-                            delete_blob_file(state, kind, root, &path)?;
+                            delete_blob_file(state, kind, &root, &path)?;
                             unmark(relative).map_err(StoreError::sql(database.path()))?;
                             sightings.first_seen.remove(relative);
                             match entry {
@@ -1695,8 +1705,27 @@ impl Store {
         let state = Arc::clone(self.state()?);
         let root =
             blob_root(&state.data_directory, name).ok_or(StoreError::NoBlobs { database: name })?;
+        // The listing reads a directory per few blobs: it takes no connection
+        // from the sessions meanwhile.
+        #[cfg(any(test, feature = "test-families"))]
+        let paused = Arc::clone(&state);
+        let listing = self
+            .pool
+            .run(move |on_pool| {
+                let listed = list_blob_directory(on_pool, &root, kind)?;
+                #[cfg(any(test, feature = "test-families"))]
+                paused
+                    .seams
+                    .pause_here(crate::seams::PausePoint::BlobsListed);
+                Ok::<_, StoreError>(Listing { kind, root, listed })
+            })
+            .await?;
+        let permit = Arc::clone(&database.read_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Closed)?;
         self.pool
-            .run(move |on_pool| collect(on_pool, &database, &state, kind, &root, settings))
+            .run(move |on_pool| collect(on_pool, &database, permit, &state, listing, settings))
             .await
     }
 }

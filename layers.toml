@@ -73,7 +73,7 @@ may_depend_on = ["delivery", "queue", "identity", "auth", "directory", "spam", "
 
 [crates.imap]
 layer = 3
-may_depend_on = ["store", "search", "auth", "directory", "query", "mime"]
+may_depend_on = ["delivery", "store", "search", "auth", "directory", "query", "mime"]
 
 [crates.jmap]
 layer = 3

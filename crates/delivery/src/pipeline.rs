@@ -7,15 +7,16 @@ use std::sync::Arc;
 use tabellarius_directory::{AccountState, Directory, Snapshot};
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
 use tabellarius_store::{
-    Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp, MessageMetadata,
-    NewMessage, OpenFlow, Store, StoreError,
+    AppendedMessage, Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp,
+    MessageMetadata, NewMessage, OpenFlow, Store, StoreError,
 };
 use tabellarius_types::Clock;
-use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::actor::{self, Actor, Principal};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{DELIVERY_BLOB_WRITES_MAX, MESSAGE_METADATA_MAX_BYTES};
 use tabellarius_types::peer::OriginalClient;
 
+use crate::append::{AppendError, AppendTarget, AppendedBytes};
 use crate::content::{Assembly, IncomingMessage, StoredBytes, stored_size};
 use crate::fan_out::FanOut;
 use crate::holds::{Hand, Hold, Thing};
@@ -110,7 +111,6 @@ pub(crate) struct Received {
 
 /// A message once it was read.
 struct ReadMessage {
-    origin: Origin,
     received: Received,
     bytes: StoredBytes,
     metadata: MessageMetadata,
@@ -119,19 +119,32 @@ struct ReadMessage {
 
 impl ReadMessage {
     /// Reads what the bytes to store say, for which `memory` was counted.
-    fn of(bytes: Vec<u8>, mut memory: Memory, origin: Origin, received: Received) -> Self {
+    fn of(bytes: Vec<u8>, mut memory: Memory, received: Received) -> Self {
         let mut message = tabellarius_mime::read(&bytes);
         let answers = metadata::take_answers(&mut message);
         let metadata = metadata::metadata(message);
         memory.shrink_to(bytes.len() + kept_beside_the_bytes(&answers, &received.client));
         Self {
-            origin,
             received,
             bytes: StoredBytes::new(bytes, memory),
             metadata,
             answers,
         }
     }
+}
+
+/// What puts a message in an account.
+#[derive(Clone, Copy)]
+enum Commit<'a> {
+    /// A delivery, to the Inbox. The step of `flow` goes in the same commit,
+    /// so the message and the record that it is there are both in the account
+    /// or neither is.
+    Delivery {
+        origin: Origin,
+        flow: Option<&'a OpenFlow<FanOut>>,
+    },
+    /// A session of the User.
+    Append(&'a AppendTarget),
 }
 
 /// The copy of one account of a recorded message.
@@ -242,18 +255,58 @@ impl Delivery {
         let (message, place) = store
             .run_blocking(move || {
                 let bytes = message.read()?;
-                Ok((ReadMessage::of(bytes, memory, origin, received), place))
+                Ok((ReadMessage::of(bytes, memory, received), place))
             })
             .await?
             .map_err(unreadable)?;
-        match self
-            .store(store, account, message, Some(place), None)
-            .await?
-        {
+        let commit = Commit::Delivery { origin, flow: None };
+        let stored = self.store(store, account, message, Some(place), commit);
+        match stored.await? {
             Some(place) => Ok(Delivered { account, place }),
             // Only the step of a flow can be there already.
             None => Err(StoreError::Closed.into()),
         }
+    }
+
+    /// Puts `message` in the Mailbox `target` names, with its flags, and
+    /// answers once it is on stable storage there. The bytes are stored as
+    /// they are, with no trace header and through none of the steps a
+    /// delivery takes: the User knows the message and says where it goes.
+    ///
+    /// One of more than `size_max` bytes is refused before it waits for its
+    /// turn. An error, or a caller that goes away, leaves what it leaves for
+    /// [`Delivery::deliver`].
+    pub async fn append(
+        &self,
+        store: &Store,
+        directory: &Directory,
+        target: AppendTarget,
+        message: AppendedBytes,
+        size_max: usize,
+    ) -> Result<DeliveredMessage, AppendError> {
+        if message.size > size_max {
+            return Err(AppendError::TooLarge);
+        }
+        let turn = self.turns.next(message.size).await;
+        let (memory, place) = turn.ok_or(StoreError::Closed)?;
+        state_of(&directory.snapshot(), target.account)?;
+        let received = Received {
+            client: OriginalClient::default(),
+            at_unix_ms: message.received_at_unix_ms,
+        };
+        let (message, place) = store
+            .run_blocking(move || {
+                let mut assembly = Assembly::new("", message.size)?;
+                let mut bytes = message.bytes;
+                io::copy(&mut bytes, &mut assembly)?;
+                let bytes = assembly.finish()?;
+                Ok((ReadMessage::of(bytes, memory, received), place))
+            })
+            .await?
+            .map_err(unreadable)?;
+        let commit = Commit::Append(&target);
+        let stored = self.store(store, target.account, message, Some(place), commit);
+        stored.await?.ok_or(StoreError::Closed.into())
     }
 
     /// What became of the copy of `account` for the record of `flow`, when
@@ -327,7 +380,7 @@ impl Delivery {
         let (message, _place) = store
             .run_blocking(move || {
                 let bytes = reading.assembly.finish()?;
-                let message = ReadMessage::of(bytes, reading.memory, Origin::Mail, received);
+                let message = ReadMessage::of(bytes, reading.memory, received);
                 Ok((message, reading.place))
             })
             .await
@@ -336,15 +389,18 @@ impl Delivery {
         let account = copy.recipient.account;
         let in_hand = hand.take(Thing::Account(account)).await;
         let _in_hand = in_hand.ok_or(CopyError::AccountHangs)?;
-        self.store(store, account, message, None, Some(&copy.flow))
-            .await?;
+        let commit = Commit::Delivery {
+            origin: Origin::Mail,
+            flow: Some(&copy.flow),
+        };
+        self.store(store, account, message, None, commit).await?;
         Ok(())
     }
 
     /// Writes the blob of `message` then commits the op naming it, and both
     /// again when the blob was lost in between: it was stored already and
     /// was collected, or the key it was sealed under retired. Gives where the
-    /// message is, or `None` when `flow` was applied to the account before.
+    /// message is, or `None` when the flow was applied to the account before.
     /// `place` is given back once the blob is written.
     async fn store(
         &self,
@@ -352,7 +408,7 @@ impl Delivery {
         account: AccountId,
         message: ReadMessage,
         place: Option<Place>,
-        flow: Option<&OpenFlow<FanOut>>,
+        commit: Commit<'_>,
     ) -> Result<Option<DeliveredMessage>, DeliveryError> {
         // The first writing is under the place of the reading. A later one,
         // rare as it is, goes without: waiting for a place while holding
@@ -376,7 +432,7 @@ impl Delivery {
                         metadata: message.metadata.clone(),
                         answers: message.answers.clone(),
                     };
-                    match self.commit(store, account, new, message.origin, flow).await {
+                    match self.commit(store, account, new, commit).await {
                         Ok(place) => return Ok(place),
                         Err(error) => error,
                     }
@@ -397,20 +453,31 @@ impl Delivery {
         }
     }
 
-    /// The one place a delivery is committed. The step of `flow` goes in the
-    /// same commit, so the message and the record that it is there are both
-    /// in the account or neither is.
+    /// The one place a message is committed to an account.
     async fn commit(
         &self,
         store: &Store,
         account: AccountId,
         message: NewMessage,
-        origin: Origin,
-        flow: Option<&OpenFlow<FanOut>>,
+        commit: Commit<'_>,
     ) -> Result<Option<DeliveredMessage>, StoreError> {
-        let actor = Actor::new(Principal::System);
-        let mut batch = Batch::new(actor, origin.recorded(), self.clock.now_unix_ms());
-        batch.push::<MailboxFamily>(MailboxOp::deliver_message(message));
+        let (actor, origin, op, flow) = match commit {
+            Commit::Delivery { origin, flow } => {
+                let op = MailboxOp::deliver_message(message);
+                (Actor::new(Principal::System), origin.recorded(), op, flow)
+            }
+            Commit::Append(target) => {
+                let op = MailboxOp::append_message(AppendedMessage {
+                    mailbox: target.mailbox,
+                    message,
+                    keywords: target.keywords.clone(),
+                    deleted: target.deleted,
+                });
+                (target.actor.clone(), actor::Origin::User, op, None)
+            }
+        };
+        let mut batch = Batch::new(actor, origin, self.clock.now_unix_ms());
+        batch.push::<MailboxFamily>(op);
         let target = DatabaseName::Account(account);
         let committed = match flow {
             None => store.submit(target, batch).await?,
@@ -420,7 +487,8 @@ impl Delivery {
             },
         };
         match committed.op::<MailboxFamily>(0) {
-            Some(MailboxOp::DeliverMessage(delivery)) => delivery.place(),
+            Some(MailboxOp::DeliverMessage(op)) => op.place(),
+            Some(MailboxOp::AppendMessage(op)) => op.place(),
             _ => None,
         }
         .map(Some)

@@ -5,8 +5,8 @@
 //! registry without it. The store's own suite runs the same property over
 //! its test families.
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env::VarError;
 use std::fs;
 use std::hash::BuildHasher;
@@ -30,8 +30,8 @@ use tabellarius_auth::{
 use tabellarius_config::Settings;
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_delivery::{
-    Delivery, Destination, FanOut, IncomingMessage, Receipt, ReceivedMail, Reception, Recipient,
-    ReturnPath,
+    AppendTarget, AppendedBytes, Delivery, Destination, FanOut, IncomingMessage, Receipt,
+    ReceivedMail, Reception, Recipient, ReturnPath,
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
 use tabellarius_queue::{
@@ -40,14 +40,14 @@ use tabellarius_queue::{
 };
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
-    Batch, DatabaseKind, DatabaseName, KeyringFamily, KeyringOp, RetireAccountDek, SequenceFamily,
-    SequenceOp, Store,
+    Batch, DatabaseKind, DatabaseName, FlagAction, FlagChange, KeyringFamily, KeyringOp, Keyword,
+    MailboxFamily, MailboxName, MailboxOp, RetireAccountDek, SequenceFamily, SequenceOp, Store,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::id::{AccountId, AliasId, AllocatedId};
+use tabellarius_types::id::{AccountId, AliasId, AllocatedId, MailboxId};
 use tabellarius_types::limits::INBOUND_RECORD_RETENTION;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
@@ -519,6 +519,130 @@ impl Run<'_> {
             .expect("delivered");
     }
 
+    /// Appends a message to a Mailbox of the first account, any but
+    /// `except`, and gives the Mailbox with the UIDs that are there.
+    async fn append(&mut self, except: Option<MailboxId>) -> (MailboxId, Vec<u32>) {
+        let mailboxes = self.store.mailboxes(account(HOME)).await.expect("read");
+        let mut mailboxes: Vec<MailboxId> = mailboxes.iter().map(|mailbox| mailbox.id).collect();
+        mailboxes.retain(|&mailbox| Some(mailbox) != except);
+        let picked = self.generator.below(mailboxes.len() as u64);
+        let mailbox = mailboxes[usize::try_from(picked).expect("small")];
+        self.append_to(mailbox).await;
+        let members = self.store.memberships(account(HOME), mailbox, 1..=u32::MAX);
+        let members = members.await.expect("read");
+        (mailbox, members.iter().map(|member| member.uid).collect())
+    }
+
+    async fn append_to(&mut self, mailbox: MailboxId) {
+        let keywords = [Keyword::SEEN, Keyword::DRAFT];
+        let keywords = keywords
+            .into_iter()
+            .filter(|_| self.generator.below(2) == 0);
+        let target = AppendTarget {
+            keywords: keywords.collect(),
+            deleted: self.generator.below(2) == 0,
+            actor: self.actor(),
+            account: account(HOME),
+            mailbox,
+        };
+        let text = format!(
+            "Subject: subject {}\r\n\r\nA text.\r\n",
+            self.generator.below(9)
+        );
+        let bytes = AppendedBytes {
+            received_at_unix_ms: AT,
+            size: text.len(),
+            bytes: Box::new(Cursor::new(text)),
+        };
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT));
+        Delivery::new(clock)
+            .append(&self.store, &self.directory, target, bytes, usize::MAX)
+            .await
+            .expect("appended");
+    }
+
+    /// Creates a Mailbox below another new one in the first account.
+    async fn new_mailbox(&mut self) -> MailboxId {
+        let name = self.mailbox_name();
+        self.change_mail(MailboxOp::create_mailbox(name.clone()))
+            .await;
+        let mailboxes = self.store.mailboxes(account(HOME)).await.expect("read");
+        let created = mailboxes.iter().find(|mailbox| mailbox.name == name);
+        created.expect("it was created").id
+    }
+
+    fn mailbox_name(&mut self) -> MailboxName {
+        let name = format!("a{:x}/b", self.generator.next());
+        MailboxName::parse(&name).expect("a name")
+    }
+
+    async fn change_mail(&mut self, op: MailboxOp) {
+        self.commit(DatabaseName::Account(account(HOME)), |_, batch| {
+            batch.push::<MailboxFamily>(op);
+        })
+        .await;
+    }
+
+    /// An op of the variant `name` on the mail of the first account.
+    async fn submit_mailbox(&mut self, name: &str) {
+        let op = match name {
+            "AppendMessage" => {
+                self.append(None).await;
+                return;
+            }
+            "ChangeFlags" => {
+                let (mailbox, uids) = self.append(None).await;
+                let actions = [FlagAction::Add, FlagAction::Remove, FlagAction::Replace];
+                let picked = self.generator.below(actions.len() as u64);
+                let change = FlagChange {
+                    action: actions[usize::try_from(picked).expect("small")],
+                    keywords: BTreeSet::from([Keyword::SEEN]),
+                    deleted: self.generator.below(2) == 0,
+                };
+                MailboxOp::change_flags(mailbox, uids, change)
+            }
+            "CopyMessages" | "MoveMessages" => {
+                let to = self.append(None).await.0;
+                // Within one Mailbox sometimes.
+                let except = (self.generator.below(4) > 0).then_some(to);
+                let (from, uids) = self.append(except).await;
+                if name == "CopyMessages" {
+                    MailboxOp::copy_messages(from, to, uids)
+                } else {
+                    MailboxOp::move_messages(from, to, uids)
+                }
+            }
+            "RemoveMessages" => {
+                let (mailbox, uids) = self.append(None).await;
+                match self.generator.below(2) {
+                    0 => MailboxOp::expunge(mailbox, uids),
+                    _ => MailboxOp::remove_messages(mailbox, uids),
+                }
+            }
+            "CreateMailbox" => {
+                self.new_mailbox().await;
+                return;
+            }
+            "RenameMailbox" => {
+                let mailbox = self.new_mailbox().await;
+                let name = self.mailbox_name();
+                MailboxOp::rename_mailbox(mailbox, name)
+            }
+            "DeleteMailbox" => {
+                let mailbox = self.new_mailbox().await;
+                self.append_to(mailbox).await;
+                MailboxOp::delete_mailbox(mailbox)
+            }
+            "SubscribeMailbox" => {
+                let (mailbox, _) = self.append(None).await;
+                let subscribed = self.generator.below(2) == 0;
+                MailboxOp::subscribe_mailbox(mailbox, subscribed)
+            }
+            _ => panic!("no generator for {name} of mailbox: add one here with the variant"),
+        };
+        self.change_mail(op).await;
+    }
+
     /// Receives `text` for the first account and another one, and has both
     /// get their copies.
     async fn fan_out(&mut self, reception: &Reception, text: String) {
@@ -921,6 +1045,7 @@ impl Run<'_> {
                 self.new_mailbox_account().await;
             }
             ("mailbox", "DeliverMessage") => self.deliver().await,
+            ("mailbox", name) => self.submit_mailbox(name).await,
             ("queue", name) => self.submit_queue(name).await,
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {

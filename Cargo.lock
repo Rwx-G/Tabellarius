@@ -2234,6 +2234,7 @@ dependencies = [
 name = "tabellarius-store"
 version = "0.1.0"
 dependencies = [
+ "icu_normalizer",
  "postcard",
  "rusqlite",
  "serde",
