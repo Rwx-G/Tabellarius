@@ -8,7 +8,7 @@ Author: Romain G. Date: 2026-12-20. Story 1.3, decides AD-10.
 The exit rule is met for the build, for Postfix in both directions and for
 outbound delivery to the major MX. Inbound delivery *from* the major
 providers was not run: the owner dropped the live VPS window, so those
-cells move to story 2.14 (interim host on live traffic), which already
+cells moved to story 2.14 (interim host on live traffic), which already
 covers AD-10.
 
 Exit rule (spine, spike table): "aws-lc-sys builds in the Docker image;
@@ -22,7 +22,7 @@ classical and plaintext fallbacks".
 | Classical fallback | met | `results/local.jsonl` (middlebox cells) |
 | Plaintext fallback, never under a TLS requirement | met | `results/local.jsonl` (old-peer cells) |
 | Major MX, outbound | met for 6 of 8; Orange and Free not reached at the TLS step | `results/pc-outbound.jsonl` |
-| Major MX, inbound | pending, story 2.14 | none |
+| Major MX, inbound | not measured yet, see [the live measures](#live-measures-from-the-interim-host) | none |
 | TLS 1.0 and 1.1 never negotiated | met in every cell | all results |
 | No post-quantum group offered alone | met | `results/local.jsonl` (`offered-groups`) |
 
@@ -77,8 +77,8 @@ the evidence is redacted to `192.0.2.10`.
 | Free | not reached | | `502` to EHLO before STARTTLS |
 
 No provider needed a retry. The two that were not reached failed for
-reasons unrelated to TLS. They will be measured from the interim host
-(story 2.14), whose address and reverse DNS are those of a real MX.
+reasons unrelated to TLS. They are to be measured from the interim host,
+whose address and reverse DNS are those of a real MX (below).
 
 ## Findings
 
@@ -113,12 +113,99 @@ reasons unrelated to TLS. They will be measured from the interim host
    rustls ClientHello with `protocol_version`. The NFR-18 floor needs no
    configuration beyond the rustls defaults.
 
-## Pending, carried by story 2.14
+## Live measures, from the interim host
 
-- Inbound cells from Gmail, Outlook.com, Yahoo, iCloud, Proton, GMX,
-  Orange, Free and the owner's Modoboa.
-- Outbound cells for Orange, Free and the owner's Modoboa, from the interim
-  host's address.
+Story 2.14. Nothing in this section is measured yet: the steps are the
+owner's, on a host installed by `docs/operations/interim-host.md`. A cell is
+filled from what the steps show, or says why the peer was not reached.
+
+### Inbound
+
+| From | Version | Key exchange | Cipher | Date |
+| --- | --- | --- | --- | --- |
+| Gmail | not measured | not measured | not measured | not measured |
+| Outlook.com | not measured | not measured | not measured | not measured |
+| Yahoo | not measured | not measured | not measured | not measured |
+| iCloud | not measured | not measured | not measured | not measured |
+| Proton | not measured | not measured | not measured | not measured |
+| GMX | not measured | not measured | not measured | not measured |
+| Orange | not measured | not measured | not measured | not measured |
+| Free | not measured | not measured | not measured | not measured |
+| The owner's Modoboa | not measured | not measured | not measured | not measured |
+
+### Outbound
+
+| To | Version | Key exchange | Cipher | Date |
+| --- | --- | --- | --- | --- |
+| Orange | not measured | not measured | not measured | not measured |
+| Free | not measured | not measured | not measured | not measured |
+| The owner's Modoboa | not measured | not measured | not measured | not measured |
+
+### Steps
+
+`<host>` is the name of the mail host, `<domain>` a test domain whose MX
+record names it.
+
+1. On the host, have a certificate, without which `STARTTLS` is not offered:
+   `tabellarius admin config set acme.contact <address>`, then
+   `tabellarius admin certificates list` until it shows the one of `<host>`.
+2. `tabellarius admin domain add <domain>`, then
+   `tabellarius admin account create user01@<domain>`.
+   `tabellarius admin domain verify <domain>` must pass its MX record.
+3. From an account at each provider of the first table, and from the Modoboa
+   server, send one message to `user01@<domain>`, with the name of the
+   provider as its subject. A provider whose handshake fails may come back
+   only after some minutes.
+4. On the development machine, in a clone at the version the host runs, build
+   what reads the mail, and copy the directory `target/mail-reader` to the
+   host:
+
+   ```sh
+   docker build --build-arg CI_IMAGE="$(sh scripts/ci-image.sh)" \
+     --file tests/e2e/sut/Dockerfile --target mail-reader \
+     --output type=local,dest=target/mail-reader .
+   ```
+
+5. On the host, as root, write the mail out and look at what the server found
+   when it received it. The service is stopped for some seconds, and the
+   senders come back.
+
+   ```sh
+   sh mail-reader/read-mail.sh mail
+   grep -r -m 1 -A 1 '^Received: from ' mail
+   grep -r -m 1 -i '^Subject:' mail
+   ```
+
+   The second line of each header reads `by <host> with ESMTPS id <id> tls
+   <cipher> group <key exchange> (<version>);`. `ESMTP` without the `S` is a
+   message that came in plaintext: write that. Then delete the directory
+   `mail`: it holds the messages in clear.
+6. The server cannot send yet, so the client of this spike measures the other
+   direction. It has the policy of AD-10, says `EHLO`, `STARTTLS`, `EHLO` and
+   `QUIT`, and sends no mail. On the development machine, in an empty
+   directory `s3`, beside a clone of the repository:
+
+   ```sh
+   git -C tabellarius archive a3ac7c2650ed spikes/s3-tls | tar -x -C s3
+   sh s3/spikes/s3-tls/live/pack.sh
+   docker run --rm tabellarius-s3-tls:live cat /usr/local/bin/s3-tls > s3-tls
+   ```
+
+   Copy `s3-tls` to the host. There, for `orange.fr`, `free.fr` and the domain
+   of the Modoboa server, with the MX host of the lowest preference that
+   `dig +short MX <domain>` shows:
+
+   ```sh
+   chmod +x s3-tls
+   ./s3-tls client --host <MX host> --peer <label> --ehlo <host>
+   ```
+
+   The line with `"final":true` has the `version`, the `group` and the
+   `suite`, or in `detail` why there are none.
+7. Fill the tables in, and keep the lines of step 6 in
+   `results/live-outbound.jsonl`. No name, address or certificate digest of
+   the owner's servers goes into either: `mail.example.com`, `192.0.2.10` and
+   `owner-modoboa` stand for them.
 
 ## What remains of the spike
 

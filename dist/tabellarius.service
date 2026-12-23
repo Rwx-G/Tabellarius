@@ -50,6 +50,9 @@ TimeoutStopSec=45s
 
 LimitNOFILE=65536
 MemoryMax=1536M
+# How many arenas glibc allocates from. Without it they grow with the
+# processors of the host, and so does the memory they hold free.
+Environment=MALLOC_ARENA_MAX=2
 # Memory holds keys and mail: none of it goes to the swap space, nor to a
 # core file. With a limit of 0 the kernel still hands the memory to a crash
 # handler (`kernel.core_pattern`), and with 1 to none; no file is that small.

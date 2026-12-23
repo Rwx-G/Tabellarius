@@ -154,7 +154,7 @@ tabellarius admin status
 
 It keeps the version that runs as `tabellarius.previous`, the one known to work, whatever is installed. It can be run again: the new version is never kept in the place of the old one. It stops before it changes anything when the service does not run: roll back first.
 
-Never run `tabellarius keys init` again: the new binary opens the same credential and the same data directory.
+Never run `tabellarius keys init` again: the new binary opens the same credential and the same data directory, and the mail stored before is kept as it is, under the same keys.
 
 ### Roll back
 
@@ -171,7 +171,7 @@ When files of `dist/` had changed, first run the second block of [step 2](#2-ins
 
 ## What carries over
 
-This host becomes the Cutover host, the one the real domains move to. Its data directory, its credential and its bootstrap file are kept as they are: the setup page and the package adopt them, and never create others beside them, change the key or ask for a reinstall. The Recovery bundle will be made from the key this host already has. Until then:
+This host becomes the Cutover host, the one the real domains move to. Its credential, its data directory and its bootstrap file are kept as they are. The package, the setup page and the Recovery bundle adopt them: the first two never create others beside them, change the key or ask for a reinstall, and the third is made from the key this host already has. Until then:
 
 - keep `/var/lib/tabellarius`, `/etc/credstore.encrypted/tabellarius-master-key`, `/var/lib/systemd/credential.secret`, `/etc/machine-id` and `/etc/tabellarius/tabellarius.toml`;
 - do not reinstall the host.

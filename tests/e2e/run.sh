@@ -29,8 +29,9 @@
 #           names its own client while it is a Trusted relay.
 #   host    docs/operations/interim-host.md, followed with the commands it
 #           gives on a host that runs systemd: the Master key, the checks of
-#           the host, which first do not pass, the service under its unit, a
-#           new version and the way back.
+#           the host, which first do not pass, the service under its unit,
+#           mail on port 25, a new version that has to keep it whole, and
+#           the way back.
 #   online  the server, with a route out and the nameserver of that IP
 #           address, authenticates the root zone, the only one it asks
 #           about, from its built-in root keys, and `tabellarius preflight`

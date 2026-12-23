@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
 use tabellarius_store::test_families::{TEST_KEK_HEX, test_master_keys};
+use tabellarius_types::limits::GLIBC_MALLOC_ARENAS;
 use tabellarius_types::{Clock, SystemClock};
 
 use crate::exit_status;
@@ -34,6 +35,9 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(30);
 /// Names the server binary to test, a release build for the startup gate;
 /// the tests build one themselves otherwise.
 const BINARY_VARIABLE: &str = "TABELLARIUS_SERVER_BINARY";
+
+/// By which glibc is told how many arenas to allocate from (`mallopt(3)`).
+pub(super) const ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
 
 /// In the runtime directory, tells the child to let the held commit go.
 pub(super) const RELEASE_FILE: &str = "release";
@@ -232,10 +236,14 @@ impl Site {
         command
     }
 
-    /// `tabellarius serve` with this site's file.
+    /// `tabellarius serve` with this site's file, and the allocator the unit
+    /// of `dist/` gives it: what a tier measures is what a host would hold.
     pub(super) fn serve_command(&self) -> Command {
         let mut command = self.command(server_binary(), SERVICE_UID);
-        command.args(["serve", "--config"]).arg(self.config());
+        command
+            .args(["serve", "--config"])
+            .arg(self.config())
+            .env(ARENAS_VARIABLE, GLIBC_MALLOC_ARENAS.to_string());
         command
     }
 

@@ -127,6 +127,10 @@ it under load, so the proposal is to compare throughput and latency under
 load before `dist` sets it (`types::limits::GLIBC_MALLOC_ARENAS` holds the
 value the budget assumes).
 
+Compared since, on the real binary (story 2.14, 2026-12-23): the cap has a
+cost under load, which the owner accepted, and `dist` sets it. The figures
+are in `docs/testing.md`, under "Tests of port 25".
+
 ## Page cache size and NFR-6
 
 S1 ran 4 MiB of page cache per connection. With every cache full that is

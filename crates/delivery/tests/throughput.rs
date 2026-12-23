@@ -23,12 +23,14 @@ use tabellarius_types::id::AccountId;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
+#[path = "support/mix.rs"]
+mod mix;
 mod support;
 
+use mix::{REQUIRED_PER_SECOND, SIZES};
 use support::{Rng, add_account, start};
 
-/// The messages the server must take in a second.
-const REQUIRED_PER_SECOND: u32 = 10;
+const MEDIAN: usize = 75_000;
 const OFFERED_FOR_SECONDS: usize = 60;
 const FLAT_OUT_MESSAGES: usize = 600;
 /// Those a client of the flat out run waits for at once, more than are read
@@ -36,13 +38,6 @@ const FLAT_OUT_MESSAGES: usize = 600;
 const FLAT_OUT_AT_ONCE: usize = 16;
 /// The accounts of the reference load.
 const ACCOUNTS: usize = tabellarius_types::limits::REFERENCE_ACCOUNTS as usize;
-
-/// The sizes of the mix, each as often as the others: mail without a file,
-/// then with one or more.
-const SIZES: [usize; 11] = [
-    4_000, 9_000, 20_000, 35_000, 60_000, 75_000, 95_000, 150_000, 300_000, 900_000, 4_000_000,
-];
-const MEDIAN: usize = 75_000;
 
 struct Site {
     root: PathBuf,

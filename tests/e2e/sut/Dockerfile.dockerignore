@@ -11,5 +11,6 @@ crates/*/target/
 # The tests of the binary read it.
 !docs/operations/interim-host.md
 !tests/e2e/host/tabellarius
+!tests/e2e/host/read-mail.sh
 !third_party/
 third_party/*/target/

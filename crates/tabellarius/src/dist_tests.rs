@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use tabellarius_crypto::CREDENTIAL_NAME;
 use tabellarius_types::limits::{
-    DRAIN_DEADLINE_MAX, SERVICE_LOG_RETENTION, SERVICE_WATCHDOG_PERIOD, SPOOL_FILES_BYTES,
+    DRAIN_DEADLINE_MAX, GLIBC_MALLOC_ARENAS, SERVICE_LOG_RETENTION, SERVICE_WATCHDOG_PERIOD,
+    SPOOL_FILES_BYTES,
 };
 
 use crate::admin_socket::DEFAULT_RUNTIME_DIRECTORY;
@@ -90,6 +91,15 @@ fn the_unit_sets_the_limits_it_was_reviewed_with() {
     ] {
         assert_eq!(value(UNIT, key), expected, "{key}=");
     }
+}
+
+/// The budget of `types::limits` counts on it.
+#[test]
+fn the_unit_caps_the_arenas_of_the_allocator() {
+    assert_eq!(
+        value(UNIT, "Environment"),
+        format!("MALLOC_ARENA_MAX={GLIBC_MALLOC_ARENAS}")
+    );
 }
 
 #[test]

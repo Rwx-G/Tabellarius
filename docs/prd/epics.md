@@ -1776,7 +1776,7 @@ So that slices 1 and 2 run on live traffic and the same host, key and data direc
 **When** its binary is replaced by a newer build and the service restarted
 **Then** the same credential and data directory are opened, no key or credential is created, and every stored message is still read
 **And** the procedure states that this host becomes the Cutover host: packaging, setup and the Recovery bundle later adopt its credential and data directory as they are, never through a reinstall
-**And** `MALLOC_ARENA_MAX` is set in the unit and the e2e image, from `types::limits::GLIBC_MALLOC_ARENAS`, only once the throughput benchmark of story 2.9 on the real binary shows no throughput or latency loss under load against a run without it, since spike S4 measured the cap at idle only (from story 1.6)
+**And** `MALLOC_ARENA_MAX` is set in the unit and the e2e image, from `types::limits::GLIBC_MALLOC_ARENAS`, after a benchmark under load on the real binary against a run without it, whose cost the owner accepted on 2026-12-23: about 8% of the flat-out throughput with files in memory, and about 0.4 ms on a median latency of 14 ms on disk (from story 1.6)
 **And** the S3 live cells the development PC could not reach are measured from this host and recorded in `spikes/s3-tls/VERDICT.md`: inbound TLS from Gmail, Outlook.com, Yahoo, iCloud, Proton, GMX, Orange, Free and the owner's Modoboa, and outbound to Orange, Free and the owner's Modoboa, each with its negotiated version, key exchange and cipher (from story 1.3; owner decision 2026-12-21)
 
 ## Epic 3: Read mail in Thunderbird
