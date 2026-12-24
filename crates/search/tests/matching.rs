@@ -237,6 +237,34 @@ async fn a_long_text_is_counted_and_one_past_the_limit_is_refused() {
     }
 }
 
+/// A capital sigma has two small ones, and a word may go on after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_form_of_a_sigma_is_found_by_every_other() {
+    let site = Site::open("sigma").await;
+    let inbox = site.inbox().await;
+    let stem = "\u{3bf}\u{3b4}\u{3bf}";
+    let forms = [
+        format!("{stem}\u{3c2}"),
+        format!("{stem}\u{3c3}"),
+        format!("{stem}\u{3a3}").to_uppercase(),
+        format!("{stem}\u{3a3}\u{3b1}").to_uppercase(),
+    ];
+    for form in &forms {
+        let mail = format!("Subject: {form}\nX-Tag: {form}\n\n{form}\n");
+        site.add(inbox, &mail).await;
+    }
+    for form in &forms[..3] {
+        for query in [
+            Query::subject(form),
+            Query::body(form),
+            header("X-Tag", form),
+        ] {
+            let found = site.find(inbox, query.clone()).await;
+            assert_eq!(found, [1, 2, 3, 4], "{form}: {query:?}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_rows_say_is_found() {
     let site = Site::open("rows").await;

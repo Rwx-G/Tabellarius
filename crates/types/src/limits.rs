@@ -2058,7 +2058,9 @@ const _: () = assert!(STORE_READ_POOL_CONNECTIONS > 1 && SEARCHES_AT_ONCE < STOR
 /// messages each condition finds and the block it reads the database by, or the
 /// header of one message. What the index takes beside it is
 /// [`SEARCH_INDEX_BYTES_PER_MESSAGE`] and
-/// [`SEARCH_INDEX_BYTES_PER_WORD_AND_SEGMENT`].
+/// [`SEARCH_INDEX_BYTES_PER_WORD_AND_SEGMENT`], and what the order of its
+/// messages takes [`SEARCH_SORT_TEXT_MAX_BYTES`] and
+/// [`SEARCH_THREADED_BYTES_PER_MESSAGE`].
 pub const SEARCH_MEMORY_BYTES: u64 = MIB;
 
 /// The messages of a Mailbox for which a search takes one of the
@@ -2128,6 +2130,27 @@ pub const SEARCH_HEADERS_READ_MAX: usize = 1_000;
 
 // The headers are read once the numbers of the messages were let go of.
 const _: () = assert!(MIME_HEADER_BLOCK_MAX_BYTES as u64 <= SEARCH_MEMORY_BYTES);
+
+/// The bytes of UTF-8 of a text that a sort compares: two that are the same up
+/// to there are equal. Chosen by story 3.10 for what it takes. The keys are
+/// counted before they are read, as if each were that long, in the memory of
+/// the deliveries that a search of a text takes too. By every key at once, the
+/// [`REFERENCE_LARGEST_MAILBOX_MESSAGES`] take 29 MB, of the 42 MB of
+/// [`SEARCH_INDEX_MEMORY_MAX_BYTES`]. Subjects are seldom longer, and the local
+/// part of an address has 64 bytes at most (RFC 5321, section 4.5.3.1.1).
+pub const SEARCH_SORT_TEXT_MAX_BYTES: usize = 128;
+
+/// The memory of one message of the Conversations a search gives, found or not:
+/// what is known of it, its place in the lists that put it below another one,
+/// and in the answer. Counted by story 3.10; `crates/search/src/thread.rs` does
+/// not compile when it takes more. The
+/// [`REFERENCE_LARGEST_MAILBOX_MESSAGES`] take 5 MB.
+pub const SEARCH_THREADED_BYTES_PER_MESSAGE: u64 = 88;
+
+const _: () = assert!(
+    REFERENCE_LARGEST_MAILBOX_MESSAGES * SEARCH_THREADED_BYTES_PER_MESSAGE
+        <= SEARCH_INDEX_MEMORY_MAX_BYTES
+);
 
 /// How often the index of each account is looked after: what is left to index
 /// and what is to be merged. Chosen by story 3.9: an account that is not in

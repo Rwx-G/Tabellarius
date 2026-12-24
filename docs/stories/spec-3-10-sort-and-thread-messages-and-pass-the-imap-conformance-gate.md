@@ -2,7 +2,7 @@
 title: 'Story 3.10: Sort and thread messages, and pass the IMAP conformance gate'
 type: 'feature'
 created: '2026-12-24'
-status: 'ready-for-dev'
+status: 'in-progress'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -65,9 +65,9 @@ context:
 ## Tasks & Acceptance
 
 **Execution, pass A (after pass A of 3.9):**
-- [ ] `crates/types` -- limits: length of a key, memory of a sorted message
-- [ ] `crates/search` -- `sort` and `thread` over a query; property tests against a simple model that sorts and threads the same messages without SQL
-- [ ] `latency` tier -- a sort by subject and the threads of 50,000 messages, measured and within the deadline of a search with room
+- [x] `crates/types` -- limits: length of a key, memory of a sorted message
+- [x] `crates/search` -- `sort` and `thread` over a query; property tests against a simple model that sorts and threads the same messages without SQL
+- [x] `latency` tier -- a sort by subject and the threads of 50,000 messages, measured and within the deadline of a search with room
 
 **Execution, pass B (after 3.7, 3.8 and 3.9):**
 - [ ] `crates/imap` -- `SORT`, `UID SORT`, `THREAD`, `UID THREAD`, their fuzz seeds; a test that derives the list of FR-53 from the capabilities
@@ -81,9 +81,44 @@ context:
 
 ## Implementation Notes
 
+For pass B, `crates/imap`:
+
+- `Search::sort` gives UIDs in order, `Search::thread` a `Vec<ThreadedMessage>`. Both take what `Search::find` takes, and have its errors: `TooCostly` is `NO [LIMIT]`. The parser turns each criterion into a `SortBy`; a list of any length is fine, since a key that comes again decides nothing.
+- A `ThreadedMessage` has the parentheses that open before it and those that close after it. The answer is written by going through the list once; the example in the documentation of the type is the whole of it. No item may be left out while writing, or the parentheses no longer match.
+- So a session restricts the query first, to the UIDs it told its client about (`Query::and` with `Query::uids`): a message that came since is then not in the answer, and each UID has a sequence number.
+- The memory that is counted is given back when the call returns. The answer is the session's to count, as that of a search: 4 bytes a message for a sort, 12 for Conversations.
+- `UID SORT` and `UID THREAD` are the same calls. Charsets and algorithms are checked before them.
+
+Of pass A:
+
+- The keys are taken from the memory of the deliveries, as a search of a text does, and not from the 4 MiB of SQLite, where 50,000 messages leave no room for a text. A text is cut to 128 bytes: by all seven keys at once 50,000 messages then take 28.6 MB of the 41.9 MB a search may take. One sort leaves as much to the search of another account. Conversations take 88 bytes a message, 5 MB.
+- A sort in a large Mailbox takes several places while it searches, as a search does, and keeps one while it reads the keys: the memory of the messages it found is counted with them.
+- Two readings of the database: the messages, then their keys, since what these take has to be counted in between. A message destroyed in between is left out, and one that comes in between is not looked at.
+- Dates are compared to the second, `ARRIVAL` included: it is what a client is shown, and what it finds equal has to be in the order of the Mailbox.
+- Decided in review: a message has one parent, the first identifier of `In-Reply-To` that names another message of the Conversation, found or not, as RFC 5256 has it. That one is what it replies to; the others are guesses, and none is tried when the first leads to no message that was found. Of several messages with one identifier, one that was found is preferred, then the oldest. The way through messages that were not found goes through every Mailbox of the account.
+- Local parts are compared without the quotes an envelope may put around them. Case is folded letter by letter, and the two small sigmas are one, as in the index; the headers read from the bytes of a message follow the same rule now, where a capital sigma at the end of a searched text missed a word that goes on.
+- Of messages that answer one another in a circle, the first by date is at the top.
+- Identifiers are held as keyed hashes of 64 bits. Two that differ and have the same hash would put a message below the wrong one of its own Conversation, once in ten billion answers of 50,000 messages.
+- Between two statements nothing looks at the stop: the sort of the places in memory runs to its end, which is tens of milliseconds for 50,000 messages.
+- The rows of the `latency` tier had no address, preview or part, and the database without its index was 35 MB. With rows as a delivery writes them for a short message it is 87 MB, and the worst first search of story 3.9 ("unseen, since, two words") passes the 300 ms of disk work that the tier allowed: it reads most of that table. The tier now adds the disk work and the time of the processor, measured on a first access to files the system holds, and prints the sum beside the 500 ms of NFR-6, for each search and each sort. What fails it are limits for each part: a tight one for the disk work, which is the same on any machine, and one with room for a slower machine for the time of the processor. An index left out fails the first, and work that takes three times as long the second.
+- What a first sort reads is the whole table of the messages, in its order already, so an index that covers the keys would not make it wait less. The table lies in some 3,700 runs among the pages of the log and others. Blocks of 512 KiB instead of 64 for that reading alone would take 70 to 90 ms off its disk work; for the searches they would add to it. The store has one size of block for every reading, so this is left as it is.
+- A first sort holds NFR-6 on that measure: 299 ms of disk work by any key but `ARRIVAL` (86 ms), 321 ms for the Conversations, and up to 156 ms at the median to open the account and work it out: 474 ms at most. The figures are in `docs/testing.md`.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass A, independent review of 2026-12-24. No message lost, doubled or misplaced, no deadlock and no quadratic path was found.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | Four guarantees on the memory, the turn and the places of an ordering had no test that fails without them | patch | Added, with a sort and a thread at the limit while another account searches |
+| 2 | A quoted local part was sorted by its quote | patch | Sorted as its holder writes it |
+| 3 | A second identifier of `In-Reply-To` is not tried when the first names a message that was not found | reject | The first is the message that is answered, the others are guesses |
+| 4 | A capital sigma was folded in two ways | patch | One way, in `HEADER` searches too |
+| 5 | The `latency` tier understated a first ordering, and its limit left slower machines no room | patch | The time of a first access; a tight limit for the disk, one with room for the processor |
+
+A test of the upkeep of the index that failed once in a while, found on the way, wrote a blob in place while it was read. It puts a whole file there now.
 
 ## Design Notes
 
