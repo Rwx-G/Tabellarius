@@ -9,9 +9,9 @@
 use tabellarius_store::{FlagAction, FlagChange, MailboxFamily, MailboxOp};
 use tabellarius_types::id::{AccountId, MailboxId};
 use tabellarius_types::limits::{
-    IMAP_APPEND_PATIENCE, IMAP_CHANGE_KEYWORD_BYTES, IMAP_CHANGE_MESSAGE_BYTES, IMAP_CHANGES_BYTES,
-    IMAP_COMMAND_MAX_BYTES, IMAP_COPY_MESSAGES_MAX, MAIL_OP_MESSAGES_MAX, MESSAGE_KEYWORDS_MAX,
-    MESSAGE_KEYWORDS_MAX_BYTES,
+    IMAP_ANSWER_RANGES_MAX, IMAP_APPEND_PATIENCE, IMAP_CHANGE_KEYWORD_BYTES,
+    IMAP_CHANGE_MESSAGE_BYTES, IMAP_CHANGES_BYTES, IMAP_COMMAND_MAX_BYTES, IMAP_COPY_MESSAGES_MAX,
+    MAIL_OP_MESSAGES_MAX, MESSAGE_KEYWORDS_MAX, MESSAGE_KEYWORDS_MAX_BYTES,
 };
 
 use super::mail::{
@@ -21,7 +21,8 @@ use super::mail::{
 use super::*;
 use crate::message_change::{Flags, StoreFlags, Transfer};
 use crate::number_set::{NumberSet, Numbers};
-use crate::response;
+use crate::response::{self, Changed};
+use crate::resync::Awareness;
 
 const READ_ONLY: Answer = Answer::Borrowed("NO [READ-ONLY] The Mailbox was opened with EXAMINE");
 pub(super) const TRY_CREATE: Answer =
@@ -29,6 +30,19 @@ pub(super) const TRY_CREATE: Answer =
 
 /// The most a message takes in `COPYUID`: its two UIDs, each with a comma.
 const COPIED_TEXT_BYTES: usize = 2 * "4294967295,".len();
+
+/// Numbers that go up, as ranges.
+#[derive(Default)]
+struct Ranges(Vec<(u32, u32)>);
+
+impl Ranges {
+    fn add(&mut self, number: u32) {
+        match self.0.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(number) => *last = number,
+            _ => self.0.push((number, number)),
+        }
+    }
+}
 
 /// What the op that makes `action` with `flags` takes for each message.
 fn memory_of_a_change(action: FlagAction, flags: &Flags) -> u64 {
@@ -66,6 +80,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             by_uid,
             action,
             silent,
+            unchanged_since,
             flags,
         } = change;
         let Chosen {
@@ -86,15 +101,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }
         let of_a_message = memory_of_a_change(action, &flags);
         let slice = usize::try_from(IMAP_CHANGES_BYTES / of_a_message);
-        let slice = slice.unwrap_or(1).clamp(1, MAIL_OP_MESSAGES_MAX);
+        let most = match unchanged_since {
+            Some(_) => IMAP_ANSWER_RANGES_MAX,
+            None => MAIL_OP_MESSAGES_MAX,
+        };
+        let slice = slice.unwrap_or(1).clamp(1, most);
         let change = FlagChange {
             action,
             keywords: flags.keywords,
             deleted: flags.deleted,
         };
         let (mut has_changed, mut has_gone) = (false, false);
-        let mut places = places.peekable();
-        while places.peek().is_some() {
+        let mut modified = Ranges::default();
+        let mut places = places;
+        while !places.is_empty() && modified.0.len() < IMAP_ANSWER_RANGES_MAX {
             self.go_on_with_a_slice()?;
             let uids = self.next_uids(&mut places, slice);
             if uids.is_empty() {
@@ -102,14 +122,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             }
             let memory = of_a_message * uids.len() as u64;
             let memory = self.server.changes.take(memory).await;
-            let op = MailboxOp::change_flags(mailbox, uids.clone(), change.clone());
+            let (named, asked) = (uids.clone(), change.clone());
+            let op = match unchanged_since {
+                Some(modseq) => {
+                    MailboxOp::change_flags_unchanged_since(mailbox, named, asked, modseq)
+                }
+                None => MailboxOp::change_flags(mailbox, named, asked),
+            };
             let committed = match self.commit(account, [op]).await? {
                 Ok(committed) => committed,
                 Err(refusal) => return Ok(refusal.answer()),
             };
-            let done = match committed.op::<MailboxFamily>(0) {
-                Some(MailboxOp::ChangeFlags(op)) => op.outcome(),
-                _ => None,
+            let (done, kept) = match committed.op::<MailboxFamily>(0) {
+                Some(MailboxOp::ChangeFlags(op)) => (op.outcome(), op.modified().to_vec()),
+                _ => (None, Vec::new()),
             };
             let modseq = committed.seq(0);
             drop((committed, memory));
@@ -117,13 +143,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             has_changed |= done.passed_over < uids.len();
             has_gone |= done.passed_over > 0;
             if let Selected::Open(view) = &mut self.visit.session.selected {
-                if !silent {
-                    view.owed = uids;
-                } else if done.follows <= view.changed.modseq() {
+                for uid in &kept {
+                    if by_uid {
+                        modified.add(*uid);
+                    } else if let Some(number) = view.number_of(*uid) {
+                        modified.add(number.get());
+                    }
+                }
+                if silent && done.follows <= view.changed.modseq() {
                     view.hushed = modseq.map(|modseq| modseq.get());
                 }
+                if !silent || unchanged_since.is_some() {
+                    // Whoever sets a condition waits for the MODSEQs (RFC 7162,
+                    // section 3.1.3).
+                    view.owed = uids;
+                }
             }
-            self.tell_own_change(account, mailbox).await?;
+            self.tell_own_change(account, mailbox, silent, &kept)
+                .await?;
+        }
+        let answer = |rest: &mut dyn Iterator<Item = (u32, u32)>| -> Answer {
+            let mut set = String::new();
+            response::number_set(&mut set, modified.0.iter().copied().chain(rest));
+            let why = "Some of the messages were not changed";
+            if has_gone && !by_uid {
+                format!("NO [MODIFIED {set}] {why}, or have been deleted").into()
+            } else {
+                format!("OK [MODIFIED {set}] {why}").into()
+            }
+        };
+        if !places.is_empty() {
+            // Too many to name each one: the client asks again for the rest,
+            // which nobody looked at, as for those that did change.
+            let Selected::Open(view) = &self.visit.session.selected else {
+                return Ok(Answer::Borrowed(WAS_DELETED));
+            };
+            let mut rest = places.into_ranges().map(|(first, last)| {
+                let named = |place| match view.uids().get(place) {
+                    Some(uid) if by_uid => *uid,
+                    // A Mailbox has fewer messages than there are UIDs.
+                    _ => place as u32 + 1,
+                };
+                (named(first), named(last))
+            });
+            let answer = answer(&mut rest);
+            // It is no longer than the command, whose places it takes.
+            self.long_answer = self.long_command.take();
+            return Ok(answer);
+        }
+        if !modified.0.is_empty() {
+            return Ok(answer(&mut std::iter::empty()));
         }
         // Whoever wants no answer is not told of those that are gone, unless
         // none is left (RFC 2180, section 4.2).
@@ -135,11 +204,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
     }
 
     /// Tells what changed after a slice of a `STORE`, then the flags of the
-    /// messages that had them already.
+    /// messages that had them already. The client of a `silent` one is told
+    /// the MODSEQs alone, but for the messages the condition `kept`.
     async fn tell_own_change(
         &mut self,
         account: AccountId,
         mailbox: MailboxId,
+        silent: bool,
+        kept: &[u32],
     ) -> Result<(), Halt> {
         let refreshed = self.refresh_or_warn(Removals::Withheld).await;
         let mut owed = match &mut self.visit.session.selected {
@@ -163,12 +235,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 // Somebody added one since the changes were read.
                 response::flags(&mut self.output, view);
             }
+            let is_aware = self.visit.session.awareness > Awareness::None;
             for row in &read.rows {
-                let Selected::Open(view) = &self.visit.session.selected else {
+                let Selected::Open(view) = &mut self.visit.session.selected else {
                     return Ok(());
                 };
-                if let Some(number) = view.number_of(row.flags.uid) {
-                    response::changed_flags(&mut self.output, number, &row.flags);
+                let flags = &row.flags;
+                let knows_flags = silent
+                    && flags.modseq <= view.changed.modseq()
+                    && kept.binary_search(&flags.uid).is_err();
+                let told = match (is_aware, knows_flags) {
+                    (false, _) => Changed::Flags,
+                    (true, false) => Changed::FlagsAndModSeq,
+                    (true, true) => Changed::ModSeq,
+                };
+                if let Some(number) = view.number_of(flags.uid) {
+                    response::changed(&mut self.output, number, flags, told);
+                    if is_aware {
+                        view.gave_modseq(flags.modseq);
+                    }
                 }
                 self.send_full().await?;
             }

@@ -327,7 +327,7 @@ jobs:
         run: sh scripts/check.sh throughput
 
   latency:
-    name: Searches of a large account
+    name: Searches and resynchronizations of a large account
     if: github.repository == 'Rwx-G/Tabellarius'
     runs-on: ubuntu-24.04
     timeout-minutes: 60

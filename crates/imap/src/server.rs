@@ -3,23 +3,25 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
+use std::mem::{Discriminant, discriminant};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tabellarius_delivery::Delivery;
+use tabellarius_delivery::{Delivery, DeliveryError};
 use tabellarius_directory::Directory;
-use tabellarius_store::Store;
+use tabellarius_store::{Store, StoreError};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES, IMAP_APPENDS_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX,
-    IMAP_CHANGES_BYTES, IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX,
-    IMAP_OUTLINES_MAX, IMAP_READ_JOBS_BYTES, IMAP_READ_JOBS_PER_ACCOUNT_MAX,
-    IMAP_SELECTED_MESSAGES_MAX, IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX,
-    IMAP_SESSIONS_PER_ACCOUNT_MAX, SPOOL_PIECE_BYTES,
+    IMAP_CHANGES_BYTES, IMAP_FAULT_LOG_INTERVAL, IMAP_LONG_COMMANDS_MAX,
+    IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_OUTLINES_MAX, IMAP_READ_JOBS_BYTES,
+    IMAP_READ_JOBS_PER_ACCOUNT_MAX, IMAP_SELECTED_MESSAGES_MAX,
+    IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX, SPOOL_PIECE_BYTES,
 };
 use tabellarius_types::peer::Peer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, sleep};
 
 use crate::credential::Credential;
 
@@ -40,11 +42,57 @@ pub struct Server {
     pub(crate) changes: SharedMemory,
     /// Where the mail is.
     pub(crate) store: Arc<Store>,
+    /// The failures that were logged lately.
+    pub(crate) faults: LoggedFaults,
     /// Whose the mail is.
     pub(crate) directory: Arc<Directory>,
     /// What reads a message whole again, among the mail that comes, and puts
     /// those of `APPEND` in a Mailbox.
     pub(crate) delivery: Arc<Delivery>,
+}
+
+/// When each kind of failure was last logged. Every session may run into one,
+/// as often as its client asks for something.
+#[derive(Default)]
+pub(crate) struct LoggedFaults(Mutex<HashMap<Fault, Instant>>);
+
+/// A kind of failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Fault {
+    Store(Discriminant<StoreError>),
+    Delivery(Discriminant<DeliveryError>),
+}
+
+impl From<&StoreError> for Fault {
+    fn from(error: &StoreError) -> Self {
+        Self::Store(discriminant(error))
+    }
+}
+
+impl From<&DeliveryError> for Fault {
+    fn from(error: &DeliveryError) -> Self {
+        match error {
+            DeliveryError::NotStored(error) => error.into(),
+            error => Self::Delivery(discriminant(error)),
+        }
+    }
+}
+
+impl LoggedFaults {
+    /// Whether to log `fault` now: none of its kind was for
+    /// [`IMAP_FAULT_LOG_INTERVAL`]. The caller does it when this says so,
+    /// since it is not said twice.
+    pub(crate) fn is_to_log(&self, fault: Fault) -> bool {
+        // The clock of the timers, as for every limit of a session.
+        let now = sleep(Duration::ZERO).deadline();
+        let mut logged = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = logged.get(&fault);
+        let is_due = last.is_none_or(|at| now.duration_since(*at) >= IMAP_FAULT_LOG_INTERVAL);
+        if is_due {
+            logged.insert(fault, now);
+        }
+        is_due
+    }
 }
 
 /// The memory the sessions have together for something.
@@ -128,6 +176,7 @@ impl Server {
             reads: Reads::new(),
             changes: SharedMemory::of(IMAP_CHANGES_BYTES),
             store,
+            faults: LoggedFaults::default(),
             directory,
             delivery,
         }
@@ -348,6 +397,9 @@ events! {
     /// answer. Those a socket did not have yet when it was looked at make the
     /// handshake fail instead.
     BytesBeforeTls,
+    /// A session was closed because its peer ended `IDLE` with something else
+    /// than `DONE`: what follows could be anything.
+    IdleBroken,
     /// A session was closed for the time its peer took: to sign in, to send a
     /// command or the next one, or to read an answer.
     TimedOut,
@@ -380,6 +432,27 @@ mod tests {
     /// How many permits can be had at once.
     fn free(share: &Arc<Semaphore>) -> usize {
         share.available_permits()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_kind_of_failure_is_logged_once_in_a_while() {
+        let faults = LoggedFaults::default();
+        let closed = Fault::from(&StoreError::Closed);
+        let other = Fault::from(&StoreError::RunningUser);
+        let wrapped = Fault::from(&DeliveryError::NotStored(StoreError::Closed));
+        assert_eq!(closed, wrapped);
+        let almost = Duration::from_secs(1);
+        for (elapsed, expected) in [
+            (Duration::ZERO, true),
+            (IMAP_FAULT_LOG_INTERVAL - almost, false),
+            (almost, true),
+        ] {
+            tokio::time::advance(elapsed).await;
+            for fault in [closed, other] {
+                assert_eq!(faults.is_to_log(fault), expected);
+                assert!(!faults.is_to_log(fault));
+            }
+        }
     }
 
     #[test]

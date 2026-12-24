@@ -253,7 +253,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let store = &self.server.store;
         let found = store.mailbox_status(account, key, response::asked(items));
         // It may be gone since it was listed.
-        if let Some((mailbox, counts)) = found.await? {
+        if let Some((mut mailbox, counts)) = found.await? {
+            self.hold_back(&mut mailbox);
             let (form, shown) = (self.form(), &entry.shown);
             response::status(&mut self.output, form, shown, items, &mailbox, &counts);
         }

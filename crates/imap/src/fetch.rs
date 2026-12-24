@@ -17,6 +17,10 @@ pub struct Fetch {
     pub by_uid: bool,
     /// What of each, once.
     pub items: Vec<FetchItem>,
+    /// Only those that changed after this MODSEQ, when there is one.
+    pub changed_since: Option<u64>,
+    /// Whether those that left since are told too.
+    pub tells_vanished: bool,
 }
 
 /// Something of a message.
@@ -30,6 +34,8 @@ pub enum FetchItem {
     InternalDate,
     /// `RFC822.SIZE`.
     Size,
+    /// `MODSEQ` (RFC 7162).
+    ModSeq,
     /// `ENVELOPE`.
     Envelope,
     /// `BODY`, or `BODYSTRUCTURE` when it is `extended`.
@@ -134,15 +140,23 @@ impl Fetch {
         } else if !items.read_macro(&mut rest) {
             items.read(&mut rest).ok_or(Unread::Malformed)?;
         }
+        let modifiers = Modifiers::read(&mut rest, by_uid).ok_or(Unread::Malformed)?;
         rest.end().ok_or(Unread::Malformed)?;
         let Items {
-            found, is_too_much, ..
+            mut found,
+            is_too_much,
+            ..
         } = items;
+        if modifiers.changed_since.is_some() && !found.contains(&FetchItem::ModSeq) {
+            found.push(FetchItem::ModSeq);
+        }
         match set {
             Ok(set) if !is_too_much => Ok(Self {
                 set,
                 by_uid,
                 items: found,
+                changed_since: modifiers.changed_since,
+                tells_vanished: modifiers.tells_vanished,
             }),
             _ => Err(Unread::TooMuch),
         }
@@ -163,6 +177,36 @@ impl Fetch {
             FetchItem::Body(body) => Some(body),
             _ => None,
         })
+    }
+}
+
+/// What follows the items.
+#[derive(Default)]
+struct Modifiers {
+    changed_since: Option<u64>,
+    tells_vanished: bool,
+}
+
+impl Modifiers {
+    fn read(rest: &mut Scanner<'_>, by_uid: bool) -> Option<Self> {
+        let mut found = Self::default();
+        if rest.space().is_none() {
+            return Some(found);
+        }
+        rest.list(|rest| {
+            match rest.atom()?.to_ascii_uppercase().as_str() {
+                "CHANGEDSINCE" if found.changed_since.is_none() => {
+                    rest.space()?;
+                    found.changed_since = Some(rest.modseq()?);
+                }
+                "VANISHED" if by_uid && !found.tells_vanished => found.tells_vanished = true,
+                _ => return None,
+            }
+            Some(())
+        })?;
+        // One alone says nothing (RFC 7162, section 3.2.6), and neither does
+        // an empty list.
+        found.changed_since.is_some().then_some(found)
     }
 }
 
@@ -229,6 +273,7 @@ impl Items {
                     "FLAGS" => FetchItem::Flags,
                     "INTERNALDATE" => FetchItem::InternalDate,
                     "RFC822.SIZE" => FetchItem::Size,
+                    "MODSEQ" => FetchItem::ModSeq,
                     "ENVELOPE" => FetchItem::Envelope,
                     "BODY" => FetchItem::Structure { extended: false },
                     "BODYSTRUCTURE" => FetchItem::Structure { extended: true },
@@ -435,6 +480,29 @@ mod tests {
     }
 
     #[test]
+    fn what_changed_since_is_asked_for_with_its_modseq() {
+        let by_uid = |arguments: &str| {
+            let command = format!(" {arguments}\r\n");
+            Fetch::read(Scanner::new(command.as_bytes()), true)
+        };
+        for (arguments, vanished) in [
+            ("1 FLAGS (CHANGEDSINCE 5)", false),
+            ("1 (FLAGS MODSEQ) (changedsince 5 vanished)", true),
+            ("1 FLAGS (VANISHED CHANGEDSINCE 5)", true),
+        ] {
+            let fetch = by_uid(arguments).expect("read");
+            assert_eq!(fetch.changed_since, Some(5), "{arguments}");
+            assert_eq!(fetch.tells_vanished, vanished, "{arguments}");
+            let items = [FetchItem::Uid, FetchItem::Flags, FetchItem::ModSeq];
+            assert_eq!(fetch.items, items, "{arguments}");
+        }
+        assert_eq!(by_uid("1 FLAGS (VANISHED)"), Err(Unread::Malformed));
+        // A word of a macro may have modifiers too.
+        let fetch = read("1 FAST (CHANGEDSINCE 18446744073709551615)");
+        assert_eq!(fetch.expect("read").changed_since, Some(u64::MAX));
+    }
+
+    #[test]
     fn what_is_malformed_is_no_fetch_and_what_is_too_much_is_told_apart() {
         for arguments in [
             "",
@@ -461,7 +529,12 @@ mod tests {
             "1 BINARY",
             "1 BINARY.SIZE[1]<0.1>",
             "1 NEVER",
-            "1 FLAGS (CHANGEDSINCE 1)",
+            "1 FLAGS ()",
+            "1 FLAGS (CHANGEDSINCE)",
+            "1 FLAGS (CHANGEDSINCE 0)",
+            "1 FLAGS (CHANGEDSINCE 1 CHANGEDSINCE 1)",
+            "1 FLAGS (CHANGEDSINCE 1 VANISHED)",
+            "1 FLAGS (CHANGEDSINCE 1) UID",
         ] {
             assert_eq!(read(arguments), Err(Unread::Malformed), "{arguments}");
         }

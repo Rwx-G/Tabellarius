@@ -2089,13 +2089,13 @@ So that my phone and my desktop always show the same state at low cost.
 
 **Given** change and deletion records older than 30 days
 **When** the retention job runs
-**Then** an op with an explicit cutoff prunes them and raises the Mailbox's `vanished_floor`, and a QRESYNC from a MODSEQ below the floor gets a full resynchronization instead of a wrong answer (AD-6)
+**Then** an op with an explicit cutoff prunes them and raises the Mailbox's `vanished_floor`, and a QRESYNC from a MODSEQ below the floor is answered `VANISHED (EARLIER)` for every UID below `UIDNEXT` that has no membership, which is right without the records and spares the client a full resynchronization (AD-6)
 
 **Given** each Mailbox stores `import_modseq`, 0 for a native Mailbox and set by the `migrate` import op of story 6.2 for an imported one, and an imported Mailbox starts with `vanished_floor` 0
 **When** a client sends `SELECT ... (QRESYNC (uidvalidity modseq ...))` or `FETCH ... (CHANGEDSINCE modseq VANISHED)` with a modseq below `import_modseq`
 **Then** the server answers with the changed messages and `VANISHED (EARLIER)` for every UID below `UIDNEXT` that has no membership, so a client that cached state from Dovecot drops the messages deleted at the source without a full resynchronization (AD-6, FR-73)
 **And** a `CONDSTORE` client whose cached `HIGHESTMODSEQ` came from Dovecot sees a higher `HIGHESTMODSEQ` on its first `SELECT`, since the import pass raised the account `seq` above the source value (story 6.2), and `CHANGEDSINCE` its cached value returns the flags of every membership the import wrote, never the bodies
-**And** a native Mailbox (`import_modseq` 0) never takes this path, and a modseq below `vanished_floor` still gets the full resynchronization above
+**And** a native Mailbox (`import_modseq` 0) takes this path only below its `vanished_floor`
 **And** an integration test sets `import_modseq` on a test Mailbox through a store test op, removes some UIDs, and checks the `VANISHED` set from a modseq below and above `import_modseq`
 
 **Given** a 50,000-message account in the nightly latency gate

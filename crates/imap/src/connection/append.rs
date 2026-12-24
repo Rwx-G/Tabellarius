@@ -333,7 +333,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                     () = cut.cancelled() => return Ok(Some(self.say_goodbye())),
                     stored = Box::pin(self.append(*kept)) => stored,
                 };
-                match self.answer_to(stored)? {
+                let answer = self.answer_to(stored)?;
+                self.visit.session.settle(&mut self.output);
+                match answer {
                     Ok(answer) => Refusal::Because(answer),
                     Err(ended) => return Ok(Some(ended)),
                 }

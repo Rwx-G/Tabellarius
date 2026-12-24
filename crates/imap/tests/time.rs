@@ -19,10 +19,10 @@ use support::{
 };
 use tabellarius_imap::{Event, serve, serve_plaintext};
 use tabellarius_types::limits::{
-    IMAP_APPEND_SILENCE_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX, IMAP_COMMAND_TIMEOUT, IMAP_IDLE_TIMEOUT,
-    IMAP_LINGER, IMAP_LIST_PATTERNS_MAX, IMAP_LONG_COMMAND_TIMEOUT, IMAP_LONG_COMMANDS_MAX,
-    IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_SIGN_IN_TIMEOUT,
-    IMAP_STRANGER_COMMAND_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
+    DRAIN_LINGER, IMAP_APPEND_SILENCE_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX, IMAP_COMMAND_TIMEOUT,
+    IMAP_IDLE_TIMEOUT, IMAP_LINGER, IMAP_LIST_PATTERNS_MAX, IMAP_LONG_COMMAND_TIMEOUT,
+    IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX,
+    IMAP_SIGN_IN_TIMEOUT, IMAP_STRANGER_COMMAND_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::task::JoinHandle;
@@ -209,6 +209,26 @@ async fn a_peer_is_told_at_once_when_the_server_stops() {
             drop(peer);
             session.await.expect("no panic");
         }
+    }
+}
+
+/// A phone that lost its network does not, and the store waits for the last
+/// session.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_does_not_close_holds_up_a_stop_for_a_moment_only() {
+    for is_told_before in [false, true] {
+        let stage = Stage::default();
+        let (mut peer, session) = connect(&stage, ());
+        read_until(&mut peer, "ready").await;
+        if is_told_before {
+            // The server closes, and waits for the peer to.
+            peer.write_all(&[b'a'; 1 << 16]).await.expect("sent");
+            read_until(&mut peer, "* BYE Command too long").await;
+        }
+        stage.goodbye.cancel();
+        let start = now();
+        session.await.expect("no panic");
+        assert_eq!(start.elapsed(), DRAIN_LINGER, "{is_told_before}");
     }
 }
 
@@ -515,6 +535,9 @@ async fn every_event_happens() {
         assert!(!heard.events.contains(&Event::TimedOut), "{heard:?}");
         seen.extend(heard.events);
     }
+    let sent = format!("a LOGIN 7 \"{PASSWORD}\"\r\nb IDLE\r\nc NOOP\r\n");
+    let heard = reading.hear(Over::Tls, &[sent.as_bytes()], true).await;
+    seen.extend(heard.events);
     let sent = format!("s LOGIN {HAS_NO_PSEUDONYM} \"{PASSWORD}\"\r\n");
     let mut open = Vec::new();
     for _ in 0..=IMAP_SESSIONS_PER_ACCOUNT_MAX {

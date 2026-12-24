@@ -50,6 +50,7 @@ const fn imap_event_name(event: ImapEvent) -> &'static str {
         ImapEvent::CommandTooLong => "command_too_long",
         ImapEvent::InvalidFraming => "invalid_framing",
         ImapEvent::BytesBeforeTls => "bytes_before_tls",
+        ImapEvent::IdleBroken => "idle_broken",
         ImapEvent::TimedOut => "timed_out",
         ImapEvent::SignedOut => "signed_out",
         ImapEvent::MailUnavailable => "mail_unavailable",

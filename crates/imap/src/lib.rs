@@ -41,6 +41,15 @@
 //! its messages. What others change there is read from the store by its
 //! MODSEQ and told between two commands, before the answer to the last one.
 //!
+//! A client that uses CONDSTORE or QRESYNC (RFC 7162) keeps the MODSEQ it was
+//! told everything up to, and never asks again for what is below. So a session
+//! knows how far its client was told, the removals a command holds back
+//! included, and says so again whenever the client could take a higher one from
+//! the messages it was given.
+//!
+//! In `IDLE` a session holds the UIDs and a subscription to the commits of the
+//! account, and reads the store only after one.
+//!
 //! # Reading messages
 //!
 //! `FETCH` gives a message a write at a time. Between two writes a session has
@@ -94,6 +103,7 @@ mod outline;
 mod pattern;
 mod receiver;
 mod response;
+mod resync;
 mod scanner;
 mod section;
 mod server;
@@ -119,5 +129,6 @@ pub mod wire {
     pub use crate::number_set::{NumberSet, TooManyRanges};
     pub use crate::pattern::{Cost, Pattern};
     pub use crate::receiver::{CommandBytes, CommandReceiver, Received};
+    pub use crate::resync::{Parameters, Resync, Sample};
     pub use crate::whole::{SectionBytes, describe, description, section};
 }

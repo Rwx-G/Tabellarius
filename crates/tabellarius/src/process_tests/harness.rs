@@ -197,9 +197,19 @@ impl Site {
 
     /// Gives every file to the service user.
     pub(super) fn hand_over(&self) {
+        self.give_to(SERVICE_UID);
+    }
+
+    /// The other way around, once the server stopped: this process opens the
+    /// store next.
+    pub(super) fn take_back(&self) {
+        self.give_to(0);
+    }
+
+    fn give_to(&self, uid: u32) {
         let mut pending = vec![self.root.clone()];
         while let Some(path) = pending.pop() {
-            chown(&path, Some(SERVICE_UID), Some(SERVICE_UID)).expect("handed over");
+            chown(&path, Some(uid), Some(uid)).expect("handed over");
             if path.is_dir() {
                 for entry in fs::read_dir(&path).expect("listed") {
                     pending.push(entry.expect("entry").path());

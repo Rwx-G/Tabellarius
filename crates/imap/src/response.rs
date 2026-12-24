@@ -2,7 +2,7 @@
 //! go through the codec, which quotes them or makes literals of them: none can
 //! end a line.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use imap_codec::ResponseCodec;
 use imap_codec::encode::Encoder;
@@ -103,21 +103,57 @@ pub(crate) fn expunge(output: &mut Vec<u8>, number: NonZeroU32) {
     write(output, Data::Expunge(number));
 }
 
-/// The flags of a message nobody asked for, with its UID, which a client that
-/// goes by the UIDs needs.
-pub(crate) fn changed_flags(output: &mut Vec<u8>, number: NonZeroU32, flags: &MessageFlags) {
-    let deleted = flags.deleted.then_some(Flag::Deleted);
-    let kept = flags.keywords().filter_map(flag);
-    let all = kept.chain(deleted).map(FlagFetch::Flag).collect();
-    let mut items = Vec1::from(MessageDataItem::Flags(all));
-    if let Some(uid) = NonZeroU32::new(flags.uid) {
-        items = Vec1::unvalidated(vec![
-            MessageDataItem::Uid(uid),
-            items.into_inner().remove(0),
-        ]);
+/// What a client is told of a message it did not ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Changed {
+    Flags,
+    /// For a client that wants to know the MODSEQs (RFC 7162, section 3.2.4).
+    FlagsAndModSeq,
+    /// The same, when it made the change itself and wants no flags.
+    ModSeq,
+}
+
+/// What changed of a message nobody asked for, with its UID, which a client
+/// that goes by the UIDs needs.
+pub(crate) fn changed(
+    output: &mut Vec<u8>,
+    number: NonZeroU32,
+    flags: &MessageFlags,
+    told: Changed,
+) {
+    let uid = NonZeroU32::new(flags.uid).map(MessageDataItem::Uid);
+    let all = (told != Changed::ModSeq).then(|| {
+        let deleted = flags.deleted.then_some(Flag::Deleted);
+        let kept = flags.keywords().filter_map(flag);
+        MessageDataItem::Flags(kept.chain(deleted).map(FlagFetch::Flag).collect())
+    });
+    let modseq = NonZeroU64::new(flags.modseq).filter(|_| told != Changed::Flags);
+    let items = uid.into_iter().chain(all);
+    let items: Vec<_> = items.chain(modseq.map(MessageDataItem::ModSeq)).collect();
+    if let Ok(items) = Vec1::try_from(items) {
+        let seq = number;
+        write(output, Data::Fetch { seq, items });
     }
-    let seq = number;
-    write(output, Data::Fetch { seq, items });
+}
+
+/// The messages that left, by their UIDs in order (RFC 7162). `earlier` is for
+/// those that did before the client came back: their numbers are not counted
+/// any more.
+pub(crate) fn vanished(output: &mut Vec<u8>, earlier: bool, uids: &[(u32, u32)]) {
+    let mut text = "* VANISHED ".to_owned();
+    if earlier {
+        text.push_str("(EARLIER) ");
+    }
+    number_set(&mut text, uids.iter().copied());
+    line(output, &text);
+}
+
+/// The MODSEQ up to which the client was told every change.
+pub(crate) fn highest_modseq(output: &mut Vec<u8>, modseq: u64) {
+    line(
+        output,
+        &format!("* OK [HIGHESTMODSEQ {modseq}] Told up to there"),
+    );
 }
 
 /// Where the messages of UIDs `from` have the UIDs `to`, in the order of both
@@ -132,13 +168,26 @@ pub(crate) fn copy_uid(uid_validity: u32, uids: &[(u32, u32)]) -> String {
 
 /// Writes `uids` in their order, those that follow one another as a range.
 fn uid_set(set: &mut String, uids: impl Iterator<Item = u32>) {
-    let mut uids = uids.peekable();
-    let mut separator = "";
-    while let Some(first) = uids.next() {
+    number_set(set, as_ranges(uids));
+}
+
+/// The ranges of `numbers`, each of those that follow one another.
+pub(crate) fn as_ranges(numbers: impl Iterator<Item = u32>) -> impl Iterator<Item = (u32, u32)> {
+    let mut numbers = numbers.peekable();
+    std::iter::from_fn(move || {
+        let first = numbers.next()?;
         let mut last = first;
-        while let Some(next) = uids.next_if(|next| last.checked_add(1) == Some(*next)) {
+        while let Some(next) = numbers.next_if(|next| last.checked_add(1) == Some(*next)) {
             last = next;
         }
+        Some((first, last))
+    })
+}
+
+/// Writes `ranges` as a `sequence-set`.
+pub(crate) fn number_set(set: &mut String, ranges: impl Iterator<Item = (u32, u32)>) {
+    let mut separator = "";
+    for (first, last) in ranges {
         set.push_str(separator);
         set.push_str(&first.to_string());
         if last > first {
@@ -254,7 +303,8 @@ pub(crate) fn asked(items: &[StatusDataItemName]) -> Asked {
             StatusDataItemName::Size => asked.add(StatusItem::Bytes),
             StatusDataItemName::Recent
             | StatusDataItemName::UidNext
-            | StatusDataItemName::UidValidity => {}
+            | StatusDataItemName::UidValidity
+            | StatusDataItemName::HighestModSeq => {}
         }
     }
     asked
@@ -289,6 +339,9 @@ pub(crate) fn status(
                 StatusDataItem::DeletedStorage(count(StatusItem::DeletedBytes))
             }
             StatusDataItemName::Size => StatusDataItem::Size(count(StatusItem::Bytes)),
+            StatusDataItemName::HighestModSeq => {
+                StatusDataItem::HighestModSeq(stored.highest_modseq)
+            }
         })
         .collect();
     let mailbox = mailbox(shown, form);

@@ -102,6 +102,9 @@ pub struct StoreFlags {
     pub action: FlagAction,
     /// Whether the client does not want to hear what the flags are then.
     pub silent: bool,
+    /// The highest MODSEQ a message may have to be changed, if there is one
+    /// (RFC 7162).
+    pub unchanged_since: Option<u64>,
     /// The flags.
     pub flags: Flags,
 }
@@ -112,18 +115,30 @@ impl StoreFlags {
             rest.space()?;
             let set = rest.number_set()?;
             rest.space()?;
+            let mut unchanged_since = None;
+            if rest.is_at_list() {
+                rest.open()?;
+                if !rest.atom()?.eq_ignore_ascii_case("UNCHANGEDSINCE") {
+                    return None;
+                }
+                rest.space()?;
+                unchanged_since = Some(rest.long_number()?);
+                rest.close()?;
+                rest.space()?;
+            }
             let (action, silent) = rest.flag_action()?;
             rest.space()?;
             let flags = Flags::read(&mut rest, true)?;
             rest.end()?;
-            Some((set, action, silent, flags))
+            Some((set, action, silent, unchanged_since, flags))
         })();
-        let (set, action, silent, flags) = read.ok_or(Unread::Malformed)?;
+        let (set, action, silent, unchanged_since, flags) = read.ok_or(Unread::Malformed)?;
         Ok(Self {
             set: set.map_err(|_| Unread::TooMuch)?,
             by_uid,
             action,
             silent,
+            unchanged_since,
             flags: flags.map_err(|_| Unread::TooMuch)?,
         })
     }
@@ -185,6 +200,27 @@ mod tests {
 
     fn words(flags: &Flags) -> Vec<&str> {
         flags.keywords.iter().map(Keyword::as_str).collect()
+    }
+
+    #[test]
+    fn a_condition_comes_before_the_flags() {
+        let condition = |arguments: &str| store(arguments).map(|read| read.unchanged_since);
+        assert_eq!(condition("1 FLAGS ()"), Ok(None));
+        for (written, modseq) in [("0", 0), ("18446744073709551615", u64::MAX)] {
+            let arguments = format!("1 (unchangedsince {written}) +FLAGS.SILENT \\Seen");
+            assert_eq!(condition(&arguments), Ok(Some(modseq)));
+        }
+        for arguments in [
+            "1 () FLAGS ()",
+            "1 (UNCHANGEDSINCE) FLAGS ()",
+            "1 (UNCHANGEDSINCE -1) FLAGS ()",
+            "1 (UNCHANGEDSINCE 1 UNCHANGEDSINCE 1) FLAGS ()",
+            "1 (UNCHANGEDSINCE 1)FLAGS ()",
+            "1 (CHANGEDSINCE 1) FLAGS ()",
+            "1 FLAGS () (UNCHANGEDSINCE 1)",
+        ] {
+            assert_eq!(condition(arguments), Err(Unread::Malformed), "{arguments}");
+        }
     }
 
     #[test]

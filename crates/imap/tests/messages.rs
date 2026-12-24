@@ -407,6 +407,35 @@ async fn the_changes_of_all_the_sessions_share_their_memory() {
     }
 }
 
+/// What a change holds is given back before its client is told of it, who may
+/// never read.
+#[tokio::test]
+async fn whoever_does_not_read_what_it_changed_holds_no_memory_of_the_changes() {
+    let mail = MailStore::open(&[USER, USER + 1]).await;
+    let stage = Arc::new(Stage::over(mail.kept()));
+    for number in [USER, USER + 1] {
+        mail.append(account(number), "INBOX", &[&[][..]; 200]).await;
+    }
+    let words: Vec<_> = (0..MESSAGE_KEYWORDS_MAX)
+        .map(|at| format!("k{at}"))
+        .collect();
+    // One takes nearly all there is, and its answer does not fit in the stream.
+    let command = format!("STORE 1:* FLAGS ({})", words.join(" "));
+    let mut silent = Client::connect(&stage, USER).await;
+    silent.hear("SELECT INBOX").await;
+    silent.send(&command).await;
+    // The answer to it began, and stays where it is.
+    let first = silent.stream.read_u8().await.expect("read");
+    silent.unread.push(first);
+    let mut other = Client::connect(&stage, USER + 1).await;
+    other.hear("SELECT INBOX").await;
+    let served = tokio::time::timeout(Duration::from_secs(30), other.say(&command)).await;
+    let (_, answer) = served.expect("nobody holds it up");
+    assert_eq!(answer, "OK Done");
+    let (_, answer) = silent.told().await;
+    assert_eq!(answer, "OK Done");
+}
+
 /// An op with fewer messages than it may have is taken for a whole removal
 /// (AD-7).
 #[tokio::test]

@@ -10,6 +10,7 @@ use super::*;
 #[path = "imap/limits.rs"]
 mod limits;
 mod memory;
+mod stop;
 
 const PASSWORD: &str = "the first passphrase";
 const WRONG: &str = "a passphrase of nobody";
@@ -27,6 +28,13 @@ struct Stage {
 impl Stage {
     /// Its account can sign in with [`PASSWORD`].
     fn new() -> (Self, Server) {
+        let (stage, server) = Self::without_accounts();
+        stage.site.administer(&["domain", "add", DOMAIN]);
+        activated_account(&stage.site, USER);
+        (stage, server)
+    }
+
+    fn without_accounts() -> (Self, Server) {
         let site = Site::new();
         let (imaps, imap) = (free_address(), free_address());
         let authority = Authority::of(&site);
@@ -48,10 +56,6 @@ impl Stage {
         site.hand_over();
         let mut server = site.serve();
         server.wait_ready();
-        site.administer(&["domain", "add", DOMAIN]);
-        let created = site.administer(&["account", "create", USER]);
-        let input = format!("{}\n{PASSWORD}\n", printed_link(&created));
-        assert!(activate(site, &input).status.success());
         (stage, server)
     }
 
@@ -107,6 +111,24 @@ impl Stage {
         }
         clients
     }
+}
+
+/// Creates the account `address`, which can then sign in with [`PASSWORD`].
+fn activated_account(site: &Site, address: &str) {
+    let created = site.administer(&["account", "create", address]);
+    let input = format!("{}\n{PASSWORD}\n", printed_link(&created));
+    assert!(activate(site, &input).status.success());
+}
+
+/// Every account of the reference load.
+fn reference_accounts(site: &Site) -> Vec<String> {
+    site.administer(&["domain", "add", DOMAIN]);
+    let accounts = (1..=REFERENCE_ACCOUNTS).map(|number| {
+        let address = format!("user{number:02}@{DOMAIN}");
+        activated_account(site, &address);
+        address
+    });
+    accounts.collect()
 }
 
 fn plain(address: SocketAddr) -> tokio::net::TcpStream {

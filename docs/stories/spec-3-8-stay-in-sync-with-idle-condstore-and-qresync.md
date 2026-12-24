@@ -2,7 +2,7 @@
 title: 'Story 3.8: Stay in sync with IDLE, CONDSTORE and QRESYNC'
 type: 'feature'
 created: '2026-12-23'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -73,11 +73,11 @@ context:
 - [x] tests -- a subscriber never misses the last commit, under a model with closings and reopenings; pruning replayed; a client simulated from random MODSEQs ends in the state of the store, before and after pruning, with and without an import
 
 **Execution, pass B (after 3.6 and 3.7):**
-- [ ] `crates/imap` -- IDLE, `ENABLE`, CONDSTORE, QRESYNC, capabilities
-- [ ] `crates/imap` -- `* OK [CLOSED]` when a selection replaces another, once CONDSTORE or QRESYNC is enabled (RFC 7162, 3.2.11)
-- [ ] tests -- each row of the matrix; several clients that only use QRESYNC end with the state of the store, whatever the order
-- [ ] nightly -- imaptest scripts; the `latency` tier has an incremental resynchronization of 50,000 messages, 99th percentile under 50 ms
-- [ ] `docs/operations`, `docs/prd/epics.md`, spine AD-6, `CHANGELOG.md`
+- [x] `crates/imap` -- IDLE, `ENABLE`, CONDSTORE, QRESYNC, capabilities
+- [x] `crates/imap` -- `* OK [CLOSED]` when a selection replaces another, once CONDSTORE or QRESYNC is enabled (RFC 7162, 3.2.11)
+- [x] tests -- each row of the matrix; several clients that only use QRESYNC end with the state of the store, whatever the order
+- [x] nightly -- imaptest scripts; the `latency` tier has an incremental resynchronization of 50,000 messages, 99th percentile under 50 ms
+- [x] `docs/operations`, `docs/prd/epics.md`, spine AD-6, `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given 150 sessions in IDLE, when nothing happens for the idle period of an account, then its writer and its connections are closed and the sessions are still told of the next delivery
@@ -103,6 +103,28 @@ context:
 - **The allocator kept the memory of password hashes**, which the new tier found: after the 150 sign-ins the idle server held 82 to 1,547 MiB, by chance, against a ceiling of 244. Story 3.4 cured the cause: `auth` uses the memory of its hashes again. Thresholds for glibc, tried here first, gave the same result at about 3% of the deliveries a second, and were taken out.
 - **Memory tier.** 67 MiB at most and 0.16% of one core on a development machine, with every listener bound, the 50 accounts open after a delivery and 150 sessions signed in over TLS. About 19 MiB of it is the memory kept for the next password hash. No Mailbox is selected and nobody is in IDLE yet, and what clients read is not part of it before 3.6: pass B adds them to the same test.
 
+**Pass B (2026-12-24).**
+
+- **What the client was told, and what it may believe.** A view keeps two positions, that of the arrivals and changes and that of the removals; HIGHESTMODSEQ is never above the lower one. A removal that a command holds back stops the second just before it. A client that uses CONDSTORE takes the highest MODSEQ it saw in a `FETCH`, so the view also keeps what it may believe, and `* OK [HIGHESTMODSEQ n]` corrects it before the tagged line whenever the two differ. STATUS and LIST-STATUS of the selected Mailbox give the same position.
+- **`SELECT` gives HIGHESTMODSEQ last**, after what QRESYNC tells: a connection cut in between leaves the client with its old one.
+- **`* OK [CLOSED]` comes at every change of selection**, CONDSTORE enabled or not. RFC 7162 (3.2.11) asks for it from every server that has the extension, and a client without it ignores the code. The box above says "once enabled".
+- **A `VANISHED` names 256 ranges at most**, so that a line fits in a write. The 1,000 messages of the matrix are one line, since their ranges merge; what leaves is read by up to 2,000 at a time for that.
+- **`MODIFIED` is bounded.** A conditional `STORE` changes 256 messages at a time and stops once it has 256 ranges to name. The rest is named too, though nobody tried it: the client asks again for all of them, as RFC 7162 has it do.
+- **`known-uids` with more ranges than a set may have** stands for all UIDs. What is told of more is true, and a refusal would have the client start from nothing.
+- **`seq-match`** is read as far as it goes up; what follows is not looked at.
+- **`UID FETCH (CHANGEDSINCE ..)`** follows the changes in their order and not the set, so it costs what changed. The marks as read that the command makes itself are not fetched again.
+- **`*` in `UID FETCH (CHANGEDSINCE .. VANISHED)`** is, for what left, the highest UID the client can have known: the highest one there may be below the last ones that left, which were then never told.
+- **A session open for longer than the records are kept** may have a removal to tell that no record has any more. It is told of what the store no longer has among the messages it knows, a page at a time; until a command may tell it, its HIGHESTMODSEQ stays where it was.
+- **IDLE** has 30 minutes from its start (`IMAP_IDLE_TIMEOUT`), whatever it is told meanwhile, then `BYE`. A second reading waits 500 ms after the last (`IMAP_IDLE_GROUPING`).
+- **Failures of the store** are logged once an hour for each kind, over all commands and not only in IDLE; the metric counts each one.
+- **A long answer is sent before the next command is looked at**, at one place instead of in each command: whatever that one waits for, nobody waits for the places of the answer.
+- **The codec** has its feature `ext_condstore_qresync` on, for the fuzz target `imap_commands`, which holds the parameters and the modifiers to the grammar of the codec. No crate was added.
+- **`Store::wait_released`** is there for the tests of other crates too, behind `test-families`.
+- **Memory tier.** 137 MiB at most with 150 sessions in IDLE, each on an INBOX of 50,000 messages, against 244. The Mailboxes have exactly the size the budget counts for each session: one message more in each, and the last sessions would not be told of it until others leave room.
+- **Stop.** With 50 open accounts and 150 sessions a stop always reached the drain deadline of 1.5 s, for two reasons, both older than IDLE. A client that does not close after `BYE` held its session until the connections are cut, 1 s after the stop: it now has 250 ms (`DRAIN_LINGER`), on port 25 too. Then the databases closed one after the other, 30 to 50 ms each for the waits on the disk, so that 7 to 14 of the 52 were closed in the 400 ms left. They now close at once, on the 16 threads of the pool, with the connections and the memory they had: 400 to 600 ms on a machine busy with other builds, 0.64 to 0.86 s for the whole stop, whether or not another process writes and syncs large files meanwhile. No log is left unmerged: a skipped checkpoint would only move the work to the next start. A peer in the middle of a message still has its full second, after which a busy disk may not close every account within the deadline; nothing acknowledged is lost then.
+- **imaptest.** A second run of ten clients uses QRESYNC, and nothing was added to the known divergences. imaptest has no IDLE for such runs, and its one CONDSTORE script needs ESEARCH.
+- **Resynchronization.** `crates/imap/tests/latency.rs`: 50,000 messages, thirty changes, 1,000 times on a release build; 4.1 ms at the 99th percentile against 50.
+
 ## Spec Change Log
 
 ## Review Triage Log
@@ -117,6 +139,19 @@ Pass A, read on 2026-12-24.
 | 4 | An account whose prune fails waited a day | patch | One more turn at the end of the pass |
 | 5 | The allocator settings that cured the memory of the hashes cost deliveries | patch | Removed: story 3.4 took the cause away, and the memory is the same without them |
 | 6 | Figures and a comment out of place | patch | Corrected |
+
+Pass B, independent review of 2026-12-24.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | `UID FETCH n:* (CHANGEDSINCE m VANISHED)` never told of the last messages that left: the client kept them for ever | patch | `*` is the highest UID the client was told of, and the model comes back this way too |
+| 2 | A removal pruned under an open session was never told | patch | Without a record, what the client knows is compared with the store |
+| 3 | `MODIFIED` names messages nobody tried past its limit | reject | The client asks again for them, and the answer stays bounded |
+| 4 | Nothing held that the memory of the changes, and the places of a long `MODIFIED`, are given back in time | patch | A test for each |
+
+A model of the review left a client with one message too many, once, before the second fix. 6,000 runs since did not.
+
+Found on the way: a stop took the whole of its drain, since clients that do not close were waited for a second and the databases closed one after the other. They close at once now, and such a client has 250 ms.
 
 ## Design Notes
 

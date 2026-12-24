@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use tabellarius_store::StoreError;
 use tabellarius_types::limits::{
-    IMAP_COMMAND_TIMEOUT, IMAP_IDLE_TIMEOUT, IMAP_LINGER, IMAP_LONG_COMMAND_TIMEOUT,
+    DRAIN_LINGER, IMAP_COMMAND_TIMEOUT, IMAP_IDLE_TIMEOUT, IMAP_LINGER, IMAP_LONG_COMMAND_TIMEOUT,
     IMAP_SIGN_IN_TIMEOUT, IMAP_STRANGER_COMMAND_MAX_BYTES, SESSION_READ_BUFFER_BYTES,
     SESSION_WRITE_BUFFER_BYTES,
 };
@@ -26,12 +27,15 @@ use crate::server::{Event, Server, SignIn, SignInFailure, SignedIn, Until};
 use crate::session::{Selected, Session, Turn, line};
 
 use append::{Begun, Incoming};
+use idle::Idling;
 
 mod append;
 mod fetch;
+mod idle;
 mod list;
 mod mail;
 mod message;
+mod resync;
 
 use mail::Removals;
 
@@ -202,6 +206,9 @@ enum Waited {
     TooLong,
     SignedOut,
     Stopping,
+    /// Something was committed for the account of a session in `IDLE`, or
+    /// nothing will be any more.
+    Changed(Result<(), StoreError>),
 }
 
 /// Whether the peer read the answers in time.
@@ -228,6 +235,8 @@ struct Connection<'a, S> {
     long_answer: Option<[OwnedSemaphorePermit; 2]>,
     /// The `APPEND` whose message comes.
     incoming: Option<Box<Incoming>>,
+    /// The `IDLE` whose client waits.
+    idling: Option<Box<Idling>>,
     /// Whether the deadline is that of the command that comes.
     is_command_timed: bool,
     /// The answers not sent yet.
@@ -263,6 +272,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             long_command: None,
             long_answer: None,
             incoming: None,
+            idling: None,
             is_command_timed: false,
             output: Vec::new(),
             unfinished: Unfinished::No,
@@ -304,6 +314,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                 Waited::TooLong => return Ok(self.close_late()),
                 Waited::SignedOut => return Ok(self.sign_out()),
                 Waited::Stopping => return Ok(self.say_goodbye()),
+                Waited::Changed(changed) => match self.tell_idle(changed).await? {
+                    None => continue,
+                    Some(ended) => return Ok(ended),
+                },
             };
             let mut bytes = buffer.read(read);
             // A step may be left to tell once every byte was taken.
@@ -328,7 +342,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                 if let Some(ended) = self.take(received, bytes.is_empty()).await? {
                     return Ok(ended);
                 }
-                if self.output.len() >= WRITE_BUFFER && self.flush().await? == Flushed::Late {
+                // Whatever the next command waits for, whoever has it may wait
+                // for the places of a long answer.
+                let is_to_send = self.output.len() >= WRITE_BUFFER || self.long_answer.is_some();
+                if is_to_send && self.flush().await? == Flushed::Late {
                     return Ok(self.close_late());
                 }
             }
@@ -342,6 +359,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         let mut start = self.output.len();
         if let Some(incoming) = self.incoming.take() {
             return self.end_append(*incoming, received).await;
+        }
+        if let Some(idling) = self.idling.take() {
+            return self.end_idle(*idling, received).await;
         }
         let removals = Removals::after(match &received {
             Received::Command(command) => command,
@@ -422,6 +442,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         self.expect_command();
         Ok(match turn {
             Turn::Next | Turn::SignIn { .. } | Turn::Mail { .. } => None,
+            Turn::Idle { tag } => self.start_idle(tag).await?,
             Turn::Challenged => {
                 self.commands.expect_response();
                 None
@@ -632,11 +653,18 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
     /// sign-in, nor its deadline looked at.
     async fn wait(&mut self, buffer: &mut [u8]) -> io::Result<Waited> {
         self.time_command();
+        let changed = async {
+            match &mut self.idling {
+                Some(idling) => idling.changed().await,
+                None => pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = self.visit.stop.goodbye.cancelled() => Ok(Waited::Stopping),
             () = self.visit.access.over() => Ok(Waited::SignedOut),
             () = &mut self.visit.deadline => Ok(Waited::TooLong),
+            changed = changed => Ok(Waited::Changed(changed)),
             read = self.stream.read(buffer) => Ok(Waited::Read(read?)),
         }
     }
@@ -707,6 +735,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             biased;
             _ = timeout(IMAP_LINGER, farewell) => {}
             () = stop.cut.cancelled() => {}
+            () = async {
+                stop.goodbye.cancelled().await;
+                sleep(DRAIN_LINGER).await;
+            } => {}
         }
     }
 }

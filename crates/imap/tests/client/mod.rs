@@ -159,7 +159,10 @@ impl Site {
 
     /// One whose store has the accounts `users`.
     pub async fn of(users: &[u64]) -> Self {
-        let mail = MailStore::open(users).await;
+        Self::over(MailStore::open(users).await)
+    }
+
+    pub fn over(mail: MailStore) -> Self {
         let stage = Arc::new(Stage::over(mail.kept()));
         Self { mail, stage }
     }

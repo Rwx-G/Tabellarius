@@ -953,6 +953,14 @@ fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
             ImapEnd::OfStream,
         ),
         (
+            "resync",
+            b"a SELECT a (CONDSTORE QRESYNC (7 9 1:5,8 (1,3 2,4)))\r\nb EXAMINE a (QRESYNC (7 9 1:*))\r\n\
+              c UID FETCH 1:* (FLAGS MODSEQ) (VANISHED CHANGEDSINCE 5)\r\nd FETCH 1 UID (VANISHED)\r\n\
+              e STORE 1 (UNCHANGEDSINCE 0) FLAGS ()\r\nf STATUS a (HIGHESTMODSEQ)\r\ng IDLE\r\nDONE\r\n",
+            8,
+            ImapEnd::OfStream,
+        ),
+        (
             "brace-in-quotes",
             b"a LOGIN \"x {3+}\r\nabc\" y\r\n",
             1,
@@ -1106,7 +1114,7 @@ fn imap_signed_in_seeds() -> BTreeMap<String, Vec<u8>> {
             "read",
             "a EXAMINE INBOX\r\nb FETCH 1:2 (FULL BODY[])\r\nc UID FETCH 1 (BODYSTRUCTURE \
              BINARY[1]<1.3> BODY[2.HEADER.FIELDS.NOT (x)])\r\nd LOGOUT\r\n",
-            13,
+            14,
         ),
         (
             "lists",
@@ -1119,7 +1127,15 @@ fn imap_signed_in_seeds() -> BTreeMap<String, Vec<u8>> {
             "a CREATE x\r\nb APPEND x (\\Deleted) {4+}\r\na:b\n\r\nc SELECT x\r\n\
              d STORE 1:* FLAGS (y \\Deleted)\r\ne UID COPY 1:* Junk\r\nf EXPUNGE\r\ng CLOSE\r\n\
              h DELETE x\r\n",
-            19,
+            20,
+        ),
+        (
+            "resync",
+            "a ENABLE QRESYNC\r\nb SELECT INBOX (QRESYNC (1 1 1:9 (1 1)))\r\n\
+             c UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n\
+             d UID STORE 1 (UNCHANGEDSINCE 1) +FLAGS.SILENT (x)\r\ne IDLE\r\ndone\r\n\
+             f STATUS INBOX (HIGHESTMODSEQ)\r\n",
+            22,
         ),
         (
             "refused",

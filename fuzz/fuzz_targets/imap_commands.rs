@@ -11,7 +11,7 @@ use imap_codec::CommandCodec;
 use imap_codec::decode::Decoder;
 use imap_types::IntoStatic;
 use imap_types::auth::AuthMechanism;
-use imap_types::command::CommandBody;
+use imap_types::command::{CommandBody, FetchModifier, SelectParameter, StoreModifier};
 use imap_types::core::{AString, Vec1};
 use imap_types::fetch::{
     MacroOrMessageDataItemNames, MessageDataItemName, Part, Section as CodecSection,
@@ -24,7 +24,8 @@ use tabellarius_fuzz::{StreamInput, imap_commands};
 use tabellarius_imap::Stage;
 use tabellarius_imap::wire::{
     Asked, Authenticate, BodyForm, BodyItem, Command, Fetch, FetchItem, Flags, List, MailCommand,
-    NumberSet, Section, SectionText, SignInAttempt, StoreFlags, Transfer, UsedFor,
+    NumberSet, Parameters, Resync, Sample, Section, SectionText, SignInAttempt, StoreFlags,
+    Transfer, UsedFor,
 };
 use tabellarius_store::FlagAction;
 use tabellarius_types::limits::{
@@ -69,20 +70,99 @@ fn pattern(pattern: &ListMailbox<'_>) -> Vec<u8> {
     }
 }
 
+/// What the parameters of a `SELECT` say, or nothing for those that are
+/// refused though the codec takes them: one that is there twice, and a `*`.
+fn parameters(asked: &[SelectParameter]) -> Option<Parameters> {
+    let mut found = Parameters::default();
+    for parameter in asked {
+        match parameter {
+            SelectParameter::CondStore if !found.condstore => found.condstore = true,
+            SelectParameter::QResync {
+                uid_validity,
+                mod_sequence_value,
+                known_uids,
+                seq_match_data,
+            } if found.qresync.is_none() => {
+                let without_star = |set: &SequenceSet| {
+                    ends(set).all(|(first, last)| first.is_some() && last.is_some())
+                };
+                let sets = known_uids.iter().chain(
+                    seq_match_data
+                        .iter()
+                        .flat_map(|(numbers, uids)| [numbers, uids]),
+                );
+                if !sets.into_iter().all(without_star) {
+                    return None;
+                }
+                let sample = seq_match_data.as_ref();
+                found.qresync = Some(Resync {
+                    uid_validity: uid_validity.get(),
+                    modseq: mod_sequence_value.get(),
+                    known: known_uids.as_ref().and_then(numbers),
+                    sample: sample.map_or_else(Sample::default, |(numbers, uids)| Sample {
+                        numbers: ascending(numbers),
+                        uids: ascending(uids),
+                    }),
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(found)
+}
+
+/// The ranges of `set` up to the first that does not go up.
+fn ascending(set: &SequenceSet) -> Vec<(u32, u32)> {
+    let mut before = 0;
+    ends(set)
+        .map_while(|(first, last)| {
+            let (first, last) = (first?, last?);
+            let goes_up = before < first && first <= last;
+            before = last;
+            goes_up.then_some((first, last))
+        })
+        .collect()
+}
+
+/// Whether the command is refused for modifiers the codec takes: those that
+/// are there twice, that say nothing alone, or that go with UIDs only.
+fn has_wrong_modifiers(body: &CommandBody<'_>) -> bool {
+    match body {
+        CommandBody::Select { parameters: of, .. }
+        | CommandBody::Examine { parameters: of, .. } => parameters(of).is_none(),
+        CommandBody::Fetch { modifiers, uid, .. } => {
+            let vanished = modifiers
+                .iter()
+                .filter(|modifier| **modifier == FetchModifier::Vanished)
+                .count();
+            let conditions = modifiers.len() - vanished;
+            !matches!((conditions, vanished, uid), (0 | 1, 0, _) | (1, 1, true))
+        }
+        CommandBody::Store { modifiers, .. } => modifiers.len() > 1,
+        _ => false,
+    }
+}
+
 /// What a command on Mailboxes asks for, from what the codec makes of it.
 fn mail_command(body: CommandBody<'_>) -> MailCommand {
+    let select =
+        |mailbox: &Mailbox<'_>, read_only, asked: &[SelectParameter]| MailCommand::Select {
+            name: name(mailbox),
+            read_only,
+            parameters: parameters(asked).expect("they were looked at"),
+        };
     match body {
         CommandBody::Check => MailCommand::Check,
         CommandBody::Close => MailCommand::Close { expunges: true },
         CommandBody::Unselect => MailCommand::Close { expunges: false },
-        CommandBody::Select { mailbox, .. } => MailCommand::Select {
-            name: name(&mailbox),
-            read_only: false,
-        },
-        CommandBody::Examine { mailbox, .. } => MailCommand::Select {
-            name: name(&mailbox),
-            read_only: true,
-        },
+        CommandBody::Select {
+            mailbox,
+            parameters,
+        } => select(&mailbox, false, &parameters),
+        CommandBody::Examine {
+            mailbox,
+            parameters,
+        } => select(&mailbox, true, &parameters),
         CommandBody::Create { mailbox } => MailCommand::Create {
             name: name(&mailbox),
             used_for: UsedFor::Anything,
@@ -140,7 +220,8 @@ fn mail_command(body: CommandBody<'_>) -> MailCommand {
             sequence_set,
             macro_or_item_names,
             uid,
-        } => fetch(&sequence_set, &macro_or_item_names, uid)
+            modifiers,
+        } => fetch(&sequence_set, &macro_or_item_names, uid, &modifiers)
             .map_or(MailCommand::TooMuch, MailCommand::Fetch),
         CommandBody::Store {
             sequence_set,
@@ -148,6 +229,7 @@ fn mail_command(body: CommandBody<'_>) -> MailCommand {
             response,
             flags,
             uid,
+            modifiers,
         } => {
             let names: Vec<_> = flags.iter().map(ToString::to_string).collect();
             let flags = Flags::of(names.iter().map(String::as_str));
@@ -161,6 +243,9 @@ fn mail_command(body: CommandBody<'_>) -> MailCommand {
                         StoreType::Remove => FlagAction::Remove,
                     },
                     silent: response == StoreResponse::Silent,
+                    unchanged_since: modifiers
+                        .first()
+                        .map(|StoreModifier::UnchangedSince(modseq)| *modseq),
                     flags,
                 }),
                 _ => MailCommand::TooMuch,
@@ -204,17 +289,21 @@ fn transfer(set: &SequenceSet, to: &Mailbox<'_>, by_uid: bool, moves: bool) -> M
     }
 }
 
-/// The messages, or nothing when there are too many ranges.
-fn numbers(set: &SequenceSet) -> Option<NumberSet> {
+/// Both ends of each range, nothing for a `*`.
+fn ends(set: &SequenceSet) -> impl Iterator<Item = (Option<u32>, Option<u32>)> {
     let end = |end: &SeqOrUid| match end {
         SeqOrUid::Value(number) => Some(number.get()),
         SeqOrUid::Asterisk => None,
     };
-    let ranges = set.0.as_ref().iter().map(|range| match range {
+    set.0.as_ref().iter().map(move |range| match range {
         Sequence::Single(one) => (end(one), end(one)),
         Sequence::Range(first, last) => (end(first), end(last)),
-    });
-    NumberSet::of(ranges).ok()
+    })
+}
+
+/// The messages, or nothing when there are too many ranges.
+fn numbers(set: &SequenceSet) -> Option<NumberSet> {
+    NumberSet::of(ends(set)).ok()
 }
 
 /// What a `FETCH` asks for, or nothing when that is more than is taken.
@@ -222,6 +311,7 @@ fn fetch(
     set: &SequenceSet,
     asked: &MacroOrMessageDataItemNames<'_>,
     by_uid: bool,
+    modifiers: &[FetchModifier],
 ) -> Option<Fetch> {
     let names = match asked {
         MacroOrMessageDataItemNames::Macro(of) => of.expand(),
@@ -245,7 +335,20 @@ fn fetch(
     }
     let is_taken = items.len() <= IMAP_FETCH_ITEMS_MAX && fields <= IMAP_FETCH_FIELDS_MAX;
     let set = numbers(set).filter(|_| is_taken)?;
-    Some(Fetch { set, by_uid, items })
+    let changed_since = modifiers.iter().find_map(|modifier| match modifier {
+        FetchModifier::ChangedSince(modseq) => Some(modseq.get()),
+        FetchModifier::Vanished => None,
+    });
+    if changed_since.is_some() && !items.contains(&FetchItem::ModSeq) {
+        items.push(FetchItem::ModSeq);
+    }
+    Some(Fetch {
+        set,
+        by_uid,
+        items,
+        changed_since,
+        tells_vanished: modifiers.contains(&FetchModifier::Vanished),
+    })
 }
 
 fn item(name: &MessageDataItemName<'_>) -> FetchItem {
@@ -267,6 +370,7 @@ fn item(name: &MessageDataItemName<'_>) -> FetchItem {
         MessageDataItemName::Envelope => FetchItem::Envelope,
         MessageDataItemName::Flags => FetchItem::Flags,
         MessageDataItemName::InternalDate => FetchItem::InternalDate,
+        MessageDataItemName::ModSeq => FetchItem::ModSeq,
         MessageDataItemName::Rfc822Size => FetchItem::Size,
         MessageDataItemName::Uid => FetchItem::Uid,
         MessageDataItemName::Rfc822 => body(
@@ -417,6 +521,7 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
             },
             asked,
         ) if names.is_empty() => assert_eq!(asked, &Asked::Mail(None)),
+        (body, asked) if has_wrong_modifiers(&body) => assert_eq!(asked, &Asked::Mail(None)),
         // `UID` before a command that is not served, and a message that is not
         // taken apart from its command.
         (CommandBody::Search { uid: true, .. } | CommandBody::Append { .. }, asked) => {
@@ -440,6 +545,7 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
                     | CommandBody::StartTLS
                     | CommandBody::Id { .. }
                     | CommandBody::Enable { .. }
+                    | CommandBody::Idle
                     | CommandBody::Namespace
                     | CommandBody::Select { .. }
                     | CommandBody::Examine { .. }

@@ -9,6 +9,7 @@ use tabellarius_types::id::MailboxId;
 use tabellarius_types::limits::IMAP_KEYWORDS_LISTED_MAX_BYTES;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::number_set::Numbers;
 use crate::response::is_system;
 
 /// The room of the UIDs a session holds, among those of its account and among
@@ -100,6 +101,12 @@ pub(crate) struct View {
     pub(crate) changed: ChangePosition,
     /// Up to where the removals were.
     pub(crate) vanished: ChangePosition,
+    /// The MODSEQ a client that wants to know has for the Mailbox: the last it
+    /// was told, or a higher one it had with a message. None when it was told
+    /// none.
+    pub(crate) believed: Option<u64>,
+    /// No message the client was told of has this UID, nor a higher one.
+    uid_next: u32,
     pub(crate) keywords: ToldKeywords,
     /// The MODSEQ of a change its client made and does not want to hear of.
     pub(crate) hushed: Option<u64>,
@@ -119,6 +126,8 @@ impl View {
             room: opened.room,
             changed: start,
             vanished: start,
+            believed: None,
+            uid_next: opened.mailbox.uid_next,
             keywords: ToldKeywords::new(),
             hushed: None,
             owed: Vec::new(),
@@ -136,6 +145,13 @@ impl View {
         &self.uids[..self.told]
     }
 
+    /// The next `most` UIDs the client knows of above `uid`.
+    pub(crate) fn next_uids(&self, uid: u32, most: usize) -> Vec<u32> {
+        let uids = self.uids();
+        let from = uids.partition_point(|known| *known <= uid);
+        uids[from..].iter().take(most).copied().collect()
+    }
+
     fn place_of(&self, uid: u32) -> Option<usize> {
         self.uids().binary_search(&uid).ok()
     }
@@ -145,26 +161,63 @@ impl View {
         number_at(self.place_of(uid)?)
     }
 
-    /// Takes the messages of `gone` out, and gives the numbers they had, the
-    /// highest first: each is right once those before it are told.
-    pub(crate) fn remove(&mut self, gone: impl Iterator<Item = u32>) -> Vec<NonZeroU32> {
-        let mut places: Vec<usize> = gone.filter_map(|uid| self.place_of(uid)).collect();
-        if places.is_empty() {
-            return Vec::new();
+    /// Whether the client knows of the message.
+    pub(crate) fn has(&self, uid: u32) -> bool {
+        self.place_of(uid).is_some()
+    }
+
+    /// The MODSEQ up to which the client was told every change: what it may
+    /// keep, and ask for what follows when it comes back. A removal that waits
+    /// to be told holds it back (RFC 7162, section 3.2).
+    pub(crate) fn told_modseq(&self) -> u64 {
+        let told = self.changed.min(self.vanished).complete_modseq();
+        // The one of a Mailbox is never 0.
+        told.max(1)
+    }
+
+    /// Notes that the client was given `modseq` with a message.
+    pub(crate) fn gave_modseq(&mut self, modseq: u64) {
+        self.believed = self.believed.map(|believed| believed.max(modseq));
+    }
+
+    /// The UIDs of `known` from `from` on that no message has any more, as
+    /// [`Numbers::absent_from`] gives them. One the client was not told of yet
+    /// is not among them.
+    pub(crate) fn absent_from(
+        &self,
+        known: &Numbers,
+        from: u32,
+        most: usize,
+    ) -> (Vec<(u32, u32)>, Option<u32>) {
+        known.absent_from(self.uids(), from, self.uid_next - 1, most)
+    }
+
+    /// The highest UID a message may have had for the client.
+    pub(crate) fn highest_uid_told(&self) -> u32 {
+        self.uid_next - 1
+    }
+
+    /// The numbers of the messages of `gone`, which are in order and which the
+    /// client knows of, the highest first: each is right once those before it
+    /// are told.
+    pub(crate) fn numbers_of(&self, gone: &[u32]) -> Vec<NonZeroU32> {
+        let highest_first = gone.iter().rev();
+        highest_first
+            .filter_map(|uid| self.number_of(*uid))
+            .collect()
+    }
+
+    /// Takes the messages of `gone` out, which are in order and which the
+    /// client knows of. One pass whatever their number.
+    pub(crate) fn remove(&mut self, gone: &[u32]) {
+        if gone.is_empty() {
+            return;
         }
-        places.sort_unstable();
-        // One pass whatever their number.
-        let mut next = places.iter().copied().peekable();
-        let mut place = 0;
-        self.uids.retain(|_| {
-            let goes = next.next_if_eq(&place).is_some();
-            place += 1;
-            !goes
-        });
+        let mut next = gone.iter().peekable();
+        self.uids.retain(|uid| next.next_if_eq(&uid).is_none());
         self.uids.shrink_to_fit();
         self.told = self.uids.len();
-        self.room.shrink(places.len());
-        places.into_iter().rev().filter_map(number_at).collect()
+        self.room.shrink(gone.len());
     }
 
     /// Notes the keywords of `rows` the client was not told of, and says
@@ -209,6 +262,9 @@ impl View {
         self.room.shrink(held - self.uids.len());
         let has_new = self.uids.len() > self.told;
         self.told = self.uids.len();
+        if let Some(last) = self.uids.last() {
+            self.uid_next = self.uid_next.max(last.saturating_add(1));
+        }
         has_new
     }
 }
