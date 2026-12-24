@@ -691,6 +691,15 @@
 //! UIDs a Mailbox lost are kept for the clients that were away
 //! ([`Store::vanished`]).
 //!
+//! A session of a protocol stays in sync by subscribing to its account
+//! ([`Store::subscribe`]): it is told that something was committed, and reads
+//! what. A subscription holds no database, so an idle account closes under it.
+//! The records of what changed are kept for
+//! [`CHANGE_LOG_RETENTION`](tabellarius_types::limits::CHANGE_LOG_RETENTION),
+//! and [`Store::prune_changes`] removes the older ones. A client that was away
+//! for longer is told of the UIDs that have no message instead
+//! ([`Store::departed`], [`Store::absent_uids`]).
+//!
 //! # Maintenance
 //!
 //! The store runs no timer: the server's tick calls [`Store::maintain`],
@@ -764,6 +773,7 @@
 
 #![forbid(unsafe_code)]
 
+mod account_events;
 mod accounts;
 mod append_message;
 mod blobs;
@@ -794,9 +804,11 @@ mod message;
 mod ops;
 mod owned_flows;
 mod pool;
+mod prune_changes;
 mod registry;
 mod remove_messages;
 mod replay;
+mod resync_reads;
 mod retention;
 mod rotation;
 #[cfg(any(test, feature = "test-families"))]
@@ -840,6 +852,7 @@ use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::STORE_BLOCKING_THREADS;
 use tokio::sync::{oneshot, watch};
 
+pub use account_events::AccountSubscription;
 pub use accounts::{ACCOUNT_IDLE_CLOSE, ClosedAccounts};
 pub use append_message::{AppendMessage, AppendedMessage};
 pub use blobs::{BlobRefusal, WrittenBlob};
@@ -882,8 +895,10 @@ pub use ops::{
     KeyedHashColumns, OpFamily, Seq, StorageEffect, Table, Variant, decode_payload, encode_payload,
 };
 pub use owned_flows::{OpenFlow, OpenFlows, OwnedFlow};
+pub use prune_changes::PruneChanges;
 pub use registry::{GoldenProblem, Registry, RegistryBuilder, RegistryError};
 pub use remove_messages::{DeleteMailbox, RemoveMessages};
+pub use resync_reads::{AbsentUids, Departed};
 pub use retention::Retained;
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
@@ -897,6 +912,7 @@ pub use seams::{Hanging, OpenPause, PausePoint};
 #[cfg(feature = "test-families")]
 pub use tabellarius_vfs::faults::WalSync;
 
+use crate::account_events::AccountEvents;
 use crate::accounts::OpenAccount;
 use crate::database::{Database, lock};
 use crate::journal::JournalFailureLog;
@@ -947,6 +963,8 @@ struct OpenState {
     global: Arc<Database>,
     queue: Arc<Database>,
     accounts: Mutex<BTreeMap<AccountId, OpenAccount>>,
+    /// What tells the sessions of an account of its commits.
+    events: Arc<AccountEvents>,
     /// The lock of each account whose database is open or being opened,
     /// rotated or closed.
     account_locks: Mutex<BTreeMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
@@ -1643,6 +1661,7 @@ fn open_data_directory(
             global: Arc::new(global),
             queue: Arc::new(queue),
             accounts: Mutex::new(BTreeMap::new()),
+            events: Arc::default(),
             account_locks: Mutex::new(BTreeMap::new()),
             rotating: Mutex::new(()),
             server_deks: Mutex::new(Arc::new(server_deks)),
@@ -1702,6 +1721,8 @@ fn read_server_keys(
 }
 
 #[cfg(test)]
+mod account_event_tests;
+#[cfg(test)]
 mod account_tests;
 #[cfg(test)]
 mod blob_tests;
@@ -1737,6 +1758,8 @@ mod prepare_tests;
 mod registry_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod resync_tests;
 #[cfg(test)]
 mod retention_tests;
 #[cfg(test)]

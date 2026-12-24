@@ -49,7 +49,7 @@ use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId};
-use tabellarius_types::limits::INBOUND_RECORD_RETENTION;
+use tabellarius_types::limits::{CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
 
@@ -671,6 +671,20 @@ impl Run<'_> {
                 let (mailbox, _) = self.append(None).await;
                 let subscribed = self.generator.below(2) == 0;
                 MailboxOp::subscribe_mailbox(mailbox, subscribed)
+            }
+            "PruneChanges" => {
+                let (mailbox, uids) = self.append(None).await;
+                self.change_mail(MailboxOp::remove_messages(mailbox, uids))
+                    .await;
+                let retention = CHANGE_LOG_RETENTION.as_millis();
+                let first = AT + i64::try_from(retention).expect("small");
+                // Some of the records, then all of them.
+                for later in [self.generator.below(1000), 1000] {
+                    let now = first + i64::try_from(later).expect("small");
+                    let pruned = self.store.prune_changes(account(HOME), now).await;
+                    pruned.expect("pruned");
+                }
+                return;
             }
             _ => panic!("no generator for {name} of mailbox: add one here with the variant"),
         };

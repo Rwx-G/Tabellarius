@@ -184,7 +184,23 @@ pub(crate) const VANISHED: &str = "SELECT uid, modseq FROM vanished
      WHERE mailbox_id = ?1 AND (modseq, uid) > (?2, ?3) ORDER BY modseq, uid LIMIT ?4";
 
 /// The most rows a page has.
-const PAGE: i64 = MAIL_PAGE_MESSAGES_MAX as i64;
+pub(crate) const PAGE: i64 = MAIL_PAGE_MESSAGES_MAX as i64;
+
+pub(crate) fn vanished(
+    connection: &Connection,
+    mailbox: MailboxId,
+    after: ChangePosition,
+) -> rusqlite::Result<Vec<VanishedUid>> {
+    connection
+        .prepare(VANISHED)?
+        .query_map(after.page_of(mailbox), |row| {
+            Ok(VanishedUid {
+                uid: row.get(0)?,
+                modseq: row.get::<_, i64>(1)?.cast_unsigned(),
+            })
+        })?
+        .collect()
+}
 
 fn membership(row: &Row<'_>) -> rusqlite::Result<Membership> {
     let keywords: Option<String> = row.get(6)?;
@@ -297,24 +313,17 @@ impl Store {
     }
 
     /// The UIDs that left a Mailbox past `after`, in the order they left: at
-    /// most [`MAIL_PAGE_MESSAGES_MAX`], as for [`Store::changed`].
+    /// most [`MAIL_PAGE_MESSAGES_MAX`], as for [`Store::changed`]. It is for a
+    /// session that reads all along: what left long ago is no longer recorded,
+    /// and only [`Store::departed`] says so.
     pub async fn vanished(
         &self,
         account: AccountId,
         mailbox: MailboxId,
         after: ChangePosition,
     ) -> Result<Vec<VanishedUid>, StoreError> {
-        let from = after.page_of(mailbox);
         self.read(DatabaseName::Account(account), move |connection| {
-            connection
-                .prepare(VANISHED)?
-                .query_map(from, |row| {
-                    Ok(VanishedUid {
-                        uid: row.get(0)?,
-                        modseq: row.get::<_, i64>(1)?.cast_unsigned(),
-                    })
-                })?
-                .collect()
+            vanished(connection, mailbox, after)
         })
         .await
     }

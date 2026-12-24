@@ -987,7 +987,7 @@ fn an_op_read_from_a_log_is_not_a_new_one() {
 }
 
 /// Puts `count` messages in the Inbox by hand: the ops would take minutes.
-async fn fill(site: &Site, count: u64) {
+pub(crate) async fn fill(site: &Site, count: u64) {
     let inbox = site.role(MailboxRole::Inbox).await.allocated();
     site.store()
         .tamper(
@@ -1029,6 +1029,11 @@ fn no_message_costs_a_scan() {
             crate::mail_reads::BY_UID,
             crate::mail_reads::CHANGED,
             crate::mail_reads::VANISHED,
+            crate::prune_changes::FORGET_VANISHED,
+            crate::prune_changes::FORGET_CHANGELOG,
+            crate::prune_changes::FORGET_FLOORS,
+            crate::resync_reads::FLOOR,
+            crate::resync_reads::PRESENT,
             // What a foreign key looks for when its parent goes.
             "SELECT 1 FROM memberships WHERE message_id = ?1",
             "SELECT 1 FROM keywords WHERE message_id = ?1",

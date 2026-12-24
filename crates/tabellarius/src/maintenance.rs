@@ -11,8 +11,9 @@ use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
 use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink};
+use tabellarius_types::id::AccountId;
 use tabellarius_types::intent::IntentKind;
-use tabellarius_types::limits::INTENT_SWEEP_FAILURES_REPORTED;
+use tabellarius_types::limits::{CHANGE_PRUNE_INTERVAL, INTENT_SWEEP_FAILURES_REPORTED};
 use tokio::time::sleep;
 
 use crate::logging::{Scrubber, describe};
@@ -20,16 +21,20 @@ use crate::logging::{Scrubber, describe};
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
 /// prunes the alerts, the closed inbound records, the Activation links and the
-/// sign-ins past their retention.
+/// sign-ins past their retention. Once a day it goes through the accounts, of
+/// which `account_after` gives the first or the one after another, and prunes
+/// the records of their changes.
 /// `scrubber` makes what the alerts quote fit to be stored and shown.
 pub(crate) async fn run(
     store: Arc<Store>,
     alerts: Arc<Alerts>,
     auth: Arc<Auth>,
+    account_after: impl Fn(Option<AccountId>) -> Option<AccountId>,
     scrubber: Scrubber,
     interval: Duration,
 ) {
     let mut failures = Repeats::default();
+    let mut daily = DailyPass::default();
     // What the last call left open: an intent started since the start, too.
     let mut last = None;
     loop {
@@ -66,6 +71,14 @@ pub(crate) async fn run(
                     problems.push(format!("the old {what} cannot be pruned: {reason}").into());
                 }
             }
+            if let Some(account) = daily.next(now, &account_after)
+                && let Err(error) = store.prune_changes(account, now).await
+            {
+                daily.failed(account);
+                let reason = describe(&error);
+                let what = format!("the old changes of account {account} cannot be pruned");
+                problems.push(format!("{what}: {reason}").into());
+            }
         }
         for text in failures.new_ones(problems) {
             tracing::error!("store maintenance: {text}");
@@ -74,6 +87,64 @@ pub(crate) async fn run(
         // A call that found another one under way ran nothing.
         if !report.skipped {
             last = Some(report.intents);
+        }
+    }
+}
+
+/// Goes through the accounts, one at each call, every
+/// [`CHANGE_PRUNE_INTERVAL`]. One that is closed is opened for it, so doing
+/// all at once would open them all at once.
+#[derive(Default)]
+struct DailyPass {
+    begun_unix_ms: Option<i64>,
+    is_under_way: bool,
+    last: Option<AccountId>,
+    /// Those that failed, for the end of the pass.
+    failed: Vec<AccountId>,
+    /// The accounts are through, and those that failed have their second turn.
+    is_second_turn: bool,
+}
+
+impl DailyPass {
+    /// The account whose turn it is at `now_unix_ms`, a time that never goes
+    /// back. A start of the server begins a pass: nothing tells when the last
+    /// one was, and one that finds nothing old writes nothing.
+    fn next(
+        &mut self,
+        now_unix_ms: i64,
+        account_after: impl Fn(Option<AccountId>) -> Option<AccountId>,
+    ) -> Option<AccountId> {
+        if !self.is_under_way {
+            let interval = i64::try_from(CHANGE_PRUNE_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+            let next_unix_ms = self
+                .begun_unix_ms
+                .map(|begun| begun.saturating_add(interval));
+            if next_unix_ms.is_some_and(|next| now_unix_ms < next) {
+                return None;
+            }
+            self.begun_unix_ms = Some(now_unix_ms);
+            self.last = None;
+            self.failed.clear();
+            self.is_second_turn = false;
+        }
+        if !self.is_second_turn {
+            self.last = account_after(self.last);
+            self.is_second_turn = self.last.is_none();
+        }
+        let turn = if self.is_second_turn {
+            self.failed.pop()
+        } else {
+            self.last
+        };
+        self.is_under_way = turn.is_some();
+        turn
+    }
+
+    /// The turn of `account` failed: it gets one more in this pass, since the
+    /// next one is a day away. One that fails again waits for that.
+    fn failed(&mut self, account: AccountId) {
+        if !self.is_second_turn {
+            self.failed.push(account);
         }
     }
 }
@@ -235,7 +306,6 @@ pub(crate) fn auth_of_nobody() -> Arc<Auth> {
     use tabellarius_auth::{Accounts, BreachedPasswords, Limits, OnStop, Principal};
     use tabellarius_types::SystemClock;
     use tabellarius_types::address::Address;
-    use tabellarius_types::id::AccountId;
 
     struct Nobody;
 
@@ -275,15 +345,19 @@ mod tests {
     use tabellarius_auth::{AuthFamily, AuthOp, IssueActivationLink, PrincipalType};
     use tabellarius_queue::{Envelope, InboundId, InboundMessage, Outcome, QueueFamily, Target};
     use tabellarius_store::test_families::{
-        Alpha, AlphaOp, Beta, CreateWidget, GlobalNotes, NoteFanOut, test_master_keys,
+        Alpha, AlphaOp, Beta, CreateWidget, GlobalNotes, NoteFanOut, create_test_account,
+        test_master_keys,
     };
     use tabellarius_store::{
         Batch, DatabaseName, IntentFailure, IntentHome, IntentRegistry, KeyringFamily,
-        MaintenanceFailure, MaintenanceStep, Registry, SequenceFamily, WallClockAnomaly,
+        MailboxFamily, MailboxName, MailboxOp, MailboxRole, MaintenanceFailure, MaintenanceStep,
+        Registry, SequenceFamily, WallClockAnomaly,
     };
     use tabellarius_types::actor::{Actor, Origin, Principal};
-    use tabellarius_types::id::{AccountId, AllocatedId};
-    use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_OPEN_MAX, INBOUND_RECORD_RETENTION};
+    use tabellarius_types::id::AllocatedId;
+    use tabellarius_types::limits::{
+        ALERT_RETENTION, ALERTS_OPEN_MAX, CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION,
+    };
     use tabellarius_types::peer::OriginalClient;
     use tabellarius_types::{Clock, ManualClock};
 
@@ -422,6 +496,7 @@ mod tests {
                 .family::<AlertFamily>()
                 .family::<QueueFamily>()
                 .family::<AuthFamily>()
+                .family::<MailboxFamily>()
                 .family::<Alpha>()
                 .family::<Beta>();
             let handlers = IntentRegistry::builder().handler(GlobalNotes);
@@ -694,6 +769,7 @@ mod tests {
                 Arc::clone(&site.store),
                 Arc::clone(&alerts),
                 auth_of_nobody(),
+                |_| None,
                 scrubber(),
                 Duration::from_millis(1),
             )
@@ -725,6 +801,138 @@ mod tests {
         }
     }
 
+    fn account(number: u64) -> AccountId {
+        AccountId::from_allocated(std::num::NonZeroU64::new(number).expect("not zero"))
+    }
+
+    #[test]
+    fn a_pass_takes_one_account_at_a_time_and_begins_once_a_day() {
+        let day = i64::try_from(CHANGE_PRUNE_INTERVAL.as_millis()).expect("small");
+        let mut pass = DailyPass::default();
+        let mut next = |now, accounts: &[u64]| {
+            let after = |last: Option<AccountId>| {
+                let mut accounts = accounts.iter().map(|&number| account(number));
+                accounts.find(|&account| last.is_none_or(|last| account > last))
+            };
+            pass.next(now, after)
+        };
+        assert_eq!(next(5, &[1, 3]), Some(account(1)));
+        // One created meanwhile, and one that went.
+        assert_eq!(next(6, &[2, 3]), Some(account(2)));
+        assert_eq!(next(7, &[1, 2]), None);
+        assert_eq!(next(8, &[1, 2, 3]), None, "the pass ended");
+        assert_eq!(next(4 + day, &[1]), None);
+        // One that lasts more than a day goes to its end.
+        assert_eq!(next(5 + day, &[1, 3]), Some(account(1)));
+        assert_eq!(next(5 + 3 * day, &[1, 3]), Some(account(3)));
+        assert_eq!(next(6 + 3 * day, &[1, 3]), None);
+        assert_eq!(next(7 + 3 * day, &[1, 3]), Some(account(1)));
+    }
+
+    #[test]
+    fn an_account_that_fails_has_one_more_turn_at_the_end_of_the_pass() {
+        let day = i64::try_from(CHANGE_PRUNE_INTERVAL.as_millis()).expect("small");
+        let mut pass = DailyPass::default();
+        let after = |last: Option<AccountId>| {
+            let mut accounts = (1..=3).map(account);
+            accounts.find(|&account| last.is_none_or(|last| account > last))
+        };
+        for begun in [0, day] {
+            let mut turns = Vec::new();
+            while let Some(turn) = pass.next(begun, after) {
+                turns.push(turn);
+                assert!(turns.len() < 10, "it ends");
+                if turn != account(2) {
+                    pass.failed(turn);
+                }
+            }
+            turns[3..].sort();
+            assert_eq!(turns, [1, 2, 3, 1, 3].map(account));
+            assert_eq!(pass.next(begun + day - 1, after), None);
+        }
+    }
+
+    /// The first turn of the first account fails, and what made it fail is
+    /// gone before the pass ends. The clock stands still, so it is no later
+    /// pass that prunes it.
+    #[tokio::test]
+    async fn the_old_changes_of_every_account_are_pruned() {
+        let site = Site::open("prune-changes").await;
+        let alerts = site.alerts().await;
+        let accounts = [account(1), account(2)];
+        for account in accounts {
+            create_test_account(&site.store, account)
+                .await
+                .expect("created");
+            let create = MailboxOp::create_role_mailboxes(1);
+            let rename = |mailbox| {
+                let name = MailboxName::parse("Old mail").expect("a name");
+                MailboxOp::rename_mailbox(mailbox, name)
+            };
+            let commit = async |op| {
+                let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 0);
+                batch.push::<MailboxFamily>(op);
+                let committed = site
+                    .store
+                    .submit(DatabaseName::Account(account), batch)
+                    .await;
+                committed.expect("committed");
+            };
+            commit(create).await;
+            let mailboxes = site.store.mailboxes(account).await.expect("read");
+            let mut mailboxes = mailboxes.iter();
+            let archive = mailboxes.find(|found| found.role == Some(MailboxRole::Archive));
+            commit(rename(archive.expect("every account has it").id)).await;
+        }
+        site.clock
+            .elapse(CHANGE_LOG_RETENTION + Duration::from_millis(1));
+        let changes = async |account| -> i64 {
+            let count = site
+                .store
+                .read(DatabaseName::Account(account), |connection| {
+                    connection.query_row("SELECT count(*) FROM changelog", [], |row| row.get(0))
+                });
+            count.await.expect("read")
+        };
+        assert!(changes(account(1)).await > 0 && changes(account(2)).await > 0);
+        let rename = async |from, to| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            let renamed = site.store.tamper(DatabaseName::Account(account(1)), sql);
+            renamed.await.expect("renamed");
+        };
+        rename("vanished", "hidden").await;
+        let is_mended = std::cell::Cell::new(false);
+
+        let rounds = run(
+            Arc::clone(&site.store),
+            alerts,
+            auth_of_nobody(),
+            |last| match last {
+                None => Some(account(1)),
+                Some(last) if last == account(1) => Some(account(2)),
+                // The second one again and again, until the first can do.
+                Some(_) => (!is_mended.get()).then_some(account(2)),
+            },
+            scrubber(),
+            Duration::from_millis(1),
+        );
+        let pruned = async {
+            while changes(account(2)).await > 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(changes(account(1)).await > 0, "its turn came first");
+            rename("hidden", "vanished").await;
+            is_mended.set(true);
+            while changes(account(1)).await > 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, pruned) => done.expect("in time"),
+        }
+    }
+
     #[tokio::test]
     async fn a_prune_that_fails_is_logged() {
         let site = Site::open("prune-fails").await;
@@ -743,6 +951,7 @@ mod tests {
             Arc::clone(&site.store),
             alerts,
             auth_of_nobody(),
+            |_| None,
             scrubber(),
             Duration::from_millis(1),
         );

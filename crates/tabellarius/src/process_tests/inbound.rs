@@ -871,7 +871,7 @@ pub(super) fn connect_from(
 
 /// Sends `text` to `address` over a connection of its own, from one of many
 /// addresses. `None` when the server does not take it now.
-async fn bring(text: &str, to: SocketAddr, address: &str) -> Option<()> {
+pub(super) async fn bring(text: &str, to: SocketAddr, address: &str) -> Option<()> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     // Each address has fewer connections than it may have.
     let peer = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();

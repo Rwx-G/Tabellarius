@@ -203,6 +203,9 @@ hash (19 MiB, against the NFR-2 sign-in flood).
 
 ## Reuse by the nightly NFR-1 gate
 
+Story 3.8 moved both scripts to `scripts/`, where the `memory` tier of
+`scripts/check.sh` runs them.
+
 `rssanon.sh` takes the server's PID and a duration and needs only `/proc`,
 `awk` and POSIX `sh`. It sums the process tree, so sandbox children count.
 With `RSSANON_LIMIT_KIB` set it exits 1 when the peak is over the limit; it

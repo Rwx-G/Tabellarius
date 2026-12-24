@@ -49,6 +49,7 @@ fn registry() -> Registry {
 pub(crate) struct Site {
     root: PathBuf,
     store: Option<Store>,
+    pub(crate) clock: Arc<ManualClock>,
 }
 
 impl Drop for Site {
@@ -77,14 +78,14 @@ impl Site {
         site
     }
 
-    async fn open_empty(label: &str) -> Self {
+    pub(crate) async fn open_empty(label: &str) -> Self {
         let name = format!("tabellarius-mail-{label}-{}", std::process::id());
         let root = std::env::temp_dir().join(name);
         let data = root.join("data");
         std::fs::create_dir_all(&data).expect("created");
         let keys = test_master_keys(&root.join("credentials")).expect("the test KEK");
         let clock = Arc::new(ManualClock::new(AT));
-        let store = Store::open(data, keys, Arc::new(registry()), clock)
+        let store = Store::open(data, keys, Arc::new(registry()), Arc::clone(&clock) as _)
             .await
             .expect("opened");
         create_test_account(&store, account())
@@ -93,6 +94,7 @@ impl Site {
         Self {
             root,
             store: Some(store),
+            clock,
         }
     }
 

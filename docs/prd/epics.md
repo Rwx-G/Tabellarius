@@ -2113,7 +2113,7 @@ So that my phone and my desktop always show the same state at low cost.
 **Given** the Dovecot imaptest suite in the nightly tier
 **When** it runs the IDLE, CONDSTORE and QRESYNC scripts
 **Then** they pass (CR-3)
-**And** the nightly memory gate measures with the method of `spikes/s4-memory/rssanon.sh` (anonymous resident memory of the whole process tree, failing past `RSSANON_LIMIT_KIB`) and its `gate-selftest.sh`, moved out of `spikes/` and run against the real binary (from story 1.6)
+**And** the nightly memory gate measures with the method of `scripts/rssanon.sh` (anonymous resident memory of the whole process tree, failing past `RSSANON_LIMIT_KIB`) and its `gate-selftest.sh`, moved out of `spikes/` and run against the real binary (from story 1.6)
 
 ### Story 3.9: Search mail through the full-text index
 

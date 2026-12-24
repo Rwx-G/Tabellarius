@@ -21,6 +21,7 @@ use crate::mail_change::{
 use crate::mailbox::{MailboxError, MailboxRole};
 use crate::mailbox_name::{bounds_below, is_below};
 use crate::message::MessageDetails;
+use crate::prune_changes::FORGET_FLOORS;
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
 
@@ -385,6 +386,7 @@ impl DeleteMailbox {
             "DELETE FROM vanished WHERE mailbox_id = ?1",
             FORGET_DRAFT_SAVE,
             "DELETE FROM unsubscribed WHERE mailbox_id = ?1",
+            FORGET_FLOORS,
             "DELETE FROM mailboxes WHERE id = ?1",
         ] {
             tx.execute(sql, [number(prepared.mailbox)])?;

@@ -67,6 +67,7 @@
 8 mailbox 9 RenameMailbox grows
 8 mailbox 10 DeleteMailbox grows
 8 mailbox 11 SubscribeMailbox grows
+8 mailbox 12 PruneChanges does-not-grow
 9 queue 1 AcceptInbound grows
 9 queue 2 SetInboundOutcome does-not-grow
 9 queue 3 PruneInbound does-not-grow

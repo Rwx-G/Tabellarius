@@ -16,6 +16,7 @@
 //! through that same drain; they differ by the exit status.
 
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
@@ -37,6 +38,7 @@ use tabellarius_http::SecureWeb;
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
+use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
     RUNTIME_WORKER_THREADS_MAX,
@@ -462,6 +464,10 @@ impl Server {
                 Arc::clone(store),
                 Arc::clone(alerts),
                 Arc::clone(&auth),
+                {
+                    let directory = Arc::clone(&directory);
+                    move |last| account_after(&directory, last)
+                },
                 Scrubber {
                     pseudonyms: Arc::clone(&self.pseudonyms),
                 },
@@ -607,6 +613,14 @@ impl Running {
             _ = self.background.join_next() => ended_early("background"),
         }
     }
+}
+
+/// The account created after `last`, or the first one.
+pub(crate) fn account_after(directory: &Directory, last: Option<AccountId>) -> Option<AccountId> {
+    let from = last.map_or(Bound::Unbounded, Bound::Excluded);
+    let snapshot = directory.snapshot();
+    let mut later = snapshot.accounts().range((from, Bound::Unbounded));
+    later.next().map(|(&account, _)| account)
 }
 
 /// Puts the settings `store` holds in use and logs those it ignores.

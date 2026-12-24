@@ -420,6 +420,10 @@ impl Store {
                         .map_err(StoreError::sql(database.path()))?;
                     Ok(())
                 })?;
+                if let DatabaseName::Account(account) = name {
+                    let head = database.freshness.progress().head;
+                    state.events.publish(account, head);
+                }
                 // Counted, and reported by the next maintenance call.
                 let _ = freshness::record_progress(
                     on_pool,

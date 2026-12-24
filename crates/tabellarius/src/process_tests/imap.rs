@@ -9,6 +9,7 @@ use super::*;
 
 #[path = "imap/limits.rs"]
 mod limits;
+mod memory;
 
 const PASSWORD: &str = "the first passphrase";
 const WRONG: &str = "a passphrase of nobody";

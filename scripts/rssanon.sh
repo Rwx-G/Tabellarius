@@ -2,8 +2,8 @@
 # Samples the anonymous resident memory (RssAnon: resident pages not backed
 # by a file, the page cache excluded) of a process tree and the CPU time of
 # its root, from outside it, and prints one JSON object. This is the NFR-1 /
-# NFR-3 method of spike S4, written to be reused as is by the nightly NFR-1
-# gate on the real binary: POSIX sh, /proc and awk only.
+# NFR-3 method of spike S4, which the memory tier of check.sh runs on the
+# real binary: POSIX sh, /proc and awk only.
 #
 #   sh rssanon.sh PID SECONDS [INTERVAL]
 #
