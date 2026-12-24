@@ -20,6 +20,8 @@ pub(crate) const PARTS: &str = "search_parts";
 pub(crate) const UPKEEP: &str = "search_upkeep";
 /// What a merge that is under way has left to do.
 pub(crate) const MERGED_SEGMENTS: &str = "search_merged_segments";
+/// The messages the index goes without for now, whose bytes cannot be read.
+pub(crate) const UNREAD: &str = "search_unread";
 
 /// Why index rows were not written.
 #[derive(Debug, thiserror::Error)]
@@ -98,7 +100,13 @@ const SCHEMA: &str = "
         segment INTEGER NOT NULL,
         origin INTEGER NOT NULL,
         PRIMARY KEY (index_name, segment, origin)
-    ) STRICT, WITHOUT ROWID;";
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE search_unread (
+        message_id INTEGER PRIMARY KEY,
+        first_failed_at INTEGER NOT NULL,
+        failures INTEGER NOT NULL CHECK (failures > 0),
+        is_given_up INTEGER NOT NULL CHECK (is_given_up IN (0, 1))
+    ) STRICT;";
 
 const _: () = assert!(
     SEARCH_INDEX_GATHERED_BYTES == 262_144,
@@ -129,7 +137,7 @@ impl OpFamily for SearchFamily {
     const TABLES: &'static [Table] = &[];
     const DERIVED: &'static [DerivedTable<IndexError>] = &[DerivedTable {
         name: WORDS,
-        companions: &[PARTS, UPKEEP, MERGED_SEGMENTS],
+        companions: &[PARTS, UPKEEP, MERGED_SEGMENTS, UNREAD],
         database: DatabaseKind::Account,
         form: DerivedForm::FullText,
         schema: SCHEMA,
@@ -143,6 +151,7 @@ impl OpFamily for SearchFamily {
         registered(PARTS, PersonalData::Content),
         registered(UPKEEP, PersonalData::None),
         registered(MERGED_SEGMENTS, PersonalData::None),
+        registered(UNREAD, PersonalData::None),
     ];
 
     type Op = Infallible;

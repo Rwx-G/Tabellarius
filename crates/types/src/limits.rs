@@ -1319,6 +1319,23 @@ const _: () = assert!(
     "an account of the reference load cannot select its largest Mailbox in every session"
 );
 
+/// The memory of the search results the sessions of IMAP saved for `$`
+/// (RFC 5182), a bit for each message of the Mailbox. Few clients save any, and
+/// a session keeps its own as long as it likes: past this a search that saves is
+/// refused, with the `NOTSAVED` of the RFC. It is what [`MEMORY_BUDGET`] has left,
+/// for some 80 results of 50,000 messages.
+pub const IMAP_SAVED_RESULTS_BYTES: usize = 512 * KIB as usize;
+
+/// The part of [`IMAP_SAVED_RESULTS_BYTES`] one account may have. A Mailbox of
+/// more messages than it has bits has no result saved.
+pub const IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES: usize = IMAP_SAVED_RESULTS_BYTES / 4;
+
+const _: () = assert!(
+    IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES * 8
+        >= IMAP_SESSIONS_PER_ACCOUNT_MAX * REFERENCE_LARGEST_MAILBOX_MESSAGES as usize,
+    "an account of the reference load cannot save a result in every session"
+);
+
 /// The keywords a session tells its client are in use in the selected Mailbox,
 /// in bytes. Past them a keyword is still told with its message. An initial
 /// value, not measured: a hundred labels fit.
@@ -1373,6 +1390,33 @@ const _: () = assert!(
 pub const IMAP_REMOVALS_HELD_MAX: usize = 2 * MAIL_OP_MESSAGES_MAX;
 
 const _: () = assert!(IMAP_REMOVALS_HELD_MAX >= 2 * MAIL_PAGE_MESSAGES_MAX);
+
+/// The conditions of one `SEARCH` that may be one inside the other as it is
+/// written: as many as it may have, for a client that puts them together with
+/// `OR` nests each in the one before. Past
+/// [`QUERY_DEPTH_MAX`] once it is made simpler, it is refused all the same.
+pub const IMAP_SEARCH_DEPTH_MAX: usize = QUERY_KEYS_MAX;
+
+/// What a `SEARCH` takes for each range of its sets of messages while it runs:
+/// 12 bytes, twice that while a list of them grows, and those it was read from.
+/// What it finds is a bit for each message shown, in the same room.
+pub const IMAP_SEARCH_RANGE_BYTES: usize = 32;
+
+/// What the sets and the texts of a `SEARCH` may take together: the room of the
+/// long commands one account may have at once. A saved result has as many ranges
+/// as there are gaps in it.
+pub const IMAP_SEARCH_MAX_BYTES: usize =
+    IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX * IMAP_COMMAND_MAX_BYTES;
+
+const _: () = assert!(
+    IMAP_SEARCH_MAX_BYTES >= IMAP_SET_RANGES_MAX * IMAP_SEARCH_RANGE_BYTES,
+    "a set that any other command takes could not be searched"
+);
+
+const _: () = assert!(
+    IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX / 8 <= IMAP_SEARCH_MAX_BYTES,
+    "the largest Mailbox a session shows could not be searched"
+);
 
 /// The messages whose rows a `FETCH` holds at once: with their keywords they
 /// take no more than a slice ([`MAIL_SLICE_BYTES`]).
@@ -2103,9 +2147,10 @@ pub const SEARCH_MEMORY_BYTES: u64 = MIB;
 /// at most. Those of the largest Mailbox of the reference load of NFR-6.
 pub const SEARCH_MESSAGES_PER_PLACE: usize = 50_000;
 
-/// What a search holds for each message of the Mailbox: its key and its UID, and
-/// a bit for each condition that waits for another one.
-const SEARCH_BYTES_PER_MESSAGE: usize = 8 + 4 + 2 * QUERY_DEPTH_MAX / 8;
+/// What a search holds for each message of the Mailbox: its key and its UID, the
+/// UID once more among those that changed or were found, and a bit for each
+/// condition that waits for another one.
+const SEARCH_BYTES_PER_MESSAGE: usize = 8 + 4 + 4 + 2 * QUERY_DEPTH_MAX / 8;
 
 const _: () = assert!(
     (SEARCH_MESSAGES_PER_PLACE * SEARCH_BYTES_PER_MESSAGE + SNAPSHOT_READ_BLOCK_BYTES) as u64
@@ -2197,6 +2242,29 @@ pub const SEARCH_UPKEEP_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
 /// meanwhile, and what fails usually passes, as a full disk that an operator
 /// makes room on. A failure is an error of the journal each time.
 pub const SEARCH_BUILD_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How long the bytes of a message may fail to be read for a reason that may
+/// pass before the build of the index does without its text. Until then the
+/// account has no search of a text; a sector that is never read again would
+/// leave it without any for good. Decided by story 3.9.
+pub const SEARCH_UNREAD_GIVEN_UP_AFTER: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// The tries that have to fail besides: an hour of them. A server that was off
+/// for a day, or whose clock leaps, does not do without a message it hardly
+/// tried.
+pub const SEARCH_UNREAD_TRIES_MIN: u32 = 12;
+
+/// The messages of one account that may fail to be read again at each try, and
+/// those noted for the first time: a disk that fails takes seconds for each.
+/// With [`SEARCH_BUILD_RETRY_INTERVAL`], 6,000 messages are tried
+/// [`SEARCH_UNREAD_TRIES_MIN`] times in [`SEARCH_UNREAD_GIVEN_UP_AFTER`]; more
+/// take longer. Decided in the review of story 3.9.
+pub const SEARCH_UNREAD_MESSAGES_MAX: usize = 250;
+
+/// The messages read to know whether the disk works, when the first one of a
+/// try cannot be. Decided in the review of story 3.9: a failure that is that of
+/// the whole disk says nothing of a message.
+pub const SEARCH_DISK_TRIES: usize = 8;
 
 /// How long the oldest deletion of an account waits before its index is
 /// merged, which is when the words of the message leave it. Decided in the
@@ -2619,6 +2687,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         "selected mailboxes",
         IMAP_SELECTED_MESSAGES_MAX as u64 * SELECTED_MAILBOX_BYTES_PER_MESSAGE,
     ),
+    line("saved search results", IMAP_SAVED_RESULTS_BYTES as u64),
     line(
         "SQLite page caches",
         REFERENCE_CONNECTIONS * SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION,

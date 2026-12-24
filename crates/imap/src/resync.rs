@@ -188,6 +188,8 @@ mod tests {
             " (QRESYNC (7 9 ))",
             " (QRESYNC (7 9 *))",
             " (QRESYNC (7 9 1:*))",
+            " (QRESYNC (7 9 $))",
+            " (QRESYNC (7 9 1:3,$))",
             " (QRESYNC (7 9 (1)))",
             " (QRESYNC (7 9 (1 *)))",
             " (QRESYNC (7 9 (1 2) 3))",

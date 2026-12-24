@@ -22,8 +22,8 @@ use tabellarius_types::limits::{
     IMAP_TAG_MAX_BYTES,
 };
 
-const IN_PLAINTEXT: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID STARTTLS LOGINDISABLED";
-const OVER_TLS: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID SASL-IR AUTH=PLAIN";
+const IN_PLAINTEXT: &str = "CAPABILITY IMAP4rev1 IMAP4rev2 LITERAL+ ID STARTTLS LOGINDISABLED";
+const OVER_TLS: &str = "CAPABILITY IMAP4rev1 IMAP4rev2 LITERAL+ ID SASL-IR AUTH=PLAIN";
 /// `\0` 7 `\0` and the password.
 const PLAIN_OF_7: &str = "ADcAY29ycmVjdCBob3JzZQ==";
 
@@ -128,6 +128,21 @@ async fn every_failure_to_sign_in_has_one_answer() {
     }
 }
 
+/// It is a wrong password to who types it, and counts as one, not a mistake of
+/// the client.
+#[tokio::test]
+async fn a_password_in_another_charset_is_a_wrong_one() {
+    for sent in [
+        &b"a LOGIN 7 \"caf\xe9\"\r\n"[..],
+        b"a LOGIN 7 {4+}\r\ncaf\xe9\r\n",
+    ] {
+        let heard = say(Over::Tls, sent).await;
+        let expected = ["a NO [AUTHENTICATIONFAILED] Sign-in failed"];
+        assert_eq!(heard.lines, expected, "{}", sent.escape_ascii());
+        assert_eq!(heard.events, [Event::SignInRefused]);
+    }
+}
+
 #[tokio::test]
 async fn a_malformed_sign_in_is_no_failed_one() {
     for (sent, answer) in [
@@ -220,7 +235,13 @@ async fn every_capability_listed_is_served_and_no_other() {
         for capability in Capability::ALL {
             let is_listed = listed.split(' ').any(|name| name == capability.name());
             let (sent, answer) = match capability {
-                Capability::Imap4Rev1 => ("a CAPABILITY", format!("* {listed}")),
+                // One is told of it before it can enable it.
+                Capability::Imap4Rev2 if !sign_in.is_empty() => {
+                    ("a ENABLE IMAP4rev2", "* ENABLED IMAP4rev2".to_owned())
+                }
+                Capability::Imap4Rev1 | Capability::Imap4Rev2 => {
+                    ("a CAPABILITY", format!("* {listed}"))
+                }
                 Capability::LiteralPlus => {
                     let served = "* ID (\"name\" \"Tabellarius\")".to_owned();
                     ("a ID ({1+}\r\nx NIL)", served)
@@ -276,6 +297,14 @@ async fn every_capability_listed_is_served_and_no_other() {
                     "a STATUS INBOX (SIZE)",
                     "* STATUS INBOX (SIZE 0)".to_owned(),
                 ),
+                Capability::Esearch => (
+                    "b SELECT INBOX\r\na SEARCH RETURN (COUNT) ALL\r\nd LOGOUT",
+                    "* ESEARCH (TAG \"a\") COUNT 0".to_owned(),
+                ),
+                Capability::SearchRes => (
+                    "b SELECT Archive\r\nc SEARCH RETURN (SAVE) ALL\r\na FETCH $ UID\r\nd LOGOUT",
+                    "* 1 FETCH (UID 1)".to_owned(),
+                ),
                 Capability::Binary => (
                     "b SELECT Archive\r\na FETCH 1 BINARY.SIZE[1]",
                     "* 1 FETCH (BINARY.SIZE[1] 1)".to_owned(),
@@ -292,7 +321,16 @@ async fn every_capability_listed_is_served_and_no_other() {
             // What it does not end by itself ends with its time.
             let stage = Stage::over(mail.kept());
             *stage.site.quota.lock().unwrap() = Some(5 * 1_024);
+            // A search has two seconds, and a clock that stands still jumps past
+            // them while it waits for the store.
+            let has_time = matches!(capability, Capability::Esearch | Capability::SearchRes);
+            if has_time {
+                tokio::time::resume();
+            }
             let heard = stage.hear(over, &[sent.as_bytes()], true).await;
+            if has_time {
+                tokio::time::pause();
+            }
             let is_served = heard.lines.contains(&answer);
             assert_eq!(is_served, is_listed, "{capability:?}: {:?}", heard.lines);
         }
@@ -409,8 +447,8 @@ async fn what_is_not_served_is_refused_and_nothing_more_is_asked_for() {
         "UID FETCH 1 FLAGS",
         "X",
         // The peer waits, and is not told to send it.
-        "SEARCH {3}",
-        "SEARCH {3+}\r\nabc",
+        "SORT {3}",
+        "SORT {3+}\r\nabc",
     ] {
         let command = format!("a {sent}\r\n");
         for heard in [

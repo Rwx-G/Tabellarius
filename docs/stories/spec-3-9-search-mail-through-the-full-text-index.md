@@ -2,7 +2,7 @@
 title: 'Story 3.9: Search mail through the full-text index'
 type: 'feature'
 created: '2026-12-23'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -73,8 +73,9 @@ context:
 - [x] `docs/operations`, `CHANGELOG.md`
 
 **Execution, pass B (after 3.7):**
-- [ ] `crates/imap` -- SEARCH, UID SEARCH, CHARSET, `RETURN (MIN MAX COUNT ALL)` parsed locally since the codec refuses it, ESEARCH, `NO [LIMIT]`
-- [ ] the batch of EXPUNGE and of the removal of a Mailbox carries index rows (`tabellarius_search::carry`); imaptest lists each substring divergence
+- [x] `crates/imap` -- SEARCH, UID SEARCH, CHARSET, `RETURN (MIN MAX COUNT ALL)` parsed locally since the codec refuses it, ESEARCH, `NO [LIMIT]`
+- [x] `crates/imap`, `crates/query`, `crates/search` -- `MODSEQ` as a condition and in both answers, once 3.8 brought CONDSTORE
+- [x] the batch of EXPUNGE and of the removal of a Mailbox carries index rows (`tabellarius_search::carry`); imaptest lists each substring divergence
 
 **Acceptance Criteria:**
 - Given a search at its deadline, when another session reads the same account, then it is not delayed by the search
@@ -100,7 +101,20 @@ context:
 - What was cut from it, by what it cost: the date sent was read by going through the whole table of the messages; each leaf of the index went over two pages, since FTS5 did not know of the 32 bytes of the seal; the open went through two indexes of the operation log; and the messages were counted twice. What is left are leaves of the index that are near each other in the file and in no order. A search therefore reads the database by blocks of 64 KiB (`SNAPSHOT_READ_BLOCK_BYTES`), into the memory of the system: `crates/vfs/src/blocks.rs`.
 - For pass B, two more errors of `SearchError`. `TextTooLong` is a text of more than 1,024 bytes or 128 words, three characters in a row counting for a word in a header of the index: `NO [LIMIT]`. `NoWord` is a text without a letter or a digit in the body, anywhere, or of one or two characters in a header of the index: a `NO` that says so. In a header of the index such a text of three characters or more is found as a substring, as the RFC has it.
 - For pass B: `NOT` of a text names the messages the index does not find it in. One that has it past the first megabyte, or in the middle of a word of its body, is named too. The operator documentation says it.
-- A sector that can never be read keeps an account without a search of a text, with an error in the journal every five minutes: the store cannot tell it from a failure that passes.
+- A sector that can never be read cannot be told from a failure that passes. The build notes such a message (`search_unread`), writes an empty row for it and goes on, so the others are indexed by the time it is settled. The account has no search of a text until each of them failed for a day (`SEARCH_UNREAD_GIVEN_UP_AFTER`) and 12 times at least (`SEARCH_UNREAD_TRIES_MIN`). Then the index does without them: one error for each, with its id. The time counts from the first failure and is in the database, so a server restarted each night gets there; the tries are there for a clock that leaps.
+- The note stays, also that of a message whose blob is gone or damaged, and each look at the account tries it again: nothing else says that a blob can be read again, and a blob costs one read a day. So nothing is lost for good, neither to a disk that comes back nor to files that are.
+- A failure says nothing of a message while nothing else can be read. The first failure of a try has up to 8 other messages read (`SEARCH_DISK_TRIES`), taken from anywhere in the account; if none can be, the try ends with the error, and notes and counts nothing. An account whose every message fails thus waits for as long as it lasts.
+- A try goes on until 250 of the noted messages failed again, and until it noted 250 more (`SEARCH_UNREAD_MESSAGES_MAX`). The notes themselves have no bound but the messages. Merges run whatever the build waits for.
+- Pass B reads `SEARCH` itself (`crates/imap/src/search.rs`), charset and `RETURN` included. The fuzz target `imap_commands` holds it to the codec for all the codec knows. Up to 64 conditions may be one inside the other as they are written, since a client that puts many together with `OR` nests them; `Query` counts what is left.
+- What a search finds is cut to the messages the session shows, after it and not by a condition of the query (`View::marks_of`): the same messages, without a list of up to 50,000 ranges in memory. It is then a bit for each message shown (`crates/imap/src/marks.rs`).
+- `$` is a set anywhere a set is, alone or after a comma. The commands that name it share the bits of the session. They have a line of their own in the memory budget (`IMAP_SAVED_RESULTS_BYTES`), a quarter of it for one account; past it a search with `SAVE` is refused with `NOTSAVED` (RFC 5182). What is being told fits a session up to 65,536 messages, and takes places of the long commands of the account past that.
+- What a session waits for, in order: its client, the places of its long command, then the turn of its account, a place among all and memory, inside `Search::find`. `crates/imap/src/connection/search.rs` says why nothing goes in a circle, and `tests/search.rs` holds it.
+- A message the client knows and another session removed is found by no search. One by numbers cannot tell the removal, so it is answered `OK [EXPUNGEISSUED]`, as RFC 5530 has it; `UID SEARCH` tells the removals before its answer. The ten clients of imaptest found it missing.
+- `SEARCH` with `MODSEQ` (RFC 7162, sections 3.1.5 and 3.1.6) enables CONDSTORE. A message has one MODSEQ for all its flags, so the name of a flag beside it is read and changes nothing, as the RFC asks. The MODSEQ told is the highest of the messages the answer names, by RFC 4731 (section 3.2): that of the first or the last one alone for `MIN` or `MAX`. It is read in the snapshot of the search, for the searches that ask for it only.
+- `$` works in the commands with a condition too. A `STORE $ (UNCHANGEDSINCE n)` may have to name in `MODIFIED` far more than the command took, so it takes the room for that first, and is refused with `NO [LIMIT]` past 8,192 ranges, as a set written in full is. `$` is refused in the known UIDs of a `SELECT` with `QRESYNC`: it stands for nothing there.
+- The records of removals are pruned under open sessions. A search by numbers that finds them gone answers `EXPUNGEISSUED` without looking further: the client finds out with the next command that may tell it.
+- `IMAP4rev2` is listed beside `IMAP4rev1`, before the sign-in too. A client is answered as RFC 3501 has it until it sends `ENABLE IMAP4rev2`, whatever else it enables (RFC 9051, appendix A). From then on: a `SEARCH` without `RETURN` is answered with `ESEARCH` (6.4.4); names, and the headers of what is added, are in UTF-8 (5.1, 6.3.12); `SELECT` and `EXAMINE` answer `LIST` with the attributes of the Mailbox (6.3.2), and tell neither `RECENT` nor the first `UNSEEN` (appendix E). A name given in another form than the one kept, by its accents or as another case of `INBOX`, is told with `OLDNAME` by these two, `CREATE`, `RENAME`, `DELETE` and `APPEND` (6.3.9.7). A separator at the end of a `CREATE` is no other name (6.3.4). A forwarded `message/global` is looked into like a `message/rfc822` (7.5.2).
+- What appendix E calls obsolete is answered when a client asks for it by its name, enabled or not, as appendix A allows: `SEARCH NEW`, `OLD` and `RECENT`, `STATUS (RECENT)`, `CHECK`, `LSUB`, `RFC822`. No message is `\Recent` in either. A `CHARSET` is taken once `IMAP4rev2` is enabled, with `UTF8=ACCEPT` too, which alone forbids it: RFC 9755 does not extend RFC 9051 (abstract), which has it (6.4.4). Quoted strings and texts of answers stay in ASCII, but for the name in `OLDNAME`: RFC 9051 allows more and asks for nothing. That a `message/global` was told so to every client did not fit RFC 3501, whose grammar has no envelope there: it is a file now for who enabled neither (RFC 9755, section 6). The largest message is far below 4 GB, so appendix D asks for nothing.
 - A replay leaves the index stale: it is built again from the messages.
 
 ## Spec Change Log
@@ -111,6 +125,8 @@ context:
 - 2026-12-24: a text without a letter or a digit no longer matches nothing, as the Matching rule above has it. `NOT` of it named every message, one that has it included, for a client to delete. It is found where the index has substrings, and refused elsewhere.
 - 2026-12-24: a message whose blob cannot be read gets an empty row, as the Rebuild rule above has it, only when the blob is missing or not authentic. Any other failure may pass: the build stops there, and is tried again every five minutes.
 - 2026-12-24: the length of a searched text has a limit, beside those of the Cost rule above. FTS5 opens every segment of the index for each word, so 64 KB of text took more than 1 GB.
+- 2026-12-24: a message whose bytes fail for a reason that may pass no longer stops the build for good: after a day of failures, while others can be read, the index does without it, and goes on trying it. The version of the builder is 2, for the table that has these messages.
+- 2026-12-24: in `SEARCH` a sequence number past the last message names none, where the note on `NumberSet::sequence_numbers` above asked for `BAD`, which the other commands go on answering. A number is a condition there, and `imaptest` and Dovecot have it so.
 
 ## Review Triage Log
 
@@ -125,6 +141,28 @@ Pass A, independent review of 2026-12-24.
 | 5 | One failed step stopped the text search of an account for a day | patch | Tried again every five minutes |
 | 6 | The last word of a text was not split as FTS5 does | patch | Its classes of characters, held to FTS5 by a test |
 | 7 | A merge could go on for ever on the id of another segment | patch | A segment without deleted messages is another one |
+
+Pass B, independent review of 2026-12-24.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | A disk that failed for a day had the index do without good mail for good | patch | A message that was given up is tried again each day, and a failure counts only while others can be read |
+| 2 | Only 100 messages were noted at once, each batch waited its own day, and the merges waited with them | patch | A try goes on past the noted ones, the notes have no bound, and the merges run whatever the build waits for |
+| 3 | The documentation of the limits of saved results did not say what they hold | patch | Corrected |
+| 4 | Rules of pass B that no test held | patch | A test for each |
+| 5 | The sessions of one account can keep each other waiting | reject | By design: the share is that of the account, and the other accounts keep theirs |
+
+`IMAP4rev2` and `MODSEQ`, independent review of 2026-12-24.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | A Mailbox renamed under a `SELECT` or an `APPEND` was told by its new name alone | patch | The name given is compared with the one that is read, and told as `OLDNAME` when they differ |
+| 2 | A quoted string that is not UTF-8 was taken: `UNSUBSCRIBE` of one was even done | patch | `BAD`. A password in another charset stays a failed sign-in |
+| 3 | A search by numbers in a Mailbox deleted meanwhile found nothing and said nothing | patch | `EXPUNGEISSUED`, when the client knew of messages there |
+| 4 | RFC 9755 was cited for `CHARSET` by a section that is about `message/global` | patch | Its abstract, and RFC 9051, section 6.4.4 |
+| 5 | No test held the order of the UIDs under the MODSEQs, nor the quotes in `OLDNAME` | patch | A test for each |
+
+Found on the way, by imaptest: a search by numbers said nothing of the messages another session had removed. It is answered `EXPUNGEISSUED`.
 
 ## Design Notes
 

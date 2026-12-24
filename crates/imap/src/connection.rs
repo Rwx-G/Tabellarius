@@ -36,6 +36,8 @@ mod list;
 mod mail;
 mod message;
 mod resync;
+mod revision;
+mod search;
 
 use mail::Removals;
 

@@ -62,7 +62,8 @@ for SCRIPT in "$SCRIPTS"/*; do
     *)
       echo "$NAME" >> "$SITE/failed"
       echo "--- $NAME"
-      head -n 12 "$SITE/said"
+      # All of it: a known failure must not hide another in the same script.
+      cat "$SITE/said"
       ;;
   esac
 done
@@ -88,7 +89,7 @@ for RUN in clients qresync; do
   # shellcheck disable=SC2086 # there may be none
   test_as clients box=INBOX clients=10 secs=30 "mbox=$SCRIPTS/default.mbox" \
     copybox=Archive $EXTENSION - login=100 list=50 status=50 select=100 fetch=100 \
-    fetch2=100,30 store=50 delete=100 expunge=100 append=100,5 copy=30,5 noop=30 logout=0 \
+    fetch2=100,30 search=30 store=50 delete=100 expunge=100 append=100,5 copy=30,5 noop=30 logout=0 \
     > "$SITE/said" || STATUS=$?
   echo "$RUN:"
   tail -n 3 "$SITE/said"

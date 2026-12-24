@@ -1,6 +1,6 @@
 //! The names of Mailboxes as clients write and read them: in modified UTF-7
 //! (RFC 3501, section 5.1.3), or in UTF-8 once the client enabled it
-//! (RFC 6855).
+//! (RFC 6855) or `IMAP4rev2` (RFC 9051, section 5.1).
 
 use base64::Engine;
 use base64::alphabet::IMAP_MUTF7;

@@ -42,6 +42,9 @@ pub(crate) struct Session {
     pub(crate) selected: Selected,
     /// How the names of Mailboxes go to the client and come from it.
     pub(crate) form: NameForm,
+    /// Whether the client enabled `IMAP4rev2`: it is answered as RFC 9051 has
+    /// it, and no more as RFC 3501.
+    pub(crate) is_rev2: bool,
     /// What the client is told of the MODSEQs. It never goes back.
     pub(crate) awareness: Awareness,
 }
@@ -50,7 +53,7 @@ pub(crate) struct Session {
 #[derive(Debug)]
 pub(crate) enum Selected {
     Nothing,
-    Open(View),
+    Open(Box<View>),
     /// A Mailbox that was deleted since, which the client was told.
     Gone,
 }
@@ -88,6 +91,7 @@ impl Session {
             challenged: None,
             selected: Selected::Nothing,
             form: NameForm::default(),
+            is_rev2: false,
             awareness: Awareness::None,
         }
     }
@@ -151,6 +155,7 @@ impl Session {
                     MailCommand::Check
                     | MailCommand::Close { .. }
                     | MailCommand::Fetch(_)
+                    | MailCommand::Search(_)
                     | MailCommand::Store(_)
                     | MailCommand::Transfer(_)
                     | MailCommand::Expunge { .. }
@@ -232,6 +237,7 @@ impl Session {
                 let asked: Vec<String> = asked.collect();
                 let mut enabled = "* ENABLED".to_owned();
                 for capability in [
+                    Capability::Imap4Rev2,
                     Capability::Utf8Accept,
                     Capability::CondStore,
                     Capability::QResync,
@@ -243,6 +249,10 @@ impl Session {
                     enabled.push(' ');
                     enabled.push_str(name);
                     match capability {
+                        Capability::Imap4Rev2 => {
+                            self.is_rev2 = true;
+                            self.form = NameForm::Utf8;
+                        }
                         Capability::CondStore => self.become_aware(Awareness::CondStore),
                         Capability::QResync => self.become_aware(Awareness::QResync),
                         _ => self.form = NameForm::Utf8,

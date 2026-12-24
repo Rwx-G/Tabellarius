@@ -12,7 +12,7 @@ use tabellarius_query::{
     AddressField, Day, Days, Flag, HeaderName, Keyword, Number, NumberSet, Query, Uid,
 };
 use tabellarius_search::{SearchError, SearchMemory};
-use tabellarius_store::MailboxRole;
+use tabellarius_store::{MailboxOp, MailboxRole};
 use tabellarius_types::limits::{
     MIME_HEADER_BLOCK_MAX_BYTES, SEARCH_HEADERS_READ_MAX, SEARCH_INDEX_BYTES_PER_WORD_AND_SEGMENT,
     SEARCH_TEXT_MAX_BYTES, SEARCH_TEXT_WORDS_MAX,
@@ -265,6 +265,28 @@ async fn every_form_of_a_sigma_is_found_by_every_other() {
     }
 }
 
+/// Messages that were moved have their UIDs in another order than they came to
+/// the account in.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_moved_in_reverse_are_found_with_their_own_modseqs() {
+    let site = Site::open("moved").await;
+    let (inbox, archive) = (site.inbox().await, site.role(MailboxRole::Archive).await);
+    for _ in 0..3 {
+        site.add(inbox, "Subject: a\n\nbody\n").await;
+    }
+    let mut expected = Vec::new();
+    for (uid, from) in (1..).zip([3, 2, 1]) {
+        site.submit(MailboxOp::move_messages(inbox, archive, vec![from]))
+            .await;
+        expected.push((uid, site.modseq(archive).await));
+    }
+    let found = site.find_with_modseqs(archive, Query::all()).await;
+    let of = found
+        .iter()
+        .map(|found| (found.uid().get(), found.modseq()));
+    assert_eq!(of.collect::<Vec<_>>(), expected);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_rows_say_is_found() {
     let site = Site::open("rows").await;
@@ -292,6 +314,17 @@ async fn what_the_rows_say_is_found() {
     site.add(trash, "Subject: a\n\nbody\n").await;
     site.mark_deleted(inbox, vec![3]).await;
 
+    let third = site.modseq(inbox).await;
+    site.mark_deleted(inbox, vec![2]).await;
+    let found = site.find_with_modseqs(inbox, Query::all()).await;
+    let last = site.modseq(inbox).await;
+    let of: Vec<_> = found
+        .iter()
+        .map(|found| (found.uid().get(), found.modseq()))
+        .collect();
+    assert!(of[0].1 < third && third < last);
+    assert_eq!(of, [(1, of[0].1), (2, last), (3, third)]);
+
     let received = Day::at(midnight / 1_000, 0);
     let fifth = Day::from_date(2026, 12, 5).expect("a day");
     let keyword = |text| Query::keyword(Keyword::new(text).expect("a keyword"));
@@ -307,7 +340,7 @@ async fn what_the_rows_say_is_found() {
         ("answered", Query::flag(Flag::Answered), &[2]),
         ("flagged", Query::flag(Flag::Flagged), &[2]),
         ("draft", Query::flag(Flag::Draft), &[3]),
-        ("deleted", Query::flag(Flag::Deleted), &[3]),
+        ("deleted", Query::flag(Flag::Deleted), &[2, 3]),
         ("keyword", keyword("WORK"), &[1]),
         ("no such keyword", keyword("play"), &[]),
         (
@@ -332,6 +365,10 @@ async fn what_the_rows_say_is_found() {
         ("smaller", Query::smaller(500), &[1, 3]),
         ("larger than anything", Query::larger(u64::MAX), &[]),
         ("numbers", Query::uids(numbers.uids(&session)), &[1, 3]),
+        ("changed since", Query::changed_since(third), &[2, 3]),
+        ("changed after", Query::changed_since(third + 1), &[2]),
+        ("changed since ever", Query::changed_since(0), &[1, 2, 3]),
+        ("never changed since", Query::changed_since(u64::MAX), &[]),
         ("a text of one Mailbox", Query::subject("a"), &[1, 2, 3]),
     ];
     for (label, query, expected) in cases {

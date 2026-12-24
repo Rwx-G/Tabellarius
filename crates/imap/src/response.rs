@@ -252,16 +252,26 @@ pub(crate) enum ListKind {
     Lsub,
 }
 
+/// What a list says of a Mailbox after its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Extended<'a> {
+    Nothing,
+    /// There are subscribed Mailboxes below it that are not in the list.
+    HiddenChildren,
+    /// The client gave it this other name (RFC 9051, section 6.3.9.7). Only
+    /// for one that enabled `IMAP4rev2`: it is quoted in UTF-8.
+    OldName(&'a str),
+}
+
 /// `LIST` or `LSUB` of the Mailbox `shown`, with `attributes` that have no
-/// backslash here. With `has_hidden_children`, there
-/// are subscribed Mailboxes below it that are not in the list.
+/// backslash here.
 pub(crate) fn listed(
     output: &mut Vec<u8>,
     kind: ListKind,
     form: NameForm,
     attributes: &[&'static str],
     shown: &str,
-    has_hidden_children: bool,
+    extended: Extended<'_>,
 ) {
     let atoms = attributes
         .iter()
@@ -284,11 +294,18 @@ pub(crate) fn listed(
             },
         },
     );
-    if has_hidden_children {
-        // The codec has no extended item: it goes before the end of the line.
-        output.truncate(output.len() - 2);
-        line(output, " (\"CHILDINFO\" (\"SUBSCRIBED\"))");
-    }
+    let item = match extended {
+        Extended::Nothing => return,
+        Extended::HiddenChildren => " (\"CHILDINFO\" (\"SUBSCRIBED\"))".to_owned(),
+        Extended::OldName(name) => {
+            // No name has the end of a line in it.
+            let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(" (\"OLDNAME\" (\"{name}\"))")
+        }
+    };
+    // The codec has no extended item: it goes before the end of the line.
+    output.truncate(output.len() - 2);
+    line(output, &item);
 }
 
 /// What has to be counted to give `items`.

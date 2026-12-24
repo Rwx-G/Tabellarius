@@ -85,7 +85,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let worked = tokio::select! {
             biased;
             () = cut.cancelled() => return Ok(Some(self.say_goodbye())),
-            worked = Box::pin(self.carry_out(command, removals)) => worked,
+            worked = Box::pin(self.carry_out(tag, command, removals)) => worked,
         };
         Ok(match self.answer_to(worked)? {
             Ok(answer) => {
@@ -166,6 +166,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
 
     async fn carry_out(
         &mut self,
+        tag: &str,
         command: MailCommand,
         removals: Removals,
     ) -> Result<Answer, Halt> {
@@ -177,6 +178,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let answer = match command {
             MailCommand::Check => return self.check().await,
             MailCommand::Fetch(fetch) => self.fetch(account, fetch).await?,
+            MailCommand::Search(search) => {
+                let answer = self.search(tag, account, search).await?;
+                // The client is told the rest with nothing held.
+                self.long_command = None;
+                answer
+            }
             MailCommand::Store(change) => self.store_flags(account, change).await?,
             MailCommand::Transfer(transfer) => self.transfer(account, transfer).await?,
             MailCommand::Expunge { only } => self.expunge(account, only).await?,
@@ -264,10 +271,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             return Ok(Err(Cow::Borrowed(WAS_DELETED)));
         };
         let places = if by_uid {
-            let last = last_uid(&self.server.store, account, view, &set).await?;
-            set.places_by_uid(view.uids(), last)
+            let last = last_uid(&self.server.store, account, view, set.has_star()).await?;
+            set.places_by_uid(view.uids(), last, view.saved.marks())
         } else {
-            match set.places_by_number(view.uids()) {
+            match set.places_by_number(view.uids(), view.saved.marks()) {
                 Some(places) => places,
                 None => return Ok(Err(Cow::Borrowed("BAD There is no such message"))),
             }
@@ -413,6 +420,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             line(&mut self.output, "* OK [CLOSED] The one before is closed");
         }
         drop(previous);
+        let supplied = self.supplied(name);
         let (Some(name), Some(shares)) = (self.existing(name), self.shares()) else {
             return Ok(NONEXISTENT);
         };
@@ -430,12 +438,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let highest_modseq = opened.mailbox.highest_modseq;
         let first_unseen = opened.first_unseen;
         let mut view = View::new(opened, read_only);
+        let is_rev2 = self.visit.session.is_rev2;
+        if let Some(supplied) = supplied {
+            // Read after the messages: it may have been renamed in between.
+            let key = MailboxKey::Id(view.mailbox);
+            let Some(row) = self.server.store.listed_mailbox(account, key).await? else {
+                return Ok(NONEXISTENT);
+            };
+            self.tell_listed(&row, &supplied);
+        }
         let output = &mut self.output;
         response::flags(output, &view);
         response::exists(output, view.count());
-        response::none_recent(output);
-        if let Some(place) = first_unseen {
-            line(output, &format!("* OK [UNSEEN {}] Not read yet", place + 1));
+        if !is_rev2 {
+            // RFC 9051 has neither any more (appendix E).
+            response::none_recent(output);
+            if let Some(place) = first_unseen {
+                line(output, &format!("* OK [UNSEEN {}] Not read yet", place + 1));
+            }
         }
         line(output, &format!("* OK [UIDVALIDITY {uid_validity}] Valid"));
         line(output, &format!("* OK [UIDNEXT {uid_next}] Expected"));
@@ -447,7 +467,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         // Last: whoever has it was told all of it.
         response::highest_modseq(&mut self.output, highest_modseq);
         view.believed = Some(highest_modseq);
-        self.visit.session.selected = Selected::Open(view);
+        self.visit.session.selected = Selected::Open(Box::new(view));
         Ok(Cow::Borrowed(if read_only {
             "OK [READ-ONLY] Selected"
         } else {
@@ -473,6 +493,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         // One at the end says that others will be below (RFC 3501, section
         // 6.3.3), which any Mailbox may have.
         let name = name.strip_suffix(&[DELIMITER as u8]).unwrap_or(name);
+        let supplied = self.denormalized(name);
         let name = match self.given(name) {
             Ok(name) => name,
             Err(answer) => return Ok(answer),
@@ -488,8 +509,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             let answer = "NO [USEATTR] No new Mailbox can have this use";
             return Ok(Cow::Borrowed(answer));
         }
-        let op = MailboxOp::create_mailbox(name);
-        self.commit_one(account, op).await
+        let op = MailboxOp::create_mailbox(name.clone());
+        let answer = self.commit_one(account, op).await?;
+        if let Some(supplied) = supplied.filter(|_| answer == DONE) {
+            let key = MailboxKey::Name(name);
+            self.tell_renamed(account, key, &supplied).await;
+        }
+        Ok(answer)
     }
 
     /// The messages go before the Mailbox, an op of them at a time: others use
@@ -498,6 +524,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
     /// not reach yet, and the client deletes it again. One that cannot be done
     /// is refused before the first message goes.
     async fn delete(&mut self, account: AccountId, name: &[u8]) -> Result<Answer, Halt> {
+        let supplied = self.denormalized(name);
         let Some(found) = self.find(account, name).await? else {
             return Ok(NONEXISTENT);
         };
@@ -549,7 +576,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             let _memory = self.server.changes.take(memory).await;
             let op = MailboxOp::delete_mailbox(found.id);
             match self.commit(account, [op]).await? {
-                Ok(_) => return Ok(DONE),
+                Ok(_) => {
+                    if let Some(supplied) = supplied {
+                        self.tell_deleted(&found.name, &supplied);
+                    }
+                    return Ok(DONE);
+                }
                 Err(refusal) if refusal.is_for_new_mail => refused = refusal.answer(),
                 Err(refusal) => return Ok(refusal.answer()),
             }
@@ -566,7 +598,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             Err(answer) => return Ok(answer),
         };
         let op = MailboxOp::rename_mailbox(found.id, name);
-        self.commit_one(account, op).await
+        let answer = self.commit_one(account, op).await?;
+        let is_told = self.denormalized(from).is_some() || self.denormalized(to).is_some();
+        if is_told
+            && answer == DONE
+            && let Some(supplied) = self.form().read(from)
+        {
+            let key = MailboxKey::Id(found.id);
+            self.tell_renamed(account, key, &supplied).await;
+        }
+        Ok(answer)
     }
 
     async fn subscribe(
@@ -880,17 +921,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
     }
 }
 
-/// What `*` is among the UIDs of `view`: the highest one there is, which the
-/// client may not have been told of. With the last one it knows instead,
-/// `5:*` would reach below 5, to messages it does not name.
+/// The highest UID a set may name in `view`. With a `*` in the set it is what
+/// that is: the highest one there is, which the client may not have been told
+/// of. With the last one it knows instead, `5:*` would reach below 5, to
+/// messages it does not name.
 pub(super) async fn last_uid(
     store: &Store,
     account: AccountId,
     view: &View,
-    set: &NumberSet,
+    has_star: bool,
 ) -> Result<u32, StoreError> {
     let known = view.uids().last().copied().unwrap_or(0);
-    if !set.has_star() {
+    if !has_star {
         return Ok(known);
     }
     let highest = store.highest_uid(account, view.mailbox).await?;

@@ -2187,6 +2187,7 @@ dependencies = [
  "tabellarius-delivery",
  "tabellarius-directory",
  "tabellarius-mime",
+ "tabellarius-query",
  "tabellarius-search",
  "tabellarius-store",
  "tabellarius-types",

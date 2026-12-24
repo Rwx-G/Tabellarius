@@ -83,7 +83,7 @@ mod support;
 
 pub use carry::carry;
 pub use family::{IndexError, SearchFamily, is_carrier};
-pub use search::{Search, SearchError, SearchMemory};
+pub use search::{FoundMessage, Search, SearchError, SearchMemory};
 pub use sort::{SortBy, SortKey};
 pub use text::IndexedText;
 pub use thread::ThreadedMessage;

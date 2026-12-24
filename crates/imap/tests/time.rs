@@ -21,8 +21,9 @@ use tabellarius_imap::{Event, serve, serve_plaintext};
 use tabellarius_types::limits::{
     DRAIN_LINGER, IMAP_APPEND_SILENCE_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX, IMAP_COMMAND_TIMEOUT,
     IMAP_IDLE_TIMEOUT, IMAP_LINGER, IMAP_LIST_PATTERNS_MAX, IMAP_LONG_COMMAND_TIMEOUT,
-    IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX,
-    IMAP_SIGN_IN_TIMEOUT, IMAP_STRANGER_COMMAND_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
+    IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SEARCH_DEPTH_MAX,
+    IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_SIGN_IN_TIMEOUT, IMAP_STRANGER_COMMAND_MAX_BYTES,
+    SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::task::JoinHandle;
@@ -519,7 +520,9 @@ async fn every_event_happens() {
         std::fs::remove_file(blob).expect("removed");
     }
     let sent = format!(
-        "a LOGIN 7 \"{PASSWORD}\"\r\nb SELECT Archive\r\nc FETCH 1 BODY.PEEK[]\r\nd LOGOUT\r\n"
+        "a LOGIN 7 \"{PASSWORD}\"\r\nb SELECT Archive\r\nc FETCH 1 BODY.PEEK[]\r\n\
+         d SEARCH {}SEEN\r\ne LOGOUT\r\n",
+        "NOT ".repeat(IMAP_SEARCH_DEPTH_MAX)
     );
     let reading = Stage::over(mail.kept());
     let heard = reading.hear(Over::Tls, &[sent.as_bytes()], true).await;

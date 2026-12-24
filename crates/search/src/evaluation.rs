@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
-use tabellarius_query::{Day, Days, Flag, HeaderName, Key, Query, SearchedText, TextField, UidSet};
+use tabellarius_query::{
+    Day, Days, Flag, HeaderName, Key, Query, SearchedText, TextField, Uid, UidSet,
+};
 use tabellarius_store::{MessageDetails, Snapshot, StoreError};
 
 use crate::terms::Term;
@@ -258,7 +260,8 @@ impl Evaluation<'_> {
             Key::Received(days) => Ok(self.with(among, self.received(*days)?)),
             Key::Larger(size) => Ok(self.with(among, self.sized(">", *size)?)),
             Key::Smaller(size) => Ok(self.with(among, self.sized("<", *size)?)),
-            Key::Uids(uids) => Ok(self.with(among, self.numbered(uids)?)),
+            Key::ChangedSince(modseq) => Ok(self.with(among, self.changed(*modseq)?)),
+            Key::Uids(uids) => Ok(self.with(among, self.numbered(uids))),
         }
     }
 
@@ -344,17 +347,37 @@ impl Evaluation<'_> {
         Ok(found)
     }
 
-    fn numbered(&self, uids: &UidSet) -> Result<Set, StoreError> {
+    /// The index has the UIDs in the order of the changes. To go from each to
+    /// its message would read a page for it.
+    fn changed(&self, modseq: u64) -> Result<Set, StoreError> {
+        let mut uids = Vec::with_capacity(self.messages.len());
+        self.snapshot.each_key(
+            "SELECT uid FROM memberships INDEXED BY memberships_by_modseq
+             WHERE mailbox_id = ?1 AND modseq >= ?2",
+            (self.mailbox, i64::try_from(modseq).unwrap_or(i64::MAX)),
+            // A UID has 32 bits.
+            |uid| uids.push(uid as u32),
+        )?;
+        uids.sort_unstable();
         let mut found = Set::empty(self.messages.len());
-        for range in uids.ranges() {
-            self.snapshot.each_key(
-                "SELECT message_id FROM memberships
-                 WHERE mailbox_id = ?1 AND uid BETWEEN ?2 AND ?3",
-                (self.mailbox, range.start().get(), range.end().get()),
-                self.adding_to(&mut found),
-            )?;
+        for (place, member) in self.messages.iter().enumerate() {
+            if uids.binary_search(&{ member.uid }).is_ok() {
+                found.insert(place);
+            }
         }
         Ok(found)
+    }
+
+    /// The UIDs are here: a client may name thousands of ranges of them, each
+    /// of which would be a statement.
+    fn numbered(&self, uids: &UidSet) -> Set {
+        let mut found = Set::empty(self.messages.len());
+        for (place, member) in self.messages.iter().enumerate() {
+            if Uid::new(member.uid).is_some_and(|uid| uids.contains(uid)) {
+                found.insert(place);
+            }
+        }
+        found
     }
 
     fn indexed(&self, term: &Term) -> Result<Set, StoreError> {

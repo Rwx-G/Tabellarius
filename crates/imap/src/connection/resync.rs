@@ -65,7 +65,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 response::flags(&mut self.output, view);
             }
             for row in rows {
-                if known.has(row.uid)
+                // `$` stands for nothing in a Mailbox just opened.
+                if known.has(row.uid, |_| false)
                     && let Some(number) = view.number_of(row.uid)
                 {
                     let told = Changed::FlagsAndModSeq;
@@ -111,7 +112,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             page.retain(|left| {
                 left.uid > told_up_to
                     && left.uid <= view.highest_uid_told()
-                    && known.has(left.uid)
+                    // What `$` stands for is in `view`.
+                    && known.has(left.uid, |_| false)
                     && !view.has(left.uid)
             });
             page.sort_unstable_by_key(|left| left.uid);

@@ -351,6 +351,28 @@ impl Store {
         .await
     }
 
+    /// The Mailbox `key` names in `account` as a list has it, if there is one.
+    pub async fn listed_mailbox(
+        &self,
+        account: AccountId,
+        key: MailboxKey,
+    ) -> Result<Option<MailboxRow>, StoreError> {
+        self.read(DatabaseName::Account(account), move |connection| {
+            let row = match key {
+                MailboxKey::Id(id) => {
+                    let sql = format!("{LISTED} WHERE id = ?1");
+                    connection.query_row(&sql, [number(id)], listed)
+                }
+                MailboxKey::Name(name) => {
+                    let sql = format!("{LISTED} WHERE name = ?1");
+                    connection.query_row(&sql, [name.as_str()], listed)
+                }
+            };
+            row.optional()
+        })
+        .await
+    }
+
     /// The Mailbox `key` names in `account`, if there is one, with the counts
     /// `asked` for and no other, of one moment.
     pub async fn mailbox_status(

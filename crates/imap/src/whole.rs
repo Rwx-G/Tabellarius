@@ -35,6 +35,7 @@ pub fn describe(
         envelope: true,
         body: true,
         body_structure: true,
+        opens_global: true,
     };
     let outline = Outline::of(&text.details.parts, usize::MAX);
     let mut rest = all.start();

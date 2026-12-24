@@ -11,7 +11,7 @@ use tabellarius_types::id::{AccountId, MailboxId};
 use tabellarius_types::limits::{
     IMAP_ANSWER_RANGES_MAX, IMAP_APPEND_PATIENCE, IMAP_CHANGE_KEYWORD_BYTES,
     IMAP_CHANGE_MESSAGE_BYTES, IMAP_CHANGES_BYTES, IMAP_COMMAND_MAX_BYTES, IMAP_COPY_MESSAGES_MAX,
-    MAIL_OP_MESSAGES_MAX, MESSAGE_KEYWORDS_MAX, MESSAGE_KEYWORDS_MAX_BYTES,
+    IMAP_SET_RANGES_MAX, MAIL_OP_MESSAGES_MAX, MESSAGE_KEYWORDS_MAX, MESSAGE_KEYWORDS_MAX_BYTES,
 };
 
 use super::mail::{
@@ -30,6 +30,9 @@ pub(super) const TRY_CREATE: Answer =
 
 /// The most a message takes in `COPYUID`: its two UIDs, each with a comma.
 const COPIED_TEXT_BYTES: usize = 2 * "4294967295,".len();
+
+/// The most a range takes in a set of messages.
+const RANGE_TEXT_BYTES: usize = "4294967295:4294967295,".len();
 
 /// Numbers that go up, as ranges.
 #[derive(Default)]
@@ -83,6 +86,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             unchanged_since,
             flags,
         } = change;
+        let names_saved = set.names_saved();
         let Chosen {
             mailbox,
             read_only,
@@ -93,6 +97,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         };
         if read_only {
             return Ok(READ_ONLY);
+        }
+        if names_saved && unchanged_since.is_some() {
+            // `MODIFIED` may have to name them all, and the command that is so
+            // short holds no room for that.
+            let ranges = places.ranges().count();
+            if ranges > IMAP_SET_RANGES_MAX {
+                return Ok(Answer::Borrowed(
+                    "NO [LIMIT] The command asks for too much at once",
+                ));
+            }
+            if !self.reserve(ranges * RANGE_TEXT_BYTES).await? {
+                return Ok(Answer::Borrowed(
+                    "NO [LIMIT] Too many long commands at once; try again later",
+                ));
+            }
         }
         if silent {
             // What others changed is told before the change it would be one
@@ -187,7 +206,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 (named(first), named(last))
             });
             let answer = answer(&mut rest);
-            // It is no longer than the command, whose places it takes.
+            // It takes the places of the command, which is as long, or those
+            // taken for `$`.
             self.long_answer = self.long_command.take();
             return Ok(answer);
         }
@@ -293,7 +313,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             ));
         }
         let slice = if moves { MAIL_OP_MESSAGES_MAX } else { count };
-        if !self.reserve_answer(slice.min(count)).await? {
+        if !self.reserve(slice.min(count) * COPIED_TEXT_BYTES).await? {
             return Ok(Answer::Borrowed(
                 "NO [LIMIT] Too many long commands at once; try again later",
             ));
@@ -350,10 +370,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         })
     }
 
-    /// Takes the room of the answer about `count` messages when it is more
-    /// than a session has. Says whether there was some in time.
-    async fn reserve_answer(&mut self, count: usize) -> Result<bool, Halt> {
-        let bytes = count * COPIED_TEXT_BYTES;
+    /// Takes the room of `bytes` when it is more than a session has, for an
+    /// answer or for what a command names. Says whether there was some in time.
+    pub(super) async fn reserve(&mut self, bytes: usize) -> Result<bool, Halt> {
         if bytes <= WRITE_BUFFER {
             return Ok(true);
         }
@@ -407,7 +426,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let mailbox = view.mailbox;
         let only = match only {
             Some(set) => {
-                let last = last_uid(&self.server.store, account, view, &set).await?;
+                let last = last_uid(&self.server.store, account, view, set.has_star()).await?;
                 Some(set.numbers(last))
             }
             None => None,
@@ -455,7 +474,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 let found = found.await?;
                 has_more = found.has_more;
                 after = found.rows.last().copied().unwrap_or(after);
-                let is_named = |uid: &u32| only.as_ref().is_none_or(|only| only.has(*uid));
+                let view = match &self.visit.session.selected {
+                    Selected::Open(view) => Some(view),
+                    Selected::Nothing | Selected::Gone => None,
+                };
+                let is_saved = |uid| view.is_some_and(|view| view.is_saved(uid));
+                let is_named = |uid: &u32| {
+                    let only = only.as_ref();
+                    only.is_none_or(|only| only.has(*uid, is_saved))
+                };
                 waiting.extend(found.rows.into_iter().filter(is_named));
                 continue;
             }

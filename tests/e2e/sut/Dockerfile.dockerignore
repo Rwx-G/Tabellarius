@@ -12,5 +12,6 @@ crates/*/target/
 !docs/operations/interim-host.md
 !tests/e2e/host/tabellarius
 !tests/e2e/host/read-mail.sh
+!tests/e2e/imaptest/words.patch
 !third_party/
 third_party/*/target/

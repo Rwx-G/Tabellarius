@@ -77,8 +77,9 @@ impl<'a> Scanner<'a> {
     }
 
     /// The content of an `astring` of RFC 3501: an atom, a quoted string or a
-    /// literal. A quoted string may hold bytes past ASCII, as RFC 9051 has
-    /// it.
+    /// literal. A quoted string may hold bytes past ASCII, which nobody looked
+    /// at: a password in another charset is a wrong one, and no mistake of the
+    /// command.
     pub(crate) fn astring(&mut self) -> Option<Zeroizing<Vec<u8>>> {
         match self.0.first()? {
             b'"' => self.quoted(),
@@ -89,10 +90,12 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The same for what is no secret.
+    /// The same for what is no secret. A quoted string is in UTF-8 (RFC 9051,
+    /// section 9, and RFC 9755, section 3).
     pub(crate) fn astring_bytes(&mut self) -> Option<Vec<u8>> {
-        self.astring()
-            .map(|mut content| std::mem::take(&mut *content))
+        let is_quoted = self.0.first() == Some(&b'"');
+        let content = std::mem::take(&mut *self.astring()?);
+        (!is_quoted || std::str::from_utf8(&content).is_ok()).then_some(content)
     }
 
     /// The content of a `list-mailbox`: an `astring` where a wildcard needs no
@@ -131,6 +134,36 @@ impl<'a> Scanner<'a> {
         let name = self.item_name()?;
         let is_silent = name.eq_ignore_ascii_case("FLAGS.SILENT");
         (is_silent || name.eq_ignore_ascii_case("FLAGS")).then_some((action, is_silent))
+    }
+
+    /// A `date` of a search, in quotes or not: its day, its month and its year,
+    /// be there such a day or not.
+    pub(crate) fn date(&mut self) -> Option<(u8, u8, u16)> {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let is_quoted = self.byte(b'"').is_some();
+        let mut parts = self.atom()?.split('-');
+        let number = |lengths: std::ops::RangeInclusive<usize>, part: &str| {
+            let is_number = part.bytes().all(|byte| byte.is_ascii_digit());
+            let is_taken = is_number && lengths.contains(&part.len());
+            part.parse::<u16>().ok().filter(|_| is_taken)
+        };
+        let day = number(1..=2, parts.next()?)?;
+        let month = parts.next()?;
+        let mut months = MONTHS.iter();
+        let month = months.position(|name| name.eq_ignore_ascii_case(month))?;
+        let year = number(4..=4, parts.next()?)?;
+        if parts.next().is_some() || is_quoted && self.byte(b'"').is_none() {
+            return None;
+        }
+        Some((u8::try_from(day).ok()?, u8::try_from(month + 1).ok()?, year))
+    }
+
+    /// Whether a set of messages comes next.
+    pub(crate) fn is_at_number_set(&self) -> bool {
+        let first = self.0.first();
+        first.is_some_and(|byte| byte.is_ascii_digit() || matches!(byte, b'*' | b'$'))
     }
 
     /// A date in quotes, with them.
@@ -204,10 +237,30 @@ impl<'a> Scanner<'a> {
         self.long_number().filter(|number| *number > 0)
     }
 
-    /// A set where `*` is not allowed (`known-uids` of RFC 7162).
+    /// A set where `*` is not allowed (`known-uids` of RFC 7162), nor `$`: it
+    /// stands for nothing where a Mailbox is selected, and the client would be
+    /// told that nothing left.
     pub(crate) fn known_set(&mut self) -> Option<Result<NumberSet, TooManyRanges>> {
+        let depends = |set: &NumberSet| set.has_star() || set.names_saved();
         self.number_set()
-            .filter(|set| !set.as_ref().is_ok_and(NumberSet::has_star))
+            .filter(|set| !set.as_ref().is_ok_and(depends))
+    }
+
+    /// `"/flags/<flag>"`, the name of what a MODSEQ is that of (`entry-name` of
+    /// RFC 7162).
+    pub(crate) fn entry_name(&mut self) -> Option<()> {
+        const START: &[u8] = b"\"/flags/";
+        let (start, rest) = self.0.split_at_checked(START.len())?;
+        if !start.eq_ignore_ascii_case(START) {
+            return None;
+        }
+        self.0 = rest;
+        // The backslash of a flag of the system, escaped as in any string.
+        if self.byte(b'\\').is_some() {
+            self.byte(b'\\')?;
+        }
+        self.atom()?;
+        self.byte(b'"')
     }
 
     /// The same as its ranges, up to the first that does not go up from the one
@@ -250,6 +303,11 @@ impl<'a> Scanner<'a> {
         let mut set = NumberSet::default();
         let mut is_taken = Ok(());
         loop {
+            // Nothing follows it, says the grammar of RFC 5182.
+            if self.byte(b'$').is_some() {
+                set.add_saved();
+                break;
+            }
             let first = self.end_of_range()?;
             let last = match self.byte(b':') {
                 Some(()) => self.end_of_range()?,

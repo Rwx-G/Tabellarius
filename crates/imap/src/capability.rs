@@ -42,6 +42,9 @@ macro_rules! capabilities {
 capabilities! {
     /// RFC 3501.
     Imap4Rev1 = "IMAP4rev1",
+    /// RFC 9051, for a client that enabled it: the others are answered as
+    /// RFC 3501 has it (RFC 9051, appendix A).
+    Imap4Rev2 = "IMAP4rev2",
     /// Literals the client does not wait to send (RFC 7888).
     LiteralPlus = "LITERAL+",
     /// RFC 2971.
@@ -80,6 +83,10 @@ capabilities! {
     SpecialUse = "SPECIAL-USE",
     /// `STATUS` gives the size of a Mailbox (RFC 8438).
     StatusSize = "STATUS=SIZE",
+    /// `SEARCH` tells what of its result is asked for (RFC 4731).
+    Esearch = "ESEARCH",
+    /// The result of a `SEARCH` can be saved, and named by `$` (RFC 5182).
+    SearchRes = "SEARCHRES",
     /// `FETCH` gives the parts decoded (RFC 3516).
     Binary = "BINARY",
     /// The usage and the limit of an account (RFC 9208).
@@ -94,7 +101,7 @@ impl Capability {
     /// Whether it is served at `stage`: the one place that says it.
     pub fn is_served_at(self, stage: Stage) -> bool {
         match self {
-            Self::Imap4Rev1 | Self::LiteralPlus | Self::Id => true,
+            Self::Imap4Rev1 | Self::Imap4Rev2 | Self::LiteralPlus | Self::Id => true,
             Self::StartTls | Self::LoginDisabled => stage == Stage::Plaintext,
             Self::SaslIr | Self::AuthPlain => stage == Stage::Encrypted,
             Self::Enable
@@ -110,6 +117,8 @@ impl Capability {
             | Self::ListStatus
             | Self::SpecialUse
             | Self::StatusSize
+            | Self::Esearch
+            | Self::SearchRes
             | Self::Binary
             | Self::Quota
             | Self::QuotaStorage

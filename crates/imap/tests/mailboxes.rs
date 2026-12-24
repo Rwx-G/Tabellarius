@@ -13,7 +13,7 @@ mod support;
 use std::sync::Arc;
 
 use client::{Client, Site, USER, user};
-use generator::{Generator, SEED, seed};
+use generator::Generator;
 use imap_codec::ResponseCodec;
 use imap_codec::decode::Decoder;
 use imap_types::fetch::MessageDataItem;
@@ -866,9 +866,7 @@ impl Known {
 /// go: whatever each was told, and when, it ends with what the store has.
 #[tokio::test]
 async fn every_client_ends_with_the_state_of_the_store() {
-    let seed = seed();
-    println!("the seed of this run: {SEED}={seed}");
-    let mut random = Generator(seed);
+    let mut random = Generator::seeded();
     let site = Site::open().await;
     let mut boxes = Vec::new();
     for name in ["INBOX", "Archive"] {
