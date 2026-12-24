@@ -258,7 +258,7 @@ mod wrapped;
 
 pub use app_password::AppPasswordSecret;
 pub use blob::{
-    BLOB_HEADER_LEN, BLOB_SALT_LEN, BlobHeader, BlobSealer, CHUNK_LEN, QueueBlobSealer,
+    BLOB_HEADER_LEN, BLOB_SALT_LEN, BlobHeader, BlobReader, BlobSealer, CHUNK_LEN, QueueBlobSealer,
     new_queue_blob_id, open_blob, open_item, open_queue_blob, reseal_blob, seal_blob, seal_item,
     seal_queue_blob,
 };

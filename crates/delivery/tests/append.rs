@@ -333,3 +333,42 @@ async fn a_blob_collected_each_time_fails_the_append_and_leaves_nothing() {
     assert!(is_not_stored, "{error}");
     site.check(0).await;
 }
+
+/// A message is read again whole for what its row left out: one at a time,
+/// whoever asks, and mail is taken meanwhile.
+#[tokio::test]
+async fn one_message_is_read_again_at_a_time_and_mail_does_not_wait_for_it() {
+    const TEXT: &[u8] = b"Message-ID: <again@example.org>\r\nSubject: again\r\n\r\ntext\r\n";
+    let site = Site::new("again").await;
+    let target = site.target(MailboxRole::Archive).await;
+    let mailbox = target.mailbox;
+    site.append(target, TEXT).await.expect("appended");
+    let read = site.store.message_rows(site.user, mailbox, vec![1]);
+    let rows = read.await.expect("read").rows;
+
+    let (begins, begun) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    let again = &site.delivery;
+    let first = again.read_again(&site.store, site.user, &rows[0], move |text, bytes| {
+        begins.send(()).expect("waited for");
+        may_go_on.recv().expect("told to go on");
+        Ok((text.message_id.clone(), bytes.to_vec()))
+    });
+    let second = again.read_again(&site.store, site.user, &rows[0], |_, bytes| Ok(bytes.len()));
+    let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
+    tokio::select! {
+        _ = &mut first => panic!("it was not told to go on"),
+        begun = begun => begun.expect("begun"),
+    }
+    let target = site.target(MailboxRole::Archive).await;
+    tokio::select! {
+        _ = &mut second => panic!("two are read at once"),
+        appended = site.append(target, TEXT) => drop(appended.expect("appended")),
+    }
+
+    go_on.send(()).expect("it waits");
+    let (message_id, bytes) = first.await.expect("read");
+    assert_eq!(message_id.as_deref(), Some("again@example.org"));
+    assert_eq!(bytes, TEXT);
+    assert_eq!(second.await.expect("read"), TEXT.len());
+}

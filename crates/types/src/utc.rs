@@ -42,9 +42,6 @@ impl fmt::Display for Rfc5322 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         /// From the day of 1970-01-01.
         const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
         let seconds = self.0.div_euclid(1_000);
         let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
         let (year, month, day) = civil(days);
@@ -52,6 +49,40 @@ impl fmt::Display for Rfc5322 {
             formatter,
             "{}, {day:02} {} {year:04} {:02}:{:02}:{:02} +0000",
             DAYS[days.rem_euclid(7) as usize],
+            MONTHS[(month - 1) as usize],
+            second / 3_600,
+            second / 60 % 60,
+            second % 60
+        )
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// A time in UTC Unix milliseconds, printed to the second as IMAP has the date
+/// a message was received (RFC 3501, `date-time`), without its quotes. A year
+/// has four digits there: one before or after those is the nearest.
+///
+/// ```
+/// use tabellarius_types::utc::Rfc3501;
+///
+/// assert_eq!(Rfc3501(0).to_string(), "01-Jan-1970 00:00:00 +0000");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rfc3501(pub i64);
+
+impl fmt::Display for Rfc3501 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// The first second of the year 0 and the last one of 9999.
+        const SECONDS: (i64, i64) = (-62_167_219_200, 253_402_300_799);
+        let seconds = self.0.div_euclid(1_000).clamp(SECONDS.0, SECONDS.1);
+        let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+        let (year, month, day) = civil(days);
+        write!(
+            formatter,
+            "{day:02}-{}-{year:04} {:02}:{:02}:{:02} +0000",
             MONTHS[(month - 1) as usize],
             second / 3_600,
             second / 60 % 60,
@@ -81,6 +112,17 @@ fn civil(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_year_of_imap_has_four_digits() {
+        for (unix_ms, expected) in [
+            (951_827_696_000, "29-Feb-2000 12:34:56 +0000"),
+            (i64::MAX, "31-Dec-9999 23:59:59 +0000"),
+            (i64::MIN, "01-Jan-0000 00:00:00 +0000"),
+        ] {
+            assert_eq!(Rfc3501(unix_ms).to_string(), expected);
+        }
+    }
 
     #[test]
     fn known_times_are_printed() {

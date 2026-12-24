@@ -15,7 +15,7 @@ use tabellarius_types::limits::{
 };
 use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{AcquireError, OwnedSemaphorePermit};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Sleep, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,13 @@ use crate::capability::Stage;
 use crate::credential::SignInAttempt;
 use crate::receiver::{CommandReceiver, ReadBuffer, Received};
 use crate::server::{Event, Server, SignIn, SignInFailure, SignedIn, Until};
-use crate::session::{Session, Turn, line};
+use crate::session::{Selected, Session, Turn, line};
+
+mod fetch;
+mod list;
+mod mail;
+
+use mail::Removals;
 
 /// What a peer is told, and nothing else, when the server has no room for its
 /// connection in plaintext.
@@ -48,10 +54,10 @@ impl Visit {
     /// in, or with the session: it is its place among those that did not.
     ///
     /// Once `goodbye` is cancelled the peer is told and the session ends, at
-    /// once unless a sign-in is under way, which is answered first. `cut` is
-    /// cancelled after it, when the caller waits for no peer any more: what is
-    /// under way is then given up, and the peer told so by one write that
-    /// waits for nothing.
+    /// once unless a sign-in or a command on Mailboxes is under way, which is
+    /// answered first. `cut` is cancelled after it, when the caller waits for no
+    /// peer any more: what is under way is then given up, and the peer told so
+    /// by one write that waits for nothing.
     pub fn new(
         peer: Peer,
         stranger: impl Send + 'static,
@@ -218,6 +224,19 @@ struct Connection<'a, S> {
     is_command_timed: bool,
     /// The answers not sent yet.
     output: Vec<u8>,
+    unfinished: Unfinished,
+}
+
+/// How much of an answer whose end is not known yet the client may have: it
+/// takes whatever comes next for the rest of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unfinished {
+    /// Every answer is whole.
+    No,
+    /// Nothing of the one that starts there in what waits to be sent.
+    From(usize),
+    /// Some of it.
+    Sent,
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
@@ -236,6 +255,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             long_command: None,
             is_command_timed: false,
             output: Vec::new(),
+            unfinished: Unfinished::No,
         }
     }
 
@@ -250,7 +270,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             None => {
                 // The counters may be what fails.
                 contain(|| self.server.site.count(Event::SessionPanicked));
-                line(&mut self.output, "* BYE Internal error");
+                self.last_words("Internal error");
                 Ended::ByServer
             }
         };
@@ -303,6 +323,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
     /// Goes on with what came of the bytes read, of which some are left unless
     /// `is_all_taken`. Says how the session ended if it did.
     async fn take(&mut self, received: Received, is_all_taken: bool) -> io::Result<Option<Ended>> {
+        let start = self.output.len();
+        let removals = Removals::after(match &received {
+            Received::Command(command) => command,
+            _ => self.commands.so_far(),
+        });
         let session = &mut self.visit.session;
         let turn = match received {
             Received::More => return Ok(None),
@@ -354,11 +379,22 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                 Ok(turn) => turn,
                 Err(ended) => return Ok(Some(ended)),
             },
+            Turn::Mail { tag, command } => match self.work(&tag, command, removals).await? {
+                None => Turn::Next,
+                Some(ended) => return Ok(Some(ended)),
+            },
+            // Whatever the command was, its client is told what changed.
+            Turn::Next if matches!(self.visit.session.selected, Selected::Open(_)) => {
+                match self.keep_up(start, removals).await? {
+                    None => Turn::Next,
+                    Some(ended) => return Ok(Some(ended)),
+                }
+            }
             turn => turn,
         };
         self.expect_command();
         Ok(match turn {
-            Turn::Next | Turn::SignIn { .. } => None,
+            Turn::Next | Turn::SignIn { .. } | Turn::Mail { .. } => None,
             Turn::Challenged => {
                 self.commands.expect_response();
                 None
@@ -479,8 +515,19 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
     }
 
     fn say_goodbye(&mut self) -> Ended {
-        line(&mut self.output, "* BYE The server is stopping");
+        self.last_words("The server is stopping");
         Ended::ByServer
+    }
+
+    /// Says why the session ends, unless the client would take it for the rest
+    /// of a message.
+    fn last_words(&mut self, why: &str) {
+        match self.unfinished {
+            Unfinished::No => {}
+            Unfinished::From(start) => self.output.truncate(start),
+            Unfinished::Sent => return,
+        }
+        line(&mut self.output, &format!("* BYE {why}"));
     }
 
     fn sign_out(&mut self) -> Ended {
@@ -493,7 +540,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
 
     fn close_with(&mut self, event: Event, why: &str) -> Ended {
         self.server.site.count(event);
-        line(&mut self.output, &format!("* BYE {why}"));
+        self.last_words(why);
         Ended::ByServer
     }
 
@@ -562,6 +609,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
     async fn flush(&mut self) -> io::Result<Flushed> {
         if self.output.is_empty() {
             return Ok(Flushed::InTime);
+        }
+        if self.unfinished != Unfinished::No {
+            self.unfinished = Unfinished::Sent;
         }
         let sent = send(
             &mut self.stream,

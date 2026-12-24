@@ -7,12 +7,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tabellarius_delivery::Delivery;
+use tabellarius_store::Store;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX,
+    IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_OUTLINES_MAX,
+    IMAP_READ_JOBS_BYTES, IMAP_READ_JOBS_PER_ACCOUNT_MAX, IMAP_SELECTED_MESSAGES_MAX,
+    IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX,
 };
 use tabellarius_types::peer::Peer;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::credential::Credential;
 
@@ -22,16 +26,87 @@ pub struct Server {
     pub(crate) sessions: Arc<AccountSessions>,
     /// The room for commands longer than a peer may send before it signs in.
     pub(crate) long_commands: Arc<Semaphore>,
+    /// The room for the messages of the selected Mailboxes.
+    pub(crate) selected_messages: Arc<Semaphore>,
+    /// The memory of the reads of messages under way.
+    pub(crate) reads: Reads,
+    /// Where the mail is.
+    pub(crate) store: Arc<Store>,
+    /// What reads a message whole again, among the mail that comes.
+    pub(crate) delivery: Arc<Delivery>,
+}
+
+/// The memory the sessions have together to read messages
+/// ([`IMAP_READS_BYTES`](tabellarius_types::limits::IMAP_READS_BYTES)).
+pub(crate) struct Reads {
+    jobs: Arc<Semaphore>,
+    outlines: Arc<Semaphore>,
+}
+
+impl Reads {
+    /// The bytes one permit stands for: a semaphore takes 32 bits of them at
+    /// once.
+    const UNIT_BYTES: u64 = 1_024;
+
+    fn new() -> Self {
+        let units = usize::try_from(IMAP_READ_JOBS_BYTES / Self::UNIT_BYTES);
+        Self {
+            jobs: Arc::new(Semaphore::new(units.unwrap_or(0))),
+            outlines: Arc::new(Semaphore::new(IMAP_OUTLINES_MAX)),
+        }
+    }
+
+    /// Waits for `bytes` for a job, or for all there is when that is less. The
+    /// first to wait is the first served: whoever calls this has a share of
+    /// its account ([`AccountPlace::read_jobs`]), so the others wait for few.
+    /// `None` never comes: nobody closes this.
+    pub(crate) async fn take(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
+        let units = bytes.min(IMAP_READ_JOBS_BYTES).div_ceil(Self::UNIT_BYTES);
+        let units = u32::try_from(units).ok()?;
+        Arc::clone(&self.jobs).acquire_many_owned(units).await.ok()
+    }
+
+    fn in_use(&self) -> u64 {
+        let units = IMAP_READ_JOBS_BYTES / Self::UNIT_BYTES;
+        let free = self.jobs.available_permits() as u64;
+        units.saturating_sub(free) * Self::UNIT_BYTES
+    }
+
+    /// Waits for the room of an outline, on the same terms.
+    pub(crate) async fn keep_outline(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.outlines).acquire_owned().await.ok()
+    }
 }
 
 impl Server {
-    /// The one server of a process: it counts the sessions of each account.
-    pub fn new(site: Arc<dyn Site>) -> Self {
+    /// The one server of a process, for the mail of `store`: it counts the
+    /// sessions of each account. `delivery` is the one of the process too.
+    pub fn new(site: Arc<dyn Site>, store: Arc<Store>, delivery: Arc<Delivery>) -> Self {
         Self {
             site,
             sessions: Arc::default(),
             long_commands: Arc::new(Semaphore::new(IMAP_LONG_COMMANDS_MAX)),
+            selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_MAX)),
+            reads: Reads::new(),
+            store,
+            delivery,
         }
+    }
+
+    /// The same server with room for `messages` in the selected Mailboxes of
+    /// all its sessions, and not for [`IMAP_SELECTED_MESSAGES_MAX`].
+    pub fn selecting_at_most(self, messages: usize) -> Self {
+        Self {
+            selected_messages: Arc::new(Semaphore::new(messages)),
+            ..self
+        }
+    }
+
+    /// The memory the jobs that read messages have, in bytes: at most
+    /// [`IMAP_READ_JOBS_BYTES`], and for one account that of
+    /// [`IMAP_READ_JOBS_PER_ACCOUNT_MAX`] jobs.
+    pub fn read_memory_in_use(&self) -> u64 {
+        self.reads.in_use()
     }
 }
 
@@ -39,6 +114,9 @@ impl Server {
 pub trait Site: Send + Sync {
     /// The name of an account in the logs.
     fn account_pseudonym(&self, account: AccountId) -> String;
+
+    /// The bytes the mail of an account may take, if there is a limit.
+    fn quota_bytes(&self, account: AccountId) -> Option<u64>;
 
     /// Counts what happened in a session.
     fn count(&self, event: Event);
@@ -97,6 +175,13 @@ struct OfAccount {
     open: usize,
     /// Its share of [`Server::long_commands`].
     long_commands: Arc<Semaphore>,
+    /// Its share of [`Server::selected_messages`].
+    selected_messages: Arc<Semaphore>,
+    /// Its share of the jobs of [`Server::reads`].
+    read_jobs: Arc<Semaphore>,
+    /// The one message of its own that is read again whole, or whose outline
+    /// is kept.
+    whole_message: Arc<Semaphore>,
 }
 
 impl Default for OfAccount {
@@ -104,6 +189,9 @@ impl Default for OfAccount {
         Self {
             open: 0,
             long_commands: Arc::new(Semaphore::new(IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX)),
+            selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX)),
+            read_jobs: Arc::new(Semaphore::new(IMAP_READ_JOBS_PER_ACCOUNT_MAX)),
+            whole_message: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -122,6 +210,9 @@ impl AccountSessions {
             sessions: Arc::clone(self),
             account,
             long_commands: Arc::clone(&of_account.long_commands),
+            selected_messages: Arc::clone(&of_account.selected_messages),
+            read_jobs: Arc::clone(&of_account.read_jobs),
+            whole_message: Arc::clone(&of_account.whole_message),
         })
     }
 }
@@ -132,6 +223,13 @@ pub(crate) struct AccountPlace {
     pub(crate) account: AccountId,
     /// The share of the account in [`Server::long_commands`].
     pub(crate) long_commands: Arc<Semaphore>,
+    /// Its share of [`Server::selected_messages`].
+    pub(crate) selected_messages: Arc<Semaphore>,
+    /// Its share of the jobs of [`Server::reads`].
+    pub(crate) read_jobs: Arc<Semaphore>,
+    /// The one message of its own that is read again whole, or whose outline
+    /// is kept.
+    pub(crate) whole_message: Arc<Semaphore>,
 }
 
 impl Drop for AccountPlace {
@@ -199,6 +297,48 @@ events! {
     /// A session was closed because what its peer signed in with was taken
     /// back, or its account is no longer active.
     SignedOut,
+    /// The store could not read or change the mail of an account.
+    MailUnavailable,
+    /// A message could not be given: its bytes are damaged or missing.
+    MessageLost,
+    /// The selected Mailboxes had no room for the messages of one more, or for
+    /// those that arrived.
+    TooManySelected,
+    /// A `LIST` or `LSUB` was refused for what its patterns cost.
+    ListTooCostly,
     /// A session ended because the code failed.
     SessionPanicked,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use tabellarius_types::id::AllocatedId;
+
+    use super::*;
+
+    /// How many permits can be had at once.
+    fn free(share: &Arc<Semaphore>) -> usize {
+        share.available_permits()
+    }
+
+    #[test]
+    fn the_sessions_of_an_account_have_one_share_of_the_reads() {
+        let account = |n| AccountId::from_allocated(NonZeroU64::new(n).expect("a number"));
+        let sessions = Arc::new(AccountSessions::default());
+        let first = sessions.enter(account(7)).expect("room");
+        let second = sessions.enter(account(7)).expect("room");
+        let other = sessions.enter(account(8)).expect("room");
+        let most = u32::try_from(IMAP_READ_JOBS_PER_ACCOUNT_MAX).expect("few");
+        let jobs = Arc::clone(&first.read_jobs).try_acquire_many_owned(most);
+        let whole = Arc::clone(&first.whole_message).try_acquire_owned();
+        assert!(jobs.is_ok() && whole.is_ok());
+        assert_eq!(
+            (free(&second.read_jobs), free(&second.whole_message)),
+            (0, 0)
+        );
+        assert_eq!(free(&other.read_jobs), IMAP_READ_JOBS_PER_ACCOUNT_MAX);
+        assert_eq!(free(&other.whole_message), 1);
+    }
 }

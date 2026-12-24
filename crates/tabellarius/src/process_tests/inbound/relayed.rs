@@ -38,10 +38,11 @@ impl Harness {
         let site = Site::new();
         let everywhere = |port| (Ipv4Addr::UNSPECIFIED, port).into();
         site.write_config(&format!(
-            "data_directory = \"{}\"\nhost_name = \"{HOST_NAME}\"\n{}{}",
+            "data_directory = \"{}\"\nhost_name = \"{HOST_NAME}\"\n{}{}{}",
             site.data().display(),
             listener("smtp", everywhere(25)),
             listener("http", everywhere(80)),
+            listener("imaps", everywhere(993)),
         ));
         let mut server = site.serve();
         server.wait_ready();
@@ -113,9 +114,8 @@ impl Harness {
     }
 }
 
-/// Sends `text` over TLS with the client of OpenSSL, which verifies the
-/// certificate against the authority of the harness.
-fn send_with_openssl(harness: &Harness, text: &str) {
+/// The certificate of the certification authority of the harness.
+fn authority(harness: &Harness) -> PathBuf {
     let authority = harness.site.root().join("authority");
     let fetched = Command::new("curl")
         .args(["-fsS", "--max-time", "10"])
@@ -124,12 +124,41 @@ fn send_with_openssl(harness: &Harness, text: &str) {
         .arg(&authority)
         .status();
     assert!(fetched.expect("curl runs").success());
+    authority
+}
+
+/// The first `count` messages of the account, as curl reads them over IMAP
+/// with an App password.
+fn read_with_curl(harness: &Harness, authority: &Path, count: usize) -> Vec<String> {
+    let line = ["account", "app-password", "create", RECIPIENT];
+    let device = ["--label", "curl", "--scope", "imap"];
+    let created = harness.site.administer(&[line, device].concat());
+    let secret = created.lines().last().expect("a secret");
+    let read = |uid| {
+        let output = Command::new("curl")
+            .args(["-fsS", "--max-time", "30", "--resolve"])
+            .arg(format!("{HOST_NAME}:993:127.0.0.1"))
+            .arg("--cacert")
+            .arg(authority)
+            .args(["--user", &format!("{RECIPIENT}:{secret}")])
+            .arg(format!("imaps://{HOST_NAME}/INBOX;UID={uid}"))
+            .output()
+            .expect("curl runs");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    (1..=count).map(read).collect()
+}
+
+/// Sends `text` over TLS with the client of OpenSSL, which verifies the
+/// certificate against `authority`.
+fn send_with_openssl(authority: &Path, text: &str) {
     let mut client = Command::new("timeout")
         .args(["30", "openssl", "s_client", "-quiet", "-starttls", "smtp"])
         .args(["-connect", "127.0.0.1:25", "-servername", HOST_NAME])
         .args(["-verify_hostname", HOST_NAME, "-verify_return_error"])
         .arg("-CAfile")
-        .arg(&authority)
+        .arg(authority)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -151,7 +180,7 @@ fn send_with_openssl(harness: &Harness, text: &str) {
 
 #[test]
 #[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
-fn mail_is_relayed_in_plaintext_then_over_tls_and_stored_as_it_was_sent() {
+fn mail_is_relayed_in_plaintext_then_over_tls_and_read_as_it_was_sent() {
     let harness = Harness::start();
     let dots = "Message-ID: <1@mail.example.net>\r\nSubject: Dots\r\n\r\n.\r\n..\r\n.end\r\n";
     let in_plaintext = [dots.to_owned(), text_of(2, 2 * LONGEST)];
@@ -160,9 +189,14 @@ fn mail_is_relayed_in_plaintext_then_over_tls_and_stored_as_it_was_sent() {
     let over_tls = [dots.replace("<1@", "<3@"), text_of(4, 2 * LONGEST)];
     harness.relay_all(&over_tls);
     let by_openssl = [text_of(5, 1_000)];
-    send_with_openssl(&harness, &by_openssl[0]);
+    let authority = authority(&harness);
+    send_with_openssl(&authority, &by_openssl[0]);
+    let mut read = read_with_curl(&harness, &authority, harness.ended("stored"));
 
     let (mut mail, []) = harness.stop([]);
+    mail.sort();
+    read.sort();
+    assert!(read == mail, "a client reads other bytes than those stored");
     for (texts, from, transport) in [
         (&in_plaintext[..], "peer.test", " with ESMTP id "),
         (&over_tls[..], "peer.test", " with ESMTPS id "),

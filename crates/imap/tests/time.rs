@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod mail_store;
 #[expect(dead_code, reason = "the tests of the answers use the rest")]
 mod support;
 
@@ -11,15 +12,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
+use mail_store::{MailStore, account};
 use support::{
-    HAS_NO_PSEUDONYM, LIMITED, NEVER, Over, PANICS, PASSWORD, SLOW, SLOW_SIGN_IN, Script, Stage,
-    TAKEN_BACK, UNKNOWN_FOR_NOW,
+    HAS_NO_PSEUDONYM, LIMITED, NEVER, Over, PANICS, PASSWORD, SIGNED_IN, SLOW, SLOW_SIGN_IN,
+    Script, Stage, TAKEN_BACK, UNKNOWN_FOR_NOW,
 };
 use tabellarius_imap::{Event, serve, serve_plaintext};
 use tabellarius_types::limits::{
-    IMAP_COMMAND_TIMEOUT, IMAP_IDLE_TIMEOUT, IMAP_LINGER, IMAP_LONG_COMMAND_TIMEOUT,
-    IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX,
-    IMAP_SIGN_IN_TIMEOUT, IMAP_STRANGER_COMMAND_MAX_BYTES,
+    IMAP_COMMAND_TIMEOUT, IMAP_IDLE_TIMEOUT, IMAP_LINGER, IMAP_LIST_PATTERNS_MAX,
+    IMAP_LONG_COMMAND_TIMEOUT, IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX,
+    IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_SIGN_IN_TIMEOUT, IMAP_STRANGER_COMMAND_MAX_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::task::JoinHandle;
@@ -212,13 +214,8 @@ async fn a_peer_is_told_at_once_when_the_server_stops() {
 #[tokio::test(start_paused = true)]
 async fn a_sign_in_under_way_is_answered_before_the_end_unless_it_is_cut() {
     let sent = format!("a LOGIN {SLOW} \"{PASSWORD}\"\r\nb NOOP\r\n");
-    for (is_cut, expected) in [
-        (
-            false,
-            &["a OK [CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE NAMESPACE] Signed in"][..],
-        ),
-        (true, &[]),
-    ] {
+    let signed_in = format!("a OK [{SIGNED_IN}] Signed in");
+    for (is_cut, expected) in [(false, &[signed_in.as_str()][..]), (true, &[])] {
         let stage = Stage::default();
         let stop = async {
             sleep(SOON).await;
@@ -492,6 +489,30 @@ async fn every_event_happens() {
         (Over::Tls, String::new()),
     ] {
         seen.extend(stage.hear(over, &[sent.as_bytes()], true).await.events);
+    }
+    let mail = MailStore::open(&[7]).await;
+    mail.append(account(7), "INBOX", &[&[]]).await;
+    let lost = b"Subject: lost\r\n\r\n";
+    mail.deliver(account(7), "Archive", lost, |_| {}).await;
+    for blob in mail.blobs(account(7)) {
+        std::fs::remove_file(blob).expect("removed");
+    }
+    let sent = format!(
+        "a LOGIN 7 \"{PASSWORD}\"\r\nb SELECT Archive\r\nc FETCH 1 BODY.PEEK[]\r\nd LOGOUT\r\n"
+    );
+    let reading = Stage::over(Arc::clone(&mail.store));
+    let heard = reading.hear(Over::Tls, &[sent.as_bytes()], true).await;
+    seen.extend(heard.events);
+    let without_room = Stage::with_room(Arc::clone(&mail.store), 0);
+    let too_many = vec!["x"; IMAP_LIST_PATTERNS_MAX + 1].join(" ");
+    let sent = format!(
+        "a LOGIN 7 \"{PASSWORD}\"\r\nb SELECT INBOX\r\nc LIST \"\" ({too_many})\r\nd LOGOUT\r\n"
+    );
+    // The second has an account that has no store.
+    for stage in [&without_room, &stage] {
+        let heard = stage.hear(Over::Tls, &[sent.as_bytes()], true).await;
+        assert!(!heard.events.contains(&Event::TimedOut), "{heard:?}");
+        seen.extend(heard.events);
     }
     let sent = format!("s LOGIN {HAS_NO_PSEUDONYM} \"{PASSWORD}\"\r\n");
     let mut open = Vec::new();

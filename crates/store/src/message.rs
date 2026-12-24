@@ -501,6 +501,8 @@ impl MessageDetails {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use tabellarius_types::limits::MESSAGE_DETAILS_GROWTH_MAX;
+
     use super::*;
 
     pub(crate) fn correspondent(name: &str, address: &str) -> AddressGroup {
@@ -600,6 +602,115 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// What a message says of itself in memory, with what the allocator adds.
+    fn memory_of(details: &MessageDetails) -> usize {
+        let allocated = |bytes: usize| match bytes {
+            0 => 0,
+            // The smallest piece of glibc, then steps of 16 bytes.
+            bytes => (bytes + 8).next_multiple_of(16).max(32),
+        };
+        fn of_list<T>(list: &Vec<T>) -> usize {
+            list.capacity() * size_of::<T>()
+        }
+        let string = |text: &String| allocated(text.capacity());
+        let maybe = |text: &Option<String>| text.as_ref().map_or(0, string);
+        let lists = [
+            &details.from,
+            &details.sender,
+            &details.reply_to,
+            &details.to,
+            &details.cc,
+            &details.bcc,
+        ];
+        let of_groups = |groups: &Vec<AddressGroup>| {
+            let of_group = |group: &AddressGroup| {
+                let of_member =
+                    |member: &Correspondent| maybe(&member.name) + maybe(&member.address);
+                maybe(&group.name)
+                    + allocated(of_list(&group.members))
+                    + group.members.iter().map(of_member).sum::<usize>()
+            };
+            allocated(of_list(groups)) + groups.iter().map(of_group).sum::<usize>()
+        };
+        let of_part = |part: &MessagePart| {
+            string(&part.media_type)
+                + string(&part.media_subtype)
+                + maybe(&part.charset)
+                + string(&part.encoding)
+                + maybe(&part.disposition)
+                + maybe(&part.file_name)
+                + maybe(&part.content_id)
+        };
+        size_of::<MessageDetails>()
+            + string(&details.subject)
+            + string(&details.preview)
+            + allocated(of_list(&details.in_reply_to))
+            + details.in_reply_to.iter().map(string).sum::<usize>()
+            + lists.into_iter().map(of_groups).sum::<usize>()
+            + allocated(of_list(&details.parts))
+            + details.parts.iter().map(of_part).sum::<usize>()
+            + allocated(of_list(&details.partial))
+    }
+
+    /// The rows whose fields are the shortest take the most for their size.
+    #[test]
+    fn a_row_takes_no_more_memory_than_is_counted_for_it() {
+        let member = |text: Option<&str>| Correspondent {
+            name: text.map(str::to_owned),
+            address: None,
+        };
+        let group = |members| AddressGroup {
+            name: None,
+            members,
+        };
+        let mut worst = 0;
+        for count in [0, 1, 50, 1_000, 3_000] {
+            for text in ["", "a", "ab", "a longer text than the others of this test"] {
+                let one = Some(text);
+                let mut of_parts = filled(0, 0).details;
+                of_parts.parts = vec![part(text); count];
+                let mut of_ids = filled(0, 0).details;
+                of_ids.in_reply_to = vec![text.to_owned(); count];
+                let mut of_members = filled(0, 0).details;
+                of_members.to = vec![group(vec![member(one); count])];
+                let mut of_nobody = filled(0, 0).details;
+                of_nobody.to = vec![group(vec![member(None); count])];
+                let mut of_groups = filled(0, 0).details;
+                of_groups.to = vec![group(vec![member(one)]); count];
+                let mut of_empty_groups = filled(0, 0).details;
+                of_empty_groups.to = vec![group(Vec::new()); count];
+                for details in [
+                    of_parts,
+                    of_ids,
+                    of_members,
+                    of_nobody,
+                    of_groups,
+                    of_empty_groups,
+                    filled(count.min(40), text.len()).details,
+                ] {
+                    let fields = MessageFields {
+                        message_id: None,
+                        base_subject: String::new(),
+                        details,
+                    };
+                    let metadata = MessageMetadata::fit(fields);
+                    let stored = metadata.fields().details.to_stored().expect("encoded");
+                    let read = MessageDetails::from_stored(&stored).expect("decoded");
+                    let memory = memory_of(&read) - size_of::<MessageDetails>();
+                    let growth = memory.div_ceil(stored.len());
+                    assert!(
+                        growth <= MESSAGE_DETAILS_GROWTH_MAX,
+                        "{count} times {text:?}: {memory} for {}",
+                        stored.len()
+                    );
+                    worst = worst.max(growth);
+                }
+            }
+        }
+        // The count is no larger than it has to be.
+        assert!(worst > MESSAGE_DETAILS_GROWTH_MAX / 2, "{worst}");
     }
 
     #[test]

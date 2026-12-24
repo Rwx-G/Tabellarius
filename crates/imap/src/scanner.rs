@@ -1,8 +1,10 @@
 //! Reads the tokens of a command the receiver gave whole.
 
-use imap_types::utils::indicators::{is_astring_char, is_atom_char};
+use imap_types::utils::indicators::{is_astring_char, is_atom_char, is_list_char};
 use tabellarius_types::limits::IMAP_TAG_MAX_BYTES;
 use zeroize::Zeroizing;
+
+use crate::number_set::{End, NumberSet, TooManyRanges};
 
 /// What is left to read of a command. Each method takes one token, or nothing
 /// at all when another one comes.
@@ -21,6 +23,15 @@ pub(crate) struct Head<'a> {
 impl Head<'_> {
     pub(crate) fn is(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name)
+    }
+
+    /// Whether the command names messages by their numbers, or is answered
+    /// with these: they are to stay the same up to its end, however it ends
+    /// (RFC 3501, section 7.4.1).
+    pub(crate) fn counts_messages(&self) -> bool {
+        ["FETCH", "SEARCH", "STORE"]
+            .iter()
+            .any(|name| self.is(name))
     }
 }
 
@@ -74,6 +85,125 @@ impl<'a> Scanner<'a> {
             _ => self
                 .word(is_astring_char)
                 .map(|atom| atom.as_bytes().to_vec().into()),
+        }
+    }
+
+    /// The same for what is no secret.
+    pub(crate) fn astring_bytes(&mut self) -> Option<Vec<u8>> {
+        self.astring()
+            .map(|mut content| std::mem::take(&mut *content))
+    }
+
+    /// The content of a `list-mailbox`: an `astring` where a wildcard needs no
+    /// quotes.
+    pub(crate) fn list_mailbox(&mut self) -> Option<Vec<u8>> {
+        match self.0.first()? {
+            b'"' | b'{' => self.astring_bytes(),
+            _ => self.word(is_list_char).map(|text| text.as_bytes().to_vec()),
+        }
+    }
+
+    /// The name of an attribute, which a backslash starts.
+    pub(crate) fn attribute(&mut self) -> Option<&'a str> {
+        self.byte(b'\\')?;
+        self.atom()
+    }
+
+    pub(crate) fn open(&mut self) -> Option<()> {
+        self.byte(b'(')
+    }
+
+    pub(crate) fn close(&mut self) -> Option<()> {
+        self.byte(b')')
+    }
+
+    pub(crate) fn is_at_list(&self) -> bool {
+        self.0.first() == Some(&b'(')
+    }
+
+    /// The name of an item of `FETCH`, or what a section says before a list:
+    /// letters, digits and dots.
+    pub(crate) fn item_name(&mut self) -> Option<&'a str> {
+        self.word(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+    }
+
+    pub(crate) fn is_at_section(&self) -> bool {
+        self.0.first() == Some(&b'[')
+    }
+
+    pub(crate) fn open_section(&mut self) -> Option<()> {
+        self.byte(b'[')
+    }
+
+    pub(crate) fn close_section(&mut self) -> Option<()> {
+        self.byte(b']')
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        self.word(|byte| byte.is_ascii_digit())?.parse().ok()
+    }
+
+    pub(crate) fn long_number(&mut self) -> Option<u64> {
+        self.word(|byte| byte.is_ascii_digit())?.parse().ok()
+    }
+
+    fn number_but_zero(&mut self) -> Option<u32> {
+        self.number().filter(|number| *number > 0)
+    }
+
+    /// `<origin.count>`, which may not be there.
+    pub(crate) fn partial(&mut self) -> Option<Option<(u32, u32)>> {
+        if self.byte(b'<').is_none() {
+            return Some(None);
+        }
+        let origin = self.number()?;
+        self.byte(b'.')?;
+        let count = self.number_but_zero()?;
+        self.byte(b'>')?;
+        Some(Some((origin, count)))
+    }
+
+    /// A `sequence-set`, or that it has too many ranges: it is read to its end
+    /// all the same.
+    pub(crate) fn number_set(&mut self) -> Option<Result<NumberSet, TooManyRanges>> {
+        let mut set = NumberSet::default();
+        let mut is_taken = Ok(());
+        loop {
+            let first = self.end_of_range()?;
+            let last = match self.byte(b':') {
+                Some(()) => self.end_of_range()?,
+                None => first,
+            };
+            is_taken = is_taken.and_then(|()| set.add(first, last));
+            if self.byte(b',').is_none() {
+                break;
+            }
+        }
+        Some(is_taken.and_then(|()| set.finish()).map(|()| set))
+    }
+
+    fn end_of_range(&mut self) -> Option<End> {
+        match self.byte(b'*') {
+            Some(()) => Some(None),
+            None => self.number_but_zero().map(Some),
+        }
+    }
+
+    /// Values in parentheses, with a space between two, each of which `read`
+    /// takes. Gives how many there are.
+    pub(crate) fn list(&mut self, mut read: impl FnMut(&mut Self) -> Option<()>) -> Option<usize> {
+        self.open()?;
+        if self.close().is_some() {
+            return Some(0);
+        }
+        let mut count = 0;
+        loop {
+            read(self)?;
+            count += 1;
+            if self.close().is_some() {
+                return Some(count);
+            }
+            self.space()?;
         }
     }
 

@@ -1986,7 +1986,7 @@ So that I read the mail the server received in Thunderbird, K-9 Mail and the Gma
 
 **Given** an account with a quota set in story 2.5
 **When** the client sends `GETQUOTAROOT INBOX` and `GETQUOTA`
-**Then** the `STORAGE` resource reports usage from the quota counters and the account's limit, and `SETQUOTA` from a User is refused (enforcement is epic 12)
+**Then** the `STORAGE` resource reports usage from the quota counters and the account's limit, and `SETQUOTA` from a User is refused (enforcement is epic 12); an account without a limit has no quota root, since RFC 9208 has no form for a root without a resource
 
 **Given** a Mailbox with messages
 **When** `serve` restarts
@@ -1995,7 +1995,7 @@ So that I read the mail the server received in Thunderbird, K-9 Mail and the Gma
 **Given** the e2e Docker harness
 **When** a peer MTA sends a message to port 25 and a scripted IMAP client signs in with an App password
 **Then** the client fetches the message with bytes identical to those stored, which is the week 8 checkpoint (nightly tier)
-**And** the release-tier CR-2 check records that Thunderbird desktop, Thunderbird for Android (K-9 Mail) and the Gmail app on Android (set up manually as a personal IMAP account with an App password) show the message, and that the Gmail app maps Sent, Drafts, Trash and Junk to its folders with a folder list that stays stable across syncs
+**And** once the project is public (owner, 2026-12-23: the checks with real clients wait for it), the release-tier CR-2 check records that Thunderbird desktop, Thunderbird for Android (K-9 Mail) and the Gmail app on Android (set up manually as a personal IMAP account with an App password) show the message, and that the Gmail app maps Sent, Drafts, Trash and Junk to its folders with a folder list that stays stable across syncs
 
 **Given** an account idle for 5 minutes
 **When** its last session ends

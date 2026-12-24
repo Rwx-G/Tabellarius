@@ -27,6 +27,10 @@
 //! of the steps of [`Step`]. It waits for the same turns, is read the same way
 //! and is as durable once answered.
 //!
+//! [`Delivery::read_again`] reads a stored message once more, for whoever needs
+//! what its row had no room for. It waits for the same turns, one at a time,
+//! so mail waits for one reading more at most.
+//!
 //! # Mail for several accounts
 //!
 //! [`Reception::receive`] is what a session calls for the mail it takes, and
@@ -83,6 +87,7 @@ mod gauge;
 mod holds;
 mod metadata;
 mod pipeline;
+mod read_again;
 mod reception;
 mod steps;
 mod tasks;
@@ -94,6 +99,7 @@ pub use append::{AppendError, AppendTarget, AppendedBytes};
 pub use content::IncomingMessage;
 pub use fan_out::FanOut;
 pub use pipeline::{Delivered, Delivery, DeliveryError, Recipient};
+pub use read_again::read_message;
 pub use reception::{Destination, Receipt, ReceiveError, ReceivedMail, Reception};
 pub use steps::{Origin, Step};
 pub use trace::{ReturnPath, TraceError, TraceHeader};

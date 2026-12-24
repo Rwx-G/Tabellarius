@@ -32,7 +32,7 @@ cargo-fuzz = true
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 # `imap_commands` compares the commands with those the codec reads, as
 # `tabellarius-imap` has it.
-imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_id", "ext_namespace", "starttls"] }
+imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_id", "ext_namespace", "ext_status_size", "starttls"] }
 imap-types = { version = "=2.0.0-alpha.8", default-features = false }
 libfuzzer-sys = "=0.4.13"
 # `mime_message` compares the parts it reads with those the parser finds.
@@ -52,12 +52,13 @@ tabellarius-audit = { path = "../crates/audit" }
 tabellarius-auth = { path = "../crates/auth" }
 tabellarius-config = { path = "../crates/config" }
 tabellarius-crypto = { path = "../crates/crypto" }
+tabellarius-delivery = { path = "../crates/delivery" }
 tabellarius-directory = { path = "../crates/directory" }
 tabellarius-imap = { path = "../crates/imap" }
 tabellarius-mime = { path = "../crates/mime" }
 tabellarius-queue = { path = "../crates/queue" }
 tabellarius-smtp = { path = "../crates/smtp" }
-tabellarius-store = { path = "../crates/store", features = ["fuzzing"] }
+tabellarius-store = { path = "../crates/store", features = ["fuzzing", "test-families"] }
 tabellarius-tls = { path = "../crates/tls" }
 tabellarius-types = { path = "../crates/types" }
 tabellarius-vfs = { path = "../crates/vfs" }
@@ -224,6 +225,34 @@ bench = false
 [[bin]]
 name = "imap_session"
 path = "fuzz_targets/imap_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imap_list"
+path = "fuzz_targets/imap_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imap_pattern"
+path = "fuzz_targets/imap_pattern.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imap_fetch"
+path = "fuzz_targets/imap_fetch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imap_signed_in"
+path = "fuzz_targets/imap_signed_in.rs"
 test = false
 doc = false
 bench = false

@@ -170,6 +170,9 @@ fn an_account_signs_in_on_both_ports_with_the_password_its_holder_chose() {
             assert_eq!(answer, "s NO [AUTHENTICATIONFAILED] Sign-in failed\r\n");
             let answer = client.sign_in(PASSWORD).await;
             assert!(answer.starts_with("s OK [CAPABILITY "), "{answer}");
+            client.send("a STATUS INBOX (MESSAGES)\r\n").await;
+            assert_eq!(client.line().await, "* STATUS INBOX (MESSAGES 0)\r\n");
+            assert_eq!(client.line().await, "a OK Done\r\n");
         }
         // A stolen password is taken back.
         let revoke = ["account", "reset-password", USER, "--revoke-password"];

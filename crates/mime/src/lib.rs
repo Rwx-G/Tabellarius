@@ -24,6 +24,7 @@
 mod addresses;
 mod bodies;
 mod charset;
+mod described;
 mod file_name;
 mod growth;
 mod headers;
@@ -35,6 +36,7 @@ mod read;
 mod scan;
 mod shown;
 mod subject;
+mod transfer;
 mod words;
 
 #[cfg(test)]
@@ -45,8 +47,10 @@ mod choice;
 mod hostile;
 
 pub use bodies::{Bodies, BodyError};
+pub use described::{address_entries, fields, unfolded, written_identifier, written_parameters};
 pub use message::{
-    AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox, Message, Part,
-    Source, TransferEncoding,
+    AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,
+    Message, Part, Source, TransferEncoding,
 };
 pub use read::read;
+pub use transfer::{Decoding, Stretches};

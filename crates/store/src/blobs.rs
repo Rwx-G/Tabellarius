@@ -520,7 +520,7 @@ impl Drop for Temporary<'_> {
 }
 
 /// A sealing failure of the blob written to `path`.
-fn blob_error(path: &Path) -> impl FnOnce(BlobError) -> StoreError {
+pub(crate) fn blob_error(path: &Path) -> impl FnOnce(BlobError) -> StoreError {
     let path = path.to_path_buf();
     move |source| StoreError::Blob { path, source }
 }

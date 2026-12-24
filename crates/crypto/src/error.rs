@@ -343,6 +343,15 @@ pub enum IntegrityError {
         /// The zero-based index of the chunk.
         index: u64,
     },
+
+    /// The blob does not have the length it is known to have.
+    #[error("the blob holds {found} bytes, not {len}: the blob is invalid")]
+    Length {
+        /// The length it is known to have.
+        len: u64,
+        /// The length its size gives.
+        found: u64,
+    },
 }
 
 /// Why a text is not a blob id.

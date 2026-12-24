@@ -1014,7 +1014,20 @@ pub(crate) async fn fill(site: &Site, count: u64) {
 fn no_message_costs_a_scan() {
     run(async {
         let site = Site::open("plans").await;
+        let mut every_item = crate::Asked::default();
+        for item in crate::StatusItem::ALL {
+            every_item.add(*item);
+        }
+        let status = every_item.sql().expect("items");
+        let listed = crate::mail_views::LISTED;
+        let listed_after = format!("{listed} WHERE name > ?1 ORDER BY name");
+        let listed_below = format!("{listed} WHERE name > ?1 AND name < ?2 ORDER BY name");
         let statements = [
+            &status,
+            &listed_after,
+            &listed_below,
+            crate::mail_views::UIDS,
+            crate::mail_views::FIRST_UNSEEN,
             crate::change_flags::MEMBERSHIP,
             crate::change_flags::KEYWORDS_OF,
             crate::change_flags::MAILBOXES_OF,
@@ -1034,6 +1047,7 @@ fn no_message_costs_a_scan() {
             crate::prune_changes::FORGET_FLOORS,
             crate::resync_reads::FLOOR,
             crate::resync_reads::PRESENT,
+            crate::message_reads::ROW,
             // What a foreign key looks for when its parent goes.
             "SELECT 1 FROM memberships WHERE message_id = ?1",
             "SELECT 1 FROM keywords WHERE message_id = ?1",

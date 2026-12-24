@@ -796,11 +796,13 @@ mod lifecycle;
 mod lock;
 mod mail_change;
 mod mail_reads;
+mod mail_views;
 mod mailbox;
 mod mailbox_change;
 mod mailbox_name;
 mod maintenance;
 mod message;
+mod message_reads;
 mod ops;
 mod owned_flows;
 mod pool;
@@ -882,6 +884,10 @@ pub use lifecycle::{
     LifecycleRegistryBuilder, LogStream, RegisteredTable, TableLifecycle, TableOwner,
 };
 pub use mail_reads::{ChangePosition, Mailbox, MailboxCounts, Membership, VanishedUid};
+pub use mail_views::{
+    Asked, Below, Listed, MailboxKey, MailboxRow, MailboxSlice, MessageFlags, OpenedMailbox,
+    Selecting, Slice, StatusCounts, StatusItem,
+};
 pub use mailbox::{CreateRoleMailboxes, MailboxError, MailboxFamily, MailboxOp, MailboxRole};
 pub use mailbox_change::{CreateMailbox, RenameMailbox, SubscribeMailbox};
 pub use mailbox_name::{MailboxName, MailboxNameError};
@@ -890,6 +896,7 @@ pub use message::{
     AddressGroup, Correspondent, MessageDetails, MessageFields, MessageMetadata, MessagePart,
     PartContent, PartSource, Partial, SentDate,
 };
+pub use message_reads::{MessageBytes, MessageRow, MessageRows, MessageText};
 pub use ops::{
     BlobKind, BlobReference, CodecError, DatabaseKind, DerivedTable, JournalTable,
     KeyedHashColumns, OpFamily, Seq, StorageEffect, Table, Variant, decode_payload, encode_payload,
@@ -1747,7 +1754,11 @@ mod mail_ops_tests;
 #[cfg(test)]
 mod mail_test_support;
 #[cfg(test)]
+mod mail_views_tests;
+#[cfg(test)]
 mod maintenance_tests;
+#[cfg(test)]
+mod message_reads_tests;
 #[cfg(test)]
 mod oplog_test_support;
 #[cfg(test)]

@@ -42,11 +42,12 @@ use tabellarius_fuzz::recipients::{Answer, expected, resolved};
 use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
-    BLOB_PLAINTEXT, CERTIFICATE_NAME, CREDENTIAL, ITEM_CONTEXT, ImapEnd, Keys, MAX_EXTRA_CHUNKS,
-    PageInput, PayloadFamily, PayloadInput, QUEUE_BLOB_ID, RECEIVED_AT_UNIX_MS, SERVER_DEK_CONTEXT,
-    SIGNING_KEY, SIGNING_KEY_CONTEXT, SMTP_LIMITS, SealInput, SealedKind, SettingInput,
-    StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir, imap_commands, imap_stage,
-    master_keys, runtime, scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
+    BLOB_PLAINTEXT, CERTIFICATE_NAME, CREDENTIAL, ITEM_CONTEXT, ImapEnd, Keys, MAIL,
+    MAX_EXTRA_CHUNKS, PageInput, PayloadFamily, PayloadInput, QUEUE_BLOB_ID, RECEIVED_AT_UNIX_MS,
+    SERVER_DEK_CONTEXT, SIGNING_KEY, SIGNING_KEY_CONTEXT, SMTP_LIMITS, SealInput, SealedKind,
+    SettingInput, StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir,
+    has_signed_in, imap_commands, imap_stage, is_like, master_keys, read_imap, runtime,
+    scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
 };
 use tabellarius_queue::QueueFamily;
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
@@ -923,6 +924,23 @@ fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
             ImapEnd::OfStream,
         ),
         (
+            "mailboxes",
+            b"a LIST \"\" %\r\nb LSUB a/ {1}\r\n*\r\nc STATUS inbox (MESSAGES SIZE)\r\n\
+              d EXAMINE \"a b\"\r\ne UNSELECT\r\nf CREATE a\r\ng RENAME a b\r\n\
+              h UNSUBSCRIBE b\r\ni DELETE b\r\nj CLOSE\r\nk CHECK\r\nl SUBSCRIBE INBOX\r\n",
+            12,
+            ImapEnd::OfStream,
+        ),
+        (
+            "messages",
+            b"a FETCH 1:*,4 FULL\r\nb UID FETCH *:2 (FLAGS BODY[1.2.MIME]<0.9> BODY.PEEK[])\r\n\
+              c FETCH 1 (RFC822 BODY[1.HEADER.FIELDS (To {1}\r\nx)] BINARY.SIZE[1])\r\n\
+              d UID SEARCH ALL\r\ne GETQUOTAROOT inbox\r\nf GETQUOTA \"\"\r\n\
+              g SETQUOTA \"\" (STORAGE 9)\r\n",
+            7,
+            ImapEnd::OfStream,
+        ),
+        (
             "brace-in-quotes",
             b"a LOGIN \"x {3+}\r\nabc\" y\r\n",
             1,
@@ -952,6 +970,56 @@ fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
         let read = imap_commands(&[stream]);
         assert_eq!((read.0.len(), read.1), (commands, end), "{name}");
         wanted.insert(name.to_owned(), stream_seed(stream));
+    }
+    wanted
+}
+
+/// What follows `LIST` or `CREATE`, with whether each reads.
+fn imap_list_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (name, arguments, is_list, is_create) in [
+        ("plain", &b"\"\" *"[..], true, false),
+        (
+            "every-option",
+            b"(SUBSCRIBED SPECIAL-USE REMOTE RECURSIVEMATCH) a (%b \"c d\" {1+}\r\ne) \
+              RETURN (SUBSCRIBED CHILDREN SPECIAL-USE STATUS (MESSAGES UNSEEN SIZE))",
+            true,
+            false,
+        ),
+        ("no-option", b"() {0+}\r\n (*) return ()", true, false),
+        ("create", b"Sent (USE (\\Sent))", false, true),
+        ("create-several", b"a (USE (\\Sent \\Junk))", false, true),
+        ("alone", b"(RECURSIVEMATCH) \"\" *", false, false),
+    ] {
+        let read = |command| read_imap(command, arguments).is_some();
+        assert_eq!(
+            (read(b"LIST"), read(b"CREATE")),
+            (is_list, is_create),
+            "{name}"
+        );
+        wanted.insert(name.to_owned(), arguments.to_vec());
+    }
+    wanted
+}
+
+/// A pattern and a name, with whether it finds it.
+fn imap_pattern_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (name, input, expected) in [
+        ("any", "*\na/b", true),
+        ("level", "a/%\na/b/c", false),
+        (
+            "pathological",
+            "*%*%*%*%*%*%*%*%*a\nbbbbbbbbbbbbbbbbbbbbbbb",
+            false,
+        ),
+        ("inbox", "iNb*\nInbox/a", true),
+        ("modified-utf7", "&U,BTFw-/&ZeVnLIqe-\n&APw-&-", false),
+        ("utf8", "*\u{fc}%\nEntw\u{fc}rfe", true),
+    ] {
+        let (pattern, of) = input.split_once('\n').expect("two lines");
+        assert_eq!(is_like(pattern, of), expected, "{name}");
+        wanted.insert(name.to_owned(), input.as_bytes().to_vec());
     }
     wanted
 }
@@ -989,6 +1057,60 @@ fn imap_session_seeds() -> BTreeMap<String, Vec<u8>> {
         let heard = runtime().block_on(heard.hear(imap_stage::Over::Plaintext, &reads, false));
         let byes = heard.lines.iter().filter(|line| line.starts_with("* BYE "));
         assert_eq!(byes.count(), ends, "{name}: {:?}", heard.lines);
+        wanted.insert(name.to_owned(), stream_seed(stream.as_bytes()));
+    }
+    wanted
+}
+
+/// A message, and what is asked of it: see the input of the target.
+fn imap_fetch_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    let nested = "Content-Type: message/rfc822\r\n\r\n".repeat(9);
+    let deep = format!("{nested}Subject: x\r\n\r\ny");
+    for (name, message, write, path, form) in [
+        ("parts", MAIL, 40_u16, [1, 0, 0], 1),
+        ("inner-message", MAIL, 7, [2, 0, 0], 2),
+        ("fields", MAIL, 1_000, [0, 0, 0], 6),
+        ("file", MAIL, 2, [3, 0, 0], 1),
+        ("deep", deep.as_str(), 90, [1, 1, 1], 8),
+        ("empty", "", 0, [0, 0, 0], 0),
+        ("no-first-field", " x\r\nTo: y\r\n\r\n", 3, [0, 0, 0], 6),
+    ] {
+        let [low, high] = write.to_le_bytes();
+        let [first, second, third] = path;
+        let mut seed = vec![low, high, first, second, third, form, 2, 9];
+        seed.extend_from_slice(message.as_bytes());
+        wanted.insert(name.to_owned(), seed);
+    }
+    wanted
+}
+
+/// What a client says once it signed in, with how many answers it gets after
+/// that one.
+fn imap_signed_in_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (name, stream, answers) in [
+        (
+            "read",
+            "a EXAMINE INBOX\r\nb FETCH 1:2 (FULL BODY[])\r\nc UID FETCH 1 (BODYSTRUCTURE \
+             BINARY[1]<1.3> BODY[2.HEADER.FIELDS.NOT (x)])\r\nd LOGOUT\r\n",
+            13,
+        ),
+        (
+            "lists",
+            "a LIST \"\" Junk RETURN (STATUS (SIZE))\r\nb STATUS INBOX (UNSEEN)\r\n\
+             c GETQUOTA \"\"\r\nd NAMESPACE\r\n",
+            9,
+        ),
+        (
+            "refused",
+            "a FETCH 1 UID\r\nb SELECT x\r\nc UID NEVER\r\n",
+            3,
+        ),
+    ] {
+        let heard = runtime().block_on(has_signed_in(&[stream.as_bytes()]));
+        // The greeting and the answer to the sign-in come first.
+        assert_eq!(heard, (2 + answers, Vec::new()), "{name}");
         wanted.insert(name.to_owned(), stream_seed(stream.as_bytes()));
     }
     wanted
@@ -1151,6 +1273,10 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("smtp_session", &smtp_session_seeds());
     derived_seeds("imap_commands", &imap_command_seeds());
     derived_seeds("imap_session", &imap_session_seeds());
+    derived_seeds("imap_list", &imap_list_seeds());
+    derived_seeds("imap_pattern", &imap_pattern_seeds());
+    derived_seeds("imap_fetch", &imap_fetch_seeds());
+    derived_seeds("imap_signed_in", &imap_signed_in_seeds());
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());

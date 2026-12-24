@@ -1,0 +1,158 @@
+//! A mail client that says one command at a time, and the site it speaks to.
+
+#![allow(dead_code, reason = "each test binary uses what it needs of it")]
+
+use std::sync::Arc;
+
+use imap_codec::ResponseCodec;
+use imap_codec::decode::Decoder;
+use tabellarius_imap::Event;
+use tabellarius_types::id::AccountId;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::task::JoinHandle;
+
+use super::grammar::end_of_response;
+use super::mail_store::{MailStore, account};
+use super::support::{Over, PASSWORD, Stage};
+
+pub const USER: u64 = 7;
+
+/// A mail client: what it says is answered whole before it goes on.
+pub struct Client {
+    pub stream: DuplexStream,
+    /// What was read and not taken yet.
+    pub unread: Vec<u8>,
+    pub session: JoinHandle<()>,
+}
+
+impl Client {
+    pub async fn connect(stage: &Arc<Stage>, user: u64) -> Self {
+        let (stream, peer) = duplex(1 << 10);
+        let stage = Arc::clone(stage);
+        let session = tokio::spawn(async move {
+            stage.serve(Over::Tls, peer).await;
+        });
+        let mut client = Self {
+            stream,
+            unread: Vec::new(),
+            session,
+        };
+        let greeting = client.response().await;
+        assert!(greeting.starts_with("* OK "), "{greeting}");
+        let answer = client.ask(&format!("LOGIN {user} \"{PASSWORD}\"")).await;
+        assert!(answer.starts_with("OK "), "{answer}");
+        client
+    }
+
+    /// The next response, which a client can read.
+    pub async fn response(&mut self) -> String {
+        let end = loop {
+            if let Some(end) = end_of_response(&self.unread) {
+                break end;
+            }
+            let read = self.stream.read_buf(&mut self.unread).await.expect("read");
+            assert!(read > 0, "closed: {}", self.unread.escape_ascii());
+        };
+        let bytes: Vec<u8> = self.unread.drain(..end).collect();
+        let response = String::from_utf8(bytes).expect("answers are text");
+        // The codec knows neither the extended items, nor a piece of BINARY,
+        // nor a NUL among the bytes of a message.
+        let mut plain = response
+            .replace(" (\"CHILDINFO\" (\"SUBSCRIBED\"))", "")
+            .replace('\0', " ");
+        for origin in 0..10 {
+            plain = plain.replace(&format!("]<{origin}> ~{{"), "] ~{");
+        }
+        let read = ResponseCodec::new().decode(plain.as_bytes());
+        assert!(matches!(read, Ok(([], _))), "{response}");
+        response.strip_suffix("\r\n").expect("whole").to_owned()
+    }
+
+    /// What is told before the answer to `command`, and the answer.
+    pub async fn say(&mut self, command: &str) -> (Vec<String>, String) {
+        let sent = format!("t {command}\r\n");
+        self.stream.write_all(sent.as_bytes()).await.expect("sent");
+        let mut told = Vec::new();
+        loop {
+            let response = self.response().await;
+            match response.strip_prefix("t ") {
+                Some(answer) => return (told, answer.to_owned()),
+                None => told.push(response),
+            }
+        }
+    }
+
+    /// Sends `command` and does not wait for its answer.
+    pub async fn send(&mut self, command: &str) {
+        let sent = format!("t {command}\r\n");
+        self.stream.write_all(sent.as_bytes()).await.expect("sent");
+    }
+
+    /// Whether nothing was said that was not heard.
+    pub fn hears_nothing(&mut self) -> bool {
+        let mut byte = [0];
+        let mut buffer = tokio::io::ReadBuf::new(&mut byte);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let stream = std::pin::Pin::new(&mut self.stream);
+        let is_silent = stream.poll_read(&mut context, &mut buffer).is_pending();
+        self.unread.extend_from_slice(buffer.filled());
+        is_silent && self.unread.is_empty()
+    }
+
+    /// The answer to `command`, before which nothing is told.
+    pub async fn ask(&mut self, command: &str) -> String {
+        let (told, answer) = self.say(command).await;
+        assert_eq!(told, [""; 0], "{command}");
+        answer
+    }
+
+    /// What is told before a command is done.
+    pub async fn hear(&mut self, command: &str) -> Vec<String> {
+        let (told, answer) = self.say(command).await;
+        assert!(answer.starts_with("OK "), "{command}: {answer}");
+        told
+    }
+
+    pub async fn leave(mut self) {
+        let told = self.hear("LOGOUT").await;
+        assert_eq!(told, ["* BYE Goodbye"]);
+        self.session.await.expect("no panic");
+    }
+}
+
+pub struct Site {
+    pub mail: MailStore,
+    pub stage: Arc<Stage>,
+}
+
+impl Site {
+    pub async fn open() -> Self {
+        Self::of(&[USER]).await
+    }
+
+    pub async fn client(&self) -> Client {
+        Client::connect(&self.stage, USER).await
+    }
+
+    /// One whose store has the accounts `users`.
+    pub async fn of(users: &[u64]) -> Self {
+        let mail = MailStore::open(users).await;
+        let stage = Arc::new(Stage::over(Arc::clone(&mail.store)));
+        Self { mail, stage }
+    }
+
+    /// A client of the account `user` that selected its Inbox.
+    pub async fn reader(&self, user: u64) -> Client {
+        let mut client = Client::connect(&self.stage, user).await;
+        client.hear("SELECT INBOX").await;
+        client
+    }
+
+    pub fn events(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.stage.site.events.lock().unwrap())
+    }
+}
+
+pub fn user() -> AccountId {
+    account(USER)
+}

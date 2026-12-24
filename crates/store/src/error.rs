@@ -1242,6 +1242,17 @@ impl StoreError {
         )
     }
 
+    /// Whether a stored blob cannot be had any more: it is damaged
+    /// ([`StoreError::is_blob_damaged`]) or its file is gone.
+    pub fn is_blob_lost(&self) -> bool {
+        let is_gone = matches!(
+            self,
+            StoreError::Blob { source: BlobError::Io(source), .. }
+                if source.kind() == io::ErrorKind::NotFound
+        );
+        is_gone || self.is_blob_damaged()
+    }
+
     /// A file operation error naming `path`.
     pub(crate) fn io(
         action: &'static str,

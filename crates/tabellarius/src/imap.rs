@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tabellarius_auth::{Auth, Authenticated, Password, SignInError, TlsProof};
+use tabellarius_delivery::Delivery;
 use tabellarius_imap::{
     Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, TURNED_AWAY,
     Visit, serve, serve_plaintext,
@@ -51,8 +52,21 @@ const STRANGER_CAPS: Caps = Caps {
     per_network: IMAP_STRANGERS_PER_ADDRESS_MAX,
 };
 
+/// The mail the sessions give.
+pub(crate) struct Mail {
+    pub(crate) store: Arc<Store>,
+    /// The one of the server.
+    pub(crate) delivery: Arc<Delivery>,
+    /// The bytes an account may take, if there is a limit.
+    pub(crate) quota_of: QuotaOf,
+}
+
+/// See [`Mail::quota_of`].
+pub(crate) type QuotaOf = Box<dyn Fn(AccountId) -> Option<u64> + Send + Sync>;
+
 /// What the sessions ask of this server.
 struct ImapSite {
+    quota_of: QuotaOf,
     metrics: Arc<Metrics>,
     pseudonyms: Arc<Pseudonyms>,
 }
@@ -60,6 +74,10 @@ struct ImapSite {
 impl Site for ImapSite {
     fn account_pseudonym(&self, account: AccountId) -> String {
         self.pseudonyms.of(Kind::Account, &account.to_string())
+    }
+
+    fn quota_bytes(&self, account: AccountId) -> Option<u64> {
+        (self.quota_of)(account)
     }
 
     fn count(&self, event: Event) {
@@ -165,6 +183,7 @@ pub(crate) struct Imap {
 
 impl Imap {
     pub(crate) fn new(
+        mail: Mail,
         sign_in_over: impl Fn(TlsProof) -> Box<dyn SignIn> + Send + Sync + 'static,
         tls: Arc<ServerTls>,
         hosts: watch::Receiver<Arc<HostSet>>,
@@ -173,11 +192,12 @@ impl Imap {
         patience: impl Fn() -> Duration + Send + Sync + 'static,
     ) -> Self {
         let site = ImapSite {
+            quota_of: mail.quota_of,
             metrics: Arc::clone(&metrics),
             pseudonyms: Arc::clone(&pseudonyms),
         };
         Self {
-            server: Arc::new(Server::new(Arc::new(site))),
+            server: Arc::new(Server::new(Arc::new(site), mail.store, mail.delivery)),
             sign_in_over: Box::new(sign_in_over),
             tls,
             hosts,

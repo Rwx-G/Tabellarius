@@ -1,0 +1,35 @@
+# What imaptest finds wrong with the server, and why: the name of a script, or
+# `clients` for the run of ten clients, a tab, the reason.
+append	It puts its messages in place with APPEND, which story 3.7 brings.
+append-binary	It puts its messages in place with APPEND, which story 3.7 brings.
+atoms	One of its patterns has a lone `&`, which starts no text in modified UTF-7. LIST may answer NO to what it cannot list (RFC 3501, section 6.3.8), and it says why.
+close	It puts its messages in place with APPEND, which story 3.7 brings.
+copy	It puts its messages in place with APPEND, which story 3.7 brings.
+expunge	It puts its messages in place with APPEND, which story 3.7 brings.
+expunge2	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-binary-mime	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-binary-mime-base64	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-binary-mime-qp	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-body	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-body-message-rfc822	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-body-message-rfc822-mime	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-body-message-rfc822-x2	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-body-mime	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-bodystructure	It puts its messages in place with APPEND, which story 3.7 brings.
+fetch-envelope	It puts its messages in place with APPEND, which story 3.7 brings.
+id	It sends 30 KB in one command before it signs in, where one has IMAP_STRANGER_COMMAND_MAX_BYTES at most.
+listext	It expects a subscription to outlast its Mailbox, and a new Mailbox not to be subscribed. Here the subscription belongs to the Mailbox and goes with it, and a new one is subscribed, so that every client shows it.
+nil	It puts its messages in place with APPEND, which story 3.7 brings.
+search-addresses	It puts its messages in place with APPEND, which story 3.7 brings.
+search-body	It puts its messages in place with APPEND, which story 3.7 brings.
+search-date	It puts its messages in place with APPEND, which story 3.7 brings.
+search-flags	It puts its messages in place with APPEND, which story 3.7 brings.
+search-header	It puts its messages in place with APPEND, which story 3.7 brings.
+search-sets	It puts its messages in place with APPEND, which story 3.7 brings.
+search-size	It puts its messages in place with APPEND, which story 3.7 brings.
+select	It puts its messages in place with APPEND, which story 3.7 brings.
+store	It puts its messages in place with APPEND, which story 3.7 brings.
+subscribe	As for listext: it expects a new Mailbox not to be subscribed.
+uidvalidity	It puts its messages in place with APPEND, which story 3.7 brings.
+uidvalidity-rename	It puts its messages in place with APPEND, which story 3.7 brings.

@@ -5,6 +5,8 @@
 
 #[path = "../../smtp/tests/support/certificate.rs"]
 mod certificate;
+#[path = "../../imap/tests/mail_store/mod.rs"]
+mod mail_store;
 
 use std::future::{pending, ready};
 use std::io;
@@ -15,9 +17,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use mail_store::{MailStore, account};
+use tabellarius_delivery::Delivery;
 use tabellarius_imap::{
     Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Visit, serve,
 };
+use tabellarius_store::{Asked, MailboxKey, MailboxName, Selecting, StatusItem, Store};
 use tabellarius_tls::verifier::{KEY_UPDATE, connect_to_go_on_with_handshakes};
 use tabellarius_tls::{Accepted, Certificates, PolicyText, ServerTls, Serves};
 use tabellarius_types::SystemClock;
@@ -25,7 +30,8 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     IMAP_COMMAND_MAX_BYTES, IMAP_LONG_COMMANDS_MAX, IMAP_SESSION_BYTES,
-    IMAP_STRANGER_COMMAND_MAX_BYTES,
+    IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_STRANGER_COMMAND_MAX_BYTES,
+    REFERENCE_LARGEST_MAILBOX_MESSAGES, SELECTED_MAILBOX_BYTES_PER_MESSAGE,
 };
 use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -42,13 +48,30 @@ const TLS_RECORD_HEADER_BYTES: usize = 5;
 /// it refuses to read on.
 const RUSTLS_HANDSHAKE_BYTES: usize = 0xffff;
 
-/// Signs everybody in, each to an account of its own.
+/// Signs everybody in, each to an account of its own but for [`READER`].
 #[derive(Default)]
-struct Anybody(AtomicU64);
+struct Anybody {
+    others: AtomicU64,
+    readers: AtomicU64,
+}
+
+/// The user whose sessions are of the accounts that have mail, as many of each
+/// as it may have.
+const READER: &str = "reader";
+/// The numbers of those accounts, which no other session gets.
+const READERS_ACCOUNTS: [u64; 5] = [1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32];
 
 impl SignIn for Anybody {
-    fn sign_in(&self, _: Credential, _: Peer) -> SigningIn<'_> {
-        let number = 1 + self.0.fetch_add(1, Ordering::Relaxed);
+    fn sign_in(&self, credential: Credential, _: Peer) -> SigningIn<'_> {
+        if *credential.username == READER {
+            let number = self.readers.fetch_add(1, Ordering::Relaxed);
+            let of_account = number as usize / IMAP_SESSIONS_PER_ACCOUNT_MAX;
+            return Box::pin(ready(Ok(SignedIn {
+                account: account(READERS_ACCOUNTS[of_account]),
+                until: Box::pin(pending()),
+            })));
+        }
+        let number = 1 + self.others.fetch_add(1, Ordering::Relaxed);
         let account = NonZeroU64::new(number).map(AccountId::from_allocated);
         let signed_in = account.map(|account| SignedIn {
             account,
@@ -63,6 +86,10 @@ struct Uncounted;
 impl Site for Uncounted {
     fn account_pseudonym(&self, _: AccountId) -> String {
         String::new()
+    }
+
+    fn quota_bytes(&self, _: AccountId) -> Option<u64> {
+        None
     }
 
     fn count(&self, event: Event) {
@@ -155,6 +182,16 @@ enum Unread {
     HandshakeMessage,
 }
 
+/// What a session of the test has done and holds.
+#[derive(Clone, Copy, Debug)]
+struct Fill {
+    /// The commands it starts with, the sign-in among them.
+    first: &'static str,
+    /// The bytes of the command that has begun.
+    length: usize,
+    unread: Unread,
+}
+
 /// What the sessions of the test share.
 struct Stage {
     server: Arc<Server>,
@@ -165,10 +202,14 @@ struct Stage {
 
 impl Stage {
     /// Has a session over TLS in which a sign-in, many commands at once and
-    /// the start of a command of `length` bytes are read, and `unread` is
-    /// not. Gives the connection, without what the client of the test held of
-    /// it.
-    async fn fill(&mut self, length: usize, unread: Unread) -> End {
+    /// the start of a command are read, and what `what` has unread is not.
+    /// Gives the connection, without what the client of the test held of it.
+    async fn fill(&mut self, what: &Fill) -> End {
+        let Fill {
+            first,
+            length,
+            unread,
+        } = *what;
         // Small, since what it holds counts too.
         let (peer, stream) = tokio::io::duplex(1 << 10);
         let stream = End::new(stream);
@@ -191,7 +232,7 @@ impl Stage {
         let connected = connect_to_go_on_with_handshakes(MAIL_HOST, End::new(peer)).await;
         let (mut heard, mut said) = tokio::io::split(connected.expect("the handshake is made"));
         let command = format!("c ID ({{{length}+}}\r\n{}", "x".repeat(length));
-        let sent = "a LOGIN x y\r\n".to_owned() + &"b NOOP\r\n".repeat(2_000) + "l NOOP\r\n";
+        let sent = first.to_owned() + &"b NOOP\r\n".repeat(2_000) + "l NOOP\r\n";
         let talk = async {
             said.write_all(sent.as_bytes()).await.expect("sent");
             said.write_all(&command.as_bytes()[..length])
@@ -239,6 +280,27 @@ async fn read_until(peer: &mut (impl AsyncRead + Unpin), last: &str) {
     }
 }
 
+/// Has every connection to the database of `account` read what the sessions
+/// do: what it keeps of that is of the store, and has a line of its own in the
+/// budget.
+async fn warm_up(store: &Store, account: AccountId) {
+    let inbox = || MailboxName::parse("INBOX").expect("a name");
+    let mut asked = Asked::default();
+    StatusItem::ALL.iter().for_each(|item| asked.add(*item));
+    let read = async || {
+        let opened = store.open_mailbox(account, inbox(), |_| Some(()));
+        assert!(matches!(opened.await, Ok(Selecting::Opened(_))));
+        let key = MailboxKey::Name(inbox());
+        store
+            .mailbox_status(account, key, asked)
+            .await
+            .expect("read");
+    };
+    for _ in 0..3 {
+        tokio::join!(read(), read(), read(), read());
+    }
+}
+
 /// The long commands are few, and counted apart.
 #[tokio::test]
 async fn a_session_holds_no_more_than_what_is_reserved() {
@@ -246,8 +308,13 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
     let mail_host = DomainName::parse(MAIL_HOST).expect("a domain name");
     let (issued, _) = certificate::issue(&mail_host);
     certificates.replace([(mail_host, issued)]);
+    let mail = MailStore::open(&READERS_ACCOUNTS).await;
     let mut stage = Stage {
-        server: Arc::new(Server::new(Arc::new(Uncounted))),
+        server: Arc::new(Server::new(
+            Arc::new(Uncounted),
+            Arc::clone(&mail.store),
+            Arc::new(Delivery::new(Arc::new(SystemClock))),
+        )),
         accounts: Arc::default(),
         tls: Arc::new(ServerTls::new(
             Arc::new(PolicyText::default),
@@ -259,23 +326,28 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
     // What the first ones take once and for all is not theirs.
     const WARM_UP: usize = 6;
     let mut peers = Vec::with_capacity(512);
-    let mut measure = async |sessions: usize, length, unread| {
+    let mut measure = async |sessions: usize, what: Fill| {
         for _ in 0..WARM_UP {
-            peers.push(stage.fill(length, unread).await);
+            peers.push(stage.fill(&what).await);
         }
         let before = private_memory();
         for _ in 0..sessions {
-            peers.push(stage.fill(length, unread).await);
+            peers.push(stage.fill(&what).await);
         }
         // They are all open still, so none has the memory of another one.
         assert_eq!(stage.sessions.len(), peers.len());
         let held = private_memory().saturating_sub(before) / sessions as u64;
-        println!("{length} bytes, {unread:?}: {held} for each session");
+        println!("{what:?}: {held} for each session");
         held
     };
     let short = IMAP_STRANGER_COMMAND_MAX_BYTES - 100;
-    let with_record = measure(100, short, Unread::Record).await;
-    let with_message = measure(100, short, Unread::HandshakeMessage).await;
+    let signed_in = |length, unread| Fill {
+        first: "a LOGIN x y\r\n",
+        length,
+        unread,
+    };
+    let with_record = measure(100, signed_in(short, Unread::Record)).await;
+    let with_message = measure(100, signed_in(short, Unread::HandshakeMessage)).await;
     assert!(
         with_record > (TLS_RECORD_BYTES + short) as u64,
         "nothing was measured"
@@ -283,11 +355,32 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
     assert!(with_message > with_record, "the fullest is another one");
     assert!(with_message <= IMAP_SESSION_BYTES, "{with_message}");
 
+    // One with the largest Mailbox of the reference load selected, which
+    // looked at every message, holds the UIDs beside.
+    let messages = REFERENCE_LARGEST_MAILBOX_MESSAGES;
+    for reader in READERS_ACCOUNTS {
+        mail.fill(account(reader), "INBOX", messages).await;
+        warm_up(&mail.store, account(reader)).await;
+    }
+    let reading = Fill {
+        first: "a LOGIN reader y\r\nb LIST \"\" * RETURN (STATUS (MESSAGES UNSEEN SIZE))\r\n\
+                c SELECT INBOX\r\n",
+        length: short,
+        unread: Unread::HandshakeMessage,
+    };
+    let sessions = READERS_ACCOUNTS.len() * IMAP_SESSIONS_PER_ACCOUNT_MAX - WARM_UP;
+    let with_mailbox = measure(sessions, reading).await;
+    // Apart from the rest, which was judged above. The allocator gives whole
+    // pages, and what the store freed may come back or not.
+    let of_messages = messages * SELECTED_MAILBOX_BYTES_PER_MESSAGE;
+    let of_mailbox = with_mailbox.saturating_sub(with_message);
+    assert!(of_mailbox > of_messages / 2, "{of_mailbox}");
+    assert!(of_mailbox <= of_messages + of_messages / 10, "{of_mailbox}");
+
     let long = IMAP_COMMAND_MAX_BYTES - 100;
     let with_long = measure(
         IMAP_LONG_COMMANDS_MAX - WARM_UP,
-        long,
-        Unread::HandshakeMessage,
+        signed_in(long, Unread::HandshakeMessage),
     );
     let with_long = with_long.await;
     assert!(with_long > with_message + (long / 2) as u64, "{with_long}");

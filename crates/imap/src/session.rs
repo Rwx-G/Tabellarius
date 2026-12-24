@@ -10,11 +10,14 @@ use tabellarius_types::limits::{
 };
 use tabellarius_types::text::one_line;
 
-use crate::capability::{Stage, listed_at};
+use crate::capability::{Capability, Stage, listed_at};
 use crate::command::{Asked, Command};
 use crate::credential::{Authenticate, SignInAttempt, of_response};
+use crate::mail_command::MailCommand;
+use crate::name::NameForm;
 use crate::scanner::Scanner;
 use crate::server::{AccountPlace, Event};
+use crate::view::View;
 
 /// What a client says it is, bounded and on one line each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,6 +37,18 @@ pub(crate) struct Session {
     failed_sign_ins: usize,
     /// The tag of the `AUTHENTICATE` whose response comes next.
     challenged: Option<String>,
+    pub(crate) selected: Selected,
+    /// How the names of Mailboxes go to the client and come from it.
+    pub(crate) form: NameForm,
+}
+
+/// What a session has selected.
+#[derive(Debug)]
+pub(crate) enum Selected {
+    Nothing,
+    Open(View),
+    /// A Mailbox that was deleted since, which the client was told.
+    Gone,
 }
 
 /// What a command leads to, its answer being written.
@@ -45,6 +60,8 @@ pub(crate) enum Turn {
     Challenged,
     /// A sign-in, not answered yet.
     SignIn { tag: String, attempt: SignInAttempt },
+    /// A command on Mailboxes, not answered yet.
+    Mail { tag: String, command: MailCommand },
     /// The handshake, not answered yet.
     StartTls { tag: String },
     /// The peer is leaving.
@@ -63,6 +80,8 @@ impl Session {
             bad_commands: 0,
             failed_sign_ins: 0,
             challenged: None,
+            selected: Selected::Nothing,
+            form: NameForm::default(),
         }
     }
 
@@ -118,6 +137,15 @@ impl Session {
             Asked::Login(None) | Asked::Authenticate(None) | Asked::Other(None) => {
                 self.refuse(&tag, "Invalid arguments", output)
             }
+            Asked::Mail(_) if self.place.is_none() => self.refuse(&tag, "Sign in first", output),
+            Asked::Mail(None) => self.refuse(&tag, "Invalid arguments", output),
+            Asked::Mail(Some(command)) => match (*command, &self.selected) {
+                (
+                    MailCommand::Check | MailCommand::Close | MailCommand::Fetch(_),
+                    Selected::Nothing,
+                ) => self.refuse(&tag, "No Mailbox is selected", output),
+                (command, _) => Turn::Mail { tag, command },
+            },
             Asked::Login(Some(attempt))
             | Asked::Authenticate(Some(Authenticate::Plain(Some(attempt)))) => {
                 Turn::SignIn { tag, attempt }
@@ -154,6 +182,10 @@ impl Session {
                 line(output, &format!("* {}", listed_at(stage)));
                 self.finish(&tag, "OK Listed", output)
             }
+            CommandBody::Noop if !matches!(self.selected, Selected::Nothing) => Turn::Mail {
+                tag,
+                command: MailCommand::Check,
+            },
             CommandBody::Noop => self.finish(&tag, "OK Done", output),
             CommandBody::Logout => {
                 line(output, "* BYE Goodbye");
@@ -176,9 +208,15 @@ impl Session {
                 line(output, "* ID (\"name\" \"Tabellarius\")");
                 self.finish(&tag, "OK Done", output)
             }
-            CommandBody::Enable { .. } if stage == Stage::SignedIn => {
-                // None of those a client may name is known yet.
-                line(output, "* ENABLED");
+            CommandBody::Enable { capabilities } if stage == Stage::SignedIn => {
+                let utf8 = Capability::Utf8Accept.name();
+                let mut names = capabilities.as_ref().iter().map(ToString::to_string);
+                if names.any(|name| name.eq_ignore_ascii_case(utf8)) {
+                    self.form = NameForm::Utf8;
+                    line(output, &format!("* ENABLED {utf8}"));
+                } else {
+                    line(output, "* ENABLED");
+                }
                 self.finish(&tag, "OK Done", output)
             }
             CommandBody::Namespace if stage == Stage::SignedIn => {
@@ -204,6 +242,7 @@ impl Session {
         match self.stage() {
             _ if head.is("ID") => None,
             Stage::Encrypted if is_login => None,
+            Stage::SignedIn if MailCommand::is_named(&head) => None,
             Stage::Plaintext if is_login || head.is("AUTHENTICATE") => {
                 Some(self.refuse_plaintext(head.tag, output))
             }
@@ -278,8 +317,9 @@ impl Session {
         self.finish(tag, "NO [PRIVACYREQUIRED] Start TLS first", output)
     }
 
-    /// Ends a command with `answer`, which is no `BAD`.
-    fn finish(&mut self, tag: &str, answer: &str, output: &mut Vec<u8>) -> Turn {
+    /// Ends a command with `answer`. One that is a `BAD` is not counted: it was
+    /// a valid command.
+    pub(crate) fn finish(&mut self, tag: &str, answer: &str, output: &mut Vec<u8>) -> Turn {
         self.bad_commands = 0;
         line(output, &format!("{tag} {answer}"));
         Turn::Next

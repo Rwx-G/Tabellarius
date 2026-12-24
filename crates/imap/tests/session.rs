@@ -3,14 +3,17 @@
 #![forbid(unsafe_code)]
 
 mod logs;
+mod mail_store;
 mod support;
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use imap_types::utils::indicators::is_atom_char;
+use mail_store::{MailStore, account};
 use support::{
-    HAS_NO_PSEUDONYM, Heard, LIMITED, Over, PANICS, PASSWORD, Stage, TAKEN_BACK, UNKNOWN_FOR_NOW,
-    assert_same,
+    HAS_NO_PSEUDONYM, Heard, LIMITED, Over, PANICS, PASSWORD, SIGNED_IN, Stage, TAKEN_BACK,
+    UNKNOWN_FOR_NOW, assert_same,
 };
 use tabellarius_imap::{Capability, Event};
 use tabellarius_types::limits::{
@@ -21,7 +24,6 @@ use tabellarius_types::limits::{
 
 const IN_PLAINTEXT: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID STARTTLS LOGINDISABLED";
 const OVER_TLS: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID SASL-IR AUTH=PLAIN";
-const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE NAMESPACE";
 /// `\0` 7 `\0` and the password.
 const PLAIN_OF_7: &str = "ADcAY29ycmVjdCBob3JzZQ==";
 
@@ -207,6 +209,9 @@ async fn the_connection_is_given_back_after_starttls_unless_bytes_follow() {
 /// here.
 #[tokio::test(start_paused = true)]
 async fn every_capability_listed_is_served_and_no_other() {
+    let mail = MailStore::open(&[7]).await;
+    let encoded = b"Content-Transfer-Encoding: base64\r\n\r\nYQ==";
+    mail.deliver(account(7), "Archive", encoded, |_| {}).await;
     for (over, sign_in, listed) in [
         (Over::Plaintext, "", IN_PLAINTEXT),
         (Over::Tls, "", OVER_TLS),
@@ -236,10 +241,44 @@ async fn every_capability_listed_is_served_and_no_other() {
                     "a NAMESPACE",
                     "* NAMESPACE ((\"\" \"/\")) NIL NIL".to_owned(),
                 ),
+                Capability::Unselect => ("b SELECT INBOX\r\na UNSELECT", "a OK Done".to_owned()),
+                Capability::Children => (
+                    "a LIST \"\" INBOX",
+                    "* LIST (\\HasNoChildren) \"/\" INBOX".to_owned(),
+                ),
+                Capability::ListExtended => (
+                    "a LIST (SUBSCRIBED) \"\" (Sent INBOX) RETURN (CHILDREN)",
+                    "* LIST (\\HasNoChildren \\Subscribed) \"/\" INBOX".to_owned(),
+                ),
+                Capability::ListStatus => (
+                    "a LIST \"\" INBOX RETURN (STATUS (MESSAGES))",
+                    "* STATUS INBOX (MESSAGES 0)".to_owned(),
+                ),
+                Capability::SpecialUse => (
+                    "a LIST (SPECIAL-USE) \"\" *",
+                    "* LIST (\\HasNoChildren \\Junk) \"/\" Junk".to_owned(),
+                ),
+                Capability::StatusSize => (
+                    "a STATUS INBOX (SIZE)",
+                    "* STATUS INBOX (SIZE 0)".to_owned(),
+                ),
+                Capability::Binary => (
+                    "b SELECT Archive\r\na FETCH 1 BINARY.SIZE[1]",
+                    "* 1 FETCH (BINARY.SIZE[1] 1)".to_owned(),
+                ),
+                Capability::Quota => ("a GETQUOTAROOT INBOX", "* QUOTAROOT INBOX \"\"".to_owned()),
+                Capability::QuotaStorage => {
+                    ("a GETQUOTA \"\"", "* QUOTA \"\" (STORAGE 1 5)".to_owned())
+                }
+                Capability::Utf8Accept => {
+                    ("a ENABLE UTF8=ACCEPT", "* ENABLED UTF8=ACCEPT".to_owned())
+                }
             };
             let sent = format!("{sign_in}{sent}\r\n");
             // What it does not end by itself ends with its time.
-            let heard = Stage::default().hear(over, &[sent.as_bytes()], true).await;
+            let stage = Stage::over(Arc::clone(&mail.store));
+            *stage.site.quota.lock().unwrap() = Some(5 * 1_024);
+            let heard = stage.hear(over, &[sent.as_bytes()], true).await;
             let is_served = heard.lines.contains(&answer);
             assert_eq!(is_served, is_listed, "{capability:?}: {:?}", heard.lines);
         }
@@ -311,13 +350,40 @@ async fn enable_and_namespace_are_for_who_signed_in() {
     }
 }
 
+/// Nobody waits for a name to be told it is of no use.
+#[tokio::test]
+async fn mailboxes_are_for_who_signed_in() {
+    for command in [
+        "SELECT INBOX",
+        "EXAMINE x",
+        "LIST \"\" *",
+        "LSUB \"\" *",
+        "STATUS INBOX (MESSAGES)",
+        "CREATE x",
+        "DELETE x",
+        "RENAME x y",
+        "SUBSCRIBE x",
+        "UNSUBSCRIBE x",
+        "CLOSE",
+        "UNSELECT",
+        "CHECK",
+        "SELECT",
+    ] {
+        for over in [Over::Plaintext, Over::Tls] {
+            let heard = say(over, format!("a {command}\r\n").as_bytes()).await;
+            assert_eq!(heard.lines, ["a BAD Sign in first"], "{command}");
+        }
+    }
+    let waits = b"a SELECT {5}\r\nb NOOP\r\n";
+    let refused = ["a BAD No literal is taken here", "b OK Done"];
+    assert_eq!(say(Over::Tls, waits).await.lines, refused);
+}
+
 #[tokio::test]
 async fn what_is_not_served_is_refused_and_nothing_more_is_asked_for() {
     for sent in [
-        "SELECT INBOX",
         "IDLE",
         "UID FETCH 1 FLAGS",
-        "LIST \"\" *",
         "X",
         // The peer waits, and is not told to send it.
         "APPEND INBOX {3}",

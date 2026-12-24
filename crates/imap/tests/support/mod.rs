@@ -1,5 +1,6 @@
 //! A server whose accounts are made up, and peers that say what they were
-//! told to.
+//! told to. Whoever includes this has a store without an account in
+//! `mail_store::empty_store` beside it.
 
 use std::collections::VecDeque;
 use std::future::pending;
@@ -14,17 +15,26 @@ use std::time::Duration;
 
 use imap_codec::ResponseCodec;
 use imap_codec::decode::Decoder;
+use tabellarius_delivery::Delivery;
 use tabellarius_imap::{
     Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Visit, serve,
     serve_plaintext,
 };
+use tabellarius_store::Store;
+use tabellarius_types::SystemClock;
 use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::limits::IMAP_SELECTED_MESSAGES_MAX;
 use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
+use super::mail_store::empty_store;
+
 /// The password of every account.
 pub const PASSWORD: &str = "correct horse";
+/// What is listed once somebody signed in.
+pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE NAMESPACE UNSELECT CHILDREN \
+     LIST-EXTENDED LIST-STATUS SPECIAL-USE STATUS=SIZE BINARY QUOTA QUOTA=RES-STORAGE UTF8=ACCEPT";
 /// The user whose sign-in takes [`SLOW_SIGN_IN`].
 pub const SLOW: &str = "slow";
 pub const SLOW_SIGN_IN: Duration = Duration::from_secs(4);
@@ -102,6 +112,8 @@ pub struct Counters {
     pub events: Mutex<Vec<Event>>,
     /// Whether counting panics.
     pub is_broken: AtomicBool,
+    /// The bytes every account may take.
+    pub quota: Mutex<Option<u64>>,
 }
 
 impl Site for Counters {
@@ -109,6 +121,10 @@ impl Site for Counters {
         let unnamed = NonZeroU64::new(HAS_NO_PSEUDONYM).expect("a number");
         assert_ne!(account, AccountId::from_allocated(unnamed));
         "account-pseudonym".to_owned()
+    }
+
+    fn quota_bytes(&self, _: AccountId) -> Option<u64> {
+        *self.quota.lock().unwrap()
     }
 
     fn count(&self, event: Event) {
@@ -134,16 +150,34 @@ pub struct Stage {
     pub accounts: Arc<Accounts>,
     pub site: Arc<Counters>,
     pub server: Arc<Server>,
+    #[allow(dead_code, reason = "one of those who include this looks at it")]
+    pub delivery: Arc<Delivery>,
     pub goodbye: CancellationToken,
     pub cut: CancellationToken,
 }
 
 impl Default for Stage {
+    /// One whose accounts have no mail.
     fn default() -> Self {
+        Self::over(empty_store())
+    }
+}
+
+impl Stage {
+    /// One whose mail is in `store`.
+    pub fn over(store: Arc<Store>) -> Self {
+        Self::with_room(store, IMAP_SELECTED_MESSAGES_MAX)
+    }
+
+    /// The same, with room for so many messages in the selected Mailboxes.
+    pub fn with_room(store: Arc<Store>, messages: usize) -> Self {
         let accounts = Arc::new(Accounts::default());
         let site = Arc::new(Counters::default());
+        let delivery = Arc::new(Delivery::new(Arc::new(SystemClock)));
+        let server = Server::new(site.clone(), store, Arc::clone(&delivery));
         Self {
-            server: Arc::new(Server::new(site.clone())),
+            server: Arc::new(server.selecting_at_most(messages)),
+            delivery,
             accounts,
             site,
             goodbye: CancellationToken::new(),

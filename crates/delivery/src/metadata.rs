@@ -20,7 +20,12 @@ pub(crate) fn take_answers(message: &mut mime::Message) -> Vec<String> {
 }
 
 pub(crate) fn metadata(message: mime::Message) -> MessageMetadata {
-    MessageMetadata::fit(MessageFields {
+    MessageMetadata::fit(fields(message))
+}
+
+/// All that was read of `message`, what would not fit in a row included.
+pub(crate) fn fields(message: mime::Message) -> MessageFields {
+    MessageFields {
         message_id: message.message_id,
         base_subject: message.base_subject,
         details: MessageDetails {
@@ -41,7 +46,7 @@ pub(crate) fn metadata(message: mime::Message) -> MessageMetadata {
             parts: message.parts.into_iter().map(part).collect(),
             partial: message.stopped_by.into_iter().map(partial).collect(),
         },
-    })
+    }
 }
 
 fn groups(groups: Vec<mime::AddressGroup>) -> Vec<AddressGroup> {

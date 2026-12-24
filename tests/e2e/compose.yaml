@@ -188,6 +188,25 @@ services:
       e2e:
         ipv4_address: 10.253.53.80
 
+  # The same beside imaptest, which runs against it.
+  imaptest:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      target: imaptest
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["imaptest"]
+    volumes:
+      - ./sut:/sut:ro
+      - ./imaptest:/imaptest:ro
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - certs:/etc/ssl/certs:ro
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.80
+
   # The tests that have the peer MTA relay mail to the server under test, at the
   # address of the mail exchanger of `letters.test`, where the server gets a
   # certificate too. They start the server as another user, so they run as
