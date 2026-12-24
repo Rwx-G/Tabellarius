@@ -53,6 +53,8 @@ use tabellarius_fuzz::{
 };
 use tabellarius_query::LimitPassed;
 use tabellarius_queue::QueueFamily;
+use tabellarius_sandbox::Seen;
+use tabellarius_sandbox::fuzzing::{Reply, look_at};
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{
     IntentId, KeyringFamily, MailboxFamily, OpFamily, Registry, SequenceFamily, Store,
@@ -73,6 +75,7 @@ const WRITE_ALL: &str = "all";
 const GOLDEN_ENVELOPES: &str = "../crates/store/tests/fixtures/ops";
 const MAIL_FIXTURES: &str = "../crates/mime/tests/fixtures";
 const MARKUP: &str = "../crates/mime/tests/markup";
+const PICTURES: &str = "../crates/sandbox/tests/pictures/small";
 
 /// Whether the run rewrites the seeds of `kind` ([`WRITE_DERIVED`] or
 /// [`WRITE_ALL`]); writing all includes the derived ones.
@@ -1226,6 +1229,35 @@ fn smtp_reply_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// The small pictures the tests of `sandbox` read, one of each kind of file.
+fn picture_seeds() -> BTreeMap<String, Vec<u8>> {
+    let files = fs::read_dir(manifest_dir().join(PICTURES)).expect("the pictures");
+    named(files.map(|file| {
+        let path = file.expect("a picture").path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.expect("a UTF-8 name").to_owned();
+        (name, fs::read(&path).expect("a picture is readable"))
+    }))
+}
+
+/// Each reply there is, that with the hash of a picture among them.
+fn answer_seeds() -> BTreeMap<String, Vec<u8>> {
+    let (_, picture) = picture_seeds().pop_first().expect("a picture");
+    let hash = look_at(&picture);
+    assert!(matches!(hash, Seen::Hash(_)), "{hash:?}");
+    named(
+        [
+            ("ready", Reply::Ready),
+            ("hash", Reply::Seen(hash)),
+            ("plain", Reply::Seen(Seen::Plain)),
+            ("faint", Reply::Seen(Seen::Faint)),
+            ("undecodable", Reply::Seen(Seen::Undecodable)),
+            ("too-large", Reply::Seen(Seen::TooLarge)),
+        ]
+        .map(|(name, reply)| (name, reply.to_bytes().to_vec())),
+    )
+}
+
 /// The mail fixtures of `mime`, and its hostile messages just past the
 /// limits, where a small change goes either way.
 fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
@@ -1444,6 +1476,8 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("html", &html_seeds());
     derived_seeds("css", &css_seeds());
     derived_seeds("query", &query_seeds());
+    derived_seeds("sandbox_picture", &picture_seeds());
+    derived_seeds("sandbox_answer", &answer_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(

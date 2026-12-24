@@ -609,12 +609,58 @@ pub const BLOCKLIST_CODE_QUIET: Duration = Duration::from_secs(60 * 60);
 /// spool (AD-15). A share, not measured by S4 (none in flight).
 pub const IN_FLIGHT_BYTES: u64 = 6 * MIB;
 
-/// Sandbox children alive at once (AD-19; S4 has none).
-pub const SANDBOX_CHILDREN_MAX: u64 = 1;
+/// Sandbox children alive at once (AD-19), one for each message whose pictures
+/// are looked at. None is kept for the next message.
+pub const SANDBOX_CHILDREN_MAX: usize = 1;
 
-/// Anonymous memory one sandbox child may use (AD-19), enforced by the
-/// child's own limits. A share, not measured by S4.
-pub const SANDBOX_CHILD_ANON_BYTES: u64 = 8 * MIB;
+/// Memory one sandbox child may take beyond what its program maps as it starts
+/// (AD-19), enforced by the limit it sets itself. A picture of 2 megapixels
+/// fits in each format, progressive JPEG and animated WebP, which take the most,
+/// included.
+pub const SANDBOX_CHILD_ANON_BYTES: u64 = 32 * MIB;
+
+/// What the children have of it as their own. The rest is taken from the
+/// memory of the deliveries, [`DELIVERY_SMALL_MEMORY_BYTES`], for as long as a
+/// child runs.
+pub const SANDBOX_OWN_BYTES: u64 = 8 * MIB;
+
+const _: () = assert!(
+    SANDBOX_CHILDREN_MAX as u64 * SANDBOX_CHILD_ANON_BYTES - SANDBOX_OWN_BYTES
+        <= DELIVERY_SMALL_MEMORY_BYTES / 2,
+    "the pictures leave too little memory to the mail"
+);
+
+/// Seconds of processor one sandbox child may use, the least the kernel can
+/// count. It ends one that nobody is left to end: the server does so after
+/// [`SANDBOX_MESSAGE_TIME_MAX`].
+pub const SANDBOX_CHILD_CPU_SECONDS_MAX: u64 = 1;
+
+/// How long the pictures of one message may take, from the time they have a
+/// child to themselves.
+pub const SANDBOX_MESSAGE_TIME_MAX: Duration = Duration::from_millis(500);
+
+/// How often the check of the sandbox at the start of the server is tried while
+/// no child is ready in time, and how long it waits before it tries again.
+pub const SANDBOX_CHECK_TRIES: usize = 5;
+
+/// See [`SANDBOX_CHECK_TRIES`].
+pub const SANDBOX_CHECK_PAUSE: Duration = Duration::from_secs(1);
+
+/// The pictures of one message that are looked at.
+pub const IMAGES_PER_MESSAGE_MAX: usize = 8;
+
+/// The longest file of a picture that is looked at.
+pub const IMAGE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// The most pixels of a picture that is looked at.
+pub const IMAGE_PIXELS_MAX: u64 = 4 * 1024 * 1024;
+
+/// The longest side of a picture that is looked at, in pixels.
+pub const IMAGE_SIDE_MAX: u32 = 16 * 1024;
+
+/// The shortest side of a picture that is looked at, in pixels: below it are
+/// icons, lines and the pictures that only tell a message was opened.
+pub const IMAGE_SIDE_MIN: u32 = 32;
 
 /// glibc malloc arenas the server runs under (`MALLOC_ARENA_MAX`). S4 kept
 /// the system allocator: with every page cache of the reference accounts
@@ -1574,7 +1620,8 @@ pub const INBOUND_DELIVERIES_BYTES: u64 = {
 };
 
 const _: () = assert!(
-    IDLE_ANON_MEMORY_CEILING_BYTES
+    memory_budget_total()
+        + SANDBOX_OWN_BYTES
         + SMTP_SESSIONS_BYTES
         + SMTP_GUESSERS_BYTES
         + INBOUND_DELIVERIES_BYTES
@@ -2816,10 +2863,13 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     line("moka caches", MOKA_CACHES_BYTES),
     line("dns", DNS_CACHE_BYTES),
     line("in-flight message bytes", IN_FLIGHT_BYTES),
-    line(
-        "sandbox children",
-        SANDBOX_CHILDREN_MAX * SANDBOX_CHILD_ANON_BYTES,
-    ),
+    BudgetLine {
+        component: "sandbox children",
+        bytes: 0,
+        zero_because: Some(
+            "none runs but while the pictures of a message are looked at: NFR-2 counts them",
+        ),
+    },
     BudgetLine {
         component: "embedded breached password list (FR-17)",
         bytes: 0,

@@ -13,6 +13,7 @@ use prometheus_client::registry::Registry;
 use tabellarius_auth::{LimitedBy, Protocol};
 use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
+use tabellarius_sandbox::{Answer, Unknown};
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_store::Spool;
 
@@ -60,6 +61,29 @@ const fn imap_event_name(event: ImapEvent) -> &'static str {
         ImapEvent::ListTooCostly => "list_too_costly",
         ImapEvent::SearchTooCostly => "search_too_costly",
         ImapEvent::SessionPanicked => "session_panicked",
+    }
+}
+
+/// The name of `answer`, what is known of a picture or why nothing is, in the
+/// metrics.
+const fn picture_name(answer: Answer) -> &'static str {
+    let cause = match answer {
+        Answer::Hash(_) => return "hash",
+        Answer::Plain => return "plain",
+        Answer::Faint => return "faint",
+        Answer::Unknown(cause) => cause,
+    };
+    match cause {
+        Unknown::Undecodable => "undecodable",
+        Unknown::TooLarge => "too_large",
+        Unknown::TooMany => "too_many",
+        Unknown::Busy => "busy",
+        Unknown::Late => "late",
+        Unknown::SlowStart => "slow_start",
+        Unknown::Died => "died",
+        Unknown::Garbled => "garbled",
+        Unknown::Unavailable => "unavailable",
+        Unknown::Stopped => "stopped",
     }
 }
 
@@ -169,6 +193,8 @@ pub(crate) struct Metrics {
     /// What happened in the sessions of IMAP, by kind, never by peer nor
     /// account.
     imap_events: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The pictures of messages nothing is known of, by cause.
+    pictures: Family<[(&'static str, &'static str); 1], Counter>,
     inbound_usage: InboundUsage,
 }
 
@@ -253,6 +279,12 @@ impl Metrics {
             "What happened in the sessions of IMAP",
             imap_events.clone(),
         );
+        let pictures = Family::default();
+        registry.register(
+            "sandbox_pictures",
+            "Pictures of messages, by what is known of them",
+            pictures.clone(),
+        );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
         Self {
@@ -270,6 +302,7 @@ impl Metrics {
             limited_sign_ins,
             refused_imap_connections,
             imap_events,
+            pictures,
             inbound_usage,
         }
     }
@@ -300,6 +333,16 @@ impl Metrics {
         self.imap_events
             .get_or_create(&[("event", imap_event_name(event))])
             .inc();
+    }
+
+    /// Counts a picture by the answer for it.
+    pub(crate) fn pictures(&self) -> impl Fn(Answer) + Send + Sync + 'static {
+        let pictures = self.pictures.clone();
+        move |answer| {
+            pictures
+                .get_or_create(&[("answer", picture_name(answer))])
+                .inc();
+        }
     }
 
     /// Shows from now on what `inbound` holds.
@@ -385,6 +428,7 @@ mod tests {
     /// two of them share, counts one thing as another.
     fn assert_counted_under_their_names<E: Copy + fmt::Debug>(
         metric: &str,
+        label: &str,
         events: &[E],
         count: impl Fn(&Metrics, E),
     ) {
@@ -402,7 +446,7 @@ mod tests {
                 name.push(letter.to_ascii_lowercase());
             }
             expected.push(format!(
-                "tabellarius_{metric}_total{{event=\"{name}\"}} {times}"
+                "tabellarius_{metric}_total{{{label}=\"{name}\"}} {times}"
             ));
         }
         let text = metrics.exposed();
@@ -417,7 +461,17 @@ mod tests {
 
     #[test]
     fn each_event_of_a_session_is_counted_under_its_own_name() {
-        assert_counted_under_their_names("smtp_events", Event::ALL, Metrics::count_smtp);
-        assert_counted_under_their_names("imap_events", ImapEvent::ALL, Metrics::count_imap);
+        assert_counted_under_their_names("smtp_events", "event", Event::ALL, Metrics::count_smtp);
+        assert_counted_under_their_names(
+            "imap_events",
+            "event",
+            ImapEvent::ALL,
+            Metrics::count_imap,
+        );
+        let count = |metrics: &Metrics, cause| metrics.pictures()(Answer::Unknown(cause));
+        assert_counted_under_their_names("sandbox_pictures", "answer", Unknown::ALL, count);
+        let known = [Answer::Plain, Answer::Faint];
+        let count = |metrics: &Metrics, answer| metrics.pictures()(answer);
+        assert_counted_under_their_names("sandbox_pictures", "answer", &known, count);
     }
 }

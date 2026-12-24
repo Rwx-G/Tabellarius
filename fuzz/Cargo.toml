@@ -60,6 +60,7 @@ tabellarius-imap = { path = "../crates/imap" }
 tabellarius-mime = { path = "../crates/mime" }
 tabellarius-query = { path = "../crates/query" }
 tabellarius-queue = { path = "../crates/queue" }
+tabellarius-sandbox = { path = "../crates/sandbox", features = ["fuzzing"] }
 tabellarius-search = { path = "../crates/search" }
 tabellarius-smtp = { path = "../crates/smtp" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing", "test-families"] }
@@ -285,6 +286,20 @@ bench = false
 [[bin]]
 name = "query"
 path = "fuzz_targets/query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sandbox_picture"
+path = "fuzz_targets/sandbox_picture.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sandbox_answer"
+path = "fuzz_targets/sandbox_answer.rs"
 test = false
 doc = false
 bench = false

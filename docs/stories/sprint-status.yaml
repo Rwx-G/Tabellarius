@@ -98,7 +98,7 @@ development_status:
   4-6-sanitize-message-html-and-css: review
   4-7-score-message-content-links-hidden-text-image-heavy-and-bulk: backlog
   4-8-enforce-the-dangerous-attachment-policy-and-hash-lists: backlog
-  4-9-run-image-perceptual-hashing-in-the-sandbox: backlog
+  4-9-run-image-perceptual-hashing-in-the-sandbox: in-progress
   4-10-flag-first-contacts-display-name-impersonation-and-lookalike: backlog
   4-11-classify-with-per-account-statistics-and-a-server-wide-suppl: backlog
   4-12-learn-from-junk-moves-made-in-any-client: backlog

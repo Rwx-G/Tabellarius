@@ -84,6 +84,7 @@ fn the_unit_sets_the_limits_it_was_reviewed_with() {
         ("LimitNOFILE", "65536"),
         // The memory of the largest install, NFR-10.
         ("MemoryMax", "1536M"),
+        ("OOMPolicy", "continue"),
         ("MemorySwapMax", "0"),
         ("LimitCORE", &keys::CORE_FILE_MAX_BYTES.to_string()),
         ("RuntimeDirectoryMode", "0700"),
@@ -91,6 +92,16 @@ fn the_unit_sets_the_limits_it_was_reviewed_with() {
     ] {
         assert_eq!(value(UNIT, key), expected, "{key}=");
     }
+}
+
+/// The children of the sandbox install their filter by this call, which comes
+/// after what is refused or is refused with it.
+#[test]
+fn the_unit_lets_the_children_of_the_sandbox_confine_themselves() {
+    let filters: Vec<_> = lines(UNIT)
+        .filter_map(|line| line.strip_prefix("SystemCallFilter="))
+        .collect();
+    assert_eq!(filters.last(), Some(&"seccomp"), "{filters:?}");
 }
 
 /// The budget of `types::limits` counts on it.

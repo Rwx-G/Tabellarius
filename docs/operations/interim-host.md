@@ -126,6 +126,8 @@ systemctl show --property NRestarts tabellarius.service
 
 The journal says why it ends.
 
+Shortly after each start it also says `the pictures of messages are looked at in a confined process`. An error that `the sandbox does not start` in its place gives the reason: most often a unit older than the binary. When it says that a child was not ready in time, the host or its disk was too slow for several seconds, and the next picture is tried again. The server receives and serves mail all the same, but knows nothing of the pictures in it.
+
 ### Accounts and their passwords
 
 `tabellarius admin account create user01@example.com` creates an account and shows an Activation link, which works once, for the time the command states. It is shown this once and kept nowhere: send it to the holder of the account over a channel you trust, since whoever has it chooses the password. No command shows or sets the password of someone else.

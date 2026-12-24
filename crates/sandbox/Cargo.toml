@@ -1,0 +1,43 @@
+[package]
+name = "tabellarius-sandbox"
+description = "The confined child processes that decode what strangers send"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# `fuzzing`: what a child does with a picture and how its answers are read, as
+# public functions for the fuzz targets of `fuzz/`; never on in a release
+# build.
+fuzzing = []
+
+[dependencies]
+image.workspace = true
+# `mm`, `param`, `stdio` and `thread`: the names of the flags the filter
+# compares, the size of a page, the socket a child has as its standard input,
+# and the privileges it gives up.
+rustix = { workspace = true, features = ["mm", "param", "stdio", "thread"] }
+seccompiler.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+# `net` and `process`: a child and the socket to it. `rt`: the task it belongs
+# to.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# `net`: the socket a child must not open. `time`: how long a child took, by a
+# clock nobody sets.
+rustix = { workspace = true, features = ["net", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+# It starts itself again as the children it watches. A child has one thread,
+# which the harness of the standard library does not give.
+[[test]]
+name = "children"
+harness = false

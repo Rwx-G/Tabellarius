@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its passwords, its DNS resolver, its web listeners, its certificates, the mail it receives on port 25, the sessions of mail clients on ports 993 and 143 and the delivery of messages. Each protocol epic will add its own sections: JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`), the server process, its logs, its local administration socket, its audit log, its passwords, its DNS resolver, its web listeners, its certificates, the mail it receives on port 25, the sessions of mail clients on ports 993 and 143, the delivery of messages and the decoding of their pictures. Each protocol epic will add its own sections: JMAP and the web interfaces. Up to "What is not protected", the sections are about data at rest; those from "Administration socket" on are about the running server. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 
@@ -284,6 +284,25 @@ The attacker is whoever writes a message that is shown in a web interface. They 
 
 Not protected: a text that lies. A message can look like a page to sign in, within its frame.
 
+## Pictures in messages
+
+The attacker is whoever sends a picture made to take over the program that decodes it. The server decodes none: a child process does, the same binary started again. So far the server starts one at its own start, on a picture of its own; the antispam layers will do so for messages.
+
+- **What a child has.** Its picture, and one socket to the server. Its environment is empty, so it does not know where the Master key is, and it goes no further when it finds a descriptor it should not have. It confines itself before it reads a byte: it can then allocate memory, read and write that socket, and end. Any other system call kills it, so it opens no file, makes no connection and starts nothing.
+- **What it can say.** An answer of a fixed length, with a hash or the lack of one. A child that was taken over can lie about the pictures of its own message, and about no other: each message has a child of its own. The server ends one that says anything else.
+- **What it can take.** `SANDBOX_CHILD_ANON_BYTES` of memory, also when it gives up what it maps of the program, `SANDBOX_MESSAGE_TIME_MAX` for all the pictures of a message, of which `IMAGES_PER_MESSAGE_MAX` are looked at, and `SANDBOX_CHILD_CPU_SECONDS_MAX` of processor should nobody be left to end it. It is killed when the server dies, and is the first process to end when the host or the service has no memory left; the service goes on (`OOMPolicy=continue`).
+- **A host that refuses the confinement.** Nothing is decoded there. The server runs, and logs an error.
+
+Not protected:
+
+- **Slow pictures starve the others.** `SANDBOX_CHILDREN_MAX` is one child at a time. A message of pictures that take all their time keeps it for half a second. A layer that waits 5 seconds therefore has no answer for a message behind ten such ones, and whoever sends two of them each second keeps it so. The pictures of the others are then `unknown`: the mail arrives, judged without them. A test holds that figure. The metric `sandbox_pictures` counts them under `busy`.
+- **A picture made not to be known again.** The hash finds copies that were scaled, encoded again, given a uniform border or a strip, or cut by a few hundredths; a test names each change and how often it is found. It does not find a picture that is turned, inverted, set twice side by side, laid on a pattern or cut by more. A picture beside its mirror image, or beside its half turn, has no contrast in half of the frequencies the hash is made of, so others take their place: such copies are known among themselves, and nearly always by a mirror image alone, but not by a half turn alone. The hash is one sign among others.
+- **A picture that is said to have nothing in it.** `plain` is one that is too small or of one color, but for a few lines. `faint` has pixels enough, and too little contrast in the frequencies that are compared: most gradients, and whatever a sender makes to look so. Neither means that a picture is harmless. The metric counts each, so that a wave of them is seen.
+- **Pages of one template** have bands of their hashes in common, and some pass for copies: the letters of one company with another text do. A sender who copies a common logo or layout can teach its bands as spam, or hide behind them. A hash alone is therefore no verdict (story 4.11).
+- **A flaw of the kernel** in what a child may still call, or a leak through the timing of the processor.
+- **The capability to bind low ports**, which the unit gives the server and a child inherits: the unit refuses the call that would give it up. The filter leaves the child no call that uses it.
+- **Until it is confined**, a child has the rights of the server. It has read nothing from outside by then.
+
 ## Where the details live
 
 - `crates/crypto/src/lib.rs`: key hierarchy, sealing format, what zeroization covers, what blob ids reveal.
@@ -292,6 +311,7 @@ Not protected: a text that lies. A message can look like a page to sign in, with
 - `crates/mime/src/html/`, `crates/mime/src/css/`: what is kept of a page, and how.
 - `crates/dns/src/lib.rs`: what each kind of answer means.
 - `crates/smtp/src/lib.rs`: what ends a session, what a reply promises, what is logged.
+- `crates/sandbox/src/confinement.rs`: the steps of the confinement and the calls that are left.
 - `crates/tls/src/lib.rs`: the policy, how a certificate is chosen, outgoing connections.
 - `crates/tabellarius/src/inbound.rs`: the time limit of a delivery, and what a stop does with those under way.
 - `crates/acme/src/lib.rs`: how certificates are asked for and what is kept.

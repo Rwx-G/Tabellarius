@@ -133,6 +133,38 @@ cargo test --release -p tabellarius-directory --lib --locked -- --ignored --noca
 
 On a development machine in December 2026 no kind of address took a microsecond in either.
 
+## Sandbox
+
+`crates/sandbox/tests/children.rs` is its own program, without the harness of the standard library: started again with an argument it is a child with one thread, whose decoder does what its picture says. It crashes, hangs, opens a file, takes too much memory or answers something else, in each way of `MISDEEDS`. No such decoder is in the shipped binary. `crates/tabellarius/src/process_tests/sandbox.rs` tests that one, and `sh tests/e2e/run.sh host` starts it under the shipped unit.
+
+**The calls of the filter** (`CALLS` in `crates/sandbox/src/confinement.rs`) are those `strace` showed after the filter was installed, on pictures of each format of 5 thousand pixels, 2 and 4 megapixels, animated and progressive ones included, and nothing more. The release binary, built on glibc 2.36, gave the same answers on 2.39, 2.41 and 2.43. A new version of `image` or of the C library may make another call. The pictures in the tests then become `unknown`: run a child under `strace`, and add a call only when it opens nothing. This was measured on x86_64 alone.
+
+**What a picture takes.** On a development machine in December 2026, with the release binary:
+
+| | 2 megapixels | 4 megapixels |
+| --- | --- | --- |
+| Memory, the least and the most of the formats | 6.5 and 25.7 MiB | 12.8 MiB and more than there is |
+| Time, the longest (WebP of noise) | 86 ms | 171 ms |
+
+A progressive JPEG and an animated WebP of 4 megapixels do not fit in `SANDBOX_CHILD_ANON_BYTES` and are `unknown`. A child is confined and ready 1.0 ms after its start at the median, 1.7 ms at the 99th percentile.
+
+**What the hash finds** is measured by `crates/sandbox/src/hash_tests.rs` on pictures it makes: textures, gradients, shapes and pages of text. Its tests print the figures with `--nocapture`. In December 2026, of 2.27 million pairs of different pictures 1 passed for copies, and 3,167 shared a band. Of the copies at least 98 in 100 were known again when they were encoded again, scaled, or given noise, another brightness or a changed line. Most of the gradients, and one texture in six, have too little detail and are `faint`. Of 19,900 pairs of pages of one template with other texts, 53 passed for copies and 5,095 shared a band.
+
+What a sender does on purpose, of 141 pictures (`CHANGES`):
+
+| | Known again | A band in common |
+| --- | --- | --- |
+| JPEG 50 | 100% | 100% |
+| Border of 2% or 5% | 100% | 100% |
+| Border of 5%, then JPEG 50 | 90% | 90% |
+| Strip of 5% on the left, of 10% below | 99% | 99% |
+| 3% cut off on the left | 100% | 92% |
+| Beside its mirror image | 93% | 93% |
+| A picture with its mirror image or its half turn, JPEG 50, against the same | 91 to 96% | 91 to 96% |
+| Beside itself, inverted | 0% | 2% at most |
+
+A hash has two looks at a picture, whole and within its borders, since a noise or a changed pixel in a border changes what is within. Before that, 6% of the pictures with a border of 5% were known, and a picture beside its mirror image had no hash at all.
+
 ## Tests of port 25
 
 `crates/smtp` holds its sessions to the protocol over streams in memory, without a socket. `crates/tabellarius/src/inbound/tests.rs` serves them on a loopback address with a real store, directory and `Reception`, in one process, where a test can hold a commit, take every turn to be read, alter a spool file, close an account in the middle of a message, break the clock of the delivery or let the time limit pass. What a stop does with each message is there, and how long it takes: the time is paused, so it is exact. The tests that go through `WAYS` run for a message to one account and for one to several, since the `250` promises the same on both ways; the others are about the session, or about one way: the limit on open records, a commit nobody knows the end of. The certificate that `STARTTLS` waits for, the address that guesses recipients over several connections, and the longest and the oddest names the session takes, a relay's among them, which the delivery has to take too, are there as well. `crates/tabellarius/src/process_tests/inbound.rs` does with the shipped binary what only a process shows: a change of the directory or of a setting seen by the session that is open, a change of the Trusted relays seen by the next one alone, a stop with a message under way, the copies of a message that begin as it is accepted, since port 25 and the fan-out share one `Reception`, and the loops of the previous sections. Two of its tests need the child server of the tests, the same one with routes of their own: a stop while the spool does not answer, and the gauges, which the shipped binary shows nowhere yet.
@@ -302,7 +334,7 @@ A fixture that no longer matches means a codec, an `apply` or a format changed. 
 
 Every parser of untrusted or on-disk bytes has a cargo-fuzz target, reached through the public API of the crate that owns it. A new parser lands with its target, its `[[bin]]` entry and its seeds.
 
-The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root workspace. Its `Cargo.lock` is not committed: every tier of `scripts/check.sh` that reads it first copies the root `Cargo.lock` over it and runs `cargo update --workspace` on the fuzz crate, which keeps every root entry the fuzz graph uses at its version, adds the fuzz-only crates and drops the rest. Two committed lock files drifted apart under Dependabot, which resolves each on its own; Dependabot now updates the root lock only. `cargo deny` and `cargo audit` review the derived lock like the root one. It has its own `fuzz/deny.toml`: the root policy plus two exceptions for crates the binary never builds, the NCSA license of `libfuzzer-sys` (the libFuzzer sources it bundles) and `tabellarius-fuzz` as one more `rusqlite` wrapper. A policy test refuses any other difference, and requires every crate both lock files hold to resolve to the same version. It builds on the pinned nightly of `scripts/check.sh` with the sanitizer flags cargo-fuzz adds. `crates/store` exposes its two decoders to it through a `fuzzing` feature, which a policy test keeps out of the binary's graph.
+The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root workspace. Its `Cargo.lock` is not committed: every tier of `scripts/check.sh` that reads it first copies the root `Cargo.lock` over it and runs `cargo update --workspace` on the fuzz crate, which keeps every root entry the fuzz graph uses at its version, adds the fuzz-only crates and drops the rest. Two committed lock files drifted apart under Dependabot, which resolves each on its own; Dependabot now updates the root lock only. `cargo deny` and `cargo audit` review the derived lock like the root one. It has its own `fuzz/deny.toml`: the root policy plus two exceptions for crates the binary never builds, the NCSA license of `libfuzzer-sys` (the libFuzzer sources it bundles) and `tabellarius-fuzz` as one more `rusqlite` wrapper. A policy test refuses any other difference, and requires every crate both lock files hold to resolve to the same version. It builds on the pinned nightly of `scripts/check.sh` with the sanitizer flags cargo-fuzz adds. `crates/store` exposes its two decoders to it through a `fuzzing` feature, as `crates/sandbox` does what a child makes of a picture; a policy test keeps that feature out of the binary's graph.
 
 | Target | What it reads |
 | --- | --- |
@@ -330,6 +362,8 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 | `html` | The HTML of a message (`mime`), any text: what is cleaned holds nothing that runs or loads, no address but those the caller gave, and stays the same when it is cleaned again |
 | `css` | The style sheets and the style attributes of a message (`mime`), any text, held to the same |
 | `query` | A search (`query`), any conditions put together in any way: one that is built is within the limits and finds, among a few messages, what a second implementation finds in the search as it is written, with nothing made simpler; one that is refused passes the limit that is named |
+| `sandbox_picture` | A picture of a message (`sandbox`), any bytes, decoded and hashed in the process of the fuzzer, without the confinement: the same bytes give the same answer |
+| `sandbox_answer` | The reply of a child (`sandbox`), as the server reads it: one that reads is written back as it was |
 | `server_keys` | `server.keys` (`store`), decoded as `Store::open` decodes it |
 | `op_envelope` | The postcard op envelope (`store`), as replay reads it; one that decodes re-encodes to a canonical form that decodes to itself |
 | `op_payload` | Each op family's payload decoder, for any variant and version; one that decodes survives a second round trip |

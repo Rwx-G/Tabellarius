@@ -8,6 +8,7 @@ use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
 use clap::{Args, Parser, Subcommand};
 use tabellarius_directory::MtaStsMode;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
+use tabellarius_sandbox::Role;
 
 use crate::admin_socket;
 use crate::bootstrap::DEFAULT_PATH;
@@ -40,6 +41,23 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: KeysCommand,
     },
+    /// Be a confined child of the server, which alone starts one.
+    #[command(hide = true)]
+    Sandbox(SandboxOptions),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SandboxOptions {
+    /// What the child does.
+    #[arg(long, value_name = "ROLE", value_parser = role)]
+    pub(crate) role: Role,
+}
+
+fn role(name: &str) -> Result<Role, String> {
+    let mut roles = Role::ALL.into_iter();
+    roles
+        .find(|role| role.name() == name)
+        .ok_or_else(|| "there is no such role".to_owned())
 }
 
 #[derive(Debug, Args)]
@@ -608,6 +626,26 @@ mod tests {
             };
             assert_eq!(options.config, PathBuf::from(expected));
         }
+    }
+
+    /// As the server starts it, and as nobody has to know.
+    #[test]
+    fn the_sandbox_is_a_command_the_help_does_not_show() {
+        for expected in Role::ALL {
+            let Ok(Command::Sandbox(options)) = parse(&["sandbox", "--role", expected.name()])
+            else {
+                panic!("not the sandbox");
+            };
+            assert_eq!(options.role, expected);
+        }
+        for refused in [&["sandbox"][..], &["sandbox", "--role", "other"]] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+        let help = parse(&["--help"]).expect_err("the help").to_string();
+        assert!(
+            help.contains("preflight") && !help.contains("sandbox"),
+            "{help}"
+        );
     }
 
     #[test]

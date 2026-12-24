@@ -69,6 +69,10 @@ Author: Romain G.
 - Structured logs on standard error for the journal, in which peers, accounts, Aliases and addresses appear only as pseudonyms that change every day, and the message of a panic never appears.
 - The verdicts of five spikes under `spikes/`: SQLite with FTS5 as the storage engine, the page cipher, TLS with post-quantum key exchange, the idle memory budget (81.7 MiB measured) and mail authentication.
 
+### Changed
+
+- The systemd unit allows the system call `seccomp`, by which the processes that will decode the pictures of messages confine themselves, and has `OOMPolicy=continue`, so that the server goes on when one of them is ended for lack of memory. Install the unit of `dist/` with this version, as `docs/operations/interim-host.md` says under "Replace the binary". Under an older unit on systemd 252 the server runs as before, but logs that its sandbox does not start.
+
 ### Fixed
 
 - A stop no longer runs into its deadline when many accounts are open: their databases close at once instead of one after the other, and a mail client or a server that does not close its connection holds it up for a quarter of a second at the most.

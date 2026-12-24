@@ -50,6 +50,9 @@ TimeoutStopSec=45s
 
 LimitNOFILE=65536
 MemoryMax=1536M
+# A child that decodes pictures is the first to end when that is all taken, and
+# the service goes on without it.
+OOMPolicy=continue
 # How many arenas glibc allocates from. Without it they grow with the
 # processors of the host, and so does the memory they hold free.
 Environment=MALLOC_ARENA_MAX=2
@@ -95,6 +98,9 @@ UMask=0077
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# The children that decode pictures confine themselves; systemd 252 has the
+# call in no group above.
+SystemCallFilter=seccomp
 
 [Install]
 WantedBy=multi-user.target

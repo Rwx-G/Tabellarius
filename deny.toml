@@ -33,6 +33,8 @@
 #               rustls and tokio-rustls are reached only through
 #               `tabellarius-tls`, and instant-acme through
 #               `tabellarius-acme`.
+#               AD-19: the decoders of pictures and the filter of system calls
+#               are reached only through `tabellarius-sandbox`.
 #               AD-3: SQLite is reached only through `tabellarius-store` and
 #               `tabellarius-vfs`, and no other SQLite driver is allowed. A
 #               wrapper is the one crate allowed to depend on the banned
@@ -111,6 +113,9 @@ deny = [
     { crate = "rustls", wrappers = ["tabellarius-tls", "tokio-rustls"], reason = "AD-10: only tls builds TLS configurations" },
     { crate = "tokio-rustls", wrappers = ["tabellarius-tls"], reason = "AD-10: only tls builds TLS configurations" },
     { crate = "instant-acme", wrappers = ["tabellarius-acme"], reason = "AD-14: only acme talks to a certification authority" },
+
+    { crate = "image", wrappers = ["tabellarius-sandbox"], reason = "AD-19: only the children of the sandbox decode pictures" },
+    { crate = "seccompiler", wrappers = ["tabellarius-sandbox"], reason = "AD-19: only the children of the sandbox confine themselves" },
 
     { crate = "rusqlite", wrappers = ["tabellarius-store", "tabellarius-vfs"], reason = "AD-3: only store and vfs touch SQLite" },
     { crate = "libsqlite3-sys", wrappers = ["tabellarius-store", "tabellarius-vfs", "rusqlite"], reason = "AD-3: only store and vfs touch SQLite" },

@@ -31,6 +31,10 @@ crates/store/tests/fixtures/replay/** text eol=lf
 # The data directory an older build wrote: databases, keys and blobs.
 crates/delivery/tests/fixtures/account-before-usage/data/** binary
 
+# Pictures the sandbox and its tests decode.
+crates/sandbox/data/*.png binary
+crates/sandbox/tests/pictures/** binary
+
 # Fuzz seeds and the key material they were sealed with are raw bytes.
 fuzz/seeds/** binary
 fuzz/fixtures/** binary

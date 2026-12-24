@@ -35,6 +35,7 @@ use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
 use tabellarius_http::SecureWeb;
+use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
@@ -223,6 +224,7 @@ struct Running {
     directory: Arc<Directory>,
     auth: Arc<Auth>,
     reception: Arc<Reception>,
+    sandbox: Arc<Sandbox>,
     /// The admin socket and the network listeners.
     listeners: JoinSet<()>,
     background: JoinSet<()>,
@@ -506,6 +508,11 @@ impl Server {
             tabellarius_search::run(&indexed, &*clock, &*reading, accounts).await;
         }));
         background.spawn(job("acme", stop.child_token(), issuance.run()));
+        let sandbox = Arc::new(Sandbox::new(
+            Program::this_one(Role::Image),
+            stop.child_token(),
+            self.metrics.pictures(),
+        ));
         Ok(Running {
             stop,
             drain_deadline,
@@ -513,6 +520,7 @@ impl Server {
             directory,
             auth,
             reception,
+            sandbox,
             listeners: serving,
             background,
             refused_listeners,
@@ -531,6 +539,15 @@ impl Server {
             refused_listeners = running.refused_listeners,
             "ready"
         );
+        // A host that refuses the confinement has a server all the same.
+        let sandbox = Arc::clone(&running.sandbox);
+        let checked = async move {
+            sandbox.check().await;
+            // A job that ends stops the server.
+            std::future::pending().await
+        };
+        let stop = running.stop.child_token();
+        running.background.spawn(job("sandbox", stop, checked));
         if let Some(period) = sd_notify::watchdog_enabled() {
             running.background.spawn(job(
                 "watchdog",
@@ -559,6 +576,7 @@ impl Server {
                 // below.
                 while running.listeners.join_next().await.is_some() {}
                 while running.background.join_next().await.is_some() {}
+                running.sandbox.finish().await;
                 running.reception.finish().await;
                 running.settings.finish().await;
                 running.directory.finish().await;

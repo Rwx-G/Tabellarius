@@ -7,7 +7,8 @@
 //! socket. `tabellarius admin` and `tabellarius account` call that socket and
 //! never open a store.
 //! `tabellarius preflight` and `tabellarius keys init` prepare the host, and
-//! open none either.
+//! open none either. `tabellarius sandbox` is for the server alone, which
+//! starts itself again as a confined child.
 //!
 //! # Exit status
 //!
@@ -94,22 +95,16 @@ pub fn main() -> ExitCode {
         complain(reason);
         return ExitCode::from(exit_status::FAILURE);
     }
-    ExitCode::from(run(std::env::args_os(), Registries::assemble()))
+    ExitCode::from(run(std::env::args_os(), Registries::assemble))
 }
 
 /// Runs the program with `arguments`. The registries are checked at every
-/// start, before anything opens a store with them.
+/// start of the server, before it opens a store with them; no other command
+/// opens one, and a child of the sandbox does nothing before it is confined.
 fn run(
     arguments: impl IntoIterator<Item = OsString>,
-    registries: Result<Registries, InvalidRegistry>,
+    registries: impl FnOnce() -> Result<Registries, InvalidRegistry>,
 ) -> u8 {
-    let registries = match registries {
-        Ok(registries) => registries,
-        Err(error) => {
-            complain(&error);
-            return exit_status::FAILURE;
-        }
-    };
     let command = match CommandLine::try_parse_from(arguments) {
         Ok(command_line) => command_line.command,
         Err(refusal) => {
@@ -119,12 +114,19 @@ fn run(
         }
     };
     match command {
-        Command::Serve(options) => supervisor::serve(
-            &options.config,
-            Path::new(RESOLV_CONF),
-            registries,
-            |api, _, _, _, _| api,
-        ),
+        Command::Sandbox(options) => tabellarius_sandbox::run(options.role),
+        Command::Serve(options) => match registries() {
+            Ok(registries) => supervisor::serve(
+                &options.config,
+                Path::new(RESOLV_CONF),
+                registries,
+                |api, _, _, _, _| api,
+            ),
+            Err(error) => {
+                complain(&error);
+                exit_status::FAILURE
+            }
+        },
         Command::Admin(options) => status_of(administer(&options)),
         Command::Account(options) => status_of(act_as_holder(&options)),
         Command::Preflight(options) => {

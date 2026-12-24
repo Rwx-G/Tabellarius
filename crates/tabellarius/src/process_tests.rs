@@ -11,6 +11,7 @@ mod harness;
 mod imap;
 mod inbound;
 mod pruning;
+mod sandbox;
 
 use std::ffi::OsString;
 use std::future::poll_fn;
@@ -405,10 +406,9 @@ fn child() {
         }
         Some((_, kind)) => {
             let arguments = ["tabellarius", "serve", "--config"].map(OsString::from);
-            crate::run(
-                arguments.into_iter().chain([config]),
-                invalid_registries(kind),
-            )
+            crate::run(arguments.into_iter().chain([config]), || {
+                invalid_registries(kind)
+            })
         }
     };
     std::process::exit(i32::from(status));

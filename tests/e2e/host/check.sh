@@ -435,16 +435,21 @@ holds_what_was_sent() {
 }
 
 # The mail read in $MAIL/$1 is in $MAIL/$2 as it was, whole, under the same
-# keys.
+# keys. Its numbers may be others: a reader that comes before the server made
+# the copies for several accounts makes them itself, in an order of its own.
 kept_mail() {
-  local stored account
+  local account
   cmp "$MAIL/$1/keys" "$MAIL/$2/keys" || fail "other account keys in $2 than in $1"
   for account in "$ACCOUNT" "$OTHER"; do
-    for stored in "$MAIL/$1/$account"/*; do
-      cmp "$stored" "$MAIL/$2/$account/$(basename "$stored")" || fail "a message of $1 is another in $2"
-    done
+    digests "$1" "$account" > /run/harness/digests
+    [ -s /run/harness/digests ] || fail "no message of $1"
+    [ -z "$(digests "$2" "$account" | comm -23 /run/harness/digests -)" ] \
+      || fail "a message of $1 is not in $2 as it was"
   done
 }
+
+# A line for each message of the account $2 read in $MAIL/$1.
+digests() { sha256sum "$MAIL/$1/$2"/* | cut -d ' ' -f 1 | sort; }
 
 # Interrupts the reader twice while it reads, as the keys of a terminal do:
 # every process of its group is told. $1 seconds are between the two.
@@ -487,7 +492,31 @@ sleep "$((PERIOD + 5))"
 [ "$(shown MainPID)" = "$PID" ] || fail "the service did not outlive its watchdog"
 ok "the watchdog is answered"
 
-runs_again() { [ "$(shown SubState)" = running ] && [ "$(shown MainPID)" != "$PID" ]; }
+# A process in the group of the service that is the first to end, as a child of
+# the sandbox makes itself, and that takes all the memory the service may have.
+GROUP=/sys/fs/cgroup$(shown ControlGroup)
+MEMORY=$(shown MemoryMax)
+killed() { sed -n 's/^oom_kill //p' "$GROUP/memory.events"; }
+[ "$(killed)" = 0 ] || fail "$(killed) processes had no memory"
+systemctl set-property --runtime "$SERVICE" MemoryMax=256M
+TAKER=0
+sh -c 'echo 1000 > /proc/$$/oom_score_adj; echo $$ > "$1/cgroup.procs"; exec tail /dev/zero' sh "$GROUP" \
+  2>> "$OUTPUT" || TAKER=$?
+systemctl set-property --runtime "$SERVICE" "MemoryMax=$MEMORY"
+[ "$TAKER" = 137 ] || fail "the process that takes all the memory ends with $TAKER"
+[ "$(killed)" = 1 ] || fail "$(killed) processes were ended for one that takes all the memory"
+sleep 2
+is_running || fail "the service ends with the process that took its memory"
+[ "$(shown MainPID)" = "$PID" ] || fail "the service was started again for a process that took its memory"
+ok "the service goes on when a process beside the server takes all its memory"
+
+# The process is read first: a service that was just killed may still be said to
+# run, and then to have no process.
+runs_again() {
+  local now
+  now=$(shown MainPID)
+  [ "$now" != 0 ] && [ "$now" != "$PID" ] && is_running
+}
 kill -9 "$PID"
 within 30 runs_again || fail "no restart after a kill"
 [ "$(shown NRestarts)" = 1 ] || fail "$(shown NRestarts) restarts after one kill"
@@ -603,6 +632,11 @@ ok "the replacement keeps nothing but a version that runs, and starts no other s
 
 journalctl --namespace=tabellarius --no-pager --output=export > /run/harness/journal
 grep -aq 'connection accepted' /run/harness/journal || fail "the log is not at its most talkative"
+grep -aq 'the pictures of messages are looked at in a confined process' /run/harness/journal \
+  || fail "no child of the sandbox confined itself under the unit"
+if grep -aq 'the sandbox does not start' /run/harness/journal; then
+  fail "a child of the sandbox could not confine itself under the unit"
+fi
 journalctl --no-pager --output=export > /run/harness/host-journal
 grep -aq "^UNIT=$SERVICE$" /run/harness/host-journal || fail "the journal of the host does not know the service"
 STATUS=0
