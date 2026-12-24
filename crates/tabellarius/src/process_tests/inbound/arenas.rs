@@ -89,18 +89,55 @@ fn arena_heaps(site: &Site, pid: u32) -> usize {
     let read = reading.arg(format!("/proc/{pid}/maps")).output();
     let read = read.expect("cat runs");
     assert!(read.status.success(), "{read:?}");
-    let maps = String::from_utf8(read.stdout).expect("text");
-    let is_heap = |line: &&str| {
-        let mut fields = line.split_whitespace();
-        let (Some(range), Some(mode)) = (fields.next(), fields.next()) else {
+    heaps_in(&String::from_utf8(read.stdout).expect("text"))
+}
+
+/// The heaps in the map of a process: each starts at a multiple of
+/// [`HEAP_BYTES`], and what it does not use yet of them is reserved after it.
+/// The start alone tells nothing: the kernel gives the memory of a password
+/// hash a round address too, one in 32 of which is such a multiple.
+fn heaps_in(maps: &str) -> usize {
+    struct Mapping<'a> {
+        start: u64,
+        end: u64,
+        mode: &'a str,
+        is_anonymous: bool,
+    }
+    let mapping = |line| {
+        let fields: Vec<&str> = str::split_whitespace(line).collect();
+        let [range, mode, _, _, _, names @ ..] = &fields[..] else {
             panic!("{line}")
         };
-        let start = range.split('-').next().expect("a start");
-        let start = u64::from_str_radix(start, 16).expect("an address");
-        // Three more fields, and none that names a file.
-        start.is_multiple_of(HEAP_BYTES) && mode == "rw-p" && fields.count() == 3
+        let (start, end) = range.split_once('-').expect("a range");
+        let address = |text| u64::from_str_radix(text, 16).expect("an address");
+        Mapping {
+            start: address(start),
+            end: address(end),
+            mode,
+            is_anonymous: names.is_empty(),
+        }
     };
-    maps.lines().filter(is_heap).count()
+    let mappings: Vec<Mapping<'_>> = maps.lines().map(mapping).collect();
+    let is_heap = |[used, after]: &&[Mapping<'_>; 2]| {
+        used.start.is_multiple_of(HEAP_BYTES)
+            && used.is_anonymous
+            && used.mode == "rw-p"
+            && after.mode == "---p"
+            && after.start == used.end
+            && after.end >= used.start + HEAP_BYTES
+    };
+    mappings.array_windows().filter(is_heap).count()
+}
+
+#[test]
+fn the_memory_of_a_hash_is_no_heap_wherever_it_is() {
+    let maps = "7f0000000000-7f0001300000 rw-p 00000000 00:00 0\n\
+                7f0001300000-7f0001301000 ---p 00000000 00:00 0\n\
+                7f0004000000-7f0004021000 rw-p 00000000 00:00 0\n\
+                7f0004021000-7f0008000000 ---p 00000000 00:00 0\n\
+                7f0008000000-7f0008001000 rw-p 00000000 08:01 7 /lib/x.so\n\
+                7ffc00000000-7ffc00021000 rw-p 00000000 00:00 0 [stack]\n";
+    assert_eq!(heaps_in(maps), 1);
 }
 
 /// The harness tells every server as the unit does. The variable is one of
