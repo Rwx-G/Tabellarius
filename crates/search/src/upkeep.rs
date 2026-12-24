@@ -16,7 +16,7 @@ use tabellarius_types::limits::{
 use tokio::time::sleep;
 
 use crate::family::{IndexError, SearchFamily, WORDS};
-use crate::merge::{self, Merge};
+use crate::merge::{self, Counted, Merge};
 use crate::text::{IndexedText, row_id};
 
 /// Who counts the memory a message takes while it is read: the deliveries,
@@ -125,11 +125,12 @@ pub async fn tend<R: ReadingTurns>(
         tended.unreadable += step.unreadable;
         pause.wait(clock).await;
     }
+    let name = DatabaseName::Account(account);
+    let counted = Counted::read(store, name).await?;
     loop {
         let pause = Pause::from_now(clock);
         let now = store.wall_time_unix_ms()?;
-        let step = move |tx: &DerivedTx<'_>| merge::step(tx, now);
-        let name = DatabaseName::Account(account);
+        let step = move |tx: &DerivedTx<'_>| merge::step(tx, now, counted);
         match store
             .tend_derived::<SearchFamily, _>(name, WORDS, step)
             .await?

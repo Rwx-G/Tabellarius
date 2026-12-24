@@ -702,7 +702,7 @@
 //! and what it does for each is a search of an index. The bytes of the
 //! messages are counted as they come and go ([`Store::mail_usage`]), and the
 //! UIDs a Mailbox lost are kept for the clients that were away
-//! ([`Store::vanished`]).
+//! ([`Store::departed`]).
 //!
 //! A session of a protocol stays in sync by subscribing to its account
 //! ([`Store::subscribe`]): it is told that something was committed, and reads
@@ -810,6 +810,8 @@ mod lifecycle;
 mod lock;
 mod mail_change;
 mod mail_reads;
+#[cfg(any(test, feature = "test-families"))]
+mod mail_test_reads;
 mod mail_views;
 mod mailbox;
 mod mailbox_change;
@@ -899,7 +901,9 @@ pub use lifecycle::{
     FileKind, GapProblem, LifecycleError, LifecycleGap, LifecycleRegistry,
     LifecycleRegistryBuilder, LogStream, RegisteredTable, TableLifecycle, TableOwner,
 };
-pub use mail_reads::{ChangePosition, Mailbox, MailboxCounts, Membership, VanishedUid};
+pub use mail_reads::{ChangePosition, Mailbox, VanishedUid};
+#[cfg(any(test, feature = "test-families"))]
+pub use mail_test_reads::Membership;
 pub use mail_views::{
     Asked, Below, Listed, MailboxKey, MailboxRow, MailboxSlice, MessageFlags, OpenedMailbox,
     Selecting, Slice, StatusCounts, StatusItem,

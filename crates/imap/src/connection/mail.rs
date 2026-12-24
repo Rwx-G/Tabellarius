@@ -15,7 +15,8 @@ use tabellarius_store::{
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, MailboxId};
 use tabellarius_types::limits::{
-    IMAP_ANSWER_RANGES_MAX, IMAP_REMOVALS_HELD_MAX, MAIL_OP_MESSAGES_MAX, MAIL_PAGE_MESSAGES_MAX,
+    IMAP_ANSWER_RANGES_MAX, IMAP_CHANGE_MESSAGE_BYTES, IMAP_REMOVALS_HELD_MAX,
+    MAIL_OP_MESSAGES_MAX, MAIL_PAGE_MESSAGES_MAX,
 };
 
 use super::*;
@@ -491,6 +492,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         self.commit_one(account, op).await
     }
 
+    /// The messages go before the Mailbox, an op of them at a time: others use
+    /// the account in between, and the server is seen to be alive. So a
+    /// deletion that is cut in the middle leaves the Mailbox with those it did
+    /// not reach yet, and the client deletes it again. One that cannot be done
+    /// is refused before the first message goes.
     async fn delete(&mut self, account: AccountId, name: &[u8]) -> Result<Answer, Halt> {
         let Some(found) = self.find(account, name).await? else {
             return Ok(NONEXISTENT);
@@ -519,11 +525,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             };
             // The deletion takes as many as one op may.
             let before = opened.uids.len().saturating_sub(MAIL_OP_MESSAGES_MAX);
-            let slices = opened.uids[..before].chunks(MAIL_OP_MESSAGES_MAX);
-            let ops = slices
-                .map(|uids| MailboxOp::remove_messages(found.id, uids.to_vec()))
-                .chain([MailboxOp::delete_mailbox(found.id)]);
-            match self.commit(account, ops).await? {
+            for uids in opened.uids[..before].chunks(MAIL_OP_MESSAGES_MAX) {
+                self.go_on_with_a_slice()?;
+                let memory = IMAP_CHANGE_MESSAGE_BYTES * uids.len() as u64;
+                let _memory = self.server.changes.take(memory).await;
+                let op = MailboxOp::remove_before_deletion(found.id, uids.to_vec());
+                if let Err(refusal) = self.commit(account, [op]).await? {
+                    return Ok(refusal.answer());
+                }
+            }
+            loop {
+                self.go_on_with_a_slice()?;
+                let store = &self.server.store;
+                let next = store.next_records_to_forget(account, found.id).await?;
+                let Some(forget) = next else { break };
+                // The one that removes nothing refuses what the deletion will.
+                let check = MailboxOp::remove_before_deletion(found.id, Vec::new());
+                if let Err(refusal) = self.commit(account, [check, forget]).await? {
+                    return Ok(refusal.answer());
+                }
+            }
+            let memory = IMAP_CHANGE_MESSAGE_BYTES * MAIL_OP_MESSAGES_MAX as u64;
+            let _memory = self.server.changes.take(memory).await;
+            let op = MailboxOp::delete_mailbox(found.id);
+            match self.commit(account, [op]).await? {
                 Ok(_) => return Ok(DONE),
                 Err(refusal) if refusal.is_for_new_mail => refused = refusal.answer(),
                 Err(refusal) => return Ok(refusal.answer()),

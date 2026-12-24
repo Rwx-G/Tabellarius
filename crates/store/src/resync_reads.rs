@@ -36,8 +36,8 @@ pub struct AbsentUids {
 }
 
 impl Store {
-    /// The UIDs that left a Mailbox past `after`, a page as of
-    /// [`Store::vanished`], if the records of them are all there. That is
+    /// The UIDs that left a Mailbox past `after`, at most
+    /// [`MAIL_PAGE_MESSAGES_MAX`](tabellarius_types::limits::MAIL_PAGE_MESSAGES_MAX), if the records of them are all there. That is
     /// judged for each page, in the same moment as it is read: a prune may
     /// come between two.
     pub async fn departed(

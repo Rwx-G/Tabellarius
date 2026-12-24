@@ -772,8 +772,7 @@ fn a_mailbox_is_created_with_those_above_it() {
             .await
             .expect("deleted");
         let again = site.create("Lists/2026/Rust").await;
-        let read = site.store().mailbox_with_counts(account(), again).await;
-        let (mailbox, _) = read.expect("read").expect("there");
+        let mailbox = site.mailbox(again).await;
         assert!(again != rust && mailbox.uid_validity > 1_796_515_202);
         site.assert_replays("create-replayed").await;
     });
@@ -959,8 +958,7 @@ fn a_subscription_is_changed_once() {
             site.act(AT, MailboxOp::subscribe_mailbox(inbox, subscribed))
                 .await
                 .expect("set");
-            let read = site.store().mailbox_with_counts(account(), inbox).await;
-            let (mailbox, _) = read.expect("read").expect("there");
+            let mailbox = site.mailbox(inbox).await;
             assert_eq!(mailbox.subscribed, subscribed);
             assert_eq!(site.rows(entries).await, [[logged]]);
         }
@@ -1064,10 +1062,9 @@ fn no_message_costs_a_scan() {
             crate::remove_messages::DELETE_EMPTY_THREAD,
             crate::remove_messages::CHILD,
             crate::mailbox_change::BELOW,
-            crate::mail_reads::COUNTS,
-            crate::mail_reads::BY_UID,
             crate::mail_reads::CHANGED,
             crate::mail_reads::VANISHED,
+            crate::prune_changes::LAST_OF_A_SLICE,
             crate::prune_changes::FORGET_VANISHED,
             crate::prune_changes::FORGET_CHANGELOG,
             crate::prune_changes::FORGET_FLOORS,
@@ -1142,6 +1139,32 @@ fn a_mailbox_of_the_reference_size_is_moved_and_deleted_in_slices() {
         assert_eq!(site.members(trash).await.len() as u64, count);
         assert_eq!(names(&site).await, [""; 0]);
         site.check().await;
+    });
+}
+
+/// A slice that goes before the deletion knows what the deletion is refused
+/// for, whatever happened since the one before it.
+#[test]
+fn a_removal_before_a_deletion_is_refused_as_the_deletion_is() {
+    run(async {
+        let site = Site::open("before-deletion").await;
+        fill(&site, 3).await;
+        let inbox = site.role(MailboxRole::Inbox).await;
+        let work = site.create("Work").await;
+        let take = MailboxOp::move_messages(inbox, work, vec![2, 3]);
+        site.act(AT, take).await.expect("moved");
+        let remove = |mailbox| MailboxOp::remove_before_deletion(mailbox, vec![1]);
+        site.act(AT, remove(work)).await.expect("removed");
+        site.create("Work/2026").await;
+        for mailbox in [inbox, work] {
+            let deletion = site.act(AT, MailboxOp::delete_mailbox(mailbox)).await;
+            let removal = site.act(AT, remove(mailbox)).await;
+            let [deletion, removal] =
+                [deletion, removal].map(|done| done.expect_err("refused").to_string());
+            assert_eq!(removal, deletion);
+        }
+        assert_eq!(site.uids(inbox).await, [1]);
+        assert_eq!(site.uids(work).await, [2]);
     });
 }
 

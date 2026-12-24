@@ -604,14 +604,11 @@ fn compare(model: &Model, mail: &BTreeMap<MailboxId, ReadMailbox>, given: &mut G
         let with = |test: fn(&Message, bool) -> bool| {
             let all = expected.members.values();
             all.filter(|(key, deleted)| test(&model.messages[key], *deleted))
-                .count() as u32
+                .count() as u64
         };
-        assert_eq!(read.counts.messages, with(|_, _| true));
-        assert_eq!(
-            read.counts.unseen,
-            with(|m, _| !m.keywords.contains("$seen"))
-        );
-        assert_eq!(read.counts.deleted, with(|_, deleted| deleted));
+        assert_eq!(read.messages, with(|_, _| true));
+        assert_eq!(read.unseen, with(|m, _| !m.keywords.contains("$seen")));
+        assert_eq!(read.deleted, with(|_, deleted| deleted));
     }
 }
 

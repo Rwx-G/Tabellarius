@@ -318,15 +318,26 @@ pub struct RemoveMessages(Stage<AskedMessages, Prepared>);
 struct AskedMessages {
     mailbox: MailboxId,
     uids: Vec<u32>,
-    only_marked: bool,
+    removal: Removal,
+}
+
+/// Why messages are taken out of a Mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// Each of them is to go.
+    Named,
+    /// Those that are marked `\Deleted` are to go.
+    Marked,
+    /// The Mailbox is to be deleted next: none goes unless it can be.
+    BeforeDeletion,
 }
 
 impl RemoveMessages {
-    pub(crate) fn asked(mailbox: MailboxId, uids: Vec<u32>, only_marked: bool) -> Self {
+    pub(crate) fn asked(mailbox: MailboxId, uids: Vec<u32>, removal: Removal) -> Self {
         Self(Stage::Asked(AskedMessages {
             mailbox,
             uids,
-            only_marked,
+            removal,
         }))
     }
 
@@ -341,10 +352,14 @@ impl RemoveMessages {
         let AskedMessages {
             mailbox,
             uids,
-            only_marked,
+            removal,
         } = self.0.asked()?;
         let uids = distinct(uids)?;
         let mailbox = FoundMailbox::find(prepare, mailbox)?;
+        if removal == Removal::BeforeDeletion {
+            check_can_be_deleted(prepare, &mailbox)?;
+        }
+        let only_marked = removal == Removal::Marked;
         let prepared = Prepared::find(prepare, &mailbox, uids, only_marked)?;
         Ok(Self(Stage::Prepared(prepared)))
     }
@@ -364,6 +379,18 @@ impl RemoveMessages {
     }
 }
 
+/// What refuses the deletion of `mailbox`, however many messages it has.
+fn check_can_be_deleted(prepare: &Prepare<'_>, mailbox: &FoundMailbox) -> Result<(), MailboxError> {
+    if mailbox.has_a_role() {
+        return Err(MailboxError::MailboxHasRole);
+    }
+    let child = prepare.query_optional(CHILD, bounds_below(&mailbox.name), |_| Ok(()))?;
+    if child.is_some() {
+        return Err(MailboxError::MailboxHasChildren);
+    }
+    Ok(())
+}
+
 /// Deletes a Mailbox, whose messages leave it as they would one by one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -376,13 +403,7 @@ impl DeleteMailbox {
 
     pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {
         let mailbox = FoundMailbox::find(prepare, self.0.asked()?)?;
-        if mailbox.has_a_role() {
-            return Err(MailboxError::MailboxHasRole);
-        }
-        let child = prepare.query_optional(CHILD, bounds_below(&mailbox.name), |_| Ok(()))?;
-        if child.is_some() {
-            return Err(MailboxError::MailboxHasChildren);
-        }
+        check_can_be_deleted(prepare, &mailbox)?;
         // One more than an op takes is enough to refuse.
         let most = i64::try_from(MAIL_OP_MESSAGES_MAX).unwrap_or(i64::MAX);
         let uids = prepare.query_rows(

@@ -57,7 +57,10 @@ pub fn is_carrier(op: &MailboxOp) -> bool {
 }
 
 /// `usermerge` is what makes a merge go on that has two segments to read
-/// ([`merge`](crate::merge)). `hashsize` bounds what the index gathers in
+/// ([`merge`](crate::merge)), which is also what takes the words of destroyed
+/// messages out: with `deletemerge`, FTS5 would do it too, within the batch
+/// that destroys them. Such a batch would read as much of the index as there
+/// is of them, up to all of it. `hashsize` bounds what the index gathers in
 /// memory before it writes. `pgsz` is the size of a leaf: SQLite keeps 32
 /// bytes of each page for its seal, and a leaf of the size FTS5 takes on its
 /// own would no longer fit a page. It would be cut in two pages, each with a
@@ -77,9 +80,11 @@ const SCHEMA: &str = "
         tokenize = 'trigram remove_diacritics 1'
     );
     INSERT INTO search_words (search_words, rank) VALUES 
-        ('usermerge', 2), ('hashsize', 262144), ('pgsz', 4018);
+        ('usermerge', 2), ('deletemerge', 0), ('hashsize', 262144),
+        ('pgsz', 4018);
     INSERT INTO search_parts (search_parts, rank) VALUES 
-        ('usermerge', 2), ('hashsize', 262144), ('pgsz', 4018);
+        ('usermerge', 2), ('deletemerge', 0), ('hashsize', 262144),
+        ('pgsz', 4018);
     CREATE TABLE search_upkeep (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         messages INTEGER NOT NULL CHECK (messages >= 0),
@@ -129,7 +134,7 @@ impl OpFamily for SearchFamily {
         form: DerivedForm::FullText,
         schema: SCHEMA,
         builder: "message-text",
-        builder_version: 1,
+        builder_version: 2,
         rebuild: Rebuild::InSteps,
         carried_by: &CARRIERS,
     }];

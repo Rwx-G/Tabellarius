@@ -60,6 +60,9 @@ pub(crate) struct LoggedFaults(Mutex<HashMap<Fault, Instant>>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Fault {
     Store(Discriminant<StoreError>),
+    /// The bytes of a message are gone or damaged, which tells nothing of the
+    /// others.
+    Message,
     Delivery(Discriminant<DeliveryError>),
 }
 
@@ -448,7 +451,7 @@ mod tests {
             (almost, true),
         ] {
             tokio::time::advance(elapsed).await;
-            for fault in [closed, other] {
+            for fault in [closed, other, Fault::Message] {
                 assert_eq!(faults.is_to_log(fault), expected);
                 assert!(!faults.is_to_log(fault));
             }
