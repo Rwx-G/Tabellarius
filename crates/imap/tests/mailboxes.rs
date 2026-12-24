@@ -4,16 +4,16 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod generator;
 mod grammar;
 mod mail_store;
 #[expect(dead_code, reason = "the tests of the answers use the rest")]
 mod support;
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use client::{Client, Site, USER, user};
+use generator::{Generator, SEED, seed};
 use imap_codec::ResponseCodec;
 use imap_codec::decode::Decoder;
 use imap_types::fetch::MessageDataItem;
@@ -781,29 +781,6 @@ async fn a_list_under_way_ends_with_the_sign_in() {
     assert_eq!(site.events(), [Event::SignedOut]);
 }
 
-/// A small seeded generator (SplitMix64).
-struct Generator(u64);
-
-impl Generator {
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((mixed ^ (mixed >> 31)) % bound as u64) as usize
-    }
-
-    fn some_of(&mut self, choices: &[u32]) -> Vec<u32> {
-        let mut picked = choices.to_vec();
-        picked.retain(|_| self.below(3) == 0);
-        picked
-    }
-}
-
-/// The variable naming the seed of a run to reproduce, as for the models of
-/// the store.
-const SEED_VARIABLE: &str = "TABELLARIUS_REPLAY_SEED";
-
 /// What a client that believes all it is told knows of the Mailbox.
 #[derive(Default)]
 struct Known {
@@ -889,11 +866,8 @@ impl Known {
 /// go: whatever each was told, and when, it ends with what the store has.
 #[tokio::test]
 async fn every_client_ends_with_the_state_of_the_store() {
-    let seed = std::env::var(SEED_VARIABLE).map_or_else(
-        |_| RandomState::new().hash_one(SEED_VARIABLE),
-        |seed| seed.parse().expect("a seed"),
-    );
-    println!("the seed of this run: {SEED_VARIABLE}={seed}");
+    let seed = seed();
+    println!("the seed of this run: {SEED}={seed}");
     let mut random = Generator(seed);
     let site = Site::open().await;
     let mut boxes = Vec::new();
@@ -912,23 +886,23 @@ async fn every_client_ends_with_the_state_of_the_store() {
     }
     const KEYWORDS: [&str; 5] = ["$seen", "$flagged", "$answered", "work", "$forwarded"];
     for _ in 0..400 {
-        let at = random.below(2);
+        let at = random.index(2);
         let (name, mailbox) = boxes[at];
         let members = site.mail.flags(user(), mailbox).await;
         let uids: Vec<u32> = members.iter().map(|(uid, _)| *uid).collect();
         let picked = random.some_of(&uids);
-        match random.below(14) {
+        match random.index(14) {
             0..3 => {
-                let count = 1 + random.below(4);
-                let keywords = [KEYWORDS[random.below(KEYWORDS.len())]];
+                let count = 1 + random.index(4);
+                let keywords = [KEYWORDS[random.index(KEYWORDS.len())]];
                 site.mail
                     .append(user(), name, &vec![&keywords[..]; count])
                     .await;
             }
             3..6 if !picked.is_empty() => {
                 let action = [FlagAction::Add, FlagAction::Remove, FlagAction::Replace];
-                let keywords = [KEYWORDS[random.below(KEYWORDS.len())]];
-                let change = (action[random.below(3)], &keywords[..], random.below(2) == 0);
+                let keywords = [KEYWORDS[random.index(KEYWORDS.len())]];
+                let change = (action[random.index(3)], &keywords[..], random.index(2) == 0);
                 site.mail.flag(user(), mailbox, &picked, change).await;
             }
             6 if !picked.is_empty() => {
@@ -937,7 +911,7 @@ async fn every_client_ends_with_the_state_of_the_store() {
             }
             7 if !picked.is_empty() => {
                 let to = boxes[1 - at].1;
-                let op = if random.below(2) == 0 {
+                let op = if random.index(2) == 0 {
                     MailboxOp::move_messages(mailbox, to, picked)
                 } else {
                     MailboxOp::copy_messages(mailbox, to, picked)
@@ -947,16 +921,16 @@ async fn every_client_ends_with_the_state_of_the_store() {
             8 => {
                 // What it reads goes to what it knows, and by number no
                 // removal comes between.
-                let which = random.below(clients.len());
+                let which = random.index(clients.len());
                 let (client, _, known) = &mut clients[which];
                 let count = known.messages.len();
                 if count == 0 {
                     continue;
                 }
-                let (first, last) = (1 + random.below(count), 1 + random.below(count));
-                let is_by_uid = random.below(2) == 0;
+                let (first, last) = (1 + random.index(count), 1 + random.index(count));
+                let is_by_uid = random.index(2) == 0;
                 let form = if is_by_uid { "UID FETCH" } else { "FETCH" };
-                let body = ["", " BODY.PEEK[]", " BODY[TEXT]"][random.below(3)];
+                let body = ["", " BODY.PEEK[]", " BODY[TEXT]"][random.index(3)];
                 let command = format!("{form} {first}:{last} (UID FLAGS{body})");
                 let (told, answer) = client.say(&command).await;
                 let is_done = answer == "OK Done";
@@ -969,25 +943,25 @@ async fn every_client_ends_with_the_state_of_the_store() {
             }
             9..13 => {
                 // What it changes itself, by number.
-                let which = random.below(clients.len());
+                let which = random.index(clients.len());
                 let (client, at, known) = &mut clients[which];
                 let count = known.messages.len();
                 if count == 0 {
                     continue;
                 }
-                let range = (1 + random.below(count), 1 + random.below(count));
+                let range = (1 + random.index(count), 1 + random.index(count));
                 let numbers = format!("{}:{}", range.0, range.1);
-                let sign = ["", "+", "-"][random.below(3)];
+                let sign = ["", "+", "-"][random.index(3)];
                 let (flag, stored) = [
                     ("\\Seen", "$seen"),
                     ("work", "work"),
                     ("\\Deleted", "\\deleted"),
-                ][random.below(3)];
+                ][random.index(3)];
                 let other = boxes[1 - *at].0;
-                let is_silent = random.below(2) == 0;
+                let is_silent = random.index(2) == 0;
                 let silent = if is_silent { ".SILENT" } else { "" };
                 let store = format!("STORE {numbers} {sign}FLAGS{silent} ({flag})");
-                let what = random.below(6);
+                let what = random.index(6);
                 let command = match what {
                     0 => "EXPUNGE".to_owned(),
                     1 => format!("MOVE {numbers} {other}"),
@@ -1019,9 +993,9 @@ async fn every_client_ends_with_the_state_of_the_store() {
             }
             _ => {
                 let commands = ["NOOP", "CHECK", "CAPABILITY", "LIST \"\" *", "NAMESPACE"];
-                let which = random.below(clients.len());
+                let which = random.index(clients.len());
                 let (client, _, known) = &mut clients[which];
-                let command = commands[random.below(commands.len())];
+                let command = commands[random.index(commands.len())];
                 for line in client.hear(command).await {
                     known.learn(&line);
                 }

@@ -2270,6 +2270,14 @@ fn listed_or_skipped(
     }
 }
 
+/// [`listed_or_skipped`] of this repository.
+fn real_files(root: &Path) -> Option<Vec<(PathBuf, bool)>> {
+    // Named by scripts/check.sh for a linked work tree.
+    let git_directory = std::env::var_os("TABELLARIUS_GIT_DIR").map(PathBuf::from);
+    let listed = git_files(root, git_directory.as_deref());
+    listed_or_skipped(listed, running_in_ci() || git_directory.is_some())
+}
+
 fn running_in_ci() -> bool {
     std::env::var("CI").is_ok_and(|value| value == "true")
 }
@@ -2361,15 +2369,47 @@ fn check_files(root: &Path, files: &[(PathBuf, bool)]) -> Vec<String> {
 #[test]
 fn tracked_files_have_a_portable_name_and_no_em_dash_emoji_or_carriage_return() {
     let root = workspace_root();
-    // Named by scripts/check.sh for a linked work tree.
-    let git_directory = std::env::var_os("TABELLARIUS_GIT_DIR").map(PathBuf::from);
-    let listed = git_files(&root, git_directory.as_deref());
-    let has_to_run = running_in_ci() || git_directory.is_some();
-    let Some(files) = listed_or_skipped(listed, has_to_run) else {
+    let Some(files) = real_files(&root) else {
         return;
     };
     let problems = check_files(&root, &files);
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The names of environment variables of the project in `text`.
+fn variables(text: &str) -> BTreeSet<String> {
+    let is_in_name = |character: char| {
+        character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+    };
+    let words = text.split(|character: char| !is_in_name(character));
+    words
+        .filter(|word| {
+            word.strip_prefix("TABELLARIUS_")
+                .is_some_and(|name| !name.is_empty())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `docs/testing.md` has every variable the tree reads or sets, and no other.
+#[test]
+fn every_variable_of_the_tests_is_documented() {
+    let root = workspace_root();
+    let Some(files) = real_files(&root) else {
+        return;
+    };
+    let mut used = BTreeSet::new();
+    for (file, is_byte_exact) in files {
+        if is_byte_exact || file.starts_with("docs") {
+            continue;
+        }
+        // One that is gone from the work tree, or is no text, names none.
+        if let Ok(text) = std::fs::read_to_string(root.join(file)) {
+            used.extend(variables(&text));
+        }
+    }
+    let testing = std::fs::read_to_string(root.join("docs/testing.md")).expect("read");
+    assert_eq!(variables(&testing), used, "docs/testing.md, then the tree");
 }
 
 #[test]

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod generator;
 mod grammar;
 mod mail_store;
 #[expect(dead_code, reason = "the tests of the answers use the rest")]
@@ -15,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use client::{Client, Site, USER, user};
+use generator::{Generator, SEED, seed};
 use grammar::end_of_response;
 use imap_codec::ResponseCodec;
 use imap_codec::decode::Decoder;
@@ -25,33 +27,10 @@ use tabellarius_store::{FlagAction, MailboxOp};
 use tokio::io::AsyncReadExt;
 use tokio::task::JoinHandle;
 
-/// The variable that names the seed of a run to do again.
-const SEED: &str = "TABELLARIUS_REPLAY_SEED";
 const CASES: u64 = 8;
 const STEPS: u64 = 60;
 /// Long after every record of these tests, for the prune.
 const LATER_UNIX_MS: i64 = 4_102_444_800_000;
-
-/// SplitMix64.
-struct Generator(u64);
-
-impl Generator {
-    fn below(&mut self, end: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (mixed ^ (mixed >> 31)) % end
-    }
-
-    fn one_in(&mut self, count: u64) -> bool {
-        self.below(count) == 0
-    }
-
-    fn of<'a, T>(&mut self, all: &'a [T]) -> &'a T {
-        &all[self.below(all.len() as u64) as usize]
-    }
-}
 
 /// What a client goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,13 +629,7 @@ async fn elsewhere(site: &Site, random: &mut Generator) {
 
 #[tokio::test]
 async fn clients_that_trust_the_modseqs_end_with_the_state_of_the_store() {
-    let seed = match std::env::var(SEED) {
-        Ok(seed) => seed.parse().expect("a seed"),
-        Err(_) => {
-            use std::hash::BuildHasher;
-            std::collections::hash_map::RandomState::new().hash_one(0)
-        }
-    };
+    let seed = seed();
     for case in 0..CASES {
         let seed = seed.wrapping_add(case);
         println!("{SEED}={seed}");
