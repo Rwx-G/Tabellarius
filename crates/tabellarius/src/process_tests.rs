@@ -2821,6 +2821,13 @@ fn a_password_is_set_and_reset_with_a_link_and_outlives_a_kill() {
     };
     let short = refused(&format!("{first}\ntoo short\n"));
     assert!(short.contains("at least 15 characters"), "{short}");
+    let worded = refused(&format!("{first}\nuser01\n"));
+    assert!(
+        worded.contains("at least 15 characters") && worded.contains("nor `Tabellarius`"),
+        "{worded}"
+    );
+    let listed = refused(&format!("{first}\nqwertyuiopasdfghjkl\n"));
+    assert!(listed.contains("a list of breached passwords"), "{listed}");
     assert!(refused("").contains("ends before the link"));
     assert!(refused(first).contains("ends before the password"));
     let set = activate(&site, &format!("{first}\n{password}\n"));

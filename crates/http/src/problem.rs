@@ -14,7 +14,26 @@ use axum::response::{IntoResponse, Response};
 /// assert_eq!(response.headers()["content-type"], "application/problem+json");
 /// ```
 pub fn problem(status: StatusCode, detail: Option<&str>) -> Response {
-    let mut document = serde_json::Map::new();
+    problem_with(status, detail, serde_json::Map::new())
+}
+
+/// The [`problem`] document with `members` of its own beside those every
+/// problem has, for a client that acts on more than the status.
+///
+/// ```
+/// use axum::http::StatusCode;
+///
+/// let members = [("rules".to_owned(), vec!["too_short"].into())];
+/// let status = StatusCode::UNPROCESSABLE_ENTITY;
+/// let response = tabellarius_http::problem_with(status, None, members.into_iter().collect());
+/// assert_eq!(response.status(), status);
+/// ```
+pub fn problem_with(
+    status: StatusCode,
+    detail: Option<&str>,
+    members: serde_json::Map<String, serde_json::Value>,
+) -> Response {
+    let mut document = members;
     document.insert("status".to_owned(), status.as_u16().into());
     if let Some(title) = status.canonical_reason() {
         document.insert("title".to_owned(), title.into());

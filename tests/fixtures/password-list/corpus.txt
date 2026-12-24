@@ -1,0 +1,17 @@
+# Passwords invented for the tests, as a made-up corpus would count them.
+# Three columns separated by a tab: whether the list made of this corpus
+# holds the password, the count (`-` when the corpus lacks it), the password
+# in its NFKC form. The list keeps as many entries as there are listed lines.
+listed	900000	letmein-fixture
+listed	750000	short-one
+listed	60000	seven lazy lanterns
+listed	60000	copper kettles sing at dawn
+listed	5123	Copper Kettles Sing At Dawn
+listed	5122	été à la plage bleue
+listed	412	四つの青い灯台が海を見ている夜
+listed	77	paper boats on a slow canal 42
+absent	6	marble owls count the tides
+absent	1	nine quiet harbours in winter
+absent	-	copper kettles sing at dusk
+absent	-	seven lazy lantern
+absent	-	a wholly unknown fixture phrase

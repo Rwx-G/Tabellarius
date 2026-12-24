@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run in a container of the server under test: an account is created, its
-# holder sets a password with the Activation link, an Administrator has it
-# reset, and the holder sets another, across a stop of the server. An App
+# holder sets a password with the Activation link, which a breached one does
+# not use up, an Administrator has it reset, and the holder sets another,
+# across a stop of the server. An App
 # password outlives both, and another one is revoked. Neither the files of the
 # data directory nor the log then hold a password, a secret or a token. The
 # databases are sealed: a test of the binary searches what they say.
@@ -11,6 +12,8 @@ set -eu
 . /sut/client.sh
 answers
 
+# 19 characters, in the list the binary embeds.
+BREACHED=qwertyuiopasdfghjkl
 FIRST=$(od -An -v -tx1 -N16 /dev/urandom | tr -d ' \n')
 SECOND=$(od -An -v -tx1 -N16 /dev/urandom | tr -d ' \n')
 
@@ -18,6 +21,11 @@ admin domain add example.com > /dev/null
 CREATED=$(link_of "$(admin account create user01@example.com)")
 admin account show user01@example.com | grep -q '^link  *one is pending' \
   || fail "the pending link is not shown"
+if REFUSED=$(activate "$CREATED" "$BREACHED" 2>&1); then
+  fail "a breached password was set"
+fi
+printf '%s\n' "$REFUSED" | grep -q 'a list of breached passwords' \
+  || fail "a breached password is refused for another reason: $REFUSED"
 activate "$CREATED" "$FIRST" || fail "the first password was not set"
 if activate "$CREATED" "$SECOND" 2> /dev/null; then fail "a link worked twice"; fi
 PHONE=$(app_password user01@example.com Pixel)
@@ -43,11 +51,12 @@ printf '%s\n' "$LISTED" | grep -q 'Tablet$' || fail "an App password is gone"
 if printf '%s\n' "$LISTED" | grep -q 'Pixel$'; then fail "a revoked App password is there"; fi
 admin audit verify || fail "the audit log does not verify"
 stop_server
+echo "ok: a breached password is refused without a network, and the link still works"
 echo "ok: a password is set and reset with Activation links, across a stop"
 echo "ok: an App password outlives the reset, and a revoked one is gone"
 
 secrets() {
-  printf '%s\n' "$FIRST" "$SECOND" "${CREATED#*#}" "${RESET#*#}"
+  printf '%s\n' "$BREACHED" "$FIRST" "$SECOND" "${CREATED#*#}" "${RESET#*#}"
   printf '%s\n' "$PHONE_SECRET" "$TABLET_SECRET"
   printf '%s\n' "$PHONE_SECRET" "$TABLET_SECRET" | tr -d '-'
 }

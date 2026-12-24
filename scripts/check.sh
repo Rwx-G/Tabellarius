@@ -5,7 +5,9 @@
 # CI runs.
 #
 #   sh scripts/check.sh           the PR tier
-#   sh scripts/check.sh release   the PR tier, then the release build
+#   sh scripts/check.sh release   the PR tier, then the release build, whose
+#                                 binary is under 80 MB (NFR-8) and holds
+#                                 the embedded data read-only
 #   sh scripts/check.sh audit     cargo audit (the daily audit workflow)
 #   sh scripts/check.sh miri      the pure unit tests of vfs under Miri
 #                                 (the nightly workflow)
@@ -38,7 +40,10 @@
 # committed Cargo.lock, does the same for the fuzz crate against
 # fuzz/Cargo.lock, which every tier derives from Cargo.lock (see
 # derive_fuzz_lock below), runs typos over the tree and a short smoke of
-# every fuzz target, then lints the workflows with zizmor and actionlint.
+# every fuzz target, then lints the workflows with zizmor and actionlint. It
+# starts with the tests of the Python scripts, in a container without a
+# network: those of scripts/vendor_password_list.py must never reach the
+# service it downloads from.
 # Build output, the crate registry and the cargo-deny advisory database
 # live in the tabellarius-target, tabellarius-cargo-registry and
 # tabellarius-advisory-db volumes, so reruns are incremental; with
@@ -283,6 +288,7 @@ fuzz_targets() {
 }
 
 pr_tier() {
+  in_ci_image 'python3 -B -m unittest discover -s scripts/tests' --network none
   # The workspace tests read fuzz/Cargo.lock and run cargo deny on the fuzz
   # crate, so the lock is derived before them.
   in_ci_image '
@@ -324,7 +330,8 @@ case $TIER in
     # reached the build.
     in_ci_image '
       cargo build --workspace --release --locked
-      /target/release/tabellarius --version'
+      /target/release/tabellarius --version
+      python3 -B scripts/check_release_binary.py /target/release/tabellarius'
     ;;
   audit)
     in_ci_image '

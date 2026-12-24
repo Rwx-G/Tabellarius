@@ -44,3 +44,4 @@ Checked: the file exists, its SHA-256 is the recorded one, and its license is al
 
 | Data set | File | Source | Version | SHA-256 | License | Statement |
 | --- | --- | --- | --- | --- | --- | --- |
+| Breached password list | `crates/auth/data/breached-passwords.bin` | Have I Been Pwned, Pwned Passwords, SHA-1 range API (https://api.pwnedpasswords.com/range/) | downloaded from 2026-12-23 to 2026-12-23 | `424a7bda5fdad4a59ba8ac6eb1cb4e00e3ca437f1caf6f3d29ca397b2a41b587` | none | The source sets no licensing or attribution terms; it is credited anyway |

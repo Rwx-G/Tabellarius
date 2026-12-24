@@ -34,3 +34,7 @@ crates/delivery/tests/fixtures/account-before-usage/data/** binary
 # Fuzz seeds and the key material they were sealed with are raw bytes.
 fuzz/seeds/** binary
 fuzz/fixtures/** binary
+
+# The list of breached passwords and its fixture are arrays of integers.
+crates/auth/data/*.bin binary
+tests/fixtures/password-list/*.bin binary

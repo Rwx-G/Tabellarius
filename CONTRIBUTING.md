@@ -15,7 +15,7 @@ Planning is complete (product brief, PRD, architecture, UX design, epics and sto
 
 ```bash
 sh scripts/check.sh            # pr: the gate of every change (the default)
-sh scripts/check.sh release    # the pr tier, then the release build
+sh scripts/check.sh release    # the pr tier, then the release build and the checks of its binary
 sh scripts/check.sh audit      # cargo audit of Cargo.lock and the derived fuzz/Cargo.lock
 sh scripts/check.sh miri       # the pure unit tests of vfs under Miri
 sh scripts/check.sh kills      # the forced-kill loops and the recovery time of a large account
@@ -110,6 +110,7 @@ A fork under `third_party/` and a fuzz target take the scope of the crate that u
 - New dependencies must carry a license accepted by `deny.toml`. Copyleft licenses (GPL, AGPL, LGPL, MPL, SSPL, EUPL) are refused.
 - An `aws-lc-sys` bump re-checks, in the new version's sources, that aws-lc still cleanses AEAD contexts in `OPENSSL_free` and HMAC contexts in `HMAC_CTX_cleanup`: the `crypto` handles rely on it to zeroize their keys (`crates/crypto/src/handle.rs`).
 - Copied code, forks and embedded data sets get a row in `THIRD_PARTY.md`, and copied files a provenance header, in the commit that adds them.
+- The list of breached passwords is refreshed once per minor release: `python3 scripts/vendor_password_list.py`, on Linux or in the CI image, downloads about 48 GB (32 minutes on 2026-12-23) and writes `crates/auth/data/breached-passwords.bin`. The file and the row it prints for `THIRD_PARTY.md` go in one commit.
 - Every GitHub action is pinned to a commit SHA with its version in a comment, and every container image to a tag and a digest. Dependabot proposes updates weekly, grouped per ecosystem (actions, crates of `Cargo.lock`, Docker images, the e2e Compose file), never a release younger than 7 days, and never the exact pins of `Cargo.toml`, which move only with the architecture.
 - A misspelling is fixed, not added to `_typos.toml`; an entry there silences a word `typos` misreads and says why.
 

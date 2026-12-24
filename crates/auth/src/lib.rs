@@ -19,7 +19,8 @@
 //!
 //! No Administrator sets or reads a password. [`Auth::issue_link`] makes a
 //! link its holder sets one with, through [`Auth::activate`], and what is
-//! stored of the link is a keyed hash.
+//! stored of the link is a keyed hash. No other call sets a password, and it
+//! applies the rules of [`PasswordRule`] before it hashes one.
 //!
 //! A password can be asked for over TLS only: the proof has no other source.
 //!
@@ -49,6 +50,7 @@
 
 mod accounts;
 mod app_password;
+mod breached;
 mod changes;
 mod grant;
 mod hashing;
@@ -64,6 +66,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_audit::{Action, AuditFamily, Target};
+use tabellarius_crypto::MAC_TAG_LEN;
 use tabellarius_directory::AccountState;
 use tabellarius_store::{
     Batch, DatabaseName, JOURNAL_COMMIT_INTERVAL, OpFailure, Store, StoreError,
@@ -83,6 +86,7 @@ pub use crate::app_password::{
     AppPassword, CreateAppPasswordError, LabelRule, LastUse, NewAppPassword,
     RevokeAppPasswordError, Scopes,
 };
+pub use crate::breached::{BreachedPasswords, InvalidBreachedPasswords};
 use crate::changes::Changes;
 pub use crate::grant::Grant;
 use crate::grant::{Basis, Grants};
@@ -96,7 +100,8 @@ pub use crate::ops::{
     RevokeAppPassword, RevokePassword, SecondFactorKind, StoreSecondFactor,
 };
 use crate::ops::{issued_by, number};
-pub use crate::password::{Password, PasswordRule};
+use crate::password::AccountWords;
+pub use crate::password::{BrokenRules, Password, PasswordRule};
 
 /// What somebody signs in with.
 #[derive(Debug)]
@@ -133,10 +138,11 @@ pub enum SignInError {
 /// Why no password was set.
 #[derive(Debug, thiserror::Error)]
 pub enum ActivationError {
-    /// The password cannot be chosen. Nothing was looked at of the link,
-    /// which works as before.
+    /// The password cannot be chosen, for these reasons. A link that works
+    /// goes on working. For one that does not, the words of the account are
+    /// not among the reasons.
     #[error(transparent)]
-    Password(#[from] PasswordRule),
+    Password(#[from] BrokenRules),
     /// The link does not work, for any reason there is.
     #[error("the Activation link does not work: it may be used, expired or replaced by another")]
     LinkRefused,
@@ -219,6 +225,7 @@ type OnFailure = Box<dyn Fn(Protocol) + Send + Sync>;
 /// then: whoever closes the store waits with [`Auth::finish`] first.
 pub struct Auth {
     accounts: Arc<dyn Accounts>,
+    breached: BreachedPasswords<'static>,
     hashing: Hashing,
     failures: Failures,
     /// Told when there is a failure to write.
@@ -235,6 +242,14 @@ pub struct Auth {
     /// The redemptions and new hashes that were handed to the writer.
     #[cfg(test)]
     submitted: std::sync::atomic::AtomicUsize,
+}
+
+/// A link that works, and the account it sets the password of.
+struct Redeemable {
+    account: AccountId,
+    address: Address,
+    generation: u32,
+    hash: [u8; MAC_TAG_LEN],
 }
 
 /// A sign-in that did not succeed yet. It is counted as one that failed when
@@ -261,10 +276,11 @@ impl Drop for Attempt<'_> {
 }
 
 impl Auth {
-    /// Signs in the accounts of `accounts`, and calls `on_failure` for each
-    /// sign-in that fails.
+    /// Signs in the accounts of `accounts`, lets nobody choose a password of
+    /// `breached`, and calls `on_failure` for each sign-in that fails.
     pub fn new(
         accounts: Arc<dyn Accounts>,
+        breached: BreachedPasswords<'static>,
         on_failure: impl Fn(Protocol) + Send + Sync + 'static,
     ) -> Self {
         let grants = Grants::default();
@@ -272,6 +288,7 @@ impl Auth {
         accounts.on_stop(Box::new(move |account| of_stopped.end_account(account)));
         Self {
             accounts,
+            breached,
             hashing: Hashing::new(),
             failures: Failures::default(),
             failed: Notify::new(),
@@ -555,11 +572,55 @@ impl Auth {
         actor: Actor,
         origin: Origin,
     ) -> Result<AccountId, ActivationError> {
-        let chosen = password.chosen()?;
+        // The address of its account is needed for the rules. A link that does
+        // not work is refused after the hash only, so that the time it takes
+        // does not tell.
+        let found = self.redeemable(store, link, surface).await?;
+        let words = AccountWords::of(found.as_ref().map(|found| &found.address));
+        let chosen = password.chosen(&words, self.breached)?;
         let turn = self.hashing.turn().await.ok_or(ActivationError::Busy)?;
-        // Before the link is looked for, so that the time it takes does not
-        // tell whether there is one.
         let hashed = self.hashing.hash(store, turn, chosen).await?;
+        // Again: it may have expired, or the account have changed, meanwhile.
+        // One that began to work, or whose account has another address now,
+        // is refused too: the words of that address were not looked for.
+        let Redeemable {
+            account,
+            generation,
+            hash,
+            ..
+        } = self
+            .redeemable(store, link, surface)
+            .await?
+            .filter(|now| {
+                found.is_some_and(|before| {
+                    (before.account, before.address) == (now.account, now.address.clone())
+                })
+            })
+            .ok_or(ActivationError::LinkRefused)?;
+        let mut batch = Batch::new(actor, origin, store.wall_time_unix_ms()?);
+        batch.push::<AuthFamily>(AuthOp::RedeemActivationLink(RedeemActivationLink {
+            account,
+            principal: surface,
+            generation,
+            hash,
+            password: hashed,
+        }));
+        batch.push::<AuditFamily>(tabellarius_audit::entry(
+            Action::AccountPasswordSet,
+            Target::Account(account),
+        ));
+        self.submit_new_password(store, account, batch).await??;
+        Ok(account)
+    }
+
+    /// What `link` sets the password of where a `surface` presents it; none
+    /// when it does not work there.
+    async fn redeemable(
+        &self,
+        store: &Store,
+        link: &str,
+        surface: PrincipalType,
+    ) -> Result<Option<Redeemable>, ActivationError> {
         let now = store.wall_time_unix_ms()?;
         let hashes: Vec<_> = link::hashes(store, surface, link)?
             .into_iter()
@@ -582,26 +643,19 @@ impl Auth {
                 Ok(None)
             })
             .await?;
-        let (account, generation, hash) = found.ok_or(ActivationError::LinkRefused)?;
-        let account = account_id(account)
-            .and_then(|account| self.accounts.of(account))
-            .filter(|found| found.state == AccountState::Active && found.principal == surface)
-            .ok_or(ActivationError::LinkRefused)?
-            .account;
-        let mut batch = Batch::new(actor, origin, store.wall_time_unix_ms()?);
-        batch.push::<AuthFamily>(AuthOp::RedeemActivationLink(RedeemActivationLink {
-            account,
-            principal: surface,
-            generation,
-            hash,
-            password: hashed,
-        }));
-        batch.push::<AuditFamily>(tabellarius_audit::entry(
-            Action::AccountPasswordSet,
-            Target::Account(account),
-        ));
-        self.submit_new_password(store, account, batch).await??;
-        Ok(account)
+        Ok(found.and_then(|(account, generation, hash)| {
+            let account = self
+                .accounts
+                .of(account_id(account)?)
+                .filter(|found| found.state == AccountState::Active && found.principal == surface)?
+                .account;
+            Some(Redeemable {
+                account,
+                address: self.accounts.address_of(account)?,
+                generation,
+                hash,
+            })
+        }))
     }
 
     /// Writes the failed sign-ins to the journal, those of each interval

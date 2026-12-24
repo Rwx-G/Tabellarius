@@ -739,7 +739,7 @@ async fn a_suspension_in_the_directory_ends_the_sessions() {
         .create_domain(&store, actor(), AT, domain, None)
         .await
         .expect("added");
-    let auth = Auth::new(directory.clone(), |_| ());
+    let auth = Auth::new(directory.clone(), breached(), |_| ());
     let address = Address::parse_typed(USER).expect("an address");
     let neighbour = Address::parse_typed("user02@example.org").expect("an address");
     let mut sessions = Vec::new();

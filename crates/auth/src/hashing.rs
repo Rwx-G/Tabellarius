@@ -16,7 +16,7 @@ use tabellarius_types::limits::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::password::Normalized;
+use crate::password::{Chosen, Normalized};
 
 /// The memory of a hash as argon2 counts it, in KiB.
 const MEMORY_KIB: u32 = {
@@ -110,7 +110,7 @@ impl Hashing {
         &self,
         store: &Store,
         turn: Turn,
-        password: Normalized,
+        password: Chosen,
     ) -> Result<String, Unavailable> {
         #[cfg(test)]
         let probe = Arc::clone(&self.probe);
@@ -118,7 +118,7 @@ impl Hashing {
             .run_blocking(move || {
                 #[cfg(test)]
                 let _hashing = probe.enter();
-                let hashed = hash(&password);
+                let hashed = hash(&password.into_normalized());
                 drop(turn);
                 hashed
             })

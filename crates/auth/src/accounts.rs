@@ -34,6 +34,10 @@ pub trait Accounts: Send + Sync {
     /// a suspension or its closing, once [`Accounts::at`] and
     /// [`Accounts::of`] say so. The sessions of the account end by it.
     fn on_stop(&self, told: OnStop);
+
+    /// The primary address of the account `id`, which no password of it may
+    /// contain.
+    fn address_of(&self, id: AccountId) -> Option<Address>;
 }
 
 /// Every account of the directory is the one of a User.
@@ -60,6 +64,11 @@ impl Accounts for Directory {
 
     fn on_stop(&self, told: OnStop) {
         Directory::on_stop(self, told);
+    }
+
+    fn address_of(&self, id: AccountId) -> Option<Address> {
+        let snapshot = self.snapshot();
+        Some(snapshot.account(id)?.address.clone())
     }
 }
 

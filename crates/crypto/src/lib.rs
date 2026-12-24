@@ -196,6 +196,12 @@
 //! of an [`AppPasswordSecret`], which is made to be typed. [`password_salt`] draws the salts of the password hashes, which are no
 //! secret.
 //!
+//! # Breached passwords
+//!
+//! The embedded list of breached passwords is indexed by SHA-1, the hash its
+//! source publishes. [`BreachedPasswordHash`] computes it for a lookup in
+//! that list and offers nothing else: SHA-1 has no other use here.
+//!
 //! # No asymmetric wrapping
 //!
 //! This crate offers no asymmetric key-wrapping API: every stored key is
@@ -235,6 +241,7 @@
 mod app_password;
 mod blob;
 mod blob_id;
+mod breached;
 mod closed;
 mod error;
 mod handle;
@@ -256,6 +263,7 @@ pub use blob::{
     seal_queue_blob,
 };
 pub use blob_id::{BLOB_ID_LEN, BlobId};
+pub use breached::BreachedPasswordHash;
 pub use error::{
     BlobError, BlobIdError, CredentialError, CryptoError, IntegrityError, InvalidCredentialName,
     MalformedLine,

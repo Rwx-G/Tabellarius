@@ -26,7 +26,7 @@ use rustix::fs::Mode;
 use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, published_through};
 use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
-use tabellarius_auth::Auth;
+use tabellarius_auth::{Auth, BreachedPasswords};
 use tabellarius_config::{Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
 use tabellarius_delivery::{Delivery, Reception};
@@ -396,6 +396,7 @@ impl Server {
         );
         let auth = Arc::new(Auth::new(
             Arc::clone(&directory) as Arc<dyn tabellarius_auth::Accounts>,
+            BreachedPasswords::EMBEDDED,
             self.metrics.failed_sign_ins(),
         ));
         let (imap_auth, imap_store) = (Arc::clone(&auth), Arc::clone(store));

@@ -12,8 +12,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::{Scratch, admin, call, open_store, uri};
 use serde_json::{Value, json};
 use tabellarius_admin::{
-    ACCOUNTS_PATH, ACTIVATION_PATH, AccountCreated, AccountView, Activated, CHANGES_SEGMENT,
-    DOMAINS_PATH, PASSWORD_RESET_SEGMENT, PasswordResetIssued, for_local_peer, router,
+    ACCOUNTS_PATH, ACTIVATION_PATH, AccountCreated, AccountView, Activated, BROKEN_RULES_MEMBER,
+    CHANGES_SEGMENT, DOMAINS_PATH, PASSWORD_RESET_SEGMENT, PasswordResetIssued, for_local_peer,
+    router,
 };
 use tabellarius_config::SettingsBuilder;
 use tabellarius_types::ManualClock;
@@ -127,6 +128,17 @@ async fn a_new_account_and_a_reset_give_a_link_that_sets_the_password() {
     let short = activate(&peer, second.url.expose(), "too short").await;
     assert_eq!(short.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(short.text().contains("at least 15"), "{}", short.text());
+    for (password, rules) in [
+        ("user01", &["too_short", "account_word"][..]),
+        ("short-one", &["too_short", "breached"]),
+        ("copper kettles sing at dawn", &["breached"]),
+    ] {
+        let refused = activate(&peer, second.url.expose(), password).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let problem: Value = serde_json::from_slice(&refused.body).expect("JSON");
+        assert_eq!(problem[BROKEN_RULES_MEMBER], json!(rules), "{problem}");
+        assert!(!refused.text().contains(password), "{problem}");
+    }
 
     let activated: Activated = activate(&peer, second.url.expose(), PASSWORD).await.read();
     assert_eq!(activated.address.expect("there").address, USER);
