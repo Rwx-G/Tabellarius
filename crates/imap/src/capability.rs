@@ -87,6 +87,10 @@ capabilities! {
     Esearch = "ESEARCH",
     /// The result of a `SEARCH` can be saved, and named by `$` (RFC 5182).
     SearchRes = "SEARCHRES",
+    /// `SORT` (RFC 5256).
+    Sort = "SORT",
+    /// `THREAD`, by the stored Conversations (RFC 5256).
+    ThreadReferences = "THREAD=REFERENCES",
     /// `FETCH` gives the parts decoded (RFC 3516).
     Binary = "BINARY",
     /// The usage and the limit of an account (RFC 9208).
@@ -119,6 +123,8 @@ impl Capability {
             | Self::StatusSize
             | Self::Esearch
             | Self::SearchRes
+            | Self::Sort
+            | Self::ThreadReferences
             | Self::Binary
             | Self::Quota
             | Self::QuotaStorage

@@ -16,10 +16,10 @@ use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES, IMAP_APPENDS_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX,
     IMAP_CHANGES_BYTES, IMAP_FAULT_LOG_INTERVAL, IMAP_LONG_COMMANDS_MAX,
-    IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_OUTLINES_MAX, IMAP_READ_JOBS_BYTES,
-    IMAP_READ_JOBS_PER_ACCOUNT_MAX, IMAP_SAVED_RESULTS_BYTES, IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES,
-    IMAP_SELECTED_MESSAGES_MAX, IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX,
-    IMAP_SESSIONS_PER_ACCOUNT_MAX, SPOOL_PIECE_BYTES,
+    IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_ORDERS_PLACES_MAX, IMAP_OUTLINES_MAX,
+    IMAP_READ_JOBS_BYTES, IMAP_READ_JOBS_PER_ACCOUNT_MAX, IMAP_SAVED_RESULTS_BYTES,
+    IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES, IMAP_SELECTED_MESSAGES_MAX,
+    IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX, SPOOL_PIECE_BYTES,
 };
 use tabellarius_types::peer::Peer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -33,6 +33,8 @@ pub struct Server {
     pub(crate) sessions: Arc<AccountSessions>,
     /// The room for commands longer than a peer may send before it signs in.
     pub(crate) long_commands: Arc<Semaphore>,
+    /// The places of [`Self::long_commands`] the orders may have.
+    pub(crate) orders: Arc<Semaphore>,
     /// The room for the messages of the selected Mailboxes.
     pub(crate) selected_messages: Arc<Semaphore>,
     /// The bytes of the search results that are saved.
@@ -180,6 +182,7 @@ impl Server {
             site,
             sessions: Arc::default(),
             long_commands: Arc::new(Semaphore::new(IMAP_LONG_COMMANDS_MAX)),
+            orders: Arc::new(Semaphore::new(IMAP_ORDERS_PLACES_MAX)),
             selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_MAX)),
             saved_results: Arc::new(Semaphore::new(IMAP_SAVED_RESULTS_BYTES)),
             appends: Arc::new(Semaphore::new(IMAP_APPENDS_MAX)),
@@ -278,6 +281,8 @@ struct OfAccount {
     open: usize,
     /// Its share of [`Server::long_commands`].
     long_commands: Arc<Semaphore>,
+    /// The one search for an order that is under way.
+    order_search: Arc<Semaphore>,
     /// Its share of [`Server::selected_messages`].
     selected_messages: Arc<Semaphore>,
     /// Its share of [`Server::saved_results`].
@@ -298,6 +303,7 @@ impl Default for OfAccount {
         Self {
             open: 0,
             long_commands: Arc::new(Semaphore::new(IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX)),
+            order_search: Arc::new(Semaphore::new(1)),
             selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX)),
             saved_results: Arc::new(Semaphore::new(IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES)),
             read_jobs: Arc::new(Semaphore::new(IMAP_READ_JOBS_PER_ACCOUNT_MAX)),
@@ -324,6 +330,7 @@ impl AccountSessions {
             sessions: Arc::clone(self),
             account,
             long_commands: Arc::clone(&of_account.long_commands),
+            order_search: Arc::clone(&of_account.order_search),
             selected_messages: Arc::clone(&of_account.selected_messages),
             saved_results: Arc::clone(&of_account.saved_results),
             read_jobs: Arc::clone(&of_account.read_jobs),
@@ -340,6 +347,8 @@ pub(crate) struct AccountPlace {
     pub(crate) account: AccountId,
     /// The share of the account in [`Server::long_commands`].
     pub(crate) long_commands: Arc<Semaphore>,
+    /// The turn of its searches for an order.
+    pub(crate) order_search: Arc<Semaphore>,
     /// Its share of [`Server::selected_messages`].
     pub(crate) selected_messages: Arc<Semaphore>,
     /// Its share of [`Server::saved_results`].

@@ -34,7 +34,8 @@ pub const PASSWORD: &str = "correct horse";
 /// What is listed once somebody signed in.
 pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 IMAP4rev2 LITERAL+ ID ENABLE IDLE CONDSTORE \
      QRESYNC NAMESPACE UNSELECT UIDPLUS MOVE CHILDREN \
-     LIST-EXTENDED LIST-STATUS SPECIAL-USE STATUS=SIZE ESEARCH SEARCHRES BINARY QUOTA \
+     LIST-EXTENDED LIST-STATUS SPECIAL-USE STATUS=SIZE ESEARCH SEARCHRES SORT THREAD=REFERENCES \
+     BINARY QUOTA \
      QUOTA=RES-STORAGE UTF8=ACCEPT";
 /// The user whose sign-in takes [`SLOW_SIGN_IN`].
 pub const SLOW: &str = "slow";
@@ -262,11 +263,79 @@ pub fn after_esearch(written: &[u8]) -> Option<&[u8]> {
     Some(&after[2..])
 }
 
+/// What comes after the result of a `SORT` or a `THREAD`, when `written` begins
+/// with one: the codec reads lists of a few levels only. Its lists have to be
+/// those of RFC 5256, section 5: a message, those below it one after the other,
+/// then two lists or more, or none.
+pub fn after_arrangement(written: &[u8]) -> Option<&[u8]> {
+    let end = || written.windows(2).position(|pair| pair == b"\r\n");
+    let (is_thread, told) = match written.strip_prefix(b"* SORT") {
+        Some(told) => (false, told),
+        None => (true, written.strip_prefix(b"* THREAD")?),
+    };
+    let after = &written[end().expect("an answer is cut") + 2..];
+    let told = &told[..told.len() - after.len() - 2];
+    let shown = told.escape_ascii();
+    // The MODSEQ of a `SORT` that found something (RFC 7162, section 3.1.9).
+    let modseq = told.windows(9).position(|part| part == b" (MODSEQ ");
+    let told = match modseq.filter(|at| !is_thread && *at > 0) {
+        Some(at) => {
+            let value = told[at + 9..].strip_suffix(b")").expect("a MODSEQ ends");
+            let value = std::str::from_utf8(value).expect("a number");
+            assert!(value.parse::<u64>().expect("a number") > 0, "{shown}");
+            &told[..at]
+        }
+        None => told,
+    };
+    // What each list that is open has: its messages, and its lists.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut before = b' ';
+    let mut bytes = told.iter().copied().enumerate().peekable();
+    if let Some((_, first)) = bytes.next() {
+        assert_eq!(first, b' ', "{shown}");
+        assert!(told.len() > 1, "{shown}");
+    }
+    while let Some((at, byte)) = bytes.next() {
+        match byte {
+            b'1'..=b'9' => {
+                assert!(!is_thread || matches!(before, b'(' | b' '), "{shown}");
+                while bytes.next_if(|(_, byte)| byte.is_ascii_digit()).is_some() {}
+                match open.last_mut() {
+                    Some((messages, 0)) => *messages += 1,
+                    Some(_) => panic!("a message after a list: {shown}"),
+                    None => assert!(!is_thread, "outside of a list: {shown}"),
+                }
+            }
+            b'(' if is_thread => {
+                assert!(!before.is_ascii_digit(), "{shown}");
+                assert!(at == 1 || before != b' ' || !open.is_empty(), "{shown}");
+                if let Some((_, lists)) = open.last_mut() {
+                    *lists += 1;
+                }
+                open.push((0, 0));
+            }
+            b')' => {
+                let (messages, lists) = open.pop().expect("a list is open");
+                assert!(before != b' ' && messages + lists > 0, "{shown}");
+                assert_ne!(lists, 1, "a list for nothing: {shown}");
+            }
+            b' ' => assert!(before.is_ascii_digit(), "{shown}"),
+            _ => panic!("{shown}"),
+        }
+        before = byte;
+    }
+    assert!(
+        open.is_empty() && (told.is_empty() || before != b' '),
+        "{shown}"
+    );
+    Some(after)
+}
+
 /// The lines of `written`, each a response the codec reads whole.
 pub fn lines(written: &[u8]) -> Vec<String> {
     let mut rest = written;
     while !rest.is_empty() {
-        if let Some(after) = after_esearch(rest) {
+        if let Some(after) = after_esearch(rest).or_else(|| after_arrangement(rest)) {
             rest = after;
             continue;
         }

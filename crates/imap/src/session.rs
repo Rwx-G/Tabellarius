@@ -156,6 +156,7 @@ impl Session {
                     | MailCommand::Close { .. }
                     | MailCommand::Fetch(_)
                     | MailCommand::Search(_)
+                    | MailCommand::Arrange(_)
                     | MailCommand::Store(_)
                     | MailCommand::Transfer(_)
                     | MailCommand::Expunge { .. }

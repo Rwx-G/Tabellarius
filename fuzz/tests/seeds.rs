@@ -970,6 +970,16 @@ fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
             ImapEnd::OfStream,
         ),
         (
+            "orders",
+            b"a SORT (DATE REVERSE from size DATE) UTF-8 OR SEEN SUBJECT {2+}\r\n\xc3\xa9\r\n\
+              b UID SORT (reverse ARRIVAL Cc) \"us-ascii\" 1:*,$\r\nc THREAD REFERENCES x TO y\r\n\
+              d UID THREAD references UTF-8 (ALL UNSEEN) NOT 3\r\ne SORT (DISPLAYTO SUBJECT) UTF-8 ALL\r\n\
+              f THREAD ORDEREDSUBJECT UTF-8 ALL\r\ng SORT (TO) UTF-8 TEXT {1+}\r\n\xe9\r\n\
+              h SORT (CC) UTF-8 MODSEQ 5\r\ni THREAD REFERENCES UTF-8 NOT MODSEQ \"/flags/x\" priv 9\r\n",
+            9,
+            ImapEnd::OfStream,
+        ),
+        (
             "brace-in-quotes",
             b"a LOGIN \"x {3+}\r\nabc\" y\r\n",
             1,
@@ -1158,6 +1168,15 @@ fn imap_signed_in_seeds() -> BTreeMap<String, Vec<u8>> {
             "a ENABLE IMAP4rev2\r\nb SELECT inbox\r\nc SEARCH ALL\r\nd CREATE \"u\u{308}\"\r\n\
              e RENAME \"u\u{308}\" \"\\\"\"\r\nf APPEND inbox {1+}\r\nx\r\ng DELETE \"\\\"\"\r\n",
             20,
+        ),
+        (
+            "orders",
+            "a SELECT INBOX\r\nb SORT (REVERSE DATE SUBJECT) UTF-8 ALL\r\n\
+             c UID SORT (ARRIVAL TO) UTF-8 TEXT x\r\nd THREAD REFERENCES UTF-8 1:*\r\n\
+             e UID SEARCH RETURN (SAVE) ALL\r\nf UID THREAD REFERENCES US-ASCII $\r\n\
+             g SORT (SIZE) x ALL\r\nh THREAD REFERENCES UTF-8 5\r\n\
+             i UID SORT (DATE) UTF-8 MODSEQ 1\r\nj THREAD REFERENCES UTF-8 MODSEQ 1\r\n",
+            26,
         ),
         (
             "refused",

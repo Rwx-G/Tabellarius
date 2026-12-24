@@ -178,7 +178,7 @@ impl Search {
     /// It is one search with the turn, the time and the stop of one, and its
     /// keys take of what `memory` counts, before they are read. They are read
     /// after the messages were found, so one that is destroyed in between is
-    /// left out.
+    /// left out. That memory comes with the answer ([`Held`]).
     ///
     /// # Errors
     ///
@@ -189,25 +189,72 @@ impl Search {
         store: &Store,
         memory: &M,
         account: AccountId,
-        mailbox: MailboxId,
+        known: Known,
         query: Query,
         by: &[SortBy],
-    ) -> Result<Vec<Uid>, SearchError> {
+    ) -> Result<Held<Vec<Uid>, M::Taken>, SearchError> {
+        let sorted = self.sort_and_tell(store, memory, account, known, query, (by, false));
+        let Held { answer, memory } = sorted.await?;
+        Ok(Held {
+            answer: answer.uids,
+            memory,
+        })
+    }
+
+    /// [`Search::sort`], with the highest MODSEQ of the messages it gives, each
+    /// as it was when they were put in order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Search::sort`].
+    pub async fn sort_with_modseq<M: SearchMemory>(
+        &self,
+        store: &Store,
+        memory: &M,
+        account: AccountId,
+        known: Known,
+        query: Query,
+        by: &[SortBy],
+    ) -> Result<Held<Sorted, M::Taken>, SearchError> {
+        self.sort_and_tell(store, memory, account, known, query, (by, true))
+            .await
+    }
+
+    /// Sorts by some keys, and reads the MODSEQs when it is to tell the highest.
+    async fn sort_and_tell<M: SearchMemory>(
+        &self,
+        store: &Store,
+        memory: &M,
+        account: AccountId,
+        known: Known,
+        query: Query,
+        (by, tells_modseq): (&[SortBy], bool),
+    ) -> Result<Held<Sorted, M::Taken>, SearchError> {
         self.in_time(async {
+            let mailbox = known.mailbox;
             let matches = self.matches(store, memory, account, mailbox, query, as_they_are);
             let Matches {
                 mut places,
                 turn: _turn,
-                found,
+                mut found,
             } = matches.await?;
+            known.keep(&mut found);
             let by = sort::once_each(by);
             let bytes = sort::memory_of(found.len(), &by).ok_or(SearchError::TooCostly)?;
             let taken = memory.take(bytes).await.ok_or(StoreError::Closed)?;
             keep_one(&mut places);
             let key = key_of(mailbox);
             let sorted = store.read_snapshot(DatabaseName::Account(account), move |snapshot| {
-                let _taken = taken;
-                sort::sorted(snapshot, key, &found, &by)
+                let uids = sort::sorted(snapshot, key, &found, &by)?;
+                let modseq = if tells_modseq {
+                    highest_modseq(snapshot, key, found)?
+                } else {
+                    None
+                };
+                Ok(Held {
+                    answer: Sorted { uids, modseq },
+                    memory: taken,
+                })
             });
             Ok(sorted.await?)
         })
@@ -237,16 +284,18 @@ impl Search {
         store: &Store,
         memory: &M,
         account: AccountId,
-        mailbox: MailboxId,
+        known: Known,
         query: Query,
-    ) -> Result<Vec<ThreadedMessage>, SearchError> {
+    ) -> Result<Held<Vec<ThreadedMessage>, M::Taken>, SearchError> {
         self.in_time(async {
+            let mailbox = known.mailbox;
             let matches = self.matches(store, memory, account, mailbox, query, as_they_are);
             let Matches {
                 mut places,
                 turn: _turn,
-                found,
+                mut found,
             } = matches.await?;
+            known.keep(&mut found);
             let name = DatabaseName::Account(account);
             let found = Arc::new(found);
             let counted = Arc::clone(&found);
@@ -257,8 +306,11 @@ impl Search {
             let taken = memory.take(bytes).await.ok_or(StoreError::Closed)?;
             keep_one(&mut places);
             let threaded = store.read_snapshot(name, move |snapshot| {
-                let _taken = taken;
-                threaded(snapshot, extent, &found)
+                let answer = threaded(snapshot, extent, &found)?;
+                Ok(Held {
+                    answer,
+                    memory: taken,
+                })
             });
             Ok(threaded.await?)
         })
@@ -367,6 +419,83 @@ impl Search {
     }
 }
 
+/// The messages a search puts in order: those of a Mailbox its caller knows.
+/// One that came since is as one that was not found: it could not be left out
+/// of the Conversations afterwards.
+#[derive(Clone, Copy, Debug)]
+pub struct Known {
+    /// The Mailbox.
+    pub mailbox: MailboxId,
+    /// The last of its messages the caller knows.
+    pub last: Uid,
+}
+
+impl Known {
+    /// Every message there is.
+    pub fn all_of(mailbox: MailboxId) -> Self {
+        Self {
+            mailbox,
+            last: Uid::MAX,
+        }
+    }
+
+    /// Takes the others out of `found`, and gives their memory back: what is
+    /// counted from here on is that of those that stay.
+    fn keep(self, found: &mut Vec<Member>) {
+        found.retain(|message| message.uid <= self.last.get());
+        found.shrink_to_fit();
+    }
+}
+
+/// An answer, with the memory it is counted in: that is given back when the
+/// answer goes, or once its holder has other room for it.
+#[derive(Debug)]
+pub struct Held<T, M> {
+    answer: T,
+    memory: M,
+}
+
+impl<T, M> Held<T, M> {
+    /// What `make` makes of the answer, in the same memory. It may take no more
+    /// than the answer does.
+    pub fn map<U>(self, make: impl FnOnce(&T) -> U) -> Held<U, M> {
+        Held {
+            answer: make(&self.answer),
+            memory: self.memory,
+        }
+    }
+
+    /// The answer, for a holder who has other room for it.
+    pub fn into_answer(self) -> T {
+        self.answer
+    }
+}
+
+impl<T, M> Held<Option<T>, M> {
+    /// The answer if there is one: the memory goes back when there is none.
+    pub fn transpose(self) -> Option<Held<T, M>> {
+        let Self { answer, memory } = self;
+        answer.map(|answer| Held { answer, memory })
+    }
+}
+
+impl<T, M> std::ops::Deref for Held<T, M> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.answer
+    }
+}
+
+/// Messages in an order.
+#[derive(Debug)]
+pub struct Sorted {
+    /// Their UIDs.
+    pub uids: Vec<Uid>,
+    /// The highest MODSEQ among them: none when there is no message.
+    pub modseq: Option<u64>,
+}
+
 /// What a search found, with its places and its turn, which it gives back in
 /// that order.
 struct Matches<'a, T> {
@@ -415,17 +544,17 @@ impl FoundMessage {
     }
 }
 
+/// Reads the index that has no more than that, whatever was found.
+const MODSEQS: &str = "SELECT uid, modseq FROM memberships INDEXED BY memberships_by_modseq
+     WHERE mailbox_id = ?1";
+
 fn with_modseqs(
     snapshot: &Snapshot<'_>,
     mailbox: i64,
     mut found: Vec<Member>,
 ) -> Result<Vec<FoundMessage>, StoreError> {
     found.sort_unstable_by_key(|member| member.uid);
-    // By the index that has no more than that, whatever was found.
-    let mut modseqs = snapshot.statement(
-        "SELECT uid, modseq FROM memberships INDEXED BY memberships_by_modseq
-         WHERE mailbox_id = ?1",
-    )?;
+    let mut modseqs = snapshot.statement(MODSEQS)?;
     modseqs.each_row([mailbox], |row| {
         let uid: u32 = row.get(0)?;
         if let Ok(place) = found.binary_search_by_key(&uid, |member| member.uid) {
@@ -441,6 +570,28 @@ fn with_modseqs(
         })
     });
     Ok(found.collect())
+}
+
+/// The highest MODSEQ of those of `found` that are in the Mailbox still.
+fn highest_modseq(
+    snapshot: &Snapshot<'_>,
+    mailbox: i64,
+    mut found: Vec<Member>,
+) -> Result<Option<u64>, StoreError> {
+    found.sort_unstable_by_key(|member| member.uid);
+    let mut highest: Option<i64> = None;
+    let mut modseqs = snapshot.statement(MODSEQS)?;
+    modseqs.each_row([mailbox], |row| {
+        let uid: u32 = row.get(0)?;
+        if found
+            .binary_search_by_key(&uid, |member| member.uid)
+            .is_ok()
+        {
+            highest = highest.max(row.get(1)?);
+        }
+        Ok(())
+    })?;
+    Ok(highest.map(i64::cast_unsigned))
 }
 
 fn uids_of(_: &Snapshot<'_>, _: i64, found: Vec<Member>) -> Result<Vec<Uid>, StoreError> {
@@ -585,7 +736,9 @@ async fn header_of(
 mod tests {
     use tabellarius_store::test_families::create_test_account;
     use tabellarius_store::{MailboxOp, MailboxRole};
-    use tabellarius_types::limits::{DELIVERY_SMALL_MEMORY_BYTES, SEARCH_TEXT_WORDS_MAX};
+    use tabellarius_types::limits::{
+        DELIVERY_SMALL_MEMORY_BYTES, SEARCH_TEXT_WORDS_MAX, STORE_READ_POOL_CONNECTIONS,
+    };
 
     use super::*;
     use crate::sort::SortKey;
@@ -644,60 +797,45 @@ mod tests {
     }
 
     /// The memory of the deliveries, of which the first who asks takes as much as
-    /// a search may, and is held when it gives that back.
+    /// a search may, and waits for it until it is told to go on.
     struct Holding {
         pool: Arc<Semaphore>,
         hold: Mutex<Option<Hold>>,
     }
 
     struct Hold {
-        gives_back: tokio::sync::oneshot::Sender<()>,
-        may_go_on: std::sync::mpsc::Receiver<()>,
-    }
-
-    struct Taken {
-        hold: Mutex<Option<Hold>>,
-        _memory: tokio::sync::OwnedSemaphorePermit,
-    }
-
-    impl Drop for Taken {
-        fn drop(&mut self) {
-            if let Ok(Some(hold)) = self.hold.get_mut().map(Option::take) {
-                let _ = hold.gives_back.send(());
-                let _ = hold.may_go_on.recv_timeout(A_MINUTE);
-            }
-        }
+        asks: tokio::sync::oneshot::Sender<()>,
+        may_go_on: tokio::sync::oneshot::Receiver<()>,
     }
 
     impl SearchMemory for Holding {
-        type Taken = Taken;
+        type Taken = tokio::sync::OwnedSemaphorePermit;
 
-        async fn take(&self, bytes: u64) -> Option<Taken> {
+        async fn take(&self, bytes: u64) -> Option<Self::Taken> {
             let hold = self.hold.lock().expect("not poisoned").take();
-            let bytes = if hold.is_some() {
+            let bytes = if let Some(hold) = hold {
+                hold.asks.send(()).expect("it is waited for");
+                hold.may_go_on.await.expect("told to go on");
                 SEARCH_INDEX_MEMORY_MAX_BYTES
             } else {
                 bytes
             };
             let bytes = u32::try_from(bytes).expect("a share");
-            let pool = Arc::clone(&self.pool);
-            Some(Taken {
-                _memory: pool.acquire_many_owned(bytes).await.ok()?,
-                hold: Mutex::new(hold),
-            })
+            Arc::clone(&self.pool).acquire_many_owned(bytes).await.ok()
         }
     }
 
     /// Longer than anything here takes on a busy machine.
     const A_MINUTE: Duration = Duration::from_secs(60);
 
-    /// While the keys of a sort at the limit are held, or those of the
-    /// Conversations: its account has no other search, others do. And nothing
-    /// is read any more once the memory is given back: a message destroyed then
-    /// is in the answer.
+    /// While the keys of a sort at the limit are read, or those of the
+    /// Conversations: its account has no other search, others do. Its memory
+    /// comes with the answer.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ordering_at_the_limit_holds_its_memory_to_the_end_and_lets_others_search() {
         const MESSAGES: u32 = SEARCHES_AT_ONCE as u32 + 1;
+        const MEMORY: usize = DELIVERY_SMALL_MEMORY_BYTES as usize;
+        const SHARE: usize = SEARCH_INDEX_MEMORY_MAX_BYTES as usize;
         for is_sort in [true, false] {
             let mut site = Site::open(&format!("ordering-limit-{is_sort}")).await;
             let account = site.account;
@@ -713,59 +851,107 @@ mod tests {
             site.submit(MailboxOp::create_role_mailboxes(2)).await;
             let inbox_of_other = site.inbox().await;
             site.add(inbox_of_other, "Subject: lunch\n\nbody").await;
-            site.account = account;
 
             let search = Search {
                 deadline: A_MINUTE,
                 messages_per_place: 1,
                 ..Search::new()
             };
-            let (gives_back, given_back) = tokio::sync::oneshot::channel();
-            let (go_on, may_go_on) = std::sync::mpsc::channel();
+            let (asks, asked) = tokio::sync::oneshot::channel();
+            let (go_on, may_go_on) = tokio::sync::oneshot::channel();
             let memory = Holding {
-                pool: Arc::new(Semaphore::new(DELIVERY_SMALL_MEMORY_BYTES as usize)),
-                hold: Mutex::new(Some(Hold {
-                    gives_back,
-                    may_go_on,
-                })),
+                pool: Arc::new(Semaphore::new(MEMORY)),
+                hold: Mutex::new(Some(Hold { asks, may_go_on })),
             };
             let store = site.store();
             let ordering = async {
-                let all = Query::all();
+                let (known, all) = (Known::all_of(trash), Query::all());
                 if is_sort {
                     let by = [SortBy {
                         key: SortKey::Subject,
                         is_reversed: false,
                     }];
-                    let sorted = search.sort(store, &memory, account, trash, all, &by);
+                    let sorted = search.sort(store, &memory, account, known, all, &by);
                     sorted.await.expect("sorted")
                 } else {
-                    let threads = search.thread(store, &memory, account, trash, all).await;
-                    let threads = threads.expect("threaded");
-                    threads.iter().map(|message| message.uid).collect()
+                    let threads = search.thread(store, &memory, account, known, all).await;
+                    let uids = |threads: &Vec<ThreadedMessage>| {
+                        threads.iter().map(|message| message.uid).collect()
+                    };
+                    threads.expect("threaded").map(uids)
                 }
             };
             let meanwhile = async {
-                given_back.await.expect("the memory is given back");
-                assert_eq!(search.places.available_permits(), SEARCHES_AT_ONCE - 1);
+                asked.await.expect("the memory is asked for");
+                // With every connection that reads the account in use, the keys
+                // are waited for.
+                let mut readers = Vec::new();
+                for _ in 0..STORE_READ_POOL_CONNECTIONS {
+                    let (starts, started) = tokio::sync::oneshot::channel();
+                    let (end, may_end) = std::sync::mpsc::channel::<()>();
+                    let name = DatabaseName::Account(account);
+                    let mut reader = Box::pin(store.read_snapshot(name, move |_| {
+                        starts.send(()).expect("it is waited for");
+                        may_end.recv_timeout(A_MINUTE).expect("told to end");
+                        Ok(())
+                    }));
+                    tokio::select! {
+                        _ = &mut reader => panic!("it ended"),
+                        started = started => started.expect("it reads"),
+                    }
+                    readers.push((reader, end));
+                }
+                assert_eq!(search.places.available_permits(), 0);
+                go_on.send(()).expect("it waits");
+                timeout(A_MINUTE, async {
+                    while search.places.available_permits() != SEARCHES_AT_ONCE - 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("it keeps one place");
                 let turn = search.lock_accounts().get(&account).cloned();
                 let turn = turn.expect("the account has a search");
                 assert!(turn.try_lock().is_err(), "its turn is over");
                 drop(turn);
+                assert_eq!(memory.pool.available_permits(), MEMORY - SHARE);
                 let text = Query::subject("lunch");
                 let found = search.find(store, &memory, other, inbox_of_other, text);
                 assert_eq!(found.await.expect("not refused").len(), 1);
-                site.destroy(vec![1]).await;
-                go_on.send(()).expect("it waits");
+                for (reader, end) in readers {
+                    end.send(()).expect("it reads");
+                    reader.await.expect("read");
+                }
             };
             let (uids, ()) = tokio::join!(ordering, meanwhile);
             assert_eq!(
-                uids,
+                *uids,
                 (1..=MESSAGES).filter_map(Uid::new).collect::<Vec<_>>()
             );
             assert!(search.lock_accounts().is_empty());
             assert_eq!(search.places.available_permits(), SEARCHES_AT_ONCE);
+            assert_eq!(memory.pool.available_permits(), MEMORY - SHARE);
+            drop(uids);
+            assert_eq!(memory.pool.available_permits(), MEMORY);
         }
+    }
+
+    /// What came since is not only left out: the room it was read into is given
+    /// back.
+    #[test]
+    fn the_messages_a_caller_does_not_know_take_no_memory() {
+        let mut found: Vec<_> = (1..=2_000)
+            .map(|uid| Member {
+                key: i64::from(uid),
+                uid,
+            })
+            .collect();
+        let known = Known {
+            mailbox: MailboxId::from_allocated(NonZeroU64::MIN),
+            last: Uid::new(3).expect("not zero"),
+        };
+        known.keep(&mut found);
+        assert_eq!((found.len(), found.capacity()), (3, 3));
     }
 
     #[tokio::test]
@@ -808,11 +994,12 @@ mod tests {
                 && search.places.available_permits() == SEARCHES_AT_ONCE
         };
         let (store, account) = (site.store(), site.account);
+        let known = Known::all_of(inbox);
         let none = Counted(Arc::new(Semaphore::new(0)));
-        let sorted = search.sort(store, &none, account, inbox, Query::all(), &by);
+        let sorted = search.sort(store, &none, account, known, Query::all(), &by);
         assert!(matches!(sorted.await, Err(SearchError::TooCostly)));
         assert!(is_free());
-        let threaded = search.thread(store, &none, account, inbox, Query::all());
+        let threaded = search.thread(store, &none, account, known, Query::all());
         assert!(matches!(threaded.await, Err(SearchError::TooCostly)));
         assert!(is_free());
 
@@ -820,9 +1007,9 @@ mod tests {
         let memory = Counted(Arc::new(Semaphore::new(BYTES)));
         for polls in 1..40 {
             let mut sort = std::pin::pin!(async {
-                let sorted = search.sort(store, &memory, account, inbox, Query::all(), &by);
+                let sorted = search.sort(store, &memory, account, known, Query::all(), &by);
                 assert_eq!(sorted.await.expect("sorted").len(), 1);
-                let threaded = search.thread(store, &memory, account, inbox, Query::all());
+                let threaded = search.thread(store, &memory, account, known, Query::all());
                 assert_eq!(threaded.await.expect("threaded").len(), 1);
             });
             let mut left = polls;

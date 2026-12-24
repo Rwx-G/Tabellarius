@@ -1030,6 +1030,8 @@ So that AD-7 and the `imap-codec` pin are confirmed before the IMAP epic builds 
 **Then** at least one upstream pull request is open, and the pins are confirmed or changed in the verdict
 **And** `spikes/s5-imap/VERDICT.md` states the exit rule and its result, and the spine's Deferred entries for §13 Q2, Q4 and Q5 are updated
 
+Story 3.10 removed `spikes/s5-imap/` once the nightly tier had its runs; the verdict stays in the git history (`b4a3fab`).
+
 ### Story 1.18: Spike S6, mail-auth and mail-parser checks
 
 As the owner,

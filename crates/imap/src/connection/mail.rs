@@ -184,6 +184,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 self.long_command = None;
                 answer
             }
+            MailCommand::Arrange(arrange) => self.arrange(account, arrange).await?,
             MailCommand::Store(change) => self.store_flags(account, change).await?,
             MailCommand::Transfer(transfer) => self.transfer(account, transfer).await?,
             MailCommand::Expunge { only } => self.expunge(account, only).await?,

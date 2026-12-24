@@ -8,6 +8,7 @@ use imap_types::status::StatusDataItemName;
 use tabellarius_types::limits::IMAP_LIST_PATTERNS_MAX;
 
 use crate::append::APPEND;
+use crate::arrangement::Arrange;
 use crate::fetch::{Fetch, FetchItem, Unread};
 use crate::message_change::{StoreFlags, Transfer, read_expunged};
 use crate::number_set::NumberSet;
@@ -81,6 +82,8 @@ pub enum MailCommand {
     Fetch(Fetch),
     /// `SEARCH` or `UID SEARCH`.
     Search(Search),
+    /// `SORT` or `THREAD`, or one of them by UIDs.
+    Arrange(Arrange),
     /// `STORE` or `UID STORE`.
     Store(StoreFlags),
     /// `COPY` or `MOVE`, or one of them by UIDs.
@@ -154,7 +157,7 @@ pub const STATUS_ITEMS: [(&str, StatusDataItemName); 9] = [
 /// Reads what follows the name of a command.
 type Read = fn(Scanner<'_>) -> Option<MailCommand>;
 
-const COMMANDS: [(&str, Read); 24] = [
+const COMMANDS: [(&str, Read); 26] = [
     ("CHECK", |rest| alone(rest, MailCommand::Check)),
     ("SELECT", |rest| select(rest, false)),
     ("EXAMINE", |rest| select(rest, true)),
@@ -188,6 +191,8 @@ const COMMANDS: [(&str, Read); 24] = [
     }),
     ("FETCH", |rest| fetch(rest, false)),
     ("SEARCH", |rest| search(rest, false)),
+    ("SORT", |rest| sort(rest, false)),
+    ("THREAD", |rest| thread(rest, false)),
     ("STORE", |rest| store(rest, false)),
     ("COPY", |rest| transfer(rest, false, false)),
     ("MOVE", |rest| transfer(rest, false, true)),
@@ -199,6 +204,8 @@ const COMMANDS: [(&str, Read); 24] = [
         match rest.atom()?.to_ascii_uppercase().as_str() {
             "FETCH" => fetch(rest, true),
             "SEARCH" => search(rest, true),
+            "SORT" => sort(rest, true),
+            "THREAD" => thread(rest, true),
             "STORE" => store(rest, true),
             "COPY" => transfer(rest, true, false),
             "MOVE" => transfer(rest, true, true),
@@ -245,6 +252,7 @@ impl MailCommand {
             Self::List(list) => has_modseq(&list.status),
             Self::Fetch(fetch) => fetch.items.contains(&FetchItem::ModSeq),
             Self::Search(search) => search.tells_modseq,
+            Self::Arrange(arrange) => arrange.search.tells_modseq,
             Self::Store(change) => change.unchanged_since.is_some(),
             _ => false,
         };
@@ -290,6 +298,14 @@ fn fetch(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
 
 fn search(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
     Search::read(rest, by_uid).map(MailCommand::Search)
+}
+
+fn sort(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
+    Arrange::read_sort(rest, by_uid).map(MailCommand::Arrange)
+}
+
+fn thread(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
+    Arrange::read_thread(rest, by_uid).map(MailCommand::Arrange)
 }
 
 fn store(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
@@ -567,7 +583,8 @@ mod tests {
             "UID EXPUNGE",
             "UID EXPUNGE 1 2",
             "UID SEARCH",
-            "UID SORT (DATE) UTF-8 ALL",
+            "UID SORT (DATE) ALL",
+            "UID THREAD REFERENCES",
             "COPY 1",
             "COPY a b",
             "MOVE 1 a b",

@@ -149,16 +149,31 @@ impl Search {
         } else {
             None
         };
-        let names_charset = skip_word(&mut rest, "CHARSET");
-        let mut is_known = true;
-        if names_charset {
+        if skip_word(&mut rest, "CHARSET") {
             rest.space()?;
-            let charset = rest.astring_bytes()?;
-            is_known = ["US-ASCII", "UTF-8"]
-                .iter()
-                .any(|known| charset.eq_ignore_ascii_case(known.as_bytes()));
-            rest.space()?;
+            let search = Self::read_in_charset(rest, by_uid)?;
+            return Some(Self { returns, ..search });
         }
+        let search = Self::read_keys(rest, by_uid, true)?;
+        Some(Self {
+            returns,
+            names_charset: false,
+            ..search
+        })
+    }
+
+    /// Reads a charset and the conditions after it.
+    pub(crate) fn read_in_charset(mut rest: Scanner<'_>, by_uid: bool) -> Option<Self> {
+        let charset = rest.astring_bytes()?;
+        let is_known = ["US-ASCII", "UTF-8"]
+            .iter()
+            .any(|known| charset.eq_ignore_ascii_case(known.as_bytes()));
+        rest.space()?;
+        Self::read_keys(rest, by_uid, is_known)
+    }
+
+    /// Reads the conditions, unless the charset of their texts is not known.
+    fn read_keys(rest: Scanner<'_>, by_uid: bool, is_known: bool) -> Option<Self> {
         let mut keys = Keys {
             rest,
             count: 0,
@@ -176,8 +191,8 @@ impl Search {
         };
         Some(Self {
             by_uid,
-            returns,
-            names_charset,
+            returns: None,
+            names_charset: true,
             tells_modseq: keys.has_modseq,
             text_bytes: if key.is_ok() { keys.text_bytes } else { 0 },
             key,
