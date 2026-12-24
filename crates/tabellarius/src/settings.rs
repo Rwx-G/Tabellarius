@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tabellarius_auth::{Limits, Rate};
 use tabellarius_config::{
     Handle, Range, Setting, SettingsBuilder, SettingsRegistry, SettingsRegistryError, TextBounds,
 };
@@ -13,7 +14,9 @@ use tabellarius_directory::Directory;
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
-    MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES,
+    MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SIGN_IN_ACCOUNT_BURST_DEFAULT, SIGN_IN_BURST_MAX,
+    SIGN_IN_BURST_MIN, SIGN_IN_INTERVAL_DEFAULT, SIGN_IN_INTERVAL_MAX, SIGN_IN_INTERVAL_MIN,
+    SIGN_IN_KNOWN_SOURCE_FOR, SIGN_IN_SOURCE_BURST_DEFAULT, SMTP_MESSAGE_SIZE_MAX_BYTES,
     SMTP_MESSAGE_SIZE_MIN_BYTES,
 };
 use tabellarius_types::peer::TrustedRelays;
@@ -277,6 +280,118 @@ impl SmtpInboundSettings {
     }
 }
 
+const fn sign_in_burst(key: &'static str, reason: &'static str, default: u32) -> Setting<i64> {
+    Setting {
+        key,
+        reason,
+        default: default as i64,
+        bounds: Range {
+            min: SIGN_IN_BURST_MIN as i64,
+            max: SIGN_IN_BURST_MAX as i64,
+        },
+        needs_restart: false,
+        weakens_security: true,
+        public: false,
+        personal: false,
+    }
+}
+
+const fn sign_in_time(
+    key: &'static str,
+    reason: &'static str,
+    default: Duration,
+    bounds: Range<Duration>,
+) -> Setting<Duration> {
+    Setting {
+        key,
+        reason,
+        default,
+        bounds,
+        needs_restart: false,
+        weakens_security: true,
+        public: false,
+        personal: false,
+    }
+}
+
+const SIGN_IN_INTERVALS: Range<Duration> = Range {
+    min: SIGN_IN_INTERVAL_MIN,
+    max: SIGN_IN_INTERVAL_MAX,
+};
+
+const AUTH_SOURCE_BURST: Setting<i64> = sign_in_burst(
+    "auth.limits.source_burst",
+    "the failed sign-ins one network may have in a row, over every protocol, before it has to wait: more lets a guesser try more, fewer makes the people who share a network wait for each other",
+    SIGN_IN_SOURCE_BURST_DEFAULT,
+);
+
+const AUTH_SOURCE_INTERVAL: Setting<Duration> = sign_in_time(
+    "auth.limits.source_interval",
+    "how long a network that had its failed sign-ins waits for each one more",
+    SIGN_IN_INTERVAL_DEFAULT,
+    SIGN_IN_INTERVALS,
+);
+
+const AUTH_ACCOUNT_BURST: Setting<i64> = sign_in_burst(
+    "auth.limits.account_burst",
+    "the failed sign-ins one address may have in a row, from all networks together, before those that did not sign in to it lately have to wait: more lets a guesser with many networks try more, fewer lets it keep the owner out of a new network more easily",
+    SIGN_IN_ACCOUNT_BURST_DEFAULT,
+);
+
+const AUTH_ACCOUNT_INTERVAL: Setting<Duration> = sign_in_time(
+    "auth.limits.account_interval",
+    "how long an address that had its failed sign-ins waits for each one more",
+    SIGN_IN_INTERVAL_DEFAULT,
+    SIGN_IN_INTERVALS,
+);
+
+const AUTH_KNOWN_SOURCE_FOR: Setting<Duration> = sign_in_time(
+    "auth.limits.known_source_for",
+    "how long after a sign-in to an account its network is spared the limit of the account: shorter makes an owner who is seldom there wait during an attack, and nothing spares anybody",
+    SIGN_IN_KNOWN_SOURCE_FOR,
+    Range {
+        min: Duration::ZERO,
+        max: SIGN_IN_KNOWN_SOURCE_FOR,
+    },
+);
+
+/// The `auth.limits` section: how often somebody may try to sign in.
+#[derive(Clone)]
+pub(crate) struct AuthLimitsSettings {
+    source_burst: Handle<i64>,
+    source_interval: Handle<Duration>,
+    account_burst: Handle<i64>,
+    account_interval: Handle<Duration>,
+    known_source_for: Handle<Duration>,
+}
+
+impl AuthLimitsSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            source_burst: settings.register(AUTH_SOURCE_BURST),
+            source_interval: settings.register(AUTH_SOURCE_INTERVAL),
+            account_burst: settings.register(AUTH_ACCOUNT_BURST),
+            account_interval: settings.register(AUTH_ACCOUNT_INTERVAL),
+            known_source_for: settings.register(AUTH_KNOWN_SOURCE_FOR),
+        }
+    }
+
+    /// The section as the crate `auth` reads it, at each sign-in.
+    pub(crate) fn source(&self) -> impl Fn() -> Limits + Send + Sync + 'static {
+        let section = self.clone();
+        let rate = |burst: &Handle<i64>, interval: &Handle<Duration>| Rate {
+            // The registry takes no other number. The least there is for one.
+            burst: u32::try_from(burst.get()).unwrap_or(SIGN_IN_BURST_MIN),
+            interval: interval.get(),
+        };
+        move || Limits {
+            source: rate(&section.source_burst, &section.source_interval),
+            account: rate(&section.account_burst, &section.account_interval),
+            known_source_for: section.known_source_for.get(),
+        }
+    }
+}
+
 /// The `server` section: the settings of the process itself.
 pub(crate) struct ServerSettings {
     /// How long a stop may take, the close of the store included, read when
@@ -300,6 +415,7 @@ pub(crate) struct Sections {
     pub(crate) acme: AcmeSettings,
     pub(crate) mta_sts: MtaStsSettings,
     pub(crate) smtp_inbound: SmtpInboundSettings,
+    pub(crate) auth_limits: AuthLimitsSettings,
 }
 
 impl Sections {
@@ -313,6 +429,7 @@ impl Sections {
         let acme = AcmeSettings::register(&mut settings);
         let mta_sts = MtaStsSettings::register(&mut settings);
         let smtp_inbound = SmtpInboundSettings::register(&mut settings);
+        let auth_limits = AuthLimitsSettings::register(&mut settings);
         more(&mut settings);
         Ok(Self {
             registry: settings.build()?,
@@ -321,6 +438,7 @@ impl Sections {
             acme,
             mta_sts,
             smtp_inbound,
+            auth_limits,
         })
     }
 }
@@ -328,4 +446,16 @@ impl Sections {
 /// Every setting of this build.
 pub(crate) fn assemble() -> Result<Sections, SettingsRegistryError> {
     Sections::with(|_| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The settings and the limits both have defaults.
+    #[test]
+    fn the_sign_ins_are_limited_as_the_crate_says_by_default() {
+        let sections = assemble().expect("valid");
+        assert_eq!(sections.auth_limits.source()(), Limits::default());
+    }
 }

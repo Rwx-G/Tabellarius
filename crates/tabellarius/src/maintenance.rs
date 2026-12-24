@@ -232,7 +232,8 @@ impl Repeats {
 /// The credentials of a server without accounts.
 #[cfg(test)]
 pub(crate) fn auth_of_nobody() -> Arc<Auth> {
-    use tabellarius_auth::{Accounts, BreachedPasswords, OnStop, Principal};
+    use tabellarius_auth::{Accounts, BreachedPasswords, Limits, OnStop, Principal};
+    use tabellarius_types::SystemClock;
     use tabellarius_types::address::Address;
     use tabellarius_types::id::AccountId;
 
@@ -254,11 +255,14 @@ pub(crate) fn auth_of_nobody() -> Arc<Auth> {
         }
     }
 
-    Arc::new(Auth::new(
+    let auth = Auth::new(
         Arc::new(Nobody),
         BreachedPasswords::EMBEDDED,
-        |_| (),
-    ))
+        Arc::new(SystemClock),
+        Limits::default,
+        |_, _| (),
+    );
+    Arc::new(auth.expect("a key"))
 }
 
 #[cfg(test)]

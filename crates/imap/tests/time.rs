@@ -12,8 +12,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use support::{
-    HAS_NO_PSEUDONYM, NEVER, Over, PANICS, PASSWORD, SLOW, SLOW_SIGN_IN, Script, Stage, TAKEN_BACK,
-    UNKNOWN_FOR_NOW,
+    HAS_NO_PSEUDONYM, LIMITED, NEVER, Over, PANICS, PASSWORD, SLOW, SLOW_SIGN_IN, Script, Stage,
+    TAKEN_BACK, UNKNOWN_FOR_NOW,
 };
 use tabellarius_imap::{Event, serve, serve_plaintext};
 use tabellarius_types::limits::{
@@ -478,6 +478,7 @@ async fn every_event_happens() {
     for (over, sent) in [
         (Over::Tls, "a LOGIN 7 x\r\n".repeat(5)),
         (Over::Tls, format!("a LOGIN {UNKNOWN_FOR_NOW} x\r\n")),
+        (Over::Tls, format!("a LOGIN {LIMITED} x\r\n")),
         (Over::Tls, "a X\r\n".repeat(10)),
         (Over::Tls, "a ID ({99999}\r\n".to_owned()),
         (Over::Tls, "a ID ({99999+}\r\n".to_owned()),

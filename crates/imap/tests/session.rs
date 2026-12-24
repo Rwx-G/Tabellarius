@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 
 use imap_types::utils::indicators::is_atom_char;
 use support::{
-    HAS_NO_PSEUDONYM, Heard, Over, PANICS, PASSWORD, Stage, TAKEN_BACK, UNKNOWN_FOR_NOW,
+    HAS_NO_PSEUDONYM, Heard, LIMITED, Over, PANICS, PASSWORD, Stage, TAKEN_BACK, UNKNOWN_FOR_NOW,
     assert_same,
 };
 use tabellarius_imap::{Capability, Event};
@@ -464,6 +464,20 @@ async fn a_session_ends_with_its_failed_sign_ins() {
     };
     assert_eq!(failed, [Event::SignInRefused; IMAP_FAILED_SIGN_INS_MAX]);
     assert_eq!(*last, Event::TooManyFailedSignIns);
+}
+
+#[tokio::test]
+async fn a_peer_that_is_limited_is_told_for_how_long_until_its_session_ends() {
+    let sent = format!("a LOGIN {LIMITED} x\r\n").repeat(IMAP_FAILED_SIGN_INS_MAX + 1);
+    let heard = say(Over::Tls, sent.as_bytes()).await;
+    let (last, before) = heard.lines.split_last().expect("answers");
+    // Rounded up: a client that comes back then is not limited again.
+    let told = "a NO [LIMIT] Too many sign-ins; try again in 42 seconds";
+    assert_eq!(before, [told; IMAP_FAILED_SIGN_INS_MAX]);
+    assert_eq!(last, "* BYE Too many failed sign-ins");
+    let mut events = vec![Event::SignInLimited; IMAP_FAILED_SIGN_INS_MAX];
+    events.push(Event::TooManyFailedSignIns);
+    assert_eq!(heard.events, events);
 }
 
 /// It has not failed, however often it is told so, and may still sign in.

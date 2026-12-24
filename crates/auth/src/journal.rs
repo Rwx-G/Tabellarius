@@ -1,25 +1,28 @@
-//! The journal of the sign-ins (AD-12, NFR-23): a row for each success, and
-//! the failures counted together over each interval of the journal. An hour
+//! The journal of the sign-ins (AD-12, NFR-23): those that succeed for one
+//! account from one network through one protocol share a row for each hour, as
+//! do those past [`SIGN_IN_SUCCESS_ROWS_PER_HOUR`] of an account, and
+//! the failures are counted together over each interval of the journal. An hour
 //! has so many rows of failures; past them the failures of the hour share one
 //! row, so that a flood does not fill the disk. The rows of the journal itself
 //! are what is counted when an hour or the process begins, so a server that
 //! starts again and again has the budget of one that does not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tabellarius_crypto::MacKey;
-use tabellarius_store::{JournalRows, JournalTx};
+use tabellarius_store::{DatabaseName, JournalRows, JournalTx, Store, StoreError};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     SIGN_IN_EVENTS_PER_PRUNE, SIGN_IN_FAILURE_COUNTS_BYTES, SIGN_IN_FAILURE_ROWS_PER_HOUR,
-    SIGN_IN_FAILURE_ROWS_PER_INTERVAL,
+    SIGN_IN_FAILURE_ROWS_PER_INTERVAL, SIGN_IN_KNOWN_SOURCE_FOR, SIGN_IN_KNOWN_SOURCES_MAX,
+    SIGN_IN_KNOWN_SOURCES_PER_ACCOUNT_MAX, SIGN_IN_SUCCESS_ROWS_PER_HOUR,
 };
 use tabellarius_types::peer;
 
 use crate::ops::{SIGN_INS, number};
-use crate::{AuthError, AuthFamily, Protocol};
+use crate::{AuthError, AuthFamily, Protocol, account_id};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -166,21 +169,96 @@ fn add_to_the_others(tx: &JournalTx<'_>, hour_unix_ms: i64, count: u64) -> Resul
     Ok(())
 }
 
-/// The row of a success.
+/// Counts a success in the row of its hour, which shows the time and the
+/// address of the last one of its network. When its account has no row left in
+/// this hour, that is the newest one, whatever its network and protocol.
 pub(crate) fn success(
     account: AccountId,
     protocol: Protocol,
     peer: IpAddr,
     at_unix_ms: i64,
 ) -> JournalRows {
-    let row = Row {
-        at_unix_ms,
-        succeeded: true,
-        account: Some(account),
-        from: Some((protocol, peer.to_string())),
-        count: 1,
-    };
-    JournalRows::new::<AuthFamily>(SIGN_INS, move |tx| row.insert(tx))
+    JournalRows::new::<AuthFamily>(SIGN_INS, move |tx| {
+        let hour = at_unix_ms.div_euclid(HOUR_MS) * HOUR_MS;
+        // In one text, since the network of an address is told here alone.
+        let rows: Option<Option<String>> = tx.query_optional(
+            "SELECT group_concat(id || ' ' || protocol || ' ' || peer, ',') FROM auth_sign_ins
+             WHERE at >= ?1 AND at < ?2 AND succeeded = 1 AND account = ?3",
+            (hour, hour.saturating_add(HOUR_MS), number(account)),
+            |row| row.get(0),
+        )?;
+        let rows = rows.flatten().unwrap_or_default();
+        let network = peer::source_network(peer);
+        let rows: Vec<(i64, bool)> = rows
+            .split(',')
+            .filter_map(|row| {
+                let (id, from) = row.split_once(' ')?;
+                let (over, address) = from.split_once(' ')?;
+                let of_network = peer::source_network(address.parse().ok()?) == network;
+                Some((id.parse().ok()?, over == protocol.name() && of_network))
+            })
+            .collect();
+        let its_own = rows.iter().find(|(_, is_its_own)| *is_its_own);
+        let shared = || {
+            let is_full = rows.len() >= SIGN_IN_SUCCESS_ROWS_PER_HOUR;
+            rows.iter().max().filter(|_| is_full)
+        };
+        if let Some(&(id, _)) = its_own.or_else(shared) {
+            tx.execute(
+                "UPDATE auth_sign_ins
+                 SET count = count + 1, at = max(at, ?2), peer = ?3, protocol = ?4
+                 WHERE id = ?1",
+                (id, at_unix_ms, peer.to_string(), protocol.name()),
+            )?;
+            return Ok(());
+        }
+        let row = Row {
+            at_unix_ms,
+            succeeded: true,
+            account: Some(account),
+            from: Some((protocol, peer.to_string())),
+            count: 1,
+        };
+        row.insert(tx)
+    })
+}
+
+/// The account, the address and the time of the last sign-ins that succeeded
+/// and still have an address, one for each account and network, as many as are
+/// remembered, of each account and in all.
+pub(crate) async fn known_sources(
+    store: &Store,
+    now_unix_ms: i64,
+) -> Result<Vec<(AccountId, IpAddr, i64)>, StoreError> {
+    let known_for = i64::try_from(SIGN_IN_KNOWN_SOURCE_FOR.as_millis()).unwrap_or(i64::MAX);
+    let since = now_unix_ms.saturating_sub(known_for);
+    store
+        .read(DatabaseName::Global, move |connection| {
+            let mut select = connection.prepare(
+                "SELECT account, peer, at FROM auth_sign_ins
+                 WHERE at > ?1 AND succeeded = 1 AND peer IS NOT NULL ORDER BY at DESC",
+            )?;
+            let mut rows = select.query([since])?;
+            let mut seen: HashMap<AccountId, HashSet<IpAddr>> = HashMap::new();
+            let mut known = Vec::new();
+            while known.len() < SIGN_IN_KNOWN_SOURCES_MAX
+                && let Some(row) = rows.next()?
+            {
+                let (account, peer): (i64, String) = (row.get(0)?, row.get(1)?);
+                let found = account_id(account).zip(peer.parse().ok());
+                let Some((account, peer)) = found else {
+                    continue;
+                };
+                let of_account = seen.entry(account).or_default();
+                if of_account.len() < SIGN_IN_KNOWN_SOURCES_PER_ACCOUNT_MAX
+                    && of_account.insert(peer::source_network(peer))
+                {
+                    known.push((account, peer, row.get(2)?));
+                }
+            }
+            Ok(known)
+        })
+        .await
 }
 
 struct Row {

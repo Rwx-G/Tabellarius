@@ -2,9 +2,13 @@
 //! accounts its commands created and activated.
 
 use tabellarius_tls::ClientStream;
+use tabellarius_types::limits::SIGN_IN_BURST_MIN;
 use tokio::io::AsyncBufReadExt;
 
 use super::*;
+
+#[path = "imap/limits.rs"]
+mod limits;
 
 const PASSWORD: &str = "the first passphrase";
 const WRONG: &str = "a passphrase of nobody";
@@ -285,6 +289,34 @@ fn a_client_that_leaves_during_its_sign_in_is_counted() {
     assert_eq!(journal(&stage.site), expected);
 }
 
+/// The settings hold without a restart, and refuse what is out of bounds.
+#[test]
+fn a_network_that_fails_too_often_waits_as_the_settings_say() {
+    let (stage, server) = Stage::new();
+    let site = &stage.site;
+    let key = "auth.limits.source_burst";
+    let set = |burst: u32| site.administer(&["config", "set", key, &burst.to_string()]);
+    let outside = (SIGN_IN_BURST_MIN - 1).to_string();
+    site.administer_refused(&["config", "set", key, &outside]);
+    set(SIGN_IN_BURST_MIN);
+    current_thread().block_on(async {
+        for number in 0..SIGN_IN_BURST_MIN {
+            let answer = stage.client().await.sign_in(&format!("no {number}")).await;
+            assert!(answer.contains(" NO [AUTHENTICATIONFAILED] "), "{answer}");
+        }
+        let answer = stage.client().await.sign_in(PASSWORD).await;
+        assert!(answer.starts_with("s NO [LIMIT] "), "{answer}");
+        // One more than those that failed.
+        set(SIGN_IN_BURST_MIN + 1);
+        let answer = stage.client().await.sign_in(PASSWORD).await;
+        assert!(answer.starts_with("s OK "), "{answer}");
+    });
+    server.stop();
+    let failed = SIGN_IN_BURST_MIN + 1;
+    let expected = format!("1 signed in, {failed} failed");
+    assert_eq!(journal(&stage.site), expected);
+}
+
 /// The password may be right, so nobody is told it is wrong.
 #[test]
 fn a_sign_in_the_server_cannot_judge_is_not_a_failed_one() {
@@ -299,10 +331,14 @@ fn a_sign_in_the_server_cannot_judge_is_not_a_failed_one() {
     let mut server = stage.site.serve();
     server.wait_ready();
     current_thread().block_on(async {
-        let answer = stage.client().await.sign_in(PASSWORD).await;
-        assert_eq!(answer, "s NO [UNAVAILABLE] Try again later\r\n");
+        for _ in 0..3 {
+            let answer = stage.client().await.sign_in(PASSWORD).await;
+            assert_eq!(answer, "s NO [UNAVAILABLE] Try again later\r\n");
+        }
     });
     let log = server.stop();
-    assert!(log.contains("a sign-in cannot be judged: "), "{log}");
+    // Once: any peer can have it, again and again.
+    let logged = log.matches("a sign-in cannot be judged: ").count();
+    assert_eq!(logged, 1, "{log}");
     assert_eq!(journal(&stage.site), "0 signed in, 0 failed");
 }

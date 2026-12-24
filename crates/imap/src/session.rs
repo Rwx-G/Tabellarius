@@ -1,5 +1,7 @@
 //! Answers the commands of one session.
 
+use std::time::Duration;
+
 use imap_types::command::CommandBody;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
@@ -220,8 +222,26 @@ impl Session {
 
     /// Answers a sign-in that nobody is known by.
     pub(crate) fn fail_sign_in(&mut self, tag: &str, output: &mut Vec<u8>) -> Turn {
+        self.count_failed_sign_in(tag, "NO [AUTHENTICATIONFAILED] Sign-in failed", output)
+    }
+
+    /// Answers a sign-in that came after too many others. It has a code of its
+    /// own, as one that is put off does, and counts all the same: the next one
+    /// is worth no more on this connection.
+    pub(crate) fn limit_sign_in(
+        &mut self,
+        tag: &str,
+        wait: Duration,
+        output: &mut Vec<u8>,
+    ) -> Turn {
+        let seconds = wait.as_millis().div_ceil(1000).max(1);
+        let answer = format!("NO [LIMIT] Too many sign-ins; try again in {seconds} seconds");
+        self.count_failed_sign_in(tag, &answer, output)
+    }
+
+    fn count_failed_sign_in(&mut self, tag: &str, answer: &str, output: &mut Vec<u8>) -> Turn {
         self.failed_sign_ins += 1;
-        self.finish(tag, "NO [AUTHENTICATIONFAILED] Sign-in failed", output);
+        self.finish(tag, answer, output);
         if self.failed_sign_ins >= IMAP_FAILED_SIGN_INS_MAX {
             line(output, "* BYE Too many failed sign-ins");
             return Turn::Close(Event::TooManyFailedSignIns);

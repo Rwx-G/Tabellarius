@@ -22,10 +22,11 @@ use zeroize::Zeroizing;
 
 use crate::accounts::Principal;
 use crate::grant::Basis;
+use crate::limiter::Who;
 use crate::ops::{APP_PASSWORD_USES, APP_PASSWORDS, number};
 use crate::{
-    Auth, AuthError, AuthFamily, AuthOp, Authenticated, CreateAppPassword, Password, PrincipalType,
-    Protocol, RehashAppPassword, RevokeAppPassword, SignInError, Unavailable, refusal,
+    Auth, AuthError, AuthFamily, AuthOp, Authenticated, CreateAppPassword, NotSignedIn, Password,
+    PrincipalType, Protocol, RehashAppPassword, RevokeAppPassword, Unavailable, refusal,
 };
 
 /// The protocols an App password opens, at least one. One that is added to
@@ -412,14 +413,16 @@ pub(crate) async fn forget_uses(store: &Store) -> Result<(), StoreError> {
 impl Auth {
     /// Signs `principal` in with the App password `password` is. None when it
     /// is none that opens `protocol`, for any reason there is: it is then to
-    /// be tried as the password of the account, at the cost of one.
+    /// be tried as the password of the account, at the cost of one. No failure
+    /// limits it, but the number of the sign-ins that succeeded does.
     pub(crate) async fn check_app_password(
         &self,
         store: &Store,
         principal: Option<Principal>,
         password: &Password,
         protocol: Protocol,
-    ) -> Result<Option<Authenticated>, SignInError> {
+        who: Who,
+    ) -> Result<Option<Authenticated>, NotSignedIn> {
         let Some(secret) = password.app_password() else {
             return Ok(None);
         };
@@ -445,6 +448,9 @@ impl Auth {
         let Some(principal) = self.accounts.of(account).filter(opens) else {
             return Ok(None);
         };
+        // Before anything is written: no hash slows down a client that signs
+        // in again and again.
+        self.limiter.succeed(who, principal.account)?;
         let row = used(found.id, protocol, store.wall_time_unix_ms()?);
         if let Err(error) = store.journal(DatabaseName::Global, row).await {
             tracing::error!("the last use of an App password is not in the journal: {error}");

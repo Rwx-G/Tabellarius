@@ -465,6 +465,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                 self.server.site.count(Event::SignInUnavailable);
                 return Ok(Ok(session.put_off_sign_in(tag, &mut self.output)));
             }
+            Err(SignInFailure::Limited { wait }) => {
+                self.server.site.count(Event::SignInLimited);
+                return Ok(Ok(session.limit_sign_in(tag, wait, &mut self.output)));
+            }
         };
         let turn = session.sign_in(tag, self.server.sessions.enter(account), &mut self.output);
         if session.stage() == Stage::SignedIn {

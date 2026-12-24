@@ -8,7 +8,7 @@
 
 use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tabellarius_auth::{Auth, Authenticated, Password, SignInError, TlsProof};
@@ -18,11 +18,12 @@ use tabellarius_imap::{
 };
 use tabellarius_store::Store;
 use tabellarius_tls::{Accepted, ServerStream, ServerTls, Serves};
+use tabellarius_types::Clock;
 use tabellarius_types::host::HostSet;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     IMAP_CONNECTIONS_MAX, IMAP_CONNECTIONS_PER_ADDRESS_MAX, IMAP_STRANGERS_MAX,
-    IMAP_STRANGERS_PER_ADDRESS_MAX,
+    IMAP_STRANGERS_PER_ADDRESS_MAX, SIGN_IN_FAULT_LOG_INTERVAL,
 };
 use tabellarius_types::peer::Peer;
 use tokio::net::{TcpListener, TcpStream};
@@ -72,6 +73,40 @@ pub(crate) struct StoredCredentials {
     pub(crate) store: Arc<Store>,
     /// That of the connection.
     pub(crate) over_tls: TlsProof,
+    /// Shared by all of them.
+    pub(crate) faults: Arc<SignInFaults>,
+}
+
+/// When a sign-in that could not be judged was last logged. Any peer can have
+/// one, as often as it likes, for as long as the store does not answer.
+pub(crate) struct SignInFaults {
+    clock: Arc<dyn Clock>,
+    logged_at: Mutex<Option<Duration>>,
+}
+
+impl SignInFaults {
+    pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            logged_at: Mutex::default(),
+        }
+    }
+
+    /// Whether to log one now: none was for [`SIGN_IN_FAULT_LOG_INTERVAL`].
+    /// The caller does it when this says so, since it is not said twice.
+    fn is_to_log(&self) -> bool {
+        let now = self.clock.monotonic();
+        let mut logged_at = self
+            .logged_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_due =
+            logged_at.is_none_or(|at| now.saturating_sub(at) >= SIGN_IN_FAULT_LOG_INTERVAL);
+        if is_due {
+            *logged_at = Some(now);
+        }
+        is_due
+    }
 }
 
 impl SignIn for StoredCredentials {
@@ -93,8 +128,14 @@ impl SignIn for StoredCredentials {
                     until: Box::pin(async move { grant.ended().await }),
                 }),
                 Err(SignInError::Refused) => Err(SignInFailure::Refused),
+                Err(SignInError::Limited { wait }) => Err(SignInFailure::Limited { wait }),
                 Err(SignInError::Unavailable(error)) => {
-                    tracing::error!("a sign-in cannot be judged: {}", describe(&error));
+                    if self.faults.is_to_log() {
+                        tracing::error!(
+                            "a sign-in cannot be judged: {}; for a while, the metric of the events of IMAP alone counts the next ones",
+                            describe(&error)
+                        );
+                    }
                     Err(SignInFailure::Unavailable)
                 }
             }

@@ -102,10 +102,18 @@ pub async fn admin(
     let directory = directory(Vec::new(), store).await;
     let list = include_bytes!("../../../../tests/fixtures/password-list/list.bin");
     let breached = BreachedPasswords::from_bytes(list).expect("a list");
+    let limits = tabellarius_auth::Limits::default;
+    let auth = Auth::new(
+        directory.clone(),
+        breached,
+        clock.clone(),
+        limits,
+        |_, _| (),
+    );
     Admin {
         store: Arc::clone(store),
         settings: Arc::new(settings),
-        auth: Arc::new(Auth::new(directory.clone(), breached, |_| ())),
+        auth: Arc::new(auth.expect("a key")),
         directory,
         verifier: Verifier::new(|| Arc::new(Down)),
         clock,

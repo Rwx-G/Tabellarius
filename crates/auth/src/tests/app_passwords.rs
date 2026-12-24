@@ -106,7 +106,11 @@ async fn what_an_app_password_does_not_open_is_refused_as_a_wrong_password() {
     let mut refused = 0;
     let mut check = async |what: &str, login: &str, secret: &str, protocol| {
         let before = probe.run();
-        let outcome = site.sign_in(&auth, &store, login, secret, protocol).await;
+        // The same password from the same network would be remembered.
+        let peer = IpAddr::V4(Ipv4Addr::new(198, 18, refused, 1));
+        let outcome = site
+            .sign_in_from(&auth, &store, login, secret, protocol, peer)
+            .await;
         assert!(
             matches!(outcome, Err(SignInError::Refused)),
             "{what}: {outcome:?}"
@@ -143,7 +147,7 @@ async fn what_an_app_password_does_not_open_is_refused_as_a_wrong_password() {
         Protocol::Imap,
     )
     .await;
-    assert_eq!(site.failures.load(Ordering::Relaxed), refused);
+    assert_eq!(site.failures.load(Ordering::Relaxed), usize::from(refused));
 }
 
 /// The hash finds nothing for another account even where the row says it is
@@ -739,7 +743,7 @@ async fn a_suspension_in_the_directory_ends_the_sessions() {
         .create_domain(&store, actor(), AT, domain, None)
         .await
         .expect("added");
-    let auth = Auth::new(directory.clone(), breached(), |_| ());
+    let auth = site.auth_of(directory.clone());
     let address = Address::parse_typed(USER).expect("an address");
     let neighbour = Address::parse_typed("user02@example.org").expect("an address");
     let mut sessions = Vec::new();

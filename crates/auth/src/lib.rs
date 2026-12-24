@@ -6,9 +6,14 @@
 //! whatever is wrong, after the same work: an address no account has, a
 //! password that is not the one, an account that is suspended, a protocol
 //! that takes no password. One hash runs in each case, against a hash made of
-//! the parameters of today when there is none to compare with. Only when too
-//! many wait to hash is somebody refused without one. Who knew the password that
-//! was replaced a moment ago is refused after a second one.
+//! the parameters of today when there is none to compare with. Somebody is
+//! refused without one when too many wait to hash, and when the same password
+//! was wrong there before. Who knew the password that was replaced a moment ago
+//! is refused after a second one.
+//!
+//! Whoever failed too often is told [`SignInError::Limited`] instead, before
+//! anything is looked at, with the time to wait: one limiter counts the
+//! failures of every protocol, by network and by address.
 //!
 //! What has the shape of an App password is looked up as one first, and signs
 //! in without a hash. When it is none that works there, it goes on as a wrong
@@ -55,12 +60,14 @@ mod changes;
 mod grant;
 mod hashing;
 mod journal;
+mod limiter;
 mod link;
 mod ops;
 mod password;
 #[cfg(test)]
 mod tests;
 
+use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,13 +79,14 @@ use tabellarius_store::{
     Batch, DatabaseName, JOURNAL_COMMIT_INTERVAL, OpFailure, Store, StoreError,
 };
 pub use tabellarius_tls::TlsProof;
+use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal as ActingPrincipal};
 use tabellarius_types::address::Address;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER, SECURITY_EVENTS_RETENTION,
 };
-use tabellarius_types::peer::Peer;
+use tabellarius_types::peer::{Peer, SendingClient, source_network};
 use tokio::sync::Notify;
 
 pub use crate::accounts::{Accounts, OnStop, Principal, Protocol};
@@ -93,6 +101,8 @@ use crate::grant::{Basis, Grants};
 use crate::hashing::Hashing;
 pub use crate::hashing::Unavailable;
 use crate::journal::{Failures, Pseudonyms};
+use crate::limiter::{Limited, Limiter, Who, WrongPassword};
+pub use crate::limiter::{LimitedBy, Limits, Rate};
 pub use crate::link::{ActivationLink, LinkRecord};
 pub use crate::ops::{
     AuthError, AuthFamily, AuthOp, CreateAppPassword, IssueActivationLink, PrincipalType,
@@ -100,7 +110,7 @@ pub use crate::ops::{
     RevokeAppPassword, RevokePassword, SecondFactorKind, StoreSecondFactor,
 };
 use crate::ops::{issued_by, number};
-use crate::password::AccountWords;
+use crate::password::{AccountWords, Normalized};
 pub use crate::password::{BrokenRules, Password, PasswordRule};
 
 /// What somebody signs in with.
@@ -130,6 +140,14 @@ pub enum SignInError {
     /// caller.
     #[error("the sign-in is refused")]
     Refused,
+    /// There were too many before. Nothing was looked at of this one, so its
+    /// password may be right, which nobody is told: neither that, nor whether
+    /// there is such an account.
+    #[error("there were too many sign-ins: the next one is looked at in {wait:?}")]
+    Limited {
+        /// How long to wait before the next one.
+        wait: Duration,
+    },
     /// The server cannot tell; to be tried again later.
     #[error(transparent)]
     Unavailable(#[from] Unavailable),
@@ -174,6 +192,54 @@ impl From<StoreError> for SignInError {
     }
 }
 
+/// [`SignInError`], with what limited a sign-in, which the caller is not told.
+enum NotSignedIn {
+    Refused,
+    Limited(Limited),
+    Unavailable(Unavailable),
+}
+
+impl From<Limited> for NotSignedIn {
+    fn from(limited: Limited) -> Self {
+        Self::Limited(limited)
+    }
+}
+
+impl From<StoreError> for NotSignedIn {
+    fn from(error: StoreError) -> Self {
+        Self::Unavailable(error.into())
+    }
+}
+
+impl From<Unavailable> for NotSignedIn {
+    fn from(error: Unavailable) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+/// Why [`Auth::check`] signs nobody in.
+enum Failed {
+    /// The password was not good, as it is remembered.
+    Wrong(WrongPassword),
+    /// It was the right one, of somebody who cannot sign in any more.
+    Late,
+    /// Too many wait to hash: the peer is refused, for nothing it did.
+    Busy,
+    Unavailable(Unavailable),
+}
+
+impl From<StoreError> for Failed {
+    fn from(error: StoreError) -> Self {
+        Self::Unavailable(error.into())
+    }
+}
+
+impl From<Unavailable> for Failed {
+    fn from(error: Unavailable) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
 impl From<StoreError> for ActivationError {
     fn from(error: StoreError) -> Self {
         match refusal(&error) {
@@ -215,8 +281,8 @@ pub enum CurrentPassword {
 /// meanwhile, by a sign-in beside it that renewed it or by a reset.
 const VERIFICATIONS_MAX: usize = 2;
 
-/// What is told of each failed sign-in.
-type OnFailure = Box<dyn Fn(Protocol) + Send + Sync>;
+/// What is told of each failed sign-in, and which count limited it if one did.
+type OnFailure = Box<dyn Fn(Protocol, Option<LimitedBy>) + Send + Sync>;
 
 /// Signs people in, and gives them the means to.
 ///
@@ -226,6 +292,7 @@ type OnFailure = Box<dyn Fn(Protocol) + Send + Sync>;
 pub struct Auth {
     accounts: Arc<dyn Accounts>,
     breached: BreachedPasswords<'static>,
+    limiter: Limiter,
     hashing: Hashing,
     failures: Failures,
     /// Told when there is a failure to write.
@@ -258,37 +325,51 @@ struct Attempt<'a> {
     auth: &'a Auth,
     known: Option<AccountId>,
     protocol: Protocol,
-    peer: &'a Peer,
+    client: IpAddr,
     at_unix_ms: i64,
     failed: bool,
+    limited: Option<LimitedBy>,
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if self.failed {
             let failures = &self.auth.failures;
-            let peer = self.peer.address();
-            failures.count(self.known, self.protocol, peer, self.at_unix_ms);
+            failures.count(self.known, self.protocol, self.client, self.at_unix_ms);
             self.auth.failed.notify_one();
-            (self.auth.on_failure)(self.protocol);
+            (self.auth.on_failure)(self.protocol, self.limited);
         }
+    }
+}
+
+/// Whom the sign-ins of `peer` are of: the client a Trusted relay speaks for.
+/// Those whose client a relay does not know are its own.
+fn client_of(peer: &Peer) -> IpAddr {
+    match peer.sending_client() {
+        SendingClient::Direct(address) | SendingClient::Relayed { address, .. } => address,
+        SendingClient::Unknown { .. } => peer.address(),
     }
 }
 
 impl Auth {
     /// Signs in the accounts of `accounts`, lets nobody choose a password of
-    /// `breached`, and calls `on_failure` for each sign-in that fails.
+    /// `breached`, and calls `on_failure` for each sign-in that fails, one
+    /// that was limited included, with what limited it. `limits` is asked at
+    /// each sign-in, so a change holds at once.
     pub fn new(
         accounts: Arc<dyn Accounts>,
         breached: BreachedPasswords<'static>,
-        on_failure: impl Fn(Protocol) + Send + Sync + 'static,
-    ) -> Self {
+        clock: Arc<dyn Clock>,
+        limits: impl Fn() -> Limits + Send + Sync + 'static,
+        on_failure: impl Fn(Protocol, Option<LimitedBy>) + Send + Sync + 'static,
+    ) -> Result<Self, Unavailable> {
         let grants = Grants::default();
         let of_stopped = grants.clone();
         accounts.on_stop(Box::new(move |account| of_stopped.end_account(account)));
-        Self {
+        Ok(Self {
             accounts,
             breached,
+            limiter: Limiter::new(clock, Box::new(limits))?,
             hashing: Hashing::new(),
             failures: Failures::default(),
             failed: Notify::new(),
@@ -299,7 +380,19 @@ impl Auth {
             numbering: Arc::default(),
             #[cfg(test)]
             submitted: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Reads back from the journal which networks signed in to which account
+    /// lately, so that a restart does not take the owners for strangers. To be
+    /// called before anybody signs in.
+    pub async fn recall_known_sources(&self, store: &Store) -> Result<(), StoreError> {
+        let now = store.wall_time_unix_ms()?;
+        for (account, peer, at) in journal::known_sources(store, now).await? {
+            let ago = Duration::from_millis(u64::try_from(now.saturating_sub(at)).unwrap_or(0));
+            self.limiter.recall(account, source_network(peer), ago);
         }
+        Ok(())
     }
 
     /// Who `credential` is of, for a peer that came through `protocol` over
@@ -312,35 +405,97 @@ impl Auth {
         peer: &Peer,
         _over_tls: &TlsProof,
     ) -> Result<Authenticated, SignInError> {
-        let principal = Address::parse_typed(credential.login)
-            .ok()
-            .and_then(|address| self.accounts.at(&address));
+        let address = Address::parse_typed(credential.login).ok();
+        let principal = address
+            .as_ref()
+            .and_then(|address| self.accounts.at(address));
+        let client = client_of(peer);
+        // What no account can have as its address is limited as what is typed.
+        let typed = address.map_or_else(
+            || credential.login.to_lowercase(),
+            |address| address.to_string(),
+        );
+        let who = self.limiter.who(source_network(client), Some(&typed));
         let mut attempt = Attempt {
             auth: self,
             known: principal.map(|principal| principal.account),
             protocol,
-            peer,
+            client,
             at_unix_ms: store.wall_time_unix_ms()?,
             failed: true,
+            limited: None,
         };
         let password = credential.password;
         let by_app_password = self
-            .check_app_password(store, principal, &password, protocol)
+            .check_app_password(store, principal, &password, protocol, who)
             .await;
         let outcome = match by_app_password.transpose() {
             Some(answer) => answer,
-            None => self.check(store, principal, password, protocol).await,
+            None => {
+                self.check_limited(store, principal, password, protocol, who)
+                    .await
+            }
         };
+        let outcome = outcome.map_err(|failure| match failure {
+            NotSignedIn::Limited(limited) => {
+                attempt.limited = Some(limited.by);
+                SignInError::Limited { wait: limited.wait }
+            }
+            NotSignedIn::Refused => SignInError::Refused,
+            NotSignedIn::Unavailable(error) => SignInError::Unavailable(error),
+        });
         // Nobody failed but the server when it cannot tell.
-        attempt.failed = matches!(outcome, Err(SignInError::Refused));
+        attempt.failed = matches!(
+            outcome,
+            Err(SignInError::Refused | SignInError::Limited { .. })
+        );
         if let Ok(signed_in) = &outcome {
-            let at_unix_ms = attempt.at_unix_ms;
-            let row = journal::success(signed_in.account, protocol, peer.address(), at_unix_ms);
+            let row = journal::success(signed_in.account, protocol, client, attempt.at_unix_ms);
             if let Err(error) = store.journal(DatabaseName::Global, row).await {
                 tracing::error!("a sign-in is not in the journal: {error}");
             }
         }
         outcome
+    }
+
+    /// Checks the password of `who` once there is an attempt for it. The
+    /// attempt stays charged when the caller goes away meanwhile.
+    async fn check_limited(
+        &self,
+        store: &Store,
+        principal: Option<Principal>,
+        password: Password,
+        protocol: Protocol,
+        who: Who,
+    ) -> Result<Authenticated, NotSignedIn> {
+        let account = principal.map(|principal| principal.account);
+        let charge = self.limiter.charge(who, account)?;
+        match self.check(store, principal, password, protocol, who).await {
+            Ok(signed_in) => {
+                self.limiter.give_back(charge);
+                // Those checked at once may be a few too many. To limit one now
+                // would tell that its password is right.
+                let _ = self.limiter.succeed(who, signed_in.account);
+                Ok(signed_in)
+            }
+            Err(Failed::Wrong(wrong)) => {
+                // A device that tries an old password again and again guesses
+                // nothing.
+                if self.limiter.remember(wrong) {
+                    self.limiter.give_back(charge);
+                }
+                Err(NotSignedIn::Refused)
+            }
+            Err(Failed::Late) => Err(NotSignedIn::Refused),
+            Err(Failed::Busy) => {
+                self.limiter.give_back(charge);
+                Err(NotSignedIn::Refused)
+            }
+            Err(Failed::Unavailable(error)) => {
+                self.limiter.give_back(charge);
+                Err(NotSignedIn::Unavailable(error))
+            }
+        }
     }
 
     async fn check(
@@ -349,25 +504,31 @@ impl Auth {
         principal: Option<Principal>,
         password: Password,
         protocol: Protocol,
-    ) -> Result<Authenticated, SignInError> {
+        who: Who,
+    ) -> Result<Authenticated, Failed> {
         // No account has the id 0, and it is looked up all the same.
         let account = principal.map_or(0, |principal| number(principal.account));
         for _ in 0..VERIFICATIONS_MAX {
-            let turn = self.hashing.turn().await.ok_or(SignInError::Refused)?;
+            let turn = self.hashing.turn().await.ok_or(Failed::Busy)?;
             // Read once it is its turn, for the password may change while it
             // waits.
             let (stored, second_factor) = stored_credentials(store, account).await?;
             let permitted =
                 principal.filter(|principal| principal.may_sign_in(protocol, second_factor));
+            let presented = password.presented();
+            let wrong = self.wrong_password(
+                who,
+                protocol,
+                presented.as_ref(),
+                stored.as_deref(),
+                permitted,
+            );
+            if self.limiter.was_wrong(wrong) {
+                return Err(Failed::Wrong(wrong));
+            }
             let verified = self
                 .hashing
-                .verify(
-                    store,
-                    turn,
-                    password.presented(),
-                    stored.clone(),
-                    permitted.is_some(),
-                )
+                .verify(store, turn, presented, stored.clone(), permitted.is_some())
                 .await?;
             let mut good = stored;
             if let (Some(upgraded), Some(principal)) = (verified.upgraded, permitted)
@@ -388,7 +549,7 @@ impl Auth {
                 });
             // Read again for whoever is refused too, so that all wait as long.
             let (stored, second_factor) = stored_credentials(store, account).await?;
-            let (permitted, grant) = permitted.zip(grant).ok_or(SignInError::Refused)?;
+            let (permitted, grant) = permitted.zip(grant).ok_or(Failed::Wrong(wrong))?;
             if stored != good {
                 continue;
             }
@@ -403,9 +564,30 @@ impl Auth {
                     principal: principal.principal,
                     grant,
                 })
-                .ok_or(SignInError::Refused);
+                .ok_or(Failed::Late);
         }
-        Err(SignInError::Refused)
+        Err(Failed::Late)
+    }
+
+    /// How `presented` is remembered if it is wrong: with what it was compared
+    /// to and whether it could sign in at all, so that it is looked at again
+    /// once either changes.
+    fn wrong_password(
+        &self,
+        who: Who,
+        protocol: Protocol,
+        presented: Option<&Normalized>,
+        stored: Option<&str>,
+        permitted: Option<Principal>,
+    ) -> WrongPassword {
+        let facts = [presented.is_some(), stored.is_some(), permitted.is_some()].map(u8::from);
+        // `permitted` may differ from one protocol to the next where there is an
+        // account. Without the protocol, the charges would tell.
+        let protocol = protocol.name().as_bytes();
+        let presented = presented.map_or(&b""[..], Normalized::as_bytes);
+        let stored = stored.unwrap_or_default().as_bytes();
+        self.limiter
+            .wrong_password(who, &[protocol, &facts, presented, stored])
     }
 
     /// Puts `upgraded` in the place of the hash `verified`, and says whether it

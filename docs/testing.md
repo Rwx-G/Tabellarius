@@ -19,6 +19,7 @@ Author: Romain G.
 | cost | `sh scripts/check.sh cost` | `nightly.yml` | the time and the memory the largest messages take to be read, against their bounds (Message reading tests, below) |
 | throughput | `sh scripts/check.sh throughput` | `nightly.yml` | the deliveries two cores sustain, against the rate of NFR-4 (Delivery tests, below) |
 | burst | `sh scripts/check.sh burst` | `nightly.yml` | the memory of the release binary under a burst of mail on port 25, against the ceiling of NFR-2, and whether the burst was carried (Tests of port 25, below) |
+| sign-ins | `sh scripts/check.sh sign-ins` | `nightly.yml` | a flood of guesses at passwords against the release binary on two cores, and whether the time of a refusal tells which addresses have an account (Tests of the sign-ins, below) |
 | cov | `sh scripts/check.sh cov` | `nightly.yml` | line coverage of the workspace tests with `cargo llvm-cov`, reported without a threshold (below) |
 | e2e | `sh tests/e2e/run.sh smoke` | `nightly.yml` | the end-to-end harness: every service answers, the server under test runs, a password is set and reset with Activation links and a breached one refused, without a network, and the client of OpenSSL signs in with one on ports 993 and 143 |
 | e2e | `sh tests/e2e/run.sh dns` | `nightly.yml` | the resolver and the verification of Hosted domains against the signed zones of the harness, and the server without a network (End-to-end harness, below) |
@@ -164,6 +165,16 @@ With the files on a disk, where each delivery waits for a sync, 8 processors and
 
 Under the burst, whose peers wait for no one, the peak is 63 MB by default, on two processors as on eight, and 55 MB with the cap at 2; with 4 arenas it is 58 and 60 MB. These are medians of three rounds, with the files in memory. The owner accepted the cost of that value on 2026-12-23, for the memory at the peak and for a budget that has a bound (`limits::MEMORY_BUDGET`).
 
+## Tests of the sign-ins
+
+`sh scripts/check.sh sign-ins` runs two tests of `crates/tabellarius/src/process_tests/imap/limits.rs` against the release binary, in a container with two processors that the test shares.
+
+The flood offers 1,000 guesses a second for a minute, over IMAP with TLS, from `GUESSER_NETWORKS` networks, whose bursts together fill the queue of the hashes at first. The test fails when a session that is open waits a second or more for an answer, when more guesses are looked at than the networks of the flood may have (`limits::SIGN_IN_SOURCE_BURST_DEFAULT`, then one each `limits::SIGN_IN_INTERVAL_DEFAULT`), when most of those who sign in from other networks after that do not within a second, or when the anonymous memory reaches `limits::IDLE_ANON_MEMORY_CEILING_BYTES`: what is above it, up to the ceiling of NFR-2, is for the mail that comes meanwhile. Those others are connected before the flood, which takes the places of the connections that did not sign in: the limiter does not give these out.
+
+The timing compares a wrong password with an address without an account, in pairs. It fails when the ranks of the two differ more than chance explains, twice in a row.
+
+On 2026-12-24 the slowest answer to the open session took 32 ms and the peak was 49 MB. It was 801 MB while each hash allocated its own memory, since the allocator kept much of what it got back.
+
 ## Resolver tests
 
 `crates/dns/tests/answers.rs` asks a nameserver the test runs itself, on port 53 of a loopback address of its own, so it needs root, as in the CI image, and no network. That nameserver signs a small tree of zones whose root is the trust anchor, and can be told to misbehave: drop signatures or proofs of absence, forge answers, cut them short, lose packets, stay silent or answer with an error. `crates/dns/tests/memory.rs` is alone in its process, whose memory it compares with what the resolver counts for its caches. Nothing in the pr tier depends on a DNS answer from outside; the shipped binary, started by the process tests, does ask the nameservers of the container about the root zone in the background, and passes whatever they answer. The same states are checked against zones signed by Knot in the end-to-end harness.
@@ -213,7 +224,7 @@ Set by hand or by the workflows:
 | `TABELLARIUS_FUZZ_SECONDS` | fuzz tier | Seconds of fuzzing per target, a whole number above zero (anything else fails the tier); 600 when unset |
 | `TABELLARIUS_CACHE_DIR` | `scripts/check.sh` | Absolute host directory whose `target`, `cargo-registry` and `advisory-db` replace the Docker volumes; set by the workflows |
 | `TABELLARIUS_WRITE_SEEDS` | `fuzz/tests/seeds.rs` | `derived` or `all`: rewrite the fuzz seeds instead of only checking them (Fuzzing, below) |
-| `TABELLARIUS_SERVER_BINARY` | process tests | Server binary to test; built by the tests when unset, the release build in the startup and burst tiers and in `run.sh mail` |
+| `TABELLARIUS_SERVER_BINARY` | process tests | Server binary to test; built by the tests when unset, the release build in the startup, burst and sign-ins tiers and in `run.sh mail` |
 | `TABELLARIUS_LAZYFS` | the power-loss tests | Path of the LazyFS binary; `/usr/local/bin/lazyfs` when unset, as in the powerloss image |
 | `TABELLARIUS_SMALL_FS` | full-disk tests | Path of a size-capped file system; `scripts/check.sh` sets `/small-fs` |
 | `TABELLARIUS_REQUIRE_SMALL_FS` | full-disk tests | Fail instead of skipping when no small file system is named; `scripts/check.sh` sets it |

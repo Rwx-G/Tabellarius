@@ -5,16 +5,18 @@
 //! hashes: a caller that goes away does not free the place of a hash that
 //! still runs.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use argon2::password_hash::phc::{Output, ParamsString, PasswordHash, Salt};
-use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version, password_hash};
+use argon2::{Algorithm, Argon2, Block, Params, Version, password_hash};
 use tabellarius_crypto::{CryptoError, PASSWORD_SALT_LEN, password_salt};
 use tabellarius_store::{Store, StoreError};
 use tabellarius_types::limits::{
     CONCURRENT_PASSWORD_HASHES, PASSWORD_HASH_MEMORY_BYTES, PASSWORD_HASHES_WAITING_MAX,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use zeroize::Zeroizing;
 
 use crate::password::{Chosen, Normalized};
 
@@ -29,6 +31,8 @@ const PASSES: u32 = 2;
 const LANES: u32 = 1;
 /// The bytes of a hash.
 const OUTPUT_LEN: usize = 32;
+
+const _: () = assert!(Block::SIZE == 1024, "a block is no KiB");
 
 /// Nothing can be told of a password now: neither that it is right nor that
 /// it is wrong.
@@ -47,6 +51,12 @@ pub enum Unavailable {
     /// here.
     #[error("the change did not come to its end")]
     Died,
+}
+
+impl From<argon2::Error> for Unavailable {
+    fn from(error: argon2::Error) -> Self {
+        Self::Hash(error.to_string())
+    }
 }
 
 impl From<password_hash::Error> for Unavailable {
@@ -70,11 +80,31 @@ pub(crate) struct Verified {
     pub(crate) upgraded: Option<String>,
 }
 
+/// The memory of the hashes that run, kept from one to the next. The allocator
+/// keeps much of what is given back to it, in every arena a hash ran in: a
+/// flood of sign-ins would leave the server many times what its hashes need.
+#[derive(Default)]
+struct Memories(Mutex<Vec<Vec<Block>>>);
+
+impl Memories {
+    /// Gives `work` the memory of one hash. There are never more than ran at
+    /// once.
+    fn with<T>(&self, work: impl FnOnce(&mut [Block]) -> T) -> T {
+        let free = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = free().pop();
+        let mut memory = kept.unwrap_or_else(|| vec![Block::new(); MEMORY_KIB as usize]);
+        let done = work(&mut memory);
+        free().push(memory);
+        done
+    }
+}
+
 /// Hashes passwords, no more at a time than there are places.
 pub(crate) struct Hashing {
     /// Those that hash and those that wait.
     admitted: Arc<Semaphore>,
     running: Arc<Semaphore>,
+    memories: Arc<Memories>,
     #[cfg(test)]
     pub(crate) probe: Arc<probe::Probe>,
 }
@@ -85,6 +115,7 @@ impl Hashing {
         Self {
             admitted: Arc::new(Semaphore::new(admitted)),
             running: Arc::new(Semaphore::new(CONCURRENT_PASSWORD_HASHES)),
+            memories: Arc::default(),
             #[cfg(test)]
             probe: Arc::default(),
         }
@@ -93,6 +124,13 @@ impl Hashing {
     #[cfg(test)]
     pub(crate) fn free_places(&self) -> usize {
         self.admitted.available_permits()
+    }
+
+    /// What the memory kept for the hashes takes.
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        let memories = self.memories.0.lock().expect("sound");
+        memories.iter().map(|memory| size_of_val(&**memory)).sum()
     }
 
     /// Waits for a place; none at once when as many wait as may.
@@ -114,11 +152,13 @@ impl Hashing {
     ) -> Result<String, Unavailable> {
         #[cfg(test)]
         let probe = Arc::clone(&self.probe);
+        let memories = Arc::clone(&self.memories);
         store
             .run_blocking(move || {
                 #[cfg(test)]
                 let _hashing = probe.enter();
-                let hashed = hash(&password.into_normalized());
+                let password = password.into_normalized();
+                let hashed = memories.with(|memory| hash(&password, memory));
                 drop(turn);
                 hashed
             })
@@ -139,6 +179,7 @@ impl Hashing {
     ) -> Result<Verified, Unavailable> {
         #[cfg(test)]
         let probe = Arc::clone(&self.probe);
+        let memories = Arc::clone(&self.memories);
         store
             .run_blocking(move || {
                 let stored = stored.and_then(|stored| {
@@ -158,9 +199,7 @@ impl Hashing {
                 let matches = {
                     #[cfg(test)]
                     let _hashing = probe.enter();
-                    Argon2::default()
-                        .verify_password(typed, &against.hash)
-                        .is_ok()
+                    memories.with(|memory| against.is_of(typed, memory))?
                 };
                 let matches = matches && comparable && password.is_some();
                 let upgraded = password
@@ -168,7 +207,8 @@ impl Hashing {
                     .and_then(|password| {
                         #[cfg(test)]
                         let _hashing = probe.enter();
-                        hash(&password)
+                        memories
+                            .with(|memory| hash(&password, memory))
                             .inspect_err(|error| {
                                 tracing::error!("a weak password hash stays as it is: {error}");
                             })
@@ -187,11 +227,33 @@ fn parameters() -> Result<Params, Unavailable> {
         .map_err(|error| Unavailable::Hash(error.to_string()))
 }
 
-fn hash(password: &Normalized) -> Result<String, Unavailable> {
-    let salt = password_salt()?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters()?);
-    let hash = argon2.hash_password_with_salt(password.as_bytes(), &salt)?;
+fn hash(password: &Normalized, memory: &mut [Block]) -> Result<String, Unavailable> {
+    let (salt, parameters) = (password_salt()?, parameters()?);
+    let hash = PasswordHash {
+        algorithm: Algorithm::Argon2id.ident(),
+        version: Some(Version::V0x13.into()),
+        params: ParamsString::try_from(&parameters)?,
+        salt: Some(Salt::new(&salt).map_err(unreadable)?),
+        hash: Some(output(password.as_bytes(), &salt, parameters, memory)?),
+    };
     Ok(hash.to_string())
+}
+
+fn output(
+    password: &[u8],
+    salt: &[u8],
+    parameters: Params,
+    memory: &mut [Block],
+) -> Result<Output, Unavailable> {
+    let len = parameters.output_len().unwrap_or(OUTPUT_LEN);
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters);
+    let mut bytes = Zeroizing::new(vec![0; len]);
+    argon2.hash_password_into_with_memory(password, salt, &mut bytes, memory)?;
+    Output::new(&bytes).map_err(unreadable)
+}
+
+fn unreadable(error: password_hash::phc::Error) -> Unavailable {
+    Unavailable::Hash(error.to_string())
 }
 
 /// A PHC string this build verifies passwords against.
@@ -217,7 +279,6 @@ impl StoredHash {
     /// nothing.
     fn of_nobody() -> Result<Self, Unavailable> {
         let parameters = parameters()?;
-        let unreadable = |error: password_hash::phc::Error| Unavailable::Hash(error.to_string());
         let hash = PasswordHash {
             algorithm: Algorithm::Argon2id.ident(),
             version: Some(Version::V0x13.into()),
@@ -226,6 +287,13 @@ impl StoredHash {
             hash: Some(Output::new(&[0; OUTPUT_LEN]).map_err(unreadable)?),
         };
         Ok(Self { hash, parameters })
+    }
+
+    /// Whether it is the one of `password`, compared in constant time.
+    fn is_of(&self, password: &[u8], memory: &mut [Block]) -> Result<bool, Unavailable> {
+        let salt = self.hash.salt.as_deref().unwrap_or_default();
+        let computed = output(password, salt, self.parameters.clone(), memory)?;
+        Ok(self.hash.hash.is_some_and(|stored| stored == computed))
     }
 
     /// Whether one of its parameters is below the one of a hash made today.
@@ -243,6 +311,8 @@ impl StoredHash {
 /// The hash of `password` with parameters of another day.
 #[cfg(test)]
 pub(crate) fn hash_with(password: &str, memory_kib: u32, passes: u32) -> String {
+    use argon2::PasswordHasher;
+
     let parameters = Params::new(memory_kib, passes, LANES, Some(OUTPUT_LEN)).expect("allowed");
     Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters)
         .hash_password_with_salt(password.as_bytes(), &[7; PASSWORD_SALT_LEN])
@@ -330,6 +400,21 @@ mod tests {
             "{text}"
         );
         assert!(StoredHash::read(&text).is_some());
+    }
+
+    /// The memory another hash left changes nothing, whatever it was of.
+    #[test]
+    fn the_memory_of_a_hash_is_used_again() {
+        let memories = Memories::default();
+        for (memory_kib, passes) in [(MEMORY_KIB, PASSES), (1024, 1), (MEMORY_KIB, 1)] {
+            let hash = hash_with("a password", memory_kib, passes);
+            let stored = StoredHash::read(&hash).expect("read");
+            for (password, expected) in [("another", false), ("a password", true)] {
+                let is_it = memories.with(|memory| stored.is_of(password.as_bytes(), memory));
+                assert_eq!(is_it.expect("hashed"), expected, "{password}: {hash}");
+            }
+        }
+        assert_eq!(memories.0.lock().expect("sound").len(), 1);
     }
 
     #[test]

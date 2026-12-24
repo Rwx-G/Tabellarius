@@ -34,6 +34,9 @@ pub const NEVER: &str = "never";
 pub const PANICS: &str = "panics";
 /// The user nobody can tell anything about for now.
 pub const UNKNOWN_FOR_NOW: &str = "unknown-for-now";
+/// Who came after too many others, and has to wait.
+pub const LIMITED: &str = "limited";
+pub const LIMITED_FOR: Duration = Duration::from_millis(41_001);
 /// The user whose name in the logs panics, once signed in.
 pub const HAS_NO_PSEUDONYM: u64 = 666;
 
@@ -73,6 +76,7 @@ impl SignIn for Accounts {
                 }
                 NEVER => pending().await,
                 UNKNOWN_FOR_NOW => return Err(SignInFailure::Unavailable),
+                LIMITED => return Err(SignInFailure::Limited { wait: LIMITED_FOR }),
                 PANICS => panic!("a sign-in that fails on purpose"),
                 other => other,
             };

@@ -139,13 +139,15 @@ The journal says why it ends.
 - A session ends with what opened it: the revocation of its App password, a new password or the revocation of the one it used, and for all of them the suspension or the deletion of the account. The mail client is told and disconnected at once, without a restart; the other sessions go on. The metric `tabellarius_imap_events_total` counts them as `signed_out`.
 - `tabellarius admin account show` says until when a link is pending, never the link.
 
-The password is stored as an argon2id hash, in the encrypted database. The attempts to sign in are kept six months, with the address they came from for 30 days.
+The password is stored as an argon2id hash, in the encrypted database. The attempts to sign in are kept six months, with the address they came from for 30 days; those that succeed from one network share a line for each hour.
 
 ### Mail clients
 
 A client connects to the mail host on port 993 with TLS, or on port 143 with `STARTTLS`, and signs in with the whole address of the account and its password. `autoconfig` does not serve these settings yet.
 
-- `NO [AUTHENTICATIONFAILED]` is the one answer to a wrong password, an unknown address and an account that is suspended or has no password. `NO [UNAVAILABLE]` says that the server could not tell: the password is not to be changed, and the journal of the service says why.
+- `NO [AUTHENTICATIONFAILED]` is the one answer to a wrong password, an unknown address and an account that is suspended or has no password. `NO [UNAVAILABLE]` says that the server could not tell: the password is not to be changed, and the journal of the service says why, once an hour.
+- `NO [LIMIT] Too many sign-ins` says how many seconds to wait. Too many sign-ins failed, from the network of the client or at the address from everywhere, and nothing was looked at of this one: the password may be right. Nobody has to lift it, it ends by itself. An App password goes on working meanwhile, and so does the password from a network that signed in to the account within `auth.limits.known_source_for`, unless that network is itself the one that failed too often.
+- The limits are the settings that begin with `auth.limits.` in `tabellarius admin config list`, which gives the reason of each one. When people who share one public address wait for each other, raise `auth.limits.source_burst`. A change holds at once.
 - A client on port 993 that is cut before any answer found the server without a certificate, or without room: `tabellarius admin certificates list` shows the first.
 - A host whose bootstrap file was written for an earlier version has no such listeners. Copy the tables of `imaps` and `imap` from `tabellarius.toml` into `/etc/tabellarius/tabellarius.toml`, open both ports from outside, and restart the service.
 

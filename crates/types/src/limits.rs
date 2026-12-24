@@ -71,7 +71,8 @@ pub const CONCURRENT_PASSWORD_HASHES: usize = 2;
 
 /// Memory of one argon2id hash: the FR-17 baseline (m = 19 MiB, story
 /// 3.1). `auth` takes its memory parameter from here, so the budget line
-/// moves with it. A capacity, not measured by S4.
+/// moves with it. A capacity, not measured by S4. `auth` keeps the memory of
+/// the [`CONCURRENT_PASSWORD_HASHES`] from one hash to the next.
 pub const PASSWORD_HASH_MEMORY_BYTES: u64 = 19 * MIB;
 
 /// Password hashes that wait for one of the [`CONCURRENT_PASSWORD_HASHES`]
@@ -171,16 +172,22 @@ pub const PASSWORD_HASH_SHORTEST: Duration = Duration::from_millis(10);
 /// makes a pseudonym of, so that it does not hold the writer for long.
 pub const SIGN_IN_EVENTS_PER_PRUNE: u32 = 4096;
 
-// The most rows that come between two prunes: a success for each hash there
-// is time for, and the failures of each second, the interval of the journal.
-// An App password is not hashed so, and nothing here bounds how often one that
-// is right signs in.
+/// The rows the sign-ins that succeed for one account take in an hour at most,
+/// one for each protocol and network; past it the last one counts those of
+/// other networks too, and shows the last of them. An initial value, not
+/// measured: more than the networks a phone crosses in an hour.
+pub const SIGN_IN_SUCCESS_ROWS_PER_HOUR: usize = 64;
+
+// The most rows that come in an hour: a success for each hash there is time
+// for, the failures of each second, the interval of the journal, and all that
+// the accounts may have by App password, which costs no hash.
 const _: () = assert!(
-    MAINTENANCE_INTERVAL.as_secs()
+    60 * 60
         * (1000 / PASSWORD_HASH_SHORTEST.as_millis() as u64 * CONCURRENT_PASSWORD_HASHES as u64
             + SIGN_IN_FAILURE_ROWS_PER_INTERVAL as u64
             + 1)
-        <= SIGN_IN_EVENTS_PER_PRUNE as u64,
+        + REFERENCE_ACCOUNTS * SIGN_IN_SUCCESS_ROWS_PER_HOUR as u64
+        <= 60 * 60 / MAINTENANCE_INTERVAL.as_secs() * SIGN_IN_EVENTS_PER_PRUNE as u64,
     "sign-ins are written faster than they are pruned"
 );
 
@@ -200,6 +207,122 @@ const _: () = assert!(
     BREACHED_PASSWORDS_MAX * BREACHED_PASSWORD_ENTRY_BYTES == BREACHED_PASSWORD_LIST_MAX_BYTES,
     "the two bounds of the list of breached passwords disagree"
 );
+
+/// The failed sign-ins one network may have in a row, over every protocol,
+/// before it waits (FR-20). An initial value, not measured: a household or an
+/// office where each device tries a few passwords stays below it, and a device
+/// that repeats one wrong password counts once.
+pub const SIGN_IN_SOURCE_BURST_DEFAULT: u32 = 20;
+
+/// The failed sign-ins one address may have in a row, from all networks
+/// together, before those that did not sign in to it lately wait (FR-20). The
+/// failures of a network that did count too, while there is room. An initial
+/// value, not measured: more than [`SIGN_IN_SOURCE_BURST_DEFAULT`], so that it
+/// takes several networks to keep the owner out of a new one.
+pub const SIGN_IN_ACCOUNT_BURST_DEFAULT: u32 = 50;
+
+/// How long either limit takes to allow one more failed sign-in. An initial
+/// value, not measured: a guesser has some 1,440 attempts a day, nothing
+/// against a password of [`PASSWORD_MIN_CODE_POINTS`], and somebody who
+/// mistyped waits no longer than a person does.
+pub const SIGN_IN_INTERVAL_DEFAULT: Duration = Duration::from_secs(60);
+
+const _: () = assert!(
+    SIGN_IN_ACCOUNT_BURST_DEFAULT > SIGN_IN_SOURCE_BURST_DEFAULT,
+    "one network alone keeps the owner of an account out of a new one"
+);
+
+/// The bounds of the settings of [`SIGN_IN_SOURCE_BURST_DEFAULT`] and
+/// [`SIGN_IN_ACCOUNT_BURST_DEFAULT`]: with less, one client that tries its
+/// password a few times waits; with more, the limit is none.
+pub const SIGN_IN_BURST_MIN: u32 = 5;
+/// See [`SIGN_IN_BURST_MIN`].
+pub const SIGN_IN_BURST_MAX: u32 = 1000;
+
+/// The bounds of the settings of [`SIGN_IN_INTERVAL_DEFAULT`]. The longest is
+/// what somebody who shares a network with a guesser may be asked to wait.
+pub const SIGN_IN_INTERVAL_MIN: Duration = Duration::from_secs(1);
+/// See [`SIGN_IN_INTERVAL_MIN`].
+pub const SIGN_IN_INTERVAL_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// How long a network that signed in to an account is spared the limit of the
+/// account, the default and the most: the journal the networks are read back
+/// from has no address past it.
+pub const SIGN_IN_KNOWN_SOURCE_FOR: Duration = SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER;
+
+/// The sign-ins that succeed for one address from one network in a row, before
+/// they wait too: each is a write, and with an App password there is no hash to
+/// slow them down. An initial value, not measured: some fifteen clients that
+/// open all of [`IMAP_SESSIONS_PER_ACCOUNT_MAX`] at once stay below it.
+pub const SIGN_IN_SUCCESSES_BURST: u32 = 300;
+
+/// How long that limit takes to allow one more. An initial value: a client
+/// that opens a connection for each thing it does stays below one a second.
+pub const SIGN_IN_SUCCESSES_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The sign-ins that succeed for one account in a row, from all networks
+/// together, before its App passwords wait, so that a new network does not
+/// start afresh. A password waits for its hash instead. An initial value:
+/// several times [`SIGN_IN_SUCCESSES_BURST`], here and in the interval, so that
+/// a client gone wrong in one network does not keep out those elsewhere.
+pub const SIGN_IN_ACCOUNT_SUCCESSES_BURST: u32 = 1000;
+
+/// How long that limit takes to allow one more.
+pub const SIGN_IN_ACCOUNT_SUCCESSES_INTERVAL: Duration = Duration::from_millis(250);
+
+const _: () = assert!(
+    SIGN_IN_ACCOUNT_SUCCESSES_BURST > SIGN_IN_SUCCESSES_BURST
+        && SIGN_IN_ACCOUNT_SUCCESSES_INTERVAL.as_millis() < SIGN_IN_SUCCESSES_INTERVAL.as_millis(),
+    "one network alone uses up the sign-ins of an account"
+);
+
+/// How long a wrong password is remembered after it was last tried, so that
+/// trying it again counts no more: longer than a mail client waits between two
+/// tries. An initial value.
+pub const SIGN_IN_WRONG_PASSWORD_REMEMBERED_FOR: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// The networks whose failed sign-ins are counted at once. A full table
+/// forgets the one that would be forgotten first, here and below. Initial
+/// values, not measured: far more than the networks and the addresses that
+/// fail in the same hour at a server of [`REFERENCE_ACCOUNTS`].
+pub const SIGN_IN_SOURCES_MAX: usize = 2048;
+
+/// The addresses whose failed sign-ins are counted at once.
+pub const SIGN_IN_ACCOUNTS_MAX: usize = 2048;
+
+/// The pairs of an address and a network whose sign-ins that succeed are
+/// counted at once. Each sign-in counts for [`SIGN_IN_SUCCESSES_INTERVAL`], so
+/// a pair does not stay long.
+pub const SIGN_IN_SUCCESSES_MAX: usize = 512;
+
+/// The accounts whose sign-ins that succeed are counted at once.
+pub const SIGN_IN_ACCOUNT_SUCCESSES_MAX: usize = 128;
+
+/// The wrong passwords remembered at once.
+pub const SIGN_IN_WRONG_PASSWORDS_MAX: usize = 2048;
+
+/// The pairs of an account and a network that signed in to it that are known
+/// at once.
+pub const SIGN_IN_KNOWN_SOURCES_MAX: usize = 4096;
+
+/// Those of one account; a new one takes the place of its oldest. An initial
+/// value, not measured: the networks a phone has in
+/// [`SIGN_IN_KNOWN_SOURCE_FOR`].
+pub const SIGN_IN_KNOWN_SOURCES_PER_ACCOUNT_MAX: usize = 64;
+
+const _: () = assert!(
+    REFERENCE_ACCOUNTS as usize * SIGN_IN_KNOWN_SOURCES_PER_ACCOUNT_MAX
+        <= SIGN_IN_KNOWN_SOURCES_MAX,
+    "the networks of some accounts take the place of those of others"
+);
+
+/// What the tables of the limiter of the sign-ins take, all full, which `auth`
+/// holds its entries to. They are allocated at the start and never grow.
+pub const SIGN_IN_LIMITER_BYTES: usize = 208 * KIB as usize;
+
+/// How long the errors of the sign-ins the server cannot judge stay out of the
+/// log after one: any peer can repeat it as often as it likes.
+pub const SIGN_IN_FAULT_LOG_INTERVAL: Duration = TLS_FAULT_LOG_INTERVAL;
 
 /// AD-3: read connections of one database's read pool, beside its one
 /// write connection. S4 measured one read connection of an account in
@@ -1948,6 +2071,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         "grants of the open sessions",
         REFERENCE_SESSIONS * SIGN_IN_GRANT_BYTES,
     ),
+    line("limiter of the sign-ins", SIGN_IN_LIMITER_BYTES as u64),
     line("certificates in use", CERTIFICATES_BYTES),
     line(
         "selected mailboxes",

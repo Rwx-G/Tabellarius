@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -198,25 +198,44 @@ impl TrustedRelays {
 pub const LINK_PREFIX: u32 = 64;
 /// Those of the most a subscriber usually gets (RFC 6177).
 const SUBSCRIBER_PREFIX: u32 = 48;
+/// The bits of an IPv4 address that name the least network routed on its own.
+const ROUTED_IPV4_PREFIX: u32 = 24;
 
 /// What counts as one address where peers are limited: an IPv4 address, or
 /// the IPv6 network of 64 bits `address` is in, any address of which a host
 /// can take.
 pub fn link(address: IpAddr) -> IpAddr {
-    network(address, LINK_PREFIX)
+    network(address, Ipv4Addr::BITS, LINK_PREFIX)
+}
+
+/// Where sign-ins are counted together: the IPv4 network of 24 bits, or the
+/// IPv6 one of 64 bits, `address` is in. A guesser that rents hosts gets IPv4
+/// addresses that are neighbours.
+///
+/// ```
+/// use tabellarius_types::peer::source_network;
+///
+/// let network = |address: &str| source_network(address.parse().expect("an address"));
+/// assert_eq!(network("192.0.2.1"), network("192.0.2.254"));
+/// assert_ne!(network("192.0.2.1"), network("198.51.100.1"));
+/// ```
+pub fn source_network(address: IpAddr) -> IpAddr {
+    network(address, ROUTED_IPV4_PREFIX, LINK_PREFIX)
 }
 
 /// What one subscriber may have at most: an IPv4 address, or the IPv6 network
 /// of 48 bits `address` is in.
 pub fn subscriber(address: IpAddr) -> IpAddr {
-    network(address, SUBSCRIBER_PREFIX)
+    network(address, Ipv4Addr::BITS, SUBSCRIBER_PREFIX)
 }
 
-fn network(address: IpAddr, prefix: u32) -> IpAddr {
+fn network(address: IpAddr, ipv4_prefix: u32, ipv6_prefix: u32) -> IpAddr {
     match address.to_canonical() {
-        IpAddr::V4(address) => IpAddr::V4(address),
+        IpAddr::V4(address) => IpAddr::V4(Ipv4Addr::from_bits(
+            address.to_bits() & (u32::MAX << (Ipv4Addr::BITS - ipv4_prefix)),
+        )),
         IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(
-            address.to_bits() & (u128::MAX << (u128::BITS - prefix)),
+            address.to_bits() & (u128::MAX << (Ipv6Addr::BITS - ipv6_prefix)),
         )),
     }
 }
@@ -250,18 +269,25 @@ mod tests {
     }
 
     #[test]
-    fn an_ipv6_address_is_counted_by_its_networks() {
-        for (address, of_link, of_subscriber) in [
-            ("192.0.2.1", "192.0.2.1", "192.0.2.1"),
-            ("::ffff:192.0.2.1", "192.0.2.1", "192.0.2.1"),
+    fn an_address_is_counted_by_its_networks() {
+        for (address, of_link, of_subscriber, of_source) in [
+            ("192.0.2.131", "192.0.2.131", "192.0.2.131", "192.0.2.0"),
+            (
+                "::ffff:192.0.2.131",
+                "192.0.2.131",
+                "192.0.2.131",
+                "192.0.2.0",
+            ),
             (
                 "2001:db8:1:8003:8003::6",
                 "2001:db8:1:8003::",
                 "2001:db8:1::",
+                "2001:db8:1:8003::",
             ),
         ] {
             assert_eq!(link(ip(address)), ip(of_link));
             assert_eq!(subscriber(ip(address)), ip(of_subscriber));
+            assert_eq!(source_network(ip(address)), ip(of_source));
         }
     }
 
