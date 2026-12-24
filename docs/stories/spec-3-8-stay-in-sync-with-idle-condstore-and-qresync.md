@@ -66,11 +66,11 @@ context:
 ## Tasks & Acceptance
 
 **Execution, pass A (`store`, before 3.6 and 3.7 end):**
-- [ ] `crates/store` -- the channel of an account, its life beside the idle closing
-- [ ] `crates/store` -- columns `vanished_floor` and `import_modseq`, floor of `changelog`, the pruning op, the read of absent UIDs by slice; a condition on MODSEQ in the flag op
-- [ ] `crates/tabellarius` -- pruning in the maintenance; `crates/types` -- limits
-- [ ] nightly `memory` tier -- the reference load of 50 accounts and 150 sessions against the release binary, with the method of S4 and its self-test; sessions sign in now, IDLE joins in pass B
-- [ ] tests -- a subscriber never misses the last commit, under a model with closings and reopenings; pruning replayed; a client simulated from random MODSEQs ends in the state of the store, before and after pruning, with and without an import
+- [x] `crates/store` -- the channel of an account, its life beside the idle closing
+- [x] `crates/store` -- columns `vanished_floor` and `import_modseq`, floor of `changelog`, the pruning op, the read of absent UIDs by slice; a condition on MODSEQ in the flag op
+- [x] `crates/tabellarius` -- pruning in the maintenance; `crates/types` -- limits
+- [x] nightly `memory` tier -- the reference load of 50 accounts and 150 sessions against the release binary, with the method of S4 and its self-test; sessions sign in now, IDLE joins in pass B
+- [x] tests -- a subscriber never misses the last commit, under a model with closings and reopenings; pruning replayed; a client simulated from random MODSEQs ends in the state of the store, before and after pruning, with and without an import
 
 **Execution, pass B (after 3.6 and 3.7):**
 - [ ] `crates/imap` -- IDLE, `ENABLE`, CONDSTORE, QRESYNC, capabilities
@@ -85,9 +85,38 @@ context:
 
 ## Implementation Notes
 
+**Pass A (2026-12-23).**
+
+- **The channel is beside the registry, not in it** (`account_events.rs`). The entry of an open account goes when the account closes, and the channel must outlive that: a map of its own in the open store holds one for each account that has a subscriber. A commit is told under the lock of that map, after it is durable, and the last subscriber takes the channel away under the same lock. A subscription holds the map weakly, so one that is forgotten does not keep the data directory locked. It says that something changed and no position: a session knows its own.
+- **Tables, not columns.** An older database gets the tables it lacks, never a column (rule of story 3.7), so `vanished_floor` and `import_modseq` are in `mailbox_floors` and the floor of the change log in `changelog_floor`. No row reads as 0.
+- **`import_modseq` has no writer yet.** The import of epic 6 sets it. The reads honor it, and the tests write it by hand.
+- **`CHANGE_RETENTION`** of the frozen block is `limits::CHANGE_LOG_RETENTION`, which existed.
+- **Payloads.** `PruneChanges` is the new variant 12 of the mailbox family. No payload of story 3.7 changed: the condition of `ChangeFlags` and the messages it left are never logged, since a replay applies the outcome.
+- **The floor is judged in the snapshot of each page** (`Store::departed`): a prune between two pages would otherwise pass for the end. `Store::vanished` stays for a view that is read all along, and says so.
+- **A record below the floor that is not old**, after a clock that went back, stays until it is old. It harms nothing: below the floor the records are not read.
+- **Absent UIDs** end below UIDNEXT as the store has it at each slice. Pass B must end the range below the UIDNEXT it announced.
+- **`UNCHANGEDSINCE` over several ops of one command**: each op judges on what the ones before left, so pass B gives a message to one op only.
+- **The daily pass** takes one account at each round of the maintenance, closed ones included, and begins again when the server starts. It is kept in memory: a pass that finds nothing old writes nothing.
+- **A failed account** has a second turn at the end of the pass, the last to fail first, and then waits for the next one.
+- **A deleted Mailbox** is `Departed::Gone`, and `None` from `Store::absent_uids`. `Store::changed` and `Store::vanished` give an empty page for one, so pass B looks for the Mailbox before it reads them.
+- **Budget.** The event channel was counted as 64 slots and has one: 400 KB of the memory budget are free again.
+- **The allocator kept the memory of password hashes**, which the new tier found: after the 150 sign-ins the idle server held 82 to 1,547 MiB, by chance, against a ceiling of 244. Story 3.4 cured the cause: `auth` uses the memory of its hashes again. Thresholds for glibc, tried here first, gave the same result at about 3% of the deliveries a second, and were taken out.
+- **Memory tier.** 67 MiB at most and 0.16% of one core on a development machine, with every listener bound, the 50 accounts open after a delivery and 150 sessions signed in over TLS. About 19 MiB of it is the memory kept for the next password hash. No Mailbox is selected and nobody is in IDLE yet, and what clients read is not part of it before 3.6: pass B adds them to the same test.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass A, read on 2026-12-24.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | No test held that the daily prune goes through the accounts of the Directory | patch | A test with a real Directory and one with the shipped binary |
+| 2 | A deleted Mailbox looked like one nothing left | patch | `Departed::Gone`, and no answer from `absent_uids` |
+| 3 | The floor of the change log could be lowered without a test failing | patch | Asserted |
+| 4 | An account whose prune fails waited a day | patch | One more turn at the end of the pass |
+| 5 | The allocator settings that cured the memory of the hashes cost deliveries | patch | Removed: story 3.4 took the cause away, and the memory is the same without them |
+| 6 | Figures and a comment out of place | patch | Corrected |
 
 ## Design Notes
 

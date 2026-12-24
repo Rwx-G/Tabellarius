@@ -10,6 +10,7 @@
 mod harness;
 mod imap;
 mod inbound;
+mod pruning;
 
 use std::ffi::OsString;
 use std::future::poll_fn;
@@ -4387,6 +4388,7 @@ fn the_maintenance_job_closes_an_idle_account_database() {
             Arc::clone(&store),
             Arc::new(alerts),
             crate::maintenance::auth_of_nobody(),
+            |_| None,
             scrubber(),
             Duration::from_millis(5),
         ));

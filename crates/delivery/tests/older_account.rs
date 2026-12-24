@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_store::{
-    ChangePosition, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, Store,
+    ChangePosition, Departed, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, Store,
 };
 use tabellarius_types::id::AccountId;
+use tabellarius_types::limits::CHANGE_LOG_RETENTION;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
 
@@ -144,6 +145,35 @@ async fn a_delivery_counts_the_messages_that_were_there() {
         .expect("delivered");
     assert_eq!(delivered.place.uid, 6);
     assert_eq!(check_mail(&store, account).await, 6);
+}
+
+/// It has neither floors nor what wakes a session, until this build gives them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_stays_in_sync_with_it() {
+    let copy = copy("sync");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT + 1_000));
+    let (store, directory) = start(&copy.0, clock).await;
+    let account = the_account(&store, &directory).await;
+    let inbox = mailbox_of(&store, account, MailboxRole::Inbox).await;
+    let start = ChangePosition::after_modseq(0);
+    let departed = async || store.departed(account, inbox, start).await.expect("read");
+    assert_eq!(departed().await, Departed::Recorded(vec![]));
+    let mut subscription = store.subscribe(account).expect("open");
+    let remove = MailboxOp::remove_messages(inbox, vec![2, 3]);
+    change(&store, account, AT + 1_000, remove).await;
+    subscription.changed().await.expect("told");
+    let Departed::Recorded(gone) = departed().await else {
+        panic!("nothing was pruned");
+    };
+    assert_eq!(gone.iter().map(|gone| gone.uid).collect::<Vec<_>>(), [2, 3]);
+    let retention = i64::try_from(CHANGE_LOG_RETENTION.as_millis()).expect("small");
+    let now = AT + retention + 2_000;
+    store.prune_changes(account, now).await.expect("pruned");
+    assert_eq!(departed().await, Departed::Unknown);
+    let absent = store.absent_uids(account, inbox, 1..=u32::MAX).await;
+    let absent = absent.expect("read").expect("it is there");
+    let absent = absent.ranges.into_iter().flatten();
+    assert!(absent.eq([2, 3]));
 }
 
 /// Every op takes mail that the older build stored.

@@ -20,6 +20,7 @@ use tabellarius_delivery::{
 use tabellarius_directory::Directory;
 use tabellarius_store::Store;
 use tabellarius_types::id::AccountId;
+use tabellarius_types::limits::GLIBC_MALLOC_ARENAS;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
@@ -197,6 +198,9 @@ fn the_mix_has_the_median_it_must_have() {
 #[test]
 #[ignore = "measures the machine: sh scripts/check.sh throughput"]
 fn the_pipeline_sustains_the_required_rate() {
+    // The rate is that of a server under the unit of `dist/`.
+    let arenas = std::env::var("MALLOC_ARENA_MAX");
+    assert_eq!(arenas, Ok(GLIBC_MALLOC_ARENAS.to_string()));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

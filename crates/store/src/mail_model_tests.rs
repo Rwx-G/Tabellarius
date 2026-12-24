@@ -20,10 +20,10 @@ const CASES: u64 = 4;
 const BATCHES: u64 = 150;
 /// The variable naming the seed of a run to reproduce, as for the replay
 /// property.
-const SEED_VARIABLE: &str = "TABELLARIUS_REPLAY_SEED";
+pub(crate) const SEED_VARIABLE: &str = "TABELLARIUS_REPLAY_SEED";
 
 /// A small seeded generator (SplitMix64).
-struct Generator(u64);
+pub(crate) struct Generator(pub(crate) u64);
 
 impl Generator {
     fn next(&mut self) -> u64 {
@@ -34,22 +34,22 @@ impl Generator {
         mixed ^ (mixed >> 31)
     }
 
-    fn below(&mut self, bound: u64) -> u64 {
+    pub(crate) fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
 
-    fn one_of<T: Copy>(&mut self, choices: &[T]) -> T {
+    pub(crate) fn one_of<T: Copy>(&mut self, choices: &[T]) -> T {
         choices[self.below(choices.len() as u64) as usize]
     }
 
-    fn some_of<T: Copy>(&mut self, choices: &[T]) -> Vec<T> {
+    pub(crate) fn some_of<T: Copy>(&mut self, choices: &[T]) -> Vec<T> {
         let mut picked = choices.to_vec();
         picked.retain(|_| self.below(2) == 0);
         picked
     }
 }
 
-fn seed() -> u64 {
+pub(crate) fn seed() -> u64 {
     match std::env::var(SEED_VARIABLE) {
         Ok(seed) => seed
             .parse()
@@ -60,7 +60,7 @@ fn seed() -> u64 {
 }
 
 /// Prints the seed when the case it guards panics.
-struct SeedReport(u64);
+pub(crate) struct SeedReport(pub(crate) u64);
 
 impl Drop for SeedReport {
     fn drop(&mut self) {

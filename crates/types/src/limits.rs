@@ -423,9 +423,9 @@ pub const AUDIT_VERIFY_PAGE_ENTRIES: u32 = 256;
 /// [`IN_FLIGHT_BYTES`]. A capacity, not measured by S4.
 pub const JOURNAL_PENDING_ROWS_MAX: usize = 4096;
 
-/// Commit notifications buffered per account for IDLE and push sessions;
-/// a slower session skips to the latest state.
-pub const ACCOUNT_EVENT_CHANNEL_DEPTH: u64 = 64;
+/// Commit notifications kept per account for IDLE and push sessions: the
+/// latest, which is all a session needs to read what changed (AD-11).
+pub const ACCOUNT_EVENT_CHANNEL_DEPTH: u64 = 1;
 
 /// One queued submission or notification: a handle, its payload counted
 /// in [`IN_FLIGHT_BYTES`]. A capacity, not measured by S4.
@@ -1268,6 +1268,18 @@ pub const DELIVERY_HISTORY_RETENTION: Duration = Duration::from_secs(30 * DAY_SE
 
 /// NFR-23 default: change log entries and deletion (vanished) records.
 pub const CHANGE_LOG_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// How often the records past [`CHANGE_LOG_RETENTION`] are removed from every
+/// account, one account for each [`MAINTENANCE_INTERVAL`]: few of those that
+/// are closed are opened for it at once. A choice of story 3.8, and with more
+/// accounts than a day has intervals, it takes longer.
+pub const CHANGE_PRUNE_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// The records of a kind one op removes: the change log and the UIDs that
+/// vanished are pruned in slices, so that a delivery never waits for long.
+/// What one op changed goes at once, so it may be [`MAIL_OP_MESSAGES_MAX`]
+/// more for a Mailbox. A capacity chosen by story 3.8.
+pub const CHANGE_RECORDS_PER_PRUNE: u32 = 5_000;
 
 /// NFR-23 default: authentication and security events, six months
 /// counted as 183 days.

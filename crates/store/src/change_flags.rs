@@ -65,6 +65,8 @@ struct Asked {
     mailbox: MailboxId,
     uids: Vec<u32>,
     change: FlagChange,
+    /// The highest MODSEQ a message may have, when there is a condition.
+    unchanged_since: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +76,10 @@ struct Prepared {
     messages: Vec<KeywordChange>,
     mailbox: MailboxId,
     marks: Vec<Mark>,
+    /// The messages the condition kept as they are, for the caller alone: a
+    /// replay has nothing to do with them.
+    #[serde(skip)]
+    modified: Vec<u32>,
 }
 
 /// The keywords one message gets and loses.
@@ -97,7 +103,25 @@ impl ChangeFlags {
             mailbox,
             uids,
             change,
+            unchanged_since: None,
         }))
+    }
+
+    pub(crate) fn unchanged_since(mut self, modseq: u64) -> Self {
+        if let Stage::Asked(asked) = &mut self.0 {
+            asked.unchanged_since = Some(modseq);
+        }
+        self
+    }
+
+    /// The UIDs of the messages that changed after the MODSEQ of the
+    /// condition and were left as they are, in ascending order, once the op is
+    /// committed. An op read from a log does not tell.
+    pub fn modified(&self) -> &[u32] {
+        self.0
+            .prepared()
+            .map(|prepared| prepared.modified.as_slice())
+            .unwrap_or_default()
     }
 
     pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {
@@ -105,19 +129,25 @@ impl ChangeFlags {
             mailbox,
             uids,
             change,
+            unchanged_since,
         } = self.0.asked()?;
         let uids = distinct(uids)?;
         FoundMailbox::find(prepare, mailbox)?;
         let mut membership = prepare.statement(MEMBERSHIP)?;
         let mut keywords = prepare.statement(KEYWORDS_OF)?;
-        let (mut messages, mut marks) = (Vec::new(), Vec::new());
+        let (mut messages, mut marks, mut modified) = (Vec::new(), Vec::new(), Vec::new());
         for uid in uids {
             let found = membership.query_optional((number(mailbox), uid), |row| {
-                Ok((id_at::<MessageId>(row, 0)?, row.get::<_, bool>(1)?))
+                let modseq = row.get::<_, i64>(2)?.cast_unsigned();
+                Ok((id_at::<MessageId>(row, 0)?, row.get::<_, bool>(1)?, modseq))
             })?;
-            let Some((id, was_deleted)) = found else {
+            let Some((id, was_deleted, modseq)) = found else {
                 continue;
             };
+            if unchanged_since.is_some_and(|unchanged_since| modseq > unchanged_since) {
+                modified.push(uid);
+                continue;
+            }
             let deleted = change.deleted_after(was_deleted);
             if deleted != was_deleted {
                 marks.push(Mark { uid, deleted });
@@ -140,6 +170,7 @@ impl ChangeFlags {
             messages,
             mailbox,
             marks,
+            modified,
         })))
     }
 
@@ -196,13 +227,14 @@ impl ChangeFlags {
                 uid: 2,
                 deleted: true,
             }],
+            modified: Vec::new(),
         }))
     }
 }
 
 /// The statements run for each message, whose plans a test reads.
 pub(crate) const MEMBERSHIP: &str =
-    "SELECT message_id, deleted FROM memberships WHERE mailbox_id = ?1 AND uid = ?2";
+    "SELECT message_id, deleted, modseq FROM memberships WHERE mailbox_id = ?1 AND uid = ?2";
 pub(crate) const KEYWORDS_OF: &str = "SELECT keyword FROM keywords WHERE message_id = ?1";
 pub(crate) const MAILBOXES_OF: &str = "SELECT mailbox_id FROM memberships WHERE message_id = ?1";
 pub(crate) const BUMP_MEMBERSHIPS: &str =

@@ -636,6 +636,10 @@ fn run(on_pool: &OnPool, state: &OpenState, database: &Database, submission: Sub
         database.queue.op_failures.fetch_add(1, Ordering::Relaxed);
     }
     if result.is_ok() {
+        if let DatabaseName::Account(account) = database.name() {
+            let head = database.freshness.progress().head;
+            state.events.publish(account, head);
+        }
         freshness::committed(database, &records);
         // Counted, and reported by the next maintenance call.
         let _ =

@@ -36,6 +36,9 @@
 #                                 and NFR-3, and whether the time of a
 #                                 refusal tells which addresses have an
 #                                 account (the nightly workflow)
+#   sh scripts/check.sh memory    the memory of the release binary while the
+#                                 reference load does nothing, against the
+#                                 ceiling of NFR-1 (the nightly workflow)
 #   sh scripts/check.sh cov       line coverage of the workspace tests,
 #                                 written to target/coverage/ (the nightly
 #                                 workflow)
@@ -122,6 +125,8 @@ STARTUP_DATA_BYTES=8589934592
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
 # NFR-4 states its rate for this many cores.
 THROUGHPUT_CPUS=2
+# What the unit tells the server: the cap on the arenas of the allocator.
+UNIT_ENVIRONMENT=$(sed -n 's/^Environment=//p' "$ROOT/dist/tabellarius.service")
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
@@ -137,6 +142,10 @@ SIGN_IN_FLOOD=a_flood_of_guesses_leaves_the_server_to_the_others
 SIGN_IN_TIMES=an_unknown_address_is_refused_in_the_time_of_a_wrong_password
 # NFR-3 states the flood for this many cores, which the guessers share here.
 SIGN_IN_CPUS=2
+
+# Followed by two colons and the name of a test, too.
+MEMORY_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::imap::memory'
+IDLE_MEMORY=the_idle_reference_load_stays_within_the_memory_ceiling
 PR_FUZZ_SECONDS=30
 # libFuzzer reports an input running longer than this many seconds as a
 # timeout, a failure with the input saved. Its default, 1200, would let one
@@ -322,9 +331,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|memory|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|memory|cov]" >&2
     exit 2
     ;;
 esac
@@ -412,6 +421,7 @@ case $TIER in
   throughput)
     in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"
     in_ci_image "
+      export $UNIT_ENVIRONMENT
       run_tests_named $THROUGHPUT_TEST -- \
         cargo test -p tabellarius-delivery --release --test throughput --locked -- \
           --ignored --nocapture --exact $THROUGHPUT_TEST" \
@@ -432,6 +442,12 @@ case $TIER in
       run_tests_named $SIGN_IN_FLOOD -- $SIGN_IN_TEST::$SIGN_IN_FLOOD
       run_tests_named $SIGN_IN_TIMES -- $SIGN_IN_TEST::$SIGN_IN_TIMES" \
       --cpus "$SIGN_IN_CPUS"
+    ;;
+  memory)
+    in_ci_image "
+      cargo build -p tabellarius --release --locked
+      export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
+      run_tests_named $IDLE_MEMORY -- $MEMORY_TEST::$IDLE_MEMORY"
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose

@@ -1368,9 +1368,10 @@ fn the_image_of_the_server_under_test_caps_the_arenas_of_the_allocator() {
     let (_, last) = stages.rsplit_once("\nFROM ").expect("a stage");
     let told: Vec<&str> = last
         .lines()
-        .filter_map(|line| line.strip_prefix("ENV MALLOC_ARENA_MAX="))
+        .filter_map(|line| line.strip_prefix("ENV "))
+        .filter(|setting| setting.starts_with("MALLOC_"))
         .collect();
-    assert_eq!(told, [GLIBC_MALLOC_ARENAS.to_string()]);
+    assert_eq!(told, [format!("MALLOC_ARENA_MAX={GLIBC_MALLOC_ARENAS}")]);
 }
 
 // ---------------------------------------------------------------------------

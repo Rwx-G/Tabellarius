@@ -24,6 +24,7 @@ use crate::ops::{
     BlobReference, CodecError, DatabaseKind, OpFamily, StorageEffect, Table, Variant,
     decode_payload, encode_payload,
 };
+use crate::prune_changes::{self, PruneChanges};
 use crate::remove_messages::{DeleteMailbox, RemoveMessages};
 use crate::stage::Stage;
 use crate::transfer_messages::{Transfer, TransferMessages};
@@ -135,6 +136,8 @@ pub enum MailboxOp {
     DeleteMailbox(DeleteMailbox),
     /// Variant 11.
     SubscribeMailbox(SubscribeMailbox),
+    /// Variant 12, which only [`Store::prune_changes`] makes.
+    PruneChanges(PruneChanges),
 }
 
 impl MailboxOp {
@@ -168,6 +171,19 @@ impl MailboxOp {
     /// op for each slice of them, in one batch when all or none must be done.
     pub fn change_flags(mailbox: MailboxId, uids: Vec<u32>, change: FlagChange) -> Self {
         MailboxOp::ChangeFlags(ChangeFlags::asked(mailbox, uids, change))
+    }
+
+    /// The same, but it passes over a message that changed after the MODSEQ
+    /// `unchanged_since`, as the op finds it and not as its caller did:
+    /// [`ChangeFlags::modified`] tells which.
+    pub fn change_flags_unchanged_since(
+        mailbox: MailboxId,
+        uids: Vec<u32>,
+        change: FlagChange,
+        unchanged_since: u64,
+    ) -> Self {
+        let op = ChangeFlags::asked(mailbox, uids, change).unchanged_since(unchanged_since);
+        MailboxOp::ChangeFlags(op)
     }
 
     /// The op that puts the messages `uids` of `from` in `to` too.
@@ -362,21 +378,24 @@ impl Store {
     /// Whether the database of `account` holds its Mailboxes. One that is not
     /// there is not created.
     pub async fn has_mailboxes(&self, account: AccountId) -> Result<bool, StoreError> {
-        let name = DatabaseName::Account(account);
-        let path = self.state()?.data_directory.join(name.relative_path());
-        let created = self
-            .pool
-            .run(move |_| Ok(std::fs::metadata(path).is_ok_and(|file| file.len() > 0)))
-            .await?;
-        if !created {
+        if !self.is_account_stored(account).await? {
             return Ok(false);
         }
-        self.read(name, |connection| {
+        self.read(DatabaseName::Account(account), |connection| {
             connection.query_row("SELECT EXISTS (SELECT 1 FROM mailboxes)", [], |row| {
                 row.get(0)
             })
         })
         .await
+    }
+
+    /// Whether `account` has a database, which is not created for it.
+    pub(crate) async fn is_account_stored(&self, account: AccountId) -> Result<bool, StoreError> {
+        let name = DatabaseName::Account(account);
+        let path = self.state()?.data_directory.join(name.relative_path());
+        self.pool
+            .run(move |_| Ok(std::fs::metadata(path).is_ok_and(|file| file.len() > 0)))
+            .await
     }
 }
 
@@ -452,7 +471,7 @@ const fn joined<T: Copy, const FIRST: usize, const SECOND: usize, const ALL: usi
     all
 }
 
-/// Every op of the family grows storage: even a removal adds the UIDs that
+/// Every op but the last grows storage: even a removal adds the UIDs that
 /// vanished.
 const fn variant(number: u16, name: &'static str) -> Variant {
     Variant {
@@ -482,15 +501,27 @@ impl OpFamily for MailboxFamily {
         variant(9, "RenameMailbox"),
         variant(10, "DeleteMailbox"),
         variant(11, "SubscribeMailbox"),
+        // The floor of a Mailbox takes less room than the records it stands
+        // for, and a disk that is nearly full needs them gone.
+        Variant {
+            storage: StorageEffect::DoesNotGrow,
+            ..variant(12, "PruneChanges")
+        },
     ];
     const BLOB_REFERENCES: &'static [BlobReference] = deliver_message::BLOB_REFERENCES;
-    const TABLES: &'static [Table] = &joined::<_, 7, 4, 11>(
-        joined::<_, 2, 5, 7>(MAILBOX_TABLES, deliver_message::TABLES),
-        mail_change::TABLES,
+    const TABLES: &'static [Table] = &joined::<_, 11, 2, 13>(
+        joined::<_, 7, 4, 11>(
+            joined::<_, 2, 5, 7>(MAILBOX_TABLES, deliver_message::TABLES),
+            mail_change::TABLES,
+        ),
+        prune_changes::TABLES,
     );
-    const LIFECYCLE: &'static [TableLifecycle] = &joined::<_, 7, 4, 11>(
-        joined::<_, 2, 5, 7>(MAILBOX_LIFECYCLE, deliver_message::LIFECYCLE),
-        mail_change::LIFECYCLE,
+    const LIFECYCLE: &'static [TableLifecycle] = &joined::<_, 11, 2, 13>(
+        joined::<_, 7, 4, 11>(
+            joined::<_, 2, 5, 7>(MAILBOX_LIFECYCLE, deliver_message::LIFECYCLE),
+            mail_change::LIFECYCLE,
+        ),
+        prune_changes::LIFECYCLE,
     );
 
     type Op = MailboxOp;
@@ -509,6 +540,7 @@ impl OpFamily for MailboxFamily {
             MailboxOp::RenameMailbox(_) => 9,
             MailboxOp::DeleteMailbox(_) => 10,
             MailboxOp::SubscribeMailbox(_) => 11,
+            MailboxOp::PruneChanges(_) => 12,
         }
     }
 
@@ -525,6 +557,7 @@ impl OpFamily for MailboxFamily {
             MailboxOp::RenameMailbox(payload) => encode_payload(payload),
             MailboxOp::DeleteMailbox(payload) => encode_payload(payload),
             MailboxOp::SubscribeMailbox(payload) => encode_payload(payload),
+            MailboxOp::PruneChanges(payload) => encode_payload(payload),
         }
     }
 
@@ -541,6 +574,7 @@ impl OpFamily for MailboxFamily {
             (9, 1) => decode_payload(payload).map(MailboxOp::RenameMailbox),
             (10, 1) => decode_payload(payload).map(MailboxOp::DeleteMailbox),
             (11, 1) => decode_payload(payload).map(MailboxOp::SubscribeMailbox),
+            (12, 1) => decode_payload(payload).map(MailboxOp::PruneChanges),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -569,6 +603,7 @@ impl OpFamily for MailboxFamily {
             MailboxOp::RenameMailbox(op) => MailboxOp::RenameMailbox(op.prepare(prepare)?),
             MailboxOp::DeleteMailbox(op) => MailboxOp::DeleteMailbox(op.prepare(prepare)?),
             MailboxOp::SubscribeMailbox(op) => MailboxOp::SubscribeMailbox(op.prepare(prepare)?),
+            MailboxOp::PruneChanges(op) => MailboxOp::PruneChanges(op.prepare(prepare)?),
         })
     }
 
@@ -585,6 +620,7 @@ impl OpFamily for MailboxFamily {
             MailboxOp::RenameMailbox(op) => op.apply(tx),
             MailboxOp::DeleteMailbox(op) => op.apply(tx),
             MailboxOp::SubscribeMailbox(op) => op.apply(tx),
+            MailboxOp::PruneChanges(op) => op.apply(tx),
         }
     }
 
@@ -613,6 +649,7 @@ impl OpFamily for MailboxFamily {
             MailboxOp::RenameMailbox(RenameMailbox::golden_sample()),
             MailboxOp::DeleteMailbox(DeleteMailbox::golden_sample()),
             MailboxOp::SubscribeMailbox(SubscribeMailbox::golden_sample()),
+            MailboxOp::PruneChanges(PruneChanges::golden_sample()),
         ]
     }
 }
