@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
@@ -79,6 +80,12 @@ pub enum SignInFailure {
     /// The server cannot tell now. The peer is told so, for its password may
     /// be right, and it has not failed.
     Unavailable,
+    /// There were too many before, and nothing was looked at of this one. The
+    /// peer is told so, for its password may be right.
+    Limited {
+        /// How long until the next one is looked at.
+        wait: Duration,
+    },
 }
 
 /// The sessions each account has open.
@@ -164,6 +171,8 @@ events! {
     SignInRefused,
     /// The server could not tell whose a credential is.
     SignInUnavailable,
+    /// A sign-in was not looked at, for too many before it.
+    SignInLimited,
     /// A session was closed for its failed sign-ins.
     TooManyFailedSignIns,
     /// A session was closed for the commands in a row that were refused with

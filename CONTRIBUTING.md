@@ -25,6 +25,7 @@ sh scripts/check.sh startup    # the start of the release binary on the referenc
 sh scripts/check.sh cost       # the time and the memory the largest messages take to be read, against their bounds
 sh scripts/check.sh throughput # the deliveries two cores sustain, against the required rate
 sh scripts/check.sh burst      # the memory of the release binary under a burst of mail, against its ceiling
+sh scripts/check.sh sign-ins   # a flood of guesses against the release binary, and the time of a refusal
 sh scripts/check.sh cov        # line coverage of the workspace tests, written to target/coverage/
 sh tests/e2e/run.sh smoke      # the end-to-end harness smoke test
 sh tests/e2e/run.sh dns        # the DNSSEC states against its signed zones

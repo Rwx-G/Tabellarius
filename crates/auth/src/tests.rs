@@ -28,8 +28,9 @@ use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     ACTIVATION_LINK_ISSUED_AHEAD_MAX, ACTIVATION_LINK_LIFETIME, CONCURRENT_PASSWORD_HASHES,
     PASSWORD_HASH_MEMORY_BYTES, PASSWORD_HASHES_WAITING_MAX,
-    SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER, SECURITY_EVENTS_RETENTION, SIGN_IN_EVENTS_PER_PRUNE,
-    SIGN_IN_FAILURE_ROWS_PER_HOUR, SIGN_IN_FAILURE_ROWS_PER_INTERVAL, SIGN_IN_ROW_BYTES,
+    SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER, SECURITY_EVENTS_RETENTION, SIGN_IN_BURST_MAX,
+    SIGN_IN_EVENTS_PER_PRUNE, SIGN_IN_FAILURE_ROWS_PER_HOUR, SIGN_IN_FAILURE_ROWS_PER_INTERVAL,
+    SIGN_IN_INTERVAL_MIN, SIGN_IN_ROW_BYTES,
 };
 use tabellarius_types::peer::Peer;
 use tabellarius_types::{Clock, ManualClock};
@@ -41,10 +42,12 @@ use crate::*;
 mod certificate;
 
 mod app_passwords;
+mod limits;
 
 const GLOBAL: DatabaseName = DatabaseName::Global;
 const AT: i64 = 1_796_515_200_000;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const HOUR_MS: i64 = 60 * 60 * 1_000;
 const MAIL_HOST: &str = "mail.example.org";
 const USER: &str = "user01@example.org";
 const ADMINISTRATOR: &str = "admin@example.org";
@@ -125,7 +128,23 @@ pub(crate) struct Site {
     clock: Arc<ManualClock>,
     roster: Arc<Roster>,
     failures: Arc<AtomicUsize>,
+    /// What limited the sign-ins that were, one after the other.
+    limited: Arc<Mutex<Vec<LimitedBy>>>,
+    limits: Arc<Mutex<Limits>>,
     proof: TlsProof,
+}
+
+/// Limits that only the tests of the limits meet.
+fn hardly_any() -> Limits {
+    let hardly = Rate {
+        burst: SIGN_IN_BURST_MAX,
+        interval: SIGN_IN_INTERVAL_MIN,
+    };
+    Limits {
+        source: hardly,
+        account: hardly,
+        ..Limits::default()
+    }
 }
 
 impl Drop for Site {
@@ -158,21 +177,36 @@ impl Site {
             clock: Arc::new(ManualClock::new(AT)),
             roster: Arc::new(roster),
             failures: Arc::default(),
+            limited: Arc::default(),
+            limits: Arc::new(Mutex::new(hardly_any())),
             proof: over_tls().await,
         }
     }
 
     pub(crate) async fn open(&self) -> Arc<Store> {
+        self.open_with(true).await
+    }
+
+    /// The store of a build that has no credentials, which cannot tell
+    /// anything of one.
+    async fn open_without_credentials(&self) -> Arc<Store> {
+        self.open_with(false).await
+    }
+
+    async fn open_with(&self, credentials: bool) -> Arc<Store> {
         let registry = Registry::builder()
             .family::<KeyringFamily>()
             .family::<SequenceFamily>()
             .family::<AuditFamily>()
             .family::<DirectoryFamily>()
             .family::<MailboxFamily>()
-            .family::<AuthFamily>()
-            .family::<Gamma>()
-            .build()
-            .expect("registry");
+            .family::<Gamma>();
+        let registry = if credentials {
+            registry.family::<AuthFamily>()
+        } else {
+            registry
+        };
+        let registry = registry.build().expect("registry");
         let intents = IntentRegistry::builder()
             .handler(CreateAccountStore)
             .build()
@@ -188,10 +222,23 @@ impl Site {
     }
 
     fn auth(&self) -> Arc<Auth> {
-        let failures = Arc::clone(&self.failures);
-        Arc::new(Auth::new(self.roster.clone(), breached(), move |_| {
-            failures.fetch_add(1, Ordering::Relaxed);
-        }))
+        self.auth_of(self.roster.clone())
+    }
+
+    fn auth_of(&self, accounts: Arc<dyn Accounts>) -> Arc<Auth> {
+        let (failures, limited) = (Arc::clone(&self.failures), Arc::clone(&self.limited));
+        let limits = Arc::clone(&self.limits);
+        let auth = Auth::new(
+            accounts,
+            breached(),
+            self.clock.clone(),
+            move || *limits.lock().expect("sound"),
+            move |_, by| {
+                failures.fetch_add(1, Ordering::Relaxed);
+                limited.lock().expect("sound").extend(by);
+            },
+        );
+        Arc::new(auth.expect("a key"))
     }
 
     async fn sign_in(
@@ -479,7 +526,11 @@ async fn each_refusal_is_the_same_and_costs_one_hash() {
     let mut refused = 0;
     let mut check = async |what: &str, login: &str, password: &str, protocol| {
         let before = probe.run();
-        let outcome = site.sign_in(&auth, &store, login, password, protocol).await;
+        // The same password from the same network would be remembered.
+        let peer = IpAddr::V4(Ipv4Addr::new(198, 18, refused, 1));
+        let outcome = site
+            .sign_in_from(&auth, &store, login, password, protocol, peer)
+            .await;
         assert!(
             matches!(outcome, Err(SignInError::Refused)),
             "{what}: {outcome:?}"
@@ -524,7 +575,7 @@ async fn each_refusal_is_the_same_and_costs_one_hash() {
     let budget = u32::try_from(PASSWORD_HASH_MEMORY_BYTES / 1024).expect("small");
     set_hash(&store, id(1), &hash_with(OLD, budget + 1, 1)).await;
     check("a greedy hash", USER, OLD, Protocol::Imap).await;
-    assert_eq!(site.failures.load(Ordering::Relaxed), refused);
+    assert_eq!(site.failures.load(Ordering::Relaxed), usize::from(refused));
 }
 
 #[tokio::test]
@@ -779,6 +830,9 @@ async fn a_flood_runs_no_more_hashes_than_allowed_and_the_store_goes_on() {
     }
     assert_eq!(probe.most_at_once(), CONCURRENT_PASSWORD_HASHES);
     assert_eq!(probe.run() - before, admitted);
+    let memory = auth.hashing.memory_bytes() as u64;
+    let of_the_budget = CONCURRENT_PASSWORD_HASHES as u64 * PASSWORD_HASH_MEMORY_BYTES;
+    assert!((1..=of_the_budget).contains(&memory), "{memory} bytes");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1276,7 +1330,7 @@ async fn a_link_outlives_the_rotation_of_the_server_key() {
 }
 
 #[tokio::test]
-async fn the_journal_counts_failures_and_keeps_each_success() {
+async fn the_journal_counts_failures_and_successes() {
     let site = Site::new("journal").await;
     let (store, auth) = (site.open().await, site.auth());
     set_password(&auth, &store, id(1), OLD).await;
@@ -1313,8 +1367,7 @@ async fn the_journal_counts_failures_and_keeps_each_success() {
             row(false, Some(1), submission, 1, 1),
             row(false, Some(1), imap, 1, 2),
             row(false, Some(1), imap, 2, 1),
-            row(true, Some(1), imap, 1, 1),
-            row(true, Some(1), imap, 1, 1),
+            row(true, Some(1), imap, 1, 2),
         ]
     );
     // What was written is not written again.
@@ -1376,7 +1429,6 @@ fn told_apart(journal: &[SignIn]) -> (usize, usize, i64) {
 
 #[tokio::test]
 async fn a_flood_has_the_rows_of_an_hour_however_often_the_server_starts() {
-    const HOUR: i64 = 60 * 60 * 1_000;
     let site = Site::new("journal-budget").await;
     let budget = SIGN_IN_FAILURE_ROWS_PER_HOUR as usize;
     let per_interval = SIGN_IN_FAILURE_ROWS_PER_INTERVAL as u32;
@@ -1395,7 +1447,7 @@ async fn a_flood_has_the_rows_of_an_hour_however_often_the_server_starts() {
     }
     // The next hour has its own, and those of an hour that is over stay.
     let (store, auth) = (site.open().await, site.auth());
-    flood(&site, &auth, &store, AT + HOUR, 1).await;
+    flood(&site, &auth, &store, AT + HOUR_MS, 1).await;
     let (named, others, _) = told_apart(&site.journal(&auth, &store).await);
     let more = SIGN_IN_FAILURE_ROWS_PER_INTERVAL;
     assert_eq!((named, others), (budget + more, 2));
@@ -1403,7 +1455,6 @@ async fn a_flood_has_the_rows_of_an_hour_however_often_the_server_starts() {
 
 #[tokio::test]
 async fn a_row_of_a_failure_takes_no_more_than_its_estimate() {
-    const HOUR: i64 = 60 * 60 * 1_000;
     let site = Site::new("journal-size").await;
     let (store, auth) = (site.open().await, site.auth());
     let size = async || -> i64 {
@@ -1419,7 +1470,7 @@ async fn a_row_of_a_failure_takes_no_more_than_its_estimate() {
     let before = size().await;
     let intervals = SIGN_IN_FAILURE_ROWS_PER_HOUR / SIGN_IN_FAILURE_ROWS_PER_INTERVAL as u32;
     for hour in 0..8 {
-        flood(&site, &auth, &store, AT + hour * HOUR, intervals).await;
+        flood(&site, &auth, &store, AT + hour * HOUR_MS, intervals).await;
     }
     let rows = rows(&store, ops::SIGN_INS).await.len() as u64;
     assert!(rows > 8 * u64::from(SIGN_IN_FAILURE_ROWS_PER_HOUR));
@@ -1451,9 +1502,10 @@ async fn a_prune_deletes_a_bounded_number_of_sign_ins() {
     let site = Site::new("journal-prune-bound").await;
     let (store, auth) = (site.open().await, site.auth());
     let more = 10;
-    for _ in 0..2 {
-        for _ in 0..(SIGN_IN_EVENTS_PER_PRUNE + more) / 2 {
-            let row = journal::success(id(1), Protocol::Imap, peer(1), AT);
+    for half in 0..2 {
+        for number in 0..(SIGN_IN_EVENTS_PER_PRUNE + more) / 2 {
+            let at = AT - i64::from(2 * number + half) * HOUR_MS;
+            let row = journal::success(id(1), Protocol::Imap, peer(1), at);
             store.journal(GLOBAL, row).await.expect("handed over");
         }
         site.commit_journal(&store).await;
@@ -1491,11 +1543,12 @@ async fn failures_reach_the_journal_by_themselves() {
 async fn an_address_becomes_a_pseudonym_of_its_day_and_then_goes() {
     let site = Site::new("journal-retention").await;
     let (store, auth) = (site.open().await, site.auth());
-    // Two peers on one day, and the first of them on the next.
+    // Two peers on one day, each hour of which has a row, and the first of
+    // them on the next.
     for (number, at) in [
         (1, AT),
-        (1, AT + 1),
-        (2, AT + 2),
+        (1, AT + HOUR_MS),
+        (2, AT + 2 * HOUR_MS),
         (1, AT + DAY.as_millis() as i64),
     ] {
         let row = journal::success(id(1), Protocol::Imap, peer(number), at);
@@ -1536,7 +1589,7 @@ async fn an_address_becomes_a_pseudonym_of_its_day_and_then_goes() {
         assert!(!hex.starts_with(shown));
     }
 
-    let gone = AT + 2 + ms(SECURITY_EVENTS_RETENTION);
+    let gone = AT + 2 * HOUR_MS + ms(SECURITY_EVENTS_RETENTION);
     assert_eq!(
         pruned(AT - 1 + ms(SECURITY_EVENTS_RETENTION)).await.len(),
         4
@@ -1599,7 +1652,7 @@ async fn an_account_of_the_directory_is_a_user_in_its_state() {
         .create_domain(&store, actor(), AT, domain, None)
         .await
         .expect("added");
-    let auth = Auth::new(directory.clone(), breached(), |_| ());
+    let auth = site.auth_of(directory.clone());
     let (link, record) = auth.new_link(&store, PrincipalType::User).expect("drawn");
     let address = Address::parse_typed(USER).expect("an address");
     let created = directory

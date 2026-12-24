@@ -1886,13 +1886,13 @@ So that password spraying is slowed down everywhere without locking me out.
 
 **Acceptance Criteria:**
 
-**Given** the `auth` rate limiter built on `governor`
+**Given** the one rate limiter of `auth` (code of its own: `governor` cannot look at a limit without using it up, cannot give an attempt back, and keeps its keys without a bound)
 **When** failures arrive
-**Then** they are counted by account and by source network prefix (/24 for IPv4, /64 for IPv6), with limits from settings whose defaults live in `types::limits` [ASSUMPTION: default limit values are chosen and documented in this story; the PRD gives none]
+**Then** they are counted by the address typed and by source network prefix (/24 for IPv4, /64 for IPv6), with limits from the settings `auth.limits.*`, whose defaults and reasons live in `types::limits` [ASSUMPTION: default limit values are chosen and documented in this story; the PRD gives none]
 
-**Given** failures sent through `auth::authenticate` with the protocols `Imap`, `SmtpSubmit` and `WebSignIn` from one source network
+**Given** failures sent through `auth::authenticate` with every protocol it knows from one source network
 **When** their sum reaches the source limit
-**Then** the next attempt on any of these protocols is limited, so IMAP failures count toward the same limits as submission and web sign-in
+**Then** the next attempt on any of these protocols is limited, so IMAP failures count toward the same limits as submission; the web sign-in and the redemption of a link over the web join it with their surface, the latter by the source alone
 
 **Given** a password-spraying run against `alice@example.org` from many networks
 **When** the account-keyed limit is reached

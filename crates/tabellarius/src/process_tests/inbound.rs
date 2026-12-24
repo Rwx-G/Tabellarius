@@ -845,7 +845,7 @@ const BURST_TAKEN_WITHIN: Duration = Duration::from_secs(BURST_SECONDS as u64 * 
 const BROUGHT_AGAIN_AT_MOST: f64 = 0.25;
 
 /// The anonymous resident memory of the process `pid` (`proc(5)`).
-fn anonymous_memory(pid: u32) -> Option<u64> {
+pub(super) fn anonymous_memory(pid: u32) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = status
         .lines()
@@ -855,7 +855,10 @@ fn anonymous_memory(pid: u32) -> Option<u64> {
 }
 
 /// Connects to `to` from the address `from`, both of this host.
-fn connect_from(from: Ipv4Addr, to: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+pub(super) fn connect_from(
+    from: Ipv4Addr,
+    to: SocketAddr,
+) -> std::io::Result<tokio::net::TcpStream> {
     let (family, flags) = (AddressFamily::INET, SocketFlags::CLOEXEC);
     let socket = rustix::net::socket_with(family, SocketType::STREAM, flags, None)?;
     sockopt::set_socket_reuseaddr(&socket, true)?;
@@ -930,7 +933,7 @@ fn add_the_teams(site: &Site, addresses: &[String]) -> Vec<String> {
 
 /// Runs `load`, and gives what it gives with the most anonymous memory the
 /// process `pid` had meanwhile.
-fn with_peak_memory<T>(pid: u32, load: impl FnOnce() -> T) -> (T, u64) {
+pub(super) fn with_peak_memory<T>(pid: u32, load: impl FnOnce() -> T) -> (T, u64) {
     let is_over = Arc::new(AtomicBool::new(false));
     let watched_until = Arc::clone(&is_over);
     let watching = std::thread::spawn(move || {

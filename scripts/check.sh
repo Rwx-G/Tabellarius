@@ -31,6 +31,11 @@
 #   sh scripts/check.sh burst     the memory of the release binary under a
 #                                 burst of mail on port 25, against the
 #                                 ceiling of NFR-2 (the nightly workflow)
+#   sh scripts/check.sh sign-ins  what a flood of guesses leaves of the
+#                                 release binary on two cores, against NFR-2
+#                                 and NFR-3, and whether the time of a
+#                                 refusal tells which addresses have an
+#                                 account (the nightly workflow)
 #   sh scripts/check.sh cov       line coverage of the workspace tests,
 #                                 written to target/coverage/ (the nightly
 #                                 workflow)
@@ -126,6 +131,12 @@ MAIL_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --e
 MAIL_KILLS=received_mail_survives_forced_kills
 MAIL_POWER_CUTS=received_mail_survives_power_cuts
 MAIL_BURST=a_burst_of_mail_stays_within_the_memory_ceiling
+# The same for those that sign in to it.
+SIGN_IN_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::imap::limits'
+SIGN_IN_FLOOD=a_flood_of_guesses_leaves_the_server_to_the_others
+SIGN_IN_TIMES=an_unknown_address_is_refused_in_the_time_of_a_wrong_password
+# NFR-3 states the flood for this many cores, which the guessers share here.
+SIGN_IN_CPUS=2
 PR_FUZZ_SECONDS=30
 # libFuzzer reports an input running longer than this many seconds as a
 # timeout, a failure with the input saved. Its default, 1200, would let one
@@ -311,9 +322,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|cov]" >&2
     exit 2
     ;;
 esac
@@ -411,6 +422,16 @@ case $TIER in
       cargo build -p tabellarius --release --locked
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
       run_tests_named $MAIL_BURST -- $MAIL_TEST::$MAIL_BURST"
+    ;;
+  sign-ins)
+    in_ci_image "
+      cargo build -p tabellarius --release --locked
+      cargo test -p tabellarius --lib --locked --no-run"
+    in_ci_image "
+      export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
+      run_tests_named $SIGN_IN_FLOOD -- $SIGN_IN_TEST::$SIGN_IN_FLOOD
+      run_tests_named $SIGN_IN_TIMES -- $SIGN_IN_TEST::$SIGN_IN_TIMES" \
+      --cpus "$SIGN_IN_CPUS"
     ;;
   cov)
     # Per crate: the lines found (LF) and hit (LH) of the lcov records whose

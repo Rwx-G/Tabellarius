@@ -10,7 +10,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Registry;
-use tabellarius_auth::Protocol;
+use tabellarius_auth::{LimitedBy, Protocol};
 use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
 use tabellarius_smtp::{Event, Guesses};
@@ -42,6 +42,7 @@ const fn imap_event_name(event: ImapEvent) -> &'static str {
     match event {
         ImapEvent::SignInRefused => "sign_in_refused",
         ImapEvent::SignInUnavailable => "sign_in_unavailable",
+        ImapEvent::SignInLimited => "sign_in_limited",
         ImapEvent::TooManyFailedSignIns => "too_many_failed_sign_ins",
         ImapEvent::TooManyBadCommands => "too_many_bad_commands",
         ImapEvent::TooManySessions => "too_many_sessions",
@@ -152,6 +153,9 @@ pub(crate) struct Metrics {
     /// The sign-ins that failed, by protocol, never by peer nor account
     /// (NFR-26).
     failed_sign_ins: Family<[(&'static str, &'static str); 1], Counter>,
+    /// Those of them that were not looked at, by protocol and by what limited
+    /// them, never by peer nor account.
+    limited_sign_ins: Family<[(&'static str, &'static str); 2], Counter>,
     /// The connections to a listener of IMAP turned away for the number of
     /// those open, or of those whose peer has not signed in.
     pub(crate) refused_imap_connections: Counter,
@@ -221,8 +225,14 @@ impl Metrics {
         let failed_sign_ins = Family::default();
         registry.register(
             "auth_failed_sign_ins",
-            "Sign-ins that were refused",
+            "Sign-ins that were refused, for too many before them too",
             failed_sign_ins.clone(),
+        );
+        let limited_sign_ins = Family::default();
+        registry.register(
+            "auth_limited_sign_ins",
+            "Sign-ins that were refused for too many before them",
+            limited_sign_ins.clone(),
         );
         let refused_imap_connections = Counter::default();
         registry.register(
@@ -250,6 +260,7 @@ impl Metrics {
             refused_smtp_connections,
             smtp_events,
             failed_sign_ins,
+            limited_sign_ins,
             refused_imap_connections,
             imap_events,
             inbound_usage,
@@ -263,11 +274,17 @@ impl Metrics {
             .inc();
     }
 
-    /// Counts a sign-in that failed, told its protocol.
-    pub(crate) fn failed_sign_ins(&self) -> impl Fn(Protocol) + Send + Sync + 'static {
-        let failed = self.failed_sign_ins.clone();
-        move |protocol| {
-            failed.get_or_create(&[("protocol", protocol.name())]).inc();
+    /// Counts a sign-in that failed, told its protocol and what limited it.
+    pub(crate) fn failed_sign_ins(
+        &self,
+    ) -> impl Fn(Protocol, Option<LimitedBy>) + Send + Sync + 'static {
+        let (failed, limited) = (self.failed_sign_ins.clone(), self.limited_sign_ins.clone());
+        move |protocol, by| {
+            let protocol = ("protocol", protocol.name());
+            failed.get_or_create(&[protocol]).inc();
+            if let Some(by) = by {
+                limited.get_or_create(&[protocol, ("by", by.name())]).inc();
+            }
         }
     }
 
@@ -327,8 +344,12 @@ mod tests {
             acme_attempts(obtained);
         }
         let failed_sign_ins = metrics.failed_sign_ins();
-        for protocol in [Protocol::Imap, Protocol::Dav, Protocol::Imap] {
-            failed_sign_ins(protocol);
+        for (protocol, by) in [
+            (Protocol::Imap, None),
+            (Protocol::Dav, None),
+            (Protocol::Imap, Some(LimitedBy::Source)),
+        ] {
+            failed_sign_ins(protocol, by);
         }
         let text = metrics.exposed();
         assert!(
@@ -347,6 +368,7 @@ mod tests {
             "tabellarius_acme_failures_total 2",
             "tabellarius_auth_failed_sign_ins_total{protocol=\"imap\"} 2",
             "tabellarius_auth_failed_sign_ins_total{protocol=\"dav\"} 1",
+            "tabellarius_auth_limited_sign_ins_total{protocol=\"imap\",by=\"source\"} 1",
         ] {
             assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
         }

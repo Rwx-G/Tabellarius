@@ -411,3 +411,19 @@ async fn a_mail_host_without_a_certificate_is_an_error_logged_once_in_a_while() 
         assert_eq!(logged, expected, "{log}");
     }
 }
+
+#[test]
+fn a_sign_in_that_cannot_be_judged_is_logged_once_in_a_while() {
+    let clock = Arc::new(ManualClock::new(0));
+    let faults = SignInFaults::new(clock.clone());
+    let almost = Duration::from_millis(1);
+    for (elapsed, is_logged) in [
+        (Duration::ZERO, true),
+        (SIGN_IN_FAULT_LOG_INTERVAL - almost, false),
+        (almost, true),
+    ] {
+        clock.elapse(elapsed);
+        assert_eq!(faults.is_to_log(), is_logged);
+        assert!(!faults.is_to_log());
+    }
+}

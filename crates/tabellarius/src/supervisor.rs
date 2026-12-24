@@ -50,7 +50,7 @@ use tracing::Instrument;
 
 use crate::admin_socket::{self, AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
-use crate::imap::{Imap, StoredCredentials};
+use crate::imap::{Imap, SignInFaults, StoredCredentials};
 use crate::inbound::{Deliveries, InboundSite, Smtp};
 use crate::listeners::{Admission, Listeners, Protocol, Scheme, Web};
 use crate::logging::{Scrubber, describe};
@@ -58,7 +58,8 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
 use crate::settings::{
-    AcmeSettings, MtaStsSettings, Sections, ServerSettings, SmtpInboundSettings, TlsSettings,
+    AcmeSettings, AuthLimitsSettings, MtaStsSettings, Sections, ServerSettings,
+    SmtpInboundSettings, TlsSettings,
 };
 use crate::{dns_status, exit_status, logging, maintenance, watchdog};
 
@@ -127,6 +128,7 @@ pub(crate) fn serve(
                 acme,
                 mta_sts,
                 smtp_inbound,
+                auth_limits,
             },
     } = registries;
     let server = Server {
@@ -135,6 +137,7 @@ pub(crate) fn serve(
         acme,
         mta_sts,
         smtp_inbound,
+        auth_limits,
         bootstrap,
         resolv_conf: resolv_conf.to_owned(),
         uid,
@@ -199,6 +202,7 @@ struct Server {
     acme: AcmeSettings,
     mta_sts: MtaStsSettings,
     smtp_inbound: SmtpInboundSettings,
+    auth_limits: AuthLimitsSettings,
     bootstrap: Bootstrap,
     resolv_conf: PathBuf,
     uid: u32,
@@ -394,18 +398,27 @@ impl Server {
             Arc::clone(&self.clock),
             patience.clone(),
         );
-        let auth = Arc::new(Auth::new(
+        let auth = Auth::new(
             Arc::clone(&directory) as Arc<dyn tabellarius_auth::Accounts>,
             BreachedPasswords::EMBEDDED,
+            Arc::clone(&self.clock),
+            self.auth_limits.source(),
             self.metrics.failed_sign_ins(),
-        ));
+        )
+        .map_err(|error| format!("cannot limit the sign-ins: {}", describe(&error)))?;
+        auth.recall_known_sources(store)
+            .await
+            .map_err(|error| format!("cannot read the sign-ins: {}", describe(&error)))?;
+        let auth = Arc::new(auth);
         let (imap_auth, imap_store) = (Arc::clone(&auth), Arc::clone(store));
+        let faults = Arc::new(SignInFaults::new(Arc::clone(&self.clock)));
         let imap = Imap::new(
             move |over_tls| {
                 Box::new(StoredCredentials {
                     auth: Arc::clone(&imap_auth),
                     store: Arc::clone(&imap_store),
                     over_tls,
+                    faults: Arc::clone(&faults),
                 })
             },
             imap_tls,
