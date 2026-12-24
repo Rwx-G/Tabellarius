@@ -2087,6 +2087,93 @@ pub const MIME_PREVIEW_MAX_CHARS: usize = 256;
 /// its text and take less. A text that starts further has no preview.
 pub const MIME_PREVIEW_SOURCE_MAX_BYTES: usize = 256 * 1024;
 
+/// AD-15: the bytes of UTF-8 of one HTML text that are read, to clean it or
+/// to find the style of its texts. Chosen by story 4.6: a newsletter takes
+/// some hundred kilobytes, and Gmail cuts one at 102. What needs more is an
+/// image written in the page itself. What follows is left out, and the result
+/// says so.
+pub const HTML_SOURCE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// AD-15: the attributes of one tag. `html5ever` compares each with all those
+/// before it. A text with a tag that may have more is cut there.
+pub const HTML_TAG_ATTRIBUTES_MAX: usize = 512;
+
+/// AD-15: the bytes of the attributes of all the elements of one page. A
+/// browser opens again an element that was closed under others, with its
+/// attributes: a long one could be there a hundred thousand times. Past this
+/// the elements have none. Twice what a page brings itself.
+pub const HTML_ATTRIBUTES_MAX_BYTES: usize = 2 * HTML_SOURCE_MAX_BYTES;
+
+/// AD-15: the elements and texts of one page. What follows is left out.
+pub const HTML_NODES_MAX: usize = 100_000;
+
+/// AD-15: the elements that are open at once, those that wait to be opened
+/// again included: `html5ever` goes through all of them for a tag. Past this
+/// the start tags are left out and the text stays. The replies to replies of a
+/// long discussion fit.
+pub const HTML_OPEN_MAX: usize = 400;
+
+/// AD-15: how deep the elements of a cleaned page are. Browsers flatten a page
+/// at about 512, each in its own way. Deeper elements are left out, their
+/// content stays.
+pub const HTML_DEPTH_MAX: usize = 480;
+
+const _: () = assert!(HTML_OPEN_MAX < HTML_DEPTH_MAX && HTML_DEPTH_MAX < 512);
+
+/// AD-15: the steps `html5ever` may take for one page, by an estimate that
+/// counts the open elements for each token. The rest of the page is left out.
+/// Chosen by story 4.6: no page known takes a tenth of a second for them.
+pub const HTML_PARSE_STEPS_MAX: usize = 100_000_000;
+
+/// How many times a cleaned page is read again until it gives the tree it was
+/// written from. One that still does not is shown as its text alone.
+pub const HTML_PASSES_MAX: usize = 3;
+
+/// AD-15: the addresses of one page the caller of the cleaning is asked for:
+/// each answer may be much longer than what it is for. The rest are left out.
+/// Chosen by story 4.6: a long digest has some hundred.
+pub const HTML_ADDRESSES_MAX: usize = 10_000;
+
+/// AD-15: the bytes of those answers. An image written in the page itself is
+/// one of them.
+pub const HTML_ADDRESSES_MAX_BYTES: usize = 2 * HTML_SOURCE_MAX_BYTES;
+
+/// AD-15: past this many bytes written for one page, no other pass starts: a
+/// text of `&` grows five times, and each pass costs the size of what it
+/// writes.
+pub const HTML_PASSES_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// AD-15: the bytes of the style sheets of one page, together. What follows is
+/// left out.
+pub const CSS_SHEETS_MAX_BYTES: usize = 512 * 1024;
+
+/// AD-15: the rules of the style sheets of one page.
+pub const CSS_RULES_MAX: usize = 10_000;
+
+/// AD-15: the selectors of those rules.
+pub const CSS_SELECTORS_MAX: usize = 20_000;
+
+/// AD-15: the tokens of one value, of one list of selectors or of one list of
+/// media queries. Each is held as a whole to be read, in some ten times its
+/// bytes. One with more is left out. It is over what [`CSS_SELECTORS_MAX`]
+/// selectors of one word take.
+pub const CSS_TOKENS_MAX: usize = 50_000;
+
+const _: () = assert!(CSS_TOKENS_MAX > 2 * CSS_SELECTORS_MAX);
+
+/// AD-15: the parts of one selector: names, classes and the like. The rule of
+/// a longer one is left out.
+pub const CSS_SELECTOR_PARTS_MAX: usize = 16;
+
+/// AD-15: the comparisons of selectors with elements to find the styles of one
+/// page. Past this the style of the rest is said to be uncertain.
+pub const CSS_MATCH_STEPS_MAX: usize = 20_000_000;
+
+/// AD-15: the most memory taken to read one HTML text, clean it and find the
+/// style of its texts, the text itself excluded. `sh scripts/check.sh cost`
+/// holds the code to it.
+pub const HTML_MEMORY_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// FR-62: the text of the parts of one message that is indexed, in bytes of
 /// UTF-8, without the characters that show nothing. What follows is not found
 /// by a search of the text, nor what [`SEARCH_SOURCE_MAX_BYTES`] leaves out:

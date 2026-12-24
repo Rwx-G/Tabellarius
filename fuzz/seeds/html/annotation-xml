@@ -1,0 +1,3 @@
+<math><annotation-xml encoding="text/html"><style><img src onerror=alert(1)></style><p title="</style><img src onerror=alert(2)>">a</annotation-xml></math>
+<math><annotation-xml encoding="application/xhtml+xml"><svg><script>alert(3)</script></svg><b>b</b></annotation-xml></math>
+<math><annotation-xml><svg><foreignObject><img src onerror=alert(4)></foreignObject></svg></annotation-xml></math>

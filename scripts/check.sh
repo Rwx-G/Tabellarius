@@ -23,8 +23,9 @@
 #                                 reference data set, against the limit of
 #                                 NFR-7 (the nightly workflow)
 #   sh scripts/check.sh cost      the time and the memory the largest
-#                                 messages take to be read, against their
-#                                 bounds (the nightly workflow)
+#                                 messages take to be read, and the worst
+#                                 pages to be cleaned, against their bounds
+#                                 (the nightly workflow)
 #   sh scripts/check.sh throughput
 #                                 the deliveries two cores sustain, against
 #                                 the rate of NFR-4 (the nightly workflow)
@@ -421,12 +422,14 @@ case $TIER in
     ;;
   cost)
     in_ci_image '
-      cargo test -p tabellarius-mime --release --test cost --locked -- --ignored --nocapture \
-        | tee /tmp/cost.log
-      if ! grep -q "^test result: ok\. 1 passed" /tmp/cost.log; then
-        echo "the cost test failed or did not run" >&2
-        exit 1
-      fi'
+      for test in cost markup_cost; do
+        cargo test -p tabellarius-mime --release --test $test --locked -- --ignored --nocapture \
+          | tee /tmp/cost.log
+        if ! grep -q "^test result: ok\. 1 passed" /tmp/cost.log; then
+          echo "the test $test failed or did not run" >&2
+          exit 1
+        fi
+      done'
     ;;
   throughput)
     in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"

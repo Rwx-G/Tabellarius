@@ -10,5 +10,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+html5ever.workspace = true
+idna.workspace = true
 mail-parser.workspace = true
 tabellarius-types.workspace = true

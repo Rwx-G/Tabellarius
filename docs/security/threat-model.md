@@ -267,11 +267,29 @@ The attacker is whoever writes a message, or a header of it, to a User of the se
 
 Not protected: until the op log is pruned, the entry of a deleted message still says what its row said, the client it came from, its correspondents, its subject and the start of its text among them, encrypted like the rest of the database.
 
+## HTML of messages
+
+The attacker is whoever writes a message that is shown in a web interface. They want to run a script there, to learn that the message was read, or to draw over the page around it.
+
+- **The filter is ours.** `mime` reads the page with `html5ever`, the parser of a browser engine, and writes another one from the tree. The lists of what is kept, the reader of the styles and the writer are code of this project, not of a library that others test too: the owner chose so on 2026-12-24, for the reasons in `docs/stories/spec-4-6-sanitize-message-html-and-css.md`. The rest of this section says what holds it.
+- **What is kept is listed**, elements, attributes, properties, functions, media features and pseudo-classes alike. What is not on a list is out, so a new element or property of the browsers is out too.
+- **The page reads as it was checked.** It has no comment, no SVG, no MathML, and no element whose content is raw text but one `<style>`, in which no `<` is ever written. No text and no value holds `<` or `>` as such. The attacks that change a page between two readings need one of these. The page is also read again, and written again until it gives the same tree, or its text alone.
+- **Addresses have one way out.** Each goes to the caller, read as a browser reads it, and only the answer is written. The caller that stands until story 4.14 blocks every image, those of the message included.
+- **The message stays in its place.** It is in two elements. The outer one has `contain: paint`, so a negative margin, a shadow or an outline shows in it alone. No rule of the message reaches it: every selector starts with it and goes on to what is inside. The inner one stands for the body.
+- **Its names are its own.** Each id and name starts with `tabellarius-`, in attributes, selectors and links, so a message cannot take the name of something in the page around, nor link to it.
+- **A sheet cannot tell the sender what the page says**: no selector reads an address or a title. What an image of a style may tell of the reader once a caller lets it load is said in `UrlUse::StyleImage`.
+- **What a page costs** is bounded before it is paid: the attributes of a tag and of all the elements, the elements that are open, the nodes, the rules and the comparisons (`HTML_` and `CSS_` in `crates/types/src/limits.rs`). `check.sh cost` measures the worst pages known.
+- **What holds the filter.** A corpus with the techniques of the advisories of `ammonia` and DOMPurify, two fuzz targets, and a check that knows none of the lists (`docs/testing.md`, Message HTML tests). The browser that opens the page is a second line, with story 4.14: another origin, a sandbox without scripts and a content policy.
+- **Upkeep.** No tool tells us of an advisory for code that is ours. Before each release, whoever makes it reads the new advisories of `ammonia` and DOMPurify, and adds to `crates/mime/tests/markup/` a payload for each, or the reason why it cannot apply. `cargo audit` covers `html5ever` itself.
+
+Not protected: a text that lies. A message can look like a page to sign in, within its frame.
+
 ## Where the details live
 
 - `crates/crypto/src/lib.rs`: key hierarchy, sealing format, what zeroization covers, what blob ids reveal.
 - `crates/vfs/src/lib.rs`: page and WAL sealing, "What is not protected".
 - `crates/auth/src/lib.rs`: what a sign-in, a link and the journal promise. `crates/auth/src/limiter.rs`: what is counted, and what is forgotten.
+- `crates/mime/src/html/`, `crates/mime/src/css/`: what is kept of a page, and how.
 - `crates/dns/src/lib.rs`: what each kind of answer means.
 - `crates/smtp/src/lib.rs`: what ends a session, what a reply promises, what is logged.
 - `crates/tls/src/lib.rs`: the policy, how a certificate is chosen, outgoing connections.

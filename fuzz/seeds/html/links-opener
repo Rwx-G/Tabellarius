@@ -1,0 +1,2 @@
+<a href=//evil.example/ target=_top>a</a><a href=//evil.example/ target=x rel=opener>b</a><a rel="" href="mailto:user@example.com" target=_self>c</a>
+<a href=#top target=_top>d</a><map name=m><area href=//evil.example/ target=_top></map><img usemap=#m ismap src=x>

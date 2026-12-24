@@ -1,0 +1,5 @@
+<style>@import "//evil.example/1.css";@import url(//evil.example/2.css);@charset "utf-7";@namespace url(//evil.example/3);
+@font-face{font-family:x;src:url(//evil.example/4)}@page{background:url(//evil.example/5)}@keyframes a{to{background:url(//evil.example/6)}}
+@supports (color:red){p{background:url(//evil.example/7)}}@layer a{p{background:url(//evil.example/8)}}@container (width>1px){p{background:url(//evil.example/9)}}
+@media screen and (color:url(//evil.example/10)){p{color:red}}@property --x{syntax:"*";inherits:true;initial-value:url(//evil.example/11)}
+@\69mport "//evil.example/12.css";@media screen{@import "//evil.example/13.css";p{color:red}}</style><p>a</p>

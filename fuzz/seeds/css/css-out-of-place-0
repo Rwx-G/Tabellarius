@@ -1,0 +1,1 @@
+p::before{content:"b"}p{--x:url(//evil.example/1);background:var(--x)}*{position:sticky;translate:0 -99px}

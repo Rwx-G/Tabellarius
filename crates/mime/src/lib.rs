@@ -8,9 +8,11 @@
 //! is pure: it reads no clock, does no I/O and keeps no state, and no type of
 //! `mail-parser`, on which it is built, appears in what it gives.
 //!
-//! It does not check that the sender is who the message says, nor clean
-//! HTML: a text it gives is safe to show on one line, not to put in a page
-//! without escaping it.
+//! [`Html`] reads an HTML text ([`Bodies::text`] gives that of a part), and
+//! gives a clean page or the style of each of its texts. That page alone is
+//! safe to show as HTML: any other text the crate gives is safe to show on
+//! one line, not to put in a page without escaping it. The crate does not
+//! check that the sender is who the message says.
 //!
 //! Text is read in the charset it names, those of several bytes per
 //! character included, which `mail-parser` leaves to `encoding_rs`. One in a
@@ -24,11 +26,13 @@
 mod addresses;
 mod bodies;
 mod charset;
+mod css;
 mod described;
 mod file_name;
 mod growth;
 mod header_texts;
 mod headers;
+mod html;
 mod identifiers;
 mod kept;
 mod message;
@@ -49,8 +53,13 @@ mod choice;
 mod hostile;
 
 pub use bodies::{Bodies, BodyError};
+pub use css::colors::Color;
 pub use described::{address_entries, fields, unfolded, written_identifier, written_parameters};
 pub use header_texts::header_texts;
+pub use html::{
+    BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, MessageUrl,
+    RewriteUrl, Shown, StyledText, StyledTexts, TextStyle, UrlKind, UrlUse,
+};
 pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,
     Message, Part, Source, TransferEncoding,

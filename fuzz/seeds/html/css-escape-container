@@ -1,0 +1,4 @@
+<style>:is(html) p{color:red}a,:not(x){color:red}+p{color:red}~p{color:red}} p{color:red}*{color:red}body{color:red}
+html body~p{color:red}:root+*{color:red}:has(p){color:red}:host{color:red}::part(x){color:red}:scope>p{color:red}p:is(,){color:red}
+p{color:red;&:not(.x){color:blue}body &{color:blue}}@media screen{p{color:red}}}q{color:red}
+x|p{color:red}p||q{color:red}p/**/q{color:red}[class="]"],p{color:red}[class='a"]{} *{color:red}']{color:red}@media print{</style><p style="}*{color:red}">a</p><b style="color:red}body{color:blue">b</b>

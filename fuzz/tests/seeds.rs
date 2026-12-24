@@ -72,6 +72,7 @@ const WRITE_DERIVED: &str = "derived";
 const WRITE_ALL: &str = "all";
 const GOLDEN_ENVELOPES: &str = "../crates/store/tests/fixtures/ops";
 const MAIL_FIXTURES: &str = "../crates/mime/tests/fixtures";
+const MARKUP: &str = "../crates/mime/tests/markup";
 
 /// Whether the run rewrites the seeds of `kind` ([`WRITE_DERIVED`] or
 /// [`WRITE_ALL`]); writing all includes the derived ones.
@@ -1258,6 +1259,41 @@ fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// The hostile pages of `mime` and its ordinary ones.
+fn html_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for directory in ["attacks", "mail"] {
+        let dir = manifest_dir().join(MARKUP).join(directory);
+        for name in entry_names(&dir, true) {
+            let page = fs::read(dir.join(format!("{name}.html"))).expect("a page is readable");
+            wanted.insert(name, page);
+        }
+    }
+    wanted
+}
+
+/// The sheets of these pages, up to where the element ends.
+fn css_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = BTreeMap::new();
+    for (name, page) in html_seeds() {
+        let page = String::from_utf8(page).expect("the pages are UTF-8");
+        let sheets = page.split("<style").skip(1).filter_map(|rest| {
+            let (_, sheet) = rest.split_once('>')?;
+            sheet.split("</style").next()
+        });
+        for (at, sheet) in sheets.enumerate() {
+            wanted.insert(format!("{name}-{at}"), sheet.as_bytes().to_vec());
+        }
+        let values = page.split("style=\"").skip(1);
+        for (at, value) in values.filter_map(|rest| rest.split('"').next()).enumerate() {
+            if name.starts_with("css-") {
+                wanted.insert(format!("{name}-value-{at}"), value.as_bytes().to_vec());
+            }
+        }
+    }
+    wanted
+}
+
 /// Searches as programs of the model: one with every step, one at each limit
 /// and one past it.
 fn query_seeds() -> BTreeMap<String, Vec<u8>> {
@@ -1405,6 +1441,8 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("imap_fetch", &imap_fetch_seeds());
     derived_seeds("imap_signed_in", &imap_signed_in_seeds());
     derived_seeds("mime_message", &mime_seeds());
+    derived_seeds("html", &html_seeds());
+    derived_seeds("css", &css_seeds());
     derived_seeds("query", &query_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());

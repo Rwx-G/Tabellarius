@@ -43,6 +43,7 @@ updates:
     # Exact pins move only with the spine Stack table and their golden
     # fixtures (AD-24 Pins, AD-5), never by a routine update.
     ignore:
+      - dependency-name: "html5ever"
       - dependency-name: "imap-codec"
       - dependency-name: "imap-types"
       - dependency-name: "libsqlite3-sys"

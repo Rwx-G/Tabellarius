@@ -2507,7 +2507,7 @@ So that opening hostile mail in a browser is safe.
 
 **Acceptance Criteria:**
 
-**Given** message HTML passed to the `mime` sanitizer (built on `ammonia` and `lol_html`, at or above the advisory floor of the Stack)
+**Given** message HTML passed to the `mime` sanitizer (built on `html5ever`, with a filter of our own: owner decision of 2026-12-24)
 **When** it is sanitized
 **Then** scripts, event-handler attributes, SVG, MathML, forms and form controls, `<base>` and `<meta http-equiv>` are removed, attributes are allow-listed per tag, URL schemes are allow-listed, and links carry `rel="noopener noreferrer"`
 
@@ -2518,7 +2518,7 @@ So that opening hostile mail in a browser is safe.
 
 **Given** any URL-bearing construct (`src`, `href`, `srcset`, `background`, `url()`, `image-set()`, `cross-fade()` and the like)
 **When** the sanitizer meets it
-**Then** it goes through one rewriting trait supplied by the caller (AD-16), with no second code path, and a test fails if any construct in the corpus reaches the output without passing through it
+**Then** it goes through one rewriting trait supplied by the caller (AD-16), with no second code path, or is removed: `srcset`, `image-set()`, `cross-fade()` and the other rare constructs are never written (owner decision of 2026-12-24), and an image that has only a `srcset` is counted among those that are not shown; a test fails if any construct in the corpus reaches the output without passing through it
 **And** the MVP-A rewriter blocks every remote resource
 
 **Given** a corpus of known webmail XSS and CSS-exfiltration payloads

@@ -1,0 +1,2 @@
+<b title=aonclick=alert(1)>x</b><a href=//good.example/onclick=alert(2)>y</a>
+<img alt=a&#12;onerror=alert(3) src=x><ptitle="&#12;"onclick=alert(4)>z</p>

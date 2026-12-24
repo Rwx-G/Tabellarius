@@ -1,0 +1,15 @@
+
+body{margin:0;padding:0;background-color:#f4f4f4;}
+table{border-collapse:collapse;}
+.title{font-family:Georgia,"Times New Roman",serif;font-size:28px;line-height:34px;color:#224422;}
+.button a{color:#ffffff;text-decoration:none;}
+.button a:hover{text-decoration:underline;}
+#footer p{font-size:11px;color:#777777;}
+@media only screen and (max-width:600px){
+.wrap{width:100% !important;}
+.column{display:block !important;width:100% !important;}
+.title{font-size:22px !important;}
+}
+@media (prefers-color-scheme:dark){
+.card{background-color:#222222 !important;color:#eeeeee !important;}
+}

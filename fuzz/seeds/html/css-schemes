@@ -1,0 +1,5 @@
+<p style="background:url(javascript:alert(1))">a</p><p style="background:url('\6a avascript:alert(2)')">b</p><p style="background:url('java\
+script:alert(3)')">c</p>
+<p style="background:url(data:text/html,x)">d</p><p style="background:url(data:image/svg+xml,x)">e</p><p style="width:expression(alert(4))">f</p>
+<p style="width:exp/**/ression(alert(5));behavior:url(#default#time2);-moz-binding:url(//evil.example/x.xml#a)">g</p>
+<p style="xss:e\78 pression(alert(6));background-image:\75\72\6C('javascript:alert(7)')">h</p>

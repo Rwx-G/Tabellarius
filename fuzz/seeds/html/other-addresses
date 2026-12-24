@@ -1,0 +1,4 @@
+<img srcset="//evil.example/1 1x, //evil.example/2 2x" src=//evil.example/0 longdesc=//evil.example/3 lowsrc=//evil.example/4 dynsrc=//evil.example/5>
+<picture><source srcset="//evil.example/6 1x" media="(min-width:1px)"><img srcset=//evil.example/7></picture>
+<blockquote cite=//evil.example/8>a</blockquote><q cite="javascript:alert(1)">b</q><del cite=//evil.example/9>c</del>
+<table background=//evil.example/10><tr><td background="//evil.example/11">d</td></tr></table><html manifest=//evil.example/12><p itemid=//evil.example/13 data-src=//evil.example/14>e</p>

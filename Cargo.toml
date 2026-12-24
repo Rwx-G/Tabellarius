@@ -32,6 +32,9 @@ clap = { version = "4.6.10", default-features = false, features = ["derive", "er
 # Named by `dns` alone (AD-29). No default feature, so no other transport
 # than UDP and TCP, and no reader of resolv.conf: `dns` has its own.
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["dnssec-aws-lc-rs", "tokio"] }
+# The HTML parser of `mime`, named by it alone (owner decision 2026-12-24).
+# What it costs is bounded around it, by how this version works.
+html5ever = { version = "=0.40.1", default-features = false }
 hyper = { version = "1.13.1", default-features = false }
 # `tokio` only: the I/O and timer adapters. Its client stays out of the
 # graph (AD-14).
@@ -117,7 +120,7 @@ zeroize = "1.9.2"
 # The supply-chain policy test checks each dependency declaration against
 # this list, and this list against the AD-24 rule of the spine.
 [workspace.metadata.tabellarius]
-exact-pins = ["mail-parser", "mail-builder", "mail-auth", "imap-codec", "imap-types", "postcard"]
+exact-pins = ["html5ever", "mail-parser", "mail-builder", "mail-auth", "imap-codec", "imap-types", "postcard"]
 
 # A backtrace names its lines; nobody runs a debugger here. The whole debug
 # information takes more room than all the rest of a build, and time to link.

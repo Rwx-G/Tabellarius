@@ -9,6 +9,8 @@ extend-exclude = [
     # git's own store: hidden files are read, and its compressed objects
     # are not text.
     ".git/",
+    # Hostile markup, whose words are cut or misspelled to pass a filter.
+    "crates/mime/tests/markup/attacks/",
     # Captured output of external tools (cargo deny, test runs, packet
     # captures), kept as the spikes recorded it.
     "spikes/*/results/",
@@ -53,6 +55,8 @@ extend-ignore-re = [
     # The `pn` (pane) class of a UX mockup's stylesheet.
     "\\.pn\\b",
     "class=\"pn\"",
+    # The end of "expression", whose x is written as an escape of CSS.
+    "e\\\\\\\\78 pression",
     # A trait of rustls and the method that gives one.
     "\\bMessageEncrypter\\b",
     "\\bencrypter\\(",

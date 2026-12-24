@@ -9,6 +9,7 @@ use std::ops::Range;
 use mail_parser::Encoding;
 use tabellarius_types::limits::{MIME_DECODED_SIZE_FACTOR, MIME_TEXT_MAX_BYTES};
 
+use crate::charset;
 use crate::kept::{self, Stops};
 use crate::message::{Message, Part, Source, TransferEncoding};
 
@@ -175,6 +176,27 @@ impl<'x> Bodies<'x> {
         self.budget
             .decode(&part.encoding, raw)
             .ok_or(BodyError::OverBudget)
+    }
+
+    /// The text of the part at this place in [`Message::parts`], in the charset
+    /// it names, as the crate reads any text.
+    ///
+    /// ```
+    /// use tabellarius_mime::{Bodies, read};
+    ///
+    /// let mail = b"Content-Type: text/html; charset=latin1\n\n<p>\xe9t\xe9";
+    /// let message = read(mail);
+    /// assert_eq!(Bodies::new(&message, mail).text(0)?, "<p>\u{e9}t\u{e9}");
+    /// # Ok::<(), tabellarius_mime::BodyError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Bodies::decoded`].
+    pub fn text(&mut self, part: usize) -> Result<String, BodyError> {
+        let charset = self.part(part)?.charset.as_deref();
+        let decoded = self.decoded(part)?;
+        Ok(charset::body(charset, &decoded, false).into_owned())
     }
 
     fn part(&self, part: usize) -> Result<&'x Part, BodyError> {

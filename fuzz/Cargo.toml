@@ -32,6 +32,8 @@ cargo-fuzz = true
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 # `imap_commands` compares the commands with those the codec reads, as
 # `tabellarius-imap` has it.
+# `html` and `css` read what was cleaned with it.
+html5ever = { version = "=0.40.1", default-features = false }
 imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_condstore_qresync", "ext_id", "ext_namespace", "ext_status_size", "starttls"] }
 imap-types = { version = "=2.0.0-alpha.8", default-features = false }
 libfuzzer-sys = "=0.4.13"
@@ -262,6 +264,20 @@ bench = false
 [[bin]]
 name = "mime_message"
 path = "fuzz_targets/mime_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html"
+path = "fuzz_targets/html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css"
+path = "fuzz_targets/css.rs"
 test = false
 doc = false
 bench = false

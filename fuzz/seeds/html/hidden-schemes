@@ -1,0 +1,6 @@
+<a href="jav&#x09;ascript:alert(1)">a</a><a href="&#1;javascript:alert(2)">b</a><a href=" javascript:alert(3)">c</a>
+<a href="java&#10;script&colon;alert(4)">d</a><a href="&#106avascript:alert(5)">e</a><a href="JaVaScRiPt:alert(6)">f</a>
+<a href="vbscript:alert(7)">g</a><a href="data:text/html,<script>alert(8)</script>">h</a><a href="data:image/svg+xml,<svg onload=alert(9)>">i</a>
+<img src="java&Tab;script:alert(10)"><img src="data:image/svg+xml;base64,PHN2Zy8+"><img src="data:text/html;image/png,x">
+<a href="view-source:javascript:alert(11)">j</a><a href="blob:https://evil.example/x">k</a><a href="feed:javascript:alert(12)">l</a>
+<table background="javascript:alert(13)"><tr><td background="&#x6A;avascript:alert(14)">m</td></tr></table>

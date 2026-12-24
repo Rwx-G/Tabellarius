@@ -2102,6 +2102,36 @@ fn a_test_only_feature_in_the_binary_graph_fails() {
     );
 }
 
+/// `html5ever` writes what it reads to the `log` crate, at its lowest levels.
+/// Nothing in the binary listens to that crate: what a message says would be
+/// in our logs with it.
+#[test]
+fn nothing_takes_the_lines_of_the_log_crate() {
+    let packages = |more: &[&str]| -> BTreeSet<String> {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(workspace_root())
+            .args(["tree", "--locked", "-p", BINARY_PACKAGE, "-e", "normal"])
+            .args(["--target", "all", "--prefix", "none", "-f", "{p}"])
+            .args(more)
+            .output()
+            .expect("cargo tree runs");
+        assert!(output.status.success(), "cargo tree failed");
+        let tree = String::from_utf8_lossy(&output.stdout);
+        let names = tree.lines().filter_map(|line| line.split(' ').next());
+        names.map(str::to_owned).collect()
+    };
+    let all = packages(&[]);
+    assert!(all.contains("html5ever") && !all.contains("tracing-log"));
+    // A logger is set through the crate itself, which none of ours names.
+    let users = packages(&["--invert", "log", "--depth", "1"]);
+    assert!(users.contains("html5ever"));
+    let ours: Vec<_> = users
+        .iter()
+        .filter(|it| it.starts_with(BINARY_PACKAGE))
+        .collect();
+    assert!(ours.is_empty(), "{ours:?} depend on `log`");
+}
+
 // ---------------------------------------------------------------------------
 // Text hygiene: no em dash, no emoji and no carriage return in any text file
 // git tracks or would track
