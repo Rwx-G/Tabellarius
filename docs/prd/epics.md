@@ -2472,6 +2472,10 @@ So that bulk spam is stopped early while first-contact codes from well-configure
 **Then** it is refused with a permanent error naming the list, and a rejection log entry is written
 **And** a low-confidence listing adds a score instead
 
+**Given** the catalog of story 4.4, where Spamhaus ZEN alone is a high-confidence list
+**When** an Organization has no key of Spamhaus
+**Then** no list refuses, the others add their score, and the documentation says so (from story 4.4)
+
 **Given** a client with no reverse DNS, a reverse name that does not resolve back, or a dynamic-address reverse name, or one that talks before the greeting
 **When** it is scored
 **Then** each condition emits its own connection signal, and the sender-domain blocklists and recipient count emit envelope signals
@@ -2579,9 +2583,13 @@ So that malware never reaches my Mailbox even without signature scanning.
 **When** the end of DATA is received
 **Then** the message is refused at SMTP time and the rejection log records the list
 
+**Given** the catalog of story 4.4, where Spamhaus HBL alone says that a file is malware, with a paid key
+**When** another hash service knows a file
+**Then** it adds a score and never refuses, and the digest of empty content is never asked about (from story 4.4)
+
 **Given** a message body
 **When** fuzzy hashes are computed
-**Then** they are computed locally, compared with local lists and with the shared services enabled by Story 4.4, and only the digest leaves the host [ASSUMPTION: TLSH as in the architecture research, implemented in-house or through a crate the owner approves]
+**Then** they are computed locally, compared with local lists, since no shared fuzzy-hash service has terms that fit (story 4.4), and nothing leaves the host [ASSUMPTION: TLSH as in the architecture research, implemented in-house or through a crate the owner approves]
 
 **Given** there is no antivirus signature scanning in MVP-A
 **When** the documentation describes malware handling
