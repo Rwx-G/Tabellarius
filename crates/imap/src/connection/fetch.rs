@@ -30,6 +30,7 @@ use crate::outline::Outline;
 use crate::response;
 use crate::resync::Awareness;
 use crate::section::{self, Found, Halted, InBlob, Measure, Metered, Parts, Text};
+use crate::server::Fault;
 use crate::structure::{Description, Progress, needs_header};
 
 /// What came of one message.
@@ -532,7 +533,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             return Ok(Given::Gone);
         }
         self.server.site.count(Event::MessageLost);
-        tracing::error!("a message cannot be read: {}", causes(&error));
+        if self.server.faults.is_to_log(Fault::Message) {
+            let causes = causes(&error);
+            tracing::error!(
+                "a message cannot be read: {causes}; for a while, the metric of the events of IMAP alone counts the next ones"
+            );
+        }
         Ok(Given::Lost)
     }
 

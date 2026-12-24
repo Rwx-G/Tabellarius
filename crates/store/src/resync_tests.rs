@@ -15,10 +15,10 @@ use tabellarius_types::limits::{
 
 use crate::mail_model_tests::{Generator, SEED_VARIABLE, SeedReport, seed};
 use crate::mail_ops_tests::fill;
-use crate::mail_test_support::{AT, Site, account, database, keywords_of, run};
+use crate::mail_test_support::{AT, ReadFlags, Site, account, database, keywords_of, run};
 use crate::{
     ACCOUNT_IDLE_CLOSE, ChangePosition, Departed, FlagAction, FlagChange, Keyword, MailboxOp,
-    MailboxRole, Membership, VanishedUid,
+    MailboxRole, VanishedUid,
 };
 
 const DAY: i64 = 86_400_000;
@@ -61,9 +61,7 @@ impl Site {
     }
 
     async fn highest_modseq(&self, mailbox: MailboxId) -> u64 {
-        let mailboxes = self.store().mailboxes(account()).await.expect("read");
-        let found = mailboxes.iter().find(|found| found.id == mailbox);
-        found.expect("it is there").highest_modseq
+        self.mailbox(mailbox).await.highest_modseq
     }
 
     /// The highest position in the op log.
@@ -411,7 +409,7 @@ fn the_absent_uids_are_those_below_uidnext_without_a_message() {
 struct Client {
     mailbox: MailboxId,
     known: u64,
-    members: BTreeMap<u32, Membership>,
+    members: BTreeMap<u32, ReadFlags>,
 }
 
 /// How a client learned of what left.
@@ -424,15 +422,10 @@ enum Told {
 impl Client {
     /// Comes back: reads what changed, then what left, as a session would.
     async fn come_back(&mut self, site: &Site) -> Told {
-        let mut from = ChangePosition::after_modseq(self.known);
-        loop {
-            let page = site.store().changed(account(), self.mailbox, from).await;
-            let page = page.expect("read");
-            let Some(last) = page.last() else { break };
-            from = last.into();
-            self.members
-                .extend(page.into_iter().map(|member| (member.uid, member)));
-        }
+        let known = ChangePosition::after_modseq(self.known);
+        let changed = site.changed(self.mailbox, known).await;
+        let changed = changed.into_iter().map(|flags| (flags.uid, flags));
+        self.members.extend(changed);
         let mut from = ChangePosition::after_modseq(self.known);
         while let Departed::Recorded(page) = site.departed(self.mailbox, from).await {
             let Some(last) = page.last() else {
@@ -471,12 +464,62 @@ async fn all_come_back(site: &Site, clients: &[Client]) -> usize {
         let told = client.come_back(site).await;
         let is_above = known >= floor_of(client.mailbox);
         assert_eq!(told == Told::ByRecords, is_above, "from {known}");
-        let there = &mail[&client.mailbox].members;
-        let members: Vec<_> = client.members.into_values().collect();
-        assert_eq!(&members, there, "from {known}");
+        let there = mail[&client.mailbox].members.iter().map(ReadFlags::from);
+        let members = client.members.into_values();
+        assert_eq!(
+            members.collect::<Vec<_>>(),
+            there.collect::<Vec<_>>(),
+            "from {known}"
+        );
         told_by_absence += usize::from(!is_above);
     }
     told_by_absence
+}
+
+/// What left a Mailbox is forgotten some at a time before its deletion,
+/// however recent, and a client that has it open is told all the same.
+#[test]
+fn the_records_of_a_mailbox_to_be_deleted_go_in_slices() {
+    run(async {
+        let site = Site::open("records-in-slices").await;
+        let work = site.create("Work").await;
+        let archive = site.role(MailboxRole::Archive).await;
+        let slice = u64::from(CHANGE_RECORDS_PER_PRUNE);
+        // As many as an op leaves at once share a MODSEQ.
+        let together = MAIL_OP_MESSAGES_MAX as u64;
+        let all = 2 * slice + 10;
+        for (mailbox, count) in [(work, all), (archive, slice - 1)] {
+            let mailbox = number(mailbox);
+            let sql = format!(
+                "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+                 INSERT INTO vanished SELECT {mailbox}, i, (i + 499) / {together} + 1, {AT} FROM n"
+            );
+            site.store().tamper(database(), sql).await.expect("written");
+        }
+        let next = |mailbox| site.store().next_records_to_forget(account(), mailbox);
+        assert_eq!(next(archive).await.expect("read"), None);
+        let mut left = all;
+        while let Some(forget) = next(work).await.expect("read") {
+            site.act(AT, forget).await.expect("forgotten");
+            let count = format!(
+                "SELECT count(*) FROM vanished WHERE mailbox_id = {}",
+                number(work)
+            );
+            let now: u64 = site.rows(count).await[0][0].parse().expect("a number");
+            assert!(
+                (slice..slice + together).contains(&(left - now)),
+                "{left} to {now}"
+            );
+            left = now;
+        }
+        assert!(left < slice);
+        let start = ChangePosition::after_modseq(1);
+        let told = site.departed(work, start).await;
+        assert!(matches!(told, Departed::Unknown), "{told:?}");
+        let delete = MailboxOp::delete_mailbox(work);
+        site.act(AT, delete).await.expect("deleted");
+        site.check().await;
+    });
 }
 
 const CASES: u64 = 3;
@@ -512,7 +555,10 @@ async fn run_case(label: &str, generator: &mut Generator) {
         site.submit(at, origin, [op]).await.expect("committed");
         for (mailbox, read) in site.mail().await {
             if boxes.contains(&mailbox) {
-                let members = read.members.into_iter().map(|member| (member.uid, member));
+                let members = read
+                    .members
+                    .iter()
+                    .map(|member| (member.uid, member.into()));
                 clients.push(Client {
                     mailbox,
                     known: read.mailbox.highest_modseq,

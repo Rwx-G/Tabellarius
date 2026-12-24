@@ -255,7 +255,8 @@ impl Store {
         }
         let positions: Vec<Option<Seq>> = watermarks.iter().map(|held| held.position).collect();
         let limit = entries_per_transaction.max(1);
-        let (retained, growth, lags) = self
+        let counted = Arc::clone(&database);
+        let (retained, snapshot, positions) = self
             .pool
             .run(move |on_pool| {
                 let sql = || StoreError::sql(database.path());
@@ -275,16 +276,17 @@ impl Store {
                         }
                     }
                 }
-                let (growth, lags) = database.write(on_pool, |transaction| {
-                    let growth = entries_after(transaction, snapshot).map_err(sql())?;
-                    let lags = positions
-                        .iter()
-                        .map(|position| entries_after(transaction, *position))
-                        .collect::<rusqlite::Result<Vec<u64>>>()
-                        .map_err(sql())?;
-                    Ok((growth, lags))
-                })?;
-                Ok::<_, StoreError>((Retained { floor, truncated }, growth, lags))
+                Ok::<_, StoreError>((Retained { floor, truncated }, snapshot, positions))
+            })
+            .await?;
+        // It reads all the entries that are kept, which no write waits for.
+        let (growth, lags) = self
+            .read_uncounted(counted, move |connection| {
+                let lags = positions
+                    .iter()
+                    .map(|position| entries_after(connection, *position))
+                    .collect::<rusqlite::Result<Vec<u64>>>()?;
+                Ok((entries_after(connection, snapshot)?, lags))
             })
             .await?;
         if growth > thresholds.growth {

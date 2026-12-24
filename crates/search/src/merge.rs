@@ -14,7 +14,7 @@
 //! is over when none of those it noted is left, whatever came since. All of it
 //! is in the database, so a merge that a stop cuts goes on after it.
 
-use tabellarius_store::DerivedTx;
+use tabellarius_store::{DatabaseName, DerivedTx, Store, StoreError};
 use tabellarius_types::limits::{
     SEARCH_MERGE_AFTER, SEARCH_MERGE_FRACTION, SEARCH_MERGE_STEP_PAGES,
 };
@@ -101,17 +101,39 @@ pub(crate) fn count_deletions(
     state.write(tx)
 }
 
-/// Notes in `state` how many messages the account has. A search goes by it for
-/// the memory it takes ([`MESSAGES_AT_MOST`]), and has no time to count them.
-fn count_messages(tx: &DerivedTx<'_>, state: &mut State) -> Result<(), IndexError> {
-    let count = "SELECT count(*), coalesce(max(id), 0) FROM messages";
-    let found = tx.query_optional(count, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let found = found.unwrap_or_default();
-    if found != (state.messages, state.last_message) {
-        (state.messages, state.last_message) = found;
-        state.write(tx)?;
+/// The messages an account had at one moment. It reads a row for each of them,
+/// so it is no part of a step, for which the batches of the account wait.
+#[derive(Clone, Copy)]
+pub(crate) struct Counted {
+    messages: i64,
+    last_message: i64,
+}
+
+impl Counted {
+    pub(crate) async fn read(store: &Store, name: DatabaseName) -> Result<Self, StoreError> {
+        let count = "SELECT count(*), coalesce(max(id), 0) FROM messages";
+        store
+            .read_aside(name, move |connection| {
+                connection.query_row(count, [], |row| {
+                    Ok(Self {
+                        messages: row.get(0)?,
+                        last_message: row.get(1)?,
+                    })
+                })
+            })
+            .await
     }
-    Ok(())
+
+    /// Notes it in `state`. A search goes by it for the memory it takes
+    /// ([`MESSAGES_AT_MOST`]), and has no time to count.
+    fn note(self, tx: &DerivedTx<'_>, state: &mut State) -> Result<(), IndexError> {
+        if (self.messages, self.last_message) != (state.messages, state.last_message) {
+            state.messages = self.messages;
+            state.last_message = self.last_message;
+            state.write(tx)?;
+        }
+        Ok(())
+    }
 }
 
 /// The most messages the account can have: those counted last, and one for
@@ -130,11 +152,15 @@ fn is_due(waiting: u64, since_unix_ms: i64, now_unix_ms: i64, messages: u64) -> 
 }
 
 /// Runs the next step of the merge of an account at `now_unix_ms`, or starts
-/// one when it is due.
-pub(crate) fn step(tx: &DerivedTx<'_>, now_unix_ms: i64) -> Result<Merge, IndexError> {
+/// one when it is due, by the messages that were `counted`.
+pub(crate) fn step(
+    tx: &DerivedTx<'_>,
+    now_unix_ms: i64,
+    counted: Counted,
+) -> Result<Merge, IndexError> {
     let mut state = State::read(tx)?;
     if !state.is_merging {
-        count_messages(tx, &mut state)?;
+        counted.note(tx, &mut state)?;
         let messages = state.messages.cast_unsigned();
         if !is_due(state.waiting, state.since_unix_ms, now_unix_ms, messages) {
             return Ok(Merge::NotDue);

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
@@ -15,10 +16,11 @@ use crate::blobs::{account_blob_relative, account_blob_root};
 use crate::lifecycle::LifecycleRegistry;
 use crate::test_families::{create_test_account, test_master_keys};
 use crate::{
-    AppendedMessage, Batch, ChangePosition, Committed, DatabaseName, DeliveredMessage,
-    KeyringFamily, Keyword, Mailbox, MailboxCounts, MailboxError, MailboxFamily, MailboxName,
-    MailboxOp, MailboxRole, Membership, MessageDetails, MessageFields, MessageMetadata, NewMessage,
-    Registry, SequenceFamily, Store, StoreError, VanishedUid,
+    AppendedMessage, Asked, Batch, ChangePosition, Committed, DatabaseName, DeliveredMessage,
+    KeyringFamily, Keyword, Mailbox, MailboxError, MailboxFamily, MailboxKey, MailboxName,
+    MailboxOp, MailboxRole, Membership, MessageDetails, MessageFields, MessageFlags,
+    MessageMetadata, NewMessage, Registry, SequenceFamily, StatusItem, Store, StoreError,
+    VanishedUid,
 };
 
 pub(crate) const AT: i64 = 1_796_515_200_000;
@@ -60,11 +62,45 @@ impl Drop for Site {
     }
 }
 
+/// The flags of a message in a Mailbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadFlags {
+    pub(crate) uid: u32,
+    modseq: u64,
+    deleted: bool,
+    keywords: BTreeSet<String>,
+}
+
+impl From<&Membership> for ReadFlags {
+    fn from(member: &Membership) -> Self {
+        let keywords = member.keywords.iter().map(|word| word.as_str().to_owned());
+        Self {
+            uid: member.uid,
+            modseq: member.modseq,
+            deleted: member.deleted,
+            keywords: keywords.collect(),
+        }
+    }
+}
+
+impl From<&MessageFlags> for ReadFlags {
+    fn from(flags: &MessageFlags) -> Self {
+        Self {
+            uid: flags.uid,
+            modseq: flags.modseq,
+            deleted: flags.deleted,
+            keywords: flags.keywords().map(str::to_owned).collect(),
+        }
+    }
+}
+
 /// What the reads tell of a Mailbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReadMailbox {
     pub(crate) mailbox: Mailbox,
-    pub(crate) counts: MailboxCounts,
+    pub(crate) messages: u64,
+    pub(crate) unseen: u64,
+    pub(crate) deleted: u64,
     pub(crate) members: Vec<Membership>,
     pub(crate) vanished: Vec<VanishedUid>,
 }
@@ -80,7 +116,10 @@ impl Site {
     }
 
     pub(crate) async fn open_empty(label: &str) -> Self {
-        let name = format!("tabellarius-mail-{label}-{}", std::process::id());
+        // Two tests may choose one label, and run at once.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("tabellarius-mail-{label}-{}-{number}", std::process::id());
         let root = std::env::temp_dir().join(name);
         let data = root.join("data");
         std::fs::create_dir_all(&data).expect("created");
@@ -231,23 +270,57 @@ impl Site {
         self.store().mail_usage(account()).await.expect("read")
     }
 
+    pub(crate) async fn mailbox(&self, mailbox: MailboxId) -> Mailbox {
+        let found = self.store().mailbox(account(), MailboxKey::Id(mailbox));
+        found.await.expect("read").expect("there")
+    }
+
+    /// The flags that came or changed past `from`, in the order they did.
+    pub(crate) async fn changed(
+        &self,
+        mailbox: MailboxId,
+        mut from: ChangePosition,
+    ) -> Vec<ReadFlags> {
+        let mut changed: Vec<ReadFlags> = Vec::new();
+        loop {
+            let slice = self.store().changed_flags(account(), mailbox, from).await;
+            let slice = slice.expect("read");
+            changed.extend(slice.rows.iter().map(ReadFlags::from));
+            match slice.rows.last() {
+                Some(last) if slice.has_more => from = last.into(),
+                _ => return changed,
+            }
+        }
+    }
+
     /// All the mail, by the ids of the Mailboxes.
     pub(crate) async fn mail(&self) -> BTreeMap<MailboxId, ReadMailbox> {
         let store = self.store();
         let mut mail = BTreeMap::new();
-        for (mailbox, counts) in store.mailboxes_with_counts(account()).await.expect("read") {
-            let id = mailbox.id;
+        let mut all_items = Asked::default();
+        for item in StatusItem::ALL {
+            all_items.add(*item);
+        }
+        for listed in store.mailboxes(account()).await.expect("read") {
+            let id = listed.id;
+            let status = store.mailbox_status(account(), MailboxKey::Id(id), all_items);
+            let (mailbox, counts) = status.await.expect("read").expect("there");
+            assert_eq!(mailbox, listed);
+            let count = |item| counts.of(item).expect("asked for");
             let members = self.members(id).await;
             // The two reads of a resynchronization say the same as the state.
             let start = ChangePosition::after_modseq(0);
-            let mut changed = store.changed(account(), id, start).await.expect("read");
-            assert!(changed.is_sorted_by_key(|member| (member.modseq, member.uid)));
-            changed.sort_by_key(|member| member.uid);
-            assert_eq!(changed, members);
+            let mut changed = self.changed(id, start).await;
+            assert!(changed.is_sorted_by_key(|flags| (flags.modseq, flags.uid)));
+            changed.sort_by_key(|flags| flags.uid);
+            let expected: Vec<_> = members.iter().map(ReadFlags::from).collect();
+            assert_eq!(changed, expected);
             let vanished = store.vanished(account(), id, start).await.expect("read");
             let read = ReadMailbox {
                 mailbox,
-                counts,
+                messages: count(StatusItem::Messages),
+                unseen: count(StatusItem::Unseen),
+                deleted: count(StatusItem::Deleted),
                 members,
                 vanished,
             };

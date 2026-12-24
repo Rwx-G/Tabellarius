@@ -5,6 +5,8 @@
 
 mod client;
 mod grammar;
+#[path = "../../smtp/tests/logs/mod.rs"]
+mod logs;
 mod mail_store;
 #[expect(dead_code, reason = "the tests of the answers use the rest")]
 mod support;
@@ -584,13 +586,21 @@ async fn a_message_that_cannot_be_read_costs_no_other_one() {
     let mut damaged = std::fs::read(&blobs[1]).expect("read");
     *damaged.last_mut().expect("bytes") ^= 1;
     std::fs::write(&blobs[1], damaged).expect("written");
-    let (told, answer) = client.say("FETCH 1:* BODY.PEEK[]").await;
-    assert_eq!(told.len(), 2, "{told:?}");
-    assert_eq!(
-        answer,
-        "NO [CORRUPTION] Some of the messages cannot be read"
-    );
-    assert_eq!(site.events(), [Event::MessageLost; 2]);
+    let (lines, _guard) = logs::Lines::capture();
+    // A client that asks again does not fill the journal: one
+    // message that is lost is told for all, and each is counted.
+    for expected in [1, 0] {
+        let (told, answer) = client.say("FETCH 1:* BODY.PEEK[]").await;
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(
+            answer,
+            "NO [CORRUPTION] Some of the messages cannot be read"
+        );
+        assert_eq!(site.events(), [Event::MessageLost; 2]);
+        let logged = lines.take();
+        let count = logged.matches("a message cannot be read").count();
+        assert_eq!(count, expected, "{logged}");
+    }
     // What the rows say does not need them.
     assert_eq!(client.hear("FETCH 1:* (FLAGS RFC822.SIZE)").await.len(), 4);
 }

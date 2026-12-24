@@ -2213,7 +2213,10 @@ pub const SEARCH_MERGE_FRACTION: u64 = 10;
 
 /// The pages one step of a merge writes, during which no other batch of the
 /// account commits. Measured by story 3.9 on an index of 40,000 messages:
-/// 176 steps, the longest of 26 ms.
+/// 176 steps, the longest of 26 ms. What a step reads of destroyed messages is
+/// not counted, since it writes nothing of them: where all were destroyed, one
+/// step reads the whole index, a second for 300,000 short messages (audit of
+/// the epic).
 pub const SEARCH_MERGE_STEP_PAGES: i64 = 64;
 
 /// The most messages one step of a rebuild of the index writes. A capacity

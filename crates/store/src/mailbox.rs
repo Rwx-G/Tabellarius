@@ -25,7 +25,7 @@ use crate::ops::{
     decode_payload, encode_payload,
 };
 use crate::prune_changes::{self, PruneChanges};
-use crate::remove_messages::{DeleteMailbox, RemoveMessages};
+use crate::remove_messages::{DeleteMailbox, Removal, RemoveMessages};
 use crate::stage::Stage;
 use crate::transfer_messages::{Transfer, TransferMessages};
 use crate::tx::{Prepare, Tx, TxError};
@@ -136,7 +136,8 @@ pub enum MailboxOp {
     DeleteMailbox(DeleteMailbox),
     /// Variant 11.
     SubscribeMailbox(SubscribeMailbox),
-    /// Variant 12, which only [`Store::prune_changes`] makes.
+    /// Variant 12, which only [`Store::prune_changes`] and
+    /// [`Store::next_records_to_forget`] make.
     PruneChanges(PruneChanges),
 }
 
@@ -199,12 +200,20 @@ impl MailboxOp {
     /// The op that takes out of `mailbox` those of the messages `uids` that
     /// are marked `\Deleted` there.
     pub fn expunge(mailbox: MailboxId, uids: Vec<u32>) -> Self {
-        MailboxOp::RemoveMessages(RemoveMessages::asked(mailbox, uids, true))
+        MailboxOp::RemoveMessages(RemoveMessages::asked(mailbox, uids, Removal::Marked))
     }
 
     /// The op that takes the messages `uids` out of `mailbox`, marked or not.
     pub fn remove_messages(mailbox: MailboxId, uids: Vec<u32>) -> Self {
-        MailboxOp::RemoveMessages(RemoveMessages::asked(mailbox, uids, false))
+        MailboxOp::RemoveMessages(RemoveMessages::asked(mailbox, uids, Removal::Named))
+    }
+
+    /// The same, for a Mailbox that is to be deleted next: it is refused, and
+    /// removes nothing, for what [`MailboxOp::delete_mailbox`] is refused for,
+    /// but for the number of messages.
+    pub fn remove_before_deletion(mailbox: MailboxId, uids: Vec<u32>) -> Self {
+        let op = RemoveMessages::asked(mailbox, uids, Removal::BeforeDeletion);
+        MailboxOp::RemoveMessages(op)
     }
 
     /// The op that creates the Mailbox `name`, and those above it.
@@ -218,8 +227,10 @@ impl MailboxOp {
     }
 
     /// The op that deletes `mailbox`. While it has more messages than one op
-    /// takes, the caller first pushes a [`MailboxOp::remove_messages`] for
-    /// each slice of them in the same batch.
+    /// takes, the caller first commits a
+    /// [`MailboxOp::remove_before_deletion`] for each slice of them, and what
+    /// [`Store::next_records_to_forget`] gives. One batch of them all would
+    /// keep the writer of the account for as long as the Mailbox is large.
     pub fn delete_mailbox(mailbox: MailboxId) -> Self {
         MailboxOp::DeleteMailbox(DeleteMailbox::asked(mailbox))
     }

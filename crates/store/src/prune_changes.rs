@@ -6,6 +6,7 @@
 //! The floors are in tables of their own, not in columns of `mailboxes`: a
 //! database an older build made gets the tables it lacks, never a column.
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId};
@@ -152,6 +153,31 @@ impl Store {
             self.submit_counted(name, batch, false).await?;
         }
     }
+
+    /// The op that forgets the oldest records of what left `mailbox`, before
+    /// its deletion forgets the rest: none once that is less than an op may
+    /// take. They need not be old, since the Mailbox is to be gone; a client
+    /// that has it open is told what left it all the same, by what is there.
+    pub async fn next_records_to_forget(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<Option<MailboxOp>, StoreError> {
+        let last = (number(mailbox), CHANGE_RECORDS_PER_PRUNE - 1);
+        let through: Option<i64> = self
+            .read(DatabaseName::Account(account), move |connection| {
+                let mut statement = connection.prepare(LAST_OF_A_SLICE)?;
+                statement.query_row(last, |row| row.get(0)).optional()
+            })
+            .await?;
+        Ok(through.map(|through| {
+            MailboxOp::PruneChanges(PruneChanges(Stage::Asked(Slice {
+                cutoff_unix_ms: i64::MAX,
+                changelog_through: None,
+                mailboxes: vec![(mailbox, through.cast_unsigned())],
+            })))
+        }))
+    }
 }
 
 /// These two read every record that is kept, once a day.
@@ -159,6 +185,8 @@ const OLD_VANISHED: &str = "SELECT mailbox_id, modseq FROM vanished
      WHERE vanished_at < ?1 ORDER BY mailbox_id, modseq LIMIT ?2";
 const OLD_CHANGELOG: &str = "SELECT max(seq) FROM
      (SELECT seq FROM changelog WHERE changed_at < ?1 ORDER BY seq LIMIT ?2)";
+pub(crate) const LAST_OF_A_SLICE: &str =
+    "SELECT modseq FROM vanished WHERE mailbox_id = ?1 ORDER BY modseq LIMIT 1 OFFSET ?2";
 pub(crate) const FORGET_VANISHED: &str =
     "DELETE FROM vanished WHERE mailbox_id = ?1 AND modseq <= ?2 AND vanished_at < ?3";
 pub(crate) const FORGET_CHANGELOG: &str =

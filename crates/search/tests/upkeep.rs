@@ -276,6 +276,30 @@ async fn site_with_secrets(label: &str, messages: usize, secrets: usize) -> Site
     site
 }
 
+/// The merge that takes the words of destroyed messages out is for the upkeep: a batch that
+/// destroys messages would wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_destroys_messages_merges_nothing() {
+    // Two batches of the site, so two segments: FTS5 puts four together.
+    let messages = 200;
+    let site = site_with_secrets("merges-nothing", messages, messages).await;
+    let leaves = async || {
+        let read = site.store().read(site.database(), |tables| {
+            let count = "SELECT count(*) FROM search_words_idx";
+            tables.query_row(count, [], |row| row.get::<_, i64>(0))
+        });
+        read.await.expect("read")
+    };
+    let before = leaves().await;
+    let all: Vec<u32> = (1..=messages as u32).collect();
+    for slice in all.chunks(messages / 10) {
+        site.destroy(slice.to_vec()).await;
+        assert_eq!(leaves().await, before);
+    }
+    assert!(finish(&site).await.merge_steps > 0);
+    assert!(leaves().await < before);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_words_of_destroyed_messages_leave_the_database_though_each_step_is_cut() {
     let secrets = 5;
