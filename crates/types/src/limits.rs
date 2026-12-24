@@ -685,6 +685,13 @@ pub const DRAIN_DEADLINE_MAX: Duration = Duration::from_secs(30);
 /// when only this much is left are cut, unacknowledged.
 pub const DRAIN_STORE_RESERVE: Duration = Duration::from_millis(500);
 
+/// How long a mail client or a peer that was told goodbye at a stop has to
+/// close, instead of [`SMTP_LINGER`] or [`IMAP_LINGER`]: a phone that lost its
+/// network never does, and the store closes after the last one. What it was
+/// told left before, and only one that sends meanwhile and is slower than this
+/// may lose it.
+pub const DRAIN_LINGER: Duration = Duration::from_millis(250);
+
 /// How long before the connections of port 25 are cut the messages that still
 /// wait to be read by a delivery are given up: their sessions have this long
 /// to tell the peers so. An initial value, not measured.
@@ -1144,6 +1151,17 @@ pub const IMAP_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// (NFR-9): the least RFC 3501 (section 5.4) lets a server wait.
 pub const IMAP_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// How long a session in `IDLE` waits from one reading of its Mailbox to the
+/// next: what is committed meanwhile is told at once. Short enough for a new
+/// message to be told within a second, long enough for a burst of deliveries
+/// to cost each session two readings a second. A value chosen here, not
+/// measured.
+pub const IMAP_IDLE_GROUPING: Duration = Duration::from_millis(500);
+
+/// How often a failure of the store that sessions run into is logged, for each
+/// kind of failure: those in `IDLE` meet it at once, and come back.
+pub const IMAP_FAULT_LOG_INTERVAL: Duration = TLS_FAULT_LOG_INTERVAL;
+
 /// How long a peer may take to send a command it began, its literals
 /// included, and to read an answer.
 pub const IMAP_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -1338,6 +1356,23 @@ pub const IMAP_FETCH_FIELDS_MAX: usize = 128;
 /// The ranges of a set of messages, once those that touch are one: 8 bytes
 /// each, so that a set takes no more than the longest command.
 pub const IMAP_SET_RANGES_MAX: usize = IMAP_COMMAND_MAX_BYTES / 8;
+
+/// The ranges of UIDs one `VANISHED` names, so that its line fits in a write:
+/// more take another one. A conditional `STORE` also changes no more messages
+/// at once, and stops trying once it has as many ranges to name in `MODIFIED`,
+/// whose line has to be whole in memory.
+pub const IMAP_ANSWER_RANGES_MAX: usize = 256;
+
+const _: () = assert!(
+    IMAP_ANSWER_RANGES_MAX * "4294967295:4294967295,".len() <= SESSION_WRITE_BUFFER_BYTES as usize,
+    "a line that names removals does not fit in a write"
+);
+
+/// The UIDs of messages that left a Mailbox a session holds at once, to tell
+/// them together: what one `EXPUNGE` removes is in one answer.
+pub const IMAP_REMOVALS_HELD_MAX: usize = 2 * MAIL_OP_MESSAGES_MAX;
+
+const _: () = assert!(IMAP_REMOVALS_HELD_MAX >= 2 * MAIL_PAGE_MESSAGES_MAX);
 
 /// The messages whose rows a `FETCH` holds at once: with their keywords they
 /// take no more than a slice ([`MAIL_SLICE_BYTES`]).

@@ -29,11 +29,11 @@ use tabellarius_smtp::{
 };
 use tabellarius_types::Clock;
 use tabellarius_types::limits::{
-    SESSION_READ_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT, SMTP_DATA_READ_TIMEOUT, SMTP_EXCESS_BYTES_MAX,
-    SMTP_GUESS_WAIT, SMTP_GUESSES_MAX, SMTP_GUESSES_PERIOD, SMTP_IDLE_COMMANDS_MAX, SMTP_LINGER,
-    SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECEIVED_HEADERS_MAX, SMTP_RECIPIENT_COMMANDS_MAX,
-    SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
-    SMTP_TEXT_LINE_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
+    DRAIN_LINGER, SESSION_READ_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT, SMTP_DATA_READ_TIMEOUT,
+    SMTP_EXCESS_BYTES_MAX, SMTP_GUESS_WAIT, SMTP_GUESSES_MAX, SMTP_GUESSES_PERIOD,
+    SMTP_IDLE_COMMANDS_MAX, SMTP_LINGER, SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECEIVED_HEADERS_MAX,
+    SMTP_RECIPIENT_COMMANDS_MAX, SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX,
+    SMTP_SESSION_TIMEOUT, SMTP_TEXT_LINE_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tabellarius_types::peer::{OriginalClient, Peer};
 use tabellarius_types::utc::Rfc5322;
@@ -1887,6 +1887,23 @@ async fn what_the_peer_still_sends_is_read_for_a_while_after_the_last_reply() {
     let served = tokio::time::timeout(2 * SMTP_LINGER, stage.serve(stream, PEER));
     let (served, _peer) = tokio::join!(served, talk);
     served.expect("closed");
+}
+
+/// A stop waits for the last session, and a peer that is gone never closes.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_does_not_close_holds_up_a_stop_for_a_moment_only() {
+    let scratch = Scratch::open("drain-linger").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let (mut peer, stream) = tokio::io::duplex(1 << 10);
+    let talk = async {
+        read_until(&mut peer, "220 ").await;
+        stage.goodbye.cancel();
+        let told = tokio::time::sleep(Duration::ZERO).deadline();
+        codes_to_the_end(&mut peer).await;
+        told
+    };
+    let ((), told) = tokio::join!(stage.serve(stream, PEER), talk);
+    assert_eq!(told.elapsed(), DRAIN_LINGER);
 }
 
 /// The message under way ends and is answered. The next one, which the peer

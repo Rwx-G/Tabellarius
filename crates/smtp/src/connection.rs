@@ -12,7 +12,7 @@ use smtp_proto_tab::request::receiver::RequestReceiver;
 use smtp_proto_tab::{Error, Request};
 use tabellarius_tls::{Accepted, HandshakeError, Negotiated, ServerStream, Serves};
 use tabellarius_types::limits::{
-    SESSION_READ_BUFFER_BYTES, SESSION_WRITE_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT,
+    DRAIN_LINGER, SESSION_READ_BUFFER_BYTES, SESSION_WRITE_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT,
     SMTP_DATA_READ_TIMEOUT, SMTP_GUESS_WAIT, SMTP_LINGER, SMTP_SESSION_TIMEOUT,
 };
 use tabellarius_types::peer::Peer;
@@ -462,6 +462,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             biased;
             _ = timeout(SMTP_LINGER, farewell) => {}
             () = self.stop.cut.cancelled() => {}
+            () = async {
+                self.stop.goodbye.cancelled().await;
+                sleep(DRAIN_LINGER).await;
+            } => {}
         }
     }
 }

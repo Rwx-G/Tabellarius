@@ -698,6 +698,42 @@ fn the_blob_id_key_survives_a_close_an_idle_close_and_a_kek_rewrap() {
     fixture.close(store);
 }
 
+/// Each waits for the disk several times: one after the other, those of fifty
+/// accounts would outlast a drain.
+#[test]
+fn a_database_that_is_slow_to_close_holds_up_no_other() {
+    let fixture = Fixture::new("close-at-once");
+    let store = fixture.open();
+    let accounts = [1, 2, 3].map(account);
+    for account in accounts {
+        fixture.create_account(&store, account);
+        fixture.keep_note(&store, account, "in the WAL");
+        store.wait_released(account);
+    }
+    let open = |name| store.state().expect("open").open_database(name);
+    let logs = accounts.map(|account| {
+        let path = open(DatabaseName::Account(account)).expect("open");
+        let log = PathBuf::from(format!("{}-wal", path.path().display()));
+        assert!(log.exists(), "{log:?}");
+        log
+    });
+    // Closed first when they are closed in turn.
+    let slow = open(DatabaseName::Global).expect("open");
+    let writing = crate::database::lock(&slow.writer);
+    let closing = std::thread::spawn(move || runtime().block_on(store.close()));
+    // SQLite removes the log of a database with its last connection.
+    let closed = (0..10_000).any(|_| {
+        std::thread::sleep(Duration::from_millis(1));
+        logs.iter().all(|log| !log.exists())
+    });
+    assert!(closed, "an account waits for another database");
+    assert!(!closing.is_finished());
+    drop(writing);
+    drop(slow);
+    closing.join().expect("joined").expect("closed");
+    fixture.close(fixture.open());
+}
+
 #[test]
 fn close_returns_only_once_no_job_holds_a_database() {
     let fixture = Fixture::new("close-waits");
