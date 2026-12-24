@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../smtp/tests/logs/mod.rs"]
 mod logs;
 mod mail_store;
 mod support;

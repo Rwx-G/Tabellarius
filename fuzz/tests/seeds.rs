@@ -1,8 +1,7 @@
 //! The committed seeds and fixtures still mean what the targets expect:
-//! every target has seeds, sealed seeds open under the fixture keys, and
-//! seeds derived from the code (golden envelopes, op samples, ids, SMTP
-//! and IMAP sessions, the credential) or from the mail fixtures are byte for byte what they give
-//! today.
+//! every target has seeds, sealed seeds open under the fixture keys, and those
+//! derived from the code or from fixtures (each call of `derived_seeds`) are
+//! byte for byte what they give today.
 //!
 //! `TABELLARIUS_WRITE_SEEDS=derived cargo test --manifest-path fuzz/Cargo.toml`
 //! rewrites the derived seeds, after a new op variant or golden envelope;
