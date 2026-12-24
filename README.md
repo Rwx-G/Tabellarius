@@ -17,7 +17,7 @@ Tabellarius receives, filters, stores, serves and sends mail, with calendars, co
 
 It is built for control. One person can run their own mail properly on a small VPS, with spam filtering that learns from every correction, a clear answer when an automated email never arrives, and a phone that just connects. A small company can make it its main mail server. Every feature is in this repository under Apache-2.0, with no paid edition, no license key and no contributor agreement.
 
-**Status:** early development. The first of 18 epics is built: the encrypted, crash-safe storage foundation every later feature writes through, and six spikes whose verdicts settled the storage engine, page encryption, TLS, the memory budget, IMAP flag semantics and mail authentication. The second has started: `tabellarius serve` runs that store as one supervised process with a local administration socket, and takes the mail that other servers bring on port 25, over TLS once it has a certificate. A mail client reads that mail over IMAP, and changes nothing but its folders; nothing sends mail yet, so nothing is installable. The first milestone is concrete: the author's Modoboa server is shut down and all of the author's mail runs on Tabellarius.
+**Status:** early development. The first three of 18 epics are built. The first is the encrypted, crash-safe storage foundation every later feature writes through, and six spikes whose verdicts settled the storage engine, page encryption, TLS, the memory budget, IMAP flag semantics and mail authentication. With the second, `tabellarius serve` runs that store as one supervised process with a local administration socket, and takes the mail that other servers bring on port 25, over TLS once it has a certificate. With the third, mail clients work with that mail over IMAP: they read, flag, copy, move, delete, search, sort and thread it, and stay in sync. Nothing sends mail yet, so nothing is installable. The first milestone is concrete: the author's Modoboa server is shut down and all of the author's mail runs on Tabellarius.
 
 ## Principles
 
@@ -25,7 +25,7 @@ It is built for control. One person can run their own mail properly on a small V
 - **No CLA.** Contributions are accepted under the Developer Certificate of Origin (`Signed-off-by:`). Nothing allows the project to be relicensed later.
 - **One binary, embedded storage.** A working server needs nothing else installed: no external database, cache or daemon.
 - **Good defaults over configurability.** Spam filtering, TLS, ACME certificates and DNS checks work at install time without tuning.
-- **Resource friendly.** Memory and CPU budgets are part of the success criteria: under 256 MB of memory and 2 percent of one core at idle on the reference load, under 1 GB during an import or an inbound burst. These are targets today: spike S4 measured 81.7 MiB of anonymous memory at idle on a skeleton holding every listener, 150 TLS sessions and 50 encrypted accounts, and the nightly run holds the server under 1 GB during a burst of 50 messages a second. The gate for the idle server is still to come.
+- **Resource friendly.** Memory and CPU budgets are part of the success criteria: under 256 MB of memory and 2 percent of one core at idle on the reference load, under 1 GB during an import or an inbound burst. These are targets today: spike S4 measured 81.7 MiB of anonymous memory at idle on a skeleton holding every listener, 150 TLS sessions and 50 encrypted accounts, and the nightly run holds the server to both memory ceilings, at idle on the reference load and during a burst of 50 messages a second.
 
 ## Features
 
@@ -75,11 +75,7 @@ Tabellarius is a Rust workspace of layered crates whose allowed dependencies are
 
 | Path | What it holds |
 |------|---------------|
-| `crates/types` | Foundation types every crate shares: the injected clock, ids, actors, intent kinds, lifecycle declarations, the alert sink and the limits of `types::limits` |
-| `crates/crypto` | The key hierarchy on aws-lc-rs: Master key generations, wrapped DEKs, opaque working-key handles, sealed blobs and items |
-| `crates/vfs` | The encrypting SQLite VFS, the only crate with `unsafe` code (each site listed in `crates/vfs/UNSAFE.md`) |
-| `crates/store` | The locked data directory, `server.keys`, the databases and their writers, the op log, replay, consumers, blobs, intents and the lifecycle registry |
-| `crates/tabellarius` | The binary, which assembles and checks the registries, and the workspace, supply-chain and `unsafe` policy tests |
+| `crates/` | The crates of the server, one directory each, whose documentation says what it is for. `layers.toml` has them all by layer, with what each may depend on; `crates/tabellarius` is the binary |
 | `third_party/` | The forks, crates of the workspace like the others, each with its upstream licenses and the origin of its source ([list](THIRD_PARTY.md)): `smtp-proto-tab`, the parser of SMTP commands, message data and replies, with strict framing |
 | `tests/e2e` | The end-to-end harness: an ACME test CA, a peer MTA, a signed DNS zone behind a validating resolver and the server under test, on an isolated Docker network |
 | `tests/fixtures` | Fixture crates the policy tests run `cargo deny` and clippy on: each must be refused, except the one allowed `store` wrapper |

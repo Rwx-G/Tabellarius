@@ -79,7 +79,7 @@ development_status:
   epic-3: in-progress
   3-1-sign-in-with-a-password-stored-as-an-argon2id-hash: review
   3-3-create-scope-and-revoke-app-passwords: review
-  3-4-rate-limit-authentication-with-one-limiter-for-every-protoco: backlog
+  3-4-rate-limit-authentication-with-one-limiter-for-every-protoco: review
   3-5-connect-over-imap-on-ports-993-and-143-and-sign-in: review
   3-6-browse-mailboxes-and-read-messages-in-thunderbird: review
   3-7-flag-copy-move-and-delete-messages-across-mailboxes: review

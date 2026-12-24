@@ -612,7 +612,7 @@ Users access their mail over IMAP on implicit-TLS port 993 and on port 143 with 
 
 - UIDVALIDITY of a Mailbox never changes, including across restarts, upgrades and imports.
 - SEARCH uses the full-text index (FR-62); SEARCH, SORT, THREAD and LIST patterns run under complexity budgets, and LIST patterns are matched without backtracking. An over-budget command fails cleanly instead of degrading the server.
-- Changes are kept 30 days for incremental resynchronization; a client offline longer performs a full resynchronization.
+- Changes are kept 30 days for incremental resynchronization; a client offline longer is told every UID below `UIDNEXT` that has no message any more (`VANISHED (EARLIER)`), which spares it a full resynchronization.
 - The Gmail app on Android connects as a personal IMAP account, set up manually with the address and an App password (SM-1). With it: Sent, Drafts, Trash and Junk map to the app's folders, a sent message appears once in Sent, the folder list stays stable across syncs, and new mail appears within 1 minute when the app's push is on. `[ASSUMPTION: 1 minute]`
 - The Dovecot imaptest suite passes for the supported extensions (CR-3).
 

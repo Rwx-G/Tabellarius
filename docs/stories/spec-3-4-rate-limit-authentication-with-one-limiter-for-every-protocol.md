@@ -2,7 +2,7 @@
 title: 'Story 3.4: Rate-limit authentication with one limiter for every protocol'
 type: 'feature'
 created: '2026-12-23'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:

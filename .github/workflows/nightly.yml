@@ -1,18 +1,5 @@
-# Nightly tier (architecture spine, Test tiers). Today it holds the e2e
-# harness smoke test, the DNSSEC states against the signed zones of that
-# harness, the mail its peer MTA relays, the IMAP tester of Dovecot, the
-# procedure of the interim host
-# under systemd, DNSSEC
-# validation from the root keys over the Internet, Miri on the pure tests
-# of vfs, the forced-kill loop with the
-# recovery time of a 5 GB account (NFR-11), the longer fuzzing of every
-# fuzz target, the startup time of the server (NFR-7), the cost of reading
-# the largest messages, the deliveries two cores sustain (NFR-4), the memory
-# under a burst of mail (NFR-2) and under the idle reference load (NFR-1), a
-# flood of guesses at passwords and the time of their refusals (NFR-3, FR-20),
-# and the line coverage of the workspace
-# tests; the other resource gates and the conformance
-# suites join with the stories that create their subjects.
+# Nightly tier (architecture spine, Test tiers): what takes too long for a pull
+# request, or needs a quiet machine. The name of each job says what it holds.
 # Every job runs in this repository only: a fork's schedule would spend its
 # owner's minutes.
 #
