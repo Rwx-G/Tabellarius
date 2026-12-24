@@ -74,6 +74,12 @@ impl Roster {
             }
         }
     }
+
+    fn rename(&self, from: &str, to: &str) {
+        let mut roster = self.accounts.lock().expect("sound");
+        let principal = roster.remove(from).expect("there");
+        roster.insert(to.to_owned(), principal);
+    }
 }
 
 impl Accounts for Roster {
@@ -96,6 +102,18 @@ impl Accounts for Roster {
     fn on_stop(&self, told: OnStop) {
         self.on_stop.lock().expect("sound").push(told);
     }
+
+    fn address_of(&self, id: AccountId) -> Option<Address> {
+        let roster = self.accounts.lock().expect("sound");
+        let (address, _) = roster.iter().find(|(_, found)| found.account == id)?;
+        Some(Address::parse_typed(address).expect("an address"))
+    }
+}
+
+/// The list made of the invented passwords of the fixture.
+pub(crate) fn breached() -> BreachedPasswords<'static> {
+    let list = include_bytes!("../../../tests/fixtures/password-list/list.bin");
+    BreachedPasswords::from_bytes(list).expect("a list")
 }
 
 fn id(number: u64) -> AccountId {
@@ -171,7 +189,7 @@ impl Site {
 
     fn auth(&self) -> Arc<Auth> {
         let failures = Arc::clone(&self.failures);
-        Arc::new(Auth::new(self.roster.clone(), move |_| {
+        Arc::new(Auth::new(self.roster.clone(), breached(), move |_| {
             failures.fetch_add(1, Ordering::Relaxed);
         }))
     }
@@ -748,6 +766,12 @@ async fn a_flood_runs_no_more_hashes_than_allowed_and_the_store_goes_on() {
     let link = issue(&auth, &store, id(1)).await;
     let busy = activate(&auth, &store, &link, NEW, PrincipalType::User).await;
     assert!(matches!(busy, Err(ActivationError::Busy)), "{busy:?}");
+    // A password nobody can choose is told so all the same.
+    let short = activate(&auth, &store, &link, "short", PrincipalType::User).await;
+    assert!(
+        matches!(short, Err(ActivationError::Password(_))),
+        "{short:?}"
+    );
     assert_eq!(probe.run() - before, CONCURRENT_PASSWORD_HASHES);
     probe.release();
     for waited in waiting {
@@ -835,7 +859,7 @@ async fn a_link_works_once_for_its_type_and_its_time() {
         (&*"x".repeat(1_000), PasswordRule::TooLong),
     ] {
         match activate(&auth, &store, &second, password, user).await {
-            Err(ActivationError::Password(told)) => assert_eq!(told, rule),
+            Err(ActivationError::Password(told)) => assert_eq!(told.rules(), [rule]),
             other => panic!("{other:?}"),
         }
     }
@@ -859,6 +883,162 @@ async fn a_link_works_once_for_its_type_and_its_time() {
         .await
         .expect("a millisecond is left");
     assert_eq!(reasons.len(), 1, "{reasons:?}");
+}
+
+#[tokio::test]
+async fn a_password_is_refused_for_every_reason_at_once_whoever_chooses_it() {
+    use PasswordRule::{AccountWord, Breached, TooLong, TooShort};
+
+    let site = Site::new("rules").await;
+    let (store, auth) = (site.open().await, site.auth());
+    let probe = Arc::clone(&auth.hashing.probe);
+    let submitted = || auth.submitted.load(Ordering::Relaxed);
+    for (account, address, surface) in [
+        (id(1), USER, PrincipalType::User),
+        (id(2), ADMINISTRATOR, PrincipalType::Administrator),
+    ] {
+        let link = issue(&auth, &store, account).await;
+        let state = async || {
+            let mut state = rows(&store, "auth_activation_links").await;
+            state.extend(rows(&store, "auth_passwords").await);
+            state.extend(rows(&store, "audit_entries").await);
+            (state, probe.run(), submitted())
+        };
+        let before = state().await;
+        let name = address.split('@').next().expect("a name");
+        let named = format!("the words of {} here", name.to_uppercase());
+        let long = format!("{address} ").repeat(10);
+        for (password, rules) in [
+            ("copper kettles sing at dawn", &[Breached][..]),
+            ("Copper Kettles Sing At Dawn", &[Breached]),
+            // As a keyboard that composes no accents types it.
+            ("e\u{301}te\u{301} a\u{300} la plage bleue", &[Breached]),
+            ("short-one", &[TooShort, Breached]),
+            (address, &[AccountWord]),
+            (&named, &[AccountWord]),
+            ("all of EXAMPLE.org is mine", &[AccountWord]),
+            ("ask Tabellarius for it", &[AccountWord]),
+            ("Tabellarius", &[TooShort, AccountWord]),
+            (&long, &[TooLong, AccountWord]),
+        ] {
+            let refused = activate(&auth, &store, &link, password, surface).await;
+            let error = refused.expect_err(password);
+            let told = format!("{error} {error:?}");
+            assert!(
+                !told.contains(password) || password == "Tabellarius",
+                "{told}"
+            );
+            match error {
+                ActivationError::Password(broken) => {
+                    assert_eq!(broken.rules(), rules, "{password}");
+                }
+                other => panic!("{password}: {other:?}"),
+            }
+        }
+        assert_eq!(state().await, before, "nothing is hashed nor written");
+
+        // One character away from a listed one, with the same link.
+        let neighbour = "copper kettles sing at dusk";
+        let set = activate(&auth, &store, &link, neighbour, surface).await;
+        assert_eq!(set.expect("allowed"), account);
+        assert_eq!(probe.run() - before.1, 1);
+    }
+}
+
+/// Who has no link that works learns no word of an account.
+#[tokio::test]
+async fn a_link_that_does_not_work_tells_nothing_of_the_account() {
+    let site = Site::new("rules-link").await;
+    let (store, auth) = (site.open().await, site.auth());
+    let user = PrincipalType::User;
+    let used = issue(&auth, &store, id(1)).await;
+    activate(&auth, &store, &used, NEW, user)
+        .await
+        .expect("set");
+    let suspended = issue(&auth, &store, id(1)).await;
+    site.roster.set_state(USER, AccountState::Suspended);
+    for link in ["a link", &used, &suspended] {
+        let before = auth.hashing.probe.run();
+        let worded = activate(&auth, &store, link, "the words of user01 here", user).await;
+        assert!(
+            matches!(worded, Err(ActivationError::LinkRefused)),
+            "{worded:?}"
+        );
+        assert_eq!(auth.hashing.probe.run() - before, 1, "as for any other");
+        let listed = activate(&auth, &store, link, "copper kettles sing at dawn", user).await;
+        assert!(
+            matches!(listed, Err(ActivationError::Password(_))),
+            "{listed:?}"
+        );
+    }
+}
+
+/// The link is looked up before the hash for the rules, and again after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_or_account_that_changes_during_the_hash_sets_nothing() {
+    let site = Site::new("rules-during").await;
+    let (store, auth) = (site.open().await, site.auth());
+    let probe = Arc::clone(&auth.hashing.probe);
+    let lifetime = i64::try_from(ACTIVATION_LINK_LIFETIME.as_millis()).expect("short");
+    let renamed = "moved@example.net";
+    let set_state = |state| site.roster.set_state(USER, state);
+    let suspend = || set_state(AccountState::Suspended);
+    let resume = || set_state(AccountState::Active);
+    let expire = || site.clock.advance(lifetime);
+    let rename = || site.roster.rename(USER, renamed);
+    for (what, before, password, change) in [
+        (
+            "suspended",
+            AccountState::Active,
+            NEW,
+            &suspend as &dyn Fn(),
+        ),
+        // No word of the account was looked for, since no link was found.
+        (
+            "resumed",
+            AccountState::Suspended,
+            "the words of user01 here",
+            &resume,
+        ),
+        ("expired", AccountState::Active, NEW, &expire),
+        // Those of the other address were.
+        (
+            "renamed",
+            AccountState::Active,
+            "the words of moved here",
+            &rename,
+        ),
+    ] {
+        set_state(before);
+        let link = issue(&auth, &store, id(1)).await;
+        probe.hold();
+        let activating = {
+            let (auth, store) = (auth.clone(), store.clone());
+            tokio::spawn(async move {
+                activate(&auth, &store, &link, password, PrincipalType::User).await
+            })
+        };
+        until("it hashes", || probe.running() == 1).await;
+        change();
+        probe.release();
+        let refused = activating.await.expect("ran");
+        assert!(
+            matches!(refused, Err(ActivationError::LinkRefused)),
+            "{what}: {refused:?}"
+        );
+        assert_eq!(stored_hash(&store, id(1)).await, None, "{what}");
+    }
+}
+
+/// The rules are for choosing: a password set before they were stays good.
+#[tokio::test]
+async fn a_listed_password_that_was_set_earlier_signs_in() {
+    let site = Site::new("rules-earlier").await;
+    let (store, auth) = (site.open().await, site.auth());
+    for password in ["copper kettles sing at dawn", "short-one", USER] {
+        set_hash(&store, id(1), &hash_with(password, 19 * 1024, 2)).await;
+        assert!(site.imap(&auth, &store, password).await, "{password}");
+    }
 }
 
 /// The frozen matrix: a link that expired stays so when the clock is set back.
@@ -1419,7 +1599,7 @@ async fn an_account_of_the_directory_is_a_user_in_its_state() {
         .create_domain(&store, actor(), AT, domain, None)
         .await
         .expect("added");
-    let auth = Auth::new(directory.clone(), |_| ());
+    let auth = Auth::new(directory.clone(), breached(), |_| ());
     let (link, record) = auth.new_link(&store, PrincipalType::User).expect("drawn");
     let address = Address::parse_typed(USER).expect("an address");
     let created = directory

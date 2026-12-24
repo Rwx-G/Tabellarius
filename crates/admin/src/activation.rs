@@ -15,7 +15,7 @@ use tabellarius_auth::{
     Unavailable,
 };
 use tabellarius_directory::Refusal;
-use tabellarius_http::problem;
+use tabellarius_http::{problem, problem_with};
 use tabellarius_types::actor::Origin;
 use zeroize::Zeroizing;
 
@@ -126,6 +126,10 @@ pub struct Activation {
     /// The password its holder chose.
     pub password: SecretText,
 }
+
+/// The member of the problem that refuses a password: the codes of every rule
+/// it breaks ([`PasswordRule::code`](tabellarius_auth::PasswordRule::code)).
+pub const BROKEN_RULES_MEMBER: &str = "rules";
 
 /// The account whose password was set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +252,17 @@ pub(crate) async fn activate(
                 .map(|found| (&found.address).into());
             Json(Activated { address }).into_response()
         }
-        Err(error @ (ActivationError::Password(_) | ActivationError::LinkRefused)) => {
+        Err(ActivationError::Password(broken)) => {
+            let rules: Vec<_> = broken.rules().iter().map(|rule| rule.code()).collect();
+            problem_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some(&broken.to_string()),
+                [(BROKEN_RULES_MEMBER.to_owned(), rules.into())]
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        Err(error @ ActivationError::LinkRefused) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&error.to_string()))
         }
         Err(error @ ActivationError::Busy) => {

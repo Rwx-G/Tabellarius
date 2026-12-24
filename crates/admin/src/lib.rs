@@ -45,7 +45,8 @@ pub use accounts::{
     PostmasterChosen,
 };
 pub use activation::{
-    Activated, Activation, IssuedLink, PasswordReset, PasswordResetIssued, SecretText,
+    Activated, Activation, BROKEN_RULES_MEMBER, IssuedLink, PasswordReset, PasswordResetIssued,
+    SecretText,
 };
 pub use alerts::{Alert, AlertList};
 pub use aliases::{

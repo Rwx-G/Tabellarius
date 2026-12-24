@@ -12,7 +12,7 @@ use axum::response::Response;
 use tabellarius_admin::{API_PREFIX, Admin};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
-use tabellarius_auth::{Auth, AuthFamily};
+use tabellarius_auth::{Auth, AuthFamily, BreachedPasswords};
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
@@ -100,10 +100,12 @@ pub async fn admin(
     let registry = settings.build().expect("valid");
     let (settings, _) = Settings::load(registry, store).await.expect("loaded");
     let directory = directory(Vec::new(), store).await;
+    let list = include_bytes!("../../../../tests/fixtures/password-list/list.bin");
+    let breached = BreachedPasswords::from_bytes(list).expect("a list");
     Admin {
         store: Arc::clone(store),
         settings: Arc::new(settings),
-        auth: Arc::new(Auth::new(directory.clone(), |_| ())),
+        auth: Arc::new(Auth::new(directory.clone(), breached, |_| ())),
         directory,
         verifier: Verifier::new(|| Arc::new(Down)),
         clock,

@@ -18,6 +18,9 @@ extend-exclude = [
     "fuzz/seeds/",
     "fuzz/fixtures/",
     "crates/delivery/tests/fixtures/account-before-usage/data/",
+    # Arrays of integers: the list of breached passwords and its fixture.
+    "crates/auth/data/*.bin",
+    "tests/fixtures/password-list/*.bin",
     # Long texts cut in the middle of words into strings of one length, as
     # the upstream of the fork has them.
     "third_party/smtp-proto-tab/src/response/generate.rs",

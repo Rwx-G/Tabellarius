@@ -1,0 +1,78 @@
+"""Tests of scripts/check_release_binary.py, on small ELF files made here."""
+
+import hashlib
+import pathlib
+import struct
+import sys
+import unittest
+
+SCRIPTS = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SCRIPTS))
+
+import check_release_binary as checked  # noqa: E402
+
+LOADED = checked.SECTION_LOADED
+WRITABLE = checked.SECTION_WRITABLE
+DATA = b"embedded" * 4
+DIGEST = hashlib.sha256(DATA).hexdigest()
+
+
+def elf(*sections):
+    """An ELF file with `sections`: the flags and the bytes of each."""
+    body = b""
+    headers = []
+    for flags, content in sections:
+        headers.append(
+            struct.pack("<IIQQQQ24x", 0, 1, flags, 0, 64 + len(body), len(content))
+        )
+        body += content
+    start = b"\x7fELF\x02\x01".ljust(0x28, b"\0") + struct.pack("<Q", 64 + len(body))
+    start = start.ljust(0x3A, b"\0")
+    start += struct.pack("<HHH", 64, len(headers), 0)
+    return start + body + b"".join(headers)
+
+
+def problems(binary, digest=DIGEST):
+    return list(checked.problems(binary, [("list", DATA, digest)]))
+
+
+class ReleaseBinary(unittest.TestCase):
+    def test_data_in_a_read_only_section_passes(self):
+        binary = elf((LOADED, b"code"), (LOADED, b"a" + DATA + b"b"))
+        self.assertEqual(problems(binary), [])
+
+    def test_data_the_server_could_write_to_or_does_not_load_is_refused(self):
+        for flags in (LOADED | WRITABLE, 0):
+            found = problems(elf((flags, DATA)))
+            self.assertEqual(len(found), 1)
+            self.assertIn("read-only section", found[0])
+
+    def test_data_over_two_sections_is_refused(self):
+        found = problems(elf((LOADED, DATA[:9]), (LOADED, DATA[9:])))
+        self.assertIn("read-only section", found[0])
+
+    def test_data_that_is_absent_or_there_twice_is_refused(self):
+        self.assertIn("0 times", problems(elf((LOADED, DATA[1:])))[0])
+        twice = elf((LOADED, DATA + b"-" + DATA))
+        self.assertIn("2 times", problems(twice)[0])
+
+    def test_another_digest_than_that_of_the_row_is_refused(self):
+        found = problems(elf((LOADED, DATA)), "0" * 64)
+        self.assertIn("digest", found[0])
+
+    def test_a_binary_of_80_megabytes_is_refused(self):
+        empty = len(elf((LOADED, DATA), (0, b"")))
+        room = 80_000_000 - empty
+        largest = elf((LOADED, DATA), (0, bytes(room - 1)))
+        self.assertEqual(problems(largest), [])
+        over = elf((LOADED, DATA), (0, bytes(room)))
+        self.assertIn("80000000 bytes", problems(over)[0])
+
+    def test_the_table_of_the_repository_has_the_password_list(self):
+        text = (SCRIPTS.parent / "THIRD_PARTY.md").read_text(encoding="utf-8")
+        files = [file for file, _ in checked.embedded_data(text)]
+        self.assertIn("crates/auth/data/breached-passwords.bin", files)
+
+
+if __name__ == "__main__":
+    unittest.main()

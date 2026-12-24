@@ -29,5 +29,5 @@ mod web;
 
 pub use connection::{ConnectionError, ConnectionLimits, serve_connection};
 pub use mta_sts::{MtaStsPolicies, MtaStsPolicy};
-pub use problem::problem;
+pub use problem::{problem, problem_with};
 pub use web::{SecureWeb, plain_web};

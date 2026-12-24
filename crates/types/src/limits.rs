@@ -91,6 +91,10 @@ pub const PASSWORD_MIN_CODE_POINTS: usize = 15;
 /// normalization. No longer one is stored, so none is hashed at a sign-in.
 pub const PASSWORD_MAX_CODE_POINTS: usize = 128;
 
+/// The shortest local part no password of its account may contain (FR-17), in
+/// code points. A shorter one is in too many good passwords.
+pub const PASSWORD_LOCAL_PART_MIN_CODE_POINTS: usize = 4;
+
 /// The longest text that is normalized as a password. A password of
 /// [`PASSWORD_MAX_CODE_POINTS`] typed in its decomposed form takes at most
 /// four code points of four bytes for each of its own; what is longer is
@@ -178,6 +182,23 @@ const _: () = assert!(
             + 1)
         <= SIGN_IN_EVENTS_PER_PRUNE as u64,
     "sign-ins are written faster than they are pruned"
+);
+
+/// FR-17: bytes of one entry of the embedded list of breached passwords,
+/// the first 64 bits of a SHA-1 hash.
+pub const BREACHED_PASSWORD_ENTRY_BYTES: usize = 8;
+
+/// FR-17: entries of the embedded list of breached passwords at most.
+/// `scripts/vendor_password_list.py` has this bound, the one above and the
+/// one below too, and its test compares them.
+pub const BREACHED_PASSWORDS_MAX: usize = 1_000_000;
+
+/// FR-17: size of the embedded list of breached passwords at most.
+pub const BREACHED_PASSWORD_LIST_MAX_BYTES: usize = 8_000_000;
+
+const _: () = assert!(
+    BREACHED_PASSWORDS_MAX * BREACHED_PASSWORD_ENTRY_BYTES == BREACHED_PASSWORD_LIST_MAX_BYTES,
+    "the two bounds of the list of breached passwords disagree"
 );
 
 /// AD-3: read connections of one database's read pool, beside its one
