@@ -89,7 +89,7 @@ development_status:
   3-11-refuse-common-and-breached-passwords-from-an-embedded-list: review
   epic-3-retrospective: optional
 
-  epic-4: backlog
+  epic-4: in-progress
   4-1-score-every-message-and-decide-inbox-junk-or-refusal: backlog
   4-2-evaluate-spf-dkim-dmarc-and-arc-on-every-inbound-message: backlog
   4-3-keep-known-correspondents-and-protect-their-mail: backlog

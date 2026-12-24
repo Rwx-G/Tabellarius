@@ -489,6 +489,8 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | argon2 | 0.6.0 |
 | webauthn-rs (`MVP-A+`) | 0.6.2 |
 | seccompiler (upstream moved to the `rust-vmm/rust-vmm` monorepo; the archived repository is not abandonment) | 0.5.0 |
+| image (sandbox role `image` alone, owner decision of 2026-12-24; `default-features = false`, `png`, `jpeg`, `gif`, `webp`) | 0.25.10 |
+| tlsh2 (fuzzy hashes in `spam`, owner decision of 2026-12-24, once its code is read) | 1.1.0 |
 | rustix | 1.1.6 |
 | qrcode (`default-features = false`, `std` and `svg`; TOTP enrollment and Activation links, rendered as server-side SVG) | 0.15.0 |
 | zeroize | 1.9.2 |
