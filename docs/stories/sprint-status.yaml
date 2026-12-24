@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-06-2026 23:30
-last_updated: 12-24-2026 04:56
+last_updated: 12-24-2026 09:18
 project: Tabellarius
 project_key: NOKEY
 tracking_system: file-system
@@ -83,7 +83,7 @@ development_status:
   3-5-connect-over-imap-on-ports-993-and-143-and-sign-in: review
   3-6-browse-mailboxes-and-read-messages-in-thunderbird: review
   3-7-flag-copy-move-and-delete-messages-across-mailboxes: review
-  3-8-stay-in-sync-with-idle-condstore-and-qresync: in-progress
+  3-8-stay-in-sync-with-idle-condstore-and-qresync: review
   3-9-search-mail-through-the-full-text-index: in-progress
   3-10-sort-and-thread-messages-and-pass-the-imap-conformance-gate: in-progress
   3-11-refuse-common-and-breached-passwords-from-an-embedded-list: review

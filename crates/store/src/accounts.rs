@@ -316,8 +316,8 @@ impl Store {
     /// Waits until nothing holds the open database of `account` any more. The
     /// job that gave a caller its answer may still be on its way out, and
     /// [`Store::close_idle_accounts`] leaves the database open until it is.
-    #[cfg(test)]
-    pub(crate) fn wait_released(&self, account: AccountId) {
+    #[cfg(any(test, feature = "test-families"))]
+    pub fn wait_released(&self, account: AccountId) {
         let state = self.state().expect("an open store");
         let released = (0..10_000).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(1));

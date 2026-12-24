@@ -8,9 +8,10 @@ use imap_types::status::StatusDataItemName;
 use tabellarius_types::limits::IMAP_LIST_PATTERNS_MAX;
 
 use crate::append::APPEND;
-use crate::fetch::{Fetch, Unread};
+use crate::fetch::{Fetch, FetchItem, Unread};
 use crate::message_change::{StoreFlags, Transfer, read_expunged};
 use crate::number_set::NumberSet;
+use crate::resync::{Awareness, Parameters};
 use crate::scanner::{Head, Scanner};
 
 /// A command on Mailboxes. The names are as they were sent: how to read them
@@ -25,6 +26,8 @@ pub enum MailCommand {
         name: Vec<u8>,
         /// Whether nothing may change in it.
         read_only: bool,
+        /// What the client wants to hear of it.
+        parameters: Parameters,
     },
     /// `CLOSE` or `UNSELECT`.
     Close {
@@ -131,9 +134,9 @@ pub struct List {
     pub status: Vec<StatusDataItemName>,
 }
 
-/// The items of `STATUS` and their names (RFC 3501, RFC 8438, RFC 9051 and
-/// RFC 9208).
-pub const STATUS_ITEMS: [(&str, StatusDataItemName); 8] = [
+/// The items of `STATUS` and their names (RFC 3501, RFC 7162, RFC 8438,
+/// RFC 9051 and RFC 9208).
+pub const STATUS_ITEMS: [(&str, StatusDataItemName); 9] = [
     ("MESSAGES", StatusDataItemName::Messages),
     ("RECENT", StatusDataItemName::Recent),
     ("UIDNEXT", StatusDataItemName::UidNext),
@@ -142,6 +145,7 @@ pub const STATUS_ITEMS: [(&str, StatusDataItemName); 8] = [
     ("DELETED", StatusDataItemName::Deleted),
     ("DELETED-STORAGE", StatusDataItemName::DeletedStorage),
     ("SIZE", StatusDataItemName::Size),
+    ("HIGHESTMODSEQ", StatusDataItemName::HighestModSeq),
 ];
 
 /// Reads what follows the name of a command.
@@ -149,14 +153,8 @@ type Read = fn(Scanner<'_>) -> Option<MailCommand>;
 
 const COMMANDS: [(&str, Read); 23] = [
     ("CHECK", |rest| alone(rest, MailCommand::Check)),
-    ("SELECT", |rest| {
-        let read_only = false;
-        named(rest, |name| MailCommand::Select { name, read_only })
-    }),
-    ("EXAMINE", |rest| {
-        let read_only = true;
-        named(rest, |name| MailCommand::Select { name, read_only })
-    }),
+    ("SELECT", |rest| select(rest, false)),
+    ("EXAMINE", |rest| select(rest, true)),
     ("CLOSE", |rest| {
         alone(rest, MailCommand::Close { expunges: true })
     }),
@@ -232,6 +230,34 @@ impl MailCommand {
         COMMANDS.iter().any(|(name, _)| head.is(name))
     }
 
+    /// What a client that says it hears of from now on.
+    pub(crate) fn enables(&self) -> Awareness {
+        let has_modseq =
+            |items: &[StatusDataItemName]| items.contains(&StatusDataItemName::HighestModSeq);
+        let is_aware = match self {
+            Self::Select { parameters, .. } => parameters.condstore || parameters.qresync.is_some(),
+            Self::Status { items, .. } => has_modseq(items),
+            Self::List(list) => has_modseq(&list.status),
+            Self::Fetch(fetch) => fetch.items.contains(&FetchItem::ModSeq),
+            Self::Store(change) => change.unchanged_since.is_some(),
+            _ => false,
+        };
+        if is_aware {
+            Awareness::CondStore
+        } else {
+            Awareness::None
+        }
+    }
+
+    /// What a client has to have enabled before.
+    pub(crate) fn needs(&self) -> Awareness {
+        match self {
+            Self::Select { parameters, .. } if parameters.qresync.is_some() => Awareness::QResync,
+            Self::Fetch(fetch) if fetch.tells_vanished => Awareness::QResync,
+            _ => Awareness::None,
+        }
+    }
+
     /// The one `head` starts, or nothing when it is malformed or another
     /// command.
     pub(crate) fn read(head: &Head<'_>) -> Option<Self> {
@@ -277,6 +303,17 @@ fn named(
     let name = rest.astring_bytes()?;
     rest.end()?;
     Some(command(name))
+}
+
+fn select(mut rest: Scanner<'_>, read_only: bool) -> Option<MailCommand> {
+    rest.space()?;
+    let name = rest.astring_bytes()?;
+    let parameters = Parameters::read(rest)?;
+    Some(MailCommand::Select {
+        name,
+        read_only,
+        parameters,
+    })
 }
 
 /// Two names, of which `second` reads the last.
@@ -511,7 +548,9 @@ mod tests {
         for command in [
             "SELECT",
             "SELECT a b",
-            "SELECT a (CONDSTORE)",
+            "SELECT a ()",
+            "SELECT a (CONDSTORE",
+            "EXAMINE a (NEVER)",
             "SELECT \"a",
             "CLOSE x",
             "EXPUNGE 1",

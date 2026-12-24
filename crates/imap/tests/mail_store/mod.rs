@@ -17,11 +17,11 @@ use tabellarius_store::{
     Keyword, MailboxFamily, MailboxKey, MailboxName, MailboxOp, MessageDetails, MessageFields,
     MessageMetadata, MessageText, NewMessage, Registry, SequenceFamily, Store, StoreError,
 };
-use tabellarius_types::SystemClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId};
 use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::{Clock, SystemClock};
 
 /// When every message arrived: 2026-12-06.
 pub const AT: i64 = 1_796_515_200_000;
@@ -52,7 +52,7 @@ async fn directory(store: &Store, numbers: &[u64]) -> Arc<Directory> {
     Arc::new(directory.expect("loaded"))
 }
 
-async fn open(root: &std::path::Path) -> Arc<Store> {
+async fn open(root: &std::path::Path, clock: Arc<dyn Clock>) -> Arc<Store> {
     let registry = Registry::builder()
         .family::<KeyringFamily>()
         .family::<SequenceFamily>()
@@ -64,7 +64,7 @@ async fn open(root: &std::path::Path) -> Arc<Store> {
     let data = root.join("data");
     std::fs::create_dir_all(&data).expect("created");
     let keys = test_master_keys(&root.join("credentials")).expect("the test KEK");
-    let store = Store::open(data, keys, Arc::new(registry), Arc::new(SystemClock)).await;
+    let store = Store::open(data, keys, Arc::new(registry), clock).await;
     Arc::new(store.expect("opened"))
 }
 
@@ -85,7 +85,7 @@ pub fn empty_store() -> Kept {
             let root = new_root();
             let runtime = tokio::runtime::Builder::new_current_thread().build();
             let kept = runtime.expect("a runtime").block_on(async {
-                let store = open(&root).await;
+                let store = open(&root, Arc::new(SystemClock)).await;
                 let directory = directory(&store, &[]).await;
                 (store, directory)
             });
@@ -97,6 +97,35 @@ pub fn empty_store() -> Kept {
         opening.join().expect("opened")
     };
     STORE.get_or_init(open).clone()
+}
+
+/// Puts `count` messages in a Mailbox of `store` without any, by hand: the ops
+/// would take minutes.
+pub async fn fill(store: &Store, account: AccountId, mailbox: &str, count: u64) {
+    let found = store.mailbox(account, MailboxKey::Name(named(mailbox)));
+    let found = found.await.expect("read").expect("there");
+    let mailbox = found.id.allocated();
+    // The number in the letters of a blob id.
+    let blob =
+        ["0a", "1b", "8c", "9d"]
+            .iter()
+            .fold("printf('%051d', i)".to_owned(), |text, pair| {
+                let (digit, letter) = pair.split_at(1);
+                format!("replace({text}, '{digit}', '{letter}')")
+            });
+    let sql = format!(
+        "CREATE TEMP TABLE numbers AS
+             WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+             SELECT i FROM n;
+         INSERT INTO threads SELECT i FROM numbers;
+         INSERT INTO messages (id, thread_id, blob_id, size, received_at, base_subject, details)
+             SELECT i, i, {blob} || 'a', 10, {AT} + i, '', x'00' FROM numbers;
+         INSERT INTO memberships SELECT {mailbox}, i, i, 1, {AT} + i, 0 FROM numbers;
+         UPDATE mailboxes SET uid_next = {count} + 1 WHERE id = {mailbox};
+         DROP TABLE numbers;"
+    );
+    let database = DatabaseName::Account(account);
+    store.tamper(database, sql).await.expect("filled");
 }
 
 /// A store whose accounts have their Mailboxes.
@@ -115,8 +144,13 @@ impl Drop for MailStore {
 impl MailStore {
     /// With the accounts `numbers`.
     pub async fn open(numbers: &[u64]) -> Self {
+        Self::with_clock(numbers, Arc::new(SystemClock)).await
+    }
+
+    /// The same, on the time of `clock`.
+    pub async fn with_clock(numbers: &[u64], clock: Arc<dyn Clock>) -> Self {
         let root = new_root();
-        let store = open(&root).await;
+        let store = open(&root, clock).await;
         let directory = directory(&store, numbers).await;
         let site = Self {
             root,
@@ -282,31 +316,9 @@ impl MailStore {
         self.act(account, [op]).await;
     }
 
-    /// Puts `count` messages in a Mailbox without any, by hand: the ops would
-    /// take minutes.
+    /// [`fill`] of this store.
     pub async fn fill(&self, account: AccountId, mailbox: &str, count: u64) {
-        let mailbox = self.mailbox(account, mailbox).await.allocated();
-        // The number in the letters of a blob id.
-        let blob =
-            ["0a", "1b", "8c", "9d"]
-                .iter()
-                .fold("printf('%051d', i)".to_owned(), |text, pair| {
-                    let (digit, letter) = pair.split_at(1);
-                    format!("replace({text}, '{digit}', '{letter}')")
-                });
-        let sql = format!(
-            "CREATE TEMP TABLE numbers AS
-                 WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
-                 SELECT i FROM n;
-             INSERT INTO threads SELECT i FROM numbers;
-             INSERT INTO messages (id, thread_id, blob_id, size, received_at, base_subject, details)
-                 SELECT i, i, {blob} || 'a', 10, {AT} + i, '', x'00' FROM numbers;
-             INSERT INTO memberships SELECT {mailbox}, i, i, 1, {AT} + i, 0 FROM numbers;
-             UPDATE mailboxes SET uid_next = {count} + 1 WHERE id = {mailbox};
-             DROP TABLE numbers;"
-        );
-        let database = DatabaseName::Account(account);
-        self.store.tamper(database, sql).await.expect("filled");
+        fill(&self.store, account, mailbox, count).await;
     }
 
     /// The UIDs of `mailbox` with the flags of each.

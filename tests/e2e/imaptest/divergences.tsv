@@ -1,5 +1,5 @@
 # What imaptest finds wrong with the server, and why: the name of a script, or
-# `clients` for the run of ten clients, a tab, the reason.
+# `clients` or `qresync` for a run of ten clients, a tab, the reason.
 append-binary	It wants a part that holds a NUL changed to another encoding for BODY[]. Here BODY[] gives the bytes of the message as they came, whatever they are, so that a signature stays valid.
 atoms	One of its patterns has a lone `&`, which starts no text in modified UTF-7. LIST may answer NO to what it cannot list (RFC 3501, section 6.3.8), and it says why.
 copy	It expects messages to be `\Recent`. No session is told so here: the flag is not stored, RFC 9051 has it no more, and STATUS and SELECT answer 0.

@@ -56,6 +56,12 @@ capabilities! {
     AuthPlain = "AUTH=PLAIN",
     /// RFC 5161.
     Enable = "ENABLE",
+    /// A client waits for what changes (RFC 2177).
+    Idle = "IDLE",
+    /// The MODSEQs of the messages, and conditions on them (RFC 7162).
+    CondStore = "CONDSTORE",
+    /// What a client missed is told when it comes back (RFC 7162).
+    QResync = "QRESYNC",
     /// RFC 2342.
     Namespace = "NAMESPACE",
     /// RFC 3691.
@@ -92,6 +98,9 @@ impl Capability {
             Self::StartTls | Self::LoginDisabled => stage == Stage::Plaintext,
             Self::SaslIr | Self::AuthPlain => stage == Stage::Encrypted,
             Self::Enable
+            | Self::Idle
+            | Self::CondStore
+            | Self::QResync
             | Self::Namespace
             | Self::Unselect
             | Self::UidPlus

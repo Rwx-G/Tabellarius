@@ -236,6 +236,12 @@ async fn every_capability_listed_is_served_and_no_other() {
                 ),
                 Capability::AuthPlain => ("a AUTHENTICATE PLAIN", "+ ".to_owned()),
                 Capability::Enable => ("a ENABLE X", "* ENABLED".to_owned()),
+                Capability::Idle => ("a IDLE", "+ Idling".to_owned()),
+                Capability::CondStore => ("a ENABLE CONDSTORE", "* ENABLED CONDSTORE".to_owned()),
+                Capability::QResync => (
+                    "a ENABLE QRESYNC\r\nb SELECT INBOX (QRESYNC (1 1))",
+                    "b OK [READ-WRITE] Selected".to_owned(),
+                ),
                 Capability::Namespace => (
                     "a NAMESPACE",
                     "* NAMESPACE ((\"\" \"/\")) NIL NIL".to_owned(),
@@ -344,7 +350,7 @@ async fn enable_and_namespace_are_for_who_signed_in() {
     let sent = b"a ENABLE CONDSTORE X-UNKNOWN\r\nb NAMESPACE\r\nc ENABLE\r\n";
     let heard = say_signed_in(sent).await;
     let expected = [
-        "* ENABLED",
+        "* ENABLED CONDSTORE",
         "a OK Done",
         "* NAMESPACE ((\"\" \"/\")) NIL NIL",
         "b OK Done",
@@ -352,8 +358,9 @@ async fn enable_and_namespace_are_for_who_signed_in() {
     ];
     assert_eq!(heard.lines, expected);
     for over in [Over::Plaintext, Over::Tls] {
-        let heard = say(over, b"a ENABLE CONDSTORE\r\nb NAMESPACE\r\n").await;
-        assert_eq!(heard.lines, ["a BAD Sign in first", "b BAD Sign in first"]);
+        let heard = say(over, b"a ENABLE CONDSTORE\r\nb NAMESPACE\r\nc IDLE\r\n").await;
+        let refused = ["a", "b", "c"].map(|tag| format!("{tag} BAD Sign in first"));
+        assert_eq!(heard.lines, refused);
     }
 }
 
@@ -397,7 +404,7 @@ async fn mailboxes_are_for_who_signed_in() {
 #[tokio::test]
 async fn what_is_not_served_is_refused_and_nothing_more_is_asked_for() {
     for sent in [
-        "IDLE",
+        "IDLE now",
         "UID FETCH 1 FLAGS",
         "X",
         // The peer waits, and is not told to send it.

@@ -30,6 +30,7 @@ use tabellarius_types::limits::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+const CLOSED: &str = "* OK [CLOSED] The one before is closed";
 const FLAGS: &str = "\\Answered \\Flagged \\Draft \\Seen \\Deleted";
 
 #[tokio::test]
@@ -54,18 +55,23 @@ async fn a_selected_mailbox_is_described_as_it_is() {
     assert!(told[1].ends_with(" \\*)] These are kept"), "{}", told[1]);
     let key = MailboxKey::Name(named("Inbox"));
     let inbox = site.mail.store.mailbox(user(), key).await.expect("read");
-    let uid_validity = inbox.expect("there").uid_validity;
+    let inbox = inbox.expect("there");
     let rest = [
         "* 3 EXISTS",
         "* 0 RECENT",
         "* OK [UNSEEN 2] Not read yet",
-        &format!("* OK [UIDVALIDITY {uid_validity}] Valid"),
+        &format!("* OK [UIDVALIDITY {}] Valid", inbox.uid_validity),
         "* OK [UIDNEXT 4] Expected",
+        &format!(
+            "* OK [HIGHESTMODSEQ {}] Told up to there",
+            inbox.highest_modseq
+        ),
     ];
     assert_eq!(told[2..], rest);
 
-    let (told, answer) = client.say("EXAMINE Sent").await;
+    let (mut told, answer) = client.say("EXAMINE Sent").await;
     assert_eq!(answer, "OK [READ-ONLY] Selected");
+    assert_eq!(told.remove(0), CLOSED);
     assert_eq!(told[1], "* OK [PERMANENTFLAGS ()] These are kept");
     assert_eq!(told[2], "* 0 EXISTS");
     assert!(!told.iter().any(|line| line.contains("UNSEEN")), "{told:?}");
@@ -105,16 +111,14 @@ async fn a_mailbox_is_selected_until_it_is_closed_or_another_is_asked_for() {
         "sent",
     ] {
         client.hear("SELECT INBOX").await;
-        assert_eq!(
-            client.ask(&format!("SELECT {name}")).await,
-            missing,
-            "{name}"
-        );
+        let heard = client.say(&format!("SELECT {name}")).await;
+        let expected = (vec![CLOSED.to_owned()], missing.to_owned());
+        assert_eq!(heard, expected, "{name}");
         assert!(!has_selected(&mut client).await, "{name}");
     }
     // What is no command leaves things as they are.
     client.hear("SELECT INBOX").await;
-    let refused = client.ask("SELECT Sent (CONDSTORE)").await;
+    let refused = client.ask("SELECT Sent (CONDSTOR)").await;
     assert_eq!(refused, "BAD Invalid arguments");
     assert!(has_selected(&mut client).await);
 }
@@ -363,17 +367,18 @@ async fn a_status_has_the_items_asked_for_in_their_order() {
     site.mail.flag(user(), sent, &[3], change).await;
     let key = MailboxKey::Id(sent);
     let found = site.mail.store.mailbox(user(), key).await.expect("read");
-    let uid_validity = found.expect("there").uid_validity;
+    let found = found.expect("there");
     let mut client = site.client().await;
     let every = [
         ("MESSAGES", "3".to_owned()),
         ("RECENT", "0".to_owned()),
         ("UIDNEXT", "4".to_owned()),
-        ("UIDVALIDITY", uid_validity.to_string()),
+        ("UIDVALIDITY", found.uid_validity.to_string()),
         ("UNSEEN", "2".to_owned()),
         ("DELETED", "1".to_owned()),
         ("DELETED-STORAGE", "10".to_owned()),
         ("SIZE", "30".to_owned()),
+        ("HIGHESTMODSEQ", found.highest_modseq.to_string()),
     ];
     for (item, value) in &every {
         let heard = client.hear(&format!("STATUS Sent ({item})")).await;

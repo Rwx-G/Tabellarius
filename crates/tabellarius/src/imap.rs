@@ -342,4 +342,4 @@ async fn nothing_under_way(connections: &mut JoinSet<()>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

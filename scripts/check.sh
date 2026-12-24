@@ -30,7 +30,8 @@
 #                                 the rate of NFR-4 (the nightly workflow)
 #   sh scripts/check.sh latency   what a search takes in an account of
 #                                 50,000 messages, against the limits of
-#                                 NFR-6 (the nightly workflow)
+#                                 NFR-6, and a client that comes back to a
+#                                 Mailbox of as many (the nightly workflow)
 #   sh scripts/check.sh burst     the memory of the release binary under a
 #                                 burst of mail on port 25, against the
 #                                 ceiling of NFR-2 (the nightly workflow)
@@ -131,6 +132,7 @@ THROUGHPUT_CPUS=2
 # What the unit tells the server: the cap on the arenas of the allocator.
 UNIT_ENVIRONMENT=$(sed -n 's/^Environment=//p' "$ROOT/dist/tabellarius.service")
 LATENCY_TEST=a_search_of_a_large_account_is_quick_enough
+RESYNC_LATENCY_TEST=a_client_is_soon_back_in_step_with_a_large_mailbox
 # The cores of the reference host.
 LATENCY_CPUS=2
 # The room for the messages before they are moved to the disk.
@@ -436,11 +438,14 @@ case $TIER in
       --cpus "$THROUGHPUT_CPUS"
     ;;
   latency)
-    in_ci_image "cargo build -p tabellarius-search --release --tests --locked"
+    in_ci_image "cargo build -p tabellarius-search -p tabellarius-imap --release --tests --locked"
     in_ci_image "
       run_tests_named $LATENCY_TEST -- \
         cargo test -p tabellarius-search --release --test latency --locked -- \
-          --ignored --nocapture --exact $LATENCY_TEST" \
+          --ignored --nocapture --exact $LATENCY_TEST
+      run_tests_named $RESYNC_LATENCY_TEST -- \
+        cargo test -p tabellarius-imap --release --test latency --locked -- \
+          --ignored --nocapture --exact $RESYNC_LATENCY_TEST" \
       --cpus "$LATENCY_CPUS" --shm-size "$LATENCY_DATA"
     ;;
   burst)

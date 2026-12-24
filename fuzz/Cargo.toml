@@ -32,7 +32,7 @@ cargo-fuzz = true
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 # `imap_commands` compares the commands with those the codec reads, as
 # `tabellarius-imap` has it.
-imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_id", "ext_namespace", "ext_status_size", "starttls"] }
+imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_condstore_qresync", "ext_id", "ext_namespace", "ext_status_size", "starttls"] }
 imap-types = { version = "=2.0.0-alpha.8", default-features = false }
 libfuzzer-sys = "=0.4.13"
 # `mime_message` compares the parts it reads with those the parser finds.

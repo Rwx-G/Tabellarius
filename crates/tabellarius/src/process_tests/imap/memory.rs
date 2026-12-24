@@ -1,15 +1,21 @@
 //! NFR-1: what the shipped binary holds while the reference load does
 //! nothing, measured from outside by the script of spike S4.
 
-use tabellarius_types::limits::{IDLE_ANON_MEMORY_CEILING_BYTES, REFERENCE_SESSIONS};
+use tabellarius_types::limits::{
+    IDLE_ANON_MEMORY_CEILING_BYTES, REFERENCE_LARGEST_MAILBOX_MESSAGES, REFERENCE_SESSIONS,
+};
 
 use super::super::inbound::bring;
 use super::*;
+use crate::imap::tests::mail_store::fill;
 use crate::listeners::Protocol;
 
 /// The messages each account gets just before, so that its database is open
-/// and its pages are read.
-const MESSAGES_EACH: usize = 4;
+/// and its pages are read. Its sessions are told of them.
+const MESSAGES_EACH: u64 = 4;
+/// Those that were in its INBOX. With them it has as many as the memory budget
+/// has for each session: one more would have no room.
+const MESSAGES_THERE: u64 = REFERENCE_LARGEST_MAILBOX_MESSAGES - MESSAGES_EACH;
 /// How long the memory is read, once a second. The accounts must not close
 /// before its end, or their memory would be missing.
 const WINDOW: Duration = Duration::from_secs(120);
@@ -35,17 +41,35 @@ fn succeeds(mut script: Command) {
     assert!(output.status.success(), "{script:?}: {complaint}");
 }
 
-/// Every account of the reference load, created and activated.
-fn activated_accounts(site: &Site) -> Vec<String> {
-    site.administer(&["domain", "add", DOMAIN]);
-    let accounts = (1..=REFERENCE_ACCOUNTS).map(|number| {
-        let address = format!("user{number:02}@{DOMAIN}");
-        let created = site.administer(&["account", "create", &address]);
-        let input = format!("{}\n{PASSWORD}\n", printed_link(&created));
-        assert!(activate(site, &input).status.success());
-        address
+/// Fills the INBOX of every account of `site`, whose server is stopped.
+async fn fill_inboxes(site: &Site) {
+    let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
+    let read = store.read(DatabaseName::Global, |reader| {
+        let mut statement = reader.prepare("SELECT id FROM accounts")?;
+        let ids = statement.query_map([], |row| row.get::<_, u32>(0))?;
+        ids.collect::<Result<Vec<_>, _>>()
     });
-    accounts.collect()
+    let ids = read.await.expect("read");
+    assert_eq!(ids.len() as u64, REFERENCE_ACCOUNTS);
+    for id in ids {
+        let id = NonZeroU64::new(id.into()).expect("not zero");
+        let account = AccountId::from_allocated(id);
+        fill(&store, account, "INBOX", MESSAGES_THERE).await;
+    }
+    store.close().await.expect("closed");
+}
+
+/// Reads up to the line that starts with `end`, and gives those before.
+async fn lines_before(client: &mut Client, end: &str) -> Vec<String> {
+    let mut before = Vec::new();
+    loop {
+        let line = client.line().await;
+        if line.starts_with(end) {
+            return before;
+        }
+        assert!(line.starts_with("* "), "{line}");
+        before.push(line);
+    }
 }
 
 #[test]
@@ -81,7 +105,13 @@ fn the_idle_reference_load_stays_within_the_memory_ceiling() {
     site.hand_over();
     let mut server = site.serve();
     server.wait_ready();
-    let accounts = activated_accounts(site);
+    let accounts = reference_accounts(site);
+    server.stop();
+    site.take_back();
+    current_thread().block_on(fill_inboxes(site));
+    site.hand_over();
+    let mut server = site.serve();
+    server.wait_ready();
 
     current_thread().block_on(async {
         let mut sessions = Vec::new();
@@ -97,6 +127,11 @@ fn the_idle_reference_load_stays_within_the_memory_ceiling() {
                 .await;
             let answer = client.line().await;
             assert!(answer.starts_with("s OK "), "{answer}");
+            client.send("o SELECT INBOX\r\ni IDLE\r\n").await;
+            let told = lines_before(&mut client, "o OK ").await;
+            let there = format!("* {MESSAGES_THERE} EXISTS\r\n");
+            assert!(told.contains(&there), "{told:?}");
+            assert_eq!(client.line().await, "+ Idling\r\n");
             sessions.push(client);
         }
         let opened = now();
@@ -120,9 +155,10 @@ fn the_idle_reference_load_stays_within_the_memory_ceiling() {
             "an account may have closed before the end"
         );
         for session in &mut sessions {
-            session.send("n NOOP\r\n").await;
-            let answer = session.line().await;
-            assert!(answer.starts_with("n OK "), "{answer}");
+            session.send("DONE\r\n").await;
+            let told = lines_before(session, "i OK ").await;
+            let now = format!("* {} EXISTS\r\n", MESSAGES_THERE + MESSAGES_EACH);
+            assert_eq!(told.last(), Some(&now), "{told:?}");
         }
     });
     server.stop();

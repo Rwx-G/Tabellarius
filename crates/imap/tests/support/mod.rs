@@ -32,8 +32,8 @@ use super::mail_store::{Kept, empty_store};
 /// The password of every account.
 pub const PASSWORD: &str = "correct horse";
 /// What is listed once somebody signed in.
-pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE NAMESPACE UNSELECT UIDPLUS MOVE \
-     CHILDREN \
+pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE IDLE CONDSTORE QRESYNC \
+     NAMESPACE UNSELECT UIDPLUS MOVE CHILDREN \
      LIST-EXTENDED LIST-STATUS SPECIAL-USE STATUS=SIZE BINARY QUOTA QUOTA=RES-STORAGE UTF8=ACCEPT";
 /// The user whose sign-in takes [`SLOW_SIGN_IN`].
 pub const SLOW: &str = "slow";

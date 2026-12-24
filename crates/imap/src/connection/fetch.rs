@@ -10,8 +10,8 @@
 use std::pin::Pin;
 
 use tabellarius_store::{
-    FlagAction, FlagChange, Keyword, MailboxOp, MessageBytes, MessageRow, MessageText, Partial,
-    StoreError,
+    ChangePosition, FlagAction, FlagChange, Keyword, MailboxOp, MessageBytes, MessageRow,
+    MessageText, Partial, StoreError,
 };
 use tabellarius_types::id::{AccountId, MailboxId};
 use tabellarius_types::limits::{
@@ -22,10 +22,13 @@ use tabellarius_types::limits::{
 use tabellarius_types::utc::Rfc3501;
 
 use super::mail::{Answer, Chosen, DONE, Halt, SOME_ARE_GONE, causes};
+use super::resync::Missed;
 use super::*;
 use crate::fetch::{BodyForm, Fetch, FetchItem};
+use crate::number_set::{NumberSet, Places};
 use crate::outline::Outline;
 use crate::response;
+use crate::resync::Awareness;
 use crate::section::{self, Found, Halted, InBlob, Measure, Metered, Parts, Text};
 use crate::structure::{Description, Progress, needs_header};
 
@@ -234,6 +237,21 @@ fn is_incomplete(text: &MessageText) -> bool {
     text.details.partial.contains(&Partial::Row)
 }
 
+/// The messages a session gives for one command.
+struct Giving {
+    account: AccountId,
+    mailbox: MailboxId,
+    wanted: Arc<Wanted>,
+    marks_seen: bool,
+    /// Those to mark `\\Seen`, which the client has.
+    seen: Vec<u32>,
+    /// The MODSEQs of those marks.
+    marked: Vec<u64>,
+    has_gone: bool,
+    has_lost: bool,
+    has_unknown: bool,
+}
+
 /// The message a session gives now.
 struct Current {
     account: AccountId,
@@ -254,6 +272,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
     ) -> Result<Answer, Halt> {
         let by_uid = fetch.by_uid;
         let set = std::mem::take(&mut fetch.set);
+        let missing = fetch.tells_vanished.then(|| set.clone());
         let Chosen {
             mailbox,
             read_only,
@@ -263,71 +282,170 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             Err(answer) => return Ok(answer),
         };
         let marks_seen = fetch.marks_seen() && !read_only;
-        let wanted = Arc::new(Wanted::new(fetch));
-        let (mut has_gone, mut has_lost, mut has_unknown) = (false, false, false);
-        let mut seen: Vec<u32> = Vec::new();
-        let mut places = places.peekable();
-        while places.peek().is_some() {
-            self.go_on()?;
-            if self.visit.stop.goodbye.is_cancelled() {
-                // The client has these.
-                self.mark_seen(account, mailbox, &mut seen).await?;
-                return Err(Halt::Stopping);
-            }
-            let slice = self.next_slice(&mut places);
-            let uids: Vec<u32> = slice.iter().map(|(_, uid)| *uid).collect();
-            let mut left = &slice[..];
-            while !left.is_empty() {
-                let asked = uids[uids.len() - left.len()..].to_vec();
-                let read = self.server.store.message_rows(account, mailbox, asked);
-                let read = read.await?;
-                let (now, later) = left.split_at(read.looked_at.clamp(1, left.len()));
-                left = later;
-                has_gone |= read.rows.len() < now.len();
-                if wanted.fetch.has_flags() {
-                    self.tell_new_keywords(&read.rows);
-                }
-                for row in read.rows {
-                    let number = now.iter().find(|(_, uid)| *uid == row.flags.uid);
-                    let Some((number, uid)) = number.copied() else {
-                        continue;
-                    };
-                    let is_seen = row
-                        .flags
-                        .keywords()
-                        .any(|word| word == Keyword::SEEN.as_str());
-                    let current = Current {
-                        account,
-                        mailbox,
-                        row,
-                        wanted: Arc::clone(&wanted),
-                        is_incomplete: false,
-                        kept: None,
-                    };
-                    match self.give(current, number).await? {
-                        Given::Whole if marks_seen && !is_seen => seen.push(uid),
-                        Given::Whole => {}
-                        Given::Gone => has_gone = true,
-                        Given::Lost => has_lost = true,
-                        Given::UnknownEncoding => has_unknown = true,
-                    }
-                    if seen.len() == MAIL_OP_MESSAGES_MAX {
-                        self.mark_seen(account, mailbox, &mut seen).await?;
-                    }
-                    self.send_full().await?;
-                }
-            }
+        if self.visit.session.awareness > Awareness::None
+            && fetch.has_flags()
+            && !fetch.items.contains(&FetchItem::ModSeq)
+        {
+            fetch.items.push(FetchItem::ModSeq);
         }
-        self.mark_seen(account, mailbox, &mut seen).await?;
-        Ok(if has_lost {
+        let changed_since = fetch.changed_since;
+        if let (Some(set), Some(since)) = (missing, changed_since) {
+            self.tell_vanished(account, set, since).await?;
+        }
+        let mut giving = Giving {
+            account,
+            mailbox,
+            wanted: Arc::new(Wanted::new(fetch)),
+            marks_seen,
+            seen: Vec::new(),
+            marked: Vec::new(),
+            has_gone: false,
+            has_lost: false,
+            has_unknown: false,
+        };
+        match changed_since {
+            None => {
+                let mut places = places;
+                while !places.is_empty() {
+                    self.go_on_giving(&mut giving).await?;
+                    let slice = self.next_slice(&mut places);
+                    self.give_slice(&mut giving, &slice).await?;
+                }
+            }
+            Some(since) => self.give_changed(&mut giving, &places, since).await?,
+        }
+        self.mark_seen(&mut giving).await?;
+        Ok(if giving.has_lost {
             Answer::Borrowed("NO [CORRUPTION] Some of the messages cannot be read")
-        } else if has_unknown {
+        } else if giving.has_unknown {
             Answer::Borrowed("NO [UNKNOWN-CTE] The encoding of some of the parts is not known")
-        } else if has_gone && !by_uid {
+        } else if giving.has_gone && !by_uid {
             SOME_ARE_GONE
         } else {
             DONE
         })
+    }
+
+    /// Stops between two slices once the session has to end.
+    async fn go_on_giving(&mut self, giving: &mut Giving) -> Result<(), Halt> {
+        self.go_on()?;
+        if self.visit.stop.goodbye.is_cancelled() {
+            // The client has these.
+            self.mark_seen(giving).await?;
+            return Err(Halt::Stopping);
+        }
+        Ok(())
+    }
+
+    /// Tells which of the messages `set` names left after the MODSEQ `since`.
+    async fn tell_vanished(
+        &mut self,
+        account: AccountId,
+        set: NumberSet,
+        since: u64,
+    ) -> Result<(), Halt> {
+        let session = &mut self.visit.session;
+        let selected = std::mem::replace(&mut session.selected, Selected::Nothing);
+        let Selected::Open(view) = selected else {
+            return Ok(());
+        };
+        let told = async {
+            // The highest one there may have left too, so `*` is the highest
+            // the client can have known.
+            let missed = Missed {
+                known: &set.numbers(view.highest_uid_told()),
+                told_up_to: 0,
+                since,
+            };
+            self.tell_missed(account, &view, missed).await
+        };
+        let told = told.await;
+        self.visit.session.selected = Selected::Open(view);
+        told
+    }
+
+    /// Gives the messages of `places` that changed after the MODSEQ `since`,
+    /// in the order they did: it costs what changed, not what is named.
+    async fn give_changed(
+        &mut self,
+        giving: &mut Giving,
+        places: &Places,
+        since: u64,
+    ) -> Result<(), Halt> {
+        let mut at = ChangePosition::after_modseq(since);
+        loop {
+            self.go_on_giving(giving).await?;
+            let store = &self.server.store;
+            let read = store.changed_flags(giving.account, giving.mailbox, at);
+            let slice = read.await?;
+            let Some(last) = slice.rows.last() else {
+                return Ok(());
+            };
+            at = last.into();
+            let Selected::Open(view) = &self.visit.session.selected else {
+                return Ok(());
+            };
+            let named = slice.rows.iter().filter_map(|row| {
+                // This command made that change.
+                let is_own = giving.marked.contains(&row.modseq);
+                let number = view.number_of(row.uid).filter(|_| !is_own)?.get();
+                places.has(number as usize - 1).then_some((number, row.uid))
+            });
+            let named: Vec<_> = named.collect();
+            for messages in named.chunks(IMAP_FETCH_ROWS_MAX) {
+                self.give_slice(giving, messages).await?;
+            }
+            if !slice.has_more {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Gives the messages of `slice`, their sequence numbers and their UIDs.
+    async fn give_slice(&mut self, giving: &mut Giving, slice: &[(u32, u32)]) -> Result<(), Halt> {
+        let (account, mailbox) = (giving.account, giving.mailbox);
+        let mut left = slice;
+        while !left.is_empty() {
+            let asked = left.iter().map(|(_, uid)| *uid).collect();
+            let read = self.server.store.message_rows(account, mailbox, asked);
+            let read = read.await?;
+            let (now, later) = left.split_at(read.looked_at.clamp(1, left.len()));
+            left = later;
+            giving.has_gone |= read.rows.len() < now.len();
+            if giving.wanted.fetch.has_flags() {
+                self.tell_new_keywords(&read.rows);
+            }
+            for row in read.rows {
+                let number = now.iter().find(|(_, uid)| *uid == row.flags.uid);
+                let Some((number, uid)) = number.copied() else {
+                    continue;
+                };
+                let is_seen = row
+                    .flags
+                    .keywords()
+                    .any(|word| word == Keyword::SEEN.as_str());
+                let current = Current {
+                    account,
+                    mailbox,
+                    row,
+                    wanted: Arc::clone(&giving.wanted),
+                    is_incomplete: false,
+                    kept: None,
+                };
+                match self.give(current, number).await? {
+                    Given::Whole if giving.marks_seen && !is_seen => giving.seen.push(uid),
+                    Given::Whole => {}
+                    Given::Gone => giving.has_gone = true,
+                    Given::Lost => giving.has_lost = true,
+                    Given::UnknownEncoding => giving.has_unknown = true,
+                }
+                if giving.seen.len() == MAIL_OP_MESSAGES_MAX {
+                    self.mark_seen(giving).await?;
+                }
+                self.send_full().await?;
+            }
+        }
+        Ok(())
     }
 
     /// The sequence numbers and the UIDs of the next messages of `places`.
@@ -350,13 +468,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }
     }
 
-    async fn mark_seen(
-        &mut self,
-        account: AccountId,
-        mailbox: MailboxId,
-        seen: &mut Vec<u32>,
-    ) -> Result<(), Halt> {
-        if seen.is_empty() {
+    async fn mark_seen(&mut self, giving: &mut Giving) -> Result<(), Halt> {
+        if giving.seen.is_empty() {
             return Ok(());
         }
         let change = FlagChange {
@@ -364,11 +477,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             keywords: [Keyword::SEEN].into(),
             deleted: false,
         };
+        let seen = std::mem::take(&mut giving.seen);
         let memory = IMAP_CHANGE_MESSAGE_BYTES + IMAP_CHANGE_KEYWORD_BYTES;
         let _memory = self.server.changes.take(memory * seen.len() as u64).await;
-        let op = MailboxOp::change_flags(mailbox, std::mem::take(seen), change);
+        let op = MailboxOp::change_flags(giving.mailbox, seen, change);
         // Refused when the Mailbox is gone, which is told next.
-        let _ = self.commit(account, [op]).await?;
+        if let Ok(committed) = self.commit(giving.account, [op]).await? {
+            giving.marked.extend(committed.seq(0).map(|seq| seq.get()));
+        }
         Ok(())
     }
 
@@ -659,6 +775,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 FetchItem::InternalDate => {
                     let date = Rfc3501(row.received_at_unix_ms);
                     put(output, first, &format!("INTERNALDATE \"{date}\""));
+                }
+                FetchItem::ModSeq => {
+                    let modseq = row.flags.modseq;
+                    put(output, first, &format!("MODSEQ ({modseq})"));
+                    if let Selected::Open(view) = &mut self.visit.session.selected {
+                        view.gave_modseq(modseq);
+                    }
                 }
                 FetchItem::Size => put(output, first, &format!("RFC822.SIZE {}", row.size)),
                 FetchItem::Envelope | FetchItem::Structure { .. } | FetchItem::Body(_) => {}

@@ -139,6 +139,51 @@ impl NumberSet {
 pub(crate) struct Numbers(Vec<(u32, u32)>);
 
 impl Numbers {
+    /// Every number.
+    pub(crate) fn all() -> Self {
+        Self(vec![(1, u32::MAX)])
+    }
+
+    /// The numbers from `from` to `to` that are not in `present`, which is in
+    /// order: `most` ranges at most, and where to go on from. It costs what is
+    /// `present` and the ranges of the set, however long these are.
+    pub(crate) fn absent_from(
+        &self,
+        present: &[u32],
+        from: u32,
+        to: u32,
+        most: usize,
+    ) -> (Vec<(u32, u32)>, Option<u32>) {
+        let mut absent = Vec::new();
+        let start = self.0.partition_point(|(_, last)| *last < from);
+        for &(first, last) in &self.0[start..] {
+            let (mut first, last) = (first.max(from), last.min(to));
+            let there = present.partition_point(|number| *number < first);
+            for &number in &present[there..] {
+                if number > last || first > last {
+                    break;
+                }
+                if first < number {
+                    if absent.len() == most {
+                        return (absent, Some(first));
+                    }
+                    absent.push((first, number - 1));
+                }
+                match number.checked_add(1) {
+                    Some(next) => first = next,
+                    None => return (absent, None),
+                }
+            }
+            if first <= last {
+                if absent.len() == most {
+                    return (absent, Some(first));
+                }
+                absent.push((first, last));
+            }
+        }
+        (absent, None)
+    }
+
     pub(crate) fn has(&self, number: u32) -> bool {
         let next = self.0.partition_point(|(_, last)| *last < number);
         self.0.get(next).is_some_and(|(first, _)| *first <= number)
@@ -163,6 +208,28 @@ impl Places {
 }
 
 impl Places {
+    /// Whether `place` is one of them. None was taken yet.
+    pub(crate) fn has(&self, place: usize) -> bool {
+        let ranges = self.ranges.as_slice();
+        let next = ranges.partition_point(|(_, end)| *end as usize <= place);
+        ranges
+            .get(next)
+            .is_some_and(|(first, _)| *first as usize <= place)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.ranges.as_slice().is_empty()
+    }
+
+    /// The first and the last place of each range that is left.
+    pub(crate) fn into_ranges(self) -> impl Iterator<Item = (usize, usize)> {
+        let current = (self.current.start, self.current.end);
+        std::iter::once(current)
+            .chain(self.ranges)
+            .filter(|(first, end)| first < end)
+            .map(|(first, end)| (first as usize, end as usize - 1))
+    }
+
     /// How many are left.
     pub(crate) fn len(&self) -> usize {
         let later = self.ranges.as_slice().iter();
@@ -252,6 +319,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every UID of a set without a message is told once, however few ranges
+    /// are given at a time.
+    #[test]
+    fn what_is_absent_is_given_in_as_many_steps_as_it_takes() {
+        let whole = [(1, u32::MAX)];
+        let sets: [&[(u32, u32)]; 4] = [&whole, &[(4, 6)], &[(2, 2), (5, 5), (7, 30)], &[]];
+        for known in sets {
+            for present in [&[][..], &[1], &[2, 3, 7], &[5, 12], &[1, 3, 5, 7, 9]] {
+                for (from, to) in [(1, 12), (3, 12), (12, 12), (13, 12), (1, 0)] {
+                    for most in 1..4 {
+                        let numbers = Numbers(known.to_vec());
+                        let (mut told, mut next) = (Vec::new(), Some(from));
+                        while let Some(from) = next {
+                            let (absent, more) = numbers.absent_from(present, from, to, most);
+                            assert!(absent.len() <= most);
+                            told.extend(absent.into_iter().flat_map(|(first, last)| first..=last));
+                            next = more;
+                        }
+                        let expected: Vec<u32> = (from..=to)
+                            .filter(|uid| numbers.has(*uid) && !present.contains(uid))
+                            .collect();
+                        assert_eq!(told, expected, "{known:?} {present:?} {from}:{to}");
+                    }
+                }
+            }
+        }
+        // It costs no more than what is there.
+        let last = [u32::MAX];
+        let absent = Numbers::all().absent_from(&last, 1, u32::MAX, 9);
+        assert_eq!(absent, (vec![(1, u32::MAX - 1)], None));
+    }
+
+    #[test]
+    fn places_are_ranges_until_they_are_taken() {
+        let ranges = [(Some(1), Some(3)), (Some(5), Some(5)), (Some(8), None)];
+        let mut places = set(&ranges).places_by_number(&[0; 9]).expect("all there");
+        for place in 0..12 {
+            assert_eq!(places.has(place), [0, 1, 2, 4, 7, 8].contains(&place));
+        }
+        places.next();
+        let left: Vec<_> = places.into_ranges().collect();
+        assert_eq!(left, [(1, 2), (4, 4), (7, 8)]);
+        let mut all = set(&ranges[1..2]).places_by_number(&[0; 9]).expect("there");
+        assert!(!all.is_empty());
+        all.next();
+        assert!(all.is_empty());
+        assert_eq!(all.into_ranges().count(), 0);
     }
 
     #[test]

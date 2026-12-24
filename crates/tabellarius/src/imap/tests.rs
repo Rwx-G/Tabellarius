@@ -22,7 +22,7 @@ use crate::inbound::tests::{capture, certificate};
 use crate::settings::assemble;
 
 #[path = "../../../imap/tests/mail_store/mod.rs"]
-mod mail_store;
+pub(crate) mod mail_store;
 
 const MAIL_HOST: &str = "mail.example.com";
 /// What the tests give the sign-ins left at a stop: enough for any machine.

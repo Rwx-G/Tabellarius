@@ -15,6 +15,8 @@ use crate::command::{Asked, Command};
 use crate::credential::{Authenticate, SignInAttempt, of_response};
 use crate::mail_command::MailCommand;
 use crate::name::NameForm;
+use crate::response;
+use crate::resync::Awareness;
 use crate::scanner::Scanner;
 use crate::server::{AccountPlace, Event};
 use crate::view::View;
@@ -40,6 +42,8 @@ pub(crate) struct Session {
     pub(crate) selected: Selected,
     /// How the names of Mailboxes go to the client and come from it.
     pub(crate) form: NameForm,
+    /// What the client is told of the MODSEQs. It never goes back.
+    pub(crate) awareness: Awareness,
 }
 
 /// What a session has selected.
@@ -62,6 +66,8 @@ pub(crate) enum Turn {
     SignIn { tag: String, attempt: SignInAttempt },
     /// A command on Mailboxes, not answered yet.
     Mail { tag: String, command: MailCommand },
+    /// The client waits for what changes, and is not told so yet.
+    Idle { tag: String },
     /// The handshake, not answered yet.
     StartTls { tag: String },
     /// The peer is leaving.
@@ -82,6 +88,7 @@ impl Session {
             challenged: None,
             selected: Selected::Nothing,
             form: NameForm::default(),
+            awareness: Awareness::None,
         }
     }
 
@@ -150,7 +157,13 @@ impl Session {
                     | MailCommand::TooMuch,
                     Selected::Nothing,
                 ) => self.refuse(&tag, "No Mailbox is selected", output),
-                (command, _) => Turn::Mail { tag, command },
+                (command, _) if command.needs() > self.awareness => {
+                    self.refuse(&tag, "Enable QRESYNC first", output)
+                }
+                (command, _) => {
+                    self.become_aware(command.enables());
+                    Turn::Mail { tag, command }
+                }
             },
             Asked::Login(Some(attempt))
             | Asked::Authenticate(Some(Authenticate::Plain(Some(attempt)))) => {
@@ -215,25 +228,66 @@ impl Session {
                 self.finish(&tag, "OK Done", output)
             }
             CommandBody::Enable { capabilities } if stage == Stage::SignedIn => {
-                let utf8 = Capability::Utf8Accept.name();
-                let mut names = capabilities.as_ref().iter().map(ToString::to_string);
-                if names.any(|name| name.eq_ignore_ascii_case(utf8)) {
-                    self.form = NameForm::Utf8;
-                    line(output, &format!("* ENABLED {utf8}"));
-                } else {
-                    line(output, "* ENABLED");
+                let asked = capabilities.as_ref().iter().map(ToString::to_string);
+                let asked: Vec<String> = asked.collect();
+                let mut enabled = "* ENABLED".to_owned();
+                for capability in [
+                    Capability::Utf8Accept,
+                    Capability::CondStore,
+                    Capability::QResync,
+                ] {
+                    let name = capability.name();
+                    if !asked.iter().any(|asked| asked.eq_ignore_ascii_case(name)) {
+                        continue;
+                    }
+                    enabled.push(' ');
+                    enabled.push_str(name);
+                    match capability {
+                        Capability::CondStore => self.become_aware(Awareness::CondStore),
+                        Capability::QResync => self.become_aware(Awareness::QResync),
+                        _ => self.form = NameForm::Utf8,
+                    }
                 }
+                line(output, &enabled);
                 self.finish(&tag, "OK Done", output)
             }
+            CommandBody::Idle if stage == Stage::SignedIn => Turn::Idle { tag },
             CommandBody::Namespace if stage == Stage::SignedIn => {
                 line(output, "* NAMESPACE ((\"\" \"/\")) NIL NIL");
                 self.finish(&tag, "OK Done", output)
             }
-            CommandBody::Enable { .. } | CommandBody::Namespace => {
+            CommandBody::Enable { .. } | CommandBody::Namespace | CommandBody::Idle => {
                 self.refuse(&tag, "Sign in first", output)
             }
             // The codec is given no other.
             _ => self.refuse(&tag, "Unknown command", output),
+        }
+    }
+
+    fn become_aware(&mut self, awareness: Awareness) {
+        if self.awareness == Awareness::None
+            && awareness > Awareness::None
+            && let Selected::Open(view) = &mut self.selected
+        {
+            // It is owed the MODSEQ of the Mailbox (RFC 7162, section 3.1).
+            view.believed = None;
+        }
+        self.awareness = self.awareness.max(awareness);
+    }
+
+    /// Tells a client that keeps the MODSEQ of the Mailbox which one is right
+    /// before a command ends, unless it has it: it would take the highest of
+    /// those it saw, which may be above a change it was not told of (RFC 7162,
+    /// section 3.2).
+    pub(crate) fn settle(&mut self, output: &mut Vec<u8>) {
+        if self.awareness == Awareness::None {
+            return;
+        }
+        if let Selected::Open(view) = &mut self.selected {
+            let told = view.told_modseq();
+            if view.believed.replace(told) != Some(told) {
+                response::highest_modseq(output, told);
+            }
         }
     }
 

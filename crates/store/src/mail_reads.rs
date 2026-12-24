@@ -105,6 +105,15 @@ impl ChangePosition {
         self.modseq
     }
 
+    /// The highest MODSEQ whose changes all come before this place.
+    pub fn complete_modseq(self) -> u64 {
+        if self.uid == u32::MAX {
+            self.modseq
+        } else {
+            self.modseq.saturating_sub(1)
+        }
+    }
+
     /// The parameters of the page that comes next. A client chose the MODSEQ,
     /// which may be above any there is.
     pub(crate) fn page_of(self, mailbox: MailboxId) -> (i64, i64, u32, i64) {
@@ -323,9 +332,8 @@ impl Store {
     }
 
     /// The UIDs that left a Mailbox past `after`, in the order they left: at
-    /// most [`MAIL_PAGE_MESSAGES_MAX`], as for [`Store::changed`]. It is for a
-    /// session that reads all along: what left long ago is no longer recorded,
-    /// and only [`Store::departed`] says so.
+    /// most [`MAIL_PAGE_MESSAGES_MAX`], as for [`Store::changed`]. What left
+    /// long ago is no longer recorded, and only [`Store::departed`] says so.
     pub async fn vanished(
         &self,
         account: AccountId,

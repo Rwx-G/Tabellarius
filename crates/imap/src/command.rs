@@ -44,7 +44,7 @@ pub enum Asked {
 
 /// The commands the codec reads: those that hold no credential and name no
 /// Mailbox, among the ones the server knows.
-const READ_BY_THE_CODEC: [&str; 7] = [
+const READ_BY_THE_CODEC: [&str; 8] = [
     "CAPABILITY",
     "NOOP",
     "LOGOUT",
@@ -52,6 +52,7 @@ const READ_BY_THE_CODEC: [&str; 7] = [
     "ID",
     "ENABLE",
     "NAMESPACE",
+    "IDLE",
 ];
 
 impl Command {

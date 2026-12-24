@@ -9,19 +9,23 @@ use std::borrow::Cow;
 use imap_types::status::StatusDataItemName;
 use tabellarius_search::{carry, is_carrier};
 use tabellarius_store::{
-    Batch, ChangePosition, Committed, DatabaseName, Mailbox, MailboxError, MailboxFamily,
+    Batch, ChangePosition, Committed, DatabaseName, Departed, Mailbox, MailboxError, MailboxFamily,
     MailboxKey, MailboxName, MailboxOp, Selecting, Store, StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, MailboxId};
-use tabellarius_types::limits::{MAIL_OP_MESSAGES_MAX, MAIL_PAGE_MESSAGES_MAX};
+use tabellarius_types::limits::{
+    IMAP_ANSWER_RANGES_MAX, IMAP_REMOVALS_HELD_MAX, MAIL_OP_MESSAGES_MAX, MAIL_PAGE_MESSAGES_MAX,
+};
 
 use super::*;
 use crate::mail_command::{MailCommand, UsedFor};
 use crate::name::{DELIMITER, NameForm, shown, special_use_of_name};
 use crate::number_set::{NumberSet, Places};
-use crate::response;
+use crate::response::{self, Changed};
+use crate::resync::{Awareness, Parameters};
 use crate::scanner::Scanner;
+use crate::server::Fault;
 use crate::session::Selected;
 use crate::view::{View, ViewRoom};
 
@@ -84,6 +88,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         };
         Ok(match self.answer_to(worked)? {
             Ok(answer) => {
+                self.visit.session.settle(&mut self.output);
                 self.visit.session.finish(tag, &answer, &mut self.output);
                 None
             }
@@ -110,20 +115,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         })
     }
 
-    /// Tells the changes of the selected Mailbox before the answer that starts
-    /// at `start` of what waits to be sent.
+    /// Tells the changes of the selected Mailbox before the last line of the
+    /// answer that starts at `start` of what waits to be sent: what comes
+    /// before it may say how they are told.
     pub(super) async fn keep_up(
         &mut self,
         start: usize,
         removals: Removals,
     ) -> io::Result<Option<Ended>> {
-        let answer = self.output.split_off(start.min(self.output.len()));
+        let answer = self.output.get(start..).unwrap_or_default();
+        let lines = answer.strip_suffix(b"\r\n").unwrap_or(answer);
+        let last = lines.iter().rposition(|byte| *byte == b'\n');
+        let at = start + last.map_or(0, |end| end + 1);
+        let answer = self.output.split_off(at.min(self.output.len()));
         let cut = self.visit.stop.cut.clone();
         let refreshed = tokio::select! {
             biased;
             () = cut.cancelled() => Ok(()),
             refreshed = Box::pin(self.refresh_or_warn(removals)) => refreshed,
         };
+        self.visit.session.settle(&mut self.output);
         self.output.extend(answer);
         match refreshed {
             // The session looks at the end of the sign-in and at the stop
@@ -139,10 +150,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }
     }
 
-    pub(super) fn report(&self, error: &dyn std::error::Error) {
+    pub(super) fn report<E: std::error::Error>(&self, error: &E)
+    where
+        for<'e> Fault: From<&'e E>,
+    {
         self.server.site.count(Event::MailUnavailable);
-        let causes = causes(error);
-        tracing::error!("the mail of an account cannot be read or changed: {causes}");
+        if self.server.faults.is_to_log(error.into()) {
+            let causes = causes(error);
+            tracing::error!(
+                "the mail of an account cannot be read or changed: {causes}; for a while, the metric of the events of IMAP alone counts the next ones"
+            );
+        }
     }
 
     async fn carry_out(
@@ -154,11 +172,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             // The session lets nobody else through.
             return Ok(Cow::Borrowed("NO Sign in first"));
         };
-        if self.long_answer.is_some() {
-            // Whatever this one waits for, whoever holds it may wait for the
-            // places of the answer before.
-            self.send().await?;
-        }
+        let is_expunge = matches!(command, MailCommand::Expunge { .. });
         let answer = match command {
             MailCommand::Check => return self.check().await,
             MailCommand::Fetch(fetch) => self.fetch(account, fetch).await?,
@@ -178,8 +192,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 self.visit.session.selected = Selected::Nothing;
                 return Ok(DONE);
             }
-            MailCommand::Select { name, read_only } => {
-                return self.select(account, &name, read_only).await;
+            MailCommand::Select {
+                name,
+                read_only,
+                parameters,
+            } => {
+                return self.select(account, &name, read_only, parameters).await;
             }
             MailCommand::Create { name, used_for } => {
                 self.create(account, &name, &used_for).await?
@@ -196,6 +214,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             }
         };
         self.catch_up(removals).await?;
+        let session = &mut self.visit.session;
+        if is_expunge
+            && answer == DONE
+            && session.awareness > Awareness::None
+            && let Selected::Open(view) = &mut session.selected
+        {
+            // There, and not before (RFC 7162, sections 3.2.8 and 3.2.9).
+            let told = view.told_modseq();
+            view.believed = Some(told);
+            return Ok(format!("OK [HIGHESTMODSEQ {told}] Done").into());
+        }
         Ok(answer)
     }
 
@@ -373,9 +402,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         account: AccountId,
         name: &[u8],
         read_only: bool,
+        parameters: Parameters,
     ) -> Result<Answer, Halt> {
         // Whatever comes of it, and its room is free for the next one.
-        self.visit.session.selected = Selected::Nothing;
+        let session = &mut self.visit.session;
+        let previous = std::mem::replace(&mut session.selected, Selected::Nothing);
+        if !matches!(previous, Selected::Nothing) {
+            // What comes next is not of it (RFC 7162, section 3.2.11).
+            line(&mut self.output, "* OK [CLOSED] The one before is closed");
+        }
+        drop(previous);
         let (Some(name), Some(shares)) = (self.existing(name), self.shares()) else {
             return Ok(NONEXISTENT);
         };
@@ -390,8 +426,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             }
         };
         let (uid_validity, uid_next) = (opened.mailbox.uid_validity, opened.mailbox.uid_next);
+        let highest_modseq = opened.mailbox.highest_modseq;
         let first_unseen = opened.first_unseen;
-        let view = View::new(opened, read_only);
+        let mut view = View::new(opened, read_only);
         let output = &mut self.output;
         response::flags(output, &view);
         response::exists(output, view.count());
@@ -401,6 +438,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }
         line(output, &format!("* OK [UIDVALIDITY {uid_validity}] Valid"));
         line(output, &format!("* OK [UIDNEXT {uid_next}] Expected"));
+        if let Some(resync) = parameters.qresync
+            && resync.uid_validity == uid_validity
+        {
+            self.resynchronize(account, &mut view, resync).await?;
+        }
+        // Last: whoever has it was told all of it.
+        response::highest_modseq(&mut self.output, highest_modseq);
+        view.believed = Some(highest_modseq);
         self.visit.session.selected = Selected::Open(view);
         Ok(Cow::Borrowed(if read_only {
             "OK [READ-ONLY] Selected"
@@ -529,13 +574,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let key = MailboxKey::Name(name);
         let asked = response::asked(items);
         let found = self.server.store.mailbox_status(account, key, asked);
-        let Some((mailbox, counts)) = found.await? else {
+        let Some((mut mailbox, counts)) = found.await? else {
             return Ok(NONEXISTENT);
         };
         self.go_on()?;
+        self.hold_back(&mut mailbox);
         let (form, shown) = (self.form(), shown(&mailbox.name));
         response::status(&mut self.output, form, &shown, items, &mailbox, &counts);
         Ok(DONE)
+    }
+
+    /// Has `mailbox` tell no higher MODSEQ than what the client was told of it
+    /// when it is selected.
+    pub(super) fn hold_back(&self, mailbox: &mut Mailbox) {
+        if let Selected::Open(view) = &self.visit.session.selected
+            && view.mailbox == mailbox.id
+        {
+            mailbox.highest_modseq = mailbox.highest_modseq.min(view.told_modseq());
+        }
     }
 
     /// `GETQUOTA`. An account with a limit has one root, whose name is empty.
@@ -594,10 +650,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let latest = ChangePosition::after_modseq(mailbox.highest_modseq);
         // The removals first: a message that left after they were read is
         // told of the next time.
-        if removals == Removals::Told {
-            self.tell_removals(account, latest).await?;
+        match removals {
+            Removals::Told => self.tell_removals(account, latest).await?,
+            Removals::Withheld => self.look_for_removals(account, latest).await?,
         }
         self.tell_changes(account, latest).await
+    }
+
+    /// Notes up to where nothing left that the client was not told of, for one
+    /// that keeps the MODSEQ of the Mailbox.
+    async fn look_for_removals(
+        &mut self,
+        account: AccountId,
+        latest: ChangePosition,
+    ) -> Result<(), Halt> {
+        let session = &mut self.visit.session;
+        let Selected::Open(view) = &mut session.selected else {
+            return Ok(());
+        };
+        if session.awareness == Awareness::None || view.vanished >= latest {
+            return Ok(());
+        }
+        let store = &self.server.store;
+        let departed = store.departed(account, view.mailbox, view.vanished).await?;
+        let up_to = match departed {
+            Departed::Recorded(page) => match page.first() {
+                Some(first) => ChangePosition::after_modseq(first.modseq - 1),
+                None => latest,
+            },
+            // Something may have left: the next command that tells of it finds
+            // out.
+            Departed::Unknown | Departed::Gone => return Ok(()),
+        };
+        view.vanished = view.vanished.max(up_to);
+        Ok(())
     }
 
     async fn tell_removals(
@@ -606,31 +692,96 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         latest: ChangePosition,
     ) -> Result<(), Halt> {
         loop {
+            self.go_on()?;
             let Selected::Open(view) = &mut self.visit.session.selected else {
                 return Ok(());
             };
-            if view.vanished >= latest {
+            // Those of several pages together, told in as few lines as may be.
+            let (mut at, mut gone) = (view.vanished, Vec::new());
+            for _ in 0..IMAP_REMOVALS_HELD_MAX / MAIL_PAGE_MESSAGES_MAX {
+                if at >= latest {
+                    break;
+                }
+                let store = &self.server.store;
+                let page = match store.departed(account, view.mailbox, at).await? {
+                    Departed::Recorded(page) => page,
+                    Departed::Unknown => return self.tell_absent(account, latest).await,
+                    Departed::Gone => return Ok(()),
+                };
+                if let Some(last) = page.last() {
+                    at = last.into();
+                }
+                if page.len() < MAIL_PAGE_MESSAGES_MAX {
+                    at = at.max(latest);
+                }
+                let known = page.iter().map(|left| left.uid);
+                gone.extend(known.filter(|uid| view.has(*uid)));
+            }
+            view.vanished = at;
+            gone.sort_unstable();
+            self.tell_gone(gone).await?;
+            if at >= latest {
                 return Ok(());
             }
-            let page = self
-                .server
-                .store
-                .vanished(account, view.mailbox, view.vanished);
-            let page = page.await?;
-            let is_last = page.len() < MAIL_PAGE_MESSAGES_MAX;
-            if let Some(last) = page.last() {
-                view.vanished = last.into();
-            }
-            if is_last {
+        }
+    }
+
+    /// Finds what left among the messages the client knows of when a record of
+    /// it is gone: a session may be open for longer than the records are kept.
+    async fn tell_absent(
+        &mut self,
+        account: AccountId,
+        latest: ChangePosition,
+    ) -> Result<(), Halt> {
+        let mut looked_at = 0;
+        loop {
+            self.go_on()?;
+            let Selected::Open(view) = &mut self.visit.session.selected else {
+                return Ok(());
+            };
+            let known = view.next_uids(looked_at, MAIL_PAGE_MESSAGES_MAX);
+            let (Some(&first), Some(&last)) = (known.first(), known.last()) else {
                 view.vanished = view.vanished.max(latest);
+                return Ok(());
+            };
+            let store = &self.server.store;
+            let read = store.absent_uids(account, view.mailbox, first..=last);
+            // One read tells of them all: it goes over a page of messages, and
+            // those there between two the client knows of are known to it too.
+            let Some(absent) = read.await? else {
+                return Ok(());
+            };
+            let is_gone = |uid: &u32| absent.ranges.iter().any(|range| range.contains(uid));
+            let gone = known.into_iter().filter(is_gone).collect();
+            looked_at = last;
+            self.tell_gone(gone).await?;
+        }
+    }
+
+    /// Tells that the messages of `gone` left, which are in order and which
+    /// the client knows of.
+    async fn tell_gone(&mut self, gone: Vec<u32>) -> Result<(), Halt> {
+        let awareness = self.visit.session.awareness;
+        let Selected::Open(view) = &mut self.visit.session.selected else {
+            return Ok(());
+        };
+        if awareness == Awareness::QResync {
+            view.remove(&gone);
+            let uids: Vec<_> = response::as_ranges(gone.into_iter()).collect();
+            for line in uids.chunks(IMAP_ANSWER_RANGES_MAX) {
+                response::vanished(&mut self.output, false, line);
+                self.send_full().await?;
             }
-            let numbers = view.remove(page.iter().map(|vanished| vanished.uid));
-            drop(page);
+        } else {
+            let numbers = view.numbers_of(&gone);
+            view.remove(&gone);
+            drop(gone);
             for number in numbers {
                 response::expunge(&mut self.output, number);
                 self.send_full().await?;
             }
         }
+        Ok(())
     }
 
     async fn tell_changes(
@@ -642,7 +793,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             Selected::Open(view) if view.changed < latest => view.changed,
             _ => return Ok(()),
         };
+        let is_aware = self.visit.session.awareness > Awareness::None;
         loop {
+            self.go_on()?;
             let Selected::Open(view) = &mut self.visit.session.selected else {
                 return Ok(());
             };
@@ -671,14 +824,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 let Selected::Open(view) = &mut self.visit.session.selected else {
                     return Ok(());
                 };
-                if view.hushed == Some(row.modseq) {
-                    continue;
-                }
+                let told = match (view.hushed == Some(row.modseq), is_aware) {
+                    (true, false) => continue,
+                    (true, true) => Changed::ModSeq,
+                    (false, false) => Changed::Flags,
+                    (false, true) => Changed::FlagsAndModSeq,
+                };
                 if let Ok(place) = view.owed.binary_search(&row.uid) {
                     view.owed.remove(place);
                 }
                 if let Some(number) = view.number_of(row.uid) {
-                    response::changed_flags(&mut self.output, number, row);
+                    response::changed(&mut self.output, number, row, told);
+                    if is_aware {
+                        view.gave_modseq(row.modseq);
+                    }
                 }
                 self.send_full().await?;
             }

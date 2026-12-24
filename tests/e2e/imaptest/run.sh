@@ -5,7 +5,9 @@
 #   scripts  every script of imaptest, each on its own
 #   clients  ten clients at once that add, read, flag, copy and remove the
 #            messages of one Mailbox for half a minute, and check what they are
-#            told against what they know
+#            told against what they know; imaptest has no IDLE for such a run
+#   qresync  the same with QRESYNC: each selects the Mailbox again with what it
+#            knows of it
 #
 # divergences.tsv has what is known to fail and why: a failure that is not
 # there fails the run, and so does one that is there and no longer happens.
@@ -79,17 +81,23 @@ done
 # Each client stays signed in and selects the Mailbox again: they make hundreds
 # of rounds a second, and one address may not sign in that often
 # (`SIGN_IN_SUCCESSES_BURST`).
-STATUS=0
-test_as clients box=INBOX clients=10 secs=30 "mbox=$SCRIPTS/default.mbox" \
-  copybox=Archive - login=100 list=50 status=50 select=100 fetch=100 fetch2=100,30 store=50 \
-  delete=100 expunge=100 append=100,5 copy=30,5 noop=30 logout=0 \
-  > "$SITE/said" || STATUS=$?
-tail -n 3 "$SITE/said"
-if [ "$STATUS" -ne 0 ] || grep -q '^Error: \|stalled for\|stopping immediately' "$SITE/said" \
-  || ! grep -q '^Totals' "$SITE/said"; then
-  echo clients >> "$SITE/failed"
-  grep -m 20 '^Error: \|stalled for\|stopping immediately' "$SITE/said" || cat "$SITE/said"
-fi
+for RUN in clients qresync; do
+  STATUS=0
+  EXTENSION=
+  [ "$RUN" = clients ] || EXTENSION=$RUN
+  # shellcheck disable=SC2086 # there may be none
+  test_as clients box=INBOX clients=10 secs=30 "mbox=$SCRIPTS/default.mbox" \
+    copybox=Archive $EXTENSION - login=100 list=50 status=50 select=100 fetch=100 \
+    fetch2=100,30 store=50 delete=100 expunge=100 append=100,5 copy=30,5 noop=30 logout=0 \
+    > "$SITE/said" || STATUS=$?
+  echo "$RUN:"
+  tail -n 3 "$SITE/said"
+  if [ "$STATUS" -ne 0 ] || grep -q '^Error: \|stalled for\|stopping immediately' "$SITE/said" \
+    || ! grep -q '^Totals' "$SITE/said"; then
+    echo "$RUN" >> "$SITE/failed"
+    grep -m 20 '^Error: \|stalled for\|stopping immediately' "$SITE/said" || cat "$SITE/said"
+  fi
+done
 
 stop_server
 sort "$SITE/failed" > "$SITE/found"

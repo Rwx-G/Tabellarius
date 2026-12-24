@@ -195,8 +195,41 @@ impl<'a> Scanner<'a> {
         self.word(|byte| byte.is_ascii_digit())?.parse().ok()
     }
 
-    fn number_but_zero(&mut self) -> Option<u32> {
+    pub(crate) fn number_but_zero(&mut self) -> Option<u32> {
         self.number().filter(|number| *number > 0)
+    }
+
+    /// A MODSEQ some message may have. It may be above any there is.
+    pub(crate) fn modseq(&mut self) -> Option<u64> {
+        self.long_number().filter(|number| *number > 0)
+    }
+
+    /// A set where `*` is not allowed (`known-uids` of RFC 7162).
+    pub(crate) fn known_set(&mut self) -> Option<Result<NumberSet, TooManyRanges>> {
+        self.number_set()
+            .filter(|set| !set.as_ref().is_ok_and(NumberSet::has_star))
+    }
+
+    /// The same as its ranges, up to the first that does not go up from the one
+    /// before: a client has to send them in order. So they take no more than
+    /// the numbers they are written in.
+    pub(crate) fn ascending_ranges(&mut self) -> Option<Vec<(u32, u32)>> {
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut is_ascending = true;
+        loop {
+            let first = self.number_but_zero()?;
+            let last = match self.byte(b':') {
+                Some(()) => self.number_but_zero()?,
+                None => first,
+            };
+            is_ascending &= first <= last && ranges.last().is_none_or(|before| before.1 < first);
+            if is_ascending {
+                ranges.push((first, last));
+            }
+            if self.byte(b',').is_none() {
+                return Some(ranges);
+            }
+        }
     }
 
     /// `<origin.count>`, which may not be there.
