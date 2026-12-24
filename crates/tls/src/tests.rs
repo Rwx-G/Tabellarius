@@ -292,13 +292,19 @@ fn group(stream: &ClientStream<DuplexStream>) -> NamedGroup {
 }
 
 #[tokio::test]
-async fn a_hybrid_client_gets_the_hybrid_group_and_a_classical_one_x25519() {
+async fn a_client_gets_the_strongest_group_it_knows() {
     let site = Site::new().await;
     let mail_host = &name(MAIL);
     for (offered, expected) in [
         (PolicyText::default(), NamedGroup::X25519MLKEM768),
+        (
+            groups("X25519,secp384r1,X25519MLKEM768"),
+            NamedGroup::X25519MLKEM768,
+        ),
         (groups("X25519,secp256r1"), NamedGroup::X25519),
-        // The group the client made its key for, sparing a round trip.
+        // Though it made no key for it, which takes another round trip.
+        (groups("X25519,secp384r1"), NamedGroup::secp384r1),
+        // Among equals, the group the client made its key for, sparing a round trip.
         (groups("secp256r1,X25519"), NamedGroup::secp256r1),
         (groups("secp384r1"), NamedGroup::secp384r1),
     ] {
