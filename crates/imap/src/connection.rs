@@ -30,6 +30,7 @@ use append::{Begun, Incoming};
 use idle::Idling;
 
 mod append;
+mod arrangement;
 mod fetch;
 mod idle;
 mod list;

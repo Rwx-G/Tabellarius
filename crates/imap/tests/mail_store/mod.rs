@@ -102,6 +102,9 @@ pub fn empty_store() -> Kept {
 /// Puts `count` messages in a Mailbox of `store` without any, by hand: the ops
 /// would take minutes.
 pub async fn fill(store: &Store, account: AccountId, mailbox: &str, count: u64) {
+    /// The version of stored [`MessageDetails`] and their fields, each of which
+    /// is a zero when it is empty.
+    const DETAILS: usize = 1 + 13;
     let found = store.mailbox(account, MailboxKey::Name(named(mailbox)));
     let found = found.await.expect("read").expect("there");
     let mailbox = found.id.allocated();
@@ -119,7 +122,7 @@ pub async fn fill(store: &Store, account: AccountId, mailbox: &str, count: u64) 
              SELECT i FROM n;
          INSERT INTO threads SELECT i FROM numbers;
          INSERT INTO messages (id, thread_id, blob_id, size, received_at, base_subject, details)
-             SELECT i, i, {blob} || 'a', 10, {AT} + i, '', x'00' FROM numbers;
+             SELECT i, i, {blob} || 'a', 10, {AT} + i, '', zeroblob({DETAILS}) FROM numbers;
          INSERT INTO memberships SELECT {mailbox}, i, i, 1, {AT} + i, 0 FROM numbers;
          UPDATE mailboxes SET uid_next = {count} + 1 WHERE id = {mailbox};
          DROP TABLE numbers;"

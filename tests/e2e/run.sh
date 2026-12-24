@@ -36,10 +36,13 @@
 #           OpenSSL sends one too. Messages that hide another one
 #           are sent to the server directly and through the peer, which also
 #           names its own client while it is a Trusted relay.
-#   imap    imaptest, the tester of Dovecot, runs its scripts and ten clients
-#           at once against the server. What it finds wrong has to be in
-#           tests/e2e/imaptest/divergences.tsv with its reason, and whatever
-#           is there has to be found.
+#   imap    imaptest, the tester of Dovecot, runs each of its scripts against
+#           the server, then many clients at once: in one Mailbox, as they
+#           are, with QRESYNC, and with stops to compare what they know, then
+#           in two that share messages. Each command that fails, with what it was answered, each
+#           script that is skipped and each kind of error of the clients has to
+#           be in tests/e2e/imaptest/divergences.tsv with its reason, and
+#           whatever is there has to be found.
 #   host    docs/operations/interim-host.md, followed with the commands it
 #           gives on a host that runs systemd: the Master key, the checks of
 #           the host, which first do not pass, the service under its unit,

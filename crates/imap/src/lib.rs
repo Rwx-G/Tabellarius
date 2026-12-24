@@ -73,6 +73,10 @@
 //! no other. What was found is a bit for each message shown until it is told,
 //! and as long as it is saved for `$` (RFC 5182).
 //!
+//! `SORT` and `THREAD` (RFC 5256) are the same search, whose result has an order:
+//! it is four bytes for each message found, in the room of the long commands.
+//! What is one Conversation there is one in the store.
+//!
 //! Before it waits for the others that search, a session sends the answers it
 //! has. It then holds at most the places of its own long command, which no
 //! search waits for: so nobody who waits here is waited for in turn. What it
@@ -106,6 +110,7 @@
 #![forbid(unsafe_code)]
 
 mod append;
+mod arrangement;
 mod capability;
 mod command;
 mod connection;
@@ -127,6 +132,7 @@ mod section;
 mod server;
 mod session;
 mod structure;
+mod threads;
 mod view;
 mod whole;
 
@@ -138,6 +144,7 @@ pub use server::{Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site
 /// Cuts a stream into commands, reads them and gives parts of messages, without
 /// a session: what the fuzz targets look at.
 pub mod wire {
+    pub use crate::arrangement::{Arrange, Order};
     pub use crate::command::{Asked, Command};
     pub use crate::credential::{Authenticate, SignInAttempt};
     pub use crate::fetch::{BodyForm, BodyItem, Fetch, FetchItem, Section, SectionText};

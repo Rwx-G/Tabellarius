@@ -14,6 +14,8 @@ use imap_types::auth::AuthMechanism;
 use imap_types::command::{CommandBody, FetchModifier, SelectParameter, StoreModifier};
 use imap_types::core::{AString, Charset, Vec1};
 use imap_types::datetime::NaiveDate;
+use imap_types::extensions::sort::{SortCriterion, SortKey as CodecSortKey};
+use imap_types::extensions::thread::ThreadingAlgorithm;
 use imap_types::fetch::{
     MacroOrMessageDataItemNames, MessageDataItemName, Part, Section as CodecSection,
 };
@@ -25,11 +27,12 @@ use libfuzzer_sys::fuzz_target;
 use tabellarius_fuzz::{StreamInput, imap_commands};
 use tabellarius_imap::Stage;
 use tabellarius_imap::wire::{
-    Asked, Authenticate, BodyForm, BodyItem, Command, Fetch, FetchItem, Flags, List, MailCommand,
-    NumberSet, Parameters, Refused, Resync, Sample, Search, SearchKey, Section, SectionText,
-    SignInAttempt, StoreFlags, Transfer, UsedFor,
+    Arrange, Asked, Authenticate, BodyForm, BodyItem, Command, Fetch, FetchItem, Flags, List,
+    MailCommand, NumberSet, Order, Parameters, Refused, Resync, Sample, Search, SearchKey, Section,
+    SectionText, SignInAttempt, StoreFlags, Transfer, UsedFor,
 };
 use tabellarius_query::{AddressField, Day, Days, Flag, Query};
+use tabellarius_search::{SortBy, SortKey};
 use tabellarius_store::FlagAction;
 use tabellarius_types::limits::{
     IMAP_ENABLE_NAMES_MAX, IMAP_FETCH_FIELDS_MAX, IMAP_FETCH_ITEMS_MAX, IMAP_ID_FIELDS_MAX,
@@ -314,6 +317,50 @@ fn search(charset: Option<&str>, keys: &[CodecKey<'_>], by_uid: bool) -> Option<
     })
 }
 
+/// The search of a `SORT` or a `THREAD`, whose charset is always there.
+fn arrange(
+    order: Option<Order>,
+    charset: &Charset<'_>,
+    keys: &[CodecKey<'_>],
+    by_uid: bool,
+) -> Option<Box<MailCommand>> {
+    let search = search(Some(charset_name(charset)), keys, by_uid)?;
+    let order = order?;
+    Some(Box::new(MailCommand::Arrange(Arrange { order, search })))
+}
+
+/// The keys to sort by, each where it is first, or nothing when one is of an
+/// extension that is not offered.
+fn sorted_by(criteria: &[SortCriterion]) -> Option<Order> {
+    let mut by: Vec<SortBy> = Vec::new();
+    for criterion in criteria {
+        let key = match criterion.key {
+            CodecSortKey::Arrival => SortKey::Arrival,
+            CodecSortKey::Cc => SortKey::Cc,
+            CodecSortKey::Date => SortKey::Date,
+            CodecSortKey::From => SortKey::From,
+            CodecSortKey::Size => SortKey::Size,
+            CodecSortKey::Subject => SortKey::Subject,
+            CodecSortKey::To => SortKey::To,
+            CodecSortKey::DisplayFrom | CodecSortKey::DisplayTo => return None,
+        };
+        if !by.iter().any(|by| by.key == key) {
+            by.push(SortBy {
+                key,
+                is_reversed: criterion.reverse,
+            });
+        }
+    }
+    Some(Order::By(by))
+}
+
+fn charset_name<'a>(charset: &'a Charset<'_>) -> &'a str {
+    match charset {
+        Charset::Atom(name) => name.as_ref(),
+        Charset::Quoted(name) => name.as_ref(),
+    }
+}
+
 /// The conditions read that hold no other, and the length of their texts.
 #[derive(Default)]
 struct Counted {
@@ -592,6 +639,7 @@ fn in_one_case(mut command: MailCommand) -> MailCommand {
         | MailCommand::Close { .. }
         | MailCommand::Fetch(_)
         | MailCommand::Search(_)
+        | MailCommand::Arrange(_)
         | MailCommand::Store(_)
         | MailCommand::Expunge { .. }
         | MailCommand::TooMuch
@@ -668,12 +716,36 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
             },
             asked,
         ) => {
-            let charset = charset.as_ref().map(|charset| match charset {
-                Charset::Atom(name) => name.as_ref(),
-                Charset::Quoted(name) => name.as_ref(),
-            });
+            let charset = charset.as_ref().map(charset_name);
             let expected = search(charset, criteria.as_ref(), uid);
             let expected = expected.map(|search| Box::new(MailCommand::Search(search)));
+            assert_eq!(asked, &Asked::Mail(expected));
+        }
+        (
+            CommandBody::Sort {
+                sort_criteria,
+                charset,
+                search_criteria,
+                uid,
+            },
+            asked,
+        ) => {
+            let order = sorted_by(sort_criteria.as_ref());
+            let expected = arrange(order, &charset, search_criteria.as_ref(), uid);
+            assert_eq!(asked, &Asked::Mail(expected));
+        }
+        (
+            CommandBody::Thread {
+                algorithm,
+                charset,
+                search_criteria,
+                uid,
+            },
+            asked,
+        ) => {
+            let is_known = algorithm == ThreadingAlgorithm::References;
+            let order = is_known.then_some(Order::Conversations);
+            let expected = arrange(order, &charset, search_criteria.as_ref(), uid);
             assert_eq!(asked, &Asked::Mail(expected));
         }
         (body, Asked::Mail(asked)) => {
@@ -711,6 +783,8 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
                     | CommandBody::Lsub { .. }
                     | CommandBody::Fetch { .. }
                     | CommandBody::Search { .. }
+                    | CommandBody::Sort { .. }
+                    | CommandBody::Thread { .. }
                     | CommandBody::Store { .. }
                     | CommandBody::Copy { .. }
                     | CommandBody::Move { .. }

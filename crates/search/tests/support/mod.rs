@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use tabellarius_query::Query;
 use tabellarius_search::{
-    FoundMessage, IndexedText, ReadingTurns, Search, SearchError, SearchFamily, SearchMemory,
-    SortBy, ThreadedMessage, carry, is_carrier,
+    FoundMessage, IndexedText, Known, ReadingTurns, Search, SearchError, SearchFamily,
+    SearchMemory, SortBy, ThreadedMessage, carry, is_carrier,
 };
 use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{
@@ -402,17 +402,41 @@ impl Site {
     }
 
     pub async fn sort(&self, mailbox: MailboxId, query: Query, by: &[SortBy]) -> Vec<u32> {
+        self.sort_known(Known::all_of(mailbox), query, by).await
+    }
+
+    /// Whatever is sorted, the MODSEQ told with it is the highest of those a
+    /// search finds of the same messages.
+    pub async fn sort_known(&self, known: Known, query: Query, by: &[SortBy]) -> Vec<u32> {
+        let (store, account) = (self.store(), self.account);
+        let found = self.find_with_modseqs(known.mailbox, query.clone()).await;
+        let highest = found
+            .iter()
+            .filter(|found| found.uid() <= known.last)
+            .map(FoundMessage::modseq)
+            .max();
+        let with_modseq =
+            self.search
+                .sort_with_modseq(store, &Unbounded, account, known, query.clone(), by);
+        let with_modseq = with_modseq.await.expect("an answer").into_answer();
+        assert_eq!(with_modseq.modseq, highest);
         let sorted = self
             .search
-            .sort(self.store(), &Unbounded, self.account, mailbox, query, by);
-        let sorted = sorted.await.expect("an answer");
+            .sort(store, &Unbounded, account, known, query, by);
+        let sorted = sorted.await.expect("an answer").into_answer();
+        assert_eq!(sorted, with_modseq.uids);
+        assert_eq!(sorted.capacity(), sorted.len());
         sorted.into_iter().map(|uid| uid.get()).collect()
     }
 
     pub async fn thread(&self, mailbox: MailboxId, query: Query) -> String {
+        self.thread_known(Known::all_of(mailbox), query).await
+    }
+
+    pub async fn thread_known(&self, known: Known, query: Query) -> String {
         let threads = self
             .search
-            .thread(self.store(), &Unbounded, self.account, mailbox, query);
+            .thread(self.store(), &Unbounded, self.account, known, query);
         written_as_text(&threads.await.expect("an answer"))
     }
 

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use support::{Site, Unbounded};
 use tabellarius_query::{AddressField, Day, Days, Flag, HeaderName, Number, NumberSet, Query, Uid};
-use tabellarius_search::{SearchError, SearchMemory, SortBy, SortKey, tend};
+use tabellarius_search::{Known, SearchError, SearchMemory, SortBy, SortKey, tend};
 use tabellarius_store::{
     FileRead, FileRole, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, start_read_log,
     take_read_log,
@@ -463,16 +463,16 @@ fn check_first(what: &str, disk: Duration, disk_max: Duration, processor: Durati
 /// Puts every message of the Inbox in that order. One that passes its deadline
 /// is one more that took too long, which the times say.
 async fn order(site: &Site, memory: &Counting, ordered: &Ordered) {
-    let inbox = site.inbox().await;
+    let known = Known::all_of(site.inbox().await);
     let (search, store, account) = (&site.search, site.store(), site.account);
     let all = Query::all();
     let count = match ordered {
         Some(by) => {
-            let sorted = search.sort(store, memory, account, inbox, all, by);
+            let sorted = search.sort(store, memory, account, known, all, by);
             sorted.await.map(|uids| uids.len())
         }
         None => {
-            let threads = search.thread(store, memory, account, inbox, all);
+            let threads = search.thread(store, memory, account, known, all);
             threads.await.map(|messages| messages.len())
         }
     };

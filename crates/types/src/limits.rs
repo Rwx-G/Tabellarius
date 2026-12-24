@@ -1217,6 +1217,23 @@ pub const IMAP_APPENDS_PER_ACCOUNT_MAX: usize = IMAP_LONG_COMMANDS_PER_ACCOUNT_M
 
 const _: () = assert!(IMAP_APPENDS_MAX > 0 && IMAP_APPENDS_PER_ACCOUNT_MAX > 0);
 
+/// The places of [`IMAP_LONG_COMMANDS_MAX`] the answers to `SORT` and `THREAD`
+/// may have together, which they keep while their clients read. An answer of
+/// 8 KiB, 4,096 messages sorted, needs none. An initial value, not measured.
+pub const IMAP_ORDERS_PLACES_MAX: usize = 12;
+
+const _: () = assert!(
+    IMAP_ORDERS_PLACES_MAX >= IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX
+        && IMAP_APPENDS_MAX + IMAP_ORDERS_PLACES_MAX + IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX
+            <= IMAP_LONG_COMMANDS_MAX,
+    "clients that read no answer and send no message leave an account no place"
+);
+
+/// The searches made for one `SORT` or `THREAD`. The first says how much room
+/// the answer needs, and the next one is made once there is that much. The mail
+/// may have changed since, and the answer be larger: that is tried once more.
+pub const IMAP_ORDER_SEARCHES_MAX: usize = 3;
+
 /// How long the message of an `APPEND` waits for its place before its client
 /// is told to come back. Short: the client shows nothing meanwhile. An initial
 /// value, not measured.

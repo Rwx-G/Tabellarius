@@ -16,8 +16,9 @@ use tabellarius_types::limits::{
     GLIBC_MALLOC_ARENAS, IMAP_ADDRESSES_READ_BYTES, IMAP_APPENDS_PER_ACCOUNT_MAX,
     IMAP_BYTES_READ_BYTES, IMAP_CHANGES_BYTES, IMAP_COMMAND_MAX_BYTES, IMAP_COPY_MESSAGES_MAX,
     IMAP_DESCRIPTION_BYTES, IMAP_PART_HEADER_MAX_BYTES, IMAP_READ_CHUNK_BYTES, IMAP_READS_BYTES,
-    IMAP_SESSIONS_PER_ACCOUNT_MAX, MESSAGE_KEYWORDS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
-    REFERENCE_LARGEST_MAILBOX_MESSAGES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
+    IMAP_SEARCH_MAX_BYTES, IMAP_SESSIONS_PER_ACCOUNT_MAX, MESSAGE_KEYWORDS_MAX,
+    MESSAGE_SIZE_MAX_DEFAULT_BYTES, REFERENCE_LARGEST_MAILBOX_MESSAGES,
+    SEARCH_THREADED_BYTES_PER_MESSAGE, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
@@ -384,6 +385,28 @@ async fn measure() {
     assert!(held <= of_sessions, "{held}");
     drop(clients);
 
+    // An order is held until it is told, by one who has every place of the
+    // account: the others wait, and hold nothing. The allocator may keep what
+    // the search took, which has a line of its own.
+    let of_search = messages * SEARCH_THREADED_BYTES_PER_MESSAGE;
+    let most = of_search + IMAP_SEARCH_MAX_BYTES as u64 + of_sessions;
+    for order in ["SORT (SIZE)", "THREAD REFERENCES"] {
+        let mut clients = readers(&site, "Archive").await;
+        clients[0].hear(&format!("{order} UTF-8 ALL")).await;
+        let before = memory("RssAnon:");
+        stall(&mut clients[0], &format!("{order} UTF-8 ALL")).await;
+        for client in &mut clients[1..] {
+            client.send(&format!("{order} UTF-8 ALL")).await;
+        }
+        assert_answers(&site).await;
+        let held = memory("RssAnon:").saturating_sub(before);
+        println!("{READERS} that wait in {messages} by {order}: {held}");
+        assert!(held <= most, "{held}");
+        for client in &mut clients {
+            assert_eq!(client.told().await.1, "OK Done");
+        }
+    }
+
     changes(&site).await;
 }
 
@@ -466,6 +489,7 @@ async fn uploads(site: &Site) {
     let length = MESSAGE_SIZE_MAX_DEFAULT_BYTES;
     let line = [&[b'x'; 1_022][..], b"\r\n"].concat();
     let before = memory("VmRSS:");
+    let code_before = memory("RssFile:");
     forget_the_peak();
     for client in &mut clients {
         let sent = format!("t APPEND Sent {{{length}}}\r\n");
@@ -479,8 +503,10 @@ async fn uploads(site: &Site) {
             client.stream.write_all(&line).await.expect("sent");
         }
     }
-    let held = memory("VmHWM:").saturating_sub(before);
-    println!("{IMAP_APPENDS_PER_ACCOUNT_MAX} that send {length}: {held}");
+    // The first messages of this process have it read code, which is no message's.
+    let of_code = memory("RssFile:").saturating_sub(code_before);
+    let held = memory("VmHWM:").saturating_sub(before + of_code);
+    println!("{IMAP_APPENDS_PER_ACCOUNT_MAX} that send {length}: {held}, and {of_code} of code");
     // The place of a long command, for the chunk of the file, after what the
     // spool holds of a message at first.
     let of_each = OF_A_SESSION + (IMAP_COMMAND_MAX_BYTES + SPOOL_MEMORY_PER_MESSAGE_BYTES) as u64;

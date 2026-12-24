@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use support::{AT, Site};
 use tabellarius_query::{Flag, Number, NumberSet, Query, Uid};
-use tabellarius_search::{SearchMemory, SortBy, SortKey};
+use tabellarius_search::{Known, SearchMemory, SortBy, SortKey};
 use tabellarius_store::MailboxRole;
 use tabellarius_types::id::AllocatedId;
 use tabellarius_types::limits::SEARCH_SORT_TEXT_MAX_BYTES;
@@ -243,6 +243,16 @@ async fn an_answer_leads_through_the_other_mailboxes() {
     site.add(inbox, &mail("c", 3, "b", "")).await;
     assert_eq!(site.thread(inbox, Query::all()).await, "(1 2)");
     assert_eq!(site.thread(sent, Query::all()).await, "(1)");
+    // One above the last is passed over, as one that was not found.
+    for (last, sorted, threads) in [(2, vec![1, 2], "(1 2)"), (1, vec![1], "(1)")] {
+        let known = Known {
+            mailbox: inbox,
+            last: Uid::new(last).expect("not zero"),
+        };
+        let by_date = [by(SortKey::Date)];
+        assert_eq!(site.sort_known(known, Query::all(), &by_date).await, sorted);
+        assert_eq!(site.thread_known(known, Query::all()).await, threads);
+    }
 }
 
 /// Counts what is taken, and holds it until it is given back.
@@ -267,9 +277,10 @@ async fn the_keys_of_the_messages_found_are_counted() {
     let taken = async |found: u32, by: &[SortBy]| {
         let memory = Counting(AtomicU64::new(0));
         let query = numbered(1..=found);
+        let known = Known::all_of(inbox);
         let sorted = site
             .search
-            .sort(site.store(), &memory, site.account, inbox, query, by)
+            .sort(site.store(), &memory, site.account, known, query, by)
             .await;
         assert_eq!(sorted.expect("sorted").len(), found as usize);
         memory.0.into_inner()

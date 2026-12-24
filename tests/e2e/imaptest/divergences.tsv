@@ -1,13 +1,71 @@
-# What imaptest finds wrong with the server, and why: the name of a script, or
-# `clients` or `qresync` for a run of ten clients, a tab, the reason.
-append-binary	It wants a part that holds a NUL changed to another encoding for BODY[]. Here BODY[] gives the bytes of the message as they came, whatever they are, so that a signature stays valid.
-atoms	One of its patterns has a lone `&`, which starts no text in modified UTF-7. LIST may answer NO to what it cannot list (RFC 3501, section 6.3.8), and it says why.
-copy	It expects messages to be `\Recent`. No session is told so here: the flag is not stored, RFC 9051 has it no more, and STATUS and SELECT answer 0.
-fetch-envelope	The sixth message has a source route in its address (`<@route:user@domain>`), which RFC 5322 has made obsolete. The parser gives no address that has one, since what it would show is not who wrote.
-id	It sends 30 KB in one command before it signs in, where one has IMAP_STRANGER_COMMAND_MAX_BYTES at most.
-listext	It expects a subscription to outlast its Mailbox, and a new Mailbox not to be subscribed. Here the subscription belongs to the Mailbox and goes with it, and a new one is subscribed, so that every client shows it.
-search-addresses	The third message has comments inside its address (`<user (comment)@ (comment) domain>`), which RFC 5322 has made obsolete. As for fetch-envelope, the parser gives no address then, so FROM finds none.
-search-body	It looks for the inside of a word in a body. BODY and TEXT find words there, and the start of the last one, as RFC 9051 (section 6.4.4) lets a server do: an index of every three letters of each body would take several times the room. It also has TEXT find a word of an `X-Header` field: the index has the subject, the addresses, the names of the files and the text, and HEADER finds the rest.
-search-flags	It expects `RECENT` and `NEW` to find messages. No session is told of one that is `\Recent` here: the flag is not stored, RFC 9051 has it no more, and SELECT says there is none.
-select	It expects messages to be `\Recent`. No session is told so here: the flag is not stored, RFC 9051 has it no more, and STATUS and SELECT answer 0.
-subscribe	As for listext: it expects a new Mailbox not to be subscribed.
+# What imaptest finds wrong with the server or does not try, and why: a fault, a
+# tab, the reason. A fault is what faults.awk makes of a script: a command that
+# fails, with the message and the answer it got, or `skipped: ` with the name of
+# a script that needs a capability the server does not offer. Or it is the name
+# of a run of several clients with the text of an error, whose numbers are an N.
+append-binary command 3: Unexpected untagged match: 1 FETCH (BODY[1] "")	It wants a part that holds a NUL changed to another encoding for BODY[]. Here BODY[] gives the bytes of the message as they came, whatever they are, so that a signature stays valid.
+atoms command 4: Expected tagged reply 'ok', got 'NO [CANNOT] The pattern is not in the form names have here'	One of its patterns has a lone `&`, which starts no text in modified UTF-7. LIST may answer NO to what it cannot list (RFC 3501, section 6.3.8), and it says why.
+copy command 16: Missing 1 untagged replies (0 mismatches): 3 EXISTS	It waits for `3 RECENT`. No message is `\Recent` to any session: the flag is not stored, RFC 9051 has it no more, and STATUS and SELECT answer 0.
+copy command 17: Missing 3 untagged replies (3 mismatches): 1 FETCH (FLAGS (\Seen) INTERNALDATE "22-Feb-2008 17:06:23 +0000")	As for command 16: the three messages are there with their flags and dates, and lack `\Recent` alone.
+copy command 20: Missing 1 untagged replies (0 mismatches): 4 EXISTS	As for command 16.
+copy command 21: Missing 1 untagged replies (1 mismatches): 4 FETCH (FLAGS (\Flagged $keyword1 $keyword2) INTERNALDATE "22-Feb-2008 17:06:23 +0000")	As for command 17.
+fetch-envelope command 1: Missing 1 untagged replies (1 mismatches): 6 FETCH (ENVELOPE ("Thu, 15 Feb 2007 01:02:03 +0200" NIL NIL NIL NIL NIL NIL NIL NIL NIL))	The sixth message has a source route in its address (`<@route:user@domain>`), which RFC 5322 has made obsolete. The parser gives no address that has one, since what it would show is not who wrote.
+id: Error: Unexpected BYE: * BYE Command too long	It sends 30 KB in one command before it signs in, where one has IMAP_STRANGER_COMMAND_MAX_BYTES at most.
+id command 1: Unexpected disconnection	The same: the server closed the connection.
+listext command 26: Missing 1 untagged replies (8 mismatches): LIST (\HasNoChildren \Subscribed) "/" imaptest/test1	It expects the subscription to a Mailbox that was deleted. Here a subscription belongs to the Mailbox and goes with it.
+listext command 28: Missing 5 untagged replies (5 mismatches): LIST (\HasChildren \Subscribed) "/" imaptest/test2	It expects five Mailboxes nobody subscribed to not to be subscribed. Here a new Mailbox is, so that every client shows it.
+listext command 32: Unexpected untagged match: LIST (\HasChildren \Subscribed) "/" imaptest/test2 ("CHILDINFO" ("SUBSCRIBED"))	As for command 28, this Mailbox is subscribed and so is one that asks for itself. A Mailbox that matches may say that one below it does too (RFC 5258, section 5, example 9).
+search-addresses command 1: Missing 1 untagged replies (1 mismatches): SEARCH 1 2 4 6 7	The third message has comments inside its address (`<user (comment)@ (comment) domain>`), which RFC 5322 has made obsolete. As for fetch-envelope, the parser gives no address then, so FROM finds none.
+search-addresses command 13: Missing 1 untagged replies (1 mismatches): SEARCH 1 2 4 5 6 7	As for command 1: the third message.
+search-body command 3: Missing 1 untagged replies (1 mismatches): SEARCH 2 4	It has TEXT find a word of an `X-Header` field, in the third message. The index has the subject, the addresses, the names of the files and the text; HEADER finds the rest.
+search-body command 7: Missing 1 untagged replies (1 mismatches): SEARCH	It looks for the inside of a word. BODY and TEXT find words, and the start of the last one, as RFC 9051 (section 6.4.4) lets a server do: an index of every three letters of each body would take several times the room.
+search-body command 8: Missing 1 untagged replies (1 mismatches): SEARCH	As for command 7.
+search-body command 9: Missing 1 untagged replies (1 mismatches): SEARCH	As for command 7.
+search-body command 10: Missing 1 untagged replies (1 mismatches): SEARCH	As for command 7.
+search-body command 11: Missing 1 untagged replies (1 mismatches): SEARCH	As for command 7.
+search-body command 12: Missing 1 untagged replies (1 mismatches): SEARCH	As for command 7.
+search-flags command 18: Missing 1 untagged replies (1 mismatches): SEARCH	It expects NEW to find messages, which have to be `\Recent`. No message is `\Recent` to any session: the flag is not stored, RFC 9051 has it no more, and STATUS and SELECT answer 0.
+search-flags command 19: Missing 1 untagged replies (1 mismatches): SEARCH 1 2 3 4 5	As for command 18: OLD finds what is not `\Recent`, which is all of them.
+search-flags command 20: Missing 1 untagged replies (1 mismatches): SEARCH	As for command 18, with RECENT.
+select command 3: Missing 1 untagged replies (4 mismatches): 2 EXISTS	It waits for `2 RECENT`. No message is `\Recent` to any session: the flag is not stored, RFC 9051 has it no more, and STATUS and SELECT answer 0.
+select command 5: Missing 1 untagged replies (1 mismatches): STATUS imaptest (MESSAGES 2 RECENT 0 UIDNEXT 3 UIDVALIDITY N UNSEEN 2)	As for command 3: `RECENT 0`.
+select command 6: Missing 1 untagged replies (4 mismatches): 2 EXISTS	As for command 3.
+sort-addresses command 3: Missing 1 untagged replies (1 mismatches): SORT 2 3 1	The second message has a group in `Cc`, `user2: blah@domain1.org;`, which it puts in order by the name of the group. Here the key is the first address there is, so `blah` comes first.
+sort-addresses command 6: Missing 1 untagged replies (1 mismatches): SORT 1 3 2	As for command 3, the other way round.
+sort-addresses command 9: Missing 1 untagged replies (1 mismatches): SORT 2 3 1	As for command 3.
+sort-subject command 1: Missing 1 untagged replies (1 mismatches): SORT 9 10 8 4 1 14 3 5 11 6 15 2 7 12 13	It has the subjects `[xyz]` and `_`, of the messages 8 and 4, after the letters. Subjects are compared here as the index has them, in small letters, which come after these signs. All the others are in the order it expects.
+sort-subject command 2: Missing 1 untagged replies (1 mismatches): SORT 2 7 12 13 15 6 3 5 11 14 1 4 8 9 10	As for command 1, the other way round.
+sort-subject command 3: Missing 1 untagged replies (1 mismatches): SORT 10 9 8 4 1 14 11 5 3 6 15 13 12 7 2	As for command 1.
+subscribe command 16: Missing 2 untagged replies (2 mismatches): LSUB () "/" imaptest/test	It expects `test2` and `test3` as the parents of what is subscribed, and not subscribed themselves. As for listext, a new Mailbox is.
+subscribe command 23: Unexpected untagged match: LSUB () "/" imaptest/test3	As for command 16: nobody unsubscribed from `test3`.
+thread command 1: Missing 1 untagged replies (1 mismatches): THREAD ((2) (3) (1))	The three messages have `References` and no `In-Reply-To`. The message one answers is here the one its `In-Reply-To` names, the one field of the two that is stored; without it the messages of a Conversation are side by side. They are in one, since the second one names both others; imaptest expects what the third one names to part it from the first.
+thread command 4: Missing 1 untagged replies (1 mismatches): THREAD ((1) (2))	As for command 1.
+thread3 command 1: Missing 1 untagged replies (1 mismatches): THREAD (1) (2)	It has two messages with one identifier in one Conversation for their subjects alone. A Conversation is the one stored when the message came (AD-7), for which a message has to name another.
+thread4 command 1: Missing 1 untagged replies (1 mismatches): THREAD (1) (2)	It has a message that names one which never came join another for its subject alone. As for thread3, it is in a Conversation of its own.
+thread5 command 9: Missing 1 untagged replies (1 mismatches): THREAD ((1) (2))	It removes the first message of a Conversation, and expects the two that are left to be apart. They stay in the Conversation that is stored (AD-7), side by side since what each answers is gone.
+thread5 command 11: Missing 1 untagged replies (1 mismatches): THREAD ((1) (2) (3))	As for command 9: a third one that answers a message that is gone.
+thread6 command 1: Missing 1 untagged replies (1 mismatches): THREAD (1) (2)	As for thread4: both messages name one which never came, and nothing has them in one Conversation.
+thread7 command 1: Missing 1 untagged replies (1 mismatches): THREAD ((1) (2) (3) (4))	As for thread: its messages have no `In-Reply-To`.
+thread7 command 4: Missing 1 untagged replies (1 mismatches): THREAD ((1) (2) (3))	As for thread.
+thread8 command 4: Missing 1 untagged replies (1 mismatches): THREAD ((1) (2))	As for thread: its messages have no `In-Reply-To`.
+thread8 command 9: Missing 1 untagged replies (1 mismatches): THREAD ((1) (2))	As for thread.
+checkpoints: No message is Recent	As for select: no session is told that a message is `\Recent`. The first checkpoint finds it, and the others look for it no more.
+shared-archive: Owned flag changed	As for shared-inbox: a flag that a client sets in INBOX shows in Archive.
+shared-inbox: Owned flag changed	A message has its flags in every Mailbox it is in (AD-7, FR-54): one a client sets in Archive shows in INBOX, where the client that looks after that flag did not set it.
+skipped: catenate, 1 of 1	CATENATE: a message put together from others by the server. FR-53 does not name it.
+skipped: catenate-multiappend, 1 of 1	CATENATE and MULTIAPPEND.
+skipped: esort, 1 of 1	ESORT: the first, the last or the number of the messages of a SORT. FR-53 does not name it.
+skipped: multiappend, 1 of 1	MULTIAPPEND: several messages in one APPEND. FR-53 does not name it.
+skipped: notify, 1 of 1	NOTIFY: changes of several Mailboxes in one session. FR-53 does not name it.
+skipped: search-context-update, 1 of 1	CONTEXT=SEARCH: a search the server keeps up to date. FR-53 does not name it.
+skipped: search-context-update2, 1 of 1	CONTEXT=SEARCH, as for search-context-update.
+skipped: search-context-update3, 1 of 1	CONTEXT=SEARCH, as for search-context-update.
+skipped: search-partial, 1 of 1	CONTEXT=SEARCH, as for search-context-update.
+skipped: sort-display-from, 1 of 1	SORT=DISPLAY: an order by the names shown. FR-53 does not name it.
+skipped: sort-display-to, 1 of 1	SORT=DISPLAY, as for sort-display-from.
+skipped: sort-partial, 1 of 1	CONTEXT=SORT, as for search-context-update.
+skipped: thread-orderedsubject, 1 of 1	THREAD=ORDEREDSUBJECT: Conversations made of the subjects alone. Here they are the stored ones (AD-7).
+skipped: thread-orderedsubject2, 1 of 1	THREAD=ORDEREDSUBJECT, as for thread-orderedsubject.
+skipped: urlauth, 1 of 1	URLAUTH: a URL that opens a message to somebody else. FR-53 does not name it.
+skipped: urlauth-binary, 1 of 1	URLAUTH, as for urlauth.
+skipped: urlauth2, 1 of 1	URLAUTH, as for urlauth.

@@ -49,7 +49,11 @@ struct Found {
     room: Option<ViewRoom>,
 }
 
-const TOO_MUCH: Answer = Answer::Borrowed("NO [LIMIT] The search asks for too much at once");
+pub(super) const TOO_MUCH: Answer =
+    Answer::Borrowed("NO [LIMIT] The search asks for too much at once");
+
+pub(super) const NO_PLACE: Answer =
+    Answer::Borrowed("NO [LIMIT] Too many long commands at once; try again later");
 
 /// The messages of `view` a condition is about: what a client writes, with
 /// what it knows.
@@ -185,7 +189,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
     /// The answer to a search that was made. One by numbers cannot tell its
     /// client that messages went, which are not among those found: it says that
     /// there are some (RFC 5530).
-    async fn end_of_search(&mut self, account: AccountId, by_uid: bool) -> Result<Answer, Halt> {
+    pub(super) async fn end_of_search(
+        &mut self,
+        account: AccountId,
+        by_uid: bool,
+    ) -> Result<Answer, Halt> {
         let Selected::Open(view) = &self.visit.session.selected else {
             return Ok(DONE);
         };
@@ -227,47 +235,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         search: Search,
         replaced: Option<Saved>,
     ) -> Result<Result<Found, Answer>, Halt> {
-        let key = match search.key {
-            Ok(key) => key,
-            Err(Refused::TooMuch) => return Ok(Err(self.too_costly(TOO_MUCH))),
-            Err(Refused::UnknownCharset) => {
-                return Ok(Err(Answer::Borrowed(
-                    "NO [BADCHARSET (US-ASCII UTF-8)] The texts have to be in UTF-8",
-                )));
-            }
+        let Search {
+            key,
+            text_bytes,
+            tells_modseq,
+            returns,
+            ..
+        } = search;
+        let (key, of_asked) = match self.asked(key, text_bytes, replaced.as_ref()).await? {
+            Ok(asked) => asked,
+            Err(answer) => return Ok(Err(answer)),
         };
-        // The answers before do not wait with this one.
-        self.send().await?;
-        let (ranges, messages) = {
-            let Selected::Open(view) = &self.visit.session.selected else {
-                return Ok(Err(Answer::Borrowed(WAS_DELETED)));
-            };
-            let saved = replaced.as_ref().unwrap_or(&view.saved);
-            (ranges_at_most(&key, saved.marks()), view.uids().len())
-        };
-        let of_asked = ranges * IMAP_SEARCH_RANGE_BYTES + search.text_bytes;
-        if of_asked > IMAP_SEARCH_MAX_BYTES {
-            return Ok(Err(self.too_costly(TOO_MUCH)));
-        }
-        let of_found = Marks::bytes(messages);
-        let bytes = of_found.max(of_asked);
-        if !self.reserve(bytes).await? {
-            return Ok(Err(Answer::Borrowed(
-                "NO [LIMIT] Too many long commands at once; try again later",
-            )));
-        }
         let Selected::Open(view) = &self.visit.session.selected else {
             return Ok(Err(Answer::Borrowed(WAS_DELETED)));
         };
-        let server = self.server;
-        let last = last_uid(&server.store, account, view, names_the_last(&key)).await?;
-        let shown = Shown {
-            view,
-            saved: replaced.as_ref().unwrap_or(&view.saved).marks(),
-            last,
-        };
-        let Ok(query) = shown.query(key) else {
-            return Ok(Err(self.too_costly(TOO_MUCH)));
+        let mailbox = view.mailbox;
+        let of_found = Marks::bytes(view.uids().len());
+        if !self.reserve(of_found.max(of_asked)).await? {
+            return Ok(Err(NO_PLACE));
+        }
+        let query = match self.query_of(account, key, replaced.as_ref()).await? {
+            Ok(query) => query,
+            Err(answer) => return Ok(Err(answer)),
         };
         let room = if replaced.is_some() {
             // The room of the one before is free for this one.
@@ -282,10 +271,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         } else {
             None
         };
-        let (store, memory, mailbox) = (&server.store, &*server.delivery, view.mailbox);
+        let server = self.server;
+        let (store, memory) = (&server.store, &*server.delivery);
         let find = async {
             let searches = &server.search;
-            Ok(if search.tells_modseq {
+            Ok(if tells_modseq {
                 let found = searches.find_with_modseqs(store, memory, account, mailbox, query);
                 Matches::WithModSeqs(found.await?)
             } else {
@@ -306,25 +296,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }
         let found = match found {
             Ok(found) => found,
-            Err(SearchError::Store(error)) => return Err(error.into()),
-            Err(SearchError::Unavailable) => {
-                return Ok(Err(Answer::Borrowed(
-                    "NO [UNAVAILABLE] The mail is being indexed; search a text later",
-                )));
-            }
-            Err(SearchError::NoWord) => {
-                return Ok(Err(Answer::Borrowed(
-                    "NO [CANNOT] A text to search needs a letter or a digit",
-                )));
-            }
-            Err(SearchError::TooCostly) => {
-                let why = Answer::Borrowed("NO [LIMIT] The search takes too long; ask for less");
-                return Ok(Err(self.too_costly(why)));
-            }
-            Err(SearchError::TextTooLong) => {
-                let why = Answer::Borrowed("NO [LIMIT] A text to search is too long");
-                return Ok(Err(self.too_costly(why)));
-            }
+            Err(error) => return self.not_found(error).map(Err),
         };
         let Selected::Open(view) = &self.visit.session.selected else {
             return Ok(Err(Answer::Borrowed(WAS_DELETED)));
@@ -337,7 +309,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             },
             Matches::WithModSeqs(found) => {
                 let marks = view.marks_of(found.iter().map(|found| found.uid().get()));
-                let modseq = match search.returns {
+                let modseq = match returns {
                     Some(returns) => {
                         let meant = those_meant(&marks, returns, view.uids().len());
                         view.highest_modseq(&found, &meant)
@@ -353,6 +325,79 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }))
     }
 
+    /// What is asked for, as [`Self::find_messages`] has it, and the memory its
+    /// sets and its texts take. The client was sent all there is to tell.
+    pub(super) async fn asked(
+        &mut self,
+        key: Result<SearchKey, Refused>,
+        text_bytes: usize,
+        replaced: Option<&Saved>,
+    ) -> Result<Result<(SearchKey, usize), Answer>, Halt> {
+        let key = match key {
+            Ok(key) => key,
+            Err(Refused::TooMuch) => return Ok(Err(self.too_costly(TOO_MUCH))),
+            Err(Refused::UnknownCharset) => {
+                return Ok(Err(Answer::Borrowed(
+                    "NO [BADCHARSET (US-ASCII UTF-8)] The texts have to be in UTF-8",
+                )));
+            }
+        };
+        // The answers before do not wait with this one.
+        self.send().await?;
+        let Selected::Open(view) = &self.visit.session.selected else {
+            return Ok(Err(Answer::Borrowed(WAS_DELETED)));
+        };
+        let saved = replaced.unwrap_or(&view.saved);
+        let ranges = ranges_at_most(&key, saved.marks());
+        let of_asked = ranges * IMAP_SEARCH_RANGE_BYTES + text_bytes;
+        if of_asked > IMAP_SEARCH_MAX_BYTES {
+            return Ok(Err(self.too_costly(TOO_MUCH)));
+        }
+        Ok(Ok((key, of_asked)))
+    }
+
+    /// What `key` looks for among the messages the session shows. The caller
+    /// has the room of [`Self::asked`].
+    pub(super) async fn query_of(
+        &mut self,
+        account: AccountId,
+        key: SearchKey,
+        replaced: Option<&Saved>,
+    ) -> Result<Result<Query, Answer>, Halt> {
+        let Selected::Open(view) = &self.visit.session.selected else {
+            return Ok(Err(Answer::Borrowed(WAS_DELETED)));
+        };
+        let server = self.server;
+        let last = last_uid(&server.store, account, view, names_the_last(&key)).await?;
+        let shown = Shown {
+            view,
+            saved: replaced.unwrap_or(&view.saved).marks(),
+            last,
+        };
+        let query = shown.query(key);
+        Ok(query.map_err(|_| self.too_costly(TOO_MUCH)))
+    }
+
+    /// Why a search has no answer.
+    pub(super) fn not_found(&self, error: SearchError) -> Result<Answer, Halt> {
+        Ok(match error {
+            SearchError::Store(error) => return Err(error.into()),
+            SearchError::Unavailable => {
+                Answer::Borrowed("NO [UNAVAILABLE] The mail is being indexed; search a text later")
+            }
+            SearchError::NoWord => {
+                Answer::Borrowed("NO [CANNOT] A text to search needs a letter or a digit")
+            }
+            SearchError::TooCostly => {
+                let why = Answer::Borrowed("NO [LIMIT] The search takes too long; ask for less");
+                self.too_costly(why)
+            }
+            SearchError::TextTooLong => {
+                self.too_costly(Answer::Borrowed("NO [LIMIT] A text to search is too long"))
+            }
+        })
+    }
+
     /// Room for a result of `bytes`, in the share of the account and in all.
     fn room_to_save(&self, bytes: usize) -> Option<ViewRoom> {
         let of_account = &self.visit.session.place.as_ref()?.saved_results;
@@ -360,13 +405,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         ViewRoom::reserve(&shares, bytes)
     }
 
-    fn too_costly(&self, answer: Answer) -> Answer {
+    pub(super) fn too_costly(&self, answer: Answer) -> Answer {
         self.server.site.count(Event::SearchTooCostly);
         answer
     }
 
     /// The number a client knows the message at `place` by.
-    fn number_at(&self, place: usize, by_uid: bool) -> u32 {
+    pub(super) fn number_at(&self, place: usize, by_uid: bool) -> u32 {
         match &self.visit.session.selected {
             Selected::Open(view) if by_uid => view.uids().get(place).copied().unwrap_or(0),
             // A Mailbox has fewer messages than there are UIDs.

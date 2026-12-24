@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::grammar::end_of_response;
 use super::mail_store::{MailStore, account};
-use super::support::{Over, PASSWORD, Stage, after_esearch};
+use super::support::{Over, PASSWORD, Stage, after_arrangement, after_esearch};
 
 pub const USER: u64 = 7;
 
@@ -56,7 +56,8 @@ impl Client {
         };
         let bytes: Vec<u8> = self.unread.drain(..end).collect();
         let response = String::from_utf8(bytes).expect("answers are text");
-        if let Some(after) = after_esearch(response.as_bytes()) {
+        let bytes = response.as_bytes();
+        if let Some(after) = after_esearch(bytes).or_else(|| after_arrangement(bytes)) {
             assert!(after.is_empty(), "{response}");
             return response.strip_suffix("\r\n").expect("whole").to_owned();
         }
@@ -122,10 +123,18 @@ impl Client {
         answer
     }
 
-    /// The client is told nothing for a while.
+    /// The client is told nothing for a while, not even the start of an answer.
     pub async fn assert_waits(&mut self) {
-        let early = tokio::time::timeout(Duration::from_millis(200), self.response()).await;
-        assert!(early.is_err(), "{early:?}");
+        let told = self.stream.read_buf(&mut self.unread);
+        let _ = tokio::time::timeout(Duration::from_millis(200), told).await;
+        assert!(self.unread.is_empty(), "{}", self.unread.escape_ascii());
+    }
+
+    /// Sends `command`, and reads the first byte of its answer alone.
+    pub async fn stall(&mut self, command: &str) {
+        self.send(command).await;
+        let first = self.stream.read_u8().await.expect("it began");
+        self.unread.push(first);
     }
 
     /// What is told before a command is done.
@@ -177,11 +186,16 @@ impl Site {
         Self { mail, stage }
     }
 
+    /// A client of the account `user` that selected its Mailbox `mailbox`.
+    pub async fn client_in(&self, user: u64, mailbox: &str) -> Client {
+        let mut client = Client::connect(&self.stage, user).await;
+        client.hear(&format!("SELECT {mailbox}")).await;
+        client
+    }
+
     /// A client of the account `user` that selected its Inbox.
     pub async fn reader(&self, user: u64) -> Client {
-        let mut client = Client::connect(&self.stage, user).await;
-        client.hear("SELECT INBOX").await;
-        client
+        self.client_in(user, "INBOX").await
     }
 
     pub fn events(&self) -> Vec<Event> {

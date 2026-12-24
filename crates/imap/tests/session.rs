@@ -305,6 +305,14 @@ async fn every_capability_listed_is_served_and_no_other() {
                     "b SELECT Archive\r\nc SEARCH RETURN (SAVE) ALL\r\na FETCH $ UID\r\nd LOGOUT",
                     "* 1 FETCH (UID 1)".to_owned(),
                 ),
+                Capability::Sort => (
+                    "b SELECT Archive\r\na SORT (SIZE) UTF-8 ALL\r\nd LOGOUT",
+                    "* SORT 1".to_owned(),
+                ),
+                Capability::ThreadReferences => (
+                    "b SELECT Archive\r\na THREAD REFERENCES UTF-8 ALL\r\nd LOGOUT",
+                    "* THREAD (1)".to_owned(),
+                ),
                 Capability::Binary => (
                     "b SELECT Archive\r\na FETCH 1 BINARY.SIZE[1]",
                     "* 1 FETCH (BINARY.SIZE[1] 1)".to_owned(),
@@ -323,7 +331,13 @@ async fn every_capability_listed_is_served_and_no_other() {
             *stage.site.quota.lock().unwrap() = Some(5 * 1_024);
             // A search has two seconds, and a clock that stands still jumps past
             // them while it waits for the store.
-            let has_time = matches!(capability, Capability::Esearch | Capability::SearchRes);
+            let has_time = matches!(
+                capability,
+                Capability::Esearch
+                    | Capability::SearchRes
+                    | Capability::Sort
+                    | Capability::ThreadReferences
+            );
             if has_time {
                 tokio::time::resume();
             }
@@ -421,6 +435,8 @@ async fn mailboxes_are_for_who_signed_in() {
         "UNSELECT",
         "CHECK",
         "SELECT",
+        "SORT (DATE) UTF-8 ALL",
+        "UID THREAD REFERENCES UTF-8 ALL",
         "STORE 1 FLAGS ()",
         "COPY 1 x",
         "MOVE 1 x",
@@ -447,8 +463,8 @@ async fn what_is_not_served_is_refused_and_nothing_more_is_asked_for() {
         "UID FETCH 1 FLAGS",
         "X",
         // The peer waits, and is not told to send it.
-        "SORT {3}",
-        "SORT {3+}\r\nabc",
+        "XSORT {3}",
+        "XSORT {3+}\r\nabc",
     ] {
         let command = format!("a {sent}\r\n");
         for heard in [

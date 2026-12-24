@@ -110,6 +110,8 @@ async fn any_command_that_uses_the_modseqs_enables_them() {
         ("UID STORE 9 (UNCHANGEDSINCE 1) +FLAGS (\\Seen)", 0),
         ("SEARCH NOT MODSEQ 1", 1),
         ("UID SEARCH RETURN (SAVE) OR SEEN MODSEQ 1", 0),
+        ("SORT (ARRIVAL) UTF-8 MODSEQ 1", 1),
+        ("UID THREAD REFERENCES UTF-8 NOT MODSEQ 1", 1),
     ] {
         let site = with(2).await;
         let mut client = site.reader(USER).await;
@@ -379,6 +381,7 @@ async fn no_modseq_is_given_above_a_removal_that_was_not_told() {
         "FETCH 2 (MODSEQ)",
         "SEARCH MODSEQ 1",
         "SEARCH RETURN (MAX) MODSEQ 1",
+        "SORT (DATE) UTF-8 MODSEQ 1",
     ] {
         let told = client.hear(command).await;
         assert_eq!(told.last(), Some(&held), "{command}");

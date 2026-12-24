@@ -30,7 +30,7 @@ impl Head<'_> {
     /// with these: they are to stay the same up to its end, however it ends
     /// (RFC 3501, section 7.4.1).
     pub(crate) fn counts_messages(&self) -> bool {
-        ["FETCH", "SEARCH", "STORE"]
+        ["FETCH", "SEARCH", "SORT", "STORE", "THREAD"]
             .iter()
             .any(|name| self.is(name))
     }

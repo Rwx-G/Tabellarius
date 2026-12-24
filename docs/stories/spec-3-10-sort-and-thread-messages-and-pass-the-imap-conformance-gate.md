@@ -2,7 +2,7 @@
 title: 'Story 3.10: Sort and thread messages, and pass the IMAP conformance gate'
 type: 'feature'
 created: '2026-12-24'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -70,10 +70,10 @@ context:
 - [x] `latency` tier -- a sort by subject and the threads of 50,000 messages, measured and within the deadline of a search with room
 
 **Execution, pass B (after 3.7, 3.8 and 3.9):**
-- [ ] `crates/imap` -- `SORT`, `UID SORT`, `THREAD`, `UID THREAD`, their fuzz seeds; a test that derives the list of FR-53 from the capabilities
-- [ ] nightly -- every scripted test and stress run of imaptest, the list of divergences with their reasons, a check of the list both ways
-- [ ] `spikes/s5-imap` -- removed once nothing is read from it, with what `docs` says of it
-- [ ] `docs/testing.md`, `docs/operations`, `CHANGELOG.md`
+- [x] `crates/imap` -- `SORT`, `UID SORT`, `THREAD`, `UID THREAD`, their fuzz seeds; a test that derives the list of FR-53 from the capabilities
+- [x] nightly -- every scripted test and stress run of imaptest, the list of divergences with their reasons, a check of the list both ways
+- [x] `spikes/s5-imap` -- removed once nothing is read from it, with what `docs` says of it
+- [x] `docs/testing.md`, `docs/operations`, `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given a Mailbox that nothing changes, when THREAD is sent twice, then the answers are the same
@@ -81,13 +81,31 @@ context:
 
 ## Implementation Notes
 
-For pass B, `crates/imap`:
+Of pass B, `crates/imap`:
 
-- `Search::sort` gives UIDs in order, `Search::thread` a `Vec<ThreadedMessage>`. Both take what `Search::find` takes, and have its errors: `TooCostly` is `NO [LIMIT]`. The parser turns each criterion into a `SortBy`; a list of any length is fine, since a key that comes again decides nothing.
-- A `ThreadedMessage` has the parentheses that open before it and those that close after it. The answer is written by going through the list once; the example in the documentation of the type is the whole of it. No item may be left out while writing, or the parentheses no longer match.
-- So a session restricts the query first, to the UIDs it told its client about (`Query::and` with `Query::uids`): a message that came since is then not in the answer, and each UID has a sequence number.
-- The memory that is counted is given back when the call returns. The answer is the session's to count, as that of a search: 4 bytes a message for a sort, 12 for Conversations.
-- `UID SORT` and `UID THREAD` are the same calls. Charsets and algorithms are checked before them.
+- `SORT` and `THREAD` are read by `src/arrangement.rs` and answered by `src/connection/arrangement.rs`. The search in them is read, prepared, waited for and refused by the code of `SEARCH`: the same criteria, limits, places and answers.
+- Advertised: `SORT` and `THREAD=REFERENCES`. Neither `ESORT` nor `SORT=DISPLAY`, which FR-53 does not name; `DISPLAYFROM` and `ORDEREDSUBJECT` are `BAD`. The charset is an argument of both, so it is taken once `UTF8=ACCEPT` is enabled, where `SEARCH` refuses one.
+- `$` may be named in the criteria. Neither command changes what it stands for: only a `SEARCH` with `RETURN (SAVE)` does.
+- `Search::thread` takes the last UID the client was told of, and looks at a later message as at one that was not found. A range added to the query (the first plan) would have refused a search of exactly 64 conditions, which `SEARCH` takes.
+- `Search::sort` takes that UID too: what came since is not read, and the room it was found in is given back.
+- `Search::sort` and `Search::thread` give the memory they took with the answer, as one value (`Held`). The session keeps it until it has the places of the answer: at no moment is an answer counted nowhere.
+- An answer is held whole while its client reads, in as few bytes as the numbers of the Mailbox take. For the 50,000 messages of the largest one of the reference, `SORT` has two bytes a message, 100 KB, and `THREAD` three, 150 KB, whose parentheses go in the high bits, apart for the few messages that end 63 lists or more. It is in the room of the long commands that NFR-2 counts already. Above 256 KB, some 87,000 messages, it is refused with `NO [LIMIT]`; for `THREAD` in a Mailbox of more than 262,143, above 65,000.
+- An order searches first, and takes the places its answer needs if they are free: one of 8 KB needs none, 4,096 messages of that Mailbox for `SORT` and 2,730 for `THREAD`. If they are not, it gives back the places and the memory of the search, waits for the places with nothing held, and searches again: three times at most, and for a minute in all. A search never waits for a place while it holds what others search with. The orders of one account are searched for one at a time, a turn that is waited for within that minute: together they would pass the two seconds a search has, and be refused.
+- Beside the uploads of the same account, which have a place each and are two at most, the largest Mailbox of the reference is sorted. Its Conversations take three of the four places: they are told beside one upload, and wait for one of two to end. In two places there are 21 bits a message, 16 of them for its number: too few for the parentheses without a second pass over the answer.
+- The orders of all the accounts have 12 of the 32 places together (`IMAP_ORDERS_PLACES_MAX`), the uploads 16: four are left at least. Clients that ask and do not read may take those 12, and then a long order of another account waits for them, and is refused after a minute; its short orders, its other commands and its uploads go on. An order that waits is the first in the line of its own account, whose other long commands wait behind it.
+- With `MODSEQ` among its keys, a `SORT` that finds something ends with the highest MODSEQ of what it tells, `* SORT 2 84 882 (MODSEQ 917162500)` (RFC 7162, section 3.1.9). It is read in the same snapshot as the order. `THREAD` tells nothing more: the same section leaves its answer as RFC 5256 has it. Both make the session aware of the MODSEQs, as `SEARCH` does, though the list of RFC 7162 (section 3.1) names `SEARCH` alone: a client that writes this key knows them.
+- `IMAP4rev2` changes the answer to `SEARCH` and nothing of these two: RFC 9051 does not name them, and they stay as RFC 5256 has them. Their charset has to be named there too.
+- The list of FR-53 is read from the PRD by `tests/capabilities.rs`: all of it is offered.
+
+Of the gate:
+
+- `divergences.tsv` names each command that fails, with the message and the answer it got, each script skipped for a capability, and the errors of the runs of several clients, each with its reason; it is compared with what happens, both ways. The scripts say the same at each run, so the numbers are kept as they are: another wrong answer to a command that is known to fail fails the night.
+- Two complaints of the clients that chance decides are not in the list, which would fail it on other nights. imaptest searches for the inside of words of the bodies it read: `words.patch` of story 3.9 has it look for the start of a word. It expects a `STORE` that takes a keyword away to name it, even where no message ever had it: that complaint is taken out by the record of what was sent, and one for a keyword that is added is not.
+- Each script has an account of its own. In one account for all, a message that a script removed was still in Trash, and one of a later script with the same identifiers joined its Conversation: what `THREAD` answered followed the order of the scripts.
+- The runs of the spike on IMAP are here: `checkpoints`, `shared-inbox` and `shared-archive`, beside `clients`, which had begun with story 3.6, and `qresync` of story 3.8. They sort and thread too, and at a checkpoint every client has to be told the same Conversations.
+- imaptest 2.4.5 crashes at times in a run with checkpoints whose Mailbox has messages when it begins (`client_dirty_all_flags` counts the messages it was told of, and looks for them among those it has read). That run begins with an empty Mailbox.
+- What the scripts of `THREAD` expect otherwise, all of it decided above: Conversations are the stored ones, so none is made of the subject alone (`thread3`, `thread4`), nor for a message that never came (`thread6`), and one stays whole when its first message goes (`thread5`). A message is below the one its `In-Reply-To` names: those that have `References` alone are side by side (`thread`, `thread7`, `thread8`).
+- Of `SORT`: signs as `_` come before the letters, since texts are compared in small letters, where RFC 5051 has capitals; and a group is sorted by the first address in it, where RFC 5256 has the name of the group.
 
 Of pass A:
 
@@ -118,7 +136,19 @@ Pass A, independent review of 2026-12-24. No message lost, doubled or misplaced,
 | 4 | A capital sigma was folded in two ways | patch | One way, in `HEADER` searches too |
 | 5 | The `latency` tier understated a first ordering, and its limit left slower machines no room | patch | The time of a first access; a tight limit for the disk, one with room for the processor |
 
-A test of the upkeep of the index that failed once in a while, found on the way, wrote a blob in place while it was read. It puts a whole file there now.
+Pass B, independent review of 2026-12-24.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | High. The places were taken before the search, for all the messages shown: with one upload under way in the account, any order in a Mailbox of 50,000 messages waited a minute and was refused | patch | The search comes first, and the answer takes the places it needs; two and three bytes a message, where there were four |
+| 2 | High. The gate compared the names of the scripts alone, so a known fault hid any other in the same script | patch | One line for each command that fails, with its answer; the status of imaptest too. The 45 commands were looked at one by one: each comes from a decision |
+| 3 | Medium. The messages a client does not know were left out of a sorted answer and their room was kept, counted nowhere | patch | They are not sorted, and the room is given back before the memory is counted |
+| 4 | Medium. The orders of eight accounts that do not read took every place, against what the notes said | patch | A common share of 12 places of 32; the notes say what is left |
+| 5 | Low. `SORT` and `THREAD` never ended the selection of a Mailbox that was deleted | patch | As for `SEARCH` |
+| 6 | Low. The usage text of the end-to-end harness was out of date | patch | Rewritten |
+| 7 | Guarantees without a test that fails without them: how many places are given back, the memory held with the answer, the end of a session whose order waits, the places of what is asked for | patch | A test for each, that looks for the first byte and not for a whole answer. The memory and the answer are one value, and the parentheses are written one at a time: what could be wrong there is gone |
+
+Of pass A, one more: a test of the upkeep of the index that failed once in a while, found on the way, wrote a blob in place while it was read. It puts a whole file there now.
 
 ## Design Notes
 
