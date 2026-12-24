@@ -366,6 +366,24 @@ async fn measure() {
     assert!(held <= of_sessions, "{held}");
     drop(clients);
 
+    // The numbers of all of them are told as they are read too.
+    let mut clients = readers(&site, "Archive").await;
+    for client in &mut clients {
+        client.hear("SEARCH RETURN (SAVE) ALL").await;
+        // What such a search takes once and for all in an arena is no
+        // session's.
+        client.hear("SEARCH RETURN (COUNT) $").await;
+    }
+    let before = memory("RssAnon:");
+    for client in &mut clients {
+        stall(client, "SEARCH $").await;
+    }
+    assert_answers(&site).await;
+    let held = memory("RssAnon:").saturating_sub(before);
+    println!("{READERS} that wait in {messages} numbers: {held}");
+    assert!(held <= of_sessions, "{held}");
+    drop(clients);
+
     changes(&site).await;
 }
 

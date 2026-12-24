@@ -25,6 +25,7 @@ use super::mail::{Answer, Chosen, DONE, Halt, SOME_ARE_GONE, causes};
 use super::resync::Missed;
 use super::*;
 use crate::fetch::{BodyForm, Fetch, FetchItem};
+use crate::name::NameForm;
 use crate::number_set::{NumberSet, Places};
 use crate::outline::Outline;
 use crate::response;
@@ -110,12 +111,13 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn new(fetch: Fetch) -> Self {
+    fn new(fetch: Fetch, form: NameForm) -> Self {
         let has = |item| fetch.items.contains(&item);
         let description = Description {
             envelope: has(FetchItem::Envelope),
             body: has(FetchItem::Structure { extended: false }),
             body_structure: has(FetchItem::Structure { extended: true }),
+            opens_global: form == NameForm::Utf8,
         };
         Self { fetch, description }
     }
@@ -296,7 +298,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let mut giving = Giving {
             account,
             mailbox,
-            wanted: Arc::new(Wanted::new(fetch)),
+            wanted: Arc::new(Wanted::new(fetch, self.form())),
             marks_seen,
             seen: Vec::new(),
             marked: Vec::new(),

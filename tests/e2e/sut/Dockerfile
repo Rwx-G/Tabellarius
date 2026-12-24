@@ -109,11 +109,13 @@ RUN set -eu; \
     cd "dovecot-${DOVECOT_VERSION}"; \
     { ./configure --without-shared-libs --with-ssl=openssl && make -j"$(nproc)"; } \
         > /build/log 2>&1 || { tail -n 60 /build/log; exit 1; }
+COPY tests/e2e/imaptest/words.patch .
 RUN set -eu; \
     git init -q imaptest; \
     cd imaptest; \
     git fetch -q --depth 1 https://github.com/dovecot/imaptest.git "${IMAPTEST_COMMIT}"; \
     git -c advice.detachedHead=false checkout -q "${IMAPTEST_COMMIT}"; \
+    git apply ../words.patch; \
     { ./autogen.sh && ./configure --with-dovecot="/build/dovecot-${DOVECOT_VERSION}" \
         && make -j"$(nproc)"; } > /build/log 2>&1 || { tail -n 60 /build/log; exit 1; }; \
     mkdir /out; \

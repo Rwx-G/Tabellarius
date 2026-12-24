@@ -12,25 +12,28 @@ use imap_codec::decode::Decoder;
 use imap_types::IntoStatic;
 use imap_types::auth::AuthMechanism;
 use imap_types::command::{CommandBody, FetchModifier, SelectParameter, StoreModifier};
-use imap_types::core::{AString, Vec1};
+use imap_types::core::{AString, Charset, Vec1};
+use imap_types::datetime::NaiveDate;
 use imap_types::fetch::{
     MacroOrMessageDataItemNames, MessageDataItemName, Part, Section as CodecSection,
 };
 use imap_types::flag::{StoreResponse, StoreType};
 use imap_types::mailbox::{ListMailbox, Mailbox};
+use imap_types::search::SearchKey as CodecKey;
 use imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use libfuzzer_sys::fuzz_target;
 use tabellarius_fuzz::{StreamInput, imap_commands};
 use tabellarius_imap::Stage;
 use tabellarius_imap::wire::{
     Asked, Authenticate, BodyForm, BodyItem, Command, Fetch, FetchItem, Flags, List, MailCommand,
-    NumberSet, Parameters, Resync, Sample, Section, SectionText, SignInAttempt, StoreFlags,
-    Transfer, UsedFor,
+    NumberSet, Parameters, Refused, Resync, Sample, Search, SearchKey, Section, SectionText,
+    SignInAttempt, StoreFlags, Transfer, UsedFor,
 };
+use tabellarius_query::{AddressField, Day, Days, Flag, Query};
 use tabellarius_store::FlagAction;
 use tabellarius_types::limits::{
     IMAP_ENABLE_NAMES_MAX, IMAP_FETCH_FIELDS_MAX, IMAP_FETCH_ITEMS_MAX, IMAP_ID_FIELDS_MAX,
-    IMAP_TAG_MAX_BYTES, MIME_DEPTH_MAX,
+    IMAP_TAG_MAX_BYTES, MIME_DEPTH_MAX, QUERY_KEYS_MAX,
 };
 
 /// What the user name and the password a sign-in holds are.
@@ -277,6 +280,136 @@ fn mail_command(body: CommandBody<'_>) -> MailCommand {
     }
 }
 
+/// Why the conditions of a search are read no further.
+enum Stop {
+    /// A text is not in UTF-8.
+    NoText,
+    TooMuch,
+}
+
+/// What a `SEARCH` asks for, or nothing when one of its texts is none.
+fn search(charset: Option<&str>, keys: &[CodecKey<'_>], by_uid: bool) -> Option<Search> {
+    let is_known = charset.is_none_or(|charset| {
+        ["UTF-8", "US-ASCII"]
+            .iter()
+            .any(|known| charset.eq_ignore_ascii_case(known))
+    });
+    let mut counted = Counted::default();
+    let key = if is_known {
+        match search_keys(keys, &mut counted) {
+            Ok(key) => Ok(key),
+            Err(Stop::TooMuch) => Err(Refused::TooMuch),
+            Err(Stop::NoText) => return None,
+        }
+    } else {
+        Err(Refused::UnknownCharset)
+    };
+    Some(Search {
+        by_uid,
+        returns: None,
+        names_charset: charset.is_some(),
+        tells_modseq: counted.has_modseq,
+        text_bytes: if key.is_ok() { counted.text_bytes } else { 0 },
+        key,
+    })
+}
+
+/// The conditions read that hold no other, and the length of their texts.
+#[derive(Default)]
+struct Counted {
+    keys: usize,
+    text_bytes: usize,
+    has_modseq: bool,
+}
+
+/// All of `keys`, after those that were `counted`.
+fn search_keys(keys: &[CodecKey<'_>], counted: &mut Counted) -> Result<SearchKey, Stop> {
+    let keys = keys.iter().map(|key| search_key(key, counted));
+    Ok(SearchKey::all(keys.collect::<Result<_, _>>()?))
+}
+
+fn search_key(key: &CodecKey<'_>, counted: &mut Counted) -> Result<SearchKey, Stop> {
+    match key {
+        CodecKey::And(keys) => return search_keys(keys.as_ref(), counted),
+        CodecKey::Not(key) => return Ok(search_key(key, counted)?.denied()),
+        CodecKey::Or(one, other) => {
+            let one = search_key(one, counted)?;
+            return Ok(SearchKey::Either(Box::new([
+                one,
+                search_key(other, counted)?,
+            ])));
+        }
+        _ => {}
+    }
+    counted.keys += 1;
+    if counted.keys > QUERY_KEYS_MAX {
+        return Err(Stop::TooMuch);
+    }
+    let mut is_text = |text: &AString<'_>| {
+        let text = std::str::from_utf8(text.as_ref()).map_err(|_| Stop::NoText)?;
+        counted.text_bytes += text.len();
+        Ok(text.to_owned())
+    };
+    let set = |set, by_uid| {
+        let set = numbers(set).ok_or(Stop::TooMuch)?;
+        Ok(SearchKey::Numbers { set, by_uid })
+    };
+    let flag = |flag| SearchKey::Is(Query::flag(flag));
+    let mut of = |field, text| Ok(Query::address(field, &is_text(text)?));
+    Ok(SearchKey::Is(match key {
+        CodecKey::SequenceSet(numbers) => return set(numbers, false),
+        CodecKey::Uid(numbers) => return set(numbers, true),
+        CodecKey::Answered => return Ok(flag(Flag::Answered)),
+        CodecKey::Deleted => return Ok(flag(Flag::Deleted)),
+        CodecKey::Draft => return Ok(flag(Flag::Draft)),
+        CodecKey::Flagged => return Ok(flag(Flag::Flagged)),
+        CodecKey::Seen => return Ok(flag(Flag::Seen)),
+        CodecKey::Unanswered => return Ok(flag(Flag::Answered).denied()),
+        CodecKey::Undeleted => return Ok(flag(Flag::Deleted).denied()),
+        CodecKey::Undraft => return Ok(flag(Flag::Draft).denied()),
+        CodecKey::Unflagged => return Ok(flag(Flag::Flagged).denied()),
+        CodecKey::Unseen => return Ok(flag(Flag::Seen).denied()),
+        CodecKey::Keyword(name) => return Ok(SearchKey::keyword(name.as_ref())),
+        CodecKey::Unkeyword(name) => return Ok(SearchKey::keyword(name.as_ref()).denied()),
+        CodecKey::Header(name, text) => {
+            return Ok(SearchKey::header(name.as_ref(), &is_text(text)?));
+        }
+        CodecKey::All | CodecKey::Old => Query::all(),
+        CodecKey::New | CodecKey::Recent => Query::nothing(),
+        CodecKey::Bcc(text) => of(AddressField::Bcc, text)?,
+        CodecKey::Cc(text) => of(AddressField::Cc, text)?,
+        CodecKey::From(text) => of(AddressField::From, text)?,
+        CodecKey::To(text) => of(AddressField::To, text)?,
+        CodecKey::Subject(text) => Query::subject(&is_text(text)?),
+        CodecKey::Body(text) => Query::body(&is_text(text)?),
+        CodecKey::Text(text) => Query::anywhere(&is_text(text)?),
+        CodecKey::Before(date) => Query::received(Days::Before(day(date))),
+        CodecKey::On(date) => Query::received(Days::On(day(date))),
+        CodecKey::Since(date) => Query::received(Days::Since(day(date))),
+        CodecKey::SentBefore(date) => Query::sent(Days::Before(day(date))),
+        CodecKey::SentOn(date) => Query::sent(Days::On(day(date))),
+        CodecKey::SentSince(date) => Query::sent(Days::Since(day(date))),
+        CodecKey::Larger(size) => Query::larger(u64::from(*size)),
+        CodecKey::ModSequence { modseq, .. } => {
+            counted.has_modseq = true;
+            Query::changed_since(*modseq)
+        }
+        CodecKey::Smaller(size) => Query::smaller(u64::from(*size)),
+        other => panic!("{other:?}"),
+    }))
+}
+
+/// The day of a date the codec found to be one, which it writes `2026-12-06`.
+fn day(date: &NaiveDate) -> Day {
+    let written = format!("{:?}", date.as_ref());
+    let mut parts = written
+        .split('-')
+        .map(|part| part.parse::<u16>().expect("a number"));
+    let mut next = || parts.next().expect("three parts");
+    let (year, month, day) = (next(), next(), next());
+    Day::from_date(year, month as u8, day as u8).expect("a day")
+}
+
 fn transfer(set: &SequenceSet, to: &Mailbox<'_>, by_uid: bool, moves: bool) -> MailCommand {
     match numbers(set) {
         Some(set) => MailCommand::Transfer(Transfer {
@@ -458,6 +591,7 @@ fn in_one_case(mut command: MailCommand) -> MailCommand {
         MailCommand::Check
         | MailCommand::Close { .. }
         | MailCommand::Fetch(_)
+        | MailCommand::Search(_)
         | MailCommand::Store(_)
         | MailCommand::Expunge { .. }
         | MailCommand::TooMuch
@@ -522,10 +656,25 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
             asked,
         ) if names.is_empty() => assert_eq!(asked, &Asked::Mail(None)),
         (body, asked) if has_wrong_modifiers(&body) => assert_eq!(asked, &Asked::Mail(None)),
-        // `UID` before a command that is not served, and a message that is not
-        // taken apart from its command.
-        (CommandBody::Search { uid: true, .. } | CommandBody::Append { .. }, asked) => {
+        // A message is not taken apart from its command.
+        (CommandBody::Append { .. }, asked) => {
             assert_eq!(asked, &Asked::Mail(None));
+        }
+        (
+            CommandBody::Search {
+                charset,
+                criteria,
+                uid,
+            },
+            asked,
+        ) => {
+            let charset = charset.as_ref().map(|charset| match charset {
+                Charset::Atom(name) => name.as_ref(),
+                Charset::Quoted(name) => name.as_ref(),
+            });
+            let expected = search(charset, criteria.as_ref(), uid);
+            let expected = expected.map(|search| Box::new(MailCommand::Search(search)));
+            assert_eq!(asked, &Asked::Mail(expected));
         }
         (body, Asked::Mail(asked)) => {
             let asked = asked.as_deref().unwrap_or_else(|| panic!("{body:?}"));
@@ -561,6 +710,7 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
                     | CommandBody::List { .. }
                     | CommandBody::Lsub { .. }
                     | CommandBody::Fetch { .. }
+                    | CommandBody::Search { .. }
                     | CommandBody::Store { .. }
                     | CommandBody::Copy { .. }
                     | CommandBody::Move { .. }

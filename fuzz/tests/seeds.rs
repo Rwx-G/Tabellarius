@@ -960,6 +960,16 @@ fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
             ImapEnd::OfStream,
         ),
         (
+            "searches",
+            b"a SEARCH CHARSET UTF-8 OR (FROM x NOT SUBJECT {2+}\r\n\xc3\xa9) UID 1:*,3 UNSEEN\r\n\
+              b UID SEARCH 2:4 KEYWORD x SINCE \"1-Feb-2026\" LARGER 9 HEADER List-Id \"\"\r\n\
+              c SEARCH RETURN (MIN COUNT SAVE) SENTON 06-dec-2026 TEXT {1}\r\ny\r\n\
+              d UID SEARCH RETURN () 1,$ NOT NOT RECENT\r\ne SEARCH CHARSET x TEXT {1+}\r\n\xe9\r\n\
+              f SEARCH OR MODSEQ 0 (MODSEQ \"/flags/\\\\Seen\" all 7 NOT MODSEQ \"/flags/x\" priv 9)\r\n",
+            6,
+            ImapEnd::OfStream,
+        ),
+        (
             "brace-in-quotes",
             b"a LOGIN \"x {3+}\r\nabc\" y\r\n",
             1,
@@ -1135,6 +1145,19 @@ fn imap_signed_in_seeds() -> BTreeMap<String, Vec<u8>> {
              d UID STORE 1 (UNCHANGEDSINCE 1) +FLAGS.SILENT (x)\r\ne IDLE\r\ndone\r\n\
              f STATUS INBOX (HIGHESTMODSEQ)\r\n",
             22,
+        ),
+        (
+            "searches",
+            "a SELECT INBOX\r\nb SEARCH TEXT x\r\nc UID SEARCH RETURN (SAVE COUNT) OR SEEN 1:*\r\n\
+             d UID FETCH $ FLAGS (CHANGEDSINCE 1)\r\ne SEARCH RETURN () NOT $ BODY {1+}\r\ny\r\nf SEARCH CHARSET x 1\r\n\
+             g SEARCH RETURN (MIN ALL) MODSEQ 1\r\nh SEARCH NOT MODSEQ \"/flags/x\" all 9\r\n",
+            24,
+        ),
+        (
+            "revision",
+            "a ENABLE IMAP4rev2\r\nb SELECT inbox\r\nc SEARCH ALL\r\nd CREATE \"u\u{308}\"\r\n\
+             e RENAME \"u\u{308}\" \"\\\"\"\r\nf APPEND inbox {1+}\r\nx\r\ng DELETE \"\\\"\"\r\n",
+            20,
         ),
         (
             "refused",

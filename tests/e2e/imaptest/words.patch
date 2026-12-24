@@ -1,0 +1,103 @@
+The stress run searches the body of messages for a piece taken anywhere in a
+word, and wants it found. RFC 9051 (section 6.4.4) lets a server find words,
+and Tabellarius finds the start of the last one too from three letters on: the
+piece is taken from the start of a word here, with three letters or more in its
+last one, and wanted where a word starts with it.
+
+--- a/src/mailbox-state.c
++++ b/src/mailbox-state.c
+@@ -15,6 +15,8 @@
+ #include "mailbox.h"
+ #include "mailbox-source.h"
+ #include "mailbox-state.h"
++
++#include <ctype.h>
+ 
+ #include <stdlib.h>
+ 
+@@ -465,6 +467,9 @@
+ 
+ 	if (len > 0) {
+ 		start = i_rand_limit(len);
++		while (start > 0 && (i_isalnum(body[start-1]) ||
++				     (unsigned char)body[start-1] >= 0x80))
++			start--;
+ 		len = i_rand_limit(len - start) + 1;
+ 		if (len > 20)
+ 			len = 20;
+--- a/src/search.c
++++ b/src/search.c
+@@ -11,6 +11,8 @@
+ #include "mailbox.h"
+ #include "imap-client.h"
+ #include "search.h"
++
++#include <ctype.h>
+ 
+ #include <time.h>
+ #include <stdlib.h>
+@@ -79,6 +81,37 @@
+ 	ARRAY_TYPE(seq_range) result;
+ };
+ 
++/* how many letters the last word of text has */
++static unsigned int last_word_length(const char *text)
++{
++	unsigned int length = 0;
++	bool in_word = FALSE;
++
++	for (; *text != '\0'; text++) {
++		if (!i_isalnum(*text))
++			in_word = FALSE;
++		else {
++			length = in_word ? length + 1 : 1;
++			in_word = TRUE;
++		}
++	}
++	return length;
++}
++
++/* whether text has key at the start of a word: what comes before the start of
++   text is known to be no part of one */
++static bool has_start_of_word(const char *text, const char *key)
++{
++	const char *p = text;
++
++	while ((p = strstr(p, key)) != NULL) {
++		if (p == text || !i_isalnum(p[-1]) || !i_isalnum(*p))
++			return TRUE;
++		p++;
++	}
++	return FALSE;
++}
++
+ static int
+ search_node_verify_msg(struct imap_client *client, struct search_node *node,
+ 		       const struct message_metadata_static *ms)
+@@ -157,7 +190,7 @@
+ 
+ 		words = array_get(&ms->msg->body_words, &count);
+ 		for (i = 0; i < count; i++) {
+-			if (strstr(words[i], node->str) != NULL)
++			if (has_start_of_word(words[i], node->str))
+ 				return 1;
+ 		}
+ 		/* we can't be sure that it doesn't exist */
+@@ -499,9 +532,16 @@
+ 		len = strlen(str);
+ 		if (len > 1) {
+ 			start = i_rand_limit(len - 1);
+-			len = i_rand_limit(len - 1 - start) + 1;
++			while (start > 0 && i_isalnum(str[start-1]))
++				start--;
++			len = i_rand_limit(len - start) + 1;
++			while (str[start+len] != '\0' &&
++			       last_word_length(t_strndup(str + start, len)) < 3)
++				len++;
+ 			str = t_strndup(str + start, len);
+ 		}
++		if (last_word_length(str) < 3)
++			goto again;
+ 		node->str = p_strdup(pool, str);
+ 		break;
+ 	}

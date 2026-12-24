@@ -10,14 +10,16 @@ use std::time::Duration;
 
 use tabellarius_delivery::{Delivery, DeliveryError};
 use tabellarius_directory::Directory;
+use tabellarius_search::Search;
 use tabellarius_store::{Store, StoreError};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES, IMAP_APPENDS_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX,
     IMAP_CHANGES_BYTES, IMAP_FAULT_LOG_INTERVAL, IMAP_LONG_COMMANDS_MAX,
     IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_OUTLINES_MAX, IMAP_READ_JOBS_BYTES,
-    IMAP_READ_JOBS_PER_ACCOUNT_MAX, IMAP_SELECTED_MESSAGES_MAX,
-    IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX, SPOOL_PIECE_BYTES,
+    IMAP_READ_JOBS_PER_ACCOUNT_MAX, IMAP_SAVED_RESULTS_BYTES, IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES,
+    IMAP_SELECTED_MESSAGES_MAX, IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX,
+    IMAP_SESSIONS_PER_ACCOUNT_MAX, SPOOL_PIECE_BYTES,
 };
 use tabellarius_types::peer::Peer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -33,6 +35,8 @@ pub struct Server {
     pub(crate) long_commands: Arc<Semaphore>,
     /// The room for the messages of the selected Mailboxes.
     pub(crate) selected_messages: Arc<Semaphore>,
+    /// The bytes of the search results that are saved.
+    pub(crate) saved_results: Arc<Semaphore>,
     /// The room for the messages that come to a file of the spool.
     pub(crate) appends: Arc<Semaphore>,
     /// The room of the reads of messages under way.
@@ -40,6 +44,8 @@ pub struct Server {
     /// The memory of the changes of messages under way
     /// ([`IMAP_CHANGES_BYTES`]).
     pub(crate) changes: SharedMemory,
+    /// Every search of every session: it says how many run, and in whose turn.
+    pub(crate) search: Search,
     /// Where the mail is.
     pub(crate) store: Arc<Store>,
     /// The failures that were logged lately.
@@ -175,9 +181,11 @@ impl Server {
             sessions: Arc::default(),
             long_commands: Arc::new(Semaphore::new(IMAP_LONG_COMMANDS_MAX)),
             selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_MAX)),
+            saved_results: Arc::new(Semaphore::new(IMAP_SAVED_RESULTS_BYTES)),
             appends: Arc::new(Semaphore::new(IMAP_APPENDS_MAX)),
             reads: Reads::new(),
             changes: SharedMemory::of(IMAP_CHANGES_BYTES),
+            search: Search::new(),
             store,
             faults: LoggedFaults::default(),
             directory,
@@ -272,6 +280,8 @@ struct OfAccount {
     long_commands: Arc<Semaphore>,
     /// Its share of [`Server::selected_messages`].
     selected_messages: Arc<Semaphore>,
+    /// Its share of [`Server::saved_results`].
+    saved_results: Arc<Semaphore>,
     /// Its share of the jobs of [`Server::reads`].
     read_jobs: Arc<Semaphore>,
     /// The one message of its own that is read again whole, or whose outline
@@ -289,6 +299,7 @@ impl Default for OfAccount {
             open: 0,
             long_commands: Arc::new(Semaphore::new(IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX)),
             selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX)),
+            saved_results: Arc::new(Semaphore::new(IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES)),
             read_jobs: Arc::new(Semaphore::new(IMAP_READ_JOBS_PER_ACCOUNT_MAX)),
             whole_message: Arc::new(Semaphore::new(1)),
             appends: Arc::new(Semaphore::new(IMAP_APPENDS_PER_ACCOUNT_MAX)),
@@ -314,6 +325,7 @@ impl AccountSessions {
             account,
             long_commands: Arc::clone(&of_account.long_commands),
             selected_messages: Arc::clone(&of_account.selected_messages),
+            saved_results: Arc::clone(&of_account.saved_results),
             read_jobs: Arc::clone(&of_account.read_jobs),
             whole_message: Arc::clone(&of_account.whole_message),
             appends: Arc::clone(&of_account.appends),
@@ -330,6 +342,8 @@ pub(crate) struct AccountPlace {
     pub(crate) long_commands: Arc<Semaphore>,
     /// Its share of [`Server::selected_messages`].
     pub(crate) selected_messages: Arc<Semaphore>,
+    /// Its share of [`Server::saved_results`].
+    pub(crate) saved_results: Arc<Semaphore>,
     /// Its share of the jobs of [`Server::reads`].
     pub(crate) read_jobs: Arc<Semaphore>,
     /// The one message of its own that is read again whole, or whose outline
@@ -420,6 +434,9 @@ events! {
     TooManyAppends,
     /// A `LIST` or `LSUB` was refused for what its patterns cost.
     ListTooCostly,
+    /// A `SEARCH` was refused for what it asks, or stopped for the time it
+    /// took.
+    SearchTooCostly,
     /// A session ended because the code failed.
     SessionPanicked,
 }

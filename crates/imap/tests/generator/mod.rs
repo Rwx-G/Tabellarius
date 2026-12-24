@@ -21,6 +21,13 @@ pub fn seed() -> u64 {
 pub struct Generator(pub u64);
 
 impl Generator {
+    /// One for this run, which says its seed.
+    pub fn seeded() -> Self {
+        let seed = seed();
+        println!("the seed of this run: {SEED}={seed}");
+        Self(seed)
+    }
+
     pub fn below(&mut self, end: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut mixed = self.0;

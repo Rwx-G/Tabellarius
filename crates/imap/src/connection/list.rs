@@ -12,7 +12,7 @@ use super::*;
 use crate::mail_command::List;
 use crate::name::{NameForm, shown, special_use};
 use crate::pattern::{Cost, Pattern};
-use crate::response::{self, ListKind};
+use crate::response::{self, Extended, ListKind};
 
 /// Why there is no list.
 enum Unlisted {
@@ -62,17 +62,14 @@ impl Telling {
             Self::List {
                 tells_subscribed, ..
             } => {
-                let mut attributes = vec![if entry.has_children {
-                    "HasChildren"
+                let is_subscribed = *tells_subscribed && entry.subscribed;
+                let attributes = attributes(entry.has_children, is_subscribed, entry.special_use);
+                let extended = if entry.is_above_selected {
+                    Extended::HiddenChildren
                 } else {
-                    "HasNoChildren"
-                }];
-                if *tells_subscribed && entry.subscribed {
-                    attributes.push("Subscribed");
-                }
-                attributes.extend(entry.special_use);
-                let hides = entry.is_above_selected;
-                response::listed(output, ListKind::List, form, &attributes, shown, hides);
+                    Extended::Nothing
+                };
+                response::listed(output, ListKind::List, form, &attributes, shown, extended);
             }
             Self::Lsub => {
                 let attributes: &[_] = if entry.is_selected {
@@ -80,10 +77,27 @@ impl Telling {
                 } else {
                     &["Noselect"]
                 };
-                response::listed(output, ListKind::Lsub, form, attributes, shown, false);
+                let (kind, extended) = (ListKind::Lsub, Extended::Nothing);
+                response::listed(output, kind, form, attributes, shown, extended);
             }
         }
     }
+}
+
+/// The attributes of a Mailbox in a `LIST`.
+pub(super) fn attributes(
+    has_children: bool,
+    is_subscribed: bool,
+    special_use: Option<&'static str>,
+) -> Vec<&'static str> {
+    let children = if has_children {
+        "HasChildren"
+    } else {
+        "HasNoChildren"
+    };
+    let subscribed = is_subscribed.then_some("Subscribed");
+    let attributes = [Some(children), subscribed, special_use];
+    attributes.into_iter().flatten().collect()
 }
 
 impl Selection {
@@ -152,8 +166,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             // What separates the levels, and nothing of any Mailbox.
             let form = self.form();
             let attributes = ["Noselect"];
-            let kind = ListKind::List;
-            response::listed(&mut self.output, kind, form, &attributes, "", false);
+            let (kind, extended) = (ListKind::List, Extended::Nothing);
+            response::listed(&mut self.output, kind, form, &attributes, "", extended);
             return Ok(DONE);
         }
         let patterns = match read_patterns(self.form(), &list.reference, &patterns) {

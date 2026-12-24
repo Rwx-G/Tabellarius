@@ -3,7 +3,8 @@
 //!
 //! [`serve_plaintext`] speaks IMAP4rev1 (RFC 3501) over a connection in
 //! plaintext, up to `STARTTLS`, and gives the stream back; [`serve`] speaks it
-//! over the stream a handshake gave. This crate makes no handshake: whoever
+//! over the stream a handshake gave, and IMAP4rev2 (RFC 9051) with a client
+//! that enables it. This crate makes no handshake: whoever
 //! calls [`serve`] did, through [`Visit::encrypt`], which bounds it.
 //!
 //! What the sessions need from the server is in [`Server`], where [`Site`]
@@ -65,6 +66,21 @@
 //! A client that has a part of an answer takes what comes next for the rest of
 //! it, so a session that ends there says nothing.
 //!
+//! # Searching
+//!
+//! `SEARCH` has the crate `tabellarius_search` find the messages, among all
+//! those of the Mailbox, and gives those the session shows: its client knows
+//! no other. What was found is a bit for each message shown until it is told,
+//! and as long as it is saved for `$` (RFC 5182).
+//!
+//! Before it waits for the others that search, a session sends the answers it
+//! has. It then holds at most the places of its own long command, which no
+//! search waits for: so nobody who waits here is waited for in turn. What it
+//! waits for is taken in one order, that of [`Search`], and given back before
+//! the first byte of the answer.
+//!
+//! [`Search`]: tabellarius_search::Search
+//!
 //! # Changing messages
 //!
 //! `STORE`, `MOVE` and `EXPUNGE` commit a slice of the messages at a time, and
@@ -96,6 +112,7 @@ mod connection;
 mod credential;
 mod fetch;
 mod mail_command;
+mod marks;
 mod message_change;
 mod name;
 mod number_set;
@@ -105,6 +122,7 @@ mod receiver;
 mod response;
 mod resync;
 mod scanner;
+mod search;
 mod section;
 mod server;
 mod session;
@@ -130,5 +148,6 @@ pub mod wire {
     pub use crate::pattern::{Cost, Pattern};
     pub use crate::receiver::{CommandBytes, CommandReceiver, Received};
     pub use crate::resync::{Parameters, Resync, Sample};
+    pub use crate::search::{Refused, Returns, Search, SearchKey};
     pub use crate::whole::{SectionBytes, describe, description, section};
 }

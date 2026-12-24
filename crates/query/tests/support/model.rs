@@ -43,6 +43,7 @@ const FLAGS: &[Flag] = &[
 
 struct Mail {
     uid: u32,
+    modseq: u64,
     flags: &'static [Flag],
     keywords: &'static [&'static str],
     received_at: i64,
@@ -61,6 +62,7 @@ const DAY: i64 = 86_400;
 const MAILS: &[Mail] = &[
     Mail {
         uid: 2,
+        modseq: 5,
         flags: &[Flag::Seen, Flag::Draft],
         keywords: &["$junk"],
         received_at: DAY,
@@ -79,6 +81,7 @@ const MAILS: &[Mail] = &[
     },
     Mail {
         uid: 3,
+        modseq: 90,
         flags: &[Flag::Answered, Flag::Deleted],
         keywords: &[],
         received_at: 3 * DAY - 1,
@@ -97,6 +100,7 @@ const MAILS: &[Mail] = &[
     },
     Mail {
         uid: 7,
+        modseq: 6,
         flags: &[],
         keywords: &["$forwarded", "$junk"],
         received_at: -1,
@@ -108,6 +112,7 @@ const MAILS: &[Mail] = &[
     },
     Mail {
         uid: 9,
+        modseq: 200,
         flags: &[Flag::Flagged],
         keywords: &[],
         received_at: 0,
@@ -139,6 +144,7 @@ enum Tree {
     Sent(Days),
     Larger(u64),
     Smaller(u64),
+    ChangedSince(u64),
     /// Zero is `*`.
     Numbers {
         are_uids: bool,
@@ -211,6 +217,7 @@ impl Mail {
             Tree::Sent(days) => self.is_sent_on(*days),
             Tree::Larger(size) => self.size > *size,
             Tree::Smaller(size) => self.size < *size,
+            Tree::ChangedSince(modseq) => self.modseq >= *modseq,
             Tree::Numbers { are_uids, ranges } => {
                 let place = MAILS.iter().position(|mail| mail.uid == self.uid);
                 let place = 1 + place.expect("a message of the session") as u32;
@@ -258,6 +265,7 @@ impl Mail {
                 .is_some_and(|(at, offset)| days.contains(Day::at(at, offset))),
             Key::Larger(size) => self.size > *size,
             Key::Smaller(size) => self.size < *size,
+            Key::ChangedSince(modseq) => self.modseq >= *modseq,
             Key::Uids(uids) => uids.contains(Uid::new(self.uid).expect("not zero")),
             Key::Text(field, text) => {
                 let text = text.as_str();
@@ -432,6 +440,10 @@ impl Program<'_> {
                 let query = Query::header(name, &text);
                 (Tree::Text(Place::Header(place), text), query)
             }
+            10 => {
+                let modseq = u64::from(self.byte());
+                (Tree::ChangedSince(modseq), Query::changed_since(modseq))
+            }
             _ => {
                 type Search = fn(&str) -> Query;
                 const PLACES: &[(Place, Search)] = &[
@@ -466,7 +478,7 @@ fn resolved(ranges: &[(u32, u32)], are_uids: bool) -> UidSet {
 }
 
 /// Steps that hold no other condition; those after them do.
-const CONDITIONS: u8 = 11;
+const CONDITIONS: u8 = 12;
 /// The step that joins as many conditions as its byte says, or fewer.
 pub const AND: u8 = CONDITIONS;
 /// The same for alternatives.

@@ -108,6 +108,8 @@ async fn any_command_that_uses_the_modseqs_enables_them() {
         ("FETCH 1 (MODSEQ)", 1),
         ("FETCH 1 (UID) (CHANGEDSINCE 1)", 1),
         ("UID STORE 9 (UNCHANGEDSINCE 1) +FLAGS (\\Seen)", 0),
+        ("SEARCH NOT MODSEQ 1", 1),
+        ("UID SEARCH RETURN (SAVE) OR SEEN MODSEQ 1", 0),
     ] {
         let site = with(2).await;
         let mut client = site.reader(USER).await;
@@ -375,6 +377,8 @@ async fn no_modseq_is_given_above_a_removal_that_was_not_told() {
         // It had it, and says so with its MODSEQ.
         "STORE 3 +FLAGS (\\Seen)",
         "FETCH 2 (MODSEQ)",
+        "SEARCH MODSEQ 1",
+        "SEARCH RETURN (MAX) MODSEQ 1",
     ] {
         let told = client.hear(command).await;
         assert_eq!(told.last(), Some(&held), "{command}");
@@ -539,6 +543,81 @@ async fn what_changed_since_is_fetched_with_what_left() {
     let gone = remove(&site, &[4]).await;
     let command = format!("UID FETCH 1:* (UID) (CHANGEDSINCE {now} VANISHED)");
     assert_eq!(client.hear(&command).await, ["* VANISHED 4", &up_to(gone)]);
+}
+
+/// `$` stands for messages in the commands with a condition too, `MODIFIED`
+/// names them, and those that left are none of them.
+#[tokio::test]
+async fn a_saved_result_is_named_with_a_condition() {
+    let site = with(6).await;
+    let mut client = with_qresync(&site).await;
+    client.hear("SELECT INBOX").await;
+    client.hear("SEARCH RETURN (SAVE) 1,3:5").await;
+    let known = modseq(&site).await;
+    remove(&site, &[3]).await;
+    let fifth = flag(&site, &[5, 6], "$seen").await;
+    client.hear("NOOP").await;
+    // The numbers are one less from there on.
+    let command = format!("UID FETCH $ (UID) (CHANGEDSINCE {known} VANISHED)");
+    let expected = [format!("* 4 FETCH (UID 5 MODSEQ ({fifth}))")];
+    assert_eq!(client.hear(&command).await, expected);
+    let command = format!("UID FETCH 2:3,$ (UID) (CHANGEDSINCE {known} VANISHED)");
+    let vanished = "* VANISHED (EARLIER) 3".to_owned();
+    let expected = [vanished, expected[0].clone()];
+    assert_eq!(client.hear(&command).await, expected);
+    for (prefix, modified) in [("", 4), ("UID ", 5)] {
+        let command = format!("{prefix}STORE $ (UNCHANGEDSINCE {known}) +FLAGS.SILENT (x)");
+        let (_, answer) = client.say(&command).await;
+        let expected = format!("OK [MODIFIED {modified}] ");
+        assert!(answer.starts_with(&expected), "{answer}");
+        client.hear("STORE 1,3 -FLAGS.SILENT (x)").await;
+        client.hear("NOOP").await;
+        let flags = site.mail.flags(user(), inbox(&site).await.id).await;
+        assert!(
+            flags
+                .iter()
+                .all(|(_, flags)| !flags.contains(&"x".to_owned()))
+        );
+        // What was changed has a MODSEQ of now: only the fifth is refused.
+        client.hear("SEARCH RETURN (SAVE) 4").await;
+    }
+}
+
+/// The command is short whatever `$` stands for: the room of its answer is
+/// taken for it.
+#[tokio::test]
+async fn the_rest_of_a_saved_result_is_named_with_the_room_it_takes() {
+    let site = Site::open().await;
+    let count = 2 * IMAP_SET_RANGES_MAX as u32 + 2;
+    site.mail.fill(user(), "INBOX", u64::from(count)).await;
+    let known = modseq(&site).await;
+    let odd: Vec<u32> = (1..=count).step_by(2).collect();
+    for uids in odd.chunks(MAIL_OP_MESSAGES_MAX) {
+        flag(&site, uids, "x").await;
+    }
+    let mut client = site.reader(USER).await;
+    client.hear("SEARCH RETURN (SAVE) KEYWORD x").await;
+    let store = format!("UID STORE $ (UNCHANGEDSINCE {known}) +FLAGS.SILENT (\\Seen)");
+    // It enables CONDSTORE, which is told once.
+    let (_, answer) = client.say(&store).await;
+    assert_eq!(answer, "NO [LIMIT] The command asks for too much at once");
+    client.hear("SEARCH RETURN (SAVE) KEYWORD x NOT 1").await;
+
+    let mut others = Vec::new();
+    for _ in 1..IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX {
+        let mut other = site.client().await;
+        other.send("SELECT {9000}").await;
+        assert_eq!(other.response().await, "+ Go on");
+        others.push(other);
+    }
+    let answer = client.ask(&store).await;
+    let expected = "NO [LIMIT] Too many long commands at once; try again later";
+    assert_eq!(answer, expected);
+    drop(others);
+    let (_, answer) = client.say(&store).await;
+    let odd: Vec<_> = odd[1..].iter().map(u32::to_string).collect();
+    let expected = format!("OK [MODIFIED {}] ", odd.join(","));
+    assert!(answer.starts_with(&expected), "{answer:.60}");
 }
 
 /// The last ones left while the client was away: `*` is none of those that are

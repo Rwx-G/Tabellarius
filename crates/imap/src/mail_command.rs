@@ -13,6 +13,7 @@ use crate::message_change::{StoreFlags, Transfer, read_expunged};
 use crate::number_set::NumberSet;
 use crate::resync::{Awareness, Parameters};
 use crate::scanner::{Head, Scanner};
+use crate::search::Search;
 
 /// A command on Mailboxes. The names are as they were sent: how to read them
 /// depends on the session.
@@ -78,6 +79,8 @@ pub enum MailCommand {
     },
     /// `FETCH` or `UID FETCH`.
     Fetch(Fetch),
+    /// `SEARCH` or `UID SEARCH`.
+    Search(Search),
     /// `STORE` or `UID STORE`.
     Store(StoreFlags),
     /// `COPY` or `MOVE`, or one of them by UIDs.
@@ -151,7 +154,7 @@ pub const STATUS_ITEMS: [(&str, StatusDataItemName); 9] = [
 /// Reads what follows the name of a command.
 type Read = fn(Scanner<'_>) -> Option<MailCommand>;
 
-const COMMANDS: [(&str, Read); 23] = [
+const COMMANDS: [(&str, Read); 24] = [
     ("CHECK", |rest| alone(rest, MailCommand::Check)),
     ("SELECT", |rest| select(rest, false)),
     ("EXAMINE", |rest| select(rest, true)),
@@ -184,6 +187,7 @@ const COMMANDS: [(&str, Read); 23] = [
         Some(MailCommand::Lsub { reference, pattern })
     }),
     ("FETCH", |rest| fetch(rest, false)),
+    ("SEARCH", |rest| search(rest, false)),
     ("STORE", |rest| store(rest, false)),
     ("COPY", |rest| transfer(rest, false, false)),
     ("MOVE", |rest| transfer(rest, false, true)),
@@ -194,6 +198,7 @@ const COMMANDS: [(&str, Read); 23] = [
         rest.space()?;
         match rest.atom()?.to_ascii_uppercase().as_str() {
             "FETCH" => fetch(rest, true),
+            "SEARCH" => search(rest, true),
             "STORE" => store(rest, true),
             "COPY" => transfer(rest, true, false),
             "MOVE" => transfer(rest, true, true),
@@ -239,6 +244,7 @@ impl MailCommand {
             Self::Status { items, .. } => has_modseq(items),
             Self::List(list) => has_modseq(&list.status),
             Self::Fetch(fetch) => fetch.items.contains(&FetchItem::ModSeq),
+            Self::Search(search) => search.tells_modseq,
             Self::Store(change) => change.unchanged_since.is_some(),
             _ => false,
         };
@@ -280,6 +286,10 @@ fn taken<T>(
 
 fn fetch(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
     taken(Fetch::read(rest, by_uid), MailCommand::Fetch)
+}
+
+fn search(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
+    Search::read(rest, by_uid).map(MailCommand::Search)
 }
 
 fn store(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
@@ -556,7 +566,8 @@ mod tests {
             "EXPUNGE 1",
             "UID EXPUNGE",
             "UID EXPUNGE 1 2",
-            "UID SEARCH ALL",
+            "UID SEARCH",
+            "UID SORT (DATE) UTF-8 ALL",
             "COPY 1",
             "COPY a b",
             "MOVE 1 a b",

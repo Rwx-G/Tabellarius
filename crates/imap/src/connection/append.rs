@@ -2,7 +2,7 @@
 //! then to a Mailbox once the command ended.
 
 use tabellarius_delivery::{AppendError, AppendTarget, AppendedBytes, DeliveryError};
-use tabellarius_store::{Mailbox, SpoolWriter};
+use tabellarius_store::{Mailbox, MailboxKey, SpoolWriter};
 use tabellarius_types::limits::{
     IMAP_APPEND_PATIENCE, IMAP_APPEND_SILENCE_MAX, IMAP_APPEND_SLOWEST_BYTES_PER_SECOND,
     IMAP_EXCESS_BYTES_MAX, SPOOL_PIECE_BYTES,
@@ -60,6 +60,8 @@ struct Kept {
     /// Dropped after the one before.
     room: Room,
     mailbox: Mailbox,
+    /// What the client called the Mailbox, when it is to be told its name.
+    supplied: Option<String>,
     flags: Flags,
     received_at_unix_ms: Option<i64>,
     header: HeaderBytes,
@@ -204,6 +206,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             writer,
             room,
             mailbox,
+            supplied: self.supplied(&head.name),
             flags,
             received_at_unix_ms: head.received_at_unix_ms,
             header: HeaderBytes::default(),
@@ -321,9 +324,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             Message::Kept(kept)
                 if kept.header.has_utf8 && !in_utf8 && self.form() != NameForm::Utf8 =>
             {
-                // RFC 6855, section 4, and RFC 9755, section 4.
+                // RFC 6855, section 4, and RFC 9755, section 4. RFC 9051 has
+                // such headers.
                 Refusal::Because(Answer::Borrowed(
-                    "NO [CANNOT] The header is not in ASCII; enable UTF8=ACCEPT first",
+                    "NO [CANNOT] The header is not in ASCII; enable IMAP4rev2 or UTF8=ACCEPT first",
                 ))
             }
             Message::Kept(kept) => {
@@ -361,6 +365,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             writer,
             room: _room,
             mailbox,
+            supplied,
             flags,
             received_at_unix_ms,
             ..
@@ -390,6 +395,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         let appended = delivery.append(store, directory, target, message, size_max);
         let answer = match appended.await {
             Ok(appended) => {
+                if let Some(supplied) = supplied {
+                    let key = MailboxKey::Id(mailbox.id);
+                    self.tell_renamed(account, key, &supplied).await;
+                }
                 let uid_validity = mailbox.uid_validity;
                 format!("OK [APPENDUID {uid_validity} {}] Added", appended.uid).into()
             }

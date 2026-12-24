@@ -32,9 +32,10 @@ use super::mail_store::{Kept, empty_store};
 /// The password of every account.
 pub const PASSWORD: &str = "correct horse";
 /// What is listed once somebody signed in.
-pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE IDLE CONDSTORE QRESYNC \
-     NAMESPACE UNSELECT UIDPLUS MOVE CHILDREN \
-     LIST-EXTENDED LIST-STATUS SPECIAL-USE STATUS=SIZE BINARY QUOTA QUOTA=RES-STORAGE UTF8=ACCEPT";
+pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 IMAP4rev2 LITERAL+ ID ENABLE IDLE CONDSTORE \
+     QRESYNC NAMESPACE UNSELECT UIDPLUS MOVE CHILDREN \
+     LIST-EXTENDED LIST-STATUS SPECIAL-USE STATUS=SIZE ESEARCH SEARCHRES BINARY QUOTA \
+     QUOTA=RES-STORAGE UTF8=ACCEPT";
 /// The user whose sign-in takes [`SLOW_SIGN_IN`].
 pub const SLOW: &str = "slow";
 pub const SLOW_SIGN_IN: Duration = Duration::from_secs(4);
@@ -233,10 +234,42 @@ impl Stage {
     }
 }
 
+/// What follows the `ESEARCH` that `written` starts with, or nothing when it
+/// starts with something else. The codec knows none (RFC 4731, section 3.1).
+pub fn after_esearch(written: &[u8]) -> Option<&[u8]> {
+    let told = written.strip_prefix(b"* ESEARCH ")?;
+    let end = told.windows(2).position(|pair| pair == b"\r\n");
+    let (told, after) = told.split_at(end.expect("an answer is cut"));
+    let told = std::str::from_utf8(told).expect("answers are text");
+    let mut words = told.split(' ');
+    assert_eq!(words.next(), Some("(TAG"), "{told}");
+    let tag = words.next().expect("a tag");
+    assert!(tag.starts_with('"') && tag.ends_with("\")"), "{told}");
+    let mut words = words.peekable();
+    words.next_if_eq(&"UID");
+    let mut names = vec!["MODSEQ", "ALL", "COUNT", "MAX", "MIN"];
+    while let Some(name) = words.next() {
+        // Each at most once, in the order they are told in.
+        while names.pop().expect("a name of a result") != name {}
+        let numbers = words.next().expect("a value").split([',', ':']);
+        let numbers: Vec<u64> = numbers
+            .map(|text| text.parse().expect("a number"))
+            .collect();
+        assert!(name == "ALL" || numbers.len() == 1, "{told}");
+        assert!(name == "COUNT" || !numbers.contains(&0), "{told}");
+        assert!(numbers.is_sorted_by(|one, next| one < next), "{told}");
+    }
+    Some(&after[2..])
+}
+
 /// The lines of `written`, each a response the codec reads whole.
 pub fn lines(written: &[u8]) -> Vec<String> {
     let mut rest = written;
     while !rest.is_empty() {
+        if let Some(after) = after_esearch(rest) {
+            rest = after;
+            continue;
+        }
         let read = ResponseCodec::new().decode(rest);
         let Ok((after, response)) = read else {
             panic!("no response: {}", rest.escape_ascii());

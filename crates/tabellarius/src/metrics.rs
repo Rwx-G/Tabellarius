@@ -58,6 +58,7 @@ const fn imap_event_name(event: ImapEvent) -> &'static str {
         ImapEvent::TooManySelected => "too_many_selected",
         ImapEvent::TooManyAppends => "too_many_appends",
         ImapEvent::ListTooCostly => "list_too_costly",
+        ImapEvent::SearchTooCostly => "search_too_costly",
         ImapEvent::SessionPanicked => "session_panicked",
     }
 }

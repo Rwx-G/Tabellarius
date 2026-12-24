@@ -11,15 +11,15 @@ use std::sync::Arc;
 
 use tabellarius_query::Query;
 use tabellarius_search::{
-    IndexedText, ReadingTurns, Search, SearchError, SearchFamily, SearchMemory, SortBy,
-    ThreadedMessage, carry, is_carrier,
+    FoundMessage, IndexedText, ReadingTurns, Search, SearchError, SearchFamily, SearchMemory,
+    SortBy, ThreadedMessage, carry, is_carrier,
 };
 use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{
     AddressGroup, AppendedMessage, Batch, Correspondent, DatabaseName, FlagAction, FlagChange,
-    KeyringFamily, Keyword, MailboxFamily, MailboxOp, MailboxRole, MessageDetails, MessageFields,
-    MessageMetadata, MessagePart, NewMessage, PartContent, PartSource, Registry, SentDate,
-    SequenceFamily, Store,
+    KeyringFamily, Keyword, MailboxFamily, MailboxKey, MailboxOp, MailboxRole, MessageDetails,
+    MessageFields, MessageMetadata, MessagePart, NewMessage, PartContent, PartSource, Registry,
+    SentDate, SequenceFamily, Store,
 };
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
@@ -385,6 +385,20 @@ impl Site {
 
     pub async fn find(&self, mailbox: MailboxId, query: Query) -> Vec<u32> {
         self.try_find(mailbox, query).await.expect("an answer")
+    }
+
+    pub async fn find_with_modseqs(&self, mailbox: MailboxId, query: Query) -> Vec<FoundMessage> {
+        let found =
+            self.search
+                .find_with_modseqs(self.store(), &Unbounded, self.account, mailbox, query);
+        found.await.expect("an answer")
+    }
+
+    /// The MODSEQ of a Mailbox now.
+    pub async fn modseq(&self, mailbox: MailboxId) -> u64 {
+        let key = MailboxKey::Id(mailbox);
+        let read = self.store().mailbox(self.account, key).await;
+        read.expect("read").expect("there").highest_modseq
     }
 
     pub async fn sort(&self, mailbox: MailboxId, query: Query, by: &[SortBy]) -> Vec<u32> {

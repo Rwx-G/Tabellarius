@@ -16,6 +16,7 @@ imap-types.workspace = true
 tabellarius-delivery.workspace = true
 tabellarius-directory.workspace = true
 tabellarius-mime.workspace = true
+tabellarius-query.workspace = true
 tabellarius-search.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true

@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::grammar::end_of_response;
 use super::mail_store::{MailStore, account};
-use super::support::{Over, PASSWORD, Stage};
+use super::support::{Over, PASSWORD, Stage, after_esearch};
 
 pub const USER: u64 = 7;
 
@@ -56,11 +56,21 @@ impl Client {
         };
         let bytes: Vec<u8> = self.unread.drain(..end).collect();
         let response = String::from_utf8(bytes).expect("answers are text");
+        if let Some(after) = after_esearch(response.as_bytes()) {
+            assert!(after.is_empty(), "{response}");
+            return response.strip_suffix("\r\n").expect("whole").to_owned();
+        }
         // The codec knows neither the extended items, nor a piece of BINARY,
-        // nor a NUL among the bytes of a message.
+        // nor a NUL among the bytes of a message, nor that a `message/global`
+        // may be looked into.
         let mut plain = response
+            .replace("(\"message\" \"global\" ", "(\"message\" \"rfc822\" ")
             .replace(" (\"CHILDINFO\" (\"SUBSCRIBED\"))", "")
             .replace('\0', " ");
+        let old_name = plain.find(" (\"OLDNAME\" (\"");
+        if let Some(at) = old_name.filter(|_| plain.ends_with("\"))\r\n")) {
+            plain.replace_range(at..plain.len() - 2, "");
+        }
         for origin in 0..10 {
             plain = plain.replace(&format!("]<{origin}> ~{{"), "] ~{");
         }

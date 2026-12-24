@@ -486,6 +486,9 @@ pub(crate) struct Description {
     pub(crate) envelope: bool,
     pub(crate) body: bool,
     pub(crate) body_structure: bool,
+    /// Whether the client knows that a `message/global` holds a message, as a
+    /// `message/rfc822` does. For RFC 3501 it is a file (RFC 9755, section 6).
+    pub(crate) opens_global: bool,
 }
 
 /// How far a client has a [`Description`].
@@ -541,6 +544,13 @@ impl Description {
         })
     }
 
+    /// The part at the top of the message the part `place` is told to hold.
+    fn message_in(self, parts: Parts<'_>, place: usize) -> Option<usize> {
+        let is_global = parts.get(place)?.media_subtype == "global";
+        let inner = parts.message_in(place);
+        inner.filter(|_| self.opens_global || !is_global)
+    }
+
     fn form_after(self, form: Option<Form>) -> Option<Step> {
         let form = match form {
             None if self.body => Form::Body,
@@ -572,7 +582,7 @@ impl Description {
                 };
                 let first = match part.content {
                     PartContent::Multipart => parts.inside(place).next(),
-                    _ => parts.message_in(place),
+                    _ => self.message_in(parts, place),
                 };
                 Some(match first {
                     Some(first) => Step::Open(form, first),
@@ -648,7 +658,8 @@ impl Description {
                             Form::BodyStructure => b" BODYSTRUCTURE ",
                         });
                     }
-                    open(parts, place, &mut Unstopped(bytes), &mut window)?;
+                    let inner = self.message_in(parts, place);
+                    open(parts, place, inner, &mut Unstopped(bytes), &mut window)?;
                 }
                 Step::Lines(_, _, counted) => {
                     window.put(b" ");
@@ -778,10 +789,12 @@ fn is_text(part: &Part<'_>) -> bool {
     part.content != PartContent::Multipart && told_type(part).0 == "text"
 }
 
-/// Writes the part `place` up to those inside it.
+/// Writes the part `place` up to those inside it. `inner` is the part at the
+/// top of the message it holds.
 fn open(
     parts: Parts<'_>,
     place: usize,
+    inner: Option<usize>,
     bytes: &mut Source<'_>,
     window: &mut Window<'_>,
 ) -> Result<(), StoreError> {
@@ -798,7 +811,7 @@ fn open(
         }
         return Ok(());
     }
-    let inner = parts.message_in(place).and_then(|top| parts.get(top));
+    let inner = inner.and_then(|top| parts.get(top));
     let (media_type, media_subtype) = match inner {
         Some(_) => (part.media_type, part.media_subtype),
         None => told_type(&part),
@@ -943,6 +956,7 @@ mod tests {
             envelope: false,
             body: true,
             body_structure: false,
+            opens_global: false,
         };
         let (start, mut told) = (body.start().expect("an item"), Vec::new());
         let mut bytes = InMemory(b"");

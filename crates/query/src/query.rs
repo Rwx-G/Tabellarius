@@ -45,6 +45,9 @@ pub enum Key {
     Larger(u64),
     /// The message has fewer bytes than this.
     Smaller(u64),
+    /// The message came to the Mailbox or changed at this MODSEQ or after it
+    /// (RFC 7162).
+    ChangedSince(u64),
     /// The message is one of these, which are never none.
     Uids(UidSet),
     /// The message has this text there.
@@ -256,6 +259,12 @@ impl Query {
     /// The messages of fewer bytes than this.
     pub fn smaller(bytes: u64) -> Self {
         Self::one(Key::Smaller(bytes))
+    }
+
+    /// The messages of this MODSEQ or a higher one: that of the last change of
+    /// the message, whatever changed.
+    pub fn changed_since(modseq: u64) -> Self {
+        Self::one(Key::ChangedSince(modseq))
     }
 
     /// The messages with these UIDs. What a client writes, sequence numbers

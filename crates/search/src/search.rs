@@ -148,6 +148,28 @@ impl Search {
         .await
     }
 
+    /// The messages [`Search::find`] finds, in the order of their UIDs, each
+    /// with the MODSEQ it had when it was found.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SearchError`].
+    pub async fn find_with_modseqs<M: SearchMemory>(
+        &self,
+        store: &Store,
+        memory: &M,
+        account: AccountId,
+        mailbox: MailboxId,
+        query: Query,
+    ) -> Result<Vec<FoundMessage>, SearchError> {
+        self.in_time(async {
+            let give = with_modseqs;
+            let matches = self.matches(store, memory, account, mailbox, query, give);
+            Ok(matches.await?.found)
+        })
+        .await
+    }
+
     /// The UIDs of the messages [`Search::find`] finds, in the order of the
     /// keys `by`: the next one decides between messages the ones before find
     /// equal, and the order of the Mailbox between those all of them do,
@@ -172,7 +194,7 @@ impl Search {
         by: &[SortBy],
     ) -> Result<Vec<Uid>, SearchError> {
         self.in_time(async {
-            let matches = self.matches(store, memory, account, mailbox, query, |found| found);
+            let matches = self.matches(store, memory, account, mailbox, query, as_they_are);
             let Matches {
                 mut places,
                 turn: _turn,
@@ -219,7 +241,7 @@ impl Search {
         query: Query,
     ) -> Result<Vec<ThreadedMessage>, SearchError> {
         self.in_time(async {
-            let matches = self.matches(store, memory, account, mailbox, query, |found| found);
+            let matches = self.matches(store, memory, account, mailbox, query, as_they_are);
             let Matches {
                 mut places,
                 turn: _turn,
@@ -252,7 +274,7 @@ impl Search {
         account: AccountId,
         mailbox: MailboxId,
         query: Query,
-        give: fn(Vec<Member>) -> T,
+        give: Give<T>,
     ) -> Result<Matches<'_, T>, SearchError> {
         let words = check(&query)?;
         if query.searches_text() && build_of(store, account).await? != DerivedBuild::Done {
@@ -294,7 +316,7 @@ impl Search {
                     let _memory = memory;
                     let found = find(snapshot, key, size.in_mailbox, &query, &headers)?;
                     Ok(match found {
-                        Found::Messages(found) => Ok(give(found)),
+                        Found::Messages(found) => Ok(give(snapshot, key, found)?),
                         Found::Headers(messages) => Err(messages),
                     })
                 })
@@ -364,11 +386,68 @@ fn key_of(mailbox: MailboxId) -> i64 {
     mailbox.allocated().get().cast_signed()
 }
 
-fn uids_of(found: Vec<Member>) -> Vec<Uid> {
+/// What a search makes of the messages found in a Mailbox, in the snapshot they
+/// were found in.
+type Give<T> = fn(&Snapshot<'_>, i64, Vec<Member>) -> Result<T, StoreError>;
+
+fn as_they_are(_: &Snapshot<'_>, _: i64, found: Vec<Member>) -> Result<Vec<Member>, StoreError> {
+    Ok(found)
+}
+
+/// A message that was found, in the twelve bytes of a `Member`: there may be
+/// many.
+#[derive(Clone, Copy)]
+#[repr(Rust, packed(4))]
+pub struct FoundMessage {
+    modseq: u64,
+    uid: Uid,
+}
+
+impl FoundMessage {
+    /// Its UID.
+    pub fn uid(&self) -> Uid {
+        self.uid
+    }
+
+    /// The MODSEQ of its last change.
+    pub fn modseq(&self) -> u64 {
+        self.modseq
+    }
+}
+
+fn with_modseqs(
+    snapshot: &Snapshot<'_>,
+    mailbox: i64,
+    mut found: Vec<Member>,
+) -> Result<Vec<FoundMessage>, StoreError> {
+    found.sort_unstable_by_key(|member| member.uid);
+    // By the index that has no more than that, whatever was found.
+    let mut modseqs = snapshot.statement(
+        "SELECT uid, modseq FROM memberships INDEXED BY memberships_by_modseq
+         WHERE mailbox_id = ?1",
+    )?;
+    modseqs.each_row([mailbox], |row| {
+        let uid: u32 = row.get(0)?;
+        if let Ok(place) = found.binary_search_by_key(&uid, |member| member.uid) {
+            // The key is not needed any more: no room is taken for another list.
+            found[place].key = row.get(1)?;
+        }
+        Ok(())
+    })?;
+    let found = found.into_iter().filter_map(|member| {
+        Some(FoundMessage {
+            modseq: member.key.cast_unsigned(),
+            uid: Uid::new(member.uid)?,
+        })
+    });
+    Ok(found.collect())
+}
+
+fn uids_of(_: &Snapshot<'_>, _: i64, found: Vec<Member>) -> Result<Vec<Uid>, StoreError> {
     let mut uids = Vec::with_capacity(found.len());
     uids.extend(found.iter().filter_map(|member| Uid::new(member.uid)));
     uids.sort_unstable();
-    uids
+    Ok(uids)
 }
 
 /// The places a search in a Mailbox of so many `messages` takes, for the

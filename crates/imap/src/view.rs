@@ -4,22 +4,45 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use tabellarius_search::FoundMessage;
 use tabellarius_store::{ChangePosition, MessageFlags, OpenedMailbox};
 use tabellarius_types::id::MailboxId;
 use tabellarius_types::limits::IMAP_KEYWORDS_LISTED_MAX_BYTES;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::marks::Marks;
 use crate::number_set::Numbers;
 use crate::response::is_system;
 
-/// The room of the UIDs a session holds, among those of its account and among
-/// all.
+/// The room of the UIDs a session holds, or of the result it saved, among those
+/// of its account and among all.
 #[derive(Debug)]
 pub(crate) struct ViewRoom([OwnedSemaphorePermit; 2]);
 
+/// What `$` stands for (RFC 5182), with its room.
+#[derive(Debug, Default)]
+pub(crate) struct Saved {
+    marks: Arc<Marks>,
+    /// None as long as nothing was saved.
+    _room: Option<ViewRoom>,
+}
+
+impl Saved {
+    pub(crate) fn new(marks: Marks, room: ViewRoom) -> Self {
+        Self {
+            marks: Arc::new(marks),
+            _room: Some(room),
+        }
+    }
+
+    pub(crate) fn marks(&self) -> &Arc<Marks> {
+        &self.marks
+    }
+}
+
 impl ViewRoom {
-    /// Room for `messages`, unless `shares` have it no more. Nobody waits for
-    /// some: a session may keep its own for hours.
+    /// Room for so many `messages`, or bytes of a result, unless `shares` have
+    /// it no more. Nobody waits for some: a session may keep its own for hours.
     pub(crate) fn reserve(shares: &[Arc<Semaphore>; 2], messages: usize) -> Option<Self> {
         let messages = u32::try_from(messages).ok()?;
         let of = |share: &Arc<Semaphore>| Arc::clone(share).try_acquire_many_owned(messages).ok();
@@ -113,6 +136,9 @@ pub(crate) struct View {
     /// The messages, in order, whose flags its client waits for after it
     /// changed them.
     pub(crate) owed: Vec<u32>,
+    /// What `$` stands for, among the messages the client knows of: nothing
+    /// until a search is saved.
+    pub(crate) saved: Saved,
 }
 
 impl View {
@@ -131,6 +157,7 @@ impl View {
             keywords: ToldKeywords::new(),
             hushed: None,
             owed: Vec::new(),
+            saved: Saved::default(),
         }
     }
 
@@ -154,6 +181,37 @@ impl View {
 
     fn place_of(&self, uid: u32) -> Option<usize> {
         self.uids().binary_search(&uid).ok()
+    }
+
+    /// Whether `$` stands for the message `uid` among others.
+    pub(crate) fn is_saved(&self, uid: u32) -> bool {
+        self.place_of(uid)
+            .is_some_and(|place| self.saved.marks.contains(place))
+    }
+
+    /// Those of `uids`, in order, the client knows of.
+    pub(crate) fn marks_of(&self, uids: impl Iterator<Item = u32>) -> Marks {
+        let known = self.uids();
+        let mut marks = Marks::among(known.len());
+        let mut place = 0;
+        for uid in uids {
+            place += known[place..].partition_point(|known| *known < uid);
+            if known.get(place) == Some(&uid) {
+                marks.insert(place);
+            }
+        }
+        marks
+    }
+
+    /// The highest MODSEQ of those of `found`, which are in the order of their
+    /// UIDs, that are at `places`.
+    pub(crate) fn highest_modseq(&self, found: &[FoundMessage], places: &Marks) -> Option<u64> {
+        let is_there = |found: &&FoundMessage| {
+            let place = self.place_of(found.uid().get());
+            place.is_some_and(|place| places.contains(place))
+        };
+        let modseqs = found.iter().filter(is_there).map(FoundMessage::modseq);
+        modseqs.max()
     }
 
     /// The sequence number of a message the client knows of.
@@ -213,6 +271,8 @@ impl View {
         if gone.is_empty() {
             return;
         }
+        let places: Vec<usize> = gone.iter().filter_map(|uid| self.place_of(*uid)).collect();
+        self.saved.marks = Arc::new(self.saved.marks.without(&places));
         let mut next = gone.iter().peekable();
         self.uids.retain(|uid| next.next_if_eq(&uid).is_none());
         self.uids.shrink_to_fit();
