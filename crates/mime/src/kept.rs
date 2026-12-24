@@ -1,24 +1,64 @@
 //! What is kept of a text of a message: one safe line, within a limit.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tabellarius_types::limits::{MIME_IDENTIFIER_MAX_BYTES, MIME_TEXT_MAX_BYTES};
-use tabellarius_types::text::{is_one_line, one_line, shows_nothing};
+use tabellarius_types::text::{is_one_line, on_one_line, one_line, shows_nothing};
 
 use crate::message::Limit;
 
-/// The limits reached so far.
+/// The limits reached so far, and the texts a search reads otherwise than
+/// they are shown ([`Message::as_searched`](crate::Message::as_searched)).
 #[derive(Debug, Default)]
-pub(crate) struct Stops(BTreeSet<Limit>);
+pub(crate) struct Stops {
+    limits: BTreeSet<Limit>,
+    searched: BTreeMap<String, String>,
+}
 
 impl Stops {
     pub(crate) fn add(&mut self, limit: Limit) {
-        self.0.insert(limit);
+        self.limits.insert(limit);
     }
 
-    pub(crate) fn into_limits(self) -> Vec<Limit> {
-        self.0.into_iter().collect()
+    pub(crate) fn into_parts(self) -> (Vec<Limit>, BTreeMap<String, String>) {
+        (self.limits.into_iter().collect(), self.searched)
     }
+
+    #[cfg(test)]
+    pub(crate) fn into_limits(self) -> Vec<Limit> {
+        self.into_parts().0
+    }
+
+    /// Keeps how a search reads `shown`, which `keep` made of `decoded`: the
+    /// embeddings and the overrides of the direction are not there, where
+    /// [`one_line`] leaves a mark that splits a word.
+    fn keep_searched(&mut self, decoded: &str, shown: &str, keep: impl FnOnce(&str) -> String) {
+        if decoded.contains(turns_a_line) {
+            let without: String = decoded.chars().filter(|c| !turns_a_line(*c)).collect();
+            self.searched.insert(shown.to_owned(), keep(&without));
+        }
+    }
+}
+
+/// Whether [`one_line`] makes a mark of `character`, which shows nothing.
+fn turns_a_line(character: char) -> bool {
+    shows_nothing(character) && on_one_line(character) == Some(char::REPLACEMENT_CHARACTER)
+}
+
+/// `text` up to [`MIME_TEXT_MAX_BYTES`].
+fn cut_text(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MIME_TEXT_MAX_BYTES)]
+}
+
+/// `name` up to [`MIME_TEXT_MAX_BYTES`], cut before its end.
+fn cut_name(name: &str) -> Cow<'_, str> {
+    if name.len() <= MIME_TEXT_MAX_BYTES {
+        return Cow::Borrowed(name);
+    }
+    let end = &name[name.ceil_char_boundary(name.len() - FILE_NAME_END)..];
+    let start = &name[..name.floor_char_boundary(MIME_TEXT_MAX_BYTES - end.len())];
+    Cow::Owned(format!("{start}{end}"))
 }
 
 /// The end of a file name that stays when it is cut: its extension says what
@@ -27,11 +67,15 @@ const FILE_NAME_END: usize = 64;
 
 /// A text to show: cut at [`MIME_TEXT_MAX_BYTES`].
 pub(crate) fn text(decoded: &str, stops: &mut Stops) -> String {
-    let mut kept = one_line(decoded).trim().to_owned();
-    if kept.len() > MIME_TEXT_MAX_BYTES {
+    let line = one_line(decoded);
+    let line = line.trim();
+    if line.len() > MIME_TEXT_MAX_BYTES {
         stops.add(Limit::HeaderValues);
-        kept.truncate(kept.floor_char_boundary(MIME_TEXT_MAX_BYTES));
     }
+    let kept = cut_text(line).to_owned();
+    stops.keep_searched(decoded, &kept, |without| {
+        cut_text(one_line(without).trim()).to_owned()
+    });
     kept
 }
 
@@ -39,13 +83,14 @@ pub(crate) fn text(decoded: &str, stops: &mut Stops) -> String {
 pub(crate) fn file_name(decoded: &str, stops: &mut Stops) -> String {
     let name = one_line(decoded);
     let name = name.trim();
-    if name.len() <= MIME_TEXT_MAX_BYTES {
-        return name.to_owned();
+    if name.len() > MIME_TEXT_MAX_BYTES {
+        stops.add(Limit::HeaderValues);
     }
-    stops.add(Limit::HeaderValues);
-    let end = &name[name.ceil_char_boundary(name.len() - FILE_NAME_END)..];
-    let start = &name[..name.floor_char_boundary(MIME_TEXT_MAX_BYTES - end.len())];
-    format!("{start}{end}")
+    let kept = cut_name(name).into_owned();
+    stops.keep_searched(decoded, &kept, |without| {
+        cut_name(one_line(without).trim()).into_owned()
+    });
+    kept
 }
 
 /// Whether `written` is a text to compare as it is: UTF-8 without a control
@@ -89,7 +134,7 @@ mod tests {
         let mut stops = Stops::default();
         let longest = "a".repeat(MIME_TEXT_MAX_BYTES);
         assert_eq!(text(&longest, &mut stops), longest);
-        assert!(stops.0.is_empty());
+        assert!(stops.limits.is_empty());
 
         let wide = format!("a{}", "\u{e9}".repeat(MIME_TEXT_MAX_BYTES));
         let cut = text(&wide, &mut stops);
@@ -103,7 +148,7 @@ mod tests {
         let mut stops = Stops::default();
         let longest = format!("{}.pdf", "a".repeat(MIME_TEXT_MAX_BYTES - 4));
         assert_eq!(file_name(&longest, &mut stops), longest);
-        assert!(stops.0.is_empty());
+        assert!(stops.limits.is_empty());
 
         let name = format!("{}.pdf", "\u{e9}".repeat(MIME_TEXT_MAX_BYTES));
         let cut = file_name(&name, &mut stops);
@@ -135,7 +180,7 @@ mod tests {
         ] {
             assert_eq!(identifier(written, &mut stops), None, "{written:?}");
         }
-        assert!(stops.0.is_empty());
+        assert!(stops.limits.is_empty());
         let long = "a".repeat(MIME_IDENTIFIER_MAX_BYTES + 1);
         assert_eq!(identifier(long.as_bytes(), &mut stops), None);
         assert_eq!(stops.into_limits(), [Limit::HeaderValues]);

@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use tabellarius_delivery::read_message;
 use tabellarius_directory::{Directory, DirectoryFamily};
+use tabellarius_search::{IndexedText, SearchFamily, carry, is_carrier};
 use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{
     AppendedMessage, Batch, Committed, DatabaseName, FlagAction, FlagChange, KeyringFamily,
@@ -57,6 +58,7 @@ async fn open(root: &std::path::Path) -> Arc<Store> {
         .family::<SequenceFamily>()
         .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
+        .family::<SearchFamily>()
         .build()
         .expect("families");
     let data = root.join("data");
@@ -142,8 +144,18 @@ impl MailStore {
         ops: impl IntoIterator<Item = MailboxOp>,
     ) -> Result<Committed, StoreError> {
         let mut batch = Batch::new(Actor::new(Principal::System), Origin::User, AT);
+        let mut texts = Vec::new();
+        let mut changes_index = false;
         for op in ops {
+            if matches!(op, MailboxOp::AppendMessage(_)) {
+                let nothing = IndexedText::of(&tabellarius_mime::read(b""), b"");
+                texts.push(Arc::new(nothing));
+            }
+            changes_index |= is_carrier(&op);
             batch.push::<MailboxFamily>(op);
+        }
+        if changes_index {
+            carry(&mut batch, AT, texts);
         }
         let database = DatabaseName::Account(account);
         self.store.submit(database, batch).await

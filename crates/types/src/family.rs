@@ -88,6 +88,13 @@ impl FamilyId {
         name: "auth",
     };
 
+    /// The full-text index of `search` in each `account.db` (AD-21). It has no
+    /// op: its rows follow those of [`FamilyId::MAILBOX`].
+    pub const SEARCH: FamilyId = FamilyId {
+        code: 11,
+        name: "search",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -100,6 +107,7 @@ impl FamilyId {
         FamilyId::MAILBOX,
         FamilyId::QUEUE,
         FamilyId::AUTH,
+        FamilyId::SEARCH,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

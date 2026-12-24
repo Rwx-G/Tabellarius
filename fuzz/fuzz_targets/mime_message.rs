@@ -1,6 +1,6 @@
 //! Messages (`mime`, AD-15): any bytes, as a stranger sends them. What must
 //! hold of every reading is what the tests of the crate check too. Here the
-//! memory a reading takes is counted as well.
+//! memory a reading takes, and its text for a search, is counted as well.
 
 #![no_main]
 
@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libfuzzer_sys::fuzz_target;
-use tabellarius_types::limits::mime_read_memory_max_bytes;
+use tabellarius_types::limits::{SEARCH_BODY_MAX_BYTES, mime_read_memory_max_bytes};
 
 /// The size a message is brought to when a piece of it is repeated: past
 /// every limit on headers.
@@ -82,10 +82,19 @@ fuzz_target!(|bytes: &[u8]| {
     PEAK.store(before, Ordering::Relaxed);
     let message = tabellarius_mime::read(&bytes);
     let peak = PEAK.load(Ordering::Relaxed) - before;
-    drop(message);
     assert!(
         peak <= mime_read_memory_max_bytes(bytes.len()),
         "{peak} bytes to read {}",
+        bytes.len()
+    );
+    let before = HELD.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let text = tabellarius_mime::searchable_text(&message, &bytes, SEARCH_BODY_MAX_BYTES);
+    let peak = PEAK.load(Ordering::Relaxed) - before;
+    drop((message, text));
+    assert!(
+        peak <= mime_read_memory_max_bytes(bytes.len()),
+        "{peak} bytes for the text of {}",
         bytes.len()
     );
     properties::check(&bytes);

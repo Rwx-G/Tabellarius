@@ -96,7 +96,7 @@
 //! # Bookkeeping
 //!
 //! Each database holds bookkeeping tables (AD-17): those below, the
-//! `oplog`, the derived-table builders (see Derived tables), the consumer
+//! `oplog`, the derived-table builders and builds (see Derived tables), the consumer
 //! watermarks (see Durable consumers), the verified snapshot position and
 //! the truncation floor (see Retention), the mark of a replay in
 //! progress (see Replay and logical dumps), the intents applied there and,
@@ -213,24 +213,37 @@
 //! ([`Batch::derive`]); the writer writes them in the batch's transaction
 //! once every op applied, with the ops as prepared, through a [`DerivedTx`]
 //! that reaches that one derived table and nothing else. Each variant
-//! names the derived tables its ops change ([`Variant::derived`]): a batch
+//! names the derived tables of its family its ops change
+//! ([`Variant::derived`]), and a derived table names the ops of other
+//! families it follows ([`DerivedTable::carried_by`]): a batch
 //! holding such an op without rows for each of them, or carrying rows for
-//! one table twice, is refused before anything runs. Each derived table
-//! has a builder, which writes its rows into the emptied table from the
-//! op-logged tables, reading nothing else but the table itself; replay and
-//! a builder change rebuild the table with it ([`Store::replay`] does; the
-//! background rebuild is a later story).
+//! one table twice, is refused before anything runs.
+//!
+//! A derived table may consist of FTS5 indexes ([`DerivedForm::FullText`]),
+//! the one kind of virtual table a schema may create. Their shadow tables
+//! count as the derived table.
+//!
+//! Each derived table has a builder, for a replay and for the day the
+//! builder changes. One that works at once ([`Rebuild::AtOnce`]) writes the
+//! rows into the emptied table from the op-logged tables, reading nothing
+//! else but the table itself. One that works in steps ([`Rebuild::InSteps`])
+//! is run by the family that owns the table: it asks where the build is
+//! ([`Store::derived_build`]), reads what it needs, and submits the rows of
+//! a step with the position it reached ([`Store::step_derived_build`]), so a
+//! restart loses no committed step. Other batches commit between the steps.
 //!
 //! `store_derived_builders`, a bookkeeping table of each database, records
 //! the builder name and version that built each derived table, written in
 //! the transaction that built it: the one creating a new database's tables
-//! (empty op-logged tables give empty derived tables) or a rebuild. Rows a
-//! batch carries do not change it. A derived table whose recorded builder
-//! is not the registered one, or a derived table added to an existing
-//! database, is reported at open ([`Store::stale_derived`]) and dropped
-//! and created again from its registered schema, empty; nothing is rebuilt
-//! then. A derived table the registry no longer registers is dropped at
-//! open with its record, so registering it again later reports it stale.
+//! (empty op-logged tables give empty derived tables), a rebuild or the last
+//! step of one. Rows a batch carries do not change it. A derived table whose
+//! recorded builder is not the registered one, or a derived table added to
+//! an existing database, is reported at open ([`Store::stale_derived`]),
+//! dropped, created again from its registered schema, empty, and recorded in
+//! `store_derived_builds` as waiting for that builder; later opens report it
+//! and keep it until it is built. A derived table the registry no longer
+//! registers is dropped at open with its records, so registering it again
+//! later reports it stale.
 //!
 //! # Journal tables
 //!
@@ -781,6 +794,7 @@ mod change_flags;
 mod consumers;
 mod database;
 mod deliver_message;
+mod derived_build;
 mod dump;
 mod envelope;
 mod error;
@@ -829,6 +843,7 @@ pub const TEST_ONLY_FEATURES_ENABLED: bool =
 pub const SERVER_KEYS_FILE: &str = tree::SERVER_KEYS;
 mod sequence;
 mod server_keys;
+mod snapshot;
 mod spool;
 mod stage;
 mod transfer_messages;
@@ -844,7 +859,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -865,6 +880,7 @@ pub use database::{
     SEAL_RESERVATION, StaleDerived, Versions,
 };
 pub use deliver_message::{DeliverMessage, DeliveredMessage, NewMessage, StoredMessage};
+pub use derived_build::{DerivedBuild, Reached};
 pub use error::{NotRetirable, ServerKeysError, StoreError};
 pub use freshness::AcceptedCopy;
 pub use intents::{
@@ -898,8 +914,9 @@ pub use message::{
 };
 pub use message_reads::{MessageBytes, MessageRow, MessageRows, MessageText};
 pub use ops::{
-    BlobKind, BlobReference, CodecError, DatabaseKind, DerivedTable, JournalTable,
-    KeyedHashColumns, OpFamily, Seq, StorageEffect, Table, Variant, decode_payload, encode_payload,
+    BlobKind, BlobReference, CodecError, DatabaseKind, DerivedForm, DerivedTable, JournalTable,
+    KeyedHashColumns, OpFamily, OpKind, Rebuild, Seq, StorageEffect, Table, Variant,
+    decode_payload, encode_payload,
 };
 pub use owned_flows::{OpenFlow, OpenFlows, OwnedFlow};
 pub use prune_changes::PruneChanges;
@@ -908,6 +925,7 @@ pub use remove_messages::{DeleteMailbox, RemoveMessages};
 pub use resync_reads::{AbsentUids, Departed};
 pub use retention::Retained;
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
+pub use snapshot::{Snapshot, SnapshotStatement};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
 pub use transfer_messages::TransferMessages;
 pub use tx::{Denial, DerivedTx, JournalTx, Prepare, Statement, Tx, TxError};
@@ -918,6 +936,11 @@ pub use writer::{Batch, Committed, OpFailure, Step};
 pub use seams::{Hanging, OpenPause, PausePoint};
 #[cfg(feature = "test-families")]
 pub use tabellarius_vfs::faults::WalSync;
+#[cfg(feature = "test-families")]
+pub use tabellarius_vfs::{
+    FileRole,
+    read_log::{FileRead, start_read_log, take_read_log},
+};
 
 use crate::account_events::AccountEvents;
 use crate::accounts::OpenAccount;
@@ -1373,6 +1396,56 @@ impl Store {
             .await
     }
 
+    /// [`Store::read`] for a query that may take long, and that may be several
+    /// statements on one state of the database: once the caller drops the
+    /// future, the statement that runs fails within
+    /// [`STOPPABLE_READ_STEPS`](tabellarius_types::limits::STOPPABLE_READ_STEPS)
+    /// steps of SQLite, and the connection is there for the next read. A
+    /// caller sets a deadline by dropping the future at that time.
+    pub async fn read_snapshot<T, F>(&self, name: DatabaseName, query: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Snapshot<'_>) -> Result<T, StoreError> + Send + 'static,
+    {
+        /// Tells the query that its caller left.
+        struct Caller(Arc<AtomicBool>);
+
+        impl Drop for Caller {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let _caller = Caller(Arc::clone(&stopped));
+        let database = self.database(name).await?;
+        let clock = Arc::clone(&self.state()?.clock);
+        let permit = Arc::clone(&database.read_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        self.pool
+            .run(move |on_pool| {
+                let result = database.read_until(on_pool, stopped, query);
+                drop(permit);
+                database.touch(clock.monotonic());
+                result
+            })
+            .await
+    }
+
+    /// [`Store::read`] for the work of the server itself: it does not count
+    /// as a use of an account database, which it may open and which still
+    /// closes once idle.
+    pub async fn read_aside<T, F>(&self, name: DatabaseName, query: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let database = self.database_counted(name, false).await?;
+        self.read_uncounted(database, query).await
+    }
+
     /// The wall time of the store (UTC Unix milliseconds): the clock, never
     /// before the high-water mark `global.db` records. What must not become
     /// valid again when the clock is set back is measured against it.
@@ -1467,8 +1540,9 @@ impl Store {
     }
 
     /// Empties the derived table `table` of `name` and runs its builder in
-    /// one transaction, serialized with the database's writer; replay
-    /// rebuilds every derived table this way.
+    /// one transaction, serialized with the database's writer; replay ends
+    /// with this for every derived table. One built in steps is left empty
+    /// and stale.
     pub(crate) async fn rebuild_derived(
         &self,
         name: DatabaseName,
@@ -1737,6 +1811,8 @@ mod blob_tests;
 mod consumer_tests;
 #[cfg(test)]
 mod deliver_message_tests;
+#[cfg(test)]
+mod derived_build_tests;
 #[cfg(test)]
 mod derived_tests;
 #[cfg(test)]

@@ -7,14 +7,15 @@ use std::ops::Range;
 use mail_parser::{HeaderForm, MessageParser};
 use tabellarius_mime::{
     AddressGroup, Bodies, BodyError, Content, Disposition, Limit, Message, Part, Source,
-    TransferEncoding, read,
+    TransferEncoding, read, searchable_text,
 };
 use tabellarius_types::limits::{
     MIME_ADDRESSES_MAX, MIME_DECODED_SIZE_FACTOR, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
     MIME_HEADER_BLOCK_MAX_BYTES, MIME_HEADER_FIELDS_MAX, MIME_HEADER_ITEMS_MAX,
-    MIME_IDENTIFIERS_MAX, MIME_PARTS_MAX, MIME_PREVIEW_MAX_CHARS, MIME_TEXT_MAX_BYTES,
+    MIME_IDENTIFIERS_MAX, MIME_PARTS_MAX, MIME_PREVIEW_MAX_CHARS, MIME_PREVIEW_SOURCE_MAX_BYTES,
+    MIME_TEXT_MAX_BYTES, SEARCH_BODY_MAX_BYTES,
 };
-use tabellarius_types::text::{is_one_line, shows_nothing};
+use tabellarius_types::text::{is_one_line, searched, shows_nothing};
 
 /// Reads `bytes` and panics when something that must hold does not.
 pub fn check(bytes: &[u8]) -> Message {
@@ -28,6 +29,7 @@ pub fn check(bytes: &[u8]) -> Message {
     check_addresses(&message, bytes);
     check_ranges(&message, bytes);
     check_walk(&message, bytes, budget);
+    check_searchable(&message, bytes);
     if message.is_whole() {
         check_closed(&message, bytes);
         check_structure(&message, bytes);
@@ -270,7 +272,19 @@ fn check_addresses(message: &Message, bytes: &[u8]) {
     }
 }
 
+/// A text and what a search reads for it are the same to a search, but for
+/// the marks that stand for a character that turns a line.
+fn check_searched(message: &Message, shown: &str) {
+    let read = message.as_searched(shown);
+    assert!(is_one_line(read), "{read:?}");
+    assert!(read.len() <= MIME_TEXT_MAX_BYTES);
+    if !shown.contains('\u{fffd}') {
+        assert_eq!(read, shown);
+    }
+}
+
 fn check_texts(message: &Message) {
+    check_searched(message, &message.subject);
     let shown = |text: &str| {
         assert!(is_one_line(text), "{text:?}");
         assert!(text.len() <= MIME_TEXT_MAX_BYTES);
@@ -366,6 +380,75 @@ fn check_ranges(message: &Message, bytes: &[u8]) {
         assert!(*end <= part.header.start, "two leaves overlap: {part:?}");
         *end = part.body.end;
     }
+}
+
+/// The text for a search is lines that are each safe, with nothing that cannot
+/// be seen. A shorter one is the start of a longer one. It starts with what a
+/// search reads of the preview when no text of another message may come
+/// before.
+fn check_searchable(message: &Message, bytes: &[u8]) {
+    let whole = searchable_text(message, bytes, SEARCH_BODY_MAX_BYTES);
+    assert!(whole.len() <= SEARCH_BODY_MAX_BYTES);
+    assert!(
+        whole.is_empty()
+            || whole
+                .lines()
+                .all(|line| is_one_line(line) && line == line.trim())
+    );
+    assert!(!whole.contains("  "));
+    assert!(!whole.chars().any(shows_nothing), "{whole:?}");
+    for shorter in [0, 1, 2, whole.len() / 2, whole.len().saturating_sub(1)] {
+        let cut = searchable_text(message, bytes, shorter);
+        assert!(cut.len() <= shorter);
+        assert!(whole.starts_with(&cut), "{cut:?} {whole:?}");
+    }
+    let holds_none = message
+        .parts
+        .iter()
+        .all(|part| part.content != Content::Message);
+    if holds_none && bytes.len() <= MIME_PREVIEW_SOURCE_MAX_BYTES {
+        // The preview shows U+FFFD for some characters that show nothing.
+        let known = message.preview.split(char::REPLACEMENT_CHARACTER).next();
+        let known: String = known
+            .unwrap_or_default()
+            .chars()
+            .filter_map(searched)
+            .collect();
+        let known = known.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(known.is_empty() || !whole.is_empty(), "{message:?}");
+        if !may_hide_a_start(message, bytes) {
+            assert!(whole.starts_with(&known), "{message:?} {whole:?}");
+            assert!(!message.preview.is_empty() || whole.is_empty(), "{whole:?}");
+        }
+    }
+}
+
+/// Whether a text may start with as many characters that show nothing as a
+/// preview has. The preview then skips that text, and a search does not. In
+/// the charsets that are named here such a character takes a byte that is not
+/// ASCII, or an entity of HTML.
+fn may_hide_a_start(message: &Message, bytes: &[u8]) -> bool {
+    let mut bodies = Bodies::new(message, bytes);
+    message.parts.iter().enumerate().any(|(place, part)| {
+        if part.content != Content::Leaf || part.media_type != "text" {
+            return false;
+        }
+        let is_like_ascii = part.charset.as_deref().is_none_or(|charset| {
+            ["utf-8", "us-ascii", "iso-8859-1"]
+                .iter()
+                .any(|known| charset.eq_ignore_ascii_case(known))
+        });
+        let hidden = |body: &[u8]| {
+            let may_hide = body
+                .iter()
+                .filter(|&&byte| !byte.is_ascii() || byte == b'&');
+            may_hide.count()
+        };
+        !is_like_ascii
+            || bodies
+                .decoded(place)
+                .is_ok_and(|body| hidden(&body) >= MIME_PREVIEW_MAX_CHARS)
+    })
 }
 
 fn check_walk(message: &Message, bytes: &[u8], budget: usize) {

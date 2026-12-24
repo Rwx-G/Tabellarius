@@ -32,6 +32,10 @@ pub(crate) const VFS_NAME: &CStr = c"tabellarius-encrypted";
 /// SQLite passes opcodes it does not know to the VFS.
 pub(crate) const CENSUS_FILE_CONTROL: c_int = 0x5442_0001;
 
+/// The private file control that has the main database file read by blocks of
+/// as many bytes as the `usize` it is given.
+pub(crate) const BLOCKS_FILE_CONTROL: c_int = 0x5442_0002;
+
 /// Every atomic-write capability: SQLite would then write pages through a
 /// batch or without a journal in ways the page cipher does not see whole.
 const ATOMIC_WRITE_CAPABILITIES: c_int = ffi::SQLITE_IOCAP_ATOMIC
@@ -488,6 +492,12 @@ unsafe extern "C" fn x_file_control(
             state.census(request);
             ffi::SQLITE_OK
         }
+        BLOCKS_FILE_CONTROL if state.role() == FileRole::Database => {
+            // SAFETY: only read_by_blocks sends this opcode, with a live
+            // usize; SQLite does not use the opcode itself.
+            state.read_by_blocks(unsafe { *argument.cast::<usize>() });
+            ffi::SQLITE_OK
+        }
         // SAFETY: the argument is what SQLite passed with this opcode.
         _ => unsafe { state.inner().file_control(op, argument) },
     }
@@ -648,6 +658,14 @@ pub(crate) fn run_census(
             ptr::from_mut(request).cast(),
         )
     }
+}
+
+/// Has the main database file of `connection` read by blocks of `bytes`.
+#[allow(unsafe_code, reason = "registered in crates/vfs/UNSAFE.md")]
+pub(crate) fn read_by_blocks(connection: &rusqlite::Connection, mut bytes: usize) -> c_int {
+    // SAFETY: x_file_control reads the number during this call, and SQLite
+    // passes unknown opcodes to the VFS unchanged.
+    unsafe { main_file_control(connection, BLOCKS_FILE_CONTROL, (&raw mut bytes).cast()) }
 }
 
 #[cfg(test)]

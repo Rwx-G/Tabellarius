@@ -354,9 +354,12 @@ fn an_expunge_takes_what_is_marked_and_the_last_copy_goes_to_trash() {
         site.act(AT, MailboxOp::change_flags(trash, vec![1], mark()))
             .await
             .expect("marked");
-        site.act(AT, MailboxOp::expunge(trash, vec![1]))
-            .await
-            .expect("expunged");
+        let destroys = |op: &MailboxOp| match op {
+            MailboxOp::RemoveMessages(op) => op.destroyed().collect::<Vec<_>>(),
+            other => panic!("another op: {other:?}"),
+        };
+        let expunged = site.act(AT, MailboxOp::expunge(trash, vec![1])).await;
+        assert_eq!(destroys(&expunged.expect("expunged")), [trashed[0].message]);
         assert_eq!(site.usage().await, usage - 10);
         let gone = site.store().message(account(), trashed[0].message).await;
         assert_eq!(gone.expect("read"), None);

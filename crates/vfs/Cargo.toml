@@ -18,5 +18,6 @@ thiserror.workspace = true
 [features]
 # `fault-injection`: `faults`, which makes one write to a database file or
 # WAL stop part way, or one sync of a WAL fail, for the tests of the crates
-# above; never on in a release build.
+# above, and `read_log`, which notes the reads of these files; never on in a
+# release build.
 fault-injection = []

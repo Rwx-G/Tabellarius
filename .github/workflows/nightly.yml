@@ -326,6 +326,30 @@ jobs:
           TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
         run: sh scripts/check.sh throughput
 
+  latency:
+    name: Searches of a large account
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the crate registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/tabellarius-cache/cargo-registry
+            ${{ runner.temp }}/tabellarius-cache/advisory-db
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+          restore-keys: cargo-registry-
+      - name: scripts/check.sh latency
+        env:
+          TABELLARIUS_CACHE_DIR: ${{ runner.temp }}/tabellarius-cache
+        run: sh scripts/check.sh latency
+
   burst:
     name: Memory under a burst of mail
     if: github.repository == 'Rwx-G/Tabellarius'

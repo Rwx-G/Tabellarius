@@ -12,10 +12,12 @@
 //!    waiting for them.
 //! 2. The recipients are looked up again, on one snapshot of the directory.
 //! 3. The trace headers are put before the message, and what it says about
-//!    itself is read (`mime`).
+//!    itself is read (`mime`), with the text it is found by
+//!    ([`tabellarius_search`]).
 //! 4. The steps of [`Step`] come here, each with the story that brings it.
 //! 5. The bytes are written as a blob, sealed and synced.
-//! 6. The op that names the blob is committed, then the answer is given.
+//! 6. The op that names the blob is committed with the rows of the message in
+//!    the full-text index, then the answer is given.
 //!
 //! Reading, sealing and syncing run on the blocking pool of the store. A
 //! caller that drops its future stops the delivery between two steps: a
@@ -98,7 +100,7 @@ mod turns;
 pub use append::{AppendError, AppendTarget, AppendedBytes};
 pub use content::IncomingMessage;
 pub use fan_out::FanOut;
-pub use pipeline::{Delivered, Delivery, DeliveryError, Recipient};
+pub use pipeline::{Delivered, Delivery, DeliveryError, ReadingTurn, Recipient, TakenMemory};
 pub use read_again::read_message;
 pub use reception::{Destination, Receipt, ReceiveError, ReceivedMail, Reception};
 pub use steps::{Origin, Step};

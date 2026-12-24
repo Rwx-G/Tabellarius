@@ -139,8 +139,9 @@ fn write_global(fixture: &Fixture, store: &Store, sql: &str) {
 /// The FTS5 table of [`Searching`].
 const SEARCH: &str = "zeta_search";
 
-/// A family owning an FTS5 table. A schema may not create a virtual table
-/// yet, so the test creates it behind the API before this family opens.
+/// A family owning an FTS5 table. Only the schema of a derived table may
+/// create one, so the test creates it behind the API before this family
+/// opens.
 struct Searching;
 
 impl OpFamily for Searching {

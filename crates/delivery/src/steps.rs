@@ -43,18 +43,11 @@ pub enum Step {
     SpamVerdict,
     /// Whether the message fits in the quota (epic 12).
     QuotaAdmission,
-    /// The rows of the full-text index (story 3.9).
-    IndexRows,
 }
 
 impl Step {
     /// Every step, in order.
-    pub const ALL: [Step; 4] = [
-        Step::Filters,
-        Step::SpamVerdict,
-        Step::QuotaAdmission,
-        Step::IndexRows,
-    ];
+    pub const ALL: [Step; 3] = [Step::Filters, Step::SpamVerdict, Step::QuotaAdmission];
 
     /// Whether a message of `origin` goes past the step: an imported one was
     /// filtered and judged where it comes from, and a notification may be

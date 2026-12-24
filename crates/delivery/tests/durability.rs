@@ -18,6 +18,12 @@
 //! message somewhere or takes it away, and one in two is destroyed at the end.
 //! The parent checks what must hold of any account, that each message appended
 //! is there unless it was being destroyed, and that none destroyed came back.
+//!
+//! Meanwhile the child looks after the full-text index of both accounts: it
+//! merges that of the second one each time enough messages were destroyed, and
+//! now and then the parent has both built again, as a new version does. After
+//! each kill the index must have the messages there are, those excepted that
+//! a build was still to come to.
 
 #![forbid(unsafe_code)]
 
@@ -36,18 +42,22 @@ use tabellarius_delivery::{
     AppendError, AppendTarget, AppendedBytes, Delivery, DeliveryError, IncomingMessage, Recipient,
     ReturnPath,
 };
+use tabellarius_directory::Directory;
+use tabellarius_search::{IndexError, SearchFamily, tend};
 use tabellarius_store::{
-    BlobRefusal, DatabaseName, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, Store,
-    StoreError,
+    BlobRefusal, CodecError, DatabaseName, DerivedBuild, DerivedTable, FlagAction, FlagChange,
+    Keyword, MailboxOp, MailboxRole, OpFamily, Rebuild, Store, StoreError, Table, TableLifecycle,
+    Tx, Variant,
 };
 use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
 mod support;
 
-use support::{Rng, add_account, change, check_mail, mailbox_of, start};
+use support::{Rng, add_account, change, check_mail, mailbox_of, start, start_with_index};
 
 /// The directory of the files of a child process; unset in the parent.
 const CHILD: &str = "TABELLARIUS_DELIVERY_DURABILITY_CHILD";
@@ -80,9 +90,50 @@ const FIRST_RECEIVED_AT: i64 = 1_796_515_200_000;
 const AT_ONCE: usize = 4;
 /// The sessions that change the mail of the second account at once.
 const SESSIONS: usize = 2;
+/// After one kill in this many, the index is to be built again.
+const REBUILT_EVERY: u64 = 3;
 /// One message in this many has the bytes of the one before.
 const REPEATED_EVERY: u64 = 5;
 const LONGEST: usize = 300_000;
+
+/// The index as another version of the builder writes it: opening an account
+/// with it drops the rows there are, and so does the next one without it.
+struct OtherVersion;
+
+impl OpFamily for OtherVersion {
+    const ID: FamilyId = SearchFamily::ID;
+    const VARIANTS: &'static [Variant] = SearchFamily::VARIANTS;
+    const TABLES: &'static [Table] = SearchFamily::TABLES;
+    const DERIVED: &'static [DerivedTable<IndexError>] = &[DerivedTable {
+        builder_version: SearchFamily::DERIVED[0].builder_version + 1,
+        rebuild: Rebuild::InSteps,
+        ..SearchFamily::DERIVED[0]
+    }];
+    const LIFECYCLE: &'static [TableLifecycle] = SearchFamily::LIFECYCLE;
+
+    type Op = <SearchFamily as OpFamily>::Op;
+    type Error = IndexError;
+
+    fn variant(op: &Self::Op) -> u16 {
+        SearchFamily::variant(op)
+    }
+
+    fn encode(op: &Self::Op) -> Result<Vec<u8>, CodecError> {
+        SearchFamily::encode(op)
+    }
+
+    fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<Self::Op, CodecError> {
+        SearchFamily::decode(variant, version, payload)
+    }
+
+    fn apply(op: &Self::Op, tx: &Tx<'_>) -> Result<(), IndexError> {
+        SearchFamily::apply(op, tx)
+    }
+
+    fn golden_samples() -> Vec<Self::Op> {
+        SearchFamily::golden_samples()
+    }
+}
 
 /// The files of one data directory and its side channel, removed on drop.
 struct Site(PathBuf);
@@ -318,6 +369,17 @@ fn child_process() {
                 }
             });
         }
+        let (indexed, turns) = (Arc::clone(&store), Arc::clone(&delivery));
+        deliveries.spawn(async move {
+            loop {
+                for account in [account, changed] {
+                    tend(&indexed, &SystemClock, &*turns, account)
+                        .await
+                        .expect("built and merged");
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
         // Without a grace period, so that it takes blobs a delivery is about
         // to name.
         deliveries.spawn(async move {
@@ -500,13 +562,36 @@ struct Seen {
     lost: usize,
     /// Messages of the second account that were destroyed.
     destroyed: usize,
+    /// Builds and merges of an index that a kill cut.
+    builds_cut: usize,
+    merges_cut: usize,
+}
+
+/// Whether a build of the index of `account` and a merge are under way.
+async fn index_work(store: &Store, account: AccountId) -> [bool; 2] {
+    let name = DatabaseName::Account(account);
+    let build = store.derived_build::<SearchFamily>(name, "search_words");
+    let is_merging = store.read(name, |connection| {
+        let is_merging = "SELECT coalesce((SELECT is_merging FROM search_upkeep), 0)";
+        connection.query_row(is_merging, [], |row| row.get(0))
+    });
+    let is_building = matches!(
+        build.await.expect("read"),
+        DerivedBuild::Waiting { position: Some(_) }
+    );
+    [is_building, is_merging.await.expect("read")]
 }
 
 impl Seen {
-    /// Whether a kill landed in a delivery, and a message went through every
-    /// op down to its destruction.
+    /// Whether a kill landed in a delivery, one in the build of an index and
+    /// one in a merge, and a message went through every op down to its
+    /// destruction.
     fn has_all(&self) -> bool {
-        self.delivered > 0 && self.lost > 0 && self.destroyed > 0
+        self.delivered > 0
+            && self.lost > 0
+            && self.destroyed > 0
+            && self.builds_cut > 0
+            && self.merges_cut > 0
     }
 }
 
@@ -533,9 +618,33 @@ async fn check_changes(root: &Path, store: &Store, account: AccountId) -> usize 
     last.values().filter(|&&what| what == "destroyed").count()
 }
 
+async fn close(store: Arc<Store>, directory: Directory) {
+    directory.finish().await;
+    let store = Arc::into_inner(store).expect("the directory let the store go");
+    store.close().await.expect("closed");
+}
+
+/// Has the index of each account built again by the next start.
+async fn drop_the_indexes(root: &Path) {
+    let clock = Arc::new(SystemClock);
+    let (store, directory) = start_with_index::<OtherVersion>(root, clock).await;
+    for account in users(&store, &directory).await {
+        store.has_mailboxes(account).await.expect("opened");
+    }
+    close(store, directory).await;
+}
+
 async fn check(root: &Path) -> Seen {
     let (store, directory) = start(root, Arc::new(SystemClock)).await;
     let [account, changed] = users(&store, &directory).await;
+    let work = [account, changed].map(async |account| index_work(&store, account).await);
+    let mut cut = [0, 0];
+    for work in work {
+        for (count, is_cut) in cut.iter_mut().zip(work.await) {
+            *count += usize::from(is_cut);
+        }
+    }
+    check_mail(&store, account).await;
     let destroyed = check_changes(root, &store, changed).await;
     let rows = inbox(&store, account).await;
 
@@ -582,11 +691,10 @@ async fn check(root: &Path) -> Seen {
         committed: rows.len() - answered,
         lost: asked.len() - rows.len(),
         destroyed,
+        builds_cut: cut[0],
+        merges_cut: cut[1],
     };
-
-    directory.finish().await;
-    let store = Arc::into_inner(store).expect("the directory let the store go");
-    store.close().await.expect("closed");
+    close(store, directory).await;
     seen
 }
 
@@ -620,6 +728,11 @@ fn deliveries_survive_forced_kills() {
             println!("kill {kill}: after {after:?}");
             run_and_kill(&site.0, after);
             seen = runtime.block_on(check(&site.0));
+            total.builds_cut += seen.builds_cut;
+            total.merges_cut += seen.merges_cut;
+            if kill % REBUILT_EVERY == 1 {
+                runtime.block_on(drop_the_indexes(&site.0));
+            }
             kill += 1;
         }
         total.delivered += seen.delivered;
@@ -629,11 +742,16 @@ fn deliveries_survive_forced_kills() {
     }
     println!(
         "deliveries: {kill} kills, {} messages, {} of them never answered, {} deliveries cut, \
-         {} messages of the other account destroyed",
-        total.delivered, total.committed, total.lost, total.destroyed
+         {} messages of the other account destroyed, {} builds and {} merges of an index cut",
+        total.delivered,
+        total.committed,
+        total.lost,
+        total.destroyed,
+        total.builds_cut,
+        total.merges_cut
     );
     assert!(
         total.has_all(),
-        "nothing was delivered, no kill landed in a delivery, or no message was destroyed"
+        "nothing was delivered or destroyed, or no kill landed in a delivery, a build or a merge"
     );
 }

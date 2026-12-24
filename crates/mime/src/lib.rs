@@ -4,9 +4,9 @@
 //!
 //! [`read`] takes any bytes and always gives a [`Message`], which says
 //! whether it is whole. [`Bodies`] then gives the bytes of a part without
-//! parsing again. The crate is pure: it reads no clock, does no I/O and
-//! keeps no state, and no type of `mail-parser`, on which it is built,
-//! appears in what it gives.
+//! parsing again, and [`searchable_text`] the text a search reads. The crate
+//! is pure: it reads no clock, does no I/O and keeps no state, and no type of
+//! `mail-parser`, on which it is built, appears in what it gives.
 //!
 //! It does not check that the sender is who the message says, nor clean
 //! HTML: a text it gives is safe to show on one line, not to put in a page
@@ -27,6 +27,7 @@ mod charset;
 mod described;
 mod file_name;
 mod growth;
+mod header_texts;
 mod headers;
 mod identifiers;
 mod kept;
@@ -34,6 +35,7 @@ mod message;
 mod parameters;
 mod read;
 mod scan;
+mod searchable;
 mod shown;
 mod subject;
 mod transfer;
@@ -48,9 +50,11 @@ mod hostile;
 
 pub use bodies::{Bodies, BodyError};
 pub use described::{address_entries, fields, unfolded, written_identifier, written_parameters};
+pub use header_texts::header_texts;
 pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,
     Message, Part, Source, TransferEncoding,
 };
 pub use read::read;
+pub use searchable::searchable_text;
 pub use transfer::{Decoding, Stretches};

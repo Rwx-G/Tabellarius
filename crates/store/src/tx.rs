@@ -12,7 +12,8 @@
 //!   (replay would not find their rows), and writes to the op-logged
 //!   tables that family registered for this kind of database;
 //! - a family's schema, when a database opens without its tables: creating
-//!   those tables and their indexes only;
+//!   those tables and their indexes only, and FTS5 indexes for a derived
+//!   table registered as such;
 //! - derived rows carried by a batch: reads and writes of the one derived
 //!   table being written, nothing else;
 //! - a derived table's builder: reads of the database's op-logged tables
@@ -22,7 +23,9 @@
 //!
 //! In `prepare`, `apply`, derived rows, builders and journal rows, transaction control,
 //! `PRAGMA`, `ATTACH`, schema changes and the functions that read a clock
-//! or randomness are refused too. The first refusal is recorded, so the writer fails the op even when
+//! or randomness are refused too, but for the one `PRAGMA` FTS5 runs itself.
+//! The shadow tables of an FTS5 index count as the index; that only FTS5
+//! writes them is the defensive flag's doing, which `vfs` sets. The first refusal is recorded, so the writer fails the op even when
 //! the family's code ignores the error it got. `vfs`'s own rule (no file is
 //! ever attached) is checked first in every scope.
 
@@ -39,7 +42,7 @@ use tabellarius_vfs::refuse_attaching_files;
 
 use crate::blobs::{self, BlobRefusal, BlobScope, account_blob_relative};
 use crate::database::lock;
-use crate::ops::{BlobKind, Seq};
+use crate::ops::{BlobKind, DerivedForm, Seq};
 use crate::pool::OnPool;
 
 /// Functions an op may not call, nor a family's schema: they read a clock,
@@ -65,6 +68,58 @@ pub(crate) const NONDETERMINISTIC_FUNCTIONS: &[&str] = &[
 /// The tables a family owns in one kind of database.
 pub(crate) type OwnedTables = Arc<BTreeSet<&'static str>>;
 
+/// The endings of the names FTS5 gives the shadow tables of an index.
+const SHADOW_ENDINGS: [&str; 5] = ["_data", "_idx", "_content", "_docsize", "_config"];
+
+/// The names of the shadow tables the FTS5 index `table` may have.
+pub(crate) fn shadows_of(table: &str) -> impl Iterator<Item = String> + '_ {
+    SHADOW_ENDINGS
+        .into_iter()
+        .map(move |ending| format!("{table}{ending}"))
+}
+
+/// The tables a schema creates or a confined step writes.
+#[derive(Clone)]
+pub(crate) struct Written {
+    pub(crate) tables: OwnedTables,
+    pub(crate) form: DerivedForm,
+}
+
+impl Written {
+    /// Ordinary tables.
+    pub(crate) fn rows(tables: OwnedTables) -> Self {
+        Self {
+            tables,
+            form: DerivedForm::Rows,
+        }
+    }
+
+    /// Whether `table` is one of them, or a shadow table of a full-text one.
+    fn covers(&self, table: &str) -> bool {
+        owns(&self.tables, table)
+            || (self.form == DerivedForm::FullText
+                && self
+                    .tables
+                    .iter()
+                    .flat_map(|index| shadows_of(index))
+                    .any(|shadow| shadow.eq_ignore_ascii_case(table)))
+    }
+
+    /// Whether `context` is the statement by which FTS5 learns that another
+    /// connection wrote to an index: it reads a counter SQLite has no
+    /// function for.
+    fn lets_fts5_watch(&self, context: &AuthContext<'_>) -> bool {
+        self.form == DerivedForm::FullText
+            && matches!(
+                context.action,
+                AuthAction::Pragma {
+                    pragma_name: "data_version",
+                    pragma_value: None,
+                }
+            )
+    }
+}
+
 /// What the write connection's authorizer allows.
 #[derive(Clone)]
 pub(crate) enum Scope {
@@ -80,8 +135,8 @@ pub(crate) enum Scope {
         /// The journal tables of the database's kind.
         unreadable: OwnedTables,
     },
-    /// Creating a family's `tables` and their indexes.
-    Schema(OwnedTables),
+    /// Creating a family's tables and their indexes.
+    Schema(Written),
     /// Writing the rows of a derived table.
     Derived(ConfinedAccess),
     /// Writing the rows of a journal table.
@@ -91,11 +146,10 @@ pub(crate) enum Scope {
 /// What a derived-row writer, a builder or a journal writer may touch.
 #[derive(Clone)]
 pub(crate) struct ConfinedAccess {
-    /// The table being written.
-    pub(crate) writes: OwnedTables,
-    /// The tables it may read: the table written for rows a batch carries
-    /// and for journal rows, the database's op-logged tables and the
-    /// derived table for a builder.
+    /// The table being written, with its companions. It may be read too.
+    pub(crate) writes: Written,
+    /// The other tables that may be read: none for rows a batch carries and
+    /// for journal rows, the database's op-logged tables for a builder.
     pub(crate) reads: OwnedTables,
 }
 
@@ -256,7 +310,7 @@ impl WriteGuard {
                 Scope::Store => Ok(()),
                 Scope::Prepare => prepare_rule(context),
                 Scope::Apply { writes, unreadable } => refuse_reading(&context, &unreadable)
-                    .and_then(|()| apply_rule(context, &writes)),
+                    .and_then(|()| apply_rule(context, |table| owns(&writes, table))),
                 Scope::Schema(tables) => schema_rule(context, &tables),
                 Scope::Derived(access) | Scope::Journal(access) => confined_rule(context, &access),
             }
@@ -492,7 +546,7 @@ fn schema_change(table_name: &str) -> Option<Denial> {
         })
 }
 
-fn apply_rule(context: AuthContext<'_>, tables: &BTreeSet<&'static str>) -> Result<(), Denial> {
+fn apply_rule(context: AuthContext<'_>, may_write: impl Fn(&str) -> bool) -> Result<(), Denial> {
     if let Some(verdict) = read_rule(&context) {
         return verdict;
     }
@@ -509,7 +563,7 @@ fn apply_rule(context: AuthContext<'_>, tables: &BTreeSet<&'static str>) -> Resu
         AuthAction::Insert { table_name }
         | AuthAction::Delete { table_name }
         | AuthAction::Update { table_name, .. } => {
-            if in_main(&context) && owns(tables, table_name) {
+            if in_main(&context) && may_write(table_name) {
                 Ok(())
             } else {
                 Err(
@@ -524,16 +578,21 @@ fn apply_rule(context: AuthContext<'_>, tables: &BTreeSet<&'static str>) -> Resu
 }
 
 /// Reads of the tables of `access` only; then the rule of `apply`, with
-/// the derived or journal table as the one table written.
+/// the derived or journal table as the one table written, and what FTS5
+/// needs for a full-text one.
 fn confined_rule(context: AuthContext<'_>, access: &ConfinedAccess) -> Result<(), Denial> {
     if let AuthAction::Read { table_name, .. } = context.action
-        && !(reads_main(&context) && owns(&access.reads, table_name))
+        && !(reads_main(&context)
+            && (owns(&access.reads, table_name) || access.writes.covers(table_name)))
     {
         return Err(Denial::ForeignRead {
             table: table_name.to_owned(),
         });
     }
-    apply_rule(context, &access.writes)
+    if access.writes.lets_fts5_watch(&context) {
+        return Ok(());
+    }
+    apply_rule(context, |table| access.writes.covers(table))
 }
 
 /// Refuses a read of one of `unreadable`.
@@ -559,17 +618,31 @@ const SCHEMA_TABLE: &str = "sqlite_master";
 const TEMP_SCHEMA_TABLE: &str = "sqlite_temp_master";
 const SEQUENCE_TABLE: &str = "sqlite_sequence";
 
-fn schema_rule(context: AuthContext<'_>, tables: &BTreeSet<&'static str>) -> Result<(), Denial> {
+fn schema_rule(context: AuthContext<'_>, tables: &Written) -> Result<(), Denial> {
     if let Some(verdict) = read_rule(&context) {
         return verdict;
     }
-    let owned = |table: &str| in_main(&context) && owns(tables, table);
+    let owned = |table: &str| in_main(&context) && tables.covers(table);
+    let full_text = tables.form == DerivedForm::FullText;
     let foreign = |table: &str| {
         Err(Denial::ForeignTable {
             table: table.to_owned(),
         })
     };
     match context.action {
+        AuthAction::CreateVtable {
+            table_name,
+            module_name: "fts5",
+        } if full_text => {
+            if owned(table_name) {
+                Ok(())
+            } else {
+                foreign(table_name)
+            }
+        }
+        // FTS5 fills its shadow tables, and the schema sets the options.
+        AuthAction::Insert { table_name } if full_text && owned(table_name) => Ok(()),
+        AuthAction::Pragma { .. } if tables.lets_fts5_watch(&context) => Ok(()),
         AuthAction::CreateTable { table_name } => {
             if owned(table_name) || (in_main(&context) && table_name == SEQUENCE_TABLE) {
                 Ok(())
@@ -796,9 +869,10 @@ impl<'a> Tx<'a> {
 }
 
 /// The handle derived rows are written through: SQL on the write
-/// transaction that writes one derived table and nothing else. Handed to
-/// the rows a batch carries ([`Batch::derive`](crate::Batch::derive)), it
-/// reads that table only; handed to a builder
+/// transaction that writes one derived table, with its companions, and
+/// nothing else. Handed to the rows a batch carries
+/// ([`Batch::derive`](crate::Batch::derive)), it reads that table only;
+/// handed to a builder or a step of a build
 /// ([`DerivedTable::rebuild`](crate::DerivedTable::rebuild)), it reads the
 /// database's op-logged tables and that table.
 pub struct DerivedTx<'a> {
@@ -810,6 +884,11 @@ impl<'a> DerivedTx<'a> {
         Self {
             sql: Sql { connection, guard },
         }
+    }
+
+    /// Prepares a statement to run for each of many rows.
+    pub fn statement(&self, sql: &str) -> Result<Statement<'_>, TxError> {
+        self.sql.statement(sql)
     }
 
     /// Runs one statement and returns the number of rows it changed.

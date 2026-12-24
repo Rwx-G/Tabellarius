@@ -331,6 +331,20 @@ pub const SIGN_IN_FAULT_LOG_INTERVAL: Duration = TLS_FAULT_LOG_INTERVAL;
 /// list, one resync and one search).
 pub const STORE_READ_POOL_CONNECTIONS: usize = 2;
 
+/// The steps of SQLite between two looks at whether a read that can be
+/// stopped should go on: some microseconds of work, so the look costs nothing
+/// that shows and a read stops at once. Decided by story 3.9.
+pub const STOPPABLE_READ_STEPS: i32 = 100;
+
+/// What a read that can be stopped reads of a database file at once, whatever
+/// the page it needs: it may have thousands to wait for, which are near each
+/// other and seldom in a row. Measured by story 3.9 on the first search of an
+/// account of 50,000 messages, with nothing of it in memory: the search with the
+/// most reads waits 605 times for the disk instead of 2,735, and has it read
+/// 42 MB instead of 12. Blocks of 256 KiB would wait less still, and have an
+/// ordinary search read 40 MB.
+pub const SNAPSHOT_READ_BLOCK_BYTES: usize = 64 * KIB as usize;
+
 /// AD-3: write connections of one database.
 pub const STORE_WRITE_CONNECTIONS: usize = 1;
 
@@ -349,6 +363,11 @@ pub const SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION: u64 = 512 * KIB;
 /// caches, the sessions, the selected mailboxes and the channels, divided
 /// by the connections. That figure also holds the WAL index, budgeted
 /// apart below; the rest is margin for the real schema's statements.
+///
+/// The full-text index adds some 120 KiB an account, measured by story 3.9 on
+/// 50 accounts that each took five messages: half of it is pages of its tables
+/// in the page cache, the rest FTS5 itself, on the connection that writes. It
+/// fits in what the WAL index is counted twice for.
 pub const SQLITE_CONNECTION_OVERHEAD_BYTES: u64 = 80 * KIB;
 
 /// The WAL index the S2 VFS keeps in process memory, per database: two of
@@ -1971,6 +1990,201 @@ pub const MIME_PREVIEW_MAX_CHARS: usize = 256;
 /// text. Chosen by story 2.9: the style sheets of a newsletter come before
 /// its text and take less. A text that starts further has no preview.
 pub const MIME_PREVIEW_SOURCE_MAX_BYTES: usize = 256 * 1024;
+
+/// FR-62: the text of the parts of one message that is indexed, in bytes of
+/// UTF-8, without the characters that show nothing. What follows is not found
+/// by a search of the text, nor what [`SEARCH_SOURCE_MAX_BYTES`] leaves out:
+/// an operator has to be told of both.
+pub const SEARCH_BODY_MAX_BYTES: usize = 1_000_000;
+
+/// AD-15: the bytes read of the body of one part to find its text for the
+/// index, as transferred. Chosen by story 3.9: [`SEARCH_BODY_MAX_BYTES`] of a
+/// text that is not ASCII fit in quoted-printable, which takes three bytes
+/// for one, and so does an HTML text with several times its length of markup.
+/// A text that starts further, after a picture written in the HTML itself for
+/// instance, is not indexed.
+pub const SEARCH_SOURCE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+const _: () = assert!(SEARCH_SOURCE_MAX_BYTES >= 3 * SEARCH_BODY_MAX_BYTES);
+
+// The encoded messages that wait to be searched are no longer than the
+// message they come from. Beside them there are either those that one of them
+// holds, once decoded, or the body of one part, its text and what is left of
+// that text without the markup. A byte that does not decode takes three, for
+// which the buffer of the text doubles twice. Then come the text found and
+// that of the part, whose buffers double too and are copied when they do.
+const _: () = {
+    const PART: usize = (1 + 4 + 3) * SEARCH_SOURCE_MAX_BYTES + 2 * 3 * SEARCH_BODY_MAX_BYTES;
+    const BESIDE: usize = if PART > MESSAGE_SIZE_MAX_DEFAULT_BYTES {
+        PART
+    } else {
+        MESSAGE_SIZE_MAX_DEFAULT_BYTES
+    };
+    assert!(
+        MESSAGE_SIZE_MAX_DEFAULT_BYTES + BESIDE <= MIME_READ_MEMORY_MAX_BYTES,
+        "the text of a message takes more memory than its reading, which is what is counted"
+    );
+};
+
+/// FR-62: the bytes of UTF-8 of one header, or of the names of the files of
+/// a message together, that are indexed. What follows is not found. Chosen by
+/// story 3.9: as many recipients as [`MIME_ADDRESSES_MAX`] fit, or as many
+/// files, with names of an ordinary length.
+pub const SEARCH_FIELD_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// What the full-text index gathers in memory for one of its tables before it
+/// writes a segment, in bytes. The connection that writes holds it during a
+/// commit, for each of the two tables. Chosen by story 3.9: the words of an
+/// ordinary message fit many times, and those of the longest text make some
+/// segments more.
+pub const SEARCH_INDEX_GATHERED_BYTES: usize = 256 * KIB as usize;
+
+/// The time a search has, the wait for its turn included (AD-21): then it is
+/// stopped, wherever it is. A client that waits longer shows an error of its
+/// own. Decided by the specification of story 3.9.
+pub const SEARCH_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The searches that run at once, those of all the accounts together; one
+/// account has one at a time. So one of the
+/// [`STORE_READ_POOL_CONNECTIONS`] of an account is left to its other
+/// sessions, and most of [`STORE_BLOCKING_THREADS`] to the rest of the
+/// server. Decided by the specification of story 3.9.
+pub const SEARCHES_AT_ONCE: usize = 4;
+
+const _: () = assert!(STORE_READ_POOL_CONNECTIONS > 1 && SEARCHES_AT_ONCE < STORE_BLOCKING_THREADS);
+
+/// The memory of one search of a Mailbox of
+/// [`SEARCH_MESSAGES_PER_PLACE`] messages: their numbers, those of the
+/// messages each condition finds and the block it reads the database by, or the
+/// header of one message. What the index takes beside it is
+/// [`SEARCH_INDEX_BYTES_PER_MESSAGE`] and
+/// [`SEARCH_INDEX_BYTES_PER_WORD_AND_SEGMENT`].
+pub const SEARCH_MEMORY_BYTES: u64 = MIB;
+
+/// The messages of a Mailbox for which a search takes one of the
+/// [`SEARCHES_AT_ONCE`] places. In a larger one it takes several, all of them
+/// at most. Those of the largest Mailbox of the reference load of NFR-6.
+pub const SEARCH_MESSAGES_PER_PLACE: usize = 50_000;
+
+/// What a search holds for each message of the Mailbox: its key and its UID, and
+/// a bit for each condition that waits for another one.
+const SEARCH_BYTES_PER_MESSAGE: usize = 8 + 4 + 2 * QUERY_DEPTH_MAX / 8;
+
+const _: () = assert!(
+    (SEARCH_MESSAGES_PER_PLACE * SEARCH_BYTES_PER_MESSAGE + SNAPSHOT_READ_BLOCK_BYTES) as u64
+        <= SEARCH_MEMORY_BYTES,
+    "a search takes more memory than is counted for it"
+);
+
+// They are statements of SQLite, and what they gather is of that line of the
+// budget.
+const _: () = assert!(
+    SEARCHES_AT_ONCE as u64 * SEARCH_MEMORY_BYTES <= SQLITE_TEMP_STORE_BYTES,
+    "the searches take more memory than the statements of SQLite have"
+);
+
+/// The memory the index takes to find the start of a word, for each message of
+/// the account: FTS5 gathers every place of every word that starts so before
+/// it gives the first message, twice at its peak. A search of a text takes that
+/// much of the memory of the deliveries, [`DELIVERY_SMALL_MEMORY_BYTES`], for
+/// as long as it runs.
+///
+/// Story 3.9 measured 88 bytes, in 50,000 messages of 600 words, for the
+/// commonest word, which is one in sixteen of all the words, as `the` is in
+/// English. The rest is for the longer words that start so.
+/// `crates/search/tests/latency.rs` holds that search to it.
+pub const SEARCH_INDEX_BYTES_PER_MESSAGE: u64 = 128;
+
+/// The most memory of the deliveries one search takes, whatever the account
+/// has: half of what the small messages have, so that mail goes on arriving.
+pub const SEARCH_INDEX_MEMORY_MAX_BYTES: u64 = DELIVERY_SMALL_MEMORY_BYTES / 2;
+
+/// The words of one text that is searched, each run of three characters
+/// counting for one where a text is found within words: 130 characters of a
+/// subject. A search with a longer text is refused, and not shortened. FTS5
+/// opens each segment of the index for each word
+/// ([`SEARCH_INDEX_BYTES_PER_WORD_AND_SEGMENT`]): 64 KB of short words took more
+/// than 1 GB. Decided in the review of story 3.9: more than a sentence. A query
+/// has [`QUERY_TEXT_KEYS_MAX`] texts, searched one after the other, so as many
+/// times that at most.
+pub const SEARCH_TEXT_WORDS_MAX: usize = 128;
+
+/// The bytes of UTF-8 of one text that is searched, whatever its words are.
+/// Decided in the review of story 3.9: a line of a header fits, which has 998
+/// (RFC 5322, section 2.1.1), as a client searches for a `Message-ID`.
+pub const SEARCH_TEXT_MAX_BYTES: usize = 1_024;
+
+/// The memory FTS5 takes for each word of a text in each segment of the index:
+/// a leaf or two and its place in them. Story 3.9 measured up to 6 KB, in the
+/// index of 50,000 messages in one segment and in one of 15 segments. The rest
+/// is for words that go over two leaves. `crates/search/tests/latency.rs` holds
+/// the longest text to it.
+pub const SEARCH_INDEX_BYTES_PER_WORD_AND_SEGMENT: u64 = 10 * KIB;
+
+/// The messages whose header is read from their bytes for one search, for a
+/// condition on a header that is not in the index. A search that would read
+/// more is refused. Decided by the specification of story 3.9.
+pub const SEARCH_HEADERS_READ_MAX: usize = 1_000;
+
+// The headers are read once the numbers of the messages were let go of.
+const _: () = assert!(MIME_HEADER_BLOCK_MAX_BYTES as u64 <= SEARCH_MEMORY_BYTES);
+
+/// How often the index of each account is looked after: what is left to index
+/// and what is to be merged. Chosen by story 3.9: an account that is not in
+/// use is opened for it, so not more often.
+pub const SEARCH_UPKEEP_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// How long an account whose index could not be built waits before the next
+/// try. Decided in the review of story 3.9: a search of a text has no answer
+/// meanwhile, and what fails usually passes, as a full disk that an operator
+/// makes room on. A failure is an error of the journal each time.
+pub const SEARCH_BUILD_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How long the oldest deletion of an account waits before its index is
+/// merged, which is when the words of the message leave it. Decided in the
+/// review of story 3.9: a merge writes the whole index again, so not each day
+/// for an account that deletes a message each day. With
+/// [`SEARCH_UPKEEP_INTERVAL`], the words stay eight days at most, and the time
+/// of the merge.
+pub const SEARCH_MERGE_AFTER: Duration = Duration::from_secs(7 * DAY_SECONDS);
+
+/// The part of the messages of an account, one in so many, whose deletions
+/// have its index merged before [`SEARCH_MERGE_AFTER`]: the index then holds
+/// so much that nothing finds. Decided with it.
+pub const SEARCH_MERGE_FRACTION: u64 = 10;
+
+/// The pages one step of a merge writes, during which no other batch of the
+/// account commits. Measured by story 3.9 on an index of 40,000 messages:
+/// 176 steps, the longest of 26 ms.
+pub const SEARCH_MERGE_STEP_PAGES: i64 = 64;
+
+/// The most messages one step of a rebuild of the index writes. A capacity
+/// chosen by story 3.9.
+pub const SEARCH_REBUILD_STEP_MESSAGES: usize = 32;
+
+/// The text past which a step of a rebuild takes no other message, so that
+/// the batches of the account wait for a short time only. A capacity chosen by
+/// story 3.9.
+pub const SEARCH_REBUILD_STEP_BYTES: usize = 256 * KIB as usize;
+
+/// AD-21: the conditions one search may have. Each is a term of an SQL
+/// statement. A capacity chosen by story 3.9, not measured: far more than the
+/// form of a mail client offers.
+pub const QUERY_KEYS_MAX: usize = 64;
+
+/// AD-21: the conditions of one search on a text (an address, a header, the
+/// body), a part of [`QUERY_KEYS_MAX`]. Each may be a search of its own in the
+/// index, or read the headers of messages, which is what a search costs. A
+/// capacity chosen by story 3.9, not measured.
+pub const QUERY_TEXT_KEYS_MAX: usize = 16;
+
+const _: () = assert!(QUERY_TEXT_KEYS_MAX < QUERY_KEYS_MAX);
+
+/// AD-21: how deep the conditions of one search are, one that stands alone
+/// being at one. Whoever walks a query does so by recursion, and SQLite
+/// nests its expressions the same way. Alternatives of alternatives count
+/// once, so a long list of them is not deep. A capacity chosen by story 3.9.
+pub const QUERY_DEPTH_MAX: usize = 8;
 
 /// AD-15: the encoded metadata of one message, which its row and its op both
 /// hold: what the message says about itself is what somebody else chose. A

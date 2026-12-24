@@ -2,6 +2,7 @@
 //! finds the accounts in its directory, one after the other.
 
 use tabellarius_store::{MailboxFamily, MailboxName, MailboxOp, MailboxRole};
+use tabellarius_types::limits::MAINTENANCE_INTERVAL;
 
 use super::*;
 use crate::supervisor::account_after;
@@ -71,21 +72,26 @@ fn the_server_prunes_the_old_changes_of_every_account_it_has() {
     });
     site.hand_over();
 
-    // Nobody signs in and no mail comes: what opens an account is its turn.
-    let mut server = site.serve();
-    server.wait_ready();
-    for open in 1..=accounts.len() {
-        wait_until("the next account has its turn", || {
-            let status = site.administer(&["status"]);
-            status.contains(&format!("account databases  {open} open\n"))
-        });
-    }
-    server.stop();
-    let copy = copy_of(&site);
-    current_thread().block_on(async {
-        let store = open_store(&copy, Registries::assemble(), Arc::new(SystemClock)).await;
-        // The stop may have come within the turn of the last one.
-        assert_eq!(changes(&store, accounts[0]).await, 0);
-        store.close().await.expect("closed");
+    // Nobody signs in and no mail comes: what prunes an account is its turn,
+    // of which each round of the maintenance has one. Its files can be looked
+    // at once the server ended, so a machine that is slow gets longer runs.
+    let rounds = u32::try_from(accounts.len() + 1).expect("few");
+    let shortest = MAINTENANCE_INTERVAL * rounds;
+    let is_pruned = [1, 2, 4].into_iter().any(|times| {
+        let mut server = site.serve();
+        server.wait_ready();
+        std::thread::sleep(shortest * times);
+        server.stop();
+        let copy = copy_of(&site);
+        current_thread().block_on(async {
+            let store = open_store(&copy, Registries::assemble(), Arc::new(SystemClock)).await;
+            let mut left = 0;
+            for account in accounts {
+                left += changes(&store, account).await;
+            }
+            store.close().await.expect("closed");
+            left == 0
+        })
     });
+    assert!(is_pruned, "some old changes are still there");
 }

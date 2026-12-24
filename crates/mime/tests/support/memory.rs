@@ -32,7 +32,6 @@ pub fn peak_of<T>(work: impl FnOnce() -> T) -> (T, usize) {
 
 /// The environment of a process whose allocator gives back what is freed, so
 /// that several peaks may be measured in it (mallopt(3)).
-#[allow(dead_code, reason = "one of the two users measures once a process")]
 pub const GIVE_BACK: [(&str, &str); 3] = [
     ("MALLOC_MMAP_THRESHOLD_", "65536"),
     ("MALLOC_TRIM_THRESHOLD_", "65536"),

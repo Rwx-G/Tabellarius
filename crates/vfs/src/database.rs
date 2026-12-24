@@ -20,7 +20,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use tabellarius_crypto::{Dek, KeyGeneration, Keyring, SealCeiling};
 
 use crate::error::{PageFailure, RefusedFile, VfsError, clear_page_failure};
-use crate::ffi::{VFS_NAME, register, run_census, set_reserved_bytes};
+use crate::ffi::{VFS_NAME, read_by_blocks, register, run_census, set_reserved_bytes};
 use crate::file::{Census, CensusRequest};
 use crate::keys::KeySet;
 use crate::layout::{self, FRAME_LEN, Frame, PAGE_SIZE, RESERVED_BYTES, Salts};
@@ -470,6 +470,19 @@ impl EncryptedDatabase {
         Ok(())
     }
 
+    /// Has `connection` read the database file by blocks of `bytes` from now
+    /// on, or by pages again for zero: what a query with many pages to wait
+    /// for costs a disk, when they are near each other and in no order. The
+    /// block is held in memory once. The WAL is read as before.
+    pub fn read_by_blocks(&self, connection: &Connection, bytes: usize) -> Result<(), VfsError> {
+        match read_by_blocks(connection, bytes) {
+            ffi::SQLITE_OK => Ok(()),
+            // The file control reached a file outside this VFS.
+            ffi::SQLITE_NOTFOUND => Err(VfsError::ForeignConnection),
+            code => Err(sqlite_error(code)),
+        }
+    }
+
     fn census(
         &self,
         connection: &Connection,
@@ -764,13 +777,19 @@ pub fn refuse_attaching_files(context: AuthContext<'_>) -> Authorization {
 
 /// Sets up a connection: temporary storage in memory; `synchronous =
 /// FULL`, which the torn-tail rule relies on (a commit is synced before
-/// any later frame is written); page size, reserved bytes and WAL mode
-/// for a database without pages; an authorizer that refuses to attach
+/// any later frame is written); `secure_delete`, which writes zeros over
+/// what is deleted; page size, reserved bytes and WAL mode for a database
+/// without pages; an authorizer that refuses to attach
 /// files; and the defensive flag, which keeps `sqlite_dbpage`,
 /// `writable_schema` and `journal_mode = OFF` out of reach.
 fn configure(connection: &mut Connection) -> Result<(), VfsError> {
     connection.pragma_update(None, "temp_store", "MEMORY")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
+    let overwrites: i64 =
+        connection.pragma_update_and_check(None, "secure_delete", "ON", |row| row.get(0))?;
+    if overwrites != 1 {
+        return Err(VfsError::KeepsDeleted(overwrites));
+    }
     let page_count: u32 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
     if page_count == 0 {
         connection.pragma_update(None, "page_size", PAGE_SIZE as i64)?;

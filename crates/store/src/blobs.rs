@@ -24,7 +24,7 @@ use tabellarius_crypto::{
     reseal_blob,
 };
 use tabellarius_types::family::FamilyId;
-use tabellarius_types::id::{AccountId, QueueBlobId};
+use tabellarius_types::id::{AccountId, AllocatedId, MessageId, QueueBlobId};
 use tabellarius_types::limits::{
     BLOB_COLLECTION_FILES_PER_TRANSACTION, BLOB_COLLECTION_GRACE, BLOB_COLLECTION_MIN_INTERVAL,
 };
@@ -1553,7 +1553,54 @@ impl Store {
         id: BlobId,
         output: W,
     ) -> Result<(u64, W), StoreError> {
-        let (keyring, _) = self.account_blob_keys(account).await?;
+        self.open_account_blob_counted(account, id, output, true)
+            .await
+    }
+
+    /// Opens the bytes of message `id` of `account` into `output`, as
+    /// [`Store::open_account_blob`] does. `None` when the account has no such
+    /// message, or no longer. It is for the work of the server itself: it does
+    /// not count as a use of the account, as [`Store::read_aside`] does not.
+    pub async fn open_message_aside<W: Write + Send + 'static>(
+        &self,
+        account: AccountId,
+        id: MessageId,
+        output: W,
+    ) -> Result<Option<(u64, W)>, StoreError> {
+        let name = DatabaseName::Account(account);
+        let key = id.allocated().get().cast_signed();
+        let blob = self
+            .read_aside(name, move |connection| {
+                let blob = "SELECT blob_id FROM messages WHERE id = ?1";
+                connection
+                    .query_row(blob, [key], |row| {
+                        let blob: String = row.get(0)?;
+                        blob.parse::<BlobId>().map_err(|error| {
+                            let kind = rusqlite::types::Type::Text;
+                            rusqlite::Error::FromSqlConversionFailure(0, kind, Box::new(error))
+                        })
+                    })
+                    .optional()
+            })
+            .await?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        self.open_account_blob_counted(account, blob, output, false)
+            .await
+            .map(Some)
+    }
+
+    async fn open_account_blob_counted<W: Write + Send + 'static>(
+        &self,
+        account: AccountId,
+        id: BlobId,
+        output: W,
+        counts_as_use: bool,
+    ) -> Result<(u64, W), StoreError> {
+        let (keyring, _) = self
+            .account_blob_keys_counted(account, counts_as_use)
+            .await?;
         let state = Arc::clone(self.state()?);
         let path =
             account_blob_root(&state.data_directory, account).join(account_blob_relative(&id));
@@ -1628,7 +1675,16 @@ impl Store {
         &self,
         account: AccountId,
     ) -> Result<(Arc<Keyring>, Arc<MacKey>), StoreError> {
-        self.account_database(account).await?;
+        self.account_blob_keys_counted(account, true).await
+    }
+
+    async fn account_blob_keys_counted(
+        &self,
+        account: AccountId,
+        counts_as_use: bool,
+    ) -> Result<(Arc<Keyring>, Arc<MacKey>), StoreError> {
+        self.account_database_counted(account, counts_as_use)
+            .await?;
         lock(&self.state()?.accounts)
             .get(&account)
             .map(|open| (open.keyring(), Arc::clone(&open.blob_id_key)))

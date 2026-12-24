@@ -15,6 +15,9 @@
 /// The hostile messages the tests of `mime` read.
 #[path = "../../crates/mime/tests/support/shapes.rs"]
 mod mime_shapes;
+/// What the tests of `query` compare its searches with.
+#[path = "../../crates/query/tests/support/model.rs"]
+mod query_model;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -49,6 +52,7 @@ use tabellarius_fuzz::{
     has_signed_in, imap_commands, imap_stage, is_like, master_keys, read_imap, runtime,
     scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
 };
+use tabellarius_query::LimitPassed;
 use tabellarius_queue::QueueFamily;
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{
@@ -61,7 +65,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     IMAP_BAD_COMMANDS_MAX, IMAP_COMMAND_MAX_BYTES, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
-    MIME_PARTS_MAX,
+    MIME_PARTS_MAX, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
 };
 
 const WRITE_SEEDS: &str = "TABELLARIUS_WRITE_SEEDS";
@@ -1197,6 +1201,57 @@ fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// Searches as programs of the model: one with every step, one at each limit
+/// and one past it.
+fn query_seeds() -> BTreeMap<String, Vec<u8>> {
+    use query_model::{AND, FLAG, NOT, OR, TEXT, TEXTS, check};
+    let flags = |count: usize| [FLAG, 0].repeat(count);
+    let texts = |count: usize| [TEXT, 0, 3].repeat(count);
+    // Each level is another list than the one below, so none goes away.
+    let nested = |depth: usize| {
+        let mut program = flags(1);
+        for level in 1..depth {
+            program.extend([FLAG, 1, [AND, OR][level % 2], 2]);
+        }
+        program
+    };
+    let every_step: Vec<u8> = (0..=NOT).flat_map(|step| [step, 1, 2, 3, 4]).collect();
+    let every_text: Vec<u8> = (0..TEXTS.len())
+        .flat_map(|text| [TEXT, 1, u8::try_from(text).expect("few texts"), OR, 2])
+        .collect();
+    let programs = [
+        ("every-step", every_step, None),
+        ("every-text", every_text, None),
+        (
+            "denied",
+            [flags(3), vec![AND, 3, NOT, NOT, NOT]].concat(),
+            None,
+        ),
+        ("keys", flags(QUERY_KEYS_MAX), None),
+        (
+            "keys-over",
+            flags(QUERY_KEYS_MAX + 1),
+            Some(LimitPassed::Keys),
+        ),
+        ("texts", texts(QUERY_TEXT_KEYS_MAX), None),
+        (
+            "texts-over",
+            texts(QUERY_TEXT_KEYS_MAX + 1),
+            Some(LimitPassed::TextKeys),
+        ),
+        ("deep", nested(QUERY_DEPTH_MAX), None),
+        (
+            "deep-over",
+            nested(QUERY_DEPTH_MAX + 1),
+            Some(LimitPassed::Depth),
+        ),
+    ];
+    named(programs.map(|(name, program, limit)| {
+        assert_eq!(check(&program).err(), limit, "{name}");
+        (name, program)
+    }))
+}
+
 fn wrapped_key_seeds() -> BTreeMap<String, Vec<u8>> {
     named(
         WRAPPED_KEYS
@@ -1293,6 +1348,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("imap_fetch", &imap_fetch_seeds());
     derived_seeds("imap_signed_in", &imap_signed_in_seeds());
     derived_seeds("mime_message", &mime_seeds());
+    derived_seeds("query", &query_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(

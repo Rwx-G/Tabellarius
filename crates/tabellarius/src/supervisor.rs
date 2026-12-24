@@ -418,7 +418,7 @@ impl Server {
         let imap = Imap::new(
             Mail {
                 store: Arc::clone(store),
-                delivery,
+                delivery: Arc::clone(&delivery),
                 directory: Arc::clone(&directory),
                 settings: self.smtp_inbound.clone(),
             },
@@ -498,6 +498,12 @@ impl Server {
             fan_out
                 .run(&delivered_in, &*raised_to, MAINTENANCE_INTERVAL)
                 .await;
+        }));
+        let (indexed, reading) = (Arc::clone(store), Arc::clone(&delivery));
+        let (users, clock) = (Arc::clone(&directory), Arc::clone(&self.clock));
+        background.spawn(job("search-index", stop.child_token(), async move {
+            let accounts = || users.snapshot().accounts().keys().copied().collect();
+            tabellarius_search::run(&indexed, &*clock, &*reading, accounts).await;
         }));
         background.spawn(job("acme", stop.child_token(), issuance.run()));
         Ok(Running {

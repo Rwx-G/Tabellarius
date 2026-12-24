@@ -1,5 +1,6 @@
 //! What reading a message gives: plain data, without a type of the parser.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// What a message says about itself.
@@ -83,6 +84,9 @@ pub struct Message {
     /// The limits that stopped the reading, in the order of [`Limit`]. Empty
     /// when everything was read: see [`Message::is_whole`].
     pub stopped_by: Vec<Limit>,
+    /// The texts a search reads otherwise than they are shown, by those: see
+    /// [`Message::as_searched`].
+    pub searched: BTreeMap<String, String>,
 }
 
 impl Message {
@@ -91,6 +95,21 @@ impl Message {
     /// read before.
     pub fn is_whole(&self) -> bool {
         self.stopped_by.is_empty()
+    }
+
+    /// How a search reads `shown`, a subject, a name or the name of a file of
+    /// this message. A character that turns the text around it, U+202E for
+    /// instance, leaves a mark where it is shown, since it could deceive. It
+    /// shows nothing, so a word is found though one is in it.
+    ///
+    /// ```
+    /// let mail = "Subject: in\u{202e}voice\n\n";
+    /// let message = tabellarius_mime::read(mail.as_bytes());
+    /// assert_eq!(message.subject, "in\u{fffd}voice");
+    /// assert_eq!(message.as_searched(&message.subject), "invoice");
+    /// ```
+    pub fn as_searched<'a>(&'a self, shown: &'a str) -> &'a str {
+        self.searched.get(shown).map_or(shown, String::as_str)
     }
 
     /// The parts the part at `parent` holds, with their places in

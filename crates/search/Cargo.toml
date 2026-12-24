@@ -1,0 +1,26 @@
+[package]
+name = "tabellarius-search"
+description = "The full-text index of each account and the searches of its mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tabellarius-mime.workspace = true
+tabellarius-query.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+# `sync`: the searches that run at once are bounded. `time`: the deadline of a
+# search, and the pauses of the upkeep.
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The test KEK and an account without a directory.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

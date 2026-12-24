@@ -275,6 +275,10 @@ pub enum VfsError {
     #[error("the database runs in journal mode {0}, not WAL")]
     NotWalMode(String),
 
+    /// SQLite did not take the setting that overwrites what is deleted.
+    #[error("the database keeps what is deleted in its pages: secure_delete is {0}")]
+    KeepsDeleted(i64),
+
     /// A checkpoint could not finish because a connection still reads an
     /// older snapshot or writes; retry once it is done.
     #[error("the checkpoint could not finish while other connections read or write; retry")]

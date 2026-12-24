@@ -155,6 +155,17 @@ A client connects to the mail host on port 993 with TLS, or on port 143 with `ST
 - `NO [TOOBIG]` refuses a message a client adds that is larger than the setting `smtp.inbound.max_message_size`.
 - A host whose bootstrap file was written for an earlier version has no such listeners. Copy the tables of `imaps` and `imap` from `tabellarius.toml` into `/etc/tabellarius/tabellarius.toml`, open both ports from outside, and restart the service.
 
+### Search
+
+Each message is found by its text as soon as it is in an account: the subject, the names and addresses, the names of the files and the text of the body, whatever the case and the accents. The index is in the encrypted database of the account and has no option.
+
+- **What is not indexed.** Of one message, the first megabyte of text, that of the messages attached to it included, and 64 KB of each of the subject, the senders, each kind of recipients and the names of the files. Of each part of a message, the first 8 MiB are read: a text that comes after more markup than that, or after a picture written into the page, is not found. What is inside an attached file is not indexed.
+- **How a body is searched.** By words: `union` finds `unions` but not `reunion`, and a last word of one or two letters has to be a whole word. In the subject, a name, an address or the name of a file, three characters are found anywhere, within a word too.
+- **What a search cannot ask.** A text of signs alone, as `***`, is found in the subject, a name, an address or the name of a file when it has three characters or more. Elsewhere the index has nothing of it, and the search is refused rather than answered. So is one for more than 128 words, for more than 130 characters in the subject, a name, an address or the name of a file, or for more than 1,024 bytes.
+- **What a search for the messages without a text means.** It names those the index does not find the text in. A message that has it only in what is not indexed, past the first megabyte for instance, or in the middle of a word of its body, is named too: do not delete messages on the word of such a search alone.
+- **After an update.** The first version that has the index, and a later one that changes it, reads all the mail again, the newest first, account after account, while mail goes on arriving. Until an account is done, a search of a text in it answers that it is unavailable, rather than leave messages out; flags, dates and sizes are searched as before. The journal says `the mail was indexed` when an account is done. A restart goes on from where it was. When it cannot go on, because the disk is full or a message cannot be read for now, the journal has an error and the server tries again every five minutes. A message whose file is gone or damaged is passed over, with an error that names it: no search of a text finds it.
+- **Messages that are deleted.** A message destroyed is found no more at once. Its words stay in the encrypted index until that is merged: seven days after the oldest such deletion, or once more than one message in ten was destroyed, whichever is first. The server looks once a day, and when it starts, so words may stay for eight days and the time of the merge. This says nothing of the operation log and of backups, which keep what they hold for longer.
+
 ### Mail that comes through another server
 
 When a server you run passes on the mail of a domain, as the old one does while a domain moves, the address that connects is that of the relay. Name it, and it may say who brought it each message:

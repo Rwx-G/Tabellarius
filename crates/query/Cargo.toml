@@ -1,0 +1,14 @@
+[package]
+name = "tabellarius-query"
+description = "What a search asks for, as a tree of conditions that is within its limits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tabellarius-types.workspace = true
+thiserror.workspace = true

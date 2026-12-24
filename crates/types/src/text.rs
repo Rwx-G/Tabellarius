@@ -40,18 +40,26 @@ pub fn one_line(text: &str) -> Cow<'_, str> {
     if is_one_line(text) {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(
-        text.chars()
-            .filter(|&character| !is_direction_mark(character))
-            .map(|character| match character {
-                '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
-                other if other.is_control() || breaks_or_turns_a_line(other) => {
-                    char::REPLACEMENT_CHARACTER
-                }
-                other => other,
-            })
-            .collect(),
-    )
+    Cow::Owned(text.chars().filter_map(on_one_line).collect())
+}
+
+/// What [`one_line`] makes of one character, `None` when it disappears: for a
+/// text too long to be copied.
+///
+/// ```
+/// use tabellarius_types::text::on_one_line;
+///
+/// assert_eq!(on_one_line('\n'), Some(' '));
+/// assert_eq!(on_one_line('\0'), Some('\u{fffd}'));
+/// assert_eq!(on_one_line('\u{200f}'), None);
+/// ```
+pub fn on_one_line(character: char) -> Option<char> {
+    Some(match character {
+        mark if is_direction_mark(mark) => return None,
+        '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
+        other if other.is_control() || breaks_or_turns_a_line(other) => char::REPLACEMENT_CHARACTER,
+        other => other,
+    })
 }
 
 /// The marks and the isolates of Unicode's bidirectional algorithm. Unlike
@@ -98,6 +106,39 @@ pub const fn shows_nothing(character: char) -> bool {
             | '\u{e0000}'..='\u{e0fff}'
             | '\u{2800}'
     )
+}
+
+/// What a search reads of one character: `None` for one that
+/// [shows nothing](shows_nothing), so that a word is found whatever invisible
+/// character is put in it, and a space for one that is drawn as a blank, so
+/// that no two words are joined. White space is kept as it is.
+///
+/// The text of a message, the rows of the index and what is searched in them
+/// all go through this.
+///
+/// ```
+/// use tabellarius_types::text::searched;
+///
+/// assert_eq!(searched('a'), Some('a'));
+/// assert_eq!(searched('\u{ad}'), None);
+/// assert_eq!(searched('\u{3164}'), Some(' '));
+/// ```
+pub const fn searched(character: char) -> Option<char> {
+    if is_drawn_blank(character) {
+        Some(' ')
+    } else if shows_nothing(character) {
+        None
+    } else {
+        Some(character)
+    }
+}
+
+/// Whether `character` takes the room of a letter and shows nothing in it
+/// without being white space: the fillers of Hangul that stand alone, in both
+/// widths, and the blank pattern of Braille. The fillers of a part of a
+/// syllable take none.
+const fn is_drawn_blank(character: char) -> bool {
+    matches!(character, '\u{2800}' | '\u{3164}' | '\u{ffa0}')
 }
 
 /// The separators of Unicode (Zl and Zp) and the characters with its
@@ -153,6 +194,24 @@ mod tests {
                 let is_filler =
                     matches!(character, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}');
                 assert_eq!(shows_nothing(character), is_filler, "{character:?}");
+            }
+        }
+    }
+
+    /// Without this two words around one would be found as neither.
+    #[test]
+    fn what_separates_words_does_so_in_a_search() {
+        for character in '\0'..=char::MAX {
+            let found = searched(character);
+            if is_drawn_blank(character) {
+                assert!(shows_nothing(character), "{character:?}");
+                assert_eq!(found, Some(' '), "{character:?}");
+            } else if shows_nothing(character) {
+                assert!(!character.is_whitespace(), "{character:?}");
+                assert!(!character.is_control(), "{character:?}");
+                assert_eq!(found, None, "{character:?}");
+            } else {
+                assert_eq!(found, Some(character));
             }
         }
     }

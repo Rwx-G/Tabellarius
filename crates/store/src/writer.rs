@@ -22,7 +22,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::blobs::{self, BlobScope, clear_marks};
 use crate::consumers::{WatermarkAdvance, advance_watermarks, check_advances};
-use crate::database::{Database, DatabaseName, lock, record_builder};
+use crate::database::{
+    Database, DatabaseName, StaleDerived, lock, record_awaited_build, record_builder,
+};
 use crate::error::StoreError;
 use crate::freshness;
 use crate::intents::{IntentStep, record_step};
@@ -43,6 +45,9 @@ pub enum Step {
     DeriveRows,
     /// A derived table's builder.
     Rebuild,
+    /// What a derived table needs outside of its builds
+    /// ([`Store::tend_derived`](crate::Store::tend_derived)).
+    Tend,
 }
 
 impl std::fmt::Display for Step {
@@ -52,6 +57,7 @@ impl std::fmt::Display for Step {
             Step::Apply => "apply",
             Step::DeriveRows => "writing derived rows",
             Step::Rebuild => "the builder",
+            Step::Tend => "tending the table",
         })
     }
 }
@@ -178,9 +184,12 @@ type DeriveRows = Box<dyn FnOnce(&Committed, &DerivedTx<'_>) -> Result<(), BoxEr
 /// An ordered batch of ops, possibly of several families, that one
 /// database's writer applies and logs in one transaction: all of it
 /// commits, or none of it. It carries derived rows (AD-17) for the
-/// derived tables of its families, written in the same transaction after
+/// derived tables its ops change, written in the same transaction after
 /// every op applied, and never logged: rows for each derived table its
-/// ops' variants change ([`Variant::derived`]), once per table.
+/// ops' variants change ([`Variant::derived`]) and each one that follows
+/// them from another family
+/// ([`DerivedTable::carried_by`](crate::DerivedTable::carried_by)), once per
+/// table.
 ///
 /// The actor, the origin and the time are the caller's: every op of the
 /// batch records them in its envelope. A durable consumer's batch also
@@ -222,7 +231,8 @@ impl Batch {
     }
 
     /// Carries derived rows for `table`, a derived table of family `F`
-    /// (which must have an op in the batch): once every op applied, the
+    /// (the batch must have an op of `F`, or one the table is
+    /// [carried by](crate::DerivedTable::carried_by)): once every op applied, the
     /// writer runs `write` in the batch's transaction with the ops as
     /// prepared (their ids and positions) and a [`DerivedTx`] that reaches
     /// `table` only. The rows are not logged; an error, a panic or a
@@ -743,7 +753,7 @@ fn commit(
         }
     }
     for (op, variant) in ops.iter().zip(&built_variants) {
-        check_rows_carried(database, op.family(), variant, &carried)?;
+        check_rows_carried(database, registry, op.family(), variant, &carried)?;
     }
     let principal = encode_payload(&actor.principal)?;
     let context = BatchContext {
@@ -771,7 +781,7 @@ fn commit(
                 high_water = high_water.max(above);
             }
             // A `prepare` may have changed the op's variant.
-            check_rows_carried(database, op.family(), variant, &carried)?;
+            check_rows_carried(database, registry, op.family(), variant, &carried)?;
             logged.push(Logged {
                 seq,
                 family: op.family(),
@@ -794,7 +804,7 @@ fn commit(
                 database,
                 transaction,
                 table,
-                table.written(),
+                OwnedTables::default(),
                 Step::DeriveRows,
                 |tx| write(&committed, tx),
             );
@@ -826,8 +836,9 @@ fn commit(
 }
 
 /// The registered derived table `pending` writes, refusing a table its
-/// family does not register for this kind of database and a family with
-/// no op in the batch.
+/// family does not register for this kind of database and a table that no
+/// op of the batch concerns: neither one of its family nor one that carries
+/// its rows.
 fn registered_derived<'r>(
     database: &Database,
     registry: &'r Registry,
@@ -843,7 +854,9 @@ fn registered_derived<'r>(
             table: pending.table.to_owned(),
             database: database.name(),
         })?;
-    if !ops.iter().any(|op| op.family_type() == pending.family_type) {
+    if !ops.iter().any(|op| {
+        op.family_type() == pending.family_type || table.is_carried_by(op.family(), op.variant())
+    }) {
         return Err(StoreError::DerivedFamilyNotInBatch {
             family: pending.family,
             table: pending.table.to_owned(),
@@ -854,21 +867,37 @@ fn registered_derived<'r>(
 }
 
 /// Refuses an op of `variant` of `family` when the batch does not carry
-/// rows for a derived table the variant changes; `carried` holds the
-/// `(family code, table)` of the rows the batch carries. Registration
-/// guarantees the variant names tables of its own family.
+/// rows for a derived table the variant changes, or that follows it from
+/// another family; `carried` holds the `(family code, table)` of the rows
+/// the batch carries. Registration guarantees the variant names tables of
+/// its own family.
 fn check_rows_carried(
     database: &Database,
+    registry: &Registry,
     family: FamilyId,
     variant: &'static Variant,
     carried: &BTreeSet<(u16, &'static str)>,
 ) -> Result<(), StoreError> {
-    match variant.derived.iter().find(|table| {
-        !carried
+    let is_carried = |owner: FamilyId, table: &str| {
+        carried
             .iter()
-            .any(|(code, carried)| *code == family.code() && carried.eq_ignore_ascii_case(table))
-    }) {
-        Some(&table) => Err(StoreError::DerivedRowsMissing {
+            .any(|(code, carried)| *code == owner.code() && carried.eq_ignore_ascii_case(table))
+    };
+    let own = variant
+        .derived
+        .iter()
+        .copied()
+        .find(|table| !is_carried(family, table));
+    let missing = own.or_else(|| {
+        registry
+            .derived_tables(database.name().kind())
+            .find(|(owner, table)| {
+                table.is_carried_by(family, variant.number) && !is_carried(*owner, table.name)
+            })
+            .map(|(_, table)| table.name)
+    });
+    match missing {
+        Some(table) => Err(StoreError::DerivedRowsMissing {
             family,
             variant: variant.name,
             table,
@@ -878,9 +907,9 @@ fn check_rows_carried(
     }
 }
 
-/// Runs `write` under the derived scope of `table`: reads of `reads`,
-/// writes to `table` only.
-fn run_derived(
+/// Runs `write` under the derived scope of `table`: reads of `table` and
+/// `reads`, writes to `table` only.
+pub(crate) fn run_derived(
     database: &Database,
     transaction: &Transaction<'_>,
     table: &DerivedEntry,
@@ -906,8 +935,9 @@ fn run_derived(
 /// Empties the derived table `table` of `database` and runs its builder,
 /// in one transaction that also records the builder's name and version;
 /// the table is then no longer stale. The builder reads the op-logged
-/// tables and the table itself. Replay rebuilds every derived table this
-/// way.
+/// tables and the table itself. A table built in steps is left empty and
+/// stale, for its family to build from the start. Replay ends with this for
+/// every derived table.
 pub(crate) fn rebuild(
     on_pool: &OnPool,
     database: &Database,
@@ -920,30 +950,32 @@ pub(crate) fn rebuild(
             table: table.to_owned(),
             database: database.name(),
         })?;
-    let mut reads: BTreeSet<&'static str> = registry
-        .op_logged(database.name().kind())
-        .iter()
-        .copied()
-        .collect();
-    reads.insert(derived.name);
-    let reads = Arc::new(reads);
+    let reads = registry.op_logged(database.name().kind());
     database.write(on_pool, |transaction| {
-        let sql = StoreError::sql(database.path());
-        transaction
-            .execute(&format!("DELETE FROM {}", quoted(derived.name)), [])
-            .map_err(sql)?;
-        run_derived(database, transaction, derived, reads, Step::Rebuild, |tx| {
-            (derived.rebuild)(tx)
-        })
-        .map_err(|source| StoreError::DerivedFailed {
-            database: database.path().to_path_buf(),
-            family: entry.id,
-            table: derived.name.to_owned(),
-            source,
-        })?;
+        for name in derived.tables() {
+            transaction
+                .execute(&format!("DELETE FROM {}", quoted(name)), [])
+                .map_err(StoreError::sql(database.path()))?;
+        }
+        let Some(build) = &derived.rebuild else {
+            return record_awaited_build(on_pool, transaction, derived)
+                .map_err(StoreError::sql(database.path()));
+        };
+        run_derived(database, transaction, derived, reads, Step::Rebuild, build).map_err(
+            |source| StoreError::DerivedFailed {
+                database: database.path().to_path_buf(),
+                family: entry.id,
+                table: derived.name.to_owned(),
+                source,
+            },
+        )?;
         record_builder(on_pool, transaction, derived).map_err(StoreError::sql(database.path()))
     })?;
-    database.built(derived.name);
+    if derived.rebuild.is_some() {
+        database.built(derived.name);
+    } else {
+        database.awaits_build(StaleDerived::of(entry.id, derived, None));
+    }
     Ok(())
 }
 

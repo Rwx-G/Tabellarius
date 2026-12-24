@@ -40,13 +40,14 @@ aliased.
 | `src/ffi.rs` | `x_lock` | The file is open. | SQLite's `xLock` contract. |
 | `src/ffi.rs` | `x_unlock` | The file is open. | SQLite's `xUnlock` contract. |
 | `src/ffi.rs` | `x_check_reserved_lock` | The file is open; the out pointer is valid. | SQLite's `xCheckReservedLock` contract. |
-| `src/ffi.rs` | `x_file_control` | The file is open; the argument is what SQLite or this crate sent with the opcode; the census opcode carries a live `CensusRequest`. | Only `run_census` sends the private opcode, with an exclusive borrow of its request for the whole call, and it reaches only a main database file, whose role is checked; SQLite passes unknown opcodes through unchanged. |
+| `src/ffi.rs` | `x_file_control` | The file is open; the argument is what SQLite or this crate sent with the opcode; the census opcode carries a live `CensusRequest`, that of the blocks a live `usize`. | Only `run_census` sends the first private opcode, with an exclusive borrow of its request for the whole call, and only `read_by_blocks` the second, with a number of its own; both reach only a main database file, whose role is checked; SQLite passes unknown opcodes through unchanged. |
 | `src/ffi.rs` | `x_sector_size` | The file is open. | SQLite's `xSectorSize` contract. |
 | `src/ffi.rs` | `x_device_characteristics` | The file is open. | SQLite's `xDeviceCharacteristics` contract. |
 | `src/ffi.rs` | `x_shm_map` | The file is open; the out pointer is valid; the region handed out stays valid until unmapped. | SQLite's `xShmMap` contract; regions are freed only once every connection to the database has detached, after `xShmUnmap` or `xClose`. |
 | `src/ffi.rs` | `x_shm_lock` | The file is open. | SQLite's `xShmLock` contract. |
 | `src/ffi.rs` | `x_shm_barrier` | The file is open. | SQLite's `xShmBarrier` contract. |
 | `src/ffi.rs` | `x_shm_unmap` | The file is open. | SQLite's `xShmUnmap` contract. |
-| `src/ffi.rs` | `main_file_control` | The connection handle is open; the argument suits the opcode. | The handle comes from a `rusqlite::Connection` borrowed for the call; the two callers, `set_reserved_bytes` and `run_census`, pass the argument their opcode expects. |
+| `src/ffi.rs` | `main_file_control` | The connection handle is open; the argument suits the opcode. | The handle comes from a `rusqlite::Connection` borrowed for the call; the callers, `set_reserved_bytes`, `run_census` and `read_by_blocks`, pass the argument their opcode expects. |
 | `src/ffi.rs` | `set_reserved_bytes` | `SQLITE_FCNTL_RESERVE_BYTES` reads and writes one `int`. | The argument points to a local `c_int` that lives through the call. |
 | `src/ffi.rs` | `run_census` | `x_file_control` may read and write the request during the call. | The request is exclusively borrowed for the call, and SQLite does not interpret the private opcode itself. |
+| `src/ffi.rs` | `read_by_blocks` | `x_file_control` may read the number during the call. | It is a local that lives through the call, and SQLite does not interpret the private opcode itself. |

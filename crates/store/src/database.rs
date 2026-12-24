@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
@@ -19,8 +19,8 @@ use tabellarius_types::actor::{Origin, Principal};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    PAGE_KEY_ROTATION_SEALS, SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION, STORE_READ_POOL_CONNECTIONS,
-    STORE_WRITE_CONNECTIONS,
+    PAGE_KEY_ROTATION_SEALS, SNAPSHOT_READ_BLOCK_BYTES, SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION,
+    STOPPABLE_READ_STEPS, STORE_READ_POOL_CONNECTIONS, STORE_WRITE_CONNECTIONS,
 };
 use tabellarius_vfs::{EncryptedDatabase, OpenOptions, Retirement, VfsError};
 use tokio::sync::Semaphore;
@@ -34,8 +34,9 @@ use crate::lock::DataDirectoryLock;
 use crate::ops::{BlobKind, DatabaseKind};
 use crate::pool::OnPool;
 use crate::registry::{DerivedEntry, OPLOG_TABLE, Registry, quoted};
+use crate::snapshot::Snapshot;
 use crate::tree::{self, FileAccess};
-use crate::tx::{Denial, OwnedTables, Scope, TxError, WriteGuard, nondeterministic_call, owns};
+use crate::tx::{Denial, Scope, TxError, WriteGuard, Written, nondeterministic_call, owns};
 use crate::wall_clock::CREATE_WALL_CLOCK;
 use crate::writer::WriterQueue;
 
@@ -80,6 +81,17 @@ pub(crate) const PAGE_KEYS_TABLE: &str = "store_page_keys";
 /// The bookkeeping table of derived-table builders.
 pub(crate) const DERIVED_BUILDERS_TABLE: &str = "store_derived_builders";
 
+/// The bookkeeping table of the derived tables that wait for their builder:
+/// which builder, and how far a build in steps got.
+pub(crate) const DERIVED_BUILDS_TABLE: &str = "store_derived_builds";
+
+/// The builder recorded for a derived table that waits for its own, or that
+/// it is not done with. A build of before the builds in steps does not know
+/// [`DERIVED_BUILDS_TABLE`], but drops each table recorded here that it does
+/// not have, with the record: when it opened the database in between, and
+/// committed ops without the rows of the table, the build starts again.
+const UNFINISHED_BUILDER: (&str, u32) = ("unfinished", 0);
+
 /// `PRAGMA cache_size` of every connection: negative values count KiB.
 const CACHE_SIZE: i64 = -((SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION / 1024) as i64);
 
@@ -113,6 +125,12 @@ const CREATE_BOOKKEEPING: &str = "
         builder TEXT NOT NULL,
         builder_version INTEGER NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS store_derived_builds (
+        derived_table TEXT PRIMARY KEY,
+        builder TEXT NOT NULL,
+        builder_version INTEGER NOT NULL,
+        position INTEGER
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS store_consumer_watermarks (
         consumer TEXT NOT NULL,
         source TEXT NOT NULL,
@@ -142,28 +160,64 @@ pub(crate) const REPLAY_MARK_TABLE: &str = "store_replay_in_progress";
 
 /// Records that the rows of `table` are what its registered builder gives,
 /// in the transaction that built them (the one creating a new database's
-/// tables, or a rebuild).
+/// tables, a rebuild, or the last step of a build in steps).
 pub(crate) fn record_builder(
     _on_pool: &OnPool,
     transaction: &Transaction<'_>,
     table: &DerivedEntry,
 ) -> rusqlite::Result<()> {
-    transaction.execute(
-        "INSERT INTO store_derived_builders (derived_table, builder, builder_version)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT (derived_table) DO UPDATE
-         SET builder = excluded.builder, builder_version = excluded.builder_version",
-        (table.name, table.builder, table.builder_version),
-    )?;
+    for name in table.tables() {
+        forget_derived(transaction, name)?;
+        transaction.execute(
+            "INSERT INTO store_derived_builders (derived_table, builder, builder_version)
+             VALUES (?1, ?2, ?3)",
+            (name, table.builder, table.builder_version),
+        )?;
+    }
+    Ok(())
+}
+
+/// Records that `table`, empty, waits for its registered builder, whatever
+/// was recorded of it before.
+pub(crate) fn record_awaited_build(
+    _on_pool: &OnPool,
+    transaction: &Transaction<'_>,
+    table: &DerivedEntry,
+) -> rusqlite::Result<()> {
+    for name in table.tables() {
+        forget_derived(transaction, name)?;
+        transaction.execute(
+            "INSERT INTO store_derived_builds (derived_table, builder, builder_version)
+             VALUES (?1, ?2, ?3)",
+            (name, table.builder, table.builder_version),
+        )?;
+        transaction.execute(
+            "INSERT INTO store_derived_builders (derived_table, builder, builder_version)
+             VALUES (?1, ?2, ?3)",
+            (name, UNFINISHED_BUILDER.0, UNFINISHED_BUILDER.1),
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes what the bookkeeping says of the derived table `name`.
+fn forget_derived(transaction: &Transaction<'_>, name: &str) -> rusqlite::Result<()> {
+    for table in [DERIVED_BUILDERS_TABLE, DERIVED_BUILDS_TABLE] {
+        transaction.execute(
+            &format!("DELETE FROM {table} WHERE derived_table = ?1"),
+            [name],
+        )?;
+    }
     Ok(())
 }
 
 /// A derived table whose rows the registered builder did not build (AD-17):
 /// a build with another builder name or version built them, or the table
-/// was added to an existing database. It is reported at open for a
-/// background rebuild; at that open its table is dropped and created again
-/// from the registered schema (which may have changed with the builder),
-/// so it holds only the rows batches carry until the rebuild.
+/// was added to an existing database. It is reported at each open until its
+/// builder built it; at the first one its table is dropped and created again
+/// from the registered schema (which may have changed with the builder), so
+/// it holds only the rows batches carry and those of the steps of a build in
+/// steps until then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaleDerived {
     /// The family owning the table.
@@ -174,9 +228,25 @@ pub struct StaleDerived {
     pub builder: &'static str,
     /// The registered builder's version.
     pub builder_version: u32,
-    /// The builder name and version recorded with the rows; `None` when no
-    /// builder has run on this database's table yet.
+    /// The builder name and version recorded with the rows that this open
+    /// dropped; `None` when no builder had built them.
     pub recorded: Option<(String, u32)>,
+}
+
+impl StaleDerived {
+    pub(crate) fn of(
+        family: FamilyId,
+        table: &DerivedEntry,
+        recorded: Option<(String, u32)>,
+    ) -> Self {
+        Self {
+            family,
+            table: table.name,
+            builder: table.builder,
+            builder_version: table.builder_version,
+            recorded,
+        }
+    }
 }
 
 /// The op kinds every build that opened the store could emit, in
@@ -617,7 +687,8 @@ impl Database {
             &blobs::references_of(registry, self.name.kind()),
         )?;
         if fresh {
-            self.registered_derived(registry)
+            registry
+                .derived_tables(self.name.kind())
                 .try_for_each(|(_, table)| record_builder(on_pool, &transaction, table))
                 .map_err(StoreError::sql(&self.path))?;
         }
@@ -634,69 +705,76 @@ impl Database {
         Ok(())
     }
 
-    /// The derived tables registered for this kind of database, with
-    /// their family.
-    fn registered_derived<'r>(
-        &self,
-        registry: &'r Registry,
-    ) -> impl Iterator<Item = (FamilyId, &'r DerivedEntry)> {
-        let kind = self.name.kind();
-        registry.families().flat_map(move |entry| {
-            entry
-                .derived
-                .iter()
-                .filter(move |table| table.database == kind)
-                .map(move |table| (entry.id, table))
-        })
-    }
-
-    /// Drops every derived table, and its builder record, that the
-    /// registry no longer registers for this kind of database: its rows
-    /// are rebuildable (AD-17), and a later registration of the same table
-    /// must not find a record calling it current. Then, unless the
-    /// database is `fresh`, finds the registered derived tables whose
-    /// recorded builder is not the registered one and drops them too, so
-    /// they are created again from the registered schema.
+    /// Drops every derived table, and its records, that the registry no
+    /// longer registers for this kind of database: its rows are rebuildable
+    /// (AD-17), and a later registration of the same table must not find a
+    /// record calling it current. Then, unless the database is `fresh`,
+    /// finds the registered derived tables whose recorded builder is not the
+    /// registered one. Those that do not wait for that builder yet are
+    /// dropped too, so they are created again from the registered schema, and
+    /// recorded as waiting: an older build that opens the database then does
+    /// not take them for its own ([`UNFINISHED_BUILDER`]).
     fn settle_derived(
         &self,
-        _on_pool: &OnPool,
+        on_pool: &OnPool,
         transaction: &Transaction<'_>,
         registry: &Registry,
         fresh: bool,
     ) -> rusqlite::Result<Vec<StaleDerived>> {
         let kind = self.name.kind();
-        let recorded: BTreeMap<String, (String, u32)> = transaction
-            .prepare("SELECT derived_table, builder, builder_version FROM store_derived_builders")?
-            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
-            .collect::<rusqlite::Result<_>>()?;
-        for table in recorded.keys() {
-            if registry.derived_table(kind, table).is_none() {
-                transaction.execute(&format!("DROP TABLE IF EXISTS {}", quoted(table)), [])?;
-                transaction.execute(
-                    "DELETE FROM store_derived_builders WHERE derived_table = ?1",
-                    [table],
-                )?;
+        let builders_in = |table: &str| -> rusqlite::Result<BTreeMap<String, (String, u32)>> {
+            transaction
+                .prepare(&format!(
+                    "SELECT derived_table, builder, builder_version FROM {table}"
+                ))?
+                .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+                .collect()
+        };
+        let recorded = builders_in(DERIVED_BUILDERS_TABLE)?;
+        let awaited = builders_in(DERIVED_BUILDS_TABLE)?;
+        let drop_table = |table: &str| {
+            transaction.execute(&format!("DROP TABLE IF EXISTS {}", quoted(table)), [])
+        };
+        for table in recorded.keys().chain(awaited.keys()) {
+            if !registry.derives(kind, table) {
+                drop_table(table)?;
+                forget_derived(transaction, table)?;
             }
         }
         if fresh {
             return Ok(Vec::new());
         }
+        let is_unfinished = |builder: Option<&(String, u32)>| {
+            builder.is_some_and(|(name, version)| (name.as_str(), *version) == UNFINISHED_BUILDER)
+        };
         let mut stale = Vec::new();
-        for (family, table) in self.registered_derived(registry) {
-            let recorded = recorded.get(table.name).cloned();
-            let current = recorded.as_ref().is_some_and(|(builder, version)| {
-                builder == table.builder && *version == table.builder_version
-            });
-            if !current {
-                transaction.execute(&format!("DROP TABLE IF EXISTS {}", quoted(table.name)), [])?;
-                stale.push(StaleDerived {
-                    family,
-                    table: table.name,
-                    builder: table.builder,
-                    builder_version: table.builder_version,
-                    recorded,
-                });
+        for (family, table) in registry.derived_tables(kind) {
+            let all_under = |builders: &BTreeMap<String, (String, u32)>| {
+                table.tables().all(|name| {
+                    builders.get(name).is_some_and(|(builder, version)| {
+                        builder == table.builder && *version == table.builder_version
+                    })
+                })
+            };
+            if all_under(&recorded) {
+                continue;
             }
+            // An older build that opened the database since took the mark away.
+            let is_marked = table.tables().all(|name| is_unfinished(recorded.get(name)));
+            if !(is_marked && all_under(&awaited)) {
+                table
+                    .tables()
+                    .try_for_each(|name| drop_table(name).map(drop))?;
+                record_awaited_build(on_pool, transaction, table)?;
+            }
+            stale.push(StaleDerived::of(
+                family,
+                table,
+                recorded
+                    .get(table.name)
+                    .filter(|builder| !is_unfinished(Some(builder)))
+                    .cloned(),
+            ));
         }
         Ok(stale)
     }
@@ -704,6 +782,13 @@ impl Database {
     /// The derived tables found stale at open and not rebuilt since.
     pub(crate) fn stale_derived(&self) -> Vec<StaleDerived> {
         lock(&self.stale_derived).clone()
+    }
+
+    /// Notes that a table was just emptied and waits for its builder.
+    pub(crate) fn awaits_build(&self, stale: StaleDerived) {
+        let mut waiting = lock(&self.stale_derived);
+        waiting.retain(|other| other.table != stale.table);
+        waiting.push(stale);
     }
 
     /// Notes that `table` was just rebuilt by its registered builder.
@@ -746,17 +831,15 @@ impl Database {
                     entry.id,
                     table.name,
                     table.schema,
-                    &entry.owned(kind),
+                    &Written::rows(entry.owned(kind)),
                 )?;
             }
             for table in entry.derived.iter().filter(|table| table.database == kind) {
-                self.create_table(
-                    transaction,
-                    entry.id,
-                    table.name,
-                    table.schema,
-                    &table.written(),
-                )?;
+                let written = table.written();
+                self.create_table(transaction, entry.id, table.name, table.schema, &written)?;
+                for companion in table.tables().skip(1) {
+                    self.check_created(transaction, entry.id, companion, &written)?;
+                }
             }
             for table in entry.journal.iter().filter(|table| table.database == kind) {
                 self.create_table(
@@ -764,7 +847,7 @@ impl Database {
                     entry.id,
                     table.name,
                     table.schema,
-                    &Arc::new(BTreeSet::from([table.name])),
+                    &Written::rows(Arc::new(BTreeSet::from([table.name]))),
                 )?;
             }
         }
@@ -780,28 +863,44 @@ impl Database {
         family: FamilyId,
         table: &'static str,
         schema: &'static str,
-        owned: &OwnedTables,
+        owned: &Written,
     ) -> Result<(), StoreError> {
         if table_exists(transaction, table).map_err(StoreError::sql(&self.path))? {
             return Ok(());
         }
         self.guard.clear_denial();
         let created = {
-            let _scope = self.guard.enter(Scope::Schema(Arc::clone(owned)));
+            let _scope = self.guard.enter(Scope::Schema(owned.clone()));
             transaction.execute_batch(schema)
         };
-        let schema_failed = |source| StoreError::TableSchema {
+        if let Err(error) = created {
+            let source = match self.guard.denial() {
+                Some(denial) => TxError::Refused(denial),
+                None => TxError::Sql(error),
+            };
+            return Err(self.schema_failed(family, table, source));
+        }
+        self.check_created(transaction, family, table, owned)
+    }
+
+    fn schema_failed(&self, family: FamilyId, table: &'static str, source: TxError) -> StoreError {
+        StoreError::TableSchema {
             database: self.path.clone(),
             family,
             table,
             source: Box::new(source),
-        };
-        if let Err(error) = created {
-            return Err(schema_failed(match self.guard.denial() {
-                Some(denial) => TxError::Refused(denial),
-                None => TxError::Sql(error),
-            }));
         }
+    }
+
+    /// Refuses a schema of `family` that did not create `table`, or that
+    /// gave it what [`schema_denial`] refuses.
+    fn check_created(
+        &self,
+        transaction: &Transaction<'_>,
+        family: FamilyId,
+        table: &'static str,
+        owned: &Written,
+    ) -> Result<(), StoreError> {
         if !table_exists(transaction, table).map_err(StoreError::sql(&self.path))? {
             return Err(StoreError::TableNotCreated {
                 database: self.path.clone(),
@@ -810,9 +909,9 @@ impl Database {
             });
         }
         if let Some(denial) =
-            schema_denial(transaction, table, owned).map_err(StoreError::sql(&self.path))?
+            schema_denial(transaction, table, &owned.tables).map_err(StoreError::sql(&self.path))?
         {
-            return Err(schema_failed(TxError::Refused(denial)));
+            return Err(self.schema_failed(family, table, TxError::Refused(denial)));
         }
         Ok(())
     }
@@ -1270,13 +1369,40 @@ impl Database {
         on_pool: &OnPool,
         query: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let borrowed = BorrowedReader {
+        let borrowed = self.borrow_reader(on_pool);
+        let connection = borrowed.connection.as_ref().ok_or(StoreError::Closed)?;
+        query(connection).map_err(StoreError::sql(&self.path))
+    }
+
+    /// Reads one state of the database, by blocks of
+    /// [`SNAPSHOT_READ_BLOCK_BYTES`], with statements that fail within
+    /// [`STOPPABLE_READ_STEPS`] steps once `stopped` is set.
+    pub(crate) fn read_until<T>(
+        &self,
+        on_pool: &OnPool,
+        stopped: Arc<AtomicBool>,
+        query: impl FnOnce(&Snapshot<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut borrowed = self.borrow_reader(on_pool);
+        let connection = borrowed.connection.as_mut().ok_or(StoreError::Closed)?;
+        connection
+            .progress_handler(
+                STOPPABLE_READ_STEPS,
+                Some(move || stopped.load(Ordering::Relaxed)),
+            )
+            .map_err(StoreError::sql(&self.path))?;
+        self.encrypted
+            .read_by_blocks(connection, SNAPSHOT_READ_BLOCK_BYTES)
+            .map_err(StoreError::vfs(&self.path))?;
+        query(&Snapshot::begin(connection, &self.path)?)
+    }
+
+    fn borrow_reader<'a>(&'a self, on_pool: &'a OnPool) -> BorrowedReader<'a> {
+        BorrowedReader {
             database: self,
             on_pool,
             connection: lock(&self.readers).pop(),
-        };
-        let connection = borrowed.connection.as_ref().ok_or(StoreError::Closed)?;
-        query(connection).map_err(StoreError::sql(&self.path))
+        }
     }
 
     /// Commits the journal rows still waiting, closes the read pool,
@@ -1423,11 +1549,14 @@ impl Drop for BorrowedReader<'_> {
     /// that fails too, the pool shrinks by one connection and one permit,
     /// so no read ever gets a connection that writes.
     fn drop(&mut self) {
-        let Some(connection) = self.connection.take() else {
+        let Some(mut connection) = self.connection.take() else {
             return;
         };
         let database = self.database;
-        if reset_reader(self.on_pool, &connection, &database.path).is_ok() {
+        let reads_pages = database.encrypted.read_by_blocks(&connection, 0);
+        if reads_pages.is_ok()
+            && reset_reader(self.on_pool, &mut connection, &database.path).is_ok()
+        {
             lock(&database.readers).push(connection);
             return;
         }
@@ -1441,7 +1570,15 @@ impl Drop for BorrowedReader<'_> {
     }
 }
 
-fn reset_reader(on_pool: &OnPool, connection: &Connection, path: &Path) -> Result<(), StoreError> {
+fn reset_reader(
+    on_pool: &OnPool,
+    connection: &mut Connection,
+    path: &Path,
+) -> Result<(), StoreError> {
+    // First, for it may stop the statements below.
+    connection
+        .progress_handler(0, None::<fn() -> bool>)
+        .map_err(StoreError::sql(path))?;
     if !connection.is_autocommit() {
         connection
             .execute_batch("ROLLBACK")
@@ -1634,7 +1771,7 @@ fn first_unknown_op_kind(
 
 /// The first origin code, then the first principal code, of the `oplog`
 /// that this build does not decode, found by walking the distinct values
-/// of the `oplog_actors` index.
+/// of the `oplog_actors` index: one seek each, not a scan of the log.
 fn first_unknown_actor(
     connection: &Connection,
     path: &Path,
@@ -1642,6 +1779,7 @@ fn first_unknown_actor(
     let mut next_origin = connection
         .prepare("SELECT origin FROM oplog WHERE origin > ?1 ORDER BY origin LIMIT 1")
         .map_err(StoreError::sql(path))?;
+    let mut origins = Vec::new();
     let mut after: i64 = -1;
     while let Some(origin) = next_origin
         .query_row([after], |row| row.get::<_, i64>(0))
@@ -1649,33 +1787,42 @@ fn first_unknown_actor(
         .map_err(StoreError::sql(path))?
     {
         match u8::try_from(origin).ok().and_then(Origin::from_code) {
-            Some(_) => after = origin,
+            Some(_) => {
+                origins.push(origin);
+                after = origin;
+            }
             None => {
                 return Ok(Some(("origin", u8::try_from(origin).unwrap_or(u8::MAX))));
             }
         }
     }
     // A principal is stored with its kind code as its first byte; blobs
-    // compare bytewise, so the first principal at or above `[code]` is
-    // the smallest of the next code.
+    // compare bytewise, so the first principal at or above `[code]` is the
+    // smallest of the next code. The index has them origin by origin: without
+    // the origin each question would read all of it.
     let mut next_principal = connection
-        .prepare("SELECT principal FROM oplog WHERE principal >= ?1 ORDER BY principal LIMIT 1")
+        .prepare(
+            "SELECT principal FROM oplog WHERE origin = ?1 AND principal >= ?2
+             ORDER BY principal LIMIT 1",
+        )
         .map_err(StoreError::sql(path))?;
-    let mut from: Vec<u8> = Vec::new();
-    while let Some(principal) = next_principal
-        .query_row([&from], |row| row.get::<_, Vec<u8>>(0))
-        .optional()
-        .map_err(StoreError::sql(path))?
-    {
-        let Some(&code) = principal.first() else {
-            return Ok(Some(("principal", u8::MAX)));
-        };
-        if crate::ops::decode_payload::<Principal>(&principal).is_err() {
-            return Ok(Some(("principal", code)));
-        }
-        match code.checked_add(1) {
-            Some(next) => from = vec![next],
-            None => break,
+    for origin in origins {
+        let mut from: Vec<u8> = Vec::new();
+        while let Some(principal) = next_principal
+            .query_row((origin, &from), |row| row.get::<_, Vec<u8>>(0))
+            .optional()
+            .map_err(StoreError::sql(path))?
+        {
+            let Some(&code) = principal.first() else {
+                return Ok(Some(("principal", u8::MAX)));
+            };
+            if crate::ops::decode_payload::<Principal>(&principal).is_err() {
+                return Ok(Some(("principal", code)));
+            }
+            match code.checked_add(1) {
+                Some(next) => from = vec![next],
+                None => break,
+            }
         }
     }
     Ok(None)
@@ -1733,8 +1880,10 @@ fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> 
 
 /// The first `(family, variant, version)` of the `oplog` that `registry`
 /// cannot read in a database of kind `kind`, found by walking the distinct
-/// triples of the `oplog_kinds` index (one seek per triple, not a scan of
-/// the log).
+/// triples of the `oplog_kinds` index: three seeks per triple, not a scan of
+/// the log. A comparison of the three together would be one: SQLite looks for
+/// the first entry that is not less, then passes every entry of the last
+/// triple.
 fn first_unknown_op(
     _on_pool: &OnPool,
     connection: &Connection,
@@ -1744,9 +1893,18 @@ fn first_unknown_op(
 ) -> Result<Option<UnknownOp>, StoreError> {
     let mut next = connection
         .prepare(
-            "SELECT family, variant, version FROM oplog
-             WHERE (family, variant, version) > (?1, ?2, ?3)
-             ORDER BY family, variant, version LIMIT 1",
+            "SELECT * FROM (SELECT family, variant, version FROM oplog
+                            WHERE family = ?1 AND variant = ?2 AND version > ?3
+                            ORDER BY version LIMIT 1)
+             UNION ALL
+             SELECT * FROM (SELECT family, variant, version FROM oplog
+                            WHERE family = ?1 AND variant > ?2
+                            ORDER BY variant, version LIMIT 1)
+             UNION ALL
+             SELECT * FROM (SELECT family, variant, version FROM oplog
+                            WHERE family > ?1
+                            ORDER BY family, variant, version LIMIT 1)
+             ORDER BY 1, 2, 3 LIMIT 1",
         )
         .map_err(StoreError::sql(path))?;
     let mut after: (i64, i64, i64) = (-1, -1, -1);
