@@ -85,7 +85,7 @@ development_status:
   3-7-flag-copy-move-and-delete-messages-across-mailboxes: review
   3-8-stay-in-sync-with-idle-condstore-and-qresync: in-progress
   3-9-search-mail-through-the-full-text-index: in-progress
-  3-10-sort-and-thread-messages-and-pass-the-imap-conformance-gate: ready-for-dev
+  3-10-sort-and-thread-messages-and-pass-the-imap-conformance-gate: in-progress
   3-11-refuse-common-and-breached-passwords-from-an-embedded-list: review
   epic-3-retrospective: optional
 

@@ -202,7 +202,13 @@ async fn a_message_that_cannot_be_read_for_now_is_indexed_some_minutes_later() {
             for _ in 0..SEARCH_BUILD_RETRY_INTERVAL.as_secs() * 3 / 2 {
                 assert!(!is_built().await, "a message is left out");
             }
-            std::fs::write(&blob, &bytes).expect("written");
+            // At once, as a disk that answers again: a build that reads a file
+            // half written would take the message for a damaged one, for good.
+            let whole = site.root.join("whole");
+            // With the permissions of the blob, which the store looks at.
+            std::fs::copy(&blob, &whole).expect("copied");
+            std::fs::write(&whole, &bytes).expect("written");
+            std::fs::rename(&whole, &blob).expect("in its place");
             let mut seconds = 0;
             while !is_built().await {
                 seconds += 1;
@@ -258,13 +264,14 @@ async fn one_step(site: &Site) -> Option<Tended> {
 const SECRET: &str = "7ylophone";
 
 /// An account of `messages` messages, of which the last ones, in Trash, have
-/// a word of their own. It is where only the index has it: the subject is in
-/// the operation log too, until that is truncated.
+/// a word of their own. It is where only the index has it: `support` leaves
+/// `Bcc` out of the row, and the rest of the header is in the operation log
+/// too, until that is truncated.
 async fn site_with_secrets(label: &str, messages: usize, secrets: usize) -> Site {
     let site = Site::open(label).await;
     let (inbox, trash) = (site.inbox().await, site.role(MailboxRole::Trash).await);
     site.add_all(inbox, (secrets..messages).map(mail)).await;
-    let secret = |number| format!("From: q{SECRET}\n\nq{SECRET} {number}\n");
+    let secret = |number| format!("Bcc: q{SECRET}\n\nq{SECRET} {number}\n");
     site.add_all(trash, (0..secrets).map(secret)).await;
     site
 }
@@ -330,7 +337,7 @@ async fn the_words_of_destroyed_messages_leave_an_account_that_was_replayed() {
     // The bytes of the messages did not come with the log.
     assert_eq!(finish(&site).await.unreadable, 2);
     let trash = site.role(MailboxRole::Trash).await;
-    let secret = format!("From: q{SECRET}\n\nq{SECRET}\n");
+    let secret = format!("Bcc: q{SECRET}\n\nq{SECRET}\n");
     let uid = site.add(trash, &secret).await.uid;
     site.destroy(vec![uid]).await;
     assert!(site.has_on_a_page(SECRET).await, "the test sees nothing");

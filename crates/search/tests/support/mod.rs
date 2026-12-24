@@ -11,13 +11,15 @@ use std::sync::Arc;
 
 use tabellarius_query::Query;
 use tabellarius_search::{
-    IndexedText, ReadingTurns, Search, SearchError, SearchFamily, SearchMemory, carry, is_carrier,
+    IndexedText, ReadingTurns, Search, SearchError, SearchFamily, SearchMemory, SortBy,
+    ThreadedMessage, carry, is_carrier,
 };
 use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{
-    AppendedMessage, Batch, DatabaseName, FlagAction, FlagChange, KeyringFamily, Keyword,
-    MailboxFamily, MailboxOp, MailboxRole, MessageDetails, MessageFields, MessageMetadata,
-    NewMessage, Registry, SentDate, SequenceFamily, Store,
+    AddressGroup, AppendedMessage, Batch, Correspondent, DatabaseName, FlagAction, FlagChange,
+    KeyringFamily, Keyword, MailboxFamily, MailboxOp, MailboxRole, MessageDetails, MessageFields,
+    MessageMetadata, MessagePart, NewMessage, PartContent, PartSource, Registry, SentDate,
+    SequenceFamily, Store,
 };
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
@@ -79,6 +81,56 @@ fn registry(is_indexed: bool) -> Registry {
         builder
     };
     builder.build().expect("families")
+}
+
+fn groups(groups: &[tabellarius_mime::AddressGroup]) -> Vec<AddressGroup> {
+    let group = |group: &tabellarius_mime::AddressGroup| AddressGroup {
+        name: group.name.clone(),
+        members: group
+            .mailboxes
+            .iter()
+            .map(|mailbox| Correspondent {
+                name: mailbox.name.clone(),
+                address: mailbox.address.clone(),
+            })
+            .collect(),
+    };
+    groups.iter().map(group).collect()
+}
+
+/// As long as the row of a delivered message has it, for a part that is no
+/// file.
+fn part(part: &tabellarius_mime::Part) -> MessagePart {
+    MessagePart {
+        parent: part.parent.map(|parent| parent as u32),
+        content: PartContent::Leaf,
+        media_type: part.media_type.clone(),
+        media_subtype: part.media_subtype.clone(),
+        charset: part.charset.clone(),
+        encoding: "quoted-printable".to_owned(),
+        disposition: None,
+        file_name: None,
+        content_id: None,
+        source: PartSource::Blob,
+        header: part.header.start as u64..part.header.end as u64,
+        body: part.body.start as u64..part.body.end as u64,
+    }
+}
+
+/// Conversations as RFC 5256 writes them.
+pub fn written_as_text(threads: &[ThreadedMessage]) -> String {
+    let mut text = String::new();
+    let mut is_below = false;
+    for message in threads {
+        if is_below {
+            text.push(' ');
+        }
+        text.extend((0..message.opens).map(|_| '('));
+        text.push_str(&message.uid.to_string());
+        text.extend((0..message.closes).map(|_| ')'));
+        is_below = message.closes == 0;
+    }
+    text
 }
 
 impl Site {
@@ -263,8 +315,19 @@ impl Site {
         let blob = std::io::Cursor::new(bytes.clone());
         let blob = self.store().write_account_blob(self.account, blob).await;
         let message = tabellarius_mime::read(&bytes);
+        let mut answers = message.references.clone();
+        answers.reverse();
+        answers.extend(message.in_reply_to.iter().rev().cloned());
         let details = MessageDetails {
             subject: message.subject.clone(),
+            from: groups(&message.from),
+            to: groups(&message.to),
+            cc: groups(&message.cc),
+            in_reply_to: message.in_reply_to.clone(),
+            // As long as the real one: the tests look for the words of a message
+            // in the pages of the index, and nowhere else.
+            preview: "-".repeat(message.preview.len()),
+            parts: message.parts.iter().map(part).collect(),
             sent: message.date.map(|date| SentDate {
                 unix_seconds: date.timestamp,
                 offset_minutes: date.offset_minutes,
@@ -278,11 +341,11 @@ impl Site {
                 received_at_unix_ms,
                 client: OriginalClient::default(),
                 metadata: MessageMetadata::fit(MessageFields {
-                    message_id: None,
+                    message_id: message.message_id.clone(),
                     base_subject: message.base_subject.clone(),
                     details,
                 }),
-                answers: Vec::new(),
+                answers,
             },
             keywords: keywords
                 .iter()
@@ -322,6 +385,21 @@ impl Site {
 
     pub async fn find(&self, mailbox: MailboxId, query: Query) -> Vec<u32> {
         self.try_find(mailbox, query).await.expect("an answer")
+    }
+
+    pub async fn sort(&self, mailbox: MailboxId, query: Query, by: &[SortBy]) -> Vec<u32> {
+        let sorted = self
+            .search
+            .sort(self.store(), &Unbounded, self.account, mailbox, query, by);
+        let sorted = sorted.await.expect("an answer");
+        sorted.into_iter().map(|uid| uid.get()).collect()
+    }
+
+    pub async fn thread(&self, mailbox: MailboxId, query: Query) -> String {
+        let threads = self
+            .search
+            .thread(self.store(), &Unbounded, self.account, mailbox, query);
+        written_as_text(&threads.await.expect("an answer"))
     }
 
     /// Has FTS5 check both tables, and checks that each message is in both

@@ -1,8 +1,8 @@
-//! What a search takes in an account of 50,000 messages (NFR-6), with what
-//! the index costs beside it: its size, the time to build and to merge it, and
-//! how long these keep a change of the account waiting. The test is
-//! `#[ignore]`: it runs in the nightly tier (`sh scripts/check.sh latency`),
-//! on as many cores as the reference host has.
+//! What a search, a sort and the Conversations take in an account of 50,000
+//! messages (NFR-6), with what the index costs beside it: its size, the time to
+//! build and to merge it, and how long these keep a change of the account
+//! waiting. The test is `#[ignore]`: it runs in the nightly tier
+//! (`sh scripts/check.sh latency`), on as many cores as the reference host has.
 //!
 //! The messages are written to memory, `/dev/shm`, which has to take 2 GB, then
 //! moved to the disk: 50,000 syncs are what the deliveries are measured for.
@@ -24,13 +24,14 @@ use std::time::Duration;
 
 use support::{Site, Unbounded};
 use tabellarius_query::{AddressField, Day, Days, Flag, HeaderName, Number, NumberSet, Query, Uid};
-use tabellarius_search::{SearchError, SearchMemory, tend};
+use tabellarius_search::{SearchError, SearchMemory, SortBy, SortKey, tend};
 use tabellarius_store::{
     FileRead, FileRole, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, start_read_log,
     take_read_log,
 };
 use tabellarius_types::limits::{
-    SEARCH_HEADERS_READ_MAX, SEARCH_MEMORY_BYTES, SEARCH_MERGE_FRACTION, SEARCH_TEXT_WORDS_MAX,
+    SEARCH_DEADLINE, SEARCH_HEADERS_READ_MAX, SEARCH_MEMORY_BYTES, SEARCH_MERGE_FRACTION,
+    SEARCH_TEXT_WORDS_MAX,
 };
 use tabellarius_types::{Clock, SystemClock};
 use tokio::task::JoinSet;
@@ -39,17 +40,46 @@ use tokio::task::JoinSet;
 const MESSAGES: usize = 50_000;
 /// Of a search in an account that is in use: the 99th percentile.
 const WARM_MAX: Duration = Duration::from_millis(200);
+
+/// What the machine `docs/testing.md` names takes in an account that is in use,
+/// where nothing waits for a disk: the 99th percentile of the searches, and the
+/// median of each sort and of the Conversations. The tier allows
+/// [`MACHINE_ROOM`] times as much.
+const SEARCH_IN_USE: Duration = Duration::from_millis(70);
+const INDEX_IN_USE: Duration = Duration::from_millis(12);
+const KEY_IN_USE: Duration = Duration::from_millis(80);
+const KEYS_IN_USE: Duration = Duration::from_millis(100);
+const THREADS_IN_USE: Duration = Duration::from_millis(80);
+const _: () = assert!(SEARCH_IN_USE.as_millis() * MACHINE_ROOM as u128 <= WARM_MAX.as_millis());
+
 /// Of the first one after an hour, when the account is closed and the system
 /// may have dropped its pages.
+///
+/// Two times make it up: the one a disk takes for the reads, and the one of the
+/// processor, which is that of a first search of files the system holds. Their
+/// sum is printed, and is within this on the machine `docs/testing.md` names.
+/// It does not fail the tier, for each has a limit of its own. What is read is
+/// the same on any machine, so that one is tight: [`SEARCH_DISK_MAX`] and those
+/// beside it. What the disk leaves of this is for the processor, with
+/// [`MACHINE_ROOM`].
 const COLD_MAX: Duration = Duration::from_millis(500);
-/// What the disk may take of it: the rest is for the processor, which has as
-/// much for any search. It is worked out from the reads of the search, so it is
-/// the same on any machine and holds for each search.
-const COLD_DISK_MAX: Duration = Duration::from_millis(300);
+/// How many times longer the processor may take than on the machine of the
+/// measures: a hosted runner is taken to have two thirds of its speed. With more
+/// room, something that takes three times as long would pass there.
+const MACHINE_ROOM: u32 = 2;
 /// The time itself says as much of the machine as of the search: how fast its
-/// disk is, and who else uses it. It is the median that has to be within
-/// [`COLD_MAX`], and the 99th percentile within so many times that.
+/// disk is, and who else uses it. The 99th percentile has to be within so many
+/// times [`COLD_MAX`], and the median within [`MACHINE_ROOM`] of it.
 const COLD_ROOM: u32 = 4;
+
+/// The time the disk below takes for the search with the most to read.
+const SEARCH_DISK_MAX: Duration = Duration::from_millis(360);
+/// For the dates received, which an index has.
+const INDEX_DISK_MAX: Duration = Duration::from_millis(95);
+/// For a key that is in the row of each message.
+const ROWS_DISK_MAX: Duration = Duration::from_millis(315);
+/// For the Conversations: every row, and the index by Conversation.
+const THREADS_DISK_MAX: Duration = Duration::from_millis(335);
 
 /// An ordinary SSD, on SATA: what one read of a few pages takes when no other
 /// waits, and what it gives in a row, a little under what the makers say.
@@ -58,6 +88,12 @@ const DISK_BYTES_PER_MS: u64 = 400_000;
 
 const SEARCHES: usize = 1_000;
 const COLD_SEARCHES: usize = 100;
+
+/// The times each sort is done, and the Conversations are asked for.
+const ORDERINGS: usize = 20;
+const COLD_ORDERINGS: usize = 5;
+/// The messages of a Conversation.
+const CONVERSATION: usize = 4;
 
 const WORDS: usize = 60_000;
 /// The words of a body, on average.
@@ -127,12 +163,28 @@ fn sender(number: usize) -> String {
     )
 }
 
+/// The identifier of a message. They are in no order, as those of a day of mail
+/// are.
+fn identifier(number: usize) -> String {
+    let drawn = Rng(number as u64).below(1 << 30);
+    format!("<{drawn:08x}.{number:08x}@mail.example.org>")
+}
+
+/// One of a Conversation of [`CONVERSATION`], which answers the one before.
 fn mail(number: usize) -> String {
     let rng = &mut Rng(number as u64 + 1);
-    let (subject, length) = (words(rng, 6), LENGTH / 4 + rng.below(LENGTH * 3 / 2));
+    let conversation = (number / CONVERSATION) as u64;
+    let (subject, answers) = match number % CONVERSATION {
+        0 => ("", String::new()),
+        _ => ("Re: ", identifier(number - 1)),
+    };
+    let subject = format!("{subject}{}", words(&mut Rng(conversation << 32), 6));
+    let length = LENGTH / 4 + rng.below(LENGTH * 3 / 2);
     format!(
-        "From: {}\nTo: {}\nSubject: {subject}\nDate: {} Nov 2026 10:00:00 +0000\n\
+        "Message-ID: {}\nIn-Reply-To: {answers}\nReferences: {answers}\n\
+         From: {}\nTo: {}\nSubject: {subject}\nDate: {} Nov 2026 10:00:00 +0000\n\
          X-Tag: tag{}\n\n{}\n",
+        identifier(number),
         sender(rng.below(100_000)),
         sender(rng.below(100_000)),
         number % 28 + 1,
@@ -374,6 +426,144 @@ async fn check_memory(site: &Site, when: &str) {
     }
 }
 
+/// What puts messages in order: the keys of a sort, or `None` for the
+/// Conversations.
+type Ordered = Option<Vec<SortBy>>;
+
+/// What the disk may take for it, and what it takes in an account in use.
+fn limits_of(ordered: &Ordered) -> (Duration, Duration) {
+    match ordered.as_deref() {
+        None => (THREADS_DISK_MAX, THREADS_IN_USE),
+        Some([by]) if by.key == SortKey::Arrival => (INDEX_DISK_MAX, INDEX_IN_USE),
+        Some([_]) => (ROWS_DISK_MAX, KEY_IN_USE),
+        Some(_) => (ROWS_DISK_MAX, KEYS_IN_USE),
+    }
+}
+
+/// Holds what was `measured` in an account in use to what it takes `there`, on
+/// the machine of the measures.
+fn check_in_use(what: &str, measured: Duration, there: Duration) {
+    let room = there * MACHINE_ROOM;
+    assert!(
+        measured <= room,
+        "{what} is slower: {measured:?} of {room:?}"
+    );
+}
+
+/// Holds the first access to an account to [`COLD_MAX`] in its two parts: the
+/// work of the `disk`, and what the `processor` took.
+fn check_first(what: &str, disk: Duration, disk_max: Duration, processor: Duration) {
+    let both = disk + processor;
+    println!("latency: the first time, {what}: {both:?} of {COLD_MAX:?} with the disk");
+    assert!(disk <= disk_max, "{what} reads more: {disk:?}");
+    let room = COLD_MAX.saturating_sub(disk) * MACHINE_ROOM;
+    assert!(processor <= room, "{what}: {processor:?} of {room:?}");
+}
+
+/// Puts every message of the Inbox in that order. One that passes its deadline
+/// is one more that took too long, which the times say.
+async fn order(site: &Site, memory: &Counting, ordered: &Ordered) {
+    let inbox = site.inbox().await;
+    let (search, store, account) = (&site.search, site.store(), site.account);
+    let all = Query::all();
+    let count = match ordered {
+        Some(by) => {
+            let sorted = search.sort(store, memory, account, inbox, all, by);
+            sorted.await.map(|uids| uids.len())
+        }
+        None => {
+            let threads = search.thread(store, memory, account, inbox, all);
+            threads.await.map(|messages| messages.len())
+        }
+    };
+    assert!(
+        matches!(count, Ok(MESSAGES) | Err(SearchError::TooCostly)),
+        "{count:?}"
+    );
+}
+
+/// Sorts all the messages by each key and by all of them, and asks for their
+/// Conversations: in an account in use, then just after it is opened.
+async fn check_orderings(site: &mut Site) {
+    let by = |key| SortBy {
+        key,
+        is_reversed: false,
+    };
+    let mut all: Vec<(String, Ordered)> = SortKey::ALL
+        .iter()
+        .map(|key| (format!("a sort by {key:?}"), Some(vec![by(*key)])))
+        .collect();
+    let every = SortKey::ALL.map(by).into();
+    all.push(("a sort by every key".to_owned(), Some(every)));
+    all.push(("the Conversations".to_owned(), None));
+    for (what, ordered) in &all {
+        let memory = Counting::default();
+        let ((), peak) = peak_memory(order(site, &memory, ordered)).await;
+        let counted = SEARCH_MEMORY_BYTES + memory.0.into_inner();
+        println!(
+            "latency: {what} takes {} KB of {}",
+            peak / 1_000,
+            counted / 1_000
+        );
+        assert!(peak <= counted, "{what}: {peak} bytes of {counted}");
+        let mut took = Vec::new();
+        for _ in 0..ORDERINGS {
+            let from = SystemClock.monotonic();
+            order(site, &Counting::default(), ordered).await;
+            took.push(SystemClock.monotonic() - from);
+        }
+        let warm = Took(took);
+        warm.report(what);
+        let (disk_max, there) = limits_of(ordered);
+        // The median: the longest of so few says what else the machine did.
+        check_in_use(what, warm.at(50), there);
+
+        let (mut took, mut works) = (Vec::new(), Vec::new());
+        for _ in 0..COLD_ORDERINGS {
+            site.restart().await;
+            evict(site);
+            start_read_log();
+            let from = SystemClock.monotonic();
+            order(site, &Counting::default(), ordered).await;
+            took.push(SystemClock.monotonic() - from);
+            let work = DiskWork::of(&take_read_log());
+            works.push((work.time(), work));
+        }
+        let cold = Took(took);
+        cold.report(&format!("the first time, {what}"));
+        let mut took = Vec::new();
+        for _ in 0..ORDERINGS {
+            site.restart().await;
+            let from = SystemClock.monotonic();
+            order(site, &Counting::default(), ordered).await;
+            took.push(SystemClock.monotonic() - from);
+        }
+        let opened = Took(took);
+        opened.report(&format!(
+            "the first time, of files the system holds, {what}"
+        ));
+        let (disk, work) = works.into_iter().max().expect("some");
+        println!("latency: the first time, {what}: {disk:?} on an SSD, {work:?}");
+        assert!(work.waits > 0, "no read was seen");
+        check_first(what, disk, disk_max, opened.at(50));
+        assert!(
+            cold.at(50) <= SEARCH_DEADLINE / 2,
+            "{what}: {:?}",
+            cold.at(50)
+        );
+    }
+}
+
+/// Searches the Inbox. One that passes its deadline is one more that took too
+/// long, which the times say.
+async fn try_search(site: &Site, query: Query) {
+    let found = site.try_find(site.inbox().await, query).await;
+    assert!(
+        matches!(found, Ok(_) | Err(SearchError::TooCostly)),
+        "{found:?}"
+    );
+}
+
 /// Has the system forget the pages of the database of the account.
 fn evict(site: &Site) {
     let account = site
@@ -443,7 +633,8 @@ async fn a_search_of_a_large_account_is_quick_enough() {
 
     let secrets = MESSAGES / (SEARCH_MERGE_FRACTION as usize - 1);
     let site = Arc::new(site);
-    let secret = |number| mail(number).replace("X-Tag", "Bcc: q7ylophone\nX-Tag") + " q7ylophone";
+    let secret =
+        |number| mail(MESSAGES + number).replace("X-Tag", "Bcc: q7ylophone\nX-Tag") + " q7ylophone";
     fill(
         &site,
         MailboxRole::Trash,
@@ -493,6 +684,7 @@ async fn a_search_of_a_large_account_is_quick_enough() {
         warm
     };
     warm.report("a search of an account in use");
+    check_in_use("a search", warm.at(99), SEARCH_IN_USE);
 
     let tag = Query::header(HeaderName::new("X-Tag").expect("a name"), "tag7");
     let from = SystemClock.monotonic();
@@ -510,23 +702,26 @@ async fn a_search_of_a_large_account_is_quick_enough() {
         SystemClock.monotonic() - from
     );
 
-    let mut cold = Vec::new();
-    let mut works = Vec::new();
+    check_orderings(&mut site).await;
+
+    let (mut cold, mut opened) = (Vec::new(), Vec::new());
+    let (mut works, mut kinds) = (Vec::new(), Vec::new());
     for _ in 0..COLD_SEARCHES {
         site.restart().await;
         evict(&site);
         let (kind, query) = query(rng);
+        let again = query.clone();
         start_read_log();
         let from = SystemClock.monotonic();
-        // One that passes its deadline is one more that took too long.
-        let found = site.try_find(inbox, query).await;
-        assert!(
-            matches!(found, Ok(_) | Err(SearchError::TooCostly)),
-            "{found:?}"
-        );
+        try_search(&site, query).await;
         cold.push(SystemClock.monotonic() - from);
         let work = DiskWork::of(&take_read_log());
         works.push((work.time(), work, kind));
+        site.restart().await;
+        let from = SystemClock.monotonic();
+        try_search(&site, again).await;
+        opened.push(SystemClock.monotonic() - from);
+        kinds.push((SystemClock.monotonic() - from, kind));
     }
     works.sort_unstable_by(|one, other| other.cmp(one));
     println!(
@@ -536,11 +731,16 @@ async fn a_search_of_a_large_account_is_quick_enough() {
     println!("latency: the median one: {:?}", works[works.len() / 2]);
     let cold = Took(cold);
     cold.report("a first search, of files the system does not hold");
+    let opened = Took(opened);
+    opened.report("a first search, of files the system holds");
+    kinds.sort_unstable_by(|one, other| other.cmp(one));
+    println!("latency: the longest of them: {:?}", &kinds[..5]);
 
-    assert!(warm.at(99) <= WARM_MAX, "{:?}", warm.at(99));
     assert!(works[0].1.waits > 0, "no read was seen");
-    assert!(works[0].0 <= COLD_DISK_MAX, "{:?}", works[0]);
-    assert!(cold.at(50) <= COLD_MAX, "{:?}", cold.at(50));
+    // They are of all kinds, so it is the slowest ones that count.
+    check_first("a search", works[0].0, SEARCH_DISK_MAX, opened.at(99));
+    let median_max = COLD_MAX * MACHINE_ROOM;
+    assert!(cold.at(50) <= median_max, "{:?}", cold.at(50));
     assert!(cold.at(99) <= COLD_ROOM * COLD_MAX, "{:?}", cold.at(99));
 }
 

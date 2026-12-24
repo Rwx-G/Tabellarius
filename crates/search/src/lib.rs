@@ -43,6 +43,9 @@
 //! ([`SearchError::Unavailable`]). A search is stopped at [`SEARCH_DEADLINE`],
 //! one account has one at a time and the server [`SEARCHES_AT_ONCE`].
 //!
+//! [`Search::sort`] and [`Search::thread`] give what a search finds in the order
+//! of some keys and by Conversation, at the cost of one search.
+//!
 //! No error, log line or `Debug` form of the crate holds a text of a message
 //! or one that is searched.
 //!
@@ -61,14 +64,17 @@
 extern crate self as tabellarius_search;
 
 mod carry;
+mod case;
 mod classes;
 mod evaluation;
 mod family;
 mod merge;
 mod search;
 mod segments;
+mod sort;
 mod terms;
 mod text;
+mod thread;
 mod upkeep;
 
 #[cfg(test)]
@@ -78,5 +84,7 @@ mod support;
 pub use carry::carry;
 pub use family::{IndexError, SearchFamily, is_carrier};
 pub use search::{Search, SearchError, SearchMemory};
+pub use sort::{SortBy, SortKey};
 pub use text::IndexedText;
+pub use thread::ThreadedMessage;
 pub use upkeep::{ReadingTurns, Tended, run, tend};

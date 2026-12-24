@@ -7,11 +7,8 @@
 
 use std::collections::HashMap;
 
-use tabellarius_query::{
-    Day, Days, Flag, HeaderName, Key, Query, SearchedText, TextField, Uid, UidSet,
-};
+use tabellarius_query::{Day, Days, Flag, HeaderName, Key, Query, SearchedText, TextField, UidSet};
 use tabellarius_store::{MessageDetails, Snapshot, StoreError};
-use tabellarius_types::id::{AllocatedId, MailboxId};
 
 use crate::terms::Term;
 
@@ -95,8 +92,8 @@ pub(crate) fn header_keys(query: &Query) -> Vec<HeaderKey> {
 pub(crate) type HeadersRead = HashMap<i64, Vec<bool>>;
 
 pub(crate) enum Found {
-    /// The messages the query finds, in ascending order.
-    Uids(Vec<Uid>),
+    /// The messages the query finds, their keys in ascending order.
+    Messages(Vec<Member>),
     /// The answer needs the headers of the messages with these keys.
     Headers(Vec<i64>),
 }
@@ -118,12 +115,11 @@ impl From<StoreError> for Stop {
 /// `headers` were read so far.
 pub(crate) fn find(
     snapshot: &Snapshot<'_>,
-    mailbox: MailboxId,
+    mailbox: i64,
     room: usize,
     query: &Query,
     headers: &HeadersRead,
 ) -> Result<Found, StoreError> {
-    let mailbox = mailbox.allocated().get().cast_signed();
     let mut messages = Vec::with_capacity(room);
     // By the one index that has all of it: a first search waits for each page.
     let mut members = snapshot.statement(
@@ -147,7 +143,7 @@ pub(crate) fn find(
     };
     let everything = Set::all(evaluation.messages.len());
     match evaluation.of(query, &everything) {
-        Ok(found) => Ok(Found::Uids(evaluation.uids(&found))),
+        Ok(found) => Ok(Found::Messages(evaluation.found(&found))),
         Err(Stop::Headers(messages)) => Ok(Found::Headers(messages)),
         Err(Stop::Store(error)) => Err(error),
     }
@@ -156,9 +152,17 @@ pub(crate) fn find(
 /// A message of the Mailbox, in twelve bytes: there may be many.
 #[derive(Clone, Copy)]
 #[repr(Rust, packed(4))]
-struct Member {
-    key: i64,
-    uid: u32,
+pub(crate) struct Member {
+    pub(crate) key: i64,
+    pub(crate) uid: u32,
+}
+
+/// The place of the message with this `key` among `messages`, whose keys are
+/// in ascending order.
+pub(crate) fn place_of(messages: &[Member], key: i64) -> Option<usize> {
+    messages
+        .binary_search_by_key(&key, |member| member.key)
+        .ok()
 }
 
 struct Evaluation<'a> {
@@ -267,10 +271,7 @@ impl Evaluation<'_> {
     /// does not count.
     fn adding_to(&self, found: &mut Set) -> impl FnMut(i64) {
         |key| {
-            if let Ok(place) = self
-                .messages
-                .binary_search_by_key(&key, |member| member.key)
-            {
+            if let Some(place) = place_of(&self.messages, key) {
                 found.insert(place);
             }
         }
@@ -425,10 +426,15 @@ impl Evaluation<'_> {
         }
     }
 
-    fn uids(&self, found: &Set) -> Vec<Uid> {
-        let uid = |place: usize| Uid::new(self.messages[place].uid);
-        let mut uids: Vec<Uid> = found.places().filter_map(uid).collect();
-        uids.sort_unstable();
-        uids
+    /// The messages of `found`, in the memory of all of them.
+    fn found(self, found: &Set) -> Vec<Member> {
+        let mut messages = self.messages;
+        let mut place = 0;
+        messages.retain(|_| {
+            place += 1;
+            found.contains(place - 1)
+        });
+        messages.shrink_to_fit();
+        messages
     }
 }
