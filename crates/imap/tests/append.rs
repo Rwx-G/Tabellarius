@@ -371,10 +371,12 @@ async fn a_message_that_does_not_come_is_not_waited_for() {
     for begins in [false, true] {
         let site = Site::open().await;
         let mut client = site.client().await;
+        // The server counts from somewhere between the two.
+        let announced = tokio::time::sleep(Duration::ZERO).deadline();
         client.send("APPEND INBOX {1000}").await;
         assert_eq!(client.response().await, "+ Go on");
         tokio::time::pause();
-        let start = tokio::time::sleep(Duration::ZERO).deadline();
+        let accepted = tokio::time::sleep(Duration::ZERO).deadline();
         if begins {
             client.stream.write_all(b"Subject").await.expect("sent");
         }
@@ -382,12 +384,8 @@ async fn a_message_that_does_not_come_is_not_waited_for() {
         let read = client.stream.read_to_string(&mut heard).await;
         read.expect("read");
         assert_eq!(heard, "* BYE Too late\r\n");
-        let lasted = start.elapsed();
-        let most = IMAP_APPEND_SILENCE_MAX + IMAP_LINGER;
-        assert!(
-            lasted >= IMAP_APPEND_SILENCE_MAX && lasted <= most,
-            "{lasted:?}"
-        );
+        assert!(announced.elapsed() >= IMAP_APPEND_SILENCE_MAX);
+        assert!(accepted.elapsed() <= IMAP_APPEND_SILENCE_MAX + IMAP_LINGER);
         tokio::time::resume();
         client.session.await.expect("no panic");
         assert_no_leftover(&site).await;

@@ -56,7 +56,9 @@ tabellarius-delivery = { path = "../crates/delivery" }
 tabellarius-directory = { path = "../crates/directory" }
 tabellarius-imap = { path = "../crates/imap" }
 tabellarius-mime = { path = "../crates/mime" }
+tabellarius-query = { path = "../crates/query" }
 tabellarius-queue = { path = "../crates/queue" }
+tabellarius-search = { path = "../crates/search" }
 tabellarius-smtp = { path = "../crates/smtp" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing", "test-families"] }
 tabellarius-tls = { path = "../crates/tls" }
@@ -260,6 +262,13 @@ bench = false
 [[bin]]
 name = "mime_message"
 path = "fuzz_targets/mime_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query"
+path = "fuzz_targets/query.rs"
 test = false
 doc = false
 bench = false

@@ -611,8 +611,12 @@ impl Run<'_> {
     }
 
     async fn change_mail(&mut self, op: MailboxOp) {
+        let changes_index = tabellarius_search::is_carrier(&op);
         self.commit(DatabaseName::Account(account(HOME)), |_, batch| {
             batch.push::<MailboxFamily>(op);
+            if changes_index {
+                tabellarius_search::carry(batch, AT, Vec::new());
+            }
         })
         .await;
     }

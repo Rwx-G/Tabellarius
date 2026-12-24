@@ -15,8 +15,8 @@ use tabellarius_types::{Clock, SystemClock};
 use crate::error::StoreError;
 use crate::keyring::KeyringFamily;
 use crate::ops::{
-    CodecError, DatabaseKind, DerivedTable, KeyedHashColumns, OpFamily, StorageEffect, Table,
-    Variant, decode_payload, encode_payload,
+    CodecError, DatabaseKind, DerivedForm, DerivedTable, KeyedHashColumns, OpFamily, Rebuild,
+    StorageEffect, Table, Variant, decode_payload, encode_payload,
 };
 use crate::pool::{BlockingPool, OnPool};
 use crate::registry::Registry;
@@ -561,7 +561,10 @@ const fn lengths(
         schema: LENGTHS_SCHEMA,
         builder: LENGTHS_BUILDER,
         builder_version,
-        rebuild,
+        rebuild: Rebuild::AtOnce(rebuild),
+        companions: &[],
+        form: DerivedForm::Rows,
+        carried_by: &[],
     }
 }
 
@@ -576,7 +579,10 @@ const fn misnamed(
         schema: "",
         builder,
         builder_version,
-        rebuild: build_lengths,
+        rebuild: Rebuild::AtOnce(build_lengths),
+        companions: &[],
+        form: DerivedForm::Rows,
+        carried_by: &[],
     }
 }
 
@@ -614,7 +620,10 @@ pub(crate) const DERIVED_SHAPES: &[&[DerivedTable<TestFamilyError>]] = &[
             schema: "CREATE TABLE beta_note_echoes (length INTEGER NOT NULL) STRICT;",
             builder: "beta-note-echoes",
             builder_version: 1,
-            rebuild: build_echoes,
+            rebuild: Rebuild::AtOnce(build_echoes),
+            companions: &[],
+            form: DerivedForm::Rows,
+            carried_by: &[],
         },
     ],
     &[misnamed("Beta_Lengths", LENGTHS_BUILDER, 1)],

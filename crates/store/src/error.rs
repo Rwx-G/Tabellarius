@@ -489,10 +489,11 @@ pub enum StoreError {
         database: DatabaseName,
     },
 
-    /// Derived rows of a family that has no op in the batch: a batch
-    /// carries derived rows only for the families it changes.
+    /// Derived rows for a table that no op of the batch concerns: neither
+    /// one of the table's family nor one the table is carried by
+    /// ([`DerivedTable::carried_by`](crate::DerivedTable::carried_by)).
     #[error(
-        "derived rows for table {table} of {family}, which has no op in the batch for {database}"
+        "derived rows for table {table} of {family}, which no op in the batch for {database} concerns"
     )]
     DerivedFamilyNotInBatch {
         /// The family.
@@ -504,8 +505,9 @@ pub enum StoreError {
     },
 
     /// A batch holding an op of a variant that changes a derived table
-    /// ([`Variant::derived`](crate::Variant::derived)) without carrying rows
-    /// for that table: the table would fall out of step with the op-logged
+    /// ([`Variant::derived`](crate::Variant::derived),
+    /// [`DerivedTable::carried_by`](crate::DerivedTable::carried_by)) without
+    /// carrying rows for that table: the table would fall out of step with the op-logged
     /// tables. The batch was refused before anything ran, or, when an op's
     /// `prepare` changed its variant, rolled back.
     #[error(
@@ -540,6 +542,18 @@ pub enum StoreError {
     UnknownDerivedTable {
         /// The table named.
         table: String,
+        /// The database.
+        database: DatabaseName,
+    },
+
+    /// A step of the build of a derived table that does not follow the last
+    /// one: another step went first, the build finished, or it started again
+    /// (a replay). Nothing was written; the build goes on from where
+    /// [`Store::derived_build`](crate::Store::derived_build) says.
+    #[error("the build of derived table {table} in {database} is not where this step starts")]
+    DerivedBuildMoved {
+        /// The table.
+        table: &'static str,
         /// The database.
         database: DatabaseName,
     },
@@ -1183,6 +1197,7 @@ impl StoreError {
             self,
             StoreError::OpFailed { .. }
                 | StoreError::DerivedFailed { .. }
+                | StoreError::DerivedBuildMoved { .. }
                 | StoreError::BlobRefused { .. }
                 | StoreError::WriteTooLarge { .. }
                 | StoreError::WritesStopped { .. }
@@ -1248,6 +1263,7 @@ impl StoreError {
         let is_gone = matches!(
             self,
             StoreError::Blob { source: BlobError::Io(source), .. }
+            | StoreError::Io { source, .. }
                 if source.kind() == io::ErrorKind::NotFound
         );
         is_gone || self.is_blob_damaged()

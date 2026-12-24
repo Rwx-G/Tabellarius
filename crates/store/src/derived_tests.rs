@@ -552,6 +552,11 @@ fn a_builder_reading_a_table_that_is_not_op_logged_is_refused_and_rolled_back() 
     );
 }
 
+/// What is recorded for a table that waits for its builder.
+fn unfinished() -> Vec<(String, String, u32)> {
+    vec![(NOTE_LENGTHS.to_owned(), "unfinished".to_owned(), 0)]
+}
+
 #[test]
 fn a_changed_builder_or_a_derived_table_added_to_a_database_with_data_is_reported_at_open() {
     let fixture = Fixture::new("stale");
@@ -572,19 +577,23 @@ fn a_changed_builder_or_a_derived_table_added_to_a_database_with_data_is_reporte
             recorded: Some((LENGTHS_BUILDER.to_owned(), 1)),
         }]
     );
-    // Not rebuilt: the table is created again, empty, and the record
-    // stays until a rebuild.
+    // Not rebuilt: the table is created again, empty, and no builder is
+    // recorded until a rebuild, but the mark that it waits for one.
     assert_eq!(fixture.lengths(&store), []);
-    assert_eq!(
-        fixture.builders(&store),
-        vec![(NOTE_LENGTHS.to_owned(), LENGTHS_BUILDER.to_owned(), 1)]
-    );
-    // Rows a batch carries leave the record as it is.
+    assert_eq!(fixture.builders(&store), unfinished());
+    // Rows a batch carries do not record one, and stay at the next open,
+    // which reports the table again.
     fixture
         .submit(&store, notes_with_lengths::<LENGTHS_VERSION_2>(&["seven"]))
         .expect("committed");
-    assert_eq!(fixture.lengths(&store).len(), 1);
-    assert_eq!(fixture.builders(&store)[0].2, 1);
+    assert_eq!(fixture.builders(&store), unfinished());
+    fixture.close(store);
+    let store = fixture.open(deriving_registry::<LENGTHS_VERSION_2>());
+    assert_eq!(
+        store.stale_derived(GLOBAL).expect("open"),
+        vec![stale_lengths(LENGTHS_BUILDER, 2, None)]
+    );
+    assert_eq!(fixture.lengths(&store), lengths_of(&["seven"]));
     fixture.rebuild(&store, NOTE_LENGTHS).expect("rebuilt");
     assert_eq!(store.stale_derived(GLOBAL).expect("open"), []);
     assert_eq!(
@@ -731,10 +740,17 @@ fn a_failed_rebuild_of_a_stale_table_leaves_it_stale() {
         "{failure}"
     );
     assert_eq!(store.stale_derived(GLOBAL).expect("open"), stale);
+    assert_eq!(fixture.builders(&store), unfinished());
+    fixture.close(store);
+    // The builder that wrote the rows the open dropped does not take the
+    // empty table for its own.
+    let store = fixture.open(deriving_registry::<LENGTHS>());
     assert_eq!(
-        fixture.builders(&store),
-        vec![(NOTE_LENGTHS.to_owned(), LENGTHS_BUILDER.to_owned(), 1)]
+        store.stale_derived(GLOBAL).expect("open"),
+        vec![stale_lengths(LENGTHS_BUILDER, 1, None)]
     );
+    fixture.rebuild(&store, NOTE_LENGTHS).expect("rebuilt");
+    assert_eq!(fixture.lengths(&store), lengths_of(&["one"]));
     fixture.close(store);
 }
 

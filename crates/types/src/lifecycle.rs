@@ -85,6 +85,11 @@ pub enum LifecycleEvent {
     /// [`INBOUND_RECORD_RETENTION`](crate::limits::INBOUND_RECORD_RETENTION)
     /// passes (AD-8). The envelope and the body go at once.
     InboundRecordClosed,
+    /// The index of the account is merged after its message is destroyed:
+    /// [`SEARCH_MERGE_AFTER`](crate::limits::SEARCH_MERGE_AFTER) and
+    /// [`SEARCH_UPKEEP_INTERVAL`](crate::limits::SEARCH_UPKEEP_INTERVAL) at
+    /// most. A search does not find the message meanwhile.
+    SearchIndexMerged,
 }
 
 /// How long an entry keeps what it holds.

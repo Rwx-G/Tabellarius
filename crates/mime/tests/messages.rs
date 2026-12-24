@@ -22,13 +22,14 @@ use mail_parser::{Charset, HeaderForm};
 use properties::{UNDECODED, check};
 use tabellarius_mime::{
     Bodies, BodyError, Content, Disposition, Header, Limit, Mailbox, Message, Part, Source,
-    TransferEncoding,
+    TransferEncoding, searchable_text,
 };
 use tabellarius_types::limits::{
     MIME_DECODED_SIZE_FACTOR, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
     MIME_HEADER_BLOCK_MAX_BYTES, MIME_HEADER_FIELDS_MAX, MIME_HEADER_ITEMS_MAX,
     MIME_HEADER_TEXT_MAX_BYTES, MIME_HEADER_VALUE_MAX_BYTES, MIME_IDENTIFIERS_MAX, MIME_PARTS_MAX,
     MIME_PREVIEW_MAX_CHARS, MIME_PREVIEW_SOURCE_MAX_BYTES, MIME_TEXT_MAX_BYTES,
+    SEARCH_BODY_MAX_BYTES, SEARCH_SOURCE_MAX_BYTES,
 };
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -1331,6 +1332,157 @@ fn a_preview_costs_the_start_of_the_texts_and_says_so() {
 }
 
 // ---------------------------------------------------------------------------
+// The text for a search
+
+/// The text of `mail` for a search, once it was checked.
+fn searched(mail: &[u8]) -> String {
+    searchable_text(&check(mail), mail, SEARCH_BODY_MAX_BYTES)
+}
+
+fn multipart(subtype: &str, parts: &[&str]) -> String {
+    let parts: String = parts.iter().map(|part| format!("--b\n{part}\n")).collect();
+    format!("Content-Type: multipart/{subtype}; boundary=b\n\n{parts}--b--\n")
+}
+
+const PLAIN: &str = "\nplain text";
+const HTML: &str = "Content-Type: text/html\n\n<style>p {}</style><p>caf&eacute;  <b>x</b>";
+
+#[test]
+fn a_search_reads_the_texts_of_the_message_and_not_its_files() {
+    let mail = multipart(
+        "mixed",
+        &[
+            PLAIN,
+            HTML,
+            "Content-Disposition: attachment; filename=a.txt\n\nof a file",
+            "Content-Type: text/csv\n\nof a table",
+            "Content-Disposition: inline; filename=b.txt\n\nshown",
+        ],
+    );
+    assert_eq!(searched(mail.as_bytes()), "plain text\ncaf\u{e9} x\nshown");
+    assert_eq!(searched(b""), "");
+    assert_eq!(searched(b"Content-Type: image/png\n\nx"), "");
+}
+
+#[test]
+fn a_search_reads_the_first_part_of_an_alternative_that_shows_a_text() {
+    let text = |parts: &[&str]| searched(multipart("alternative", parts).as_bytes());
+    assert_eq!(text(&[PLAIN, HTML]), "plain text");
+    assert_eq!(text(&[HTML, PLAIN]), "caf\u{e9} x");
+    assert_eq!(text(&["\n \t", "\n\u{200b}", HTML, PLAIN]), "caf\u{e9} x");
+    // A part of several texts is one part.
+    let two = multipart("mixed", &[PLAIN, HTML]).replace("=b\n", "=c\n");
+    let two = two.replace("--b", "--c");
+    assert_eq!(text(&["\n", &two, "\nother"]), "plain text\ncaf\u{e9} x");
+    // What is around the alternative counts all the same.
+    let inner = multipart("alternative", &[PLAIN, HTML]).replace("=b\n", "=c\n");
+    let inner = inner.replace("--b", "--c");
+    let mail = multipart("mixed", &["\nbefore", &inner, "\nafter"]);
+    assert_eq!(searched(mail.as_bytes()), "before\nplain text\nafter");
+}
+
+#[test]
+fn a_search_reads_the_messages_a_message_holds() {
+    let mail = fixture("attached-messages.eml");
+    let text = searched(&mail);
+    // The message that is held twice, encoded the second time.
+    let lines: Vec<&str> = text.lines().collect();
+    let [own, plain, encoded] = lines[..] else {
+        panic!("{lines:?}");
+    };
+    assert_eq!(own, "See below.");
+    assert!(!plain.is_empty());
+    assert_eq!(plain, encoded);
+
+    let held = format!(
+        "Content-Type: message/rfc822\nContent-Disposition: attachment\n\
+         Content-Transfer-Encoding: base64\n\n{}",
+        shapes::base64(b"Subject: x\n\nheld")
+    );
+    let mixed = multipart("mixed", &[&held, PLAIN]);
+    assert_eq!(searched(mixed.as_bytes()), "plain text\nheld");
+    // Said already by another part of the alternative, or by none.
+    let alternative = multipart("alternative", &[PLAIN, &held]);
+    assert_eq!(searched(alternative.as_bytes()), "plain text");
+    let alternative = multipart("alternative", &["\n", &held]);
+    assert_eq!(searched(alternative.as_bytes()), "held");
+}
+
+/// The texts whose start shows nothing used to end the search there.
+#[test]
+fn a_search_reads_past_what_shows_nothing() {
+    let filler = "\u{200b}".repeat(SEARCH_BODY_MAX_BYTES);
+    let filler = format!("\n{filler}");
+    let html = "Content-Type: text/html\n\n<b>pay now</b>";
+    for subtype in ["alternative", "mixed"] {
+        let mail = multipart(subtype, &[&filler, html]);
+        assert_eq!(check(mail.as_bytes()).preview, "pay now");
+        assert_eq!(searched(mail.as_bytes()), "pay now", "{subtype}");
+    }
+    assert_eq!(searched(format!("{filler}after").as_bytes()), "after");
+
+    for (written, text) in [
+        ("in\u{ad}voice", "invoice"),
+        ("in\u{200b}v\u{2060}oi\u{feff}ce", "invoice"),
+        ("in\u{202e}voice", "invoice"),
+        // A blank is a blank, whatever Unicode says it is.
+        ("two\u{2800}words", "two words"),
+        ("two \u{3164} words", "two words"),
+        ("two\u{ad}\n\u{ad}\twords", "two words"),
+        ("a\x01b", "a\u{fffd}b"),
+    ] {
+        let mail = format!("\n{written}");
+        assert_eq!(searched(mail.as_bytes()), text, "{written:?}");
+        // The limit counts what is given.
+        let message = check(mail.as_bytes());
+        let found = searchable_text(&message, mail.as_bytes(), text.len());
+        assert_eq!(found, text, "{written:?}");
+    }
+    let html = b"Content-Type: text/html\n\nin&shy;voice<wbr>s";
+    assert_eq!(searched(html), "invoices");
+}
+
+#[test]
+fn the_text_for_a_search_ends_with_a_character_at_its_limit() {
+    let mail = multipart("mixed", &["\nab", "\n\u{e9}t\u{e9}", "\nc"]);
+    let message = check(mail.as_bytes());
+    let whole = "ab\n\u{e9}t\u{e9}\nc";
+    for (length, text) in [
+        (0, ""),
+        (1, "a"),
+        (2, "ab"),
+        // No line end without a line.
+        (3, "ab"),
+        (4, "ab"),
+        (5, "ab\n\u{e9}"),
+        (7, "ab\n\u{e9}t"),
+        (8, "ab\n\u{e9}t\u{e9}"),
+        (9, "ab\n\u{e9}t\u{e9}"),
+        (10, whole),
+        (usize::MAX, whole),
+    ] {
+        let found = searchable_text(&message, mail.as_bytes(), length);
+        assert_eq!(found, text, "{length}");
+    }
+    // Nor a space without a word.
+    assert_eq!(searchable_text(&check(b"\nab c"), b"\nab c", 3), "ab");
+
+    let long = "\u{e9}".repeat(SEARCH_BODY_MAX_BYTES);
+    let mail = format!("\na{long}");
+    let text = searchable_text(&check(b""), mail.as_bytes(), SEARCH_BODY_MAX_BYTES);
+    assert_eq!(text, "", "a message that is not the one of the bytes");
+    let text = searched(mail.as_bytes());
+    assert_eq!(text.len(), SEARCH_BODY_MAX_BYTES - 1);
+}
+
+#[test]
+fn a_search_reads_each_body_up_to_its_limit() {
+    let start = " ".repeat(SEARCH_SOURCE_MAX_BYTES - 2);
+    let mail = multipart("mixed", &[&format!("\n{start}abcd"), "\nnext"]);
+    assert_eq!(searched(mail.as_bytes()), "ab\nnext");
+}
+
+// ---------------------------------------------------------------------------
 // Headers
 
 #[test]
@@ -1806,4 +1958,34 @@ fn nothing_is_lost_in_silence_for_a_label() {
         whole > 5_000 && named > 5_000 && parted > 1_000,
         "{whole} {named} {parted}"
     );
+}
+
+/// Where a character that turns a line is shown as a mark, a search reads the
+/// text without it: in the subject, in the names and in the name of a file.
+#[test]
+fn a_search_reads_a_text_without_what_turns_a_line() {
+    let turning = ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}'];
+    for character in turning {
+        let mail = format!(
+            "From: Mar{character}tin <a@example.org>\nTo: Cl{character}ub: b@example.org;\n\
+             Subject: in{character}voice\n\
+             Content-Disposition: attachment; filename=\"re{character}port.pdf\"\n\nbody\n"
+        );
+        let message = tabellarius_mime::read(mail.as_bytes());
+        let name = message.from[0].mailboxes[0].name.as_deref();
+        let file = message.parts[0].file_name.as_ref();
+        let read = |shown: Option<&str>| {
+            let shown = shown.expect("a text");
+            assert!(shown.contains('\u{fffd}'), "{shown:?}");
+            message.as_searched(shown).to_owned()
+        };
+        assert_eq!(read(Some(&message.subject)), "invoice");
+        assert_eq!(read(name), "Martin");
+        assert_eq!(read(message.to[0].name.as_deref()), "Club");
+        assert_eq!(
+            read(file.map(tabellarius_mime::FileName::as_text)),
+            "report.pdf"
+        );
+        assert_eq!(message.as_searched("another text"), "another text");
+    }
 }

@@ -1978,7 +1978,9 @@ dependencies = [
  "tabellarius-dnscheck",
  "tabellarius-http",
  "tabellarius-imap",
+ "tabellarius-mime",
  "tabellarius-queue",
+ "tabellarius-search",
  "tabellarius-smtp",
  "tabellarius-store",
  "tabellarius-tls",
@@ -2112,6 +2114,7 @@ dependencies = [
  "tabellarius-directory",
  "tabellarius-mime",
  "tabellarius-queue",
+ "tabellarius-search",
  "tabellarius-store",
  "tabellarius-types",
  "thiserror",
@@ -2184,6 +2187,7 @@ dependencies = [
  "tabellarius-delivery",
  "tabellarius-directory",
  "tabellarius-mime",
+ "tabellarius-search",
  "tabellarius-store",
  "tabellarius-types",
  "tokio",
@@ -2202,6 +2206,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabellarius-query"
+version = "0.1.0"
+dependencies = [
+ "tabellarius-types",
+ "thiserror",
+]
+
+[[package]]
 name = "tabellarius-queue"
 version = "0.1.0"
 dependencies = [
@@ -2214,6 +2226,19 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "tabellarius-search"
+version = "0.1.0"
+dependencies = [
+ "tabellarius-mime",
+ "tabellarius-query",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

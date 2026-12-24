@@ -112,7 +112,9 @@ pub struct Variant {
     /// The names of the derived tables of its family, in its kind of
     /// database, that its ops change: a batch holding one of its ops must
     /// carry rows for each ([`Batch::derive`](crate::Batch::derive)), or the
-    /// writer refuses it. Empty when its ops change none.
+    /// writer refuses it. Empty when its ops change none. The tables of
+    /// other families are not named here
+    /// ([`DerivedTable::carried_by`]).
     pub derived: &'static [&'static str],
 }
 
@@ -151,23 +153,72 @@ pub struct Table {
 /// background rebuild; the table is then dropped and created again from
 /// [`schema`](Self::schema), empty, until that rebuild. A derived table no
 /// longer registered is dropped at open with its record.
+///
+/// Tables that hold the same rows in several forms are one derived table
+/// with [`companions`](Self::companions): they are written, built, dropped
+/// and created together, under the name of the first, and what is said of
+/// the table holds for all of them.
 pub struct DerivedTable<E> {
     /// The table's name: a lowercase SQL identifier, unique in its kind of
     /// database among every op-logged and derived table.
     pub name: &'static str,
+    /// The other tables its schema creates, under the same rule of names.
+    pub companions: &'static [&'static str],
     /// The kind of database holding it.
     pub database: DatabaseKind,
-    /// The statements creating the table and its indexes, under the same
-    /// rules as [`Table::schema`].
+    /// What its schema may create.
+    pub form: DerivedForm,
+    /// The statements creating the table, its companions and their indexes,
+    /// under the same rules as [`Table::schema`].
     pub schema: &'static str,
     /// The builder's name.
     pub builder: &'static str,
     /// The builder's version, from 1; raised whenever the rows it gives
     /// change.
     pub builder_version: u32,
-    /// Writes every row of the table from the op-logged tables, into the
-    /// empty table.
-    pub rebuild: fn(&DerivedTx<'_>) -> Result<(), E>,
+    /// How every row is written again.
+    pub rebuild: Rebuild<E>,
+    /// The ops of other families whose batches must carry rows for the
+    /// table, as a batch must for the ops of its own family that name it in
+    /// [`Variant::derived`]. A family whose rows follow the ops of another
+    /// one says so here, since that one does not know it.
+    pub carried_by: &'static [OpKind],
+}
+
+/// One variant of a registered family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OpKind {
+    /// The family.
+    pub family: FamilyId,
+    /// The number of the variant.
+    pub variant: u16,
+}
+
+/// What the schema of a [`DerivedTable`] may create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedForm {
+    /// Ordinary tables and their indexes.
+    Rows,
+    /// Full-text indexes: virtual tables of FTS5, the one module a schema
+    /// may use. FTS5 keeps shadow tables beside each, which belong to the
+    /// derived table like the table itself: no other table may have the name
+    /// of one, and only FTS5 writes them. The schema may also set the options
+    /// of an index (`INSERT INTO t (t, rank) VALUES ('hashsize', 65536)`).
+    FullText,
+}
+
+/// How the rows of a [`DerivedTable`] are written again: when its builder
+/// changed, when it is added to a database that holds data, and at a replay.
+pub enum Rebuild<E> {
+    /// In one transaction, from the op-logged tables, into the empty table.
+    AtOnce(fn(&DerivedTx<'_>) -> Result<(), E>),
+    /// In steps that the family submits
+    /// ([`Store::step_derived_build`](crate::Store::step_derived_build)),
+    /// between which other batches commit: for rows that take long to write,
+    /// or that are read from more than the tables of the database, such as
+    /// blobs. A replay leaves the table empty and stale, for the family to
+    /// build.
+    InSteps,
 }
 
 // Written out rather than derived: a derive would require `E: Clone`
@@ -181,16 +232,37 @@ impl<E> Clone for DerivedTable<E> {
 
 impl<E> Copy for DerivedTable<E> {}
 
+impl<E> Clone for Rebuild<E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E> Copy for Rebuild<E> {}
+
+impl<E> fmt::Debug for Rebuild<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::AtOnce(_) => "AtOnce",
+            Self::InSteps => "InSteps",
+        })
+    }
+}
+
 impl<E> fmt::Debug for DerivedTable<E> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("DerivedTable")
             .field("name", &self.name)
+            .field("companions", &self.companions)
             .field("database", &self.database)
+            .field("form", &self.form)
             .field("schema", &self.schema)
             .field("builder", &self.builder)
             .field("builder_version", &self.builder_version)
-            .finish_non_exhaustive()
+            .field("rebuild", &self.rebuild)
+            .field("carried_by", &self.carried_by)
+            .finish()
     }
 }
 

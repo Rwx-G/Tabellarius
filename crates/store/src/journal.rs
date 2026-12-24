@@ -47,7 +47,7 @@ use crate::database::{Database, DatabaseName, lock};
 use crate::error::StoreError;
 use crate::ops::{BoxError, OpFamily};
 use crate::pool::OnPool;
-use crate::tx::{ConfinedAccess, JournalTx, OwnedTables, Scope};
+use crate::tx::{ConfinedAccess, JournalTx, OwnedTables, Scope, Written};
 use crate::writer::panic_message;
 use crate::{OpenState, Store};
 
@@ -270,8 +270,8 @@ impl Database {
                 let outcome = {
                     let only: OwnedTables = Arc::new(BTreeSet::from([table]));
                     let _scope = guard.enter(Scope::Journal(ConfinedAccess {
-                        writes: Arc::clone(&only),
-                        reads: only,
+                        writes: Written::rows(only),
+                        reads: OwnedTables::default(),
                     }));
                     let tx = JournalTx::new(transaction, guard);
                     catch_unwind(AssertUnwindSafe(move || write(&tx)))

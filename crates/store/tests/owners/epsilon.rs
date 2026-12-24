@@ -7,9 +7,9 @@ use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
-    Batch, CodecError, Committed, DatabaseKind, DatabaseName, DerivedTable, DerivedTx, OpFamily,
-    Prepare, StorageEffect, Store, StoreError, Table, TableLifecycle, Tx, TxError, Variant,
-    decode_payload, encode_payload,
+    Batch, CodecError, Committed, DatabaseKind, DatabaseName, DerivedForm, DerivedTable, DerivedTx,
+    OpFamily, Prepare, Rebuild, StorageEffect, Store, StoreError, Table, TableLifecycle, Tx,
+    TxError, Variant, decode_payload, encode_payload,
 };
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::family::FamilyId;
@@ -142,7 +142,10 @@ impl OpFamily for Epsilon {
                  CREATE INDEX epsilon_entry_words_entry ON epsilon_entry_words (entry);",
         builder: WORDS_BUILDER,
         builder_version: 1,
-        rebuild: build_words,
+        rebuild: Rebuild::AtOnce(build_words),
+        companions: &[],
+        form: DerivedForm::Rows,
+        carried_by: &[],
     }];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         TableLifecycle {

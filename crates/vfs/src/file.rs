@@ -28,6 +28,7 @@ use std::sync::Arc;
 use libsqlite3_sys as ffi;
 use tabellarius_crypto::{KeyGeneration, NoncePool};
 
+use crate::blocks::Blocks;
 use crate::database::DatabaseState;
 use crate::error::{PageFailure, record};
 use crate::ffi::InnerFile;
@@ -104,6 +105,8 @@ pub(crate) struct FileState {
     /// Whether the directory that names the file was synced since SQLite
     /// opened it, for a WAL alone: the store syncs that of a new database.
     entry_synced: bool,
+    /// How the database file is read, when it is by blocks.
+    blocks: Option<Blocks>,
 }
 
 /// Which page a frame written to the WAL carries.
@@ -129,6 +132,8 @@ fn read_unit(
     target: &mut [u8],
     start: u64,
 ) -> Result<bool, c_int> {
+    #[cfg(feature = "fault-injection")]
+    crate::read_log::note(role, start, target.len());
     match inner.read(target, start) {
         ffi::SQLITE_OK => Ok(true),
         ffi::SQLITE_IOERR_SHORT_READ => match inner.file_size() {
@@ -170,7 +175,13 @@ impl FileState {
             written: None,
             shm: ShmHandle::default(),
             registered_as,
+            blocks: None,
         }
+    }
+
+    /// Reads by blocks of `bytes` from now on, or by pages again for zero.
+    pub(crate) fn read_by_blocks(&mut self, bytes: usize) {
+        self.blocks = Blocks::of(bytes);
     }
 
     pub(crate) fn role(&self) -> FileRole {
@@ -212,6 +223,9 @@ impl FileState {
         for index in layout::pages_touched(offset, len) {
             let start = index * PAGE_SIZE as u64;
             let (in_page, in_out) = layout::overlap(start, PAGE_SIZE, offset, len);
+            if let Some(blocks) = &mut self.blocks {
+                blocks.read(&self.inner, start);
+            }
             match read_unit(&self.inner, self.role, &mut self.page[..], start) {
                 Ok(true) => {}
                 Ok(false) => {

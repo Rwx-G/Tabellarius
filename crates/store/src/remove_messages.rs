@@ -300,6 +300,15 @@ fn destroy(tx: &Tx<'_>, messages: &[MessageId], changes: &mut Changes) -> Result
     change_usage(tx, -bytes)
 }
 
+/// The messages `prepared` destroys.
+fn destroyed(prepared: Option<&Prepared>) -> impl Iterator<Item = MessageId> + '_ {
+    prepared
+        .into_iter()
+        .flat_map(|prepared| &prepared.items)
+        .filter(|item| item.fate == Fate::Destroyed)
+        .map(|item| item.message)
+}
+
 /// Takes messages out of a Mailbox.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -340,6 +349,12 @@ impl RemoveMessages {
         Ok(Self(Stage::Prepared(prepared)))
     }
 
+    /// The messages the op destroys, once it is prepared: those that left
+    /// their last Mailbox for good.
+    pub fn destroyed(&self) -> impl Iterator<Item = MessageId> + '_ {
+        destroyed(self.0.prepared().ok())
+    }
+
     pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), MailboxError> {
         self.0.prepared()?.apply(tx)?.write(tx)
     }
@@ -377,6 +392,11 @@ impl DeleteMailbox {
         )?;
         let prepared = Prepared::find(prepare, &mailbox, distinct(uids)?, false)?;
         Ok(Self(Stage::Prepared(prepared)))
+    }
+
+    /// The messages the op destroys, as [`RemoveMessages::destroyed`].
+    pub fn destroyed(&self) -> impl Iterator<Item = MessageId> + '_ {
+        destroyed(self.0.prepared().ok())
     }
 
     pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), MailboxError> {

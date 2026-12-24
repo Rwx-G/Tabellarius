@@ -16,10 +16,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use memory::{peak_of, status};
-use tabellarius_mime::{Bodies, Content, Message, read};
+use tabellarius_mime::{Bodies, Content, Message, read, searchable_text};
 use tabellarius_types::limits::{
     MESSAGE_SIZE_MAX_DEFAULT_BYTES, MIME_HEADER_BLOCK_MAX_BYTES, MIME_HEADER_VALUE_MAX_BYTES,
-    MIME_PARTS_MAX, MIME_TEXT_MAX_BYTES, mime_read_memory_max_bytes,
+    MIME_PARTS_MAX, MIME_TEXT_MAX_BYTES, SEARCH_BODY_MAX_BYTES, SEARCH_SOURCE_MAX_BYTES,
+    mime_read_memory_max_bytes,
 };
 
 /// The default size limit of a message (FR-24).
@@ -34,6 +35,18 @@ struct Cost {
     /// The memory of the process at its highest during the reading, without
     /// the message and what the process took before it was made.
     memory: usize,
+}
+
+impl Cost {
+    /// Refuses more than a message of `size` bytes may cost.
+    fn check(&self, size: usize) {
+        assert!(self.time <= TIME, "{:?}", self.time);
+        assert!(
+            self.memory <= mime_read_memory_max_bytes(size),
+            "{} bytes",
+            self.memory
+        );
+    }
 }
 
 #[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
@@ -54,6 +67,20 @@ fn cost_of(mail: &[u8], at_start: usize) -> (Message, Cost, Duration) {
         }
     }
     (message, Cost { time, memory }, start.elapsed())
+}
+
+/// What the text of `mail` for a search costs, the message read held.
+#[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
+fn cost_of_text(mail: &[u8], at_start: usize) -> Cost {
+    let message = read(mail);
+    let (time, _) = peak_of(|| {
+        let start = Instant::now();
+        let text = searchable_text(&message, mail, SEARCH_BODY_MAX_BYTES);
+        assert!(text.len() <= SEARCH_BODY_MAX_BYTES);
+        start.elapsed()
+    });
+    let memory = status("VmHWM:").saturating_sub(at_start + mail.len());
+    Cost { time, memory }
 }
 
 /// `start` followed by `piece` as often as it fits in `size` bytes.
@@ -349,6 +376,25 @@ fn floods_in_base64(size: usize) -> Vec<u8> {
     .into_bytes()
 }
 
+/// An encoded message with a text of this subtype as long as is read of one:
+/// a single word, with a control character, that grows as much as a text may
+/// when it does not decode.
+fn one_word_that_grows(size: usize, subtype: &str) -> Vec<u8> {
+    let mut inner = format!(
+        "Content-Type: multipart/mixed; boundary=b\n\n--b\n\
+         Content-Type: text/{subtype}\nContent-Transfer-Encoding: quoted-printable\n\n\x01=41"
+    )
+    .into_bytes();
+    // Valid in places, or it would be read as one run of errors.
+    let piece = [&[0xff; 255][..], b"a"].concat();
+    inner.extend(piece.repeat(SEARCH_SOURCE_MAX_BYTES / piece.len() + 1));
+    inner.extend_from_slice(b"\n--b\nContent-Type: application/x\n\n");
+    let line = [&[b'x'; 63][..], b"\n"].concat();
+    let left = size.saturating_sub(inner.len() + 400);
+    inner.extend(line.repeat(left / line.len()));
+    quoted(b"", &inner)
+}
+
 type Shape = (&'static str, fn(usize) -> Vec<u8>);
 
 /// Messages of about the size asked for: ordinary ones, then what costs a
@@ -362,6 +408,12 @@ const SHAPES: &[Shape] = &[
     ("a text of white space", |size| filled("\n", b" ", size)),
     ("a base64 text with stray bytes", |size| {
         filled("Content-Transfer-Encoding: base64\n\n", b"ICAg!", size)
+    }),
+    ("one word that grows, in HTML", |size| {
+        one_word_that_grows(size, "html")
+    }),
+    ("one word that grows", |size| {
+        one_word_that_grows(size, "plain")
     }),
     ("HTML without text", |size| {
         filled("Content-Type: text/html\n\n", b"<p>", size)
@@ -819,34 +871,60 @@ fn measure((name, shape): &Shape) {
         milliseconds(walk),
         message.stopped_by,
     );
-    assert!(cost.time <= TIME, "{:?}", cost.time);
-    assert!(
-        cost.memory <= mime_read_memory_max_bytes(size),
-        "{} bytes",
-        cost.memory
+    cost.check(size);
+}
+
+/// The same for the text of the message for a search.
+fn measure_text((name, shape): &Shape) {
+    let at_start = status("VmRSS:");
+    let mail = shape(LARGEST);
+    let cost = cost_of_text(&mail, at_start);
+    println!(
+        "\n| {name}, its text for a search | {:.1} | {:.1} | | {:.1} | | |",
+        mail.len() as f64 / 1e6,
+        cost.time.as_secs_f64() * 1e3,
+        cost.memory as f64 / 1e6,
     );
+    cost.check(mail.len());
 }
 
 /// Names the message a process started by the test reads.
 const SHAPE: &str = "TABELLARIUS_MIME_COST_SHAPE";
+
+/// Set in a process that measures the text for a search. It reads the message
+/// first, so its allocator is told to give back what that freed. Without
+/// this the peak also has what glibc keeps of the reading, which the bound
+/// does not count.
+const TEXT: &str = "TABELLARIUS_MIME_COST_TEXT";
 
 #[test]
 #[ignore = "measures a release build, on a machine that does nothing else"]
 fn reading_costs_the_size_of_the_message() {
     if let Ok(wanted) = env::var(SHAPE) {
         let shape = SHAPES.iter().find(|(name, _)| *name == wanted);
-        return measure(shape.expect("a message of this name"));
+        let shape = shape.expect("a message of this name");
+        return if env::var_os(TEXT).is_some() {
+            measure_text(shape)
+        } else {
+            measure(shape)
+        };
     }
     println!(
         "| message | size, MB | read, ms | per MB, against a quarter of the size | memory, MB | walk, ms | stopped by |"
     );
     println!("| --- | --- | --- | --- | --- | --- | --- |");
     let mut failures = Vec::new();
-    for (name, _) in SHAPES {
+    let text = memory::GIVE_BACK.into_iter().chain([(TEXT, "1")]);
+    let steps = [Vec::new(), text.collect()];
+    for ((name, _), step) in SHAPES
+        .iter()
+        .flat_map(|shape| steps.iter().map(move |step| (shape, step)))
+    {
         let output = Command::new(env::current_exe().expect("this test"))
             .args(["--ignored", "--exact", "--nocapture"])
             .arg("reading_costs_the_size_of_the_message")
             .env(SHAPE, name)
+            .envs(step.iter().copied())
             .output()
             .expect("the test starts again");
         let printed = String::from_utf8_lossy(&output.stdout);

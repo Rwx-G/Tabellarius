@@ -35,6 +35,7 @@ tabellarius-dnscheck.workspace = true
 tabellarius-http.workspace = true
 tabellarius-imap.workspace = true
 tabellarius-queue.workspace = true
+tabellarius-search.workspace = true
 tabellarius-smtp.workspace = true
 tabellarius-store.workspace = true
 tabellarius-tls.workspace = true
@@ -52,6 +53,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+# What the tests of the IMAP server share reads messages.
+tabellarius-mime.workspace = true
 # The test op families, opened with this build's families by the
 # fresh-store lifecycle check.
 tabellarius-store = { workspace = true, features = ["test-families"] }

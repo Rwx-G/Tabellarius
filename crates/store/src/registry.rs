@@ -24,10 +24,10 @@ use crate::envelope::Envelope;
 use crate::error::StoreError;
 use crate::lifecycle::TableLifecycle;
 use crate::ops::{
-    BlobKind, BlobReference, BoxError, CodecError, DatabaseKind, JournalTable, OpFamily,
-    StorageEffect, Table, Variant,
+    BlobKind, BlobReference, BoxError, CodecError, DatabaseKind, DerivedForm, JournalTable,
+    OpFamily, OpKind, Rebuild, StorageEffect, Table, Variant,
 };
-use crate::tx::{DerivedTx, OwnedTables, Tx, referenced_tables};
+use crate::tx::{DerivedTx, OwnedTables, Tx, Written, referenced_tables, shadows_of};
 use crate::writer::{Batch, OpFailure};
 
 /// The fixed envelope fields of every golden fixture.
@@ -133,7 +133,10 @@ pub enum RegistryError {
 
     /// A derived table whose name is not a plain lowercase identifier (it
     /// enters the statements the store builds to empty and drop the
-    /// table), or whose builder has no name or version 0.
+    /// table), whose builder has no name or version 0, one of whose shadow
+    /// tables has the name of another table, or that names an op carrying
+    /// its rows it cannot follow
+    /// ([`DerivedTable::carried_by`](crate::DerivedTable::carried_by)).
     #[error("derived table {table} of family {family} is refused: {reason}")]
     DerivedTable {
         /// The family.
@@ -494,20 +497,39 @@ pub(crate) struct FamilyEntry {
 /// A registered derived table, its builder's error type erased.
 pub(crate) struct DerivedEntry {
     pub(crate) name: &'static str,
+    companions: &'static [&'static str],
     pub(crate) database: DatabaseKind,
+    form: DerivedForm,
     pub(crate) schema: &'static str,
     pub(crate) builder: &'static str,
     pub(crate) builder_version: u32,
-    pub(crate) rebuild: Rebuild,
+    /// The builder that writes every row in one transaction; `None` for a
+    /// table its family builds in steps.
+    pub(crate) rebuild: Option<Builder>,
+    carried_by: &'static [OpKind],
 }
 
 /// A builder, its family's error type erased.
-type Rebuild = Box<dyn Fn(&DerivedTx<'_>) -> Result<(), BoxError> + Send + Sync>;
+type Builder = Box<dyn Fn(&DerivedTx<'_>) -> Result<(), BoxError> + Send + Sync>;
 
 impl DerivedEntry {
-    /// The table, as the only one a derived-row writer may write.
-    pub(crate) fn written(&self) -> OwnedTables {
-        Arc::new(BTreeSet::from([self.name]))
+    /// The table, then its companions.
+    pub(crate) fn tables(&self) -> impl Iterator<Item = &'static str> + use<> {
+        std::iter::once(self.name).chain(self.companions.iter().copied())
+    }
+
+    /// The tables, as the only ones a derived-row writer may write.
+    pub(crate) fn written(&self) -> Written {
+        Written {
+            tables: Arc::new(self.tables().collect()),
+            form: self.form,
+        }
+    }
+
+    /// Whether a batch holding an op of `variant` of `family`, another
+    /// family than its own, must carry its rows.
+    pub(crate) fn is_carried_by(&self, family: FamilyId, variant: u16) -> bool {
+        self.carried_by.contains(&OpKind { family, variant })
     }
 }
 
@@ -528,18 +550,21 @@ impl FamilyEntry {
         }
         let derived = F::DERIVED
             .iter()
-            .map(|table| {
-                let rebuild = table.rebuild;
-                DerivedEntry {
-                    name: table.name,
-                    database: table.database,
-                    schema: table.schema,
-                    builder: table.builder,
-                    builder_version: table.builder_version,
-                    rebuild: Box::new(move |tx: &DerivedTx<'_>| {
+            .map(|table| DerivedEntry {
+                name: table.name,
+                companions: table.companions,
+                database: table.database,
+                form: table.form,
+                schema: table.schema,
+                builder: table.builder,
+                builder_version: table.builder_version,
+                rebuild: match table.rebuild {
+                    Rebuild::AtOnce(rebuild) => Some(Box::new(move |tx: &DerivedTx<'_>| {
                         rebuild(tx).map_err(|error| -> BoxError { Box::new(error) })
-                    }),
-                }
+                    })),
+                    Rebuild::InSteps => None,
+                },
+                carried_by: table.carried_by,
             })
             .collect();
         Self {
@@ -672,6 +697,7 @@ impl RegistryBuilder {
                 .insert(table.name);
         }
         refuse_references_to_journal(&families, &journal)?;
+        check_carriers(&families)?;
         let mut op_logged: BTreeMap<DatabaseKind, BTreeSet<&'static str>> = BTreeMap::new();
         for table in families.values().flat_map(|entry| entry.tables) {
             op_logged
@@ -800,14 +826,16 @@ fn check_derived(
         table: table.name,
         reason,
     };
-    if is_reserved(table.name) {
-        return Err(RegistryError::ReservedTable {
-            family,
-            table: table.name,
-        });
-    }
-    if !is_identifier(table.name) {
-        return Err(refused("its name is not a plain lowercase identifier"));
+    for name in table.tables() {
+        if is_reserved(name) {
+            return Err(RegistryError::ReservedTable {
+                family,
+                table: name,
+            });
+        }
+        if !is_identifier(name) {
+            return Err(refused("its name is not a plain lowercase identifier"));
+        }
     }
     if table.builder.is_empty() {
         return Err(refused("its builder has no name"));
@@ -815,16 +843,56 @@ fn check_derived(
     if table.builder_version == 0 {
         return Err(refused("its builder version is 0; versions start at 1"));
     }
-    let owned_name = (table.database, table.name.to_ascii_lowercase());
-    if let Some(&first) = table_owners.get(&owned_name) {
-        return Err(RegistryError::TableOwnedTwice {
-            table: table.name,
-            database: table.database,
-            first,
-            second: family,
-        });
+    for name in table.tables() {
+        if let Some(first) = table_owners.insert((table.database, name.to_owned()), family) {
+            return Err(RegistryError::TableOwnedTwice {
+                table: name,
+                database: table.database,
+                first,
+                second: family,
+            });
+        }
+        if table.form == DerivedForm::FullText
+            && shadows_of(name).any(|shadow| {
+                table_owners
+                    .insert((table.database, shadow), family)
+                    .is_some()
+            })
+        {
+            return Err(refused(
+                "another table has the name of one of its shadow tables",
+            ));
+        }
     }
-    table_owners.insert(owned_name, family);
+    Ok(())
+}
+
+/// Refuses a derived table that names, among the ops whose batches carry
+/// its rows, one that no family registers for its kind of database, or one
+/// of its own family, whose variants name the table themselves.
+fn check_carriers(families: &BTreeMap<u16, FamilyEntry>) -> Result<(), RegistryError> {
+    for entry in families.values() {
+        for table in &entry.derived {
+            for carrier in table.carried_by {
+                let reason = if carrier.family == entry.id {
+                    "an op of its own family names it in its variant, not here"
+                } else if families
+                    .get(&carrier.family.code())
+                    .and_then(|family| family.variant(carrier.variant))
+                    .is_none_or(|variant| variant.database != table.database)
+                {
+                    "an op that carries its rows is not registered for its kind of database"
+                } else {
+                    continue;
+                };
+                return Err(RegistryError::DerivedTable {
+                    family: entry.id,
+                    table: table.name,
+                    reason,
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1005,6 +1073,27 @@ impl Registry {
             entry
                 .derived_table(database, name)
                 .map(|table| (entry, table))
+        })
+    }
+
+    /// Whether `name` is a derived table of databases of kind `database`, or
+    /// a companion of one.
+    pub(crate) fn derives(&self, database: DatabaseKind, name: &str) -> bool {
+        self.derived_tables(database)
+            .any(|(_, table)| table.tables().any(|table| table.eq_ignore_ascii_case(name)))
+    }
+
+    /// Every derived table of databases of kind `database`, with its family.
+    pub(crate) fn derived_tables(
+        &self,
+        database: DatabaseKind,
+    ) -> impl Iterator<Item = (FamilyId, &DerivedEntry)> {
+        self.families().flat_map(move |entry| {
+            entry
+                .derived
+                .iter()
+                .filter(move |table| table.database == database)
+                .map(move |table| (entry.id, table))
         })
     }
 

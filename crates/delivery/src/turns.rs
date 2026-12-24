@@ -109,6 +109,15 @@ impl Turns {
         Some((Memory(memory), place))
     }
 
+    /// Waits until `bytes` of the memory of the small messages are free, without
+    /// a place among those that are read. More than there is waits for all of
+    /// it. `None` never comes, as for [`Turns::next`].
+    pub(crate) async fn memory(&self, bytes: usize) -> Option<Memory> {
+        let units = units_of(bytes).map_or(SMALL_UNITS, |units| units.min(SMALL_UNITS));
+        let memory = Arc::clone(&self.small_memory).acquire_many_owned(units);
+        memory.await.ok().map(Memory)
+    }
+
     pub(crate) fn places_in_use(&self) -> usize {
         DELIVERIES_READ_AT_ONCE - self.places.available_permits()
     }
@@ -123,7 +132,9 @@ impl Turns {
 mod tests {
     use std::task::{Context, Poll, Waker};
 
-    use tabellarius_types::limits::{DELIVERY_MEMORY_BYTES, MESSAGE_SIZE_MAX_DEFAULT_BYTES};
+    use tabellarius_types::limits::{
+        DELIVERY_MEMORY_BYTES, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SEARCH_INDEX_MEMORY_MAX_BYTES,
+    };
 
     use super::*;
     use crate::flows::tests::at_once;
@@ -181,6 +192,27 @@ mod tests {
                 .collect();
             assert!(!small.is_empty());
         }
+    }
+
+    /// The most a search takes leaves room for small messages, and it waits for
+    /// those that have it all.
+    #[test]
+    fn a_search_shares_the_memory_of_the_small_messages() {
+        let turns = Turns::new();
+        let most = SEARCH_INDEX_MEMORY_MAX_BYTES as usize;
+        let search = at_once(turns.memory(most)).flatten().expect("free");
+        assert_eq!(turns.memory_in_use(), SEARCH_INDEX_MEMORY_MAX_BYTES);
+        assert_eq!(turns.places_in_use(), 0);
+        let small = turn(&turns, largest_small()).expect("a turn beside a search");
+        drop(small);
+        let other = at_once(turns.memory(most))
+            .flatten()
+            .expect("the other half");
+        assert!(turn(&turns, 1).is_none());
+        assert!(at_once(turns.memory(1)).is_none());
+        drop((search, other));
+        assert_eq!(turns.memory_in_use(), 0);
+        assert!(at_once(turns.memory(usize::MAX)).flatten().is_some());
     }
 
     #[test]

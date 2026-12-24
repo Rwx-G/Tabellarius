@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use tabellarius_directory::{AccountState, Directory, Snapshot};
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
+use tabellarius_search::{IndexedText, ReadingTurns, SearchMemory, carry};
 use tabellarius_store::{
     AppendedMessage, Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp,
     MessageMetadata, NewMessage, OpenFlow, Store, StoreError,
@@ -116,20 +117,24 @@ struct ReadMessage {
     bytes: StoredBytes,
     metadata: MessageMetadata,
     answers: Vec<String>,
+    text: Arc<IndexedText>,
 }
 
 impl ReadMessage {
     /// Reads what the bytes to store say, for which `memory` was counted.
     fn of(bytes: Vec<u8>, mut memory: Memory, received: Received) -> Self {
         let mut message = tabellarius_mime::read(&bytes);
+        let text = IndexedText::of(&message, &bytes);
         let answers = metadata::take_answers(&mut message);
         let metadata = metadata::metadata(message);
-        memory.shrink_to(bytes.len() + kept_beside_the_bytes(&answers, &received.client));
+        let beside = kept_beside_the_bytes(&answers, &received.client);
+        memory.shrink_to(bytes.len() + beside + text.memory());
         Self {
             received,
             bytes: StoredBytes::new(bytes, memory),
             metadata,
             answers,
+            text: Arc::new(text),
         }
     }
 }
@@ -436,7 +441,8 @@ impl Delivery {
                         metadata: message.metadata.clone(),
                         answers: message.answers.clone(),
                     };
-                    match self.commit(store, account, new, commit).await {
+                    let text = Arc::clone(&message.text);
+                    match self.commit(store, account, new, text, commit).await {
                         Ok(place) => return Ok(place),
                         Err(error) => error,
                     }
@@ -463,6 +469,7 @@ impl Delivery {
         store: &Store,
         account: AccountId,
         message: NewMessage,
+        text: Arc<IndexedText>,
         commit: Commit<'_>,
     ) -> Result<Option<DeliveredMessage>, StoreError> {
         let (actor, origin, op, flow) = match commit {
@@ -480,8 +487,10 @@ impl Delivery {
                 (target.actor.clone(), actor::Origin::User, op, None)
             }
         };
-        let mut batch = Batch::new(actor, origin, self.clock.now_unix_ms());
+        let now = self.clock.now_unix_ms();
+        let mut batch = Batch::new(actor, origin, now);
         batch.push::<MailboxFamily>(op);
+        carry(&mut batch, now, vec![text]);
         let target = DatabaseName::Account(account);
         let committed = match flow {
             None => store.submit(target, batch).await?,
@@ -497,6 +506,38 @@ impl Delivery {
         }
         .map(Some)
         .ok_or(StoreError::Closed)
+    }
+}
+
+/// The turn of a message that is read to be indexed.
+pub struct ReadingTurn {
+    _memory: Memory,
+    _place: Place,
+}
+
+/// The memory of a search.
+pub struct TakenMemory(#[expect(dead_code, reason = "held, then dropped")] Memory);
+
+/// The messages an index is built from are read under the bounds of those that
+/// are delivered, and what a search takes is of their memory.
+impl ReadingTurns for Delivery {
+    type Turn = ReadingTurn;
+
+    async fn turn(&self, size: usize) -> Option<ReadingTurn> {
+        let (memory, place) = self.turns.next(size).await?;
+        Some(ReadingTurn {
+            _memory: memory,
+            _place: place,
+        })
+    }
+}
+
+impl SearchMemory for Delivery {
+    type Taken = TakenMemory;
+
+    async fn take(&self, bytes: u64) -> Option<TakenMemory> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.turns.memory(bytes).await.map(TakenMemory)
     }
 }
 

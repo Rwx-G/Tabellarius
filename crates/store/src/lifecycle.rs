@@ -49,8 +49,9 @@ use crate::Store;
 use crate::blobs::TEMPORARY_PREFIX;
 use crate::consumers::WATERMARKS_TABLE;
 use crate::database::{
-    BLOB_MARKS_TABLE, DERIVED_BUILDERS_TABLE, DatabaseName, OP_KINDS_TABLE, PAGE_KEYS_TABLE,
-    REPLAY_MARK_TABLE, SNAPSHOT_TABLE, TRUNCATION_TABLE, VERSIONS_TABLE, names_blobs,
+    BLOB_MARKS_TABLE, DERIVED_BUILDERS_TABLE, DERIVED_BUILDS_TABLE, DatabaseName, OP_KINDS_TABLE,
+    PAGE_KEYS_TABLE, REPLAY_MARK_TABLE, SNAPSHOT_TABLE, TRUNCATION_TABLE, VERSIONS_TABLE,
+    names_blobs,
 };
 use crate::error::StoreError;
 use crate::freshness::{FRESHNESS_TABLE, RESTORE_EPOCH_TABLE};
@@ -425,7 +426,9 @@ impl LifecycleRegistryBuilder {
                 own(table.database, table.name, LifecycleClass::OpLogged);
             }
             for table in &entry.derived {
-                own(table.database, table.name, LifecycleClass::Derived);
+                for name in table.tables() {
+                    own(table.database, name, LifecycleClass::Derived);
+                }
             }
             for table in entry.journal {
                 own(table.database, table.name, LifecycleClass::Journal);
@@ -706,6 +709,7 @@ fn store_tables() -> Vec<TableLifecycle> {
                 database,
                 Lifecycle::NO_PERSONAL_DATA,
             ),
+            bookkeeping(DERIVED_BUILDS_TABLE, database, Lifecycle::NO_PERSONAL_DATA),
             bookkeeping(WATERMARKS_TABLE, database, Lifecycle::NO_PERSONAL_DATA),
             bookkeeping(SNAPSHOT_TABLE, database, Lifecycle::NO_PERSONAL_DATA),
             bookkeeping(TRUNCATION_TABLE, database, Lifecycle::NO_PERSONAL_DATA),

@@ -91,7 +91,9 @@ tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-http = { path = "crates/http" }
 tabellarius-imap = { path = "crates/imap" }
 tabellarius-mime = { path = "crates/mime" }
+tabellarius-query = { path = "crates/query" }
 tabellarius-queue = { path = "crates/queue" }
+tabellarius-search = { path = "crates/search" }
 tabellarius-smtp = { path = "crates/smtp" }
 tabellarius-store = { path = "crates/store" }
 tabellarius-tls = { path = "crates/tls" }
@@ -146,4 +148,7 @@ overflow-checks = true
 overflow-checks = true
 
 [profile.release.package.tabellarius-mime]
+overflow-checks = true
+
+[profile.release.package.tabellarius-query]
 overflow-checks = true

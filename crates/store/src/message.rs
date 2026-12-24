@@ -494,7 +494,9 @@ impl MessageDetails {
         encode_payload(&StoredDetails::V1(self))
     }
 
-    pub(crate) fn from_stored(bytes: &[u8]) -> Result<Self, CodecError> {
+    /// What the column `details` of `messages` holds, for a query that reads
+    /// it on its own connection.
+    pub fn from_stored(bytes: &[u8]) -> Result<Self, CodecError> {
         decode_payload(bytes).map(|StoredDetails::V1(details)| details)
     }
 }

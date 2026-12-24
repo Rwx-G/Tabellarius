@@ -63,6 +63,15 @@
 //! so after `SQLITE_IOERR_FSYNC` or `SQLITE_IOERR_DIR_FSYNC` the caller
 //! does not know whether its transaction is there.
 //!
+//! What is deleted is overwritten with zeros in the transaction that deletes
+//! it (`secure_delete`), in the pages that stay and in those that become
+//! free: once a checkpoint has copied them, the database file no longer holds
+//! it, with one exception. When SQLite moves a row to another page to make
+//! room, it leaves a copy in the unused space of the page the row was in, and
+//! deleting the row later does not overwrite that copy: it stays until the
+//! space is used again or the page becomes free. The WAL keeps the older
+//! frames until it is truncated or written over.
+//!
 //! The wal-index lives in process memory, shared by the connections of
 //! the process; no `-shm` file is created.
 //!
@@ -191,11 +200,14 @@
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod blocks;
 mod clock;
 mod database;
 mod error;
 #[cfg(feature = "fault-injection")]
 pub mod faults;
+#[cfg(feature = "fault-injection")]
+pub mod read_log;
 
 /// Whether this build carries a test-only feature (`fault-injection`): the
 /// binary refuses to start when it does (story 1.20).

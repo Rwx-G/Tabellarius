@@ -28,6 +28,9 @@
 #   sh scripts/check.sh throughput
 #                                 the deliveries two cores sustain, against
 #                                 the rate of NFR-4 (the nightly workflow)
+#   sh scripts/check.sh latency   what a search takes in an account of
+#                                 50,000 messages, against the limits of
+#                                 NFR-6 (the nightly workflow)
 #   sh scripts/check.sh burst     the memory of the release binary under a
 #                                 burst of mail on port 25, against the
 #                                 ceiling of NFR-2 (the nightly workflow)
@@ -127,6 +130,11 @@ THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
 THROUGHPUT_CPUS=2
 # What the unit tells the server: the cap on the arenas of the allocator.
 UNIT_ENVIRONMENT=$(sed -n 's/^Environment=//p' "$ROOT/dist/tabellarius.service")
+LATENCY_TEST=a_search_of_a_large_account_is_quick_enough
+# The cores of the reference host.
+LATENCY_CPUS=2
+# The room for the messages before they are moved to the disk.
+LATENCY_DATA=2g
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
@@ -331,9 +339,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|memory|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|latency|burst|sign-ins|memory|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|burst|sign-ins|memory|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|latency|burst|sign-ins|memory|cov]" >&2
     exit 2
     ;;
 esac
@@ -426,6 +434,14 @@ case $TIER in
         cargo test -p tabellarius-delivery --release --test throughput --locked -- \
           --ignored --nocapture --exact $THROUGHPUT_TEST" \
       --cpus "$THROUGHPUT_CPUS"
+    ;;
+  latency)
+    in_ci_image "cargo build -p tabellarius-search --release --tests --locked"
+    in_ci_image "
+      run_tests_named $LATENCY_TEST -- \
+        cargo test -p tabellarius-search --release --test latency --locked -- \
+          --ignored --nocapture --exact $LATENCY_TEST" \
+      --cpus "$LATENCY_CPUS" --shm-size "$LATENCY_DATA"
     ;;
   burst)
     in_ci_image "

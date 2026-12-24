@@ -295,7 +295,7 @@ fn read_within(bytes: &[u8], source_max: usize, text_max: usize) -> Message {
         ..
     } = reading;
     message.decoded_bytes = budget.spent();
-    message.stopped_by = stops.into_limits();
+    (message.stopped_by, message.searched) = stops.into_parts();
     message
 }
 

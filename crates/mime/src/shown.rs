@@ -1,9 +1,9 @@
-//! What a person sees of a message in a list: whether it has a file, and how
-//! its text starts.
+//! What a person sees of a message: whether it has a file, and the text of
+//! its parts, whose start is the preview.
 
 use mail_parser::html_to_text;
 use tabellarius_types::limits::{MIME_PREVIEW_MAX_CHARS, MIME_PREVIEW_SOURCE_MAX_BYTES};
-use tabellarius_types::text::{one_line, shows_nothing};
+use tabellarius_types::text::{on_one_line, shows_nothing};
 
 use crate::bodies::Budget;
 use crate::charset;
@@ -35,7 +35,13 @@ fn is_attached(part: &Part) -> bool {
     )
 }
 
-fn is_text(part: &Part) -> bool {
+/// Whether the part is a multipart of this `subtype`.
+pub(crate) fn is_multipart(part: &Part, subtype: &str) -> bool {
+    part.content == Content::Multipart && part.media_subtype == subtype
+}
+
+/// Whether the part is a text the message shows, not one it attaches.
+pub(crate) fn is_text(part: &Part) -> bool {
     part.content == Content::Leaf
         && part.media_type == "text"
         && matches!(part.media_subtype.as_str(), "plain" | "html")
@@ -48,11 +54,8 @@ pub(crate) fn has_attachment(parts: &[Part]) -> bool {
     let has_html = own(parts).any(|(_, part)| is_text(part) && part.media_subtype == "html");
     own(parts).any(|(_, part)| {
         let holder = part.parent.map(|parent| &parts[parent]);
-        let in_multipart = |subtype: &str| {
-            holder.is_some_and(|holder| {
-                holder.content == Content::Multipart && holder.media_subtype == subtype
-            })
-        };
+        let in_multipart =
+            |subtype: &str| holder.is_some_and(|holder| is_multipart(holder, subtype));
         let is_signature = in_multipart("signed")
             && part.media_type == "application"
             && matches!(
@@ -74,6 +77,26 @@ pub(crate) fn has_attachment(parts: &[Part]) -> bool {
     })
 }
 
+/// How much of a text is wanted.
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted {
+    /// The bytes of the body that are read, as transferred.
+    pub(crate) source_max: usize,
+    /// The most the text may measure, in what `measure` counts.
+    pub(crate) text_max: usize,
+    pub(crate) measure: fn(char) -> usize,
+    /// What stands for a character in the text, `None` for nothing.
+    pub(crate) show: fn(char) -> Option<char>,
+}
+
+/// The start of a text, with one space for each run of white space.
+#[derive(Default)]
+pub(crate) struct Start {
+    pub(crate) text: String,
+    /// Whether the text went on past [`Wanted::text_max`].
+    pub(crate) is_cut: bool,
+}
+
 /// The start of the first text of the message that shows something. `bytes`
 /// are those of the message.
 pub(crate) fn preview(
@@ -82,54 +105,71 @@ pub(crate) fn preview(
     budget: &mut Budget,
     stops: &mut Stops,
 ) -> String {
+    let wanted = Wanted {
+        source_max: MIME_PREVIEW_SOURCE_MAX_BYTES,
+        text_max: MIME_PREVIEW_MAX_CHARS,
+        measure: |_| 1,
+        show: on_one_line,
+    };
+    // Newsletters fill the start of their text with characters that show
+    // nothing.
+    let shows = |character: char| !character.is_whitespace() && !shows_nothing(character);
     for (_, part) in own(parts).filter(|(_, part)| is_text(part)) {
-        let body = &bytes[part.body.clone()];
-        let start = &body[..body.len().min(MIME_PREVIEW_SOURCE_MAX_BYTES)];
-        let Some(decoded) = budget.decode(&part.encoding, start) else {
+        let Some(start) = text_of(part, bytes, wanted, budget) else {
             stops.add(Limit::DecodedBytes);
             return String::new();
         };
-        let is_cut = start.len() < body.len();
-        let text = charset::body(part.charset.as_deref(), &decoded, is_cut);
-        let shown = if part.media_subtype == "html" {
-            start_of(&html_to_text(&text))
-        } else {
-            start_of(&text)
-        };
-        // Newsletters fill the start of their text with characters that show
-        // nothing.
-        if !shown
-            .chars()
-            .all(|character| character.is_whitespace() || shows_nothing(character))
-        {
-            return shown;
+        if start.text.chars().any(shows) {
+            return start.text;
         }
     }
     String::new()
 }
 
-/// The first characters of `text`, with one space for each run of white
-/// space.
-fn start_of(text: &str) -> String {
-    let mut start = String::new();
+/// The start of the text of `part`, whose ranges count in `source`. `None`
+/// when the budget does not cover it.
+pub(crate) fn text_of(
+    part: &Part,
+    source: &[u8],
+    wanted: Wanted,
+    budget: &mut Budget,
+) -> Option<Start> {
+    let body = source.get(part.body.clone()).unwrap_or_default();
+    let read = &body[..body.len().min(wanted.source_max)];
+    let decoded = budget.decode(&part.encoding, read)?;
+    let is_cut = read.len() < body.len();
+    let text = charset::body(part.charset.as_deref(), &decoded, is_cut);
+    Some(if part.media_subtype == "html" {
+        start_of(&html_to_text(&text), wanted)
+    } else {
+        start_of(&text, wanted)
+    })
+}
+
+fn start_of(text: &str, wanted: Wanted) -> Start {
+    let mut start = Start::default();
     let mut length = 0;
-    for word in text.split_whitespace() {
-        let word = one_line(word);
-        let space = usize::from(length > 0);
-        if word.is_empty() || length + space >= MIME_PREVIEW_MAX_CHARS {
+    let mut is_apart = false;
+    // One character at a time: a word may be as long as the text, and a copy
+    // of it would count in the memory.
+    for character in text.chars().filter_map(wanted.show) {
+        if character.is_whitespace() {
+            is_apart = !start.text.is_empty();
             continue;
         }
-        if space > 0 {
-            start.push(' ');
+        if is_apart {
+            length += (wanted.measure)(' ');
         }
-        length += space;
-        for character in word.chars().take(MIME_PREVIEW_MAX_CHARS - length) {
-            start.push(character);
-            length += 1;
-        }
-        if length == MIME_PREVIEW_MAX_CHARS {
+        length += (wanted.measure)(character);
+        if length > wanted.text_max {
+            start.is_cut = true;
             break;
         }
+        if is_apart {
+            start.text.push(' ');
+            is_apart = false;
+        }
+        start.text.push(character);
     }
     start
 }

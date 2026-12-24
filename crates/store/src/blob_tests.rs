@@ -30,8 +30,8 @@ use crate::blobs::{
 };
 use crate::lifecycle::TableLifecycle;
 use crate::ops::{
-    BlobKind, BlobReference, CodecError, DatabaseKind, DerivedTable, JournalTable, OpFamily,
-    StorageEffect, Table, Variant, decode_payload, encode_payload,
+    BlobKind, BlobReference, CodecError, DatabaseKind, DerivedForm, DerivedTable, JournalTable,
+    OpFamily, Rebuild, StorageEffect, Table, Variant, decode_payload, encode_payload,
 };
 use crate::registry::{Registry, RegistryError};
 use crate::test_families::TestFamilyError;
@@ -1474,7 +1474,10 @@ fn blob_references_on_derived_or_journal_tables_are_refused() {
             schema: "CREATE TABLE beta_derived_notes (blob TEXT NOT NULL) STRICT;",
             builder: "beta-derived-notes",
             builder_version: 1,
-            rebuild,
+            rebuild: Rebuild::AtOnce(rebuild),
+            companions: &[],
+            form: DerivedForm::Rows,
+            carried_by: &[],
         }];
         const JOURNAL: &'static [JournalTable] = &[JournalTable {
             name: JOURNAL_NOTES,

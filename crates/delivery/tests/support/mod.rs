@@ -1,6 +1,7 @@
 //! What the tests of deliveries share: the store and the directory of a
 //! data directory, started as a server starts them.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -10,10 +11,11 @@ use tabellarius_audit::AuditFamily;
 use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily};
 use tabellarius_queue::{Envelope, QueueFamily, Recipient};
+use tabellarius_search::{SearchFamily, carry};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
-    Batch, DatabaseName, IntentRegistry, KeyringFamily, MailboxFamily, MailboxOp, MailboxRole,
-    Registry, SequenceFamily, Store,
+    Batch, DatabaseName, DerivedBuild, IntentRegistry, KeyringFamily, MailboxFamily, MailboxOp,
+    MailboxRole, OpFamily, Registry, SequenceFamily, Store,
 };
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
@@ -73,12 +75,21 @@ pub fn domain() -> DomainName {
 
 /// Starts what a server starts of it on the files under `root`.
 pub async fn start(root: &Path, clock: Arc<dyn Clock>) -> (Arc<Store>, Directory) {
+    start_with_index::<SearchFamily>(root, clock).await
+}
+
+/// The same with `Index` as the family of the full-text index.
+pub async fn start_with_index<Index: OpFamily>(
+    root: &Path,
+    clock: Arc<dyn Clock>,
+) -> (Arc<Store>, Directory) {
     let registry = Registry::builder()
         .family::<KeyringFamily>()
         .family::<SequenceFamily>()
         .family::<AuditFamily>()
         .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
+        .family::<Index>()
         .family::<QueueFamily>()
         .build()
         .expect("registry");
@@ -158,8 +169,8 @@ pub fn envelope(size: usize) -> Envelope {
 /// Checks what must hold of the mail of any account, and gives how many
 /// messages it has: the database passes its checks, every message is in a
 /// Mailbox and every thread has a message, every UID a Mailbox gave is there
-/// or is known to have gone, the bytes counted are those there are, and every
-/// message has its bytes.
+/// or is known to have gone, the bytes counted are those there are, every
+/// message has its bytes, and the full-text index has the messages there are.
 #[allow(dead_code, reason = "each test binary uses what it needs of it")]
 pub async fn check_mail(store: &Store, account: AccountId) -> usize {
     let messages: Vec<i64> = store
@@ -218,7 +229,40 @@ pub async fn check_mail(store: &Store, account: AccountId) -> usize {
         bytes += length;
     }
     assert_eq!(store.mail_usage(account).await.expect("read"), bytes);
+    check_index(store, account, messages.iter().copied().collect()).await;
     messages.len()
+}
+
+/// The table under whose name the index is built and carried.
+const INDEX: &str = "search_words";
+
+/// Checks that the index has a row for each of `messages`, those a build has
+/// still to come to excepted, and none for another, and that FTS5 finds it
+/// whole.
+async fn check_index(store: &Store, account: AccountId, messages: BTreeSet<i64>) {
+    let name = DatabaseName::Account(account);
+    let checked = store.tend_derived::<SearchFamily, _>(name, INDEX, |tx| {
+        let mut rows = Vec::new();
+        for table in ["search_words", "search_parts"] {
+            let check =
+                format!("INSERT INTO {table} ({table}, rank) VALUES ('integrity-check', 0)");
+            tx.execute(&check, [])?;
+            let ids = format!("SELECT id FROM {table}_docsize");
+            rows.push(tx.query_rows(&ids, [], |row| row.get::<_, i64>(0))?);
+        }
+        Ok(rows)
+    });
+    let build = store.derived_build::<SearchFamily>(name, INDEX).await;
+    let built_down_to = match build.expect("read") {
+        DerivedBuild::Done => i64::MIN,
+        DerivedBuild::Waiting { position } => position.unwrap_or(i64::MAX),
+    };
+    for rows in checked.await.expect("FTS5 finds the index whole") {
+        let rows: BTreeSet<i64> = rows.into_iter().collect();
+        assert!(rows.is_subset(&messages), "a message is gone and indexed");
+        let mut missing = messages.difference(&rows);
+        assert!(missing.all(|id| *id < built_down_to), "one is not indexed");
+    }
 }
 
 /// The Mailbox of `role`.
@@ -235,7 +279,14 @@ pub async fn mailbox_of(store: &Store, account: AccountId, role: MailboxRole) ->
 pub async fn change(store: &Store, account: AccountId, now: i64, op: MailboxOp) -> MailboxOp {
     let actor = Actor::new(Principal::Account(account));
     let mut batch = Batch::new(actor, Origin::User, now);
+    let destroys = matches!(
+        op,
+        MailboxOp::RemoveMessages(_) | MailboxOp::DeleteMailbox(_)
+    );
     batch.push::<MailboxFamily>(op);
+    if destroys {
+        carry(&mut batch, now, Vec::new());
+    }
     let committed = store.submit(DatabaseName::Account(account), batch).await;
     let committed = committed.expect("committed");
     committed.op::<MailboxFamily>(0).expect("an op").clone()

@@ -535,6 +535,46 @@ fn a_reader_goes_back_to_the_pool_rolled_back_and_query_only() {
     fixture.close(store);
 }
 
+/// Every connection of the pool runs a statement that never ends, and each is
+/// there for the next read once its caller left.
+#[test]
+fn a_read_stops_when_its_caller_leaves() {
+    const ENDLESS: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
+         SELECT count(*) FROM n";
+    let fixture = Fixture::new("stoppable-read");
+    let store = fixture.open().expect("opened");
+    let name = DatabaseName::Global;
+    fixture.runtime.block_on(async {
+        for _ in 0..2 * STORE_READ_POOL_CONNECTIONS {
+            let (runs, running) = tokio::sync::oneshot::channel();
+            let read = store.read_snapshot(name, |snapshot| {
+                let _ = runs.send(());
+                snapshot.each_key(ENDLESS, [], |_| {})
+            });
+            let (mut read, mut running) = (pin!(read), pin!(running));
+            poll_fn(|context| {
+                assert!(read.as_mut().poll(context).is_pending(), "it ended");
+                running.as_mut().poll(context)
+            })
+            .await
+            .expect("begun");
+        }
+        let count = store
+            .read_snapshot(name, |snapshot| {
+                let mut count = 0;
+                let sql =
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 10000)
+                           SELECT i FROM n";
+                snapshot.each_key(sql, [], |_| count += 1)?;
+                Ok(count)
+            })
+            .await
+            .expect("read");
+        assert_eq!(count, 10_000);
+    });
+    fixture.close(store);
+}
+
 #[test]
 fn a_busy_closing_checkpoint_is_reported_and_the_other_database_still_closes() {
     let fixture = Fixture::new("busy-close");

@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use imap_types::status::StatusDataItemName;
+use tabellarius_search::{carry, is_carrier};
 use tabellarius_store::{
     Batch, ChangePosition, Committed, DatabaseName, Mailbox, MailboxError, MailboxFamily,
     MailboxKey, MailboxName, MailboxOp, Selecting, Store, StoreError,
@@ -329,9 +330,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
     ) -> Result<Result<Committed, MailboxRefusal>, Halt> {
         let actor = self.actor(account);
         let store = &self.server.store;
-        let mut batch = Batch::new(actor, Origin::User, store.wall_time_unix_ms()?);
+        let now = store.wall_time_unix_ms()?;
+        let mut batch = Batch::new(actor, Origin::User, now);
+        let mut changes_index = false;
         for op in ops {
+            changes_index |= is_carrier(&op);
             batch.push::<MailboxFamily>(op);
+        }
+        if changes_index {
+            // The words of the messages that are destroyed go with them.
+            carry(&mut batch, now, Vec::new());
         }
         let error = match store.submit(DatabaseName::Account(account), batch).await {
             Ok(committed) => return Ok(Ok(committed)),
