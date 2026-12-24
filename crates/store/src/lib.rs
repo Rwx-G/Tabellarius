@@ -1625,28 +1625,52 @@ impl Store {
     /// [`StoreError::Closed`] (one already running finishes), closes the
     /// read pools, checkpoints each WAL away, persists the exact seal
     /// counts, closes the write connections, and returns once the data
-    /// directory's lock is released. Every database is closed even when
-    /// one fails; the first error is returned.
+    /// directory's lock is released. The databases are closed at once, as
+    /// far as the pool has threads: each one waits for the disk several
+    /// times, and a drain has no time for these waits one after the other.
+    /// Every database is closed even when one fails; the first error is
+    /// returned.
     pub async fn close(mut self) -> Result<(), StoreError> {
-        let state = self.state.take().ok_or(StoreError::Closed)?;
+        let state = self.state()?;
         let databases = state.databases();
         for database in &databases {
             database.queue.close(database.path());
         }
-        let closed = self
-            .pool
-            .run(move |on_pool| {
-                let mut first_error = None;
-                for database in &databases {
-                    if let Err(error) = database.close_cleanly(on_pool) {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                drop(databases);
-                drop(state);
-                first_error.map_or(Ok(()), Err)
+        // The connections of an account close with its last holder, which is
+        // now its job below.
+        lock(&state.accounts).clear();
+        let closing: Vec<_> = databases
+            .into_iter()
+            .map(|database| {
+                let (reply, outcome) = oneshot::channel();
+                let submitted = self.pool.submit(Box::new(move |on_pool| {
+                    let closed = database.close_cleanly(on_pool);
+                    drop(database);
+                    let _ = reply.send(closed);
+                }));
+                submitted.map(|()| outcome)
             })
-            .await;
+            .collect();
+        let mut first_error = None;
+        for submitted in closing {
+            let closed = match submitted {
+                Ok(outcome) => outcome
+                    .await
+                    .unwrap_or(Err(StoreError::BlockingJobPanicked)),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = closed {
+                first_error.get_or_insert(error);
+            }
+        }
+        // Not before: a caller that stops waiting leaves it to the pool.
+        let state = self.state.take();
+        let dropped = self.pool.run(move |_| {
+            drop(state);
+            Ok(())
+        });
+        let dropped = dropped.await;
+        let closed = first_error.map_or(dropped, Err);
         if let Some(released) = self.released.take() {
             // The lock drops with the last holder of the state, which is
             // always on the pool; its sender is never dropped unsent.
