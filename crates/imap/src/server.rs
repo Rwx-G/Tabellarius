@@ -8,12 +8,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tabellarius_delivery::Delivery;
+use tabellarius_directory::Directory;
 use tabellarius_store::Store;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_OUTLINES_MAX,
-    IMAP_READ_JOBS_BYTES, IMAP_READ_JOBS_PER_ACCOUNT_MAX, IMAP_SELECTED_MESSAGES_MAX,
-    IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX,
+    IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES, IMAP_APPENDS_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX,
+    IMAP_CHANGES_BYTES, IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX,
+    IMAP_OUTLINES_MAX, IMAP_READ_JOBS_BYTES, IMAP_READ_JOBS_PER_ACCOUNT_MAX,
+    IMAP_SELECTED_MESSAGES_MAX, IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX,
+    IMAP_SESSIONS_PER_ACCOUNT_MAX, SPOOL_PIECE_BYTES,
 };
 use tabellarius_types::peer::Peer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -28,48 +31,76 @@ pub struct Server {
     pub(crate) long_commands: Arc<Semaphore>,
     /// The room for the messages of the selected Mailboxes.
     pub(crate) selected_messages: Arc<Semaphore>,
-    /// The memory of the reads of messages under way.
+    /// The room for the messages that come to a file of the spool.
+    pub(crate) appends: Arc<Semaphore>,
+    /// The room of the reads of messages under way.
     pub(crate) reads: Reads,
+    /// The memory of the changes of messages under way
+    /// ([`IMAP_CHANGES_BYTES`]).
+    pub(crate) changes: SharedMemory,
     /// Where the mail is.
     pub(crate) store: Arc<Store>,
-    /// What reads a message whole again, among the mail that comes.
+    /// Whose the mail is.
+    pub(crate) directory: Arc<Directory>,
+    /// What reads a message whole again, among the mail that comes, and puts
+    /// those of `APPEND` in a Mailbox.
     pub(crate) delivery: Arc<Delivery>,
+}
+
+/// The memory the sessions have together for something.
+pub(crate) struct SharedMemory {
+    units: Arc<Semaphore>,
+    bytes: u64,
+}
+
+impl SharedMemory {
+    /// The bytes one permit stands for: a semaphore takes 32 bits of them at
+    /// once.
+    const UNIT_BYTES: u64 = 1_024;
+
+    fn of(bytes: u64) -> Self {
+        let units = usize::try_from(bytes / Self::UNIT_BYTES);
+        Self {
+            units: Arc::new(Semaphore::new(units.unwrap_or(0))),
+            bytes,
+        }
+    }
+
+    /// Waits for `bytes`, or for all there is when that is less. The first to
+    /// wait is the first served. `None` never comes: nobody closes this.
+    pub(crate) async fn take(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
+        let units = bytes.min(self.bytes).div_ceil(Self::UNIT_BYTES);
+        let units = u32::try_from(units).ok()?;
+        Arc::clone(&self.units).acquire_many_owned(units).await.ok()
+    }
+
+    fn in_use(&self) -> u64 {
+        let units = self.bytes / Self::UNIT_BYTES;
+        let free = self.units.available_permits() as u64;
+        units.saturating_sub(free) * Self::UNIT_BYTES
+    }
 }
 
 /// The memory the sessions have together to read messages
 /// ([`IMAP_READS_BYTES`](tabellarius_types::limits::IMAP_READS_BYTES)).
 pub(crate) struct Reads {
-    jobs: Arc<Semaphore>,
+    jobs: SharedMemory,
     outlines: Arc<Semaphore>,
 }
 
 impl Reads {
-    /// The bytes one permit stands for: a semaphore takes 32 bits of them at
-    /// once.
-    const UNIT_BYTES: u64 = 1_024;
-
     fn new() -> Self {
-        let units = usize::try_from(IMAP_READ_JOBS_BYTES / Self::UNIT_BYTES);
         Self {
-            jobs: Arc::new(Semaphore::new(units.unwrap_or(0))),
+            jobs: SharedMemory::of(IMAP_READ_JOBS_BYTES),
             outlines: Arc::new(Semaphore::new(IMAP_OUTLINES_MAX)),
         }
     }
 
-    /// Waits for `bytes` for a job, or for all there is when that is less. The
-    /// first to wait is the first served: whoever calls this has a share of
-    /// its account ([`AccountPlace::read_jobs`]), so the others wait for few.
-    /// `None` never comes: nobody closes this.
+    /// Waits for `bytes` for a job, as [`SharedMemory::take`] does: whoever
+    /// calls this has a share of its account ([`AccountPlace::read_jobs`]), so
+    /// the others wait for few.
     pub(crate) async fn take(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
-        let units = bytes.min(IMAP_READ_JOBS_BYTES).div_ceil(Self::UNIT_BYTES);
-        let units = u32::try_from(units).ok()?;
-        Arc::clone(&self.jobs).acquire_many_owned(units).await.ok()
-    }
-
-    fn in_use(&self) -> u64 {
-        let units = IMAP_READ_JOBS_BYTES / Self::UNIT_BYTES;
-        let free = self.jobs.available_permits() as u64;
-        units.saturating_sub(free) * Self::UNIT_BYTES
+        self.jobs.take(bytes).await
     }
 
     /// Waits for the room of an outline, on the same terms.
@@ -80,15 +111,24 @@ impl Reads {
 
 impl Server {
     /// The one server of a process, for the mail of `store`: it counts the
-    /// sessions of each account. `delivery` is the one of the process too.
-    pub fn new(site: Arc<dyn Site>, store: Arc<Store>, delivery: Arc<Delivery>) -> Self {
+    /// sessions of each account. `directory` and `delivery` are those of the
+    /// process too.
+    pub fn new(
+        site: Arc<dyn Site>,
+        store: Arc<Store>,
+        directory: Arc<Directory>,
+        delivery: Arc<Delivery>,
+    ) -> Self {
         Self {
             site,
             sessions: Arc::default(),
             long_commands: Arc::new(Semaphore::new(IMAP_LONG_COMMANDS_MAX)),
             selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_MAX)),
+            appends: Arc::new(Semaphore::new(IMAP_APPENDS_MAX)),
             reads: Reads::new(),
+            changes: SharedMemory::of(IMAP_CHANGES_BYTES),
             store,
+            directory,
             delivery,
         }
     }
@@ -106,7 +146,7 @@ impl Server {
     /// [`IMAP_READ_JOBS_BYTES`], and for one account that of
     /// [`IMAP_READ_JOBS_PER_ACCOUNT_MAX`] jobs.
     pub fn read_memory_in_use(&self) -> u64 {
-        self.reads.in_use()
+        self.reads.jobs.in_use()
     }
 }
 
@@ -117,6 +157,9 @@ pub trait Site: Send + Sync {
 
     /// The bytes the mail of an account may take, if there is a limit.
     fn quota_bytes(&self, account: AccountId) -> Option<u64>;
+
+    /// The largest message an `APPEND` may bring, in bytes.
+    fn max_message_size(&self) -> usize;
 
     /// Counts what happened in a session.
     fn count(&self, event: Event);
@@ -182,6 +225,10 @@ struct OfAccount {
     /// The one message of its own that is read again whole, or whose outline
     /// is kept.
     whole_message: Arc<Semaphore>,
+    /// Its share of [`Server::appends`].
+    appends: Arc<Semaphore>,
+    /// The pieces of the memory of the spool its messages may take.
+    spool_pieces: Arc<Semaphore>,
 }
 
 impl Default for OfAccount {
@@ -192,6 +239,10 @@ impl Default for OfAccount {
             selected_messages: Arc::new(Semaphore::new(IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX)),
             read_jobs: Arc::new(Semaphore::new(IMAP_READ_JOBS_PER_ACCOUNT_MAX)),
             whole_message: Arc::new(Semaphore::new(1)),
+            appends: Arc::new(Semaphore::new(IMAP_APPENDS_PER_ACCOUNT_MAX)),
+            spool_pieces: Arc::new(Semaphore::new(
+                IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES / SPOOL_PIECE_BYTES,
+            )),
         }
     }
 }
@@ -213,6 +264,8 @@ impl AccountSessions {
             selected_messages: Arc::clone(&of_account.selected_messages),
             read_jobs: Arc::clone(&of_account.read_jobs),
             whole_message: Arc::clone(&of_account.whole_message),
+            appends: Arc::clone(&of_account.appends),
+            spool_pieces: Arc::clone(&of_account.spool_pieces),
         })
     }
 }
@@ -230,6 +283,10 @@ pub(crate) struct AccountPlace {
     /// The one message of its own that is read again whole, or whose outline
     /// is kept.
     pub(crate) whole_message: Arc<Semaphore>,
+    /// Its share of [`Server::appends`].
+    pub(crate) appends: Arc<Semaphore>,
+    /// The pieces of [`IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES`].
+    pub(crate) spool_pieces: Arc<Semaphore>,
 }
 
 impl Drop for AccountPlace {
@@ -281,8 +338,8 @@ events! {
     TooManySessions,
     /// A literal was refused before it was sent, for being too large.
     LiteralTooLarge,
-    /// A session was closed for a command too long whose end nobody waits
-    /// for.
+    /// A session was closed for a command too long, or a message far too
+    /// large, whose end nobody waits for.
     CommandTooLong,
     /// A session was closed for a bare CR or LF: what follows could be taken
     /// for commands.
@@ -304,6 +361,8 @@ events! {
     /// The selected Mailboxes had no room for the messages of one more, or for
     /// those that arrived.
     TooManySelected,
+    /// An `APPEND` was refused because too many large messages were coming.
+    TooManyAppends,
     /// A `LIST` or `LSUB` was refused for what its patterns cost.
     ListTooCostly,
     /// A session ended because the code failed.

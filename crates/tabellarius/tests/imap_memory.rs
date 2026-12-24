@@ -30,7 +30,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     IMAP_COMMAND_MAX_BYTES, IMAP_LONG_COMMANDS_MAX, IMAP_SESSION_BYTES,
-    IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_STRANGER_COMMAND_MAX_BYTES,
+    IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_STRANGER_COMMAND_MAX_BYTES, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
     REFERENCE_LARGEST_MAILBOX_MESSAGES, SELECTED_MAILBOX_BYTES_PER_MESSAGE,
 };
 use tabellarius_types::peer::Peer;
@@ -90,6 +90,10 @@ impl Site for Uncounted {
 
     fn quota_bytes(&self, _: AccountId) -> Option<u64> {
         None
+    }
+
+    fn max_message_size(&self) -> usize {
+        MESSAGE_SIZE_MAX_DEFAULT_BYTES
     }
 
     fn count(&self, event: Event) {
@@ -313,6 +317,7 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
         server: Arc::new(Server::new(
             Arc::new(Uncounted),
             Arc::clone(&mail.store),
+            Arc::clone(&mail.directory),
             Arc::new(Delivery::new(Arc::new(SystemClock))),
         )),
         accounts: Arc::default(),

@@ -941,6 +941,14 @@ fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
             ImapEnd::OfStream,
         ),
         (
+            "changes",
+            b"a STORE 1,3:* +FLAGS.SILENT (\\Seen \\Deleted work)\r\nb UID STORE 1 FLAGS \\Recent x\r\n\
+              c COPY 1 inbox\r\nd UID MOVE *:2 {1}\r\na\r\ne EXPUNGE\r\nf UID EXPUNGE 1:9\r\n\
+              g STORE 1 -FLAGS ()\r\nh APPEND a (\\Seen) \"06-Dec-2026 09:08:07 +0000\" {3+}\r\nx:y\r\n",
+            8,
+            ImapEnd::OfStream,
+        ),
+        (
             "brace-in-quotes",
             b"a LOGIN \"x {3+}\r\nabc\" y\r\n",
             1,
@@ -1101,6 +1109,13 @@ fn imap_signed_in_seeds() -> BTreeMap<String, Vec<u8>> {
             "a LIST \"\" Junk RETURN (STATUS (SIZE))\r\nb STATUS INBOX (UNSEEN)\r\n\
              c GETQUOTA \"\"\r\nd NAMESPACE\r\n",
             9,
+        ),
+        (
+            "changes",
+            "a CREATE x\r\nb APPEND x (\\Deleted) {4+}\r\na:b\n\r\nc SELECT x\r\n\
+             d STORE 1:* FLAGS (y \\Deleted)\r\ne UID COPY 1:* Junk\r\nf EXPUNGE\r\ng CLOSE\r\n\
+             h DELETE x\r\n",
+            19,
         ),
         (
             "refused",

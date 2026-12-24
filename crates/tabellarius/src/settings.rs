@@ -234,7 +234,7 @@ impl MtaStsSettings {
 
 const SMTP_INBOUND_MAX_MESSAGE_SIZE: Setting<i64> = Setting {
     key: "smtp.inbound.max_message_size",
-    reason: "the largest message taken from another mail server, in bytes: a larger one is refused for good, and each one takes that much memory while it is delivered",
+    reason: "the largest message taken from another mail server, or added by a mail client, in bytes: a larger one is refused for good, and each one takes that much memory while it is delivered",
     default: MESSAGE_SIZE_MAX_DEFAULT_BYTES as i64,
     bounds: Range {
         min: SMTP_MESSAGE_SIZE_MIN_BYTES as i64,
@@ -260,8 +260,7 @@ const SMTP_INBOUND_TRUSTED_RELAYS: Setting<String> = Setting {
 /// The `smtp.inbound` section: the mail that comes from other servers.
 #[derive(Clone)]
 pub(crate) struct SmtpInboundSettings {
-    /// Read at each `MAIL`.
-    pub(crate) max_message_size: Handle<i64>,
+    max_message_size: Handle<i64>,
     trusted_relays: Handle<String>,
 }
 
@@ -271,6 +270,12 @@ impl SmtpInboundSettings {
             max_message_size: settings.register(SMTP_INBOUND_MAX_MESSAGE_SIZE),
             trusted_relays: settings.register(SMTP_INBOUND_TRUSTED_RELAYS),
         }
+    }
+
+    /// The largest message, in bytes, read at each one.
+    pub(crate) fn largest_message(&self) -> usize {
+        // The bounds of the setting are far from the ends of both types.
+        usize::try_from(self.max_message_size.get()).unwrap_or(MESSAGE_SIZE_MAX_DEFAULT_BYTES)
     }
 
     /// The Trusted relays, read at each connection.

@@ -28,6 +28,22 @@ const SYSTEM_KEYWORDS: [(&str, Flag<'static>); 4] = [
     ("$seen", Flag::Seen),
 ];
 
+/// The one that is the mark of a membership, without its backslash.
+pub(crate) const DELETED: &str = "Deleted";
+
+/// The keyword the flag `system` is in the store, without its backslash.
+pub(crate) fn keyword_of_system(system: &str) -> Option<&'static str> {
+    let is_named = |flag: &Flag<'_>| {
+        let name = flag.to_string();
+        name.strip_prefix('\\')
+            .is_some_and(|name| name.eq_ignore_ascii_case(system))
+    };
+    let mut known = SYSTEM_KEYWORDS.iter();
+    known
+        .find(|(_, flag)| is_named(flag))
+        .map(|(keyword, _)| *keyword)
+}
+
 fn write(output: &mut Vec<u8>, data: Data<'_>) {
     let encoded = ResponseCodec::new().encode(&Response::Data(data));
     output.extend_from_slice(&encoded.dump());
@@ -102,6 +118,35 @@ pub(crate) fn changed_flags(output: &mut Vec<u8>, number: NonZeroU32, flags: &Me
     }
     let seq = number;
     write(output, Data::Fetch { seq, items });
+}
+
+/// Where the messages of UIDs `from` have the UIDs `to`, in the order of both
+/// (RFC 4315, section 3): of the Mailbox of `uid_validity`.
+pub(crate) fn copy_uid(uid_validity: u32, uids: &[(u32, u32)]) -> String {
+    let mut code = format!("COPYUID {uid_validity} ");
+    uid_set(&mut code, uids.iter().map(|(from, _)| *from));
+    code.push(' ');
+    uid_set(&mut code, uids.iter().map(|(_, to)| *to));
+    code
+}
+
+/// Writes `uids` in their order, those that follow one another as a range.
+fn uid_set(set: &mut String, uids: impl Iterator<Item = u32>) {
+    let mut uids = uids.peekable();
+    let mut separator = "";
+    while let Some(first) = uids.next() {
+        let mut last = first;
+        while let Some(next) = uids.next_if(|next| last.checked_add(1) == Some(*next)) {
+            last = next;
+        }
+        set.push_str(separator);
+        set.push_str(&first.to_string());
+        if last > first {
+            set.push(':');
+            set.push_str(&last.to_string());
+        }
+        separator = ",";
+    }
 }
 
 /// The flags of a message, with a space between two.
@@ -254,4 +299,42 @@ pub(crate) fn status(
             items: items.into(),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_uids_of_a_copy_keep_their_order() {
+        for (uids, expected) in [
+            (&[(4, 9)][..], "COPYUID 7 4 9"),
+            (&[(4, 9), (5, 10), (6, 11)], "COPYUID 7 4:6 9:11"),
+            // Two were there already, in another order.
+            (
+                &[(1, 8), (2, 7), (3, 12), (5, 13)],
+                "COPYUID 7 1:3,5 8,7,12:13",
+            ),
+            (
+                &[(u32::MAX - 1, 1), (u32::MAX, 2)],
+                "COPYUID 7 4294967294:4294967295 1:2",
+            ),
+        ] {
+            assert_eq!(copy_uid(7, uids), expected);
+        }
+    }
+
+    #[test]
+    fn a_system_flag_is_known_in_any_case() {
+        for (name, keyword) in [
+            ("Seen", Some("$seen")),
+            ("ANSWERED", Some("$answered")),
+            ("Recent", None),
+            ("Deleted", None),
+            ("", None),
+        ] {
+            assert_eq!(keyword_of_system(name), keyword, "{name}");
+        }
+        assert_eq!(Flag::Deleted.to_string(), format!("\\{DELETED}"));
+    }
 }

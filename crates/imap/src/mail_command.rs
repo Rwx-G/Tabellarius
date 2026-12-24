@@ -7,7 +7,10 @@
 use imap_types::status::StatusDataItemName;
 use tabellarius_types::limits::IMAP_LIST_PATTERNS_MAX;
 
+use crate::append::APPEND;
 use crate::fetch::{Fetch, Unread};
+use crate::message_change::{StoreFlags, Transfer, read_expunged};
+use crate::number_set::NumberSet;
 use crate::scanner::{Head, Scanner};
 
 /// A command on Mailboxes. The names are as they were sent: how to read them
@@ -24,7 +27,10 @@ pub enum MailCommand {
         read_only: bool,
     },
     /// `CLOSE` or `UNSELECT`.
-    Close,
+    Close {
+        /// Whether what is marked `\Deleted` goes.
+        expunges: bool,
+    },
     /// `CREATE`.
     Create {
         /// The Mailbox.
@@ -67,8 +73,19 @@ pub enum MailCommand {
         /// The pattern.
         pattern: Vec<u8>,
     },
-    /// `FETCH` or `UID FETCH`, or nothing when it asks for more than is taken.
-    Fetch(Option<Fetch>),
+    /// `FETCH` or `UID FETCH`.
+    Fetch(Fetch),
+    /// `STORE` or `UID STORE`.
+    Store(StoreFlags),
+    /// `COPY` or `MOVE`, or one of them by UIDs.
+    Transfer(Transfer),
+    /// `EXPUNGE` or `UID EXPUNGE`.
+    Expunge {
+        /// The UIDs it is about, unless it is about all.
+        only: Option<NumberSet>,
+    },
+    /// A command on the selected Mailbox that asks for more than is taken.
+    TooMuch,
     /// `GETQUOTA`.
     Quota {
         /// The quota root.
@@ -130,7 +147,7 @@ pub const STATUS_ITEMS: [(&str, StatusDataItemName); 8] = [
 /// Reads what follows the name of a command.
 type Read = fn(Scanner<'_>) -> Option<MailCommand>;
 
-const COMMANDS: [(&str, Read); 18] = [
+const COMMANDS: [(&str, Read); 23] = [
     ("CHECK", |rest| alone(rest, MailCommand::Check)),
     ("SELECT", |rest| {
         let read_only = false;
@@ -140,8 +157,12 @@ const COMMANDS: [(&str, Read); 18] = [
         let read_only = true;
         named(rest, |name| MailCommand::Select { name, read_only })
     }),
-    ("CLOSE", |rest| alone(rest, MailCommand::Close)),
-    ("UNSELECT", |rest| alone(rest, MailCommand::Close)),
+    ("CLOSE", |rest| {
+        alone(rest, MailCommand::Close { expunges: true })
+    }),
+    ("UNSELECT", |rest| {
+        alone(rest, MailCommand::Close { expunges: false })
+    }),
     ("CREATE", create),
     ("DELETE", |rest| {
         named(rest, |name| MailCommand::Delete { name })
@@ -165,11 +186,27 @@ const COMMANDS: [(&str, Read); 18] = [
         Some(MailCommand::Lsub { reference, pattern })
     }),
     ("FETCH", |rest| fetch(rest, false)),
+    ("STORE", |rest| store(rest, false)),
+    ("COPY", |rest| transfer(rest, false, false)),
+    ("MOVE", |rest| transfer(rest, false, true)),
+    ("EXPUNGE", |rest| {
+        alone(rest, MailCommand::Expunge { only: None })
+    }),
     ("UID", |mut rest| {
         rest.space()?;
-        let is_fetch = rest.atom()?.eq_ignore_ascii_case("FETCH");
-        is_fetch.then(|| fetch(rest, true))?
+        match rest.atom()?.to_ascii_uppercase().as_str() {
+            "FETCH" => fetch(rest, true),
+            "STORE" => store(rest, true),
+            "COPY" => transfer(rest, true, false),
+            "MOVE" => transfer(rest, true, true),
+            "EXPUNGE" => taken(read_expunged(rest), |set| MailCommand::Expunge {
+                only: Some(set),
+            }),
+            _ => None,
+        }
     }),
+    // Its message never comes here: what does has none.
+    (APPEND, |_| None),
     ("GETQUOTA", |rest| {
         named(rest, |root| MailCommand::Quota { root })
     }),
@@ -203,12 +240,29 @@ impl MailCommand {
     }
 }
 
-fn fetch(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
-    match Fetch::read(rest, by_uid) {
-        Ok(fetch) => Some(MailCommand::Fetch(Some(fetch))),
-        Err(Unread::TooMuch) => Some(MailCommand::Fetch(None)),
+/// The command that asks for what was read, unless it is malformed.
+fn taken<T>(
+    read: Result<T, Unread>,
+    command: impl FnOnce(T) -> MailCommand,
+) -> Option<MailCommand> {
+    match read {
+        Ok(asked) => Some(command(asked)),
+        Err(Unread::TooMuch) => Some(MailCommand::TooMuch),
         Err(Unread::Malformed) => None,
     }
+}
+
+fn fetch(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
+    taken(Fetch::read(rest, by_uid), MailCommand::Fetch)
+}
+
+fn store(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
+    taken(StoreFlags::read(rest, by_uid), MailCommand::Store)
+}
+
+fn transfer(rest: Scanner<'_>, by_uid: bool, moves: bool) -> Option<MailCommand> {
+    let read = Transfer::read(rest, by_uid, moves);
+    taken(read, MailCommand::Transfer)
 }
 
 fn alone(rest: Scanner<'_>, command: MailCommand) -> Option<MailCommand> {
@@ -362,6 +416,8 @@ fn list(mut rest: Scanner<'_>) -> Option<List> {
 
 #[cfg(test)]
 mod tests {
+    use tabellarius_types::limits::IMAP_SET_RANGES_MAX;
+
     use super::*;
 
     fn read(command: &str) -> Option<MailCommand> {
@@ -427,6 +483,30 @@ mod tests {
     }
 
     #[test]
+    fn a_set_of_too_many_ranges_is_told_apart_from_a_mistake() {
+        let ranges = |count: usize| {
+            let numbers: Vec<_> = (1..=count).map(|number| (2 * number).to_string()).collect();
+            numbers.join(",")
+        };
+        let (most, more) = (ranges(IMAP_SET_RANGES_MAX), ranges(IMAP_SET_RANGES_MAX + 1));
+        for (name, after) in [
+            ("FETCH", " UID"),
+            ("STORE", " FLAGS ()"),
+            ("COPY", " a"),
+            ("MOVE", " a"),
+            ("UID EXPUNGE", ""),
+        ] {
+            let taken = read(&format!("{name} {most}{after}"));
+            assert!(
+                !matches!(taken, None | Some(MailCommand::TooMuch)),
+                "{name}"
+            );
+            let refused = read(&format!("{name} {more}{after}"));
+            assert_eq!(refused, Some(MailCommand::TooMuch), "{name}");
+        }
+    }
+
+    #[test]
     fn what_is_malformed_is_no_command() {
         for command in [
             "SELECT",
@@ -434,6 +514,16 @@ mod tests {
             "SELECT a (CONDSTORE)",
             "SELECT \"a",
             "CLOSE x",
+            "EXPUNGE 1",
+            "UID EXPUNGE",
+            "UID EXPUNGE 1 2",
+            "UID SEARCH ALL",
+            "COPY 1",
+            "COPY a b",
+            "MOVE 1 a b",
+            "UID MOVE 0 a",
+            "APPEND a",
+            "APPEND a b",
             "RENAME a",
             "RENAME a b c",
             "STATUS a",

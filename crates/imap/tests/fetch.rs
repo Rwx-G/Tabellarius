@@ -509,7 +509,10 @@ async fn the_messages_named_are_given_and_no_other() {
     site.mail.act(user(), [remove(vec![3])]).await;
     for items in ["UID", "(UID BODY.PEEK[])"] {
         let (told, answer) = client.say(&format!("FETCH 1:3 {items}")).await;
-        assert_eq!(answer, "NO [EXPUNGEISSUED] Some of the messages are gone");
+        assert_eq!(
+            answer,
+            "NO [EXPUNGEISSUED] Some of the messages have been deleted"
+        );
         let numbers: Vec<_> = told.iter().map(|line| &line[..9]).collect();
         assert_eq!(numbers, ["* 1 FETCH", "* 3 FETCH"], "{told:?}");
     }

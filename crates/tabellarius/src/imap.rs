@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tabellarius_auth::{Auth, Authenticated, Password, SignInError, TlsProof};
 use tabellarius_delivery::Delivery;
+use tabellarius_directory::Directory;
 use tabellarius_imap::{
     Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, TURNED_AWAY,
     Visit, serve, serve_plaintext,
@@ -38,6 +39,7 @@ use crate::listeners::{Admission, Caps, ImapPort, Protocol, accept, connection_s
 use crate::logging::describe;
 use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
+use crate::settings::SmtpInboundSettings;
 
 const CAPS: Caps = Caps {
     all: IMAP_CONNECTIONS_MAX,
@@ -57,16 +59,16 @@ pub(crate) struct Mail {
     pub(crate) store: Arc<Store>,
     /// The one of the server.
     pub(crate) delivery: Arc<Delivery>,
-    /// The bytes an account may take, if there is a limit.
-    pub(crate) quota_of: QuotaOf,
+    /// Whose the mail is, with their quotas.
+    pub(crate) directory: Arc<Directory>,
+    /// What says how large a message may be, wherever it comes from.
+    pub(crate) settings: SmtpInboundSettings,
 }
-
-/// See [`Mail::quota_of`].
-pub(crate) type QuotaOf = Box<dyn Fn(AccountId) -> Option<u64> + Send + Sync>;
 
 /// What the sessions ask of this server.
 struct ImapSite {
-    quota_of: QuotaOf,
+    directory: Arc<Directory>,
+    settings: SmtpInboundSettings,
     metrics: Arc<Metrics>,
     pseudonyms: Arc<Pseudonyms>,
 }
@@ -77,7 +79,11 @@ impl Site for ImapSite {
     }
 
     fn quota_bytes(&self, account: AccountId) -> Option<u64> {
-        (self.quota_of)(account)
+        self.directory.snapshot().account(account)?.quota_bytes
+    }
+
+    fn max_message_size(&self) -> usize {
+        self.settings.largest_message()
     }
 
     fn count(&self, event: Event) {
@@ -192,12 +198,18 @@ impl Imap {
         patience: impl Fn() -> Duration + Send + Sync + 'static,
     ) -> Self {
         let site = ImapSite {
-            quota_of: mail.quota_of,
+            directory: Arc::clone(&mail.directory),
+            settings: mail.settings,
             metrics: Arc::clone(&metrics),
             pseudonyms: Arc::clone(&pseudonyms),
         };
         Self {
-            server: Arc::new(Server::new(Arc::new(site), mail.store, mail.delivery)),
+            server: Arc::new(Server::new(
+                Arc::new(site),
+                mail.store,
+                mail.directory,
+                mail.delivery,
+            )),
             sign_in_over: Box::new(sign_in_over),
             tls,
             hosts,

@@ -141,7 +141,13 @@ impl Session {
             Asked::Mail(None) => self.refuse(&tag, "Invalid arguments", output),
             Asked::Mail(Some(command)) => match (*command, &self.selected) {
                 (
-                    MailCommand::Check | MailCommand::Close | MailCommand::Fetch(_),
+                    MailCommand::Check
+                    | MailCommand::Close { .. }
+                    | MailCommand::Fetch(_)
+                    | MailCommand::Store(_)
+                    | MailCommand::Transfer(_)
+                    | MailCommand::Expunge { .. }
+                    | MailCommand::TooMuch,
                     Selected::Nothing,
                 ) => self.refuse(&tag, "No Mailbox is selected", output),
                 (command, _) => Turn::Mail { tag, command },
@@ -325,7 +331,9 @@ impl Session {
         Turn::Next
     }
 
-    fn refuse(&mut self, tag: &str, why: &str, output: &mut Vec<u8>) -> Turn {
+    /// Ends a command that is not valid. A session that sends too many of them
+    /// in a row ends.
+    pub(crate) fn refuse(&mut self, tag: &str, why: &str, output: &mut Vec<u8>) -> Turn {
         line(output, &format!("{tag} BAD {why}"));
         self.bad_commands += 1;
         if self.bad_commands >= IMAP_BAD_COMMANDS_MAX {

@@ -101,6 +101,11 @@ pub(crate) struct View {
     /// Up to where the removals were.
     pub(crate) vanished: ChangePosition,
     pub(crate) keywords: ToldKeywords,
+    /// The MODSEQ of a change its client made and does not want to hear of.
+    pub(crate) hushed: Option<u64>,
+    /// The messages, in order, whose flags its client waits for after it
+    /// changed them.
+    pub(crate) owed: Vec<u32>,
 }
 
 impl View {
@@ -115,6 +120,8 @@ impl View {
             changed: start,
             vanished: start,
             keywords: ToldKeywords::new(),
+            hushed: None,
+            owed: Vec::new(),
         }
     }
 

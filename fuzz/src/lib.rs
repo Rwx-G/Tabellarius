@@ -71,7 +71,7 @@ pub async fn has_signed_in(reads: &[&[u8]]) -> (usize, Vec<tabellarius_imap::Eve
         }
         site
     });
-    let stage = imap_stage::Stage::over(Arc::clone(&site.await.store));
+    let stage = imap_stage::Stage::over(site.await.kept());
     *stage.site.quota.lock().expect("no panic") = Some(1 << 20);
     let login = format!("a LOGIN {USER} \"{}\"\r\n", imap_stage::PASSWORD);
     let reads: Vec<&[u8]> = [login.as_bytes()]
@@ -106,28 +106,7 @@ pub async fn has_signed_in(reads: &[&[u8]]) -> (usize, Vec<tabellarius_imap::Eve
 
 /// What `imap_stage` needs beside it.
 mod mail_store {
-    use std::sync::{Arc, OnceLock};
-
-    use tabellarius_store::{Registry, Store};
-    use tabellarius_types::SystemClock;
-
-    /// A store without an account, open for as long as the process.
-    pub fn empty_store() -> Arc<Store> {
-        static STORE: OnceLock<Arc<Store>> = OnceLock::new();
-        let open = || {
-            let registry = Registry::builder().build().expect("an empty registry");
-            let store = Store::open(
-                super::scratch_dir("imap-session"),
-                Arc::new(super::master_keys()),
-                Arc::new(registry),
-                Arc::new(SystemClock),
-            );
-            Arc::new(super::runtime().block_on(store).expect("a store"))
-        };
-        // Whoever asks may be in a runtime, where another cannot run.
-        let open = || std::thread::spawn(open).join().expect("opened");
-        Arc::clone(STORE.get_or_init(open))
-    }
+    pub use super::imap_mail::{Kept, empty_store};
 }
 
 /// The Master key credential of every target: two KEK generations, so a
@@ -401,6 +380,7 @@ pub fn imap_commands(reads: &[&[u8]]) -> (Vec<CommandBytes>, ImapEnd) {
                 Received::More => break,
                 Received::Command(command) => commands.push(command),
                 Received::Literal => receiver.accept_literal(),
+                Received::Message { .. } => unreachable!("nobody signed in"),
                 Received::Full { needed, waits } => {
                     return (commands, ImapEnd::TooLong { needed, waits });
                 }

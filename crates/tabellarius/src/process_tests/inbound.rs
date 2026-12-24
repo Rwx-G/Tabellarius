@@ -44,19 +44,21 @@ const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
 const KILLS_PER_DIRECTORY: u64 = 10;
 /// A kill lands within this time of the first message.
 const SENDING_WITHIN_MS: u64 = 400;
-/// From this many kills or power cuts on, one of them must have landed in a
-/// message: nearly each one does.
+/// From this many power cuts on, one of them must have landed in a message:
+/// nearly each one does.
 const IN_MESSAGE_FROM_CUTS: u64 = 5;
-/// From this many kills on, one of them must have left a file in the spool:
-/// more than one in three does.
-const IN_THE_SPOOL_FROM_KILLS: u64 = 40;
+/// How many times the kills asked for the loop goes on when none of them was
+/// of a sort it is there for ([`Seen::has_all`]): how fast the machine is
+/// moves that, and it may have others to serve. A loop that never sees one
+/// shows nothing.
+const KILLS_AT_MOST_TIMES: u64 = 10;
 /// The peers that send at once.
 const PEERS: usize = 4;
 /// The longest text of a loop, which goes to a file of the spool.
 const LONGEST: u64 = 1_500_000;
 
-/// From this many kills or power cuts on, one of them must have left a record
-/// open: more than one in three does.
+/// From this many power cuts on, one of them must have left a record open:
+/// more than one in three does.
 const OPEN_RECORD_FROM_CUTS: u64 = 40;
 
 /// The accounts of a loop, and an Alias of all of them.
@@ -600,6 +602,15 @@ impl Seen {
         self.lost += other.lost;
     }
 
+    /// Whether a kill landed in a message, one left a file in the spool, and
+    /// one a record with copies to make.
+    fn has_all(&self) -> bool {
+        self.acknowledged > 0
+            && self.committed + self.lost > 0
+            && self.in_the_spool > 0
+            && self.in_the_fan_out > 0
+    }
+
     /// Fails when `cuts` of them tested nothing.
     fn assert_worth(&self, cuts: u64) {
         if cuts >= IN_MESSAGE_FROM_CUTS {
@@ -734,12 +745,20 @@ fn received_mail_survives_forced_kills() {
     let mut rng = seeded("received mail");
     let mut total = Seen::default();
     let mut kill = 0;
-    while kill < kills {
+    let goes_on = |kill, total: &Seen| {
+        kill < kills || (!total.has_all() && kill < KILLS_AT_MOST_TIMES * kills)
+    };
+    while goes_on(kill, &total) {
         let site = Site::new();
         let (at, accounts) = prepare(&site);
         let ledger = Arc::new(Ledger::default());
         let mut seen = Seen::default();
-        let until = kills.min(kill + KILLS_PER_DIRECTORY);
+        // Past the kills asked for, a whole directory at a time.
+        let until = if kill < kills {
+            kills.min(kill + KILLS_PER_DIRECTORY)
+        } else {
+            kill + KILLS_PER_DIRECTORY
+        };
         while kill < until {
             let after = Duration::from_millis(rng.below(SENDING_WITHIN_MS));
             println!("kill {kill}: after {after:?}");
@@ -754,18 +773,15 @@ fn received_mail_survives_forced_kills() {
         total.add(&seen);
     }
     println!(
-        "received mail: {kills} kills, {} messages acknowledged and there; {} cut in their \
+        "received mail: {kill} kills, {} messages acknowledged and there; {} cut in their \
          text or before the answer are there, {} are not; {} kills left a file in the spool, \
          {} a record with copies to make",
         total.acknowledged, total.committed, total.lost, total.in_the_spool, total.in_the_fan_out
     );
-    total.assert_worth(kills);
-    if kills >= IN_THE_SPOOL_FROM_KILLS {
-        assert!(total.in_the_spool > 0, "no kill left a file in the spool");
-    }
-    if kills >= OPEN_RECORD_FROM_CUTS {
-        assert!(total.in_the_fan_out > 0, "no kill left a record open");
-    }
+    assert!(
+        total.has_all(),
+        "no kill landed in a message, or none left a file in the spool, or a record open"
+    );
 }
 
 /// NFR-12, for the mail that comes in on port 25.

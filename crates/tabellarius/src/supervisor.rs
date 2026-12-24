@@ -415,12 +415,12 @@ impl Server {
         let auth = Arc::new(auth);
         let (imap_auth, imap_store) = (Arc::clone(&auth), Arc::clone(store));
         let faults = Arc::new(SignInFaults::new(Arc::clone(&self.clock)));
-        let quotas = Arc::clone(&directory);
         let imap = Imap::new(
             Mail {
                 store: Arc::clone(store),
                 delivery,
-                quota_of: Box::new(move |id| quotas.snapshot().account(id)?.quota_bytes),
+                directory: Arc::clone(&directory),
+                settings: self.smtp_inbound.clone(),
             },
             move |over_tls| {
                 Box::new(StoredCredentials {

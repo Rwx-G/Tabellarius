@@ -84,6 +84,27 @@ impl NumberSet {
         self.ranges
     }
 
+    /// The same for UIDs. A range that starts past `last` names `last` alone:
+    /// no message has the UIDs between them, and one that comes later is not
+    /// meant.
+    fn uids_up_to(mut self, last: u32) -> Vec<(u32, u32)> {
+        if let Some((lowest, _)) = self.star.take() {
+            self.ranges.push((lowest.min(last), last));
+            self.merge();
+        }
+        self.ranges
+    }
+
+    /// Whether what it names depends on the messages there are.
+    pub(crate) fn has_star(&self) -> bool {
+        self.star.is_some()
+    }
+
+    /// The UIDs it names in a Mailbox whose highest one is `last`.
+    pub(crate) fn numbers(self, last: u32) -> Numbers {
+        Numbers(self.uids_up_to(last))
+    }
+
     /// The places in `uids`, which are in order, of the messages it names by
     /// their sequence numbers. Nothing when it names one there is not.
     pub(crate) fn places_by_number(self, uids: &[u32]) -> Option<Places> {
@@ -99,12 +120,10 @@ impl NumberSet {
         Some(Places::of(ranges))
     }
 
-    /// The same by their UIDs. One that is not there is passed over.
-    pub(crate) fn places_by_uid(self, uids: &[u32]) -> Places {
-        let Some(last) = uids.last() else {
-            return Places::of(Vec::new());
-        };
-        let mut ranges = self.up_to(*last);
+    /// The same by their UIDs, in a Mailbox whose highest one is `last`, which
+    /// may not be in `uids` yet. One that is not there is passed over.
+    pub(crate) fn places_by_uid(self, uids: &[u32], last: u32) -> Places {
+        let mut ranges = self.uids_up_to(last);
         ranges.retain_mut(|(first, last)| {
             let start = uids.partition_point(|uid| uid < first);
             let end = uids.partition_point(|uid| uid <= last);
@@ -113,6 +132,16 @@ impl NumberSet {
             start < end
         });
         Places::of(ranges)
+    }
+}
+
+/// The numbers of a set.
+pub(crate) struct Numbers(Vec<(u32, u32)>);
+
+impl Numbers {
+    pub(crate) fn has(&self, number: u32) -> bool {
+        let next = self.0.partition_point(|(_, last)| *last < number);
+        self.0.get(next).is_some_and(|(first, _)| *first <= number)
     }
 }
 
@@ -130,6 +159,17 @@ impl Places {
             ranges: ranges.into_iter(),
             current: 0..0,
         }
+    }
+}
+
+impl Places {
+    /// How many are left.
+    pub(crate) fn len(&self) -> usize {
+        let later = self.ranges.as_slice().iter();
+        self.current.len()
+            + later
+                .map(|(first, end)| (end - first) as usize)
+                .sum::<usize>()
     }
 }
 
@@ -170,12 +210,35 @@ mod tests {
                             (a.min(b)..=a.max(b)).contains(&number)
                         })
                     };
-                    let last = uids.last().copied().unwrap_or(0);
-                    let expected: Vec<usize> = (0..uids.len())
-                        .filter(|place| holds(uids[*place], last))
-                        .collect();
-                    let by_uid: Vec<_> = set(&ranges).places_by_uid(uids).collect();
-                    assert_eq!(by_uid, expected, "{ranges:?} of {uids:?}");
+                    let known = uids.last().copied().unwrap_or(0);
+                    // The last message may be one the client was not told of.
+                    for last in [known, known + 1, known + 6] {
+                        let written = |number: u32| {
+                            ranges.iter().any(|ends| {
+                                matches!(ends, (Some(a), Some(b))
+                                    if (a.min(b)..=a.max(b)).contains(&&number))
+                            })
+                        };
+                        let numbers = set(&ranges).numbers(last);
+                        for number in 1..20 {
+                            let expected = if number <= last {
+                                holds(number, last)
+                            } else {
+                                written(number)
+                            };
+                            assert_eq!(numbers.has(number), expected, "{ranges:?} {last}");
+                        }
+                        let expected: Vec<usize> = (0..uids.len())
+                            .filter(|place| holds(uids[*place], last))
+                            .collect();
+                        let by_uid: Vec<_> = set(&ranges).places_by_uid(uids, last).collect();
+                        assert_eq!(by_uid, expected, "{ranges:?} of {uids:?}");
+                        let mut places = set(&ranges).places_by_uid(uids, last);
+                        for left in (0..=expected.len()).rev() {
+                            assert_eq!(places.len(), left, "{ranges:?} of {uids:?}");
+                            places.next();
+                        }
+                    }
 
                     let count = uids.len() as u32;
                     let is_past = holds(0, count) || (count + 1..20).any(|n| holds(n, count));

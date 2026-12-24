@@ -66,9 +66,11 @@ const DELIVERING_WITHIN_MS: usize = 400;
 /// The kills of one data directory. The next starts with none, so that the
 /// checks do not grow with the loop.
 const KILLS_PER_SITE: u64 = 10;
-/// From this many kills on, one of them must have landed in a delivery:
-/// nearly each one does.
-const IN_DELIVERY_FROM_KILLS: u64 = 5;
+/// How many times the kills asked for the loop goes on when none of them was
+/// of a sort it is there for ([`Seen::has_all`]): how fast the machine is
+/// moves that, and it may have others to serve. A loop that never sees one
+/// shows nothing.
+const KILLS_AT_MOST_TIMES: u64 = 10;
 
 /// When delivery 0 is said to be received; each other one is as many
 /// milliseconds later as its number.
@@ -500,6 +502,14 @@ struct Seen {
     destroyed: usize,
 }
 
+impl Seen {
+    /// Whether a kill landed in a delivery, and a message went through every
+    /// op down to its destruction.
+    fn has_all(&self) -> bool {
+        self.delivered > 0 && self.lost > 0 && self.destroyed > 0
+    }
+}
+
 /// Checks the mail of the account that sessions changed, and gives how many
 /// messages were destroyed.
 async fn check_changes(root: &Path, store: &Store, account: AccountId) -> usize {
@@ -593,10 +603,18 @@ fn deliveries_survive_forced_kills() {
     let runtime = runtime();
     let mut total = Seen::default();
     let mut kill = 0;
-    while kill < kills {
+    let goes_on = |kill, total: &Seen| {
+        kill < kills || (!total.has_all() && kill < KILLS_AT_MOST_TIMES * kills)
+    };
+    while goes_on(kill, &total) {
         let site = Site::new(kill);
         let mut seen = Seen::default();
-        let until = kills.min(kill + KILLS_PER_SITE);
+        // Past the kills asked for, a whole directory at a time.
+        let until = if kill < kills {
+            kills.min(kill + KILLS_PER_SITE)
+        } else {
+            kill + KILLS_PER_SITE
+        };
         while kill < until {
             let after = Duration::from_millis(rng.below(DELIVERING_WITHIN_MS) as u64);
             println!("kill {kill}: after {after:?}");
@@ -610,13 +628,12 @@ fn deliveries_survive_forced_kills() {
         total.destroyed += seen.destroyed;
     }
     println!(
-        "deliveries: {kills} kills, {} messages, {} of them never answered, {} deliveries cut, \
+        "deliveries: {kill} kills, {} messages, {} of them never answered, {} deliveries cut, \
          {} messages of the other account destroyed",
         total.delivered, total.committed, total.lost, total.destroyed
     );
-    if kills >= IN_DELIVERY_FROM_KILLS {
-        assert!(total.delivered > 0, "nothing was delivered");
-        assert!(total.lost > 0, "no kill landed in a delivery");
-        assert!(total.destroyed > 0, "no message was destroyed");
-    }
+    assert!(
+        total.has_all(),
+        "nothing was delivered, no kill landed in a delivery, or no message was destroyed"
+    );
 }

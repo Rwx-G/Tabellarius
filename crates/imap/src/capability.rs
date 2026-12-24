@@ -60,6 +60,10 @@ capabilities! {
     Namespace = "NAMESPACE",
     /// RFC 3691.
     Unselect = "UNSELECT",
+    /// `EXPUNGE` by UIDs, and the UIDs of what is added or copied (RFC 4315).
+    UidPlus = "UIDPLUS",
+    /// RFC 6851.
+    Move = "MOVE",
     /// `LIST` says which Mailboxes have others below them (RFC 3348).
     Children = "CHILDREN",
     /// The options of `LIST` (RFC 5258).
@@ -90,6 +94,8 @@ impl Capability {
             Self::Enable
             | Self::Namespace
             | Self::Unselect
+            | Self::UidPlus
+            | Self::Move
             | Self::Children
             | Self::ListExtended
             | Self::ListStatus

@@ -2,7 +2,7 @@
 title: 'Story 3.7: Flag, copy, move and delete messages across Mailboxes'
 type: 'feature'
 created: '2026-12-23'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -80,12 +80,12 @@ context:
 | 11 | `SubscribeMailbox` | mailbox, subscribed |
 
 **Pass B, after 3.5 and 3.6:**
-- [ ] `crates/imap` -- STORE, COPY, MOVE, EXPUNGE, UID forms, APPEND, UIDPLUS codes; origin `User` and the client `ID` in each batch; COPY is one batch, the others may be split
-- [ ] `crates/imap` -- STORE commits one slice of `MAIL_OP_MESSAGES_MAX` per batch: a batch holds all its ops in memory
-- [ ] `crates/imap` -- never STORE and EXPUNGE in one batch: the removal rule reads the flags as the ops before it left them. A removal of several slices uses full ones, but for the last
-- [ ] `crates/imap` -- compute only the STATUS items a client asks for, and never call `mailboxes_with_counts` for a plain LIST: for 100,000 messages the counts with sizes took 60 ms, the total and `\Deleted` alone 4 ms
-- [ ] `crates/imap` -- changes of other sessions as untagged responses, EXPUNGE only where RFC 9051 allows
-- [ ] `tests/e2e`, `nightly.yml` -- imaptest scripts, with the reason of each divergence
+- [x] `crates/imap` -- STORE, COPY, MOVE, EXPUNGE, UID forms, APPEND, UIDPLUS codes; origin `User` and the client `ID` in each batch; COPY is one batch, the others may be split
+- [x] `crates/imap` -- STORE commits one slice of `MAIL_OP_MESSAGES_MAX` per batch: a batch holds all its ops in memory
+- [x] `crates/imap` -- never STORE and EXPUNGE in one batch: the removal rule reads the flags as the ops before it left them. A removal of several slices uses full ones, but for the last
+- [x] `crates/imap` -- compute only the STATUS items a client asks for, and never call `mailboxes_with_counts` for a plain LIST: for 100,000 messages the counts with sizes took 60 ms, the total and `\Deleted` alone 4 ms
+- [x] `crates/imap` -- changes of other sessions as untagged responses, EXPUNGE only where RFC 9051 allows
+- [x] `tests/e2e`, `nightly.yml` -- imaptest scripts, with the reason of each divergence
 
 **Acceptance Criteria:**
 - Given an account written by the previous build, when it opens and receives a message, then its mail is intact and usage equals the sum of its messages
@@ -105,6 +105,20 @@ Pass A (2026-12-23):
 - **Queries.** Every statement that runs per message searches an index (`no_message_costs_a_scan`). 50,000 messages moved in one batch took about one second in a debug build on a development machine.
 - **A defect of before, found by the kill loop.** The blob collection and the pass over the open intents took a read connection without waiting for their turn. With every connection in use the pass failed with `Closed`, and a session that had its turn could be left without one and fail the same way. Both wait now (`the_maintenance_waits_for_a_read_connection`).
 
+Pass B (2026-12-24):
+
+- **A message of `APPEND`** goes to the spool: in memory when its whole room is there, of which one account has 512 KiB at most, else in a file with one of 16 places, 2 for each account. A client that sends nothing of it for 60 seconds loses its session. Whether it may come is answered before a client that waits sends it. One sent without waiting is read, dropped and then refused; one larger than the limit by more than 64 MiB ends the session. `MULTIAPPEND` is not offered. The quota is enforced by epic 12.
+- **UTF-8.** A header with a byte past ASCII is refused unless the client enabled `UTF8=ACCEPT` or used the `UTF8 (...)` form (RFC 6855, section 4).
+- **`STORE`.** `ChangeFlags::outcome` says up to where the changes of others have to be told for the client not to hear of its own. A slice has 1,000 messages at most, and fewer with many keywords: 1 MiB is shared by the changes of all the sessions, and each keyword counts for 128 bytes and twice its text. System flags that the server does not have are ignored.
+- **Messages that are gone.** By number, `STORE` answers `NO [EXPUNGEISSUED]`, unless it is silent and changed some (RFC 2180, section 4.2). `COPY` and `MOVE` answer `OK` with the UIDs of those that were there, and `NO` when none was. By UID nothing is said.
+- **`*` among the UIDs** is the highest one there is when the command runs, not the last one the client knows: `5:*` would else reach below 5.
+- **A removal that is refused** ends `EXPUNGE` with that `NO`. `CLOSE` has no such answer (RFC 9051, section 6.4.1): it says why in an untagged `NO`, closes the Mailbox and answers `OK`.
+- **Waits.** The answer of a large `COPY` has places among the long commands until it is sent. The next command sends it before it waits for anything.
+- **`COPY`** takes 5,461 messages at most, what 1 MiB has room for, since it is one batch. `MOVE` tells `COPYUID` after each slice and its removals at the end.
+- **For story 3.9.** `commit_removal` in `crates/imap/src/connection/message.rs` makes every batch of `EXPUNGE` and `CLOSE`. Those of `MOVE` and `COPY` are in `transfer`.
+- **Memory.** `crates/imap/tests/memory.rs`: 19 sessions that change 200 messages at once take 0.5 to 0.9 MiB together, and 2 that send 50 MB each 0.5 MiB.
+- **imaptest** runs ten clients that also add, flag, copy and expunge. It found a keyword told before it was in `FLAGS`. Beside what story 3.6 listed, it still finds `SEARCH` (story 3.9), `\Recent`, a source route and a NUL in `BODY[]`, each with its reason.
+
 ## Spec Change Log
 
 ## Review Triage Log
@@ -123,6 +137,18 @@ Pass A, independent review of 2026-12-23. No message is lost outside the rule on
 | 8 | The retry of an append whose blob is gone has no test | patch | Added |
 
 Left as it is: two new drafts with the same subject, or none, cannot be told apart within the window.
+
+Pass B, independent review of 2026-12-24.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | `UID EXPUNGE n:*` reads `*` as the largest number, and removes messages the client did not ask for | patch | `*` is the highest UID the Mailbox has |
+| 2 | An answer of `COPY` that is not sent waits with places others need | patch | Sent before any wait |
+| 3 | An account can take the memory of all the appends and go silent | patch | A share for each account, and a limit on the silence |
+| 4 | `EXPUNGE` and `CLOSE` say `OK` when the removal was refused | patch | `NO`, and for `CLOSE` an untagged `NO` before its `OK` |
+| 5 | Six rules had no test that fails without them | patch | Added |
+
+The memory of the marks `FETCH` sets was not counted with that of the other changes: found when pass B met story 3.6, and counted.
 
 ## Design Notes
 

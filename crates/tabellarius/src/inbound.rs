@@ -41,8 +41,8 @@ use tabellarius_tls::ServerTls;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    DRAIN_ANSWER_RESERVE, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SMTP_CONNECTIONS_MAX,
-    SMTP_CONNECTIONS_PER_ADDRESS_MAX, SMTP_CONNECTIONS_PER_NETWORK_MAX, SMTP_DELIVERY_TIMEOUT,
+    DRAIN_ANSWER_RESERVE, SMTP_CONNECTIONS_MAX, SMTP_CONNECTIONS_PER_ADDRESS_MAX,
+    SMTP_CONNECTIONS_PER_NETWORK_MAX, SMTP_DELIVERY_TIMEOUT,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -81,9 +81,7 @@ impl Site for InboundSite {
     }
 
     fn max_message_size(&self) -> usize {
-        // The bounds of the setting are far from the ends of both types.
-        usize::try_from(self.settings.max_message_size.get())
-            .unwrap_or(MESSAGE_SIZE_MAX_DEFAULT_BYTES)
+        self.settings.largest_message()
     }
 
     fn peer_pseudonym(&self, peer: IpAddr) -> String {

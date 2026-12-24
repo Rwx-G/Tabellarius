@@ -25,9 +25,13 @@ use crate::receiver::{CommandReceiver, ReadBuffer, Received};
 use crate::server::{Event, Server, SignIn, SignInFailure, SignedIn, Until};
 use crate::session::{Selected, Session, Turn, line};
 
+use append::{Begun, Incoming};
+
+mod append;
 mod fetch;
 mod list;
 mod mail;
+mod message;
 
 use mail::Removals;
 
@@ -220,6 +224,10 @@ struct Connection<'a, S> {
     /// Held by a command longer than a stranger may send: its place among
     /// those of the account, and among all.
     long_command: Option<[OwnedSemaphorePermit; 2]>,
+    /// The same for an answer longer than a write, until it is sent.
+    long_answer: Option<[OwnedSemaphorePermit; 2]>,
+    /// The `APPEND` whose message comes.
+    incoming: Option<Box<Incoming>>,
     /// Whether the deadline is that of the command that comes.
     is_command_timed: bool,
     /// The answers not sent yet.
@@ -253,6 +261,8 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
             sign_in,
             commands: CommandReceiver::new(IMAP_STRANGER_COMMAND_MAX_BYTES),
             long_command: None,
+            long_answer: None,
+            incoming: None,
             is_command_timed: false,
             output: Vec::new(),
             unfinished: Unfinished::No,
@@ -305,6 +315,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
                 if self.visit.access.is_over() {
                     return Ok(self.sign_out());
                 }
+                if let Some(part) = self.commands.message_part(&mut bytes) {
+                    if let Some(ended) = self.take_part(part).await? {
+                        return Ok(ended);
+                    }
+                    continue;
+                }
                 let received = self.commands.receive(&mut bytes);
                 if received == Received::More {
                     break;
@@ -323,7 +339,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
     /// Goes on with what came of the bytes read, of which some are left unless
     /// `is_all_taken`. Says how the session ended if it did.
     async fn take(&mut self, received: Received, is_all_taken: bool) -> io::Result<Option<Ended>> {
-        let start = self.output.len();
+        let mut start = self.output.len();
+        if let Some(incoming) = self.incoming.take() {
+            return self.end_append(*incoming, received).await;
+        }
         let removals = Removals::after(match &received {
             Received::Command(command) => command,
             _ => self.commands.so_far(),
@@ -331,6 +350,14 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         let session = &mut self.visit.session;
         let turn = match received {
             Received::More => return Ok(None),
+            Received::Message { length, waits } => match self.begin_append(length, waits).await? {
+                Begun::Coming => return Ok(None),
+                Begun::Refused { turn, start: at } => {
+                    start = at;
+                    turn
+                }
+                Begun::Ended(ended) => return Ok(Some(ended)),
+            },
             Received::Literal => {
                 match session.refuse_literal(self.commands.so_far(), &mut self.output) {
                     Some(turn) => {
@@ -439,17 +466,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         if self.flush().await? == Flushed::Late {
             return Ok(Some(self.close_late()));
         }
-        let Some(place) = &self.visit.session.place else {
+        let Some(places) = self.long_places(1) else {
             // A stranger has all its room from the start.
             return Ok(None);
-        };
-        let of_account = Arc::clone(&place.long_commands);
-        let of_all = Arc::clone(&self.server.long_commands);
-        // The share of the account first: whoever waits for it holds no place
-        // the others could have.
-        let places = async {
-            let of_account = of_account.acquire_owned().await?;
-            Ok::<_, AcquireError>([of_account, of_all.acquire_owned().await?])
         };
         let places = tokio::select! {
             biased;
@@ -464,6 +483,23 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         self.is_command_timed = true;
         self.visit.deadline.set(sleep(IMAP_LONG_COMMAND_TIMEOUT));
         Ok(None)
+    }
+
+    /// Waits for `count` places among the long commands: of the share of the
+    /// account first, since whoever waits for it holds no place the others
+    /// could have. Nothing for a stranger, who has none.
+    fn long_places(
+        &self,
+        count: u32,
+    ) -> Option<impl Future<Output = Result<[OwnedSemaphorePermit; 2], AcquireError>> + use<S>>
+    {
+        let place = self.visit.session.place.as_ref()?;
+        let of_account = Arc::clone(&place.long_commands);
+        let of_all = Arc::clone(&self.server.long_commands);
+        Some(async move {
+            let of_account = of_account.acquire_many_owned(count).await?;
+            Ok([of_account, of_all.acquire_many_owned(count).await?])
+        })
     }
 
     /// Answers a sign-in, or ends the session when there is no time to.
@@ -510,6 +546,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         if session.stage() == Stage::SignedIn {
             self.visit.stranger = None;
             self.visit.access = Access::Until(until);
+            self.commands.take_messages();
         }
         Ok(Ok(turn))
     }
@@ -633,6 +670,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Connection<'a, S> {
         if self.output.is_empty() {
             // A session that waits keeps no room for answers.
             self.output = Vec::new();
+            self.long_answer = None;
         }
         Ok(flushed)
     }

@@ -4,6 +4,8 @@ use std::fmt;
 
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::append::announces_a_message;
+
 /// The least a buffer grows to.
 const LEAST_CAPACITY: usize = 256;
 
@@ -39,6 +41,8 @@ pub struct CommandReceiver {
     step: Step,
     /// Whether what comes is one line without a literal.
     is_response: bool,
+    /// Whether the message of an `APPEND` is given as it comes.
+    takes_messages: bool,
 }
 
 /// What the next byte is of.
@@ -50,6 +54,8 @@ enum Step {
     Announced { length: usize, is_sent: bool },
     /// A literal, of which so many bytes are to come.
     Literal { left: usize },
+    /// The message of an `APPEND`, of which so many bytes are to come.
+    Message { left: usize },
 }
 
 /// What came of the bytes received.
@@ -63,6 +69,15 @@ pub enum Received {
     /// [`CommandReceiver::accept_literal`] or [`CommandReceiver::abandon`]
     /// comes next.
     Literal,
+    /// An `APPEND` announced its message, whatever the room: either
+    /// [`CommandReceiver::accept_message`] or [`CommandReceiver::abandon`]
+    /// comes next, the second only when the peer waits.
+    Message {
+        /// How many bytes it has.
+        length: usize,
+        /// Whether the peer waits to be told to send it.
+        waits: bool,
+    },
     /// The command is longer than the room it has. It goes on after
     /// [`CommandReceiver::set_room`].
     Full {
@@ -84,6 +99,11 @@ impl fmt::Debug for Received {
             Self::More => formatter.write_str("More"),
             Self::Command(command) => write!(formatter, "Command({} bytes)", command.len()),
             Self::Literal => formatter.write_str("Literal"),
+            Self::Message { length, waits } => formatter
+                .debug_struct("Message")
+                .field("length", length)
+                .field("waits", waits)
+                .finish(),
             Self::Full { needed, waits } => formatter
                 .debug_struct("Full")
                 .field("needed", needed)
@@ -102,7 +122,35 @@ impl CommandReceiver {
             room,
             step: Step::Line { start: 0 },
             is_response: false,
+            takes_messages: false,
         }
+    }
+
+    /// Gives the messages of the `APPEND`s to come apart from their command
+    /// from now on, as [`Received::Message`].
+    pub fn take_messages(&mut self) {
+        self.takes_messages = true;
+    }
+
+    /// Goes on with the message announced, whose bytes come from
+    /// [`CommandReceiver::message_part`]. What came before it is forgotten:
+    /// the command given next is what follows the message.
+    pub fn accept_message(&mut self) {
+        if let Step::Announced { length, .. } = self.step {
+            drop(self.end());
+            self.step = Step::Message { left: length };
+        }
+    }
+
+    /// Takes the next bytes of the message off `bytes`, if some are there.
+    pub fn message_part<'a>(&mut self, bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let Step::Message { left } = &mut self.step else {
+            return None;
+        };
+        let (part, rest) = bytes.split_at((*left).min(bytes.len()));
+        *left -= part.len();
+        *bytes = rest;
+        (!part.is_empty()).then_some(part)
     }
 
     /// Takes `room` bytes at most from now on.
@@ -150,6 +198,14 @@ impl CommandReceiver {
                     Some(LineEnd::Told(received)) => return received,
                     None => return Received::More,
                 },
+                Step::Announced { length, is_sent }
+                    if self.takes_messages && announces_a_message(&self.command) =>
+                {
+                    let waits = !is_sent;
+                    return Received::Message { length, waits };
+                }
+                Step::Message { left: 0 } => self.step = Step::Line { start: 0 },
+                Step::Message { .. } => return Received::More,
                 Step::Announced { length, is_sent } => {
                     // A line end follows at least.
                     let needed = self.command.len().saturating_add(length).saturating_add(2);
@@ -344,5 +400,38 @@ mod tests {
         assert_eq!(buffer.read(6), b"secret");
         buffer.wipe(6);
         assert_eq!(buffer.whole(), [0; 8]);
+    }
+
+    /// Whatever the reads, and whatever its size against the room.
+    #[test]
+    fn a_message_is_given_apart_from_its_command() {
+        let sent = b"a APPEND {1}\r\nx {8+}\r\nabc\r\n{3}\r\nb NOOP\r\n";
+        for size in 1..=sent.len() {
+            let mut receiver = CommandReceiver::new(30);
+            receiver.take_messages();
+            let (mut message, mut commands) = (Vec::new(), Vec::new());
+            for mut read in sent.chunks(size) {
+                loop {
+                    if let Some(part) = receiver.message_part(&mut read) {
+                        message.extend_from_slice(part);
+                        continue;
+                    }
+                    match receiver.receive(&mut read) {
+                        Received::More => break,
+                        Received::Literal => receiver.accept_literal(),
+                        Received::Message { length, waits } => {
+                            assert_eq!((length, waits), (8, false));
+                            assert_eq!(receiver.so_far(), &sent[..22]);
+                            receiver.accept_message();
+                        }
+                        Received::Command(command) => commands.push(command.to_vec()),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                assert!(read.is_empty());
+            }
+            assert_eq!(message, b"abc\r\n{3}");
+            assert_eq!(commands, [&b"\r\n"[..], b"b NOOP\r\n"]);
+        }
     }
 }

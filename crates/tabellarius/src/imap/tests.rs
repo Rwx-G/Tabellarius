@@ -19,6 +19,7 @@ use tokio::time::timeout;
 use self::mail_store::empty_store;
 use super::*;
 use crate::inbound::tests::{capture, certificate};
+use crate::settings::assemble;
 
 #[path = "../../../imap/tests/mail_store/mod.rs"]
 mod mail_store;
@@ -94,11 +95,13 @@ impl Stage {
         let metrics = Arc::new(Metrics::new());
         let accounts = Accounts::default();
         let asked = accounts.clone();
+        let (store, directory) = empty_store();
         let imap = Arc::new(Imap::new(
             Mail {
-                store: empty_store(),
+                store,
                 delivery: Arc::new(Delivery::new(Arc::new(SystemClock))),
-                quota_of: Box::new(|_| None),
+                directory,
+                settings: assemble().expect("registered").smtp_inbound,
             },
             move |_| Box::new(asked.clone()),
             Arc::new(ServerTls::new(

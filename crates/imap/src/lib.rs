@@ -56,6 +56,18 @@
 //! A client that has a part of an answer takes what comes next for the rest of
 //! it, so a session that ends there says nothing.
 //!
+//! # Changing messages
+//!
+//! `STORE`, `MOVE` and `EXPUNGE` commit a slice of the messages at a time, and
+//! `COPY` all of them at once. What their ops hold is counted among all the
+//! sessions
+//! ([`IMAP_CHANGES_BYTES`](tabellarius_types::limits::IMAP_CHANGES_BYTES)).
+//! Between two slices a session looks whether it is to end.
+//!
+//! The message of an `APPEND` goes to the spool as it comes. Whether it may
+//! come is answered before a client that waits sends it; what one sends
+//! without waiting is read and dropped when it is refused.
+//!
 //! # Limits
 //!
 //! Every limit is one of [`tabellarius_types::limits`], with a name in
@@ -68,12 +80,14 @@
 
 #![forbid(unsafe_code)]
 
+mod append;
 mod capability;
 mod command;
 mod connection;
 mod credential;
 mod fetch;
 mod mail_command;
+mod message_change;
 mod name;
 mod number_set;
 mod outline;
@@ -100,6 +114,7 @@ pub mod wire {
     pub use crate::credential::{Authenticate, SignInAttempt};
     pub use crate::fetch::{BodyForm, BodyItem, Fetch, FetchItem, Section, SectionText};
     pub use crate::mail_command::{List, MailCommand, STATUS_ITEMS, UsedFor};
+    pub use crate::message_change::{Flags, StoreFlags, TooManyFlags, Transfer};
     pub use crate::name::NameForm;
     pub use crate::number_set::{NumberSet, TooManyRanges};
     pub use crate::pattern::{Cost, Pattern};
