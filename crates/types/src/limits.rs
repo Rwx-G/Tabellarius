@@ -1185,10 +1185,156 @@ pub const IMAP_ID_FIELDS_MAX: usize = 30;
 /// The capabilities one `ENABLE` may name: more than there are.
 pub const IMAP_ENABLE_NAMES_MAX: usize = 100;
 
+/// The messages of every selected Mailbox of every session of IMAP together:
+/// what [`MEMORY_BUDGET`] has for them. A Mailbox that does not fit is not
+/// selected, and one that grows past it shows its new messages once others
+/// leave room.
+pub const IMAP_SELECTED_MESSAGES_MAX: usize =
+    (REFERENCE_SESSIONS * REFERENCE_LARGEST_MAILBOX_MESSAGES) as usize;
+
+/// The messages of [`IMAP_SELECTED_MESSAGES_MAX`] the sessions of one account
+/// may select: a few large accounts leave room for the others.
+pub const IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX: usize = IMAP_SELECTED_MESSAGES_MAX / 4;
+
+const _: () = assert!(
+    IMAP_SELECTED_MESSAGES_PER_ACCOUNT_MAX
+        >= IMAP_SESSIONS_PER_ACCOUNT_MAX * REFERENCE_LARGEST_MAILBOX_MESSAGES as usize,
+    "an account of the reference load cannot select its largest Mailbox in every session"
+);
+
+/// The keywords a session tells its client are in use in the selected Mailbox,
+/// in bytes. Past them a keyword is still told with its message. An initial
+/// value, not measured: a hundred labels fit.
+pub const IMAP_KEYWORDS_LISTED_MAX_BYTES: usize = 2 * KIB as usize;
+
+/// The patterns of one `LIST` (RFC 5258): a client asks for its few roots.
+pub const IMAP_LIST_PATTERNS_MAX: usize = 16;
+
+/// The longest pattern of a `LIST`, with its reference, in bytes as sent: a
+/// name in modified UTF-7 takes up to three times its bytes.
+pub const IMAP_LIST_PATTERN_MAX_BYTES: usize = 3 * MAILBOX_NAME_MAX_BYTES;
+
+/// What one `LIST` may cost: for each name compared with a pattern, the
+/// characters of one times those of the other. As many Mailboxes as an account
+/// may have fit, with names and a pattern of 64 characters.
+pub const IMAP_LIST_COST_MAX: u64 = MAILBOXES_PER_ACCOUNT_MAX as u64 * 64 * 64;
+
+/// What a `LIST` pays of [`IMAP_LIST_COST_MAX`] for each Mailbox it looks at
+/// below another one, whatever the patterns: the store reads its row and
+/// searches two indexes for it. A value chosen here, not measured.
+pub const IMAP_LIST_BELOW_COST: u64 = 512;
+
+const _: () = assert!(
+    MAILBOXES_PER_ACCOUNT_MAX as u64 * 4 * IMAP_LIST_BELOW_COST <= IMAP_LIST_COST_MAX / 2,
+    "a full account whose Mailboxes are four levels deep cannot be listed with their parents"
+);
+
+/// The items one `FETCH` may ask for. Clients ask for ten or so.
+pub const IMAP_FETCH_ITEMS_MAX: usize = 32;
+
+/// The header fields one `FETCH` may name, over all its items. Clients name
+/// about thirty.
+pub const IMAP_FETCH_FIELDS_MAX: usize = 128;
+
+/// The ranges of a set of messages, once those that touch are one: 8 bytes
+/// each, so that a set takes no more than the longest command.
+pub const IMAP_SET_RANGES_MAX: usize = IMAP_COMMAND_MAX_BYTES / 8;
+
+/// The messages whose rows a `FETCH` holds at once: with their keywords they
+/// take no more than a slice ([`MAIL_SLICE_BYTES`]).
+pub const IMAP_FETCH_ROWS_MAX: usize = 16;
+
+/// What is read of the header of a part to describe it, and of that of a
+/// message inside another one. The fields past it are not told.
+pub const IMAP_PART_HEADER_MAX_BYTES: usize = 8 * KIB as usize;
+
+/// What is read of one address header of a message inside another one. An
+/// address may take a hundred times the two bytes it is written in.
+pub const IMAP_NESTED_ADDRESSES_MAX_BYTES: usize = 2 * KIB as usize;
+
+/// What is read at once of an address header of a message whose row lacks some
+/// of what it says: a list is told in as many pieces as it has. What
+/// opens and does not close within a piece is taken for a character, as what
+/// never closes is. Reading one may take some fifteen times its
+/// bytes.
+pub const IMAP_ADDRESSES_READ_BYTES: usize = 6 * KIB as usize;
+
+/// How long an `ENVELOPE`, a `BODY` or a `BODYSTRUCTURE` may get. The addresses
+/// and the parts past it are left out, and what is begun then is ended. As many
+/// parts as are read of a message, with 512 bytes for each: a file with its
+/// name, given twice, and an identifier takes 200 to 300. An envelope has some
+/// 6,000 recipients then.
+pub const IMAP_DESCRIPTION_MAX_BYTES: u64 = 512 * MIME_PARTS_MAX as u64;
+
+/// The parameters told of one header field of a part.
+pub const IMAP_PART_PARAMETERS_MAX: usize = 32;
+
+/// How many times the bytes of its row what a message says of itself takes in
+/// memory: a part of few bytes there is a value of many fields.
+/// `crates/store/src/message.rs` holds the worst row to it.
+pub const MESSAGE_DETAILS_GROWTH_MAX: usize = 28;
+
+/// The memory the reads of messages for the sessions of IMAP hold together: a
+/// session has none of its own for them, takes some for the time of one job,
+/// and gives it back before its client is waited for. The outlines of
+/// [`IMAP_OUTLINES_MAX`] messages alone are held meanwhile.
+pub const IMAP_READS_BYTES: u64 = 768 * KIB;
+
+/// The part of [`IMAP_READS_BYTES`] the jobs have, whatever is held besides.
+pub const IMAP_READ_JOBS_BYTES: u64 =
+    IMAP_READS_BYTES - (IMAP_OUTLINES_MAX * IMAP_OUTLINE_MAX_BYTES) as u64;
+
+/// The jobs one account may have under way or waiting for their place in
+/// [`IMAP_READ_JOBS_BYTES`], in all its sessions: another account waits for so
+/// many of each at most. As many as it has connections to its database.
+pub const IMAP_READ_JOBS_PER_ACCOUNT_MAX: usize = STORE_READ_POOL_CONNECTIONS;
+
+/// What is read of a blob at once: one of its chunks.
+pub const IMAP_READ_CHUNK_BYTES: u64 = 64 * KIB;
+
+/// The chunks one job reads, so that it is short whatever is asked: a client
+/// that wants more has several, one after the other. One MiB, which takes thirty
+/// milliseconds to decode at the most.
+pub const IMAP_READ_CHUNKS_MAX: u32 = 16;
+
+/// What one job takes of [`IMAP_READ_JOBS_BYTES`]: a chunk of a blob
+/// (64 KiB), and what it gives.
+pub const IMAP_BYTES_READ_BYTES: u64 = 80 * KIB;
+
+/// What describing a message takes past that and past its row: the headers of
+/// a part, or a piece of a list of addresses with the longest name it may
+/// hold. `crates/imap/tests/memory.rs` holds the worst header to it. The
+/// outline of the row takes the place of the parts it is made of.
+pub const IMAP_DESCRIPTION_BYTES: u64 = 112 * KIB;
+
+/// The parts of a message as they are kept for its description, when its row
+/// has not all of them: as many as are read of a message, with 32 bytes
+/// each, and as much for their types, their encodings and their dispositions,
+/// each of which is there once. The parts past it are left out: only a message
+/// made for it has so many types.
+pub const IMAP_OUTLINE_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// The outlines kept at once, of as many accounts: one that has one waits for
+/// the next.
+pub const IMAP_OUTLINES_MAX: usize = 2;
+
+/// How long an outline is kept while its client reads the description. A
+/// slower client has the message read once more, in its turn: it does not keep
+/// the others from theirs.
+pub const IMAP_OUTLINE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const _: () = assert!(
+    IMAP_BYTES_READ_BYTES
+        + IMAP_DESCRIPTION_BYTES
+        + (MESSAGE_DETAILS_GROWTH_MAX * MESSAGE_METADATA_MAX_BYTES) as u64
+        <= IMAP_READ_JOBS_BYTES,
+    "a message could never be described"
+);
+
 /// The memory one session of IMAP may hold, what a long command takes past
-/// [`IMAP_STRANGER_COMMAND_MAX_BYTES`] excluded: its buffers, a command and
-/// its TLS session, which holds the most as that of [`SMTP_SESSION_BYTES`]
-/// does. `crates/tabellarius/tests/imap_memory.rs` measures it.
+/// [`IMAP_STRANGER_COMMAND_MAX_BYTES`] excluded: its buffers, a command or the
+/// rows read to answer it ([`MAIL_SLICE_BYTES`]), and its TLS session, which
+/// holds the most as that of [`SMTP_SESSION_BYTES`] does. `crates/tabellarius/tests/imap_memory.rs` measures it.
 pub const IMAP_SESSION_BYTES: u64 = 96 * KIB;
 
 /// The memory of every session IMAP serves at once, those of the reference
@@ -1239,6 +1385,7 @@ const _: () = assert!(
         + INBOUND_DELIVERIES_BYTES
         + INBOUND_RECORDINGS_BYTES
         + IMAP_SESSIONS_BYTES
+        + IMAP_READS_BYTES
         <= PEAK_MEMORY_CEILING_BYTES,
     "receiving, delivering and reading mail takes the server over the NFR-2 ceiling"
 );
@@ -1782,8 +1929,36 @@ const _: () = assert!(
 pub const MAIL_OP_MESSAGES_MAX: usize = 1_000;
 
 /// The messages, or the UIDs that vanished, of a Mailbox that are read at
-/// once. A capacity chosen by story 3.7.
-pub const MAIL_PAGE_MESSAGES_MAX: usize = 1_000;
+/// once. A page of UIDs takes no more than the command a session of IMAP reads
+/// it for, whose room it has: 16 bytes each, their MODSEQs included.
+pub const MAIL_PAGE_MESSAGES_MAX: usize = 500;
+
+const _: () = assert!(MAIL_PAGE_MESSAGES_MAX * 16 <= IMAP_STRANGER_COMMAND_MAX_BYTES);
+
+/// The rows of a slice: what a session holds of the messages or the Mailboxes
+/// it tells its client about, where a page has [`MAIL_PAGE_MESSAGES_MAX`].
+pub const MAIL_SLICE_ROWS_MAX: usize = 64;
+
+/// The text the rows of a slice hold together, in bytes: no row follows the
+/// one that reaches it. So few that the answers they make fit about one write.
+pub const MAIL_SLICE_TEXT_BYTES: usize = 2 * KIB as usize;
+
+/// The memory a slice may take: 64 bytes for each row beside its text, what
+/// the allocator adds included, and the text of the longest one past
+/// [`MAIL_SLICE_TEXT_BYTES`].
+pub const MAIL_SLICE_BYTES: usize =
+    MAIL_SLICE_ROWS_MAX * 64 + MAIL_SLICE_TEXT_BYTES + MESSAGE_KEYWORDS_MAX_BYTES;
+
+const _: () = assert!(
+    MAIL_SLICE_BYTES <= IMAP_STRANGER_COMMAND_MAX_BYTES
+        && MAILBOX_NAME_MAX_BYTES <= MESSAGE_KEYWORDS_MAX_BYTES,
+    "a slice takes more than the command it answers, whose room it has"
+);
+
+/// The messages looked at, from the first one of a Mailbox, for one that is
+/// not read: past them a client is not told which is the first. Each costs a
+/// search in an index.
+pub const FIRST_UNSEEN_LOOKED_AT_MAX: usize = REFERENCE_LARGEST_MAILBOX_MESSAGES as usize;
 
 /// The longest keyword, in bytes: the bound RFC 8621 (section 4.1.1) sets for
 /// JMAP.
@@ -2087,9 +2262,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     line("certificates in use", CERTIFICATES_BYTES),
     line(
         "selected mailboxes",
-        REFERENCE_SESSIONS
-            * REFERENCE_LARGEST_MAILBOX_MESSAGES
-            * SELECTED_MAILBOX_BYTES_PER_MESSAGE,
+        IMAP_SELECTED_MESSAGES_MAX as u64 * SELECTED_MAILBOX_BYTES_PER_MESSAGE,
     ),
     line(
         "SQLite page caches",

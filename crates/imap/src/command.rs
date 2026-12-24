@@ -8,6 +8,7 @@ use tabellarius_types::limits::{IMAP_ENABLE_NAMES_MAX, IMAP_ID_FIELDS_MAX};
 
 use crate::capability::Stage;
 use crate::credential::{Authenticate, SignInAttempt, of_authenticate, of_login};
+use crate::mail_command::MailCommand;
 use crate::scanner::{Head, Scanner};
 
 /// A command received whole.
@@ -32,6 +33,8 @@ pub enum Asked {
     /// `ID` or `ENABLE` with more fields or names than are taken, which the
     /// codec does not see: it makes something of each.
     TooMany,
+    /// A command on Mailboxes, unless it is malformed.
+    Mail(Option<Box<MailCommand>>),
     /// Another command the server knows, as the codec reads it, unless it is
     /// malformed. It may be one the session does not let.
     Other(Option<Box<CommandBody<'static>>>),
@@ -39,8 +42,8 @@ pub enum Asked {
     Unknown,
 }
 
-/// The commands the codec reads: those that hold no credential, among the
-/// ones the server knows.
+/// The commands the codec reads: those that hold no credential and name no
+/// Mailbox, among the ones the server knows.
 const READ_BY_THE_CODEC: [&str; 7] = [
     "CAPABILITY",
     "NOOP",
@@ -74,6 +77,8 @@ impl Command {
             || head.is("ENABLE") && head.arguments.has_more_values_than(IMAP_ENABLE_NAMES_MAX)
         {
             Asked::TooMany
+        } else if MailCommand::is_named(head) {
+            Asked::Mail(MailCommand::read(head).map(Box::new))
         } else if READ_BY_THE_CODEC.iter().any(|name| head.is(name)) {
             let read = CommandCodec::new().decode(bytes).ok();
             let whole = read.filter(|(rest, _)| rest.is_empty());

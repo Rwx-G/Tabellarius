@@ -5,16 +5,30 @@
 
 #![no_main]
 
+use std::num::NonZeroU32;
+
 use imap_codec::CommandCodec;
 use imap_codec::decode::Decoder;
 use imap_types::IntoStatic;
 use imap_types::auth::AuthMechanism;
 use imap_types::command::CommandBody;
+use imap_types::core::{AString, Vec1};
+use imap_types::fetch::{
+    MacroOrMessageDataItemNames, MessageDataItemName, Part, Section as CodecSection,
+};
+use imap_types::mailbox::{ListMailbox, Mailbox};
+use imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use libfuzzer_sys::fuzz_target;
 use tabellarius_fuzz::{StreamInput, imap_commands};
 use tabellarius_imap::Stage;
-use tabellarius_imap::wire::{Asked, Authenticate, Command, SignInAttempt};
-use tabellarius_types::limits::{IMAP_ENABLE_NAMES_MAX, IMAP_ID_FIELDS_MAX, IMAP_TAG_MAX_BYTES};
+use tabellarius_imap::wire::{
+    Asked, Authenticate, BodyForm, BodyItem, Command, Fetch, FetchItem, List, MailCommand,
+    NumberSet, Section, SectionText, SignInAttempt, UsedFor,
+};
+use tabellarius_types::limits::{
+    IMAP_ENABLE_NAMES_MAX, IMAP_FETCH_FIELDS_MAX, IMAP_FETCH_ITEMS_MAX, IMAP_ID_FIELDS_MAX,
+    IMAP_TAG_MAX_BYTES, MIME_DEPTH_MAX,
+};
 
 /// What the user name and the password a sign-in holds are.
 fn credential(attempt: &SignInAttempt) -> Option<(&[u8], &[u8])> {
@@ -36,6 +50,262 @@ fn text<'a>(username: &'a [u8], password: &'a [u8]) -> Option<(&'a [u8], &'a [u8
 /// How many fields an `ID` has.
 fn fields<T>(parameters: &Option<Vec<T>>) -> usize {
     parameters.as_ref().map_or(0, Vec::len)
+}
+
+/// A name as the codec keeps it: the one of the Inbox in one case.
+fn name(mailbox: &Mailbox<'_>) -> Vec<u8> {
+    match mailbox {
+        Mailbox::Inbox => b"INBOX".to_vec(),
+        Mailbox::Other(other) => other.as_ref().to_vec(),
+    }
+}
+
+fn pattern(pattern: &ListMailbox<'_>) -> Vec<u8> {
+    match pattern {
+        ListMailbox::Token(token) => token.as_ref().to_vec(),
+        ListMailbox::String(string) => string.as_ref().to_vec(),
+    }
+}
+
+/// What a command on Mailboxes asks for, from what the codec makes of it.
+fn mail_command(body: CommandBody<'_>) -> MailCommand {
+    match body {
+        CommandBody::Check => MailCommand::Check,
+        CommandBody::Close | CommandBody::Unselect => MailCommand::Close,
+        CommandBody::Select { mailbox, .. } => MailCommand::Select {
+            name: name(&mailbox),
+            read_only: false,
+        },
+        CommandBody::Examine { mailbox, .. } => MailCommand::Select {
+            name: name(&mailbox),
+            read_only: true,
+        },
+        CommandBody::Create { mailbox } => MailCommand::Create {
+            name: name(&mailbox),
+            used_for: UsedFor::Anything,
+        },
+        CommandBody::Delete { mailbox } => MailCommand::Delete {
+            name: name(&mailbox),
+        },
+        CommandBody::Rename { from, to } => MailCommand::Rename {
+            from: name(&from),
+            to: name(&to),
+        },
+        CommandBody::Subscribe { mailbox } => MailCommand::Subscribe {
+            name: name(&mailbox),
+            subscribed: true,
+        },
+        CommandBody::Unsubscribe { mailbox } => MailCommand::Subscribe {
+            name: name(&mailbox),
+            subscribed: false,
+        },
+        CommandBody::Status {
+            mailbox,
+            item_names,
+        } => {
+            let mut items = Vec::new();
+            for item in item_names.iter() {
+                if !items.contains(item) {
+                    items.push(item.clone());
+                }
+            }
+            MailCommand::Status {
+                name: name(&mailbox),
+                items,
+            }
+        }
+        CommandBody::List {
+            reference,
+            mailbox_wildcard,
+        } => MailCommand::List(List {
+            only_subscribed: false,
+            only_special_use: false,
+            with_parents: false,
+            reference: name(&reference),
+            patterns: Some(vec![pattern(&mailbox_wildcard)]),
+            tells_subscribed: false,
+            status: Vec::new(),
+        }),
+        CommandBody::Lsub {
+            reference,
+            mailbox_wildcard,
+        } => MailCommand::Lsub {
+            reference: name(&reference),
+            pattern: pattern(&mailbox_wildcard),
+        },
+        CommandBody::Fetch {
+            sequence_set,
+            macro_or_item_names,
+            uid,
+        } => MailCommand::Fetch(fetch(&sequence_set, &macro_or_item_names, uid)),
+        CommandBody::GetQuota { root } => MailCommand::Quota {
+            root: root.as_ref().to_vec(),
+        },
+        CommandBody::GetQuotaRoot { mailbox } => MailCommand::QuotaRoot {
+            name: name(&mailbox),
+        },
+        CommandBody::SetQuota { .. } => MailCommand::SetQuota,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The messages, or nothing when there are too many ranges.
+fn numbers(set: &SequenceSet) -> Option<NumberSet> {
+    let end = |end: &SeqOrUid| match end {
+        SeqOrUid::Value(number) => Some(number.get()),
+        SeqOrUid::Asterisk => None,
+    };
+    let ranges = set.0.as_ref().iter().map(|range| match range {
+        Sequence::Single(one) => (end(one), end(one)),
+        Sequence::Range(first, last) => (end(first), end(last)),
+    });
+    NumberSet::of(ranges).ok()
+}
+
+/// What a `FETCH` asks for, or nothing when that is more than is taken.
+fn fetch(
+    set: &SequenceSet,
+    asked: &MacroOrMessageDataItemNames<'_>,
+    by_uid: bool,
+) -> Option<Fetch> {
+    let names = match asked {
+        MacroOrMessageDataItemNames::Macro(of) => of.expand(),
+        MacroOrMessageDataItemNames::MessageDataItemNames(names) => names.clone(),
+    };
+    let mut items: Vec<_> = by_uid.then_some(FetchItem::Uid).into_iter().collect();
+    let mut fields = 0;
+    for name in &names {
+        let item = item(name);
+        if let FetchItem::Body(BodyItem { section, .. }) = &item {
+            if section.path.len() > MIME_DEPTH_MAX {
+                return None;
+            }
+            if let SectionText::Fields { names, .. } = &section.text {
+                fields += names.len();
+            }
+        }
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    let is_taken = items.len() <= IMAP_FETCH_ITEMS_MAX && fields <= IMAP_FETCH_FIELDS_MAX;
+    let set = numbers(set).filter(|_| is_taken)?;
+    Some(Fetch { set, by_uid, items })
+}
+
+fn item(name: &MessageDataItemName<'_>) -> FetchItem {
+    let body = |form, section, partial: &Option<(u32, NonZeroU32)>, peek| {
+        FetchItem::Body(BodyItem {
+            form,
+            section,
+            partial: partial.map(|(origin, count)| (origin, count.get())),
+            peek,
+        })
+    };
+    let of_message = |text| Section {
+        path: Vec::new(),
+        text,
+    };
+    match name {
+        MessageDataItemName::Body => FetchItem::Structure { extended: false },
+        MessageDataItemName::BodyStructure => FetchItem::Structure { extended: true },
+        MessageDataItemName::Envelope => FetchItem::Envelope,
+        MessageDataItemName::Flags => FetchItem::Flags,
+        MessageDataItemName::InternalDate => FetchItem::InternalDate,
+        MessageDataItemName::Rfc822Size => FetchItem::Size,
+        MessageDataItemName::Uid => FetchItem::Uid,
+        MessageDataItemName::Rfc822 => body(
+            BodyForm::Rfc822,
+            of_message(SectionText::Whole),
+            &None,
+            false,
+        ),
+        MessageDataItemName::Rfc822Header => {
+            let header = of_message(SectionText::Header);
+            body(BodyForm::Rfc822Header, header, &None, true)
+        }
+        MessageDataItemName::Rfc822Text => body(
+            BodyForm::Rfc822Text,
+            of_message(SectionText::Text),
+            &None,
+            false,
+        ),
+        MessageDataItemName::BodyExt {
+            section,
+            partial,
+            peek,
+        } => body(BodyForm::Body, place(section.as_ref()), partial, *peek),
+        MessageDataItemName::Binary {
+            section,
+            partial,
+            peek,
+        } => body(BodyForm::Binary, part(section), partial, *peek),
+        MessageDataItemName::BinarySize { section } => {
+            body(BodyForm::BinarySize, part(section), &None, true)
+        }
+    }
+}
+
+/// All of a part.
+fn part(path: &[NonZeroU32]) -> Section {
+    Section {
+        path: path.iter().map(|number| number.get()).collect(),
+        text: SectionText::Whole,
+    }
+}
+
+fn place(section: Option<&CodecSection<'_>>) -> Section {
+    let of = |of: Option<&Part>, text| Section {
+        text,
+        ..part(of.map_or(&[], |part| part.0.as_ref()))
+    };
+    let fields = |names: &Vec1<AString<'_>>, others| SectionText::Fields {
+        names: names
+            .as_ref()
+            .iter()
+            .map(|name| name.as_ref().to_vec())
+            .collect(),
+        others,
+    };
+    match section {
+        None => of(None, SectionText::Whole),
+        Some(CodecSection::Part(part)) => of(Some(part), SectionText::Whole),
+        Some(CodecSection::Header(part)) => of(part.as_ref(), SectionText::Header),
+        Some(CodecSection::HeaderFields(part, names)) => of(part.as_ref(), fields(names, false)),
+        Some(CodecSection::HeaderFieldsNot(part, names)) => of(part.as_ref(), fields(names, true)),
+        Some(CodecSection::Text(part)) => of(part.as_ref(), SectionText::Text),
+        Some(CodecSection::Mime(part)) => of(Some(part), SectionText::Mime),
+    }
+}
+
+/// `command` with the name of the Inbox in the case the codec gives it.
+fn in_one_case(mut command: MailCommand) -> MailCommand {
+    let names = match &mut command {
+        MailCommand::Select { name, .. }
+        | MailCommand::Create { name, .. }
+        | MailCommand::Delete { name }
+        | MailCommand::Subscribe { name, .. }
+        | MailCommand::Status { name, .. }
+        | MailCommand::List(List {
+            reference: name, ..
+        })
+        | MailCommand::Lsub {
+            reference: name, ..
+        } => vec![name],
+        MailCommand::Rename { from, to } => vec![from, to],
+        MailCommand::QuotaRoot { name } => vec![name],
+        MailCommand::Check
+        | MailCommand::Close
+        | MailCommand::Fetch(_)
+        | MailCommand::Quota { .. }
+        | MailCommand::SetQuota => vec![],
+    };
+    for name in names {
+        if name.eq_ignore_ascii_case(b"INBOX") {
+            name.make_ascii_uppercase();
+        }
+    }
+    command
 }
 
 fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
@@ -76,6 +346,28 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
         {
             assert_eq!(asked, &Asked::TooMany);
         }
+        // One item at least, says the grammar (RFC 3501, section 9).
+        (CommandBody::Status { item_names, .. }, asked) if item_names.is_empty() => {
+            assert_eq!(asked, &Asked::Mail(None));
+        }
+        (
+            CommandBody::Fetch {
+                macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(names),
+                ..
+            },
+            asked,
+        ) if names.is_empty() => assert_eq!(asked, &Asked::Mail(None)),
+        // `UID` before a command that is not served.
+        (
+            CommandBody::Search { uid: true, .. }
+            | CommandBody::Store { uid: true, .. }
+            | CommandBody::Copy { uid: true, .. },
+            asked,
+        ) => assert_eq!(asked, &Asked::Mail(None)),
+        (body, Asked::Mail(asked)) => {
+            let asked = asked.as_deref().unwrap_or_else(|| panic!("{body:?}"));
+            assert_eq!(in_one_case(asked.clone()), mail_command(body));
+        }
         (body, Asked::Other(asked)) => {
             assert_eq!(asked.as_deref(), Some(&body.into_static()));
         }
@@ -91,6 +383,23 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
                     | CommandBody::Id { .. }
                     | CommandBody::Enable { .. }
                     | CommandBody::Namespace
+                    | CommandBody::Select { .. }
+                    | CommandBody::Examine { .. }
+                    | CommandBody::Close
+                    | CommandBody::Unselect
+                    | CommandBody::Check
+                    | CommandBody::Create { .. }
+                    | CommandBody::Delete { .. }
+                    | CommandBody::Rename { .. }
+                    | CommandBody::Subscribe { .. }
+                    | CommandBody::Unsubscribe { .. }
+                    | CommandBody::Status { .. }
+                    | CommandBody::List { .. }
+                    | CommandBody::Lsub { .. }
+                    | CommandBody::Fetch { .. }
+                    | CommandBody::GetQuota { .. }
+                    | CommandBody::GetQuotaRoot { .. }
+                    | CommandBody::SetQuota { .. }
             );
             assert!(!is_known, "{body:?}");
         }

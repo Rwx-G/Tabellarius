@@ -15,6 +15,7 @@ use tabellarius_types::actor::{self, Actor, Principal};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{DELIVERY_BLOB_WRITES_MAX, MESSAGE_METADATA_MAX_BYTES};
 use tabellarius_types::peer::OriginalClient;
+use tokio::sync::Semaphore;
 
 use crate::append::{AppendError, AppendTarget, AppendedBytes};
 use crate::content::{Assembly, IncomingMessage, StoredBytes, stored_size};
@@ -201,7 +202,9 @@ impl io::Write for Reading {
 /// there is.
 pub struct Delivery {
     clock: Arc<dyn Clock>,
-    turns: Turns,
+    pub(crate) turns: Turns,
+    /// Held by the one message that is read again.
+    pub(crate) reading_again: Arc<Semaphore>,
 }
 
 impl Delivery {
@@ -210,6 +213,7 @@ impl Delivery {
         Self {
             clock,
             turns: Turns::new(),
+            reading_again: Arc::new(Semaphore::new(1)),
         }
     }
 

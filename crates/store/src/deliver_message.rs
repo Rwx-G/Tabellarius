@@ -319,7 +319,7 @@ impl DeliverMessage {
     }
 }
 
-fn unreadable(
+pub(crate) fn unreadable(
     index: usize,
     kind: rusqlite::types::Type,
     error: impl std::error::Error + Send + Sync + 'static,

@@ -95,9 +95,19 @@ impl ChangePosition {
         }
     }
 
+    /// Right after the change of `uid` at `modseq`.
+    pub(crate) fn at(modseq: u64, uid: u32) -> Self {
+        Self { modseq, uid }
+    }
+
+    /// The MODSEQ it is at.
+    pub fn modseq(self) -> u64 {
+        self.modseq
+    }
+
     /// The parameters of the page that comes next. A client chose the MODSEQ,
     /// which may be above any there is.
-    fn page_of(self, mailbox: MailboxId) -> (i64, i64, u32, i64) {
+    pub(crate) fn page_of(self, mailbox: MailboxId) -> (i64, i64, u32, i64) {
         let modseq = i64::try_from(self.modseq).unwrap_or(i64::MAX);
         (number(mailbox), modseq, self.uid, PAGE)
     }
@@ -121,7 +131,7 @@ impl From<&VanishedUid> for ChangePosition {
     }
 }
 
-fn mailbox(row: &Row<'_>) -> rusqlite::Result<Mailbox> {
+pub(crate) fn mailbox(row: &Row<'_>) -> rusqlite::Result<Mailbox> {
     let role: Option<String> = row.get(2)?;
     Ok(Mailbox {
         id: id_at(row, 0)?,
@@ -137,7 +147,7 @@ fn mailbox(row: &Row<'_>) -> rusqlite::Result<Mailbox> {
     })
 }
 
-const MAILBOX: &str = "SELECT id, name, role, uid_validity, uid_next, highest_modseq,
+pub(crate) const MAILBOX: &str = "SELECT id, name, role, uid_validity, uid_next, highest_modseq,
             NOT EXISTS (SELECT 1 FROM unsubscribed WHERE mailbox_id = id)
      FROM mailboxes";
 

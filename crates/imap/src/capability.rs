@@ -58,6 +58,26 @@ capabilities! {
     Enable = "ENABLE",
     /// RFC 2342.
     Namespace = "NAMESPACE",
+    /// RFC 3691.
+    Unselect = "UNSELECT",
+    /// `LIST` says which Mailboxes have others below them (RFC 3348).
+    Children = "CHILDREN",
+    /// The options of `LIST` (RFC 5258).
+    ListExtended = "LIST-EXTENDED",
+    /// `LIST` gives the items of `STATUS` too (RFC 5819).
+    ListStatus = "LIST-STATUS",
+    /// `LIST` says what a Mailbox is for (RFC 6154).
+    SpecialUse = "SPECIAL-USE",
+    /// `STATUS` gives the size of a Mailbox (RFC 8438).
+    StatusSize = "STATUS=SIZE",
+    /// `FETCH` gives the parts decoded (RFC 3516).
+    Binary = "BINARY",
+    /// The usage and the limit of an account (RFC 9208).
+    Quota = "QUOTA",
+    /// They are those of the bytes stored.
+    QuotaStorage = "QUOTA=RES-STORAGE",
+    /// Names in UTF-8, once enabled (RFC 6855).
+    Utf8Accept = "UTF8=ACCEPT",
 }
 
 impl Capability {
@@ -67,7 +87,18 @@ impl Capability {
             Self::Imap4Rev1 | Self::LiteralPlus | Self::Id => true,
             Self::StartTls | Self::LoginDisabled => stage == Stage::Plaintext,
             Self::SaslIr | Self::AuthPlain => stage == Stage::Encrypted,
-            Self::Enable | Self::Namespace => stage == Stage::SignedIn,
+            Self::Enable
+            | Self::Namespace
+            | Self::Unselect
+            | Self::Children
+            | Self::ListExtended
+            | Self::ListStatus
+            | Self::SpecialUse
+            | Self::StatusSize
+            | Self::Binary
+            | Self::Quota
+            | Self::QuotaStorage
+            | Self::Utf8Accept => stage == Stage::SignedIn,
         }
     }
 }

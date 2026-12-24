@@ -253,6 +253,17 @@ pub struct Mailbox {
     pub address: Option<String>,
 }
 
+/// What an address header holds, one after the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressEntry {
+    /// A group of this name starts, and ends the one before.
+    Group(String),
+    /// The group ends, if there is one.
+    GroupEnd,
+    /// One mailbox, of the group that started last unless it ended.
+    Mailbox(Mailbox),
+}
+
 /// One part of a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {

@@ -56,7 +56,7 @@ impl MailboxName {
     /// case (RFC 9051, section 5.1). Any other case makes another name, as in
     /// the servers mail is imported from.
     pub fn parse(text: &str) -> Result<Self, MailboxNameError> {
-        let normalized = ComposingNormalizerBorrowed::new_nfc().normalize(text);
+        let normalized = Self::normal_form(text);
         let text = normalized.as_ref();
         if text.len() > MAILBOX_NAME_MAX_BYTES {
             return Err(MailboxNameError::TooLong);
@@ -87,6 +87,12 @@ impl MailboxName {
         } else {
             text.to_owned()
         }))
+    }
+
+    /// `text` in the form names are kept in: what is compared with them, such
+    /// as the pattern of a list, is in it too.
+    pub fn normal_form(text: &str) -> std::borrow::Cow<'_, str> {
+        ComposingNormalizerBorrowed::new_nfc().normalize(text)
     }
 
     /// One read from a row, which holds what was parsed.

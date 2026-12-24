@@ -18,7 +18,11 @@ use tabellarius_config::Kind;
 use tabellarius_crypto::{
     CREDENTIAL_NAME, CredentialName, KeyKind, Keyring, MacKey, MasterKeys, SigningKey, WrappedKey,
 };
-use tabellarius_imap::wire::{CommandBytes, CommandReceiver, Received};
+use tabellarius_imap::Stage;
+use tabellarius_imap::wire::{
+    Asked, Command, CommandBytes, CommandReceiver, List, MailCommand, Received, STATUS_ITEMS,
+    UsedFor,
+};
 use tabellarius_types::id::QueueBlobId;
 
 /// The reader the receivers of `smtp-proto-tab` are compared with, which its
@@ -33,6 +37,98 @@ pub mod smtp_stage;
 /// The peer and the server the tests of `tabellarius-imap` use.
 #[path = "../../crates/imap/tests/support/mod.rs"]
 pub mod imap_stage;
+
+/// The grammar those tests read an answer with.
+#[path = "../../crates/imap/tests/grammar/mod.rs"]
+pub mod imap_grammar;
+
+/// The stores those tests put mail in.
+#[path = "../../crates/imap/tests/mail_store/mod.rs"]
+mod imap_mail;
+
+/// A message with parts of each kind, one of them a message.
+pub const MAIL: &str = "From: \"A B\" <a@example.org>\r\nTo: g: b@example.org;\r\n\
+    Subject: =?utf-8?q?=C3=A9?=\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+    --b\r\nContent-Type: text/plain; charset=utf-8\r\n\
+    Content-Transfer-Encoding: quoted-printable\r\n\r\n=C3=A9 =\r\nx \r\n\
+    --b\r\nContent-Type: message/rfc822\r\n\r\nSubject: in\r\n\r\ntext\r\n\
+    --b\r\nContent-Disposition: attachment; filename=\"a b\"\r\n\
+    Content-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--b--\r\n";
+
+/// Has a session over TLS sign in to an account whose Inbox has [`MAIL`]
+/// twice, then say `reads`. Gives how many answers it got, each of which a
+/// client can read, and what was counted.
+pub async fn has_signed_in(reads: &[&[u8]]) -> (usize, Vec<tabellarius_imap::Event>) {
+    use tokio::sync::OnceCell;
+
+    const USER: u64 = 7;
+    static SITE: OnceCell<imap_mail::MailStore> = OnceCell::const_new();
+    let site = SITE.get_or_init(async || {
+        let site = imap_mail::MailStore::open(&[USER]).await;
+        for _ in 0..2 {
+            let user = imap_mail::account(USER);
+            site.deliver(user, "INBOX", MAIL.as_bytes(), |_| {}).await;
+        }
+        site
+    });
+    let stage = imap_stage::Stage::over(Arc::clone(&site.await.store));
+    *stage.site.quota.lock().expect("no panic") = Some(1 << 20);
+    let login = format!("a LOGIN {USER} \"{}\"\r\n", imap_stage::PASSWORD);
+    let reads: Vec<&[u8]> = [login.as_bytes()]
+        .into_iter()
+        .chain(reads.iter().copied())
+        .collect();
+    let script = imap_stage::Script::new(&reads, false);
+    let writes = Arc::clone(&script.writes);
+    stage.serve(imap_stage::Over::Tls, script).await;
+    let written = writes.lock().expect("no panic").concat();
+    let (mut rest, mut answers) = (&written[..], 0);
+    while !rest.is_empty() {
+        let end = imap_grammar::end_of_response(rest);
+        let end = end.unwrap_or_else(|| panic!("an answer is cut: {}", rest.escape_ascii()));
+        let (answer, after) = rest.split_at(end);
+        rest = after;
+        answers += 1;
+        if let Some(items) = answer.windows(8).position(|word| word == b" FETCH (")
+            && answer.starts_with(b"* ")
+        {
+            // The list ends where the answer does.
+            assert!(
+                answer[items + 8..].ends_with(b")\r\n"),
+                "{}",
+                answer.escape_ascii()
+            );
+        }
+    }
+    let events = stage.site.events.lock().expect("no panic").clone();
+    (answers, events)
+}
+
+/// What `imap_stage` needs beside it.
+mod mail_store {
+    use std::sync::{Arc, OnceLock};
+
+    use tabellarius_store::{Registry, Store};
+    use tabellarius_types::SystemClock;
+
+    /// A store without an account, open for as long as the process.
+    pub fn empty_store() -> Arc<Store> {
+        static STORE: OnceLock<Arc<Store>> = OnceLock::new();
+        let open = || {
+            let registry = Registry::builder().build().expect("an empty registry");
+            let store = Store::open(
+                super::scratch_dir("imap-session"),
+                Arc::new(super::master_keys()),
+                Arc::new(registry),
+                Arc::new(SystemClock),
+            );
+            Arc::new(super::runtime().block_on(store).expect("a store"))
+        };
+        // Whoever asks may be in a runtime, where another cannot run.
+        let open = || std::thread::spawn(open).join().expect("opened");
+        Arc::clone(STORE.get_or_init(open))
+    }
+}
 
 /// The Master key credential of every target: two KEK generations, so a
 /// wrapped key naming the older one still has a key to open under. Test
@@ -314,6 +410,111 @@ pub fn imap_commands(reads: &[&[u8]]) -> (Vec<CommandBytes>, ImapEnd) {
         assert_eq!(read, b"", "bytes are left behind");
     }
     (commands, ImapEnd::OfStream)
+}
+
+/// The command `name` with `arguments`, if it reads.
+pub fn read_imap(name: &[u8], arguments: &[u8]) -> Option<MailCommand> {
+    let command = [b"a ", name, b" ", arguments, b"\r\n"].concat();
+    match Command::read(&command, Stage::SignedIn)?.asked {
+        Asked::Mail(command) => command.map(|command| *command),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn literal(content: &[u8]) -> Vec<u8> {
+    [format!("{{{}+}}\r\n", content.len()).as_bytes(), content].concat()
+}
+
+/// The arguments of the `LIST` that asks for `list`, whose patterns are not
+/// too many.
+pub fn write_imap_list(list: &List) -> Vec<u8> {
+    let chosen = |words: &[(bool, &str)]| {
+        let words = words.iter().filter(|(is_chosen, _)| *is_chosen);
+        words.map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
+    };
+    let selection = chosen(&[
+        (list.only_subscribed, "SUBSCRIBED"),
+        (list.only_special_use, "SPECIAL-USE"),
+        (list.with_parents, "RECURSIVEMATCH"),
+    ]);
+    let items: Vec<_> = list
+        .status
+        .iter()
+        .filter_map(|item| STATUS_ITEMS.iter().find(|(_, known)| known == item))
+        .map(|(name, _)| *name)
+        .collect();
+    let status = format!("STATUS ({})", items.join(" "));
+    let returned = chosen(&[
+        (list.tells_subscribed, "SUBSCRIBED"),
+        (!items.is_empty(), &status),
+    ]);
+    let patterns = list.patterns.as_deref().unwrap_or_default();
+    let patterns: Vec<_> = patterns.iter().map(|pattern| literal(pattern)).collect();
+    [
+        format!("({selection}) ").as_bytes(),
+        &literal(&list.reference),
+        b" (",
+        &patterns.join(&b' '),
+        format!(") RETURN ({returned})").as_bytes(),
+    ]
+    .concat()
+}
+
+/// The arguments of the `CREATE` of `name` for one use at most.
+pub fn write_imap_create(name: &[u8], used_for: &UsedFor) -> Vec<u8> {
+    let uses = match used_for {
+        UsedFor::One(attribute) => format!("\\{attribute}"),
+        UsedFor::Anything | UsedFor::Several => String::new(),
+    };
+    [&literal(name)[..], format!(" (USE ({uses}))").as_bytes()].concat()
+}
+
+/// The pattern and the name of an input of `imap_pattern`.
+pub fn split_imap_pattern(input: &[u8]) -> (&[u8], &[u8]) {
+    let end = input.iter().position(|&byte| byte == b'\n');
+    end.map_or((input, &[]), |end| (&input[..end], &input[end + 1..]))
+}
+
+/// Whether `pattern` stands for `name`, tried from every place a wildcard may
+/// end at, as RFC 3501 (section 6.3.8) says it. The names of both are in
+/// their normal form for this.
+pub fn is_like(pattern: &str, name: &str) -> bool {
+    let normal = tabellarius_store::MailboxName::normal_form(pattern);
+    let first_level = name.split('/').next().unwrap_or_default();
+    let inbox = if first_level == "Inbox" {
+        first_level.len()
+    } else {
+        0
+    };
+    let name: Vec<char> = name.chars().collect();
+    // The places of the name that what was read of the pattern may end at.
+    let mut ends = vec![0];
+    for wanted in normal.chars() {
+        let mut next = Vec::new();
+        for start in ends {
+            match wanted {
+                '*' => next.extend(start..=name.len()),
+                '%' => {
+                    let level = name[start..].iter().take_while(|&&read| read != '/');
+                    next.extend(start..=start + level.count());
+                }
+                wanted => {
+                    let is_same = |read: &char| {
+                        *read == wanted || start < inbox && read.eq_ignore_ascii_case(&wanted)
+                    };
+                    next.extend(
+                        name.get(start)
+                            .filter(|read| is_same(read))
+                            .map(|_| start + 1),
+                    );
+                }
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        ends = next;
+    }
+    ends.contains(&name.len())
 }
 
 /// One input of a target of a protocol: what the peer sends, and the way it is cut

@@ -1,6 +1,7 @@
 # Nightly tier (architecture spine, Test tiers). Today it holds the e2e
 # harness smoke test, the DNSSEC states against the signed zones of that
-# harness, the mail its peer MTA relays, the procedure of the interim host
+# harness, the mail its peer MTA relays, the IMAP tester of Dovecot, the
+# procedure of the interim host
 # under systemd, DNSSEC
 # validation from the root keys over the Internet, Miri on the pure tests
 # of vfs, the forced-kill loop with the
@@ -75,6 +76,21 @@ jobs:
           persist-credentials: false
       - name: tests/e2e/run.sh mail
         run: sh tests/e2e/run.sh mail
+
+  # Dovecot is built first, for the libraries imaptest links.
+  e2e-imap:
+    name: imaptest against the server
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh imap
+        run: sh tests/e2e/run.sh imap
 
   e2e-host:
     name: The procedure of the interim host under systemd

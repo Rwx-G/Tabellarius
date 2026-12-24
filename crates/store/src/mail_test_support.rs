@@ -11,6 +11,7 @@ use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId};
 use tabellarius_types::peer::OriginalClient;
 
+use crate::blobs::{account_blob_relative, account_blob_root};
 use crate::lifecycle::LifecycleRegistry;
 use crate::test_families::{create_test_account, test_master_keys};
 use crate::{
@@ -100,6 +101,17 @@ impl Site {
 
     pub(crate) fn store(&self) -> &Store {
         self.store.as_ref().expect("open")
+    }
+
+    /// The files of the blobs of the messages, in the order these came.
+    pub(crate) async fn blob_files(&self) -> Vec<PathBuf> {
+        let root = account_blob_root(&self.root.join("data"), account());
+        let blobs = self.rows("SELECT blob_id FROM messages ORDER BY id").await;
+        let file = |blob: &Vec<String>| {
+            let id = blob[0].parse().expect("a blob id");
+            root.join(account_blob_relative(&id))
+        };
+        blobs.iter().map(file).collect()
     }
 
     pub(crate) async fn submit(

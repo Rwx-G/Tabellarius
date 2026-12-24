@@ -1,5 +1,5 @@
-//! The IMAP server: the session of ports 143 and 993, up to the sign-in and
-//! what follows it without a mailbox (FR-15, AD-24).
+//! The IMAP server: the session of ports 143 and 993, its sign-in, and the
+//! Mailboxes of an account (FR-15, AD-24).
 //!
 //! [`serve_plaintext`] speaks IMAP4rev1 (RFC 3501) over a connection in
 //! plaintext, up to `STARTTLS`, and gives the stream back; [`serve`] speaks it
@@ -35,6 +35,27 @@
 //! could be taken for commands. The answers are the same whatever the reads
 //! the stream comes in.
 //!
+//! # The selected Mailbox
+//!
+//! A session holds the UIDs of the Mailbox it selected, and nothing else of
+//! its messages. What others change there is read from the store by its
+//! MODSEQ and told between two commands, before the answer to the last one.
+//!
+//! # Reading messages
+//!
+//! `FETCH` gives a message a write at a time. Between two writes a session has
+//! its place in the message, and neither a file, a connection to the database
+//! nor a byte of it: a client may take its time. What reads the next write is
+//! counted among all the sessions
+//! ([`IMAP_READS_BYTES`](tabellarius_types::limits::IMAP_READS_BYTES)).
+//!
+//! The parts of a message are those its row has. When the row had no room for
+//! all of them, the message is read whole again, under a turn of the
+//! deliveries.
+//!
+//! A client that has a part of an answer takes what comes next for the rest of
+//! it, so a session that ends there says nothing.
+//!
 //! # Limits
 //!
 //! Every limit is one of [`tabellarius_types::limits`], with a name in
@@ -51,20 +72,37 @@ mod capability;
 mod command;
 mod connection;
 mod credential;
+mod fetch;
+mod mail_command;
+mod name;
+mod number_set;
+mod outline;
+mod pattern;
 mod receiver;
+mod response;
 mod scanner;
+mod section;
 mod server;
 mod session;
+mod structure;
+mod view;
+mod whole;
 
 pub use capability::{Capability, Stage};
 pub use connection::{TURNED_AWAY, Visit, serve, serve_plaintext};
 pub use credential::Credential;
 pub use server::{Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Until};
 
-/// Cuts a stream into commands and reads them, without a session: what the
-/// fuzz targets look at.
+/// Cuts a stream into commands, reads them and gives parts of messages, without
+/// a session: what the fuzz targets look at.
 pub mod wire {
     pub use crate::command::{Asked, Command};
     pub use crate::credential::{Authenticate, SignInAttempt};
+    pub use crate::fetch::{BodyForm, BodyItem, Fetch, FetchItem, Section, SectionText};
+    pub use crate::mail_command::{List, MailCommand, STATUS_ITEMS, UsedFor};
+    pub use crate::name::NameForm;
+    pub use crate::number_set::{NumberSet, TooManyRanges};
+    pub use crate::pattern::{Cost, Pattern};
     pub use crate::receiver::{CommandBytes, CommandReceiver, Received};
+    pub use crate::whole::{SectionBytes, describe, description, section};
 }

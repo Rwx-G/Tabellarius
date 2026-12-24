@@ -58,7 +58,7 @@ This creates the user `tabellarius` and its data directory, `/var/lib/tabellariu
 install -D -m 644 tabellarius.toml /etc/tabellarius/tabellarius.toml
 ```
 
-Then edit it: `host_name` is the name of the mail host. Leave `data_directory` as it is, since the unit lets the service write there alone. Remove the listeners of a family the host does not have. The `imaps` and `imap` listeners are for the mail clients of the accounts, which sign in there and can do no more in this version: nobody can read or send mail through it yet. They need the certificate of the mail host: until it is there, no client can sign in, since a password is taken over TLS alone. The `smtp` listeners take the mail of the Hosted domains. They offer `STARTTLS` once the mail host has a certificate, which the server asks for when its setting `acme.contact` has an address. Until then, and from a server that does not use it, mail comes in plaintext: its `Received` header says `ESMTPS` when it was encrypted.
+Then edit it: `host_name` is the name of the mail host. Leave `data_directory` as it is, since the unit lets the service write there alone. Remove the listeners of a family the host does not have. The `imaps` and `imap` listeners are for the mail clients of the accounts, which sign in there and manage their Mailboxes, and can do no more in this version: nobody can read or send mail through it yet. They need the certificate of the mail host: until it is there, no client can sign in, since a password is taken over TLS alone. The `smtp` listeners take the mail of the Hosted domains. They offer `STARTTLS` once the mail host has a certificate, which the server asks for when its setting `acme.contact` has an address. Until then, and from a server that does not use it, mail comes in plaintext: its `Received` header says `ESMTPS` when it was encrypted.
 
 ## 4. Create the Master key
 
@@ -149,6 +149,9 @@ A client connects to the mail host on port 993 with TLS, or on port 143 with `ST
 - `NO [LIMIT] Too many sign-ins` says how many seconds to wait. Too many sign-ins failed, from the network of the client or at the address from everywhere, and nothing was looked at of this one: the password may be right. Nobody has to lift it, it ends by itself. An App password goes on working meanwhile, and so does the password from a network that signed in to the account within `auth.limits.known_source_for`, unless that network is itself the one that failed too often.
 - The limits are the settings that begin with `auth.limits.` in `tabellarius admin config list`, which gives the reason of each one. When people who share one public address wait for each other, raise `auth.limits.source_burst`. A change holds at once.
 - A client on port 993 that is cut before any answer found the server without a certificate, or without room: `tabellarius admin certificates list` shows the first.
+- `NO [CORRUPTION]` says that some messages cannot be read: their files are missing or damaged. The client shows the others. The journal of the service says why at each one, and `tabellarius_imap_events_total` counts them as `message_lost`. Look at the disk first: the server has no copy to repair them from.
+- `NO [LIMIT]` says that a command asks for more than the server does for one. Mail clients ask for less than that.
+- A client reads the mail, and creates, renames and deletes folders. It cannot flag, move, delete or add a message yet, and is refused when it tries.
 - A host whose bootstrap file was written for an earlier version has no such listeners. Copy the tables of `imaps` and `imap` from `tabellarius.toml` into `/etc/tabellarius/tabellarius.toml`, open both ports from outside, and restart the service.
 
 ### Mail that comes through another server

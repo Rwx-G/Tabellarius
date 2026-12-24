@@ -52,6 +52,10 @@ const fn imap_event_name(event: ImapEvent) -> &'static str {
         ImapEvent::BytesBeforeTls => "bytes_before_tls",
         ImapEvent::TimedOut => "timed_out",
         ImapEvent::SignedOut => "signed_out",
+        ImapEvent::MailUnavailable => "mail_unavailable",
+        ImapEvent::MessageLost => "message_lost",
+        ImapEvent::TooManySelected => "too_many_selected",
+        ImapEvent::ListTooCostly => "list_too_costly",
         ImapEvent::SessionPanicked => "session_panicked",
     }
 }

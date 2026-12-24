@@ -1,0 +1,465 @@
+//! What the commands on Mailboxes ask for. They are read here and not by the
+//! codec, which knows neither the options of `LIST` (RFC 5258, RFC 5819,
+//! RFC 6154) nor those of `CREATE` (RFC 6154), nor a name in UTF-8 in quotes.
+//! What it does know it reads the same, which the fuzz target `imap_commands`
+//! holds both to.
+
+use imap_types::status::StatusDataItemName;
+use tabellarius_types::limits::IMAP_LIST_PATTERNS_MAX;
+
+use crate::fetch::{Fetch, Unread};
+use crate::scanner::{Head, Scanner};
+
+/// A command on Mailboxes. The names are as they were sent: how to read them
+/// depends on the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailCommand {
+    /// `NOOP` or `CHECK`, while a Mailbox is selected.
+    Check,
+    /// `SELECT` or `EXAMINE`.
+    Select {
+        /// The Mailbox.
+        name: Vec<u8>,
+        /// Whether nothing may change in it.
+        read_only: bool,
+    },
+    /// `CLOSE` or `UNSELECT`.
+    Close,
+    /// `CREATE`.
+    Create {
+        /// The Mailbox.
+        name: Vec<u8>,
+        /// What it is to be for.
+        used_for: UsedFor,
+    },
+    /// `DELETE`.
+    Delete {
+        /// The Mailbox.
+        name: Vec<u8>,
+    },
+    /// `RENAME`.
+    Rename {
+        /// The name it has.
+        from: Vec<u8>,
+        /// The name it gets.
+        to: Vec<u8>,
+    },
+    /// `SUBSCRIBE` or `UNSUBSCRIBE`.
+    Subscribe {
+        /// The Mailbox.
+        name: Vec<u8>,
+        /// Whether it is to be in the lists of subscribed Mailboxes.
+        subscribed: bool,
+    },
+    /// `STATUS`.
+    Status {
+        /// The Mailbox.
+        name: Vec<u8>,
+        /// What of it, each once.
+        items: Vec<StatusDataItemName>,
+    },
+    /// `LIST`.
+    List(List),
+    /// `LSUB`.
+    Lsub {
+        /// What comes before the pattern.
+        reference: Vec<u8>,
+        /// The pattern.
+        pattern: Vec<u8>,
+    },
+    /// `FETCH` or `UID FETCH`, or nothing when it asks for more than is taken.
+    Fetch(Option<Fetch>),
+    /// `GETQUOTA`.
+    Quota {
+        /// The quota root.
+        root: Vec<u8>,
+    },
+    /// `GETQUOTAROOT`.
+    QuotaRoot {
+        /// The Mailbox.
+        name: Vec<u8>,
+    },
+    /// `SETQUOTA`, which nobody may.
+    SetQuota,
+}
+
+/// The attributes `CREATE` names for a Mailbox, without their backslash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsedFor {
+    /// None.
+    Anything,
+    /// One.
+    One(String),
+    /// Several, which no Mailbox here has.
+    Several,
+}
+
+/// What `LIST` asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct List {
+    /// Only the subscribed Mailboxes.
+    pub only_subscribed: bool,
+    /// Only those with a special use.
+    pub only_special_use: bool,
+    /// Those above one that is asked for too.
+    pub with_parents: bool,
+    /// What comes before each pattern.
+    pub reference: Vec<u8>,
+    /// The patterns, or nothing when there are more than
+    /// [`IMAP_LIST_PATTERNS_MAX`].
+    pub patterns: Option<Vec<Vec<u8>>>,
+    /// Whether to say which are subscribed.
+    pub tells_subscribed: bool,
+    /// The items of `STATUS` to give for each, each once.
+    pub status: Vec<StatusDataItemName>,
+}
+
+/// The items of `STATUS` and their names (RFC 3501, RFC 8438, RFC 9051 and
+/// RFC 9208).
+pub const STATUS_ITEMS: [(&str, StatusDataItemName); 8] = [
+    ("MESSAGES", StatusDataItemName::Messages),
+    ("RECENT", StatusDataItemName::Recent),
+    ("UIDNEXT", StatusDataItemName::UidNext),
+    ("UIDVALIDITY", StatusDataItemName::UidValidity),
+    ("UNSEEN", StatusDataItemName::Unseen),
+    ("DELETED", StatusDataItemName::Deleted),
+    ("DELETED-STORAGE", StatusDataItemName::DeletedStorage),
+    ("SIZE", StatusDataItemName::Size),
+];
+
+/// Reads what follows the name of a command.
+type Read = fn(Scanner<'_>) -> Option<MailCommand>;
+
+const COMMANDS: [(&str, Read); 18] = [
+    ("CHECK", |rest| alone(rest, MailCommand::Check)),
+    ("SELECT", |rest| {
+        let read_only = false;
+        named(rest, |name| MailCommand::Select { name, read_only })
+    }),
+    ("EXAMINE", |rest| {
+        let read_only = true;
+        named(rest, |name| MailCommand::Select { name, read_only })
+    }),
+    ("CLOSE", |rest| alone(rest, MailCommand::Close)),
+    ("UNSELECT", |rest| alone(rest, MailCommand::Close)),
+    ("CREATE", create),
+    ("DELETE", |rest| {
+        named(rest, |name| MailCommand::Delete { name })
+    }),
+    ("RENAME", |rest| {
+        let [from, to] = two_names(rest, Scanner::astring_bytes)?;
+        Some(MailCommand::Rename { from, to })
+    }),
+    ("SUBSCRIBE", |rest| {
+        let subscribed = true;
+        named(rest, |name| MailCommand::Subscribe { name, subscribed })
+    }),
+    ("UNSUBSCRIBE", |rest| {
+        let subscribed = false;
+        named(rest, |name| MailCommand::Subscribe { name, subscribed })
+    }),
+    ("STATUS", status),
+    ("LIST", |rest| list(rest).map(MailCommand::List)),
+    ("LSUB", |rest| {
+        let [reference, pattern] = two_names(rest, Scanner::list_mailbox)?;
+        Some(MailCommand::Lsub { reference, pattern })
+    }),
+    ("FETCH", |rest| fetch(rest, false)),
+    ("UID", |mut rest| {
+        rest.space()?;
+        let is_fetch = rest.atom()?.eq_ignore_ascii_case("FETCH");
+        is_fetch.then(|| fetch(rest, true))?
+    }),
+    ("GETQUOTA", |rest| {
+        named(rest, |root| MailCommand::Quota { root })
+    }),
+    ("GETQUOTAROOT", |rest| {
+        named(rest, |name| MailCommand::QuotaRoot { name })
+    }),
+    ("SETQUOTA", |mut rest| {
+        rest.space()?;
+        rest.astring_bytes()?;
+        rest.space()?;
+        rest.list(|rest| {
+            rest.atom()?;
+            rest.space()?;
+            rest.long_number().map(|_| ())
+        })?;
+        alone(rest, MailCommand::SetQuota)
+    }),
+];
+
+impl MailCommand {
+    /// Whether `head` starts one.
+    pub(crate) fn is_named(head: &Head<'_>) -> bool {
+        COMMANDS.iter().any(|(name, _)| head.is(name))
+    }
+
+    /// The one `head` starts, or nothing when it is malformed or another
+    /// command.
+    pub(crate) fn read(head: &Head<'_>) -> Option<Self> {
+        let (_, read) = COMMANDS.iter().find(|(name, _)| head.is(name))?;
+        read(head.arguments)
+    }
+}
+
+fn fetch(rest: Scanner<'_>, by_uid: bool) -> Option<MailCommand> {
+    match Fetch::read(rest, by_uid) {
+        Ok(fetch) => Some(MailCommand::Fetch(Some(fetch))),
+        Err(Unread::TooMuch) => Some(MailCommand::Fetch(None)),
+        Err(Unread::Malformed) => None,
+    }
+}
+
+fn alone(rest: Scanner<'_>, command: MailCommand) -> Option<MailCommand> {
+    rest.end().map(|()| command)
+}
+
+fn named(
+    mut rest: Scanner<'_>,
+    command: impl FnOnce(Vec<u8>) -> MailCommand,
+) -> Option<MailCommand> {
+    rest.space()?;
+    let name = rest.astring_bytes()?;
+    rest.end()?;
+    Some(command(name))
+}
+
+/// Two names, of which `second` reads the last.
+fn two_names<'a>(
+    mut rest: Scanner<'a>,
+    second: impl FnOnce(&mut Scanner<'a>) -> Option<Vec<u8>>,
+) -> Option<[Vec<u8>; 2]> {
+    rest.space()?;
+    let first = rest.astring_bytes()?;
+    rest.space()?;
+    let second = second(&mut rest)?;
+    rest.end()?;
+    Some([first, second])
+}
+
+fn create(mut rest: Scanner<'_>) -> Option<MailCommand> {
+    rest.space()?;
+    let name = rest.astring_bytes()?;
+    let mut used_for = UsedFor::Anything;
+    if rest.space().is_some() {
+        rest.open()?;
+        if !rest.atom()?.eq_ignore_ascii_case("USE") {
+            return None;
+        }
+        rest.space()?;
+        rest.list(|rest| {
+            let attribute = rest.attribute()?;
+            used_for = match &used_for {
+                UsedFor::Anything => UsedFor::One(attribute.to_owned()),
+                UsedFor::One(one) if one.eq_ignore_ascii_case(attribute) => return Some(()),
+                UsedFor::One(_) | UsedFor::Several => UsedFor::Several,
+            };
+            Some(())
+        })?;
+        rest.close()?;
+    }
+    rest.end()?;
+    Some(MailCommand::Create { name, used_for })
+}
+
+/// A list of items of `STATUS` in parentheses, one at least, into `items`.
+fn status_items(rest: &mut Scanner<'_>, items: &mut Vec<StatusDataItemName>) -> Option<()> {
+    let count = rest.list(|rest| {
+        let atom = rest.atom()?;
+        let mut known = STATUS_ITEMS.iter();
+        let (_, item) = known.find(|(name, _)| atom.eq_ignore_ascii_case(name))?;
+        // Asked for twice, it is given once: the answer is bounded by the
+        // items there are.
+        if !items.contains(item) {
+            items.push(item.clone());
+        }
+        Some(())
+    })?;
+    (count > 0).then_some(())
+}
+
+fn status(mut rest: Scanner<'_>) -> Option<MailCommand> {
+    rest.space()?;
+    let name = rest.astring_bytes()?;
+    rest.space()?;
+    let mut items = Vec::new();
+    status_items(&mut rest, &mut items)?;
+    rest.end()?;
+    Some(MailCommand::Status { name, items })
+}
+
+fn list(mut rest: Scanner<'_>) -> Option<List> {
+    rest.space()?;
+    let mut list = List {
+        only_subscribed: false,
+        only_special_use: false,
+        with_parents: false,
+        reference: Vec::new(),
+        patterns: None,
+        tells_subscribed: false,
+        status: Vec::new(),
+    };
+    if rest.is_at_list() {
+        rest.list(|rest| {
+            match rest.atom()?.to_ascii_uppercase().as_str() {
+                "SUBSCRIBED" => list.only_subscribed = true,
+                "SPECIAL-USE" => list.only_special_use = true,
+                "RECURSIVEMATCH" => list.with_parents = true,
+                // Every Mailbox is here.
+                "REMOTE" => {}
+                _ => return None,
+            }
+            Some(())
+        })?;
+        // It says how to select, not what (RFC 5258, section 3.1).
+        if list.with_parents && !list.only_subscribed {
+            return None;
+        }
+        rest.space()?;
+    }
+    list.reference = rest.astring_bytes()?;
+    rest.space()?;
+    let mut patterns = Vec::new();
+    let count = if rest.is_at_list() {
+        rest.list(|rest| {
+            let pattern = rest.list_mailbox()?;
+            if patterns.len() < IMAP_LIST_PATTERNS_MAX {
+                patterns.push(pattern);
+            }
+            Some(())
+        })?
+    } else {
+        patterns.push(rest.list_mailbox()?);
+        1
+    };
+    if count == 0 {
+        return None;
+    }
+    list.patterns = (count <= IMAP_LIST_PATTERNS_MAX).then_some(patterns);
+    if rest.space().is_some() {
+        if !rest.atom()?.eq_ignore_ascii_case("RETURN") {
+            return None;
+        }
+        rest.space()?;
+        rest.list(|rest| {
+            match rest.atom()?.to_ascii_uppercase().as_str() {
+                "SUBSCRIBED" => list.tells_subscribed = true,
+                // Said whether it is asked for or not.
+                "CHILDREN" | "SPECIAL-USE" => {}
+                "STATUS" => {
+                    rest.space()?;
+                    status_items(rest, &mut list.status)?;
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+    }
+    rest.end()?;
+    Some(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(command: &str) -> Option<MailCommand> {
+        let command = format!("a {command}\r\n");
+        let head = Scanner::new(command.as_bytes()).head().expect("a tag");
+        assert!(MailCommand::is_named(&head), "{command}");
+        MailCommand::read(&head)
+    }
+
+    fn listed(command: &str) -> List {
+        match read(command) {
+            Some(MailCommand::List(list)) => list,
+            other => panic!("{command}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_options_of_a_list_are_read_in_every_form() {
+        let plain = listed("LIST \"\" *");
+        assert_eq!(plain.patterns, Some(vec![b"*".to_vec()]));
+        assert_eq!(
+            plain,
+            listed("list () {0+}\r\n (\"*\") return ()"),
+            "nothing is asked for"
+        );
+        let all = listed(
+            "LIST (RECURSIVEMATCH subscribed REMOTE SPECIAL-USE) a (%b {1}\r\nc \"d e\") \
+             RETURN (CHILDREN STATUS (messages SIZE Messages) SPECIAL-USE SUBSCRIBED)",
+        );
+        let expected = List {
+            only_subscribed: true,
+            only_special_use: true,
+            with_parents: true,
+            reference: b"a".to_vec(),
+            patterns: Some(vec![b"%b".to_vec(), b"c".to_vec(), b"d e".to_vec()]),
+            tells_subscribed: true,
+            status: vec![StatusDataItemName::Messages, StatusDataItemName::Size],
+        };
+        assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn more_patterns_than_are_taken_are_told_apart_from_a_mistake() {
+        let of = |count| listed(&format!("LIST \"\" ({})", vec!["a"; count].join(" ")));
+        assert!(of(IMAP_LIST_PATTERNS_MAX).patterns.is_some());
+        assert_eq!(of(IMAP_LIST_PATTERNS_MAX + 1).patterns, None);
+    }
+
+    #[test]
+    fn a_mailbox_is_created_for_one_use_at_most() {
+        for (options, expected) in [
+            ("", UsedFor::Anything),
+            (" (USE ())", UsedFor::Anything),
+            (" (use (\\Sent))", UsedFor::One("Sent".to_owned())),
+            (" (USE (\\Sent \\sent))", UsedFor::One("Sent".to_owned())),
+            (" (USE (\\Sent \\Junk \\Sent))", UsedFor::Several),
+        ] {
+            let name = b"a b".to_vec();
+            let used_for = expected;
+            let expected = Some(MailCommand::Create { name, used_for });
+            assert_eq!(read(&format!("CREATE \"a b\"{options}")), expected);
+        }
+    }
+
+    #[test]
+    fn what_is_malformed_is_no_command() {
+        for command in [
+            "SELECT",
+            "SELECT a b",
+            "SELECT a (CONDSTORE)",
+            "SELECT \"a",
+            "CLOSE x",
+            "RENAME a",
+            "RENAME a b c",
+            "STATUS a",
+            "STATUS a ()",
+            "STATUS a (MESSAGES",
+            "STATUS a (MESSAGES  UNSEEN)",
+            "STATUS a (NEVER)",
+            "CREATE a ()",
+            "CREATE a (USE)",
+            "CREATE a (USE (Sent))",
+            "CREATE a (SIZE (\\Sent))",
+            "LIST \"\"",
+            "LIST \"\" ()",
+            "LIST (NEVER) \"\" *",
+            "LIST (RECURSIVEMATCH) \"\" *",
+            "LIST (RECURSIVEMATCH SPECIAL-USE) \"\" *",
+            "LIST (SUBSCRIBED)\"\" *",
+            "LIST \"\" * RETURN",
+            "LIST \"\" * RETURN (STATUS)",
+            "LIST \"\" * RETURN (STATUS ())",
+            "LIST \"\" * RETURN (NEVER)",
+            "LIST \"\" * (CHILDREN)",
+            "LSUB (SUBSCRIBED) \"\" *",
+            "LSUB \"\" (a)",
+        ] {
+            assert_eq!(read(command), None, "{command}");
+        }
+    }
+}

@@ -5,6 +5,7 @@
 use std::future::pending;
 use std::num::NonZeroU64;
 
+use tabellarius_delivery::Delivery;
 use tabellarius_tls::{Certificates, ClientStream, ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AllocatedId;
@@ -15,8 +16,12 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use self::mail_store::empty_store;
 use super::*;
 use crate::inbound::tests::{capture, certificate};
+
+#[path = "../../../imap/tests/mail_store/mod.rs"]
+mod mail_store;
 
 const MAIL_HOST: &str = "mail.example.com";
 /// What the tests give the sign-ins left at a stop: enough for any machine.
@@ -90,6 +95,11 @@ impl Stage {
         let accounts = Accounts::default();
         let asked = accounts.clone();
         let imap = Arc::new(Imap::new(
+            Mail {
+                store: empty_store(),
+                delivery: Arc::new(Delivery::new(Arc::new(SystemClock))),
+                quota_of: Box::new(|_| None),
+            },
             move |_| Box::new(asked.clone()),
             Arc::new(ServerTls::new(
                 Arc::new(PolicyText::default),

@@ -44,7 +44,7 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
 # The commands of IMAP (AD-24), named by `imap` alone. No default feature: the
 # quirks accept what the grammar does not.
-imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_id", "ext_namespace", "starttls"] }
+imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_id", "ext_namespace", "ext_status_size", "starttls"] }
 imap-types = { version = "=2.0.0-alpha.8", default-features = false }
 # The ACME protocol over an HTTP client `acme` gives it: without the default
 # features it brings no client of its own.

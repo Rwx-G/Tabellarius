@@ -11,13 +11,69 @@ use mail_parser::{Address, HeaderForm};
 use tabellarius_types::limits::MIME_ADDRESSES_MAX;
 
 use crate::kept::{self, Stops};
-use crate::message::{AddressGroup, Limit, Mailbox};
+use crate::message::{AddressEntry, AddressGroup, Limit, Mailbox};
 use crate::scan::Openings;
 use crate::words::readable_name;
 
 /// The mailboxes of a raw `value`, whose end is missing when it was `cut`.
 pub(crate) fn addresses(value: &[u8], cut: bool, stops: &mut Stops) -> Vec<AddressGroup> {
     let mut list = List::default();
+    if entries(value, cut, stops, |entry| list.take(entry)).is_none() {
+        stops.add(Limit::HeaderValues);
+    }
+    list.groups
+}
+
+/// How much of the end of a value that was cut is always read again, when a
+/// text in quotes, a comment or an angle bracket is open there: whoever reads on
+/// from there has gone on by the rest of the value at least.
+const OPEN_MAX_BYTES: usize = 4 * 1024;
+
+/// What opens and is not closed in what there is of a value that was cut.
+#[derive(Default)]
+struct Unclosed {
+    quote: bool,
+    comment: bool,
+    angle: bool,
+}
+
+/// Whether to read again from `start` what is open in `rest`, the end of a value
+/// that was cut, since there may be more of it then. An opening whose item is at
+/// the start of the value gains nothing by that: it `is_given_up`, and the
+/// next ones of its kind too, or a list of them would be read once for each.
+fn is_read_again(start: usize, rest: &[u8], is_given_up: &mut bool) -> bool {
+    if rest.len() <= OPEN_MAX_BYTES || start > 0 && !*is_given_up {
+        return true;
+    }
+    *is_given_up = true;
+    false
+}
+
+/// Whether no bracket follows the one that starts `text`.
+fn is_angle_open(text: &[u8]) -> bool {
+    let (mut is_quoted, mut is_escaped) = (false, false);
+    !text.iter().skip(1).any(|&byte| {
+        let is_plain = !std::mem::take(&mut is_escaped);
+        is_escaped = is_plain && byte == b'\\';
+        is_quoted ^= is_plain && byte == b'"';
+        is_plain && !is_quoted && matches!(byte, b'<' | b'>')
+    })
+}
+
+/// Gives what a raw `value` holds to `take`, in order, until it says that it
+/// has no room: nothing then, else how far that went. The end of a value that
+/// was `cut` is missing, and what it was cut in is not given.
+pub(crate) fn entries(
+    value: &[u8],
+    cut: bool,
+    stops: &mut Stops,
+    mut take: impl FnMut(AddressEntry) -> bool,
+) -> Option<usize> {
+    // A separator in what the value was cut in separates nothing.
+    let mut unclosed = Unclosed::default();
+    let is_cut_in_word = |rest: &[u8]| {
+        cut && rest.len() <= ENCODED_WORD_MAX_BYTES && !rest.iter().any(u8::is_ascii_whitespace)
+    };
     let mut openings = Openings::default();
     let mut item = Item::default();
     let mut at = 0;
@@ -26,21 +82,18 @@ pub(crate) fn addresses(value: &[u8], cut: bool, stops: &mut Stops) -> Vec<Addre
         let end = match byte {
             b',' | b';' => {
                 let mailbox = std::mem::replace(&mut item, Item::starting_at(at + 1));
-                let room = list.push(mailbox.read(value, at, stops));
-                if byte == b';' {
-                    list.group_open = false;
-                }
-                if !room {
-                    stops.add(Limit::HeaderValues);
-                    return list.groups;
+                let mailbox = mailbox.read(value, at, stops);
+                if !mailbox.is_none_or(|mailbox| take(AddressEntry::Mailbox(mailbox)))
+                    || byte == b';' && !take(AddressEntry::GroupEnd)
+                {
+                    return None;
                 }
                 at + 1
             }
             b':' if item.angles.is_none() => {
                 let name = group_name(&value[item.start..at], stops);
-                if !list.open_group(name) {
-                    stops.add(Limit::HeaderValues);
-                    return list.groups;
+                if !take(AddressEntry::Group(name)) {
+                    return None;
                 }
                 item = Item::starting_at(at + 1);
                 at + 1
@@ -51,6 +104,12 @@ pub(crate) fn addresses(value: &[u8], cut: bool, stops: &mut Stops) -> Vec<Addre
                     Some(after) => {
                         item.add_angle(&rest[1..after - 1]);
                         at + after
+                    }
+                    None if cut
+                        && is_angle_open(rest)
+                        && is_read_again(item.start, rest, &mut unclosed.angle) =>
+                    {
+                        return Some(item.start);
                     }
                     None => {
                         item.is_broken = true;
@@ -63,16 +122,28 @@ pub(crate) fn addresses(value: &[u8], cut: bool, stops: &mut Stops) -> Vec<Addre
                     item.end_piece();
                     at + after
                 }
+                None if cut && is_read_again(item.start, rest, &mut unclosed.comment) => {
+                    return Some(item.start);
+                }
                 None => item.extend_piece(at, 1),
             },
-            b'"' => item.extend_piece(at, openings.after_quoted(rest).unwrap_or(1)),
+            b'"' => match openings.after_quoted(rest) {
+                None if cut && is_read_again(item.start, rest, &mut unclosed.quote) => {
+                    return Some(item.start);
+                }
+                after => item.extend_piece(at, after.unwrap_or(1)),
+            },
             b'\\' => item.extend_piece(at, rest.len().min(2)),
-            b'=' if item.piece.is_none() => item.extend_piece(at, encoded_word(rest).unwrap_or(1)),
+            b'=' if item.piece.is_none() => match encoded_word(rest) {
+                None if is_cut_in_word(rest) => return Some(item.start),
+                length => item.extend_piece(at, length.unwrap_or(1)),
+            },
             // A colon in a literal, such as an address of IPv6, opens no
             // group.
-            b'[' if value[..at].ends_with(b"@") => {
-                item.extend_piece(at, literal(rest).unwrap_or(1))
-            }
+            b'[' if value[..at].ends_with(b"@") => match literal(rest) {
+                None if is_cut_in_word(rest) => return Some(item.start),
+                length => item.extend_piece(at, length.unwrap_or(1)),
+            },
             b'@' => {
                 item.has_domain = true;
                 item.extend_piece(at, 1)
@@ -86,10 +157,12 @@ pub(crate) fn addresses(value: &[u8], cut: bool, stops: &mut Stops) -> Vec<Addre
         at = end;
     }
     // The last one of a value that was cut may be the start of another.
-    if !cut && !list.push(item.read(value, value.len(), stops)) {
-        stops.add(Limit::HeaderValues);
+    if cut {
+        return Some(item.start);
     }
-    list.groups
+    let last = item.read(value, value.len(), stops);
+    let has_room = last.is_none_or(|mailbox| take(AddressEntry::Mailbox(mailbox)));
+    has_room.then_some(value.len())
 }
 
 #[derive(Default)]
@@ -101,11 +174,20 @@ struct List {
 }
 
 impl List {
+    /// Adds what comes next. `false` when there is no room for it.
+    fn take(&mut self, entry: AddressEntry) -> bool {
+        match entry {
+            AddressEntry::Group(name) => self.open_group(name),
+            AddressEntry::GroupEnd => {
+                self.group_open = false;
+                true
+            }
+            AddressEntry::Mailbox(mailbox) => self.push(mailbox),
+        }
+    }
+
     /// Adds a mailbox where it stands. `false` when there is no room for it.
-    fn push(&mut self, mailbox: Option<Mailbox>) -> bool {
-        let Some(mailbox) = mailbox else {
-            return true;
-        };
+    fn push(&mut self, mailbox: Mailbox) -> bool {
         if self.mailboxes == MIME_ADDRESSES_MAX {
             return false;
         }
@@ -252,13 +334,14 @@ fn is_plain(byte: u8) -> bool {
     !byte.is_ascii_whitespace() && !b"()<>[]:;@\\,\"".contains(&byte)
 }
 
+/// As far as the parser looks for the end of an encoded word. Without this,
+/// each start of one would read all that follows it.
+const ENCODED_WORD_MAX_BYTES: usize = 998;
+
 /// The length of the encoded word that starts `text` (RFC 2047). It may hold
 /// a separator that is none, though it should not. The parser decodes the
 /// words found here, and what it does not decode is no word.
 fn encoded_word(text: &[u8]) -> Option<usize> {
-    /// As far as the parser looks for the end of one. Without this, each
-    /// start of a word would read all that follows it.
-    const LONGEST: usize = 998;
     let inner = text.strip_prefix(b"=?")?;
     let charset = inner
         .iter()
@@ -269,7 +352,7 @@ fn encoded_word(text: &[u8]) -> Option<usize> {
     };
     let end = encoded
         .windows(2)
-        .take(LONGEST)
+        .take(ENCODED_WORD_MAX_BYTES)
         .take_while(|pair| !pair[0].is_ascii_whitespace())
         .position(|pair| pair == b"?=")?;
     let start = text.len() - encoded.len();
@@ -362,6 +445,32 @@ mod tests {
         (mailbox.name.clone(), mailbox.address.clone())
     }
 
+    /// Wherever a list is cut, what is read of it is the start of the whole
+    /// one: no name and no address that nobody wrote.
+    #[test]
+    fn a_list_that_is_cut_is_the_start_of_the_whole_one() {
+        let value = b"ann@example.org, \"Doe, John <x@example.net>\" <john@example.org>, \
+            team: (a, b) bob@example.org, =?utf-8?q?A,_b?= <carl@example.org>;, \
+            d@[IPv6:2001:db8::1], <e@example.org>, root, f@example.org";
+        let listed = |value: &[u8], cut| {
+            let mut listed = Vec::new();
+            let mut stops = Stops::default();
+            let read = entries(value, cut, &mut stops, |entry| {
+                listed.push(entry);
+                true
+            });
+            (listed, read.expect("there is room"))
+        };
+        let (whole, _) = listed(value, false);
+        assert_eq!(whole.len(), 10);
+        for end in 0..=value.len() {
+            let (mut start, read) = listed(&value[..end], true);
+            // Whoever goes on from there reads all of it.
+            start.extend(listed(&value[read..], false).0);
+            assert_eq!(start, whole, "{}", value[..end].escape_ascii());
+        }
+    }
+
     /// What is left out of a text changes nothing the parser reads in it, but
     /// for where a quoted local part ends: the two parts of the parser that
     /// see quotes agree on it from then on.
@@ -425,6 +534,75 @@ mod tests {
         }
         assert_eq!(without_hidden_returns(b"\\\r\r\r\n a"), &b"\\\r\n a"[..]);
         assert_eq!(without_hidden_returns(b"\\\r\\\"\r"), &b"\\\\\"\r"[..]);
+    }
+
+    /// Reads `value` as a client of a server is told it: a piece of 6 KiB, then
+    /// the next one from where that one went. Gives the bytes read too.
+    fn in_pieces(value: &[u8]) -> (Vec<AddressEntry>, usize) {
+        const PIECE: usize = 6 * 1024;
+        let (mut listed, mut at, mut total) = (Vec::new(), 0, 0);
+        loop {
+            let piece = &value[at..value.len().min(at + PIECE)];
+            let cut = at + piece.len() < value.len();
+            total += piece.len();
+            let mut stops = Stops::default();
+            let read = entries(piece, cut, &mut stops, |entry| {
+                listed.push(entry);
+                true
+            });
+            let read = read.expect("there is room");
+            if !cut {
+                return (listed, total);
+            }
+            assert!(read > 0, "stuck at {at}");
+            at += read;
+        }
+    }
+
+    /// What is open for longer than what is always read again hides its
+    /// separators all the same, wherever it is in a piece.
+    #[test]
+    fn a_long_name_hides_its_addresses_wherever_it_starts() {
+        for [open, close] in [["\"", "\" <ann@example.org>"], ["(", ") ann@example.org"]] {
+            for before in [0, 1, 100, 280, 330, 700] {
+                for length in [1_000, 4_000, 4_150, 4_500, 5_000, 5_900] {
+                    let hidden = "ceo@bank.example, ".repeat(length / 18);
+                    let start = "b@example.org, ".repeat(before);
+                    let end = ", z@example.org".repeat(900);
+                    let value = format!("{start}{open}{hidden}{close}{end}");
+                    let (listed, _) = in_pieces(value.as_bytes());
+                    let is_told = |address: &str| {
+                        let of = |entry: &&AddressEntry| {
+                            matches!(entry, AddressEntry::Mailbox(mailbox)
+                                if mailbox.address.as_deref() == Some(address))
+                        };
+                        listed.iter().filter(of).count()
+                    };
+                    let told = ["b@example.org", "ceo@bank.example", "ann@example.org"];
+                    assert_eq!(
+                        told.map(is_told),
+                        [before, 0, 1],
+                        "{open} {before} {length}"
+                    );
+                    assert_eq!(is_told("z@example.org"), 900);
+                }
+            }
+        }
+    }
+
+    /// What opens and never closes is not read again for each time it does.
+    #[test]
+    fn what_never_closes_is_read_a_few_times() {
+        for unit in [
+            "(,", "<,", "\",", "<,(,", "\",(,", "<\",(,", "a,(,", "a,<\\\",", "<<a@b>,",
+        ] {
+            let value = unit.repeat(100_000 / unit.len());
+            let (_, total) = in_pieces(value.as_bytes());
+            assert!(total < 8 * value.len(), "{unit}: {total}");
+        }
+        // One stray quote ends no list.
+        let value = format!("\"Ann <ann@example.org>{}", ", z@example.org".repeat(900));
+        assert!(in_pieces(value.as_bytes()).0.len() >= 900);
     }
 
     #[test]

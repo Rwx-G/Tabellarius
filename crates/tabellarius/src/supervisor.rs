@@ -52,7 +52,7 @@ use tracing::Instrument;
 
 use crate::admin_socket::{self, AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
-use crate::imap::{Imap, SignInFaults, StoredCredentials};
+use crate::imap::{Imap, Mail, SignInFaults, StoredCredentials};
 use crate::inbound::{Deliveries, InboundSite, Smtp};
 use crate::listeners::{Admission, Listeners, Protocol, Scheme, Web};
 use crate::logging::{Scrubber, describe};
@@ -383,9 +383,10 @@ impl Server {
         let patience =
             move || *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE;
         // The only ones of the server: their limits are those of all the mail.
+        let delivery = Arc::new(Delivery::new(Arc::clone(&self.clock)));
         let reception = Arc::new(Reception::new(
             Arc::clone(&self.clock),
-            Arc::new(Delivery::new(Arc::clone(&self.clock))),
+            Arc::clone(&delivery),
             Arc::clone(&directory),
         ));
         let smtp = Smtp::new(
@@ -414,7 +415,13 @@ impl Server {
         let auth = Arc::new(auth);
         let (imap_auth, imap_store) = (Arc::clone(&auth), Arc::clone(store));
         let faults = Arc::new(SignInFaults::new(Arc::clone(&self.clock)));
+        let quotas = Arc::clone(&directory);
         let imap = Imap::new(
+            Mail {
+                store: Arc::clone(store),
+                delivery,
+                quota_of: Box::new(move |id| quotas.snapshot().account(id)?.quota_bytes),
+            },
             move |over_tls| {
                 Box::new(StoredCredentials {
                     auth: Arc::clone(&imap_auth),

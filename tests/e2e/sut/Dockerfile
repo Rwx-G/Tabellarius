@@ -5,7 +5,8 @@
 # tests of the binary that have the peer MTA send to it. The target
 # `host-files` is what docs/operations/interim-host.md copies to a host, and
 # `host` such a host: systemd, without those files, which `run.sh host` gives
-# it. `mail-reader` is what writes out the mail such a host holds.
+# it. `mail-reader` is what writes out the mail such a host holds. The target
+# `imaptest` is the server beside the IMAP tester of Dovecot.
 ARG CI_IMAGE
 
 # The cache of builds is the same for every copy of the repository on a
@@ -86,6 +87,50 @@ STOPSIGNAL SIGRTMIN+3
 # it can write, and mounts that propagate, by which a service gets its
 # credentials.
 CMD ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && mount --make-rshared / && exec /lib/systemd/systemd"]
+
+# imaptest links the libraries of Dovecot, which are built first. Nobody signs
+# what is fetched: the archive of Dovecot is the one whose SHA-256 was written
+# down on 2026-12-20, and imaptest, which has no archive whose bytes last, is
+# the commit of its tag 2.4.5.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build-imaptest
+ARG DOVECOT_VERSION=2.4.5
+ARG DOVECOT_SHA256=868c2686a61b5f8e00a3e4721789b1ab46e6528fd773a5fbed07a6ecba7731e6
+ARG IMAPTEST_COMMIT=bc2301917a0d7d0acd2e6557dc191988a05e81ba
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends autoconf automake build-essential \
+        ca-certificates curl git libpcre2-dev libssl-dev libtool pkg-config zlib1g-dev
+WORKDIR /build
+RUN set -eu; \
+    curl -fsSLo dovecot.tar.gz \
+        "https://dovecot.org/releases/2.4/dovecot-${DOVECOT_VERSION}.tar.gz"; \
+    echo "${DOVECOT_SHA256}  dovecot.tar.gz" | sha256sum -c -; \
+    tar -xzf dovecot.tar.gz; \
+    cd "dovecot-${DOVECOT_VERSION}"; \
+    { ./configure --without-shared-libs --with-ssl=openssl && make -j"$(nproc)"; } \
+        > /build/log 2>&1 || { tail -n 60 /build/log; exit 1; }
+RUN set -eu; \
+    git init -q imaptest; \
+    cd imaptest; \
+    git fetch -q --depth 1 https://github.com/dovecot/imaptest.git "${IMAPTEST_COMMIT}"; \
+    git -c advice.detachedHead=false checkout -q "${IMAPTEST_COMMIT}"; \
+    { ./autogen.sh && ./configure --with-dovecot="/build/dovecot-${DOVECOT_VERSION}" \
+        && make -j"$(nproc)"; } > /build/log 2>&1 || { tail -n 60 /build/log; exit 1; }; \
+    mkdir /out; \
+    cp -r src/imaptest src/tests /out/
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS imaptest
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl libpcre2-32-0 \
+        libssl3t64 openssl zlib1g; \
+    rm -rf /var/lib/apt/lists/*; \
+    useradd --system --uid 10001 tabellarius
+COPY --from=build-imaptest /out/imaptest /usr/local/bin/imaptest
+COPY --from=build-imaptest /out/tests /usr/local/share/imaptest
+COPY --from=build /usr/local/bin/tabellarius /usr/local/bin/tabellarius
+ENV MALLOC_ARENA_MAX=2
+USER 10001
 
 FROM ${CI_IMAGE} AS signed-zone
 COPY --from=build-signed-zone /usr/local/bin/signed-zone-dns \

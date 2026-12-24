@@ -2,8 +2,9 @@
 # Run in a container of the server under test that has the names of the
 # server in the DNS: the server gets a certificate from pebble, an account is
 # created and its holder sets a password, and the client of OpenSSL signs in
-# with it on ports 993 and 143. An App password signs in too, and its
-# revocation ends the session it opened. Neither the log, at its most
+# with it on ports 993 and 143. Messages sent to port 25 are read over IMAP
+# byte for byte, and are the same under the same UIDs after a restart. An App
+# password signs in too, and its revocation ends the session it opened. Neither the log, at its most
 # talkative, nor the data directory then holds a password.
 set -eu
 
@@ -11,7 +12,7 @@ HOST_NAME=mx.test
 DOMAIN=club.test
 ACCOUNT="user01@$DOMAIN"
 LISTENERS='log_level = "trace"'
-for LISTENER in https:443 imaps:993 imap:143; do
+for LISTENER in https:443 imaps:993 imap:143 smtp:25; do
   LISTENERS="$LISTENERS
 [[listeners]]
 protocol = \"${LISTENER%:*}\"
@@ -68,6 +69,47 @@ for COMMANDS in "$LOGIN" "$PLAIN"; do
   done
 done
 echo "ok: an account signs in on ports 993 and 143"
+
+# curl, as a client that reads the mail: $1 is what follows the host.
+read_mail() {
+  path=$1
+  shift
+  curl -sS --max-time 60 --cacert "$SITE/issuer.pem" --resolve "$HOST_NAME:993:127.0.0.1" \
+    --user "$ACCOUNT:$PASSWORD" "$@" "imaps://$HOST_NAME/$path"
+}
+mkdir "$SITE/sent" "$SITE/before" "$SITE/after"
+printf 'Subject: dots\r\n\r\n.\r\n..\r\n.end\r\n' > "$SITE/sent/1"
+printf 'Subject: bytes\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\303\251 \377 {3}\r\n) OK\r\n' \
+  > "$SITE/sent/2"
+{
+  printf 'Subject: several chunks\r\n\r\n'
+  head -c 3000000 /dev/urandom | base64 -w 76 | sed 's/$/\r/'
+} > "$SITE/sent/3"
+for MESSAGE in 1 2 3; do
+  curl -sS --max-time 60 "smtp://127.0.0.1:25/client.example.net" --upload-file "$SITE/sent/$MESSAGE" \
+    --mail-from sender@example.net --mail-rcpt "$ACCOUNT" || fail "message $MESSAGE was not taken"
+done
+# Reads all of them into the directory $1, with what the Mailbox says of itself.
+read_all() {
+  read_mail "" --request "STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY)" > "$SITE/$1/status"
+  for MESSAGE in 1 2 3; do
+    read_mail "INBOX;UID=$MESSAGE" > "$SITE/$1/$MESSAGE" || fail "message $MESSAGE is not read"
+    # What the server added is above.
+    tail -c "$(wc -c < "$SITE/sent/$MESSAGE")" "$SITE/$1/$MESSAGE" \
+      | cmp - "$SITE/sent/$MESSAGE" || fail "message $MESSAGE is another one"
+    head -n 1 "$SITE/$1/$MESSAGE" | grep -q '^Return-Path: <sender@example.net>' \
+      || fail "message $MESSAGE does not begin where it should"
+  done
+}
+read_all before
+has "$(cat "$SITE/before/status")" '\* STATUS INBOX (MESSAGES 3 UIDNEXT 4 UIDVALIDITY [1-9]'
+stop_server
+start_server
+answers
+served "$HOST_NAME" 30 || fail "the certificate is not served after the restart"
+read_all after
+diff -r "$SITE/before" "$SITE/after" || fail "the restart changed the mail"
+echo "ok: mail sent to port 25 is read byte for byte, before and after a restart"
 
 PHONE=$(app_password "$ACCOUNT" Pixel)
 SECRET=$(secret_of "$PHONE")

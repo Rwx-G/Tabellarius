@@ -2,7 +2,7 @@
 //! documented on the crate root.
 
 use std::fmt;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 
 use aws_lc_rs::rand;
 use tabellarius_types::id::{QUEUE_BLOB_ID_BYTES, QueueBlobId};
@@ -806,6 +806,85 @@ pub fn open_queue_blob(
 ) -> Result<u64, BlobError> {
     require_server_deks(keyring)?;
     open_bound(keyring, Binding::QueueBlobId(expected_id), sealed, output)
+}
+
+/// Opens the chunks of a sealed blob from any place, for whoever needs a part
+/// of it: a chunk that is not asked for is neither read nor checked. It holds
+/// one chunk, whatever the size of the blob.
+///
+/// Each chunk authenticates by itself at its place in the blob its header
+/// names. The last one alone is bound to the blob id and to the end of the
+/// blob, so the caller says how long the blob is: one that lost its end is
+/// refused before anything of it is given.
+pub struct BlobReader<R> {
+    input: R,
+    key: ChunkKey,
+    id: BlobId,
+    chunks: u64,
+    buffer: Zeroizing<Vec<u8>>,
+    /// The chunk in the buffer, and the length of its plaintext.
+    held: Option<(u64, usize)>,
+}
+
+impl<R: Read + Seek> BlobReader<R> {
+    /// Reads the header of `input`, the sealed blob `id` names, whose
+    /// plaintext has `len` bytes.
+    pub fn new(keyring: &Keyring, id: BlobId, len: u64, mut input: R) -> Result<Self, BlobError> {
+        let sealed_len = input.seek(SeekFrom::End(0))?;
+        input.seek(SeekFrom::Start(0))?;
+        let mut header = [0u8; BLOB_HEADER_LEN];
+        let read = read_up_to(&mut input, &mut header)?;
+        let header = BlobHeader::parse(&header[..read])?;
+        let body = sealed_len.saturating_sub(BLOB_HEADER_LEN as u64);
+        if body == 0 {
+            return Err(IntegrityError::NoChunk.into());
+        }
+        let chunks = body.div_ceil(SEALED_CHUNK_LEN as u64);
+        let found = body.saturating_sub(chunks * TAG_LEN as u64);
+        if found != len {
+            return Err(IntegrityError::Length { len, found }.into());
+        }
+        Ok(Self {
+            input,
+            key: ChunkKey::for_opening(header, keyring)?,
+            id,
+            chunks,
+            buffer: Zeroizing::new(vec![0u8; SEALED_CHUNK_LEN]),
+            held: None,
+        })
+    }
+
+    /// The plaintext from `position` to the end of its chunk, once the chunk
+    /// authenticates: nothing at the end of the blob or past it.
+    pub fn at(&mut self, position: u64) -> Result<&[u8], BlobError> {
+        let index = position / CHUNK_LEN as u64;
+        if index >= self.chunks {
+            return Ok(&[]);
+        }
+        let plaintext_len = match self.held {
+            Some((held, len)) if held == index => len,
+            _ => self.open(index)?,
+        };
+        let start = (position % CHUNK_LEN as u64) as usize;
+        Ok(self.buffer[..plaintext_len]
+            .get(start..)
+            .unwrap_or_default())
+    }
+
+    fn open(&mut self, index: u64) -> Result<usize, BlobError> {
+        self.held = None;
+        let start = BLOB_HEADER_LEN as u64 + index * SEALED_CHUNK_LEN as u64;
+        self.input.seek(SeekFrom::Start(start))?;
+        let filled = read_up_to(&mut self.input, &mut self.buffer)?;
+        let position = if index + 1 == self.chunks {
+            ChunkPosition::Final(Binding::BlobId(&self.id))
+        } else {
+            ChunkPosition::Inner
+        };
+        let len = self.key.open(index, position, &mut self.buffer[..filled])?;
+        self.held = Some((index, len));
+        Ok(len)
+    }
 }
 
 /// Refuses a keyring that does not hold server DEKs, for a queue blob.

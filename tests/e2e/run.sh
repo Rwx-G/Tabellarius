@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns|acme|mail|host
+#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|host
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -17,7 +17,9 @@
 #           secret in its files nor in its
 #           log. A third one gets a certificate, and the client of OpenSSL
 #           signs in on ports 993 and 143, with an App password too, whose
-#           revocation ends the session.
+#           revocation ends the session. curl sends messages to its port 25
+#           and reads them over IMAP, byte for byte, before and after a
+#           restart.
 #   dns     the crate `dns` tells the zones of the knot service apart, the
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC
@@ -29,10 +31,15 @@
 #           verified through a DNS record two nameservers get one by one.
 #   mail    the peer MTA finds the server by the MX record of a Hosted domain
 #           and relays messages to it, in plaintext, then over TLS once the
-#           server has a certificate; they are stored as they were sent. The
-#           client of OpenSSL sends one too. Messages that hide another one
+#           server has a certificate; they are stored as they were sent, and
+#           curl reads them over IMAP with an App password. The client of
+#           OpenSSL sends one too. Messages that hide another one
 #           are sent to the server directly and through the peer, which also
 #           names its own client while it is a Trusted relay.
+#   imap    imaptest, the tester of Dovecot, runs its scripts and ten clients
+#           at once against the server. What it finds wrong has to be in
+#           tests/e2e/imaptest/divergences.tsv with its reason, and whatever
+#           is there has to be found.
 #   host    docs/operations/interim-host.md, followed with the commands it
 #           gives on a host that runs systemd: the Master key, the checks of
 #           the host, which first do not pass, the service under its unit,
@@ -46,13 +53,13 @@
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|host|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|host|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns | acme | mail | host) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme | mail | imap | host) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -75,7 +82,7 @@ teardown() {
   if [ "$status" -ne 0 ]; then
     compose logs --no-color --tail 50 >&2 || true
   fi
-  compose --profile runner --profile mail down --volumes --remove-orphans --timeout 5 || true
+  compose --profile runner --profile mail --profile imaptest down --volumes --remove-orphans --timeout 5 || true
   exit "$status"
 }
 
@@ -86,7 +93,7 @@ trap teardown EXIT
 trap 'exit 130' INT TERM
 
 # A run killed before its trap ran leaves its project behind.
-compose --profile runner --profile mail down --volumes --remove-orphans --timeout 5
+compose --profile runner --profile mail --profile imaptest down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
   compose build online
   compose run --rm online sh /sut/online.sh
@@ -135,6 +142,10 @@ case $COMMAND in
       echo "FAIL: the tests of the mail failed or did not run" >&2
       exit 1
     }
+    ;;
+  imap)
+    compose build imaptest
+    compose run --rm imaptest sh /imaptest/run.sh
     ;;
   host)
     BUILD=$(sh "$HERE/host/step.sh" "$ROOT/docs/operations/interim-host.md" build)

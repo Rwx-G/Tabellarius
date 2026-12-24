@@ -9,7 +9,7 @@
 //! description on the crate root (Python standard library HKDF, HMAC and
 //! base32, pyca/cryptography AES-256-GCM); its header says how to run it.
 
-use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufWriter, Cursor, ErrorKind, Read, Write};
 use std::ops::Range;
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -19,9 +19,9 @@ use zeroize::Zeroizing;
 use tabellarius_types::id::QueueBlobId;
 
 use crate::blob::{
-    BLOB_HEADER_LEN, BLOB_SALT_LEN, Binding, BlobHeader, BlobSealer, CHUNK_LEN, ChunkOpener,
-    ChunkPosition, QueueBlobSealer, SEALED_CHUNK_LEN, new_queue_blob_id, open_blob, open_item,
-    open_queue_blob, reseal_blob, seal_blob, seal_chunks_at, seal_in_memory, seal_item,
+    BLOB_HEADER_LEN, BLOB_SALT_LEN, Binding, BlobHeader, BlobReader, BlobSealer, CHUNK_LEN,
+    ChunkOpener, ChunkPosition, QueueBlobSealer, SEALED_CHUNK_LEN, new_queue_blob_id, open_blob,
+    open_item, open_queue_blob, reseal_blob, seal_blob, seal_chunks_at, seal_in_memory, seal_item,
     seal_queue_blob,
 };
 use crate::blob_id::{BLOB_ID_LEN, BlobId};
@@ -1867,4 +1867,102 @@ fn a_fixed_server_dek_salt_and_queue_blob_id_seal_to_known_bytes() {
         "010201000003808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
          27246c1ac52c41d454648ea58ea5c72b16988b26193d0ae455e49c289c15bef5bee9e4594c37"
     );
+}
+
+/// What a [`BlobReader`] gives from `position` on, chunk after chunk.
+fn read_from(
+    reader: &mut BlobReader<Cursor<Vec<u8>>>,
+    mut position: u64,
+) -> Result<Vec<u8>, BlobError> {
+    let mut read = Vec::new();
+    loop {
+        let piece = reader.at(position)?;
+        if piece.is_empty() {
+            return Ok(read);
+        }
+        read.extend_from_slice(piece);
+        position += piece.len() as u64;
+    }
+}
+
+#[test]
+fn a_blob_is_read_from_any_place() {
+    let (keyring, id_key) = (account_keyring(), blob_id_key());
+    for size in SIZES {
+        let plaintext = pattern(size);
+        let mut sealed = Vec::new();
+        let id = seal_blob(&keyring, &id_key, &plaintext[..], &mut sealed).expect("sealed");
+        let sealed = Cursor::new(sealed);
+        let mut reader = BlobReader::new(&keyring, id, size as u64, sealed).expect("a header");
+        // Backwards too: no chunk needs the one before it.
+        let places = [
+            0,
+            1,
+            CHUNK_LEN - 1,
+            CHUNK_LEN,
+            CHUNK_LEN + 1,
+            size.saturating_sub(1),
+            size,
+            size + 1,
+            size + 9 * CHUNK_LEN,
+        ];
+        for place in places.into_iter().chain(places.into_iter().rev()) {
+            let expected = plaintext.get(place..).unwrap_or_default();
+            let read = read_from(&mut reader, place as u64).expect("read");
+            assert!(read == expected, "{size} from {place}");
+        }
+    }
+}
+
+#[test]
+fn a_reader_gives_nothing_of_a_damaged_chunk_and_the_others_whole() {
+    let (keyring, id_key) = (account_keyring(), blob_id_key());
+    let plaintext = pattern(3 * CHUNK_LEN);
+    let mut sealed = Vec::new();
+    let id = seal_blob(&keyring, &id_key, &plaintext[..], &mut sealed).expect("sealed");
+    let is_damaged_at = |result: Result<&[u8], BlobError>, chunk: u64| {
+        matches!(
+            result,
+            Err(BlobError::Integrity(IntegrityError::Chunk { index })) if index == chunk
+        )
+    };
+
+    let len = plaintext.len() as u64;
+    let open = |id, len, sealed| BlobReader::new(&keyring, id, len, Cursor::new(sealed));
+
+    let mut damaged = sealed.clone();
+    damaged[BLOB_HEADER_LEN + SEALED_CHUNK_LEN + 7] ^= 1;
+    let mut reader = open(id, len, damaged).expect("a header");
+    let chunk = CHUNK_LEN as u64;
+    assert_eq!(reader.at(0).expect("whole"), &plaintext[..CHUNK_LEN]);
+    // Asked twice: what it left in the buffer is not taken for a chunk.
+    assert!(is_damaged_at(reader.at(chunk), 1));
+    assert!(is_damaged_at(reader.at(chunk), 1));
+    let last = reader.at(2 * chunk).expect("whole");
+    assert_eq!(last, &plaintext[2 * CHUNK_LEN..]);
+
+    // One that lost its end, in the middle of a tag or after a chunk.
+    for left in [2 * SEALED_CHUNK_LEN, SEALED_CHUNK_LEN + 3, 0] {
+        let short = sealed[..BLOB_HEADER_LEN + left].to_vec();
+        assert!(matches!(
+            open(id, len, short).err(),
+            Some(BlobError::Integrity(
+                IntegrityError::Length { .. } | IntegrityError::NoChunk
+            ))
+        ));
+    }
+    // Said to be as long as it is, its last chunk is still not an end.
+    let short = sealed[..BLOB_HEADER_LEN + 2 * SEALED_CHUNK_LEN].to_vec();
+    let mut reader = open(id, 2 * chunk, short).expect("a header");
+    assert!(is_damaged_at(reader.at(chunk), 1));
+
+    // The blob of another id.
+    let other = seal_blob(&keyring, &id_key, &b"other"[..], &mut Vec::new()).expect("sealed");
+    let mut reader = open(other, len, sealed).expect("a header");
+    assert!(is_damaged_at(reader.at(2 * chunk), 2));
+
+    assert!(matches!(
+        open(id, len, vec![0; 3]).err(),
+        Some(BlobError::Integrity(IntegrityError::TruncatedHeader))
+    ));
 }
