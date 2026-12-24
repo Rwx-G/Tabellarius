@@ -35,9 +35,10 @@ pub(crate) struct FoundMailbox {
     pub(crate) name: String,
     role: Option<String>,
     uid_next: u32,
+    pub(crate) highest_modseq: u64,
 }
 
-const FOUND_COLUMNS: &str = "SELECT id, name, role, uid_next FROM mailboxes";
+const FOUND_COLUMNS: &str = "SELECT id, name, role, uid_next, highest_modseq FROM mailboxes";
 
 impl FoundMailbox {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -46,6 +47,7 @@ impl FoundMailbox {
             name: row.get(1)?,
             role: row.get(2)?,
             uid_next: row.get(3)?,
+            highest_modseq: row.get::<_, i64>(4)?.cast_unsigned(),
         })
     }
 

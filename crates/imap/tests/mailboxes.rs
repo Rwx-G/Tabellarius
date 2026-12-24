@@ -646,6 +646,7 @@ async fn a_store_that_cannot_answer_is_never_an_empty_mailbox() {
         "DELETE a",
         "RENAME a b",
         "SUBSCRIBE a",
+        "APPEND a {1}",
     ] {
         let answer = client.ask(command).await;
         assert_eq!(answer, "NO [UNAVAILABLE] Try again later", "{command}");
@@ -658,7 +659,7 @@ async fn a_store_that_cannot_answer_is_never_an_empty_mailbox() {
 #[tokio::test]
 async fn what_the_selected_mailboxes_hold_is_bounded() {
     let mail = MailStore::open(&[USER]).await;
-    let stage = Arc::new(Stage::with_room(Arc::clone(&mail.store), 5));
+    let stage = Arc::new(Stage::with_room(mail.kept(), 5));
     let site = Site { mail, stage };
     site.mail.append(user(), "INBOX", &[&[][..]; 3]).await;
     let mut first = site.client().await;
@@ -806,6 +807,22 @@ struct Known {
 }
 
 impl Known {
+    /// What it makes of its own `STORE` of the messages `first` to `last`,
+    /// whose answer it asked not to have.
+    fn change(&mut self, (first, last): (usize, usize), sign: &str, flag: &str) {
+        let places = first.min(last) - 1..first.max(last);
+        for (_, flags) in self.messages[places].iter_mut().flatten() {
+            match sign {
+                "" => flags.clear(),
+                _ => flags.retain(|known| known != flag),
+            }
+            if sign != "-" {
+                flags.push(flag.to_owned());
+                flags.sort();
+            }
+        }
+    }
+
     fn learn(&mut self, line: &str) {
         let line = format!("{line}\r\n");
         let (_, response) = ResponseCodec::new().decode(line.as_bytes()).expect("read");
@@ -895,7 +912,7 @@ async fn every_client_ends_with_the_state_of_the_store() {
         let members = site.mail.flags(user(), mailbox).await;
         let uids: Vec<u32> = members.iter().map(|(uid, _)| *uid).collect();
         let picked = random.some_of(&uids);
-        match random.below(10) {
+        match random.below(14) {
             0..3 => {
                 let count = 1 + random.below(4);
                 let keywords = [KEYWORDS[random.below(KEYWORDS.len())]];
@@ -943,6 +960,56 @@ async fn every_client_ends_with_the_state_of_the_store() {
                 for line in told {
                     assert!(is_by_uid || !line.ends_with(" EXPUNGE"), "{line}");
                     known.learn(&line);
+                }
+            }
+            9..13 => {
+                // What it changes itself, by number.
+                let which = random.below(clients.len());
+                let (client, at, known) = &mut clients[which];
+                let count = known.messages.len();
+                if count == 0 {
+                    continue;
+                }
+                let range = (1 + random.below(count), 1 + random.below(count));
+                let numbers = format!("{}:{}", range.0, range.1);
+                let sign = ["", "+", "-"][random.below(3)];
+                let (flag, stored) = [
+                    ("\\Seen", "$seen"),
+                    ("work", "work"),
+                    ("\\Deleted", "\\deleted"),
+                ][random.below(3)];
+                let other = boxes[1 - *at].0;
+                let is_silent = random.below(2) == 0;
+                let silent = if is_silent { ".SILENT" } else { "" };
+                let store = format!("STORE {numbers} {sign}FLAGS{silent} ({flag})");
+                let what = random.below(6);
+                let command = match what {
+                    0 => "EXPUNGE".to_owned(),
+                    1 => format!("MOVE {numbers} {other}"),
+                    2 => format!("COPY {numbers} {other}"),
+                    _ => store,
+                };
+                let (told, answer) = client.say(&command).await;
+                let is_gone = answer.starts_with("NO [EXPUNGEISSUED] ");
+                assert!(answer.starts_with("OK ") || is_gone, "{command}: {answer}");
+                for line in told {
+                    assert!(what < 3 || !line.ends_with(" EXPUNGE"), "{line}");
+                    known.learn(&line);
+                }
+                if what > 2 && is_silent {
+                    known.change(range, sign, stored);
+                }
+                // It knows the truth of what it was told of.
+                for line in client.hear("NOOP").await {
+                    known.learn(&line);
+                }
+                let stored = site.mail.flags(user(), boxes[*at].1).await;
+                assert_eq!(known.messages.len(), stored.len(), "{command}");
+                for (known, stored) in known.messages.iter().zip(&stored) {
+                    assert!(
+                        known.as_ref().is_none_or(|known| known == stored),
+                        "{command}: {known:?} {stored:?}"
+                    );
                 }
             }
             _ => {

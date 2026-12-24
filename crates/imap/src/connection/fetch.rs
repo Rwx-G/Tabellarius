@@ -15,12 +15,13 @@ use tabellarius_store::{
 };
 use tabellarius_types::id::{AccountId, MailboxId};
 use tabellarius_types::limits::{
-    IMAP_BYTES_READ_BYTES, IMAP_DESCRIPTION_BYTES, IMAP_FETCH_ROWS_MAX, IMAP_OUTLINE_MAX_BYTES,
-    IMAP_OUTLINE_TIMEOUT, MAIL_OP_MESSAGES_MAX, MESSAGE_DETAILS_GROWTH_MAX,
+    IMAP_BYTES_READ_BYTES, IMAP_CHANGE_KEYWORD_BYTES, IMAP_CHANGE_MESSAGE_BYTES,
+    IMAP_DESCRIPTION_BYTES, IMAP_FETCH_ROWS_MAX, IMAP_OUTLINE_MAX_BYTES, IMAP_OUTLINE_TIMEOUT,
+    MAIL_OP_MESSAGES_MAX, MESSAGE_DETAILS_GROWTH_MAX,
 };
 use tabellarius_types::utc::Rfc3501;
 
-use super::mail::{Answer, DONE, Halt, WAS_DELETED, causes};
+use super::mail::{Answer, Chosen, DONE, Halt, SOME_ARE_GONE, causes};
 use super::*;
 use crate::fetch::{BodyForm, Fetch, FetchItem};
 use crate::outline::Outline;
@@ -249,28 +250,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
     pub(super) async fn fetch(
         &mut self,
         account: AccountId,
-        fetch: Option<Fetch>,
+        mut fetch: Fetch,
     ) -> Result<Answer, Halt> {
-        let Some(mut fetch) = fetch else {
-            return Ok(Answer::Borrowed(
-                "NO [LIMIT] The command asks for too much at once",
-            ));
-        };
-        let Selected::Open(view) = &self.visit.session.selected else {
-            self.visit.session.selected = Selected::Nothing;
-            return Ok(Answer::Borrowed(WAS_DELETED));
-        };
-        let (mailbox, by_uid) = (view.mailbox, fetch.by_uid);
+        let by_uid = fetch.by_uid;
         let set = std::mem::take(&mut fetch.set);
-        let places = if by_uid {
-            set.places_by_uid(view.uids())
-        } else {
-            match set.places_by_number(view.uids()) {
-                Some(places) => places,
-                None => return Ok(Answer::Borrowed("BAD There is no such message")),
-            }
+        let Chosen {
+            mailbox,
+            read_only,
+            places,
+        } = match self.choose(account, set, by_uid).await? {
+            Ok(chosen) => chosen,
+            Err(answer) => return Ok(answer),
         };
-        let marks_seen = fetch.marks_seen() && !view.read_only;
+        let marks_seen = fetch.marks_seen() && !read_only;
         let wanted = Arc::new(Wanted::new(fetch));
         let (mut has_gone, mut has_lost, mut has_unknown) = (false, false, false);
         let mut seen: Vec<u32> = Vec::new();
@@ -332,7 +324,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         } else if has_unknown {
             Answer::Borrowed("NO [UNKNOWN-CTE] The encoding of some of the parts is not known")
         } else if has_gone && !by_uid {
-            Answer::Borrowed("NO [EXPUNGEISSUED] Some of the messages are gone")
+            SOME_ARE_GONE
         } else {
             DONE
         })
@@ -372,6 +364,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             keywords: [Keyword::SEEN].into(),
             deleted: false,
         };
+        let memory = IMAP_CHANGE_MESSAGE_BYTES + IMAP_CHANGE_KEYWORD_BYTES;
+        let _memory = self.server.changes.take(memory * seen.len() as u64).await;
         let op = MailboxOp::change_flags(mailbox, std::mem::take(seen), change);
         // Refused when the Mailbox is gone, which is told next.
         let _ = self.commit(account, [op]).await?;

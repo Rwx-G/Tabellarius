@@ -858,7 +858,7 @@ pub use account_events::AccountSubscription;
 pub use accounts::{ACCOUNT_IDLE_CLOSE, ClosedAccounts};
 pub use append_message::{AppendMessage, AppendedMessage};
 pub use blobs::{BlobRefusal, WrittenBlob};
-pub use change_flags::{ChangeFlags, FlagAction, FlagChange};
+pub use change_flags::{ChangeFlags, FlagAction, FlagChange, FlagOutcome};
 pub use consumers::{Consumer, LoggedOp};
 pub use database::{
     CLEAN_CLOSE_MARGIN, DatabaseName, MIN_READER_VERSION, PageKeyState, SCHEMA_VERSION,

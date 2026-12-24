@@ -16,15 +16,17 @@ use imap_types::core::{AString, Vec1};
 use imap_types::fetch::{
     MacroOrMessageDataItemNames, MessageDataItemName, Part, Section as CodecSection,
 };
+use imap_types::flag::{StoreResponse, StoreType};
 use imap_types::mailbox::{ListMailbox, Mailbox};
 use imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use libfuzzer_sys::fuzz_target;
 use tabellarius_fuzz::{StreamInput, imap_commands};
 use tabellarius_imap::Stage;
 use tabellarius_imap::wire::{
-    Asked, Authenticate, BodyForm, BodyItem, Command, Fetch, FetchItem, List, MailCommand,
-    NumberSet, Section, SectionText, SignInAttempt, UsedFor,
+    Asked, Authenticate, BodyForm, BodyItem, Command, Fetch, FetchItem, Flags, List, MailCommand,
+    NumberSet, Section, SectionText, SignInAttempt, StoreFlags, Transfer, UsedFor,
 };
+use tabellarius_store::FlagAction;
 use tabellarius_types::limits::{
     IMAP_ENABLE_NAMES_MAX, IMAP_FETCH_FIELDS_MAX, IMAP_FETCH_ITEMS_MAX, IMAP_ID_FIELDS_MAX,
     IMAP_TAG_MAX_BYTES, MIME_DEPTH_MAX,
@@ -71,7 +73,8 @@ fn pattern(pattern: &ListMailbox<'_>) -> Vec<u8> {
 fn mail_command(body: CommandBody<'_>) -> MailCommand {
     match body {
         CommandBody::Check => MailCommand::Check,
-        CommandBody::Close | CommandBody::Unselect => MailCommand::Close,
+        CommandBody::Close => MailCommand::Close { expunges: true },
+        CommandBody::Unselect => MailCommand::Close { expunges: false },
         CommandBody::Select { mailbox, .. } => MailCommand::Select {
             name: name(&mailbox),
             read_only: false,
@@ -137,7 +140,47 @@ fn mail_command(body: CommandBody<'_>) -> MailCommand {
             sequence_set,
             macro_or_item_names,
             uid,
-        } => MailCommand::Fetch(fetch(&sequence_set, &macro_or_item_names, uid)),
+        } => fetch(&sequence_set, &macro_or_item_names, uid)
+            .map_or(MailCommand::TooMuch, MailCommand::Fetch),
+        CommandBody::Store {
+            sequence_set,
+            kind,
+            response,
+            flags,
+            uid,
+        } => {
+            let names: Vec<_> = flags.iter().map(ToString::to_string).collect();
+            let flags = Flags::of(names.iter().map(String::as_str));
+            match (numbers(&sequence_set), flags) {
+                (Some(set), Ok(flags)) => MailCommand::Store(StoreFlags {
+                    set,
+                    by_uid: uid,
+                    action: match kind {
+                        StoreType::Replace => FlagAction::Replace,
+                        StoreType::Add => FlagAction::Add,
+                        StoreType::Remove => FlagAction::Remove,
+                    },
+                    silent: response == StoreResponse::Silent,
+                    flags,
+                }),
+                _ => MailCommand::TooMuch,
+            }
+        }
+        CommandBody::Copy {
+            sequence_set,
+            mailbox,
+            uid,
+        } => transfer(&sequence_set, &mailbox, uid, false),
+        CommandBody::Move {
+            sequence_set,
+            mailbox,
+            uid,
+        } => transfer(&sequence_set, &mailbox, uid, true),
+        CommandBody::Expunge => MailCommand::Expunge { only: None },
+        CommandBody::ExpungeUid { sequence_set } => match numbers(&sequence_set) {
+            Some(only) => MailCommand::Expunge { only: Some(only) },
+            None => MailCommand::TooMuch,
+        },
         CommandBody::GetQuota { root } => MailCommand::Quota {
             root: root.as_ref().to_vec(),
         },
@@ -146,6 +189,18 @@ fn mail_command(body: CommandBody<'_>) -> MailCommand {
         },
         CommandBody::SetQuota { .. } => MailCommand::SetQuota,
         other => panic!("{other:?}"),
+    }
+}
+
+fn transfer(set: &SequenceSet, to: &Mailbox<'_>, by_uid: bool, moves: bool) -> MailCommand {
+    match numbers(set) {
+        Some(set) => MailCommand::Transfer(Transfer {
+            set,
+            by_uid,
+            moves,
+            name: name(to),
+        }),
+        None => MailCommand::TooMuch,
     }
 }
 
@@ -293,10 +348,15 @@ fn in_one_case(mut command: MailCommand) -> MailCommand {
             reference: name, ..
         } => vec![name],
         MailCommand::Rename { from, to } => vec![from, to],
-        MailCommand::QuotaRoot { name } => vec![name],
+        MailCommand::QuotaRoot { name } | MailCommand::Transfer(Transfer { name, .. }) => {
+            vec![name]
+        }
         MailCommand::Check
-        | MailCommand::Close
+        | MailCommand::Close { .. }
         | MailCommand::Fetch(_)
+        | MailCommand::Store(_)
+        | MailCommand::Expunge { .. }
+        | MailCommand::TooMuch
         | MailCommand::Quota { .. }
         | MailCommand::SetQuota => vec![],
     };
@@ -357,13 +417,11 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
             },
             asked,
         ) if names.is_empty() => assert_eq!(asked, &Asked::Mail(None)),
-        // `UID` before a command that is not served.
-        (
-            CommandBody::Search { uid: true, .. }
-            | CommandBody::Store { uid: true, .. }
-            | CommandBody::Copy { uid: true, .. },
-            asked,
-        ) => assert_eq!(asked, &Asked::Mail(None)),
+        // `UID` before a command that is not served, and a message that is not
+        // taken apart from its command.
+        (CommandBody::Search { uid: true, .. } | CommandBody::Append { .. }, asked) => {
+            assert_eq!(asked, &Asked::Mail(None));
+        }
         (body, Asked::Mail(asked)) => {
             let asked = asked.as_deref().unwrap_or_else(|| panic!("{body:?}"));
             assert_eq!(in_one_case(asked.clone()), mail_command(body));
@@ -397,6 +455,11 @@ fn assert_asks_for(asked: &Asked, body: CommandBody<'_>) {
                     | CommandBody::List { .. }
                     | CommandBody::Lsub { .. }
                     | CommandBody::Fetch { .. }
+                    | CommandBody::Store { .. }
+                    | CommandBody::Copy { .. }
+                    | CommandBody::Move { .. }
+                    | CommandBody::Expunge
+                    | CommandBody::ExpungeUid { .. }
                     | CommandBody::GetQuota { .. }
                     | CommandBody::GetQuotaRoot { .. }
                     | CommandBody::SetQuota { .. }

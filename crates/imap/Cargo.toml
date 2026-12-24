@@ -14,6 +14,7 @@ base64.workspace = true
 imap-codec.workspace = true
 imap-types.workspace = true
 tabellarius-delivery.workspace = true
+tabellarius-directory.workspace = true
 tabellarius-mime.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true

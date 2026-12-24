@@ -13,10 +13,11 @@ use client::{Client, Site, user};
 use tabellarius_imap::wire;
 use tabellarius_store::{MessageDetails, MessagePart, MessageText, PartContent, PartSource};
 use tabellarius_types::limits::{
-    GLIBC_MALLOC_ARENAS, IMAP_ADDRESSES_READ_BYTES, IMAP_BYTES_READ_BYTES, IMAP_DESCRIPTION_BYTES,
-    IMAP_PART_HEADER_MAX_BYTES, IMAP_READ_CHUNK_BYTES, IMAP_READS_BYTES,
-    IMAP_SESSIONS_PER_ACCOUNT_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
-    REFERENCE_LARGEST_MAILBOX_MESSAGES,
+    GLIBC_MALLOC_ARENAS, IMAP_ADDRESSES_READ_BYTES, IMAP_APPENDS_PER_ACCOUNT_MAX,
+    IMAP_BYTES_READ_BYTES, IMAP_CHANGES_BYTES, IMAP_COMMAND_MAX_BYTES, IMAP_COPY_MESSAGES_MAX,
+    IMAP_DESCRIPTION_BYTES, IMAP_PART_HEADER_MAX_BYTES, IMAP_READ_CHUNK_BYTES, IMAP_READS_BYTES,
+    IMAP_SESSIONS_PER_ACCOUNT_MAX, MESSAGE_KEYWORDS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
+    REFERENCE_LARGEST_MAILBOX_MESSAGES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
@@ -285,6 +286,7 @@ fn measure_telling(name: &str, mail: &[u8], parts: Vec<MessagePart>) -> u64 {
 
 async fn measure() {
     let site = Site::open().await;
+    uploads(&site).await;
     let messages = REFERENCE_LARGEST_MAILBOX_MESSAGES;
     site.mail.fill(user(), "Archive", messages).await;
     let largest = {
@@ -362,4 +364,107 @@ async fn measure() {
     let held = memory("RssAnon:").saturating_sub(before);
     println!("{READERS} that wait in {messages} flags: {held}");
     assert!(held <= of_sessions, "{held}");
+    drop(clients);
+
+    changes(&site).await;
+}
+
+/// Has every client say `commands` at once, and gives what that took at most.
+async fn at_once(clients: Vec<Client>, commands: &[String]) -> (Vec<Client>, u64) {
+    let before = memory("VmRSS:");
+    forget_the_peak();
+    let mut saying = JoinSet::new();
+    for (at, mut client) in clients.into_iter().enumerate() {
+        let command = commands[at % commands.len()].clone();
+        saying.spawn(async move {
+            let sent = format!("t {command}\r\n");
+            client
+                .stream
+                .write_all(sent.as_bytes())
+                .await
+                .expect("sent");
+            // What it is told of the others is more than what is measured.
+            let mut line = Vec::with_capacity(16 << 10);
+            while !line.starts_with(b"t ") {
+                line.clear();
+                while !line.ends_with(b"\r\n") {
+                    line.push(client.stream.read_u8().await.expect("more"));
+                }
+            }
+            assert!(line.starts_with(b"t OK "), "{}", line.escape_ascii());
+            client
+        });
+    }
+    let clients = saying.join_all().await;
+    (clients, memory("VmHWM:").saturating_sub(before))
+}
+
+/// The changes that take the most: the largest copy, and every keyword of as
+/// many as may be for others. One client does each first, which takes what is
+/// taken once and for all.
+async fn changes(site: &Site) {
+    let words = |start: &str| {
+        let words: Vec<_> = (0..MESSAGE_KEYWORDS_MAX)
+            .map(|at| format!("{start}{at}"))
+            .collect();
+        words.join(" ")
+    };
+    // Several commits of each session.
+    let messages = 200;
+    let replace = |start| format!("STORE 1:{messages} FLAGS.SILENT ({})", words(start));
+    let copy = |to| format!("COPY 1:{IMAP_COPY_MESSAGES_MAX} {to}");
+    let mut clients = readers(site, "Archive").await;
+    for (first, then) in [
+        (vec![copy("Junk")], [copy("INBOX"), copy("Sent")]),
+        (
+            vec![replace("some"), replace("other")],
+            [replace("some"), replace("other")],
+        ),
+    ] {
+        let mut others = clients.split_off(1);
+        for command in first {
+            (clients, _) = at_once(clients, &[command]).await;
+        }
+        clients.append(&mut others);
+        // What the connections of the store keep of its pages has a line of
+        // its own.
+        let read = [format!("FETCH 1:{messages} FLAGS")];
+        (clients, _) = at_once(clients, &read).await;
+        let peak;
+        (clients, peak) = at_once(clients, &then).await;
+        let asked = then[0].split('(').next().expect("some");
+        println!("{READERS} that say {asked}: {peak}");
+        let most = IMAP_CHANGES_BYTES + READERS as u64 * OF_A_SESSION;
+        assert!(peak <= most, "{peak}");
+    }
+}
+
+/// The largest messages, as many as an account may send at once.
+async fn uploads(site: &Site) {
+    let mut clients = Vec::new();
+    for _ in 0..IMAP_APPENDS_PER_ACCOUNT_MAX {
+        clients.push(site.client().await);
+    }
+    let length = MESSAGE_SIZE_MAX_DEFAULT_BYTES;
+    let line = [&[b'x'; 1_022][..], b"\r\n"].concat();
+    let before = memory("VmRSS:");
+    forget_the_peak();
+    for client in &mut clients {
+        let sent = format!("t APPEND Sent {{{length}}}\r\n");
+        client
+            .stream
+            .write_all(sent.as_bytes())
+            .await
+            .expect("sent");
+        assert_eq!(client.response().await, "+ Go on");
+        for _ in 0..length / line.len() - 1 {
+            client.stream.write_all(&line).await.expect("sent");
+        }
+    }
+    let held = memory("VmHWM:").saturating_sub(before);
+    println!("{IMAP_APPENDS_PER_ACCOUNT_MAX} that send {length}: {held}");
+    // The place of a long command, for the chunk of the file, after what the
+    // spool holds of a message at first.
+    let of_each = OF_A_SESSION + (IMAP_COMMAND_MAX_BYTES + SPOOL_MEMORY_PER_MESSAGE_BYTES) as u64;
+    assert!(held <= clients.len() as u64 * of_each, "{held}");
 }

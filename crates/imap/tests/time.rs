@@ -19,9 +19,10 @@ use support::{
 };
 use tabellarius_imap::{Event, serve, serve_plaintext};
 use tabellarius_types::limits::{
-    IMAP_COMMAND_TIMEOUT, IMAP_IDLE_TIMEOUT, IMAP_LINGER, IMAP_LIST_PATTERNS_MAX,
-    IMAP_LONG_COMMAND_TIMEOUT, IMAP_LONG_COMMANDS_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX,
-    IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_SIGN_IN_TIMEOUT, IMAP_STRANGER_COMMAND_MAX_BYTES,
+    IMAP_APPEND_SILENCE_MAX, IMAP_APPENDS_PER_ACCOUNT_MAX, IMAP_COMMAND_TIMEOUT, IMAP_IDLE_TIMEOUT,
+    IMAP_LINGER, IMAP_LIST_PATTERNS_MAX, IMAP_LONG_COMMAND_TIMEOUT, IMAP_LONG_COMMANDS_MAX,
+    IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SESSIONS_PER_ACCOUNT_MAX, IMAP_SIGN_IN_TIMEOUT,
+    IMAP_STRANGER_COMMAND_MAX_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::task::JoinHandle;
@@ -500,10 +501,10 @@ async fn every_event_happens() {
     let sent = format!(
         "a LOGIN 7 \"{PASSWORD}\"\r\nb SELECT Archive\r\nc FETCH 1 BODY.PEEK[]\r\nd LOGOUT\r\n"
     );
-    let reading = Stage::over(Arc::clone(&mail.store));
+    let reading = Stage::over(mail.kept());
     let heard = reading.hear(Over::Tls, &[sent.as_bytes()], true).await;
     seen.extend(heard.events);
-    let without_room = Stage::with_room(Arc::clone(&mail.store), 0);
+    let without_room = Stage::with_room(mail.kept(), 0);
     let too_many = vec!["x"; IMAP_LIST_PATTERNS_MAX + 1].join(" ");
     let sent = format!(
         "a LOGIN 7 \"{PASSWORD}\"\r\nb SELECT INBOX\r\nc LIST \"\" ({too_many})\r\nd LOGOUT\r\n"
@@ -523,6 +524,38 @@ async fn every_event_happens() {
         sleep(Duration::from_millis(1)).await;
         open.push((peer, session));
     }
+    // The places of the large messages, one more than there are. A clock that
+    // stands still jumps while a session waits for the store, and would end
+    // those that have a place: it runs until the last one waits for its own.
+    tokio::time::resume();
+    let large = SPOOL_MEMORY_PER_MESSAGE_BYTES + 1;
+    let sent = format!("a LOGIN 7 \"{PASSWORD}\"\r\nb APPEND INBOX {{{large}}}\r\n");
+    for _ in 0..IMAP_APPENDS_PER_ACCOUNT_MAX {
+        let (mut peer, session) = connect(&reading, ());
+        peer.write_all(sent.as_bytes()).await.expect("sent");
+        read_until(&mut peer, "+ Go on").await;
+        open.push((peer, session));
+    }
+    let last = [sent.as_bytes()];
+    let uploading = open.len() - IMAP_APPENDS_PER_ACCOUNT_MAX;
+    let (heard, ()) = tokio::join!(reading.hear(Over::Tls, &last, true), async {
+        sleep(Duration::from_secs(1)).await;
+        tokio::time::pause();
+        // They send now and then, and keep their places so.
+        for _ in 0..3 {
+            for (peer, _) in &mut open[uploading..] {
+                peer.write_all(b"x").await.expect("sent");
+            }
+            sleep(IMAP_APPEND_SILENCE_MAX / 2).await;
+        }
+    });
+    assert!(
+        heard
+            .lines
+            .iter()
+            .any(|line| line.starts_with("b NO [LIMIT] "))
+    );
+    seen.extend(heard.events);
     seen.extend(stage.site.events.lock().unwrap().iter().copied());
     for event in Event::ALL {
         assert!(seen.contains(event), "{event:?} never happens");

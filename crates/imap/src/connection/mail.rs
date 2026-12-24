@@ -9,15 +9,16 @@ use std::borrow::Cow;
 use imap_types::status::StatusDataItemName;
 use tabellarius_store::{
     Batch, ChangePosition, Committed, DatabaseName, Mailbox, MailboxError, MailboxFamily,
-    MailboxKey, MailboxName, MailboxOp, Selecting, StoreError,
+    MailboxKey, MailboxName, MailboxOp, Selecting, Store, StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
-use tabellarius_types::id::AccountId;
+use tabellarius_types::id::{AccountId, MailboxId};
 use tabellarius_types::limits::{MAIL_OP_MESSAGES_MAX, MAIL_PAGE_MESSAGES_MAX};
 
 use super::*;
 use crate::mail_command::{MailCommand, UsedFor};
 use crate::name::{DELIMITER, NameForm, shown, special_use_of_name};
+use crate::number_set::{NumberSet, Places};
 use crate::response;
 use crate::scanner::Scanner;
 use crate::session::Selected;
@@ -31,6 +32,10 @@ const DELETION_ATTEMPTS: usize = 3;
 pub(super) type Answer = Cow<'static, str>;
 
 pub(super) const DONE: Answer = Cow::Borrowed("OK Done");
+/// After a command that names messages by their numbers (RFC 5530).
+pub(super) const SOME_ARE_GONE: Answer =
+    Cow::Borrowed("NO [EXPUNGEISSUED] Some of the messages have been deleted");
+pub(super) const UNAVAILABLE: Answer = Cow::Borrowed("NO [UNAVAILABLE] Try again later");
 const NONEXISTENT: Answer = Cow::Borrowed("NO [NONEXISTENT] There is no such Mailbox");
 pub(super) const WAS_DELETED: &str = "NO [NONEXISTENT] The selected Mailbox was deleted";
 const NO_ROOM: Answer = Cow::Borrowed(
@@ -76,20 +81,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             () = cut.cancelled() => return Ok(Some(self.say_goodbye())),
             worked = Box::pin(self.carry_out(command, removals)) => worked,
         };
-        let answer = match worked {
-            Ok(answer) => answer,
+        Ok(match self.answer_to(worked)? {
+            Ok(answer) => {
+                self.visit.session.finish(tag, &answer, &mut self.output);
+                None
+            }
+            Err(ended) => Some(ended),
+        })
+    }
+
+    /// What a command is answered after `worked`, or how the session ended.
+    pub(super) fn answer_to(
+        &mut self,
+        worked: Result<Answer, Halt>,
+    ) -> io::Result<Result<Answer, Ended>> {
+        Ok(match worked {
+            Ok(answer) => Ok(answer),
             Err(Halt::Unavailable(error)) => {
                 self.report(&error);
-                Cow::Borrowed("NO [UNAVAILABLE] Try again later")
+                Ok(UNAVAILABLE)
             }
             Err(Halt::Failed(error)) => return Err(error),
-            Err(Halt::Late) => return Ok(Some(self.close_late())),
-            Err(Halt::SignedOut) => return Ok(Some(self.sign_out())),
-            Err(Halt::Stopping) => return Ok(Some(self.say_goodbye())),
-            Err(Halt::Broken) => return Ok(Some(Ended::ByServer)),
-        };
-        self.visit.session.finish(tag, &answer, &mut self.output);
-        Ok(None)
+            Err(Halt::Late) => Err(self.close_late()),
+            Err(Halt::SignedOut) => Err(self.sign_out()),
+            Err(Halt::Stopping) => Err(self.say_goodbye()),
+            Err(Halt::Broken) => Err(Ended::ByServer),
+        })
     }
 
     /// Tells the changes of the selected Mailbox before the answer that starts
@@ -121,7 +138,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }
     }
 
-    pub(super) fn report(&self, error: &StoreError) {
+    pub(super) fn report(&self, error: &dyn std::error::Error) {
         self.server.site.count(Event::MailUnavailable);
         let causes = causes(error);
         tracing::error!("the mail of an account cannot be read or changed: {causes}");
@@ -136,13 +153,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             // The session lets nobody else through.
             return Ok(Cow::Borrowed("NO Sign in first"));
         };
+        if self.long_answer.is_some() {
+            // Whatever this one waits for, whoever holds it may wait for the
+            // places of the answer before.
+            self.send().await?;
+        }
         let answer = match command {
             MailCommand::Check => return self.check().await,
             MailCommand::Fetch(fetch) => self.fetch(account, fetch).await?,
+            MailCommand::Store(change) => self.store_flags(account, change).await?,
+            MailCommand::Transfer(transfer) => self.transfer(account, transfer).await?,
+            MailCommand::Expunge { only } => self.expunge(account, only).await?,
+            MailCommand::TooMuch => {
+                Cow::Borrowed("NO [LIMIT] The command asks for too much at once")
+            }
             MailCommand::Quota { root } => self.quota(account, &root).await?,
             MailCommand::QuotaRoot { name } => self.quota_root(account, &name).await?,
             MailCommand::SetQuota => Cow::Borrowed("NO [NOPERM] The administrator sets the quotas"),
-            MailCommand::Close => {
+            MailCommand::Close { expunges } => {
+                if expunges {
+                    self.expunge_unseen(account).await?;
+                }
                 self.visit.session.selected = Selected::Nothing;
                 return Ok(DONE);
             }
@@ -163,14 +194,58 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 self.lsub(account, reference, pattern).await?
             }
         };
-        match self.refresh_or_warn(removals).await {
-            // The command itself was done, and its client is told so, whatever
-            // ends the session next.
-            Err(Halt::Unavailable(error)) => self.report(&error),
-            Err(Halt::SignedOut) => {}
-            refreshed => refreshed?,
-        }
+        self.catch_up(removals).await?;
         Ok(answer)
+    }
+
+    /// Tells what changed before the answer to a command that was done: its
+    /// client is told that, whatever ends the session next.
+    pub(super) async fn catch_up(&mut self, removals: Removals) -> Result<(), Halt> {
+        match self.refresh_or_warn(removals).await {
+            Err(Halt::Unavailable(error)) => {
+                self.report(&error);
+                Ok(())
+            }
+            Err(Halt::SignedOut) => Ok(()),
+            refreshed => refreshed,
+        }
+    }
+
+    /// Whether a command of several slices goes on with the next one. What was
+    /// committed stays.
+    pub(super) fn go_on_with_a_slice(&mut self) -> Result<(), Halt> {
+        if self.visit.stop.goodbye.is_cancelled() {
+            return Err(Halt::Stopping);
+        }
+        self.go_on()
+    }
+
+    /// The messages `set` names in the selected Mailbox, or the answer when it
+    /// names none there can be.
+    pub(super) async fn choose(
+        &mut self,
+        account: AccountId,
+        set: NumberSet,
+        by_uid: bool,
+    ) -> Result<Result<Chosen, Answer>, Halt> {
+        let Selected::Open(view) = &self.visit.session.selected else {
+            self.visit.session.selected = Selected::Nothing;
+            return Ok(Err(Cow::Borrowed(WAS_DELETED)));
+        };
+        let places = if by_uid {
+            let last = last_uid(&self.server.store, account, view, &set).await?;
+            set.places_by_uid(view.uids(), last)
+        } else {
+            match set.places_by_number(view.uids()) {
+                Some(places) => places,
+                None => return Ok(Err(Cow::Borrowed("BAD There is no such message"))),
+            }
+        };
+        Ok(Ok(Chosen {
+            mailbox: view.mailbox,
+            read_only: view.read_only,
+            places,
+        }))
     }
 
     /// Stops a command between two of its answers once the sign-in is over.
@@ -224,12 +299,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         MailboxName::parse(&name).map_err(|error| format!("NO [CANNOT] {error}").into())
     }
 
-    async fn find(&mut self, account: AccountId, name: &[u8]) -> Result<Option<Mailbox>, Halt> {
+    pub(super) async fn find(
+        &mut self,
+        account: AccountId,
+        name: &[u8],
+    ) -> Result<Option<Mailbox>, Halt> {
         let Some(name) = self.existing(name) else {
             return Ok(None);
         };
         let key = MailboxKey::Name(name);
         Ok(self.server.store.mailbox(account, key).await?)
+    }
+
+    /// The User, and the client as it named itself.
+    pub(super) fn actor(&self, account: AccountId) -> Actor {
+        let actor = Actor::new(Principal::Account(account));
+        match &self.visit.session.client.name {
+            Some(client) => actor.with_client(client.as_str()),
+            None => actor,
+        }
     }
 
     /// Commits `ops` together, as the User. Gives why they were refused when
@@ -239,10 +327,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         account: AccountId,
         ops: impl IntoIterator<Item = MailboxOp>,
     ) -> Result<Result<Committed, MailboxRefusal>, Halt> {
-        let mut actor = Actor::new(Principal::Account(account));
-        if let Some(client) = &self.visit.session.client.name {
-            actor = actor.with_client(client.as_str());
-        }
+        let actor = self.actor(account);
         let store = &self.server.store;
         let mut batch = Batch::new(actor, Origin::User, store.wall_time_unix_ms()?);
         for op in ops {
@@ -476,7 +561,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
 
     /// [`Self::refresh`], for a command that does not say itself that the
     /// Mailbox is gone.
-    async fn refresh_or_warn(&mut self, removals: Removals) -> Result<(), Halt> {
+    pub(super) async fn refresh_or_warn(&mut self, removals: Removals) -> Result<(), Halt> {
         let was_open = matches!(self.visit.session.selected, Selected::Open(_));
         self.refresh(removals).await?;
         if was_open && matches!(self.visit.session.selected, Selected::Gone) {
@@ -575,9 +660,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 return Ok(());
             }
             for row in &slice.rows {
-                let Selected::Open(view) = &self.visit.session.selected else {
+                let Selected::Open(view) = &mut self.visit.session.selected else {
                     return Ok(());
                 };
+                if view.hushed == Some(row.modseq) {
+                    continue;
+                }
+                if let Ok(place) = view.owed.binary_search(&row.uid) {
+                    view.owed.remove(place);
+                }
                 if let Some(number) = view.number_of(row.uid) {
                     response::changed_flags(&mut self.output, number, row);
                 }
@@ -595,6 +686,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
         }
         Ok(())
     }
+}
+
+/// What `*` is among the UIDs of `view`: the highest one there is, which the
+/// client may not have been told of. With the last one it knows instead,
+/// `5:*` would reach below 5, to messages it does not name.
+pub(super) async fn last_uid(
+    store: &Store,
+    account: AccountId,
+    view: &View,
+    set: &NumberSet,
+) -> Result<u32, StoreError> {
+    let known = view.uids().last().copied().unwrap_or(0);
+    if !set.has_star() {
+        return Ok(known);
+    }
+    let highest = store.highest_uid(account, view.mailbox).await?;
+    Ok(highest.unwrap_or(0).max(known))
 }
 
 /// Whether the client hears of the messages that left, which changes the
@@ -617,10 +725,18 @@ impl Removals {
     }
 }
 
+/// The messages a command is about.
+pub(super) struct Chosen {
+    pub(super) mailbox: MailboxId,
+    /// Whether nothing may change there.
+    pub(super) read_only: bool,
+    pub(super) places: Places,
+}
+
 /// `error` and what caused it, on one line.
-pub(super) fn causes(error: &StoreError) -> String {
+pub(super) fn causes(error: &dyn std::error::Error) -> String {
     let mut causes = error.to_string();
-    let mut cause = std::error::Error::source(error);
+    let mut cause = error.source();
     while let Some(error) = cause {
         causes.push_str(": ");
         causes.push_str(&error.to_string());
@@ -631,25 +747,28 @@ pub(super) fn causes(error: &StoreError) -> String {
 
 /// Why the ops of a command were refused, for its client.
 pub(super) struct MailboxRefusal {
-    code: &'static str,
+    pub(super) code: &'static str,
     why: String,
     /// Mail came between the reading and the ops: the same may succeed now.
     is_for_new_mail: bool,
 }
 
 impl MailboxRefusal {
-    fn answer(self) -> Answer {
+    pub(super) fn answer(self) -> Answer {
         format!("NO [{}] {}", self.code, self.why).into()
     }
 }
 
+/// The code of a refusal for a Mailbox that is not there.
+pub(super) const GONE: &str = "NONEXISTENT";
+
 /// What a client is told of `error`, or nothing when it did not cause it.
-fn refusal(error: &MailboxError) -> Option<MailboxRefusal> {
+pub(super) fn refusal(error: &MailboxError) -> Option<MailboxRefusal> {
     let code = match error {
         MailboxError::MailboxExists => "ALREADYEXISTS",
         MailboxError::NoSuchMailbox { .. } => {
             return Some(MailboxRefusal {
-                code: "NONEXISTENT",
+                code: GONE,
                 why: "There is no such Mailbox".to_owned(),
                 is_for_new_mail: false,
             });
@@ -660,7 +779,9 @@ fn refusal(error: &MailboxError) -> Option<MailboxRefusal> {
         | MailboxError::RenamedBelowItself
         | MailboxError::RoleBelowTrash
         | MailboxError::Name(_) => "CANNOT",
-        MailboxError::TooManyMailboxes => "LIMIT",
+        MailboxError::TooManyMailboxes
+        | MailboxError::TooManyKeywords
+        | MailboxError::UidsExhausted => "LIMIT",
         MailboxError::TooManyMessages => "INUSE",
         _ => return None,
     };

@@ -20,20 +20,20 @@ use tabellarius_imap::{
     Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Visit, serve,
     serve_plaintext,
 };
-use tabellarius_store::Store;
 use tabellarius_types::SystemClock;
 use tabellarius_types::id::{AccountId, AllocatedId};
-use tabellarius_types::limits::IMAP_SELECTED_MESSAGES_MAX;
+use tabellarius_types::limits::{IMAP_SELECTED_MESSAGES_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES};
 use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
-use super::mail_store::empty_store;
+use super::mail_store::{Kept, empty_store};
 
 /// The password of every account.
 pub const PASSWORD: &str = "correct horse";
 /// What is listed once somebody signed in.
-pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE NAMESPACE UNSELECT CHILDREN \
+pub const SIGNED_IN: &str = "CAPABILITY IMAP4rev1 LITERAL+ ID ENABLE NAMESPACE UNSELECT UIDPLUS MOVE \
+     CHILDREN \
      LIST-EXTENDED LIST-STATUS SPECIAL-USE STATUS=SIZE BINARY QUOTA QUOTA=RES-STORAGE UTF8=ACCEPT";
 /// The user whose sign-in takes [`SLOW_SIGN_IN`].
 pub const SLOW: &str = "slow";
@@ -114,6 +114,8 @@ pub struct Counters {
     pub is_broken: AtomicBool,
     /// The bytes every account may take.
     pub quota: Mutex<Option<u64>>,
+    /// The largest message, unless it is the default.
+    pub largest: Mutex<Option<usize>>,
 }
 
 impl Site for Counters {
@@ -125,6 +127,11 @@ impl Site for Counters {
 
     fn quota_bytes(&self, _: AccountId) -> Option<u64> {
         *self.quota.lock().unwrap()
+    }
+
+    fn max_message_size(&self) -> usize {
+        let largest = *self.largest.lock().unwrap();
+        largest.unwrap_or(MESSAGE_SIZE_MAX_DEFAULT_BYTES)
     }
 
     fn count(&self, event: Event) {
@@ -164,17 +171,17 @@ impl Default for Stage {
 }
 
 impl Stage {
-    /// One whose mail is in `store`.
-    pub fn over(store: Arc<Store>) -> Self {
-        Self::with_room(store, IMAP_SELECTED_MESSAGES_MAX)
+    /// One whose mail is in the store of `kept`.
+    pub fn over(kept: Kept) -> Self {
+        Self::with_room(kept, IMAP_SELECTED_MESSAGES_MAX)
     }
 
     /// The same, with room for so many messages in the selected Mailboxes.
-    pub fn with_room(store: Arc<Store>, messages: usize) -> Self {
+    pub fn with_room((store, directory): Kept, messages: usize) -> Self {
         let accounts = Arc::new(Accounts::default());
         let site = Arc::new(Counters::default());
         let delivery = Arc::new(Delivery::new(Arc::new(SystemClock)));
-        let server = Server::new(site.clone(), store, Arc::clone(&delivery));
+        let server = Server::new(site.clone(), store, directory, Arc::clone(&delivery));
         Self {
             server: Arc::new(server.selecting_at_most(messages)),
             delivery,

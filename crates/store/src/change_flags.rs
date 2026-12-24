@@ -80,6 +80,20 @@ struct Prepared {
     /// replay has nothing to do with them.
     #[serde(skip)]
     modified: Vec<u32>,
+    /// It is no part of the change either.
+    #[serde(skip)]
+    outcome: FlagOutcome,
+}
+
+/// What a [`ChangeFlags`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlagOutcome {
+    /// The highest MODSEQ the Mailbox had before. Whoever told the changes of
+    /// others up to there knows that a message with the MODSEQ of the op has
+    /// no other change to tell.
+    pub follows: u64,
+    /// How many of the UIDs name no message.
+    pub passed_over: usize,
 }
 
 /// The keywords one message gets and loses.
@@ -124,6 +138,11 @@ impl ChangeFlags {
             .unwrap_or_default()
     }
 
+    /// What whoever asked for the op learns of it, once it is prepared.
+    pub fn outcome(&self) -> Option<FlagOutcome> {
+        self.0.prepared().ok().map(|prepared| prepared.outcome)
+    }
+
     pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {
         let Asked {
             mailbox,
@@ -132,7 +151,10 @@ impl ChangeFlags {
             unchanged_since,
         } = self.0.asked()?;
         let uids = distinct(uids)?;
-        FoundMailbox::find(prepare, mailbox)?;
+        let mut outcome = FlagOutcome {
+            follows: FoundMailbox::find(prepare, mailbox)?.highest_modseq,
+            passed_over: 0,
+        };
         let mut membership = prepare.statement(MEMBERSHIP)?;
         let mut keywords = prepare.statement(KEYWORDS_OF)?;
         let (mut messages, mut marks, mut modified) = (Vec::new(), Vec::new(), Vec::new());
@@ -142,6 +164,7 @@ impl ChangeFlags {
                 Ok((id_at::<MessageId>(row, 0)?, row.get::<_, bool>(1)?, modseq))
             })?;
             let Some((id, was_deleted, modseq)) = found else {
+                outcome.passed_over += 1;
                 continue;
             };
             if unchanged_since.is_some_and(|unchanged_since| modseq > unchanged_since) {
@@ -171,6 +194,7 @@ impl ChangeFlags {
             mailbox,
             marks,
             modified,
+            outcome,
         })))
     }
 
@@ -228,6 +252,7 @@ impl ChangeFlags {
                 deleted: true,
             }],
             modified: Vec::new(),
+            outcome: FlagOutcome::default(),
         }))
     }
 }

@@ -1,6 +1,7 @@
 //! Reads the tokens of a command the receiver gave whole.
 
 use imap_types::utils::indicators::{is_astring_char, is_atom_char, is_list_char};
+use tabellarius_store::FlagAction;
 use tabellarius_types::limits::IMAP_TAG_MAX_BYTES;
 use zeroize::Zeroizing;
 
@@ -107,6 +108,53 @@ impl<'a> Scanner<'a> {
     pub(crate) fn attribute(&mut self) -> Option<&'a str> {
         self.byte(b'\\')?;
         self.atom()
+    }
+
+    /// A flag, with its backslash if it has one.
+    pub(crate) fn flag(&mut self) -> Option<&'a str> {
+        let all = self.0;
+        let backslash = usize::from(self.byte(b'\\').is_some());
+        let length = self.atom()?.len();
+        std::str::from_utf8(&all[..backslash + length]).ok()
+    }
+
+    /// `FLAGS`, with a sign and `.SILENT` or without: what becomes of the
+    /// flags, and whether the client does not want to hear of it.
+    pub(crate) fn flag_action(&mut self) -> Option<(FlagAction, bool)> {
+        let action = if self.byte(b'+').is_some() {
+            FlagAction::Add
+        } else if self.byte(b'-').is_some() {
+            FlagAction::Remove
+        } else {
+            FlagAction::Replace
+        };
+        let name = self.item_name()?;
+        let is_silent = name.eq_ignore_ascii_case("FLAGS.SILENT");
+        (is_silent || name.eq_ignore_ascii_case("FLAGS")).then_some((action, is_silent))
+    }
+
+    /// A date in quotes, with them.
+    pub(crate) fn quoted_date(&mut self) -> Option<&'a [u8]> {
+        let content = self.0.strip_prefix(b"\"")?;
+        let length = content.iter().position(|&byte| byte == b'"')?;
+        let (date, rest) = self.0.split_at(length + 2);
+        self.0 = rest;
+        Some(date)
+    }
+
+    /// Whether all that is left announces a literal.
+    pub(crate) fn is_at_announcement(&self) -> bool {
+        let mut rest = *self;
+        let is_announced =
+            rest.byte(b'{').is_some() && rest.word(|byte| byte.is_ascii_digit()).is_some();
+        let _ = rest.byte(b'+');
+        is_announced && rest.0 == b"}\r\n"
+    }
+
+    /// The same for one that may hold any byte (RFC 3516).
+    pub(crate) fn is_at_binary_announcement(&self) -> bool {
+        let mut rest = *self;
+        rest.byte(b'~').is_some() && rest.is_at_announcement()
     }
 
     pub(crate) fn open(&mut self) -> Option<()> {

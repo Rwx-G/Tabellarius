@@ -53,6 +53,27 @@ fn keywords(member: &Membership) -> Vec<&str> {
 }
 
 #[test]
+fn a_change_of_flags_says_what_it_follows() {
+    run(async {
+        let site = Site::open("follows").await;
+        let inbox = site.role(MailboxRole::Inbox).await;
+        site.append(AT, inbox, b'a', &[]).await;
+        for change in [mark(), mark(), flags(FlagAction::Add, &["work"], false)] {
+            let before = site.mail().await[&inbox].mailbox.highest_modseq;
+            let op = MailboxOp::change_flags(inbox, vec![1, 9], change);
+            let MailboxOp::ChangeFlags(op) = site.act(AT, op).await.expect("done") else {
+                panic!("another op");
+            };
+            let expected = crate::FlagOutcome {
+                follows: before,
+                passed_over: 1,
+            };
+            assert_eq!(op.outcome(), Some(expected));
+        }
+    });
+}
+
+#[test]
 fn keywords_show_in_every_mailbox_and_the_mark_in_one() {
     run(async {
         let site = Site::open("flags").await;
@@ -1027,6 +1048,8 @@ fn no_message_costs_a_scan() {
             &listed_after,
             &listed_below,
             crate::mail_views::UIDS,
+            crate::mail_views::HIGHEST_UID,
+            crate::mail_views::MARKED,
             crate::mail_views::FIRST_UNSEEN,
             crate::change_flags::MEMBERSHIP,
             crate::change_flags::KEYWORDS_OF,

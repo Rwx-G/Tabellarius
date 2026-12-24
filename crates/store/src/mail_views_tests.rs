@@ -2,14 +2,14 @@
 
 use tabellarius_types::actor::Origin;
 use tabellarius_types::limits::{
-    MAIL_SLICE_ROWS_MAX, MAIL_SLICE_TEXT_BYTES, MAILBOX_NAME_MAX_BYTES,
+    MAIL_OP_MESSAGES_MAX, MAIL_SLICE_ROWS_MAX, MAIL_SLICE_TEXT_BYTES, MAILBOX_NAME_MAX_BYTES,
 };
 
 use crate::change_flags::{FlagAction, FlagChange};
 use crate::mail_test_support::{AT, Site, account, keywords_of, named, run};
 use crate::{
-    Asked, ChangePosition, Listed, MailboxKey, MailboxOp, MailboxRole, MessageFlags, Selecting,
-    StatusItem,
+    Asked, ChangePosition, DatabaseName, Listed, MailboxKey, MailboxOp, MailboxRole, MessageFlags,
+    Selecting, StatusItem,
 };
 
 fn asked(items: &[StatusItem]) -> Asked {
@@ -71,6 +71,54 @@ fn a_status_has_the_items_asked_for_alone() {
 }
 
 #[test]
+fn the_marked_messages_come_in_slices_an_op_takes() {
+    run(async {
+        let site = Site::open("marked").await;
+        let inbox = site.role(MailboxRole::Inbox).await;
+        let marked = async |after| {
+            let read = site.store().marked_uids(account(), inbox, after);
+            let slice = read.await.expect("read");
+            (slice.rows, slice.has_more)
+        };
+        for fill in *b"abc" {
+            site.append(AT, inbox, fill, &[]).await;
+        }
+        assert_eq!(marked(0).await, (vec![], false));
+        let mark = FlagChange {
+            action: FlagAction::Add,
+            keywords: keywords_of(&[]),
+            deleted: true,
+        };
+        let op = MailboxOp::change_flags(inbox, vec![1, 3], mark);
+        site.act(AT, op).await.expect("marked");
+        assert_eq!(marked(0).await, (vec![1, 3], false));
+        assert_eq!(marked(1).await, (vec![3], false));
+        assert_eq!(marked(3).await, (vec![], false));
+
+        // One more than an op takes.
+        let count = MAIL_OP_MESSAGES_MAX + 1;
+        let sql = format!(
+            "CREATE TEMP TABLE numbers AS
+                 WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+                 SELECT 100 + i AS i FROM n;
+             INSERT INTO messages (id, thread_id, blob_id, size, received_at, base_subject, details)
+                 SELECT i, thread_id, blob_id || i, size, received_at, base_subject, details
+                 FROM messages, numbers WHERE id = 1;
+             INSERT INTO memberships
+                 SELECT mailbox_id, i, i, modseq, received_at, 1
+                 FROM memberships, numbers WHERE uid = 1;
+             DROP TABLE numbers;"
+        );
+        let database = DatabaseName::Account(account());
+        site.store().tamper(database, sql).await.expect("filled");
+        let (rows, has_more) = marked(100).await;
+        assert_eq!((rows.len(), rows[0], has_more), (count - 1, 101, true));
+        let last = 100 + count as u32;
+        assert_eq!(marked(rows[count - 2]).await, (vec![last], false));
+    });
+}
+
+#[test]
 fn a_mailbox_opens_with_its_uids_once_there_is_room_for_them() {
     run(async {
         let site = Site::open("open").await;
@@ -95,6 +143,10 @@ fn a_mailbox_opens_with_its_uids_once_there_is_room_for_them() {
             panic!("it is there");
         };
         assert_eq!(opened.uids, [1, 3, 4, 5]);
+        let highest = async |mailbox| site.store().highest_uid(account(), mailbox).await;
+        assert_eq!(highest(work).await.expect("read"), Some(5));
+        let inbox = site.role(MailboxRole::Inbox).await;
+        assert_eq!(highest(inbox).await.expect("read"), None);
         assert_eq!(opened.uids.capacity(), opened.uids.len());
         assert_eq!(opened.first_unseen, Some(2));
         assert_eq!(opened.room, 4);

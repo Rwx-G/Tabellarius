@@ -3,9 +3,10 @@
 # server in the DNS: the server gets a certificate from pebble, an account is
 # created and its holder sets a password, and the client of OpenSSL signs in
 # with it on ports 993 and 143. Messages sent to port 25 are read over IMAP
-# byte for byte, and are the same under the same UIDs after a restart. An App
-# password signs in too, and its revocation ends the session it opened. Neither the log, at its most
-# talkative, nor the data directory then holds a password.
+# byte for byte, and are the same under the same UIDs after a restart. Others
+# are added over IMAP, flagged, moved and removed. An App password signs in
+# too, and its revocation ends the session it opened. Neither the log, at its
+# most talkative, nor the data directory then holds a password.
 set -eu
 
 HOST_NAME=mx.test
@@ -101,6 +102,24 @@ read_all() {
       || fail "message $MESSAGE does not begin where it should"
   done
 }
+# The last one is large enough for a file of the spool.
+for MESSAGE in 1 2 3; do
+  read_mail Drafts --upload-file "$SITE/sent/$MESSAGE" || fail "message $MESSAGE was not added"
+  read_mail "Drafts;UID=$MESSAGE" | cmp - "$SITE/sent/$MESSAGE" \
+    || fail "message $MESSAGE was added as another one"
+done
+SAID=$(say 993 "$LOGIN
+c SELECT Drafts
+d STORE 1:2 +FLAGS (\\Deleted)
+e MOVE 3 Archive
+f CLOSE
+g STATUS Drafts (MESSAGES)
+h STATUS Archive (MESSAGES)")
+has "$SAID" 'd OK '
+has "$SAID" '\* OK \[COPYUID [1-9][0-9]* 3 1\] '
+has "$SAID" 'f OK '
+has "$SAID" '\* STATUS Drafts (MESSAGES 0)'
+has "$SAID" '\* STATUS Archive (MESSAGES 1)'
 read_all before
 has "$(cat "$SITE/before/status")" '\* STATUS INBOX (MESSAGES 3 UIDNEXT 4 UIDVALIDITY [1-9]'
 stop_server

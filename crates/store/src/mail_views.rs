@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use rusqlite::{Connection, OptionalExtension};
 use tabellarius_types::id::{AccountId, MailboxId};
 use tabellarius_types::limits::{
-    FIRST_UNSEEN_LOOKED_AT_MAX, MAIL_SLICE_ROWS_MAX, MAIL_SLICE_TEXT_BYTES,
+    FIRST_UNSEEN_LOOKED_AT_MAX, MAIL_OP_MESSAGES_MAX, MAIL_SLICE_ROWS_MAX, MAIL_SLICE_TEXT_BYTES,
 };
 
 use crate::Store;
@@ -169,6 +169,10 @@ pub enum Selecting<R> {
     NoRoom,
 }
 
+pub(crate) const MARKED: &str = "SELECT uid FROM memberships
+     WHERE mailbox_id = ?1 AND uid > ?2 AND deleted = 1 ORDER BY uid LIMIT ?3";
+
+pub(crate) const HIGHEST_UID: &str = "SELECT max(uid) FROM memberships WHERE mailbox_id = ?1";
 pub(crate) const UIDS: &str = "SELECT uid FROM memberships WHERE mailbox_id = ?1 ORDER BY uid";
 pub(crate) const FIRST_UNSEEN: &str = "SELECT uid FROM memberships
      WHERE mailbox_id = ?1 AND uid <= ?2
@@ -449,6 +453,39 @@ impl Store {
                 rows,
                 has_more: false,
             })
+        })
+        .await
+    }
+
+    /// The highest UID of the messages a Mailbox has now, if it has any.
+    pub async fn highest_uid(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<Option<u32>, StoreError> {
+        self.read(DatabaseName::Account(account), move |connection| {
+            connection.query_row(HIGHEST_UID, [number(mailbox)], |row| row.get(0))
+        })
+        .await
+    }
+
+    /// The UIDs of a Mailbox above `after` that are marked `\Deleted`, in
+    /// order: at most [`MAIL_OP_MESSAGES_MAX`], as many as one op removes. A
+    /// slice without more has the last of them.
+    pub async fn marked_uids(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        after: u32,
+    ) -> Result<Slice<u32>, StoreError> {
+        self.read(DatabaseName::Account(account), move |connection| {
+            let most = MAIL_OP_MESSAGES_MAX as i64;
+            let rows: Vec<u32> = connection
+                .prepare(MARKED)?
+                .query_map((number(mailbox), after, most), |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let has_more = rows.len() == MAIL_OP_MESSAGES_MAX;
+            Ok(Slice { rows, has_more })
         })
         .await
     }

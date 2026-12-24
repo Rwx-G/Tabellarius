@@ -2182,6 +2182,7 @@ dependencies = [
  "imap-codec",
  "imap-types",
  "tabellarius-delivery",
+ "tabellarius-directory",
  "tabellarius-mime",
  "tabellarius-store",
  "tabellarius-types",

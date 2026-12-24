@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tabellarius_delivery::read_message;
+use tabellarius_directory::{Directory, DirectoryFamily};
 use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{
     AppendedMessage, Batch, Committed, DatabaseName, FlagAction, FlagChange, KeyringFamily,
@@ -17,6 +18,7 @@ use tabellarius_store::{
 };
 use tabellarius_types::SystemClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId};
 use tabellarius_types::peer::OriginalClient;
 
@@ -31,10 +33,29 @@ pub fn named(name: &str) -> MailboxName {
     MailboxName::parse(name).expect("a name")
 }
 
+/// A store, and the directory of its accounts.
+pub type Kept = (Arc<Store>, Arc<Directory>);
+
+/// The directory of a store that has the accounts `numbers`.
+async fn directory(store: &Store, numbers: &[u64]) -> Arc<Directory> {
+    let mut sql = "INSERT INTO domains VALUES (1, 'example.org');".to_owned();
+    for number in numbers {
+        sql +=
+            &format!("INSERT INTO accounts VALUES ({number}, 1, 'user{number}', 0, NULL, NULL);");
+    }
+    let filled = store.tamper(DatabaseName::Global, sql).await;
+    filled.expect("filled");
+    let mail_host = DomainName::parse("mail.example.com").expect("a name");
+    let server = HostSet::new(mail_host).expect("short enough");
+    let directory = Directory::load(server, Vec::new(), store).await;
+    Arc::new(directory.expect("loaded"))
+}
+
 async fn open(root: &std::path::Path) -> Arc<Store> {
     let registry = Registry::builder()
         .family::<KeyringFamily>()
         .family::<SequenceFamily>()
+        .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
         .build()
         .expect("families");
@@ -54,28 +75,33 @@ fn new_root() -> PathBuf {
 
 /// A store without an account, the same for a whole process: no session of
 /// one reads or changes anything in it.
-pub fn empty_store() -> Arc<Store> {
-    static STORE: OnceLock<Arc<Store>> = OnceLock::new();
+pub fn empty_store() -> Kept {
+    static STORE: OnceLock<Kept> = OnceLock::new();
     let open = || {
         // The test that asks runs in a runtime of its own.
         let opening = std::thread::spawn(|| {
             let root = new_root();
             let runtime = tokio::runtime::Builder::new_current_thread().build();
-            let store = runtime.expect("a runtime").block_on(open(&root));
+            let kept = runtime.expect("a runtime").block_on(async {
+                let store = open(&root).await;
+                let directory = directory(&store, &[]).await;
+                (store, directory)
+            });
             // Nobody is left to do it at the end. The files stay with whoever
             // has them open.
             std::fs::remove_dir_all(&root).expect("removed");
-            store
+            kept
         });
         opening.join().expect("opened")
     };
-    Arc::clone(STORE.get_or_init(open))
+    STORE.get_or_init(open).clone()
 }
 
 /// A store whose accounts have their Mailboxes.
 pub struct MailStore {
     root: PathBuf,
     pub store: Arc<Store>,
+    pub directory: Arc<Directory>,
 }
 
 impl Drop for MailStore {
@@ -89,7 +115,12 @@ impl MailStore {
     pub async fn open(numbers: &[u64]) -> Self {
         let root = new_root();
         let store = open(&root).await;
-        let site = Self { root, store };
+        let directory = directory(&store, numbers).await;
+        let site = Self {
+            root,
+            store,
+            directory,
+        };
         for number in numbers {
             let account = account(*number);
             create_test_account(&site.store, account)
@@ -99,6 +130,10 @@ impl MailStore {
                 .await;
         }
         site
+    }
+
+    pub fn kept(&self) -> Kept {
+        (Arc::clone(&self.store), Arc::clone(&self.directory))
     }
 
     pub async fn try_to(

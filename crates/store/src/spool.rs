@@ -156,10 +156,31 @@ impl Spool {
             place: Some(Place::Memory(InMemory {
                 pieces: Vec::new(),
                 taken: Taken::nothing_of(&self.shared.memory),
+                reserved: 0,
                 shared: Arc::clone(&self.shared),
             })),
             size: 0,
         }
+    }
+
+    /// Starts to receive a message of `size` bytes that is sure to stay in
+    /// memory, whose room it takes at once. Nothing when it is too large for
+    /// that, or when the others have the room.
+    pub fn receive_in_memory(&self, size: usize) -> Option<SpoolWriter> {
+        let reserved = size.checked_next_multiple_of(SPOOL_PIECE_BYTES)?;
+        let mut taken = Taken::nothing_of(&self.shared.memory);
+        if reserved > self.shared.one_message || !taken.take(reserved) {
+            return None;
+        }
+        Some(SpoolWriter {
+            place: Some(Place::Memory(InMemory {
+                pieces: Vec::new(),
+                taken,
+                reserved,
+                shared: Arc::clone(&self.shared),
+            })),
+            size: 0,
+        })
     }
 
     /// The memory the messages of this spool hold together, in bytes: at
@@ -181,12 +202,18 @@ impl Spool {
 struct InMemory {
     pieces: Vec<Vec<u8>>,
     taken: Taken,
+    /// What of it no piece has yet.
+    reserved: usize,
     shared: Arc<Shared>,
 }
 
 impl InMemory {
     /// Counts one more piece, unless the message or the spool has its share.
     fn take_piece(&mut self) -> bool {
+        if let Some(rest) = self.reserved.checked_sub(SPOOL_PIECE_BYTES) {
+            self.reserved = rest;
+            return true;
+        }
         self.taken.bytes + SPOOL_PIECE_BYTES <= self.shared.one_message
             && self.taken.take(SPOOL_PIECE_BYTES)
     }
@@ -712,6 +739,32 @@ mod tests {
         drop((second, third, fourth));
         assert_eq!(fixture.spool.memory_in_use(), 0);
         assert!(fixture.files().is_empty());
+    }
+
+    #[test]
+    fn a_message_whose_size_is_known_has_its_memory_before_it_comes() {
+        let shares = Shares {
+            all: 3 * SPOOL_PIECE_BYTES,
+            one_message: 2 * SPOOL_PIECE_BYTES,
+            ..SHARES
+        };
+        let fixture = Fixture::new("spool-reserved", shares);
+        let size = SPOOL_PIECE_BYTES + 1;
+        let mut writer = fixture.spool.receive_in_memory(size).expect("room");
+        assert_eq!(fixture.spool.memory_in_use(), 2 * SPOOL_PIECE_BYTES);
+        assert!(fixture.spool.receive_in_memory(size).is_none());
+        let too_large = shares.one_message + 1;
+        assert!(fixture.spool.receive_in_memory(too_large).is_none());
+        // Another one takes what is left.
+        let _other = fixture.receive(&message(SPOOL_PIECE_BYTES), 1000);
+
+        fixture.append(&mut writer, &message(size));
+        assert_eq!(fixture.spool.memory_in_use(), shares.all);
+        let spooled = fixture.runtime.block_on(writer.finish()).expect("received");
+        assert_eq!(fixture.read(&spooled).expect("read"), message(size));
+        assert!(fixture.files().is_empty());
+        drop(spooled);
+        assert_eq!(fixture.spool.memory_in_use(), SPOOL_PIECE_BYTES);
     }
 
     #[test]

@@ -1168,6 +1168,86 @@ const _: () = assert!(
     "a poor link has no time to send the longest command"
 );
 
+/// The messages the sessions receive at once by `APPEND` for a file of the
+/// spool. Each has a place of [`IMAP_LONG_COMMANDS_MAX`] too, in whose room is
+/// the chunk of its file: half of them, so that a few slow uploads leave
+/// places to the long commands. A message that stays in the memory of the
+/// spool needs none.
+pub const IMAP_APPENDS_MAX: usize = IMAP_LONG_COMMANDS_MAX / 2;
+
+/// The messages of [`IMAP_APPENDS_MAX`] one account may send.
+pub const IMAP_APPENDS_PER_ACCOUNT_MAX: usize = IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX / 2;
+
+const _: () = assert!(IMAP_APPENDS_MAX > 0 && IMAP_APPENDS_PER_ACCOUNT_MAX > 0);
+
+/// How long the message of an `APPEND` waits for its place before its client
+/// is told to come back. Short: the client shows nothing meanwhile. An initial
+/// value, not measured.
+pub const IMAP_APPEND_PATIENCE: Duration = Duration::from_secs(60);
+
+const _: () = assert!(IMAP_APPEND_PATIENCE.as_secs() < IMAP_COMMAND_TIMEOUT.as_secs());
+
+/// How long a client that announced the message of an `APPEND` may send nothing
+/// of it: its room is one others wait for. An initial value, not measured.
+pub const IMAP_APPEND_SILENCE_MAX: Duration = Duration::from_secs(60);
+
+const _: () = assert!(IMAP_APPEND_SILENCE_MAX.as_secs() < IMAP_COMMAND_TIMEOUT.as_secs());
+
+/// The memory of the spool ([`SPOOL_MEMORY_BYTES`]) the messages one account
+/// sends by `APPEND` may take, whose room is held from their announcement on.
+/// Past it a message goes to a file, with a place of [`IMAP_APPENDS_MAX`]. An
+/// initial value, not measured.
+pub const IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES: usize = SPOOL_MEMORY_BYTES / 8;
+
+const _: () = assert!(
+    IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES >= SPOOL_MEMORY_PER_MESSAGE_BYTES
+        && IMAP_APPEND_MEMORY_PER_ACCOUNT_BYTES.is_multiple_of(SPOOL_PIECE_BYTES),
+    "the largest message kept in memory is never kept there for a client"
+);
+
+/// The slowest link a message of `APPEND` is sure to come over, in bytes a
+/// second: what a phone gets from a poor 3G link. Its time is that of a
+/// command, and that of its bytes at this rate. A value chosen here, not
+/// measured.
+pub const IMAP_APPEND_SLOWEST_BYTES_PER_SECOND: u64 = 16 * KIB;
+
+/// What is read past the largest message of one that is refused and whose
+/// client did not wait, so that the session goes on after it. Past it the
+/// session ends.
+pub const IMAP_EXCESS_BYTES_MAX: usize = SMTP_EXCESS_BYTES_MAX;
+
+/// The memory the changes of messages asked for over IMAP hold together, from
+/// their ops to what the writers made of them. A part of what
+/// [`IN_FLIGHT_BYTES`] has for the queues of the store.
+pub const IMAP_CHANGES_BYTES: u64 = MIB;
+
+const _: () = assert!(
+    IMAP_CHANGES_BYTES * 2 <= IN_FLIGHT_BYTES - SPOOL_MEMORY_BYTES as u64,
+    "the changes asked for over IMAP leave no room to the mail that comes"
+);
+
+/// What an op takes of [`IMAP_CHANGES_BYTES`] for each message it is about,
+/// its keywords excluded.
+pub const IMAP_CHANGE_MESSAGE_BYTES: u64 = 192;
+
+/// The same for each keyword a message gets or loses, its text excluded, which
+/// is there twice. An op of story 3.7 took 80 bytes for each;
+/// `crates/imap/tests/memory.rs` measures what they take together.
+pub const IMAP_CHANGE_KEYWORD_BYTES: u64 = 128;
+
+const _: () = assert!(
+    IMAP_CHANGE_MESSAGE_BYTES * MAIL_OP_MESSAGES_MAX as u64 <= IMAP_CHANGES_BYTES
+        && IMAP_CHANGE_MESSAGE_BYTES
+            + 2 * (IMAP_CHANGE_KEYWORD_BYTES * MESSAGE_KEYWORDS_MAX as u64
+                + 2 * MESSAGE_KEYWORDS_MAX_BYTES as u64)
+            <= IMAP_CHANGES_BYTES,
+    "a slice of messages, or the flags of one, could never be changed"
+);
+
+/// The messages one `COPY` takes: it is done whole or not at all, so its ops
+/// are in memory together. A `MOVE` has no such limit.
+pub const IMAP_COPY_MESSAGES_MAX: usize = (IMAP_CHANGES_BYTES / IMAP_CHANGE_MESSAGE_BYTES) as usize;
+
 /// The commands in a row a session may have refused with `BAD` before it is
 /// closed.
 pub const IMAP_BAD_COMMANDS_MAX: usize = 10;

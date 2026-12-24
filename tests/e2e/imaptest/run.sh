@@ -3,8 +3,9 @@
 # mail of two accounts, then has imaptest, the tester of Dovecot, talk to it.
 #
 #   scripts  every script of imaptest, each on its own
-#   clients  ten clients at once that select, list and read one Mailbox for
-#            half a minute, and check what they are told against what they know
+#   clients  ten clients at once that add, read, flag, copy and remove the
+#            messages of one Mailbox for half a minute, and check what they are
+#            told against what they know
 #
 # divergences.tsv has what is known to fail and why: a failure that is not
 # there fails the run, and so does one that is there and no longer happens.
@@ -80,7 +81,8 @@ done
 # (`SIGN_IN_SUCCESSES_BURST`).
 STATUS=0
 test_as clients box=INBOX clients=10 secs=30 "mbox=$SCRIPTS/default.mbox" \
-  - login=100 list=50 status=50 select=100 fetch=100 fetch2=100,30 logout=0 \
+  copybox=Archive - login=100 list=50 status=50 select=100 fetch=100 fetch2=100,30 store=50 \
+  delete=100 expunge=100 append=100,5 copy=30,5 noop=30 logout=0 \
   > "$SITE/said" || STATUS=$?
 tail -n 3 "$SITE/said"
 if [ "$STATUS" -ne 0 ] || grep -q '^Error: \|stalled for\|stopping immediately' "$SITE/said" \

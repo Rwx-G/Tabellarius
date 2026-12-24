@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "each test binary uses what it needs of it")]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use imap_codec::ResponseCodec;
 use imap_codec::decode::Decoder;
@@ -72,6 +73,11 @@ impl Client {
     pub async fn say(&mut self, command: &str) -> (Vec<String>, String) {
         let sent = format!("t {command}\r\n");
         self.stream.write_all(sent.as_bytes()).await.expect("sent");
+        self.told().await
+    }
+
+    /// What is told before the answer to the command sent, and the answer.
+    pub async fn told(&mut self) -> (Vec<String>, String) {
         let mut told = Vec::new();
         loop {
             let response = self.response().await;
@@ -106,11 +112,28 @@ impl Client {
         answer
     }
 
+    /// The client is told nothing for a while.
+    pub async fn assert_waits(&mut self) {
+        let early = tokio::time::timeout(Duration::from_millis(200), self.response()).await;
+        assert!(early.is_err(), "{early:?}");
+    }
+
     /// What is told before a command is done.
     pub async fn hear(&mut self, command: &str) -> Vec<String> {
         let (told, answer) = self.say(command).await;
         assert!(answer.starts_with("OK "), "{command}: {answer}");
         told
+    }
+
+    /// Adds `message` with `command`, which ends before its size, once the
+    /// server asks for it.
+    pub async fn append(&mut self, command: &str, message: &[u8]) -> (Vec<String>, String) {
+        let sent = format!("t {command} {{{}}}\r\n", message.len());
+        self.stream.write_all(sent.as_bytes()).await.expect("sent");
+        assert_eq!(self.response().await, "+ Go on", "{command}");
+        self.stream.write_all(message).await.expect("sent");
+        self.stream.write_all(b"\r\n").await.expect("sent");
+        self.told().await
     }
 
     pub async fn leave(mut self) {
@@ -137,7 +160,7 @@ impl Site {
     /// One whose store has the accounts `users`.
     pub async fn of(users: &[u64]) -> Self {
         let mail = MailStore::open(users).await;
-        let stage = Arc::new(Stage::over(Arc::clone(&mail.store)));
+        let stage = Arc::new(Stage::over(mail.kept()));
         Self { mail, stage }
     }
 

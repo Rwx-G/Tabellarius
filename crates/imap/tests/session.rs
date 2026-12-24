@@ -6,7 +6,6 @@ mod logs;
 mod mail_store;
 mod support;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use imap_types::utils::indicators::is_atom_char;
@@ -242,6 +241,14 @@ async fn every_capability_listed_is_served_and_no_other() {
                     "* NAMESPACE ((\"\" \"/\")) NIL NIL".to_owned(),
                 ),
                 Capability::Unselect => ("b SELECT INBOX\r\na UNSELECT", "a OK Done".to_owned()),
+                Capability::UidPlus => (
+                    "b SELECT Archive\r\na UID EXPUNGE 1",
+                    "a OK Done".to_owned(),
+                ),
+                Capability::Move => (
+                    "b SELECT INBOX\r\na MOVE 1 Archive",
+                    "a BAD There is no such message".to_owned(),
+                ),
                 Capability::Children => (
                     "a LIST \"\" INBOX",
                     "* LIST (\\HasNoChildren) \"/\" INBOX".to_owned(),
@@ -276,7 +283,7 @@ async fn every_capability_listed_is_served_and_no_other() {
             };
             let sent = format!("{sign_in}{sent}\r\n");
             // What it does not end by itself ends with its time.
-            let stage = Stage::over(Arc::clone(&mail.store));
+            let stage = Stage::over(mail.kept());
             *stage.site.quota.lock().unwrap() = Some(5 * 1_024);
             let heard = stage.hear(over, &[sent.as_bytes()], true).await;
             let is_served = heard.lines.contains(&answer);
@@ -368,15 +375,23 @@ async fn mailboxes_are_for_who_signed_in() {
         "UNSELECT",
         "CHECK",
         "SELECT",
+        "STORE 1 FLAGS ()",
+        "COPY 1 x",
+        "MOVE 1 x",
+        "EXPUNGE",
+        "UID EXPUNGE 1",
     ] {
         for over in [Over::Plaintext, Over::Tls] {
             let heard = say(over, format!("a {command}\r\n").as_bytes()).await;
             assert_eq!(heard.lines, ["a BAD Sign in first"], "{command}");
         }
     }
-    let waits = b"a SELECT {5}\r\nb NOOP\r\n";
-    let refused = ["a BAD No literal is taken here", "b OK Done"];
-    assert_eq!(say(Over::Tls, waits).await.lines, refused);
+    for command in ["SELECT", "APPEND INBOX"] {
+        let waits = format!("a {command} {{5}}\r\nb NOOP\r\n");
+        let refused = ["a BAD No literal is taken here", "b OK Done"];
+        let heard = say(Over::Tls, waits.as_bytes()).await;
+        assert_eq!(heard.lines, refused, "{command}");
+    }
 }
 
 #[tokio::test]
@@ -386,8 +401,8 @@ async fn what_is_not_served_is_refused_and_nothing_more_is_asked_for() {
         "UID FETCH 1 FLAGS",
         "X",
         // The peer waits, and is not told to send it.
-        "APPEND INBOX {3}",
-        "APPEND INBOX {3+}\r\nabc",
+        "SEARCH {3}",
+        "SEARCH {3+}\r\nabc",
     ] {
         let command = format!("a {sent}\r\n");
         for heard in [

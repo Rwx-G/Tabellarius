@@ -70,8 +70,10 @@ const EARLY_WITHIN_MS: u64 = 60;
 const RUNNING_WITHIN_MS: u64 = 400;
 /// The kills of one data directory: the checks do not grow with the loop.
 const KILLS_PER_SITE: u64 = 10;
-/// From this many kills on, one of them must have left a record open.
-const LEFT_OPEN_FROM_KILLS: u64 = 20;
+/// How many times the kills asked for the loop goes on when none of them left
+/// a record open: how fast the machine is moves that, and it may have others
+/// to serve. A loop that never sees one shows nothing.
+const KILLS_AT_MOST_TIMES: u64 = 10;
 
 /// A splitmix64 generator: the test needs reproducible draws, not
 /// cryptographic ones.
@@ -525,9 +527,14 @@ fn inbound_records_survive_forced_kills() {
     let runtime = runtime();
     let (mut total, mut records) = (Left::default(), 0);
     let mut kill = 0;
-    while kill < kills {
+    while kill < kills || (total.open == 0 && kill < KILLS_AT_MOST_TIMES * kills) {
         let site = Site::new(kill);
-        let until = kills.min(kill + KILLS_PER_SITE);
+        // Past the kills asked for, a whole directory at a time.
+        let until = if kill < kills {
+            kills.min(kill + KILLS_PER_SITE)
+        } else {
+            kill + KILLS_PER_SITE
+        };
         while kill < until {
             let early = rng.below(EARLY_EVERY) == 0;
             let within = if early {
@@ -546,8 +553,6 @@ fn inbound_records_survive_forced_kills() {
         }
         records += answered(&site.0).len();
     }
-    println!("inbound records: {kills} kills, {records} records, left behind: {total:?}");
-    if kills >= LEFT_OPEN_FROM_KILLS {
-        assert!(total.open > 0, "no kill landed in the life of a record");
-    }
+    println!("inbound records: {kill} kills, {records} records, left behind: {total:?}");
+    assert!(total.open > 0, "no kill landed in the life of a record");
 }
