@@ -2368,6 +2368,10 @@ So that forged senders are refused or filed to Junk and the results travel with 
 **When** SPF and DMARC are evaluated
 **Then** they use the original client address and HELO the relay passed on, never the relay's own address
 
+**Given** the first layer of the released server
+**When** this story lands
+**Then** the Docker harness has a refusal of the filter and a filing to Junk for a forged sender, who gets no message, and the throughput tier runs this layer against a local DNS fixture (from story 4.1, whose server has no layer)
+
 **Given** the SPF, DKIM, DMARC and ARC parsers
 **When** the PR tier runs
 **Then** each has a fuzz target in `fuzz/` with a smoke run, and the limits it enforces (SPF DNS-lookup cap of RFC 7208, DKIM signatures evaluated per message, header sizes) come from `types::limits`
