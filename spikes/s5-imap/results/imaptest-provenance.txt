@@ -1,2 +1,0 @@
-dovecot 2.4.5 sha256 868c2686a61b5f8e00a3e4721789b1ab46e6528fd773a5fbed07a6ecba7731e6 (verified)
-imaptest 2.4.5 commit bc2301917a0d7d0acd2e6557dc191988a05e81ba (verified: git rev-parse HEAD after fetching the commit)

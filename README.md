@@ -79,7 +79,7 @@ Tabellarius is a Rust workspace of layered crates whose allowed dependencies are
 | `third_party/` | The forks, crates of the workspace like the others, each with its upstream licenses and the origin of its source ([list](THIRD_PARTY.md)): `smtp-proto-tab`, the parser of SMTP commands, message data and replies, with strict framing |
 | `tests/e2e` | The end-to-end harness: an ACME test CA, a peer MTA, a signed DNS zone behind a validating resolver and the server under test, on an isolated Docker network |
 | `tests/fixtures` | Fixture crates the policy tests run `cargo deny` and clippy on: each must be refused, except the one allowed `store` wrapper |
-| `spikes/` | The six spikes of epic 1. Each `VERDICT.md` and its `results/` are the deliverable; the spike code was removed after the first commit and stays in the git history |
+| `spikes/` | Five of the six spikes of epic 1: the end-to-end tests have taken the place of the one on IMAP. Each `VERDICT.md` and its `results/` are the deliverable; the spike code was removed after the first commit and stays in the git history |
 | `docker/` | The CI image every tier runs in, and the LazyFS image of the power cuts |
 | `fuzz/` | The cargo-fuzz targets, one per parser of untrusted or on-disk bytes, with their committed seeds; a crate of its own, outside the workspace, with its own `deny.toml` and a lock file `scripts/check.sh` derives from the root `Cargo.lock` |
 | `scripts/` | `check.sh`, the single entry point of every CI tier; `dco.sh`, the sign-off check; and the CI image builder |
