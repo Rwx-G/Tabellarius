@@ -14,8 +14,9 @@ pub const DEFAULT_FLOOR: &str = "1.2";
 
 /// The groups accepted when nobody set them, the hybrid one among them, so
 /// that what a peer that knows it records or sends today stays closed to a
-/// later quantum computer. A handshake uses the one the client prefers: the
-/// order counts where the server is the client.
+/// later quantum computer. A handshake uses the strongest one the client knows
+/// too, and among equals the one it prefers: the order counts where the server
+/// is the client.
 pub const DEFAULT_GROUPS: &str = "X25519MLKEM768,X25519,secp256r1,secp384r1";
 
 /// The cipher suites accepted when nobody set them. A handshake uses the

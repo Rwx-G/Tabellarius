@@ -60,11 +60,21 @@ if [ "$PROTOCOL" = https ]; then
   fi
   echo "ok: the certificate is served for its names, and nothing for others"
 
-  handshake "$HOST_NAME" | grep -q "Server Temp Key: X25519" || fail "X25519 is not negotiated"
+  # Whether the handshake negotiates the key $1, with further arguments for it.
+  negotiates() {
+    KEY=$1
+    shift
+    handshake "$HOST_NAME" "$@" > "$SITE/handshake" || true
+    grep -q "Server Temp Key: $KEY" "$SITE/handshake" || {
+      cat "$SITE/handshake" >&2
+      return 1
+    }
+  }
+  negotiates "ECDH, .*384" || fail "the strongest group OpenSSL offers is not negotiated"
+  negotiates X25519 -groups X25519 || fail "X25519 is not negotiated"
   handshake "$HOST_NAME" -tls1_2 > /dev/null || fail "no handshake of TLS 1.2"
-  admin config set tls.groups secp384r1 > /dev/null
-  handshake "$HOST_NAME" | grep -q "Server Temp Key: ECDH, .*384" \
-    || fail "the change of the groups is not followed"
+  admin config set tls.groups X25519 > /dev/null
+  negotiates X25519 || fail "the change of the groups is not followed"
   admin config set tls.floor 1.3 > /dev/null
   if handshake "$HOST_NAME" -tls1_2 > /dev/null; then
     fail "the change of the floor is not followed"
