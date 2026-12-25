@@ -220,14 +220,16 @@ async function openAs(form, context, name) {
 async function openAll(engine, browser) {
   const counted = { dialogs: 0, requests: 0, links: 0, followed: 0 };
   for (const form of FORMS) {
-    const context = await browser.newContext({ ignoreHTTPSErrors: true });
-    await context.addCookies([
-      { name: "__Host-session", value: "secret", url: `https://${WEB_HOST}/`, secure: true },
-    ]);
     const letOut = new Set();
     for (const name of names) {
       const where = `${engine}, ${form}, ${name}`;
+      // Each has its own, or a window its links open late counts for the next.
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      await context.addCookies([
+        { name: "__Host-session", value: "secret", url: `https://${WEB_HOST}/`, secure: true },
+      ]);
       const seen = await openAs(form, context, name);
+      await context.close();
       const { dialogs, errors, windows, leaks, content } = seen;
       for (const { url, headers } of content) {
         check(!("cookie" in headers), `${where}: a cookie went to ${new URL(url).host}`);
@@ -281,7 +283,6 @@ async function openAll(engine, browser) {
     if (form === "policed") {
       console.log(`${engine}: our headers alone let out: ${[...letOut].join(", ") || "nothing"}`);
     }
-    await context.close();
   }
   check(counted.dialogs > 0, `${engine}: no script ran in the control`);
   check(counted.requests > 0, `${engine}: no request was seen in the control`);

@@ -1,6 +1,6 @@
 {
   "attacks/annotation-xml.html": ["alert(1)", "alert(2)"],
-  "attacks/attribute-breakout.html": ["alert(1)", "alert(2)", "alert(3)", "alert(4)", "alert(5)", "alert(6)", "alert(7)", "alert(8)"],
+  "attacks/attribute-breakout.html": ["alert(1)", "alert(2)", "alert(3)", "alert(4)", "alert(5)", "alert(6)", "alert(7)", "alert(8)", "alert(9)", "alert(10)", "alert(11)"],
   "attacks/comments.html": ["alert(7)", "alert(8)", "alert(9)"],
   "attacks/css-end-of-sheet.html": ["alert(2)", "alert(4)"],
   "attacks/css-schemes.html": ["alert(1)", "alert(2)", "alert(3)", "alert(4)", "alert(5)", "alert(6)", "alert(7)"],
