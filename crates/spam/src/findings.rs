@@ -9,6 +9,7 @@ use tabellarius_types::limits::{
 };
 use tabellarius_types::text::on_one_line;
 
+use crate::author::AuthorProof;
 use crate::facts::Facts;
 use crate::refusal::HardSignal;
 use crate::score::Score;
@@ -156,6 +157,7 @@ pub struct ServerReport {
     found: AccountReport,
     refuses: Option<HardSignal>,
     defers: bool,
+    author_proof: Option<AuthorProof>,
 }
 
 impl ServerReport {
@@ -203,6 +205,14 @@ impl ServerReport {
     #[must_use]
     pub fn tell(mut self, facts: Facts) -> Self {
         self.found = self.found.tell(facts);
+        self
+    }
+
+    /// Says whether authentication proves the [author](crate::author()) of the
+    /// message. The first layer that says it counts, in their order.
+    #[must_use]
+    pub fn author_proof(mut self, proof: AuthorProof) -> Self {
+        self.author_proof = Some(proof);
         self
     }
 }
@@ -292,6 +302,7 @@ pub struct ServerFindings {
     pub(crate) hard: Option<HardSignal>,
     /// Whether a layer defers it: read as `hard` is.
     pub(crate) defers: bool,
+    pub(crate) author_proof: Option<AuthorProof>,
     pub(crate) withheld: Option<Withheld>,
     pub(crate) withheld_deferral: bool,
 }
@@ -301,6 +312,7 @@ impl ServerFindings {
         let report = report.map(|report| {
             self.hard = self.hard.or(report.refuses);
             self.defers |= report.defers;
+            self.author_proof = self.author_proof.or(report.author_proof);
             report.found
         });
         self.found.add(layer, report);
@@ -343,6 +355,12 @@ impl ServerFindings {
     /// What the server layers tell those that come later.
     pub fn facts(&self) -> &Facts {
         &self.found.facts
+    }
+
+    /// Whether authentication proves the [author](crate::author()) of the
+    /// message: undetermined when no layer could say.
+    pub fn author_proof(&self) -> AuthorProof {
+        self.author_proof.unwrap_or_default()
     }
 
     /// The refusal that was not made, for whom the message is for.
@@ -488,6 +506,19 @@ mod tests {
             let cause = Some(cause.name().to_owned());
             assert_eq!(findings.found.layers[0].not_evaluated, cause);
         }
+    }
+
+    #[test]
+    fn the_first_layer_that_speaks_of_the_author_is_believed() {
+        let mut findings = ServerFindings::default();
+        findings.add("a", Err(Cause::Late));
+        findings.add("b", Ok(ServerReport::new()));
+        assert_eq!(findings.author_proof(), AuthorProof::Undetermined);
+        let says = |proof| Ok(ServerReport::new().author_proof(proof));
+        findings.add("c", says(AuthorProof::NotAligned));
+        let aligned = AuthorProof::aligned(true, true).expect("aligned");
+        findings.add("d", says(aligned));
+        assert_eq!(findings.author_proof(), AuthorProof::NotAligned);
     }
 
     #[test]

@@ -46,6 +46,7 @@
 
 #![forbid(unsafe_code)]
 
+mod author;
 mod compute;
 mod decision;
 mod facts;
@@ -61,6 +62,7 @@ mod score;
 #[cfg(test)]
 mod test_support;
 
+pub use author::{AlignedBy, Author, AuthorProof, author};
 pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};
 pub use decision::{Decision, Thresholds};
 pub use facts::Facts;

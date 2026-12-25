@@ -12,6 +12,7 @@ use tabellarius_types::limits::{
     SPAM_FINDINGS_RECORD_MAX_BYTES, SPAM_RECORD_MAX_BYTES, SPAM_SIGNAL_DETAIL_MAX_BYTES,
 };
 
+use crate::author::AuthorProof;
 use crate::decision::{Decision, Thresholds};
 use crate::facts::Facts;
 use crate::findings::{
@@ -220,6 +221,7 @@ struct FindingsV1 {
     signals_left_out: u32,
     facts: Facts,
     withheld_deferral: bool,
+    author_proof: Option<AuthorProof>,
 }
 
 const FINDINGS_V1: u8 = 1;
@@ -239,6 +241,7 @@ impl ServerFindings {
             signals_left_out: u32::MAX,
             facts: self.found.facts.clone(),
             withheld_deferral: self.withheld_deferral,
+            author_proof: self.author_proof,
         };
         let taken = in_format(FINDINGS_V1, &record)?.len();
         record.signals.clone_from(&self.found.signals);
@@ -269,6 +272,7 @@ impl ServerFindings {
             },
             hard: None,
             defers: false,
+            author_proof: record.author_proof,
             withheld: record.withheld,
             withheld_deferral: record.withheld_deferral,
         })
@@ -283,6 +287,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::author::AlignedBy;
     use crate::findings::{AccountReport, Cause, ServerReport};
     use crate::refusal::HardSignal;
 
@@ -298,7 +303,8 @@ mod tests {
                     .picture_hash(&[1, 2, 3])
                     .link_domain("example.net")
                     .token("html-only"),
-            );
+            )
+            .author_proof(AuthorProof::Aligned(AlignedBy::Dkim));
         server.add("senders", Ok(report));
         server.add("links", Err(Cause::Late));
         server.withheld = Some(Withheld {
