@@ -90,12 +90,12 @@ development_status:
   epic-3-retrospective: optional
 
   epic-4: in-progress
-  4-1-score-every-message-and-decide-inbox-junk-or-refusal: review
+  4-1-score-every-message-and-decide-inbox-junk-or-refusal: done
   4-2-evaluate-spf-dkim-dmarc-and-arc-on-every-inbound-message: done
   4-3-keep-known-correspondents-and-protect-their-mail: backlog
   4-4-enable-only-reputation-services-whose-terms-allow-the-deploy: in-progress
   4-5-score-connection-and-envelope-greylisting-only-suspicious-se: backlog
-  4-6-sanitize-message-html-and-css: review
+  4-6-sanitize-message-html-and-css: done
   4-7-score-message-content-links-hidden-text-image-heavy-and-bulk: backlog
   4-8-enforce-the-dangerous-attachment-policy-and-hash-lists: backlog
   4-9-run-image-perceptual-hashing-in-the-sandbox: in-progress
