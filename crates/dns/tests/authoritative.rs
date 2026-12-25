@@ -73,7 +73,7 @@ impl Server {
         static NEXT: AtomicU8 = AtomicU8::new(10);
         let [_, _, high, low] = std::process::id().to_be_bytes();
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let address = Ipv4Addr::new(127, number, high, low.max(1));
+        let address = Ipv4Addr::new(127, number, high, low);
         let socket = UdpSocket::bind((address, 53))
             .await
             .expect("port 53 is bound by root, which the tests run as in the CI image");

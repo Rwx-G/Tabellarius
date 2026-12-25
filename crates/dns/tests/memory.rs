@@ -33,6 +33,10 @@ async fn the_caches_take_less_than_what_is_counted() {
     const ZONES: usize = 250;
     // What the first lookups take once and for all is not in the caches.
     const WARM_UP: usize = 20;
+    // The process takes some tens of KiB for other things at any moment, as
+    // when a lookup is sent again on a busy machine: 65 KiB was seen. The
+    // count says something of the caches once it is far above that.
+    const COMPARED_FROM: u64 = DNS_CACHE_BYTES / 4;
     let server = Nameserver::start_with_zones(ZONES).await;
     let latest = Arc::new(AtomicU64::new(0));
     let (dns, _, _) = server.resolver_reporting(Box::new({
@@ -46,11 +50,14 @@ async fn the_caches_take_less_than_what_is_counted() {
     let absent = (0..ZONES).map(|name| format!("n{name}.test"));
     let mut start = (0, 0);
     let mut highest = 0;
+    let mut least_room = u64::MAX;
     let mut replaced = 0;
     for (number, name) in addresses.chain(absent).enumerate() {
         let before = latest.load(Ordering::Relaxed);
         let answer = dns.lookup(&name, RecordType::A).await;
         assert!(matches!(answer, Answer::Secure(_)), "{name}: {answer:?}");
+        // The nameserver is in this process, and keeps what it was asked.
+        drop(server.take_queries());
         let counted = latest.load(Ordering::Relaxed);
         if number + 1 == WARM_UP {
             start = (private_memory(), counted);
@@ -65,11 +72,22 @@ async fn the_caches_take_less_than_what_is_counted() {
         if (number + 1) % 25 == 0 {
             println!("{}: {held} bytes held, {counted} counted", number + 1);
         }
+        let room = highest - start.1;
+        if room < COMPARED_FROM {
+            continue;
+        }
         assert!(
-            held <= highest - start.1,
-            "{name}: {held} bytes held, {highest} counted at most"
+            held <= room,
+            "lookup {}, {name}: {held} bytes held, {room} counted at most since lookup {WARM_UP}, \
+             where {} bytes were private and {} counted; {counted} counted now, {replaced} \
+             resolvers replaced",
+            number + 1,
+            start.0,
+            start.1
         );
+        least_room = least_room.min(room - held);
     }
+    println!("{least_room} bytes of room at least");
     assert!(replaced > 0);
     assert!(highest <= DNS_CACHE_BYTES, "{highest}");
 }

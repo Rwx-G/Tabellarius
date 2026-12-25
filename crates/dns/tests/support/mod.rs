@@ -664,7 +664,7 @@ impl Nameserver {
             127,
             u8::try_from(100 + number).expect("few servers"),
             high,
-            low.max(1),
+            low,
         );
         let socket = UdpSocket::bind((address, 53))
             .await
