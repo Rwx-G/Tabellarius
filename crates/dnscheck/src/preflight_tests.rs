@@ -1,6 +1,7 @@
 //! The checks of a host over answers made up here, and mail servers of the
 //! tests on the loopback interface.
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -241,13 +242,29 @@ fn server_address(place: usize) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 25, u8::try_from(place + 1).expect("few"))
 }
 
+/// Listeners at the first `count` addresses, on one port. A port that is free at
+/// the first may be that of another test at the next ones: another is then taken.
+async fn on_one_port(count: usize) -> (u16, Vec<TcpListener>) {
+    'ports: loop {
+        let mut port = 0;
+        let mut listeners = Vec::new();
+        for place in 0..count {
+            let address = SocketAddr::new(server_address(place).into(), port);
+            let listener = match TcpListener::bind(address).await {
+                Err(error) if port != 0 && error.kind() == ErrorKind::AddrInUse => continue 'ports,
+                bound => bound.expect("bound"),
+            };
+            port = listener.local_addr().expect("bound").port();
+            listeners.push(listener);
+        }
+        return (port, listeners);
+    }
+}
+
 async fn serve(greetings: &[Greets]) -> Servers {
     let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
-    let mut port = 0;
-    for (place, &greets) in greetings.iter().enumerate() {
-        let address = SocketAddr::new(server_address(place).into(), port);
-        let listener = TcpListener::bind(address).await.expect("bound");
-        port = listener.local_addr().expect("bound").port();
+    let (port, listeners) = on_one_port(greetings.len()).await;
+    for (listener, &greets) in listeners.into_iter().zip(greetings) {
         let received = Arc::clone(&received);
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accepted");
