@@ -13,7 +13,8 @@
 //! both, batches of two families in `global.db`, and cross-store flows
 //! (AD-27): a note started in `global.db` or `queue.db` with its intent and
 //! fanned out to one or several account databases and the other server
-//! database, while a thread of the child runs the store's maintenance
+//! database, the sample of Shadow mode, begun, filled and ended with the note
+//! its end leaves in `global.db`, while a thread of the child runs the store's maintenance
 //! (story 1.19) with a short blob grace and a low rotation threshold, so
 //! between kills its databases rotate, sweep and retire key generations
 //! and its blobs are collected and re-sealed. After every write commits,
@@ -25,7 +26,8 @@
 //! database passes `PRAGMA integrity_check`, every acknowledged write is
 //! present, every flow started is complete with each follow-up applied
 //! exactly once (a flow whose start was not acknowledged either that or
-//! wholly absent), no row names a missing or unreadable blob, and two
+//! wholly absent), a Shadow mode that began has every row and blob of its
+//! sample while one that ended has left its note and no file, no row names a missing or unreadable blob, and two
 //! collection passes with no grace leave in each blob directory exactly
 //! the blobs a row names.
 //!
@@ -62,10 +64,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use tabellarius_crypto::{BlobId, MasterKeys};
-use tabellarius_store::test_families::{Beta, BetaOp, GlobalNotes, Note, NoteFanOut, QueueNotes};
+use tabellarius_store::test_families::{
+    Beta, BetaOp, GlobalNotes, Note, NoteFanOut, QueueNotes, ZETA_SAMPLES, Zeta,
+};
 use tabellarius_store::{
     Batch, BlobRefusal, Committed, DatabaseName, IntentHome, IntentId, IntentRegistry,
-    KeyringFamily, Registry, Store, StoreError,
+    KeyringFamily, Registry, ShadowBegun, Store, StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::alert::NoAlerts;
@@ -135,6 +139,8 @@ const CHILD_COLLECTED: &str = "durability child collected ";
 /// What starts the line of a maintenance call of the child that added or
 /// retired key generations, with their numbers.
 const CHILD_KEYS: &str = "durability child keys ";
+/// Printed when an end of Shadow mode was acknowledged.
+const CHILD_SHADOW_ENDED: &str = "durability child ended Shadow mode";
 /// Printed when the child tore the write it was told to.
 const CHILD_TORN: &str = "durability child torn";
 
@@ -163,6 +169,8 @@ const KEYS_FROM_RUN: u64 = 1;
 /// One run in this many tears a write.
 const TEAR_EVERY: u64 = 3;
 const _: () = assert!(KEYS_FROM_RUN % TEAR_EVERY != TEAR_EVERY - 1);
+// The first run waits for what a torn write would stop.
+const _: () = assert!(TEAR_EVERY > 1);
 /// The armed write to a WAL is drawn among this many first WAL writes of
 /// the child.
 const TEAR_WITHIN_WRITES: u64 = 300;
@@ -272,6 +280,7 @@ fn registry() -> Arc<Registry> {
             .family::<Delta>()
             .family::<Epsilon>()
             .family::<Eta>()
+            .family::<Zeta>()
             .build()
             .expect("the owners register"),
     )
@@ -466,6 +475,8 @@ struct Life {
     contents: BTreeMap<u64, Vec<Content>>,
     messages: Vec<(u64, RowId)>,
     queue: Vec<RowId>,
+    /// Whether Shadow mode is known to be on.
+    shadow: bool,
 }
 
 /// The side channel: one line per acknowledged write, fsynced before the
@@ -686,7 +697,7 @@ async fn write_once(
     life: &mut Life,
     acks: &mut Acks,
 ) -> Result<(), StoreError> {
-    match rng.below(12) {
+    match rng.below(14) {
         0..=3 => {
             let number = 1 + rng.below(ACCOUNTS);
             let earlier = life.contents.entry(number).or_default();
@@ -822,6 +833,7 @@ async fn write_once(
             acks.record(&format!("i {}", flow.line()));
             store.run_intent(flow.kind(), &id).await?;
         }
+        10 | 11 => write_to_the_sample(store, rng, life, acks).await?,
         _ => {
             let mut batch = batch();
             batch.push::<Delta>(delta::create_folder("folder"));
@@ -832,6 +844,64 @@ async fn write_once(
             let (entry, _) = epsilon::appended_entry(&committed, 1).expect("entry appended");
             acks.record(&format!("g {} {}", folder.sql(), entry.sql()));
         }
+    }
+    Ok(())
+}
+
+/// Begins Shadow mode when it is not on, then keeps a message in its sample
+/// or, now and then, ends it.
+async fn write_to_the_sample(
+    store: &Store,
+    rng: &mut Rng,
+    life: &mut Life,
+    acks: &mut Acks,
+) -> Result<(), StoreError> {
+    if !life.shadow {
+        acks.record("?b");
+        let actor = Actor::new(Principal::System);
+        let begun = store
+            .begin_shadow(actor, Origin::System, now_unix_ms())
+            .await?;
+        acks.record(match begun {
+            ShadowBegun::Now => "b new",
+            ShadowBegun::Before => "b old",
+        });
+        life.shadow = true;
+    }
+    if rng.below(6) == 0 {
+        // Until it is acknowledged, or when it fails, a new beginning tells.
+        life.shadow = false;
+        let text = format!("shadow-{:016x}", rng.next());
+        acks.record(&format!("?e {text}"));
+        let note = Note { text: text.clone() };
+        let ending = store.stop_shadow().await?;
+        let mut batch = batch();
+        batch.push::<Beta>(BetaOp::AddNote(note));
+        let ended = store.end_shadow(ending, batch).await?;
+        if let Some(left) = ended.files_left {
+            return Err(left);
+        }
+        acks.record(&format!("e {text}"));
+        print_line(CHILD_SHADOW_ENDED);
+        return Ok(());
+    }
+    let content = Content {
+        seed: rng.next(),
+        length: rng.below(MAX_BLOB_BYTES + 1),
+    };
+    let blob = store.write_shadow_blob(content.reader()).await?.id;
+    let sql = format!("INSERT INTO {ZETA_SAMPLES} (blob) VALUES (?1)");
+    let row = blob.to_string();
+    let write = store.write_shadow::<Zeta, _>(move |tx| Ok(tx.execute(&sql, [row])?));
+    write.await?;
+    // The grace of this child is short enough for its collection to take the
+    // blob before the row is there: such a write is not acknowledged.
+    match store.open_shadow_blob(blob, io::sink()).await {
+        Ok(_) => acks.record(&format!("s {blob}")),
+        Err(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            print_line(CHILD_RETRIED);
+        }
+        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -1036,6 +1106,16 @@ impl Running {
         }
     }
 
+    /// Lets the child run until it ended a Shadow mode: no loop is too short to
+    /// have one.
+    fn wait_for_a_shadow_end(&mut self) {
+        assert!(
+            self.wait_for(CHILD_SHADOW_ENDED, EVENT_WAIT),
+            "no Shadow mode ended: {:?}",
+            self.errors
+        );
+    }
+
     /// Lets a child that is to tear a write run until it does, or for
     /// `otherwise` when it is not.
     fn run_on(&mut self, tear: Option<Tear>, otherwise: Duration) {
@@ -1132,6 +1212,52 @@ enum Expected {
     Absent,
 }
 
+/// What the side channel says of Shadow mode.
+#[derive(Default)]
+struct ShadowSeen {
+    /// Whether it is on; `None` when a beginning or an end may have committed.
+    on: Option<bool>,
+    /// The blobs of the sample, when it is on.
+    blobs: BTreeSet<String>,
+    /// The note of an end that began and was not acknowledged.
+    ending: Option<String>,
+    /// The notes of those that ended.
+    ended: Vec<String>,
+}
+
+impl ShadowSeen {
+    fn see(&mut self, line: &str) {
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            // One that is on stays so.
+            ["?b"] if self.on != Some(true) => self.on = None,
+            ["?b"] => {}
+            ["b", "new"] => {
+                self.on = Some(true);
+                self.blobs.clear();
+                self.ended.extend(self.ending.take());
+            }
+            ["b", "old"] => {
+                self.on = Some(true);
+                self.ending = None;
+            }
+            ["s", blob] => {
+                self.blobs.insert(blob.to_owned());
+            }
+            ["?e", note] => {
+                self.on = None;
+                self.ending = Some(note.to_owned());
+            }
+            ["e", note] => {
+                self.on = Some(false);
+                self.blobs.clear();
+                self.ending = None;
+                self.ended.push(note.to_owned());
+            }
+            _ => panic!("side channel line {line:?}"),
+        }
+    }
+}
+
 /// Everything the side channel acknowledged.
 #[derive(Default)]
 struct Acknowledged {
@@ -1142,6 +1268,7 @@ struct Acknowledged {
     /// Each flow whose start began, by text, with whether its start was
     /// acknowledged.
     flows: BTreeMap<String, (Flow, bool)>,
+    shadow: ShadowSeen,
     lines: u64,
 }
 
@@ -1211,7 +1338,7 @@ impl Acknowledged {
                         .flows
                         .insert(flow.text.clone(), (flow, fields[0] == "i"));
                 }
-                _ => panic!("side channel line {line:?}"),
+                _ => acknowledged.shadow.see(line),
             }
         }
         acknowledged
@@ -1374,6 +1501,7 @@ impl Subject {
             );
         }
         self.check_flows(fixture, &store, run, &acknowledged, &left_open);
+        self.check_shadow(fixture, &store, run, &acknowledged.shadow);
 
         let mut referenced = BTreeSet::new();
         for ((number, row), blob) in &messages {
@@ -1493,6 +1621,7 @@ impl Subject {
                 DatabaseName::Account(_) => {
                     "SELECT text, count(*) FROM beta_account_notes GROUP BY text"
                 }
+                DatabaseName::Shadow => unreachable!("no note is in the sample"),
             };
             let counted = fixture
                 .runtime
@@ -1539,6 +1668,83 @@ impl Subject {
                 complete || pending || (!started && absent),
                 "run {run}: flow {flow:?} (start acknowledged: {started}) left its note \
                  {home} times in its home, {targets:?} in its targets, intent {record:?}"
+            );
+        }
+    }
+
+    /// Checks that a Shadow mode that is on has what its sample was given,
+    /// and that one that ended left its note and no file.
+    fn check_shadow(&self, fixture: &common::Fixture, store: &Store, run: u64, seen: &ShadowSeen) {
+        let on = fixture
+            .runtime
+            .block_on(store.has_shadow_sample())
+            .unwrap_or_else(|error| panic!("run {run}: the key of the sample: {error}"));
+        assert!(
+            seen.on.is_none_or(|expected| expected == on),
+            "run {run}: Shadow mode is on: {on}, against its acknowledgements"
+        );
+        let read = |name: DatabaseName, sql: String| -> BTreeSet<String> {
+            fixture
+                .runtime
+                .block_on(store.read(name, move |connection| {
+                    connection
+                        .prepare(&sql)?
+                        .query_map([], |row| row.get(0))?
+                        .collect()
+                }))
+                .unwrap_or_else(|error| panic!("run {run}: {name}: {error}"))
+        };
+        let notes = read(
+            DatabaseName::Global,
+            "SELECT text FROM beta_notes WHERE text LIKE 'shadow-%'".to_owned(),
+        );
+        for note in &seen.ended {
+            assert!(notes.contains(note), "run {run}: the note {note} is lost");
+        }
+        if let Some(note) = &seen.ending {
+            // The key goes with the commit of the note.
+            let ended = notes.contains(note);
+            assert!(ended != on, "run {run}: note {ended}, mode on {on}");
+        }
+        let directory = self.data.join("shadow");
+        if !on {
+            let left = files_under(&directory);
+            assert!(left.is_empty(), "run {run}: the end left {left:?}");
+            return;
+        }
+        let verdict = read(
+            DatabaseName::Shadow,
+            "SELECT integrity_check FROM pragma_integrity_check".to_owned(),
+        );
+        assert_eq!(verdict, BTreeSet::from(["ok".to_owned()]), "run {run}");
+        let named = read(
+            DatabaseName::Shadow,
+            format!("SELECT blob FROM {ZETA_SAMPLES}"),
+        );
+        assert!(
+            seen.blobs.is_subset(&named),
+            "run {run}: the sample lost a row"
+        );
+        for _ in 0..2 {
+            let name = DatabaseName::Shadow;
+            fixture
+                .runtime
+                .block_on(store.collect_blobs_for_tests(name, Duration::ZERO, Duration::ZERO))
+                .unwrap_or_else(|error| panic!("run {run}: collecting {name}: {error}"));
+        }
+        for blob in &seen.blobs {
+            let id: BlobId = blob.parse().expect("a blob id");
+            fixture
+                .runtime
+                .block_on(store.open_shadow_blob(id, io::sink()))
+                .unwrap_or_else(|error| panic!("run {run}: {blob} does not open: {error}"));
+        }
+        for file in files_under(&directory.join("blobs")) {
+            let name = file.file_name().and_then(|name| name.to_str());
+            assert!(
+                name.is_some_and(|name| named.contains(name)),
+                "run {run}: {} is named by no row",
+                file.display()
             );
         }
     }
@@ -1801,6 +2007,9 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
             if awaits_keys {
                 running.wait_for_keys(keys);
             }
+            if run == 0 {
+                running.wait_for_a_shadow_end();
+            }
             running.run_on(tear, rng.millis(800));
         }
         let ended = running.kill();
@@ -1834,6 +2043,7 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         .values()
         .filter(|(_, started)| !started)
         .count();
+    let shadow_ends = roomy_acknowledged.shadow.ended.len();
     let near_full_acks: Vec<String> = capped
         .iter()
         .map(|target| {
@@ -1850,7 +2060,8 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         "forced kills: {runs} runs in {:.1} s, {near_full_runs} on a nearly full file system \
          ({resets} store resets), {early_kills} during the start, {}; acknowledged writes held: {roomy_acks} roomy, nearly full: \
          {near_full_acks:?}; cross-store flows checked (roomy): \
-         {flows}, {unacknowledged_starts} of them with an unacknowledged start; files the \
+         {flows}, {unacknowledged_starts} of them with an unacknowledged start; Shadow modes \
+         ended (roomy): {shadow_ends}; files the \
          children's collection \
          deleted: {collected}; key generations the children's maintenance added: {}, \
          retired: {}; writes made again after the collection took their blob or a \
@@ -1869,6 +2080,7 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         roomy_acks > 0,
         "no write was acknowledged: the loop tested nothing"
     );
+    assert!(shadow_ends > 0, "no Shadow mode ended");
     tears.check();
     for target in &capped {
         assert!(target.runs > 0, "no nearly full run on {}", target.label);
@@ -1984,6 +2196,9 @@ fn power_cuts_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         );
         if run >= KEYS_FROM_RUN && tear.is_none() {
             running.wait_for_keys(keys);
+        }
+        if run == 0 {
+            running.wait_for_a_shadow_end();
         }
         running.run_on(tear, Duration::from_millis(100) + rng.millis(900));
         let ended = running.kill();

@@ -87,7 +87,7 @@ impl Site {
         site
     }
 
-    async fn start(&mut self) {
+    pub(crate) async fn start(&mut self) {
         let registry = Registry::builder()
             .family::<KeyringFamily>()
             .family::<SequenceFamily>()
@@ -102,15 +102,24 @@ impl Site {
         self.store = Some(Arc::new(store.expect("opened")));
     }
 
-    pub(crate) async fn start_again(&mut self) {
+    pub(crate) async fn close(&mut self) {
         let store = self.store.take().and_then(Arc::into_inner);
         let store = store.expect("the last holder");
         store.close().await.expect("closed");
+    }
+
+    pub(crate) async fn start_again(&mut self) {
+        self.close().await;
         self.start().await;
     }
 
     pub(crate) fn clock(&self) -> &ManualClock {
         &self.clock
+    }
+
+    /// Its data directory.
+    pub(crate) fn data(&self) -> PathBuf {
+        self.root.join("data")
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {

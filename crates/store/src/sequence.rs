@@ -43,13 +43,15 @@ pub enum SequenceOp {
 }
 
 impl SequenceOp {
-    /// The raise of a database of kind `database` above `above`.
-    pub const fn raise(database: DatabaseKind, above: u64) -> SequenceOp {
+    /// The raise of a database of kind `database` above `above`; none for a
+    /// kind no op applies to.
+    pub const fn raise(database: DatabaseKind, above: u64) -> Option<SequenceOp> {
         let raise = RaiseSequence { above };
         match database {
-            DatabaseKind::Global => SequenceOp::RaiseGlobalSequence(raise),
-            DatabaseKind::Queue => SequenceOp::RaiseQueueSequence(raise),
-            DatabaseKind::Account => SequenceOp::RaiseAccountSequence(raise),
+            DatabaseKind::Global => Some(SequenceOp::RaiseGlobalSequence(raise)),
+            DatabaseKind::Queue => Some(SequenceOp::RaiseQueueSequence(raise)),
+            DatabaseKind::Account => Some(SequenceOp::RaiseAccountSequence(raise)),
+            DatabaseKind::Shadow => None,
         }
     }
 
@@ -137,9 +139,9 @@ impl OpFamily for SequenceFamily {
 
     fn golden_samples() -> Vec<SequenceOp> {
         vec![
-            SequenceOp::raise(DatabaseKind::Global, 1_000_000),
-            SequenceOp::raise(DatabaseKind::Queue, 1_000_000),
-            SequenceOp::raise(DatabaseKind::Account, 1_000_000),
+            SequenceOp::RaiseGlobalSequence(RaiseSequence { above: 1_000_000 }),
+            SequenceOp::RaiseQueueSequence(RaiseSequence { above: 1_000_000 }),
+            SequenceOp::RaiseAccountSequence(RaiseSequence { above: 1_000_000 }),
         ]
     }
 }

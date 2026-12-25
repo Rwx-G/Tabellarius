@@ -350,6 +350,7 @@ impl Store {
                     .await?
             }
             DatabaseName::Global | DatabaseName::Queue => (self.database(name).await?, false),
+            DatabaseName::Shadow => return Err(StoreError::NotOpLogged { database: name }),
         };
         let replayed = self
             .replay_onto(

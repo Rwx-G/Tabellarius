@@ -95,8 +95,9 @@ impl FamilyId {
         name: "search",
     };
 
-    /// The rejection log of `spam` in `global.db` (FR-27). It has no op: its
-    /// rows are journal rows.
+    /// The rejection log and the greylist of `spam` in `global.db` (FR-27,
+    /// FR-30), whose rows are journal rows, and Shadow mode (FR-35): its reports
+    /// there, and its sample.
     pub const SPAM: FamilyId = FamilyId {
         code: 12,
         name: "spam",

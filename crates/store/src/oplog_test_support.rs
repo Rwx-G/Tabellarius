@@ -108,7 +108,7 @@ pub(crate) fn one<F: OpFamily>(op: F::Op) -> Batch {
 
 /// A raise of a database of kind `kind` above `above`.
 pub(crate) fn raise(kind: DatabaseKind, above: u64) -> Batch {
-    one::<SequenceFamily>(SequenceOp::raise(kind, above))
+    one::<SequenceFamily>(SequenceOp::raise(kind, above).expect("a kind with an op log"))
 }
 
 /// A note of the kind of database `kind`.
@@ -120,6 +120,7 @@ pub(crate) fn note(kind: DatabaseKind, text: &str) -> BetaOp {
         DatabaseKind::Global => BetaOp::AddNote(note),
         DatabaseKind::Queue => BetaOp::QueueNote(note),
         DatabaseKind::Account => BetaOp::KeepNote(note),
+        DatabaseKind::Shadow => panic!("no op applies to the sample"),
     }
 }
 

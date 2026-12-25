@@ -2850,9 +2850,13 @@ So that I can prove the filter meets SM-3 before Cutover.
 
 **Acceptance Criteria:**
 
-**Given** a Trusted relay designated as the Shadow source through a registered setting [ASSUMPTION: Shadow mode is a setting naming the Trusted relay whose traffic is classified only, so the same relay list serves real relaying at Cutover]
-**When** that relay sends a message with the original envelope recipients
-**Then** `delivery::deliver` runs with origin `Shadow`: recipient resolution and every spam layer run per recipient, and no account op, Sieve action, vacation, Forwarding, learning or outbound message results
+**Given** a Trusted relay designated as the Shadow source through a registered setting
+**When** that relay sends a message to its original recipients, each with the mark of a copy (`user01@example.org.shadow.invalid`)
+**Then** recipient resolution and every spam layer run, with one verdict for each account the recipients lead to and one for those that lead to none, and no account op, Sieve action, vacation, Forwarding, learning or outbound message results
+**And** an unmarked message of the same relay is delivered as any other, and a marked one from anybody else, or while the mode is off, is refused with `550`
+**And** the path of a copy is a function of its own, whose message has no conversion to one that can be delivered, which a `compile_fail` test holds
+
+_Readings of story 4.15._ The mark makes a copy, and not the relay: at the Cutover the same relay brings real mail, and a setting forgotten then would answer `250` for mail nobody gets. The setting names who may bring marked copies. There is no origin `Shadow` of `delivery::deliver`: one `match` would stand between a copy and a Mailbox. The recipients of one account share a verdict, since they share its layers.
 
 **Given** the relay's connection data and headers
 **When** the original client address, HELO name and envelope are recovered
@@ -2861,21 +2865,40 @@ So that I can prove the filter meets SM-3 before Cutover.
 
 **Given** a Shadow message that would be refused or greylisted
 **When** it is classified
-**Then** the server answers `250` after the sample write, never refuses or defers, and records the would-be refusal in the verdict [ASSUMPTION: refusing a copy would make the relay bounce it]
+**Then** the server answers `250` once the copy is counted and its sample row, if it has one, is committed, never refuses or defers a copy that was judged, and records the would-be refusal in the verdict
+**And** a message that the sample cannot take (full, too long, no room on the disk, a failed write) is counted by cause and answered with `250` too; `451` is only for a copy that was not judged
+
+_Reading of story 4.15._ A copy is worth nothing to its sender, and one that is sent again fills the queue of a live mail server: the documented relay drops a copy that fails at its first try.
+
 **And** its client gets the same points as any other and never has to wait, since it comes through a Trusted relay: that it would have been told to come back is a fact of the verdict, and nothing is written in the greylist (from story 4.5)
 
 **Given** the Shadow sample
 **When** a message is classified
-**Then** it is stored under `shadow/` with its own DEK (AD-9), as a `spam`-owned journal store registered as excluded from backups, with the per-recipient verdicts, up to 5,000 messages; beyond that, messages are classified and counted but not sampled and the report says how many [ASSUMPTION]
+**Then** it is stored under `shadow/` with its own DEK (AD-9), as a `spam`-owned journal store registered as excluded from backups, with its verdicts, up to 5,000 messages, 2 GiB, and 10 MiB for one message
+**And** once it is full, the sample stays an even draw of all that came, whatever the day: 1,500 places for the messages that would go to Junk or be refused and 3,500 for the rest, either kind using the room the other leaves; every message is classified and counted, and a labeled one never leaves
 **And** the Content origin reads a message of the sample for a URL whose principal is the Shadow sample, which it answers with 404 until then (from story 4.14)
 
-**Given** the Operator ends Shadow mode
-**When** the setting is turned off
+_Reading of story 4.15._ The first 5,000 messages may be those of a few days, and SM-3 asks for two weeks: a sample that takes the first ones says nothing of the others.
+
+**Given** the setting is emptied
+**When** a copy arrives
+**Then** it is refused, and the sample and its labels stay
+
+**Given** Shadow mode is on
+**When** the Operator ends it with `tabellarius admin shadow end`, which tells how many labels go and asks to confirm, or 90 days pass after the first copy, 14 days after an alert that says so
 **Then** the Shadow DEK is destroyed and `shadow/` is removed, the aggregate report without message content is kept, and the end is audited (NFR-23)
+**And** the report, the audit entry and the destruction of the key are one commit; a process killed after it leaves files that no key opens, and the next start removes them
+
+_Reading of story 4.15._ Stopping and destroying are two acts: with one, a setting emptied to repair the relay would destroy weeks of labels. The bound of 90 days is there because the sample holds the mail of people who did not ask for it.
 
 **Given** the documentation
 **When** the Operator prepares the relay
 **Then** it gives a Postfix configuration that copies live mail with the original envelope (not `always_bcc`), verified in the e2e harness against a Postfix peer
+**And** there is one recipe for a filter behind the queue (amavis, as older Modoboa installs it) and one for a milter (rspamd, as newer ones do), each verified against a Postfix with a stand-in for its filter: the copy is taken before the filter drops anything, or the page says what the sample lacks
+**And** the page starts with a check that only reads the configuration of the live server and says which recipe is theirs
+**And** a server that is down, silent or answers `451` leaves the queue of the live one empty and its mail delivered
+
+_Reading of story 4.15._ What the live server refuses during SMTP never comes: the copy is made from its queue. The page and the report say so, since the spam that is easiest to recognize is then missing from both sides of the measure.
 
 ### Story 4.16: Label the Shadow sample in a minimal admin view
 
@@ -2905,17 +2928,22 @@ This view ships before the bmad-ux contract exists, on purpose: it states behavi
 
 **Given** the labeling page
 **When** the Operator opens it
-**Then** it proposes every message scored as spam plus a random share of the rest [ASSUMPTION: 10 percent], shows each message's score, signals and decision, and renders the message in a sandboxed iframe from the Content origin bound to the Shadow sample principal
+**Then** it proposes every message that is caught (one of its verdicts is Junk or a refusal) plus a random share of the rest [ASSUMPTION: 10 percent], both in the order of the draw of the sample, shows each message's score, signals and decision, and renders the message in a sandboxed iframe from the Content origin bound to the Shadow sample principal
 **And** opening a sample message is recorded through `audit::record` before it is served [ASSUMPTION]: `content` gets a form that issues a URL for an actor and records it before it gives the URL out, the only form for the sample (from story 4.14)
 **And** the origin of the admin listener is added to the `frame-ancestors` of the pages of messages, and the iframe has `sandbox="allow-popups allow-popups-to-escape-sandbox"` and `referrerpolicy="no-referrer"` (from story 4.14)
 
 **Given** a proposed message
 **When** the Operator labels it spam or not spam
-**Then** the label is stored in the Shadow sample and can be changed until Shadow mode ends
+**Then** the label is stored in the Shadow sample and can be changed until Shadow mode ends, and the message stays in the sample as long as it has one
+
+_Reading of story 4.15._ In the order of the draw, however many messages are labeled, they are an even draw of their kind.
 
 **Given** labeled messages
 **When** the Operator opens the report, in the view or from the CLI
 **Then** it shows, per ISO week, missed spam, false positives and Known correspondent false positives on the labeled sample, the per-layer not-evaluated shares, and progress against the SM-3 minimum of 300 labeled messages including 50 spam
+**And** it gives, beside the missed spam, the share of the messages that reached the Inbox that is labeled, and the view has a quick way to label all of them
+
+_Readings of story 4.15, for SM-3._ A message is missed spam when it is labeled spam and one of its verdicts is the Inbox, and a false positive when it is labeled wanted and one of its verdicts is Junk or a refusal. "At most one missed spam a week" is about all the mail of a week: with one message in ten labeled, six that were missed leave no trace more often than not, so the count means little without the share. The target is met on weeks whose messages in the Inbox are all labeled, or it is told as the estimate it is.
 **And** it says that no Known correspondent exists before the import of epic 6 when that is so, since a count of zero then proves nothing (from story 4.3)
 **And** the view works in the current and previous major versions of Firefox, Chrome, Edge and Safari (NFR-28), in English
 **And** at 320 CSS pixels wide the view reflows to a single column with every action available, its tables scrolling inside their own container (NFR-28)

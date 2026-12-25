@@ -1,5 +1,5 @@
-//! One database of the store (`global.db`, `queue.db` or an account's
-//! `account.db`): its write connection and writer queue, its read pool,
+//! One database of the store (`global.db`, `queue.db`, an account's
+//! `account.db` or the sample of Shadow mode): its write connection and writer queue, its read pool,
 //! its journal buffer, its bookkeeping tables (versions, page-key state,
 //! `oplog`, derived-table builders) and the tables of the families
 //! registered for it.
@@ -263,8 +263,8 @@ const CREATE_OP_KINDS: &str = "
     ) STRICT;
 ";
 
-/// The blob collection marks of a database naming blobs (`queue.db` and
-/// each account database, AD-8): when the collection first found each
+/// The blob collection marks of a database naming blobs (see
+/// [`names_blobs`], AD-8): when the collection first found each
 /// blob or temporary file unreferenced, by its path in the blob directory.
 pub(crate) const BLOB_MARKS_TABLE: &str = "store_blob_marks";
 
@@ -294,6 +294,9 @@ pub enum DatabaseName {
     /// `accounts/<id>/account.db`: one account, under its own DEK, opened
     /// on first use and closed when idle.
     Account(AccountId),
+    /// `shadow/sample.db`: the sample of Shadow mode, under the Shadow DEK,
+    /// there from the first copy to the end of the mode.
+    Shadow,
 }
 
 impl DatabaseName {
@@ -308,6 +311,7 @@ impl DatabaseName {
             DatabaseName::Account(account) => Path::new(tree::ACCOUNTS)
                 .join(account.to_string())
                 .join(ACCOUNT_DATABASE),
+            DatabaseName::Shadow => Path::new(tree::SHADOW).join(SHADOW_DATABASE),
         }
     }
 
@@ -317,6 +321,7 @@ impl DatabaseName {
             DatabaseName::Global => "global".to_owned(),
             DatabaseName::Queue => "queue".to_owned(),
             DatabaseName::Account(account) => format!("account/{account}"),
+            DatabaseName::Shadow => "shadow".to_owned(),
         }
     }
 
@@ -327,6 +332,7 @@ impl DatabaseName {
             DatabaseName::Global => DatabaseKind::Global,
             DatabaseName::Queue => DatabaseKind::Queue,
             DatabaseName::Account(_) => DatabaseKind::Account,
+            DatabaseName::Shadow => DatabaseKind::Shadow,
         }
     }
 }
@@ -339,6 +345,8 @@ impl fmt::Display for DatabaseName {
 
 /// The file name of an account's database in its directory.
 const ACCOUNT_DATABASE: &str = "account.db";
+/// The file name of the database of the Shadow mode sample.
+const SHADOW_DATABASE: &str = "sample.db";
 
 /// The versions a database records in its bookkeeping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

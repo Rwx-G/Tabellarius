@@ -48,6 +48,8 @@ pub enum PausePoint {
     WriterCommit,
     /// The same, of the writer of an account database only.
     AccountWriterCommit,
+    /// The end of Shadow mode, its key destroyed, before it removes a file.
+    ShadowKeyDestroyed,
 }
 
 /// A part of the disk that can be made not to answer.

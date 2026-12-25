@@ -169,6 +169,7 @@ fn notes_in(fixture: &Fixture, store: &Store, name: DatabaseName) -> i64 {
         DatabaseName::Global => "beta_notes",
         DatabaseName::Queue => "beta_queue_notes",
         DatabaseName::Account(_) => "beta_account_notes",
+        DatabaseName::Shadow => panic!("no note is in the sample"),
     };
     fixture.count(store, name, &format!("SELECT count(*) FROM {table}"))
 }

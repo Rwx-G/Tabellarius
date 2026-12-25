@@ -1,22 +1,26 @@
 //! The `spam` family. In `global.db`: the rejection log and the greylist, which no
-//! op writes, the list of texts, which ops alone do, and what the accounts learned
-//! together. In each `account.db`: the examples of the account, with the counts of
-//! their tokens.
+//! op writes, the list of texts and the reports of Shadow mode, which ops alone do,
+//! and what the accounts learned together. In each `account.db`: the examples of the
+//! account, with the counts of their tokens. In a database of its own: the sample of
+//! Shadow mode.
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
-    CodecError, DatabaseKind, DerivedForm, DerivedTable, JournalTable, OpFamily, Prepare, Rebuild,
-    StorageEffect, Table, TableLifecycle, Tx, TxError, Variant, decode_payload, encode_payload,
+    BlobKind, BlobReference, CodecError, DatabaseKind, DerivedForm, DerivedTable, JournalTable,
+    OpFamily, Prepare, Rebuild, StorageEffect, Table, TableLifecycle, Tx, TxError, Variant,
+    decode_payload, encode_payload,
 };
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::lifecycle::{
-    DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
+    DeletionHook, Lifecycle, LifecycleClass, LifecycleEvent, OpLogResidue, PersonalData,
+    ResidueBound, Retention,
 };
 use tabellarius_types::limits::{
     GREYLIST_CLIENT_RETENTION, REJECTION_LOG_RETENTION, SPAM_SERVER_REFRESH_INTERVAL,
     SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX,
 };
 
+use crate::shadow::{self, KeepReport};
 use crate::statistics::examples::{
     self, EXAMPLES, ForgetExamples, RecordExample, RelabelExamples, TOKENS,
 };
@@ -59,6 +63,7 @@ mod number {
     pub(super) const RECORD_EXAMPLE: u16 = 4;
     pub(super) const RELABEL_EXAMPLES: u16 = 5;
     pub(super) const FORGET_EXAMPLES: u16 = 6;
+    pub(super) const KEEP_SHADOW_REPORT: u16 = 7;
 }
 
 const fn of_examples(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
@@ -123,12 +128,29 @@ pub enum SpamOp {
     RelabelExamples(RelabelExamples),
     /// It forgets messages it learned from.
     ForgetExamples(ForgetExamples),
+    /// Shadow mode ended.
+    KeepShadowReport(KeepReport),
+}
+
+/// A table of the sample of Shadow mode.
+const fn of_the_sample(table: &'static str, personal_data: PersonalData) -> TableLifecycle {
+    TableLifecycle {
+        table,
+        database: DatabaseKind::Shadow,
+        class: LifecycleClass::Journal,
+        lifecycle: Lifecycle {
+            personal_data,
+            retention: Retention::UntilEvent(LifecycleEvent::ShadowModeEnds),
+            deletion: &[DeletionHook::RetentionPrune],
+        },
+        residue: None,
+    }
 }
 
 /// The family of the spam filter.
 pub struct SpamFamily;
 
-const fn of_texts(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
+const fn in_global(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
     Variant {
         number,
         name,
@@ -142,13 +164,13 @@ const fn of_texts(number: u16, name: &'static str, storage: StorageEffect) -> Va
 impl OpFamily for SpamFamily {
     const ID: FamilyId = FamilyId::SPAM;
     const VARIANTS: &'static [Variant] = &[
-        of_texts(number::ADD_SPAM_TEXT, "AddSpamText", StorageEffect::Grows),
-        of_texts(
+        in_global(number::ADD_SPAM_TEXT, "AddSpamText", StorageEffect::Grows),
+        in_global(
             number::REMOVE_SPAM_TEXT,
             "RemoveSpamText",
             StorageEffect::DoesNotGrow,
         ),
-        of_texts(
+        in_global(
             number::PRUNE_SPAM_TEXTS,
             "PruneSpamTexts",
             StorageEffect::DoesNotGrow,
@@ -168,6 +190,11 @@ impl OpFamily for SpamFamily {
             number::FORGET_EXAMPLES,
             "ForgetExamples",
             StorageEffect::DoesNotGrow,
+        ),
+        in_global(
+            number::KEEP_SHADOW_REPORT,
+            "KeepShadowReport",
+            StorageEffect::Grows,
         ),
     ];
     // An example outlives its message, whose id nothing else ever has.
@@ -201,6 +228,16 @@ impl OpFamily for SpamFamily {
                      hash BLOB PRIMARY KEY NOT NULL,
                      added_at INTEGER NOT NULL
                  ) STRICT, WITHOUT ROWID;",
+            keyed_hash: None,
+        },
+        Table {
+            name: shadow::REPORTS,
+            database: DatabaseKind::Global,
+            // The first byte of `report` says how to read it.
+            schema: "CREATE TABLE spam_shadow_reports (
+                         ended_at INTEGER PRIMARY KEY,
+                         report BLOB NOT NULL
+                     ) STRICT;",
             keyed_hash: None,
         },
     ];
@@ -279,7 +316,64 @@ impl OpFamily for SpamFamily {
                  CREATE INDEX spam_greylist_clients ON spam_greylist (at)
                      WHERE network IS NULL;",
         },
+        JournalTable {
+            name: shadow::MESSAGES,
+            database: DatabaseKind::Shadow,
+            // `is_caught` is of a message that Junk or a refusal kept from somebody,
+            // and `is_inboxed` of one that would have come to the Inbox of somebody:
+            // one can be both. `size` is that of the blob and the details.
+            schema: "CREATE TABLE spam_shadow_messages (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     at INTEGER NOT NULL,
+                     draw INTEGER NOT NULL,
+                     is_caught INTEGER NOT NULL,
+                     is_inboxed INTEGER NOT NULL,
+                     size INTEGER NOT NULL,
+                     label TEXT,
+                     blob TEXT NOT NULL,
+                     details BLOB NOT NULL
+                 ) STRICT;
+                 CREATE INDEX spam_shadow_messages_draw
+                     ON spam_shadow_messages (is_caught, draw);
+                 CREATE INDEX spam_shadow_messages_unlabeled
+                     ON spam_shadow_messages (is_caught, draw) WHERE label IS NULL;
+                 CREATE INDEX spam_shadow_messages_blob ON spam_shadow_messages (blob);",
+        },
+        JournalTable {
+            name: shadow::COUNTS,
+            database: DatabaseKind::Shadow,
+            // `week` is when it began.
+            schema: "CREATE TABLE spam_shadow_counts (
+                     week INTEGER NOT NULL,
+                     what TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     count INTEGER NOT NULL,
+                     PRIMARY KEY (week, what, name)
+                 ) STRICT, WITHOUT ROWID;",
+        },
+        JournalTable {
+            name: shadow::STATE,
+            database: DatabaseKind::Shadow,
+            // What each kind of message takes, and the lowest number of those that
+            // left: none comes in from there on.
+            schema: "CREATE TABLE spam_shadow_state (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     first_at INTEGER NOT NULL,
+                     last_at INTEGER NOT NULL,
+                     rest_messages INTEGER NOT NULL,
+                     rest_bytes INTEGER NOT NULL,
+                     rest_limit INTEGER NOT NULL,
+                     caught_messages INTEGER NOT NULL,
+                     caught_bytes INTEGER NOT NULL,
+                     caught_limit INTEGER NOT NULL
+                 ) STRICT;",
+        },
     ];
+    const BLOB_REFERENCES: &'static [BlobReference] = &[BlobReference {
+        table: shadow::MESSAGES,
+        column: "blob",
+        kind: BlobKind::Shadow,
+    }];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         TableLifecycle {
             table: REJECTIONS,
@@ -340,6 +434,17 @@ impl OpFamily for SpamFamily {
         },
         of_the_server(SERVER_TOKENS, PersonalData::Content),
         of_the_server(SERVER_LABELS, PersonalData::None),
+        TableLifecycle {
+            table: shadow::REPORTS,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle::NO_PERSONAL_DATA,
+            residue: None,
+        },
+        // Whole messages, with who wrote to whom.
+        of_the_sample(shadow::MESSAGES, PersonalData::Mixed),
+        of_the_sample(shadow::COUNTS, PersonalData::None),
+        of_the_sample(shadow::STATE, PersonalData::None),
     ];
 
     type Op = SpamOp;
@@ -353,6 +458,7 @@ impl OpFamily for SpamFamily {
             SpamOp::RecordExample(_) => number::RECORD_EXAMPLE,
             SpamOp::RelabelExamples(_) => number::RELABEL_EXAMPLES,
             SpamOp::ForgetExamples(_) => number::FORGET_EXAMPLES,
+            SpamOp::KeepShadowReport(_) => number::KEEP_SHADOW_REPORT,
         }
     }
 
@@ -364,6 +470,7 @@ impl OpFamily for SpamFamily {
             SpamOp::RecordExample(payload) => encode_payload(payload),
             SpamOp::RelabelExamples(payload) => encode_payload(payload),
             SpamOp::ForgetExamples(payload) => encode_payload(payload),
+            SpamOp::KeepShadowReport(payload) => encode_payload(payload),
         }
     }
 
@@ -375,6 +482,9 @@ impl OpFamily for SpamFamily {
             (number::RECORD_EXAMPLE, 1) => decode_payload(payload).map(SpamOp::RecordExample),
             (number::RELABEL_EXAMPLES, 1) => decode_payload(payload).map(SpamOp::RelabelExamples),
             (number::FORGET_EXAMPLES, 1) => decode_payload(payload).map(SpamOp::ForgetExamples),
+            (number::KEEP_SHADOW_REPORT, 1) => {
+                decode_payload(payload).map(SpamOp::KeepShadowReport)
+            }
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -411,6 +521,7 @@ impl OpFamily for SpamFamily {
                 "DELETE FROM spam_texts WHERE added_at < ?1",
                 [added_before_unix_ms],
             )?,
+            SpamOp::KeepShadowReport(payload) => return shadow::keep_report(payload, tx),
             SpamOp::RecordExample(_) | SpamOp::RelabelExamples(_) | SpamOp::ForgetExamples(_) => {
                 return examples::apply(op, tx);
             }
@@ -435,7 +546,12 @@ impl OpFamily for SpamFamily {
             added_before_unix_ms: 1_796_515_200_000,
         });
         let of_examples = examples::golden_samples();
-        texts.chain([prune]).chain(of_examples).collect()
+        let report = SpamOp::KeepShadowReport(KeepReport::golden_sample());
+        texts
+            .chain([prune])
+            .chain(of_examples)
+            .chain([report])
+            .collect()
     }
 }
 

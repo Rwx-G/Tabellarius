@@ -20,15 +20,32 @@ pub enum DatabaseKind {
     Queue,
     /// Each `accounts/<id>/account.db`.
     Account,
+    /// `shadow/sample.db`: journal tables only. No op applies to it, so no op
+    /// log, no backup and no replay has what it holds.
+    Shadow,
 }
 
 impl DatabaseKind {
     /// Every kind of database.
-    pub const ALL: [DatabaseKind; 3] = [
+    pub const ALL: [DatabaseKind; 4] = [
+        DatabaseKind::Global,
+        DatabaseKind::Queue,
+        DatabaseKind::Account,
+        DatabaseKind::Shadow,
+    ];
+
+    /// The kinds that ops apply to: those with an op log that replay rebuilds
+    /// them from.
+    pub const OP_LOGGED: [DatabaseKind; 3] = [
         DatabaseKind::Global,
         DatabaseKind::Queue,
         DatabaseKind::Account,
     ];
+
+    /// Whether ops apply to it.
+    pub fn is_op_logged(self) -> bool {
+        Self::OP_LOGGED.contains(&self)
+    }
 }
 
 impl fmt::Display for DatabaseKind {
@@ -37,6 +54,7 @@ impl fmt::Display for DatabaseKind {
             DatabaseKind::Global => "global",
             DatabaseKind::Queue => "queue",
             DatabaseKind::Account => "account",
+            DatabaseKind::Shadow => "shadow",
         })
     }
 }
@@ -308,17 +326,21 @@ pub enum BlobKind {
     /// [`QueueBlobId`](tabellarius_types::id::QueueBlobId): only in
     /// `queue.db`.
     Queue,
+    /// A blob of the Shadow mode sample, `shadow/blobs/<blob id>`: only in
+    /// `shadow/sample.db`, by a column of a journal table.
+    Shadow,
 }
 
 impl BlobKind {
     /// Every kind of blob.
-    pub const ALL: [BlobKind; 2] = [BlobKind::Account, BlobKind::Queue];
+    pub const ALL: [BlobKind; 3] = [BlobKind::Account, BlobKind::Queue, BlobKind::Shadow];
 
     /// The one kind of database whose rows may name a blob of this kind.
     pub const fn database(self) -> DatabaseKind {
         match self {
             BlobKind::Account => DatabaseKind::Account,
             BlobKind::Queue => DatabaseKind::Queue,
+            BlobKind::Shadow => DatabaseKind::Shadow,
         }
     }
 }
@@ -328,6 +350,7 @@ impl fmt::Display for BlobKind {
         formatter.write_str(match self {
             BlobKind::Account => "account blob",
             BlobKind::Queue => "queue blob",
+            BlobKind::Shadow => "blob of the sample",
         })
     }
 }
@@ -339,10 +362,12 @@ impl fmt::Display for BlobKind {
 /// cheap. The family's `prepare` checks each blob an op records with
 /// [`Prepare::reference_account_blob`] or
 /// [`Prepare::reference_queue_blob`], in the transaction that records it.
+/// A column naming [`BlobKind::Shadow`] is of a journal table instead: no op
+/// writes it, and nothing checks what is written there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlobReference {
-    /// The table, one of the family's op-logged tables in the kind of
-    /// database `kind` allows.
+    /// The table, one of the family's in the kind of database `kind` allows:
+    /// op-logged, but for that of a [`BlobKind::Shadow`].
     pub table: &'static str,
     /// The column naming the blob.
     pub column: &'static str,

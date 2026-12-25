@@ -43,6 +43,9 @@ pub enum RecordError {
     /// The server it says judged the message has no name.
     #[error("the record is damaged: the mail host is no name")]
     NoMailHost,
+    /// This build does not know what it says became of the message.
+    #[error("the record is damaged: it has no outcome that is known")]
+    NoOutcome,
 }
 
 /// What the texts that explain the signals are cut to, one after the other,

@@ -30,7 +30,8 @@ use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::lifecycle::{
-    DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
+    DeletionHook, Lifecycle, LifecycleClass, LifecycleEvent, OpLogResidue, PersonalData,
+    ResidueBound, Retention,
 };
 use tabellarius_types::limits::DELIVERY_HISTORY_RETENTION;
 use tabellarius_types::{Clock, SystemClock};
@@ -38,8 +39,8 @@ use tabellarius_types::{Clock, SystemClock};
 use crate::intents::{IntentHandler, IntentHome};
 use crate::lifecycle::{LifecycleGap, LifecycleRegistry, TableLifecycle};
 use crate::ops::{
-    CodecError, DatabaseKind, JournalTable, KeyedHashColumns, OpFamily, StorageEffect, Table,
-    Variant, decode_payload, encode_payload,
+    BlobKind, BlobReference, CodecError, DatabaseKind, JournalTable, KeyedHashColumns, OpFamily,
+    StorageEffect, Table, Variant, decode_payload, encode_payload,
 };
 use crate::registry::Registry;
 use crate::tx::{JournalTx, Prepare, Tx, TxError};
@@ -867,6 +868,8 @@ pub const ZETA_DELIVERIES: &str = "zeta_deliveries";
 pub const ZETA_ATTEMPTS: &str = "zeta_attempts";
 /// The journal of sign-ins of [`Zeta`], in each account database.
 pub const ZETA_SIGN_INS: &str = "zeta_sign_ins";
+/// The journal of [`Zeta`] in the sample of Shadow mode, whose rows name blobs.
+pub const ZETA_SAMPLES: &str = "zeta_samples";
 
 /// Records a delivery to `recipient` at `at_unix_ms` (variant 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -989,8 +992,30 @@ impl OpFamily for Zeta {
             database: DatabaseKind::Account,
             schema: "CREATE TABLE zeta_sign_ins (address TEXT NOT NULL, at INTEGER NOT NULL) STRICT;",
         },
+        JournalTable {
+            name: ZETA_SAMPLES,
+            database: DatabaseKind::Shadow,
+            schema: "CREATE TABLE zeta_samples (id INTEGER PRIMARY KEY, blob TEXT) STRICT;
+                 CREATE INDEX zeta_samples_blob ON zeta_samples (blob);",
+        },
     ];
+    const BLOB_REFERENCES: &'static [BlobReference] = &[BlobReference {
+        table: ZETA_SAMPLES,
+        column: "blob",
+        kind: BlobKind::Shadow,
+    }];
     const LIFECYCLE: &'static [TableLifecycle] = &[
+        TableLifecycle {
+            table: ZETA_SAMPLES,
+            database: DatabaseKind::Shadow,
+            class: LifecycleClass::Journal,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Content,
+                retention: Retention::UntilEvent(LifecycleEvent::ShadowModeEnds),
+                deletion: &[DeletionHook::RetentionPrune],
+            },
+            residue: None,
+        },
         TableLifecycle {
             table: ZETA_DELIVERIES,
             database: DatabaseKind::Global,
@@ -1136,6 +1161,7 @@ fn note_follow_up(fan_out: &NoteFanOut, target: DatabaseName, batch: &mut Batch)
         DatabaseName::Global => BetaOp::AddNote(note),
         DatabaseName::Queue => BetaOp::QueueNote(note),
         DatabaseName::Account(_) => BetaOp::KeepNote(note),
+        DatabaseName::Shadow => panic!("no op applies to the sample"),
     });
 }
 

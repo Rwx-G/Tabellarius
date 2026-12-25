@@ -15,7 +15,11 @@ pub(crate) const LOCK_FILE: &str = ".lock";
 /// The key file (AD-9).
 pub(crate) const SERVER_KEYS: &str = "server.keys";
 /// The directories of the tree, each after its parent.
-pub(crate) const DIRECTORIES: [&str; 5] = ["queue", QUEUE_BLOBS, ACCOUNTS, "shadow", SPOOL];
+pub(crate) const DIRECTORIES: [&str; 5] = ["queue", QUEUE_BLOBS, ACCOUNTS, SHADOW, SPOOL];
+/// The directory of the sample of Shadow mode.
+pub(crate) const SHADOW: &str = "shadow";
+/// The directory of the messages of the sample.
+pub(crate) const SHADOW_BLOBS: &str = "shadow/blobs";
 /// The directory of the messages on their way in (AD-8).
 pub(crate) const SPOOL: &str = "spool";
 /// The directory of the queue blobs (AD-8).

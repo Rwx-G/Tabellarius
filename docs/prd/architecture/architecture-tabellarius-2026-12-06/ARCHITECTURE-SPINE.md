@@ -146,6 +146,7 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `global.db` | texts of spam known again, by their fuzzy hash (`spam_texts`) | `spam` | op-logged |
 | `global.db` | server-wide spam statistics, made of the counts of the accounts once a day (AD-17) | `spam` | derived |
 | `global.db` | rejection log, greylist (keyed hashes, no address) | `spam` | journal |
+| `global.db` | reports of the Shadow modes that ended (counts, no personal data) | `spam` | op-logged |
 | `global.db` | DNS check results | `dnscheck` | ephemeral |
 | `queue.db` | queue entries, holds, inbound records, Delivery history | `queue` | op-logged |
 | `queue.db` | delivery attempts (also the TLS-RPT source), transport fallback memory, outbound limit counters | `queue` | journal |
@@ -163,7 +164,7 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `account.db` | JMAP Identities (id, address, display name, reply-to, signatures; plus-address Identities included) | `directory` | op-logged |
 | `account.db` | per-sender remote image allowances | `content` | op-logged |
 | `account.db` | import mapping (source Mailbox and message key to message and membership) | `migrate` | op-logged, pruned by an op with an explicit cutoff when the Operator closes the migration |
-| `shadow/` | Shadow mode sample | `spam` | journal |
+| `shadow/sample.db` | Shadow mode sample: messages with their verdicts and labels, counts | `spam` | journal, destroyed when the mode ends |
 
 Backups go to a separate target (FR-63, AD-26). The Master key never lives in the data directory (AD-9).
 

@@ -91,6 +91,7 @@ impl Consumer {
                 DatabaseKind::Global => DatabaseName::Global,
                 DatabaseKind::Queue => DatabaseName::Queue,
                 DatabaseKind::Account => source,
+                DatabaseKind::Shadow => DatabaseName::Shadow,
             })
             .collect()
     }

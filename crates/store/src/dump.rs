@@ -104,12 +104,16 @@ impl Store {
     /// sorted by primary key, then every row of `sqlite_sequence`, the
     /// allocator marks replay must reproduce too. Two databases of one
     /// kind fed the same ops, by the writer or by [`Store::replay`], give
-    /// the same dump. An account database opens for it.
+    /// the same dump. An account database opens for it; one that no op
+    /// applies to has none ([`StoreError::NotOpLogged`]).
     pub async fn logical_dump(
         &self,
         name: DatabaseName,
         lifecycle: &LifecycleRegistry,
     ) -> Result<String, StoreError> {
+        if !name.kind().is_op_logged() {
+            return Err(StoreError::NotOpLogged { database: name });
+        }
         let tables: Vec<&'static str> = lifecycle
             .tables()
             .filter(|registered| {

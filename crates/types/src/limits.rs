@@ -3855,6 +3855,30 @@ pub const REJECTIONS_PER_PAGE: usize = 50;
 /// The rows of the rejection log one page of a search looks at.
 pub const REJECTIONS_READ_PER_PAGE: u32 = 5_000;
 
+/// The messages the sample of Shadow mode has at most.
+pub const SHADOW_SAMPLE_MESSAGES: u64 = 5_000;
+
+/// Those of [`SHADOW_SAMPLE_MESSAGES`] for the messages that would go to Junk or
+/// be refused, when there are more of either kind than there is room for.
+pub const SHADOW_SAMPLE_CAUGHT_MESSAGES: u64 = 1_500;
+
+/// The bytes the sample of Shadow mode has at most, what is written beside the
+/// messages included. The two kinds share them as they do the messages.
+pub const SHADOW_SAMPLE_BYTES: u64 = 2 * 1024 * MIB;
+
+/// The longest message the sample of Shadow mode takes, in bytes.
+pub const SHADOW_SAMPLE_MESSAGE_MAX_BYTES: u64 = 10 * MIB;
+
+const _: () = assert!(
+    2 * SHADOW_SAMPLE_CAUGHT_MESSAGES <= SHADOW_SAMPLE_MESSAGES
+        && 10 * SHADOW_SAMPLE_MESSAGE_MAX_BYTES
+            <= SHADOW_SAMPLE_BYTES / SHADOW_SAMPLE_MESSAGES * SHADOW_SAMPLE_CAUGHT_MESSAGES,
+    "one message may take most of the room of its kind"
+);
+
+/// The messages of the sample of Shadow mode one page shows at most.
+pub const SHADOW_SAMPLE_PER_PAGE: usize = 100;
+
 /// The recipients of a message one op adds to an address book at most. A
 /// message with more takes several.
 pub const PIM_RECIPIENTS_PER_OP: usize = SMTP_RECIPIENTS_MAX;

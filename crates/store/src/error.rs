@@ -995,6 +995,27 @@ pub enum StoreError {
         refusal: BlobRefusal,
     },
 
+    /// There is no sample of Shadow mode: the mode did not begin, or it ended.
+    #[error("there is no sample of Shadow mode")]
+    NoShadowSample,
+
+    /// The sample of the Shadow mode that ended is still being read: a new one
+    /// waits until it is not.
+    #[error("the sample of the Shadow mode that ended is still in use")]
+    ShadowSampleInUse,
+
+    /// A write to the sample of Shadow mode failed; none of it is there.
+    #[error("a write to the sample of Shadow mode failed: {0}")]
+    ShadowWrite(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// A dump, a replay or the acceptance of an older copy, asked for a
+    /// database that no op applies to.
+    #[error("{database} has no op log")]
+    NotOpLogged {
+        /// The database.
+        database: DatabaseName,
+    },
+
     /// A blob operation on a database that names no blobs (`global.db`).
     #[error("{database} names no blobs")]
     NoBlobs {

@@ -305,9 +305,10 @@ pub(crate) fn prepare(op: SpamOp, prepare: &Prepare<'_>) -> Result<SpamOp, Rejec
             }
             Ok(SpamOp::ForgetExamples(forget))
         }
-        of_texts @ (SpamOp::AddSpamText(_)
+        of_no_example @ (SpamOp::AddSpamText(_)
         | SpamOp::RemoveSpamText(_)
-        | SpamOp::PruneSpamTexts(_)) => Ok(of_texts),
+        | SpamOp::PruneSpamTexts(_)
+        | SpamOp::KeepShadowReport(_)) => Ok(of_no_example),
     }
 }
 
@@ -360,8 +361,11 @@ pub(crate) fn apply(op: &SpamOp, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
                 )?;
             }
         }
-        // The list of texts has no example.
-        SpamOp::AddSpamText(_) | SpamOp::RemoveSpamText(_) | SpamOp::PruneSpamTexts(_) => {}
+        // Neither the list of texts nor a report has an example.
+        SpamOp::AddSpamText(_)
+        | SpamOp::RemoveSpamText(_)
+        | SpamOp::PruneSpamTexts(_)
+        | SpamOp::KeepShadowReport(_) => {}
     }
     Ok(())
 }

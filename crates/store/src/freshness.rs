@@ -18,6 +18,9 @@
 //!   far past what it holds: the reverse check, which sees `global.db`
 //!   and `queue.db` put back together.
 //!
+//! The sample of Shadow mode takes no part: no op moves its head, so nothing
+//! records it.
+//!
 //! The head is the op log's: replay rebuilds it exactly (positions, gaps
 //! and raises included), and every op-logged change moves it in its own
 //! transaction. A commit that logs no op (journal rows, blob collection
@@ -337,7 +340,9 @@ pub(crate) fn refuse_if_stale(
 pub(crate) fn recorder(subject: DatabaseName) -> DatabaseName {
     match subject {
         DatabaseName::Global => DatabaseName::Queue,
-        DatabaseName::Queue | DatabaseName::Account(_) => DatabaseName::Global,
+        DatabaseName::Queue | DatabaseName::Account(_) | DatabaseName::Shadow => {
+            DatabaseName::Global
+        }
     }
 }
 
@@ -369,7 +374,7 @@ impl Freshness {
                 .into_iter()
                 .filter_map(|server| found.about(server).map(|record| (server, record)))
                 .collect(),
-            DatabaseName::Global | DatabaseName::Queue => BTreeMap::new(),
+            DatabaseName::Global | DatabaseName::Queue | DatabaseName::Shadow => BTreeMap::new(),
         };
         Self {
             epoch: AtomicU64::new(found.progress.epoch),
@@ -418,10 +423,10 @@ impl Freshness {
     }
 }
 
-/// The open server database `name`.
+/// The open server database `name`, or the one that records any other.
 fn server(state: &OpenState, name: DatabaseName) -> &Database {
     match name {
-        DatabaseName::Global | DatabaseName::Account(_) => &state.global,
+        DatabaseName::Global | DatabaseName::Account(_) | DatabaseName::Shadow => &state.global,
         DatabaseName::Queue => &state.queue,
     }
 }

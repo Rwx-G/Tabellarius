@@ -98,6 +98,11 @@ pub struct AddShadowDek {
     pub dek: Vec<u8>,
 }
 
+/// Every Shadow DEK generation destroyed, when the mode ends: what is sealed
+/// under one opens to nobody from then on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestroyShadowDek {}
+
 /// A copy of a recorded key under another KEK generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyCopy {
@@ -128,6 +133,8 @@ pub enum KeyringOp {
     RewrapKeys(RewrapKeys),
     /// Variant 5.
     RetireAccountDek(RetireAccountDek),
+    /// Variant 6.
+    DestroyShadowDek(DestroyShadowDek),
 }
 
 /// Why a keyring op failed.
@@ -241,6 +248,14 @@ impl OpFamily for KeyringFamily {
             storage: StorageEffect::Grows,
             derived: &[],
         },
+        Variant {
+            number: 6,
+            name: "DestroyShadowDek",
+            version: 1,
+            database: DatabaseKind::Global,
+            storage: StorageEffect::DoesNotGrow,
+            derived: &[],
+        },
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -276,7 +291,7 @@ impl OpFamily for KeyringFamily {
             lifecycle: Lifecycle {
                 personal_data: PersonalData::Credentials,
                 retention: Retention::WhileAccountExists,
-                deletion: &[DeletionHook::AccountDestruction],
+                deletion: &[DeletionHook::AccountDestruction, DeletionHook::OwningOp],
             },
             residue: Some(OpLogResidue {
                 what: "the keyring ops of a destroyed account or of an ended Shadow mode: its DEK generations and blob-id key, wrapped under the KEK generations of their time",
@@ -309,6 +324,7 @@ impl OpFamily for KeyringFamily {
             KeyringOp::AddShadowDek(_) => 3,
             KeyringOp::RewrapKeys(_) => 4,
             KeyringOp::RetireAccountDek(_) => 5,
+            KeyringOp::DestroyShadowDek(_) => 6,
         }
     }
 
@@ -319,6 +335,7 @@ impl OpFamily for KeyringFamily {
             KeyringOp::AddShadowDek(payload) => encode_payload(payload),
             KeyringOp::RewrapKeys(payload) => encode_payload(payload),
             KeyringOp::RetireAccountDek(payload) => encode_payload(payload),
+            KeyringOp::DestroyShadowDek(payload) => encode_payload(payload),
         }
     }
 
@@ -329,6 +346,7 @@ impl OpFamily for KeyringFamily {
             (3, 1) => decode_payload(payload).map(KeyringOp::AddShadowDek),
             (4, 1) => decode_payload(payload).map(KeyringOp::RewrapKeys),
             (5, 1) => decode_payload(payload).map(KeyringOp::RetireAccountDek),
+            (6, 1) => decode_payload(payload).map(KeyringOp::DestroyShadowDek),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -404,6 +422,15 @@ impl OpFamily for KeyringFamily {
                 )?;
                 Ok(())
             }
+            KeyringOp::DestroyShadowDek(DestroyShadowDek {}) => {
+                let owner = owner_text(None);
+                let destroyed =
+                    tx.execute("DELETE FROM keyring_keys WHERE owner = ?1", [&owner])?;
+                if destroyed == 0 {
+                    return Err(KeyringError::NoKeys(owner));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -437,6 +464,7 @@ impl OpFamily for KeyringFamily {
                 account,
                 generation: 1,
             }),
+            KeyringOp::DestroyShadowDek(DestroyShadowDek {}),
         ]
     }
 }
@@ -664,6 +692,28 @@ pub(crate) fn account_keys(
         .unwrap_blob_id_key(&blob_id_key, &wrapping_context(owner, KeyKind::BlobIdKey))
         .map_err(StoreError::Key)?;
     Ok((keyring, blob_id_key))
+}
+
+/// The Shadow DEK generations, unwrapped from the recorded `copies`; none when
+/// there is no key, so no sample.
+pub(crate) fn shadow_keyring(
+    copies: Option<Vec<StoredCopy>>,
+    master_keys: &MasterKeys,
+) -> Result<Option<Keyring>, StoreError> {
+    let kind = KeyKind::ShadowDek;
+    let deks = usable_copies(None, copies.unwrap_or_default(), kind, master_keys)?;
+    if deks.is_empty() {
+        return Ok(None);
+    }
+    let mut keyring = Keyring::new(kind).map_err(StoreError::Key)?;
+    let context = wrapping_context(None, kind);
+    for wrapped in deks.values() {
+        let dek = master_keys
+            .unwrap_dek(wrapped, &context)
+            .map_err(StoreError::Key)?;
+        keyring.insert(dek).map_err(StoreError::Key)?;
+    }
+    Ok(Some(keyring))
 }
 
 /// The newest generation recorded for `owner` and `kind`.

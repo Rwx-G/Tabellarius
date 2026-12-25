@@ -63,6 +63,11 @@
 //! [`statistics`] has the examples of an account, and what they say of a message:
 //! [`statistics::AccountStatistics`] is the layer that does.
 //!
+//! # Shadow mode
+//!
+//! [`shadow`] counts the copies of the mail of another server, and keeps a sample
+//! of them to be labeled.
+//!
 //! # Judging changes nothing
 //!
 //! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
@@ -98,6 +103,7 @@ mod refusal;
 mod rejections;
 pub mod reputation;
 mod score;
+pub mod shadow;
 mod standing;
 pub mod statistics;
 #[cfg(test)]

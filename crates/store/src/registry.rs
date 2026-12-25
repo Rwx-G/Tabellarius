@@ -179,10 +179,24 @@ pub enum RegistryError {
         database: DatabaseKind,
     },
 
+    /// A variant, or a table of another class than journal, for a kind of
+    /// database that no op applies to: nothing would replay it.
+    #[error(
+        "family {family} registers {what} for the {database} databases, which hold journal tables only"
+    )]
+    NotOpLogged {
+        /// The family.
+        family: FamilyId,
+        /// The variant or the table.
+        what: &'static str,
+        /// The kind of database.
+        database: DatabaseKind,
+    },
+
     /// A blob-reference column on a table that is not one of the family's
     /// op-logged tables in the one kind of database its kind of blob
-    /// allows (account blobs in account databases, queue blobs in
-    /// `queue.db`), whose name is not a plain lowercase identifier, or
+    /// allows ([`BlobKind::database`]; a journal table for a blob of the
+    /// Shadow mode sample), whose name is not a plain lowercase identifier, or
     /// that is registered twice.
     #[error("column {column} of table {table} of family {family} cannot name a {kind}: {reason}")]
     BlobReference {
@@ -652,6 +666,7 @@ impl RegistryBuilder {
                 return Err(RegistryError::DuplicateFamily { family: entry.id });
             }
             check_variants(&entry)?;
+            check_op_logged(&entry)?;
             for table in entry.tables {
                 if is_reserved(table.name) {
                     return Err(RegistryError::ReservedTable {
@@ -730,6 +745,23 @@ impl RegistryBuilder {
     }
 }
 
+/// Refuses a variant, an op-logged table or a derived table of `entry` for a
+/// kind of database that no op applies to.
+fn check_op_logged(entry: &FamilyEntry) -> Result<(), RegistryError> {
+    let variants = entry.variants.iter().map(|it| (it.database, it.name));
+    let tables = entry.tables.iter().map(|it| (it.database, it.name));
+    let derived = entry.derived.iter().map(|it| (it.database, it.name));
+    let mut registered = variants.chain(tables).chain(derived);
+    match registered.find(|(database, _)| !database.is_op_logged()) {
+        Some((database, what)) => Err(RegistryError::NotOpLogged {
+            family: entry.id,
+            what,
+            database,
+        }),
+        None => Ok(()),
+    }
+}
+
 fn check_consumer(consumer: &Consumer) -> Result<(), RegistryError> {
     let refused = |reason| RegistryError::Consumer {
         consumer: consumer.id,
@@ -753,6 +785,14 @@ fn check_consumer(consumer: &Consumer) -> Result<(), RegistryError> {
         .any(|(index, target)| consumer.targets[..index].contains(target))
     {
         return Err(refused("it names a kind of database twice"));
+    }
+    if !consumer.source.is_op_logged() {
+        return Err(refused("it reads a kind of database without an op log"));
+    }
+    if !consumer.targets.iter().all(|target| target.is_op_logged()) {
+        return Err(refused(
+            "it writes to a kind of database that no op applies to",
+        ));
     }
     if consumer.source != DatabaseKind::Account && consumer.targets.contains(&DatabaseKind::Account)
     {
@@ -954,8 +994,8 @@ fn is_verb_and_noun(name: &str) -> bool {
 
 /// A lowercase SQL identifier, safe to splice into a statement.
 /// Refuses a blob-reference column of `entry` that is not on one of its
-/// op-logged tables in the kind of database its kind of blob allows, whose
-/// name is not a plain identifier, or that is listed twice.
+/// tables of the right class in the kind of database its kind of blob allows,
+/// whose name is not a plain identifier, or that is listed twice.
 fn check_blob_references(entry: &FamilyEntry) -> Result<(), RegistryError> {
     for (index, reference) in entry.blob_references.iter().enumerate() {
         let refused = |reason| RegistryError::BlobReference {
@@ -965,14 +1005,23 @@ fn check_blob_references(entry: &FamilyEntry) -> Result<(), RegistryError> {
             kind: reference.kind,
             reason,
         };
-        let owned = entry.tables.iter().any(|table| {
-            table.database == reference.kind.database()
-                && table.name.eq_ignore_ascii_case(reference.table)
-        });
-        if !owned {
-            return Err(refused(
+        let database = reference.kind.database();
+        let (owned, reason) = if database.is_op_logged() {
+            let mut tables = entry.tables.iter();
+            (
+                tables.any(|table| {
+                    table.database == database && table.name.eq_ignore_ascii_case(reference.table)
+                }),
                 "it is not an op-logged table of the family in the one kind of database that may name it",
-            ));
+            )
+        } else {
+            (
+                entry.journal_table(database, reference.table).is_some(),
+                "it is not a journal table of the family in the one kind of database that may name it",
+            )
+        };
+        if !owned {
+            return Err(refused(reason));
         }
         if !is_identifier(reference.column) {
             return Err(refused("the column is not a plain lowercase identifier"));

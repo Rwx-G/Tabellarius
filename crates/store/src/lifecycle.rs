@@ -913,9 +913,9 @@ const FILE_KINDS: &[FileKind] = &[
         lifecycle: Lifecycle {
             personal_data: PersonalData::Mixed,
             retention: Retention::UntilEvent(LifecycleEvent::ShadowModeEnds),
-            deletion: &[DeletionHook::RetentionPrune],
+            deletion: &[DeletionHook::RetentionPrune, DeletionHook::BlobCollection],
         },
-        note: "the Shadow mode sample under its own DEK, excluded from backups",
+        note: "the Shadow mode sample, its database and its messages, under its own DEK, excluded from backups; the end of the mode destroys the key, then the files, and a start removes the files that no live key opens",
     },
 ];
 
@@ -1028,8 +1028,8 @@ fn shadow_parent<'a>(shadow: &str, virtual_tables: &[&'a str]) -> Option<&'a str
 }
 
 impl Store {
-    /// The tables of every open database (the server databases and the
-    /// account databases open now) that `lifecycle` does not register, and
+    /// The tables of every open database (the server databases, and the
+    /// account databases and the sample of Shadow mode when they are open now) that `lifecycle` does not register, and
     /// the tables it registers for their kinds that they do not hold. A
     /// shadow table of an FTS5 table is covered by its parent's
     /// registration; SQLite's own `sqlite_` tables need none. An account
@@ -1042,11 +1042,12 @@ impl Store {
         let state = self.state()?;
         let mut names = DatabaseName::SERVER.to_vec();
         names.extend(self.open_accounts()?.into_iter().map(DatabaseName::Account));
+        names.push(DatabaseName::Shadow);
         let mut gaps = Vec::new();
         for name in names {
             let database = match state.open_database(name) {
                 Ok(database) => database,
-                Err(StoreError::AccountNotOpen { .. }) => continue,
+                Err(StoreError::AccountNotOpen { .. } | StoreError::NoShadowSample) => continue,
                 Err(error) => return Err(error),
             };
             let permit = Arc::clone(&database.read_permits)

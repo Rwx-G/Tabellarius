@@ -14,6 +14,7 @@
 1 keyring 3 AddShadowDek grows
 1 keyring 4 RewrapKeys grows
 1 keyring 5 RetireAccountDek grows
+1 keyring 6 DestroyShadowDek does-not-grow
 2 sequence 1 RaiseGlobalSequence does-not-grow
 2 sequence 2 RaiseQueueSequence does-not-grow
 2 sequence 3 RaiseAccountSequence does-not-grow
@@ -88,5 +89,6 @@
 12 spam 4 RecordExample grows
 12 spam 5 RelabelExamples grows
 12 spam 6 ForgetExamples does-not-grow
+12 spam 7 KeepShadowReport grows
 13 pim 1 RecordRecipients grows
 13 pim 2 DemoteAddress grows

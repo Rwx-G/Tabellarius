@@ -516,6 +516,16 @@
 //! still holds or whose writer has work stays open. The account's blob-id
 //! key comes with it ([`Store::blob_id_key`]).
 //!
+//! # The sample of Shadow mode
+//!
+//! `shadow/sample.db` and `shadow/blobs/` hold the messages Shadow mode keeps
+//! to be labeled, under a key of their own, from [`Store::begin_shadow`] to
+//! [`Store::end_shadow`], which destroys the key and the files. The database
+//! holds journal tables only ([`DatabaseKind::is_op_logged`] is false of it),
+//! written by [`Store::write_shadow`]: no op log, dump, replay, backup or
+//! freshness record has what is there, and its failures stop no other
+//! database.
+//!
 //! # Keys and rotation
 //!
 //! Account DEKs, Shadow DEKs and blob-id keys live in the keyring, a table
@@ -853,6 +863,7 @@ pub const SERVER_KEYS_FILE: &str = tree::SERVER_KEYS;
 mod secret;
 mod sequence;
 mod server_keys;
+mod shadow;
 mod snapshot;
 mod spool;
 mod stage;
@@ -902,8 +913,8 @@ pub use intents::{
 pub use journal::{JOURNAL_COMMIT_INTERVAL, JournalFailures, JournalRows};
 pub use keyed::{KeyedHasher, SealedSigningKey};
 pub use keyring::{
-    AddAccountDek, AddShadowDek, CreateAccountKeys, KeyCopy, KeyOwner, KeyringError, KeyringFamily,
-    KeyringOp, RetireAccountDek, RewrapKeys,
+    AddAccountDek, AddShadowDek, CreateAccountKeys, DestroyShadowDek, KeyCopy, KeyOwner,
+    KeyringError, KeyringFamily, KeyringOp, RetireAccountDek, RewrapKeys,
 };
 pub use keyword::{Keyword, KeywordError};
 pub use lifecycle::{
@@ -940,6 +951,7 @@ pub use resync_reads::{AbsentUids, Departed};
 pub use retention::Retained;
 pub use secret::{SealedSecret, Secret};
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
+pub use shadow::{EndingShadow, ShadowBegun, ShadowEnded};
 pub use snapshot::{Snapshot, SnapshotStatement};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
 pub use transfer_messages::TransferMessages;
@@ -1009,6 +1021,8 @@ struct OpenState {
     global: Arc<Database>,
     queue: Arc<Database>,
     accounts: Mutex<BTreeMap<AccountId, OpenAccount>>,
+    /// The sample of Shadow mode.
+    shadow: shadow::ShadowSlot,
     /// What tells the sessions of an account of its commits.
     events: Arc<AccountEvents>,
     /// The lock of each account whose database is open or being opened,
@@ -1112,6 +1126,7 @@ impl OpenState {
                 }
                 Ok(Arc::clone(&open.database))
             }
+            DatabaseName::Shadow => self.shadow.database(),
         }
     }
 
@@ -1121,18 +1136,27 @@ impl OpenState {
         match name {
             DatabaseName::Global => &self.global,
             DatabaseName::Queue => &self.queue,
-            DatabaseName::Account(account) => panic!("account {account} is not a server database"),
+            other => panic!("{other} is not a server database"),
         }
     }
 
-    /// Every open database, the server ones first.
-    fn databases(&self) -> Vec<Arc<Database>> {
+    /// Every open database but the sample of Shadow mode, the server ones
+    /// first. No mail waits for the sample: its failures are answered to who
+    /// writes there, and never stop the server.
+    fn mail_databases(&self) -> Vec<Arc<Database>> {
         let mut databases = vec![Arc::clone(&self.global), Arc::clone(&self.queue)];
         databases.extend(
             lock(&self.accounts)
                 .values()
                 .map(|open| Arc::clone(&open.database)),
         );
+        databases
+    }
+
+    /// Every open database, the server ones first.
+    fn databases(&self) -> Vec<Arc<Database>> {
+        let mut databases = self.mail_databases();
+        databases.extend(self.shadow.database().ok());
         databases
     }
 }
@@ -1279,6 +1303,7 @@ impl Store {
                     .0
             }
             DatabaseName::Global | DatabaseName::Queue => self.database(name).await?,
+            DatabaseName::Shadow => return Err(StoreError::NotOpLogged { database: name }),
         };
         let state = Arc::clone(self.state()?);
         self.pool
@@ -1356,7 +1381,8 @@ impl Store {
         self.state.as_ref().ok_or(StoreError::Closed)
     }
 
-    /// `name`, opening an account database on first use.
+    /// `name`, opening an account database, or the sample of Shadow mode, on
+    /// first use.
     async fn database(&self, name: DatabaseName) -> Result<Arc<Database>, StoreError> {
         self.database_counted(name, true).await
     }
@@ -1372,6 +1398,7 @@ impl Store {
             Err(StoreError::AccountNotOpen { account }) => {
                 self.account_database_counted(account, counts_as_use).await
             }
+            Err(StoreError::NoShadowSample) => Ok(self.open_shadow().await?.database),
             found => found,
         }
     }
@@ -1618,13 +1645,14 @@ impl Store {
     }
 
     /// Starts a round trip through the writer of every open database, for
-    /// the supervisor's watchdog (AD-30). A probe commits nothing, takes no
+    /// the supervisor's watchdog (AD-30), but for the sample of Shadow mode,
+    /// which no mail waits for. A probe commits nothing, takes no
     /// slot of the submission queue and does not count as a use of an
     /// account database.
     pub fn probe_writers(&self) -> Result<Vec<WriterProbe>, StoreError> {
         let state = self.state()?;
         Ok(state
-            .databases()
+            .mail_databases()
             .iter()
             .map(|database| WriterProbe {
                 database: database.name(),
@@ -1653,12 +1681,13 @@ impl Store {
             .alive())
     }
 
-    /// Whether no writer has died. It reads a flag: a writer that is stuck
+    /// Whether no writer has died, but for that of the sample of Shadow mode.
+    /// It reads a flag: a writer that is stuck
     /// is found by [`Store::probe_writers`].
     pub fn writers_alive(&self) -> Result<bool, StoreError> {
         Ok(self
             .state()?
-            .databases()
+            .mail_databases()
             .iter()
             .all(|database| database.queue.alive()))
     }
@@ -1692,6 +1721,7 @@ impl Store {
         // The connections of an account close with its last holder, which is
         // now its job below.
         lock(&state.accounts).clear();
+        state.shadow.forget();
         let closing: Vec<_> = databases
             .into_iter()
             .map(|database| {
@@ -1814,11 +1844,13 @@ fn open_data_directory(
     queue.freshness.note_recorded(queue_recorded);
     let high_water = global.read(on_pool, wall_clock::read_high_water)?;
     let wall = Arc::new(WallClock::new(Arc::clone(&clock), high_water));
+    shadow::sweep(on_pool, data_directory, &global)?;
     Ok(Opened {
         state: OpenState {
             global: Arc::new(global),
             queue: Arc::new(queue),
             accounts: Mutex::new(BTreeMap::new()),
+            shadow: shadow::ShadowSlot::default(),
             events: Arc::default(),
             account_locks: Mutex::new(BTreeMap::new()),
             rotating: Mutex::new(()),
@@ -1928,6 +1960,8 @@ mod resync_tests;
 mod retention_tests;
 #[cfg(test)]
 mod rotation_tests;
+#[cfg(test)]
+mod shadow_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

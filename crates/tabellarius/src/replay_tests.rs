@@ -51,8 +51,9 @@ use tabellarius_spam::{
 };
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
-    Batch, DatabaseKind, DatabaseName, FlagAction, FlagChange, KeyringFamily, KeyringOp, Keyword,
-    MailboxFamily, MailboxName, MailboxOp, RetireAccountDek, SequenceFamily, SequenceOp, Store,
+    Batch, DatabaseKind, DatabaseName, DestroyShadowDek, FlagAction, FlagChange, KeyringFamily,
+    KeyringOp, Keyword, MailboxFamily, MailboxName, MailboxOp, RetireAccountDek, SequenceFamily,
+    SequenceOp, Store,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
@@ -276,7 +277,8 @@ impl Run<'_> {
     async fn raise(&mut self, name: DatabaseName, kind: DatabaseKind) {
         self.commit(name, |run, batch| {
             let above = run.generator.below(4000);
-            batch.push::<SequenceFamily>(SequenceOp::raise(kind, above));
+            let raise = SequenceOp::raise(kind, above).expect("a kind with an op log");
+            batch.push::<SequenceFamily>(raise);
         })
         .await;
     }
@@ -1144,6 +1146,16 @@ impl Run<'_> {
                     .await
                     .expect("added");
             }
+            ("keyring", "DestroyShadowDek") => {
+                let actor = self.actor();
+                let added = self.store.add_shadow_dek(actor, Origin::System, AT);
+                added.await.expect("added");
+                self.commit(GLOBAL, |_, batch| {
+                    let destroyed = KeyringOp::DestroyShadowDek(DestroyShadowDek {});
+                    batch.push::<KeyringFamily>(destroyed);
+                })
+                .await;
+            }
             ("keyring", "RewrapKeys") => {
                 let actor = self.actor();
                 self.store
@@ -1218,6 +1230,17 @@ impl Run<'_> {
                     batch.push::<AuditFamily>(tabellarius_audit::delete_alias_pseudonym(id));
                 })
                 .await;
+            }
+            ("spam", "KeepShadowReport") => {
+                let actor = self.actor();
+                let begun = self.store.begin_shadow(actor, Origin::System, AT);
+                begun.await.expect("begun");
+                // No two reports are of the same moment.
+                let reports = tabellarius_spam::shadow::reports(&self.store).await;
+                let at = AT + i64::try_from(reports.expect("read").len()).expect("few");
+                let batch = Batch::new(self.actor(), Origin::System, AT);
+                let ended = tabellarius_spam::shadow::end(&self.store, batch, at, false);
+                ended.await.expect("ended");
             }
             ("settings", "StoreSetting") => {
                 let actor = self.actor();

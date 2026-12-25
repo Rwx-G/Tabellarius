@@ -1,8 +1,10 @@
 //! Blob files (AD-8): account blobs under `accounts/<id>/blobs/ab/cd/`,
 //! sealed under the account DEK and named by their content-keyed
 //! [`BlobId`]; queue blobs under `queue/blobs/`, sealed under the server
-//! DEK and named by a random [`QueueBlobId`]. A write seals to a temporary
-//! file in the blob directory, fsyncs it, renames it to its final path and
+//! DEK and named by a random [`QueueBlobId`]; those of the Shadow mode sample
+//! under `shadow/blobs/` ([`crate::Store::write_shadow_blob`]).
+//!
+//! A write seals to a temporary file in the blob directory, fsyncs it, renames it to its final path and
 //! fsyncs the directories it changed, all before the caller builds the op
 //! naming the blob. The checks a family's `prepare` makes on the blobs an
 //! op names, and the collection of blobs no row names, run inside the
@@ -156,6 +158,7 @@ pub(crate) fn blob_root(data_directory: &Path, name: DatabaseName) -> Option<Pat
         DatabaseName::Global => None,
         DatabaseName::Queue => Some(data_directory.join(tree::QUEUE_BLOBS)),
         DatabaseName::Account(account) => Some(account_blob_root(data_directory, account)),
+        DatabaseName::Shadow => Some(data_directory.join(tree::SHADOW_BLOBS)),
     }
 }
 
@@ -388,6 +391,13 @@ pub(crate) fn watch_references(
             });
         }
     }
+    if references
+        .iter()
+        .all(|(_, reference)| !reference.kind.database().is_op_logged())
+    {
+        // No `apply` writes there.
+        return Ok(());
+    }
     let mut statements = format!(
         "CREATE TEMP TABLE {REFERENCE_WRITES_TABLE} (reference INTEGER NOT NULL, value ANY) STRICT;
          CREATE TEMP TABLE {REFERENCE_WATCH_TABLE} (watching INTEGER NOT NULL) STRICT;"
@@ -460,9 +470,9 @@ pub(crate) fn unchecked_write(
 /// renamed. While it lives, its path is in the store's set of blob writes
 /// in flight, which the collection never deletes, however long the write
 /// takes.
-struct Temporary<'state> {
-    path: PathBuf,
-    file: File,
+pub(crate) struct Temporary<'state> {
+    pub(crate) path: PathBuf,
+    pub(crate) file: File,
     published: bool,
     in_flight: &'state Mutex<BTreeSet<PathBuf>>,
 }
@@ -501,7 +511,7 @@ impl<'state> Temporary<'state> {
     }
 
     /// Fsyncs the sealed content.
-    fn sync(&self) -> Result<(), StoreError> {
+    pub(crate) fn sync(&self) -> Result<(), StoreError> {
         self.file
             .sync_all()
             .map_err(StoreError::io("sync", &self.path))
@@ -527,7 +537,7 @@ pub(crate) fn blob_error(path: &Path) -> impl FnOnce(BlobError) -> StoreError {
 
 /// What to do when the final path of a blob holds a file already.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WhenStored {
+pub(crate) enum WhenStored {
     /// Keep it: an account blob of the same content.
     Keep,
     /// Fail: a queue blob id is never drawn twice.
@@ -557,7 +567,7 @@ fn ensure_root(on_pool: &OnPool, state: &OpenState, root: &Path) -> Result<(), S
 
 /// A new temporary file in the blob directory `root`, made sure of first.
 /// A directory removed since this store synced it is made again.
-fn create_temporary<'state>(
+pub(crate) fn create_temporary<'state>(
     on_pool: &OnPool,
     state: &'state OpenState,
     root: &Path,
@@ -586,7 +596,7 @@ pub(crate) fn publish_lock(state: &OpenState, root: &Path) -> Arc<Mutex<()>> {
 /// each directory it changed (AD-8), under the publishing lock of `root`
 /// so two writes of one blob never both rename. Returns whether the blob
 /// was stored already.
-fn publish(
+pub(crate) fn publish(
     on_pool: &OnPool,
     state: &OpenState,
     root: &Path,
@@ -1125,6 +1135,14 @@ fn list_blob_directory(
                     });
                 }
             }
+            BlobKind::Shadow => {
+                if file_type.is_file() && name.parse::<BlobId>().is_ok() {
+                    listed.push(Listed::Blob {
+                        relative: name.clone(),
+                        id: name,
+                    });
+                }
+            }
             BlobKind::Account => {
                 if !file_type.is_dir() || name.len() != FAN_OUT_LEN {
                     continue;
@@ -1190,25 +1208,25 @@ fn referenced(
     Ok(false)
 }
 
-/// Deletes the queue blob `id` of `root`, unless a row of `database` names
-/// it; returns whether it is gone. The rows are read in the write
-/// transaction, so none can begin to name it meanwhile.
-fn delete_released_queue_blob(
+/// Deletes the blob `name` of `kind` in `root`, whose file has its name,
+/// unless a row of `database` names it; returns whether it is gone. The rows
+/// are read in the write transaction, so none can begin to name it meanwhile.
+pub(crate) fn delete_released_blob(
     on_pool: &OnPool,
     database: &Database,
     state: &OpenState,
+    kind: BlobKind,
     root: &Path,
-    id: &QueueBlobId,
+    name: String,
 ) -> Result<bool, StoreError> {
-    let name = id.to_string();
     let path = root.join(&name);
     database.write(on_pool, |transaction| {
-        if referenced(transaction, &state.registry, BlobKind::Queue, &name)
+        if referenced(transaction, &state.registry, kind, &name)
             .map_err(StoreError::sql(database.path()))?
         {
             return Ok(false);
         }
-        delete_blob_file(state, BlobKind::Queue, root, &path)?;
+        delete_blob_file(state, kind, root, &path)?;
         clear_marks(on_pool, transaction, &[name]).map_err(StoreError::sql(database.path()))?;
         Ok(true)
     })
@@ -1219,7 +1237,7 @@ fn delete_released_queue_blob(
 ///
 /// For an account blob it holds the publishing lock: a blob re-sealed in
 /// place checks that it is still there and renames over it under the same
-/// lock, so it never brings back a blob deleted here. A queue blob is written
+/// lock, so it never brings back a blob deleted here. Any other blob is written
 /// once, under an id of its own, and never re-sealed: nothing brings one
 /// back, and the write transaction this runs in does not wait for the syncs
 /// of the blobs being published.
@@ -1231,7 +1249,7 @@ fn delete_blob_file(
 ) -> Result<(), StoreError> {
     let root_lock = match kind {
         BlobKind::Account => Some(publish_lock(state, root)),
-        BlobKind::Queue => None,
+        BlobKind::Queue | BlobKind::Shadow => None,
     };
     let _publishing = root_lock.as_deref().map(lock);
     match fs::remove_file(path) {
@@ -1661,7 +1679,8 @@ impl Store {
         let turn = Arc::clone(&state.queue_blob_deletion).lock_owned().await;
         self.pool
             .run(move |on_pool| {
-                let deleted = delete_released_queue_blob(on_pool, &database, &state, &root, &id);
+                let (kind, name) = (BlobKind::Queue, id.to_string());
+                let deleted = delete_released_blob(on_pool, &database, &state, kind, &root, name);
                 // Kept by the job, which goes on when its caller is dropped.
                 drop(turn);
                 deleted

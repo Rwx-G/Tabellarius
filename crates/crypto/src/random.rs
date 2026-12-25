@@ -61,6 +61,13 @@ impl RandomToken {
     }
 }
 
+/// Draws a number, evenly from those of 63 bits: a database holds them all.
+pub fn random_number() -> Result<i64, CryptoError> {
+    let mut bytes = [0u8; size_of::<u64>()];
+    rand::fill(&mut bytes)?;
+    Ok((u64::from_be_bytes(bytes) >> 1).cast_signed())
+}
+
 /// Draws the salt of a password hash.
 pub fn password_salt() -> Result<[u8; PASSWORD_SALT_LEN], CryptoError> {
     let mut salt = [0u8; PASSWORD_SALT_LEN];
@@ -90,6 +97,15 @@ mod tests {
             assert_eq!(token.text.capacity(), RANDOM_TOKEN_LEN, "it grew");
         }
         assert_ne!(first.expose(), second.expose());
+    }
+
+    #[test]
+    fn a_number_is_drawn_from_the_whole_range() {
+        let numbers: Vec<i64> = (0..256).map(|_| random_number().expect("drawn")).collect();
+        assert!(numbers.iter().all(|number| *number >= 0));
+        for half in [i64::MAX / 4..i64::MAX / 2, i64::MAX / 2..i64::MAX] {
+            assert!(numbers.iter().any(|number| half.contains(number)));
+        }
     }
 
     #[test]

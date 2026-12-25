@@ -114,6 +114,7 @@ fn note_table(name: DatabaseName) -> &'static str {
         DatabaseName::Global => "beta_notes",
         DatabaseName::Queue => "beta_queue_notes",
         DatabaseName::Account(_) => "beta_account_notes",
+        DatabaseName::Shadow => panic!("no note is in the sample"),
     }
 }
 

@@ -30,7 +30,8 @@ version of one) adds its ops:
    ```
 
 3. Review the diff: the envelopes already committed must be unchanged, byte
-   for byte, and the dump may only gain the new op kind's tables and rows. A
+   for byte, and the dump may only gain the new op kind's tables and rows, or
+   lose the rows that op deletes. A
    change to anything already there is a codec or `apply` change, which is
    refused like a golden fixture change: what is on `main` is never
    regenerated. What only a branch holds is, when its format changes there.

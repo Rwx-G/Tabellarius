@@ -491,6 +491,14 @@ impl Store {
         report: &mut MaintenanceReport,
     ) {
         let name = database.name();
+        // The end of the mode waits for it, or it finds the mode ended.
+        let _in_use = match name {
+            DatabaseName::Shadow => match self.use_shadow().await {
+                Ok((in_use, open)) if Arc::ptr_eq(&open.database, database) => Some(in_use),
+                _ => return,
+            },
+            _ => None,
+        };
         #[cfg(any(test, feature = "test-families"))]
         let thresholds = *lock(&state.alert_thresholds);
         #[cfg(not(any(test, feature = "test-families")))]

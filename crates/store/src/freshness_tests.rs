@@ -67,6 +67,7 @@ fn submit(fixture: &Fixture, store: &Store, name: DatabaseName, count: u64) {
             DatabaseName::Global => BetaOp::AddNote(Note { text }),
             DatabaseName::Queue => BetaOp::QueueNote(Note { text }),
             DatabaseName::Account(_) => BetaOp::KeepNote(Note { text }),
+            DatabaseName::Shadow => panic!("no op applies to the sample"),
         };
         let mut batch = batch();
         batch.push::<Beta>(op);
@@ -82,6 +83,7 @@ fn notes(fixture: &Fixture, store: &Store, name: DatabaseName) -> i64 {
         DatabaseName::Global => "beta_notes",
         DatabaseName::Queue => "beta_queue_notes",
         DatabaseName::Account(_) => "beta_account_notes",
+        DatabaseName::Shadow => panic!("no note is in the sample"),
     };
     fixture.count(store, name, &format!("SELECT count(*) FROM {table}"))
 }

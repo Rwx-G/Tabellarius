@@ -17,7 +17,7 @@ use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
 use tabellarius_types::limits::ACTOR_TEXT_MAX_BYTES;
 
 use crate::envelope::Envelope;
-use crate::keyring::{KeyringFamily, KeyringOp, RetireAccountDek};
+use crate::keyring::{DestroyShadowDek, KeyringFamily, KeyringOp, RetireAccountDek};
 use crate::lifecycle::{LifecycleRegistry, TableLifecycle};
 use crate::oplog_test_support::{
     AT_UNIX_MS, Fixture, GLOBAL, GLOBAL_FEEDER, QUEUE, account, account_database, batch,
@@ -44,7 +44,13 @@ fn database_of(kind: DatabaseKind) -> DatabaseName {
         DatabaseKind::Global => GLOBAL,
         DatabaseKind::Queue => QUEUE,
         DatabaseKind::Account => account_database(),
+        DatabaseKind::Shadow => DatabaseName::Shadow,
     }
+}
+
+/// The raise of a database that has an op log.
+fn raised(kind: DatabaseKind, above: u64) -> SequenceOp {
+    SequenceOp::raise(kind, above).expect("a kind with an op log")
 }
 
 /// Replays the `oplog` of `name` in `from` onto the same database of `onto`.
@@ -102,7 +108,7 @@ fn a_raise_puts_the_next_entry_above_it_and_never_lowers_the_sequence() {
 
     let mut within = batch();
     within
-        .push::<SequenceFamily>(SequenceOp::raise(DatabaseKind::Global, 5000))
+        .push::<SequenceFamily>(raised(DatabaseKind::Global, 5000))
         .push::<Beta>(note(DatabaseKind::Global, "after the raise"));
     let committed = fixture.submit(&store, GLOBAL, within).expect("raised");
     assert_eq!(committed.seq(0).map(|seq| seq.get()), Some(1004));
@@ -226,7 +232,7 @@ fn replay_rebuilds_an_equal_store_and_sets_its_watermarks_to_the_end() {
     let replayed = fixture.open("replayed", &registry);
     let server_keys = fixture.data("replayed").join(SERVER_KEYS);
     let keys_before = std::fs::read(&server_keys).expect("server.keys");
-    for kind in DatabaseKind::ALL {
+    for kind in DatabaseKind::OP_LOGGED {
         let name = database_of(kind);
         replay_into(&fixture, &original, &replayed, name);
         assert_equal(&fixture, &lifecycle, &original, &replayed, name);
@@ -531,10 +537,7 @@ fn random_global_op(generator: &mut Generator, store: &Store, batch: &mut Batch)
                 AccountId::from_allocated(NonZeroU64::MIN.saturating_add(1 + generator.below(3)));
             batch.push::<KeyringFamily>(store.new_account_keys(account).expect("keys"))
         }
-        10 => batch.push::<SequenceFamily>(SequenceOp::raise(
-            DatabaseKind::Global,
-            generator.below(4000),
-        )),
+        10 => batch.push::<SequenceFamily>(raised(DatabaseKind::Global, generator.below(4000))),
         _ => batch.push::<Alpha>(AlphaOp::RejectWidget(RejectWidget {
             reason: "a failing batch".to_owned(),
         })),
@@ -547,7 +550,7 @@ fn random_op(generator: &mut Generator, store: &Store, kind: DatabaseKind, batch
         return random_global_op(generator, store, batch);
     }
     if generator.below(5) == 0 {
-        batch.push::<SequenceFamily>(SequenceOp::raise(kind, generator.below(4000)));
+        batch.push::<SequenceFamily>(raised(kind, generator.below(4000)));
     } else {
         batch.push::<Beta>(note(kind, &format!("note {}", generator.below(9))));
     }
@@ -597,7 +600,7 @@ fn random_op_sequences_replayed_onto_empty_stores_give_identical_dumps() {
         let fixture = Fixture::new(&format!("property-{case}"));
         let original = fixture.open("original", &registry);
         let replayed = fixture.open("replayed", &registry);
-        for kind in DatabaseKind::ALL {
+        for kind in DatabaseKind::OP_LOGGED {
             submit_random(&fixture, &mut generator, &original, kind);
             let name = database_of(kind);
             replay_into(&fixture, &original, &replayed, name);
@@ -705,6 +708,15 @@ fn add_to_corpus(
                 .expect("rotated");
         }
         (Some(FamilyId::KEYRING), "AddShadowDek") => {
+            fixture
+                .run(store.add_shadow_dek(actor(), Origin::System, at))
+                .expect("shadow DEK");
+        }
+        (Some(FamilyId::KEYRING), "DestroyShadowDek") => {
+            // Then a key of the next mode, for the dump to have one.
+            let mut destroyed = batch();
+            destroyed.push::<KeyringFamily>(KeyringOp::DestroyShadowDek(DestroyShadowDek {}));
+            submit_all(fixture, &store, name, vec![destroyed]);
             fixture
                 .run(store.add_shadow_dek(actor(), Origin::System, at))
                 .expect("shadow DEK");
@@ -834,7 +846,7 @@ fn the_committed_corpus_replays_to_its_expected_dumps() {
     let lifecycle = lifecycle_of(&registry);
     let fixture = Fixture::new("corpus");
     let store = fixture.open(CORPUS_LABEL, &registry);
-    for kind in DatabaseKind::ALL {
+    for kind in DatabaseKind::OP_LOGGED {
         let recorded = corpus_envelopes(kind);
         let missing: Vec<OpKind> = op_kinds_of(&registry, kind)
             .difference(&op_kinds_in(&recorded))
@@ -876,7 +888,7 @@ fn extend_the_replay_corpus() {
     let lifecycle = lifecycle_of(&registry);
     let fixture = Fixture::new("corpus-extend");
     let mut store = fixture.open(CORPUS_LABEL, &registry);
-    for kind in DatabaseKind::ALL {
+    for kind in DatabaseKind::OP_LOGGED {
         let name = database_of(kind);
         let committed = corpus_envelopes(kind);
         let present = op_kinds_in(&committed);
@@ -998,7 +1010,7 @@ fn altered(recorded: &[u8], change: impl FnOnce(&mut Envelope)) -> Vec<u8> {
 /// An entry at `position` raising a database of kind `kind` above
 /// `above`, with the actor, origin and time of `template`.
 fn raise_entry(template: &[u8], position: u64, kind: DatabaseKind, above: u64) -> Vec<u8> {
-    let op = SequenceOp::raise(kind, above);
+    let op = raised(kind, above);
     let variant = SequenceFamily::variant(&op);
     let version = SequenceFamily::VARIANTS
         .iter()

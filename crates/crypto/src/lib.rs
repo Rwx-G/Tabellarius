@@ -278,7 +278,7 @@ pub use master_key::{
 };
 pub use new_master_key::NewMasterKey;
 pub use page_key::{NONCE_POOL_BATCH, NoncePool, PageKey, PageSeal, SealCeiling};
-pub use random::{PASSWORD_SALT_LEN, RANDOM_TOKEN_LEN, RandomToken, password_salt};
+pub use random::{PASSWORD_SALT_LEN, RANDOM_TOKEN_LEN, RandomToken, password_salt, random_number};
 pub use signing::{SigningKey, SigningKeyType};
 pub use spool::{SpoolKey, SpoolOpener, SpoolSealer};
 pub use working::{CredentialLabel, Dek, MacLabel, SealLabel};
