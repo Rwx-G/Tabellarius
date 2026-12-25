@@ -298,7 +298,10 @@ fn a_damaged_key_is_an_error_at_the_start_and_the_server_removes_it() {
             line.contains("ERROR") && line.contains(PROVIDER.secret()) && line.contains(text)
         })
     };
-    assert!(error_with(&server, "does not open"), "{}", server.log());
+    // The log comes by another way than the word that the server is ready.
+    wait_until("the error of the start", || {
+        error_with(&server, "does not open")
+    });
     wait_until("the damaged key is removed", || {
         error_with(&server, "was removed: set it again")
     });
