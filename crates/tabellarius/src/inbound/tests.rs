@@ -40,6 +40,7 @@ use crate::registry::Registries;
 
 mod authenticated;
 mod greylisted;
+mod content;
 mod judged;
 mod listed;
 
@@ -435,9 +436,15 @@ impl Stage {
 
     /// Has every account get its copy of the messages recorded.
     async fn fan_out(&self) {
+        self.fan_out_until(|| true).await;
+    }
+
+    /// The same, and until `is_told`: the server says that a record is done some
+    /// time after it is.
+    async fn fan_out_until(&self, is_told: impl Fn() -> bool) {
         let is_done = async {
             let flows = async || self.store.owned_flows::<FanOut>(None).await.expect("read");
-            while !flows().await.is_empty() {
+            while !(flows().await.is_empty() && is_told()) {
                 sleep(Duration::from_millis(1)).await;
             }
         };
@@ -1403,6 +1410,11 @@ async fn a_message_keeps_the_client_it_came_from_and_the_logs_do_not() {
     let itself = client(Some([192, 0, 2, 7]), Some("peer.example.net"));
     let half = client(None, Some("client.example.net"));
     let longest = client(None, Some(&"a".repeat(255)));
+    let every_record_is_told = || {
+        let logged = captured.text();
+        let count = |line| logged.matches(line).count();
+        count("inbound record done") == count("inbound record accepted")
+    };
     let cases = [
         (stranger, itself),
         (from_relay(Some(&named)), named.clone()),
@@ -1417,7 +1429,7 @@ async fn a_message_keeps_the_client_it_came_from_and_the_logs_do_not() {
             message.envelope.peer = peer.clone();
             message.envelope.hello = "peer.example.net".to_owned();
             assert_eq!(deliveries.store(message).await, Outcome::Stored);
-            stage.fan_out().await;
+            stage.fan_out_until(every_record_is_told).await;
         }
     }
     let of = async |account| {
