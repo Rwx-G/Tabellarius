@@ -125,7 +125,7 @@ All journeys use the author, Romain, as protagonist except UJ-8. They are derive
 - **Mailbox** - a folder in IMAP terms. A message can belong to several Mailboxes at once (a membership in each), which is how labels work later.
 - **Conversation** - the set of messages the system groups as one thread when a message arrives, from its reference headers and subject. A message joins one Conversation at delivery and Conversations never merge afterwards.
 - **Archive** - moving a message from the Inbox to the Mailbox with the Archive role.
-- **Junk move** - a User action that adds or removes a membership in the Junk Mailbox from any client: IMAP MOVE, COPY, or COPY then EXPUNGE, and the JMAP and EAS equivalents. The only training signal of the spam filter after import (FR-31, FR-74).
+- **Junk move** - a User action that adds or removes a membership in the Junk Mailbox from any client: IMAP MOVE, COPY, or COPY then EXPUNGE, and the JMAP and EAS equivalents. With the mail a User keeps and obvious spam left in Junk, the only training signal of the spam filter after import (FR-31, FR-74).
 - **Spam metric** - per Mailbox account and ISO week: **missed spam** (Junk moves of filter-delivered Inbox mail into Junk) and **false positives** (Junk moves out of Junk).
 - **Known correspondent** - for one Mailbox account, an address its User composed mail to or holds in their contacts, and has not moved to Junk since (FR-32).
 - **Trusted relay** - a sending host the Administrator lists by address, whose added headers and connection data about the original client are believed: the previous server during Shadow mode and the Cutover window. The same data from any other host is ignored.
@@ -421,7 +421,7 @@ A User can upload a Sieve script and set a vacation responder and a simple Forwa
 
 ### 4.5 Antispam
 
-**Description:** Filtering is layered and on by default: connection, envelope, authentication, content, relationship and statistics. It is effective with no tuning, learns only from explicit Junk moves, explains every verdict, and measures itself. Before Cutover it runs in Shadow mode on real traffic. Realizes UJ-2, UJ-3.
+**Description:** Filtering is layered and on by default: connection, envelope, authentication, content, relationship and statistics. It is effective with no tuning, learns from what the User does with their mail (Junk moves, and the mail they keep) and from obvious spam they leave in Junk, explains every verdict, and measures itself. Before Cutover it runs in Shadow mode on real traffic. Realizes UJ-2, UJ-3.
 
 #### FR-30: Layered filtering `MVP-A`
 
@@ -438,7 +438,9 @@ The system scores every inbound message with layers covering connection reputati
 A Junk move from any client trains that Mailbox account's statistics and updates sender reputation.
 
 - Training is idempotent and reversible: moving a message back undoes its effect.
-- Delivery, filtering rules, imports and system moves never train, except the import bootstrap (FR-74).
+- Mail the User keeps trains as wanted: what they answered, flagged, filed by hand in a Mailbox of their own, or read and still have after some weeks. Without it, an account that imported nothing almost never has enough wanted examples, since a good filter leaves few moves out of Junk. A later move into Junk has the last word (owner, 2026-12-25).
+- Obvious spam trains by itself: a message filed in Junk with a score far above the threshold, without the points of what was learned, that is still in Junk after 30 days. It never does when the User answered, flagged or copied it, nor when they know or want its author. It leaves room for the examples of the User, whose move out of Junk undoes it, and it counts neither for sender reputation nor in the Spam metric (owner, 2026-12-25).
+- Otherwise delivery, filtering rules, imports and system moves never train, except the import bootstrap (FR-74).
 - A COPY into Junk trains when the Junk membership is added; the Inbox membership stays until the client expunges it, and the Spam metric counts the message once.
 - Setting the `$Junk` or `$NotJunk` keyword without a Mailbox change is recorded but does not train until interop testing shows which clients set it only on a human action (§13 Q5). Each training event records the client identification, so automatic client actions can be excluded.
 - While a Mailbox account has fewer than 200 spam and 200 non-spam examples, server-wide statistics supplement it. This is on by default for every Install type, and the Administrator can turn it off. `[ASSUMPTION: 200/200 threshold from the architecture research]`

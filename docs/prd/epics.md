@@ -2746,13 +2746,25 @@ So that the next similar message is filed correctly without any setting.
 **When** the User moves it back out of Junk to the Inbox
 **Then** its spam training is undone and it is trained as not spam, recorded in per-message training state (op-logged, `spam` family in `account.db`), so repeating either move changes nothing further
 
+**Given** a message the filter put in the Inbox, which the User answered, flagged, filed by hand in a Mailbox of their own, or read and still has after some weeks
+**When** the learner looks at it, once it has the age for that
+**Then** it is trained as wanted, with the source `Kept`, within a bound for each day, account and author: without it, an account that imported nothing almost never has enough wanted examples (owner, 2026-12-25)
+**And** a later move into Junk has the last word, and mail that was sent, appended or imported never counts
+
 **Given** a COPY into Junk
 **When** the Junk membership is added
 **Then** training happens then, the Inbox membership stays until the client expunges it, and the event is counted once
 
 **Given** delivery, filtering rules, imports or system moves that add or remove Junk memberships
 **When** the learner reads them
-**Then** they never train (the import bootstrap of epic 6 is the only exception)
+**Then** they never train (the exceptions are the import bootstrap of epic 6 and obvious spam, below)
+
+**Given** a message the filter filed in Junk with 10 points or more, without those of the statistics and of the votes
+**When** it is still in Junk, and nowhere else, 30 days after it was received
+**Then** it is trained as spam with a source of its own, `Obvious`, within a share of the examples that leaves room for those of the User: at one missed message a week, the User alone would take years to teach enough spam (owner, 2026-12-25)
+**And** it never is when it was answered or flagged, when its author is a Known correspondent, or when its author is proved and the account has a wanted example of them
+**And** a later move out of Junk undoes it, and it gives no vote, no text of spam and no row of the Spam metric
+**And** whatever purges Junk one day takes only messages the learner has looked at
 
 **Given** a keyword-only `$Junk` or `$NotJunk` change
 **When** the learner reads it
@@ -6441,7 +6453,7 @@ So that I can graph and alert on missed spam and false positives with my existin
 
 **Given** the spam learner records Junk moves (AD-20)
 **When** `/metrics` is scraped on the admin listener with the scoped read-only token
-**Then** it exposes counters `tabellarius_spam_missed`, `tabellarius_spam_false_positives` and `tabellarius_spam_known_correspondent_false_positives`, server-wide, without per-account labels as the metrics convention requires; per-account, per-week values stay in the Admin console and Account portal (FR-34 reading, conventions Metrics)
+**Then** it exposes gauges over the last whole weeks, since a User can take a move back and a counter may not go down (from story 4.13): `tabellarius_spam_missed`, `tabellarius_spam_false_positives` and `tabellarius_spam_known_correspondent_false_positives`, server-wide, without per-account labels as the metrics convention requires; per-account, per-week values stay in the Admin console and Account portal (FR-34 reading, conventions Metrics)
 **And** spam deleted from the Inbox without a Junk move is not counted (FR-34)
 
 **Given** a COPY into Junk followed later by an EXPUNGE of the Inbox membership
