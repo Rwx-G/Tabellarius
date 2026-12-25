@@ -13,7 +13,8 @@ use smtp_proto_tab::{Error, Request};
 use tabellarius_tls::{Accepted, HandshakeError, Negotiated, ServerStream, Serves};
 use tabellarius_types::limits::{
     DRAIN_LINGER, SESSION_READ_BUFFER_BYTES, SESSION_WRITE_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT,
-    SMTP_DATA_READ_TIMEOUT, SMTP_GUESS_WAIT, SMTP_LINGER, SMTP_SESSION_TIMEOUT,
+    SMTP_DATA_READ_TIMEOUT, SMTP_GREETING_WAIT, SMTP_GUESS_WAIT, SMTP_LINGER,
+    SMTP_LISTING_WAIT_MAX, SMTP_SESSION_TIMEOUT,
 };
 use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -74,7 +75,8 @@ pub async fn serve<S>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     server.guesses.forget();
-    let session = Session::new(server, peer);
+    let _place = server.open.enter();
+    let session = Session::new(Arc::clone(&server), peer);
     let session_deadline = Box::pin(sleep(SMTP_SESSION_TIMEOUT));
     let stop = Stop { goodbye, cut };
     let connection = Connection::new(stream, session, session_deadline, stop);
@@ -239,12 +241,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     async fn converse(&mut self) -> io::Result<Ended> {
+        let mut buffer = vec![0; READ_BUFFER];
+        // What came before the greeting.
+        let mut early = 0;
         if !self.session.is_encrypted() {
+            match self.let_talk_early(&mut buffer).await? {
+                Some(Waited::Read(0)) => return Ok(Ended::ByPeer),
+                Some(Waited::Read(read)) => early = read,
+                Some(Waited::Stopping) => return self.say_goodbye(),
+                Some(Waited::TooLong) | None => {}
+            }
             self.session.greeting().write(&mut self.output)?;
         }
-        let mut buffer = vec![0; READ_BUFFER];
         loop {
             let waited = match self.flush().await? {
+                Flushed::InTime if early > 0 => Waited::Read(std::mem::take(&mut early)),
                 Flushed::InTime => self.wait(&mut buffer).await?,
                 Flushed::Late => Waited::TooLong,
             };
@@ -260,7 +271,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 if self.stop.goodbye.is_cancelled() && !self.session.is_receiving() {
                     return self.say_goodbye();
                 }
-                let turn = self.take(&mut bytes).await?;
+                let mut turn = self.take(&mut bytes).await?;
+                if turn == Turn::WaitForLists {
+                    // The replies before are not what has to wait.
+                    if self.flush().await? == Flushed::Late {
+                        return self.close_late();
+                    }
+                    match self.wait_for_lists().await {
+                        Held::Out => turn = self.session.go_on(),
+                        Held::TooLong => return self.close_late(),
+                        Held::Stopping => return self.say_goodbye(),
+                    }
+                }
                 if std::mem::take(&mut self.session.has_to_wait) {
                     // The replies before are not what has to wait.
                     if self.flush().await? == Flushed::Late {
@@ -273,7 +295,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     }
                 }
                 let is_waited_for = match turn {
-                    Turn::Quiet => false,
+                    // The lists are waited for once.
+                    Turn::Quiet | Turn::WaitForLists => false,
                     Turn::Written => true,
                     Turn::Reply(reply) => {
                         reply.write(&mut self.output)?;
@@ -319,6 +342,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.session.server.site.count(event);
         reply.write(&mut self.output)?;
         Ok(Ended::ByServer)
+    }
+
+    /// Reads into `buffer` what a peer to judge says before it is greeted, if it
+    /// does within [`SMTP_GREETING_WAIT`]. None for a peer that is not waited
+    /// for.
+    async fn let_talk_early(&mut self, buffer: &mut [u8]) -> io::Result<Option<Waited>> {
+        if !self.session.is_to_wait_for_talk() {
+            return Ok(None);
+        }
+        let waited = tokio::select! {
+            biased;
+            () = self.stop.goodbye.cancelled() => Waited::Stopping,
+            read = self.stream.read(buffer) => Waited::Read(read?),
+            () = sleep(SMTP_GREETING_WAIT) => Waited::TooLong,
+        };
+        if matches!(waited, Waited::Read(1..)) {
+            self.session.talked_early();
+        }
+        Ok(Some(waited))
+    }
+
+    /// Lets the lists that refuse clients answer, for [`SMTP_LISTING_WAIT_MAX`]
+    /// at most. Nothing is read meanwhile.
+    async fn wait_for_lists(&mut self) -> Held {
+        let Some(check) = self.session.client_check() else {
+            return Held::Out;
+        };
+        tokio::select! {
+            biased;
+            () = self.stop.goodbye.cancelled() => Held::Stopping,
+            () = &mut self.session_deadline => Held::TooLong,
+            () = check.wait_for_lists() => Held::Out,
+            () = sleep(SMTP_LISTING_WAIT_MAX) => Held::Out,
+        }
     }
 
     /// Lets [`SMTP_GUESS_WAIT`] go by before the next reply. Nothing is read

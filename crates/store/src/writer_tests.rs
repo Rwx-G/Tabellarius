@@ -1430,3 +1430,20 @@ fn the_log_pseudonym_key_changes_with_the_day() {
     assert_ne!(sign(20_000), sign(20_001));
     fixture.close(store);
 }
+
+#[test]
+fn the_greylist_key_is_the_same_at_each_start_and_that_of_nothing_else() {
+    let fixture = Fixture::new("greylist-key");
+    let store = fixture.open();
+    let sign = |store: &Store| {
+        let hasher = store.greylist_hasher().expect("a server DEK");
+        hasher.newest(b"192.0.2.10").1
+    };
+    let first = sign(&store);
+    let pseudonym = store.log_pseudonym_key(0).expect("a server DEK");
+    assert_ne!(pseudonym.sign(b"192.0.2.10"), first);
+    fixture.close(store);
+    let store = fixture.open();
+    assert_eq!(sign(&store), first);
+    fixture.close(store);
+}

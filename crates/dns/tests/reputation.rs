@@ -442,6 +442,45 @@ async fn the_end_of_the_first_check_can_be_waited_for() {
     assert!(is_over(moment).await);
 }
 
+/// The clean entry alone tells a list that lists everything, and nothing remembered
+/// answers for it.
+#[tokio::test]
+async fn the_clean_entry_is_asked_alone_and_each_time() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    let hijacked = TestResult::OtherCodesForClean(vec![Ipv4Addr::new(198, 51, 100, 1)]);
+    for (zone, expected) in [
+        ("passes.test", TestResult::Passed),
+        ("everything.test", TestResult::ListsEverything),
+        ("hijacked.test", hijacked),
+        ("nothing.test", TestResult::Passed),
+    ] {
+        let service = at(zone);
+        // The server found it absent a moment before.
+        let clean = Question::Address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        dns.reputation(&service, None, clean).await;
+        let before = times_tested(&server, zone);
+        for _ in 0..2 {
+            let found = dns.test_reputation_clean(&service, None, Asked::Ipv4).await;
+            assert_eq!(found, Some(expected.clone()), "{zone}");
+        }
+        let after = times_tested(&server, zone);
+        assert_eq!((after[0], after[1] >= before[1] + 2), (before[0], true));
+    }
+    let refuses = at("refuses.test");
+    let found = dns.test_reputation_clean(&refuses, None, Asked::Ipv4).await;
+    assert!(matches!(found, Some(TestResult::Refused(REFUSAL, _))));
+    let other = dns
+        .test_reputation_clean(&refuses, None, Asked::Domain)
+        .await;
+    assert_eq!(other, None);
+    server.set(Mode::Silent);
+    let silent = at("never-asked.test");
+    let found = dns.test_reputation_clean(&silent, None, Asked::Ipv4).await;
+    assert_eq!(found, Some(TestResult::NoAnswer));
+}
+
 /// The listed entry and the clean one of a list at `zone`.
 fn times_tested(server: &Nameserver, zone: &str) -> [usize; 2] {
     ["2.0.0.127", "1.0.0.127"]

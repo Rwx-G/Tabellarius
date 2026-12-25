@@ -21,8 +21,10 @@ use logs::Lines;
 use scratch::Scratch;
 use smuggling::{SMUGGLING, smuggled};
 use support::{DIALOGUES, Heard, MAIL_HOST, PEER, RELAY, Stage, account, certificate, timed};
-use tabellarius_smtp::{Event, Guesses, Server};
+use tabellarius_smtp::{Event, Guesses, OpenSessions, Outcome, Server};
+use tabellarius_spam::ClientCheck;
 use tabellarius_tls::{PolicySource, PolicyText, ServerTls};
+use tabellarius_types::egress::reputation::Service;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     SMTP_COMMAND_TIMEOUT, SMTP_EXCESS_BYTES_MAX, SMTP_IDLE_COMMANDS_MAX, SMTP_LINGER,
@@ -89,6 +91,22 @@ fn offers_tls(heard: &Heard) -> bool {
 
 fn events(stage: &Stage) -> Vec<Event> {
     std::mem::take(&mut *stage.site.events.lock().unwrap())
+}
+
+/// It is a fact about the peer, which the handshake does not change.
+#[tokio::test]
+async fn a_peer_that_talked_early_did_so_after_the_handshake_too() {
+    let scratch = Scratch::open("tls-early").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let list = Service::CATALOG.iter().next().expect("one");
+    stage.check_clients_with(|| ClientCheck::scripted(list, false, Duration::ZERO, false));
+    stage.answer_with(|message| match message.session.talked_early {
+        true => Outcome::Stored,
+        false => Outcome::Temporary,
+    });
+    let whole = format!("{READY}DATA\r\na\r\n.\r\n");
+    let heard = say_over_tls(&stage, HELLO, &whole).await;
+    assert_eq!(heard.codes().last().map(|code| &**code), Some(STORED));
 }
 
 #[tokio::test]
@@ -464,6 +482,7 @@ fn use_policy(stage: &mut Stage, policy: PolicySource) {
             stage.certificates.clone(),
         )),
         guesses: Arc::new(Guesses::new(stage.clock.clone())),
+        open: OpenSessions::default(),
     });
 }
 

@@ -5,6 +5,7 @@
 //! Each test serves port 25 at the address of the mail exchanger of a domain
 //! of the harness, so they run one at a time.
 
+use std::net::Ipv6Addr;
 use std::process::{Command, Stdio};
 
 use super::*;
@@ -34,9 +35,13 @@ struct Harness {
 
 impl Harness {
     fn start() -> Self {
+        Self::listening_at(Ipv4Addr::UNSPECIFIED.into())
+    }
+
+    fn listening_at(everywhere: IpAddr) -> Self {
         let relay = std::env::var(PEER).expect("the address of the mail server");
         let site = Site::new();
-        let everywhere = |port| (Ipv4Addr::UNSPECIFIED, port).into();
+        let everywhere = |port| (everywhere, port).into();
         site.write_config(&format!(
             "data_directory = \"{}\"\nhost_name = \"{HOST_NAME}\"\n{}{}{}",
             site.data().display(),
@@ -478,4 +483,50 @@ fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
     drop(control);
     let (mail, []) = harness.stop([]);
     assert_eq!(mail.len(), 2);
+}
+
+/// Clients of the Internet, as far as the server can tell: a host that connects to
+/// an address of its own comes from it. The one whose name leads back, for a domain
+/// that says so, brings the code of a sign-up at once.
+#[test]
+#[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
+fn a_client_of_the_internet_is_taken_told_to_come_back_or_refused() {
+    let harness = Harness::listening_at(Ipv6Addr::UNSPECIFIED.into());
+    let from = |network| SocketAddr::from(([0x2002, 0xc000, 0x200, network, 0, 0, 0, 0x81], 25));
+    let [named, nameless, listed] = [1, 2, 3].map(from);
+    wait_until("the list is in use", || {
+        let test = ["reputation", "test", "spamhaus-zen"];
+        harness.site.administer(&test).contains("IPv6: in use")
+    });
+    let begin = |at, sender: &str| {
+        let mut peer = Peer::connect(at).expect("greeted");
+        let said = peer.say(&format!("MAIL FROM:<{sender}>\r\n"));
+        assert!(said.expect("told").starts_with("250 "));
+        let reply = peer.say(&format!("RCPT TO:<{RECIPIENT}>\r\n"));
+        (peer, reply.expect("told"))
+    };
+    let send = |at, sender: &str| {
+        let (mut peer, reply) = begin(at, sender);
+        assert!(reply.starts_with("250 "), "{reply}");
+        assert!(peer.say("DATA\r\n").expect("told").starts_with("354 "));
+        let text = format!("From: <{sender}>\r\nSubject: Your code\r\n\r\n123456\r\n");
+        peer.say(&on_the_wire(&text)).expect("told")
+    };
+    let reply = send(named, "signup@codes.test");
+    assert!(reply.starts_with("250 "), "{reply}");
+    let reply = send(nameless, "signup@codes.test");
+    assert!(reply.starts_with("451 4.7.1 "), "{reply}");
+    let (peer, reply) = begin(listed, "signup@codes.test");
+    assert!(reply.starts_with("550 5.7.1 "), "{reply}");
+    assert!(reply.contains("spamhaus-zen"), "{reply}");
+    drop(peer);
+    let log = &["spam", "rejections", "--reason", "high-confidence-listing"];
+    wait_until("the refusal is in the log", || {
+        harness.site.administer(log).contains("signup@codes.test")
+    });
+    let (mail, []) = harness.stop([]);
+    let [stored] = &mail[..] else {
+        panic!("{} messages", mail.len());
+    };
+    assert!(stored.ends_with("\r\n123456\r\n"), "{stored}");
 }

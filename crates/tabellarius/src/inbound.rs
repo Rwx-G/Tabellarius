@@ -39,9 +39,10 @@ use std::time::Duration;
 use tabellarius_delivery::{DeliveryError, Destination, ReceiveError, ReceivedMail, Reception};
 use tabellarius_directory::{Directory, Resolution};
 use tabellarius_smtp::{
-    Deliver, Event, Guesses, Message, Outcome, Returned, Server, Site, TURNED_AWAY, serve,
+    Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Returned, Server,
+    Site, TURNED_AWAY, serve,
 };
-use tabellarius_spam::{SenderCheck, SenderChecks};
+use tabellarius_spam::{ClientCheck, ClientChecks, SenderCheck, SenderChecks};
 use tabellarius_store::{SpoolReader, Store};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::host::DomainName;
@@ -50,7 +51,7 @@ use tabellarius_types::limits::{
     DRAIN_ANSWER_RESERVE, SMTP_CONNECTIONS_MAX, SMTP_CONNECTIONS_PER_ADDRESS_MAX,
     SMTP_CONNECTIONS_PER_NETWORK_MAX, SMTP_DELIVERY_TIMEOUT,
 };
-use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::peer::{OriginalClient, Peer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -63,7 +64,7 @@ use crate::logging::describe;
 use crate::metrics::{Inbound, Metrics};
 use crate::pseudonyms::{Kind, Pseudonyms};
 use crate::settings::SmtpInboundSettings;
-use crate::spam::RejectionLog;
+use crate::spam::{RejectionLog, note_patience};
 
 const CAPS: Caps = Caps {
     all: SMTP_CONNECTIONS_MAX,
@@ -78,6 +79,8 @@ pub(crate) struct InboundSite {
     pub(crate) pseudonyms: Arc<Pseudonyms>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) senders: SenderChecks,
+    pub(crate) clients: ClientChecks,
+    pub(crate) deliveries: Arc<Deliveries>,
 }
 
 impl Site for InboundSite {
@@ -102,6 +105,21 @@ impl Site for InboundSite {
         Some(self.senders.begin(client, sender, mail_host))
     }
 
+    fn can_judge(&self, peer: &Peer) -> bool {
+        self.clients.can_judge(peer)
+    }
+
+    fn check_client(&self, peer: &Peer) -> Option<ClientCheck> {
+        self.clients.begin(peer)
+    }
+
+    /// The row is written in a task of its own, which a stop waits for.
+    fn note_refused(&self, refused: RefusedRecipients) {
+        let under_way = UnderWay::begin(&self.deliveries.under_way);
+        let noted = note_recipients(under_way, Arc::clone(&self.deliveries), refused);
+        tokio::spawn(noted.in_current_span());
+    }
+
     fn peer_pseudonym(&self, peer: IpAddr) -> String {
         let peer = peer.to_canonical().to_string();
         self.pseudonyms.of(Kind::Peer, &peer)
@@ -121,7 +139,7 @@ pub(crate) struct Deliveries {
     store: Arc<Store>,
     reception: Arc<Reception>,
     rejections: RejectionLog,
-    /// How many are under way.
+    /// How many are under way, and rows of recipients refused.
     under_way: Arc<watch::Sender<usize>>,
     /// Cancelled when the server does not wait any longer: a delivery that has
     /// not asked whether it may store its message is then given up, one to come
@@ -129,7 +147,7 @@ pub(crate) struct Deliveries {
     giving_up: CancellationToken,
 }
 
-/// One delivery under way, until this is dropped.
+/// One delivery or one row under way, until this is dropped.
 struct UnderWay(Arc<watch::Sender<usize>>);
 
 impl UnderWay {
@@ -198,6 +216,17 @@ async fn deliver(
     *fate.outcome.get_or_init(|| outcome)
 }
 
+/// Has the row of `refused` written. The arguments are dropped as those of
+/// [`deliver`] are.
+async fn note_recipients(
+    _under_way: UnderWay,
+    deliveries: Arc<Deliveries>,
+    refused: RefusedRecipients,
+) {
+    let log = &deliveries.rejections;
+    log.note_recipients(&deliveries.store, &refused).await;
+}
+
 impl Deliveries {
     pub(crate) fn new(
         store: Arc<Store>,
@@ -223,11 +252,19 @@ impl Deliveries {
     /// Has `message` received, or gives it up once it is too late.
     async fn store(&self, message: Message) -> Outcome {
         let id = message.id.clone();
+        let greylisting = message.session.greylisting.clone();
+        let note_patience = |is_stored| {
+            let metrics = &self.rejections.metrics;
+            note_patience(&self.store, metrics, &greylisting, is_stored)
+        };
         let gate = Arc::new(DeliveryGate::default());
         let mail = received(message, &gate);
         let reception = self.reception.receive(&self.store, mail);
         match self.in_time(&gate, reception).await {
-            Some(Ok(_)) => Outcome::Stored,
+            Some(Ok(_)) => {
+                note_patience(true).await;
+                Outcome::Stored
+            }
             Some(Err(ReceiveError::NotDelivered(DeliveryError::Refused(refused)))) => {
                 self.rejections.note(&self.store, &id, &refused).await;
                 Outcome::Rejected(refused.reason)
@@ -237,6 +274,7 @@ impl Deliveries {
             // take the place of the refusals.
             Some(Err(ReceiveError::NotDelivered(DeliveryError::Deferred))) => {
                 self.rejections.metrics.count_deferral();
+                note_patience(false).await;
                 Outcome::Deferred
             }
             Some(Err(error)) => {
@@ -488,12 +526,11 @@ pub(crate) struct Smtp {
 impl Smtp {
     pub(crate) fn new(
         site: InboundSite,
-        deliveries: Deliveries,
         tls: Arc<ServerTls>,
         clock: Arc<dyn tabellarius_types::Clock>,
         patience: impl Fn() -> Duration + Send + Sync + 'static,
     ) -> Self {
-        let deliveries = Arc::new(deliveries);
+        let deliveries = Arc::clone(&site.deliveries);
         let (metrics, pseudonyms) = (Arc::clone(&site.metrics), Arc::clone(&site.pseudonyms));
         let settings = site.settings.clone();
         let site = Arc::new(site);
@@ -512,6 +549,7 @@ impl Smtp {
             site,
             spool,
             guesses,
+            open: OpenSessions::default(),
             clock,
             tls,
         });

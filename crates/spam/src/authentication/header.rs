@@ -135,6 +135,9 @@ mod tests {
             mail_host: DomainName::parse("mail.example.org").expect("a name"),
             tls_version,
             sender_check: None,
+            client_check: None,
+            talked_early: false,
+            greylisting: crate::Greylisting::default(),
         }
     }
 

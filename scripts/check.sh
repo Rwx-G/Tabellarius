@@ -131,6 +131,7 @@ FAN_OUT_KILLS=fanned_out_mail_survives_forced_kills
 # The room for the data set of the startup tier.
 STARTUP_DATA_BYTES=8589934592
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
+THROUGHPUT_WITHOUT_DNS=a_silent_nameserver_does_not_have_the_mail_pile_up
 # NFR-4 states its rate for this many cores.
 THROUGHPUT_CPUS=2
 # The release binary of the tiers that start it. It reads the resolv.conf of no
@@ -158,6 +159,7 @@ MAIL_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --e
 MAIL_KILLS=received_mail_survives_forced_kills
 MAIL_POWER_CUTS=received_mail_survives_power_cuts
 MAIL_BURST=a_burst_of_mail_stays_within_the_memory_ceiling
+MAIL_BURST_WITHOUT_DNS=a_burst_that_waits_for_a_silent_nameserver_stays_within_the_memory_ceiling
 CONTENT_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact content_tests'
 READ_BESIDE_MAIL=what_is_read_is_served_whatever_mail_keeps_coming
 # The same for those that sign in to it.
@@ -452,12 +454,14 @@ case $TIER in
     ;;
   throughput)
     in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"
-    in_ci_image "
-      export $UNIT_ENVIRONMENT
-      run_tests_named $THROUGHPUT_TEST -- \
-        cargo test -p tabellarius-delivery --release --test throughput --locked -- \
-          --ignored --nocapture --exact $THROUGHPUT_TEST" \
-      --cpus "$THROUGHPUT_CPUS"
+    for test in $THROUGHPUT_TEST $THROUGHPUT_WITHOUT_DNS; do
+      in_ci_image "
+        export $UNIT_ENVIRONMENT
+        run_tests_named $test -- \
+          cargo test -p tabellarius-delivery --release --test throughput --locked -- \
+            --ignored --nocapture --exact $test" \
+        --cpus "$THROUGHPUT_CPUS"
+    done
     ;;
   latency)
     in_ci_image "cargo build -p tabellarius-search -p tabellarius-imap --release --tests --locked"
@@ -475,6 +479,7 @@ case $TIER in
       $TEST_SERVER_BUILD
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
       run_tests_named $MAIL_BURST -- $MAIL_TEST::$MAIL_BURST
+      run_tests_named $MAIL_BURST_WITHOUT_DNS -- $MAIL_TEST::$MAIL_BURST_WITHOUT_DNS
       run_tests_named $READ_BESIDE_MAIL -- $CONTENT_TEST::$READ_BESIDE_MAIL"
     ;;
   sign-ins)

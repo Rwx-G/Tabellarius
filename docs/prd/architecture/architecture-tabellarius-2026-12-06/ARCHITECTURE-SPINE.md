@@ -144,7 +144,7 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `global.db` | certificates, ACME account | `acme` | op-logged |
 | `global.db` | sender reputation and per-account vote rows | `spam` | op-logged |
 | `global.db` | server-wide spam statistics | `spam` | derived |
-| `global.db` | rejection log, greylist | `spam` | journal |
+| `global.db` | rejection log, greylist (keyed hashes, no address) | `spam` | journal |
 | `global.db` | DNS check results | `dnscheck` | ephemeral |
 | `queue.db` | queue entries, holds, inbound records, Delivery history | `queue` | op-logged |
 | `queue.db` | delivery attempts (also the TLS-RPT source), transport fallback memory, outbound limit counters | `queue` | journal |

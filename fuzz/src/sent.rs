@@ -150,6 +150,9 @@ pub fn judged(start: &[u8], bytes: &[u8]) -> MessageVerdict {
                 mail_host,
                 tls_version: None,
                 sender_check: Some(check),
+                client_check: None,
+                talked_early: false,
+                greylisting: tabellarius_spam::Greylisting::default(),
             }),
             ..Envelope::default()
         };

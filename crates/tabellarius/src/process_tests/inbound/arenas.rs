@@ -300,7 +300,7 @@ fn what_the_cap_of_the_arenas_saves_under_a_burst() {
                     before,
                     peak,
                     after,
-                } = bring_the_burst(&site, command);
+                } = bring_the_burst(&site, command, Clients::Peers);
                 println!("{processors} {arenas:?} {round} {before} {peak} {after}");
             }
         }

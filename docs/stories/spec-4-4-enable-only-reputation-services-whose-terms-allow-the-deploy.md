@@ -155,7 +155,7 @@ The remedy shown: a recursive resolver on the host, or the free Spamhaus key, wh
 - *Time.* A lookup has less time than a spam layer: one slow service costs a layer its own answer and no other.
 - *Silence* is tested again after `REPUTATION_TEST_RETRY_INTERVAL` and not after an hour, so a host whose network comes up late has its services soon.
 - *An entry the operator does not document.* When such an entry is not listed, the alert and the list say that the test may be what is wrong. The IPv6 entry of `spamhaus-zen` is one: were it wrong, ZEN would be out of use for IPv6 clients alone, and refuse nobody.
-- *Between two tests* a service that begins to list everything is believed, for an hour at most.
+- *Between two tests* a service that begins to list everything is believed, for an hour at most. Story 4.5 has the one that refuses asked about its clean entry before.
 - *What a test rests on.* Each self-test begins with empty caches and has the time a lookup has, twice. A request during a test has one after it, with the others that came.
 - *The interface.* One call takes all there is to ask of a message and fits the time of a layer. It leaves out addresses that are not public and the Hosted domains, asks once about what comes twice, says how many things were left out, and writes a domain in the form the service holds it. A listing that is no bad sign is `Noted`, apart from `Listed`.
 - *The form of a domain.* Spamhaus DBL, SURBL and Abusix list the names below a domain with it. URIBL holds domains without the names of hosts, and Spam Eating Monkey does not say: both are asked about the last two labels and the last three, which needs no list of public suffixes.

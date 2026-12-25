@@ -44,6 +44,25 @@
 //! socket did not show by then goes to the handshake, which fails on it. A
 //! handshake that fails ends the connection.
 //!
+//! # What the client is
+//!
+//! The first recipient that leads to an account has the site look the client up
+//! ([`Site::check_client`]). A client on a list that refuses alone is refused
+//! there, with the name of the list; the reply waits for these lists
+//! [`SMTP_LISTING_WAIT_MAX`](tabellarius_types::limits::SMTP_LISTING_WAIT_MAX) at
+//! most, once for a client. An answer that comes later is for who judges the
+//! message. What is asked about a client serves the messages it sends in the
+//! session, however many. Reserved addresses are taken whatever the lists say,
+//! and nothing is
+//! refused so behind a Trusted relay.
+//!
+//! The greeting of a peer the site can judge waits
+//! [`SMTP_GREETING_WAIT`](tabellarius_types::limits::SMTP_GREETING_WAIT): one that
+//! talks before it is told apart, and answered as any other. Neither wait is made
+//! with more than
+//! [`SMTP_WAITING_CONNECTIONS_MAX`](tabellarius_types::limits::SMTP_WAITING_CONNECTIONS_MAX)
+//! sessions open.
+//!
 //! # Trusted relays
 //!
 //! `XCLIENT` and `XFORWARD` are offered to a peer that
@@ -120,6 +139,6 @@ mod support;
 pub use connection::{TURNED_AWAY, serve};
 pub use guesses::Guesses;
 pub use server::{
-    Deliver, Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, Returned,
-    Server, Site, postmaster_domain, resolve,
+    Deliver, Envelope, Event, Message, Notify, OpenSessions, OriginalRecipient, Outcome, Recipient,
+    RefusedRecipients, Returned, Server, Site, postmaster_domain, resolve,
 };

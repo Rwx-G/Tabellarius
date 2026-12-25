@@ -5,6 +5,7 @@ use std::io;
 
 use smtp_proto_tab::Response;
 use tabellarius_spam::{HardSignal, RefusalReason};
+use tabellarius_types::egress::reputation::Service;
 
 /// The longest line of a reply a client has to take, its CRLF included
 /// (RFC 5321, section 4.5.3.1.5).
@@ -128,6 +129,17 @@ impl Reply {
         fixed(550, 7, 1, text)
     }
 
+    /// The client is on the list of `service`: it is told which, and where to ask
+    /// to be taken off it. The name of its zone may hold a key, and is not said.
+    pub(crate) fn listed(service: &Service) -> Self {
+        let (name, removal) = (service.name(), service.removal);
+        Self {
+            code: 550,
+            enhanced: Some((7, 1)),
+            text: format!("The sending address is on the blocklist {name}: {removal}").into(),
+        }
+    }
+
     /// The first words of the server `mail_host`.
     pub(crate) fn greeting(mail_host: &str) -> Self {
         Self {
@@ -165,5 +177,28 @@ impl Reply {
             message: &self.text,
         };
         response.write(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reply_about_any_list_fits_on_a_line() {
+        for service in Service::CATALOG {
+            let mut line = Vec::new();
+            let reply = Reply::listed(service);
+            reply.write(&mut line).expect("written");
+            let line = String::from_utf8(line).expect("text");
+            assert!(line.len() <= LONGEST_LINE, "{line}");
+            assert!(line.starts_with("550 5.7.1 ") && line.ends_with("\r\n"));
+            assert!(
+                line.trim_end()
+                    .bytes()
+                    .all(|byte| (b' '..=b'~').contains(&byte))
+            );
+            assert!(!service.removal.is_empty(), "{line}");
+        }
     }
 }

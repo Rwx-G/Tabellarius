@@ -4,10 +4,19 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// What [`Nameserver`] answers when it is asked for the addresses of a name.
+/// The types of the records it has.
+const A: u8 = 1;
+const PTR: u8 = 12;
+const TXT: u8 = 16;
+
+/// What [`Nameserver`] has at a name.
 pub(crate) enum Reply {
-    /// These.
+    /// These addresses.
     Addresses(Vec<Ipv4Addr>),
+    /// The name an address belongs to.
+    Host(&'static str),
+    /// This text.
+    Text(&'static str),
     /// That there is no such name.
     NoName,
     /// That it failed.
@@ -60,30 +69,50 @@ impl Nameserver {
     }
 }
 
-/// The answer to `query`, if there is one: about anything else than an address,
-/// a name has nothing.
+/// The answer to `query`, if there is one: about anything else than what it has,
+/// a name says nothing.
 fn answered(query: &[u8], reply: Reply) -> Option<Vec<u8>> {
     let name = query[12..].iter().position(|byte| *byte == 0)?;
     let question = 12 + name + 5;
-    let asks_address = query[question - 4..question] == [0, 1, 0, 1];
+    let [0, asked, 0, 1] = query[question - 4..question] else {
+        return None;
+    };
     let mut answer = query[..question].to_vec();
     answer[2] |= 0x80;
-    // No record but the addresses, and the OPT record left out.
+    // No record but the ones it has, and the OPT record left out.
     answer[6..12].fill(0);
-    let (code, addresses) = match reply {
-        Reply::Addresses(addresses) if asks_address => (0, addresses),
-        Reply::Addresses(_) => (0, Vec::new()),
-        Reply::NoName => (3, Vec::new()),
-        Reply::Failure => (2, Vec::new()),
+    let (code, kind, records) = match reply {
+        Reply::Addresses(addresses) => {
+            let addresses = addresses.iter().map(|address| address.octets().to_vec());
+            (0, A, addresses.collect())
+        }
+        Reply::Host(name) => {
+            let labels = name.split('.').chain([""]);
+            (0, PTR, vec![labels.flat_map(with_its_length).collect()])
+        }
+        Reply::Text(text) => (0, TXT, vec![with_its_length(text)]),
+        Reply::NoName => (3, asked, Vec::new()),
+        Reply::Failure => (2, asked, Vec::new()),
         Reply::Silence => return None,
     };
     answer[3] = 0x80 | code;
-    answer[7] = u8::try_from(addresses.len()).expect("a few");
-    for address in addresses {
-        answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-        answer.extend(address.octets());
+    if kind != asked {
+        return Some(answer);
+    }
+    answer[7] = u8::try_from(records.len()).expect("a few");
+    for record in records {
+        let record: Vec<u8> = record;
+        let length = u8::try_from(record.len()).expect("short");
+        answer.extend([0xc0, 12, 0, kind, 0, 1, 0, 0, 0, 60, 0, length]);
+        answer.extend(record);
     }
     Some(answer)
+}
+
+/// `text` as the DNS has a label, and a text.
+fn with_its_length(text: &str) -> Vec<u8> {
+    let length = u8::try_from(text.len()).expect("short");
+    std::iter::once(length).chain(text.bytes()).collect()
 }
 
 /// The name the DNS message `query` asks for.

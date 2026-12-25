@@ -127,6 +127,19 @@ impl Dns {
         let zone = service.zone(key)?;
         Some(self.self_test(list_of(service, &zone), test).await)
     }
+
+    /// Whether `service`, asked as in [`Dns::test_reputation`], says that it does not
+    /// hold what no service may hold. The rest of its test is not made.
+    pub async fn test_reputation_clean(
+        &self,
+        service: &Service,
+        key: Option<&str>,
+        asked: Asked,
+    ) -> Option<TestResult> {
+        let test = service.self_test(asked)?;
+        let zone = service.zone(key)?;
+        Some(self.test_clean(list_of(service, &zone), test).await)
+    }
 }
 
 /// `service` as the list at `zone`.

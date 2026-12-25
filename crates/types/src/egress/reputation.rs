@@ -462,6 +462,16 @@ impl Service {
         self.egress.name
     }
 
+    /// Whether it lists addresses it recommends to refuse.
+    pub fn refuses_addresses(&self) -> bool {
+        let holds_addresses =
+            |(asked, _): &(Asked, SelfTest)| matches!(asked, Asked::Ipv4 | Asked::Ipv6);
+        let is_high = |class| class == Class::High;
+        self.asked.iter().any(holds_addresses)
+            && (self.codes.listings.iter().any(|code| is_high(code.class))
+                || self.codes.bits.iter().any(|bit| is_high(bit.class)))
+    }
+
     /// What its terms allow `install_type`.
     pub const fn allowed(&self, install_type: InstallType) -> Allowed {
         match install_type {

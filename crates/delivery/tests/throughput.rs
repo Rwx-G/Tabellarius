@@ -6,31 +6,42 @@
 //! server must sustain, whatever became of the messages before: when the
 //! pipeline is slower than that, messages pile up, and the test fails.
 //!
-//! Its spam filter has the layer that says who sent a message, as a server
-//! has, and one of the test, which reads every byte of a message on a thread of
-//! the store as the layers to come do. No two messages come from one domain, so
-//! that every one has lookups to wait for, at a nameserver near by.
+//! Its spam filter has the layers that say who sent a message and which client
+//! brought it, the greylist, as a server has, and one of the test, which reads
+//! every byte of a message on a thread of the store as the layers to come do. No
+//! two messages come from one domain, so that every one has lookups to wait for, at
+//! a nameserver near by. The client has no name, so the greylist is read for each.
+//!
+//! A second test has the nameserver and the lists answer nobody: what waits for
+//! them must not have the messages pile up either.
 
 #![forbid(unsafe_code)]
 
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tabellarius_delivery::{Delivered, Destination, Receipt, ReceivedMail, Reception};
-use tabellarius_directory::Directory;
-use tabellarius_spam::{
-    Cause, Compute, Layers, Mail, Refusals, Score, SenderAuthentication, SenderChecks,
-    ServerFindings, ServerLayer, ServerReport, ServerRound, Session, TrustedForwarders,
+use tabellarius_delivery::{
+    Delivered, DeliveryError, Destination, Receipt, ReceiveError, ReceivedMail, Reception,
 };
-use tabellarius_store::Store;
+use tabellarius_directory::Directory;
+use tabellarius_dns::{BlocklistAnswer, Question, TestResult};
+use tabellarius_spam::reputation::{Ask, Pending, Reputation, Settings, Wanted};
+use tabellarius_spam::{
+    Cause, ClientChecks, Compute, Connection, Greylist, Greylisting, Layers, Mail, Patience,
+    Refusals, Score, SenderAuthentication, SenderChecks, ServerFindings, ServerLayer, ServerReport,
+    ServerRound, Session, TrustedForwarders,
+};
+use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, Store};
+use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
-use tabellarius_types::limits::GLIBC_MALLOC_ARENAS;
-use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::limits::{GLIBC_MALLOC_ARENAS, GREYLIST_WAIT};
+use tabellarius_types::peer::{OriginalClient, Peer};
 use tabellarius_types::{Clock, SystemClock};
 
 #[path = "support/filter.rs"]
@@ -57,6 +68,8 @@ const ACCOUNTS: usize = tabellarius_types::limits::REFERENCE_ACCOUNTS as usize;
 
 /// How long an answer of the DNS takes on the way to a resolver and back.
 const LOOKUP_TIME: Duration = Duration::from_millis(20);
+/// That of one that never comes.
+const NEVER: Duration = Duration::from_secs(24 * 3_600);
 /// What a layer reads between two looks at its budget.
 const STEP: usize = 4_096;
 
@@ -86,16 +99,79 @@ impl ServerLayer for EveryByte {
     }
 }
 
-/// The client that sends the mail.
-const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
-/// Where the nameserver answers.
+/// The client that sends the mail: an address of the form of the Internet, which
+/// alone are asked about, that no host has (6to4 of a range of the documentation).
+const CLIENT: Ipv6Addr = Ipv6Addr::new(0x2002, 0xc000, 0x207, 0, 0, 0, 0, 1);
+/// Where the nameserver answers, and the one that does not.
 const NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 42);
+const SILENT_NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 43);
+
+/// Lists that have nothing, and say so after this time.
+struct Lists(Duration);
+
+impl Ask for Lists {
+    fn ready(&self) -> Pending<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    fn test<'a>(
+        &'a self,
+        _: &'a Service,
+        _: Option<&'a str>,
+        _: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        Box::pin(std::future::ready(Some(TestResult::Passed)))
+    }
+
+    fn test_clean<'a>(
+        &'a self,
+        service: &'a Service,
+        key: Option<&'a str>,
+        asked: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        self.test(service, key, asked)
+    }
+
+    fn ask<'a>(
+        &'a self,
+        _: &'a Service,
+        _: Option<&'a str>,
+        _: Question<'a>,
+    ) -> Pending<'a, Option<BlocklistAnswer>> {
+        Box::pin(async {
+            tokio::time::sleep(self.0).await;
+            Some(BlocklistAnswer::NotListed)
+        })
+    }
+}
+
+/// The reputation services of a Personal install, once they are in use.
+async fn services(answer_after: Duration) -> Arc<Reputation> {
+    let services = Arc::new(Reputation::new(Settings {
+        catalog: Service::CATALOG,
+        asks: Arc::new(Lists(answer_after)),
+        wanted: Box::new(|_| Wanted {
+            install_type: InstallType::Personal,
+            switch: Switch::Auto,
+            key: None,
+        }),
+        changes: tokio::sync::watch::channel(0).1,
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(SystemClock),
+        is_hosted: Box::new(|_| false),
+        counted: Box::new(|_, _| {}),
+    }));
+    // It ends with the runtime.
+    tokio::spawn(Arc::clone(&services).run());
+    services.test(None).await.expect("known");
+    services
+}
 
 /// What the DNS says of the domains of the senders. The key is one of Ed25519:
 /// the signatures do not hold, and are checked all the same.
 fn published(name: &str) -> Option<String> {
     let text = match name.split('.').next()? {
-        "_spf" => format!("v=spf1 ip4:{CLIENT} -all"),
+        "_spf" => format!("v=spf1 ip6:{CLIENT} -all"),
         "_dmarc" => "v=DMARC1; p=quarantine".to_owned(),
         "s" => "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=".to_owned(),
         _ => format!("v=spf1 include:_spf.{name} -all"),
@@ -113,6 +189,7 @@ struct Site {
     directory: Arc<Directory>,
     reception: Reception,
     senders: SenderChecks,
+    clients: ClientChecks,
     accounts: Vec<AccountId>,
 }
 
@@ -123,8 +200,9 @@ impl Drop for Site {
 }
 
 impl Site {
-    async fn new() -> Self {
-        let name = format!("tabellarius-throughput-{}", std::process::id());
+    /// One whose `nameserver` and lists answer after `answer_after`.
+    async fn new(nameserver: Ipv4Addr, answer_after: Duration) -> Self {
+        let name = format!("tabellarius-throughput-{nameserver}-{}", std::process::id());
         let root = std::env::temp_dir().join(name);
         let (store, directory) = start(&root, Arc::new(SystemClock)).await;
         let mut accounts = Vec::new();
@@ -133,11 +211,18 @@ impl Site {
             accounts.push(add_account(&store, &directory, now, &name).await);
         }
         let clock = Arc::new(SystemClock);
-        let dns = resolver_of(&root, NAMESERVER, LOOKUP_TIME, published).await;
-        let senders = SenderChecks::new(Arc::new(dns), clock.clone());
+        let dns = Arc::new(resolver_of(&root, nameserver, answer_after, published).await);
+        let services = services(answer_after).await;
+        let senders = SenderChecks::new(dns.clone(), clock.clone());
         let authentication = SenderAuthentication::new(senders.clone(), TrustedForwarders::default);
-        let round = ServerRound::new().with(authentication).with(EveryByte);
-        let delivery = judged_by(clock.clone(), Layers::none().then_server(round));
+        let round = ServerRound::new()
+            .with(authentication)
+            .with(Connection::new(Arc::clone(&services)))
+            .with(EveryByte);
+        let layers = Layers::none()
+            .then_server(round)
+            .then_server(ServerRound::new().with(Greylist::new(&store)));
+        let delivery = judged_by(clock.clone(), layers);
         let directory = Arc::new(directory);
         Self {
             root,
@@ -145,19 +230,69 @@ impl Site {
             reception: Reception::new(clock, Arc::new(delivery), Arc::clone(&directory)),
             directory,
             senders,
+            clients: ClientChecks::new(services, dns),
             accounts,
         }
     }
 
     /// Has message `number` come and be stored.
     async fn deliver(&self, number: usize) -> Delivered {
+        let now = SystemClock.now_unix_ms();
+        match self.bring(number, now, &Greylisting::default()).await {
+            Ok(Receipt::Delivered(delivered)) => delivered,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Has message `number` come, stored or deferred. Says whether it was stored.
+    async fn is_taken(&self, number: usize) -> bool {
+        let now = SystemClock.now_unix_ms();
+        match self.bring(number, now, &Greylisting::default()).await {
+            Ok(Receipt::Delivered(_)) => true,
+            Err(ReceiveError::NotDelivered(DeliveryError::Deferred)) => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Has the client be one that came back: it does not wait from then on.
+    async fn wait_once(&self) {
+        let now = SystemClock.now_unix_ms();
+        let waited = i64::try_from(GREYLIST_WAIT.as_millis()).expect("minutes");
+        for (at, patience) in [
+            (now - waited, Patience::HasToWait),
+            (now, Patience::Waited),
+            (now, Patience::Known),
+        ] {
+            let greylisting = Greylisting::default();
+            let receipt = self.bring(0, at, &greylisting).await;
+            assert_eq!(greylisting.patience(), Some(patience), "{receipt:?}");
+            let noted = match receipt.is_ok() {
+                true => greylisting.note_stored(&self.store).await,
+                false => greylisting.note_deferred(&self.store).await,
+            };
+            noted.expect("noted");
+            tokio::time::sleep(JOURNAL_COMMIT_INTERVAL).await;
+            let written = self.store.commit_due_journals().await;
+            written.expect("written");
+        }
+    }
+
+    /// Has message `number` come at the time `at`.
+    async fn bring(
+        &self,
+        number: usize,
+        at: i64,
+        greylisting: &Greylisting,
+    ) -> Result<Receipt, ReceiveError> {
         let received = received(number);
         let sender = format!("ann@{}", domain(number));
         let client = OriginalClient {
-            address: Some(IpAddr::V4(CLIENT)),
+            address: Some(IpAddr::V6(CLIENT)),
             helo: Some("mx.example.net".to_owned()),
         };
         let check = self.senders.begin(&client, Some(&sender), &mail_host());
+        let client_check = self.clients.begin(&Peer::direct(CLIENT.into()));
+        assert!(client_check.is_some());
         let mail = ReceivedMail {
             envelope: tabellarius_queue::Envelope {
                 client,
@@ -168,21 +303,20 @@ impl Site {
                 accounts: vec![self.accounts[number % self.accounts.len()]],
                 tag: None,
             }],
-            received_at_unix_ms: SystemClock.now_unix_ms(),
+            received_at_unix_ms: at,
             text: move || Cursor::new(received.clone()),
             session: Some(Session {
                 mail_host: mail_host(),
                 tls_version: Some("TLSv1.3"),
                 sender_check: Some(check),
+                client_check,
+                talked_early: false,
+                greylisting: greylisting.clone(),
             }),
             refusals: Refusals::Made,
             may_be_stored: Box::new(|| true),
         };
-        let receipt = self.reception.receive(&self.store, mail).await;
-        match receipt {
-            Ok(Receipt::Delivered(delivered)) => delivered,
-            other => panic!("{other:?}"),
-        }
+        self.reception.receive(&self.store, mail).await
     }
 }
 
@@ -254,8 +388,8 @@ async fn flat_out(site: &Arc<Site>) -> f64 {
 }
 
 /// How many messages were on their way at each new one, when they come at
-/// the required rate.
-async fn backlogs(site: &Arc<Site>) -> Vec<usize> {
+/// the required rate, and how many of all were stored.
+async fn backlogs(site: &Arc<Site>) -> (Vec<usize>, usize) {
     let every = Duration::from_secs(1) / REQUIRED_PER_SECOND;
     let mut ticks = tokio::time::interval(every);
     // A tick that comes late does not move the next ones.
@@ -269,13 +403,33 @@ async fn backlogs(site: &Arc<Site>) -> Vec<usize> {
         let (site, under_way) = (Arc::clone(site), Arc::clone(&under_way));
         deliveries.spawn(async move {
             let _done = Done(&under_way);
-            site.deliver(FLAT_OUT_MESSAGES + number).await;
+            site.is_taken(FLAT_OUT_MESSAGES + number).await
         });
     }
+    let mut stored = 0;
     while let Some(delivery) = deliveries.join_next().await {
-        delivery.expect("a delivery");
+        stored += usize::from(delivery.expect("a delivery"));
     }
-    backlogs
+    (backlogs, stored)
+}
+
+/// Fails when more and more messages are on their way, in the `backlogs` of a run.
+fn assert_steady(backlogs: &[usize]) {
+    // The pipeline warms up in the first quarter.
+    let quarter = backlogs.len() / 4;
+    let early = fewest(&backlogs[quarter..2 * quarter]);
+    let late = fewest(&backlogs[3 * quarter..]);
+    println!(
+        "at {REQUIRED_PER_SECOND} messages/s for {OFFERED_FOR_SECONDS} s: at least {early} on their \
+         way in the second quarter, {late} in the last one; {} at most",
+        backlogs.iter().max().expect("messages")
+    );
+    // Half a minute lies between the two quarters: a pipeline that lacks
+    // one message in thirty leaves a second of mail more in the last one.
+    assert!(
+        late < early + REQUIRED_PER_SECOND as usize,
+        "messages pile up"
+    );
 }
 
 /// The fewest messages on their way during `quarter`. When the pipeline keeps
@@ -295,36 +449,41 @@ fn the_mix_has_the_median_it_must_have() {
     }
 }
 
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+/// What nobody answers is waited for within the budgets of the layers. A message
+/// is stored or its sender told to come back, and either ends its wait.
+#[test]
+#[ignore = "measures the machine: sh scripts/check.sh throughput"]
+fn a_silent_nameserver_does_not_have_the_mail_pile_up() {
+    runtime().block_on(async {
+        let site = Arc::new(Site::new(SILENT_NAMESERVER, NEVER).await);
+        let (backlogs, stored) = backlogs(&site).await;
+        println!("without a DNS: {stored} of {} stored", backlogs.len());
+        assert_steady(&backlogs);
+        site.directory.finish().await;
+    });
+}
+
 #[test]
 #[ignore = "measures the machine: sh scripts/check.sh throughput"]
 fn the_pipeline_sustains_the_required_rate() {
     // The rate is that of a server under the unit of `dist/`.
     let arenas = std::env::var("MALLOC_ARENA_MAX");
     assert_eq!(arenas, Ok(GLIBC_MALLOC_ARENAS.to_string()));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let site = Arc::new(Site::new().await);
+    runtime().block_on(async {
+        let site = Arc::new(Site::new(NAMESERVER, LOOKUP_TIME).await);
+        site.wait_once().await;
         let rate = flat_out(&site).await;
         println!("flat out: {rate:.1} messages/s of a median of {MEDIAN} bytes");
-        let backlogs = backlogs(&site).await;
-        // The pipeline warms up in the first quarter.
-        let quarter = backlogs.len() / 4;
-        let early = fewest(&backlogs[quarter..2 * quarter]);
-        let late = fewest(&backlogs[3 * quarter..]);
-        println!(
-            "at {REQUIRED_PER_SECOND} messages/s for {OFFERED_FOR_SECONDS} s: at least {early} on their \
-             way in the second quarter, {late} in the last one; {} at most",
-            backlogs.iter().max().expect("messages")
-        );
-        // Half a minute lies between the two quarters: a pipeline that lacks
-        // one message in thirty leaves a second of mail more in the last one.
-        assert!(
-            late < early + REQUIRED_PER_SECOND as usize,
-            "messages pile up"
-        );
+        let (backlogs, stored) = backlogs(&site).await;
+        assert_steady(&backlogs);
+        assert_eq!(stored, backlogs.len(), "deferred");
         assert!(
             rate >= f64::from(REQUIRED_PER_SECOND),
             "too slow: {rate:.1}"

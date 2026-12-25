@@ -5,14 +5,16 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tabellarius_directory::{Resolution, Snapshot};
-use tabellarius_spam::{RefusalReason, Refusals, SenderCheck, Session};
+use tabellarius_spam::{ClientCheck, RefusalReason, Refusals, SenderCheck, Session};
 use tabellarius_store::{Spool, Spooled};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
+use tabellarius_types::limits::SMTP_WAITING_CONNECTIONS_MAX;
 use tabellarius_types::peer::{OriginalClient, Peer};
 
 use crate::guesses::Guesses;
@@ -32,6 +34,36 @@ pub struct Server {
     pub tls: Arc<ServerTls>,
     /// Who guesses recipients: one for the process.
     pub guesses: Arc<Guesses>,
+    /// The sessions that are open: one for the process.
+    pub open: OpenSessions,
+}
+
+/// Counts the sessions, all those of the process together.
+#[derive(Debug, Default)]
+pub struct OpenSessions(AtomicUsize);
+
+/// The place of a session, until this is dropped.
+pub(crate) struct Place<'a>(&'a OpenSessions);
+
+impl OpenSessions {
+    /// Counts one more.
+    pub(crate) fn enter(&self) -> Place<'_> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Place(self)
+    }
+
+    /// Whether a session may wait: with more than
+    /// [`SMTP_WAITING_CONNECTIONS_MAX`] of them open, one that does takes the
+    /// place of another peer.
+    pub(crate) fn may_wait(&self) -> bool {
+        self.0.load(Ordering::Relaxed) <= SMTP_WAITING_CONNECTIONS_MAX
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What a session asks of the server it runs in. It keeps no answer: a
@@ -59,6 +91,19 @@ pub trait Site: Send + Sync {
         sender: Option<&str>,
         mail_host: &DomainName,
     ) -> Option<SenderCheck>;
+
+    /// Whether [`Site::check_client`] has anything to find out about the client
+    /// of `peer`. A peer it has nothing to say of is greeted at once.
+    fn can_judge(&self, peer: &Peer) -> bool;
+
+    /// Asks the lists and the reverse zone about the client of `peer`. It is
+    /// asked once for a client of a session, at the first recipient that leads
+    /// to an account. `None` when there is nothing to ask.
+    fn check_client(&self, peer: &Peer) -> Option<ClientCheck>;
+
+    /// Has a row written of the recipients a client was refused for a list. It is
+    /// told once for a transaction that has any, when it ends.
+    fn note_refused(&self, refused: RefusedRecipients);
 
     /// The name of a peer in the logs.
     fn peer_pseudonym(&self, peer: IpAddr) -> String;
@@ -137,6 +182,9 @@ events! {
     MessageDeferred,
     /// A recipient was refused for good.
     RecipientRefused,
+    /// A recipient was refused for a list that has the client. It counts as
+    /// [`Event::RecipientRefused`] too.
+    ListedClientRefused,
     /// A recipient was refused for now.
     RecipientDeferred,
     /// A session ended because the code failed.
@@ -151,6 +199,9 @@ events! {
     /// The refusal of an unknown recipient had to wait, for those the
     /// address of the peer named before, over its sessions ([`Guesses`]).
     TooManyUnknownRecipients,
+    /// A session did not wait for its peer to talk early, or for a list to
+    /// answer: more than [`SMTP_WAITING_CONNECTIONS_MAX`] were open.
+    WaitLeftOut,
     /// A session was closed for the bytes sent past the largest message, or
     /// in chunks nobody asked for.
     TooManyBytes,
@@ -215,6 +266,33 @@ pub enum Outcome {
     /// It is not stored, for a reason that may pass or that is no fault of
     /// its sender: the sender keeps it and tries again.
     Temporary,
+}
+
+/// The recipients of one transaction that were refused, for a list has the
+/// client.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RefusedRecipients {
+    /// The peer, which speaks for itself.
+    pub peer: Peer,
+    /// The name of the first list that has it.
+    pub list: &'static str,
+    /// The sender, as the peer wrote it; `None` for the null reverse path.
+    pub sender: Option<String>,
+    /// The recipients, as the peer wrote them: at least one.
+    pub recipients: Vec<String>,
+    /// When the first was refused, UTC Unix milliseconds.
+    pub at_unix_ms: i64,
+}
+
+/// Shows nothing of what the peer said.
+impl fmt::Debug for RefusedRecipients {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RefusedRecipients")
+            .field("list", &self.list)
+            .field("recipients", &self.recipients.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A message received whole, with its envelope.

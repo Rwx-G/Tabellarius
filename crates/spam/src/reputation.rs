@@ -6,6 +6,14 @@
 //! ends it is not asked. So one that refuses this host, that closed, or whose
 //! test entry is wrong in the catalog, says nothing of anybody.
 //!
+//! # A service that begins to list everything
+//!
+//! An hour goes by between two tests, and a refusal is for good. So before an
+//! address counts as one to refuse, the service is asked about the entry it may not
+//! have, which is remembered for [`REPUTATION_CLEAN_REMEMBERED`]. One that has it
+//! is out of use at once, with its alert, and a test is made: whether it comes back
+//! is for the tests to say. One that does not say so refuses nobody.
+//!
 //! # Nobody switches a service off from outside
 //!
 //! Each service has turns of its own for each kind of thing it is asked about.
@@ -27,14 +35,26 @@
 //! It leaves out what no service is to learn: an address that is not public,
 //! and the domains of this server. It writes each domain as each service holds
 //! it, and asks once about what comes several times.
+//!
+//! The address of a client is asked about before its message is there, with
+//! [`ClientChecks`](crate::ClientChecks), which are told each answer as it comes.
+//!
+//! # A service that is silent holds nobody
+//!
+//! A recipient waits for the services that refuse clients. One that let the last
+//! [`REPUTATION_LATE_ANSWERS_MAX`] of these waits go by is not waited for. It is
+//! asked all the same, and its next answer in time is what ends that: no clock
+//! is, and no answer a cache gave in its place.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::poll_fn;
 use std::net::IpAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::Poll;
+use std::time::Duration;
 
 use tabellarius_dns::Dns;
 /// What an [`Ask`] takes and gives.
@@ -46,14 +66,17 @@ use tabellarius_types::egress::reputation::{
 };
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
-    REPUTATION_ASKED_PER_MESSAGE_MAX, REPUTATION_LOOKUP_TIME_MAX, REPUTATION_LOOKUPS_AT_ONCE,
+    CLIENT_CHECKS_AT_ONCE, REPUTATION_ASKED_PER_MESSAGE_MAX, REPUTATION_CLEAN_REMEMBERED,
+    REPUTATION_LATE_ANSWERS_MAX, REPUTATION_LOOKUP_TIME_MAX, REPUTATION_LOOKUPS_AT_ONCE,
     REPUTATION_LOOKUPS_PER_MESSAGE, REPUTATION_TEST_INTERVAL, REPUTATION_TEST_RETRY_INTERVAL,
-    REPUTATION_TURN_WAIT_MAX,
+    REPUTATION_TURN_WAIT_MAX, SMTP_LISTING_WAIT_MAX,
 };
 use tabellarius_types::reach::is_public;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+
+use crate::compute::now;
 
 /// What an [`Ask`] gives later.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -66,6 +89,15 @@ pub trait Ask: Send + Sync {
     /// Whether `service`, asked with `key` or without one, answers this host
     /// about `asked`; none when it is not asked about that.
     fn test<'a>(
+        &'a self,
+        service: &'a Service,
+        key: Option<&'a str>,
+        asked: Asked,
+    ) -> Pending<'a, Option<TestResult>>;
+
+    /// The half of [`Ask::test`] that finds a service which lists everything: whether
+    /// it holds what none may hold.
+    fn test_clean<'a>(
         &'a self,
         service: &'a Service,
         key: Option<&'a str>,
@@ -94,6 +126,15 @@ impl Ask for Dns {
         asked: Asked,
     ) -> Pending<'a, Option<TestResult>> {
         Box::pin(self.test_reputation(service, key, asked))
+    }
+
+    fn test_clean<'a>(
+        &'a self,
+        service: &'a Service,
+        key: Option<&'a str>,
+        asked: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        Box::pin(self.test_reputation_clean(service, key, asked))
     }
 
     fn ask<'a>(
@@ -189,7 +230,8 @@ pub enum Counted {
     Undocumented,
     /// It gave no answer, or none in time.
     NoAnswer,
-    /// It was not asked: too many lookups were under way.
+    /// It was not asked: too many lookups were under way, for as long as whoever
+    /// wanted to know waited.
     NoTurn,
 }
 
@@ -374,8 +416,15 @@ struct Slot {
     service: &'static Service,
     /// The turns of each kind of thing it is asked about.
     turns: Vec<(Asked, Semaphore)>,
+    /// When it was last asked about what it may not have, for each of `turns`, and
+    /// whether it said that it has not. Held while it is asked: the others wait for
+    /// that answer.
+    clean: Vec<Mutex<Option<(Instant, bool)>>>,
     /// Its lookups under way: an alert about it is cleared after them.
     under_way: watch::Sender<usize>,
+    /// The questions about a client, in a row, it did not answer while a
+    /// recipient would have waited.
+    late: AtomicU32,
     held: watch::Sender<Held>,
     /// The tests an Operator asked for so far.
     requests: watch::Sender<u64>,
@@ -404,14 +453,19 @@ impl Tested {
 
 impl Slot {
     fn new(service: &'static Service) -> Self {
-        let turns = service
-            .asked
-            .iter()
-            .map(|(asked, _)| (*asked, Semaphore::new(REPUTATION_LOOKUPS_AT_ONCE)));
+        let turns = service.asked.iter().map(|(asked, _)| {
+            let at_once = match asked {
+                Asked::Ipv4 | Asked::Ipv6 => CLIENT_CHECKS_AT_ONCE,
+                Asked::Domain | Asked::File(_) => REPUTATION_LOOKUPS_AT_ONCE,
+            };
+            (*asked, Semaphore::new(at_once))
+        });
         Self {
             service,
             turns: turns.collect(),
+            clean: service.asked.iter().map(|_| Mutex::default()).collect(),
             under_way: watch::Sender::new(0),
+            late: AtomicU32::new(0),
             held: watch::Sender::default(),
             requests: watch::Sender::new(0),
         }
@@ -421,6 +475,37 @@ impl Slot {
     fn begin(&self) -> UnderWay<'_> {
         self.under_way.send_modify(|count| *count += 1);
         UnderWay(&self.under_way)
+    }
+
+    /// What comes of `answer`, one about the address of a client, noting whether
+    /// it came while a recipient would have waited. One that is there at once came
+    /// from a cache, and tells nothing of the service.
+    async fn noting_the_time(
+        &self,
+        answer: impl Future<Output = Option<BlocklistAnswer>>,
+    ) -> Option<BlocklistAnswer> {
+        let mut answer = pin!(answer);
+        let at_once = poll_fn(|context| Poll::Ready(answer.as_mut().poll(context)));
+        if let Poll::Ready(answer) = at_once.await {
+            return answer;
+        }
+        let Ok(answer) = timeout(SMTP_LISTING_WAIT_MAX, &mut answer).await else {
+            // It stops there: only how far it is from the most counts.
+            let count = |late: u32| Some(late.saturating_add(1));
+            let _ = self
+                .late
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, count);
+            return answer.await;
+        };
+        // A failure that comes at once has nobody wait, and is no answer.
+        let is_none = matches!(
+            answer,
+            None | Some(BlocklistAnswer::Unavailable(Unusable::NoAnswer))
+        );
+        if !is_none {
+            self.late.store(0, Ordering::Relaxed);
+        }
+        answer
     }
 
     /// The key to ask about `asked` with, when the service is in use.
@@ -441,6 +526,22 @@ impl Slot {
     }
 }
 
+/// A lookup that waits for its turn. It is counted when it leaves without one,
+/// with its session for instance.
+struct Queued<'a> {
+    reputation: &'a Reputation,
+    service: &'static Service,
+    has_its_turn: bool,
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        if !self.has_its_turn {
+            (self.reputation.counted)(self.service, Counted::NoTurn);
+        }
+    }
+}
+
 struct UnderWay<'a>(&'a watch::Sender<usize>);
 
 impl Drop for UnderWay<'_> {
@@ -455,6 +556,8 @@ struct Lookups {
     things: Vec<(usize, usize, Thing)>,
     /// The turns the message has of each service.
     turns: Vec<Arc<Semaphore>>,
+    /// How long each waits for its turn; none for as long as somebody wants to know.
+    turn_wait: Option<Duration>,
 }
 
 /// The lookups that tell what `service` says of one thing, by their places.
@@ -556,7 +659,8 @@ impl Reputation {
         }
     }
 
-    fn may_ask_about(&self, address: IpAddr) -> bool {
+    /// Whether the services may learn `address`: one of a host of the Internet.
+    pub(crate) fn may_ask_about(&self, address: IpAddr) -> bool {
         #[cfg(any(test, feature = "test-addresses"))]
         if self.takes_any_address {
             return true;
@@ -572,16 +676,65 @@ impl Reputation {
 
     /// What each service says of `subjects`, those of one message. It takes no
     /// longer than [`REPUTATION_TURN_WAIT_MAX`] and [`REPUTATION_LOOKUP_TIME_MAX`]
-    /// together, and a caller that stops waiting ends the lookups.
+    /// together, that time once more for an address a service would refuse, and a
+    /// caller that stops waiting ends the lookups.
     pub async fn ask(self: &Arc<Self>, subjects: Subjects<'_>) -> Said {
-        let mut lookups = Lookups {
-            things: Vec::new(),
-            turns: self
-                .slots
-                .iter()
-                .map(|_| Arc::new(Semaphore::new(REPUTATION_LOOKUPS_PER_MESSAGE)))
-                .collect(),
+        self.ask_until(None, subjects).await
+    }
+
+    /// The services a recipient of the client at `address` waits for: those that
+    /// refuse clients, are in use, and answered of late.
+    pub(crate) fn worth_waiting_for(&self, address: IpAddr) -> Vec<&'static Service> {
+        let address = Thing::Address(address);
+        let slots = self.slots.iter().filter(|slot| {
+            let mut kinds = slot.turns.iter().map(|(kind, _)| *kind);
+            let kind = kinds.find(|kind| address.is_of(*kind));
+            slot.service.refuses_addresses()
+                && slot.late.load(Ordering::Relaxed) < REPUTATION_LATE_ANSWERS_MAX
+                && kind.is_some_and(|kind| slot.in_use((self.wanted)(slot.service), kind).is_ok())
+        });
+        slots.map(|slot| slot.service).collect()
+    }
+
+    /// Asks each service about `address`, the one of a client, and gives `heard`
+    /// each answer as it comes. A lookup waits for its turn until the caller stops
+    /// waiting: who sends the message is known once it is there, if not before.
+    pub(crate) async fn ask_about_client(
+        self: &Arc<Self>,
+        address: IpAddr,
+        mut heard: impl FnMut(Answer),
+    ) {
+        let mut lookups = self.no_lookups(None);
+        let refused = (!self.may_ask_about(address)).then_some(NotAsked::NotPublic);
+        let planned = self.plan(&mut lookups, &Thing::Address(address), refused);
+        // Each of them has the one lookup of its place.
+        let services: Vec<_> = planned.iter().map(|planned| planned.service).collect();
+        let tell = |place: usize, opinion: &Opinion| {
+            if let Some(&service) = services.get(place) {
+                let opinion = opinion.clone();
+                heard(Answer { service, opinion });
+            }
         };
+        self.look_all_up(lookups, None, tell).await;
+    }
+
+    fn no_lookups(&self, turn_wait: Option<Duration>) -> Lookups {
+        let turns = |_| Arc::new(Semaphore::new(REPUTATION_LOOKUPS_PER_MESSAGE));
+        Lookups {
+            things: Vec::new(),
+            turns: self.slots.iter().map(turns).collect(),
+            turn_wait,
+        }
+    }
+
+    /// As [`Reputation::ask`]. What has no answer at the time `until`, when there
+    /// is one, is unavailable.
+    pub(crate) async fn ask_until(
+        self: &Arc<Self>,
+        until: Option<Instant>,
+        subjects: Subjects<'_>,
+    ) -> Said {
+        let mut lookups = self.no_lookups(Some(REPUTATION_TURN_WAIT_MAX));
         let address = subjects.address.map(|address| {
             let refused = (!self.may_ask_about(address)).then_some(NotAsked::NotPublic);
             self.plan(&mut lookups, &Thing::Address(address), refused)
@@ -601,7 +754,7 @@ impl Reputation {
         });
         let files: Vec<_> = files.collect();
 
-        let opinions = self.look_all_up(lookups).await;
+        let opinions = self.look_all_up(lookups, until, |_, _| ()).await;
         let told = |planned: Vec<Planned>| -> Vec<Answer> {
             planned
                 .into_iter()
@@ -662,22 +815,38 @@ impl Reputation {
         planned
     }
 
-    /// What came of each of `lookups`, in their order.
-    async fn look_all_up(self: &Arc<Self>, lookups: Lookups) -> Vec<Opinion> {
+    /// What came of each of `lookups`, in their order, by the time `until`. `heard`
+    /// is told each with its place, as it comes.
+    async fn look_all_up(
+        self: &Arc<Self>,
+        lookups: Lookups,
+        until: Option<Instant>,
+        mut heard: impl FnMut(usize, &Opinion),
+    ) -> Vec<Opinion> {
         // What stands if a task panics.
         let mut opinions = vec![Opinion::Unavailable; lookups.things.len()];
         let mut under_way = JoinSet::new();
+        let turn_wait = lookups.turn_wait;
         for (place, (slot, kind, thing)) in lookups.things.into_iter().enumerate() {
             let (this, of_message) = (Arc::clone(self), Arc::clone(&lookups.turns[slot]));
             under_way.spawn(async move {
-                let opinion = this.look_up(&this.slots[slot], kind, &of_message, &thing);
+                let slot = &this.slots[slot];
+                let opinion = this.look_up(slot, kind, &of_message, turn_wait, &thing);
                 (place, opinion.await)
             });
         }
-        while let Some(ended) = under_way.join_next().await {
-            if let Ok((place, opinion)) = ended {
-                opinions[place] = opinion;
+        let gathered = async {
+            while let Some(ended) = under_way.join_next().await {
+                if let Ok((place, opinion)) = ended {
+                    heard(place, &opinion);
+                    opinions[place] = opinion;
+                }
             }
+        };
+        match until {
+            // Those left end with their set.
+            Some(until) => drop(timeout_at(until, gathered).await),
+            None => gathered.await,
         }
         opinions
     }
@@ -687,6 +856,7 @@ impl Reputation {
         slot: &Slot,
         kind: usize,
         of_message: &Semaphore,
+        turn_wait: Option<Duration>,
         thing: &Thing,
     ) -> Opinion {
         let (asked, turns) = &slot.turns[kind];
@@ -695,11 +865,20 @@ impl Reputation {
         if let Err(why) = slot.in_use((self.wanted)(service), *asked) {
             return Opinion::NotAsked(why);
         }
+        let mut queued = Queued {
+            reputation: self,
+            service,
+            has_its_turn: false,
+        };
         let turn = async { (of_message.acquire().await, turns.acquire().await) };
-        let Ok(_turn) = timeout(REPUTATION_TURN_WAIT_MAX, turn).await else {
-            (self.counted)(service, Counted::NoTurn);
+        let turn = match turn_wait {
+            Some(time) => timeout(time, turn).await.ok(),
+            None => Some(turn.await),
+        };
+        let Some(turn) = turn else {
             return Opinion::NotAsked(NotAsked::NoTurn);
         };
+        queued.has_its_turn = true;
         // Before the service is looked at again: once it is seen to be off, the
         // lookups under way are all there will be.
         let _under_way = slot.begin();
@@ -707,10 +886,17 @@ impl Reputation {
             Ok(key) => key,
             Err(why) => return Opinion::NotAsked(why),
         };
-        let key = key.as_deref().map(Key::expose);
-        let answer = self.asks.ask(service, key, thing.question());
-        let answer = timeout(REPUTATION_LOOKUP_TIME_MAX, answer).await;
-        let answer = answer.unwrap_or(Some(BlocklistAnswer::Unavailable(Unusable::NoAnswer)));
+        let key = key.as_deref();
+        let answer = async {
+            let key = key.map(Key::expose);
+            let answer = self.asks.ask(service, key, thing.question());
+            let answer = timeout(REPUTATION_LOOKUP_TIME_MAX, answer).await;
+            answer.unwrap_or(Some(BlocklistAnswer::Unavailable(Unusable::NoAnswer)))
+        };
+        let answer = match thing {
+            Thing::Address(_) => slot.noting_the_time(answer).await,
+            Thing::Domain(_) | Thing::File(_) => answer.await,
+        };
         let (counted, opinion) = match answer {
             Some(BlocklistAnswer::Listed(codes)) => {
                 let classes = codes.iter().map(|code| match service.codes.read(*code) {
@@ -735,7 +921,68 @@ impl Reputation {
             None => return Opinion::NotAsked(NotAsked::NotTested),
         };
         (self.counted)(service, counted);
-        opinion
+        let would_refuse =
+            matches!(thing, Thing::Address(_)) && opinion == Opinion::Listed(Confidence::High);
+        // What comes now is one question for all who wait for it.
+        drop(turn);
+        match would_refuse && !self.is_clean(slot, kind, key).await {
+            true => Opinion::Unavailable,
+            false => opinion,
+        }
+    }
+
+    /// Whether the service of `slot`, asked with `key`, says that it does not have
+    /// what no service may have. One that has it is out of use from here on.
+    async fn is_clean(&self, slot: &Slot, kind: usize, key: Option<&dyn Key>) -> bool {
+        let mut last = slot.clean[kind].lock().await;
+        if let Some((at, is_clean)) = *last
+            && now() - at < REPUTATION_CLEAN_REMEMBERED
+        {
+            return is_clean;
+        }
+        let asked = slot.turns[kind].0;
+        let tested = self
+            .asks
+            .test_clean(slot.service, key.map(Key::expose), asked);
+        let result = timeout(REPUTATION_LOOKUP_TIME_MAX, tested).await;
+        let result = result.ok().flatten().unwrap_or(TestResult::NoAnswer);
+        let is_clean = result == TestResult::Passed;
+        *last = Some((now(), is_clean));
+        // A silence is for the tests to judge.
+        if !is_clean && result != TestResult::NoAnswer {
+            self.put_out_of_use(slot, asked, &result, key);
+        }
+        is_clean
+    }
+
+    /// Has the service of `slot` as if its test about `asked` with `key` had just
+    /// given `result`, and has that test made. The lookup that found it is under
+    /// way, so an alert that is cleared after those is cleared after this.
+    fn put_out_of_use(
+        &self,
+        slot: &Slot,
+        asked: Asked,
+        result: &TestResult,
+        key: Option<&dyn Key>,
+    ) {
+        let service = slot.service;
+        let reason = result.told(service.keyed_zone.is_some() && key.is_some());
+        slot.held.send_modify(|held| {
+            let tested = held.tested.iter_mut();
+            let tested = tested
+                .filter(|tested| tested.key.as_deref().map(Key::expose) == key.map(Key::expose));
+            for (kind, failed) in tested.flat_map(|tested| &mut tested.results) {
+                if *kind == asked {
+                    *failed = Some(reason.clone());
+                }
+            }
+        });
+        self.alerts.raise(Alert::ReputationTestFailed {
+            service: service.name(),
+            asked,
+            reason,
+        });
+        slot.requests.send_modify(|requests| *requests += 1);
     }
 
     /// Each service as it stands, in the order of the catalog.

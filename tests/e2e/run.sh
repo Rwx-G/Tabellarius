@@ -36,7 +36,9 @@
 #           curl reads them over IMAP with an App password. The client of
 #           OpenSSL sends one too. Messages that hide another one
 #           are sent to the server directly and through the peer, which also
-#           names its own client while it is a Trusted relay.
+#           names its own client while it is a Trusted relay. Three clients
+#           at addresses of the form of the Internet are taken, told to come
+#           back and refused, by their name and by the list knot stands for.
 #   imap    imaptest, the tester of Dovecot, runs each of its scripts against
 #           the server, then many clients at once: in one Mailbox, as they
 #           are, with QRESYNC, and with stops to compare what they know, then

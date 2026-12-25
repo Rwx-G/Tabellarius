@@ -161,6 +161,15 @@ impl Ask for Fixture {
         })
     }
 
+    fn test_clean<'a>(
+        &'a self,
+        service: &'a Service,
+        key: Option<&'a str>,
+        asked: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        self.test(service, key, asked)
+    }
+
     fn ask<'a>(
         &'a self,
         _: &'a Service,

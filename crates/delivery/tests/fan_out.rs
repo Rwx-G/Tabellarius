@@ -699,6 +699,9 @@ async fn every_copy_says_who_sent_the_message_in_the_words_of_the_server_alone()
                 mail_host: DomainName::parse("mail.example.com").expect("a name"),
                 tls_version: Some("TLSv1.2"),
                 sender_check: None,
+                client_check: None,
+                talked_early: false,
+                greylisting: tabellarius_spam::Greylisting::default(),
             });
             let received = site.reception.receive(&site.store, mail).await;
             received.expect("received");

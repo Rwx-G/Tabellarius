@@ -10,6 +10,7 @@ mod support;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use support::{LINKS, Mode, Nameserver};
@@ -285,6 +286,35 @@ fn listing(address: Ipv4Addr) -> Code {
         address,
         class: Class::Low,
         meaning: "a listing",
+    }
+}
+
+/// By which who asks tells what is remembered from what a list just said.
+#[tokio::test]
+async fn a_remembered_answer_of_a_list_is_there_at_once_and_a_new_one_is_not() {
+    let listings = [listing(Ipv4Addr::new(127, 0, 0, 2))];
+    let list = Blocklist {
+        name: "bl.test",
+        zone: "bl.test.",
+        codes: Codes {
+            listings: &listings,
+            bits: &[],
+            refusals: &[],
+        },
+    };
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    for entry in ["listed", "absent"] {
+        for is_remembered in [false, true] {
+            let mut answer = std::pin::pin!(dns.blocklist(list, entry));
+            let at_once =
+                std::future::poll_fn(|context| Poll::Ready(answer.as_mut().poll(context))).await;
+            assert_eq!(at_once.is_ready(), is_remembered, "{entry}");
+            if at_once.is_pending() {
+                answer.await;
+            }
+        }
     }
 }
 

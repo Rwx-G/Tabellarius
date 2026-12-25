@@ -12,6 +12,7 @@ use tabellarius_delivery::{FanOut, OutgoingMail, OutgoingOrigin};
 use tabellarius_directory::AccountChange;
 use tabellarius_pim::PimFamily;
 use tabellarius_smtp::Envelope;
+use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_spam::{KnownCorrespondents, Layers, Refusals};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{Batch, DatabaseName, PausePoint, Spooled, StoredMessage, WalSync};
@@ -19,6 +20,7 @@ use tabellarius_tls::{Certificates, ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::{Alert, NoAlerts, RecordingAlerts};
+use tabellarius_types::egress::reputation::{InstallType, Service, Switch};
 use tabellarius_types::host::HostSet;
 use tabellarius_types::id::{AllocatedId, MessageId};
 use tabellarius_types::limits::{
@@ -37,6 +39,7 @@ use crate::logging::tests::Captured;
 use crate::registry::Registries;
 
 mod authenticated;
+mod greylisted;
 mod judged;
 mod listed;
 
@@ -132,20 +135,29 @@ async fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     soon(what, waited).await;
 }
 
-/// The clock of the deliveries, which fails when it is told to.
+/// The clock of the deliveries, or that of the sessions, which fails when it is
+/// told to, and is ahead by the time a test had it pass.
 #[derive(Default)]
 struct FragileClock {
     is_broken: AtomicBool,
+    ahead: Mutex<Duration>,
+}
+
+impl FragileClock {
+    fn elapse(&self, time: Duration) {
+        *self.ahead.lock().expect("held") += time;
+    }
 }
 
 impl Clock for FragileClock {
     fn now_unix_ms(&self) -> i64 {
         assert!(!self.is_broken.load(Ordering::Relaxed), "a broken clock");
-        SystemClock.now_unix_ms()
+        let ahead = self.ahead.lock().expect("held").as_millis();
+        SystemClock.now_unix_ms() + i64::try_from(ahead).expect("days")
     }
 
     fn monotonic(&self) -> Duration {
-        SystemClock.monotonic()
+        SystemClock.monotonic() + *self.ahead.lock().expect("held")
     }
 }
 
@@ -157,12 +169,15 @@ struct Stage {
     directory: Arc<Directory>,
     reception: Arc<Reception>,
     clock: Arc<FragileClock>,
+    /// That of the sessions, which does not fail with the other.
+    of_sessions: Arc<FragileClock>,
     metrics: Arc<Metrics>,
     certificates: Arc<Certificates>,
     account: AccountId,
     /// That of `user02@example.org`.
     other: AccountId,
     senders: SenderChecks,
+    clients: ClientChecks,
 }
 
 impl Drop for Stage {
@@ -179,6 +194,33 @@ fn no_dns() -> tabellarius_dns::Dns {
         alerts: Arc::new(NoAlerts),
         clock: Arc::new(SystemClock),
         cache_usage: Box::new(|_| {}),
+    })
+}
+
+/// The reputation services, asked through `dns` once they run.
+fn services(dns: Arc<dyn reputation::Ask>, changes: watch::Receiver<u64>) -> Reputation {
+    services_counted(dns, changes, &Metrics::new())
+}
+
+/// The same, whose lookups `metrics` counts.
+fn services_counted(
+    dns: Arc<dyn reputation::Ask>,
+    changes: watch::Receiver<u64>,
+    metrics: &Metrics,
+) -> Reputation {
+    Reputation::new(reputation::Settings {
+        catalog: Service::CATALOG,
+        asks: dns,
+        wanted: Box::new(|_| reputation::Wanted {
+            install_type: InstallType::Personal,
+            switch: Switch::Auto,
+            key: None,
+        }),
+        changes,
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(SystemClock),
+        is_hosted: Box::new(|_| false),
+        counted: Box::new(metrics.reputation_answers()),
     })
 }
 
@@ -286,11 +328,19 @@ impl Stage {
             directory,
             reception: Arc::new(reception),
             clock,
+            of_sessions: Arc::default(),
             metrics,
             certificates: Arc::default(),
             account: accounts[0],
             other: accounts[1],
             senders: SenderChecks::new(Arc::new(no_dns()), Arc::new(SystemClock)),
+            clients: ClientChecks::new(
+                Arc::new(services(
+                    Arc::new(no_dns()),
+                    watch::Sender::new(0).subscribe(),
+                )),
+                Arc::new(no_dns()),
+            ),
         }
     }
 
@@ -317,25 +367,27 @@ impl Stage {
             pseudonyms: Arc::new(Pseudonyms::new(Arc::new(SystemClock))),
             metrics: Arc::clone(&self.metrics),
             senders: self.senders.clone(),
+            clients: self.clients.clone(),
+            deliveries: Arc::new(self.deliveries()),
         }
     }
 
     fn delivering(&self) -> Delivering {
+        let site = Arc::new(self.site());
         Delivering {
-            deliveries: Arc::new(self.deliveries()),
-            site: Arc::new(self.site()),
+            deliveries: Arc::clone(&site.deliveries),
+            site,
         }
     }
 
     fn smtp(&self, patience: Duration) -> Arc<Smtp> {
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let clock: Arc<dyn Clock> = self.of_sessions.clone();
         let tls = Arc::new(ServerTls::new(
             Arc::new(PolicyText::default),
             Arc::clone(&clock),
             Arc::clone(&self.certificates),
         ));
-        let (site, deliveries) = (self.site(), self.deliveries());
-        Arc::new(Smtp::new(site, deliveries, tls, clock, move || patience))
+        Arc::new(Smtp::new(self.site(), tls, clock, move || patience))
     }
 
     /// The accounts of [`Way::recipients`].
@@ -445,9 +497,18 @@ impl Stage {
                 mail_host: DomainName::parse("mail.example.org").expect("a name"),
                 tls_version: None,
                 sender_check: None,
+                client_check: None,
+                talked_early: false,
+                greylisting: tabellarius_spam::Greylisting::default(),
             },
             text: self.spooled(text).await,
         }
+    }
+
+    /// Has `time` pass, for the sessions and the deliveries.
+    fn elapse(&self, time: Duration) {
+        self.clock.elapse(time);
+        self.of_sessions.elapse(time);
     }
 
     /// Waits until a job of the store is held at `point`.

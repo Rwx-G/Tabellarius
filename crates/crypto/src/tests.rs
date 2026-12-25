@@ -788,7 +788,7 @@ fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
         (SealLabel::PageEncryption, EVERY_DEK, true),
         (SealLabel::BlobSealing, EVERY_DEK, true),
     ];
-    let mac_table: [(MacLabel, &[KeyKind], bool); 8] = [
+    let mac_table: [(MacLabel, &[KeyKind], bool); 9] = [
         (MacLabel::WalFrameMask, EVERY_DEK, true),
         (MacLabel::AuditMac, SERVER_DEK, false),
         (MacLabel::ServerTokenKey, SERVER_DEK, false),
@@ -797,6 +797,7 @@ fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
         (MacLabel::AuditPseudonym, SERVER_DEK, false),
         (MacLabel::ActivationLink, SERVER_DEK, true),
         (MacLabel::AppPassword, SERVER_DEK, true),
+        (MacLabel::Greylist, SERVER_DEK, false),
     ];
     assert_eq!(
         seal_table.iter().map(|row| row.0).collect::<Vec<_>>(),
@@ -961,6 +962,9 @@ fn expected_working_key(rule: LabelRule) -> &'static str {
         }
         "tabellarius app password v1" => {
             "335730edcf95c0b9996612c7672dafd144f34aaab4174dc7113714a8fb020257"
+        }
+        "tabellarius greylist v1" => {
+            "e479cecdb7a83d9cd3c78b85c8141ced753a0a25ce878704c1703c84ec105f10"
         }
         other => panic!("no known answer for the label `{other}`"),
     }

@@ -17,7 +17,7 @@ use crate::score::Score;
 /// the other layers.
 const SPF_FAIL: Score = Score::hundredths(150);
 const SPF_SOFT_FAIL: Score = Score::hundredths(50);
-const UNAUTHENTICATED: Score = Score::hundredths(100);
+pub(crate) const UNAUTHENTICATED: Score = Score::hundredths(100);
 const DMARC_FAIL: Score = Score::hundredths(150);
 
 /// Everything that was found out about who sent a message.

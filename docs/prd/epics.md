@@ -2471,8 +2471,11 @@ So that bulk spam is stopped early while first-contact codes from well-configure
 
 **Given** a connecting client whose address is on an enabled high-confidence IP blocklist
 **When** it reaches RCPT
-**Then** it is refused with a permanent error naming the list, and a rejection log entry is written
+**Then** it is refused with a permanent error naming the list, and a rejection log entry is written, one for a transaction with all the recipients it was refused: a session may name many, and the log has a budget
 **And** a low-confidence listing adds a score instead
+**And** the list says shortly before that it does not hold the entry no list may hold: one that lists everything refuses nobody
+**And** the reply waits 2 seconds at most for the list, not at all once half of the places of port 25 are taken or while the list is silent; a list that answers later refuses at the end of DATA, and one that does not answer refuses nobody
+**And** `postmaster` and `abuse` are never refused, and nothing is refused at RCPT behind a Trusted relay, which would have to send the refusal to a sender that may be forged: the end of DATA decides there
 
 **Given** the catalog of story 4.4, where Spamhaus ZEN alone is a high-confidence list
 **When** an Organization has no key of Spamhaus
@@ -2480,7 +2483,7 @@ So that bulk spam is stopped early while first-contact codes from well-configure
 
 **Given** a layer that asks the reputation services
 **When** it judges a message
-**Then** it gives the address of the client and the sender domains to one call of `spam::reputation::Reputation::ask`, which fits the time of one layer, and never to two calls after one another
+**Then** the address of the client is asked about from RCPT on, and the sender domains, in one call of `spam::reputation::Reputation::ask`, once the author of the message is known: the second call never waits for the first, so both fit the time of one layer
 **And** only `Opinion::against` counts against the message: `Noted` is no bad sign, and `Unavailable` and `NotAsked` are neither clean nor bad (from story 4.4)
 
 **Given** the running server
@@ -2491,22 +2494,25 @@ So that bulk spam is stopped early while first-contact codes from well-configure
 **When** it is scored
 **Then** each condition emits its own connection signal, and the sender-domain blocklists and recipient count emit envelope signals
 
-**Given** a connection already suspicious at the envelope stage (missing or mismatched reverse DNS, dynamic-address name, low-confidence listing)
-**When** its triplet (sender address, recipient, client network grouped by IPv4 /24 or IPv6 /64) is new
-**Then** the message is deferred with `451 4.7.1`, and a retry of the same triplet after the minimum delay is accepted [ASSUMPTION: 5-minute minimum delay]
+**Given** a connection already suspicious at the envelope stage (missing or mismatched reverse DNS, dynamic-address name, low-confidence listing, talk before the greeting: no server does the last)
+**When** its triplet (sender address, recipient, client) is new, the client being its confirmed reverse name without the first label, or without such a name its network grouped by IPv4 /24 or IPv6 /64: large senders retry from another network, under the same name
+**Then** the message is deferred with `451 4.7.1`, and a retry of the same triplet after the minimum delay of 4 minutes is accepted: Postfix first retries after 5, and with as long a wait a second of difference costs a whole round
+**And** a client that waited is not asked to wait again, for any sender or recipient, until 30 days after its last message: it showed that it retries, and asking again only delays its mail (RFC 6647)
 **And** the greylisting decision is taken at end of DATA so DKIM alignment is known [ASSUMPTION]
 
-**Given** a Known correspondent with aligned authentication, or a first-contact sender with valid forward-confirmed reverse DNS and aligned authentication sending a verification code
+**Given** a Known correspondent with aligned authentication, or a first-contact sender with valid forward-confirmed reverse DNS and aligned authentication, such as one sending a verification code: every such sender, since nothing tells a code from its text in every language, and spam would write one
 **When** it connects
 **Then** it is never greylisted, verified by an end-to-end test
 
 **Given** the greylist table
 **When** it is created
-**Then** it is a `spam`-owned journal table in `global.db`, registered in the AD-17 registry with its retention [ASSUMPTION: unused triplets expire after 30 days] and pruned by that retention
+**Then** it is a `spam`-owned journal table in `global.db`, registered in the AD-17 registry with its retention (30 days for a client that waited, 2 days for a triplet nobody came back for: under a flood nearly all are of these) and pruned by that retention
+**And** it has a bounded number of rows, holds keyed hashes in place of addresses, and when it is full, or a network has its share of it, a new message is judged without it: a row that waits never leaves for a new one, or a sender with a long queue would wait for ever
 
 **Given** a Trusted relay or trusted proxy peer
 **When** connection signals are computed
 **Then** they use the original client address from the one `types` peer type (AD-16), never the relay's address
+**And** a message that came through a Trusted relay is never greylisted: the relay retries whoever wrote it, so the wait tells nothing
 
 ### Story 4.6: Sanitize message HTML and CSS
 
@@ -2557,6 +2563,7 @@ So that the image-heavy junk I receive daily is caught without decoding images i
 **Given** the names of the hosts the links lead to
 **When** the domain blocklists are asked
 **Then** the layer gives the names as they are, those that say the most first, to one call of `Reputation::ask`, which knows the form each service holds a domain in, asks once about each and leaves out the domains of this server
+**And** the domain of the sender and that of the author are asked about by the layer `connection` already: this layer leaves both out, or one listing would count twice (from story 4.5)
 **And** a message with more domains than are asked about (`left_out`) emits a signal of its own, since its author chose their number (from story 4.4)
 
 **Given** HTML with text hidden by zero font size, a colour equal to its background or `display:none`
@@ -2834,6 +2841,7 @@ So that I can prove the filter meets SM-3 before Cutover.
 **Given** a Shadow message that would be refused or greylisted
 **When** it is classified
 **Then** the server answers `250` after the sample write, never refuses or defers, and records the would-be refusal in the verdict [ASSUMPTION: refusing a copy would make the relay bounce it]
+**And** its client gets the same points as any other and never has to wait, since it comes through a Trusted relay: that it would have been told to come back is a fact of the verdict, and nothing is written in the greylist (from story 4.5)
 
 **Given** the Shadow sample
 **When** a message is classified

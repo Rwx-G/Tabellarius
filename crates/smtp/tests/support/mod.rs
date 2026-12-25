@@ -16,8 +16,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
-use tabellarius_smtp::{Deliver, Envelope, Event, Guesses, Message, Outcome, Server, Site, serve};
-use tabellarius_spam::SenderCheck;
+use tabellarius_smtp::{
+    Deliver, Envelope, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Server,
+    Site, serve,
+};
+use tabellarius_spam::{ClientCheck, SenderCheck};
 use tabellarius_store::Spool;
 use tabellarius_tls::{Certificates, PolicyText, ServerTls};
 use tabellarius_types::host::DomainName;
@@ -142,6 +145,7 @@ pub fn found(numbers: &[u64], state: AccountState, tag: Option<&str>) -> Resolut
 }
 
 type Resolve = Box<dyn Fn(&str, Option<&str>) -> Resolution + Send + Sync>;
+type CheckClient = Box<dyn Fn() -> ClientCheck + Send + Sync>;
 
 /// The addresses of a server, and what its sessions counted.
 pub struct FakeSite {
@@ -154,6 +158,12 @@ pub struct FakeSite {
     pub events: Mutex<Vec<Event>>,
     /// The clients and the senders it was asked to check.
     pub checked: Mutex<Vec<(OriginalClient, Option<String>)>>,
+    /// Gives the checks of clients, once given: none can be judged before.
+    client_checks: Mutex<Option<CheckClient>>,
+    /// The peers whose client it was asked to check.
+    pub looked_up: Mutex<Vec<Peer>>,
+    /// What it was told to write of the recipients refused for a list.
+    pub refused: Mutex<Vec<RefusedRecipients>>,
     /// Has every call panic, once `true`.
     pub is_broken: AtomicBool,
 }
@@ -182,6 +192,9 @@ impl FakeSite {
             max_message_size: Mutex::new(MAX_SIZE),
             events: Mutex::new(Vec::new()),
             checked: Mutex::new(Vec::new()),
+            client_checks: Mutex::new(None),
+            looked_up: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
             is_broken: AtomicBool::new(false),
         }
     }
@@ -234,6 +247,22 @@ impl Site for FakeSite {
         let asked = (client.clone(), sender.map(str::to_owned));
         self.checked.lock().unwrap().push(asked);
         None
+    }
+
+    fn can_judge(&self, _: &Peer) -> bool {
+        self.check();
+        self.client_checks.lock().unwrap().is_some()
+    }
+
+    fn check_client(&self, peer: &Peer) -> Option<ClientCheck> {
+        let checks = self.client_checks.lock().unwrap();
+        let check = checks.as_ref()?;
+        self.looked_up.lock().unwrap().push(peer.clone());
+        Some(check())
+    }
+
+    fn note_refused(&self, refused: RefusedRecipients) {
+        self.refused.lock().unwrap().push(refused);
     }
 
     /// Tells whom it was asked about.
@@ -383,6 +412,7 @@ impl Stage {
                 certificates.clone(),
             )),
             guesses: Arc::new(Guesses::new(clock.clone())),
+            open: OpenSessions::default(),
         });
         Self {
             site,
@@ -399,6 +429,11 @@ impl Stage {
 
     pub fn answer_with(&self, answer: impl Fn(&Message) -> Outcome + Send + Sync + 'static) {
         *self.delivery.answer.lock().unwrap() = Arc::new(answer);
+    }
+
+    /// Has every client judged, with what `check` gives.
+    pub fn check_clients_with(&self, check: impl Fn() -> ClientCheck + Send + Sync + 'static) {
+        *self.site.client_checks.lock().unwrap() = Some(Box::new(check));
     }
 
     /// Has recipients resolved by `resolve`.
@@ -474,6 +509,7 @@ impl Stage {
             clock: self.server.clock.clone(),
             tls: self.server.tls.clone(),
             guesses: Arc::new(Guesses::new(self.server.clock.clone())),
+            open: OpenSessions::default(),
         });
         let script = Script::new(reads, false);
         let writes = script.writes.clone();

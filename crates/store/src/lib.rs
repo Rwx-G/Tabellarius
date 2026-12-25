@@ -1393,20 +1393,52 @@ impl Store {
         F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         let database = self.database(name).await?;
-        let clock = Arc::clone(&self.state()?.clock);
-        let permit = Arc::clone(&database.read_permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| StoreError::Closed)?;
-        self.pool
-            .run(move |on_pool| {
+        self.read_in(Ok(database), query).await
+    }
+
+    /// [`Store::read`] of `global.db` for a task that is told to end and
+    /// ends later: the future does not hold the store, and [`Store::close`] waits
+    /// until it is dropped.
+    pub fn read_global<T, F>(
+        &self,
+        query: F,
+    ) -> impl Future<Output = Result<T, StoreError>> + Send + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let state = self.state();
+        let database = state.and_then(|state| state.open_database(DatabaseName::Global));
+        self.read_in(database, query)
+    }
+
+    /// Runs `query` as [`Store::read`] does, holding `database` alone.
+    fn read_in<T, F>(
+        &self,
+        database: Result<Arc<Database>, StoreError>,
+        query: F,
+    ) -> impl Future<Output = Result<T, StoreError>> + Send + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let clock = self.state().map(|state| Arc::clone(&state.clock));
+        let pool = self.pool.handle().clone();
+        async move {
+            let (database, clock) = (database?, clock?);
+            let permit = Arc::clone(&database.read_permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| StoreError::Closed)?;
+            let read = pool.run(move |on_pool| {
                 let result = database.read(on_pool, query);
                 drop(permit);
                 // Idle time counts from the end of a use, not its start.
                 database.touch(clock.monotonic());
                 result
-            })
-            .await
+            });
+            read.await
+        }
     }
 
     /// [`Store::read`] for a query that may take long, and that may be several

@@ -54,7 +54,9 @@
 //! # Judging changes nothing
 //!
 //! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
-//! Refusing, storing, counting and logging are for the caller.
+//! Refusing, storing, counting and logging are for the caller. So is what the
+//! greylist remembers: its layer leaves what it found in the [`Greylisting`] of
+//! the session, and whoever answers the sender has it written.
 
 #![forbid(unsafe_code)]
 
@@ -65,11 +67,14 @@ pub const TEST_ONLY_FEATURES_ENABLED: bool = cfg!(feature = "test-addresses");
 mod authentication;
 mod author;
 mod compute;
+mod connection;
 mod decision;
 mod facts;
 mod family;
 mod filter;
 mod findings;
+mod greylist;
+mod greylisting;
 mod layer;
 mod mail;
 mod pictures;
@@ -87,6 +92,7 @@ pub use authentication::{
 };
 pub use author::{AlignedBy, Author, AuthorProof, author};
 pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};
+pub use connection::{ClientCheck, ClientChecks, Connection};
 pub use decision::{Decision, Thresholds};
 pub use facts::{Facts, NotLookedAt, PictureWithoutHash};
 pub use family::{RejectionLogError, SpamFamily};
@@ -95,6 +101,8 @@ pub use findings::{
     AccountFindings, AccountReport, Cause, JudgedLayer, ServerFindings, ServerReport, Signal,
     Withheld,
 };
+pub use greylist::{Patience, prune_greylist};
+pub use greylisting::{Greylist, Greylisting};
 pub use layer::{
     Account, AccountLayer, AccountRound, InvalidLayers, Layers, Protection, ServerLayer,
     ServerRound,

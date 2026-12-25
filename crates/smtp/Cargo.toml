@@ -26,6 +26,10 @@ tracing.workspace = true
 rcgen.workspace = true
 # A family the directory writes with.
 tabellarius-audit.workspace = true
+# What asks about a client, whose memory a test measures.
+tabellarius-dns.workspace = true
+# The checks of clients that end as a test says.
+tabellarius-spam = { workspace = true, features = ["test-addresses"] }
 # The keys of a store opened by a test.
 tabellarius-store = { workspace = true, features = ["test-families"] }
 # The peer that sends handshake messages of its own.

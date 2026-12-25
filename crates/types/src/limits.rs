@@ -466,7 +466,7 @@ pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none).
-pub const MOKA_CACHES_BYTES: u64 = 3 * MIB / 2;
+pub const MOKA_CACHES_BYTES: u64 = 3 * MIB / 4;
 
 /// What the resolver of `dns` keeps of the answers it got: the answers, and
 /// the signatures it verified for them (AD-29). A share, taken from
@@ -1284,6 +1284,23 @@ pub const SYSTEMD_CREDS_OUTPUT_MAX_BYTES: usize = 64 * KIB as usize;
 /// burst of 50 messages a second (NFR-2) has fewer under way.
 pub const SMTP_CONNECTIONS_MAX: usize = 256;
 
+/// The connections of [`SMTP_CONNECTIONS_MAX`] up to which a session of port 25
+/// waits before it greets its peer ([`SMTP_GREETING_WAIT`]) and before it takes
+/// a recipient ([`SMTP_LISTING_WAIT_MAX`]). With more of them open nobody waits,
+/// so a wait never takes the place of a peer: what it would have told is looked
+/// at once the message is there.
+pub const SMTP_WAITING_CONNECTIONS_MAX: usize = SMTP_CONNECTIONS_MAX / 2;
+
+/// How long the greeting of port 25 waits for a peer that talks before its turn,
+/// which no server does. Programs that never wait talk at once. An initial
+/// value: Postfix waits for 6 seconds, and remembers for a day who passed.
+pub const SMTP_GREETING_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the reply to a recipient waits for the lists that refuse a client,
+/// once for each transaction. An initial value: an answer takes far less, and a
+/// list that is late refuses once the message is there.
+pub const SMTP_LISTING_WAIT_MAX: Duration = Duration::from_secs(2);
+
 /// The connections port 25 serves at once from one address (NFR-9).
 pub const SMTP_CONNECTIONS_PER_ADDRESS_MAX: usize = 20;
 
@@ -1373,10 +1390,11 @@ const _: () = assert!(
 /// counts in [`SPOOL_MEMORY_BYTES`]: its buffers, the longest command, the
 /// envelope of [`SMTP_RECIPIENTS_MAX`] recipients with their DSN parameters
 /// and the [`ALIAS_TARGETS_MAX`] accounts each may lead to, the chunk of a
-/// spool file, and its TLS session. That one holds the most with a handshake
-/// message the peer starts after the handshake and does not end, more than
-/// with a record of data cut before its end.
-/// `crates/smtp/tests/memory.rs` measures both.
+/// spool file, the check of its client, whose lookups are counted in
+/// [`CLIENT_CHECKS_BYTES`], and its TLS session. That one holds the most with a
+/// handshake message the peer starts after the handshake and does not end, more
+/// than with a record of data cut before its end.
+/// `crates/smtp/tests/memory.rs` measures all of it.
 pub const SMTP_SESSION_BYTES: u64 = 384 * KIB;
 
 /// The messages held in memory while they are received, all sessions
@@ -1953,6 +1971,7 @@ const _: () = assert!(
         + SANDBOX_OWN_BYTES
         + SMTP_SESSIONS_BYTES
         + SMTP_GUESSERS_BYTES
+        + CLIENT_CHECKS_BYTES
         + INBOUND_DELIVERIES_BYTES
         + INBOUND_RECORDINGS_BYTES
         + IMAP_SESSIONS_BYTES
@@ -3024,10 +3043,10 @@ const _: () = assert!(
 /// The memory one of the [`INBOUND_ACCEPTED_AT_ONCE`] takes: its accounts, the
 /// op of its record and the encoding of that op, which has the tag of a
 /// recipient for each account it leads to, and what SQLite holds of it. The
-/// largest there can be take two thirds of it, as the test of `delivery` that
-/// is alone in its process measures: some 5.5 MB each. A message that waits
+/// largest there can be take most of it, as the test of `delivery` that is
+/// alone in its process measures: some 6.2 MB each. A message that waits
 /// for its turn has nothing of it yet.
-pub const INBOUND_RECORDING_BYTES: u64 = 8 * MIB;
+pub const INBOUND_RECORDING_BYTES: u64 = 13 * MIB / 2;
 
 /// [`INBOUND_RECORDING_BYTES`] of all the messages recorded at once. No line
 /// of [`MEMORY_BUDGET`]: an idle server records nothing.
@@ -3210,7 +3229,36 @@ const _: () = assert!(
         && REPUTATION_TEST_RETRY_INTERVAL.as_secs() < REPUTATION_TEST_INTERVAL.as_secs()
 );
 
-/// The lookups made at once in one reputation service about one kind of thing.
+/// How long it is remembered that a service does not list what no list holds. It is
+/// asked about that before an address is refused for it: a service that begins to
+/// list everything refuses nobody after this time, and is out of use until a test
+/// passes. An initial value.
+pub const REPUTATION_CLEAN_REMEMBERED: Duration = Duration::from_secs(10);
+
+const _: () =
+    assert!(REPUTATION_CLEAN_REMEMBERED.as_secs() * 10 < REPUTATION_TEST_RETRY_INTERVAL.as_secs());
+
+/// The clients asked about at once, in each reputation service and in the DNS for
+/// their names: a slow list takes no turn of another. A session has one, and one
+/// that finds no turn waits for it as long as the session lasts. An initial value:
+/// the sessions of [`SMTP_CONNECTIONS_MAX`] that come at once have their answers in
+/// eight times what the service takes for one.
+pub const CLIENT_CHECKS_AT_ONCE: usize = 32;
+
+const _: () = assert!(CLIENT_CHECKS_AT_ONCE * 8 == SMTP_CONNECTIONS_MAX);
+
+/// The memory the lookups about one client may hold while all of them are under
+/// way: one in each service about its address, and those of its names.
+/// `crates/smtp/tests/memory.rs` measures it.
+pub const CLIENT_CHECK_BYTES: u64 = 224 * KIB;
+
+/// [`CLIENT_CHECK_BYTES`] of all the clients asked about at once, taken from
+/// [`INBOUND_RECORDINGS_BYTES`] and [`MOKA_CACHES_BYTES`]. No line of
+/// [`MEMORY_BUDGET`]: an idle server has none.
+pub const CLIENT_CHECKS_BYTES: u64 = CLIENT_CHECKS_AT_ONCE as u64 * CLIENT_CHECK_BYTES;
+
+/// The lookups made at once in one reputation service about one kind of thing of
+/// messages.
 /// Each service and each kind has turns of its own, so neither a service that is
 /// slow nor what a message is made of takes those of another. An initial value,
 /// not measured.
@@ -3226,8 +3274,8 @@ const _: () = assert!(REPUTATION_LOOKUPS_PER_MESSAGE < REPUTATION_LOOKUPS_AT_ONC
 /// about. The others are said not to have been. An initial value, not measured.
 pub const REPUTATION_ASKED_PER_MESSAGE_MAX: usize = 16;
 
-/// How long a lookup waits for its turn in a reputation service. Past it the
-/// service is not asked.
+/// How long a lookup about a message waits for its turn in a reputation service.
+/// Past it the service is not asked.
 pub const REPUTATION_TURN_WAIT_MAX: Duration = Duration::from_millis(1500);
 
 /// How long one lookup in a reputation service may take once it has its turn. A
@@ -3239,6 +3287,98 @@ const _: () = assert!(
     REPUTATION_TURN_WAIT_MAX.as_millis() + REPUTATION_LOOKUP_TIME_MAX.as_millis()
         < SPAM_LAYER_TIME_MAX.as_millis(),
     "one slow service would cost a spam layer the answers of all the others"
+);
+
+/// The answers in a row a list that refuses clients may owe when a recipient had
+/// waited [`SMTP_LISTING_WAIT_MAX`] for each. Past it no recipient waits for the
+/// list, until it gives one within that time: it is asked about every client all
+/// the same. An initial value.
+pub const REPUTATION_LATE_ANSWERS_MAX: u32 = 3;
+
+const _: () = assert!(
+    SMTP_LISTING_WAIT_MAX.as_millis() < REPUTATION_LOOKUP_TIME_MAX.as_millis(),
+    "an answer that comes too late for a recipient is lost for the message too"
+);
+
+/// The reverse names of a client that are looked at, in their order: a host has
+/// one, and whoever holds the address could give any number.
+pub const CLIENT_NAMES_MAX: usize = 4;
+
+/// How long the reverse names of a client and their addresses may take together.
+/// Whoever holds the address holds its reverse zone.
+pub const CLIENT_NAMES_TIME_MAX: Duration = Duration::from_secs(3);
+
+/// How long the names that come before one that leads back may still take: the
+/// first of them stands for the client, the same at each of its tries. A silent one
+/// holds nobody for longer.
+pub const CLIENT_NAMES_BEFORE_WAIT: Duration = Duration::from_millis(500);
+
+/// How long the layer that judges the client and the envelope waits for the
+/// answers about them. What has none by then is not known, and the rest counts.
+pub const CONNECTION_TIME_MAX: Duration = Duration::from_secs(4);
+
+const _: () = assert!(
+    CLIENT_NAMES_TIME_MAX.as_millis() < CONNECTION_TIME_MAX.as_millis()
+        && CONNECTION_TIME_MAX.as_millis() < SPAM_LAYER_TIME_MAX.as_millis(),
+    "a slow nameserver has the client judged without what is known of it"
+);
+
+/// How long a sender the greylist has wait must have waited: less than the five
+/// minutes after which Postfix first tries again, or a second of difference
+/// would cost a whole round.
+pub const GREYLIST_WAIT: Duration = Duration::from_secs(4 * 60);
+
+/// How long an attempt that had to wait is remembered from the first time. The
+/// servers that try again do so for a day at least.
+pub const GREYLIST_ATTEMPT_RETENTION: Duration = Duration::from_secs(2 * DAY_SECONDS);
+
+/// How long a client that came back is not asked to wait again, from its last
+/// message.
+pub const GREYLIST_CLIENT_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// The least time between two notes that such a client sent a message.
+pub const GREYLIST_SEEN_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
+
+const _: () = assert!(
+    GREYLIST_WAIT.as_secs() < GREYLIST_ATTEMPT_RETENTION.as_secs()
+        && GREYLIST_ATTEMPT_RETENTION.as_secs() < GREYLIST_CLIENT_RETENTION.as_secs()
+        && GREYLIST_SEEN_INTERVAL.as_secs() < GREYLIST_CLIENT_RETENTION.as_secs()
+);
+
+/// The attempts that are remembered at once, in equal parts. When a part is full,
+/// a sender that would be put in it does not have to wait. An initial value, some megabytes on the disk.
+pub const GREYLIST_ATTEMPTS_MAX: u32 = 50_000;
+
+/// The attempts written past [`GREYLIST_ATTEMPTS_MAX`], at most: those of the
+/// senders told to come back in the second before the others were in the table.
+pub const GREYLIST_ATTEMPTS_SPARE: u32 = 5_000;
+
+/// The attempts of [`GREYLIST_ATTEMPTS_MAX`] the clients of one network may
+/// have, an IPv4 one of 24 bits or an IPv6 one of 48. Past it a sender of the
+/// network does not have to wait: those that wait are never forgotten for it. As
+/// many again are written of the messages that were judged at the same time.
+pub const GREYLIST_ATTEMPTS_PER_NETWORK_MAX: u32 = 100;
+
+/// The clients that came back that are remembered at once, in equal parts. Past
+/// its share a part forgets the one seen longest ago.
+pub const GREYLIST_CLIENTS_MAX: u32 = 50_000;
+
+/// The recipients of one message that are attempts of their own. The first one
+/// that waited has the message taken for all.
+pub const GREYLIST_RECIPIENTS_MAX: usize = 8;
+
+/// How long the answer to a sender waits until what the greylist remembers of its
+/// message is with the rows to write. The sender may have to wait once more after
+/// it.
+pub const GREYLIST_NOTE_TIME_MAX: Duration = Duration::from_secs(5);
+
+/// The rows of the greylist one prune deletes at most.
+pub const GREYLIST_ROWS_PER_PRUNE: u32 = 10_000;
+
+const _: () = assert!(
+    GREYLIST_RECIPIENTS_MAX < GREYLIST_ATTEMPTS_PER_NETWORK_MAX as usize
+        && 10 * GREYLIST_ATTEMPTS_PER_NETWORK_MAX < GREYLIST_ATTEMPTS_MAX,
+    "one message fills the share of its network, or a few networks the table"
 );
 
 /// The signals kept of one spam layer for one message. The points of the

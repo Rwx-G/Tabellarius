@@ -10,6 +10,8 @@
 ; below it. `late` is another Hosted domain of it, on two nameservers.
 ; `letters` is the Hosted domain whose mail the peer MTA relays to `post`.
 ; `refuses` and `sets-aside` say what to do with mail that is not theirs.
+; `mailer` is the client of `run.sh mail` whose name leads back, and `codes` the
+; domain it sends for.
 $ORIGIN test.
 $TTL 300
 @         SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
@@ -46,6 +48,8 @@ letters   MX   10 post
 post      A    10.253.53.81
 _dmarc.refuses    TXT   "v=DMARC1; p=reject"
 _dmarc.sets-aside TXT   "v=DMARC1; p=quarantine"
+mailer    AAAA 2002:c000:200:1::81
+codes     TXT  "v=spf1 a:mailer.test -all"
 late      NS   ns1.late
 late      NS   ns2.late
 ns1.late  A    10.253.53.53

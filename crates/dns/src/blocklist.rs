@@ -168,13 +168,23 @@ where
     if !is_documented {
         return TestResult::OtherCodes(codes);
     }
-    match clean {
+    of_clean(clean)
+}
+
+/// What `answer`, the one of a list about the entry no list may hold, says of it.
+fn of_clean(answer: BlocklistAnswer) -> TestResult {
+    match answer {
         BlocklistAnswer::NotListed => TestResult::Passed,
         BlocklistAnswer::Listed(_) => TestResult::ListsEverything,
         BlocklistAnswer::Unavailable(Unusable::Undocumented(codes)) => {
             TestResult::OtherCodesForClean(codes)
         }
-        BlocklistAnswer::Unavailable(_) => TestResult::NoAnswer,
+        BlocklistAnswer::Unavailable(Unusable::Refused(code, why)) => {
+            TestResult::Refused(code, why)
+        }
+        BlocklistAnswer::Unavailable(Unusable::NoAnswer | Unusable::CannotBeAsked) => {
+            TestResult::NoAnswer
+        }
     }
 }
 
@@ -230,14 +240,31 @@ impl Dns {
         };
         self_test(test, |entry| {
             let serving = Arc::clone(&serving);
-            async move {
-                match name_in(list, &entry) {
-                    Some(asked) => self.ask_list(list, &asked, &serving).await.0,
-                    None => BlocklistAnswer::Unavailable(Unusable::CannotBeAsked),
-                }
-            }
+            async move { self.ask_anew(list, &entry, &serving).await }
         })
         .await
+    }
+
+    /// The half of [`Dns::self_test`] that finds a list which lists everything: what
+    /// it says about the entry of `test` no list may hold.
+    pub async fn test_clean(&self, list: Blocklist<'_>, test: SelfTest<'_>) -> TestResult {
+        let Ok(serving) = self.for_test() else {
+            return TestResult::NoAnswer;
+        };
+        of_clean(self.ask_anew(list, test.clean.text, &serving).await)
+    }
+
+    /// What `list` says about `entry`, asked through `serving` alone.
+    async fn ask_anew(
+        &self,
+        list: Blocklist<'_>,
+        entry: &str,
+        serving: &Arc<Serving>,
+    ) -> BlocklistAnswer {
+        match name_in(list, entry) {
+            Some(asked) => self.ask_list(list, &asked, serving).await.0,
+            None => BlocklistAnswer::Unavailable(Unusable::CannotBeAsked),
+        }
     }
 
     /// The answer of `list` about the name `asked`, from `serving`, and how long

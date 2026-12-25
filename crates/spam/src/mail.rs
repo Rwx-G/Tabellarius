@@ -8,6 +8,8 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::peer::OriginalClient;
 
 use crate::authentication::SenderCheck;
+use crate::connection::ClientCheck;
+use crate::greylisting::Greylisting;
 
 /// The SMTP session a message came in.
 #[derive(Clone, PartialEq, Eq)]
@@ -19,6 +21,13 @@ pub struct Session {
     pub tls_version: Option<&'static str>,
     /// The check of the sender, if it started before the message was there.
     pub sender_check: Option<SenderCheck>,
+    /// The check of the client, started then too; none when there is nothing to
+    /// ask about it.
+    pub client_check: Option<ClientCheck>,
+    /// Whether the peer talked before it was greeted, which no server does.
+    pub talked_early: bool,
+    /// What the greylist says of the message, once it is judged.
+    pub greylisting: Greylisting,
 }
 
 /// What is known of a message beside its bytes. A peer said nearly all of

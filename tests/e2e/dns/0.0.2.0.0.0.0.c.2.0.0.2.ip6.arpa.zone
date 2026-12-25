@@ -1,0 +1,7 @@
+; The reverse zone of the networks the clients of `run.sh mail` come from, of
+; which one alone has a name.
+$ORIGIN 0.0.2.0.0.0.0.c.2.0.0.2.ip6.arpa.
+$TTL 300
+@    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@    NS   ns.test.
+1.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.0 PTR mailer.test.

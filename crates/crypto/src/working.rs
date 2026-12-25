@@ -132,6 +132,13 @@ closed_enum! {
             dek: DekRule::ServerDekOnly,
             scope: ScopeRule::Required,
         },
+        /// The names of the greylist for clients, senders and recipients, from
+        /// the server DEK.
+        Greylist => LabelRule {
+            info: "tabellarius greylist v1",
+            dek: DekRule::ServerDekOnly,
+            scope: ScopeRule::Optional,
+        },
     }
 }
 

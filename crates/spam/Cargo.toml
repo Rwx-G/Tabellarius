@@ -11,7 +11,8 @@ publish = false
 
 [features]
 # Lets a test ask the services of its fixture about addresses that are not public,
-# the only ones a test has. The server refuses to start with it.
+# the only ones a test has, and have the check of a client end as it says. The
+# server refuses to start with it.
 test-addresses = []
 
 [dependencies]

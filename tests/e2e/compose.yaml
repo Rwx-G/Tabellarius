@@ -16,6 +16,27 @@ networks:
     ipam:
       config:
         - subnet: 10.253.53.0/24
+  # Where clients come from that the server judges: it asks about addresses of
+  # the Internet alone. These are of the form of one, and no host has them: they
+  # are those that 6to4 gave to 192.0.2.0, a range of the documentation.
+  named:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 2002:c000:200:1::/64
+  nameless:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 2002:c000:200:2::/64
+  listed:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 2002:c000:200:3::/64
 
 volumes:
   # The DS and DNSKEY records of the signed `test.` zone, written by knot:
@@ -240,6 +261,12 @@ services:
     networks:
       e2e:
         ipv4_address: 10.253.53.81
+      named:
+        ipv6_address: 2002:c000:200:1::81
+      nameless:
+        ipv6_address: 2002:c000:200:2::81
+      listed:
+        ipv6_address: 2002:c000:200:3::81
 
   # The Content origin the browsers open, with the messages of the tests of
   # `mime`, and how they get its URLs. It starts the server as another user, so

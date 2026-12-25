@@ -18,7 +18,7 @@ use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::id::MessageId;
 use tabellarius_types::limits::{
     INBOUND_OPEN_RECORDS_MAX, MAINTENANCE_INTERVAL, PEAK_MEMORY_CEILING_BYTES,
-    SMTP_CONNECTIONS_PER_ADDRESS_MAX,
+    SMTP_CONNECTIONS_MAX, SMTP_CONNECTIONS_PER_ADDRESS_MAX, TRUSTED_RELAYS_MAX,
 };
 
 use super::*;
@@ -916,6 +916,10 @@ const COMES_BACK_AFTER: Duration = Duration::from_secs(1);
 /// that takes half of what is offered needs twice the time it is offered in,
 /// and the memory it then holds is not that of the burst.
 const BURST_TAKEN_WITHIN: Duration = Duration::from_secs(BURST_SECONDS as u64 * 3 / 2);
+/// The same when each message waits for answers that do not come. The connections
+/// and the memory for messages that are judged are then taken for seconds each:
+/// the server puts off what is above them, and the peers come back.
+const BURST_WITHOUT_DNS_TAKEN_WITHIN: Duration = Duration::from_secs(BURST_SECONDS as u64 * 5);
 /// The part of the messages that may be brought again: a hiccup of the
 /// machine turns some away.
 const BROUGHT_AGAIN_AT_MOST: f64 = 0.25;
@@ -945,18 +949,58 @@ pub(crate) fn connect_from(
     tokio::net::TcpStream::from_std(stream)
 }
 
+/// Who brings the messages of a burst.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clients {
+    /// Peers of the loopback network, about which nobody is asked.
+    Peers,
+    /// Hosts of the Internet, one for each message, as [`RELAYS`] Trusted relays
+    /// tell: each is asked about.
+    BehindRelays,
+}
+
+/// As many as the setting takes. Together they may have every connection.
+const RELAYS: u8 = TRUSTED_RELAYS_MAX as u8;
+const _: () =
+    assert!(TRUSTED_RELAYS_MAX * SMTP_CONNECTIONS_PER_ADDRESS_MAX >= SMTP_CONNECTIONS_MAX);
+
+fn relay(number: u8) -> Ipv4Addr {
+    Ipv4Addr::new(127, 200, number, 1)
+}
+
 /// Sends `text` to `address` over a connection of its own, from one of many
 /// addresses. `None` when the server does not take it now.
 pub(super) async fn bring(text: &str, to: SocketAddr, address: &str) -> Option<()> {
+    bring_from(Clients::Peers, text, to, address).await
+}
+
+async fn bring_from(clients: Clients, text: &str, to: SocketAddr, address: &str) -> Option<()> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     // Each address has fewer connections than it may have.
     let peer = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
-    let from = Ipv4Addr::new(127, 200, peer[3], 1);
+    let (from, sender, tells) = match clients {
+        Clients::Peers => (relay(peer[3]), SENDER, None),
+        Clients::BehindRelays => {
+            // Of the form of the Internet, and of no host: 6to4 of a range of the
+            // documentation.
+            let [_, _, high, low] = peer;
+            let client = format!("2002:c000:2{low:02x}:{high:x}::1");
+            (
+                relay(peer[3] % RELAYS),
+                // Whose domain is asked about too.
+                "sender@example.net",
+                Some(format!(
+                    "XFORWARD ADDR=IPV6:{client} HELO=client.example.net\r\n"
+                )),
+            )
+        }
+    };
     let mut stream = tokio::io::BufReader::new(connect_from(from, to).ok()?);
     let commands = [
         (String::new(), "220 "),
         ("EHLO client.example.net\r\n".to_owned(), "250 "),
-        (format!("MAIL FROM:<{SENDER}>\r\n"), "250 "),
+        (tells.unwrap_or_else(|| "NOOP\r\n".to_owned()), "250 "),
+        (format!("MAIL FROM:<{sender}>\r\n"), "250 "),
         (format!("RCPT TO:<{address}>\r\n"), "250 "),
         ("DATA\r\n".to_owned(), "354 "),
         (format!("{text}.\r\n"), "250 "),
@@ -1030,7 +1074,28 @@ pub(super) fn with_peak_memory<T>(pid: u32, load: impl FnOnce() -> T) -> (T, u64
 #[ignore = "takes minutes, on a release build: sh scripts/check.sh burst"]
 fn a_burst_of_mail_stays_within_the_memory_ceiling() {
     let site = Site::new();
-    let peak = bring_the_burst(&site, site.serve_command()).peak;
+    let peak = bring_the_burst(&site, site.serve_command(), Clients::Peers).peak;
+    assert!(peak < PEAK_MEMORY_CEILING_BYTES, "{peak} bytes");
+}
+
+/// The same when nobody answers the questions about the clients and the senders,
+/// and each message waits for them. All of them are taken, later.
+#[test]
+#[ignore = "takes minutes, on a release build: sh scripts/check.sh burst"]
+fn a_burst_that_waits_for_a_silent_nameserver_stays_within_the_memory_ceiling() {
+    const SILENT: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 44);
+    let nameserver = std::net::UdpSocket::bind((SILENT, 53)).expect("bound");
+    // The server under test reads this file, which no other test has.
+    let resolv_conf = Path::new(harness::NO_RESOLV_CONF);
+    let directory = resolv_conf.parent().expect("a directory");
+    std::fs::create_dir_all(directory).expect("created");
+    std::fs::write(resolv_conf, format!("nameserver {SILENT}\n")).expect("written");
+    let site = Site::new();
+    let peak = bring_the_burst(&site, site.serve_command(), Clients::BehindRelays).peak;
+    std::fs::remove_dir_all(directory).expect("removed");
+    nameserver.set_nonblocking(true).expect("set");
+    let asked = nameserver.recv(&mut [0; 512]);
+    assert!(asked.is_ok(), "the server asked nobody: {asked:?}");
     assert!(peak < PEAK_MEMORY_CEILING_BYTES, "{peak} bytes");
 }
 
@@ -1043,13 +1108,19 @@ struct BurstMemory {
 
 /// Brings the burst to the server `command` starts on `site`, and fails when
 /// it was not carried: the memory is then not that of the burst.
-fn bring_the_burst(site: &Site, command: Command) -> BurstMemory {
+fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemory {
     let at = free_address();
     site.configure(&listener("smtp", at));
     let mut server = site.start(command);
     server.wait_ready();
     let addresses = add_the_reference_accounts(site);
     let teams = add_the_teams(site, &addresses);
+    if clients == Clients::BehindRelays {
+        let relays: Vec<_> = (0..RELAYS)
+            .map(|number| relay(number).to_string())
+            .collect();
+        site.administer(&["config", "set", TRUSTED_RELAYS, &relays.join(",")]);
+    }
     let pid = server.pid();
     let before = anonymous_memory(pid).expect("it runs");
     let count = u64::from(BURST_PER_SECOND * BURST_SECONDS);
@@ -1075,14 +1146,18 @@ fn bring_the_burst(site: &Site, command: Command) -> BurstMemory {
             let brought_again = Arc::clone(&brought_again);
             messages.spawn(async move {
                 let text = text_of(number, SMALLEST << (number % (DOUBLINGS + 1)));
-                while bring(&text, at, &address).await.is_none() {
+                while bring_from(clients, &text, at, &address).await.is_none() {
                     brought_again.fetch_add(1, Ordering::Relaxed);
                     sleep(COMES_BACK_AFTER).await;
                 }
             });
         }
         let offered_in = now() - begun;
-        let left = BURST_TAKEN_WITHIN.saturating_sub(offered_in);
+        let within = match clients {
+            Clients::Peers => BURST_TAKEN_WITHIN,
+            Clients::BehindRelays => BURST_WITHOUT_DNS_TAKEN_WITHIN,
+        };
+        let left = within.saturating_sub(offered_in);
         let taken = timeout(left, async {
             while let Some(message) = messages.join_next().await {
                 message.expect("a message");
@@ -1112,7 +1187,7 @@ fn bring_the_burst(site: &Site, command: Command) -> BurstMemory {
     assert!(recorded >= count / TO_SEVERAL_EVERY, "{recorded} recorded");
     let most = count as f64 * BROUGHT_AGAIN_AT_MOST;
     assert!(
-        (brought_again as f64) < most,
+        clients == Clients::BehindRelays || (brought_again as f64) < most,
         "{brought_again} brought again"
     );
     BurstMemory {

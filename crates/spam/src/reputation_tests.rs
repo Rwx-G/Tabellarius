@@ -6,7 +6,6 @@ use std::time::Duration;
 use tabellarius_types::ManualClock;
 use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::limits::SPAM_LAYER_TIME_MAX;
-use tokio::time::Instant;
 
 use super::*;
 use crate::test_support::AT;
@@ -44,6 +43,10 @@ struct Asker {
     /// How long a test takes.
     test_time: Mutex<Duration>,
     says: Mutex<BTreeMap<&'static str, Says>>,
+    /// What a service says of the entry it may not have, none when it says nothing.
+    cleans: Mutex<BTreeMap<&'static str, Option<TestResult>>>,
+    /// The services asked about it.
+    asked_clean: Mutex<Vec<(&'static str, Asked)>>,
     /// The tests made: of which service, about what, with a key or not.
     tested: Mutex<Vec<(&'static str, Asked, Option<String>)>>,
     asked: Mutex<Vec<&'static str>>,
@@ -82,6 +85,24 @@ impl Ask for Asker {
             let tests = self.tests.lock().expect("held");
             let result = tests.get(&(service.name(), asked));
             Some(result.cloned().unwrap_or(TestResult::Passed))
+        })
+    }
+
+    fn test_clean<'a>(
+        &'a self,
+        service: &'a Service,
+        _: Option<&'a str>,
+        asked: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        let name = service.name();
+        self.asked_clean.lock().expect("held").push((name, asked));
+        let result = self.cleans.lock().expect("held").get(name).cloned();
+        Box::pin(async move {
+            match result {
+                None => Some(TestResult::Passed),
+                Some(Some(result)) => Some(result),
+                Some(None) => std::future::pending().await,
+            }
         })
     }
 
@@ -192,6 +213,8 @@ impl Stage {
             panics_about: Mutex::default(),
             test_time: Mutex::default(),
             says: Mutex::default(),
+            cleans: Mutex::default(),
+            asked_clean: Mutex::default(),
             tested: Mutex::default(),
             asked: Mutex::default(),
             questions: Mutex::default(),
@@ -275,6 +298,11 @@ impl Stage {
         self.asker.says.lock().expect("held").insert(name, says);
     }
 
+    /// Has the service `name` say `clean` of the entry it may not have.
+    fn says_of_clean(&self, name: &'static str, clean: Option<TestResult>) {
+        self.asker.cleans.lock().expect("held").insert(name, clean);
+    }
+
     fn state(&self, name: &str) -> ServiceState {
         let mut services = self.reputation.services().into_iter();
         let found = services.find(|state| state.service.name() == name);
@@ -349,10 +377,6 @@ async fn files_of(reputation: &Arc<Reputation>, files: &[FileDigest]) -> Vec<Vec
 /// this.
 async fn settle() {
     sleep(Duration::from_millis(1)).await;
-}
-
-fn now() -> Instant {
-    sleep(Duration::ZERO).deadline()
 }
 
 fn listed() -> Says {
@@ -476,6 +500,80 @@ async fn a_service_that_fails_its_test_says_nothing_of_anybody() {
         assert_eq!(stage.of_zen(PEER).await, Opinion::Listed(Confidence::High));
         assert_eq!(stage.alerts.open(), []);
     }
+}
+
+/// Between two tests, nobody is refused by a service that has what none may have.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_begins_to_list_everything_is_out_of_use_at_once() {
+    let high = Opinion::Listed(Confidence::High);
+    let ipv6 = "2001:db8::1".parse().expect("an address");
+    for result in [
+        TestResult::ListsEverything,
+        TestResult::OtherCodesForClean(vec![HIGH]),
+        REFUSED,
+    ] {
+        let stage = Stage::started().await;
+        stage.says(ZEN, listed());
+        assert_eq!(stage.of_zen(PEER).await, high);
+        // It is asked anew after its time, and not before.
+        stage.says_of_clean(ZEN, Some(result.clone()));
+        sleep(REPUTATION_CLEAN_REMEMBERED - Duration::from_secs(1)).await;
+        assert_eq!(stage.of_zen(PEER).await, high);
+        let asked = std::mem::take(&mut *stage.asker.asked_clean.lock().expect("held"));
+        assert_eq!(asked, [(ZEN, Asked::Ipv4)]);
+
+        sleep(Duration::from_secs(1)).await;
+        stage.tests_give(ZEN, Asked::Ipv4, result.clone());
+        stage.tested();
+        assert_eq!(stage.of_zen(PEER).await, Opinion::Unavailable, "{result:?}");
+        let failed = Opinion::NotAsked(NotAsked::TestFailed);
+        assert_eq!(stage.of_zen(PEER).await, failed);
+        let alert = stage.alerts.of(ZEN, Asked::Ipv4).expect("raised");
+        assert!(alert.contains(&result.told(false)), "{alert}");
+        // The other kind stands, and a test is made at once.
+        assert_eq!(stage.alerts.of(ZEN, Asked::Ipv6), None);
+        settle().await;
+        assert!(stage.tested().contains(&(ZEN, Asked::Ipv4, None)));
+        assert_eq!(stage.kind(ZEN, Asked::Ipv6), KindState::InUse);
+        assert_ne!(stage.kind(ZEN, Asked::Ipv4), KindState::InUse);
+
+        // It comes back with a test that passes.
+        stage.says_of_clean(ZEN, Some(TestResult::Passed));
+        stage.tests_give(ZEN, Asked::Ipv4, TestResult::Passed);
+        sleep(REPUTATION_TEST_INTERVAL).await;
+        assert_eq!(stage.of_zen(PEER).await, high);
+        assert_eq!(stage.of_zen(ipv6).await, high);
+        assert_eq!(stage.alerts.open(), []);
+    }
+}
+
+/// One nobody can ask says nothing of the service, and refuses nobody meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_does_not_say_what_it_may_not_have_refuses_nobody() {
+    let stage = Stage::started().await;
+    stage.says(ZEN, listed());
+    stage.says_of_clean(ZEN, None);
+    let mut asking = JoinSet::new();
+    for _ in 0..CLIENT_CHECKS_AT_ONCE {
+        let reputation = Arc::clone(&stage.reputation);
+        asking.spawn(async move { address_of(&reputation, PEER).await });
+    }
+    let began = now();
+    while let Some(ended) = asking.join_next().await {
+        let answers = ended.expect("told");
+        assert_eq!(opinion_of(ZEN, &answers), Opinion::Unavailable);
+    }
+    // One of them asks, and all have its answer.
+    assert_eq!(now() - began, REPUTATION_LOOKUP_TIME_MAX);
+    let asked = stage.asker.asked_clean.lock().expect("held").len();
+    assert_eq!(asked, 1);
+    assert_eq!(stage.kind(ZEN, Asked::Ipv4), KindState::InUse);
+    assert_eq!(stage.alerts.open(), []);
+
+    stage.says_of_clean(ZEN, Some(TestResult::Passed));
+    sleep(REPUTATION_CLEAN_REMEMBERED).await;
+    let high = Opinion::Listed(Confidence::High);
+    assert_eq!(stage.of_zen(PEER).await, high);
 }
 
 #[tokio::test(start_paused = true)]
@@ -670,7 +768,7 @@ async fn what_messages_are_made_of_takes_no_turn_of_the_address() {
         });
     }
     settle().await;
-    for _ in 0..REPUTATION_LOOKUPS_AT_ONCE {
+    for _ in 0..CLIENT_CHECKS_AT_ONCE {
         let reputation = Arc::clone(&stage.reputation);
         flood.spawn(async move {
             address_of(&reputation, PEER).await;
@@ -686,7 +784,11 @@ async fn what_messages_are_made_of_takes_no_turn_of_the_address() {
     assert!(now() - began < SPAM_LAYER_TIME_MAX);
     let at_once = stage.asker.at_once.lock().expect("held").clone();
     for (name, (_, most)) in at_once {
-        assert!(most <= REPUTATION_LOOKUPS_AT_ONCE, "{name}: {most}");
+        let most_allowed = match of_domains.contains(name) {
+            true => REPUTATION_LOOKUPS_AT_ONCE,
+            false => CLIENT_CHECKS_AT_ONCE,
+        };
+        assert!(most <= most_allowed, "{name}: {most}");
     }
     let counted = stage.counted.lock().expect("held");
     assert!(counted.contains(&("spamcop", Counted::NoTurn)));
@@ -875,7 +977,7 @@ async fn a_lookup_is_made_as_the_settings_are_when_it_leaves() {
 
     stage.says(ZEN, Says::RefusesAfter(Duration::from_secs(1)));
     let mut asking = JoinSet::new();
-    for _ in 0..=REPUTATION_LOOKUPS_AT_ONCE {
+    for _ in 0..=CLIENT_CHECKS_AT_ONCE {
         let reputation = Arc::clone(&stage.reputation);
         asking.spawn(async move { opinion_of(ZEN, &address_of(&reputation, PEER).await) });
     }
@@ -885,7 +987,7 @@ async fn a_lookup_is_made_as_the_settings_are_when_it_leaves() {
     let off = Opinion::NotAsked(NotAsked::Off);
     assert_eq!(opinions.iter().filter(|found| **found == off).count(), 1);
     let asked = stage.asked().into_iter().filter(|name| *name == ZEN);
-    assert_eq!(asked.count(), REPUTATION_LOOKUPS_AT_ONCE);
+    assert_eq!(asked.count(), CLIENT_CHECKS_AT_ONCE);
 }
 
 /// Somebody who asks again and again gets tests, and puts none off.

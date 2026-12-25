@@ -19,7 +19,7 @@ use super::*;
 
 /// Finds what the subject of a message says, and what `X-Proof` says of its
 /// author.
-struct Told;
+pub(super) struct Told;
 
 impl ServerLayer for Told {
     const NAME: &'static str = "told";
@@ -115,7 +115,7 @@ impl Stage {
         (message.clone(), verdict)
     }
 
-    async fn rejections(&self) -> Vec<LoggedRejection> {
+    pub(super) async fn rejections(&self) -> Vec<LoggedRejection> {
         sleep(JOURNAL_COMMIT_INTERVAL).await;
         self.store.commit_due_journals().await.expect("committed");
         let page = tabellarius_spam::rejections(&self.store, RejectionQuery::default(), None);

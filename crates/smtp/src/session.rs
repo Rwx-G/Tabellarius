@@ -2,8 +2,10 @@
 //! each command. Reading and writing are in `connection.rs`.
 
 use std::io;
+use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::time::Duration;
 
 use smtp_proto_tab::{
     EhloResponse, Error, Forwarded, ForwardedClient, MAIL_BODY_7BIT, MAIL_BODY_8BITMIME,
@@ -12,20 +14,26 @@ use smtp_proto_tab::{
 };
 use tabellarius_crypto::CryptoError;
 use tabellarius_directory::{AccountState, Recipients, Resolution};
-use tabellarius_spam::{Refusals, Session as Judged};
+use tabellarius_spam::{
+    ClientCheck, Greylisting, HardSignal, RefusalReason, Refusals, Session as Judged,
+};
 use tabellarius_tls::Negotiated;
+use tabellarius_types::egress::reputation::Service;
 use tabellarius_types::id::{AccountId, QueueBlobId};
 use tabellarius_types::limits::{
     SMTP_EXCESS_BYTES_MAX, SMTP_IDLE_COMMANDS_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES,
     SMTP_RECIPIENT_COMMANDS_MAX, SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX,
+    SMTP_SESSION_TIMEOUT,
 };
-use tabellarius_types::peer::{OriginalClient, Peer};
+use tabellarius_types::peer::{OriginalClient, Peer, SendingClient};
+use tokio::time::{Instant, sleep};
 
 use crate::extension::capabilities;
 use crate::incoming::{Incoming, Progress};
 use crate::reply::Reply;
 use crate::server::{
-    Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, Returned, Server,
+    Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, RefusedRecipients,
+    Returned, Server, Site,
 };
 use crate::trace::{self, Transport};
 
@@ -92,6 +100,9 @@ pub(crate) enum Turn {
     StartTls,
     /// The reply to `QUIT`.
     Quit,
+    /// The reply is that of [`Session::go_on`], once the lists had their time to
+    /// say whether they have the client.
+    WaitForLists,
 }
 
 /// How the peer introduced itself.
@@ -116,11 +127,72 @@ struct Transaction {
     refusals: Option<Refusals>,
     /// Set with it: the check of the sender is under way from then on.
     judged: Option<Judged>,
+    /// The recipient that waits for the lists.
+    waiting: Option<Named>,
+    /// Those refused for a list, whose row is written when this is dropped.
+    refused_for_a_list: Option<RefusedForAList>,
     /// The `RCPT` commands, whatever came of them.
     recipient_commands: usize,
     is_recipient_refused: bool,
     is_recipient_deferred: bool,
     incoming: Option<Incoming>,
+}
+
+fn now() -> Instant {
+    sleep(Duration::ZERO).deadline()
+}
+
+/// The address of a client, and whether a Trusted relay told it.
+type Client = (IpAddr, bool);
+
+/// The client `peer` speaks for, none when nobody knows it.
+fn client_of(peer: &Peer) -> Option<Client> {
+    match peer.sending_client() {
+        SendingClient::Direct(address) => Some((address, false)),
+        SendingClient::Relayed { address, .. } => Some((address, true)),
+        SendingClient::Unknown { .. } => None,
+    }
+}
+
+/// What the site was asked about a client, at the first recipient that leads to an
+/// account. It serves every message of that client in the session: a peer that
+/// sends many costs the lists and the DNS what one message does.
+struct AskedAbout {
+    client: Option<Client>,
+    at: Instant,
+    /// The check, if there was anything to ask.
+    check: Option<ClientCheck>,
+    /// Whether a recipient waited for the lists, or could not: no other one does.
+    has_waited: bool,
+}
+
+impl AskedAbout {
+    /// Whether it tells of `client` now. A session that goes on for as long as
+    /// messages come has it asked again.
+    fn is_of(&self, client: Option<Client>) -> bool {
+        self.client == client && now() - self.at < SMTP_SESSION_TIMEOUT
+    }
+}
+
+/// A recipient that leads to accounts, before it is taken.
+struct Named {
+    recipient: Recipient,
+    refusals: Refusals,
+}
+
+/// The recipients a transaction was refused for a list. However it ends, its row
+/// is written then.
+struct RefusedForAList {
+    site: Arc<dyn Site>,
+    refused: Option<RefusedRecipients>,
+}
+
+impl Drop for RefusedForAList {
+    fn drop(&mut self) {
+        if let Some(refused) = self.refused.take() {
+            contain(|| self.site.note_refused(refused));
+        }
+    }
 }
 
 /// What became of a message, for its line in the logs.
@@ -147,6 +219,8 @@ pub(crate) struct Session {
     pub(crate) place: Place,
     introduction: Option<Introduction>,
     transaction: Option<Transaction>,
+    /// The client of the last message that had one asked about.
+    asked_about: Option<AskedAbout>,
     /// What a message sent in chunks was refused with. A peer that did not
     /// wait for the reply sends the rest: it gets the same answer, since
     /// another one would tell it something else of its message.
@@ -164,6 +238,8 @@ pub(crate) struct Session {
     /// since its last message.
     refused_recipients: usize,
     unwanted_left: usize,
+    /// Whether the peer talked before it was greeted.
+    talked_early: bool,
     /// Whether the peer waits for [`SMTP_GUESS_WAIT`] before it has the reply
     /// to its last command. Who writes the reply takes it.
     ///
@@ -181,6 +257,7 @@ impl Session {
             place: Place::Command,
             introduction: None,
             transaction: None,
+            asked_about: None,
             refused_chunks: None,
             make_id: tabellarius_crypto::new_queue_blob_id,
             message_id: None,
@@ -188,8 +265,34 @@ impl Session {
             idle_commands: 0,
             refused_recipients: 0,
             unwanted_left: UNWANTED_BYTES_MAX,
+            talked_early: false,
             has_to_wait: false,
         }
+    }
+
+    /// Whether the peer has to wait for its greeting, to see if it talks before:
+    /// one that speaks for itself, and whose client the site judges.
+    pub(crate) fn is_to_wait_for_talk(&self) -> bool {
+        !self.peer.is_trusted_relay() && self.server.site.can_judge(&self.peer) && self.may_wait()
+    }
+
+    pub(crate) fn talked_early(&mut self) {
+        self.talked_early = true;
+    }
+
+    /// Whether there is room for a wait. One that is left out is counted.
+    fn may_wait(&self) -> bool {
+        let may_wait = self.server.open.may_wait();
+        if !may_wait {
+            self.server.site.count(Event::WaitLeftOut);
+        }
+        may_wait
+    }
+
+    /// The check of the client of the transaction, once a recipient led to an
+    /// account.
+    pub(crate) fn client_check(&self) -> Option<ClientCheck> {
+        self.asked_about.as_ref()?.check.clone()
     }
 
     pub(crate) fn greeting(&self) -> Reply {
@@ -484,6 +587,8 @@ impl Session {
             recipients: Vec::new(),
             refusals: None,
             judged: None,
+            waiting: None,
+            refused_for_a_list: None,
             recipient_commands: 0,
             is_recipient_refused: false,
             is_recipient_deferred: false,
@@ -559,24 +664,7 @@ impl Session {
         if taking.is_empty() {
             return self.refuse_recipient(Reply::RECIPIENT_CLOSED);
         }
-        // One reply after the message is for all its recipients.
-        if *transaction.refusals.get_or_insert(refusals) != refusals {
-            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
-        }
-        if transaction.judged.is_none() {
-            let hello = self.introduction.as_ref();
-            let hello = hello.map_or("", |introduction| introduction.name.as_str());
-            let client = transaction.peer.original_client(hello);
-            let sender = transaction.sender.as_deref();
-            let site = &self.server.site;
-            let mail_host = site.mail_host();
-            transaction.judged = Some(Judged {
-                sender_check: site.check_sender(&client, sender, &mail_host),
-                tls_version: self.tls.as_ref().map(|tls| tls.version),
-                mail_host,
-            });
-        }
-        transaction.recipients.push(Recipient {
+        let recipient = Recipient {
             address,
             tag,
             accounts: taking,
@@ -589,8 +677,124 @@ impl Session {
                 kind: original.kind,
                 address: original.address,
             }),
-        });
+        };
+        let client = client_of(&transaction.peer);
+        // What was asked for the recipient before stays as it is.
+        let is_first =
+            transaction.recipients.is_empty() && transaction.refused_for_a_list.is_none();
+        let asked_about = self.asked_about.as_ref();
+        if is_first && !asked_about.is_some_and(|asked| asked.is_of(client)) {
+            // The one before ends first.
+            self.asked_about = None;
+            self.asked_about = Some(AskedAbout {
+                client,
+                at: now(),
+                check: self.server.site.check_client(&transaction.peer),
+                has_waited: false,
+            });
+        }
+        self.consider(Named {
+            recipient,
+            refusals,
+        })
+    }
+
+    /// Goes on with the recipient that waited for the lists.
+    pub(crate) fn go_on(&mut self) -> Turn {
+        let transaction = self.transaction.as_mut();
+        match transaction.and_then(|transaction| transaction.waiting.take()) {
+            Some(named) => self.consider(named),
+            None => Turn::Reply(Reply::OUT_OF_ORDER),
+        }
+    }
+
+    /// Takes a recipient that leads to accounts, unless a list refuses the client
+    /// or its message is to be sent apart.
+    fn consider(&mut self, named: Named) -> Turn {
+        let may_be_refused = named.refusals == Refusals::Made;
+        let check = self.client_check();
+        let list = check.as_ref().and_then(ClientCheck::refused_by);
+        if may_be_refused && let Some(service) = list {
+            return self.refuse_for_a_list(named.recipient.address, service);
+        }
+        let Some(transaction) = &mut self.transaction else {
+            return Turn::Reply(Reply::OUT_OF_ORDER);
+        };
+        // One reply after the message is for all its recipients.
+        let refusals = transaction.refusals.unwrap_or(named.refusals);
+        if refusals != named.refusals {
+            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
+        }
+        let is_worth_it = check.is_some_and(|check| check.is_worth_waiting_for());
+        if may_be_refused
+            && is_worth_it
+            && let Some(asked_about) = &mut self.asked_about
+            && !asked_about.has_waited
+        {
+            asked_about.has_waited = true;
+            if self.may_wait() {
+                if let Some(transaction) = &mut self.transaction {
+                    transaction.waiting = Some(named);
+                }
+                return Turn::WaitForLists;
+            }
+        }
+        self.take_recipient(named.recipient, refusals)
+    }
+
+    fn take_recipient(&mut self, recipient: Recipient, refusals: Refusals) -> Turn {
+        let Some(transaction) = &mut self.transaction else {
+            return Turn::Reply(Reply::OUT_OF_ORDER);
+        };
+        transaction.refusals = Some(refusals);
+        if transaction.judged.is_none() {
+            let hello = self.introduction.as_ref();
+            let hello = hello.map_or("", |introduction| introduction.name.as_str());
+            let client = transaction.peer.original_client(hello);
+            let sender = transaction.sender.as_deref();
+            let site = &self.server.site;
+            let mail_host = site.mail_host();
+            transaction.judged = Some(Judged {
+                sender_check: site.check_sender(&client, sender, &mail_host),
+                client_check: self
+                    .asked_about
+                    .as_ref()
+                    .and_then(|asked| asked.check.clone()),
+                talked_early: self.talked_early,
+                greylisting: Greylisting::default(),
+                tls_version: self.tls.as_ref().map(|tls| tls.version),
+                mail_host,
+            });
+        }
+        transaction.recipients.push(recipient);
         Turn::Reply(Reply::RECIPIENT_TAKEN)
+    }
+
+    /// Refuses the recipient `address`, for the client is on the list of
+    /// `service`.
+    fn refuse_for_a_list(&mut self, address: String, service: &'static Service) -> Turn {
+        let turn = self.refuse_recipient(Reply::listed(service));
+        if matches!(turn, Turn::Close(..)) {
+            return turn;
+        }
+        self.server.site.count(Event::ListedClientRefused);
+        if let Some(transaction) = &mut self.transaction {
+            let refused = &mut transaction.refused_for_a_list;
+            let refused = refused.get_or_insert_with(|| RefusedForAList {
+                site: Arc::clone(&self.server.site),
+                refused: Some(RefusedRecipients {
+                    peer: transaction.peer.clone(),
+                    list: service.name(),
+                    sender: transaction.sender.clone(),
+                    recipients: Vec::new(),
+                    at_unix_ms: self.server.clock.now_unix_ms(),
+                }),
+            });
+            if let Some(refused) = &mut refused.refused {
+                refused.recipients.push(address);
+            }
+        }
+        turn
     }
 
     /// Refuses a recipient for good, or closes the session of a peer that
@@ -791,6 +995,7 @@ impl Session {
             refusals,
         };
         let account = envelope.only_account();
+        let client_check = session.client_check.clone();
         let message = Message {
             id: id.clone(),
             received_at_unix_ms,
@@ -830,7 +1035,15 @@ impl Session {
                 Turn::Stored(Reply::stored(&id))
             }
             Outcome::Refused => self.refuse_now(Reply::RECIPIENT_CLOSED),
-            Outcome::Rejected(reason) => self.refuse_now(Reply::rejected(reason)),
+            Outcome::Rejected(reason) => {
+                let list = match reason {
+                    RefusalReason::Hard(HardSignal::HighConfidenceListing) => {
+                        client_check.and_then(|check| check.listed_by())
+                    }
+                    _ => None,
+                };
+                self.refuse_now(list.map_or_else(|| Reply::rejected(reason), Reply::listed))
+            }
             Outcome::Deferred => self.refuse_now(Reply::DEFERRED),
             Outcome::Temporary => self.refuse_now(Reply::NOT_NOW),
         };

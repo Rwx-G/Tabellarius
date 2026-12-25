@@ -37,8 +37,8 @@ use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
 use tabellarius_http::SecureWeb;
 use tabellarius_sandbox::{Program, Role, Sandbox};
-use tabellarius_spam::SenderChecks;
 use tabellarius_spam::reputation::{self, Reputation};
+use tabellarius_spam::{ClientChecks, SenderChecks};
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
@@ -391,10 +391,13 @@ impl Server {
             stop.child_token(),
             self.metrics.pictures(),
         ));
+        let services = self.reputation_services(&dns, &settings, &directory, alerts);
+        let clients = ClientChecks::new(Arc::clone(&services), Arc::clone(&dns) as Arc<_>);
         // The only ones of the server: their limits are those of all the mail.
         let senders = SenderChecks::new(Arc::clone(&dns) as Arc<_>, Arc::clone(&self.clock));
         let pictures = Arc::clone(&sandbox);
-        let layers = spam::server_layers(senders.clone(), pictures, &self.spam, store);
+        let judged_by = Arc::clone(&services);
+        let layers = spam::server_layers(senders.clone(), judged_by, pictures, &self.spam, store);
         let delivery =
             spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
                 .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;
@@ -437,15 +440,16 @@ impl Server {
                 pseudonyms: Arc::clone(&self.pseudonyms),
                 metrics: Arc::clone(&self.metrics),
                 senders,
+                clients,
+                deliveries: Arc::new(Deliveries::new(
+                    Arc::clone(store),
+                    Arc::clone(&reception),
+                    RejectionLog {
+                        pseudonyms: Arc::clone(&self.pseudonyms),
+                        metrics: Arc::clone(&self.metrics),
+                    },
+                )),
             },
-            Deliveries::new(
-                Arc::clone(store),
-                Arc::clone(&reception),
-                RejectionLog {
-                    pseudonyms: Arc::clone(&self.pseudonyms),
-                    metrics: Arc::clone(&self.metrics),
-                },
-            ),
             smtp_tls,
             Arc::clone(&self.clock),
             patience.clone(),
@@ -488,7 +492,6 @@ impl Server {
         let admin_socket =
             AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
 
-        let services = self.reputation_services(&dns, &settings, &directory, alerts);
         let metrics = Arc::clone(&self.metrics);
         let reputation = self.reputation.clone();
         let names = directory.hosts();

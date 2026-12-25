@@ -52,6 +52,8 @@ use crate::mail::Mail;
 use lookups::{Known, Lookups};
 use sender::SenderResult;
 use signed::Signature;
+#[cfg(test)]
+pub(crate) use weigh::UNAUTHENTICATED;
 use weigh::{Evidence, shared_labels};
 
 /// The result of a method, in the words of RFC 8601 (section 2.7).

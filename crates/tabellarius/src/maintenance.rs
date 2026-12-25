@@ -21,7 +21,7 @@ use crate::logging::{Scrubber, describe};
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
 /// prunes the alerts, the closed inbound records, the rejection log, the
-/// Activation links and the sign-ins past their retention. Once a day it goes through the accounts, of
+/// greylist, the Activation links and the sign-ins past their retention. Once a day it goes through the accounts, of
 /// which `account_after` gives the first or the one after another, and prunes
 /// the records of their changes.
 /// `scrubber` makes what the alerts quote fit to be stored and shown.
@@ -64,6 +64,10 @@ pub(crate) async fn run(
                 (
                     "rows of the rejection log",
                     tabellarius_spam::prune_rejections(&store, now).await,
+                ),
+                (
+                    "rows of the greylist",
+                    tabellarius_spam::prune_greylist(&store, now).await,
                 ),
                 (
                     "Activation links and sign-ins",

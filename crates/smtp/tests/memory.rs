@@ -10,25 +10,33 @@ mod support;
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use scratch::Scratch;
 use tabellarius_crypto::CHUNK_LEN;
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
-use tabellarius_smtp::{Deliver, Event, Guesses, Message, Outcome, Server, Site, serve};
-use tabellarius_spam::SenderCheck;
+use tabellarius_dns::{BlocklistAnswer, Dns, Question, TestResult, TrustAnchor};
+use tabellarius_smtp::{
+    Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Server, Site, serve,
+};
+use tabellarius_spam::reputation::{self, Ask, Pending, Reputation, Wanted};
+use tabellarius_spam::{ClientCheck, ClientChecks, SenderCheck};
 use tabellarius_tls::verifier::{KEY_UPDATE, connect_to_go_on_with_handshakes};
 use tabellarius_tls::{Certificates, PolicyText, ServerTls};
 use tabellarius_types::SystemClock;
+use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
+use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    ALIAS_TARGETS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SESSION_READ_BUFFER_BYTES,
+    ALIAS_TARGETS_MAX, CLIENT_CHECK_BYTES, CLIENT_CHECKS_AT_ONCE, CLIENT_NAMES_MAX,
+    MESSAGE_SIZE_MAX_DEFAULT_BYTES, SESSION_READ_BUFFER_BYTES, SMTP_CONNECTIONS_MAX,
     SMTP_RECIPIENTS_MAX, SMTP_SESSION_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tabellarius_types::peer::{OriginalClient, Peer};
@@ -79,6 +87,18 @@ impl Site for Anybody {
         _: &DomainName,
     ) -> Option<SenderCheck> {
         None
+    }
+
+    fn can_judge(&self, _: &Peer) -> bool {
+        false
+    }
+
+    fn check_client(&self, _: &Peer) -> Option<ClientCheck> {
+        None
+    }
+
+    fn note_refused(&self, _: RefusedRecipients) {
+        panic!("no list has anybody")
     }
 
     fn peer_pseudonym(&self, _: IpAddr) -> String {
@@ -278,6 +298,161 @@ async fn read_until(peer: &mut (impl AsyncRead + Unpin), last: &str) {
     }
 }
 
+/// Where a nameserver of this test answers.
+const NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 61);
+
+/// Says that an address has as many names as are looked at, and nothing of
+/// anything else: every lookup about a client is then under way.
+fn answer_with_names_alone() {
+    const PTR: u8 = 12;
+    let socket = UdpSocket::bind((NAMESERVER, 53)).expect("bound");
+    // Ends with the process.
+    std::thread::spawn(move || {
+        let mut buffer = [0; 4_096];
+        while let Ok((length, peer)) = socket.recv_from(&mut buffer) {
+            let query = &buffer[..length];
+            let name = query[12..].iter().position(|byte| *byte == 0);
+            let question = 12 + name.expect("a name") + 5;
+            if query[question - 4..question] != [0, PTR, 0, 1] {
+                continue;
+            }
+            let mut answer = query[..question].to_vec();
+            answer[2] |= 0x80;
+            answer[3] = 0x80;
+            answer[6..12].fill(0);
+            answer[7] = CLIENT_NAMES_MAX as u8;
+            for number in 0..CLIENT_NAMES_MAX as u8 {
+                answer.extend([0xc0, 12, 0, PTR, 0, 1, 0, 0, 0, 60, 0, 4 * 62 + 1]);
+                for _ in 0..4 {
+                    answer.push(61);
+                    answer.extend([b'a' + number; 61]);
+                }
+                answer.push(0);
+            }
+            let _ = socket.send_to(&answer, peer);
+        }
+    });
+}
+
+struct NoAlerts;
+
+impl AlertSink for NoAlerts {
+    fn raise(&self, _: Alert) {}
+    fn clear(&self, _: &AlertKey) {}
+}
+
+/// Has every service that needs a key in use.
+struct AnyKey;
+
+impl reputation::Key for AnyKey {
+    fn expose(&self) -> &str {
+        "a-key"
+    }
+}
+
+/// The lists, asked through the DNS, and in use all the same.
+struct InUse(Arc<Dns>);
+
+impl Ask for InUse {
+    fn ready(&self) -> Pending<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn test<'a>(
+        &'a self,
+        _: &'a Service,
+        _: Option<&'a str>,
+        _: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        Box::pin(async { Some(TestResult::Passed) })
+    }
+
+    fn test_clean<'a>(
+        &'a self,
+        service: &'a Service,
+        key: Option<&'a str>,
+        asked: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        self.test(service, key, asked)
+    }
+
+    fn ask<'a>(
+        &'a self,
+        service: &'a Service,
+        key: Option<&'a str>,
+        question: Question<'a>,
+    ) -> Pending<'a, Option<BlocklistAnswer>> {
+        Box::pin(self.0.reputation(service, key, question))
+    }
+}
+
+/// The checks of clients over a DNS that says nothing but their names.
+async fn silent_checks(scratch: &Scratch) -> ClientChecks {
+    answer_with_names_alone();
+    let resolv_conf = scratch.root().join("resolv.conf");
+    std::fs::write(&resolv_conf, format!("nameserver {NAMESERVER}\n")).expect("written");
+    let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
+        resolv_conf,
+        trust_anchor: TrustAnchor::root(),
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(SystemClock),
+        cache_usage: Box::new(|_| ()),
+    }));
+    dns.check().await;
+    let reputation = Reputation::new(reputation::Settings {
+        catalog: Service::CATALOG,
+        asks: Arc::new(InUse(Arc::clone(&dns))),
+        wanted: Box::new(|_| Wanted {
+            install_type: InstallType::Personal,
+            switch: Switch::Auto,
+            key: Some(Arc::new(AnyKey)),
+        }),
+        changes: tokio::sync::watch::channel(0).1,
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(SystemClock),
+        is_hosted: Box::new(|_| false),
+        counted: Box::new(|_, _| ()),
+    });
+    let reputation = Arc::new(reputation.with_test_addresses());
+    // It ends with the runtime.
+    tokio::spawn(Arc::clone(&reputation).run());
+    reputation.test(None).await.expect("known");
+    ClientChecks::new(reputation, dns)
+}
+
+/// What one check of a client holds while all its lookups are under way, and while
+/// it waits for its turns. A session has one at once, however many messages it
+/// brings.
+async fn measure_client_checks(scratch: &Scratch) -> [u64; 2] {
+    const WARM_UP: usize = 8;
+    let checks = silent_checks(scratch).await;
+    let begin = |number: usize| {
+        let address = Ipv4Addr::from_bits(0xc000_0200 + number as u32);
+        let check = checks.begin(&Peer::direct(IpAddr::V4(address)));
+        check.expect("something to ask")
+    };
+    let mut open = Vec::with_capacity(SMTP_CONNECTIONS_MAX);
+    let mut measured = [0; 2];
+    // Those before have their turns still, for three seconds.
+    open.extend((0..WARM_UP).map(begin));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for (held, upto) in measured
+        .iter_mut()
+        .zip([CLIENT_CHECKS_AT_ONCE, 4 * CLIENT_CHECKS_AT_ONCE])
+    {
+        let before = private_memory();
+        let more = open.len()..upto;
+        let count = more.len() as u64;
+        open.extend(more.map(begin));
+        // With the second sending of each question.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        *held = private_memory().saturating_sub(before) / count;
+    }
+    // None has an answer that ends it.
+    assert!(open.iter().all(ClientCheck::is_worth_waiting_for));
+    measured
+}
+
 #[tokio::test]
 async fn a_session_holds_no_more_than_what_is_reserved() {
     const SESSIONS: usize = 100;
@@ -298,6 +473,7 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
             certificates,
         )),
         guesses: Arc::new(Guesses::new(clock)),
+        open: OpenSessions::default(),
     });
     let sent = longest_session();
     let mut sessions = JoinSet::new();
@@ -331,6 +507,12 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
         "nothing was measured"
     );
     assert!(with_message > with_record, "the fullest is another one");
-    assert!(with_message <= SMTP_SESSION_BYTES, "{with_message}");
+    let [under_way, waiting] = measure_client_checks(&scratch).await;
+    println!("a client check: {under_way} bytes, {CLIENT_CHECK_BYTES} reserved");
+    println!("one that waits for its turns: {waiting} bytes, in what the session has");
+    assert!(under_way > 16 * waiting, "nothing was measured");
+    assert!(under_way <= CLIENT_CHECK_BYTES, "{under_way}");
+    let with_check = with_message + waiting;
+    assert!(with_check <= SMTP_SESSION_BYTES, "{with_check}");
     sessions.shutdown().await;
 }

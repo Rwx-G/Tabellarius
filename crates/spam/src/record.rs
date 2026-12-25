@@ -395,6 +395,9 @@ mod tests {
             mail_host: DomainName::parse("mail.example.org").expect("a name"),
             tls_version: Some("TLSv1.3"),
             sender_check: None,
+            client_check: None,
+            talked_early: false,
+            greylisting: crate::Greylisting::default(),
         });
         server.add("links", Err(Cause::Late));
         server.withheld = Some(Withheld {

@@ -105,6 +105,22 @@ impl Store {
     /// (days since 1970-01-01, UTC), from the newest server DEK generation:
     /// a pseudonym links the log lines of one day and no two days (NFR-24).
     pub fn log_pseudonym_key(&self, day: i64) -> Result<MacKey, StoreError> {
+        self.newest_mac_key(MacLabel::DailyLogPseudonym, day.to_string().as_bytes())
+    }
+
+    /// The hashes the greylist has in place of clients, senders and recipients,
+    /// under the newest server DEK generation alone. Those under an older one
+    /// match nothing any more: a sender then waits once more.
+    pub fn greylist_hasher(&self) -> Result<KeyedHasher, StoreError> {
+        let generation = self.newest_server_dek_generation()?;
+        let key = self.newest_mac_key(MacLabel::Greylist, b"")?;
+        Ok(KeyedHasher {
+            newest: (generation, key),
+            older: Vec::new(),
+        })
+    }
+
+    fn newest_mac_key(&self, label: MacLabel, scope: &[u8]) -> Result<MacKey, StoreError> {
         let state = self.state()?;
         let server_deks = lock(&state.server_deks);
         let newest = server_deks
@@ -115,7 +131,7 @@ impl Store {
             })?;
         server_deks
             .get(newest)
-            .and_then(|dek| dek.mac_key(MacLabel::DailyLogPseudonym, day.to_string().as_bytes()))
+            .and_then(|dek| dek.mac_key(label, scope))
             .map_err(StoreError::Key)
     }
 

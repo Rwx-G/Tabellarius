@@ -77,7 +77,7 @@ These services take a key as a part of the name they are asked. **Whoever runs t
 | `cymru-mhr` | low | it gathers the verdicts of antivirus products, and lists even the empty file | <https://www.team-cymru.com/mhr> |
 | `spamhaus-hbl` | high | the operator analyzed the files it calls malware, and tells the suspicious ones apart | <https://check.spamhaus.org/> |
 
-`high` means that the operator recommends to refuse mail on such an answer or, of a file, that it analyzed it as malware. Everything else only counts among other signs. An answer the operator does not document counts as none, and opens an alert.
+`high` means that the operator recommends to refuse mail on such an answer or, of a file, that it analyzed it as malware. Everything else only counts among other signs. A server whose address has a `high` answer is refused at each recipient, before its message is sent; the domains and the files are looked at once the message is there. An answer the operator does not document counts as none, and opens an alert.
 
 ## The codes
 
@@ -171,7 +171,7 @@ Most of them refuse public resolvers, and some do so by staying silent: every se
 | `cymru-mhr` | file digest | `hash.cymru.com` | none | `9b573bc2555d8d35e4a2e927cc14217e.b112f0725cb4ebff4878976a229fde45` (the operator) | 127.0.0.2 | `00000000000000000000000000000000.00000000000000000000000000000000` (ours) |
 | `spamhaus-hbl` | file digest | none | `<key>.hbl.dq.spamhaus.net`, key of `spamhaus` | `E5NAEG57WZEJ4VGUOGEZ67NZ2FTD7RUV5QX6FIWEKOFKX5SR7UHQ._file` (the operator) | any listing | `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA._file` (ours) |
 
-The server does so at its start, every hour, and at once after a change of the setting, the key or the Install type. A service whose test fails is out of use and has an alert, until a test passes; its setting stays as it is. IPv4 and IPv6 are tested apart, so a service may be in use for one and not for the other. A service that gives no answer at all is tested again after five minutes, and has its alert at the second time in a row. Between two tests, a service that begins to list everything is believed for up to an hour.
+The server does so at its start, every hour, and at once after a change of the setting, the key or the Install type. A service whose test fails is out of use and has an alert, until a test passes; its setting stays as it is. IPv4 and IPv6 are tested apart, so a service may be in use for one and not for the other. A service that gives no answer at all is tested again after five minutes, and has its alert at the second time in a row. Between two tests, a service that begins to list everything adds its points for up to an hour. One that refuses servers (`high`) is also asked about its clean entry before it refuses one, at most every ten seconds: when it lists that, it is out of use at once, with its alert, and a test is made.
 
 The server remembers nothing from one test to the next. The nameservers of the host do, for the time the service gives its answers, often some minutes: right after a change on the side of the service, a test may still show what they remember.
 
@@ -185,7 +185,7 @@ tabellarius admin reputation test spamhaus-zen
 
 No service is asked about an address that no host of the Internet has, such as `10.0.0.5`, nor about a domain of this server. What a service does not list is remembered for the time its zone gives, for ten minutes at most, so that the same senders do not use up the queries the terms allow in a day.
 
-The metric `tabellarius_reputation_answers_total` counts what came of the lookups, by service: `no_turn` is a lookup that was not made because too many were under way.
+The metric `tabellarius_reputation_answers_total` counts what came of the lookups, by service: `no_turn` is a lookup that was not made because too many were under way, for as long as the message, or the session of the server that sends, could wait.
 
 What helps, best first:
 

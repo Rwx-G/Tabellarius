@@ -60,7 +60,9 @@ impl Stage {
         };
         let dns = texts::resolver_of(&directory, address, Duration::ZERO, text_of).await;
         std::fs::remove_dir_all(&directory).expect("removed");
-        let senders = SenderChecks::new(Arc::new(dns), Arc::new(SystemClock));
+        let dns = Arc::new(dns);
+        let senders = SenderChecks::new(dns.clone(), Arc::new(SystemClock));
+        let reputation = Arc::new(services(dns, watch::channel(0).1));
         let spam = crate::settings::assemble().expect("settings").spam;
         // Its messages have no picture, so it starts no child.
         let stop = CancellationToken::new();
@@ -69,6 +71,7 @@ impl Stage {
             let asks = senders.clone();
             more(crate::spam::server_layers(
                 asks,
+                reputation,
                 Arc::new(sandbox),
                 &spam,
                 store,

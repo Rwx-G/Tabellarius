@@ -16,7 +16,7 @@ use tabellarius_imap::Event as ImapEvent;
 use tabellarius_sandbox::{Answer, Unknown};
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_spam::reputation::Counted;
-use tabellarius_spam::{Decision, LayerFailure};
+use tabellarius_spam::{Decision, LayerFailure, Patience};
 use tabellarius_store::Spool;
 use tabellarius_types::egress::reputation::Service;
 
@@ -27,12 +27,14 @@ const fn event_name(event: Event) -> &'static str {
         Event::MessageRefused => "message_refused",
         Event::MessageDeferred => "message_deferred",
         Event::RecipientRefused => "recipient_refused",
+        Event::ListedClientRefused => "listed_client_refused",
         Event::RecipientDeferred => "recipient_deferred",
         Event::SessionPanicked => "session_panicked",
         Event::TimedOut => "timed_out",
         Event::TooManyCommands => "too_many_commands",
         Event::TooManyRefusedRecipients => "too_many_refused_recipients",
         Event::TooManyUnknownRecipients => "too_many_unknown_recipients",
+        Event::WaitLeftOut => "wait_left_out",
         Event::TooManyBytes => "too_many_bytes",
         Event::InvalidFraming => "invalid_framing",
         Event::BytesBeforeTls => "bytes_before_tls",
@@ -103,6 +105,16 @@ const fn lookup_name(counted: Counted) -> &'static str {
         Counted::Undocumented => "undocumented",
         Counted::NoAnswer => "no_answer",
         Counted::NoTurn => "no_turn",
+    }
+}
+
+/// The name of `patience`, what the greylist knew of a client, in the metrics.
+const fn patience_name(patience: Patience) -> &'static str {
+    match patience {
+        Patience::Known => "known",
+        Patience::Waited => "waited",
+        Patience::HasToWait => "has_to_wait",
+        Patience::NoRoom => "no_room",
     }
 }
 
@@ -218,6 +230,8 @@ pub(crate) struct Metrics {
     spam_verdicts: Family<[(&'static str, &'static str); 1], Counter>,
     /// The layers of the filter that were not evaluated, by cause.
     spam_layer_failures: Family<[(&'static str, &'static str); 2], Counter>,
+    /// What the greylist said of the messages of suspicious clients.
+    greylist: Family<[(&'static str, &'static str); 1], Counter>,
     /// What came of the lookups in the reputation services, by service, never
     /// what they were about.
     reputation_answers: Family<[(&'static str, &'static str); 2], Counter>,
@@ -323,6 +337,12 @@ impl Metrics {
             "Layers of the spam filter that were not evaluated for a message or a copy",
             spam_layer_failures.clone(),
         );
+        let greylist = Family::default();
+        registry.register(
+            "greylist",
+            "Messages of suspicious clients stored or put off, by what the greylist knew of them",
+            greylist.clone(),
+        );
         let reputation_answers = Family::default();
         registry.register(
             "reputation_answers",
@@ -349,6 +369,7 @@ impl Metrics {
             pictures,
             spam_verdicts,
             spam_layer_failures,
+            greylist,
             reputation_answers,
             inbound_usage,
         }
@@ -413,6 +434,13 @@ impl Metrics {
     pub(crate) fn count_layer_failure(&self, LayerFailure { layer, cause }: LayerFailure) {
         self.spam_layer_failures
             .get_or_create(&[("layer", layer), ("cause", cause.name())])
+            .inc();
+    }
+
+    /// Counts a message by what the greylist knew of its client.
+    pub(crate) fn count_patience(&self, patience: Patience) {
+        self.greylist
+            .get_or_create(&[("client", patience_name(patience))])
             .inc();
     }
 
@@ -567,6 +595,8 @@ mod tests {
         let label = format!("service=\"{}\",answer", service.name());
         let count = |metrics: &Metrics, counted| metrics.reputation_answers()(service, counted);
         assert_counted_under_their_names("reputation_answers", &label, Counted::ALL, count);
+        let count = Metrics::count_patience;
+        assert_counted_under_their_names("greylist", "client", Patience::ALL, count);
         let known = [Answer::Plain, Answer::Faint];
         let count = |metrics: &Metrics, answer| metrics.pictures()(answer);
         assert_counted_under_their_names("sandbox_pictures", "answer", &known, count);

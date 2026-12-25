@@ -2594,6 +2594,7 @@ dependencies = [
  "tabellarius-audit",
  "tabellarius-crypto",
  "tabellarius-directory",
+ "tabellarius-dns",
  "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-tls",

@@ -134,6 +134,9 @@ fn session() -> Option<Session> {
         mail_host: name("mail.example.org"),
         tls_version: Some("TLSv1.3"),
         sender_check: None,
+        client_check: None,
+        talked_early: false,
+        greylisting: crate::Greylisting::default(),
     })
 }
 

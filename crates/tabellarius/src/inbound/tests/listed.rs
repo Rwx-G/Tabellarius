@@ -1,15 +1,16 @@
 //! A client a reputation service lists, over real sockets: from the nameserver
-//! of the test to the answer of port 25. The layer that refuses is written here.
+//! of the test to the answer of port 25, at the end of the message by a layer
+//! written here, and at its recipient.
 
 use std::net::Ipv4Addr;
+use std::task::Poll;
 
 use tabellarius_dns::{Dns, TrustAnchor};
-use tabellarius_spam::reputation::{self, Ask, Confidence, Reputation, Subjects};
+use tabellarius_spam::reputation::{self, Confidence, Reputation, Subjects};
 use tabellarius_spam::{
     Cause, Compute, HardSignal, Mail, ServerFindings, ServerLayer, ServerReport, ServerRound,
 };
-use tabellarius_types::alert::AlertSink;
-use tabellarius_types::egress::reputation::{InstallType, Service, Standing, Switch};
+use tabellarius_types::egress::reputation::Standing;
 
 use super::*;
 use crate::process_tests::inbound::connect_from;
@@ -117,30 +118,16 @@ async fn a_list_refuses_a_client_only_while_it_answers_as_it_documents() {
     nameserver.name_in(&resolv_conf);
     for answers in [Answers::AsDocumented].into_iter().chain(Answers::WRONG) {
         *how.lock().expect("held") = answers;
-        let alerts: Arc<dyn AlertSink> = Arc::new(NoAlerts);
         let dns = Dns::new(tabellarius_dns::Settings {
             resolv_conf: resolv_conf.clone(),
             trust_anchor: TrustAnchor::root(),
-            alerts: Arc::clone(&alerts),
+            alerts: Arc::new(NoAlerts),
             clock: Arc::new(SystemClock),
             cache_usage: Box::new(|_| ()),
         });
         dns.check().await;
         let changes = tokio::sync::watch::Sender::new(0);
-        let services = Reputation::new(reputation::Settings {
-            catalog: Service::CATALOG,
-            asks: Arc::new(dns) as Arc<dyn Ask>,
-            wanted: Box::new(|_| reputation::Wanted {
-                install_type: InstallType::Personal,
-                switch: Switch::Auto,
-                key: None,
-            }),
-            changes: changes.subscribe(),
-            alerts,
-            clock: Arc::new(SystemClock),
-            is_hosted: Box::new(|_| false),
-            counted: Box::new(|_, _| ()),
-        });
+        let services = services(Arc::new(dns), changes.subscribe());
         let services = Arc::new(services.with_test_addresses());
         let running = tokio::spawn(Arc::clone(&services).run());
         let zen = services.test(Some("spamhaus-zen")).await.expect("known");
@@ -170,4 +157,83 @@ async fn a_list_refuses_a_client_only_while_it_answers_as_it_documents() {
         stage.close().await;
     }
     let _ = std::fs::remove_file(resolv_conf);
+}
+
+/// The recipient is refused by the session itself, before there is a message, and
+/// an Administrator finds it in the rejection log as one that was refused later.
+#[tokio::test]
+async fn a_listed_client_is_refused_at_its_recipient_and_has_a_row() {
+    let nameserver = Nameserver::on("127.0.53.45", |name| Answers::AsDocumented.about(name));
+    let resolv_conf =
+        std::env::temp_dir().join(format!("tabellarius-refused-{}", std::process::id()));
+    nameserver.name_in(&resolv_conf);
+    let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
+        resolv_conf: resolv_conf.clone(),
+        trust_anchor: TrustAnchor::root(),
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(SystemClock),
+        cache_usage: Box::new(|_| ()),
+    }));
+    dns.check().await;
+    let changes = watch::Sender::new(0);
+    let services = services(Arc::clone(&dns) as _, changes.subscribe());
+    let services = Arc::new(services.with_test_addresses());
+    let running = tokio::spawn(Arc::clone(&services).run());
+    services.test(Some("spamhaus-zen")).await.expect("known");
+
+    let mut stage = Stage::new().await;
+    stage.clients = ClientChecks::new(services, dns);
+    let listening = Listening::start(stage.smtp(PATIENCE)).await;
+    let mut peer = Peer::from_client(listening.at).await;
+    assert!(peer.say("EHLO a\r\n").await.starts_with("250"));
+    peer.say("MAIL FROM:<sender@example.net>\r\n").await;
+    for recipient in ["user01", "team"] {
+        let refused = format!("RCPT TO:<{recipient}@example.org>\r\n");
+        let reply = peer.say(&refused).await;
+        assert!(reply.starts_with("550 5.7.1 "), "{reply}");
+        assert!(reply.contains("spamhaus-zen"), "{reply}");
+    }
+    stage.assert_shown("tabellarius_smtp_events_total{event=\"listed_client_refused\"} 2");
+    drop(peer);
+    // A stop waits for the row.
+    listening.stop().await;
+    let rejections = stage.rejections().await;
+    let [row] = rejections.as_slice() else {
+        panic!("{} rows", rejections.len());
+    };
+    let tabellarius_spam::Logged::One(details) = &row.of else {
+        panic!("{row:?}");
+    };
+    assert_eq!(details.sender.as_deref(), Some("sender@example.net"));
+    let recipients = ["user01@example.org", "team@example.org"];
+    assert_eq!(details.recipients, recipients);
+    assert_eq!(details.signals[0].detail.as_deref(), Some("spamhaus-zen"));
+    let client = details.client.as_deref().expect("a pseudonym");
+    assert!(!client.contains("127.0.0.9"), "{client}");
+    running.abort();
+    stage.close().await;
+    let _ = std::fs::remove_file(resolv_conf);
+}
+
+/// A stop waits for the row of refused recipients from the moment the session told
+/// of them, before the task that writes it began.
+#[tokio::test]
+async fn a_stop_waits_for_the_row_of_refused_recipients() {
+    let stage = Stage::new().await;
+    let site = stage.site();
+    site.note_refused(RefusedRecipients {
+        peer: tabellarius_types::peer::Peer::direct(CLIENT.into()),
+        list: "spamhaus-zen",
+        sender: None,
+        recipients: vec!["user01@example.org".to_owned()],
+        at_unix_ms: SystemClock.now_unix_ms(),
+    });
+    // The runtime has one thread, which ran nothing else yet.
+    let mut ended = Box::pin(site.deliveries.ended());
+    let first = std::future::poll_fn(|context| Poll::Ready(ended.as_mut().poll(context)));
+    assert!(first.await.is_pending());
+    ended.await;
+    assert_eq!(stage.rejections().await.len(), 1);
+    drop(site);
+    stage.close().await;
 }

@@ -514,6 +514,9 @@ mod tests {
             mail_host: DomainName::parse("mail.example.org").expect("a name"),
             tls_version: None,
             sender_check: None,
+            client_check: None,
+            talked_early: false,
+            greylisting: crate::Greylisting::default(),
         });
         let taken = findings.memory();
         assert!(taken <= SPAM_FINDINGS_BYTES, "{taken}");
