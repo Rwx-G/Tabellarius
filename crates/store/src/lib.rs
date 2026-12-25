@@ -843,6 +843,7 @@ pub const TEST_ONLY_FEATURES_ENABLED: bool =
 /// The file of a data directory that holds the keys of its server, wrapped
 /// under the Master key: where it is, only that Master key opens the rest.
 pub const SERVER_KEYS_FILE: &str = tree::SERVER_KEYS;
+mod secret;
 mod sequence;
 mod server_keys;
 mod snapshot;
@@ -928,6 +929,7 @@ pub use registry::{GoldenProblem, Registry, RegistryBuilder, RegistryError};
 pub use remove_messages::{DeleteMailbox, RemoveMessages};
 pub use resync_reads::{AbsentUids, Departed};
 pub use retention::Retained;
+pub use secret::{SealedSecret, Secret};
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
 pub use snapshot::{Snapshot, SnapshotStatement};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};

@@ -627,10 +627,11 @@ mod tests {
         }
     }
 
-    fn list_alert(zone: &str) -> Alert {
-        Alert::UndocumentedBlocklistCode {
-            zone: zone.to_owned(),
+    fn list_alert(list: &str) -> Alert {
+        Alert::UnusableBlocklistCode {
+            list: list.to_owned(),
             code: Ipv4Addr::LOCALHOST,
+            refusal: None,
         }
     }
 

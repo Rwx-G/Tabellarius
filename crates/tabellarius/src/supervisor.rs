@@ -28,7 +28,7 @@ use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, publ
 use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
 use tabellarius_auth::{Auth, BreachedPasswords};
-use tabellarius_config::{Settings, SettingsRegistry};
+use tabellarius_config::{Ignored, Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
 use tabellarius_delivery::{Delivery, Reception};
 use tabellarius_directory::Directory;
@@ -61,10 +61,10 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
 use crate::settings::{
-    AcmeSettings, AuthLimitsSettings, MtaStsSettings, Sections, ServerSettings,
+    AcmeSettings, AuthLimitsSettings, MtaStsSettings, ReputationSettings, Sections, ServerSettings,
     SmtpInboundSettings, TlsSettings,
 };
-use crate::{dns_status, exit_status, logging, maintenance, watchdog};
+use crate::{dns_status, exit_status, logging, maintenance, secrets, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
 /// the store and the alerts it acts on, the metrics and the background tasks of
@@ -97,11 +97,8 @@ pub(crate) fn serve(
         .as_ref()
         .map_or(LogLevel::default(), |bootstrap| bootstrap.log_level);
     let metrics = Arc::new(Metrics::new());
-    logging::start(
-        level,
-        Arc::clone(&pseudonyms),
-        metrics.internal_failures.clone(),
-    );
+    let scrubber = Scrubber::of_server(Arc::clone(&pseudonyms), &registries.settings.reputation);
+    logging::start(level, scrubber.clone(), metrics.internal_failures.clone());
     let prepared = bootstrap
         .map_err(|error| error.to_string())
         .and_then(|bootstrap| {
@@ -132,6 +129,7 @@ pub(crate) fn serve(
                 mta_sts,
                 smtp_inbound,
                 auth_limits,
+                reputation,
             },
     } = registries;
     let server = Server {
@@ -141,12 +139,14 @@ pub(crate) fn serve(
         mta_sts,
         smtp_inbound,
         auth_limits,
+        reputation,
         bootstrap,
         resolv_conf: resolv_conf.to_owned(),
         uid,
         clock,
         started,
         pseudonyms,
+        scrubber,
         metrics,
     };
     let status = runtime.block_on(server.run(master_keys, ops, intents, registry, extend));
@@ -206,12 +206,14 @@ struct Server {
     mta_sts: MtaStsSettings,
     smtp_inbound: SmtpInboundSettings,
     auth_limits: AuthLimitsSettings,
+    reputation: ReputationSettings,
     bootstrap: Bootstrap,
     resolv_conf: PathBuf,
     uid: u32,
     clock: Arc<dyn Clock>,
     started: Duration,
     pseudonyms: Arc<Pseudonyms>,
+    scrubber: Scrubber,
     metrics: Arc<Metrics>,
 }
 
@@ -442,6 +444,7 @@ impl Server {
             AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
 
         let metrics = Arc::clone(&self.metrics);
+        let reputation = self.reputation.clone();
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
             settings: Arc::clone(&settings),
@@ -453,6 +456,7 @@ impl Server {
             version: env!("CARGO_PKG_VERSION"),
             certificates: issuance.status(),
             internal_failures: Box::new(move || metrics.internal_failures.get()),
+            reputation_services: Box::new(move |provider| reputation.services_of(provider)),
         });
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();
@@ -477,9 +481,7 @@ impl Server {
                     let directory = Arc::clone(&directory);
                     move |last| account_after(&directory, last)
                 },
-                Scrubber {
-                    pseudonyms: Arc::clone(&self.pseudonyms),
-                },
+                self.scrubber.clone(),
                 MAINTENANCE_INTERVAL,
             ),
         ));
@@ -512,6 +514,16 @@ impl Server {
             Program::this_one(Role::Image),
             stop.child_token(),
             self.metrics.pictures(),
+        ));
+        background.spawn(job(
+            "secrets",
+            stop.child_token(),
+            secrets::keep_sealed(
+                Arc::clone(&settings),
+                Arc::clone(store),
+                Arc::clone(&self.clock),
+                MAINTENANCE_INTERVAL,
+            ),
         ));
         Ok(Running {
             stop,
@@ -660,7 +672,10 @@ async fn load_settings(registry: SettingsRegistry, store: &Store) -> Result<Arc<
         .await
         .map_err(|error| format!("cannot read the settings: {}", describe(&error)))?;
     for ignored in ignored {
-        tracing::warn!("{ignored}");
+        match ignored {
+            Ignored::SecretNotOpened { .. } => tracing::error!("{ignored}"),
+            Ignored::UnknownKey { .. } | Ignored::Refused { .. } => tracing::warn!("{ignored}"),
+        }
     }
     Ok(Arc::new(settings))
 }

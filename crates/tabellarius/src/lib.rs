@@ -45,6 +45,7 @@ mod preflight;
 mod prompt;
 mod pseudonyms;
 mod registry;
+mod secrets;
 mod settings;
 mod supervisor;
 mod watchdog;
@@ -70,7 +71,8 @@ use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand,
-    DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand,
+    DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, ReputationCommand,
+    ReputationKeyCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -225,6 +227,37 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
+        AdminCommand::Reputation {
+            command: ReputationCommand::Key { command },
+        } => administer_reputation_keys(server, command),
+    }
+}
+
+fn administer_reputation_keys(
+    server: AdminClient,
+    command: &ReputationKeyCommand,
+) -> Result<(), Failed> {
+    match command {
+        ReputationKeyCommand::Set { provider, reason } => {
+            let not_set = |error: PromptError| Failed {
+                status: exit_status::FAILURE,
+                problem: format!("no key was set: {error}"),
+            };
+            let mut interruptions = Interruptions::watch().map_err(not_set)?;
+            let key = prompt::secret(&mut interruptions, "Key", "key").map_err(not_set)?;
+            let (provider, reason) = (provider.clone(), reason.text.clone());
+            let changed = interruptions
+                .unless(move || server.set_reputation_key(&provider, &key, reason.as_deref()))
+                .map_err(|error| Failed {
+                    status: exit_status::FAILURE,
+                    problem: format!("it is not known whether the key was set: {error}"),
+                })??;
+            print(admin_client::ReputationKeyReport(&changed))
+        }
+        ReputationKeyCommand::Remove { provider, reason } => {
+            let changed = server.remove_reputation_key(provider, reason.text.as_deref())?;
+            print(admin_client::ReputationKeyReport(&changed))
+        }
     }
 }
 

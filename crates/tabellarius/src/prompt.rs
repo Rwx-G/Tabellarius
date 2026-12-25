@@ -70,14 +70,32 @@ pub(crate) fn link_and_password(
     answer
 }
 
-fn ask() -> Result<LinkAndPassword, PromptError> {
+/// Reads one secret, the `what`, from the standard input. A terminal is asked
+/// with `prompt`: nobody sees what they type.
+pub(crate) fn secret(
+    interruptions: &mut Interruptions,
+    prompt: &'static str,
+    what: &'static str,
+) -> Result<Zeroizing<String>, PromptError> {
     let input = io::stdin();
-    let asked = |prompt: &str, what| {
-        // On the standard error, so the output stays the answer alone.
-        let mut terminal = io::stderr();
-        write!(terminal, "{prompt}: ").and_then(|()| terminal.flush())?;
-        line(input.as_fd(), what)
-    };
+    if !isatty(&input) {
+        return interruptions.unless(move || line(io::stdin().as_fd(), what))?;
+    }
+    let silent = Silent::start(input.as_fd())?;
+    let answer = interruptions.unless(move || asked(prompt, what))?;
+    silent.end()?;
+    answer
+}
+
+/// What is typed after `prompt`.
+fn asked(prompt: &str, what: &'static str) -> Result<Zeroizing<String>, PromptError> {
+    // On the standard error, so the output stays the answer alone.
+    let mut terminal = io::stderr();
+    write!(terminal, "{prompt}: ").and_then(|()| terminal.flush())?;
+    line(io::stdin().as_fd(), what)
+}
+
+fn ask() -> Result<LinkAndPassword, PromptError> {
     let link = asked("Activation link", "link")?;
     let password = asked("New password", "password")?;
     let again = asked("New password again", "password")?;

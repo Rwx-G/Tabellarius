@@ -2416,6 +2416,7 @@ version = "0.1.0"
 dependencies = [
  "hickory-resolver",
  "once_cell",
+ "tabellarius-crypto",
  "tabellarius-types",
  "thiserror",
  "tokio",
@@ -2563,6 +2564,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

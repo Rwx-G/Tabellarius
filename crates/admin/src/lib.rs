@@ -22,6 +22,7 @@ mod domains;
 mod failure;
 mod page;
 mod principal;
+mod reputation;
 mod settings;
 mod status;
 
@@ -38,6 +39,7 @@ use tabellarius_dnscheck::Verifier;
 use tabellarius_http::problem;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
+use tabellarius_types::egress::reputation::{Provider, Service, Standing};
 
 pub use accounts::{
     AccountAddition, AccountChange, AccountChangeRequest, AccountChanged, AccountCreated,
@@ -68,6 +70,9 @@ pub use domains::{
     Removal,
 };
 pub use principal::{LocalPeer, for_local_peer};
+pub use reputation::{
+    KeyOutcome, ReputationKeyChange, ReputationKeyChanged, ServiceStanding, StandingView,
+};
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use status::{DatabaseStatus, Status, WriterState};
 
@@ -149,6 +154,12 @@ pub const ACTIVATION_PATH: &str = "/activation";
 /// put as a [`MtaStsModeChange`].
 pub const MTA_STS_MODE_SEGMENT: &str = "mta-sts-mode";
 
+/// The path of the keys of the providers of reputation services, under
+/// [`API_PREFIX`]. One is one segment below, the name of its provider, where a
+/// [`ReputationKeyChange`] is put and which a [`Removal`] deletes. None is
+/// ever read.
+pub const REPUTATION_KEYS_PATH: &str = "/reputation/keys";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
@@ -171,7 +182,14 @@ pub struct Admin {
     pub certificates: tabellarius_acme::Status,
     /// Reads the count of internal failures since the start (NFR-14).
     pub internal_failures: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// Reads the reputation services a key of a provider is for, each with
+    /// whether it is to be asked.
+    pub reputation_services: ReputationServices,
 }
+
+/// Reads the services of a provider, as [`Admin::reputation_services`] says.
+pub type ReputationServices =
+    Box<dyn Fn(Provider) -> Vec<(&'static Service, Standing)> + Send + Sync>;
 
 /// The API over `admin`, its routes under [`API_PREFIX`]. It holds the
 /// store until it and its clones are dropped.
@@ -238,6 +256,10 @@ pub fn router(admin: Admin) -> Router {
             delete(app_passwords::revoke),
         )
         .route(ACTIVATION_PATH, post(activation::activate))
+        .route(
+            &format!("{REPUTATION_KEYS_PATH}/{{provider}}"),
+            put(reputation::set_key).delete(reputation::remove_key),
+        )
         .with_state(Arc::new(admin));
     Router::new()
         .nest(API_PREFIX, api)

@@ -969,6 +969,15 @@ pub enum StoreError {
     #[error("a signing key: {0}")]
     SigningKey(#[source] BlobError),
 
+    /// Sealing a [`Secret`](crate::Secret) under the server DEK, or opening
+    /// one, failed, for the reasons a signing key has.
+    #[error("a secret: {0}")]
+    Secret(#[source] BlobError),
+
+    /// What was sealed as a [`Secret`](crate::Secret) is not text.
+    #[error("a secret is not text")]
+    SecretNotText,
+
     /// An op naming a blob its `prepare` refused: the blob does not
     /// exist, this database may not name that kind of blob, or its
     /// `apply` wrote into a blob reference column a value that is not the

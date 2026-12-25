@@ -14,9 +14,11 @@ use std::time::Duration;
 
 use support::{LINKS, Mode, Nameserver};
 use tabellarius_dns::{
-    Absence, Answer, Blocklist, BlocklistAnswer, Dns, Found, RData, RecordType, Validation, rdata,
+    Absence, Answer, Blocklist, BlocklistAnswer, Dns, Found, RData, RecordType, Unusable,
+    Validation, rdata,
 };
 use tabellarius_types::alert::AlertKey;
+use tabellarius_types::egress::reputation::{Class, Code, Codes};
 use tabellarius_types::limits::{
     BLOCKLIST_CODE_QUIET, DNS_BOGUS_REMEMBERED, DNS_CACHE_BYTES, DNS_CACHED_QUESTIONS_MAX,
     DNS_CHECK_INTERVAL, DNS_CHECK_RETRY_INTERVAL,
@@ -277,12 +279,29 @@ async fn the_caches_stay_within_their_budget() {
     assert_eq!(server.times_asked("secure.test.", RecordType::A), 2);
 }
 
+/// The code `address` of a listing.
+fn listing(address: Ipv4Addr) -> Code {
+    Code {
+        address,
+        class: Class::Low,
+        meaning: "a listing",
+    }
+}
+
 #[tokio::test]
 async fn a_blocklist_is_believed_for_the_codes_it_documents_only() {
     const CODES: [Ipv4Addr; 2] = [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)];
+    const REFUSAL: Ipv4Addr = Ipv4Addr::new(127, 255, 255, 254);
+    const NO_ANSWER: BlocklistAnswer = BlocklistAnswer::Unavailable(Unusable::NoAnswer);
+    let listings = CODES.map(listing);
     let list = Blocklist {
+        name: "bl.test.",
         zone: "bl.test.",
-        codes: &CODES,
+        codes: Codes {
+            listings: &listings,
+            bits: &[],
+            refusals: &[],
+        },
     };
     let server = Nameserver::start().await;
     let (dns, alerts, clock) = server.resolver();
@@ -300,16 +319,14 @@ async fn a_blocklist_is_believed_for_the_codes_it_documents_only() {
         dns.blocklist(list, "absent").await,
         BlocklistAnswer::NotListed
     );
-    assert_eq!(
-        dns.blocklist(list, "empty").await,
-        BlocklistAnswer::Unavailable
-    );
+    assert_eq!(dns.blocklist(list, "empty").await, NO_ANSWER);
     assert_eq!(alerts.opened(), 0);
 
     // The same list and entry, written in another way.
     let written = Blocklist {
+        name: "BL.test",
         zone: "BL.test",
-        codes: &CODES,
+        ..list
     };
     assert_eq!(
         dns.blocklist(written, "listed.").await,
@@ -317,11 +334,14 @@ async fn a_blocklist_is_believed_for_the_codes_it_documents_only() {
     );
 
     for (list, undocumented) in [(list, "refused"), (written, "mixed")] {
-        assert_eq!(
-            dns.blocklist(list, undocumented).await,
-            BlocklistAnswer::Unavailable,
-            "{undocumented}"
-        );
+        let answer = dns.blocklist(list, undocumented).await;
+        let BlocklistAnswer::Unavailable(Unusable::Undocumented(codes)) = answer else {
+            panic!("{undocumented}: {answer:?}");
+        };
+        assert!(codes.contains(&REFUSAL), "{undocumented}: {codes:?}");
+        assert_eq!(codes.len() > 1, undocumented == "mixed", "{codes:?}");
+        let raised = alerts.raised_codes();
+        assert_eq!(raised.last(), Some(&REFUSAL), "{undocumented}");
         assert_eq!(alerts.open(), [AlertKey::blocklist_code("bl.test")]);
     }
     dns.blocklist(list, "listed").await;
@@ -332,10 +352,7 @@ async fn a_blocklist_is_believed_for_the_codes_it_documents_only() {
     assert_eq!(alerts.opened(), 1);
 
     server.set(Mode::Silent);
-    assert_eq!(
-        dns.blocklist(list, "never-asked").await,
-        BlocklistAnswer::Unavailable
-    );
+    assert_eq!(dns.blocklist(list, "never-asked").await, NO_ANSWER);
     assert_eq!(alerts.opened(), 1);
 }
 
@@ -625,10 +642,15 @@ async fn one_lost_packet_does_not_end_validation() {
 
 #[tokio::test]
 async fn the_quiet_period_of_a_blocklist_starts_at_its_last_bad_code() {
-    const CODES: [Ipv4Addr; 1] = [Ipv4Addr::new(127, 0, 0, 2)];
+    let listings = [listing(Ipv4Addr::new(127, 0, 0, 2))];
     let list = Blocklist {
+        name: "bl.test",
         zone: "bl.test",
-        codes: &CODES,
+        codes: Codes {
+            listings: &listings,
+            bits: &[],
+            refusals: &[],
+        },
     };
     let half = BLOCKLIST_CODE_QUIET / 2;
     let server = Nameserver::start().await;

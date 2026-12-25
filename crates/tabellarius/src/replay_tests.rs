@@ -28,7 +28,7 @@ use tabellarius_auth::{
     PruneActivationLinks, RedeemActivationLink, RehashAppPassword, ReplacePasswordHash,
     RevokeAppPassword, RevokePassword, Scopes, SecondFactorKind, StoreSecondFactor,
 };
-use tabellarius_config::Settings;
+use tabellarius_config::{Secret, Settings};
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_delivery::{
     AppendTarget, AppendedBytes, Delivery, Destination, FanOut, IncomingMessage, Receipt,
@@ -47,6 +47,7 @@ use tabellarius_store::{
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId};
 use tabellarius_types::limits::{CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION};
@@ -380,6 +381,20 @@ impl Run<'_> {
             }
             _ => panic!("no generator for {name} of auth: add one here with the variant"),
         }
+    }
+
+    /// Stores the key of a provider and returns the name it has.
+    async fn store_secret(&mut self) -> &'static str {
+        let picked = self.generator.below(Provider::ALL.len() as u64);
+        let key = Provider::ALL[usize::try_from(picked).expect("small")].secret();
+        let (value, width) = (self.generator.next(), Provider::KEY_MIN_CHARS);
+        let secret = Secret::new(format!("{value:0width$x}"));
+        let actor = self.actor();
+        self.settings
+            .set_secret(&self.store, actor, AT, key, secret)
+            .await
+            .expect("set");
+        key
     }
 
     /// Adds a Hosted domain and returns its name.
@@ -1058,6 +1073,15 @@ impl Run<'_> {
                     .set(&self.store, actor, AT, "server.drain_deadline", &value)
                     .await
                     .expect("set");
+            }
+            ("settings", "StoreSecret") => {
+                self.store_secret().await;
+            }
+            ("settings", "RemoveSecret") => {
+                let key = self.store_secret().await;
+                let actor = self.actor();
+                let removed = self.settings.remove_secret(&self.store, actor, AT, key);
+                assert!(removed.await.expect("removed"));
             }
             ("directory", "CreateDomain") => {
                 self.new_domain().await;

@@ -11,6 +11,7 @@ mod harness;
 mod imap;
 mod inbound;
 mod pruning;
+mod reputation;
 mod sandbox;
 
 use std::ffi::OsString;

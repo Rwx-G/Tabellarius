@@ -21,23 +21,39 @@
 //!
 //! [`Settings::set`] checks the value, commits it with its audit entry in
 //! one batch, then updates the handles, in the order of the commits.
-//! Settings hold no secret: values are listed, audited and logged as they
-//! are. The registration of one whose value is about a person, such as a
+//! Values are listed, audited and logged as they are, so a setting holds no
+//! secret. The registration of one whose value is about a person, such as a
 //! contact address, says so ([`Setting::personal`]): its values are still
 //! listed to the Operator, but its audit entries say only that it changed,
 //! and no message repeats them.
+//!
+//! # Secrets
+//!
+//! A secret the server has to give back in clear, such as its key to a
+//! service, is a [`SecretSetting`]: registered with the settings, read
+//! through a [`SecretHandle`], and in a table of its own, sealed under the
+//! server DEK. Nothing lists it, and its audit entries say that it was set or
+//! removed. The ops that stored it stay in the op log, sealed as the row is.
+//! One that does not open is out of use, and the server starts.
+//! [`Settings::reseal_secrets`] seals all of them again after a rotation, so
+//! that the older DEK can retire.
 
 #![forbid(unsafe_code)]
 
 mod family;
 mod registry;
+mod secret;
 mod settings;
 mod value;
 
 #[cfg(test)]
 mod tests;
 
-pub use family::{SettingsError, SettingsFamily, SettingsOp, StoreSetting};
+pub use family::{
+    RemoveSecret, SettingsError, SettingsFamily, SettingsOp, StoreSecret, StoreSetting,
+};
 pub use registry::{Handle, Setting, SettingsBuilder, SettingsRegistry, SettingsRegistryError};
+pub use secret::{SecretHandle, SecretSetting};
 pub use settings::{Ignored, Outcome, SetError, SettingState, Settings, Source};
+pub use tabellarius_store::Secret;
 pub use value::{Kind, Range, Refusal, SettingType, TextBounds, TextRule, Value};

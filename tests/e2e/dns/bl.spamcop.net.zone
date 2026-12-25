@@ -1,0 +1,6 @@
+; A reputation service that keeps silent: it lists nothing, its test entry
+; neither, so every sender would look clean.
+$ORIGIN bl.spamcop.net.
+$TTL 300
+@    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@    NS   ns.test.

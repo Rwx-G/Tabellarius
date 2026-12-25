@@ -21,6 +21,8 @@
 3 audit 2 DeletePseudonym does-not-grow
 3 audit 3 DeleteAliasPseudonym does-not-grow
 4 settings 1 StoreSetting grows
+4 settings 2 StoreSecret grows
+4 settings 3 RemoveSecret does-not-grow
 5 alert 1 RaiseAlert grows
 5 alert 2 ClearAlert grows
 5 alert 3 PruneAlerts does-not-grow

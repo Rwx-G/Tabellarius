@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use tabellarius_auth::{Limits, Rate};
 use tabellarius_config::{
-    Handle, Range, Setting, SettingsBuilder, SettingsRegistry, SettingsRegistryError, TextBounds,
+    Handle, Range, SecretHandle, SecretSetting, Setting, SettingsBuilder, SettingsRegistry,
+    SettingsRegistryError, TextBounds,
 };
 use tabellarius_directory::Directory;
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
+use tabellarius_types::egress::reputation::{InstallType, Provider, Service, Standing, Switch};
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
     MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SIGN_IN_ACCOUNT_BURST_DEFAULT, SIGN_IN_BURST_MAX,
@@ -412,6 +414,107 @@ impl ServerSettings {
     }
 }
 
+const INSTALL_TYPE: Setting<String> = Setting {
+    key: "server.install_type",
+    reason: "what the server is for: `personal` for a person or a family without commercial use, `organization` for any other; the terms of most reputation services turn on it",
+    default: InstallType::Personal.as_str(),
+    bounds: TextBounds::rule(
+        |text| text.parse::<InstallType>().is_ok(),
+        || one_of(&InstallType::ALL),
+    ),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
+const fn reputation_switch(key: &'static str) -> Setting<String> {
+    Setting {
+        key,
+        reason: "whether this reputation service is asked: `auto` asks it when its terms allow it for the Install type and the key there is; `on` asks it whatever the terms say, which is for you to answer for; `off` never asks it",
+        default: Switch::Auto.as_str(),
+        bounds: TextBounds::rule(
+            |text| text.parse::<Switch>().is_ok(),
+            || one_of(&Switch::ALL),
+        ),
+        needs_restart: false,
+        weakens_security: false,
+        public: false,
+        personal: false,
+    }
+}
+
+const fn provider_key(provider: Provider) -> SecretSetting {
+    SecretSetting {
+        key: provider.secret(),
+        reason: "the key of this server to the reputation services of a provider",
+        allows: Provider::allows_key,
+        allowed: Provider::describe_key,
+    }
+}
+
+fn one_of(names: &[impl std::fmt::Display]) -> String {
+    let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+    names.join(" or ")
+}
+
+/// The Install type, the switch of each reputation service and the keys of
+/// their providers.
+#[derive(Clone)]
+pub(crate) struct ReputationSettings {
+    install_type: Handle<String>,
+    switches: Vec<(&'static Service, Handle<String>)>,
+    keys: Vec<(Provider, SecretHandle)>,
+}
+
+impl ReputationSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        let switch = |service: &'static Service, settings: &mut SettingsBuilder| {
+            let handle = settings.register(reputation_switch(service.setting));
+            (service, handle)
+        };
+        Self {
+            install_type: settings.register(INSTALL_TYPE),
+            switches: Service::CATALOG
+                .iter()
+                .map(|service| switch(service, settings))
+                .collect(),
+            keys: Provider::ALL
+                .into_iter()
+                .map(|provider| (provider, settings.register_secret(provider_key(provider))))
+                .collect(),
+        }
+    }
+
+    /// The keys, for what keeps them out of a text.
+    pub(crate) fn keys(&self) -> Vec<SecretHandle> {
+        self.keys.iter().map(|(_, key)| key.clone()).collect()
+    }
+
+    /// The services a key of `provider` is for, each with whether it is to be
+    /// asked now.
+    pub(crate) fn services_of(&self, provider: Provider) -> Vec<(&'static Service, Standing)> {
+        let has_key = self
+            .keys
+            .iter()
+            .any(|(known, key)| *known == provider && key.get().is_some());
+        // The registry takes no other text. The narrower one stands for it.
+        let install_type = self.install_type.get().parse();
+        let install_type = install_type.unwrap_or(InstallType::Organization);
+        self.switches
+            .iter()
+            .filter(|(service, _)| {
+                let keyed = service.keyed_zone;
+                keyed.is_some_and(|keyed| keyed.provider == provider)
+            })
+            .map(|(service, switch)| {
+                let switch = switch.get().parse().unwrap_or(Switch::Off);
+                (*service, service.standing(install_type, switch, has_key))
+            })
+            .collect()
+    }
+}
+
 /// Every setting of a build, with the handles of each section.
 pub(crate) struct Sections {
     pub(crate) registry: SettingsRegistry,
@@ -421,6 +524,7 @@ pub(crate) struct Sections {
     pub(crate) mta_sts: MtaStsSettings,
     pub(crate) smtp_inbound: SmtpInboundSettings,
     pub(crate) auth_limits: AuthLimitsSettings,
+    pub(crate) reputation: ReputationSettings,
 }
 
 impl Sections {
@@ -435,6 +539,7 @@ impl Sections {
         let mta_sts = MtaStsSettings::register(&mut settings);
         let smtp_inbound = SmtpInboundSettings::register(&mut settings);
         let auth_limits = AuthLimitsSettings::register(&mut settings);
+        let reputation = ReputationSettings::register(&mut settings);
         more(&mut settings);
         Ok(Self {
             registry: settings.build()?,
@@ -444,6 +549,7 @@ impl Sections {
             mta_sts,
             smtp_inbound,
             auth_limits,
+            reputation,
         })
     }
 }
@@ -462,5 +568,30 @@ mod tests {
     fn the_sign_ins_are_limited_as_the_crate_says_by_default() {
         let sections = assemble().expect("valid");
         assert_eq!(sections.auth_limits.source()(), Limits::default());
+    }
+
+    #[test]
+    fn each_reputation_service_has_its_switch_and_each_provider_its_services() {
+        let sections = assemble().expect("valid");
+        let reputation = &sections.reputation;
+        let switched: Vec<&str> = reputation
+            .switches
+            .iter()
+            .map(|(service, switch)| {
+                assert_eq!(switch.get(), Switch::Auto.as_str());
+                service.name()
+            })
+            .collect();
+        let known: Vec<&str> = Service::CATALOG.iter().map(Service::name).collect();
+        assert_eq!(switched, known);
+        assert_eq!(reputation.keys().len(), Provider::ALL.len());
+        for provider in Provider::ALL {
+            let services = reputation.services_of(provider);
+            assert!(!services.is_empty(), "{provider}");
+            for (service, standing) in services {
+                let expected = service.standing(InstallType::Personal, Switch::Auto, false);
+                assert_eq!(standing, expected, "{}", service.name());
+            }
+        }
     }
 }

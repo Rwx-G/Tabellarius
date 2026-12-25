@@ -20,6 +20,9 @@ use crate::{
     SettingsBuilder, SettingsFamily, SettingsRegistry, Source, TextBounds, Value,
 };
 
+#[path = "secret_tests.rs"]
+mod secrets;
+
 const AT: i64 = 1_796_515_200_000;
 const GLOBAL: DatabaseName = DatabaseName::Global;
 

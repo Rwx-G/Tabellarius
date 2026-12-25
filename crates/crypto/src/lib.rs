@@ -244,6 +244,7 @@ mod blob_id;
 mod breached;
 mod closed;
 mod error;
+mod file_digest;
 mod handle;
 mod kdf;
 mod keyring;
@@ -268,6 +269,7 @@ pub use error::{
     BlobError, BlobIdError, CredentialError, CryptoError, IntegrityError, InvalidCredentialName,
     MalformedLine,
 };
+pub use file_digest::FileDigest;
 pub use handle::{IncrementalMac, MAC_TAG_LEN, MacKey, NONCE_LEN, SealAlgorithm, SealKey, TAG_LEN};
 pub use keyring::Keyring;
 pub use master_key::{

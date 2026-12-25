@@ -1985,10 +1985,7 @@ fn every_crate_that_contacts_the_outside_is_in_the_egress_registry() {
         .filter(|path| sources_name(&path.join("src"), OUTSIDE_CONTACTS))
         .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
         .collect();
-    let declared: BTreeSet<String> = Egress::REGISTERED
-        .iter()
-        .map(|class| class.owner.to_owned())
-        .collect();
+    let declared: BTreeSet<String> = Egress::all().map(|class| class.owner.to_owned()).collect();
     assert_eq!(contacting, declared);
 }
 

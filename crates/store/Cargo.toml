@@ -24,6 +24,7 @@ thiserror.workspace = true
 # read pool hands out connections behind a semaphore.
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
+zeroize.workspace = true
 
 [features]
 # The test op families (`test_families`) and their family ids, for the

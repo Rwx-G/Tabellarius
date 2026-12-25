@@ -1,6 +1,12 @@
 //! Every contact the server makes with the outside by itself (AD-14,
 //! NFR-22): one entry per class of destination, with what it discloses
-//! there. A crate that adds a contact adds its entry in the same change.
+//! there. A crate that adds a contact adds its entry in the same change. The
+//! reputation services hold theirs in their catalog ([`reputation`]);
+//! [`Egress::all`] gives all of them.
+
+pub mod reputation;
+
+use reputation::Service;
 
 /// One class of destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +30,7 @@ impl Egress {
         owner: "dns",
         destination: "the DNS resolvers the host is configured with in resolv.conf",
         when: "at the start and at intervals, to check that DNSSEC validation works, and for each name the server looks up",
-        discloses: "the names looked up, those of the server among them, and in the lookups of a blocklist the address it is asked about: that of a peer, or that of the server in `tabellarius preflight`",
+        discloses: "the names looked up, those of the server among them, and with a blocklist named to `tabellarius preflight` the address of the server",
     };
 
     /// The nameservers `dns` asks one by one whether a DNS record is
@@ -55,29 +61,32 @@ impl Egress {
         discloses: "nothing more: the connection ends after their greeting, with QUIT alone",
     };
 
-    /// Every class of destination.
-    pub const REGISTERED: &'static [Egress] = &[
+    /// Those that are no reputation service.
+    const OTHERS: &'static [Egress] = &[
         Egress::DNS,
         Egress::DNS_AUTHORITATIVE,
         Egress::ACME_CA,
         Egress::PREFLIGHT_PORT_25,
     ];
+
+    /// Every class of destination.
+    pub fn all() -> impl Iterator<Item = &'static Egress> {
+        let services = Service::CATALOG.iter().map(|service| &service.egress);
+        Self::OTHERS.iter().chain(services)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
     fn each_class_is_named_once_and_says_what_it_discloses() {
-        for (index, class) in Egress::REGISTERED.iter().enumerate() {
-            assert!(
-                Egress::REGISTERED[..index]
-                    .iter()
-                    .all(|earlier| earlier.name != class.name),
-                "{} is registered twice",
-                class.name
-            );
+        let mut names = BTreeSet::new();
+        for class in Egress::all() {
+            assert!(names.insert(class.name), "{} is there twice", class.name);
             for text in [
                 class.name,
                 class.owner,

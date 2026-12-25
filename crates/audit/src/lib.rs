@@ -148,6 +148,11 @@ pub enum Action {
         /// server.
         weakens_security: bool,
     },
+    /// A secret of the server, such as the key of a service, was set. The
+    /// entry holds nothing of it.
+    SecretSet,
+    /// A secret of the server was removed.
+    SecretRemove,
     /// A Hosted domain was added.
     DomainCreate,
     /// A Hosted domain was removed, its client host names with it: they are
@@ -276,6 +281,8 @@ impl Action {
     pub const fn name(&self) -> &'static str {
         match self {
             Action::SettingChange { .. } => "setting.change",
+            Action::SecretSet => "secret.set",
+            Action::SecretRemove => "secret.remove",
             Action::DomainCreate => "domain.create",
             Action::DomainRemove { .. } => "domain.remove",
             Action::DomainHostNameAdd { .. } => "domain.host_name.add",
@@ -309,7 +316,7 @@ impl Action {
 /// What it was done to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// A setting, by its key.
+    /// A setting or a secret, by its key.
     Setting(String),
     /// An account. The entry holds its pseudonym.
     Account(AccountId),

@@ -21,7 +21,7 @@ use hickory_resolver::proto::dnssec::{
     Algorithm, DigestType, DnssecSigner, Nsec3HashAlgorithm, PublicKeyBuf, SigningKey, TBS,
 };
 use hickory_resolver::proto::op::{Message, ResponseCode};
-use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, NULL, SOA};
+use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, NULL, SOA, TXT};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
 use tabellarius_dns::{Dns, Settings, TrustAnchor};
@@ -48,6 +48,31 @@ const SENDINGS: usize = 6;
 
 /// The signature sizes of a 2048 bit RSA key.
 const RSA_BYTES: usize = 256;
+
+/// What the lists of the reputation tests hold, by the entry and its list.
+/// Each list is a zone of `test.`: `passes`, `refuses`, `other`, `everything`,
+/// `unknown`, `beside`, which gives a code nobody documents beside the right
+/// one, `hijacked`, which gives one about the clean entry, and `half`, which
+/// answers about its test entry and refuses the clean one. `silent` holds
+/// nothing.
+const REPUTATION: &[(&str, [u8; 4])] = &[
+    ("2.0.0.127.passes", [127, 0, 0, 2]),
+    ("1.2.0.192.passes", [127, 0, 0, 2]),
+    ("2.0.0.127.k3y.passes", [127, 0, 0, 2]),
+    ("1.2.0.192.k3y.passes", [127, 255, 255, 254]),
+    ("2.0.0.127.refuses", [127, 255, 255, 254]),
+    ("1.0.0.127.refuses", [127, 255, 255, 254]),
+    ("2.0.0.127.other", [127, 0, 0, 3]),
+    ("2.0.0.127.everything", [127, 0, 0, 2]),
+    ("1.0.0.127.everything", [127, 0, 0, 2]),
+    ("2.0.0.127.unknown", [127, 0, 0, 77]),
+    ("2.0.0.127.beside", [127, 0, 0, 2]),
+    ("2.0.0.127.beside", [127, 0, 0, 77]),
+    ("2.0.0.127.hijacked", [127, 0, 0, 2]),
+    ("1.0.0.127.hijacked", [198, 51, 100, 1]),
+    ("2.0.0.127.half", [127, 0, 0, 2]),
+    ("1.0.0.127.half", [127, 255, 255, 254]),
+];
 
 /// The complete name `text`.
 pub fn name(text: &str) -> Name {
@@ -402,6 +427,8 @@ struct Shared {
     zones: Arc<Vec<Zone>>,
     mode: Mutex<Mode>,
     asked: Mutex<Vec<(Name, RecordType)>>,
+    /// Every query as it came.
+    packets: Mutex<Vec<Vec<u8>>>,
     /// The queries to drop, each with how many times more.
     dropped: Mutex<BTreeMap<(Name, RecordType), usize>>,
     /// The question whose answers wait, with who holds them.
@@ -541,6 +568,8 @@ impl Shared {
         loop {
             let (length, peer) = socket.recv_from(&mut buffer).await.expect("received");
             let request = Message::from_vec(&buffer[..length]).expect("a query");
+            let packet = buffer[..length].to_vec();
+            self.packets.lock().expect("not poisoned").push(packet);
             if let Some(held) = self.holder(&request) {
                 held.asked.notify_one();
                 let (shared, socket) = (Arc::clone(&self), Arc::clone(&socket));
@@ -575,6 +604,7 @@ impl Shared {
                 let mut buffer = vec![0; usize::from(length)];
                 stream.read_exact(&mut buffer).await.expect("received");
                 let request = Message::from_vec(&buffer).expect("a query");
+                self.packets.lock().expect("not poisoned").push(buffer);
                 if let Some(response) = self.respond(&request) {
                     let bytes = response.to_vec().expect("encoded");
                     let length = u16::try_from(bytes.len()).expect("fits");
@@ -644,6 +674,7 @@ impl Nameserver {
             zones,
             mode: Mutex::new(Mode::Answering),
             asked: Mutex::new(Vec::new()),
+            packets: Mutex::new(Vec::new()),
             dropped: Mutex::new(BTreeMap::new()),
             held: Mutex::new(None),
             moved: Mutex::new(BTreeMap::new()),
@@ -716,6 +747,14 @@ impl Nameserver {
         seen.iter().filter(|query| **query == wanted).count()
     }
 
+    /// The names asked about, and the queries as they came, since the last
+    /// call.
+    pub fn take_queries(&self) -> (BTreeSet<Name>, Vec<Vec<u8>>) {
+        let asked = std::mem::take(&mut *self.shared.asked.lock().expect("not poisoned"));
+        let packets = std::mem::take(&mut *self.shared.packets.lock().expect("not poisoned"));
+        (asked.into_iter().map(|(name, _)| name).collect(), packets)
+    }
+
     /// How many queries came.
     pub fn queries(&self) -> usize {
         self.shared.asked.lock().expect("not poisoned").len()
@@ -766,9 +805,15 @@ impl Nameserver {
 pub struct OpenAlerts {
     open: Mutex<BTreeSet<AlertKey>>,
     opened: AtomicU32,
+    /// The code each alert about one named, in the order they were raised.
+    codes: Mutex<Vec<Ipv4Addr>>,
 }
 
 impl OpenAlerts {
+    pub fn raised_codes(&self) -> Vec<Ipv4Addr> {
+        self.codes.lock().expect("not poisoned").clone()
+    }
+
     pub fn open(&self) -> Vec<AlertKey> {
         let open = self.open.lock().expect("not poisoned");
         open.iter().cloned().collect()
@@ -786,6 +831,9 @@ impl OpenAlerts {
 
 impl AlertSink for OpenAlerts {
     fn raise(&self, alert: Alert) {
+        if let Alert::UnusableBlocklistCode { code, .. } = &alert {
+            self.codes.lock().expect("not poisoned").push(*code);
+        }
         if self.open.lock().expect("not poisoned").insert(alert.key()) {
             self.opened.fetch_add(1, Ordering::Relaxed);
         }
@@ -850,6 +898,12 @@ fn zones() -> Vec<Zone> {
     apex.address("refused.bl.test.", [127, 255, 255, 254]);
     apex.address("mixed.bl.test.", [127, 0, 0, 2]);
     apex.address("mixed.bl.test.", [127, 255, 255, 254]);
+    for (entry, code) in REPUTATION {
+        apex.address(&format!("{entry}.test."), *code);
+    }
+    // It has a record, and no address.
+    let text = TXT::try_from("no code".to_owned()).expect("short");
+    apex.add(&name("text.passes.test."), RData::TXT(text));
     // Its zone answers with nothing for the addresses of this name.
     apex.add(&name("empty.bl.test."), nameserver());
     apex.delegate(&insecure);

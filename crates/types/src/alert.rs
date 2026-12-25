@@ -29,6 +29,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, PoisonError};
 
+use crate::egress::reputation::Asked;
 use crate::intent::IntentKind;
 use crate::limits::INBOUND_OPEN_RECORDS_MAX;
 use crate::utc::Utc;
@@ -101,13 +102,25 @@ pub enum Alert {
         /// may last for another reason.
         reason: String,
     },
-    /// A blocklist answered with a code its documentation does not give, so
-    /// its answer says nothing about what was looked up (AD-29).
-    UndocumentedBlocklistCode {
-        /// The zone of the list.
-        zone: String,
+    /// A blocklist answered with a code that is no listing, so its answer says
+    /// nothing about what was looked up (AD-29).
+    UnusableBlocklistCode {
+        /// The name of the list, never that of a zone that holds a key.
+        list: String,
         /// The code.
         code: Ipv4Addr,
+        /// What the code means, when the list documents it as a refusal.
+        refusal: Option<&'static str>,
+    },
+    /// A reputation service failed its self-test about one kind of thing, so
+    /// it is not asked about that (AD-29).
+    ReputationTestFailed {
+        /// Its name.
+        service: &'static str,
+        /// What it was tested about.
+        asked: Asked,
+        /// What the test found.
+        reason: String,
     },
     /// A certificate expires soon, and its renewal does not succeed (AD-16).
     CertificateExpiring {
@@ -164,7 +177,10 @@ impl Alert {
             Alert::InboundRecordsUnread { .. } => AlertKey::inbound_records_unread(),
             Alert::InboundRecordsFull => AlertKey::inbound_records_full(),
             Alert::DnsValidationUnavailable { .. } => AlertKey::dns_validation(),
-            Alert::UndocumentedBlocklistCode { zone, .. } => AlertKey::blocklist_code(zone),
+            Alert::UnusableBlocklistCode { list, .. } => AlertKey::blocklist_code(list),
+            Alert::ReputationTestFailed { service, asked, .. } => {
+                AlertKey::reputation_test(service, *asked)
+            }
             Alert::CertificateExpiring {
                 group,
                 not_after_unix_ms,
@@ -186,7 +202,8 @@ impl Alert {
         match self {
             Alert::IntentLeftOpen { .. }
             | Alert::CertificateExpiring { .. }
-            | Alert::DnsRecordAwaited { .. } => true,
+            | Alert::DnsRecordAwaited { .. }
+            | Alert::ReputationTestFailed { .. } => true,
             Alert::OpLogGrowthWithoutSnapshot { .. }
             | Alert::ConsumerLagging { .. }
             | Alert::IntentsLeftOpen { .. }
@@ -194,7 +211,7 @@ impl Alert {
             | Alert::InboundRecordsUnread { .. }
             | Alert::InboundRecordsFull
             | Alert::DnsValidationUnavailable { .. }
-            | Alert::UndocumentedBlocklistCode { .. } => false,
+            | Alert::UnusableBlocklistCode { .. } => false,
         }
     }
 }
@@ -244,9 +261,29 @@ impl fmt::Display for Alert {
                 formatter,
                 "DNSSEC validation is unavailable and DANE is disabled (`tabellarius admin dns status` gives the current reason): {reason}"
             ),
-            Alert::UndocumentedBlocklistCode { zone, code } => write!(
+            Alert::UnusableBlocklistCode {
+                list,
+                code,
+                refusal: None,
+            } => write!(
                 formatter,
-                "blocklist {zone} answered {code}, a code it does not document, so its answers are not used"
+                "blocklist {list} answered {code}, a code it does not document, so such answers are not used"
+            ),
+            Alert::UnusableBlocklistCode {
+                list,
+                code,
+                refusal: Some(why),
+            } => write!(
+                formatter,
+                "blocklist {list} answered {code}, which refuses to answer this host ({why}), so such answers are not used"
+            ),
+            Alert::ReputationTestFailed {
+                service,
+                asked,
+                reason,
+            } => write!(
+                formatter,
+                "the reputation service {service} is not asked about any {asked}, for its self-test failed: {reason}"
             ),
             Alert::CertificateExpiring {
                 group,
@@ -320,8 +357,10 @@ pub enum AlertKind {
     InboundRecordsFull,
     /// [`Alert::DnsValidationUnavailable`].
     DnsValidation,
-    /// [`Alert::UndocumentedBlocklistCode`].
+    /// [`Alert::UnusableBlocklistCode`].
     BlocklistCode,
+    /// [`Alert::ReputationTestFailed`].
+    ReputationTest,
     /// [`Alert::CertificateExpiring`].
     CertificateExpiry,
     /// [`Alert::DnsRecordAwaited`].
@@ -330,7 +369,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 11] = [
+    pub const ALL: [AlertKind; 12] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -340,6 +379,7 @@ impl AlertKind {
         AlertKind::InboundRecordsFull,
         AlertKind::DnsValidation,
         AlertKind::BlocklistCode,
+        AlertKind::ReputationTest,
         AlertKind::CertificateExpiry,
         AlertKind::DnsRecord,
     ];
@@ -356,6 +396,7 @@ impl AlertKind {
             AlertKind::InboundRecordsFull => "inbound-records-full",
             AlertKind::DnsValidation => "dns-validation",
             AlertKind::BlocklistCode => "blocklist-code",
+            AlertKind::ReputationTest => "reputation-test",
             AlertKind::CertificateExpiry => "certificate-expiry",
             AlertKind::DnsRecord => "dns-record",
         }
@@ -453,9 +494,14 @@ impl AlertKey {
         Self::new(AlertKind::DnsValidation, "")
     }
 
-    /// The codes of the blocklist `zone`.
-    pub fn blocklist_code(zone: &str) -> Self {
-        Self::new(AlertKind::BlocklistCode, zone)
+    /// The codes of the blocklist named `list`.
+    pub fn blocklist_code(list: &str) -> Self {
+        Self::new(AlertKind::BlocklistCode, list)
+    }
+
+    /// The self-test of the reputation service `service` about `asked`.
+    pub fn reputation_test(service: &str, asked: Asked) -> Self {
+        Self::new(AlertKind::ReputationTest, format!("{service} {asked}"))
     }
 
     /// The certificate of `group` that expires at `not_after_unix_ms`: the
@@ -660,6 +706,45 @@ mod tests {
         let record = |at| AlertKey::dns_record("example.org", at);
         assert_ne!(record(0), record(1000));
         assert_ne!(record(0).kind(), expiry(0).kind());
+    }
+
+    #[test]
+    fn the_alert_about_a_code_tells_a_refusal_from_an_unknown_code() {
+        let alert = |refusal| Alert::UnusableBlocklistCode {
+            list: "spamhaus-zen".to_owned(),
+            code: Ipv4Addr::new(127, 255, 255, 254),
+            refusal,
+        };
+        assert_eq!(alert(None).key(), alert(Some("too many queries")).key());
+        let unknown = alert(None).to_string();
+        assert!(unknown.contains("does not document"), "{unknown}");
+        let refused = alert(Some("too many queries")).to_string();
+        assert!(refused.contains("refuses to answer this host (too many queries)"));
+        assert!(!refused.contains("does not document"), "{refused}");
+    }
+
+    #[test]
+    fn a_service_has_one_alert_for_each_kind_of_thing_it_is_tested_about() {
+        let alert = |asked, reason: &str| Alert::ReputationTestFailed {
+            service: "spamhaus-zen",
+            asked,
+            reason: reason.to_owned(),
+        };
+        assert_eq!(
+            alert(Asked::Ipv4, "no answer").key(),
+            alert(Asked::Ipv4, "refused").key()
+        );
+        assert_ne!(
+            alert(Asked::Ipv4, "refused").key(),
+            alert(Asked::Ipv6, "refused").key()
+        );
+        assert!(alert(Asked::Ipv4, "refused").text_follows());
+        let text = alert(Asked::Ipv6, "no answer").to_string();
+        assert!(
+            text.contains("spamhaus-zen") && text.contains("IPv6"),
+            "{text}"
+        );
+        assert!(text.ends_with("no answer"), "{text}");
     }
 
     #[test]

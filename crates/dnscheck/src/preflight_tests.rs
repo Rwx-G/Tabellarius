@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tabellarius_dns::{
-    Absence, Answer, Blocklist, BlocklistAnswer, Found, RData, RecordType, Validation, rdata,
+    Absence, Answer, Blocklist, BlocklistAnswer, Found, RData, RecordType, Unusable, Validation,
+    rdata,
 };
+use tabellarius_types::egress::reputation::Reading;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{PREFLIGHT_DEADLINE, PREFLIGHT_PTR_NAMES_MAX};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -106,11 +108,16 @@ impl Resolver for Zone {
                 .collect(),
             _ => Vec::new(),
         };
-        let documented = codes.iter().all(|code| list.codes.contains(code));
-        let answer = match answer {
-            Answer::Insecure(Found::Absent(_)) => BlocklistAnswer::NotListed,
-            Answer::Insecure(_) if documented => BlocklistAnswer::Listed(codes),
-            _ => BlocklistAnswer::Unavailable,
+        let unknown = codes
+            .iter()
+            .find(|code| list.codes.read(**code) == Reading::Undocumented);
+        let answer = match (answer, unknown) {
+            (Answer::Insecure(Found::Absent(_)), _) => BlocklistAnswer::NotListed,
+            (Answer::Insecure(_), Some(code)) => {
+                BlocklistAnswer::Unavailable(Unusable::Undocumented(vec![*code]))
+            }
+            (Answer::Insecure(_), None) => BlocklistAnswer::Listed(codes),
+            _ => BlocklistAnswer::Unavailable(Unusable::NoAnswer),
         };
         Box::pin(async move {
             sleep(self.delay).await;

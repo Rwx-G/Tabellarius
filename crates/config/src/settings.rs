@@ -1,18 +1,21 @@
 //! The settings of a running server: loaded, listed, changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use tabellarius_audit::{Action, AuditFamily, Target};
-use tabellarius_store::{Batch, DatabaseName, Store, StoreError};
-use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_audit::{Action, AuditFamily, AuditOp, Target};
+use tabellarius_store::{Batch, DatabaseName, SealedSecret, Secret, Store, StoreError};
+use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::limits::SETTING_TEXT_MAX_BYTES;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::family::{SettingsFamily, SettingsOp, StoreSetting};
-use crate::registry::{SettingsRegistry, Slot};
+use crate::family::{
+    RemoveSecret, SettingsFamily, SettingsOp, StoreSecret, StoreSetting, secret_context,
+};
+use crate::registry::{SecretSlot, SettingsRegistry, Slot};
 use crate::value::{Kind, Refusal, Value};
 
 /// The settings of a running server.
@@ -28,6 +31,9 @@ struct State {
     /// A handle is updated under this lock, so nobody who reads both sees
     /// one without the other.
     stored: Mutex<BTreeMap<&'static str, Stored>>,
+    /// The registered secrets the table of secrets holds a row of, those
+    /// that do not open among them.
+    stored_secrets: Mutex<BTreeSet<&'static str>>,
     /// Held from the reading of the old value to the publication of the new
     /// one, so values are published in the order they were committed.
     turn: tokio::sync::Mutex<()>,
@@ -60,6 +66,13 @@ pub enum Ignored {
         /// Why.
         refusal: Refusal,
     },
+    /// The stored secret does not open: there is none in use.
+    SecretNotOpened {
+        /// The key.
+        key: &'static str,
+        /// Why, without anything of the secret.
+        reason: String,
+    },
 }
 
 impl fmt::Display for Ignored {
@@ -73,6 +86,10 @@ impl fmt::Display for Ignored {
             Ignored::Refused { key, refusal } => write!(
                 formatter,
                 "the stored value of {key} is refused and its default is in use: {refusal}"
+            ),
+            Ignored::SecretNotOpened { key, reason } => write!(
+                formatter,
+                "the stored secret {key} does not open and is not in use, so set it again: {reason}"
             ),
         }
     }
@@ -159,6 +176,14 @@ pub enum SetError {
         /// Why.
         refusal: Refusal,
     },
+    /// The secret cannot be this text, which is not repeated.
+    #[error("{key}: {allowed}")]
+    SecretRefused {
+        /// The key.
+        key: &'static str,
+        /// What it can be.
+        allowed: String,
+    },
     /// The change was not committed.
     #[error("the change was not stored: {0}")]
     Store(#[source] StoreError),
@@ -220,10 +245,23 @@ impl Settings {
                 },
             );
         }
+        let mut stored_secrets = BTreeSet::new();
+        for (key, sealed) in sealed_secrets(store).await? {
+            let Some((&key, slot)) = registry.secrets.get_key_value(&*key) else {
+                ignored.push(Ignored::UnknownKey { key });
+                continue;
+            };
+            stored_secrets.insert(key);
+            match open(store, key, &sealed)? {
+                Ok(secret) => slot.handle.publish(Some(secret)),
+                Err(reason) => ignored.push(Ignored::SecretNotOpened { key, reason }),
+            }
+        }
         let settings = Settings {
             state: Arc::new(State {
                 registry,
                 stored: Mutex::new(stored),
+                stored_secrets: Mutex::new(stored_secrets),
                 turn: tokio::sync::Mutex::new(()),
                 published: watch::Sender::default(),
             }),
@@ -280,14 +318,144 @@ impl Settings {
 
         let state = Arc::clone(&self.state);
         let store = Arc::clone(store);
+        self.to_its_end(async move { state.change(&store, actor, at_unix_ms, key, value).await })
+            .await
+    }
+
+    /// Stores `secret` for the secret `key`, in the place of the one before,
+    /// as [`Settings::set`] does for a value; returns whether there was one.
+    /// Its audit entry and every error leave the secret out.
+    pub async fn set_secret(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        key: &str,
+        secret: Secret,
+    ) -> Result<bool, SetError> {
+        let (key, slot) = self.secret_slot(key)?;
+        if !(slot.secret.allows)(secret.expose()) {
+            return Err(SetError::SecretRefused {
+                key,
+                allowed: (slot.secret.allowed)(),
+            });
+        }
+        self.change_secret(store, actor, at_unix_ms, key, Some(secret))
+            .await
+    }
+
+    /// Removes the secret `key`, one that does not open included; returns
+    /// whether there was one. Without one nothing is committed.
+    pub async fn remove_secret(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        key: &str,
+    ) -> Result<bool, SetError> {
+        let (key, _) = self.secret_slot(key)?;
+        self.change_secret(store, actor, at_unix_ms, key, None)
+            .await
+    }
+
+    fn secret_slot(&self, key: &str) -> Result<(&'static str, &SecretSlot), SetError> {
+        let slot = self.state.registry.secrets.get_key_value(key);
+        slot.map(|(&key, slot)| (key, slot))
+            .ok_or_else(|| SetError::UnknownKey {
+                key: key.to_owned(),
+            })
+    }
+
+    async fn change_secret(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        key: &'static str,
+        secret: Option<Secret>,
+    ) -> Result<bool, SetError> {
+        let state = Arc::clone(&self.state);
+        let store = Arc::clone(store);
+        self.to_its_end(async move {
+            let _turn = state.turn.lock().await;
+            let changed = state.change_secret(&store, actor, at_unix_ms, key, secret);
+            changed.await.map_err(SetError::Store)
+        })
+        .await
+    }
+
+    /// Seals under the newest server DEK each stored secret that is under
+    /// another, those of another build included, so that the other can
+    /// retire. One that does not open is removed, with its audit entry: no
+    /// DEK opens it, and it would hold back the retirement for ever. Returns
+    /// the keys of those.
+    pub async fn reseal_secrets(
+        &self,
+        store: &Store,
+        at_unix_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let _turn = self.state.turn.lock().await;
+        let newest = store.newest_server_dek_generation()?.get();
+        let mut removed = Vec::new();
+        for (key, sealed) in sealed_secrets(store).await? {
+            if sealed.key_generation == newest {
+                continue;
+            }
+            let actor = Actor::new(Principal::System);
+            match open(store, &key, &sealed)? {
+                Ok(secret) => {
+                    let batch = Batch::new(actor, Origin::System, at_unix_ms);
+                    store_secret(store, batch, &key, &secret, None).await?;
+                }
+                Err(_) => {
+                    let mut batch = Batch::new(actor, Origin::System, at_unix_ms);
+                    batch.push::<SettingsFamily>(SettingsOp::RemoveSecret(RemoveSecret {
+                        key: key.clone(),
+                    }));
+                    batch.push::<AuditFamily>(audited(Action::SecretRemove, &key));
+                    store.submit(DatabaseName::Global, batch).await?;
+                    lock(&self.state.stored_secrets).remove(&*key);
+                    if let Some(slot) = self.state.registry.secrets.get(&*key) {
+                        slot.handle.publish(None);
+                        self.state.published.send_modify(|count| *count += 1);
+                    }
+                    removed.push(key);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Lets go of the secrets that were replaced or removed long enough before
+    /// `now`, the monotonic clock: until then [`SecretHandle::to_hide`] gives
+    /// them.
+    ///
+    /// [`SecretHandle::to_hide`]: crate::SecretHandle::to_hide
+    pub fn forget_replaced_secrets(&self, now: Duration) {
+        for slot in self.state.registry.secrets.values() {
+            slot.handle.forget_replaced(now);
+        }
+    }
+
+    /// The turn of a change, for a test that has one wait.
+    #[cfg(test)]
+    pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.state.turn.lock().await
+    }
+
+    /// Runs `change` in a task of its own, to its end whether or not this
+    /// future is still polled.
+    async fn to_its_end<T: Send + 'static>(
+        &self,
+        change: impl Future<Output = Result<T, SetError>> + Send + 'static,
+    ) -> Result<T, SetError> {
         let (answer, outcome) = oneshot::channel();
         {
             let mut changes = lock(&self.changes);
             while changes.try_join_next().is_some() {}
             changes.spawn(async move {
-                let changed = state.change(&store, actor, at_unix_ms, key, value).await;
                 // The caller may be gone.
-                let _ = answer.send(changed);
+                let _ = answer.send(change.await);
             });
         }
         outcome.await.unwrap_or(Err(SetError::Died))
@@ -302,6 +470,41 @@ impl Settings {
 }
 
 impl State {
+    /// Stores `secret` for `key`, or removes the one there is; returns
+    /// whether there was one. The caller holds the turn.
+    async fn change_secret(
+        &self,
+        store: &Store,
+        actor: Actor,
+        at_unix_ms: i64,
+        key: &'static str,
+        secret: Option<Secret>,
+    ) -> Result<bool, StoreError> {
+        let was_stored = lock(&self.stored_secrets).contains(key);
+        let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
+        match &secret {
+            Some(secret) => {
+                let entry = audited(Action::SecretSet, key);
+                store_secret(store, batch, key, secret, Some(entry)).await?;
+                lock(&self.stored_secrets).insert(key);
+            }
+            None if !was_stored => return Ok(false),
+            None => {
+                batch.push::<AuditFamily>(audited(Action::SecretRemove, key));
+                batch.push::<SettingsFamily>(SettingsOp::RemoveSecret(RemoveSecret {
+                    key: key.to_owned(),
+                }));
+                store.submit(DatabaseName::Global, batch).await?;
+                lock(&self.stored_secrets).remove(key);
+            }
+        }
+        if let Some(slot) = self.registry.secrets.get(key) {
+            slot.handle.publish(secret);
+        }
+        self.published.send_modify(|count| *count += 1);
+        Ok(was_stored)
+    }
+
     async fn change(
         &self,
         store: &Store,
@@ -373,6 +576,67 @@ impl State {
             at_next_start,
         })
     }
+}
+
+/// The sealed secrets `store` holds, by key.
+async fn sealed_secrets(store: &Store) -> Result<Vec<(String, SealedSecret)>, StoreError> {
+    store
+        .read(DatabaseName::Global, |connection| {
+            connection
+                .prepare(
+                    "SELECT CAST(key AS BLOB), key_generation, sealed FROM secrets ORDER BY key",
+                )?
+                .query_map([], |row| {
+                    let sealed = SealedSecret {
+                        key_generation: row.get(1)?,
+                        sealed: row.get(2)?,
+                    };
+                    let key: Vec<u8> = row.get(0)?;
+                    Ok((String::from_utf8_lossy(&key).into_owned(), sealed))
+                })?
+                .collect()
+        })
+        .await
+}
+
+/// The secret `sealed` for `key`, or why it does not open.
+fn open(
+    store: &Store,
+    key: &str,
+    sealed: &SealedSecret,
+) -> Result<Result<Secret, String>, StoreError> {
+    match store.open_secret(&sealed.sealed, &secret_context(key)) {
+        Ok(secret) => Ok(Ok(secret)),
+        Err(error @ (StoreError::Secret(_) | StoreError::SecretNotText)) => {
+            Ok(Err(error.to_string()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Seals `secret` for `key` and commits it with `batch`, and with `entry`
+/// when somebody set it.
+async fn store_secret(
+    store: &Store,
+    mut batch: Batch,
+    key: &str,
+    secret: &Secret,
+    entry: Option<AuditOp>,
+) -> Result<(), StoreError> {
+    let sealed = store.seal_secret(secret, &secret_context(key))?;
+    batch.push::<SettingsFamily>(SettingsOp::StoreSecret(StoreSecret {
+        key: key.to_owned(),
+        secret: sealed,
+    }));
+    if let Some(entry) = entry {
+        batch.push::<AuditFamily>(entry);
+    }
+    store.submit(DatabaseName::Global, batch).await.map(drop)
+}
+
+/// The audit entry of `action` on the secret `key`.
+fn audited(action: Action, key: &str) -> AuditOp {
+    tabellarius_audit::entry(action, Target::Setting(key.to_owned()))
 }
 
 /// `refusal` as it is told about the setting of `slot`.

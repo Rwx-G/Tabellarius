@@ -30,7 +30,13 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use tabellarius_dns::{Answer, Blocklist, BlocklistAnswer, Dns, RecordType, Validation};
+use tabellarius_dns::{
+    Answer, Blocklist, BlocklistAnswer, Dns, RecordType, TestResult, Unusable, Validation,
+    reversed, self_test,
+};
+use tabellarius_types::egress::reputation::{
+    Class, Code, Codes, Expected, SelfTest, Source as Documented, TestEntry,
+};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::PREFLIGHT_DEADLINE;
 use tokio::task::JoinSet;
@@ -109,6 +115,31 @@ impl NamedBlocklist {
     /// The address no blocklist lists: one that does lists everything
     /// (RFC 5782, section 5).
     const NEVER_LISTED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
+
+    /// What the list says about `entry`, asked through `resolver`.
+    async fn ask(&self, resolver: &Bounded, entry: &str) -> BlocklistAnswer {
+        let listings: Vec<Code> = self.codes.iter().map(|&address| code(address)).collect();
+        let list = Blocklist {
+            name: self.zone.as_str(),
+            zone: self.zone.as_str(),
+            codes: Codes {
+                listings: &listings,
+                bits: &[],
+                refusals: &[],
+            },
+        };
+        resolver.blocklist(list, entry).await
+    }
+}
+
+/// The code at `address` of a listing in a list the Operator named. Nothing
+/// here reads its class.
+const fn code(address: Ipv4Addr) -> Code {
+    Code {
+        address,
+        class: Class::Low,
+        meaning: "a listing",
+    }
 }
 
 /// Why a text names no blocklist.
@@ -373,7 +404,7 @@ impl Resolver for Bounded {
     ) -> Eventually<'a, BlocklistAnswer> {
         Box::pin(async move {
             let answer = timeout_at(self.end, self.resolver.blocklist(list, entry)).await;
-            answer.unwrap_or(BlocklistAnswer::Unavailable)
+            answer.unwrap_or(BlocklistAnswer::Unavailable(Unusable::NoAnswer))
         })
     }
 }
@@ -492,22 +523,6 @@ fn sources(family: Family, named: &[IpAddr], network: Network) -> Vec<Source> {
     sources
 }
 
-/// The labels of `address` in the order the DNS holds them, without the zone
-/// they stand in.
-fn reversed(address: IpAddr) -> String {
-    let labels: Vec<String> = match address {
-        IpAddr::V4(v4) => v4.octets().iter().rev().map(u8::to_string).collect(),
-        IpAddr::V6(v6) => v6
-            .octets()
-            .iter()
-            .rev()
-            .flat_map(|byte| [byte & 0xf, byte >> 4])
-            .map(|nibble| format!("{nibble:x}"))
-            .collect(),
-    };
-    labels.join(".")
-}
-
 /// Checks `host`, asking `resolver`, within [`PREFLIGHT_DEADLINE`].
 pub async fn run(resolver: Arc<dyn Resolver>, host: Host) -> Report {
     run_on(resolver, host, Network::REAL).await
@@ -599,58 +614,47 @@ fn clock(is_synchronized: &Result<bool, String>) -> Verdict {
     }
 }
 
-/// Whether `list` lists each of `sources`, all of `family`. A list that does
-/// not list the test entry of the family does not cover it, or does not
-/// answer this host, and one that lists the entry no list may lists
-/// everything: what either says of an address is worth nothing.
+/// Whether `list` lists each of `sources`, all of `family`. One that fails
+/// its self-test about the family is not asked about them: what it would say
+/// is worth nothing.
 async fn ask_blocklist(
     resolver: Arc<Bounded>,
     list: NamedBlocklist,
     family: Family,
     sources: Vec<Source>,
 ) -> Vec<Check> {
-    let test_entries = [NamedBlocklist::DEFAULT_CODE, NamedBlocklist::NEVER_LISTED]
-        .map(|entry| family.test_entry(entry));
     let public = sources.iter().filter_map(|source| source.public().ok());
     let entries: Vec<IpAddr> = public.collect();
+    let mut tested = TestResult::NoAnswer;
     let mut answers = Vec::new();
     if !entries.is_empty() {
-        let asked = test_entries.into_iter().chain(entries).map(|entry| {
-            let (resolver, list) = (Arc::clone(&resolver), list.clone());
-            async move {
-                let asked = Blocklist {
-                    zone: list.zone.as_str(),
-                    codes: &list.codes,
-                };
-                resolver.blocklist(asked, &reversed(entry)).await
-            }
-        });
-        answers = all_at_once(asked).await;
+        tested = test_blocklist(&resolver, &list, family).await;
+        if tested == TestResult::Passed {
+            let asked = entries.into_iter().map(|entry| {
+                let (resolver, list) = (Arc::clone(&resolver), list.clone());
+                async move { list.ask(&resolver, &reversed(entry)).await }
+            });
+            answers = all_at_once(asked).await;
+        }
     }
     let mut answers = answers.into_iter();
-    let tested = [answers.next(), answers.next()];
-    let is_believed = matches!(
-        tested,
-        [
-            Some(BlocklistAnswer::Listed(_)),
-            Some(BlocklistAnswer::NotListed)
-        ]
-    );
     let checks = sources.into_iter().map(|source| {
         let verdict = match source.public() {
             Err(verdict) => verdict,
             Ok(address) => match answers.next() {
-                Some(BlocklistAnswer::NotListed) if is_believed => Verdict::Passed {
+                Some(BlocklistAnswer::NotListed) => Verdict::Passed {
                     found: "not listed".to_owned(),
                 },
-                Some(BlocklistAnswer::Listed(codes)) if is_believed => Verdict::Failed {
+                Some(BlocklistAnswer::Listed(codes)) => Verdict::Failed {
                     found: format!("listed, under {}", listed(codes)),
                     fix: format!(
                         "ask the operator of {} to remove {address}, on its site; if the listing is about the network of the hosting provider, ask the provider for another address",
                         list.zone
                     ),
                 },
-                _ => unavailable(&list, family),
+                Some(BlocklistAnswer::Unavailable(_)) | None => {
+                    unavailable(&list, family, &tested)
+                }
             },
         };
         Check {
@@ -661,12 +665,37 @@ async fn ask_blocklist(
     checks.collect()
 }
 
+/// Whether `list` answers this host about the addresses of `family`.
+async fn test_blocklist(resolver: &Bounded, list: &NamedBlocklist, family: Family) -> TestResult {
+    let [listed, clean] = [NamedBlocklist::DEFAULT_CODE, NamedBlocklist::NEVER_LISTED]
+        .map(|entry| reversed(family.test_entry(entry)));
+    let entry = |text| TestEntry {
+        text,
+        source: Documented::Rfc5782,
+    };
+    let test = SelfTest {
+        listed: entry(&listed),
+        // The Operator named the codes of a listing, not that of this one.
+        expected: Expected::AnyListing,
+        clean: entry(&clean),
+    };
+    self_test(
+        test,
+        |entry| async move { list.ask(resolver, &entry).await },
+    )
+    .await
+}
+
 /// No failure of the host: some lists refuse the nameservers of whole hosting
 /// providers, and many cover one family alone.
-fn unavailable(list: &NamedBlocklist, family: Family) -> Verdict {
+fn unavailable(list: &NamedBlocklist, family: Family, tested: &TestResult) -> Verdict {
+    let found = match tested {
+        TestResult::Passed => String::new(),
+        failed => format!("in its self-test {failed}; "),
+    };
     Verdict::NotRun {
         reason: format!(
-            "unavailable: the list does not answer as one of {family} addresses does (RFC 5782, section 5); it may refuse the nameservers of this host, or hold no {family} address, or answer with a code that was not named: name every code it documents, not {} alone",
+            "unavailable: {found}the list does not answer as one of {family} addresses does (RFC 5782, section 5); it may refuse the nameservers of this host, or hold no {family} address, or answer with a code that was not named: name every code it documents, not {} alone",
             listed(&list.codes)
         ),
         fix: None,

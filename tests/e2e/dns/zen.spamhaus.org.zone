@@ -1,0 +1,12 @@
+; A reputation service that answers this host: the test entries of
+; `spamhaus-zen` in crates/types/src/egress/reputation/catalog.rs, and
+; 192.0.2.26.
+$ORIGIN zen.spamhaus.org.
+$TTL 300
+@    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@    NS   ns.test.
+2.0.0.127  A 127.0.0.2
+2.0.0.127  A 127.0.0.4
+2.0.0.127  A 127.0.0.10
+2.0.0.0.0.0.f.7.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0 A 127.0.0.2
+26.2.0.192 A 127.0.0.4

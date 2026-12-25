@@ -527,6 +527,19 @@ pub const DNS_BOGUS_REMEMBERED: Duration = Duration::from_secs(60);
 /// them.
 pub const DNS_KEY_COUNT_DEADLINE: Duration = Duration::from_secs(2);
 
+/// How long the log still hides a secret that was replaced or removed, such as
+/// the key of a reputation service. Such a key stands in the names that are
+/// asked, and the resolver library writes a name while it asks it and while it
+/// reads the answer, both within one lookup; its caches hold names and write
+/// none. So nothing can write it much longer than one lookup takes. An hour is
+/// far past that, and bounds what the server holds of old secrets.
+pub const REPLACED_SECRET_HIDDEN_FOR: Duration = Duration::from_secs(60 * 60);
+
+const _: () = assert!(
+    REPLACED_SECRET_HIDDEN_FOR.as_secs()
+        > 10 * (DNS_LOOKUP_DEADLINE.as_secs() + DNS_KEY_COUNT_DEADLINE.as_secs())
+);
+
 const _: () = assert!(
     DNS_LOOKUP_DEADLINE.as_secs() + DNS_KEY_COUNT_DEADLINE.as_secs()
         < ADMIN_REQUEST_TIMEOUT.as_secs(),

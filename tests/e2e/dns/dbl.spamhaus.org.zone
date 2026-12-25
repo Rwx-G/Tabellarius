@@ -1,0 +1,7 @@
+; A reputation service that refuses the resolver of this host: it gives its
+; refusal code for everything.
+$ORIGIN dbl.spamhaus.org.
+$TTL 300
+@    SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
+@    NS   ns.test.
+*    A    127.255.255.254

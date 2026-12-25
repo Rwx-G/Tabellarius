@@ -401,10 +401,20 @@ send_mail_to() {
   done
 }
 
-# Mail for one account, and mail for both through the Alias.
+# Whether each message for both accounts was copied to them.
+copies_are_made() {
+  [ "$(journalctl --namespace=tabellarius --no-pager --output=cat | grep -c 'inbound record done')" \
+    -eq "$(find "$MAIL/sent/$OTHER" -type f | wc -l)" ]
+}
+
+# Mail for one account, and mail for both through the Alias. A copy gets its
+# number when it is made, and several are made at once: a reader that made
+# those that wait, in its copy of the data, could number them otherwise than
+# the server does.
 send_mail() {
   send_mail_to "$1-alone" user@example.com "$ACCOUNT"
   send_mail_to "$1-both" team@example.com "$ACCOUNT" "$OTHER"
+  within 60 copies_are_made || fail "copies of the mail are missing"
 }
 
 # Reads the mail of the host in $MAIL/$1. Each message that was sent has to be

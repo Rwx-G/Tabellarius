@@ -8,6 +8,7 @@ use std::time::Duration;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{KeyringFamily, LifecycleRegistry, PausePoint, Registry, SequenceFamily};
 use tabellarius_types::ManualClock;
+use tabellarius_types::egress::reputation::Asked;
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_LISTED_MAX};
 
@@ -339,9 +340,15 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
         AlertKind::DnsValidation => Some(Alert::DnsValidationUnavailable {
             reason: "a reason".to_owned(),
         }),
-        AlertKind::BlocklistCode => Some(Alert::UndocumentedBlocklistCode {
-            zone: "zen.example.org".to_owned(),
+        AlertKind::BlocklistCode => Some(Alert::UnusableBlocklistCode {
+            list: "zen.example.org".to_owned(),
             code: [127, 0, 0, 99].into(),
+            refusal: None,
+        }),
+        AlertKind::ReputationTest => Some(Alert::ReputationTestFailed {
+            service: "spamcop",
+            asked: Asked::Ipv4,
+            reason: "a reason".to_owned(),
         }),
         AlertKind::CertificateExpiry => Some(Alert::CertificateExpiring {
             group: "example.org".to_owned(),

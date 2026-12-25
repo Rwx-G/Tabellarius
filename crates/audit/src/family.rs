@@ -235,7 +235,7 @@ impl RecordEntry {
                 new,
                 weakens_security,
             } => (old.filter(|_| new.is_some()), new, weakens_security),
-            Action::DomainCreate => (None, None, false),
+            Action::SecretSet | Action::SecretRemove | Action::DomainCreate => (None, None, false),
             Action::DomainRemove { host_names } => {
                 let host_names = (!host_names.is_empty()).then(|| host_names.join(", "));
                 (host_names, None, false)

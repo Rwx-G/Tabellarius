@@ -5,6 +5,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use tabellarius_types::limits::SETTING_KEY_MAX_BYTES;
 
+use crate::secret::{SecretHandle, SecretSetting};
 use crate::value::{Kind, Refusal, SettingType, Value, accept};
 
 /// The registration of a setting: everything about it that is not its
@@ -12,8 +13,8 @@ use crate::value::{Kind, Refusal, SettingType, Value, accept};
 /// it with [`SettingsBuilder::register`].
 ///
 /// The values set go to the audit log in clear, where they outlive the
-/// setting, unless it is [`Setting::personal`]. One that is a secret is not
-/// registered.
+/// setting, unless it is [`Setting::personal`]. One that is a secret is a
+/// [`SecretSetting`].
 #[derive(Clone, Copy, Debug)]
 pub struct Setting<T: SettingType> {
     /// Its name: at least two snake_case words joined by dots, the first
@@ -210,6 +211,13 @@ impl<T: SettingType> Slot for Registered<T> {
 #[derive(Default)]
 pub struct SettingsBuilder {
     slots: Vec<Box<dyn Slot>>,
+    secrets: Vec<SecretSlot>,
+}
+
+/// A registered secret.
+pub(crate) struct SecretSlot {
+    pub(crate) secret: SecretSetting,
+    pub(crate) handle: SecretHandle,
 }
 
 impl SettingsBuilder {
@@ -224,17 +232,23 @@ impl SettingsBuilder {
         current
     }
 
+    /// Adds `secret` and returns its handle, which gives none until
+    /// [`Settings::load`](crate::Settings::load) opens the stored one.
+    pub fn register_secret(&mut self, secret: SecretSetting) -> SecretHandle {
+        let handle = SecretHandle::new();
+        self.secrets.push(SecretSlot {
+            secret,
+            handle: handle.clone(),
+        });
+        handle
+    }
+
     /// The registry, or the first rule a registration breaks.
     pub fn build(self) -> Result<SettingsRegistry, SettingsRegistryError> {
         let mut slots = BTreeMap::new();
         for slot in self.slots {
             let key = slot.key();
-            if !is_key(key) {
-                return Err(SettingsRegistryError::Key { key });
-            }
-            if slot.reason().trim().is_empty() {
-                return Err(SettingsRegistryError::NoReason { key });
-            }
+            check_words(key, slot.reason())?;
             if slot.personal() && slot.public() {
                 return Err(SettingsRegistryError::PersonalAndPublic { key });
             }
@@ -250,13 +264,33 @@ impl SettingsBuilder {
                 return Err(SettingsRegistryError::Duplicate { key });
             }
         }
-        Ok(SettingsRegistry { slots })
+        let mut secrets = BTreeMap::new();
+        for slot in self.secrets {
+            let SecretSetting { key, reason, .. } = slot.secret;
+            check_words(key, reason)?;
+            if slots.contains_key(key) || secrets.insert(key, slot).is_some() {
+                return Err(SettingsRegistryError::Duplicate { key });
+            }
+        }
+        Ok(SettingsRegistry { slots, secrets })
     }
 }
 
-/// Every setting of a build, valid and each registered once.
+/// What the registration of a setting and of a secret have in common.
+fn check_words(key: &'static str, reason: &str) -> Result<(), SettingsRegistryError> {
+    if !is_key(key) {
+        return Err(SettingsRegistryError::Key { key });
+    }
+    if reason.trim().is_empty() {
+        return Err(SettingsRegistryError::NoReason { key });
+    }
+    Ok(())
+}
+
+/// Every setting and secret of a build, valid and each registered once.
 pub struct SettingsRegistry {
     pub(crate) slots: BTreeMap<&'static str, Box<dyn Slot>>,
+    pub(crate) secrets: BTreeMap<&'static str, SecretSlot>,
 }
 
 fn is_key(key: &str) -> bool {
@@ -359,6 +393,35 @@ mod tests {
             twice.build().err(),
             Some(SettingsRegistryError::Duplicate { key })
         );
+    }
+
+    #[test]
+    fn a_secret_is_registered_under_the_rules_of_a_setting() {
+        const SECRET: SecretSetting = SecretSetting {
+            key: "test.secret",
+            reason: "the tests need one",
+            allows: |text| !text.is_empty(),
+            allowed: || "any text".to_owned(),
+        };
+        let refused = |secrets: &[SecretSetting]| {
+            let mut builder = SettingsBuilder::default();
+            builder.register(VALID);
+            for secret in secrets {
+                assert!(builder.register_secret(*secret).get().is_none());
+            }
+            builder.build().err()
+        };
+        assert_eq!(refused(&[SECRET]), None);
+        let key = SECRET.key;
+        let duplicate = Some(SettingsRegistryError::Duplicate { key });
+        assert_eq!(refused(&[SECRET, SECRET]), duplicate);
+        let named = |key| SecretSetting { key, ..SECRET };
+        let key = VALID.key;
+        let duplicate = Some(SettingsRegistryError::Duplicate { key });
+        assert_eq!(refused(&[named(key)]), duplicate);
+        let key = "Secret";
+        let not_a_key = Some(SettingsRegistryError::Key { key });
+        assert_eq!(refused(&[named(key)]), not_a_key);
     }
 
     #[test]

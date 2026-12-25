@@ -5,16 +5,19 @@
 //! its pseudonym. [`Scrubber`] stands behind that on every line, at every
 //! level: an address or the id of an account or an Alias that reaches it,
 //! inside the text of an error for instance, leaves as a pseudonym (NFR-24),
-//! and the message of a panic, which may carry anything, does not leave.
+//! and the message of a panic, which may carry anything, does not leave. Nor
+//! does a secret of the server.
 //!
 //! A line that cannot be written is lost and nothing else: a server whose
 //! standard error is gone keeps serving.
 
 use std::error::Error;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::sync::Arc;
 
 use prometheus_client::metrics::counter::Counter;
+use tabellarius_config::SecretHandle;
 use tabellarius_store::LogStream;
 use tabellarius_types::id::{AccountId, ID_TEXT_LEN};
 use tabellarius_types::lifecycle::{
@@ -27,6 +30,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 use crate::bootstrap::LogLevel;
 use crate::pseudonyms::{Kind, Pseudonyms};
+use crate::settings::ReputationSettings;
 
 /// How the targets of the events of the resolver library start. It reports
 /// each answer it finds wrong as a warning or an error, with the answer:
@@ -64,9 +68,9 @@ impl From<LogLevel> for LevelFilter {
 /// Sends the events of the process at `level` and above to standard error.
 /// From then on each panic is counted in `panics` and logged by its place.
 /// Called once, by the process that serves.
-pub(crate) fn start(level: LogLevel, pseudonyms: Arc<Pseudonyms>, panics: Counter) {
+pub(crate) fn start(level: LogLevel, scrubber: Scrubber, panics: Counter) {
     let journal = std::env::var_os(JOURNAL_VARIABLE).is_some();
-    let subscriber = subscriber(level, Scrubber { pseudonyms }, journal, io::stderr);
+    let subscriber = subscriber(level, scrubber, journal, io::stderr);
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         // Another subscriber is in place, which only a test harness does:
         // it keeps the events.
@@ -202,12 +206,29 @@ pub(crate) fn without_panic_message(text: &str) -> String {
     }
 }
 
-/// Replaces what identifies a person in a log line.
+/// What stands in the place of a secret.
+const SECRET_WITHHELD: &str = "secret-withheld";
+
+/// Replaces what identifies a person in a log line, and the secrets of the
+/// server.
+#[derive(Clone)]
 pub(crate) struct Scrubber {
-    pub(crate) pseudonyms: Arc<Pseudonyms>,
+    pseudonyms: Arc<Pseudonyms>,
+    /// The secrets that are part of a name the server asks for, so of what
+    /// the resolver library says of its questions.
+    secrets: Vec<SecretHandle>,
 }
 
 impl Scrubber {
+    /// The one of a server: it hides each key `reputation` holds, from the
+    /// moment there is one.
+    pub(crate) fn of_server(pseudonyms: Arc<Pseudonyms>, reputation: &ReputationSettings) -> Self {
+        Self {
+            pseudonyms,
+            secrets: reputation.keys(),
+        }
+    }
+
     /// `line`, one line whatever its fields hold, without the message of a
     /// panic, its addresses and ids replaced by pseudonyms.
     fn line(&self, line: &str) -> String {
@@ -225,10 +246,41 @@ impl Scrubber {
         scrubbed
     }
 
-    /// `text` without the message of a panic, its addresses and the ids of
-    /// accounts and Aliases replaced by pseudonyms.
+    /// `text` without the message of a panic and the secrets, its addresses
+    /// and the ids of accounts and Aliases replaced by pseudonyms.
+    ///
+    /// The secrets go last, so that none changes the words by which an id or
+    /// an address is known. Both of those are replaced by whole words, which a
+    /// secret is within: what is left of the text holds it whole or not at
+    /// all.
     pub(crate) fn text(&self, text: &str) -> String {
-        self.ids(&self.addresses(&without_panic_message(text)))
+        self.without_secrets(&self.ids(&self.addresses(&without_panic_message(text))))
+    }
+
+    /// `text` without the secrets, in whatever case: a name may be written
+    /// in another. All are looked for in the same text, and what they cover
+    /// together goes at once: one that begins or holds another would else
+    /// leave its rest.
+    fn without_secrets(&self, text: &str) -> String {
+        // Lowered in ASCII only, so the places in it are those in the text.
+        let lowered = text.to_ascii_lowercase();
+        let mut covered: Vec<Range<usize>> = Vec::new();
+        for secret in self.secrets.iter().flat_map(SecretHandle::to_hide) {
+            let places = lowered.match_indices(secret.expose());
+            covered.extend(places.map(|(start, found)| start..start + found.len()));
+        }
+        covered.sort_by_key(|place| place.start);
+        let mut scrubbed = String::with_capacity(text.len());
+        let mut from = 0;
+        for place in covered {
+            if place.start >= from {
+                scrubbed.push_str(&text[from..place.start]);
+                scrubbed.push_str(SECRET_WITHHELD);
+            }
+            from = from.max(place.end);
+        }
+        scrubbed.push_str(&text[from..]);
+        scrubbed
     }
 
     fn addresses(&self, text: &str) -> String {
@@ -395,6 +447,7 @@ pub(crate) mod tests {
     pub(crate) fn scrubber() -> Scrubber {
         Scrubber {
             pseudonyms: Arc::new(Pseudonyms::new(Arc::new(ManualClock::new(0)))),
+            secrets: Vec::new(),
         }
     }
 

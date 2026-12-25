@@ -114,6 +114,7 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
         | AlertKind::InboundRecordsFull
         | AlertKind::DnsValidation
         | AlertKind::BlocklistCode
+        | AlertKind::ReputationTest
         | AlertKind::CertificateExpiry
         | AlertKind::DnsRecord => true,
     };

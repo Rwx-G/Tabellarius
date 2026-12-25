@@ -121,6 +121,7 @@ pub async fn admin(
         version: "1.2.3",
         certificates: Default::default(),
         internal_failures: Box::new(|| 0),
+        reputation_services: Box::new(|_| Vec::new()),
     }
 }
 

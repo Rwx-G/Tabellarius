@@ -66,6 +66,16 @@
 //! itself, through resolvers without a cache that last one question. It tells
 //! what a server has, and nothing about whether that is true.
 //!
+//! # The reputation services
+//!
+//! [`Dns::reputation`] asks one of the catalog, and [`Dns::test_reputation`]
+//! finds out whether it answers this host. A service that has a key takes it
+//! in the name of the lookup, so the key reaches the nameservers of the host,
+//! the caches here, which are in memory alone, and the events of
+//! `hickory-resolver`, which whoever writes them out has to scrub. It reaches
+//! nothing this crate returns, raises or logs: what a list answers has no
+//! room for a name.
+//!
 //! # Limits
 //!
 //! - Behind nameservers that validate themselves, a name whose signatures
@@ -84,12 +94,14 @@ mod authoritative;
 mod blocklist;
 mod cache;
 mod inquiry;
+mod reputation;
 mod resolver;
 mod service;
 
 pub use answer::{Absence, Answer, Found};
 pub use authoritative::{PublishedText, ServerSays, ServerText};
-pub use blocklist::{Blocklist, BlocklistAnswer};
+pub use blocklist::{Blocklist, BlocklistAnswer, TestResult, Unusable, self_test};
 pub use hickory_resolver::proto::rr::{RData, RecordType, rdata};
+pub use reputation::{Question, reversed};
 pub use resolver::{TrustAnchor, TrustAnchorError};
 pub use service::{Dns, OwnCaches, Settings, Status, Validation};

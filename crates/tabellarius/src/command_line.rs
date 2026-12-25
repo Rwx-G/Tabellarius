@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use tabellarius_directory::MtaStsMode;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
 use tabellarius_sandbox::Role;
+use tabellarius_types::egress::reputation::Provider;
 
 use crate::admin_socket;
 use crate::bootstrap::DEFAULT_PATH;
@@ -191,6 +192,45 @@ pub(crate) enum AdminCommand {
     Certificates {
         #[command(subcommand)]
         command: CertificatesCommand,
+    },
+    /// The services that say what is known of an address, a domain or a file.
+    /// The settings `reputation.*` switch each of them.
+    Reputation {
+        #[command(subcommand)]
+        command: ReputationCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ReputationCommand {
+    /// Set or remove the key a provider gave you for its services.
+    Key {
+        #[command(subcommand)]
+        command: ReputationKeyCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ReputationKeyCommand {
+    /// Set the key of a provider, in the place of an earlier one. It is read
+    /// from the standard input, or asked for on a terminal, which does not
+    /// show it: it is never given as an argument, where every user of the
+    /// host could read it. Nothing shows it afterwards. The change goes to
+    /// the audit log, without the key.
+    Set {
+        /// Who gave the key.
+        #[arg(value_parser = PossibleValuesParser::new(Provider::ALL.map(Provider::as_str)))]
+        provider: String,
+        #[command(flatten)]
+        reason: Reason,
+    },
+    /// Remove the key of a provider. The change goes to the audit log.
+    Remove {
+        /// Who gave the key.
+        #[arg(value_parser = PossibleValuesParser::new(Provider::ALL.map(Provider::as_str)))]
+        provider: String,
+        #[command(flatten)]
+        reason: Reason,
     },
 }
 

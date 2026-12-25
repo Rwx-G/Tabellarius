@@ -22,10 +22,11 @@ use tabellarius_admin::{
     CERTIFICATES_PATH, CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen, CertificateGroup,
     CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH, DnsRecordToPublish, DnssecState,
     DomainAddition, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState,
-    IssuedLink, Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet,
+    IssuedLink, KeyOutcome, Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet,
     NameAddition, NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset,
-    PasswordResetIssued, PostmasterChoice, PostmasterChosen, Removal, SETTINGS_PATH, STATUS_PATH,
-    SettingChange, SettingChanged, SettingView, Status, TARGETS_SEGMENT, VERIFICATION_SEGMENT,
+    PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH, Removal,
+    ReputationKeyChange, ReputationKeyChanged, SETTINGS_PATH, STATUS_PATH, SettingChange,
+    SettingChanged, SettingView, StandingView, Status, TARGETS_SEGMENT, VERIFICATION_SEGMENT,
     WriterState,
 };
 use tabellarius_types::address::Address;
@@ -379,6 +380,31 @@ impl AdminClient {
         self.send(Method::POST, ACTIVATION_PATH, &request)
     }
 
+    /// Sets `key`, the key of `provider`, for `reason`.
+    pub(crate) fn set_reputation_key(
+        &self,
+        provider: &str,
+        key: &str,
+        reason: Option<&str>,
+    ) -> Result<ReputationKeyChanged, ClientError> {
+        let change = ReputationKeyChange {
+            key: key.to_owned().into(),
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{REPUTATION_KEYS_PATH}/{}", path_segment(provider));
+        self.send(Method::PUT, &path, &change)
+    }
+
+    /// Removes the key of `provider` for `reason`.
+    pub(crate) fn remove_reputation_key(
+        &self,
+        provider: &str,
+        reason: Option<&str>,
+    ) -> Result<ReputationKeyChanged, ClientError> {
+        let path = format!("{REPUTATION_KEYS_PATH}/{}", path_segment(provider));
+        self.remove(&path, reason)
+    }
+
     /// Makes `change` to the account at `address` for `reason`.
     pub(crate) fn change_account(
         &self,
@@ -668,6 +694,32 @@ impl fmt::Display for DnsReport<'_> {
             Some(at) => writeln!(formatter, "last check         {}", Utc(at)),
             None => writeln!(formatter, "last check         none yet"),
         }
+    }
+}
+
+/// What became of the key of a provider, and of the services it is for.
+pub(crate) struct ReputationKeyReport<'a>(pub(crate) &'a ReputationKeyChanged);
+
+impl fmt::Display for ReputationKeyReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let changed = self.0;
+        let provider = OneLine(&changed.provider);
+        match changed.outcome {
+            KeyOutcome::Set => writeln!(formatter, "the key of {provider} is set")?,
+            KeyOutcome::Replaced => writeln!(formatter, "the key of {provider} is replaced")?,
+            KeyOutcome::Removed => writeln!(formatter, "the key of {provider} is removed")?,
+            KeyOutcome::NoneToRemove => writeln!(formatter, "there was no key of {provider}")?,
+        }
+        for service in &changed.services {
+            let standing = match service.standing {
+                StandingView::On => "on",
+                StandingView::Off => "off",
+                StandingView::WithoutKey => "switched on, but it needs a key",
+            };
+            let (name, setting) = (OneLine(&service.name), OneLine(&service.setting));
+            writeln!(formatter, "  {name}: {standing} ({setting})")?;
+        }
+        Ok(())
     }
 }
 

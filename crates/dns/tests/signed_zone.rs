@@ -8,10 +8,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tabellarius_dns::{
-    Absence, Answer, Dns, Found, RData, RecordType, Settings, TrustAnchor, Validation, rdata,
+    Absence, Answer, BlocklistAnswer, Dns, Found, Question, RData, RecordType, Settings,
+    TestResult, TrustAnchor, Validation, rdata,
 };
 use tabellarius_types::SystemClock;
-use tabellarius_types::alert::RecordingAlerts;
+use tabellarius_types::alert::{Alert, RecordingAlerts};
+use tabellarius_types::egress::reputation::Service;
 
 /// The file with the DNSKEY records of `test.`.
 const ANCHOR: &str = "TABELLARIUS_SIGNED_ZONE_ANCHOR";
@@ -53,4 +55,60 @@ async fn the_signed_zones_are_told_apart() {
         println!("{name}: {answer:?}");
         assert_eq!(answer, expected, "{name}");
     }
+}
+
+/// The services of the catalog as the harness stands in for them. Validation
+/// would ask about the zones above theirs, which its nameserver refuses, so
+/// they are asked as by a server there: the check of the root keys fails, and
+/// names are resolved without validation.
+#[tokio::test]
+#[ignore = "asks the nameserver of the harness: sh tests/e2e/run.sh dns"]
+async fn the_reputation_services_of_the_harness_are_told_apart() {
+    let alerts = Arc::new(RecordingAlerts::default());
+    let dns = Dns::new(Settings {
+        resolv_conf: path_in(RESOLV_CONF),
+        trust_anchor: TrustAnchor::root(),
+        alerts: Arc::clone(&alerts) as _,
+        clock: Arc::new(SystemClock),
+        cache_usage: Box::new(|_| {}),
+    });
+    let validation = dns.check().await;
+    assert!(
+        matches!(validation, Validation::Unavailable { .. }),
+        "{validation:?}"
+    );
+    let service = |name| Service::named(name).expect("in the catalog");
+    let test = async |name| {
+        let service = service(name);
+        let mut results = Vec::new();
+        for (asked, _) in service.asked {
+            let result = dns.test_reputation(service, None, *asked).await;
+            results.push(result.expect("it has a zone for anybody"));
+        }
+        println!("{name}: {results:?}");
+        results
+    };
+    for result in test("spamhaus-zen").await {
+        assert_eq!(result, TestResult::Passed);
+    }
+    for result in test("spamhaus-dbl").await {
+        assert!(matches!(result, TestResult::Refused(..)), "{result:?}");
+    }
+    for result in test("spamcop").await {
+        assert_eq!(result, TestResult::TestEntryNotListed);
+    }
+
+    let ask = async |last| {
+        let address = Ipv4Addr::new(192, 0, 2, last).into();
+        let zen = service("spamhaus-zen");
+        dns.reputation(zen, None, Question::Address(address)).await
+    };
+    let listed = BlocklistAnswer::Listed(vec![Ipv4Addr::new(127, 0, 0, 4)]);
+    assert_eq!(ask(26).await, Some(listed));
+    assert_eq!(ask(27).await, Some(BlocklistAnswer::NotListed));
+    let raised = alerts.raised();
+    assert!(
+        matches!(raised[..], [Alert::DnsValidationUnavailable { .. }]),
+        "{raised:?}"
+    );
 }

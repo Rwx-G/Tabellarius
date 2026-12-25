@@ -172,18 +172,19 @@ pub(crate) async fn change(
             at_next_start,
         })
         .into_response(),
-        Err(error) => not_changed(&error),
+        Err(error) => not_changed(&error, "the setting was not changed"),
     }
 }
 
-/// The answer to a change that failed with `error`.
-fn not_changed(error: &SetError) -> Response {
+/// The answer to a change that failed with `error`: `what` says which part
+/// of it did not happen, when the store failed.
+pub(crate) fn not_changed(error: &SetError, what: &str) -> Response {
     match error {
         SetError::UnknownKey { .. } => problem(StatusCode::NOT_FOUND, Some(&error.to_string())),
-        SetError::Refused { .. } => {
+        SetError::Refused { .. } | SetError::SecretRefused { .. } => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&error.to_string()))
         }
-        SetError::Store(error) => store_failure(error, "the setting was not changed"),
+        SetError::Store(error) => store_failure(error, what),
         SetError::Died => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some("the change failed; whether it took effect is unknown"),
@@ -232,7 +233,7 @@ mod tests {
             // It may have been committed: the answer must not deny it.
             (SetError::Died, StatusCode::INTERNAL_SERVER_ERROR, "unknown"),
         ] {
-            let response = not_changed(&error);
+            let response = not_changed(&error, "the setting was not changed");
             assert_eq!(response.status(), status, "{error}");
             let body = to_bytes(response.into_body(), 1 << 16).await.expect("body");
             let body = String::from_utf8(body.to_vec()).expect("text");
