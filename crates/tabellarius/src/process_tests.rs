@@ -48,7 +48,7 @@ use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey
 use tabellarius_delivery::{Delivery, FanOut, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_directory::{Directory, MtaStsMode};
 use tabellarius_queue::{
-    Envelope, InboundId, InboundMessage, Outcome, Recipient as EnvelopeRecipient,
+    Envelope, Findings, InboundId, InboundMessage, Outcome, Recipient as EnvelopeRecipient,
     Target as InboundTarget,
 };
 use tabellarius_store::test_families::{
@@ -56,8 +56,9 @@ use tabellarius_store::test_families::{
     Zeta, create_test_account, test_master_keys,
 };
 use tabellarius_store::{
-    ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, Hanging, IntentId, IntentRegistry, KeyringFamily,
-    LifecycleRegistry, MailboxRole, OpenPause, PausePoint, Registry, Store,
+    ACCOUNT_IDLE_CLOSE, Batch, DatabaseName, Hanging, IntentId, IntentRegistry,
+    JOURNAL_COMMIT_INTERVAL, KeyringFamily, LifecycleRegistry, MailboxRole, OpenPause, PausePoint,
+    Registry, Store,
 };
 use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::actor::{Actor, Origin, Principal};
@@ -69,8 +70,9 @@ use tabellarius_types::limits::{
     ACCOUNTS_PER_PAGE_MAX, ADMIN_BODY_MAX_BYTES, ADMIN_CONNECTIONS_MAX, ALIAS_TARGETS_MAX,
     ALIASES_PER_PAGE_MAX, DOMAINS_PER_PAGE_MAX, DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX,
     DRAIN_DEADLINE_MIN, MTA_STS_MAX_AGE_DEFAULT, PREFLIGHT_OPTIONS_MAX, REFERENCE_ACCOUNTS,
-    REFERENCE_LARGEST_MAILBOX_MESSAGES, SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_MESSAGE_SIZE_MIN_BYTES,
-    STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_IDLE_TIMEOUT,
+    REFERENCE_LARGEST_MAILBOX_MESSAGES, REJECTION_LOG_RETENTION, SMTP_MESSAGE_SIZE_MAX_BYTES,
+    SMTP_MESSAGE_SIZE_MIN_BYTES, STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX,
+    WEB_IDLE_TIMEOUT,
 };
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
@@ -318,7 +320,14 @@ fn breakable(
     };
     let (raising, clearing) = (Arc::clone(alerts), Arc::clone(alerts));
     let metrics = Arc::clone(metrics);
-    let (hanging, hung) = (Arc::clone(store), Arc::clone(store));
+    let hang = |part| {
+        let store = Arc::clone(store);
+        post(move || async move { store.hang(part).expect("open") })
+    };
+    let hung = |part| {
+        let store = Arc::clone(store);
+        get(move || async move { store.stopped(part).expect("open").to_string() })
+    };
     let growth = || Alert::OpLogGrowthWithoutSnapshot {
         database: DatabaseName::Queue.to_string(),
         entries: 11,
@@ -345,14 +354,10 @@ fn breakable(
         .route("/stop-account", stopping(DatabaseName::Account(account())))
         .route("/panic", get(panicking))
         .route("/metrics", get(move || async move { metrics.exposed() }))
-        .route(
-            "/hang-the-spool",
-            post(move || async move { hanging.hang(Hanging::Spool).expect("open") }),
-        )
-        .route(
-            "/hung-in-the-spool",
-            get(move || async move { hung.stopped(Hanging::Spool).expect("open").to_string() }),
-        )
+        .route("/hang/first-reading", hang(Hanging::Spool))
+        .route("/hung/first-reading", hung(Hanging::Spool))
+        .route("/hang/second-reading", hang(Hanging::SpoolReadAgain))
+        .route("/hung/second-reading", hung(Hanging::SpoolReadAgain))
         .layer(from_fn(tell_a_waiting_change))
 }
 
@@ -1770,6 +1775,7 @@ async fn store_inbound_record(store: &Store, is_closed: bool) {
                 original: None,
             }],
         },
+        findings: Findings::default(),
         targets: accounts
             .iter()
             .map(|&account| InboundTarget { account, tag: None })
@@ -4400,6 +4406,55 @@ fn the_maintenance_job_closes_an_idle_account_database() {
         })
         .await
         .expect("closed by the job");
+        maintaining.abort();
+        assert!(maintaining.await.expect_err("aborted").is_cancelled());
+        let store = Arc::into_inner(store).expect("the last holder");
+        store.close().await.expect("closed");
+    });
+}
+
+#[test]
+fn the_maintenance_job_deletes_the_old_rows_of_the_rejection_log() {
+    let site = Site::new();
+    let clock = Arc::new(ManualClock::new(1_796_515_200_000));
+    let retention = i64::try_from(REJECTION_LOG_RETENTION.as_millis()).expect("in range");
+    let now = clock.now_unix_ms();
+    current_thread().block_on(async {
+        let store = open_store(&site, test_registries(), Arc::clone(&clock) as _).await;
+        let store = Arc::new(store);
+        let rows = format!(
+            "INSERT INTO spam_rejections (at, reason, count)
+             VALUES ({}, 'score-too-high', 1), ({now}, 'score-too-high', 1)",
+            now - retention - 1
+        );
+        let inserted = store.tamper(DatabaseName::Global, rows).await;
+        inserted.expect("inserted");
+        let alerts = Alerts::load(&store, Arc::clone(&clock) as _)
+            .await
+            .expect("loaded");
+        let maintaining = tokio::spawn(crate::maintenance::run(
+            Arc::clone(&store),
+            Arc::new(alerts),
+            crate::maintenance::auth_of_nobody(),
+            |_| None,
+            scrubber(),
+            Duration::from_millis(5),
+        ));
+        let left = timeout(harness::PATIENCE, async {
+            loop {
+                clock.elapse(JOURNAL_COMMIT_INTERVAL);
+                sleep(Duration::from_millis(5)).await;
+                let query = tabellarius_spam::RejectionQuery::default();
+                let page = tabellarius_spam::rejections(&store, query, None).await;
+                let rejections = page.expect("read").rejections;
+                if rejections.len() < 2 {
+                    break rejections;
+                }
+            }
+        });
+        let left: Vec<_> = left.await.expect("pruned by the job");
+        let left: Vec<_> = left.iter().map(|row| row.at_unix_ms).collect();
+        assert_eq!(left, [now]);
         maintaining.abort();
         assert!(maintaining.await.expect_err("aborted").is_cancelled());
         let store = Arc::into_inner(store).expect("the last holder");

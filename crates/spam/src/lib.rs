@@ -1,0 +1,84 @@
+//! The spam filter (FR-27): what each layer finds in a message, the decision
+//! made of it, the record that explains the decision, and the rejection log.
+//!
+//! [`Filter`] runs its [`Layers`] and decides. It has none of its own: each
+//! comes with its story, and a server without any scores every message zero.
+//!
+//! # Two kinds of layer
+//!
+//! - A [`ServerLayer`] sees a message and its envelope, before anything of it
+//!   is stored. What it finds may refuse the message.
+//! - An [`AccountLayer`] also sees the account a copy is for, and what the
+//!   server layers found. A refusal is for every recipient of a message, so
+//!   nothing one account says can cause it: the function that refuses takes
+//!   no [`AccountFindings`].
+//!
+//! A layer waits for what it asks the network or the store. Work on the bytes
+//! of the message goes through [`Compute::run`], on the blocking pool, and
+//! stops when its [`Budget`] says so. Memory beside that of the message comes
+//! from [`Compute::borrow`].
+//!
+//! # What a layer tells
+//!
+//! - Signals, which add to the score and explain it. A record may leave some out.
+//! - [`Facts`], for the layers after it, which are never left out of a record.
+//! - What decides: a refusal, Junk whatever the score, or to have the sender try
+//!   again later ([`ServerReport::defer`]).
+//!
+//! # A layer that fails
+//!
+//! One that panics, is late or cannot tell is not evaluated ([`Cause`]): the
+//! others count without it, and the record says so. It runs in a task of its
+//! own, under [`SPAM_LAYER_TIME_MAX`](tabellarius_types::limits::SPAM_LAYER_TIME_MAX)
+//! and what is left of
+//! [`SPAM_EVALUATION_TIME_MAX`](tabellarius_types::limits::SPAM_EVALUATION_TIME_MAX).
+//! Its own time does not go by while its work waits for a thread. Work that does
+//! not stop when it is told keeps its thread: its layer is passed over until it
+//! ends, and at most
+//! [`SPAM_COMPUTE_AT_ONCE`](tabellarius_types::limits::SPAM_COMPUTE_AT_ONCE) and
+//! [`SPAM_LONG_COMPUTE_AT_ONCE`](tabellarius_types::limits::SPAM_LONG_COMPUTE_AT_ONCE)
+//! threads can be lost so.
+//!
+//! # Judging changes nothing
+//!
+//! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
+//! Refusing, storing, counting and logging are for the caller.
+
+#![forbid(unsafe_code)]
+
+mod compute;
+mod decision;
+mod facts;
+mod family;
+mod filter;
+mod findings;
+mod layer;
+mod mail;
+mod record;
+mod refusal;
+mod rejections;
+mod score;
+#[cfg(test)]
+mod test_support;
+
+pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};
+pub use decision::{Decision, Thresholds};
+pub use facts::Facts;
+pub use family::{RejectionLogError, SpamFamily};
+pub use filter::{AccountVerdict, Filter, LayerFailure, MessageVerdict, Refusals};
+pub use findings::{
+    AccountFindings, AccountReport, Cause, JudgedLayer, ServerFindings, ServerReport, Signal,
+    Withheld,
+};
+pub use layer::{
+    Account, AccountLayer, AccountRound, InvalidLayers, Layers, Protection, ServerLayer,
+    ServerRound,
+};
+pub use mail::{Envelope, Mail};
+pub use record::{RecordError, VerdictRecord};
+pub use refusal::{HardSignal, RefusalReason};
+pub use rejections::{
+    InvalidPosition, Logged, LoggedRejection, Position, Rejection, RejectionDetails, RejectionPage,
+    RejectionQuery, log_rejection, prune_rejections, rejections,
+};
+pub use score::Score;

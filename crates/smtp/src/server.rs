@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use tabellarius_directory::{Resolution, Snapshot};
+use tabellarius_spam::{RefusalReason, Refusals};
 use tabellarius_store::{Spool, Spooled};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::Clock;
@@ -193,6 +194,13 @@ pub enum Outcome {
     Stored,
     /// Every account it is for was closed since its recipients were named.
     Refused,
+    /// The spam filter refuses it: nothing of it is stored, and nobody writes
+    /// to its sender, who may be forged. The peer is told the reason and
+    /// nothing of what was found.
+    Rejected(RefusalReason),
+    /// The spam filter has its sender try again in some minutes, which a server
+    /// does and a sender of spam seldom. Nothing of it is stored.
+    Deferred,
     /// It is not stored, for a reason that may pass or that is no fault of
     /// its sender: the sender keeps it and tries again.
     Temporary,
@@ -243,6 +251,10 @@ pub struct Envelope {
     /// The recipients taken, at least one, in the order they were named.
     /// Several may lead to one account, which gets one copy.
     pub recipients: Vec<Recipient>,
+    /// Whether the spam filter may refuse the message. The first recipient
+    /// taken decides, and the ones for whom the answer is another are asked
+    /// for again: a message is refused for all its recipients or for none.
+    pub refusals: Refusals,
 }
 
 impl Envelope {
@@ -319,6 +331,7 @@ impl fmt::Debug for Envelope {
             .field("returned", &self.returned)
             .field("has_id", &self.id.is_some())
             .field("recipients", &self.recipients.len())
+            .field("refusals", &self.refusals)
             .finish_non_exhaustive()
     }
 }

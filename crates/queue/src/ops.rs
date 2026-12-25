@@ -17,8 +17,8 @@ use tabellarius_types::lifecycle::{
 use tabellarius_types::peer::OriginalClient;
 
 use crate::message::{
-    DropReason, Envelope, InboundId, Notify, OriginalRecipient, Outcome, Recipient, Returned,
-    Target, UnknownOutcome,
+    DropReason, Envelope, Findings, InboundId, Notify, OriginalRecipient, Outcome, Recipient,
+    Returned, Target, UnknownOutcome,
 };
 use crate::sql;
 
@@ -107,6 +107,30 @@ pub struct AcceptInbound {
     pub(crate) envelope: Envelope,
     /// In the order of the accounts, each once.
     pub(crate) targets: Vec<Target>,
+    pub(crate) findings: Findings,
+}
+
+/// The payload of version 1, from before the findings. It never changes.
+#[derive(Deserialize)]
+struct AcceptInboundV1 {
+    position: Option<Position>,
+    record: InboundId,
+    accepted_at_unix_ms: i64,
+    envelope: Envelope,
+    targets: Vec<Target>,
+}
+
+impl From<AcceptInboundV1> for AcceptInbound {
+    fn from(old: AcceptInboundV1) -> Self {
+        Self {
+            position: old.position,
+            record: old.record,
+            accepted_at_unix_ms: old.accepted_at_unix_ms,
+            envelope: old.envelope,
+            targets: old.targets,
+            findings: Findings::default(),
+        }
+    }
 }
 
 /// Says what became of the copy of one account.
@@ -188,7 +212,11 @@ const fn lifecycle(
 impl OpFamily for QueueFamily {
     const ID: FamilyId = FamilyId::QUEUE;
     const VARIANTS: &'static [Variant] = &[
-        variant(1, "AcceptInbound", StorageEffect::Grows),
+        // Version 2 has the findings.
+        Variant {
+            version: 2,
+            ..variant(1, "AcceptInbound", StorageEffect::Grows)
+        },
         // The code of an outcome and the time a record closes at take less
         // room than the index entry of a target that waits, and than the
         // name of the body.
@@ -276,7 +304,9 @@ impl OpFamily for QueueFamily {
 
     fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<QueueOp, CodecError> {
         match (variant, version) {
-            (1, 1) => decode_payload(payload).map(QueueOp::AcceptInbound),
+            (1, 1) => decode_payload::<AcceptInboundV1>(payload)
+                .map(|old| QueueOp::AcceptInbound(Box::new(old.into()))),
+            (1, 2) => decode_payload(payload).map(QueueOp::AcceptInbound),
             (2, 1) => decode_payload(payload).map(QueueOp::SetInboundOutcome),
             (3, 1) => decode_payload(payload).map(QueueOp::PruneInbound),
             _ => Err(CodecError::UnknownVariant { variant, version }),
@@ -367,6 +397,7 @@ impl OpFamily for QueueFamily {
                         tag: None,
                     },
                 ],
+                findings: Findings(vec![1, 2, 3]),
             })),
             QueueOp::SetInboundOutcome(SetInboundOutcome {
                 record,
@@ -412,7 +443,7 @@ fn is_last_outcome(set: &SetInboundOutcome, prepare: &Prepare<'_>) -> Result<boo
 fn apply_accept(accept: &AcceptInbound, tx: &Tx<'_>) -> Result<(), QueueOpError> {
     let position = stored(accept.position.ok_or(QueueOpError::MissingPosition)?);
     let record = accept.record.to_string();
-    let envelope = accept.envelope.to_row()?;
+    let envelope = accept.envelope.to_row(&accept.findings)?;
     tx.execute(
         sql::ADD_RECORD,
         (position, &record, accept.accepted_at_unix_ms, envelope),

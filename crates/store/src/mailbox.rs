@@ -150,11 +150,17 @@ impl MailboxOp {
         MailboxOp::CreateRoleMailboxes(CreateRoleMailboxes(Stage::Asked(first_uid_validity)))
     }
 
-    /// The op that puts `message` in the Inbox of the account. Only the
-    /// crate `delivery` calls it (AD-28), so that no message skips a step of
-    /// the pipeline: a policy test finds any other caller.
-    pub fn deliver_message(message: NewMessage) -> Self {
-        MailboxOp::DeliverMessage(DeliverMessage::asked(message))
+    /// The op that puts `message` in the Mailbox of the account that has
+    /// `role`, with the bytes of the verdict that says why, which are
+    /// [`SPAM_RECORD_MAX_BYTES`](tabellarius_types::limits::SPAM_RECORD_MAX_BYTES)
+    /// at most. Only the crate `delivery` calls it (AD-28), so that no message
+    /// skips a step of the pipeline: a policy test finds any other caller.
+    pub fn deliver_message(
+        message: NewMessage,
+        role: MailboxRole,
+        verdict: Option<Vec<u8>>,
+    ) -> Self {
+        MailboxOp::DeliverMessage(DeliverMessage::asked(message, role, verdict))
     }
 
     /// The op that puts `message` in a Mailbox of the account. Only the crate
@@ -262,6 +268,12 @@ pub enum MailboxError {
     /// A delivery read from a log was submitted as a new one.
     #[error("the message was delivered already")]
     DeliveredAlready,
+    /// The verdict of a delivery is longer than one may be.
+    #[error("a verdict of {length} bytes is longer than one may be")]
+    VerdictTooLong {
+        /// Its bytes.
+        length: usize,
+    },
     /// The account has no Mailbox to deliver to: what creates them did not
     /// complete yet.
     #[error("the account has no Mailboxes yet")]
@@ -502,7 +514,11 @@ impl OpFamily for MailboxFamily {
     const ID: FamilyId = FamilyId::MAILBOX;
     const VARIANTS: &'static [Variant] = &[
         variant(1, "CreateRoleMailboxes"),
-        variant(2, "DeliverMessage"),
+        // Version 2 has the verdict.
+        Variant {
+            version: 2,
+            ..variant(2, "DeliverMessage")
+        },
         variant(3, "AppendMessage"),
         variant(4, "ChangeFlags"),
         variant(5, "CopyMessages"),
@@ -520,16 +536,16 @@ impl OpFamily for MailboxFamily {
         },
     ];
     const BLOB_REFERENCES: &'static [BlobReference] = deliver_message::BLOB_REFERENCES;
-    const TABLES: &'static [Table] = &joined::<_, 11, 2, 13>(
-        joined::<_, 7, 4, 11>(
-            joined::<_, 2, 5, 7>(MAILBOX_TABLES, deliver_message::TABLES),
+    const TABLES: &'static [Table] = &joined::<_, 12, 2, 14>(
+        joined::<_, 8, 4, 12>(
+            joined::<_, 2, 6, 8>(MAILBOX_TABLES, deliver_message::TABLES),
             mail_change::TABLES,
         ),
         prune_changes::TABLES,
     );
-    const LIFECYCLE: &'static [TableLifecycle] = &joined::<_, 11, 2, 13>(
-        joined::<_, 7, 4, 11>(
-            joined::<_, 2, 5, 7>(MAILBOX_LIFECYCLE, deliver_message::LIFECYCLE),
+    const LIFECYCLE: &'static [TableLifecycle] = &joined::<_, 12, 2, 14>(
+        joined::<_, 8, 4, 12>(
+            joined::<_, 2, 6, 8>(MAILBOX_LIFECYCLE, deliver_message::LIFECYCLE),
             mail_change::LIFECYCLE,
         ),
         prune_changes::LIFECYCLE,
@@ -575,7 +591,8 @@ impl OpFamily for MailboxFamily {
     fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<MailboxOp, CodecError> {
         match (variant, version) {
             (1, 1) => decode_payload(payload).map(MailboxOp::CreateRoleMailboxes),
-            (2, 1) => decode_payload(payload).map(MailboxOp::DeliverMessage),
+            (2, 1) => DeliverMessage::decode_v1(payload).map(MailboxOp::DeliverMessage),
+            (2, 2) => decode_payload(payload).map(MailboxOp::DeliverMessage),
             (3, 1) => decode_payload(payload).map(MailboxOp::AppendMessage),
             (4, 1) => decode_payload(payload).map(MailboxOp::ChangeFlags),
             (5, 1) => decode_payload(payload).map(MailboxOp::CopyMessages),

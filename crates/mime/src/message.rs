@@ -1,6 +1,7 @@
 //! What reading a message gives: plain data, without a type of the parser.
 
 use std::collections::BTreeMap;
+use std::mem::size_of_val;
 use std::ops::Range;
 
 /// What a message says about itself.
@@ -112,6 +113,58 @@ impl Message {
         self.searched.get(shown).map_or(shown, String::as_str)
     }
 
+    /// The memory it takes beside its own size, in bytes: what its texts and
+    /// its lists hold.
+    ///
+    /// ```
+    /// let mail = "Subject: Lunch\n\nAt noon";
+    /// let message = tabellarius_mime::read(mail.as_bytes());
+    /// assert!(message.memory() >= "Lunch".len() + "At noon".len());
+    /// ```
+    pub fn memory(&self) -> usize {
+        let Self {
+            size: _,
+            message_id,
+            in_reply_to,
+            references,
+            subject,
+            base_subject,
+            date: _,
+            from,
+            sender,
+            reply_to,
+            to,
+            cc,
+            bcc,
+            repeated,
+            parts,
+            has_attachment: _,
+            preview,
+            decoded_bytes: _,
+            stopped_by,
+            searched,
+        } = self;
+        let texts = [subject, base_subject, preview].map(String::len);
+        let identifiers = [in_reply_to, references]
+            .map(|list| size_of_val(list.as_slice()) + list.iter().map(String::len).sum::<usize>());
+        let addresses = [from, sender, reply_to, to, cc, bcc].map(|groups| {
+            let groups_memory = groups.iter().map(AddressGroup::memory).sum::<usize>();
+            size_of_val(groups.as_slice()) + groups_memory
+        });
+        let searched = searched.iter().map(|(shown, searched)| {
+            2 * size_of::<(String, String)>() + shown.len() + searched.len()
+        });
+        length(message_id)
+            + texts.iter().sum::<usize>()
+            + identifiers.iter().sum::<usize>()
+            + addresses.iter().sum::<usize>()
+            + size_of_val(repeated.as_slice())
+            + size_of_val(parts.as_slice())
+            + parts.iter().map(Part::memory).sum::<usize>()
+            + size_of_val(stopped_by.as_slice())
+            + searched.sum::<usize>()
+    }
+
     /// The parts the part at `parent` holds, with their places in
     /// [`Message::parts`].
     ///
@@ -127,6 +180,10 @@ impl Message {
             .enumerate()
             .filter(move |(_, part)| part.parent == Some(parent))
     }
+}
+
+fn length(text: &Option<String>) -> usize {
+    text.as_ref().map_or(0, String::len)
 }
 
 /// A limit of [`tabellarius_types::limits`] that stopped the reading of a
@@ -250,6 +307,14 @@ pub struct AddressGroup {
     pub mailboxes: Vec<Mailbox>,
 }
 
+impl AddressGroup {
+    fn memory(&self) -> usize {
+        let texts = self.mailboxes.iter();
+        let texts = texts.map(|mailbox| length(&mailbox.name) + length(&mailbox.address));
+        length(&self.name) + size_of_val(self.mailboxes.as_slice()) + texts.sum::<usize>()
+    }
+}
+
 /// One mailbox of an address header.
 ///
 /// Both fields are `None` for a mailbox that is not valid: one with two
@@ -327,6 +392,26 @@ pub struct Part {
     pub header: Range<usize>,
     /// The body of the part, as transferred.
     pub body: Range<usize>,
+}
+
+impl Part {
+    fn memory(&self) -> usize {
+        let encoding = match &self.encoding {
+            TransferEncoding::Other(name) => name.len(),
+            _ => 0,
+        };
+        let disposition = match &self.disposition {
+            Some(Disposition::Other(name)) => name.len(),
+            _ => 0,
+        };
+        self.media_type.len()
+            + self.media_subtype.len()
+            + length(&self.charset)
+            + encoding
+            + disposition
+            + self.file_name.as_ref().map_or(0, |name| name.0.len())
+            + length(&self.content_id)
+    }
 }
 
 /// What a part holds.

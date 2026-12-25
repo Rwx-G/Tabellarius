@@ -274,6 +274,12 @@ pub enum Action {
         /// The accounts it led to.
         accounts: Vec<AccountId>,
     },
+    /// Somebody read why messages of an account are where they are. The entry
+    /// does not tell which messages.
+    SpamVerdictRead,
+    /// Somebody read the log of the messages the spam filter refused, which
+    /// names who wrote to whom. The entry does not tell what was looked for.
+    SpamRejectionLogRead,
 }
 
 impl Action {
@@ -309,6 +315,8 @@ impl Action {
             Action::AliasTargetAdd { .. } => "alias.target.add",
             Action::AliasTargetRemove { .. } => "alias.target.remove",
             Action::AliasDelete { .. } => "alias.delete",
+            Action::SpamVerdictRead => "spam.verdict.read",
+            Action::SpamRejectionLogRead => "spam.rejection_log.read",
         }
     }
 }
@@ -324,6 +332,8 @@ pub enum Target {
     Domain(String),
     /// An Alias. The entry holds its pseudonym.
     Alias(AliasId),
+    /// The log of the messages the spam filter refused.
+    SpamRejectionLog,
 }
 
 /// The op recording that `action` was done to `target`, for a batch of

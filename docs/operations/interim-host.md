@@ -171,6 +171,18 @@ Each message is found by its text as soon as it is in an account: the subject, t
 - **Messages a search of a text does not find.** Those an error of the journal names, because their file cannot be read, is gone or is damaged. The server tries them again each day, and when it starts, 250 failures at most each time. Once the disk is well, or the files are back, they are found with nothing else to do; restart the server not to wait for the next day. Where no message of an account can be read, the disk is at fault and not the messages: none is given up, however long it lasts, and the text of the account is not searched meanwhile.
 - **Messages that are deleted.** A message destroyed is found no more at once. Its words stay in the encrypted index until that is merged: seven days after the oldest such deletion, or once more than one message in ten was destroyed, whichever is first. The server looks once a day, and when it starts, so words may stay for eight days and the time of the merge. This says nothing of the operation log and of backups, which keep what they hold for longer.
 
+### Spam
+
+Each message that comes in gets a score from the layers of the spam filter. This version has the filter and no layer: every message scores 0 and goes to the Inbox. Each later version that adds one says so in the change log.
+
+- **What the score does.** From `spam.junk_threshold` on, 6 points unless set, a message goes to Junk. From `spam.refusal_threshold` on, 15 points unless set, the server refuses it at its end, and nothing of it is stored. Some findings decide alone, whatever the score. `tabellarius admin config set` changes both thresholds, for the next message.
+- **What a sender is told.** A refusal is `550 5.7.1` with a short reason, in the session of the server that brings the message, which tells its own user. This server writes to nobody about it, whatever the message asked for, as its sender may be forged.
+- **Mail to `postmaster` and `abuse`** is never refused for what it holds: a sender who was refused by mistake can write there. It goes to Junk where it would be refused. A message for one of them and for somebody else gets `452 4.5.3` for the second recipient, and the other server sends it that copy on its own.
+- **Why a message is where it is.** `tabellarius admin spam explain user01@example.org --message-id "<1@mail.example.net>"` shows its score, the thresholds there were, and what each layer found or why it was not evaluated. `--mailbox Junk --uid 12` names a message by its place.
+- **What was refused.** `tabellarius admin spam rejections` lists the refusals of the last 30 days, the latest first and one page at a time; `--since`, `--until`, `--sender-domain`, `--recipient` and `--reason` choose among them. Times are in UTC. A client is shown by a pseudonym. Past some refusals in an hour, for a network of clients or for all of them, the others are counted by reason and not detailed. That count is of a whole hour: `--since` a moment within the hour shows it too.
+- **Both commands show who writes to whom**, so each is in the audit log before it shows anything. When that fails, it shows nothing.
+- **When a layer fails**, the others decide. The metrics count it (`tabellarius_spam_layer_failures_total`), and `explain` names the layer.
+
 ### Mail that comes through another server
 
 When a server you run passes on the mail of a domain, as the old one does while a domain moves, the address that connects is that of the relay. Name it, and it may say who brought it each message:

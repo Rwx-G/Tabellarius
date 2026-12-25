@@ -12,6 +12,7 @@ use smtp_proto_tab::{
 };
 use tabellarius_crypto::CryptoError;
 use tabellarius_directory::{AccountState, Recipients, Resolution};
+use tabellarius_spam::Refusals;
 use tabellarius_tls::Negotiated;
 use tabellarius_types::id::{AccountId, QueueBlobId};
 use tabellarius_types::limits::{
@@ -111,6 +112,8 @@ struct Transaction {
     id: Option<String>,
     max_size: usize,
     recipients: Vec<Recipient>,
+    /// Set by the first recipient taken.
+    refusals: Option<Refusals>,
     /// The `RCPT` commands, whatever came of them.
     recipient_commands: usize,
     is_recipient_refused: bool,
@@ -477,6 +480,7 @@ impl Session {
             id: env_id,
             max_size,
             recipients: Vec::new(),
+            refusals: None,
             recipient_commands: 0,
             is_recipient_refused: false,
             is_recipient_deferred: false,
@@ -521,7 +525,12 @@ impl Session {
         };
         // Every answer named: one the directory learns to give has to be
         // thought about here.
-        let (accounts, tag) = match self.server.site.resolve(local_part, domain) {
+        let resolution = self.server.site.resolve(local_part, domain);
+        let refusals = match resolution.exempt_from_content_refusal() {
+            true => Refusals::Withheld,
+            false => Refusals::Made,
+        };
+        let (accounts, tag) = match resolution {
             Resolution::NotLocal => return self.refuse_recipient(Reply::NO_RELAY),
             Resolution::Unknown => {
                 if self.server.guesses.note(&transaction.peer) {
@@ -546,6 +555,10 @@ impl Session {
         );
         if taking.is_empty() {
             return self.refuse_recipient(Reply::RECIPIENT_CLOSED);
+        }
+        // One reply after the message is for all its recipients.
+        if *transaction.refusals.get_or_insert(refusals) != refusals {
+            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
         }
         transaction.recipients.push(Recipient {
             address,
@@ -726,6 +739,7 @@ impl Session {
             returned,
             id: envelope_id,
             recipients,
+            refusals: Some(refusals),
             incoming: Some(incoming),
             ..
         }) = self.transaction.take()
@@ -757,6 +771,7 @@ impl Session {
             returned,
             id: envelope_id,
             recipients,
+            refusals,
         };
         let account = envelope.only_account();
         let message = Message {
@@ -797,6 +812,8 @@ impl Session {
                 Turn::Stored(Reply::stored(&id))
             }
             Outcome::Refused => self.refuse_now(Reply::RECIPIENT_CLOSED),
+            Outcome::Rejected(reason) => self.refuse_now(Reply::rejected(reason)),
+            Outcome::Deferred => self.refuse_now(Reply::DEFERRED),
             Outcome::Temporary => self.refuse_now(Reply::NOT_NOW),
         };
         if let Err(error) = text.discard().await {

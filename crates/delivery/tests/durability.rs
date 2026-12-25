@@ -10,8 +10,9 @@
 //! even of two with the same bytes. The child is killed with SIGKILL; the
 //! parent then checks that every message answered is where it was said to
 //! be, that no delivery left two, that every message there has its blob, its
-//! bytes, its place in the Inbox and its entries in the change log, and that
-//! the database passes its integrity checks.
+//! bytes, its place in the Inbox or in Junk, the verdict that sent it there and
+//! its entries in the change log, and that the database passes its integrity
+//! checks.
 //!
 //! Beside them the child changes the mail of a second account, as sessions of
 //! its User do: each message it appends goes through every op that puts a
@@ -44,6 +45,7 @@ use tabellarius_delivery::{
 };
 use tabellarius_directory::Directory;
 use tabellarius_search::{IndexError, SearchFamily, tend};
+use tabellarius_spam::{Decision, VerdictRecord};
 use tabellarius_store::{
     BlobRefusal, CodecError, DatabaseName, DerivedBuild, DerivedTable, FlagAction, FlagChange,
     Keyword, MailboxOp, MailboxRole, OpFamily, Rebuild, Store, StoreError, Table, TableLifecycle,
@@ -55,8 +57,11 @@ use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
+#[path = "support/filter.rs"]
+mod filter;
 mod support;
 
+use filter::{goes_to_junk, sorting};
 use support::{Rng, add_account, change, check_mail, mailbox_of, start, start_with_index};
 
 /// The directory of the files of a child process; unset in the parent.
@@ -322,7 +327,7 @@ fn child_process() {
         let (store, directory) = start(&root, Arc::new(SystemClock)).await;
         let [account, changed] = users(&store, &directory).await;
         let directory = Arc::new(directory);
-        let delivery = Arc::new(Delivery::new(Arc::new(SystemClock)));
+        let delivery = Arc::new(sorting(Arc::new(SystemClock)));
         println!("{READY}");
         let mut deliveries = tokio::task::JoinSet::new();
         for _ in 0..AT_ONCE {
@@ -450,12 +455,16 @@ fn asked(root: &Path) -> BTreeMap<u64, Option<(MessageId, u32)>> {
     asked
 }
 
-/// A message of the Inbox.
+/// A message that was delivered.
 struct Row {
     /// Its number, for [`MessageId`].
     id: i64,
     thread: i64,
     mailbox: i64,
+    /// The role of this Mailbox.
+    role: String,
+    /// The bytes of its verdict.
+    verdict: Vec<u8>,
     uid: u32,
     modseq: i64,
     /// The delivery that put it there.
@@ -468,9 +477,13 @@ struct Row {
 /// An entry of the change log: `seq`, type, object, change.
 type Entry = (i64, String, i64, String);
 
-/// The messages of the Inbox by UID, once the database passed its checks.
-async fn inbox(store: &Store, account: AccountId) -> Vec<Row> {
-    let (rows, entries, counts) = store
+/// Where a delivery puts a message.
+const FILED_IN: [&str; 2] = ["inbox", "junk"];
+
+/// The messages delivered, in their order, once the database passed its
+/// checks.
+async fn delivered(store: &Store, account: AccountId) -> Vec<Row> {
+    let (rows, entries, messages, mailboxes) = store
         .read(DatabaseName::Account(account), |connection| {
             for (check, expected) in [("integrity_check", &["ok"][..]), ("foreign_key_check", &[])]
             {
@@ -482,9 +495,11 @@ async fn inbox(store: &Store, account: AccountId) -> Vec<Row> {
             }
             let rows: Vec<Row> = connection
                 .prepare(
-                    "SELECT id, thread_id, mailbox_id, uid, modseq, header_message_id, blob_id,
-                            messages.received_at, memberships.received_at
-                     FROM memberships JOIN messages ON id = message_id ORDER BY uid",
+                    "SELECT messages.id, thread_id, mailbox_id, uid, modseq, header_message_id,
+                            blob_id, messages.received_at, memberships.received_at, role, verdict
+                     FROM memberships JOIN messages ON messages.id = memberships.message_id
+                     JOIN mailboxes ON mailboxes.id = mailbox_id
+                     JOIN verdicts ON verdicts.message_id = messages.id ORDER BY modseq",
                 )?
                 .query_map([], |row| {
                     let received_at: i64 = row.get(7)?;
@@ -498,6 +513,8 @@ async fn inbox(store: &Store, account: AccountId) -> Vec<Row> {
                         delivery: (received_at - FIRST_RECEIVED_AT).cast_unsigned(),
                         message_id: row.get(5)?,
                         blob: row.get(6)?,
+                        role: row.get(9)?,
+                        verdict: row.get(10)?,
                     })
                 })?
                 .collect::<Result<_, _>>()?;
@@ -507,24 +524,29 @@ async fn inbox(store: &Store, account: AccountId) -> Vec<Row> {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })?
                 .collect::<Result<_, _>>()?;
-            // The messages, in the Inbox or not, the last UID, the last
-            // MODSEQ.
-            let counts: [i64; 3] = connection.query_row(
-                "SELECT (SELECT count(*) FROM messages), uid_next - 1, highest_modseq
-                 FROM mailboxes WHERE role = 'inbox'",
-                [],
-                |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
-            )?;
-            Ok((rows, entries, counts))
+            // Those with a Mailbox and a verdict, or without.
+            let messages: i64 =
+                connection.query_row("SELECT count(*) FROM messages", [], |row| row.get(0))?;
+            let mut mailboxes = Vec::new();
+            for role in FILED_IN {
+                let ends = "SELECT uid_next - 1, highest_modseq FROM mailboxes WHERE role = ?1";
+                let ends = connection.query_row(ends, [role], |row| {
+                    Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                mailboxes.push((role, ends));
+            }
+            Ok((rows, entries, messages, mailboxes))
         })
         .await
         .expect("read");
-    let count = rows.len() as i64;
-    assert_eq!(counts[..2], [count, count]);
-    if let Some(last) = rows.last() {
-        assert_eq!(counts[2], last.modseq);
+    assert_eq!(messages, rows.len() as i64);
+    for (role, (last_uid, highest_modseq)) in mailboxes {
+        let filed: Vec<&Row> = rows.iter().filter(|row| row.role == role).collect();
+        assert!(filed.iter().map(|row| row.uid).eq(1..=last_uid), "{role}");
+        if let Some(last) = filed.last() {
+            assert_eq!(highest_modseq, last.modseq);
+        }
     }
-    assert!(rows.iter().map(|row| row.uid).eq(1..=rows.len() as u32));
     assert!(rows.is_sorted_by(|one, next| one.modseq < next.modseq));
     assert_eq!(entries, entries_of(&rows));
     rows
@@ -646,7 +668,7 @@ async fn check(root: &Path) -> Seen {
     }
     check_mail(&store, account).await;
     let destroyed = check_changes(root, &store, changed).await;
-    let rows = inbox(&store, account).await;
+    let rows = delivered(&store, account).await;
 
     let asked = asked(root);
     // Each row is of a delivery of its own, so a message is not there twice
@@ -656,6 +678,10 @@ async fn check(root: &Path) -> Seen {
         let number = row.delivery;
         assert!(asked.contains_key(&number), "nobody asked for {number}");
         assert_eq!(row.message_id, message_id(content_of(number)));
+        let is_junk = goes_to_junk(&received(number));
+        assert_eq!(row.role, FILED_IN[usize::from(is_junk)], "{number}");
+        let verdict = VerdictRecord::from_bytes(&row.verdict).expect("of this build");
+        assert_eq!(verdict.decision == Decision::Junk, is_junk, "{number}");
         let other = by_delivery.insert(number, row);
         assert!(other.is_none(), "delivery {number} is there twice");
     }

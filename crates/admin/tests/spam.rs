@@ -1,0 +1,238 @@
+//! The routes that show what the spam filter did, over a real store.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use common::{Scratch, admin, call, open_store, uri};
+use serde_json::{Value, json};
+use tabellarius_admin::{
+    ACCOUNTS_PATH, DOMAINS_PATH, RejectionList, RejectionWhat, SPAM_REJECTIONS_PATH,
+    SPAM_VERDICTS_SEGMENT, for_local_peer, router,
+};
+use tabellarius_config::SettingsBuilder;
+use tabellarius_spam::{RefusalReason, Rejection, ServerFindings, log_rejection};
+use tabellarius_store::{DatabaseName, JOURNAL_COMMIT_INTERVAL, Store};
+use tabellarius_types::ManualClock;
+use tabellarius_types::limits::REJECTIONS_READ_PER_PAGE;
+
+const AT: i64 = 1_796_515_200_000;
+
+struct Api {
+    peer: Router,
+    store: Arc<Store>,
+    clock: Arc<ManualClock>,
+    _scratch: Scratch,
+}
+
+impl Api {
+    /// The API as a local peer has it, with the account `user01@example.org`.
+    async fn new(name: &str) -> Self {
+        let scratch = Scratch::new(name);
+        let clock = Arc::new(ManualClock::new(AT));
+        let store = open_store(&scratch, Arc::clone(&clock)).await;
+        let admin = admin(SettingsBuilder::default(), &store, Arc::clone(&clock)).await;
+        let api = Self {
+            peer: for_local_peer(router(admin), 1000),
+            store,
+            clock,
+            _scratch: scratch,
+        };
+        for (path, body) in [
+            (DOMAINS_PATH, json!({ "name": "example.org" })),
+            (ACCOUNTS_PATH, json!({ "address": "user01@example.org" })),
+        ] {
+            let (status, text) = api.post(path, &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+        api
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri(path))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("valid");
+        let (status, _, body) = call(self.peer.clone(), request).await;
+        (status, String::from_utf8(body).expect("text"))
+    }
+
+    async fn explain(&self, body: &Value) -> (StatusCode, String) {
+        let path = format!("{ACCOUNTS_PATH}/user01%40example.org/{SPAM_VERDICTS_SEGMENT}");
+        self.post(&path, body).await
+    }
+
+    /// Logs a refusal from `sender` to `recipient`.
+    async fn refuse(&self, sender: &str, recipient: &str) {
+        let rejection = Rejection {
+            at_unix_ms: AT,
+            reason: RefusalReason::ScoreTooHigh,
+            client: None,
+            network: Some(sender.to_owned()),
+            sender: Some(sender),
+            recipients: vec![recipient],
+            findings: &ServerFindings::default(),
+        };
+        let logged = log_rejection(&self.store, rejection).await;
+        logged.expect("handed over");
+        self.clock.elapse(JOURNAL_COMMIT_INTERVAL);
+        self.store.commit_due_journals().await.expect("committed");
+    }
+
+    /// The audited readings, each with its target and its reason.
+    async fn readings(&self) -> Vec<(String, String, Option<String>)> {
+        let readings = self.store.read(DatabaseName::Global, |connection| {
+            let mut entries = connection.prepare(
+                "SELECT action, target_kind, reason FROM audit_entries
+                 WHERE action LIKE 'spam.%' ORDER BY position",
+            )?;
+            let rows = entries.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect()
+        });
+        readings.await.expect("read")
+    }
+
+    /// Has every later entry of the audit log refused, as it is once its end
+    /// was altered.
+    async fn alter_the_audit_log(&self) {
+        let altered = self
+            .store
+            .tamper(DatabaseName::Global, "DELETE FROM audit_end");
+        altered.await.expect("altered");
+    }
+}
+
+#[tokio::test]
+async fn the_refusals_are_found_by_what_is_asked_and_the_reading_is_audited() {
+    let api = Api::new("rejections").await;
+    api.refuse("a@example.net", "user01@example.org").await;
+    api.refuse("b@caf\u{e9}.example", "user02@example.org")
+        .await;
+    for (search, senders) in [
+        (json!({}), &["b@caf\u{e9}.example", "a@example.net"][..]),
+        (
+            json!({ "sender_domain": "EXAMPLE.net" }),
+            &["a@example.net"],
+        ),
+        (
+            json!({ "sender_domain": "xn--caf-dma.example" }),
+            &["b@caf\u{e9}.example"],
+        ),
+        (
+            json!({ "recipient": "user01@example.org", "reason": "score-too-high" }),
+            &["a@example.net"],
+        ),
+        (json!({ "until_unix_ms": AT }), &[]),
+        (json!({ "since_unix_ms": AT + 1 }), &[]),
+        (json!({ "reason": "dmarc-reject" }), &[]),
+    ] {
+        let before = api.readings().await.len();
+        let (status, text) = api.post(SPAM_REJECTIONS_PATH, &search).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let page: RejectionList = serde_json::from_str(&text).expect("a page");
+        let found: Vec<_> = page
+            .rejections
+            .iter()
+            .map(|row| match &row.what {
+                RejectionWhat::One { sender, .. } => sender.as_deref().expect("a sender"),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(found, senders, "{search}");
+        assert_eq!(page.next, None);
+        assert_eq!(api.readings().await.len(), before + 1, "{search}");
+    }
+    let read = ("spam.rejection_log.read".to_owned(), "log".to_owned(), None);
+    assert!(api.readings().await.iter().all(|reading| *reading == read));
+
+    for (search, why) in [
+        (json!({ "reason": "because" }), "score-too-high"),
+        (json!({ "after": "there" }), "`after`"),
+        (json!({ "sender": "a" }), "sender"),
+    ] {
+        let (status, text) = api.post(SPAM_REJECTIONS_PATH, &search).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(text.contains(why), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_message_is_said_to_be_so_and_the_reading_is_audited() {
+    let api = Api::new("explain").await;
+    let asked = json!({ "message": { "message_id": "<a@example.net>" }, "reason": "a ticket" });
+    let (status, text) = api.explain(&asked).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+    assert!(text.contains("no such message"), "{text}");
+    let reason = Some("a ticket".to_owned());
+    let read = ("spam.verdict.read".to_owned(), "account".to_owned(), reason);
+    assert_eq!(api.readings().await, [read]);
+
+    let place = json!({ "message": { "place": { "mailbox": "a//b", "uid": 1 } } });
+    let (status, text) = api.explain(&place).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert_eq!(api.readings().await.len(), 1, "nothing was looked for");
+}
+
+#[tokio::test]
+async fn nothing_is_shown_that_the_audit_log_did_not_record() {
+    let api = Api::new("not-audited").await;
+    api.refuse("a@example.net", "user01@example.org").await;
+    api.alter_the_audit_log().await;
+    let message = json!({ "message": { "message_id": "a@example.net" } });
+    for (status, text) in [
+        api.post(SPAM_REJECTIONS_PATH, &json!({})).await,
+        api.explain(&message).await,
+    ] {
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+        assert!(text.contains("nothing is shown"), "{text}");
+        assert!(!text.contains("example"), "{text}");
+    }
+    assert_eq!(api.readings().await, []);
+}
+
+/// A search that finds nothing for long is one reading, told when it begins and
+/// when it ends. One that finds something is told each time.
+#[tokio::test]
+async fn each_page_that_says_something_is_audited() {
+    let api = Api::new("pages").await;
+    let read = i64::from(REJECTIONS_READ_PER_PAGE);
+    let rows = format!(
+        "WITH RECURSIVE n (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < {})
+         INSERT INTO spam_rejections (at, reason, count)
+         SELECT {AT} + n, 'score-too-high', 1 FROM n",
+        2 * read + 1
+    );
+    let inserted = api.store.tamper(DatabaseName::Global, rows).await;
+    inserted.expect("inserted");
+    // The first has the next page, the second is empty and others follow, the
+    // third is the last one.
+    let mut after = None;
+    for (place, readings) in [1, 1, 2].into_iter().enumerate() {
+        let search = json!({ "sender_domain": "example.net", "after": after });
+        let (status, text) = api.post(SPAM_REJECTIONS_PATH, &search).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let page: RejectionList = serde_json::from_str(&text).expect("a page");
+        assert_eq!(page.rejections, []);
+        assert_eq!(page.next.is_none(), place == 2, "{place}");
+        assert_eq!(api.readings().await.len(), readings, "{place}");
+        after = page.next;
+    }
+    // With something in it, a page in the middle is told too.
+    let mut after = None;
+    for readings in 3..6 {
+        let (_, text) = api
+            .post(SPAM_REJECTIONS_PATH, &json!({ "after": after }))
+            .await;
+        let page: RejectionList = serde_json::from_str(&text).expect("a page");
+        assert!(!page.rejections.is_empty());
+        assert_eq!(api.readings().await.len(), readings);
+        after = Some(page.next.expect("others follow"));
+    }
+}

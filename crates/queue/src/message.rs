@@ -13,7 +13,8 @@ use tabellarius_types::id::{AccountId, Id256Error, QueueBlobId};
 use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, INBOUND_ENVELOPE_ID_MAX_BYTES, INBOUND_HELLO_MAX_BYTES,
     INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES,
-    INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX, TRACE_LINE_MAX_BYTES,
+    INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX,
+    SPAM_FINDINGS_RECORD_MAX_BYTES, TRACE_LINE_MAX_BYTES,
 };
 use tabellarius_types::peer::OriginalClient;
 
@@ -189,6 +190,28 @@ impl fmt::Debug for Target {
     }
 }
 
+/// What the spam filter found in a message before it was accepted, in a format
+/// of the crate `spam`: each copy is judged by it. Empty for a message an older
+/// build accepted, which knew of none.
+///
+/// It may quote the message, so its `Debug` has its length.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Findings(pub Vec<u8>);
+
+impl fmt::Debug for Findings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Findings({} bytes)", self.0.len())
+    }
+}
+
+impl Findings {
+    /// Refuses findings that are longer than a record may hold.
+    pub(crate) fn check(&self) -> Result<(), InvalidMessage> {
+        bounded("findings", self.0.len(), SPAM_FINDINGS_RECORD_MAX_BYTES)
+    }
+}
+
 /// What became of the copy of one account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
@@ -298,9 +321,12 @@ fn bounded(field: &'static str, bytes: usize, limit: usize) -> Result<(), Invali
 
 /// The first byte of the envelope a row holds: the version of what follows.
 /// The rows of the open records outlive an update, so a build that changes
-/// [`Envelope`], or a type in it, writes another version and still reads this
-/// one.
-const ENVELOPE_VERSION: u8 = 1;
+/// [`Envelope`], or a type in it, writes another version and still reads those
+/// before. This one has the findings after the envelope.
+const ENVELOPE_VERSION: u8 = 2;
+
+/// The version that has the envelope alone.
+const ENVELOPE_ALONE: u8 = 1;
 
 /// Why the envelope of a row cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -317,18 +343,21 @@ pub enum EnvelopeError {
 }
 
 impl Envelope {
-    /// The envelope as a row holds it.
-    pub(crate) fn to_row(&self) -> Result<Vec<u8>, CodecError> {
+    /// The envelope and what goes with it, as a row holds them.
+    pub(crate) fn to_row(&self, findings: &Findings) -> Result<Vec<u8>, CodecError> {
         let mut row = vec![ENVELOPE_VERSION];
-        row.extend(encode_payload(self)?);
+        row.extend(encode_payload(&(self, findings))?);
         Ok(row)
     }
 
-    /// The envelope a row holds as `row`.
-    pub(crate) fn from_row(row: &[u8]) -> Result<Self, EnvelopeError> {
+    /// What a row holds as `row`.
+    pub(crate) fn from_row(row: &[u8]) -> Result<(Self, Findings), EnvelopeError> {
         match row.split_first() {
             None => Err(EnvelopeError::Empty),
-            Some((&ENVELOPE_VERSION, envelope)) => Ok(decode_payload(envelope)?),
+            Some((&ENVELOPE_VERSION, both)) => Ok(decode_payload(both)?),
+            Some((&ENVELOPE_ALONE, envelope)) => {
+                Ok((decode_payload(envelope)?, Findings::default()))
+            }
             Some((&version, _)) => Err(EnvelopeError::UnknownVersion(version)),
         }
     }

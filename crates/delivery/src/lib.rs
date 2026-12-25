@@ -14,7 +14,12 @@
 //! 3. The trace headers are put before the message, and what it says about
 //!    itself is read (`mime`), with the text it is found by
 //!    ([`tabellarius_search`]).
-//! 4. The steps of [`Step`] come here, each with the story that brings it.
+//! 4. The spam filter ([`tabellarius_spam`]) judges it, unless it is an import.
+//!    The message keeps its memory meanwhile and gives its place among the
+//!    readers back: a filter that waits for the network holds no other mail up.
+//!    The filter may refuse it, else it says whether the copy goes to the Inbox
+//!    or to Junk, with a record that explains why. The other steps of [`Step`]
+//!    come here, each with the story that brings it.
 //! 5. The bytes are written as a blob, sealed and synced.
 //! 6. The op that names the blob is committed with the rows of the message in
 //!    the full-text index, then the answer is given.
@@ -39,7 +44,9 @@
 //! the one place that chooses its way: a message for one account goes through
 //! [`Delivery::deliver`], one for several is first made durable as a record of
 //! `queue.db` ([`tabellarius_queue`]), so that the sender waits for one commit
-//! and not for each account. The intent [`FanOut`] starts in that commit, and
+//! and not for each account. It is judged before it is recorded, once for all
+//! of them: nobody can refuse it afterwards. The record keeps what was found,
+//! and each copy is filed by it. The intent [`FanOut`] starts in that commit, and
 //! [`Reception::run`] makes the copies:
 //!
 //! - Each copy is a delivery like another: same bytes, same steps, same turns.
@@ -98,9 +105,11 @@ mod tries;
 mod turns;
 
 pub use append::{AppendError, AppendTarget, AppendedBytes};
-pub use content::IncomingMessage;
+pub use content::{IncomingMessage, MayBeStored};
 pub use fan_out::FanOut;
-pub use pipeline::{Delivered, Delivery, DeliveryError, ReadingTurn, Recipient, TakenMemory};
+pub use pipeline::{
+    Delivered, Delivery, DeliveryError, Judgements, ReadingTurn, Recipient, Refused, TakenMemory,
+};
 pub use read_again::read_message;
 pub use reception::{Destination, Receipt, ReceiveError, ReceivedMail, Reception};
 pub use steps::{Origin, Step};

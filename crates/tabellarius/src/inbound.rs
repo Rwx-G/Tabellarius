@@ -10,13 +10,18 @@
 //! account, or, for several, once it is in a durable record, from which each
 //! gets its copy: which of the two is not known here. The sender waits for
 //! the answer no longer than
-//! [`SMTP_SENDER_PATIENCE`](tabellarius_types::limits::SMTP_SENDER_PATIENCE),
-//! so a delivery whose text was not read to its end within
-//! [`SMTP_DELIVERY_TIMEOUT`] is given up: the answer is temporary, and
-//! nothing of the message can be stored afterwards, since its text can no
-//! longer be read, and no copy nor record is committed before all of it was.
-//! Once the text was read, the delivery goes to its commit however long that
-//! takes, and the answer says what became of it.
+//! [`SMTP_SENDER_PATIENCE`](tabellarius_types::limits::SMTP_SENDER_PATIENCE).
+//! The reception asks once whether it may still store the message, when it has
+//! read it to its end and the spam filter has judged it. A delivery that has
+//! not come so far within [`SMTP_DELIVERY_TIMEOUT`], or when the server stops
+//! waiting, is given up: the answer is temporary, and nothing of the message
+//! can be stored afterwards, since the reception is told no and the text can no
+//! longer be read. After a yes the delivery goes to its commit however long
+//! that takes, and the answer says what became of it.
+//!
+//! A message the spam filter refuses is refused in the session, and has a row
+//! in the rejection log. Nothing is sent to anybody about it: its sender may be
+//! forged.
 //!
 //! One case stays uncertain, as SMTP has it (RFC 5321, section 4.5.3.2.6): a
 //! sender that leaves before the answer sends the message again, and a
@@ -56,6 +61,7 @@ use crate::logging::describe;
 use crate::metrics::{Inbound, Metrics};
 use crate::pseudonyms::{Kind, Pseudonyms};
 use crate::settings::SmtpInboundSettings;
+use crate::spam::RejectionLog;
 
 const CAPS: Caps = Caps {
     all: SMTP_CONNECTIONS_MAX,
@@ -102,10 +108,12 @@ impl Site for InboundSite {
 pub(crate) struct Deliveries {
     store: Arc<Store>,
     reception: Arc<Reception>,
+    rejections: RejectionLog,
     /// How many are under way.
     under_way: Arc<watch::Sender<usize>>,
-    /// Cancelled when the server does not wait any longer: a delivery whose
-    /// text was not read to its end is then given up, one to come included.
+    /// Cancelled when the server does not wait any longer: a delivery that has
+    /// not asked whether it may store its message is then given up, one to come
+    /// included.
     giving_up: CancellationToken,
 }
 
@@ -153,7 +161,9 @@ impl Drop for Fate {
                 let size = self.size;
                 tracing::info!(id, account, size, "message stored after its session ended");
             }
-            Some(Outcome::Refused | Outcome::Temporary) => {
+            Some(
+                Outcome::Refused | Outcome::Rejected(_) | Outcome::Deferred | Outcome::Temporary,
+            ) => {
                 tracing::info!(id, "message not stored, and its session had ended");
             }
             None => tracing::warn!(id, "a message was left in its delivery, and may be stored"),
@@ -177,10 +187,15 @@ async fn deliver(
 }
 
 impl Deliveries {
-    pub(crate) fn new(store: Arc<Store>, reception: Arc<Reception>) -> Self {
+    pub(crate) fn new(
+        store: Arc<Store>,
+        reception: Arc<Reception>,
+        rejections: RejectionLog,
+    ) -> Self {
         Self {
             store,
             reception,
+            rejections,
             under_way: Arc::new(watch::Sender::new(0)),
             giving_up: CancellationToken::new(),
         }
@@ -196,11 +211,22 @@ impl Deliveries {
     /// Has `message` received, or gives it up once it is too late.
     async fn store(&self, message: Message) -> Outcome {
         let id = message.id.clone();
-        let gate = Arc::new(TextGate::default());
+        let gate = Arc::new(DeliveryGate::default());
         let mail = received(message, &gate);
         let reception = self.reception.receive(&self.store, mail);
         match self.in_time(&gate, reception).await {
             Some(Ok(_)) => Outcome::Stored,
+            Some(Err(ReceiveError::NotDelivered(DeliveryError::Refused(refused)))) => {
+                self.rejections.note(&self.store, &id, &refused).await;
+                Outcome::Rejected(refused.reason)
+            }
+            // As it should be, and no row of the rejection log: a sender the
+            // filter does not know yet comes back, and a flood of them would
+            // take the place of the refusals.
+            Some(Err(ReceiveError::NotDelivered(DeliveryError::Deferred))) => {
+                self.rejections.metrics.count_deferral();
+                Outcome::Deferred
+            }
             Some(Err(error)) => {
                 let outcome = outcome_of(&error);
                 if outcome == Outcome::Temporary {
@@ -215,10 +241,14 @@ impl Deliveries {
         }
     }
 
-    /// What `delivery` gives, or nothing when the text it reads through
-    /// `gate` was not read to its end in time. It is dropped then, and what
-    /// goes on of it all the same finds the gate closed.
-    async fn in_time<T>(&self, gate: &TextGate, delivery: impl Future<Output = T>) -> Option<T> {
+    /// What `delivery` gives, or nothing when it did not pass `gate` in time.
+    /// It is dropped then, and what goes on of it all the same finds the gate
+    /// closed.
+    async fn in_time<T>(
+        &self,
+        gate: &DeliveryGate,
+        delivery: impl Future<Output = T>,
+    ) -> Option<T> {
         let mut delivery = pin!(delivery);
         let too_late = async {
             tokio::select! {
@@ -246,6 +276,10 @@ fn outcome_of(error: &ReceiveError) -> Outcome {
         ReceiveError::NotDelivered(error) => match error {
             // It was closed after the peer named it, or all of them were.
             DeliveryError::AccountClosed => Outcome::Refused,
+            DeliveryError::Refused(refused) => Outcome::Rejected(refused.reason),
+            DeliveryError::Deferred => Outcome::Deferred,
+            // Too late, or the server stops: the sender tries again.
+            DeliveryError::GivenUp => Outcome::Temporary,
             // The disk, the store, or a spool file that changed.
             DeliveryError::Unreadable(_) | DeliveryError::NotStored(_) => Outcome::Temporary,
             // An account is closed long before it is gone, and a closed one
@@ -269,7 +303,7 @@ fn outcome_of(error: &ReceiveError) -> Outcome {
 /// `message` as the reception takes it, which reads its text through `gate`.
 fn received(
     message: Message,
-    gate: &Arc<TextGate>,
+    gate: &Arc<DeliveryGate>,
 ) -> ReceivedMail<impl Fn() -> GatedText<SpoolReader> + Send + 'static> {
     let Message {
         id: received_id,
@@ -300,7 +334,7 @@ fn received(
                 }),
         });
     }
-    let gate = Arc::clone(gate);
+    let (gate, at_commit) = (Arc::clone(gate), Arc::clone(gate));
     ReceivedMail {
         envelope: tabellarius_queue::Envelope {
             peer: envelope.peer.address(),
@@ -324,61 +358,64 @@ fn received(
             text: text.reader(),
             gate: Arc::clone(&gate),
         },
+        refusals: envelope.refusals,
+        may_be_stored: Box::new(move || at_commit.store()),
     }
 }
 
-/// Whether the text of a message may be read, by all of its readers: it is
-/// read again when it has to be written again. The reception commits nothing
-/// of a text it did not read to its end, so a delivery whose gate is closed
-/// in time stores nothing, wherever it is.
+/// Whether a delivery may go on. It passes once, when it asks to store its
+/// message, or is closed before and then stores nothing, wherever it is.
 #[derive(Default)]
-struct TextGate(Mutex<TextState>);
+struct DeliveryGate(Mutex<Passage>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum TextState {
+enum Passage {
     #[default]
     Open,
-    ReadToItsEnd,
+    Storing,
     Closed,
 }
 
-impl TextGate {
-    /// Has every later reading fail, unless the text was read to its end:
-    /// says whether it does.
+impl DeliveryGate {
+    /// Closes it, unless the message is being stored: says whether it did.
     fn close(&self) -> bool {
-        self.pass(TextState::Closed) != TextState::ReadToItsEnd
+        self.go(Passage::Closed) != Passage::Storing
+    }
+
+    /// Goes past it, unless it is closed: says whether it did.
+    fn store(&self) -> bool {
+        self.go(Passage::Storing) != Passage::Closed
+    }
+
+    fn is_closed(&self) -> bool {
+        self.go(Passage::Open) == Passage::Closed
     }
 
     /// Goes from open to `next`, and gives the state there was.
-    fn pass(&self, next: TextState) -> TextState {
+    fn go(&self, next: Passage) -> Passage {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let before = *state;
-        if before == TextState::Open {
+        if before == Passage::Open {
             *state = next;
         }
         before
     }
 }
 
-/// The text of a message, for as long as its gate is open.
+/// The text of a message, which cannot be read once its gate is closed: a
+/// reader that waited for the disk stops there, and lets go of what it holds.
 struct GatedText<R> {
     text: R,
-    gate: Arc<TextGate>,
+    gate: Arc<DeliveryGate>,
 }
 
 impl<R: Read> Read for GatedText<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.text.read(buffer)?;
-        // The end is given last, so the gate cannot close behind it.
-        let next = if read == 0 && !buffer.is_empty() {
-            TextState::ReadToItsEnd
-        } else {
-            TextState::Open
-        };
-        match self.gate.pass(next) {
-            TextState::Closed => Err(io::ErrorKind::TimedOut.into()),
-            TextState::Open | TextState::ReadToItsEnd => Ok(read),
+        if self.gate.is_closed() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
+        Ok(read)
     }
 }
 

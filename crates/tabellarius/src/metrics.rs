@@ -15,6 +15,7 @@ use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
 use tabellarius_sandbox::{Answer, Unknown};
 use tabellarius_smtp::{Event, Guesses};
+use tabellarius_spam::{Decision, LayerFailure};
 use tabellarius_store::Spool;
 
 /// The name of `event` in the metrics.
@@ -195,6 +196,10 @@ pub(crate) struct Metrics {
     imap_events: Family<[(&'static str, &'static str); 1], Counter>,
     /// The pictures of messages nothing is known of, by cause.
     pictures: Family<[(&'static str, &'static str); 1], Counter>,
+    /// What the spam filter decided, never of whom.
+    spam_verdicts: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The layers of the filter that were not evaluated, by cause.
+    spam_layer_failures: Family<[(&'static str, &'static str); 2], Counter>,
     inbound_usage: InboundUsage,
 }
 
@@ -285,6 +290,18 @@ impl Metrics {
             "Pictures of messages, by what is known of them",
             pictures.clone(),
         );
+        let spam_verdicts = Family::default();
+        registry.register(
+            "spam_verdicts",
+            "Copies the spam filter filed in the Inbox or in Junk, and messages it refused",
+            spam_verdicts.clone(),
+        );
+        let spam_layer_failures = Family::default();
+        registry.register(
+            "spam_layer_failures",
+            "Layers of the spam filter that were not evaluated for a message or a copy",
+            spam_layer_failures.clone(),
+        );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
         Self {
@@ -303,6 +320,8 @@ impl Metrics {
             refused_imap_connections,
             imap_events,
             pictures,
+            spam_verdicts,
+            spam_layer_failures,
             inbound_usage,
         }
     }
@@ -343,6 +362,30 @@ impl Metrics {
                 .get_or_create(&[("answer", picture_name(answer))])
                 .inc();
         }
+    }
+
+    /// Counts where the spam filter filed a copy, or that it refused a message
+    /// when there is no `decision`.
+    pub(crate) fn count_verdict(&self, decision: Option<Decision>) {
+        self.count_decision(decision.map_or("refused", Decision::name));
+    }
+
+    /// Counts a message whose sender the spam filter has try again later.
+    pub(crate) fn count_deferral(&self) {
+        self.count_decision("deferred");
+    }
+
+    fn count_decision(&self, decision: &'static str) {
+        self.spam_verdicts
+            .get_or_create(&[("decision", decision)])
+            .inc();
+    }
+
+    /// Counts a layer of the spam filter that was not evaluated.
+    pub(crate) fn count_layer_failure(&self, LayerFailure { layer, cause }: LayerFailure) {
+        self.spam_layer_failures
+            .get_or_create(&[("layer", layer), ("cause", cause.name())])
+            .inc();
     }
 
     /// Shows from now on what `inbound` holds.
@@ -401,6 +444,11 @@ mod tests {
         ] {
             failed_sign_ins(protocol, by);
         }
+        for decision in [Some(Decision::Inbox), Some(Decision::Junk), None, None] {
+            metrics.count_verdict(decision);
+        }
+        let (layer, cause) = ("some-layer", tabellarius_spam::Cause::Late);
+        metrics.count_layer_failure(LayerFailure { layer, cause });
         let text = metrics.exposed();
         assert!(
             text.contains("tabellarius_process_internal_failures_total 1"),
@@ -419,6 +467,10 @@ mod tests {
             "tabellarius_auth_failed_sign_ins_total{protocol=\"imap\"} 2",
             "tabellarius_auth_failed_sign_ins_total{protocol=\"dav\"} 1",
             "tabellarius_auth_limited_sign_ins_total{protocol=\"imap\",by=\"source\"} 1",
+            "tabellarius_spam_verdicts_total{decision=\"inbox\"} 1",
+            "tabellarius_spam_verdicts_total{decision=\"junk\"} 1",
+            "tabellarius_spam_verdicts_total{decision=\"refused\"} 2",
+            "tabellarius_spam_layer_failures_total{layer=\"some-layer\",cause=\"late\"} 1",
         ] {
             assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
         }

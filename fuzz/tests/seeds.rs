@@ -558,6 +558,16 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// The first bytes ever written of each kind of record.
+fn spam_record_seeds() -> BTreeMap<String, Vec<u8>> {
+    let fixtures = manifest_dir().join("../crates/spam/tests/fixtures");
+    named(["findings", "verdict"].map(|kind| {
+        let file = fixtures.join(format!("{kind}.v1.hex"));
+        let text = std::fs::read_to_string(file).expect("a fixture");
+        (kind, from_hex(&text))
+    }))
+}
+
 fn id_seeds() -> BTreeMap<String, Vec<u8>> {
     let keys = Keys::get();
     let account = AccountId::from_allocated(NonZeroU64::new(42).expect("not zero"));
@@ -1479,6 +1489,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("sandbox_picture", &picture_seeds());
     derived_seeds("sandbox_answer", &answer_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
+    derived_seeds("spam_record", &spam_record_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(
         "master_key_credential",

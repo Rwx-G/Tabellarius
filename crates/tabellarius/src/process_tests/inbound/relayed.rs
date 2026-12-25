@@ -390,3 +390,55 @@ fn a_message_relayed_for_several_accounts_is_in_each_of_them() {
         }
     }
 }
+
+/// A forged sender may ask for a report, and gets none: the mail server of its
+/// domain sees no connection but the one of the test, which shows that it
+/// would have seen another.
+#[test]
+#[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
+fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
+    const FORGED: &str = "MAIL FROM:<forged@peer.test> RET=FULL\r\n";
+    let harness = Harness::start();
+    let from = length_of_the_log();
+    let own = (Ipv4Addr::LOCALHOST, 25).into();
+    let text = text_of(1, 1_000);
+    let mut peer = Peer::connect(own).expect("connected");
+    for (said, code) in [
+        ("EHLO client.example.net\r\n", "250 "),
+        (FORGED, "250 "),
+        (
+            "RCPT TO:<nobody@letters.test> NOTIFY=FAILURE\r\n",
+            "550 5.1.1 ",
+        ),
+        (
+            &format!("RCPT TO:<{RECIPIENT}> NOTIFY=SUCCESS,FAILURE\r\n"),
+            "250 ",
+        ),
+        ("DATA\r\n", "354 "),
+        (&on_the_wire(&text), "250 "),
+    ] {
+        let reply = peer.say(said).expect("told");
+        assert!(reply.starts_with(code), "{said}: {reply}");
+    }
+    wait_until("the message is stored", || harness.ended("stored") == 1);
+    // A server that writes to its peers has begun by then.
+    std::thread::sleep(Duration::from_secs(5));
+    let control = Peer::connect(harness.relay).expect("connected");
+    let address = control.0.get_ref().local_addr().expect("connected").ip();
+    let connections = || {
+        let path = std::env::var(PEER_LOG).expect("the log of the mail server");
+        let log = std::fs::read(path).expect("read");
+        let log = String::from_utf8_lossy(&log[from..]).into_owned();
+        let of_this_host = format!("[{address}]");
+        let is_one =
+            |line: &&str| line.contains(": connect from ") && line.ends_with(&of_this_host);
+        log.lines().filter(is_one).count()
+    };
+    wait_until("the mail server of the harness logs a connection", || {
+        connections() > 0
+    });
+    assert_eq!(connections(), 1);
+    drop(control);
+    let (mail, []) = harness.stop([]);
+    assert_eq!(mail.len(), 1);
+}

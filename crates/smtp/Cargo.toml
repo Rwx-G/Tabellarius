@@ -13,6 +13,7 @@ publish = false
 smtp-proto-tab.workspace = true
 tabellarius-crypto.workspace = true
 tabellarius-directory.workspace = true
+tabellarius-spam.workspace = true
 tabellarius-store.workspace = true
 tabellarius-tls.workspace = true
 tabellarius-types.workspace = true

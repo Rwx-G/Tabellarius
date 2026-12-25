@@ -14,8 +14,9 @@
 //! After some of the kills the parent goes on as the next start of a server
 //! does, until no flow is open, and checks that every message acknowledged is
 //! once in each of its accounts, that each other one is once in all of them or
-//! in none, that no copy is anywhere else or cut short, and that no record or
-//! body is left. After the others it checks only that no account has a message
+//! in none, that no copy is anywhere else or cut short, that all the copies of a
+//! message are in the Inbox or all in Junk, as the filter said before it was
+//! recorded, and that no record or body is left. After the others it checks only that no account has a message
 //! twice, and the next child starts on what the kill left: it goes on with the
 //! flows while it receives, and is killed in its turn.
 
@@ -32,15 +33,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use tabellarius_delivery::{Delivery, Destination, FanOut, Receipt, ReceivedMail, Reception};
+use tabellarius_delivery::{Destination, FanOut, Receipt, ReceivedMail, Reception};
 use tabellarius_directory::Directory;
-use tabellarius_store::{DatabaseName, Store};
+use tabellarius_spam::Refusals;
+use tabellarius_store::{DatabaseName, Store, WhichMessage};
 use tabellarius_types::alert::RecordingAlerts;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::{Clock, SystemClock};
 
+#[path = "support/filter.rs"]
+mod filter;
 mod support;
 
+use filter::{goes_to_junk, sorting};
 use support::{Rng, add_account, envelope, start};
 
 /// The directory of the files of a child process; unset in the parent.
@@ -119,9 +124,13 @@ fn accounts_of(number: u64) -> BTreeSet<usize> {
     accounts
 }
 
+fn message_id(number: u64) -> String {
+    format!("{number}@example.org")
+}
+
 /// The bytes of message `number`.
 fn text_of(number: u64) -> Vec<u8> {
-    let mut text = format!("Message-ID: <{number}@example.org>\r\n\r\n").into_bytes();
+    let mut text = format!("Message-ID: <{}>\r\n\r\n", message_id(number)).into_bytes();
     let mut rng = Rng(!number);
     // Small ones mostly, so that a kill lands in every step.
     let length = rng.below(LONGEST) >> rng.below(12);
@@ -143,6 +152,8 @@ fn mail(
         destinations: destinations.collect(),
         received_at_unix_ms: FIRST_RECEIVED_AT + number.cast_signed(),
         text: move || Cursor::new(text.clone()),
+        refusals: Refusals::Made,
+        may_be_stored: Box::new(|| true),
     }
 }
 
@@ -166,7 +177,7 @@ impl Server {
         let mut accounts: Vec<_> = directory.snapshot().accounts().keys().copied().collect();
         accounts.sort_unstable();
         let directory = Arc::new(directory);
-        let delivery = Arc::new(Delivery::new(clock.clone()));
+        let delivery = Arc::new(sorting(clock.clone()));
         let reception = Reception::new(clock, delivery, Arc::clone(&directory));
         Self {
             store,
@@ -412,6 +423,20 @@ async fn check(root: &Path) -> Seen {
                 body == [&trace[..], &text_of(*number)].concat(),
                 "the bytes of {number}"
             );
+            let place = server
+                .store
+                .judged_messages(account, WhichMessage::Identifier(message_id(*number)));
+            let [place] = &place.await.expect("read")[..] else {
+                panic!("message {number} is there once");
+            };
+            let mailbox = if goes_to_junk(&text_of(*number)) {
+                "Junk"
+            } else {
+                "Inbox"
+            };
+            let mailboxes: Vec<_> = place.places.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(mailboxes, [mailbox], "message {number}");
+            assert!(place.verdict.is_some(), "message {number}");
             seen.copies += 1;
         }
     }

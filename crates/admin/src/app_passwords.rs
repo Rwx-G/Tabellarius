@@ -187,7 +187,7 @@ impl<S: Send + Sync> FromRequestParts<S> for PathAppPassword {
 }
 
 /// The account at `address`, or the answer that says there is none.
-fn account_at(admin: &Admin, address: &Address) -> Result<AccountId, Box<Response>> {
+pub(crate) fn account_at(admin: &Admin, address: &Address) -> Result<AccountId, Box<Response>> {
     let found = admin
         .directory
         .snapshot()

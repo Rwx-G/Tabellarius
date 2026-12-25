@@ -22,12 +22,13 @@ use tabellarius_admin::{
     CERTIFICATES_PATH, CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen, CertificateGroup,
     CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH, DnsRecordToPublish, DnssecState,
     DomainAddition, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState,
-    IssuedLink, KeyOutcome, Leading, Listed, MTA_STS_MODE_SEGMENT, MtaStsModeChange, MtaStsModeSet,
-    NameAddition, NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset,
-    PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH, Removal,
-    ReputationKeyChange, ReputationKeyChanged, SETTINGS_PATH, STATUS_PATH, SettingChange,
+    IssuedLink, KeyOutcome, Leading, Listed, MTA_STS_MODE_SEGMENT, MessageName, MtaStsModeChange,
+    MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT,
+    PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH,
+    RejectionList, RejectionSearch, Removal, ReputationKeyChange, ReputationKeyChanged,
+    SETTINGS_PATH, SPAM_REJECTIONS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, SettingChange,
     SettingChanged, SettingView, StandingView, Status, TARGETS_SEGMENT, VERIFICATION_SEGMENT,
-    WriterState,
+    VerdictList, VerdictQuery, WriterState,
 };
 use tabellarius_types::address::Address;
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
@@ -403,6 +404,37 @@ impl AdminClient {
     ) -> Result<ReputationKeyChanged, ClientError> {
         let path = format!("{REPUTATION_KEYS_PATH}/{}", path_segment(provider));
         self.remove(&path, reason)
+    }
+
+    /// Why the messages of the account at `address` that `message` names are
+    /// where they are, asked for `reason`.
+    pub(crate) fn spam_verdicts(
+        &self,
+        address: &str,
+        message: MessageName,
+        reason: Option<&str>,
+    ) -> Result<VerdictList, ClientError> {
+        let query = VerdictQuery {
+            message,
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{SPAM_VERDICTS_SEGMENT}", account_path(address));
+        self.send(Method::POST, &path, &query)
+    }
+
+    /// The refusals of the spam filter that `search` finds: the first page
+    /// with one of them, which is the last page when there is none.
+    pub(crate) fn spam_rejections(
+        &self,
+        mut search: RejectionSearch,
+    ) -> Result<RejectionList, ClientError> {
+        loop {
+            let page: RejectionList = self.send(Method::POST, SPAM_REJECTIONS_PATH, &search)?;
+            if page.next.is_none() || !page.rejections.is_empty() {
+                return Ok(page);
+            }
+            search.after = page.next;
+        }
     }
 
     /// Makes `change` to the account at `address` for `reason`.
@@ -1297,7 +1329,7 @@ impl fmt::Display for VerificationReport<'_> {
 
 /// Text from outside on one line of a terminal, its control characters
 /// escaped.
-struct OneLine<'a>(&'a str);
+pub(crate) struct OneLine<'a>(pub(crate) &'a str);
 
 impl fmt::Display for OneLine<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

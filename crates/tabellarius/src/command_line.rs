@@ -5,11 +5,13 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use tabellarius_directory::MtaStsMode;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
 use tabellarius_sandbox::Role;
+use tabellarius_spam::RefusalReason;
 use tabellarius_types::egress::reputation::Provider;
+use tabellarius_types::utc::Utc;
 
 use crate::admin_socket;
 use crate::bootstrap::DEFAULT_PATH;
@@ -187,6 +189,11 @@ pub(crate) enum AdminCommand {
     Alias {
         #[command(subcommand)]
         command: AliasCommand,
+    },
+    /// Show why the spam filter did what it did.
+    Spam {
+        #[command(subcommand)]
+        command: SpamCommand,
     },
     /// The certificates of the server.
     Certificates {
@@ -552,6 +559,65 @@ pub(crate) enum AliasCommand {
     Delete(OfAlias),
 }
 
+/// Both show who wrote to whom, so each goes to the audit log first.
+#[derive(Debug, Subcommand)]
+pub(crate) enum SpamCommand {
+    /// Show why a message of an account is in the Inbox or in Junk: its score,
+    /// the thresholds there were and what each layer of the filter found.
+    #[command(group = ArgGroup::new("message").required(true).args(["message_id", "mailbox"]))]
+    Explain {
+        #[command(flatten)]
+        account: OfAccount,
+        /// The Message-ID of the message. If several have it, the latest are
+        /// shown.
+        #[arg(long, value_name = "ID", value_parser = NonEmptyStringValueParser::new())]
+        message_id: Option<String>,
+        /// The Mailbox the message is in, with `--uid`.
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "uid",
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        mailbox: Option<String>,
+        /// The UID of the message in this Mailbox.
+        #[arg(long, value_name = "UID", requires = "mailbox")]
+        uid: Option<u32>,
+    },
+    /// List the messages the filter refused, the latest first and one page at a
+    /// time. Past some refusals in an hour, for a network of clients or for
+    /// all of them, the others are counted and not detailed.
+    Rejections(RejectionOptions),
+}
+
+/// Those that agree to every option are listed.
+#[derive(Debug, Args)]
+pub(crate) struct RejectionOptions {
+    /// From this day or time on, in UTC, such as `2026-12-06` or
+    /// `2026-12-06 14:30:00`.
+    #[arg(long, value_name = "TIME", value_parser = moment)]
+    pub(crate) since: Option<Utc>,
+    /// Before this day or time, in UTC.
+    #[arg(long, value_name = "TIME", value_parser = moment)]
+    pub(crate) until: Option<Utc>,
+    /// The domain of the sender.
+    #[arg(long, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) sender_domain: Option<String>,
+    /// The address of a recipient.
+    #[arg(long, value_name = "ADDRESS", value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) recipient: Option<String>,
+    /// Why they were refused.
+    #[arg(long, value_parser = PossibleValuesParser::new(RefusalReason::all().map(RefusalReason::code)))]
+    pub(crate) reason: Option<String>,
+    /// The page after the one that ended with this.
+    #[arg(long, value_name = "PLACE", value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) after: Option<String>,
+}
+
+fn moment(text: &str) -> Result<Utc, &'static str> {
+    Utc::parse(text).ok_or("a time is a day such as 2026-12-06, or one with a time of the day such as 2026-12-06 14:30:00")
+}
+
 /// A quota as it is typed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Quota(pub(crate) Option<u64>);
@@ -751,6 +817,55 @@ mod tests {
                 panic!("{arguments:?} is not admin");
             };
             assert_eq!(options.socket.path(), PathBuf::from("/tmp/a.sock"));
+        }
+    }
+
+    #[test]
+    fn a_message_to_explain_is_named_by_its_id_or_by_its_place() {
+        let explain = |message: &[&str]| {
+            parse(&[&["admin", "spam", "explain", "user01@example.org"], message].concat())
+        };
+        let place = ["--mailbox", "Junk", "--uid", "4"];
+        assert!(explain(&place).is_ok());
+        assert!(explain(&["--message-id", "<1@example.net>"]).is_ok());
+        for message in [
+            &[][..],
+            &place[..2],
+            &place[2..],
+            &[&place[..], &["--message-id", "<1@example.net>"]].concat(),
+            &["--message-id", ""],
+        ] {
+            assert!(explain(message).is_err(), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn the_refusals_are_chosen_by_time_and_by_reason() {
+        let rejections = |chosen: &[&str]| {
+            let Command::Admin(options) =
+                parse(&[&["admin", "spam", "rejections"], chosen].concat())?
+            else {
+                panic!("not admin");
+            };
+            let AdminCommand::Spam {
+                command: SpamCommand::Rejections(options),
+            } = options.command
+            else {
+                panic!("not the refusals");
+            };
+            Ok::<_, clap::Error>(options)
+        };
+        let options = rejections(&["--since", "1970-01-02", "--until", "1970-01-02 00:00:01"]);
+        let options = options.expect("valid");
+        let day = 24 * 60 * 60 * 1_000;
+        assert_eq!(options.since, Some(Utc(day)));
+        assert_eq!(options.until, Some(Utc(day + 1_000)));
+        for reason in RefusalReason::all() {
+            let options = rejections(&["--reason", reason.code()]).expect("a reason");
+            assert_eq!(options.reason.as_deref(), Some(reason.code()));
+        }
+        for wrong in [["--reason", "because"], ["--since", "yesterday"]] {
+            assert!(rejections(&wrong).is_err(), "{wrong:?}");
         }
     }
 

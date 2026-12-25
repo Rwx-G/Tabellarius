@@ -852,6 +852,7 @@ mod stage;
 mod transfer_messages;
 mod tree;
 mod tx;
+mod verdicts;
 mod wall_clock;
 mod writer;
 
@@ -924,6 +925,7 @@ pub use ops::{
     decode_payload, encode_payload,
 };
 pub use owned_flows::{OpenFlow, OpenFlows, OwnedFlow};
+pub use pool::Blocking;
 pub use prune_changes::PruneChanges;
 pub use registry::{GoldenProblem, Registry, RegistryBuilder, RegistryError};
 pub use remove_messages::{DeleteMailbox, RemoveMessages};
@@ -935,6 +937,7 @@ pub use snapshot::{Snapshot, SnapshotStatement};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
 pub use transfer_messages::TransferMessages;
 pub use tx::{Denial, DerivedTx, JournalTx, Prepare, Statement, Tx, TxError};
+pub use verdicts::{JudgedMessage, WhichMessage};
 pub use wall_clock::WallClockAnomaly;
 pub use writer::{Batch, Committed, OpFailure, Step};
 
@@ -1467,7 +1470,12 @@ impl Store {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        self.pool.run(move |_| Ok(work())).await
+        self.blocking().run(work).await
+    }
+
+    /// The blocking pool, for work that must not hold the store.
+    pub fn blocking(&self) -> Blocking {
+        Blocking::of(&self.pool)
     }
 
     /// Runs `query` on a read connection of the open `database`, on the

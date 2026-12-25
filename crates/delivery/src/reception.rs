@@ -1,12 +1,15 @@
 //! What a message that comes in takes: the direct way into its one account,
 //! or a record for several. The choice is made here and nowhere else.
 
-use std::io::Read;
-use std::sync::Arc;
+use std::io::{self, Read};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tabellarius_directory::Directory;
-use tabellarius_queue::{Envelope, InboundId, InboundMessage, QueueError, Target, accept};
+use tabellarius_queue::{
+    Envelope, Findings, InboundId, InboundMessage, QueueError, Target, accept,
+};
+use tabellarius_spam::Refusals;
 use tabellarius_store::{IntentStart, OwnedFlow, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Principal};
@@ -15,8 +18,8 @@ use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{INBOUND_ACCEPTED_AT_ONCE, INBOUND_LARGE_ACCEPTED_AT_ONCE};
 use tokio::sync::Semaphore;
 
-use crate::content::{Announced, IncomingMessage};
-use crate::fan_out::{FanOut, FanOuts, intent_id, trace_of};
+use crate::content::{Announced, IncomingMessage, MayBeStored, stored_size, trace_of_mail};
+use crate::fan_out::{FanOut, FanOuts, intent_id, judged_envelope, trace_of};
 use crate::pipeline::{Delivered, Delivery, DeliveryError, Recipient, one_takes_mail};
 use crate::tasks::Tasks;
 use crate::trace::TraceError;
@@ -36,6 +39,14 @@ pub struct ReceivedMail<S> {
     /// Makes a reader of its bytes, from the first one each time it is
     /// called: bytes the server has already, in memory or on disk.
     pub text: S,
+    /// Whether the spam filter may refuse it.
+    pub refusals: Refusals,
+    /// Whether it may still be stored, asked once, when the message is judged
+    /// and read to its end and before anything of it is committed. A no gives
+    /// the message up ([`DeliveryError::GivenUp`]): nothing of it is stored.
+    /// After a yes it is stored, however long the commit takes, or the
+    /// reception fails.
+    pub may_be_stored: MayBeStored,
 }
 
 /// Where one recipient leads. A message is kept so until it has its turn: an
@@ -63,10 +74,11 @@ pub enum ReceiveError {
     /// The sender or the `Received` header cannot be written above it.
     #[error(transparent)]
     Trace(#[from] TraceError),
-    /// The one account it leads to did not get it. Or it leads to several, of
-    /// which none takes mail any more, and it has no record: they are all
-    /// closed ([`DeliveryError::AccountClosed`]), or one is missing at least
-    /// ([`DeliveryError::NoSuchAccount`]).
+    /// The one account it leads to did not get it. Or the spam filter refuses
+    /// it ([`DeliveryError::Refused`]), however many it leads to. Or it leads
+    /// to several, of which none takes mail any more, and it has no record:
+    /// they are all closed ([`DeliveryError::AccountClosed`]), or one is
+    /// missing at least ([`DeliveryError::NoSuchAccount`]).
     #[error(transparent)]
     NotDelivered(#[from] DeliveryError),
     /// It leads to several accounts, and
@@ -128,8 +140,14 @@ impl Reception {
     /// has its turn to be recorded, or it is not: whoever sent it would hear
     /// that it is stored, and nobody would have it.
     ///
-    /// A message that waits for its turn holds what `mail` does and nothing
-    /// more. What a record is made of is there for
+    /// The spam filter judges the message before any of this, once for all its
+    /// accounts, and may refuse it. Each copy is then filed by what was found
+    /// and by what its account adds.
+    ///
+    /// A message that waits for its turn holds what `mail` does, and once it is
+    /// judged what was found in it, which is
+    /// [`SPAM_FINDINGS_RECORD_MAX_BYTES`](tabellarius_types::limits::SPAM_FINDINGS_RECORD_MAX_BYTES)
+    /// at most. What a record is made of is there for
     /// [`INBOUND_ACCEPTED_AT_ONCE`] messages at once, within
     /// [`INBOUND_RECORDING_BYTES`](tabellarius_types::limits::INBOUND_RECORDING_BYTES)
     /// each.
@@ -150,50 +168,97 @@ impl Reception {
         R: Read + Send + 'static,
     {
         let (return_path, received) = trace_of(&mail.envelope)?;
+        let trace = trace_of_mail(&return_path, &[received]);
         if lead_to_several(&mail.destinations) {
-            return self.record(store, mail).await.map(Receipt::Recorded);
+            return self.record(store, trace, mail).await.map(Receipt::Recorded);
         }
+        let size = usize::try_from(mail.envelope.size).unwrap_or(usize::MAX);
+        let message = IncomingMessage::received(
+            trace,
+            judged_envelope(mail.envelope, mail.received_at_unix_ms),
+            mail.refusals,
+            mail.may_be_stored,
+            size,
+            (mail.text)(),
+        );
         let recipients: Vec<_> = each_once(mail.destinations)
             .into_iter()
             .map(|Target { account, tag }| Recipient { account, tag })
             .collect();
-        let message = IncomingMessage::mail(
-            &return_path,
-            &[received],
-            mail.envelope.client,
-            mail.received_at_unix_ms,
-            usize::try_from(mail.envelope.size).unwrap_or(usize::MAX),
-            (mail.text)(),
-        );
         let delivered = self
             .delivery
             .deliver(store, &self.directory, message, &recipients);
         Ok(Receipt::Delivered(delivered.await?))
     }
 
-    /// Records `mail` once it has its turn, in a task that its caller does not
-    /// stop, and has the copies made.
+    /// Judges `mail`, which is stored below `trace`, then records it once it has
+    /// its turn, in a task that its caller does not stop, and has the copies
+    /// made.
     async fn record<S, R>(
         &self,
         store: &Arc<Store>,
+        trace: String,
         mail: ReceivedMail<S>,
     ) -> Result<InboundId, ReceiveError>
     where
         S: Fn() -> R + Send + 'static,
         R: Read + Send + 'static,
     {
+        let ReceivedMail {
+            envelope,
+            destinations,
+            received_at_unix_ms,
+            text,
+            refusals,
+            may_be_stored,
+        } = mail;
+        // Before the message is read, and again once it is its turn.
+        let is_taken = || {
+            one_takes_mail(&self.directory, accounts_of(&destinations))?;
+            if !self.fan_outs.has_room() {
+                return Err(ReceiveError::TooManyOpenRecords);
+            }
+            Ok(())
+        };
+        is_taken()?;
+        let size = usize::try_from(envelope.size).unwrap_or(usize::MAX);
+        let judging = self.delivery.judge(store, stored_size(&trace, size), || {
+            let mut accounts = Vec::with_capacity(accounts_of(&destinations).count());
+            accounts.extend(accounts_of(&destinations));
+            accounts.sort_unstable();
+            accounts.dedup();
+            let message = IncomingMessage::received(
+                trace,
+                judged_envelope(envelope.clone(), received_at_unix_ms),
+                refusals,
+                Box::new(|| true),
+                size,
+                text(),
+            );
+            (message, accounts)
+        });
+        let findings = judging.await?.to_bytes().unwrap_or_else(|error| {
+            // The copies are judged without them.
+            tracing::error!(%error, "the findings of a message cannot be kept");
+            Vec::new()
+        });
         // A caller that leaves while it waits leaves nothing behind.
-        let large_turn = if is_large(usize::try_from(mail.envelope.size).unwrap_or(usize::MAX)) {
+        let large_turn = if is_large(size) {
             Some(Arc::clone(&self.large_turns).acquire_owned().await)
         } else {
             None
         };
         let turn = Arc::clone(&self.turns).acquire_owned().await;
         // After the wait, which may be long: what is so now counts.
-        one_takes_mail(&self.directory, accounts_of(&mail.destinations))?;
-        if !self.fan_outs.has_room() {
-            return Err(ReceiveError::TooManyOpenRecords);
-        }
+        is_taken()?;
+        let mail = JudgedMail {
+            envelope,
+            destinations,
+            received_at_unix_ms,
+            text,
+            may_be_stored,
+            findings: Findings(findings),
+        };
         let (store, fan_outs) = (Arc::clone(store), Arc::clone(&self.fan_outs));
         let recording = async move {
             let recorded = record(&store, &fan_outs, mail).await;
@@ -284,12 +349,68 @@ fn each_once(destinations: Vec<Destination>) -> Vec<Target> {
     targets
 }
 
+/// Mail that is about to be recorded.
+struct JudgedMail<S> {
+    envelope: Envelope,
+    destinations: Vec<Destination>,
+    received_at_unix_ms: i64,
+    text: S,
+    may_be_stored: MayBeStored,
+    findings: Findings,
+}
+
+/// The answer to `may_be_stored`, for every reader of a text: it may be read
+/// again when it has to be written again.
+struct StorePermit(Mutex<Permit>);
+
+enum Permit {
+    NotAsked(MayBeStored),
+    Answered(bool),
+}
+
+impl StorePermit {
+    /// Asks, the first time.
+    fn is_given(&self) -> bool {
+        let mut permit = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::replace(&mut *permit, Permit::Answered(false));
+        let is_given = match before {
+            Permit::NotAsked(may_be_stored) => may_be_stored(),
+            Permit::Answered(is_given) => is_given,
+        };
+        *permit = Permit::Answered(is_given);
+        is_given
+    }
+
+    /// Whether it was asked for, and refused.
+    fn is_refused(&self) -> bool {
+        let permit = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(*permit, Permit::Answered(false))
+    }
+}
+
+/// A text that ends only if the message may be stored: no record is committed
+/// before all of its text was read.
+struct Permitted<R> {
+    text: R,
+    permit: Arc<StorePermit>,
+}
+
+impl<R: Read> Read for Permitted<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.text.read(buffer)?;
+        if read == 0 && !buffer.is_empty() && !self.permit.is_given() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(read)
+    }
+}
+
 /// Makes the record of `mail` durable, with the intent of its flow in the
 /// same commit, and has the flow tried at once.
 async fn record<S, R>(
     store: &Store,
     fan_outs: &FanOuts,
-    mail: ReceivedMail<S>,
+    mail: JudgedMail<S>,
 ) -> Result<InboundId, ReceiveError>
 where
     S: Fn() -> R + Send + 'static,
@@ -299,11 +420,19 @@ where
     let (accounts, recipients) = (targets.len(), mail.envelope.recipients.len());
     let (size, text) = (mail.envelope.size, mail.text);
     let id = mail.envelope.received_id.clone();
+    let permit = Arc::new(StorePermit(Mutex::new(Permit::NotAsked(
+        mail.may_be_stored,
+    ))));
+    let for_readers = Arc::clone(&permit);
     let message = InboundMessage {
         envelope: mail.envelope,
+        findings: mail.findings,
         targets,
         accepted_at_unix_ms: mail.received_at_unix_ms,
-        body: move || Announced::new(text(), size),
+        body: move || Permitted {
+            text: Announced::new(text(), size),
+            permit: Arc::clone(&for_readers),
+        },
     };
     let actor = Actor::new(Principal::System);
     let accepted = accept(store, actor, message, |record, batch| async move {
@@ -322,9 +451,10 @@ where
             }),
         }
     });
-    let (record, change) = accepted
-        .await
-        .map_err(|error| ReceiveError::NotRecorded(Box::new(error)))?;
+    let (record, change) = accepted.await.map_err(|error| match permit.is_refused() {
+        true => DeliveryError::GivenUp.into(),
+        false => ReceiveError::NotRecorded(Box::new(error)),
+    })?;
     fan_outs.begin(record, change);
     tracing::info!(id, %record, accounts, recipients, "inbound record accepted");
     Ok(record)

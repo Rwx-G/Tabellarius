@@ -25,6 +25,7 @@ use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, DirectoryFamily};
 use tabellarius_queue::QueueFamily;
 use tabellarius_search::SearchFamily;
+use tabellarius_spam::SpamFamily;
 use tabellarius_store::{
     IntentRegistry, IntentRegistryBuilder, IntentRegistryError, KeyringFamily, LifecycleError,
     LifecycleRegistry, LogStream, MailboxFamily, Registry, RegistryBuilder, RegistryError,
@@ -95,6 +96,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<SearchFamily>()
         .family::<QueueFamily>()
         .family::<AuthFamily>()
+        .family::<SpamFamily>()
 }
 
 /// Every op family of this build.

@@ -63,6 +63,7 @@ tabellarius-queue = { path = "../crates/queue" }
 tabellarius-sandbox = { path = "../crates/sandbox", features = ["fuzzing"] }
 tabellarius-search = { path = "../crates/search" }
 tabellarius-smtp = { path = "../crates/smtp" }
+tabellarius-spam = { path = "../crates/spam" }
 tabellarius-store = { path = "../crates/store", features = ["fuzzing", "test-families"] }
 tabellarius-tls = { path = "../crates/tls" }
 tabellarius-types = { path = "../crates/types" }
@@ -300,6 +301,13 @@ bench = false
 [[bin]]
 name = "sandbox_answer"
 path = "fuzz_targets/sandbox_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spam_record"
+path = "fuzz_targets/spam_record.rs"
 test = false
 doc = false
 bench = false

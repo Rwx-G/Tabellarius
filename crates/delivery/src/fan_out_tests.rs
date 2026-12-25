@@ -5,6 +5,7 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 
+use tabellarius_spam::Refusals;
 use tabellarius_store::{DatabaseName, Hanging};
 use tabellarius_types::ManualClock;
 use tabellarius_types::alert::RecordingAlerts;
@@ -78,6 +79,8 @@ impl Site {
             }],
             received_at_unix_ms: AT,
             text: || Cursor::new(TEXT),
+            refusals: Refusals::Made,
+            may_be_stored: Box::new(|| true),
         };
         match self.reception.receive(&self.store, mail).await {
             Ok(Receipt::Recorded(record)) => record,
@@ -223,4 +226,17 @@ async fn an_alert_says_that_mail_for_several_accounts_is_put_off() {
     assert_eq!((site.alerts.raised(), clears()), (vec![full(), full()], 1));
     site.pass().await.expect("read");
     assert_eq!((site.alerts.raised(), clears()), (vec![full(), full()], 2));
+}
+
+/// Its copies are made all the same: the message was accepted.
+#[test]
+fn findings_this_build_cannot_read_are_those_of_nothing() {
+    let nothing = ServerFindings::default();
+    for bytes in [vec![], vec![u8::MAX, 1], vec![1]] {
+        assert_eq!(findings_of(other_record(1), &Findings(bytes)), nothing);
+    }
+    let report = tabellarius_spam::ServerReport::new().file_to_junk("listed", None);
+    let found = ServerFindings::of_one_layer("lists", report);
+    let bytes = found.to_bytes().expect("encoded");
+    assert_eq!(findings_of(other_record(1), &Findings(bytes)), found);
 }

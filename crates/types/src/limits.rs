@@ -2613,6 +2613,13 @@ pub const DELIVERY_LARGE_MEMORY_BYTES: u64 = 176 * MIB;
 pub const DELIVERY_SMALL_NEED_MAX_BYTES: u64 =
     DELIVERY_SMALL_MEMORY_BYTES / DELIVERIES_READ_AT_ONCE as u64;
 
+/// The part of [`DELIVERY_SMALL_MEMORY_BYTES`] the small messages the spam filter
+/// judges may hold together, with what its layers borrow. They hold it for as
+/// long as an answer takes to come, so the rest is left to what waits for
+/// nobody: the messages a client appends and the searches.
+pub const DELIVERY_JUDGED_MEMORY_BYTES: u64 =
+    DELIVERY_SMALL_MEMORY_BYTES - DELIVERY_SMALL_NEED_MAX_BYTES;
+
 /// How many of the [`DELIVERIES_READ_AT_ONCE`] may be of large messages,
 /// whose reading and writing last longest: the other places are left to the
 /// small ones.
@@ -2728,6 +2735,191 @@ const _: () = assert!(
 /// far more than the largest message takes on a slow disk. A value chosen by
 /// story 2.12, not measured.
 pub const FAN_OUT_COPY_TIME_MAX: Duration = Duration::from_secs(60);
+
+/// The points from which a message is filed in Junk, on a server nobody
+/// configured (FR-27).
+pub const SPAM_JUNK_THRESHOLD_DEFAULT: i32 = 6;
+
+/// The points from which a message is refused, on a server nobody configured
+/// (FR-27).
+pub const SPAM_REFUSAL_THRESHOLD_DEFAULT: i32 = 15;
+
+/// The highest either threshold may be set to. The lowest is 1: a message of
+/// which nothing is known scores zero.
+pub const SPAM_THRESHOLD_MAX: i32 = 100;
+
+const _: () = assert!(
+    0 < SPAM_JUNK_THRESHOLD_DEFAULT
+        && SPAM_JUNK_THRESHOLD_DEFAULT < SPAM_REFUSAL_THRESHOLD_DEFAULT
+        && SPAM_REFUSAL_THRESHOLD_DEFAULT <= SPAM_THRESHOLD_MAX
+);
+
+/// The layers a spam filter may have, those of the server and of the accounts
+/// together: a verdict names them all.
+pub const SPAM_LAYERS_MAX: usize = 32;
+
+/// The longest name of a spam layer, in bytes.
+pub const SPAM_LAYER_NAME_MAX_BYTES: usize = 32;
+
+/// How long one spam layer may take for one message, the wait for a thread not
+/// included. Past it the message is judged without the layer. A value chosen by
+/// story 4.1, not measured.
+pub const SPAM_LAYER_TIME_MAX: Duration = Duration::from_secs(5);
+
+/// How long all the layers may take for one message, and again for the copy of
+/// one account.
+pub const SPAM_EVALUATION_TIME_MAX: Duration = Duration::from_secs(10);
+
+const _: () = assert!(SPAM_LAYER_TIME_MAX.as_secs() <= SPAM_EVALUATION_TIME_MAX.as_secs());
+
+const _: () = assert!(
+    4 * SPAM_EVALUATION_TIME_MAX.as_secs() <= SMTP_DELIVERY_TIMEOUT.as_secs(),
+    "judging a message leaves too little of the time it has to be delivered"
+);
+
+const _: () = assert!(
+    2 * SPAM_EVALUATION_TIME_MAX.as_secs() < FAN_OUT_COPY_TIME_MAX.as_secs(),
+    "judging a copy leaves too little time to make it"
+);
+
+/// The threads of the store on which the spam layers read messages at once,
+/// one for each layer. Work that never stops keeps its thread, so it is also
+/// how many a filter can lose, with those of [`SPAM_LONG_COMPUTE_AT_ONCE`]. An
+/// initial value, not measured.
+pub const SPAM_COMPUTE_AT_ONCE: usize = 2;
+
+/// The threads beside them for the work that takes longer than
+/// [`SPAM_SHORT_WORK_TIME`].
+pub const SPAM_LONG_COMPUTE_AT_ONCE: usize = 1;
+
+/// How long the work of a spam layer on one message may keep that of the next
+/// one waiting. Work that needs more stops then, and starts again where only its
+/// like waits for it. An initial value, not measured.
+pub const SPAM_SHORT_WORK_TIME: Duration = Duration::from_millis(100);
+
+const _: () = assert!(10 * SPAM_SHORT_WORK_TIME.as_millis() < SPAM_LAYER_TIME_MAX.as_millis());
+
+const _: () = assert!(
+    DELIVERIES_READ_AT_ONCE
+        + INBOUND_ACCEPTED_AT_ONCE
+        + SEARCHES_AT_ONCE
+        + SPAM_COMPUTE_AT_ONCE
+        + SPAM_LONG_COMPUTE_AT_ONCE
+        < STORE_BLOCKING_THREADS,
+    "the spam layers leave no thread to the commits"
+);
+
+/// The signals kept of one spam layer for one message. The points of the
+/// others count all the same.
+pub const SPAM_SIGNALS_PER_LAYER_MAX: usize = 32;
+
+/// The longest name of a signal, in bytes.
+pub const SPAM_SIGNAL_NAME_MAX_BYTES: usize = 64;
+
+/// The longest text that explains a signal, in bytes.
+pub const SPAM_SIGNAL_DETAIL_MAX_BYTES: usize = 256;
+
+/// The most memory what the layers found in one message takes. It is counted in
+/// [`DELIVERY_MEMORY_BYTES`] before they are asked.
+pub const SPAM_FINDINGS_BYTES: usize = SPAM_LAYERS_MAX
+    * SPAM_SIGNALS_PER_LAYER_MAX
+    * (SPAM_LAYER_NAME_MAX_BYTES + SPAM_SIGNAL_NAME_MAX_BYTES + SPAM_SIGNAL_DETAIL_MAX_BYTES + 128)
+    + (SPAM_LINK_DOMAINS_MAX_BYTES + SPAM_TOKENS_MAX_BYTES) * SPAM_FACT_GROWTH
+    + SPAM_PICTURE_HASHES_MAX * 2 * SPAM_PICTURE_HASH_MAX_BYTES;
+
+/// The hashes of pictures the spam layers tell each other of one message. Each
+/// has [`SPAM_PICTURE_HASH_MAX_BYTES`] at most.
+pub const SPAM_PICTURE_HASHES_MAX: usize = 32;
+
+/// See [`SPAM_PICTURE_HASHES_MAX`].
+pub const SPAM_PICTURE_HASH_MAX_BYTES: usize = 64;
+
+/// The domains of links the spam layers tell each other of one message,
+/// together, in bytes of a record.
+pub const SPAM_LINK_DOMAINS_MAX_BYTES: usize = 2 * 1024;
+
+/// The tokens the spam layers tell each other of one message, together, in bytes
+/// of a record.
+pub const SPAM_TOKENS_MAX_BYTES: usize = 1024;
+
+/// The most a record has of the facts of one message. They are never cut there,
+/// for a later layer decides on them: what goes past it is left out before
+/// anybody reads it.
+pub const SPAM_FACTS_MAX_BYTES: usize = SPAM_PICTURE_HASHES_MAX * (SPAM_PICTURE_HASH_MAX_BYTES + 1)
+    + SPAM_LINK_DOMAINS_MAX_BYTES
+    + SPAM_TOKENS_MAX_BYTES
+    // The lengths of the three lists, and how many were left out.
+    + 3 * 2
+    + 5;
+
+/// How many times its bytes in a record a text among the facts takes in memory:
+/// a token of one character has its own allocation.
+const SPAM_FACT_GROWTH: usize = 20;
+
+/// The most points one signal has, for or against a message.
+pub const SPAM_SIGNAL_POINTS_MAX: i32 = 1_000;
+
+/// The longest verdict beside a message, in bytes. The texts that explain the
+/// signals are cut first, then the signals that tell the least are left out.
+pub const SPAM_RECORD_MAX_BYTES: usize = 8 * 1024;
+
+/// The longest findings beside the envelope of a message that waits for its
+/// accounts, in bytes: as much as in a verdict, and the facts whole.
+pub const SPAM_FINDINGS_RECORD_MAX_BYTES: usize = SPAM_RECORD_MAX_BYTES + SPAM_FACTS_MAX_BYTES;
+
+const _: () = assert!(
+    // The name of the cause a layer was not evaluated for is a short word.
+    SPAM_LAYERS_MAX * (SPAM_LAYER_NAME_MAX_BYTES + 16) <= SPAM_RECORD_MAX_BYTES / 4,
+    "the names of the layers leave too little room for what they found"
+);
+
+/// The messages with one Message-ID whose verdicts are shown at once, the
+/// latest first: an identifier is chosen by whoever writes the message.
+pub const VERDICTS_SHOWN_MAX: usize = 5;
+
+/// The Mailboxes such a message is said to be in. The others are counted.
+pub const VERDICT_PLACES_SHOWN_MAX: usize = 20;
+
+/// The refusals of the spam filter an hour has rows for, with their details
+/// (FR-27). Past them a row for each reason counts the others.
+pub const REJECTIONS_PER_HOUR: u32 = 500;
+
+/// The part of [`REJECTIONS_PER_HOUR`] the clients of one network may take, so
+/// that a flood does not hide the refusal another sender suffers. The rows of
+/// the log are what is counted, so [`REJECTIONS_PER_HOUR`] also bounds the
+/// networks that are told apart.
+pub const REJECTIONS_PER_NETWORK_PER_HOUR: u32 = 20;
+
+const _: () = assert!(10 * REJECTIONS_PER_NETWORK_PER_HOUR <= REJECTIONS_PER_HOUR);
+
+/// The longest details of one refusal, in bytes. A server under attack for the
+/// whole of [`REJECTION_LOG_RETENTION`] keeps less than 768 MiB of them.
+pub const REJECTION_DETAILS_MAX_BYTES: usize = 2 * 1024;
+
+const _: () = assert!(
+    REJECTIONS_PER_HOUR as u64
+        * (REJECTION_LOG_RETENTION.as_secs() / (60 * 60))
+        * REJECTION_DETAILS_MAX_BYTES as u64
+        <= 768 * MIB
+);
+
+/// How long the answer to a sender waits for the row of its refusal. The
+/// message is refused all the same after it.
+pub const REJECTION_LOG_TIME_MAX: Duration = Duration::from_secs(5);
+
+/// The rows of the rejection log one prune deletes at most: more than an hour
+/// brings.
+pub const REJECTIONS_PER_PRUNE: u32 = 1_000;
+
+const _: () = assert!(REJECTIONS_PER_HOUR < REJECTIONS_PER_PRUNE);
+
+/// The rows of the rejection log one page of a search shows at most: they fit
+/// in [`ADMIN_REPLY_MAX_BYTES`] whatever they hold, which the crate `admin`
+/// checks.
+pub const REJECTIONS_PER_PAGE: usize = 50;
+
+/// The rows of the rejection log one page of a search looks at.
+pub const REJECTIONS_READ_PER_PAGE: u32 = 5_000;
 
 /// How long an inbound record left open waits before it is tried again; each
 /// time after that it waits twice as long, up to [`FAN_OUT_RETRY_MAX`].

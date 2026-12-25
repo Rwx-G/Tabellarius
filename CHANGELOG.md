@@ -70,6 +70,7 @@ Author: Romain G.
 - What is deleted from a database is overwritten in its file, so that it cannot be read back from the free pages by whoever has the keys; `docs/security/threat-model.md` says what this does not cover.
 - Structured logs on standard error for the journal, in which peers, accounts, Aliases and addresses appear only as pseudonyms that change every day, and the message of a panic never appears.
 - The verdicts of five spikes under `spikes/`: SQLite with FTS5 as the storage engine, the page cipher, TLS with post-quantum key exchange, the idle memory budget (81.7 MiB measured) and mail authentication.
+- A score for every message that comes in, from what the layers of a spam filter find in it: the Inbox, Junk from `spam.junk_threshold` on (6 points), or a refusal at the end of the message from `spam.refusal_threshold` on (15). Nothing is written about a refused message to its sender, whatever it asked for, and mail to `postmaster@` and `abuse@` is never refused for what it holds. A layer that fails or is late is left out, and the message goes on. `tabellarius admin spam explain` shows why a message is where it is, and `tabellarius admin spam rejections` the messages refused in the last 30 days; both go to the audit log first. This version has no layer yet: every message scores 0 and goes to the Inbox.
 
 ### Changed
 

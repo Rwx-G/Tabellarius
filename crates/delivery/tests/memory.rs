@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tabellarius_delivery::{Delivery, Destination, Receipt, ReceivedMail, Reception};
 use tabellarius_queue::{Envelope, Notify, OriginalRecipient, Recipient, Target};
+use tabellarius_spam::Refusals;
 use tabellarius_types::SystemClock;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
@@ -40,7 +41,8 @@ fn private_memory() -> u64 {
     1_024 * kib.expect("a number")
 }
 
-/// Holds every text until it opens, and counts the readers that came to it.
+/// Holds every text that is being recorded until it opens, and counts the
+/// readers that came to it.
 #[derive(Default)]
 struct Gate {
     is_open: Mutex<bool>,
@@ -62,11 +64,13 @@ impl Gate {
 struct Gated {
     gate: Arc<Gate>,
     text: Cursor<&'static [u8]>,
+    /// Whether it is read to be recorded: it was judged before.
+    is_recorded: bool,
 }
 
 impl Read for Gated {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if self.text.position() == 0 {
+        if self.is_recorded && self.text.position() == 0 {
             self.gate.came.fetch_add(1, Ordering::Relaxed);
             let is_open = self.gate.is_open.lock().expect("no panic");
             let is_open = self.gate.opened.wait_while(is_open, |is_open| !*is_open);
@@ -111,7 +115,7 @@ fn largest(
         .last_mut()
         .and_then(|destination| destination.accounts.last_mut())
         .expect("an account") = account;
-    let gate = Arc::clone(gate);
+    let (gate, readings) = (Arc::clone(gate), AtomicUsize::new(0));
     ReceivedMail {
         envelope: Envelope {
             peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
@@ -134,7 +138,10 @@ fn largest(
         text: move || Gated {
             gate: Arc::clone(&gate),
             text: Cursor::new(TEXT),
+            is_recorded: readings.fetch_add(1, Ordering::Relaxed) > 0,
         },
+        refusals: Refusals::Made,
+        may_be_stored: Box::new(|| true),
     }
 }
 
@@ -168,7 +175,10 @@ async fn the_largest_messages_hold_no_more_than_what_is_reserved() {
             reception.receive(&store, mail).await
         });
     }
-    while gate.came() < INBOUND_ACCEPTED_AT_ONCE || begun.load(Ordering::Relaxed) < MESSAGES {
+    while gate.came() < INBOUND_ACCEPTED_AT_ONCE
+        || begun.load(Ordering::Relaxed) < MESSAGES
+        || reception.memory_in_use() > 0
+    {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let waiting = private_memory().saturating_sub(handed_over);

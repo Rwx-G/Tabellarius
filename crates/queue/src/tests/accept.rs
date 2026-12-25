@@ -9,7 +9,8 @@ use tabellarius_types::actor::Origin;
 use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, INBOUND_BODY_WRITES_MAX, INBOUND_ENVELOPE_ID_MAX_BYTES,
     INBOUND_HELLO_MAX_BYTES, INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES,
-    INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX, TRACE_LINE_MAX_BYTES,
+    INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX,
+    SPAM_FINDINGS_RECORD_MAX_BYTES, TRACE_LINE_MAX_BYTES,
 };
 use tabellarius_types::peer::OriginalClient;
 
@@ -99,6 +100,7 @@ async fn the_most_a_record_can_hold_is_accepted_and_closed() {
     let tag = Some("t".repeat(INBOUND_ADDRESS_MAX_BYTES).into());
     let sent = InboundMessage {
         envelope: largest_envelope(),
+        findings: Findings(vec![0xff; SPAM_FINDINGS_RECORD_MAX_BYTES]),
         ..message(
             b"x",
             numbers
@@ -192,6 +194,7 @@ async fn a_body_of_the_largest_size_is_read_back() {
     let store = site.open().await;
     let sent = InboundMessage {
         envelope: envelope(),
+        findings: Findings::default(),
         targets: vec![target(1), target(2)],
         accepted_at_unix_ms: AT,
         body: || Pattern::new(LARGEST_BODY),
@@ -292,6 +295,14 @@ async fn a_message_a_record_cannot_hold_is_refused_before_anything_is_written() 
         INBOUND_ADDRESS_MAX_BYTES,
     )
     .await;
+    let long = Findings(vec![0; SPAM_FINDINGS_RECORD_MAX_BYTES + 1]);
+    let refused = refusal_with(&store, envelope(), long, two()).await;
+    let expected = InvalidMessage::TooLong {
+        field: "findings",
+        bytes: SPAM_FINDINGS_RECORD_MAX_BYTES + 1,
+        limit: SPAM_FINDINGS_RECORD_MAX_BYTES,
+    };
+    assert_eq!(refused, expected);
 
     assert_eq!(count_rows(&store).await, [0, 0, 0]);
     assert_eq!(site.files(), Vec::<String>::new());
@@ -307,8 +318,18 @@ async fn count_rows(store: &Store) -> [i64; 3] {
 }
 
 async fn refusal(store: &Store, envelope: Envelope, targets: Vec<Target>) -> InvalidMessage {
+    refusal_with(store, envelope, Findings::default(), targets).await
+}
+
+async fn refusal_with(
+    store: &Store,
+    envelope: Envelope,
+    findings: Findings,
+    targets: Vec<Target>,
+) -> InvalidMessage {
     let sent = InboundMessage {
         envelope,
+        findings,
         targets,
         accepted_at_unix_ms: AT,
         body: || -> std::io::Empty { panic!("the body is not read") },
@@ -630,6 +651,7 @@ async fn a_full_disk_refuses_a_message_and_lets_the_others_end() {
     fill(&site.0, 512 * 1024);
     let sent = InboundMessage {
         envelope: envelope(),
+        findings: Findings::default(),
         targets: vec![target(1), target(2)],
         accepted_at_unix_ms: AT,
         body: || Pattern::new(4 * 1024 * 1024),

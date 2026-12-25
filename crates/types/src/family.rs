@@ -95,6 +95,13 @@ impl FamilyId {
         name: "search",
     };
 
+    /// The rejection log of `spam` in `global.db` (FR-27). It has no op: its
+    /// rows are journal rows.
+    pub const SPAM: FamilyId = FamilyId {
+        code: 12,
+        name: "spam",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -108,6 +115,7 @@ impl FamilyId {
         FamilyId::QUEUE,
         FamilyId::AUTH,
         FamilyId::SEARCH,
+        FamilyId::SPAM,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

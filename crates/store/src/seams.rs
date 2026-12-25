@@ -59,6 +59,9 @@ pub enum Hanging {
     QueueBlob(QueueBlobId),
     /// The files of the spool: a read stops at each chunk.
     Spool,
+    /// The files of the spool that were read to their end: the next read stops
+    /// before its first byte.
+    SpoolReadAgain,
 }
 
 /// What hangs, with the jobs stopped there. Unlike an armed [`PausePoint`],

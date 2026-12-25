@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use tabellarius_queue::{
-    DropReason, Envelope, InboundId, InboundMessage, InboundRecord, Outcome, QueueFamily,
+    DropReason, Envelope, Findings, InboundId, InboundMessage, InboundRecord, Outcome, QueueFamily,
     Recipient, RecordState, Target, accept, open_records, prune, read_body, record, set_outcomes,
 };
 use tabellarius_store::test_families::test_master_keys;
@@ -256,6 +256,7 @@ async fn accept_one(store: &Store, rng: &mut Rng) -> (InboundId, Vec<AccountId>)
                 original: None,
             }],
         },
+        findings: Findings(vec![7; 100]),
         targets: targets
             .iter()
             .map(|&account| Target { account, tag: None })

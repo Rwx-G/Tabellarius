@@ -90,7 +90,7 @@ development_status:
   epic-3-retrospective: optional
 
   epic-4: in-progress
-  4-1-score-every-message-and-decide-inbox-junk-or-refusal: backlog
+  4-1-score-every-message-and-decide-inbox-junk-or-refusal: review
   4-2-evaluate-spf-dkim-dmarc-and-arc-on-every-inbound-message: backlog
   4-3-keep-known-correspondents-and-protect-their-mail: backlog
   4-4-enable-only-reputation-services-whose-terms-allow-the-deploy: in-progress

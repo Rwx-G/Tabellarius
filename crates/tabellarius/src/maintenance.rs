@@ -20,8 +20,8 @@ use crate::logging::{Scrubber, describe};
 
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
-/// prunes the alerts, the closed inbound records, the Activation links and the
-/// sign-ins past their retention. Once a day it goes through the accounts, of
+/// prunes the alerts, the closed inbound records, the rejection log, the
+/// Activation links and the sign-ins past their retention. Once a day it goes through the accounts, of
 /// which `account_after` gives the first or the one after another, and prunes
 /// the records of their changes.
 /// `scrubber` makes what the alerts quote fit to be stored and shown.
@@ -60,6 +60,10 @@ pub(crate) async fn run(
                 (
                     "inbound records",
                     tabellarius_queue::prune(&store, now).await,
+                ),
+                (
+                    "rows of the rejection log",
+                    tabellarius_spam::prune_rejections(&store, now).await,
                 ),
                 (
                     "Activation links and sign-ins",
@@ -343,7 +347,10 @@ mod tests {
 
     use tabellarius_alert::{AlertFamily, StoredAlert};
     use tabellarius_auth::{AuthFamily, AuthOp, IssueActivationLink, PrincipalType};
-    use tabellarius_queue::{Envelope, InboundId, InboundMessage, Outcome, QueueFamily, Target};
+    use tabellarius_queue::{
+        Envelope, Findings, InboundId, InboundMessage, Outcome, QueueFamily, Target,
+    };
+    use tabellarius_spam::SpamFamily;
     use tabellarius_store::test_families::{
         Alpha, AlphaOp, Beta, CreateWidget, GlobalNotes, NoteFanOut, create_test_account,
         test_master_keys,
@@ -496,6 +503,7 @@ mod tests {
                 .family::<AlertFamily>()
                 .family::<QueueFamily>()
                 .family::<AuthFamily>()
+                .family::<SpamFamily>()
                 .family::<MailboxFamily>()
                 .family::<Alpha>()
                 .family::<Beta>();
@@ -585,6 +593,7 @@ mod tests {
                     id: None,
                     recipients: Vec::new(),
                 },
+                findings: Findings::default(),
                 targets: vec![Target { account, tag: None }],
                 accepted_at_unix_ms: 0,
                 body: || Cursor::new(b"x"),

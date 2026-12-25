@@ -5,6 +5,10 @@
 //! It delivers once as fast as it can, for the figure, then at the rate the
 //! server must sustain, whatever became of the messages before: when the
 //! pipeline is slower than that, messages pile up, and the test fails.
+//!
+//! Its spam filter has two layers of the test, which ask of the pipeline what
+//! those of a server do: one reads every byte of a message, on a thread of the
+//! store, and one waits for an answer as a lookup at a resolver near by does.
 
 #![forbid(unsafe_code)]
 
@@ -18,16 +22,22 @@ use tabellarius_delivery::{
     Delivered, Delivery, DeliveryError, IncomingMessage, Recipient, ReturnPath,
 };
 use tabellarius_directory::Directory;
+use tabellarius_spam::{
+    Cause, Compute, Layers, Mail, Score, ServerFindings, ServerLayer, ServerReport, ServerRound,
+};
 use tabellarius_store::Store;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::GLIBC_MALLOC_ARENAS;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 
+#[path = "support/filter.rs"]
+mod filter;
 #[path = "support/mix.rs"]
 mod mix;
 mod support;
 
+use filter::judged_by;
 use mix::{REQUIRED_PER_SECOND, SIZES};
 use support::{Rng, add_account, start};
 
@@ -39,6 +49,54 @@ const FLAT_OUT_MESSAGES: usize = 600;
 const FLAT_OUT_AT_ONCE: usize = 16;
 /// The accounts of the reference load.
 const ACCOUNTS: usize = tabellarius_types::limits::REFERENCE_ACCOUNTS as usize;
+
+/// How long an answer of the DNS takes on the way to a resolver and back.
+const LOOKUP_TIME: Duration = Duration::from_millis(20);
+/// What a layer reads between two looks at its budget.
+const STEP: usize = 4_096;
+
+/// Reads the whole message.
+struct EveryByte;
+
+impl ServerLayer for EveryByte {
+    const NAME: &'static str = "every-byte";
+
+    async fn judge(
+        &self,
+        mail: &Arc<Mail>,
+        _: &ServerFindings,
+        compute: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        let mail = Arc::clone(mail);
+        let is_text = compute.run(move |budget| {
+            let mut above_ascii = 0;
+            for bytes in mail.bytes().chunks(STEP) {
+                budget.step()?;
+                above_ascii += bytes.iter().filter(|byte| !byte.is_ascii()).count();
+            }
+            Ok(above_ascii == 0)
+        });
+        let points = Score::points(i32::from(is_text.await?));
+        Ok(ServerReport::new().signal("text", points, None))
+    }
+}
+
+/// Waits for an answer.
+struct Lookup;
+
+impl ServerLayer for Lookup {
+    const NAME: &'static str = "lookup";
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &ServerFindings,
+        _: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        tokio::time::sleep(LOOKUP_TIME).await;
+        Ok(ServerReport::new())
+    }
+}
 
 struct Site {
     root: PathBuf,
@@ -68,7 +126,10 @@ impl Site {
             root,
             store,
             directory,
-            delivery: Delivery::new(Arc::new(SystemClock)),
+            delivery: judged_by(
+                Arc::new(SystemClock),
+                Layers::none().then_server(ServerRound::new().with(EveryByte).with(Lookup)),
+            ),
             accounts,
         }
     }

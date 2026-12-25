@@ -5,16 +5,24 @@ use std::io;
 use std::sync::Arc;
 
 use tabellarius_directory::{AccountState, Directory, Snapshot};
+use tabellarius_mime as mime;
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
 use tabellarius_search::{IndexedText, ReadingTurns, SearchMemory, carry};
+use tabellarius_spam::{
+    Account, Decision, Envelope, Filter, LayerFailure, Mail, RefusalReason, Refusals,
+    ServerFindings,
+};
 use tabellarius_store::{
     AppendedMessage, Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp,
-    MessageMetadata, NewMessage, OpenFlow, Store, StoreError,
+    MailboxRole, MessageMetadata, NewMessage, OpenFlow, Store, StoreError,
 };
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{self, Actor, Principal};
 use tabellarius_types::id::AccountId;
-use tabellarius_types::limits::{DELIVERY_BLOB_WRITES_MAX, MESSAGE_METADATA_MAX_BYTES};
+use tabellarius_types::limits::{
+    DELIVERY_BLOB_WRITES_MAX, MESSAGE_METADATA_MAX_BYTES, SPAM_FINDINGS_BYTES,
+    SPAM_RECORD_MAX_BYTES,
+};
 use tabellarius_types::peer::OriginalClient;
 use tokio::sync::Semaphore;
 
@@ -23,7 +31,7 @@ use crate::content::{Assembly, IncomingMessage, StoredBytes, stored_size};
 use crate::fan_out::FanOut;
 use crate::holds::{Hand, Hold, Thing};
 use crate::metadata;
-use crate::steps::Origin;
+use crate::steps::{Origin, Step};
 use crate::turns::{Memory, Place, Turns};
 
 /// An account a message is for, as the directory resolved an address.
@@ -79,6 +87,17 @@ pub enum DeliveryError {
     /// caller, who can log it there.
     #[error("the message could not be read: {0}")]
     Unreadable(io::ErrorKind),
+    /// The spam filter refuses it, for every recipient. Nothing of it was
+    /// written.
+    #[error("the message was refused: {}", .0.reason.code())]
+    Refused(Box<Refused>),
+    /// The spam filter has its sender try again later. Nothing of it was
+    /// written.
+    #[error("the sender is to try again later")]
+    Deferred,
+    /// Whoever handed it over gave it up before anything of it was written.
+    #[error("the message was given up before it was stored")]
+    GivenUp,
     /// The message could not be stored: the disk is full, the account has no
     /// Mailboxes yet, the server stops.
     ///
@@ -91,15 +110,47 @@ pub enum DeliveryError {
     NotStored(#[from] StoreError),
 }
 
+/// Why the spam filter refuses a message.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    /// The reason, which the sender is told.
+    pub reason: RefusalReason,
+    /// What the layers found, which it is not.
+    pub findings: Arc<ServerFindings>,
+    /// What came with the message.
+    pub envelope: Arc<Envelope>,
+}
+
+/// Hears what the spam filter decides, to count it. It is called on a thread
+/// of the runtime, for each message.
+pub trait Judgements: Send + Sync {
+    /// A copy was filed, and is on stable storage.
+    fn filed(&self, decision: Decision);
+
+    /// A layer was not evaluated for a message, or for the copy of an account.
+    fn layer_failed(&self, failure: LayerFailure);
+}
+
+/// Hears nothing.
+impl Judgements for () {
+    fn filed(&self, _: Decision) {}
+
+    fn layer_failed(&self, _: LayerFailure) {}
+}
+
 impl DeliveryError {
     /// Whether the same delivery may succeed later. The others are final.
     pub fn is_temporary(&self) -> bool {
         match self {
-            DeliveryError::Unreadable(_) | DeliveryError::NotStored(_) => true,
+            DeliveryError::Unreadable(_)
+            | DeliveryError::Deferred
+            | DeliveryError::GivenUp
+            | DeliveryError::NotStored(_) => true,
             DeliveryError::NoRecipient
             | DeliveryError::SeveralAccounts
             | DeliveryError::NoSuchAccount
-            | DeliveryError::AccountClosed => false,
+            | DeliveryError::AccountClosed
+            | DeliveryError::Refused(_) => false,
         }
     }
 }
@@ -111,6 +162,61 @@ pub(crate) struct Received {
     pub(crate) at_unix_ms: i64,
 }
 
+/// A message once it was parsed: what the spam filter judges.
+struct ParsedMessage {
+    mail: Arc<Mail>,
+    bytes: StoredBytes,
+    message: Arc<mime::Message>,
+    /// Counted for what the layers may find in it, and for what came with it.
+    _judged: Option<Memory>,
+}
+
+impl ParsedMessage {
+    /// The message of `bytes`, which says `message` of itself, with
+    /// `of_the_text` bytes of text kept beside it. All was counted in
+    /// `memory`, which keeps what is needed from now on.
+    fn of(
+        bytes: Vec<u8>,
+        message: mime::Message,
+        of_the_text: usize,
+        mut memory: Memory,
+        envelope: Arc<Envelope>,
+    ) -> Self {
+        let answered = message.references.iter().chain(&message.in_reply_to);
+        let beside = kept_beside_the_bytes(answered, &envelope.client);
+        let kept = bytes.len() + of_the_text + message.memory() + beside;
+        let judged = memory.split_to(kept, SPAM_FINDINGS_BYTES + envelope.memory());
+        let (bytes, message) = (StoredBytes::new(bytes, memory), Arc::new(message));
+        let mail = Mail::new(bytes.clone(), Arc::clone(&message), envelope);
+        Self {
+            mail: Arc::new(mail),
+            bytes,
+            message,
+            _judged: judged,
+        }
+    }
+
+    /// The same, made into what is stored of it.
+    fn ready(self, text: Arc<IndexedText>) -> ReadMessage {
+        let envelope = self.mail.envelope();
+        let received = Received {
+            client: envelope.client.clone(),
+            at_unix_ms: envelope.received_at_unix_ms,
+        };
+        // A layer whose work does not end has the message still.
+        drop(self.mail);
+        let mut message = Arc::unwrap_or_clone(self.message);
+        let answers = metadata::take_answers(&mut message);
+        ReadMessage {
+            received,
+            bytes: self.bytes,
+            metadata: metadata::metadata(message),
+            answers,
+            text,
+        }
+    }
+}
+
 /// A message once it was read.
 struct ReadMessage {
     received: Received,
@@ -120,21 +226,31 @@ struct ReadMessage {
     text: Arc<IndexedText>,
 }
 
-impl ReadMessage {
-    /// Reads what the bytes to store say, for which `memory` was counted.
-    fn of(bytes: Vec<u8>, mut memory: Memory, received: Received) -> Self {
-        let mut message = tabellarius_mime::read(&bytes);
-        let text = IndexedText::of(&message, &bytes);
-        let answers = metadata::take_answers(&mut message);
-        let metadata = metadata::metadata(message);
-        let beside = kept_beside_the_bytes(&answers, &received.client);
-        memory.shrink_to(bytes.len() + beside + text.memory());
-        Self {
-            received,
-            bytes: StoredBytes::new(bytes, memory),
-            metadata,
-            answers,
-            text: Arc::new(text),
+/// Parses the `bytes` to store, for which `memory` was counted, with the text
+/// the message is found by.
+fn parsed(
+    bytes: Vec<u8>,
+    memory: Memory,
+    envelope: Arc<Envelope>,
+) -> (ParsedMessage, Arc<IndexedText>) {
+    let message = mime::read(&bytes);
+    let text = IndexedText::of(&message, &bytes);
+    let message = ParsedMessage::of(bytes, message, text.memory(), memory, envelope);
+    (message, Arc::new(text))
+}
+
+/// Where the copy of an account goes, and why.
+struct Filing {
+    /// None for a message that was not judged, which goes to the Inbox.
+    decision: Option<Decision>,
+    verdict: Option<Vec<u8>>,
+}
+
+impl Filing {
+    fn role(&self) -> MailboxRole {
+        match self.decision {
+            None | Some(Decision::Inbox) => MailboxRole::Inbox,
+            Some(Decision::Junk) => MailboxRole::Junk,
         }
     }
 }
@@ -142,11 +258,12 @@ impl ReadMessage {
 /// What puts a message in an account.
 #[derive(Clone, Copy)]
 enum Commit<'a> {
-    /// A delivery, to the Inbox. The step of `flow` goes in the same commit,
-    /// so the message and the record that it is there are both in the account
-    /// or neither is.
+    /// A delivery, to where `filing` says. The step of `flow` goes in the same
+    /// commit, so the message and the record that it is there are both in the
+    /// account or neither is.
     Delivery {
         origin: Origin,
+        filing: &'a Filing,
         flow: Option<&'a OpenFlow<FanOut>>,
     },
     /// A session of the User.
@@ -161,7 +278,9 @@ pub(crate) struct RecordedCopy {
     pub(crate) trace: Arc<str>,
     /// The size of its body.
     pub(crate) size: usize,
-    pub(crate) received: Received,
+    pub(crate) envelope: Arc<Envelope>,
+    /// What the server layers found in the message before it was recorded.
+    pub(crate) findings: Arc<ServerFindings>,
     pub(crate) recipient: Recipient,
 }
 
@@ -210,14 +329,30 @@ pub struct Delivery {
     pub(crate) turns: Turns,
     /// Held by the one message that is read again.
     pub(crate) reading_again: Arc<Semaphore>,
+    filter: Filter,
+    judgements: Arc<dyn Judgements>,
 }
 
 impl Delivery {
-    /// A pipeline that dates what it does by `clock`.
+    /// A pipeline that dates what it does by `clock`, without a layer of the
+    /// spam filter: nothing it judges is refused or goes to Junk.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self::with_filter(clock, Filter::without_layers(), Arc::new(()))
+    }
+
+    /// The same, which judges what it delivers by `filter` and tells
+    /// `judgements`.
+    pub fn with_filter(
+        clock: Arc<dyn Clock>,
+        filter: Filter,
+        judgements: Arc<dyn Judgements>,
+    ) -> Self {
+        let turns = Turns::new();
         Self {
             clock,
-            turns: Turns::new(),
+            filter: filter.borrowing_from(turns.lender()),
+            judgements,
+            turns,
             reading_again: Arc::new(Semaphore::new(1)),
         }
     }
@@ -235,10 +370,16 @@ impl Delivery {
         self.turns.places_in_use()
     }
 
-    /// Puts `message` in the Inbox of the one account `recipients` name,
-    /// and answers once it is on stable storage there. An account named
-    /// twice gets one copy. An account that is closed once the delivery has
-    /// its turn still gets the message, as one that came a moment before.
+    /// Puts `message` in the Inbox or in Junk of the one account `recipients`
+    /// name, as the spam filter decides, and answers once it is on stable
+    /// storage there. An account named twice gets one copy. An account that is
+    /// closed once the message is about to be stored still gets it, as one that
+    /// came a moment before.
+    ///
+    /// The filter may refuse the message ([`DeliveryError::Refused`]) or defer it
+    /// ([`DeliveryError::Deferred`]), and nothing is written then. While it waits
+    /// for an answer, the delivery has its memory and no place among those that are
+    /// read.
     ///
     /// On an error, nothing of the message is in an account, but for the one
     /// [`DeliveryError::NotStored`] tells of. After that one, or when the
@@ -252,28 +393,145 @@ impl Delivery {
         recipients: &[Recipient],
     ) -> Result<Delivered, DeliveryError> {
         let size = message.stored_size();
-        let (memory, place) = self.turns.next(size).await.ok_or(StoreError::Closed)?;
+        let is_judged = !Step::SpamVerdict.is_skipped_by(message.origin);
+        let turn = if is_judged {
+            self.turns.next_judged(size).await
+        } else {
+            self.turns.next(size).await
+        };
+        let (memory, place) = turn.ok_or(StoreError::Closed)?;
         // After the wait, which may be long: the state of the account is the
         // one it has now.
         let account = one_account(directory, recipients)?;
-        let origin = message.origin;
-        let received = Received {
-            client: message.client.clone(),
-            at_unix_ms: message.received_at_unix_ms,
-        };
-        let (message, place) = store
+        let IncomingMessage {
+            origin,
+            envelope,
+            refusals,
+            may_be_stored,
+            body,
+        } = message;
+        let (message, text) = store
             .run_blocking(move || {
-                let bytes = message.read()?;
-                Ok((ReadMessage::of(bytes, memory, received), place))
+                let parsed = parsed(body.read()?, memory, Arc::new(envelope));
+                drop(place);
+                Ok(parsed)
             })
             .await?
             .map_err(unreadable)?;
-        let commit = Commit::Delivery { origin, flow: None };
+        let filing = if is_judged {
+            let findings = self.judged(store, &message, &[account], refusals).await?;
+            let tag = recipients.first().and_then(|first| first.tag.clone());
+            let account = Account { id: account, tag };
+            self.filed(store, &message, &findings, &account).await
+        } else {
+            Filing {
+                decision: None,
+                verdict: None,
+            }
+        };
+        let place = self.turns.place(size).await.ok_or(StoreError::Closed)?;
+        // Judging takes time too.
+        one_account(directory, recipients)?;
+        let message = store.run_blocking(move || message.ready(text)).await?;
+        if !may_be_stored() {
+            return Err(DeliveryError::GivenUp);
+        }
+        let commit = Commit::Delivery {
+            origin,
+            filing: &filing,
+            flow: None,
+        };
         let stored = self.store(store, account, message, Some(place), commit);
         match stored.await? {
             Some(place) => Ok(Delivered { account, place }),
             // Only the step of a flow can be there already.
             None => Err(StoreError::Closed.into()),
+        }
+    }
+
+    /// What the server layers of the spam filter find in a message of `size`
+    /// bytes that is about to be recorded, or that they refuse or defer it. `message`
+    /// gives it with the accounts it leads to, once it has its turn. Nothing of
+    /// it is kept in memory after.
+    pub(crate) async fn judge(
+        &self,
+        store: &Store,
+        size: usize,
+        message: impl FnOnce() -> (IncomingMessage, Vec<AccountId>),
+    ) -> Result<Arc<ServerFindings>, DeliveryError> {
+        let turn = self.turns.next_judged(size).await;
+        let (memory, place) = turn.ok_or(StoreError::Closed)?;
+        let (message, accounts) = message();
+        let IncomingMessage {
+            envelope,
+            refusals,
+            body,
+            ..
+        } = message;
+        let message = store
+            .run_blocking(move || {
+                let bytes = body.read()?;
+                let read = mime::read(&bytes);
+                let message = ParsedMessage::of(bytes, read, 0, memory, Arc::new(envelope));
+                drop(place);
+                Ok(message)
+            })
+            .await?
+            .map_err(unreadable)?;
+        self.judged(store, &message, &accounts, refusals).await
+    }
+
+    /// Asks the server layers about `message`.
+    async fn judged(
+        &self,
+        store: &Store,
+        message: &ParsedMessage,
+        accounts: &[AccountId],
+        refusals: Refusals,
+    ) -> Result<Arc<ServerFindings>, DeliveryError> {
+        let pool = store.blocking();
+        let judging = self
+            .filter
+            .judge_message(&pool, &message.mail, accounts, refusals);
+        let verdict = judging.await;
+        for failure in verdict.failures {
+            self.judgements.layer_failed(failure);
+        }
+        match verdict.refusal {
+            None if verdict.is_deferred => Err(DeliveryError::Deferred),
+            None => Ok(verdict.findings),
+            Some(reason) => Err(DeliveryError::Refused(Box::new(Refused {
+                reason,
+                findings: verdict.findings,
+                envelope: message.mail.shared_envelope(),
+            }))),
+        }
+    }
+
+    /// Asks the account layers about `message`, and has the decision.
+    async fn filed(
+        &self,
+        store: &Store,
+        message: &ParsedMessage,
+        findings: &Arc<ServerFindings>,
+        account: &Account,
+    ) -> Filing {
+        let pool = store.blocking();
+        let judging = self
+            .filter
+            .judge_account(&pool, &message.mail, findings, account);
+        let verdict = judging.await;
+        for failure in verdict.failures {
+            self.judgements.layer_failed(failure);
+        }
+        let bytes = verdict.record.to_bytes();
+        if let Err(error) = &bytes {
+            // The message matters more than what explains it.
+            tracing::error!(%error, "a verdict cannot be kept");
+        }
+        Filing {
+            decision: Some(verdict.decision),
+            verdict: bytes.ok(),
         }
     }
 
@@ -299,17 +557,17 @@ impl Delivery {
         let turn = self.turns.next(message.size).await;
         let (memory, place) = turn.ok_or(StoreError::Closed)?;
         state_of(&directory.snapshot(), target.account)?;
-        let received = Received {
-            client: OriginalClient::default(),
-            at_unix_ms: message.received_at_unix_ms,
-        };
+        let envelope = Arc::new(Envelope {
+            received_at_unix_ms: message.received_at_unix_ms,
+            ..Envelope::default()
+        });
         let (message, place) = store
             .run_blocking(move || {
                 let mut assembly = Assembly::new("", message.size)?;
                 let mut bytes = message.bytes;
                 io::copy(&mut bytes, &mut assembly)?;
-                let bytes = assembly.finish()?;
-                Ok((ReadMessage::of(bytes, memory, received), place))
+                let (message, text) = parsed(assembly.finish()?, memory, envelope);
+                Ok((message.ready(text), place))
             })
             .await?
             .map_err(unreadable)?;
@@ -360,7 +618,7 @@ impl Delivery {
     /// What the body of a recorded message is read into, once `copy` has its
     /// turn among all the deliveries.
     pub(crate) async fn turn_of(&self, copy: &RecordedCopy) -> Result<Reading, DeliveryError> {
-        let turn = self.turns.next(copy.stored_size()).await;
+        let turn = self.turns.next_judged(copy.stored_size()).await;
         let (memory, place) = turn.ok_or(StoreError::Closed)?;
         Ok(Reading {
             assembly: Assembly::new(&copy.trace, copy.size).map_err(unreadable)?,
@@ -374,7 +632,8 @@ impl Delivery {
     /// before is not made again.
     ///
     /// `body` is let go of once the body is read, and only then does `hand`
-    /// take the account. The turn in `reading` is kept to the end.
+    /// take the account. The copy has no place while it is judged, and one from
+    /// then to the end.
     pub(crate) async fn deliver_copy(
         &self,
         store: &Store,
@@ -385,21 +644,33 @@ impl Delivery {
     ) -> Result<(), CopyError> {
         let (_, reading) = read_body(store, copy.flow.payload, reading).await?;
         drop(body);
-        let received = copy.received;
-        let (message, _place) = store
+        let (size, envelope) = (copy.stored_size(), copy.envelope);
+        let Reading {
+            assembly,
+            memory,
+            place,
+        } = reading;
+        let (message, text) = store
             .run_blocking(move || {
-                let bytes = reading.assembly.finish()?;
-                let message = ReadMessage::of(bytes, reading.memory, received);
-                Ok((message, reading.place))
+                let parsed = parsed(assembly.finish()?, memory, envelope);
+                drop(place);
+                Ok(parsed)
             })
             .await
             .map_err(DeliveryError::from)?
             .map_err(unreadable)?;
-        let account = copy.recipient.account;
+        let Recipient { account, tag } = copy.recipient;
+        let judged = Account { id: account, tag };
+        let filing = self.filed(store, &message, &copy.findings, &judged).await;
+        let place = self.turns.place(size).await;
+        let _place = place.ok_or(DeliveryError::from(StoreError::Closed))?;
+        let message = store.run_blocking(move || message.ready(text)).await;
+        let message = message.map_err(DeliveryError::from)?;
         let in_hand = hand.take(Thing::Account(account)).await;
         let _in_hand = in_hand.ok_or(CopyError::AccountHangs)?;
         let commit = Commit::Delivery {
             origin: Origin::Mail,
+            filing: &filing,
             flow: Some(&copy.flow),
         };
         self.store(store, account, message, None, commit).await?;
@@ -473,8 +744,13 @@ impl Delivery {
         commit: Commit<'_>,
     ) -> Result<Option<DeliveredMessage>, StoreError> {
         let (actor, origin, op, flow) = match commit {
-            Commit::Delivery { origin, flow } => {
-                let op = MailboxOp::deliver_message(message);
+            Commit::Delivery {
+                origin,
+                filing,
+                flow,
+            } => {
+                let verdict = filing.verdict.clone();
+                let op = MailboxOp::deliver_message(message, filing.role(), verdict);
                 (Actor::new(Principal::System), origin.recorded(), op, flow)
             }
             Commit::Append(target) => {
@@ -499,6 +775,11 @@ impl Delivery {
                 None => return Ok(None),
             },
         };
+        if let Commit::Delivery { filing, .. } = commit
+            && let Some(decision) = filing.decision
+        {
+            self.judgements.filed(decision);
+        }
         match committed.op::<MailboxFamily>(0) {
             Some(MailboxOp::DeliverMessage(op)) => op.place(),
             Some(MailboxOp::AppendMessage(op)) => op.place(),
@@ -546,13 +827,17 @@ fn unreadable(error: io::Error) -> DeliveryError {
 }
 
 /// The memory of what the op of a message is made of, beside the bytes of
-/// its blob: the row, with the name of its `client`, and the identifiers it
-/// `answers`. Each is there twice, for the op has a copy: another one may have
-/// to follow it.
-fn kept_beside_the_bytes(answers: &[String], client: &OriginalClient) -> usize {
-    let of_answers = answers.iter().map(|id| size_of::<String>() + id.len());
+/// its blob: the row, with the name of its `client`, the identifiers it
+/// `answers` and the verdict. Each is there twice, for the op has a copy:
+/// another one may have to follow it.
+fn kept_beside_the_bytes<'a>(
+    answers: impl Iterator<Item = &'a String>,
+    client: &OriginalClient,
+) -> usize {
+    let of_answers = answers.map(|id| size_of::<String>() + id.len());
     let of_client = client.helo.as_ref().map_or(0, String::len);
-    2 * (MESSAGE_METADATA_MAX_BYTES + of_client + of_answers.sum::<usize>())
+    let of_answers = of_answers.sum::<usize>();
+    2 * (MESSAGE_METADATA_MAX_BYTES + SPAM_RECORD_MAX_BYTES + of_client + of_answers)
 }
 
 /// The account of every recipient, as one snapshot of the directory has it
@@ -615,6 +900,45 @@ impl io::Read for Sealed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flows::tests::at_once;
+
+    /// A message holds what is counted for it, and not a part of it more.
+    #[test]
+    fn all_that_is_kept_of_a_message_is_counted() {
+        let parts: String = (0..60)
+            .map(|number| {
+                format!("--b\r\nContent-Type: text/plain; name={number}.txt\r\n\r\ntext\r\n")
+            })
+            .collect();
+        let header = "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n";
+        let bytes = format!("{header}{parts}--b--\r\n").into_bytes();
+        let envelope = Arc::new(Envelope {
+            recipients: vec!["user01@example.org".to_owned(); 500],
+            ..Envelope::default()
+        });
+        let message = mime::read(&bytes);
+        let of_the_text = 10_000;
+        let parts = [
+            bytes.len(),
+            of_the_text,
+            message.memory(),
+            2 * MESSAGE_METADATA_MAX_BYTES,
+            2 * SPAM_RECORD_MAX_BYTES,
+            SPAM_FINDINGS_BYTES,
+            envelope.memory(),
+        ];
+        let slack = 2 * 1024;
+        assert!(parts.iter().all(|part| *part > slack), "{parts:?}");
+        let turns = Turns::new();
+        let turn = at_once(turns.next_judged(bytes.len())).flatten();
+        let (memory, _place) = turn.expect("a turn");
+        let message = ParsedMessage::of(bytes, message, of_the_text, memory, envelope);
+        let counted = usize::try_from(turns.memory_in_use()).expect("small");
+        let all: usize = parts.iter().sum();
+        assert!((all..=all + slack).contains(&counted), "{counted}: {all}");
+        drop(message);
+        assert_eq!(turns.memory_in_use(), 0);
+    }
 
     /// The name is what a stranger chose.
     #[test]
@@ -624,10 +948,10 @@ mod tests {
                 address: None,
                 helo: Some(name.to_owned()),
             };
-            kept_beside_the_bytes(&[], &client)
+            kept_beside_the_bytes([].iter(), &client)
         };
         assert_eq!(named("client.example.net") - named(""), 2 * 18);
-        let nobody = kept_beside_the_bytes(&[], &OriginalClient::default());
+        let nobody = kept_beside_the_bytes([].iter(), &OriginalClient::default());
         assert_eq!(named(""), nobody);
     }
 }

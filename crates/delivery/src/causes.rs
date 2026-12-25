@@ -170,12 +170,15 @@ impl Failure {
             },
             CopyError::AccountHangs => Cause::TooLong.into(),
             // They are about the recipients, of which a copy has one that was
-            // looked up.
+            // looked up, or about a message that is not recorded yet.
             CopyError::Delivery(
                 DeliveryError::NoRecipient
                 | DeliveryError::SeveralAccounts
                 | DeliveryError::NoSuchAccount
-                | DeliveryError::AccountClosed,
+                | DeliveryError::AccountClosed
+                | DeliveryError::Refused(_)
+                | DeliveryError::Deferred
+                | DeliveryError::GivenUp,
             ) => Cause::Database.into(),
         }
     }

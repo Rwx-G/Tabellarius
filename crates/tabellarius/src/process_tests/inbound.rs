@@ -34,6 +34,8 @@ mod arenas;
 mod kept;
 #[path = "inbound/relayed.rs"]
 mod relayed;
+#[path = "inbound/spam.rs"]
+mod spam;
 
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
@@ -416,6 +418,20 @@ fn a_message_for_several_accounts_is_fanned_out_as_soon_as_it_is_accepted() {
 /// all the same, in time.
 #[test]
 fn a_recording_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
+    let ends_with = "stopped at the drain deadline, before the store closed";
+    assert_a_hung_reading_is_given_up("second-reading", ends_with);
+}
+
+/// The same while the message is read to be judged. This reading does not hold
+/// the store.
+#[test]
+fn a_judgement_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
+    assert_a_hung_reading_is_given_up("first-reading", " INFO stopped\n");
+}
+
+/// Stops a server while `reading` of a message hangs. The last line of its log
+/// has `ends_with`.
+fn assert_a_hung_reading_is_given_up(reading: &str, ends_with: &str) {
     assert_a_cut_drain_ends_in_time(|| {
         let site = Site::new();
         let (at, accounts) = prepare(&site);
@@ -423,7 +439,7 @@ fn a_recording_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
         let mut peer = Peer::connect(at).expect("connected");
         assert_eq!(
             server
-                .request("POST", "/hang-the-spool")
+                .request("POST", &format!("/hang/{reading}"))
                 .map(|(code, _)| code),
             Some(200)
         );
@@ -432,7 +448,7 @@ fn a_recording_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
         peer.0.get_mut().write_all(text.as_bytes()).expect("sent");
         wait_until("the recording hangs", || {
             let hung = server
-                .request("GET", "/hung-in-the-spool")
+                .request("GET", &format!("/hung/{reading}"))
                 .expect("an answer");
             hung == (200, "1".to_owned())
         });
@@ -447,7 +463,7 @@ fn a_recording_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
         assert_eq!(status.code(), Some(0), "{log}");
         for line in [
             "a message waited too long to be stored and is given up",
-            "stopped at the drain deadline, before the store closed",
+            ends_with,
         ] {
             assert!(log.contains(line), "{line}: {log}");
         }

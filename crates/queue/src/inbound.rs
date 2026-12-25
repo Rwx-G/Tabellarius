@@ -14,7 +14,7 @@ use tabellarius_types::limits::{
 };
 
 use crate::message::{
-    Envelope, EnvelopeError, InboundId, InvalidMessage, Outcome, Target, UnknownOutcome,
+    Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, Outcome, Target, UnknownOutcome,
     checked_targets,
 };
 use crate::ops::{
@@ -112,6 +112,8 @@ impl From<StoreError> for QueueError {
 pub struct InboundMessage<S> {
     /// What the peer said of it.
     pub envelope: Envelope,
+    /// What the spam filter found in it.
+    pub findings: Findings,
     /// The accounts that must get a copy, each once, in any order.
     pub targets: Vec<Target>,
     /// When it was received, UTC Unix milliseconds.
@@ -156,6 +158,7 @@ where
     F: Future<Output = Result<T, StoreError>>,
 {
     message.envelope.check()?;
+    message.findings.check()?;
     let targets = checked_targets(message.targets)?;
     let record = InboundId::of_body(write_body(store, message.body).await?);
     let at = message.accepted_at_unix_ms;
@@ -166,6 +169,7 @@ where
         accepted_at_unix_ms: at,
         envelope: message.envelope,
         targets,
+        findings: message.findings,
     })));
     match commit(record, batch).await {
         Ok(committed) => match is_open(store, record).await {
@@ -413,7 +417,7 @@ pub async fn record(store: &Store, record: InboundId) -> Result<Option<InboundRe
     let state = match rows.closed_at_unix_ms {
         Some(at_unix_ms) => RecordState::Closed { at_unix_ms },
         None => Envelope::from_row(&rows.envelope.unwrap_or_default())
-            .map(|envelope| RecordState::Open(Box::new(envelope)))
+            .map(|(envelope, _)| RecordState::Open(Box::new(envelope)))
             .map_err(|source| QueueError::Envelope { record, source })?,
     };
     let targets = rows.targets.into_iter().map(|(account, outcome, tag)| {
@@ -457,6 +461,8 @@ pub struct Waiting {
     pub accepted_at_unix_ms: i64,
     /// What the peer said of it.
     pub envelope: Envelope,
+    /// What the spam filter found in it.
+    pub findings: Findings,
     /// The targets without an outcome that come after the account asked for,
     /// in the order of their accounts.
     pub targets: Vec<Target>,
@@ -500,10 +506,12 @@ pub async fn waiting(
             tag,
         })
     });
+    let (envelope, findings) =
+        Envelope::from_row(&envelope).map_err(|source| QueueError::Envelope { record, source })?;
     Ok(Some(Waiting {
         accepted_at_unix_ms,
-        envelope: Envelope::from_row(&envelope)
-            .map_err(|source| QueueError::Envelope { record, source })?,
+        envelope,
+        findings,
         targets: targets.collect::<Result<_, _>>()?,
     }))
 }

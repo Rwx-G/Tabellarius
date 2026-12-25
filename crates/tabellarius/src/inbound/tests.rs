@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 
-use tabellarius_delivery::{Delivery, FanOut};
+use tabellarius_delivery::FanOut;
 use tabellarius_directory::AccountChange;
 use tabellarius_smtp::Envelope;
+use tabellarius_spam::{Layers, Refusals};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{DatabaseName, PausePoint, Spooled, StoredMessage, WalSync};
 use tabellarius_tls::{Certificates, ClientTls, PolicyText, TrustAnchors};
@@ -33,6 +34,8 @@ use tokio::time::timeout;
 use super::*;
 use crate::logging::tests::Captured;
 use crate::registry::Registries;
+
+mod judged;
 
 #[path = "../../../smtp/tests/support/certificate.rs"]
 pub(crate) mod certificate;
@@ -151,6 +154,11 @@ fn user() -> Address {
 
 impl Stage {
     async fn new() -> Self {
+        Self::judged_by(Layers::none()).await
+    }
+
+    /// The same server, whose spam filter has `layers`.
+    async fn judged_by(layers: Layers) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("tabellarius-inbound-{}-{number}", std::process::id());
@@ -189,9 +197,12 @@ impl Stage {
             .expect("created");
         let clock = Arc::new(FragileClock::default());
         let directory = Arc::new(directory);
+        let metrics = Arc::new(Metrics::new());
+        let spam = crate::settings::assemble().expect("settings").spam;
+        let delivery = crate::spam::delivery(clock.clone(), layers, &spam, &metrics);
         let reception = Reception::new(
             clock.clone(),
-            Arc::new(Delivery::new(clock.clone())),
+            Arc::new(delivery.expect("a filter")),
             Arc::clone(&directory),
         );
         Self {
@@ -200,7 +211,7 @@ impl Stage {
             directory,
             reception: Arc::new(reception),
             clock,
-            metrics: Arc::new(Metrics::new()),
+            metrics,
             certificates: Arc::default(),
             account: accounts[0],
             other: accounts[1],
@@ -208,7 +219,18 @@ impl Stage {
     }
 
     fn deliveries(&self) -> Deliveries {
-        Deliveries::new(Arc::clone(&self.store), Arc::clone(&self.reception))
+        let rejections = RejectionLog {
+            pseudonyms: self.pseudonyms(),
+            metrics: Arc::clone(&self.metrics),
+        };
+        let (store, reception) = (Arc::clone(&self.store), Arc::clone(&self.reception));
+        Deliveries::new(store, reception, rejections)
+    }
+
+    fn pseudonyms(&self) -> Arc<Pseudonyms> {
+        let pseudonyms = Pseudonyms::new(Arc::new(SystemClock));
+        pseudonyms.use_store(&self.store);
+        Arc::new(pseudonyms)
     }
 
     fn site(&self) -> InboundSite {
@@ -340,6 +362,7 @@ impl Stage {
                     notify: None,
                     original: None,
                 }],
+                refusals: Refusals::Made,
             },
             text: self.spooled(text).await,
         }
@@ -413,20 +436,33 @@ impl Stage {
     }
 }
 
-/// `mail`, whose text is what `reader` gives, once.
-fn read_by<S, R: Read + Send + 'static>(
+/// `mail`, whose text is what `reader` gives once it is read to be stored. One
+/// that is to be recorded is read before to be judged, as it came.
+fn read_by<S, R, T>(
     mail: ReceivedMail<S>,
     reader: R,
-) -> ReceivedMail<impl Fn() -> R + Send + 'static> {
-    let reader = Mutex::new(Some(reader));
+) -> ReceivedMail<impl Fn() -> Box<dyn Read + Send> + Send + 'static>
+where
+    S: Fn() -> T + Send + 'static,
+    R: Read + Send + 'static,
+    T: Read + Send + 'static,
+{
+    let accounts = mail.destinations.iter().flat_map(|to| &to.accounts);
+    let mut judged_before = accounts.count() > 1;
+    let mut reader = Some(reader);
+    let readers = Mutex::new(move || -> Box<dyn Read + Send> {
+        if std::mem::take(&mut judged_before) {
+            return Box::new((mail.text)());
+        }
+        Box::new(reader.take().expect("read once"))
+    });
     ReceivedMail {
         envelope: mail.envelope,
         destinations: mail.destinations,
         received_at_unix_ms: mail.received_at_unix_ms,
-        text: move || {
-            let mut reader = reader.lock().expect("no panic");
-            reader.take().expect("read once")
-        },
+        text: move || (readers.lock().expect("no panic"))(),
+        refusals: mail.refusals,
+        may_be_stored: mail.may_be_stored,
     }
 }
 
@@ -1136,8 +1172,10 @@ async fn assert_all_is_received(
         returned: Some(returned),
         id: Some("report-1".to_owned()),
         recipients: vec![shop, team],
+        refusals: Refusals::Withheld,
     };
     let mail = received(message, &Arc::default());
+    assert_eq!(mail.refusals, Refusals::Withheld);
     let expected = tabellarius_queue::Envelope {
         peer: relay,
         hello: "relay.example.net".to_owned(),
@@ -1313,10 +1351,7 @@ async fn a_fault_of_the_server_is_a_temporary_refusal() {
         let message = stage.message(accounts(), &text).await;
         alter_the_end(&stage.root.join("data/spool"));
         assert_eq!(deliveries.store(message).await, Outcome::Temporary);
-        assert_logged(match way {
-            Way::OneAccount => "the message could not be read",
-            Way::SeveralAccounts => "the message was not recorded",
-        });
+        assert_logged("the message could not be read");
 
         let mut message = stage.message(accounts(), TEXT.as_bytes()).await;
         message.received[1] = "by b\r\nSubject: forged".to_owned();
@@ -1443,12 +1478,12 @@ async fn a_message_half_read_when_it_is_too_late_is_never_stored() {
 /// The text of a message that cannot be read before the last part is dropped,
 /// through the gate that is given, and what tells that a reader came to it.
 fn held_text() -> (
-    Arc<TextGate>,
+    Arc<DeliveryGate>,
     GatedText<HeldReader>,
     tokio::sync::mpsc::UnboundedReceiver<()>,
     mpsc::Sender<()>,
 ) {
-    let gate = Arc::new(TextGate::default());
+    let gate = Arc::new(DeliveryGate::default());
     let (reached, reading) = tokio::sync::mpsc::unbounded_channel();
     let (release, held) = mpsc::channel();
     let text = GatedText {
@@ -1517,22 +1552,25 @@ async fn a_message_read_in_time_is_waited_for() {
 }
 
 #[test]
-fn a_text_is_read_to_its_end_or_not_at_all() {
-    let read = |state| {
-        let gate = TextGate::default();
-        gate.pass(state);
-        gate.close()
-    };
-    assert!(read(TextState::Open));
-    assert!(read(TextState::Closed));
-    assert!(!read(TextState::ReadToItsEnd));
+fn a_delivery_goes_past_its_gate_or_finds_it_closed() {
+    let gate = DeliveryGate::default();
+    assert!(!gate.is_closed());
+    assert!(gate.store());
+    assert!(!gate.close(), "it is too late to give the message up");
+    assert!(!gate.is_closed());
+
+    let gate = DeliveryGate::default();
+    assert!(gate.close());
+    assert!(gate.is_closed());
+    assert!(!gate.store());
+    assert!(gate.close());
 }
 
 #[tokio::test]
 async fn a_closed_gate_stops_the_reading_anywhere() {
     let stage = Stage::new().await;
     for read_before in 0..=TEXT.len() {
-        let gate = Arc::new(TextGate::default());
+        let gate = Arc::new(DeliveryGate::default());
         let mut text = GatedText {
             text: stage.spooled(TEXT.as_bytes()).await.reader(),
             gate: Arc::clone(&gate),

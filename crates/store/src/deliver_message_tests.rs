@@ -9,14 +9,16 @@ use std::sync::Arc;
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::limits::{SPAM_RECORD_MAX_BYTES, VERDICTS_SHOWN_MAX};
 use tabellarius_types::peer::OriginalClient;
 
 use crate::deliver_message::{THREAD_CANDIDATES_MAX, THREAD_OF};
 use crate::test_families::{create_test_account, test_master_keys};
 use crate::{
-    Batch, DatabaseName, DeliveredMessage, KeyringFamily, MailboxError, MailboxFamily, MailboxOp,
-    MessageFields, MessageMetadata, NewMessage, OpFailure, OpFamily, Registry, SequenceFamily,
-    Store, StoreError,
+    Batch, BlobReference, CodecError, DatabaseName, DeliveredMessage, KeyringFamily, MailboxError,
+    MailboxFamily, MailboxName, MailboxOp, MailboxRole, MessageFields, MessageMetadata, NewMessage,
+    OpFailure, OpFamily, Prepare, Registry, SequenceFamily, Store, StoreError, Table,
+    TableLifecycle, Tx, Variant, WhichMessage,
 };
 
 const AT: i64 = 1_796_515_200_000;
@@ -92,7 +94,13 @@ impl Site {
         answers: Vec<String>,
     ) -> Result<DeliveredMessage, StoreError> {
         let message = self.message(message_id, answers).await?;
-        let place = self.submit(MailboxOp::deliver_message(message)).await?;
+        let place = self
+            .submit(MailboxOp::deliver_message(
+                message,
+                MailboxRole::Inbox,
+                None,
+            ))
+            .await?;
         Ok(place.expect("a prepared delivery has a place"))
     }
 
@@ -223,7 +231,13 @@ fn a_message_keeps_what_is_known_of_its_client() {
                 let client = OriginalClient { address, helo };
                 let mut message = site.message(None, Vec::new()).await.expect("written");
                 message.client = client.clone();
-                let place = site.submit(MailboxOp::deliver_message(message)).await;
+                let place = site
+                    .submit(MailboxOp::deliver_message(
+                        message,
+                        MailboxRole::Inbox,
+                        None,
+                    ))
+                    .await;
                 let id = place.expect("delivered").expect("prepared").id;
                 let stored = site.store().message(account(), id).await;
                 assert!(stored.expect("read").expect("it is there").client == client);
@@ -257,7 +271,11 @@ fn the_debug_form_of_a_delivery_tells_nothing_of_the_message() {
     run(async {
         let site = Site::open("debug").await;
         let message = site.message(Some(TOLD), vec![TOLD.to_owned()]).await;
-        let op = MailboxOp::deliver_message(message.expect("written"));
+        let op = MailboxOp::deliver_message(
+            message.expect("written"),
+            MailboxRole::Inbox,
+            Some(TOLD.into()),
+        );
         let form = format!("{op:?}");
         assert!(!form.contains(TOLD), "{form}");
         assert!(form.contains("answers: 1"), "{form}");
@@ -375,5 +393,192 @@ fn each_delivery_enters_the_change_log() {
             entries,
             [of(&first, "created"), of(&reply, "updated")].concat()
         );
+    });
+}
+
+/// Each beside its message, with the first word on where the message goes.
+#[test]
+fn a_verdict_files_its_message_and_is_kept_as_it_is() {
+    run(async {
+        let site = Site::open("verdict").await;
+        site.submit(MailboxOp::create_role_mailboxes(1))
+            .await
+            .expect("created");
+        let deliver = async |role, verdict: Option<Vec<u8>>| {
+            let message = site.message(Some("one@example.org"), Vec::new()).await;
+            let op = MailboxOp::deliver_message(message.expect("written"), role, verdict);
+            site.submit(op).await
+        };
+        let longest = vec![7; SPAM_RECORD_MAX_BYTES];
+        let mut expected = Vec::new();
+        for (role, verdict) in [
+            (MailboxRole::Inbox, None),
+            (MailboxRole::Junk, Some(longest.clone())),
+            (MailboxRole::Inbox, Some(Vec::new())),
+        ] {
+            let place = deliver(role, verdict.clone()).await.expect("delivered");
+            let place = place.expect("a place");
+            let name = MailboxName::parse(role.mailbox_name()).expect("a name");
+            let named = WhichMessage::Place {
+                mailbox: name.clone(),
+                uid: place.uid,
+            };
+            let found = site.store().judged_messages(account(), named).await;
+            let found = found.expect("read").pop().expect("found");
+            assert!(found.id == place.id && found.verdict == verdict);
+            assert!(found.places == [(name, place.uid)]);
+            assert_eq!(found.received_at_unix_ms, AT);
+            expected.insert(0, found);
+        }
+        let named = WhichMessage::Identifier("one@example.org".to_owned());
+        let found = site.store().judged_messages(account(), named.clone()).await;
+        assert!(found.expect("read") == expected, "the latest first");
+        for _ in 0..VERDICTS_SHOWN_MAX {
+            deliver(MailboxRole::Inbox, None).await.expect("delivered");
+        }
+        let found = site.store().judged_messages(account(), named).await;
+        assert_eq!(found.expect("read").len(), VERDICTS_SHOWN_MAX);
+        let none = WhichMessage::Identifier("two@example.org".to_owned());
+        let found = site.store().judged_messages(account(), none).await;
+        assert!(found.expect("read").is_empty());
+
+        let refused =
+            refusal(deliver(MailboxRole::Junk, Some([&longest[..], &[7]].concat())).await);
+        assert!(
+            matches!(refused, MailboxError::VerdictTooLong { length } if length > SPAM_RECORD_MAX_BYTES)
+        );
+    });
+}
+
+#[test]
+fn the_verdict_of_a_message_goes_with_it() {
+    run(async {
+        let site = Site::open("verdict-gone").await;
+        site.submit(MailboxOp::create_role_mailboxes(1))
+            .await
+            .expect("created");
+        let message = site.message(None, Vec::new()).await.expect("written");
+        let op = MailboxOp::deliver_message(message, MailboxRole::Trash, Some(vec![1]));
+        let place = site.submit(op).await.expect("delivered").expect("a place");
+        let count = "SELECT count(*) FROM verdicts";
+        assert_eq!(site.rows(count).await, [["1"]]);
+        let remove = MailboxOp::remove_messages(place.mailbox, vec![place.uid]);
+        site.submit(remove).await.expect("removed");
+        assert_eq!(site.rows(count).await, [["0"]]);
+        assert_eq!(site.rows("SELECT count(*) FROM messages").await, [["0"]]);
+    });
+}
+
+/// The family as the build before the verdicts had it.
+struct BeforeVerdicts;
+
+impl OpFamily for BeforeVerdicts {
+    const ID: tabellarius_types::family::FamilyId = MailboxFamily::ID;
+    const VARIANTS: &'static [Variant] = &{
+        let mut variants = [MailboxFamily::VARIANTS[0]; MailboxFamily::VARIANTS.len()];
+        let mut place = 0;
+        while place < variants.len() {
+            variants[place] = Variant {
+                version: 1,
+                ..MailboxFamily::VARIANTS[place]
+            };
+            place += 1;
+        }
+        variants
+    };
+    const TABLES: &'static [Table] = MailboxFamily::TABLES;
+    const LIFECYCLE: &'static [TableLifecycle] = MailboxFamily::LIFECYCLE;
+    const BLOB_REFERENCES: &'static [BlobReference] = MailboxFamily::BLOB_REFERENCES;
+
+    type Op = MailboxOp;
+    type Error = MailboxError;
+
+    fn variant(op: &MailboxOp) -> u16 {
+        MailboxFamily::variant(op)
+    }
+
+    fn encode(op: &MailboxOp) -> Result<Vec<u8>, CodecError> {
+        MailboxFamily::encode(op)
+    }
+
+    fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<MailboxOp, CodecError> {
+        if version > 1 {
+            return Err(CodecError::UnknownVariant { variant, version });
+        }
+        MailboxFamily::decode(variant, version, payload)
+    }
+
+    fn prepare(op: MailboxOp, prepare: &mut Prepare<'_>) -> Result<MailboxOp, MailboxError> {
+        MailboxFamily::prepare(op, prepare)
+    }
+
+    fn apply(op: &MailboxOp, tx: &Tx<'_>) -> Result<(), MailboxError> {
+        MailboxFamily::apply(op, tx)
+    }
+
+    fn golden_samples() -> Vec<MailboxOp> {
+        MailboxFamily::golden_samples()
+    }
+}
+
+/// Every file below `directory`, with its bytes.
+fn files(directory: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut left = vec![directory.to_owned()];
+    while let Some(directory) = left.pop() {
+        for entry in std::fs::read_dir(directory).expect("listed") {
+            let path = entry.expect("listed").path();
+            if path.is_dir() {
+                left.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                found.insert(path, bytes);
+            }
+        }
+    }
+    found
+}
+
+/// An older build cannot read the verdict in the log, and would replay the
+/// message without it.
+#[test]
+fn a_build_from_before_the_verdicts_refuses_the_store_and_changes_nothing() {
+    run(async {
+        let mut site = Site::open("verdict-downgrade").await;
+        site.submit(MailboxOp::create_role_mailboxes(1))
+            .await
+            .expect("created");
+        site.deliver().await.expect("delivered");
+        site.store
+            .take()
+            .expect("open")
+            .close()
+            .await
+            .expect("closed");
+        let data = site.root.join("data");
+        let before = files(&data);
+        let registry = Registry::builder()
+            .family::<KeyringFamily>()
+            .family::<SequenceFamily>()
+            .family::<BeforeVerdicts>()
+            .build()
+            .expect("families");
+        let keys = test_master_keys(&site.root.join("credentials")).expect("the test KEK");
+        let clock = Arc::new(ManualClock::new(AT));
+        let refused = Store::open(data.clone(), keys, Arc::new(registry), clock).await;
+        let refused = refused.err().expect("refused");
+        assert!(
+            matches!(
+                refused,
+                StoreError::UnknownOp {
+                    variant: 2,
+                    version: 2,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("version 2"), "{refused}");
+        assert!(files(&data) == before, "a refused open wrote");
     });
 }

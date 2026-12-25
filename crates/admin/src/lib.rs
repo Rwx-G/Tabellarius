@@ -24,6 +24,7 @@ mod page;
 mod principal;
 mod reputation;
 mod settings;
+mod spam;
 mod status;
 
 use std::sync::Arc;
@@ -74,6 +75,10 @@ pub use reputation::{
     KeyOutcome, ReputationKeyChange, ReputationKeyChanged, ServiceStanding, StandingView,
 };
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
+pub use spam::{
+    JudgedLayerView, MessageName, MessagePlace, RejectionList, RejectionSearch, RejectionView,
+    RejectionWhat, SignalView, Verdict, VerdictList, VerdictQuery, VerdictView, WithheldRefusal,
+};
 pub use status::{DatabaseStatus, Status, WriterState};
 
 /// Where the API is mounted.
@@ -145,6 +150,15 @@ pub const PASSWORD_RESET_SEGMENT: &str = "password-reset";
 /// [`AppPasswordAddition`] is posted. Each is one segment below, its id, which
 /// a [`Removal`] deletes.
 pub const APP_PASSWORDS_SEGMENT: &str = "app-passwords";
+
+/// The segment below an account where a [`VerdictQuery`] is posted, which gives
+/// a [`VerdictList`]. What it looks for is in the body, not in a path that a
+/// log may have.
+pub const SPAM_VERDICTS_SEGMENT: &str = "spam-verdicts";
+
+/// Where a [`RejectionSearch`] is posted, under [`API_PREFIX`], which gives a
+/// [`RejectionList`].
+pub const SPAM_REJECTIONS_PATH: &str = "/spam/rejections";
 
 /// Where an [`Activation`] is posted, under [`API_PREFIX`]: the link says of
 /// which account it is.
@@ -255,6 +269,11 @@ pub fn router(admin: Admin) -> Router {
             &format!("{app_passwords}/{{id}}"),
             delete(app_passwords::revoke),
         )
+        .route(
+            &format!("{account}/{SPAM_VERDICTS_SEGMENT}"),
+            post(spam::verdicts),
+        )
+        .route(SPAM_REJECTIONS_PATH, post(spam::rejections))
         .route(ACTIVATION_PATH, post(activation::activate))
         .route(
             &format!("{REPUTATION_KEYS_PATH}/{{provider}}"),

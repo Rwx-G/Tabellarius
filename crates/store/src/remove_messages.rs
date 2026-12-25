@@ -264,8 +264,8 @@ impl Prepared {
     }
 }
 
-/// Removes messages that are in no Mailbox any more, with their keywords and
-/// the threads they leave empty. Their blobs are collected once no other
+/// Removes messages that are in no Mailbox any more, with their keywords,
+/// their verdicts and the threads they leave empty. Their blobs are collected once no other
 /// message names them.
 fn destroy(tx: &Tx<'_>, messages: &[MessageId], changes: &mut Changes) -> Result<(), MailboxError> {
     if messages.is_empty() {
@@ -273,6 +273,7 @@ fn destroy(tx: &Tx<'_>, messages: &[MessageId], changes: &mut Changes) -> Result
     }
     let mut row = tx.statement("SELECT thread_id, size FROM messages WHERE id = ?1")?;
     let mut keywords = tx.statement("DELETE FROM keywords WHERE message_id = ?1")?;
+    let mut verdict = tx.statement("DELETE FROM verdicts WHERE message_id = ?1")?;
     let mut message = tx.statement("DELETE FROM messages WHERE id = ?1")?;
     let mut threads = BTreeSet::new();
     let mut bytes = 0i64;
@@ -285,6 +286,7 @@ fn destroy(tx: &Tx<'_>, messages: &[MessageId], changes: &mut Changes) -> Result
             bytes = bytes.saturating_add(size);
         }
         keywords.execute([number(id)])?;
+        verdict.execute([number(id)])?;
         message.execute([number(id)])?;
         changes.message(id, Change::Destroyed);
     }

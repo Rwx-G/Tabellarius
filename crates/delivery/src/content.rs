@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+use tabellarius_spam::{Envelope, Refusals};
 use tabellarius_types::peer::OriginalClient;
 
 use crate::steps::Origin;
@@ -24,15 +25,50 @@ const EMPTY_LINE: &[u8] = b"\r\n";
 /// likes.
 pub struct IncomingMessage {
     pub(crate) origin: Origin,
+    /// What came with it: the client, as far as it is known, and when.
+    pub(crate) envelope: Envelope,
+    /// Whether the spam filter may refuse it.
+    pub(crate) refusals: Refusals,
+    /// Asked before anything of it is committed.
+    pub(crate) may_be_stored: MayBeStored,
+    pub(crate) body: Body,
+}
+
+/// The bytes of a message, and the trace headers put before them.
+pub(crate) struct Body {
     trace: String,
-    /// The client it came from, as far as it is known.
-    pub(crate) client: OriginalClient,
-    pub(crate) received_at_unix_ms: i64,
     size: usize,
     received: Box<dyn Read + Send>,
 }
 
+/// Whether a message may still be stored, asked once, when it is judged and
+/// read to its end. Whoever answers yes waits for the end of the delivery.
+pub type MayBeStored = Box<dyn FnOnce() -> bool + Send>;
+
 impl IncomingMessage {
+    fn new(
+        origin: Origin,
+        trace: String,
+        envelope: Envelope,
+        size: usize,
+        received: Box<dyn Read + Send>,
+    ) -> Self {
+        Self {
+            origin,
+            envelope,
+            refusals: match origin {
+                Origin::Mail | Origin::Import => Refusals::Made,
+                Origin::Notification => Refusals::Withheld,
+            },
+            may_be_stored: Box::new(|| true),
+            body: Body {
+                trace,
+                size,
+                received,
+            },
+        }
+    }
+
     /// Mail somebody sent: the `size` bytes that `received` gives, stored as
     /// they are below `return_path`, then `trace`, in order. A `Return-Path`
     /// among the bytes is only one more header the sender wrote. The server
@@ -51,13 +87,35 @@ impl IncomingMessage {
         size: usize,
         received: impl Read + Send + 'static,
     ) -> Self {
-        Self {
-            origin: Origin::Mail,
-            trace: trace_of_mail(return_path, trace),
+        let envelope = Envelope {
             client,
             received_at_unix_ms,
+            ..Envelope::default()
+        };
+        Self::new(
+            Origin::Mail,
+            trace_of_mail(return_path, trace),
+            envelope,
             size,
-            received: Box::new(received),
+            Box::new(received),
+        )
+    }
+
+    /// The same, with all the peer said for the spam filter, which may refuse
+    /// it if `refusals` says so. Nothing of it is stored unless
+    /// `may_be_stored` says that it may be.
+    pub(crate) fn received(
+        trace: String,
+        envelope: Envelope,
+        refusals: Refusals,
+        may_be_stored: MayBeStored,
+        size: usize,
+        received: impl Read + Send + 'static,
+    ) -> Self {
+        Self {
+            refusals,
+            may_be_stored,
+            ..Self::new(Origin::Mail, trace, envelope, size, Box::new(received))
         }
     }
 
@@ -68,14 +126,17 @@ impl IncomingMessage {
         size: usize,
         written: impl Read + Send + 'static,
     ) -> Self {
-        Self {
-            origin: Origin::Notification,
-            trace: trace_of_mail(&ReturnPath::null(), &[]),
-            client: OriginalClient::default(),
+        let envelope = Envelope {
             received_at_unix_ms: written_at_unix_ms,
+            ..Envelope::default()
+        };
+        Self::new(
+            Origin::Notification,
+            trace_of_mail(&ReturnPath::null(), &[]),
+            envelope,
             size,
-            received: Box::new(written),
-        }
+            Box::new(written),
+        )
     }
 
     /// A message from another server, which received it at
@@ -87,21 +148,26 @@ impl IncomingMessage {
         size: usize,
         source: impl Read + Send + 'static,
     ) -> Self {
-        Self {
-            origin: Origin::Import,
-            trace: String::new(),
-            client: OriginalClient::default(),
+        let envelope = Envelope {
             received_at_unix_ms,
+            ..Envelope::default()
+        };
+        Self::new(
+            Origin::Import,
+            String::new(),
+            envelope,
             size,
-            received: Box::new(source),
-        }
+            Box::new(source),
+        )
     }
 
     /// How many bytes are stored at most.
     pub(crate) fn stored_size(&self) -> usize {
-        stored_size(&self.trace, self.size)
+        stored_size(&self.body.trace, self.body.size)
     }
+}
 
+impl Body {
     /// The bytes to store. Fails when there are not as many as announced:
     /// the memory was counted for that number.
     pub(crate) fn read(self) -> io::Result<Vec<u8>> {
@@ -251,7 +317,7 @@ mod tests {
     /// The bytes stored of `message`, which the memory was counted for.
     fn stored(message: IncomingMessage) -> String {
         let size = message.stored_size();
-        let stored = message.read().expect("read");
+        let stored = message.body.read().expect("read");
         assert!(stored.len() <= size);
         assert_eq!(stored.capacity(), size, "no more memory than was counted");
         String::from_utf8(stored).expect("text")
@@ -315,11 +381,11 @@ mod tests {
             (4, io::ErrorKind::InvalidData),
             (6, io::ErrorKind::UnexpectedEof),
         ] {
-            let error = message(size, b"Hello").read().expect_err("refused");
+            let error = message(size, b"Hello").body.read().expect_err("refused");
             assert_eq!(error.kind(), kind);
         }
-        assert!(message(5, b"Hello").read().is_ok());
-        let error = message(1, b"").read().expect_err("refused");
+        assert!(message(5, b"Hello").body.read().is_ok());
+        let error = message(1, b"").body.read().expect_err("refused");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 

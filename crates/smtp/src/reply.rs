@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::io;
 
 use smtp_proto_tab::Response;
+use tabellarius_spam::{HardSignal, RefusalReason};
 
 /// The longest line of a reply a client has to take, its CRLF included
 /// (RFC 5321, section 4.5.3.1.5).
@@ -66,6 +67,7 @@ impl Reply {
         fixed(421, 7, 0, "Too many commands without a message");
     pub(crate) const TOO_MANY_REFUSED: Self = fixed(421, 7, 0, "Too many recipients refused");
     pub(crate) const NOT_NOW: Self = fixed(451, 3, 0, "The message cannot be stored now");
+    pub(crate) const DEFERRED: Self = fixed(451, 7, 1, "Send the message again in a few minutes");
     pub(crate) const RECIPIENT_NOT_NOW: Self =
         fixed(451, 3, 0, "This recipient cannot be served now");
     pub(crate) const NO_RECIPIENT_NOW: Self = fixed(451, 3, 0, "No recipient can be served now");
@@ -104,6 +106,27 @@ impl Reply {
         fixed(554, 6, 0, "The message has a bare CR or a bare LF");
     pub(crate) const TEXT_LINE_TOO_LONG: Self = fixed(554, 6, 0, "The message has a line too long");
     pub(crate) const BYTES_BEFORE_TLS: Self = fixed(554, 5, 1, "Wait for the reply to STARTTLS");
+
+    /// The spam filter refuses the message for `reason`. The peer may be who
+    /// wrote it, to try what goes through: no score is told, nor any signal.
+    pub(crate) const fn rejected(reason: RefusalReason) -> Self {
+        let text = match reason {
+            RefusalReason::ScoreTooHigh => "The message looks like spam",
+            RefusalReason::Hard(HardSignal::DmarcReject) => {
+                "The domain in From asks to refuse this message (DMARC)"
+            }
+            RefusalReason::Hard(HardSignal::HighConfidenceListing) => {
+                "The sending address is on a blocklist"
+            }
+            RefusalReason::Hard(HardSignal::MaliciousHash) => {
+                "An attachment is known to be malicious"
+            }
+            RefusalReason::Hard(HardSignal::ForbiddenAttachment) => {
+                "An attachment is of a kind not taken here"
+            }
+        };
+        fixed(550, 7, 1, text)
+    }
 
     /// The first words of the server `mail_host`.
     pub(crate) fn greeting(mail_host: &str) -> Self {

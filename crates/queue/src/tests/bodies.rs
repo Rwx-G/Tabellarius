@@ -9,7 +9,7 @@ use tabellarius_types::peer::OriginalClient;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
-use crate::{EnvelopeError, Notify, QueueOp, prune};
+use crate::{EnvelopeError, Notify, QueueOp, prune, waiting};
 
 #[tokio::test]
 async fn a_body_that_is_not_the_one_accepted_is_an_error_naming_the_record() {
@@ -109,19 +109,23 @@ async fn a_row_that_cannot_be_read_is_an_error_naming_the_record() {
 /// The envelope of a row as the first build wrote it. This never changes: a
 /// row in `queue.db` may be as old.
 const ENVELOPE_V1: &str = include_str!("../../tests/fixtures/envelope.v1.hex");
+/// The same with what the spam filter found, which never changes either.
+const ENVELOPE_V2: &str = include_str!("../../tests/fixtures/envelope.v2.hex");
 
 #[tokio::test]
-async fn the_envelope_of_a_row_keeps_its_first_form() {
+async fn the_envelope_of_a_row_is_read_in_each_of_its_forms() {
     let site = Site::new("envelope");
     let store = site.open().await;
     let sample = QueueFamily::golden_samples().into_iter().find_map(|op| {
         let QueueOp::AcceptInbound(accept) = op else {
             return None;
         };
-        Some(accept.envelope)
+        Some((accept.envelope, accept.findings))
     });
+    let (envelope, findings) = sample.expect("a sample of each");
     let sent = InboundMessage {
-        envelope: sample.clone().expect("a sample of each"),
+        envelope: envelope.clone(),
+        findings: findings.clone(),
         ..message(b"x", vec![target(1)])
     };
     let id = accepted(&store, sent).await.expect("accepted");
@@ -135,9 +139,23 @@ async fn the_envelope_of_a_row_keeps_its_first_form() {
         })
         .await
         .expect("read");
-    assert_eq!(row, ENVELOPE_V1.trim());
-    let expected = sample.map(|envelope| RecordState::Open(Box::new(envelope)));
-    assert_eq!(Some(found(&store, id).await.state), expected);
+    assert_eq!(row, ENVELOPE_V2.trim());
+    assert!(!format!("{findings:?}").contains(&format!("{:?}", findings.0)));
+    let expect = async |findings: Findings| {
+        let state = RecordState::Open(Box::new(envelope.clone()));
+        assert_eq!(found(&store, id).await.state, state);
+        let waiting = waiting(&store, id, None, 1).await.expect("read");
+        let waiting = waiting.expect("open");
+        assert_eq!(
+            (waiting.envelope, waiting.findings),
+            (envelope.clone(), findings)
+        );
+    };
+    expect(findings).await;
+    let older = ENVELOPE_V1.trim();
+    let sql = format!("UPDATE inbound_records SET envelope = x'{older}'");
+    store.tamper(QUEUE, sql).await.expect("altered");
+    expect(Findings::default()).await;
 }
 
 /// Stops at the first bytes it gets until it is told to go on.

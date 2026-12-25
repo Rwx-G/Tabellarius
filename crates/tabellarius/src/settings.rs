@@ -13,13 +13,15 @@ use tabellarius_config::{
 };
 use tabellarius_directory::Directory;
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
+use tabellarius_spam::{Score, Thresholds};
 use tabellarius_types::egress::reputation::{InstallType, Provider, Service, Standing, Switch};
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
     MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SIGN_IN_ACCOUNT_BURST_DEFAULT, SIGN_IN_BURST_MAX,
     SIGN_IN_BURST_MIN, SIGN_IN_INTERVAL_DEFAULT, SIGN_IN_INTERVAL_MAX, SIGN_IN_INTERVAL_MIN,
     SIGN_IN_KNOWN_SOURCE_FOR, SIGN_IN_SOURCE_BURST_DEFAULT, SMTP_MESSAGE_SIZE_MAX_BYTES,
-    SMTP_MESSAGE_SIZE_MIN_BYTES,
+    SMTP_MESSAGE_SIZE_MIN_BYTES, SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_REFUSAL_THRESHOLD_DEFAULT,
+    SPAM_THRESHOLD_MAX,
 };
 use tabellarius_types::peer::TrustedRelays;
 
@@ -287,6 +289,63 @@ impl SmtpInboundSettings {
     }
 }
 
+const fn spam_threshold(key: &'static str, reason: &'static str, default: i32) -> Setting<i64> {
+    Setting {
+        key,
+        reason,
+        default: default as i64,
+        bounds: Range {
+            min: 1,
+            max: SPAM_THRESHOLD_MAX as i64,
+        },
+        needs_restart: false,
+        weakens_security: true,
+        public: false,
+        personal: false,
+    }
+}
+
+const SPAM_JUNK_THRESHOLD: Setting<i64> = spam_threshold(
+    "spam.junk_threshold",
+    "the score from which a message goes to Junk, in points: lower it when spam reaches the Inbox, raise it when wanted mail is found in Junk; a change holds for the messages received after it",
+    SPAM_JUNK_THRESHOLD_DEFAULT,
+);
+
+const SPAM_REFUSAL_THRESHOLD: Setting<i64> = spam_threshold(
+    "spam.refusal_threshold",
+    "the score from which a message is refused before it is stored, in points: its sender is told, and its recipients are not, so raise it when the rejection log has wanted mail; a change holds for the messages received after it",
+    SPAM_REFUSAL_THRESHOLD_DEFAULT,
+);
+
+/// The `spam` section: what the filter does with a score.
+#[derive(Clone)]
+pub(crate) struct SpamSettings {
+    junk_threshold: Handle<i64>,
+    refusal_threshold: Handle<i64>,
+}
+
+impl SpamSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            junk_threshold: settings.register(SPAM_JUNK_THRESHOLD),
+            refusal_threshold: settings.register(SPAM_REFUSAL_THRESHOLD),
+        }
+    }
+
+    /// The thresholds, read for each message.
+    pub(crate) fn thresholds(&self) -> impl Fn() -> Thresholds + Send + Sync + 'static {
+        let (junk, refusal) = (self.junk_threshold.clone(), self.refusal_threshold.clone());
+        let points = |threshold: &Handle<i64>| {
+            // The bounds of the settings are far from the ends of both types.
+            Score::points(i32::try_from(threshold.get()).unwrap_or(SPAM_THRESHOLD_MAX))
+        };
+        move || Thresholds {
+            junk: points(&junk),
+            refusal: points(&refusal),
+        }
+    }
+}
+
 const fn sign_in_burst(key: &'static str, reason: &'static str, default: u32) -> Setting<i64> {
     Setting {
         key,
@@ -523,6 +582,7 @@ pub(crate) struct Sections {
     pub(crate) acme: AcmeSettings,
     pub(crate) mta_sts: MtaStsSettings,
     pub(crate) smtp_inbound: SmtpInboundSettings,
+    pub(crate) spam: SpamSettings,
     pub(crate) auth_limits: AuthLimitsSettings,
     pub(crate) reputation: ReputationSettings,
 }
@@ -538,6 +598,7 @@ impl Sections {
         let acme = AcmeSettings::register(&mut settings);
         let mta_sts = MtaStsSettings::register(&mut settings);
         let smtp_inbound = SmtpInboundSettings::register(&mut settings);
+        let spam = SpamSettings::register(&mut settings);
         let auth_limits = AuthLimitsSettings::register(&mut settings);
         let reputation = ReputationSettings::register(&mut settings);
         more(&mut settings);
@@ -548,6 +609,7 @@ impl Sections {
             acme,
             mta_sts,
             smtp_inbound,
+            spam,
             auth_limits,
             reputation,
         })
@@ -593,5 +655,11 @@ mod tests {
                 assert_eq!(standing, expected, "{}", service.name());
             }
         }
+    }
+
+    #[test]
+    fn the_spam_filter_has_the_thresholds_the_crate_says_by_default() {
+        let sections = assemble().expect("valid");
+        assert_eq!(sections.spam.thresholds()(), Thresholds::default());
     }
 }

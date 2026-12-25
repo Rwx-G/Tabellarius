@@ -105,6 +105,7 @@ tabellarius-queue = { path = "crates/queue" }
 tabellarius-sandbox = { path = "crates/sandbox" }
 tabellarius-search = { path = "crates/search" }
 tabellarius-smtp = { path = "crates/smtp" }
+tabellarius-spam = { path = "crates/spam" }
 tabellarius-store = { path = "crates/store" }
 tabellarius-tls = { path = "crates/tls" }
 tabellarius-types = { path = "crates/types" }

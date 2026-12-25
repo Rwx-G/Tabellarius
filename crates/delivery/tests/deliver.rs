@@ -706,9 +706,13 @@ type HeldDelivery = (
 );
 
 async fn let_go(held: Vec<HeldDelivery>) {
+    // All at once: each needs a place again once it is judged.
+    let mut deliveries = Vec::new();
     for (sender, delivery) in held {
         sender.send(b'x').expect("it waits");
-        drop(sender);
+        deliveries.push(delivery);
+    }
+    for delivery in deliveries {
         delivery.await.expect("ran").expect("delivered");
     }
 }

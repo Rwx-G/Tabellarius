@@ -47,6 +47,8 @@ mod pseudonyms;
 mod registry;
 mod secrets;
 mod settings;
+mod spam;
+mod spam_reports;
 mod supervisor;
 mod watchdog;
 
@@ -65,14 +67,16 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use tabellarius_admin::{AccountChange, AuditVerification, IssuedLink};
+use tabellarius_admin::{
+    AccountChange, AuditVerification, IssuedLink, MessageName, MessagePlace, RejectionSearch,
+};
 
 use crate::admin_client::{AdminClient, ClientError};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand,
     DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, ReputationCommand,
-    ReputationKeyCommand,
+    ReputationKeyCommand, SpamCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -224,6 +228,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Domain { command } => administer_domains(&server, command),
         AdminCommand::Account { command } => administer_accounts(&server, command),
         AdminCommand::Alias { command } => administer_aliases(&server, command),
+        AdminCommand::Spam { command } => show_spam(&server, command),
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
@@ -257,6 +262,46 @@ fn administer_reputation_keys(
         ReputationKeyCommand::Remove { provider, reason } => {
             let changed = server.remove_reputation_key(provider, reason.text.as_deref())?;
             print(admin_client::ReputationKeyReport(&changed))
+        }
+    }
+}
+
+fn show_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Failed> {
+    match command {
+        SpamCommand::Explain {
+            account,
+            message_id,
+            mailbox,
+            uid,
+        } => {
+            let message = match (message_id, mailbox, uid) {
+                (Some(id), _, _) => MessageName::MessageId(id.clone()),
+                (None, Some(mailbox), Some(uid)) => MessageName::Place(MessagePlace {
+                    mailbox: mailbox.clone(),
+                    uid: *uid,
+                }),
+                // The command line asks for one or the other.
+                (None, _, _) => {
+                    return Err(Failed {
+                        status: exit_status::FAILURE,
+                        problem: "no message is named".to_owned(),
+                    });
+                }
+            };
+            let reason = account.reason.text.as_deref();
+            let found = server.spam_verdicts(&account.address, message, reason)?;
+            print(spam_reports::Verdicts(&found))
+        }
+        SpamCommand::Rejections(options) => {
+            let found = server.spam_rejections(RejectionSearch {
+                since_unix_ms: options.since.map(|since| since.0),
+                until_unix_ms: options.until.map(|until| until.0),
+                sender_domain: options.sender_domain.clone(),
+                recipient: options.recipient.clone(),
+                reason: options.reason.clone(),
+                after: options.after.clone(),
+            })?;
+            print(spam_reports::Rejections(&found))
         }
     }
 }

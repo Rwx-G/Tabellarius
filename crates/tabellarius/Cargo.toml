@@ -38,6 +38,7 @@ tabellarius-queue.workspace = true
 tabellarius-sandbox.workspace = true
 tabellarius-search.workspace = true
 tabellarius-smtp.workspace = true
+tabellarius-spam.workspace = true
 tabellarius-store.workspace = true
 tabellarius-tls.workspace = true
 tabellarius-types.workspace = true

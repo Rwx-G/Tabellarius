@@ -27,6 +27,56 @@ impl fmt::Display for Utc {
     }
 }
 
+impl Utc {
+    /// Reads a day, which stands for its start, or a time of a day: what
+    /// [`Utc`] prints, with or without `UTC`, or with a `T` and a `Z`.
+    ///
+    /// ```
+    /// use tabellarius_types::utc::Utc;
+    ///
+    /// let noon = Utc(1_796_558_400_000);
+    /// for text in ["2026-12-06 12:00:00 UTC", "2026-12-06T12:00:00Z"] {
+    ///     assert_eq!(Utc::parse(text), Some(noon));
+    /// }
+    /// assert_eq!(Utc::parse("2026-12-06").map(|day| day < noon), Some(true));
+    /// assert_eq!(Utc::parse("2026-02-30"), None);
+    /// ```
+    pub fn parse(text: &str) -> Option<Self> {
+        let (day, time) = match text.split_once([' ', 'T']) {
+            Some((day, time)) => {
+                let time = time.strip_suffix(" UTC").or_else(|| time.strip_suffix('Z'));
+                (
+                    day,
+                    time.or_else(|| text.split_once(' ').map(|(_, time)| time))?,
+                )
+            }
+            None => (text, "00:00:00"),
+        };
+        let [year, month, day] = numbers(day, '-', [4, 2, 2])?;
+        let [hour, minute, second] = numbers(time, ':', [2, 2, 2])?;
+        let is_time = hour < 24 && minute < 60 && second < 60;
+        // Near enough from the mean length of a year, then exact.
+        let near = (year - 1970) * 146_097 / 400 + (month - 1) * 30;
+        let days = (near - 3..near + 40).find(|&days| civil(days) == (year, month, day))?;
+        let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+        is_time.then_some(Self(seconds * 1_000))
+    }
+}
+
+/// The numbers of `text` between `separator`s, each of so many digits.
+fn numbers<const N: usize>(text: &str, separator: char, digits: [usize; N]) -> Option<[i64; N]> {
+    let mut parts = text.split(separator);
+    let mut numbers = [0; N];
+    for (number, digits) in numbers.iter_mut().zip(digits) {
+        let part = parts.next()?;
+        if part.len() != digits || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
 /// A time in UTC Unix milliseconds, printed to the second as a header of a
 /// message has it (RFC 5322, section 3.3).
 ///
@@ -112,6 +162,30 @@ fn civil(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_printed_is_read() {
+        // A bit more than four months, for every month and leap days.
+        for step in 0..1_000 {
+            let time = Utc(-9_000_000_000_000 + step * 10_876_543_000);
+            assert_eq!(Utc::parse(&time.to_string()), Some(time), "{time}");
+        }
+        for text in [
+            "",
+            "yesterday",
+            "2026-12",
+            "2026-13-01",
+            "2026-12-32",
+            "2026-12-6",
+            "2026-12-06 24:00:00",
+            "2026-12-06 12:00",
+            "2026-12-06T12:00:00",
+            "2026-12-06 12:00:00 CET",
+            "+026-12-06",
+        ] {
+            assert_eq!(Utc::parse(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn a_year_of_imap_has_four_digits() {

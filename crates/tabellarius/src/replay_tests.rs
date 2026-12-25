@@ -36,8 +36,12 @@ use tabellarius_delivery::{
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
 use tabellarius_queue::{
-    DropReason, Envelope, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
+    DropReason, Envelope, Findings, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
     Recipient as EnvelopeRecipient, Returned,
+};
+use tabellarius_spam::{
+    Cause, Compute, Filter, Layers, Mail, Refusals, Score, ServerFindings, ServerLayer,
+    ServerReport, ServerRound, Thresholds,
 };
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
@@ -165,6 +169,25 @@ const HOME: u64 = 1;
 /// The first account of those the keyring alone knows, out of the way of the
 /// ids the directory gives.
 const FIRST_KEYS_ONLY: u64 = 1_000_000;
+
+/// Has the messages of some lengths in Junk and the others in the Inbox, so
+/// that both kinds of verdicts are replayed.
+struct ByLength;
+
+impl ServerLayer for ByLength {
+    const NAME: &'static str = "by-length";
+
+    async fn judge(
+        &self,
+        mail: &Arc<Mail>,
+        _: &ServerFindings,
+        _: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        let is_even = mail.bytes().len().is_multiple_of(2);
+        let points = Score::points(if is_even { 7 } else { 1 });
+        Ok(ServerReport::new().signal("length", points, None))
+    }
+}
 
 /// The store the ops go to, with what it takes to make valid ones.
 struct Run<'a> {
@@ -536,13 +559,16 @@ impl Run<'_> {
     /// record that leads to another account too.
     async fn deliver(&mut self) {
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT));
-        let delivery = Delivery::new(Arc::clone(&clock));
+        let layers = Layers::none().then_server(ServerRound::new().with(ByLength));
+        let filter = Filter::new(layers, Thresholds::default).expect("a filter");
+        let delivery = Delivery::with_filter(Arc::clone(&clock), filter, Arc::new(()));
         let received = format!(
             "Message-ID: <{}@example.org>\r\nIn-Reply-To: <{}@example.org>\r\n\
              Subject: Re: subject {}\r\nTo: user01@example.org\r\n\r\nA text.\r\n",
             self.generator.below(5),
             self.generator.below(5),
-            self.generator.below(2)
+            // Of one digit or two, for messages of two lengths.
+            [1, 22][usize::from(self.generator.below(2) == 0)]
         );
         if self.generator.below(3) == 0 {
             let directory = Arc::clone(&self.directory);
@@ -729,6 +755,8 @@ impl Run<'_> {
             }],
             received_at_unix_ms: AT,
             text: move || Cursor::new(text.clone()),
+            refusals: Refusals::Made,
+            may_be_stored: Box::new(|| true),
         };
         let receipt = reception.receive(&self.store, mail).await;
         let Ok(Receipt::Recorded(record)) = receipt else {
@@ -913,6 +941,10 @@ impl Run<'_> {
         let targets = accounts.iter().map(target).collect();
         let message = InboundMessage {
             envelope: self.envelope(),
+            findings: Findings(match self.generator.below(2) {
+                0 => Vec::new(),
+                _ => vec![1, 2, 3],
+            }),
             targets,
             accepted_at_unix_ms: AT,
             body: || Cursor::new(b"Subject: hello\r\n\r\n"),

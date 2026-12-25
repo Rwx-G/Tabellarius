@@ -2255,6 +2255,7 @@ dependencies = [
  "tabellarius-sandbox",
  "tabellarius-search",
  "tabellarius-smtp",
+ "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-tls",
  "tabellarius-types",
@@ -2304,6 +2305,7 @@ dependencies = [
  "tabellarius-directory",
  "tabellarius-dnscheck",
  "tabellarius-http",
+ "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-types",
  "tokio",
@@ -2388,6 +2390,7 @@ dependencies = [
  "tabellarius-mime",
  "tabellarius-queue",
  "tabellarius-search",
+ "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-types",
  "thiserror",
@@ -2541,6 +2544,7 @@ dependencies = [
  "tabellarius-audit",
  "tabellarius-crypto",
  "tabellarius-directory",
+ "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-tls",
  "tabellarius-types",
@@ -2548,6 +2552,18 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "tabellarius-spam"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabellarius-mime",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -246,6 +246,9 @@ struct SpoolFile {
     is_removed: AtomicBool,
     #[cfg(any(test, feature = "test-families"))]
     hangs: Arc<crate::seams::Hangs>,
+    /// Whether a reader came to its end.
+    #[cfg(any(test, feature = "test-families"))]
+    is_read: AtomicBool,
 }
 
 impl SpoolFile {
@@ -326,6 +329,8 @@ impl FileWriter {
             is_removed: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-families"))]
             hangs: Arc::clone(&shared.hangs),
+            #[cfg(any(test, feature = "test-families"))]
+            is_read: AtomicBool::new(false),
         };
         file.file = Some(tree::open_private_file(
             on_pool,
@@ -516,7 +521,12 @@ impl SpoolReader {
             return Ok(());
         };
         #[cfg(any(test, feature = "test-families"))]
-        file.hangs.hang_here(crate::seams::Hanging::Spool);
+        {
+            file.hangs.hang_here(crate::seams::Hanging::Spool);
+            if index == 0 && file.is_read.load(Ordering::Relaxed) {
+                file.hangs.hang_here(crate::seams::Hanging::SpoolReadAgain);
+            }
+        }
         let start = index * CHUNK_LEN;
         let plaintext = (self.message.size - start).min(CHUNK_LEN);
         let is_last = start + plaintext == self.message.size;
@@ -527,6 +537,8 @@ impl SpoolReader {
             .open(index as u64, is_last, &mut self.chunk)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         self.chunk.truncate(plaintext);
+        #[cfg(any(test, feature = "test-families"))]
+        file.is_read.fetch_or(is_last, Ordering::Relaxed);
         Ok(())
     }
 }

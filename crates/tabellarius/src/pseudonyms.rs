@@ -80,19 +80,24 @@ impl Pseudonyms {
 
     /// The name of `value` in the logs of today.
     pub(crate) fn of(&self, kind: Kind, value: &str) -> String {
-        let today = self.clock.now_unix_ms().div_euclid(DAY_MS);
+        self.at(kind, value, self.clock.now_unix_ms())
+    }
+
+    /// The name of `value` in the logs of the day of `at_unix_ms`.
+    pub(crate) fn at(&self, kind: Kind, value: &str, at_unix_ms: i64) -> String {
+        let day = at_unix_ms.div_euclid(DAY_MS);
         let mut source = self.source();
-        if !matches!(&source.current, Some((day, _)) if *day == today) {
-            source.current = source
-                .store
-                .upgrade()
-                .and_then(|store| store.log_pseudonym_key(today).ok())
-                .map(|key| (today, key));
-        }
-        let Some((_, key)) = &source.current else {
+        let known = source.current.take_if(|(of, _)| *of == day);
+        let key = known.map(|(_, key)| key).or_else(|| {
+            let store = source.store.upgrade()?;
+            store.log_pseudonym_key(day).ok()
+        });
+        let Some(key) = key else {
             return format!("{}-withheld", kind.name());
         };
         let tag = key.sign(format!("{}\0{value}", kind.name()).as_bytes());
+        // The next name is most often of the same day.
+        source.current = Some((day, key));
         let shown: String = tag[..SHOWN_BYTES]
             .iter()
             .map(|byte| format!("{byte:02x}"))

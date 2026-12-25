@@ -16,6 +16,7 @@ use tabellarius_auth::{Auth, AuthFamily, BreachedPasswords};
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
+use tabellarius_spam::SpamFamily;
 use tabellarius_store::test_families::{Alpha, Beta, GlobalNotes, test_master_keys};
 use tabellarius_store::{
     IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily, Store,
@@ -52,6 +53,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
         .family::<AuthFamily>()
+        .family::<SpamFamily>()
         .family::<Alpha>()
         .family::<Beta>()
         .build()

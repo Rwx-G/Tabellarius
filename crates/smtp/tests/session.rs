@@ -8,6 +8,7 @@ mod scratch;
 #[expect(dead_code, reason = "the tests of the directory use the rest")]
 mod support;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -23,10 +24,11 @@ use support::{
     timed,
 };
 use tabellarius_crypto::{CHUNK_LEN, TAG_LEN};
-use tabellarius_directory::AccountState;
+use tabellarius_directory::{AccountState, Resolution, Step};
 use tabellarius_smtp::{
     Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, Returned,
 };
+use tabellarius_spam::{RefusalReason, Refusals};
 use tabellarius_types::Clock;
 use tabellarius_types::limits::{
     DRAIN_LINGER, SESSION_READ_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT, SMTP_DATA_READ_TIMEOUT,
@@ -1241,8 +1243,14 @@ async fn a_delivery_that_fails_is_never_acknowledged() {
         let stream = format!("{READY}DATA\r\n{text}.\r\nNOOP\r\n");
         for (outcome, code, event) in [
             (Outcome::Temporary, "451 4.3.0", Event::MessageDeferred),
+            (Outcome::Deferred, "451 4.7.1", Event::MessageDeferred),
             // The account was closed since `RCPT`.
             (Outcome::Refused, "550 5.2.1", Event::MessageRefused),
+            (
+                Outcome::Rejected(RefusalReason::ScoreTooHigh),
+                "550 5.7.1",
+                Event::MessageRefused,
+            ),
         ] {
             stage.answer_with(move |_| outcome);
             let heard = stage.say(&stream).await;
@@ -1264,6 +1272,64 @@ async fn a_delivery_that_fails_is_never_acknowledged() {
         assert_eq!(after_ready(&heard), ["354", STORED, "250 2.0.0"]);
         assert_eq!(text_of(&heard), text.as_bytes());
         scratch.assert_spool_is_empty();
+    }
+}
+
+#[tokio::test]
+async fn each_reason_of_the_spam_filter_has_a_reply_of_its_own() {
+    let scratch = Scratch::open("rejected").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let mut told = BTreeSet::new();
+    for reason in RefusalReason::all() {
+        stage.answer_with(move |_| Outcome::Rejected(reason));
+        let heard = stage.say(&format!("{READY}DATA\r\n.\r\n")).await;
+        assert_eq!(after_ready(&heard), ["354", "550 5.7.1"], "{reason:?}");
+        told.insert(heard.lines.last().expect("a reply").clone());
+        scratch.assert_spool_is_empty();
+    }
+    assert_eq!(told.len(), RefusalReason::all().count());
+}
+
+/// A message to `postmaster` or `abuse` is never refused for what it holds, so
+/// it cannot have the recipients of one that may be.
+#[tokio::test]
+async fn a_recipient_who_is_never_refused_mail_has_a_message_of_its_own() {
+    let scratch = Scratch::open("reserved").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let reserved = ["postmaster@example.org", "abuse@example.org"];
+    for name in ["postmaster", "abuse"] {
+        let Resolution::Found(mut found) = found(&[1], AccountState::Active, None) else {
+            unreachable!("it is found")
+        };
+        found.step = Step::Reserved;
+        let found = Resolution::Found(found);
+        stage.site.set(name, Some("example.org"), found);
+    }
+    let others = ["user01@example.org", "team@example.org"];
+    for (taken, deferred, refusals) in [
+        (reserved, others, Refusals::Withheld),
+        (others, reserved, Refusals::Made),
+    ] {
+        let named: String = [taken[0], deferred[0], taken[1], deferred[1]]
+            .map(|to| format!("RCPT TO:<{to}>\r\n"))
+            .concat();
+        // One that is not taken decides nothing.
+        let unknown = "RCPT TO:<nobody@example.org>\r\nRCPT TO:<closed@example.org>\r\n";
+        let message = "DATA\r\n.\r\n";
+        let heard = stage
+            .say(&format!(
+                "EHLO a\r\nMAIL FROM:<>\r\n{unknown}{named}{message}"
+            ))
+            .await;
+        let codes = heard.codes();
+        let to_recipients = &codes[codes.len() - 6..codes.len() - 2];
+        let expected = ["250 2.1.5", "452 4.5.3", "250 2.1.5", "452 4.5.3"];
+        assert_eq!(to_recipients, expected, "{codes:?}");
+        assert_eq!(codes.last().map(|code| &**code), Some(STORED));
+        let envelope = &heard.delivered[0].envelope;
+        let recipients = envelope.recipients.iter().map(|to| &*to.address);
+        assert_eq!(recipients.collect::<Vec<_>>(), taken);
+        assert_eq!(envelope.refusals, refusals);
     }
 }
 
@@ -2210,6 +2276,7 @@ async fn the_debug_form_of_a_message_shows_nothing_the_peer_said() {
             returned: None,
             id: Some(marker()),
             recipients: vec![recipient.clone(); 3],
+            refusals: Refusals::Made,
         };
         let full = Message {
             id: marker(),

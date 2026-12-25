@@ -30,16 +30,16 @@ impl Origin {
     }
 }
 
-/// The steps of the pipeline that are still to come (AD-28), in the order
-/// they run between the reading of a message and its storage. None does
-/// anything yet. Each is added in [`Delivery::deliver`](crate::Delivery::deliver),
-/// for the origins that do not skip it, so that no other builder of the op is
-/// needed.
+/// The steps of the pipeline that not every message takes (AD-28), in the
+/// order they run between the reading of a message and its storage. Those that
+/// do nothing yet are added in [`Delivery::deliver`](crate::Delivery::deliver)
+/// with their epic, for the origins that do not skip them, so that no other
+/// builder of the op is needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// The Sieve script of the User and the vacation reply (epic 9).
     Filters,
-    /// The spam verdict of the recipient (epic 4).
+    /// The spam verdict of the recipient ([`tabellarius_spam`]).
     SpamVerdict,
     /// Whether the message fits in the quota (epic 12).
     QuotaAdmission,

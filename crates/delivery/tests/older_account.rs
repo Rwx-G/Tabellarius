@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_store::{
-    ChangePosition, Departed, FlagAction, FlagChange, Keyword, MailboxOp, MailboxRole, Store,
+    ChangePosition, Departed, FlagAction, FlagChange, Keyword, MailboxName, MailboxOp, MailboxRole,
+    Store, WhichMessage,
 };
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::CHANGE_LOG_RETENTION;
@@ -145,6 +146,14 @@ async fn a_delivery_counts_the_messages_that_were_there() {
         .expect("delivered");
     assert_eq!(delivered.place.uid, 6);
     assert_eq!(check_mail(&store, account).await, 6);
+    // Those that were there were never judged, and the new one was.
+    for uid in 1..=6 {
+        let mailbox = MailboxName::parse("INBOX").expect("a name");
+        let which = WhichMessage::Place { mailbox, uid };
+        let found = store.judged_messages(account, which).await.expect("read");
+        let judged: Vec<_> = found.iter().map(|one| one.verdict.is_some()).collect();
+        assert_eq!(judged, [uid == 6], "{uid}");
+    }
 }
 
 /// It has neither floors nor what wakes a session, until this build gives them.

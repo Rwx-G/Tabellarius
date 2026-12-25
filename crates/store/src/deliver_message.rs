@@ -15,6 +15,10 @@
 //! message sent later under the identifier of another draws no reply away
 //! from it. Each name costs one step in an index, and there are at most
 //! [`THREAD_CANDIDATES_MAX`].
+//!
+//! **The Mailbox** is the one of the role the caller names, and the verdict
+//! that explains it is kept as bytes beside the message. The store reads
+//! neither the message nor the verdict.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -25,7 +29,9 @@ use tabellarius_types::id::{AccountId, AllocatedId, MailboxId, MessageId, Thread
 use tabellarius_types::lifecycle::{
     DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
 };
-use tabellarius_types::limits::{CHANGE_LOG_RETENTION, MIME_IDENTIFIERS_MAX};
+use tabellarius_types::limits::{
+    CHANGE_LOG_RETENTION, MIME_IDENTIFIERS_MAX, SPAM_RECORD_MAX_BYTES,
+};
 use tabellarius_types::peer::OriginalClient;
 
 use crate::Store;
@@ -36,7 +42,7 @@ use crate::lifecycle::TableLifecycle;
 use crate::mail_change::{Additions, Change, Changes, FoundMailbox, change_usage, id_at, number};
 use crate::mailbox::{MailboxError, MailboxRole};
 use crate::message::{MessageDetails, MessageFields, MessageMetadata};
-use crate::ops::{BlobKind, BlobReference, DatabaseKind, Table};
+use crate::ops::{BlobKind, BlobReference, CodecError, DatabaseKind, Table, decode_payload};
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
 
@@ -45,6 +51,7 @@ const THREADS: &str = "threads";
 const MEMBERSHIPS: &str = "memberships";
 const KEYWORDS: &str = "keywords";
 const CHANGELOG: &str = "changelog";
+const VERDICTS: &str = "verdicts";
 
 /// The messages a new one may name as those it answers: as many as are read
 /// of each of the two headers.
@@ -109,11 +116,59 @@ pub struct DeliveredMessage {
     pub modseq: u64,
 }
 
-/// Puts a message in the Inbox of an account. Its `prepare` finds its place,
-/// so it has a payload only once prepared.
+/// Puts a message in the Mailbox of an account that has a role. Its `prepare`
+/// finds its place, so it has a payload only once prepared.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct DeliverMessage(Stage<Box<NewMessage>, Box<Prepared>>);
+pub struct DeliverMessage(Stage<Box<Asked>, Box<Prepared>>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Asked {
+    message: NewMessage,
+    role: MailboxRole,
+    verdict: Option<Verdict>,
+}
+
+/// The bytes of a verdict, which may quote the message: its debug form has
+/// their length.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Verdict(Vec<u8>);
+
+impl fmt::Debug for Verdict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Verdict({} bytes)", self.0.len())
+    }
+}
+
+/// The payload of version 1, from before the verdicts. It never changes.
+#[derive(Deserialize)]
+struct PreparedV1 {
+    place: DeliveredMessage,
+    new_thread: bool,
+    blob: String,
+    size: u64,
+    received_at_unix_ms: i64,
+    changed_at_unix_ms: i64,
+    client: OriginalClient,
+    metadata: MessageMetadata,
+}
+
+impl From<PreparedV1> for Prepared {
+    fn from(old: PreparedV1) -> Self {
+        Self {
+            place: old.place,
+            new_thread: old.new_thread,
+            blob: old.blob,
+            size: old.size,
+            received_at_unix_ms: old.received_at_unix_ms,
+            changed_at_unix_ms: old.changed_at_unix_ms,
+            client: old.client,
+            metadata: old.metadata,
+            verdict: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Prepared {
@@ -128,6 +183,7 @@ struct Prepared {
     changed_at_unix_ms: i64,
     client: OriginalClient,
     metadata: MessageMetadata,
+    verdict: Option<Verdict>,
 }
 
 /// The thread of the first of `answers` the account has a message of with
@@ -238,8 +294,18 @@ impl MessageRow<'_> {
 }
 
 impl DeliverMessage {
-    pub(crate) fn asked(message: NewMessage) -> Self {
-        Self(Stage::Asked(Box::new(message)))
+    pub(crate) fn asked(message: NewMessage, role: MailboxRole, verdict: Option<Vec<u8>>) -> Self {
+        Self(Stage::Asked(Box::new(Asked {
+            message,
+            role,
+            verdict: verdict.map(Verdict),
+        })))
+    }
+
+    /// The op of a payload of version 1.
+    pub(crate) fn decode_v1(payload: &[u8]) -> Result<Self, CodecError> {
+        let old: PreparedV1 = decode_payload(payload)?;
+        Ok(Self(Stage::Prepared(Box::new(old.into()))))
     }
 
     /// Where the message was put, once the op is prepared.
@@ -248,13 +314,21 @@ impl DeliverMessage {
     }
 
     pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {
-        let message = match self.0 {
-            Stage::Asked(message) => message,
+        let Asked {
+            message,
+            role,
+            verdict,
+        } = match self.0 {
+            Stage::Asked(asked) => *asked,
             Stage::Prepared(_) => return Err(MailboxError::DeliveredAlready),
         };
+        let length = verdict.as_ref().map_or(0, |verdict| verdict.0.len());
+        if length > SPAM_RECORD_MAX_BYTES {
+            return Err(MailboxError::VerdictTooLong { length });
+        }
         prepare.reference_account_blob(&message.blob.id)?;
-        let inbox = FoundMailbox::of_role(prepare, MailboxRole::Inbox)?;
-        let Placed { place, new_thread } = Placed::find(prepare, &inbox, &message)?;
+        let mailbox = FoundMailbox::of_role(prepare, role)?;
+        let Placed { place, new_thread } = Placed::find(prepare, &mailbox, &message)?;
         Ok(Self(Stage::Prepared(Box::new(Prepared {
             place,
             new_thread,
@@ -264,6 +338,7 @@ impl DeliverMessage {
             changed_at_unix_ms: prepare.at_unix_ms(),
             client: message.client,
             metadata: message.metadata,
+            verdict,
         }))))
     }
 
@@ -283,6 +358,12 @@ impl DeliverMessage {
             deleted: false,
         };
         row.insert(tx, &mut changes)?;
+        if let Some(Verdict(verdict)) = &prepared.verdict {
+            tx.execute(
+                "INSERT INTO verdicts (message_id, verdict) VALUES (?1, ?2)",
+                (number(prepared.place.id), verdict),
+            )?;
+        }
         changes.write(tx)
     }
 
@@ -315,6 +396,7 @@ impl DeliverMessage {
                 base_subject: "lunch".to_owned(),
                 details,
             }),
+            verdict: Some(Verdict(vec![1, 2, 3])),
         })))
     }
 }
@@ -399,7 +481,7 @@ pub(crate) const BLOB_REFERENCES: &[BlobReference] = &[BlobReference {
     kind: BlobKind::Account,
 }];
 
-pub(crate) const TABLES: [Table; 5] = [
+pub(crate) const TABLES: [Table; 6] = [
     // Rows of their own, so that a thread keeps its id while messages come
     // and go, and no other gets it.
     Table {
@@ -480,6 +562,17 @@ pub(crate) const TABLES: [Table; 5] = [
                  ) STRICT, WITHOUT ROWID;",
         keyed_hash: None,
     },
+    // Why a message was filed where it was, in a format of the crate `spam`
+    // (AD-4). A message that was not judged has none.
+    Table {
+        name: VERDICTS,
+        database: DatabaseKind::Account,
+        schema: "CREATE TABLE verdicts (
+                     message_id INTEGER PRIMARY KEY REFERENCES messages (id),
+                     verdict BLOB NOT NULL
+                 ) STRICT;",
+        keyed_hash: None,
+    },
 ];
 
 /// What a user keeps until it is deleted, or goes with the account.
@@ -511,7 +604,7 @@ pub(crate) const fn op_logged(
     }
 }
 
-pub(crate) const LIFECYCLE: [TableLifecycle; 5] = [
+pub(crate) const LIFECYCLE: [TableLifecycle; 6] = [
     op_logged(THREADS, Lifecycle::NO_PERSONAL_DATA, None),
     op_logged(
         MESSAGES,
@@ -541,5 +634,10 @@ pub(crate) const LIFECYCLE: [TableLifecycle; 5] = [
             ],
         },
         Some("the ops whose changes the pruned entries listed, by the ids of the objects"),
+    ),
+    op_logged(
+        VERDICTS,
+        mail(PersonalData::Content),
+        Some("the op that added a deleted message, with the verdict and what it quotes of it"),
     ),
 ];

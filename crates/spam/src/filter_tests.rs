@@ -1,0 +1,1109 @@
+//! The filter over layers written here, on the blocking pool of a real store.
+
+use std::marker::PhantomData;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tabellarius_types::id::AllocatedId;
+use tabellarius_types::limits::{
+    SPAM_COMPUTE_AT_ONCE, SPAM_LAYER_TIME_MAX, SPAM_LAYERS_MAX, SPAM_LONG_COMPUTE_AT_ONCE,
+    SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX,
+};
+use tokio::sync::Barrier;
+use tokio::time::timeout;
+
+use super::*;
+use crate::compute::Borrowed;
+use crate::facts::Facts;
+use crate::findings::{AccountReport, ServerReport};
+use crate::layer::{AccountLayer, AccountRound, Protection, ServerLayer, ServerRound};
+use crate::refusal::HardSignal;
+use crate::score::Score;
+use crate::test_support::Site;
+
+/// Far more than anything here takes, unless it hangs.
+const SOON: Duration = Duration::from_secs(4);
+
+trait Named: Send + Sync + 'static {
+    const NAME: &'static str;
+    const TIME: Duration = SPAM_LAYER_TIME_MAX;
+}
+
+macro_rules! names {
+    ($($name:ident = $text:literal within $time:expr;)*) => {
+        $(struct $name;
+        impl Named for $name {
+            const NAME: &'static str = $text;
+            const TIME: Duration = $time;
+        })*
+    };
+}
+
+names! {
+    First = "first" within SPAM_LAYER_TIME_MAX;
+    Second = "second" within SPAM_LAYER_TIME_MAX;
+    Third = "third" within SPAM_LAYER_TIME_MAX;
+    Hasty = "hasty" within Duration::from_millis(50);
+    AlsoHasty = "also-hasty" within Duration::from_millis(50);
+    Quick = "quick" within Duration::from_secs(1);
+    Greedy = "greedy" within Duration::from_secs(60);
+}
+
+type ServerJudge =
+    dyn Fn(Arc<Mail>, ServerFindings, Compute) -> Judging<ServerReport> + Send + Sync;
+
+/// A server layer that does what the test says.
+struct Server<N>(Box<ServerJudge>, PhantomData<N>);
+
+impl<N: Named> ServerLayer for Server<N> {
+    const NAME: &'static str = N::NAME;
+    const TIME: Duration = N::TIME;
+
+    async fn judge(
+        &self,
+        mail: &Arc<Mail>,
+        earlier: &ServerFindings,
+        compute: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        self.0(Arc::clone(mail), earlier.clone(), compute.clone()).await
+    }
+}
+
+fn server<N, F>(
+    judge: impl Fn(Arc<Mail>, ServerFindings, Compute) -> F + Send + Sync + 'static,
+) -> Server<N>
+where
+    F: Future<Output = Result<ServerReport, Cause>> + Send + 'static,
+{
+    let judge = move |mail, earlier, compute| -> Judging<ServerReport> {
+        Box::pin(judge(mail, earlier, compute))
+    };
+    Server(Box::new(judge), PhantomData)
+}
+
+/// One that always gives `report`.
+fn finds<N>(report: ServerReport) -> Server<N> {
+    server(move |_, _, _| std::future::ready(Ok(report.clone())))
+}
+
+/// An account layer that gives so many points to the messages of an account.
+struct Points<N>(i32, PhantomData<N>);
+
+impl<N: Named> AccountLayer for Points<N> {
+    const NAME: &'static str = N::NAME;
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        account: &Account,
+        _: &ServerFindings,
+        _: &AccountFindings,
+        _: &Compute,
+    ) -> Result<AccountReport, Cause> {
+        let tag = account.tag.as_deref();
+        Ok(AccountReport::new().signal("points", Score::points(self.0), tag))
+    }
+}
+
+/// Protects the messages of some accounts, or fails.
+struct Protects(Result<Vec<AccountId>, Cause>);
+
+impl Protection for Protects {
+    const NAME: &'static str = "protects";
+
+    async fn protects(
+        &self,
+        _: &Arc<Mail>,
+        account: AccountId,
+        _: &ServerFindings,
+    ) -> Result<bool, Cause> {
+        self.0
+            .as_ref()
+            .map(|of| of.contains(&account))
+            .map_err(|cause| *cause)
+    }
+}
+
+fn number(number: u64) -> AccountId {
+    AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
+}
+
+fn account(id: u64) -> Account {
+    Account {
+        id: number(id),
+        tag: None,
+    }
+}
+
+fn mail() -> Arc<Mail> {
+    marked(false)
+}
+
+/// The same message, which a layer here takes for a slow one or not.
+fn marked(is_slow: bool) -> Arc<Mail> {
+    let bytes = b"Subject: Hello\r\n\r\nHello".to_vec();
+    let message = Arc::new(tabellarius_mime::read(&bytes));
+    let envelope = crate::Envelope {
+        smtputf8: is_slow,
+        ..crate::Envelope::default()
+    };
+    Arc::new(Mail::new(bytes, message, Arc::new(envelope)))
+}
+
+fn filter(layers: Layers) -> Filter {
+    Filter::new(layers, Thresholds::default).expect("a filter")
+}
+
+fn points(points: i32) -> ServerReport {
+    ServerReport::new().signal("points", Score::points(points), None)
+}
+
+struct Judge {
+    site: Site,
+    filter: Filter,
+}
+
+impl Judge {
+    async fn with(name: &str, layers: Layers) -> Self {
+        Self {
+            site: Site::open(name).await,
+            filter: filter(layers),
+        }
+    }
+
+    async fn message(&self, accounts: &[u64], refusals: Refusals) -> MessageVerdict {
+        self.mail(&mail(), accounts, refusals).await
+    }
+
+    async fn mail(&self, mail: &Arc<Mail>, accounts: &[u64], of: Refusals) -> MessageVerdict {
+        let accounts: Vec<_> = accounts.iter().copied().map(number).collect();
+        let pool = self.site.store().blocking();
+        let judged = self.filter.judge_message(&pool, mail, &accounts, of);
+        judged.await
+    }
+
+    async fn copy(&self, of: &MessageVerdict, id: u64) -> AccountVerdict {
+        let (pool, mail) = (self.site.store().blocking(), mail());
+        let account = account(id);
+        let judged = self
+            .filter
+            .judge_account(&pool, &mail, &of.findings, &account);
+        judged.await
+    }
+
+    /// A message of one account, that may be refused.
+    async fn one(&self) -> MessageVerdict {
+        self.message(&[1], Refusals::Made).await
+    }
+}
+
+/// The cause each layer was not evaluated for, in their order.
+fn causes(findings: &ServerFindings) -> Vec<Option<&str>> {
+    let layers = findings.found.layers.iter();
+    layers.map(|layer| layer.not_evaluated.as_deref()).collect()
+}
+
+#[tokio::test]
+async fn without_a_layer_a_message_scores_zero_and_goes_to_the_inbox() {
+    let judge = Judge {
+        site: Site::open("no-layer").await,
+        filter: Filter::without_layers(),
+    };
+    let verdict = judge.one().await;
+    assert_eq!(verdict.refusal, None);
+    let copy = judge.copy(&verdict, 1).await;
+    assert_eq!(copy.decision, Decision::Inbox);
+    assert_eq!(copy.record.score, Score::ZERO);
+    assert_eq!(copy.record.thresholds, Thresholds::default());
+    assert!(copy.record.layers.is_empty() && copy.record.signals.is_empty());
+}
+
+#[tokio::test]
+async fn an_account_layer_files_a_copy_and_never_refuses_the_message() {
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(points(5))))
+        .then_account(AccountRound::new().with(Points::<Second>(40, PhantomData)));
+    let judge = Judge::with("account-layer", layers).await;
+    let verdict = judge.one().await;
+    assert_eq!(verdict.refusal, None);
+    let copy = judge.copy(&verdict, 1).await;
+    assert_eq!(copy.decision, Decision::Junk);
+    assert_eq!(copy.record.score, Score::points(45));
+    let layers: Vec<_> = copy
+        .record
+        .signals
+        .iter()
+        .map(|found| &found.layer)
+        .collect();
+    assert_eq!(layers, [Second::NAME, First::NAME]);
+}
+
+#[tokio::test]
+async fn the_thresholds_are_read_for_each_message() {
+    let junk = Arc::new(AtomicUsize::new(6));
+    let read = Arc::clone(&junk);
+    let layers = Layers::none().then_server(ServerRound::new().with(finds::<First>(points(5))));
+    let thresholds = move || Thresholds {
+        junk: Score::points(i32::try_from(read.load(Ordering::Relaxed)).expect("small")),
+        refusal: Score::points(15),
+    };
+    let judge = Judge {
+        site: Site::open("thresholds").await,
+        filter: Filter::new(layers, thresholds).expect("a filter"),
+    };
+    let verdict = judge.one().await;
+    assert_eq!(judge.copy(&verdict, 1).await.decision, Decision::Inbox);
+    junk.store(5, Ordering::Relaxed);
+    let copy = judge.copy(&verdict, 1).await;
+    assert_eq!(copy.decision, Decision::Junk);
+    assert_eq!(copy.record.thresholds.junk, Score::points(5));
+}
+
+#[tokio::test]
+async fn a_round_reads_what_the_one_before_found_and_its_layers_run_at_once() {
+    let meeting = Arc::new(Barrier::new(2));
+    let meets = || {
+        let meeting = Arc::clone(&meeting);
+        move |_, earlier: ServerFindings, _| {
+            let meeting = Arc::clone(&meeting);
+            async move {
+                assert!(!earlier.has_evaluated(Third::NAME));
+                meeting.wait().await;
+                Ok(points(1))
+            }
+        }
+    };
+    let last = server::<Third, _>(|_, earlier, _| async move {
+        assert!(earlier.has_evaluated(First::NAME) && earlier.has_evaluated(Second::NAME));
+        Ok(ServerReport::new().signal("doubled", earlier.score(), None))
+    });
+    let both = ServerRound::new()
+        .with(server::<First, _>(meets()))
+        .with(server::<Second, _>(meets()));
+    let layers = Layers::none()
+        .then_server(both)
+        .then_server(ServerRound::new().with(last));
+    let judge = Judge::with("rounds", layers).await;
+    let verdict = timeout(SOON, judge.one()).await.expect("they met");
+    assert_eq!(verdict.findings.score(), Score::points(4));
+    assert_eq!(verdict.failures, []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_that_fails_is_named_and_the_others_count() {
+    let failing: [(Cause, Layers); 4] = [
+        (
+            Cause::Panicked,
+            Layers::none().then_server(
+                ServerRound::new()
+                    .with(server::<Hasty, _>(|_, _, _| async { panic!("on purpose") }))
+                    .with(finds::<First>(points(7))),
+            ),
+        ),
+        (
+            Cause::Late,
+            Layers::none().then_server(
+                ServerRound::new()
+                    .with(server::<Hasty, _>(|_, _, _| std::future::pending()))
+                    .with(finds::<First>(points(7))),
+            ),
+        ),
+        // It does not even let its time go by.
+        (
+            Cause::Late,
+            Layers::none().then_server(
+                ServerRound::new()
+                    .with(server::<Hasty, _>(|_, _, _| async {
+                        std::thread::sleep(Duration::from_secs(1));
+                        Ok(points(50))
+                    }))
+                    .with(finds::<First>(points(7))),
+            ),
+        ),
+        (
+            Cause::Unavailable,
+            Layers::none().then_server(
+                ServerRound::new()
+                    .with(server::<Hasty, _>(|_, _, _| async {
+                        Err(Cause::Unavailable)
+                    }))
+                    .with(finds::<First>(points(7))),
+            ),
+        ),
+    ];
+    for (place, (cause, layers)) in failing.into_iter().enumerate() {
+        let judge = Judge::with(&format!("failing-{place}"), layers).await;
+        let verdict = timeout(Duration::from_millis(900), judge.one()).await;
+        let verdict = verdict.expect("nobody waits for it");
+        assert_eq!(causes(&verdict.findings), [Some(cause.name()), None]);
+        assert_eq!(verdict.findings.score(), Score::points(7));
+        let layer = Hasty::NAME;
+        assert_eq!(verdict.failures, [LayerFailure { layer, cause }]);
+        let copy = judge.copy(&verdict, 1).await;
+        assert_eq!(copy.decision, Decision::Junk);
+        assert_eq!(copy.record.layers, verdict.findings.found.layers);
+    }
+}
+
+/// However many rounds are late.
+#[tokio::test]
+async fn an_evaluation_ends_in_its_time() {
+    let late = |_, _, _| std::future::pending();
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(server::<First, _>(late)))
+        .then_server(ServerRound::new().with(server::<Second, _>(late)))
+        .then_server(ServerRound::new().with(server::<Third, _>(late)))
+        .protected_by(Protects(Ok(vec![number(1)])));
+    let judge = Judge::with("time", layers).await;
+    tokio::time::pause();
+    let began = sleep(Duration::ZERO).deadline();
+    let verdict = judge.one().await;
+    let taken = sleep(Duration::ZERO).deadline() - began;
+    assert!(
+        taken >= SPAM_EVALUATION_TIME_MAX && taken < SPAM_EVALUATION_TIME_MAX + SPAM_LAYER_TIME_MAX
+    );
+    assert_eq!(verdict.failures.len(), 3);
+    assert_eq!(verdict.refusal, None);
+}
+
+fn spins(
+    until: &Arc<AtomicBool>,
+) -> impl Fn(Arc<Mail>, ServerFindings, Compute) -> Judging<ServerReport> + use<> {
+    let until = Arc::clone(until);
+    move |_, _, compute| {
+        let until = Arc::clone(&until);
+        Box::pin(async move {
+            let spun = compute.run(move |_| {
+                while !until.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                Ok(points(1))
+            });
+            spun.await
+        })
+    }
+}
+
+/// Reads the message as a layer should.
+fn reads(_: Arc<Mail>, _: ServerFindings, compute: Compute) -> Judging<ServerReport> {
+    Box::pin(async move {
+        let read = compute.run(|budget| {
+            budget.step()?;
+            Ok(points(2))
+        });
+        read.await
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_never_stops_costs_its_layer_and_no_other() {
+    let end = Arc::new(AtomicBool::new(false));
+    let round = ServerRound::new()
+        .with(server::<Hasty, _>(spins(&end)))
+        .with(server::<First, _>(reads));
+    let judge = Judge::with("spinning", Layers::none().then_server(round)).await;
+    let verdict = judge.one().await;
+    assert_eq!(causes(&verdict.findings), [Some("late"), None]);
+    for _ in 0..20 {
+        let verdict = timeout(SOON, judge.one()).await.expect("in time");
+        assert_eq!(causes(&verdict.findings), [Some("held"), None]);
+        assert_eq!(verdict.findings.score(), Score::points(2));
+    }
+    end.store(true, Ordering::Relaxed);
+    let again = async {
+        while !judge.one().await.failures.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(SOON, again).await.expect("it serves again");
+}
+
+/// As many as may run at once: no other work starts, and the layers without any
+/// go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_threads_that_can_be_lost_are_counted() {
+    let end = Arc::new(AtomicBool::new(false));
+    let round = ServerRound::new()
+        .with(server::<Hasty, _>(spins(&end)))
+        .with(server::<AlsoHasty, _>(spins(&end)));
+    let next = ServerRound::new()
+        .with(server::<First, _>(reads))
+        .with(finds::<Second>(points(7)));
+    assert_eq!(SPAM_COMPUTE_AT_ONCE, 2, "one more layer has to spin here");
+    let layers = Layers::none().then_server(round).then_server(next);
+    let judge = Judge::with("all-spinning", layers).await;
+    let verdict = judge.one().await;
+    let held = Some("held");
+    assert_eq!(
+        causes(&verdict.findings),
+        [Some("late"), Some("late"), held, None]
+    );
+    let verdict = judge.one().await;
+    assert_eq!(causes(&verdict.findings), [held, held, held, None]);
+    assert_eq!(verdict.findings.score(), Score::points(7));
+    // The store has its other threads.
+    let other = judge.site.store().run_blocking(|| ());
+    timeout(SOON, other).await.expect("a thread").expect("run");
+    end.store(true, Ordering::Relaxed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_fails_is_a_panic_of_its_layer() {
+    let fails = |_, _, compute: Compute| async move {
+        let failed = compute.run(|_| -> Result<ServerReport, _> { panic!("on purpose") });
+        failed.await
+    };
+    let round = ServerRound::new().with(server::<First, _>(fails));
+    let judge = Judge::with("panicking-work", Layers::none().then_server(round)).await;
+    for _ in 0..3 {
+        let verdict = timeout(SOON, judge.one()).await.expect("in time");
+        assert_eq!(causes(&verdict.findings), [Some("panicked")]);
+    }
+}
+
+/// A message is given up when the server stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judgement_that_is_dropped_leaves_nothing_behind() {
+    let held = Arc::new(());
+    let (holds, also) = (Arc::clone(&held), Arc::clone(&held));
+    let waits = server::<First, _>(move |_, _, _| {
+        let holds = Arc::clone(&holds);
+        async move {
+            std::future::pending::<()>().await;
+            drop(holds);
+            Ok(points(1))
+        }
+    });
+    let works = server::<Second, _>(move |_, _, compute| {
+        let holds = Arc::clone(&also);
+        async move {
+            let work = compute.run(move |budget| {
+                let _holds = &holds;
+                loop {
+                    budget.step()?;
+                    std::thread::yield_now();
+                }
+            });
+            work.await
+        }
+    });
+    let round = ServerRound::new().with(waits).with(works);
+    let judge = Judge::with("dropped", Layers::none().then_server(round)).await;
+    let ended = timeout(Duration::from_millis(100), judge.one()).await;
+    assert!(ended.is_err());
+    let gone = async {
+        while Arc::strong_count(&held) > 3 {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(SOON, gone).await.expect("aborted and stopped");
+}
+
+#[tokio::test]
+async fn a_refusal_for_the_score_is_withheld_for_one_protected_account() {
+    let of = |protection| {
+        Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(points(15))))
+            .protected_by(protection)
+    };
+    let nobody = Judge::with("nobody", of(Protects(Ok(vec![number(9)])))).await;
+    let refused = nobody.message(&[1, 2], Refusals::Made).await;
+    assert_eq!(refused.refusal, Some(RefusalReason::ScoreTooHigh));
+    assert_eq!(refused.findings.withheld(), None);
+
+    let one = Judge::with("one", of(Protects(Ok(vec![number(2)])))).await;
+    let accepted = one.message(&[1, 2], Refusals::Made).await;
+    assert_eq!(accepted.refusal, None);
+    let withheld = accepted.findings.withheld().expect("withheld");
+    assert_eq!(withheld.reason, RefusalReason::ScoreTooHigh.code());
+    let copies = [one.copy(&accepted, 1).await, one.copy(&accepted, 2).await];
+    assert_eq!(
+        copies.clone().map(|copy| copy.decision),
+        [Decision::Junk, Decision::Inbox]
+    );
+    assert_eq!(copies.map(|copy| copy.record.is_protected), [false, true]);
+
+    // Nobody can say: the message is not lost, and is not in the way.
+    let silent = Judge::with("silent", of(Protects(Err(Cause::Unavailable)))).await;
+    let accepted = silent.one().await;
+    assert_eq!(accepted.refusal, None);
+    assert_eq!(accepted.failures.len(), 1);
+    assert_eq!(silent.copy(&accepted, 1).await.decision, Decision::Junk);
+}
+
+#[tokio::test]
+async fn a_protected_account_has_a_message_below_the_refusal_in_its_inbox() {
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(points(6))))
+        .protected_by(Protects(Ok(vec![number(1)])));
+    let judge = Judge::with("protected", layers).await;
+    let verdict = judge.one().await;
+    assert_eq!(judge.copy(&verdict, 1).await.decision, Decision::Inbox);
+    assert_eq!(judge.copy(&verdict, 2).await.decision, Decision::Junk);
+}
+
+#[tokio::test]
+async fn a_hard_signal_passes_over_the_protection() {
+    for &signal in HardSignal::ALL {
+        let report = ServerReport::new().refuse(signal, None);
+        let layers = Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(report)))
+            .protected_by(Protects(Ok(vec![number(1)])));
+        let judge = Judge::with(signal.code(), layers).await;
+        let refused = judge.one().await;
+        assert_eq!(refused.refusal, Some(RefusalReason::Hard(signal)));
+
+        let withheld = judge.message(&[1], Refusals::Withheld).await;
+        assert_eq!(withheld.refusal, None);
+        let copy = judge.copy(&withheld, 1).await;
+        assert_eq!(copy.decision, Decision::Junk);
+        let reason = copy.record.withheld.expect("withheld").reason;
+        assert_eq!(reason, signal.code());
+    }
+}
+
+/// What a copy is judged by is what the record of its message has.
+#[tokio::test]
+async fn a_copy_is_filed_alike_from_the_findings_that_were_kept() {
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(points(15).file_to_junk("q", None))));
+    let judge = Judge::with("kept", layers).await;
+    let mut verdict = judge.message(&[1], Refusals::Withheld).await;
+    let copy = judge.copy(&verdict, 1).await;
+    let bytes = verdict.findings.to_bytes().expect("encoded");
+    verdict.findings = Arc::new(ServerFindings::from_bytes(&bytes).expect("read"));
+    let later = judge.copy(&verdict, 1).await;
+    assert_eq!((later.decision, later.record), (copy.decision, copy.record));
+}
+
+#[test]
+fn layers_nobody_could_tell_apart_make_no_filter() {
+    let twice = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(points(1))))
+        .then_account(AccountRound::new().with(Points::<First>(1, PhantomData)));
+    let refused = Filter::new(twice, Thresholds::default).err();
+    assert_eq!(refused, Some(InvalidLayers::SameName { name: First::NAME }));
+    let mut round = ServerRound::new();
+    for _ in 0..=SPAM_LAYERS_MAX {
+        round = round.with(finds::<First>(points(1)));
+    }
+    let refused = Filter::new(Layers::none().then_server(round), Thresholds::default).err();
+    let count = SPAM_LAYERS_MAX + 1;
+    assert_eq!(refused, Some(InvalidLayers::TooMany { count }));
+}
+
+/// Protects a message whose sender the layers told to be who it says.
+struct Proven;
+
+impl Protection for Proven {
+    const NAME: &'static str = "proven";
+
+    async fn protects(
+        &self,
+        _: &Arc<Mail>,
+        _: AccountId,
+        found: &ServerFindings,
+    ) -> Result<bool, Cause> {
+        Ok(found.facts().has_token("proven"))
+    }
+}
+
+/// Reads what the server layers told, and tells it to the round after it.
+struct Tells;
+
+impl AccountLayer for Tells {
+    const NAME: &'static str = "tells";
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &Account,
+        server: &ServerFindings,
+        _: &AccountFindings,
+        _: &Compute,
+    ) -> Result<AccountReport, Cause> {
+        let facts = server.facts().link_domains().iter();
+        let facts = facts.fold(Facts::new(), |facts, domain| facts.token(domain));
+        Ok(AccountReport::new().tell(facts))
+    }
+}
+
+/// Files to Junk a message the round before told of `example.net`.
+struct Follows;
+
+impl AccountLayer for Follows {
+    const NAME: &'static str = "follows";
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &Account,
+        _: &ServerFindings,
+        earlier: &AccountFindings,
+        _: &Compute,
+    ) -> Result<AccountReport, Cause> {
+        let report = AccountReport::new();
+        Ok(if earlier.facts().has_token("example.net") {
+            report.file_to_junk("followed", None)
+        } else {
+            report
+        })
+    }
+}
+
+/// The record of a message has no room for what a layer explained, and all that
+/// is decided on.
+#[tokio::test]
+async fn a_copy_is_judged_alike_when_its_record_left_signals_out() {
+    let mut links = ServerReport::new().tell(Facts::new().link_domain("example.net"));
+    let detail = "d".repeat(SPAM_SIGNAL_DETAIL_MAX_BYTES);
+    for _ in 0..SPAM_SIGNALS_PER_LAYER_MAX {
+        links = links.signal(&"n".repeat(64), Score::hundredths(60), Some(&detail));
+    }
+    let proof = ServerReport::new().tell(Facts::new().token("proven"));
+    for (report, protects) in [(proof, true), (ServerReport::new(), false)] {
+        let round = ServerRound::new()
+            .with(finds::<First>(report))
+            .with(finds::<Second>(links.clone()))
+            .with(finds::<Third>(links.clone()))
+            .with(finds::<Quick>(links.clone()))
+            .with(finds::<Hasty>(links.clone()))
+            .with(finds::<AlsoHasty>(links.clone()))
+            .with(finds::<Greedy>(links.clone()));
+        let judge = |name, accounts: Layers| {
+            let layers = accounts.protected_by(Proven);
+            async move { Judge::with(name, layers).await }
+        };
+        let protected = judge("cut", Layers::none().then_server(round)).await;
+        let mut verdict = protected.message(&[1], Refusals::Withheld).await;
+        assert_eq!(
+            verdict.findings.withheld().map(|one| one.is_protected),
+            Some(protects)
+        );
+        let accounts = Layers::none()
+            .then_account(AccountRound::new().with(Tells))
+            .then_account(AccountRound::new().with(Follows));
+        let follows = judge("cut-accounts", accounts).await;
+        let direct = [
+            protected.copy(&verdict, 1).await.decision,
+            follows.copy(&verdict, 1).await.decision,
+        ];
+        let expected = if protects {
+            Decision::Inbox
+        } else {
+            Decision::Junk
+        };
+        assert_eq!(direct, [expected, Decision::Junk]);
+        let bytes = verdict.findings.to_bytes().expect("encoded");
+        verdict.findings = Arc::new(ServerFindings::from_bytes(&bytes).expect("read"));
+        assert!(verdict.findings.found.left_out > 0);
+        let later = [
+            protected.copy(&verdict, 1).await.decision,
+            follows.copy(&verdict, 1).await.decision,
+        ];
+        assert_eq!(later, direct);
+    }
+}
+
+/// A server that refuses nothing says which refusals it would have made.
+#[tokio::test]
+async fn a_withheld_refusal_says_whether_a_protection_holds_it_back() {
+    let judge = async |name: &str, protection| {
+        let layers = Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(points(15))))
+            .protected_by(protection);
+        Judge::with(name, layers).await
+    };
+    for (name, protection, is_protected) in [
+        ("of-a-mode", Protects(Ok(vec![number(9)])), false),
+        ("of-an-account", Protects(Ok(vec![number(2)])), true),
+        ("of-nobody-knows", Protects(Err(Cause::Late)), true),
+    ] {
+        let judge = judge(name, protection).await;
+        let made = judge.message(&[1, 2], Refusals::Made).await;
+        assert_eq!(made.refusal.is_none(), is_protected, "{name}");
+        let withheld = judge.message(&[1, 2], Refusals::Withheld).await;
+        assert_eq!(withheld.refusal, None);
+        assert_eq!(withheld.failures, made.failures);
+        let withheld = withheld.findings.withheld().expect("withheld").clone();
+        assert_eq!(withheld.is_protected, is_protected, "{name}");
+        assert!(withheld.is_for_the_score);
+    }
+}
+
+#[tokio::test]
+async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused() {
+    let defers = || ServerReport::new().defer("unknown", Some("first contact"));
+    let refuses = || defers().refuse(HardSignal::DmarcReject, None);
+    let spam = || defers().signal("points", Score::points(15), None);
+    let (nobody, one) = (vec![number(9)], vec![number(1)]);
+    // Whether it is deferred, refused, and not deferred for whom it is for.
+    for (place, (report, protects, refusals, expected)) in [
+        (
+            defers(),
+            nobody.clone(),
+            Refusals::Made,
+            [true, false, false],
+        ),
+        (defers(), one.clone(), Refusals::Made, [false; 3]),
+        (
+            defers(),
+            nobody.clone(),
+            Refusals::Withheld,
+            [false, false, true],
+        ),
+        (defers(), one.clone(), Refusals::Withheld, [false; 3]),
+        (
+            refuses(),
+            nobody.clone(),
+            Refusals::Made,
+            [false, true, false],
+        ),
+        (refuses(), nobody.clone(), Refusals::Withheld, [false; 3]),
+        (spam(), nobody, Refusals::Made, [false, true, false]),
+        (spam(), one, Refusals::Made, [false; 3]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let layers = Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(report)))
+            .protected_by(Protects(Ok(protects)));
+        let judge = Judge::with(&format!("defers-{place}"), layers).await;
+        let mut verdict = judge.message(&[1], refusals).await;
+        let found = [
+            verdict.is_deferred,
+            verdict.refusal.is_some(),
+            verdict.findings.withheld_deferral(),
+        ];
+        assert_eq!(found, expected, "{place}");
+        // It says nothing of the copy but in what explains it.
+        if expected[2] {
+            let bytes = verdict.findings.to_bytes().expect("encoded");
+            verdict.findings = Arc::new(ServerFindings::from_bytes(&bytes).expect("read"));
+            let copy = judge.copy(&verdict, 1).await;
+            assert_eq!(copy.decision, Decision::Inbox);
+            assert!(copy.record.withheld_deferral && copy.record.withheld.is_none());
+        }
+    }
+    // Nobody can say: the message is not kept waiting for that.
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(defers())))
+        .protected_by(Protects(Err(Cause::Late)));
+    let judge = Judge::with("defers-unknown", layers).await;
+    let verdict = judge.one().await;
+    assert!(!verdict.is_deferred && verdict.failures.len() == 1);
+}
+
+#[tokio::test]
+async fn an_account_layer_files_to_junk_whatever_the_score_and_the_protection() {
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(
+            ServerReport::new().tell(Facts::new().link_domain("example.net")),
+        )))
+        .then_account(AccountRound::new().with(Tells))
+        .then_account(AccountRound::new().with(Follows))
+        .protected_by(Protects(Ok(vec![number(1)])));
+    let judge = Judge::with("files", layers).await;
+    let verdict = judge.one().await;
+    let copy = judge.copy(&verdict, 1).await;
+    assert_eq!(copy.record.score, Score::ZERO);
+    assert_eq!(copy.decision, Decision::Junk);
+}
+
+/// An account layer that fails.
+struct Fails;
+
+impl AccountLayer for Fails {
+    const NAME: &'static str = "fails";
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &Account,
+        _: &ServerFindings,
+        _: &AccountFindings,
+        _: &Compute,
+    ) -> Result<AccountReport, Cause> {
+        Err(Cause::Unavailable)
+    }
+}
+
+#[tokio::test]
+async fn what_fails_for_a_copy_is_named() {
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(points(7))))
+        .then_account(AccountRound::new().with(Fails))
+        .protected_by(Protects(Err(Cause::Late)));
+    let judge = Judge::with("copy-fails", layers).await;
+    let verdict = judge.one().await;
+    assert_eq!(verdict.failures, []);
+    let copy = judge.copy(&verdict, 1).await;
+    assert_eq!(copy.decision, Decision::Junk);
+    let failure = |layer, cause| LayerFailure { layer, cause };
+    let expected = [
+        failure(Fails::NAME, Cause::Unavailable),
+        failure(Protects::NAME, Cause::Late),
+    ];
+    assert_eq!(copy.failures, expected);
+}
+
+/// Whatever it asks for.
+#[tokio::test]
+async fn no_layer_has_more_time_than_there_is_for_one() {
+    let late = server::<Greedy, _>(|_, _, _| std::future::pending());
+    let judge = Judge::with(
+        "greedy",
+        Layers::none().then_server(ServerRound::new().with(late)),
+    )
+    .await;
+    tokio::time::pause();
+    let began = now();
+    let verdict = judge.one().await;
+    let taken = now() - began;
+    assert_eq!(causes(&verdict.findings), [Some("late")]);
+    assert!(taken < SPAM_LAYER_TIME_MAX + Duration::from_millis(100));
+}
+
+/// How many are at work, and the most there were.
+#[derive(Default)]
+struct AtWork {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+/// Work of so many milliseconds, counted in `at_work`.
+fn takes(
+    millis: u64,
+    at_work: &Arc<AtWork>,
+) -> impl Fn(Arc<Mail>, ServerFindings, Compute) -> Judging<ServerReport> + use<> {
+    let at_work = Arc::clone(at_work);
+    move |_, _, compute| {
+        let at_work = Arc::clone(&at_work);
+        Box::pin(async move {
+            let work = compute.run(move |budget| {
+                let now = at_work.now.fetch_add(1, Ordering::SeqCst) + 1;
+                at_work.most.fetch_max(now, Ordering::SeqCst);
+                let done = spend(millis, budget);
+                at_work.now.fetch_sub(1, Ordering::SeqCst);
+                done.map(|()| points(1))
+            });
+            work.await
+        })
+    }
+}
+
+/// A step each millisecond, for so many of them.
+fn spend(millis: u64, budget: &crate::Budget) -> Result<(), crate::Stopped> {
+    for _ in 0..millis {
+        budget.step()?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Each layer has one thread for its short work, all of them those there are,
+/// and what waits for one is judged by it in the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_work_of_the_layers_takes_no_more_threads_than_it_may() {
+    let judge = async |name: &str, round| {
+        let judge = Judge::with(name, Layers::none().then_server(round)).await;
+        // Together they need more time than the layer has for each.
+        let mut judged = JoinSet::new();
+        let judge = Arc::new(judge);
+        for _ in 0..40 {
+            let judge = Arc::clone(&judge);
+            judged.spawn(async move { judge.one().await.failures });
+        }
+        while let Some(failures) = judged.join_next().await {
+            assert_eq!(failures.expect("no panic"), []);
+        }
+    };
+    let alone = Arc::default();
+    let round = ServerRound::new().with(server::<Quick, _>(takes(40, &alone)));
+    judge("one-turn", round).await;
+    assert_eq!(alone.most.load(Ordering::SeqCst), 1);
+
+    let all = Arc::default();
+    let round = ServerRound::new()
+        .with(server::<First, _>(takes(10, &all)))
+        .with(server::<Second, _>(takes(10, &all)))
+        .with(server::<Third, _>(takes(10, &all)))
+        .with(server::<Quick, _>(takes(10, &all)));
+    judge("all-turns", round).await;
+    assert_eq!(all.most.load(Ordering::SeqCst), SPAM_COMPUTE_AT_ONCE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_work_has_a_thread_of_its_own_and_no_more() {
+    let at_work = Arc::default();
+    let round = ServerRound::new()
+        .with(server::<First, _>(takes(400, &at_work)))
+        .with(server::<Second, _>(takes(400, &at_work)))
+        .with(server::<Third, _>(takes(400, &at_work)))
+        .with(server::<Greedy, _>(takes(400, &at_work)));
+    let judge = Judge::with("long", Layers::none().then_server(round)).await;
+    let verdict = judge.one().await;
+    assert_eq!(verdict.failures, []);
+    let most = at_work.most.load(Ordering::SeqCst);
+    let there_are = SPAM_COMPUTE_AT_ONCE + SPAM_LONG_COMPUTE_AT_ONCE;
+    assert!(most > 1 && most <= there_are, "{most}");
+}
+
+/// Eight messages that need more time than their layer has together, then small
+/// ones: those are judged in time. What waits for its turn leaves the rounds
+/// after it the time they need.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_messages_cost_the_others_nothing() {
+    let works = |mail: Arc<Mail>, _, compute: Compute| async move {
+        let millis = if mail.envelope().smtputf8 { 1_500 } else { 1 };
+        let work = compute.run(move |budget| spend(millis, budget));
+        work.await.map(|()| points(20))
+    };
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(server::<First, _>(works)))
+        .then_server(ServerRound::new().with(finds::<Second>(points(1))));
+    let judge = Arc::new(Judge::with("slow", layers).await);
+    let mut slow = JoinSet::new();
+    for _ in 0..8 {
+        let judge = Arc::clone(&judge);
+        slow.spawn(async move { judge.mail(&marked(true), &[1], Refusals::Made).await });
+    }
+    sleep(Duration::from_millis(50)).await;
+    for _ in 0..3 {
+        let small = marked(false);
+        let small = judge.mail(&small, &[1], Refusals::Made);
+        let small = timeout(SOON, small).await.expect("in time");
+        assert_eq!(small.refusal, Some(RefusalReason::ScoreTooHigh));
+    }
+    let mut late = 0;
+    while let Some(verdict) = slow.join_next().await {
+        let findings = verdict.expect("no panic").findings;
+        assert!(findings.has_evaluated(Second::NAME));
+        late += usize::from(!findings.has_evaluated(First::NAME));
+    }
+    assert!((1..8).contains(&late), "{late} waited too long");
+}
+
+/// Those that wait for a turn know at once that there is none to come.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_a_layer_whose_work_does_not_stop() {
+    let end = Arc::new(AtomicBool::new(false));
+    let round = ServerRound::new().with(server::<Hasty, _>(spins(&end)));
+    let judge = Judge::with("waiting-for-it", Layers::none().then_server(round)).await;
+    let all = async { tokio::join!(judge.one(), judge.one(), judge.one()) };
+    let (one, two, three) = timeout(SOON, all).await.expect("in time");
+    let mut found = [one, two, three].map(|one| one.failures[0].cause.name());
+    found.sort_unstable();
+    assert_eq!(found, ["held", "held", "late"]);
+    end.store(true, Ordering::Relaxed);
+}
+
+struct PanicsAtDrop;
+
+impl Drop for PanicsAtDrop {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            panic!("on purpose");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_while_a_layer_is_dropped_costs_that_layer() {
+    let round = ServerRound::new()
+        .with(server::<Hasty, _>(|_, _, _| async {
+            let _held = PanicsAtDrop;
+            std::future::pending::<()>().await;
+            Ok(points(1))
+        }))
+        .with(server::<AlsoHasty, _>(
+            |_, _, compute: Compute| async move {
+                let held = PanicsAtDrop;
+                let work = compute.run(move |_| {
+                    let _held = &held;
+                    Ok(points(1))
+                });
+                work.await
+            },
+        ))
+        .with(finds::<First>(points(7)));
+    let judge = Judge::with("panics-at-drop", Layers::none().then_server(round)).await;
+    for _ in 0..3 {
+        let verdict = timeout(SOON, judge.one()).await.expect("in time");
+        assert!(verdict.findings.has_evaluated(First::NAME));
+        assert!(!verdict.findings.has_evaluated(Hasty::NAME));
+    }
+}
+
+/// Lends as many bytes as there are.
+struct Purse(Arc<tokio::sync::Semaphore>);
+
+impl Lender for Purse {
+    fn lend(&self, bytes: usize) -> Option<Borrowed> {
+        let bytes = u32::try_from(bytes).ok()?;
+        let lent = Arc::clone(&self.0).try_acquire_many_owned(bytes).ok()?;
+        Some(Borrowed::new(lent))
+    }
+}
+
+/// Not when its layer is given up.
+#[tokio::test(flavor = "multi_thread")]
+async fn borrowed_memory_is_back_once_the_work_it_is_for_ended() {
+    let end = Arc::new(AtomicBool::new(false));
+    let until = Arc::clone(&end);
+    let borrows = server::<Hasty, _>(move |_, _, compute: Compute| {
+        let until = Arc::clone(&until);
+        async move {
+            let memory = compute.borrow(60).ok_or(Cause::Unavailable)?;
+            let work = compute.run(move |_| {
+                let _memory = &memory;
+                while !until.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                Ok(points(1))
+            });
+            work.await
+        }
+    });
+    let asks_too_much = server::<First, _>(|_, _, compute: Compute| async move {
+        assert!(compute.borrow(101).is_none());
+        Ok(points(2))
+    });
+    let round = ServerRound::new().with(borrows).with(asks_too_much);
+    let purse = Arc::new(tokio::sync::Semaphore::new(100));
+    let mut judge = Judge::with("borrows", Layers::none().then_server(round)).await;
+    judge.filter = judge
+        .filter
+        .borrowing_from(Arc::new(Purse(Arc::clone(&purse))));
+    let verdict = judge.one().await;
+    assert_eq!(causes(&verdict.findings), [Some("late"), None]);
+    assert_eq!(purse.available_permits(), 40, "the work goes on");
+    end.store(true, Ordering::Relaxed);
+    let is_back = async {
+        while purse.available_permits() < 100 {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(SOON, is_back).await.expect("it ended");
+}
+
+/// Before anything else runs: the task of the layer had no turn to end yet.
+#[tokio::test]
+async fn work_left_behind_is_counted_at_once() {
+    let end = Arc::new(AtomicBool::new(false));
+    for (name, is_dropped) in [("left-late", false), ("left-dropped", true)] {
+        end.store(false, Ordering::Relaxed);
+        let round = ServerRound::new().with(server::<Hasty, _>(spins(&end)));
+        let judge = Judge::with(name, Layers::none().then_server(round)).await;
+        if is_dropped {
+            let dropped = timeout(Duration::from_millis(20), judge.one()).await;
+            assert!(dropped.is_err());
+        } else {
+            assert_eq!(causes(&judge.one().await.findings), [Some("late")]);
+        }
+        assert!(judge.filter.rounds.server[0][0].jobs.is_held(), "{name}");
+        end.store(true, Ordering::Relaxed);
+    }
+}

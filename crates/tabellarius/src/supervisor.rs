@@ -30,7 +30,7 @@ use tabellarius_alert::Alerts;
 use tabellarius_auth::{Auth, BreachedPasswords};
 use tabellarius_config::{Ignored, Settings, SettingsRegistry};
 use tabellarius_crypto::MasterKeys;
-use tabellarius_delivery::{Delivery, Reception};
+use tabellarius_delivery::Reception;
 use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
@@ -62,8 +62,9 @@ use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
 use crate::settings::{
     AcmeSettings, AuthLimitsSettings, MtaStsSettings, ReputationSettings, Sections, ServerSettings,
-    SmtpInboundSettings, TlsSettings,
+    SmtpInboundSettings, SpamSettings, TlsSettings,
 };
+use crate::spam::{self, RejectionLog};
 use crate::{dns_status, exit_status, logging, maintenance, secrets, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
@@ -128,6 +129,7 @@ pub(crate) fn serve(
                 acme,
                 mta_sts,
                 smtp_inbound,
+                spam,
                 auth_limits,
                 reputation,
             },
@@ -138,6 +140,7 @@ pub(crate) fn serve(
         acme,
         mta_sts,
         smtp_inbound,
+        spam,
         auth_limits,
         reputation,
         bootstrap,
@@ -205,6 +208,7 @@ struct Server {
     acme: AcmeSettings,
     mta_sts: MtaStsSettings,
     smtp_inbound: SmtpInboundSettings,
+    spam: SpamSettings,
     auth_limits: AuthLimitsSettings,
     reputation: ReputationSettings,
     bootstrap: Bootstrap,
@@ -387,7 +391,11 @@ impl Server {
         let patience =
             move || *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE;
         // The only ones of the server: their limits are those of all the mail.
-        let delivery = Arc::new(Delivery::new(Arc::clone(&self.clock)));
+        let layers = spam::server_layers();
+        let delivery =
+            spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
+                .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;
+        let delivery = Arc::new(delivery);
         let reception = Arc::new(Reception::new(
             Arc::clone(&self.clock),
             Arc::clone(&delivery),
@@ -400,7 +408,14 @@ impl Server {
                 pseudonyms: Arc::clone(&self.pseudonyms),
                 metrics: Arc::clone(&self.metrics),
             },
-            Deliveries::new(Arc::clone(store), Arc::clone(&reception)),
+            Deliveries::new(
+                Arc::clone(store),
+                Arc::clone(&reception),
+                RejectionLog {
+                    pseudonyms: Arc::clone(&self.pseudonyms),
+                    metrics: Arc::clone(&self.metrics),
+                },
+            ),
             smtp_tls,
             Arc::clone(&self.clock),
             patience.clone(),

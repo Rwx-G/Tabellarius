@@ -23,7 +23,7 @@ use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::peer::OriginalClient;
 
 use crate::{
-    DropReason, Envelope, InboundId, InboundMessage, InboundRecord, Outcome, QueueError,
+    DropReason, Envelope, Findings, InboundId, InboundMessage, InboundRecord, Outcome, QueueError,
     QueueFamily, Recipient, RecordState, Target, accept, open_records, read_body, record,
     set_outcomes,
 };
@@ -140,6 +140,7 @@ fn message(
     let body = body.to_vec();
     InboundMessage {
         envelope: envelope(),
+        findings: Findings::default(),
         targets,
         accepted_at_unix_ms: AT,
         body: move || Cursor::new(body.clone()),

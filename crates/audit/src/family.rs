@@ -227,6 +227,7 @@ impl RecordEntry {
             Target::Account(account) => ("account", names.of(account)?),
             Target::Domain(name) => ("domain", name),
             Target::Alias(alias) => ("alias", names.of_alias(alias)?),
+            Target::SpamRejectionLog => ("log", "spam_rejections".to_owned()),
         };
         let name = action.name().to_owned();
         let (old_value, new_value, weakens_security) = match action {
@@ -254,7 +255,9 @@ impl RecordEntry {
             | Action::AccountUndelete
             | Action::AccountActivationLinkIssue
             | Action::AccountPasswordSet
-            | Action::AccountPasswordRevoke => (None, None, false),
+            | Action::AccountPasswordRevoke
+            | Action::SpamVerdictRead
+            | Action::SpamRejectionLogRead => (None, None, false),
             Action::AccountAppPasswordCreate { app_password } => {
                 (None, Some(app_password.to_string()), false)
             }

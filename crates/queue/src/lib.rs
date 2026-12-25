@@ -4,8 +4,8 @@
 //!
 //! Such a message takes a commit in the database of each account, and its
 //! sender gets one reply. [`accept`] makes the message durable in between, as
-//! one record: the body, stored once, the [`Envelope`], and the accounts that
-//! must get a copy ([`Target`]). The reply waits for that one commit. This
+//! one record: the body, stored once, the [`Envelope`], what the spam filter
+//! found ([`Findings`]), and the accounts that must get a copy ([`Target`]). The reply waits for that one commit. This
 //! crate never delivers: whoever does says what became of each copy
 //! ([`set_outcomes`], or [`outcome_op`] in a batch of its own).
 //!
@@ -68,8 +68,8 @@ pub use inbound::{
     set_outcomes, waiting,
 };
 pub use message::{
-    DropReason, Envelope, EnvelopeError, InboundId, InvalidMessage, Notify, OriginalRecipient,
-    Outcome, Recipient, Returned, Target, UnknownOutcome,
+    DropReason, Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, Notify,
+    OriginalRecipient, Outcome, Recipient, Returned, Target, UnknownOutcome,
 };
 pub use ops::{
     AcceptInbound, OutcomeRefused, Position, PruneInbound, QueueFamily, QueueOp, QueueOpError,

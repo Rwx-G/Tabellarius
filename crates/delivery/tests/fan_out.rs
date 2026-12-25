@@ -11,6 +11,7 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use tabellarius_directory::{AccountChange, Directory};
 use tabellarius_queue::{
     DropReason, Envelope, InboundId, InboundRecord, Outcome, QueueError, RecordState,
 };
+use tabellarius_spam::Refusals;
 use tabellarius_store::{
     DatabaseName, Hanging, IntentId, OwnedFlow, PausePoint, Store, StoreError, WalSync,
 };
@@ -540,6 +542,8 @@ fn mail(
         destinations,
         received_at_unix_ms: AT - 7,
         text: move || Cursor::new(text),
+        refusals: Refusals::Made,
+        may_be_stored: Box::new(|| true),
     }
 }
 
@@ -725,12 +729,19 @@ async fn too_many_accounts_are_refused_and_a_trace_of_two_lines_in_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_of_another_size_than_announced_is_not_recorded() {
     let site = Site::new("size", 2).await;
-    for size in [HELLO.len() - 1, HELLO.len() + 1] {
+    for (size, expected) in [
+        (HELLO.len() - 1, io::ErrorKind::InvalidData),
+        (HELLO.len() + 1, io::ErrorKind::UnexpectedEof),
+    ] {
         let mut mail = mail(HELLO, site.accounts.iter().copied().map(to).collect());
         mail.envelope.size = size as u64;
         let refused = site.reception.receive(&site.store, mail).await;
-        let refused = not_recorded(refused.expect_err("not kept"));
-        assert!(!matches!(refused, QueueError::Invalid(_)), "{refused}");
+        // It is read to be judged, before it is read to be recorded.
+        let refused = refused.expect_err("not kept");
+        let ReceiveError::NotDelivered(DeliveryError::Unreadable(kind)) = refused else {
+            panic!("{refused}");
+        };
+        assert_eq!(kind, expected);
     }
     assert_eq!((site.open_flows().await, site.bodies()), (0, 0));
 }
@@ -1102,12 +1113,10 @@ async fn a_peer_that_leaves_changes_nothing_once_its_message_is_whole() {
     {
         let recipients = site.accounts.iter().copied().map(to).collect();
         let mut receiving = pin!(site.receive(HELLO, recipients));
-        poll_fn(|context| {
-            assert!(receiving.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        site.wait_paused(PausePoint::QueueBlobSealed).await;
+        tokio::select! {
+            received = &mut receiving => panic!("{received:?}"),
+            () = site.wait_paused(PausePoint::QueueBlobSealed) => {}
+        }
     }
     assert_eq!(site.open_flows().await, 0, "not recorded yet");
     // The drain waits for it.
@@ -1516,18 +1525,19 @@ async fn as_many_copies_that_hang_as_there_may_be_stop_the_fan_out() {
 async fn a_copy_that_waits_for_its_turn_is_not_late() {
     let site = Arc::new(Site::new("behind", 3).await);
     let gate = Arc::new(Gate::default());
+    // It is judged before the others have every place.
+    let record = site.record(HELLO, &[1, 2]).await;
     let mut direct = JoinSet::new();
     for _ in 0..DELIVERIES_READ_AT_ONCE {
         let (site, gate) = (Arc::clone(&site), Arc::clone(&gate));
         direct.spawn(async move {
-            let mail = gated(&gate, vec![to(site.accounts[0])]);
+            let mail = gated(&gate, vec![to(site.accounts[0])], HELLO.len());
             site.reception.receive(&site.store, mail).await
         });
     }
     until(async || gate.started() == DELIVERIES_READ_AT_ONCE).await;
     let memory = site.delivery.memory_in_use();
     let run = site.run();
-    let record = site.record(HELLO, &[1, 2]).await;
     // It has its memory, and waits for its place.
     until(async || site.delivery.memory_in_use() > memory).await;
     site.clock.elapse(2 * FAN_OUT_COPY_TIME_MAX);
@@ -1774,41 +1784,56 @@ impl Gate {
 }
 
 struct Gated {
-    gate: Arc<Gate>,
-    has_passed: bool,
-    text: Cursor<&'static [u8]>,
+    /// None once it has passed.
+    gate: Option<Arc<Gate>>,
+    text: Box<dyn Read + Send>,
 }
 
 impl Read for Gated {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if !std::mem::replace(&mut self.has_passed, true) {
-            self.gate.pass();
+        if let Some(gate) = self.gate.take() {
+            gate.pass();
         }
         self.text.read(buffer)
     }
 }
 
-/// [`mail`] with [`HELLO`], whose readers stop at `gate`.
+/// [`mail`] with [`HELLO`] for `destinations`. The reader that is to store it
+/// stops at `gate`. The one before, which is to judge a message that is
+/// recorded, does not, and finds the `size` bytes that are told.
 fn gated(
     gate: &Arc<Gate>,
     destinations: Vec<Destination>,
+    size: usize,
 ) -> ReceivedMail<impl Fn() -> Gated + Send + 'static> {
+    let accounts = destinations.iter().flat_map(|to| &to.accounts);
+    let judged_before = usize::from(accounts.count() > 1);
     let ReceivedMail {
-        envelope,
+        mut envelope,
         destinations,
         received_at_unix_ms,
         text,
+        refusals,
+        may_be_stored,
     } = mail(HELLO, destinations);
-    let gate = Arc::clone(gate);
+    envelope.size = size as u64;
+    let (gate, readings) = (Arc::clone(gate), AtomicUsize::new(0));
     ReceivedMail {
         envelope,
         destinations,
         received_at_unix_ms,
-        text: move || Gated {
-            gate: Arc::clone(&gate),
-            has_passed: false,
-            text: text(),
+        text: move || match readings.fetch_add(1, Ordering::Relaxed) < judged_before {
+            true => Gated {
+                gate: None,
+                text: Box::new(text().chain(io::repeat(b'\n')).take(size as u64)),
+            },
+            false => Gated {
+                gate: Some(Arc::clone(&gate)),
+                text: Box::new(text()),
+            },
         },
+        refusals,
+        may_be_stored,
     }
 }
 
@@ -1822,7 +1847,7 @@ async fn so_many_messages_are_recorded_at_once() {
         let (site, gate) = (Arc::clone(&site), Arc::clone(&gate));
         async move {
             let recipients = site.accounts.iter().copied().map(to).collect();
-            let mail = gated(&gate, recipients);
+            let mail = gated(&gate, recipients, HELLO.len());
             site.reception.receive(&site.store, mail).await
         }
     };
@@ -1865,8 +1890,7 @@ async fn large_messages_being_recorded_do_not_keep_a_small_one_waiting() {
     let recipients = || site.accounts.iter().copied().map(to).collect();
     let mut large = JoinSet::new();
     for _ in 0..2 * INBOUND_ACCEPTED_AT_ONCE {
-        let mut mail = gated(&gate, recipients());
-        mail.envelope.size = MESSAGE_SIZE_MAX_DEFAULT_BYTES as u64;
+        let mail = gated(&gate, recipients(), MESSAGE_SIZE_MAX_DEFAULT_BYTES);
         let site = Arc::clone(&site);
         large.spawn(async move { site.reception.receive(&site.store, mail).await });
     }
@@ -1943,7 +1967,8 @@ async fn accounts_closed_while_a_message_waits_for_its_turn_do_not_get_it() {
     let gate = Arc::new(Gate::default());
     let mut others = JoinSet::new();
     for _ in 0..INBOUND_ACCEPTED_AT_ONCE {
-        let mail = gated(&gate, site.accounts.iter().copied().map(to).collect());
+        let recipients = site.accounts.iter().copied().map(to).collect();
+        let mail = gated(&gate, recipients, HELLO.len());
         let site = Arc::clone(&site);
         others.spawn(async move { site.reception.receive(&site.store, mail).await });
     }
@@ -1977,13 +2002,22 @@ async fn a_recording_that_panics_is_told_and_leaves_nothing() {
             envelope,
             destinations,
             received_at_unix_ms,
+            refusals,
+            may_be_stored,
             ..
         } = mail(HELLO, recipients());
+        // It is read to be judged, then to be recorded.
+        let readings = AtomicUsize::new(0);
         let mail = ReceivedMail {
             envelope,
             destinations,
             received_at_unix_ms,
-            text: || -> Cursor<&'static [u8]> { panic!("no text") },
+            text: move || match readings.fetch_add(1, Ordering::Relaxed) {
+                0 => Cursor::new(HELLO),
+                _ => panic!("no text"),
+            },
+            refusals,
+            may_be_stored,
         };
         let received = timeout(WAIT, site.reception.receive(&site.store, mail)).await;
         let error = received.expect("it has a turn").expect_err("no text");

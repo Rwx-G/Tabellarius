@@ -43,6 +43,27 @@ struct Shared {
     start_thread: StartThread,
 }
 
+/// Runs work that blocks or takes long on the blocking pool of a store,
+/// without holding the store: whoever has one keeps no store from closing.
+#[derive(Clone)]
+pub struct Blocking(PoolHandle);
+
+impl Blocking {
+    pub(crate) fn of(pool: &BlockingPool) -> Self {
+        Self(pool.handle().clone())
+    }
+
+    /// Runs `work` on the pool. When the caller stops waiting, it runs to its
+    /// end all the same, and what it gives is dropped there.
+    pub async fn run<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.0.run(move |_| Ok(work())).await
+    }
+}
+
 type StartThread = fn(Arc<Shared>) -> io::Result<()>;
 
 fn start_thread(shared: Arc<Shared>) -> io::Result<()> {

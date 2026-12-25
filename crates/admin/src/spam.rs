@@ -1,0 +1,447 @@
+//! Why messages are where the spam filter filed them, and those it refused.
+//!
+//! Both show who wrote to whom, so the audit log has an entry before anything
+//! is shown: without it, nothing is.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use tabellarius_audit::{Action, NotRecorded, Target};
+use tabellarius_http::problem;
+use tabellarius_spam::{
+    Logged, LoggedRejection, RecordError, RefusalReason, RejectionQuery, Signal, VerdictRecord,
+};
+use tabellarius_store::{JudgedMessage, MailboxName, WhichMessage};
+use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_types::limits::VERDICT_PLACES_SHOWN_MAX;
+
+use crate::accounts::{AddressView, PathAccount};
+use crate::app_passwords::account_at;
+use crate::domains::{Body, acting};
+use crate::failure::{Refused, store_failure};
+use crate::{Admin, LocalPeer};
+
+/// The body that asks why messages of an account are where they are. The
+/// answer is a [`VerdictList`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictQuery {
+    /// Which messages.
+    pub message: MessageName,
+    /// Why it is asked, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// How a message is named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageName {
+    /// By its `Message-ID`, with or without its angle brackets. Several may
+    /// have it.
+    MessageId(String),
+    /// By its place.
+    Place(MessagePlace),
+}
+
+/// A place of a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessagePlace {
+    /// The name of the Mailbox.
+    pub mailbox: String,
+    /// The UID of the message there.
+    pub uid: u32,
+}
+
+/// The messages found, the latest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictList {
+    /// The primary address of the account.
+    pub address: AddressView,
+    /// The messages: at least one, and
+    /// [`VERDICTS_SHOWN_MAX`](tabellarius_types::limits::VERDICTS_SHOWN_MAX) at
+    /// most.
+    pub messages: Vec<VerdictView>,
+}
+
+/// A message and why it is where it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictView {
+    /// When the server received it (UTC Unix milliseconds).
+    pub received_at_unix_ms: i64,
+    /// The first Mailboxes it is in now, by name.
+    pub places: Vec<MessagePlace>,
+    /// How many others it is in.
+    pub places_left_out: usize,
+    /// What the filter said of it.
+    pub verdict: Verdict,
+}
+
+/// What the filter said of a message. Scores are in hundredths of a point.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Verdict {
+    /// It judged it.
+    Judged {
+        /// The points of every signal, the ones left out included.
+        score: i32,
+        /// The score from which a message went to Junk then.
+        junk_threshold: i32,
+        /// The score from which a message was refused then.
+        refusal_threshold: i32,
+        /// The name of the Mailbox it went to: `inbox` or `junk`.
+        decision: String,
+        /// The refusal that was not made, if any.
+        withheld: Option<WithheldRefusal>,
+        /// Whether the sender would have been told to try again later, had the
+        /// message been for others.
+        withheld_deferral: bool,
+        /// Whether its account protects it, which its score alone would have
+        /// sent to Junk.
+        protected: bool,
+        /// The layers in service then.
+        layers: Vec<JudgedLayerView>,
+        /// What they found, those that tell the most first.
+        signals: Vec<SignalView>,
+        /// The signals the record had no room for.
+        signals_left_out: u32,
+    },
+    /// It did not: the message was imported, or added by a mail client, or
+    /// received by a version without a filter.
+    NotJudged,
+    /// There is a record that this build cannot read.
+    Unreadable {
+        /// Why.
+        why: String,
+    },
+}
+
+/// A refusal that was not made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithheldRefusal {
+    /// The code of its reason.
+    pub reason: String,
+    /// Whether it was for the score alone.
+    pub for_the_score: bool,
+    /// Whether an account protects the message, or could not say: it would have
+    /// been refused to nobody. Otherwise it is for an address, or a mode of the
+    /// server, that refuses nothing.
+    pub protected: bool,
+}
+
+/// A layer that was in service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgedLayerView {
+    /// Its name.
+    pub name: String,
+    /// Why it was not evaluated, if it was not.
+    pub not_evaluated: Option<String>,
+}
+
+/// Something a layer found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalView {
+    /// The layer.
+    pub layer: String,
+    /// What it found, in its words.
+    pub name: String,
+    /// The hundredths of a point it adds.
+    pub score: i32,
+    /// What explains it.
+    pub detail: Option<String>,
+    /// Whether it decides alone.
+    pub decisive: bool,
+}
+
+/// The body that looks for refusals: those every field that is there agrees
+/// to. The answer is a [`RejectionList`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RejectionSearch {
+    /// From this moment on (UTC Unix milliseconds).
+    pub since_unix_ms: Option<i64>,
+    /// Before this moment (UTC Unix milliseconds).
+    pub until_unix_ms: Option<i64>,
+    /// The domain of the sender.
+    pub sender_domain: Option<String>,
+    /// A recipient.
+    pub recipient: Option<String>,
+    /// The code of the reason.
+    pub reason: Option<String>,
+    /// The `next` of the page before this one.
+    pub after: Option<String>,
+}
+
+/// Some refusals, the latest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectionList {
+    /// The refusals, perhaps none though others follow.
+    pub rejections: Vec<RejectionView>,
+    /// Where the next page starts; none at the end.
+    pub next: Option<String>,
+}
+
+/// A row of the log of the refusals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectionView {
+    /// When (UTC Unix milliseconds): the start of the hour, for a row that
+    /// counts others.
+    pub at_unix_ms: i64,
+    /// The code of the reason.
+    pub reason: String,
+    /// How many refusals it stands for.
+    pub count: u64,
+    /// What it says of them.
+    pub what: RejectionWhat,
+}
+
+/// What a row says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RejectionWhat {
+    /// The details of one refusal.
+    One {
+        /// The pseudonym the logs of that day give to the client, if it was
+        /// known.
+        client: Option<String>,
+        /// The sender, as the peer wrote it; none for the null reverse path.
+        sender: Option<String>,
+        /// The first recipients.
+        recipients: Vec<String>,
+        /// How many others there were.
+        recipients_left_out: u32,
+        /// The score, in hundredths of a point.
+        score: i32,
+        /// What the layers found, those that tell the most first.
+        signals: Vec<SignalView>,
+        /// The signals there was no room for.
+        signals_left_out: u32,
+    },
+    /// One refusal whose details this build cannot read.
+    Unreadable,
+    /// Refusals past those of an hour that have their details.
+    Others,
+}
+
+impl From<Signal> for SignalView {
+    fn from(signal: Signal) -> Self {
+        Self {
+            layer: signal.layer,
+            name: signal.name,
+            score: signal.score.in_hundredths(),
+            detail: signal.detail,
+            decisive: signal.is_decisive,
+        }
+    }
+}
+
+fn views(signals: Vec<Signal>) -> Vec<SignalView> {
+    signals.into_iter().map(SignalView::from).collect()
+}
+
+impl From<Result<VerdictRecord, RecordError>> for Verdict {
+    fn from(record: Result<VerdictRecord, RecordError>) -> Self {
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                let why = error.to_string();
+                return Self::Unreadable { why };
+            }
+        };
+        let layers = record.layers.into_iter().map(|layer| JudgedLayerView {
+            name: layer.name,
+            not_evaluated: layer.not_evaluated,
+        });
+        Self::Judged {
+            score: record.score.in_hundredths(),
+            junk_threshold: record.thresholds.junk.in_hundredths(),
+            refusal_threshold: record.thresholds.refusal.in_hundredths(),
+            decision: record.decision.name().to_owned(),
+            withheld: record.withheld.map(|withheld| WithheldRefusal {
+                reason: withheld.reason,
+                for_the_score: withheld.is_for_the_score,
+                protected: withheld.is_protected,
+            }),
+            withheld_deferral: record.withheld_deferral,
+            protected: record.is_protected,
+            layers: layers.collect(),
+            signals: views(record.signals),
+            signals_left_out: record.signals_left_out,
+        }
+    }
+}
+
+impl From<JudgedMessage> for VerdictView {
+    fn from(message: JudgedMessage) -> Self {
+        let left_out = message
+            .places
+            .len()
+            .saturating_sub(VERDICT_PLACES_SHOWN_MAX);
+        let places = message.places.into_iter().take(VERDICT_PLACES_SHOWN_MAX);
+        Self {
+            received_at_unix_ms: message.received_at_unix_ms,
+            places: places
+                .map(|(mailbox, uid)| MessagePlace {
+                    mailbox: mailbox.as_str().to_owned(),
+                    uid,
+                })
+                .collect(),
+            places_left_out: left_out,
+            verdict: match message.verdict {
+                Some(bytes) => VerdictRecord::from_bytes(&bytes).into(),
+                None => Verdict::NotJudged,
+            },
+        }
+    }
+}
+
+impl From<LoggedRejection> for RejectionView {
+    fn from(row: LoggedRejection) -> Self {
+        Self {
+            at_unix_ms: row.at_unix_ms,
+            reason: row.reason,
+            count: row.count,
+            what: match row.of {
+                Logged::One(details) => RejectionWhat::One {
+                    client: details.client,
+                    sender: details.sender,
+                    recipients: details.recipients,
+                    recipients_left_out: details.recipients_left_out,
+                    score: details.score.in_hundredths(),
+                    signals: views(details.signals),
+                    signals_left_out: details.signals_left_out,
+                },
+                Logged::Unreadable => RejectionWhat::Unreadable,
+                Logged::Others => RejectionWhat::Others,
+            },
+        }
+    }
+}
+
+/// The message `name` names, or the answer that says why it names none.
+fn which(name: MessageName) -> Result<WhichMessage, Refused> {
+    let refused = |why: String| Refused::because(StatusCode::UNPROCESSABLE_ENTITY, why);
+    match name {
+        MessageName::MessageId(text) => {
+            let id = text.trim();
+            let bare = id.strip_prefix('<').and_then(|id| id.strip_suffix('>'));
+            let id = bare.unwrap_or(id);
+            if id.is_empty() {
+                return Err(refused("the Message-ID is empty".to_owned()));
+            }
+            Ok(WhichMessage::Identifier(id.to_owned()))
+        }
+        MessageName::Place(MessagePlace { mailbox, uid }) => Ok(WhichMessage::Place {
+            mailbox: MailboxName::parse(&mailbox)
+                .map_err(|error| refused(format!("the name of the Mailbox is refused: {error}")))?,
+            uid,
+        }),
+    }
+}
+
+/// Records that `actor` is about to be shown `target`, or gives the answer that
+/// shows nothing.
+async fn record(
+    admin: &Admin,
+    actor: Actor,
+    action: Action,
+    target: Target,
+) -> Result<(), Box<Response>> {
+    let now = admin.clock.now_unix_ms();
+    let origin = Origin::Administrator;
+    let recorded =
+        tabellarius_audit::record(&admin.store, actor, origin, now, action, target).await;
+    recorded.map_err(|NotRecorded(error)| {
+        Box::new(store_failure(
+            &error,
+            "the audit log did not record the reading, so nothing is shown",
+        ))
+    })
+}
+
+pub(crate) async fn verdicts(
+    peer: LocalPeer,
+    State(admin): State<Arc<Admin>>,
+    PathAccount(address): PathAccount,
+    headers: HeaderMap,
+    Body(VerdictQuery { message, reason }): Body<VerdictQuery>,
+) -> Result<Response, Refused> {
+    let which = which(message)?;
+    let actor = acting(peer, &headers, reason)?;
+    let account = match account_at(&admin, &address) {
+        Ok(account) => account,
+        Err(none) => return Ok(*none),
+    };
+    let target = Target::Account(account);
+    if let Err(hidden) = record(&admin, actor, Action::SpamVerdictRead, target).await {
+        return Ok(*hidden);
+    }
+    Ok(match admin.store.judged_messages(account, which).await {
+        Ok(found) if found.is_empty() => problem(
+            StatusCode::NOT_FOUND,
+            Some("the account has no such message: it was refused, deleted, or never received"),
+        ),
+        Ok(found) => Json(VerdictList {
+            address: (&address).into(),
+            messages: found.into_iter().map(VerdictView::from).collect(),
+        })
+        .into_response(),
+        Err(error) => store_failure(&error, "the verdicts cannot be read"),
+    })
+}
+
+pub(crate) async fn rejections(
+    peer: LocalPeer,
+    State(admin): State<Arc<Admin>>,
+    headers: HeaderMap,
+    Body(search): Body<RejectionSearch>,
+) -> Result<Response, Refused> {
+    let refused = |why: String| Refused::because(StatusCode::UNPROCESSABLE_ENTITY, why);
+    if let Some(code) = &search.reason
+        && RefusalReason::from_code(code).is_none()
+    {
+        let known: Vec<_> = RefusalReason::all().map(RefusalReason::code).collect();
+        let known = known.join(", ");
+        let code = code.escape_debug();
+        return Err(refused(format!("no reason is `{code}`: they are {known}")));
+    }
+    let after = search.after.as_deref().map(str::parse).transpose();
+    let after = after.map_err(|error| refused(format!("`after` is refused: {error}")))?;
+    let actor = acting(peer, &headers, None)?;
+    let query = RejectionQuery {
+        since_unix_ms: search.since_unix_ms,
+        until_unix_ms: search.until_unix_ms,
+        sender_domain: search.sender_domain,
+        recipient: search.recipient,
+        reason: search.reason,
+    };
+    let page = match tabellarius_spam::rejections(&admin.store, query, after).await {
+        Ok(page) => page,
+        Err(error) => {
+            return Ok(store_failure(&error, "the rejection log cannot be read"));
+        }
+    };
+    // An empty page that others follow says nothing yet, and there may be many.
+    // The last one says that nothing was found.
+    if after.is_none() || !page.rejections.is_empty() || page.next.is_none() {
+        let (action, target) = (Action::SpamRejectionLogRead, Target::SpamRejectionLog);
+        if let Err(hidden) = record(&admin, actor, action, target).await {
+            return Ok(*hidden);
+        }
+    }
+    let rows = page.rejections.into_iter().map(RejectionView::from);
+    Ok(Json(RejectionList {
+        rejections: rows.collect(),
+        next: page.next.map(|next| next.to_string()),
+    })
+    .into_response())
+}
+
+#[cfg(test)]
+#[path = "spam_tests.rs"]
+mod tests;

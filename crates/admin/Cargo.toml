@@ -21,6 +21,7 @@ tabellarius-config.workspace = true
 tabellarius-directory.workspace = true
 tabellarius-dnscheck.workspace = true
 tabellarius-http.workspace = true
+tabellarius-spam.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
 tracing.workspace = true
