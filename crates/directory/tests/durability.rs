@@ -16,13 +16,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
+use std::future::poll_fn;
 use std::io::{BufRead, BufReader, Write};
 use std::num::NonZeroU64;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tabellarius_audit::{AuditFamily, Verification};
@@ -40,6 +43,8 @@ use tabellarius_types::{Clock, SystemClock};
 
 /// The directory of the files of a child process; unset in the parent.
 const CHILD: &str = "TABELLARIUS_DIRECTORY_DURABILITY_CHILD";
+/// Set for a child whose kill is placed.
+const CHILD_HELD: &str = "TABELLARIUS_DIRECTORY_DURABILITY_HELD";
 /// The number of forced kills, as for the loop of `store`.
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
@@ -47,6 +52,8 @@ const DEFAULT_KILLS: u64 = 20;
 const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
 
 const READY: &str = "directory child ready";
+/// Printed by a child that stopped where its kill is placed.
+const HELD: &str = "directory child held";
 /// How long a child may take to start.
 const START_WAIT: Duration = Duration::from_secs(60);
 
@@ -60,11 +67,10 @@ const CREATING_WITHIN_MS: u64 = 250;
 /// The kills of one data directory. The next starts with none, so that the
 /// first start is killed too and the checks do not grow with the loop.
 const KILLS_PER_SITE: u64 = 10;
-/// How many times the kills asked for the loop goes on when none of them left
-/// an account without its store, as about every second one does: how fast the
-/// machine is moves that, and it may have others to serve. A loop that never
-/// sees one shows nothing.
-const KILLS_AT_MOST_TIMES: u64 = 10;
+/// The kill that is placed between an account and its store ([`held_child`]).
+/// The others land anywhere, about every second one there too, but how fast the
+/// machine is moves that.
+const HELD_KILL: u64 = 0;
 
 const DOMAIN: &str = "example.org";
 
@@ -148,6 +154,37 @@ async fn start(root: &Path) -> (Arc<Store>, Directory) {
     (Arc::new(store), directory)
 }
 
+/// Polls `future` to its end while no task of the runtime has a turn: a read
+/// of the store needs none.
+fn alone<T>(future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Creates an account, and stops for good once it is there and its creation is
+/// not over. The runtime has this one thread, so nothing goes on while it is
+/// looked at, nor after it stopped.
+async fn held_child(store: &Arc<Store>, created: impl Future) {
+    let mut created = pin!(created);
+    loop {
+        let polled = poll_fn(|context| Poll::Ready(created.as_mut().poll(context)));
+        assert!(polled.await.is_pending(), "it was created in one step");
+        if alone(store.open_intents()).expect("read") > 0 {
+            println!("{HELD}");
+            loop {
+                std::thread::park();
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Not a test on its own: the process the loop starts and kills.
 #[test]
 fn child_process() {
@@ -164,7 +201,16 @@ fn child_process() {
             .expect("written");
         side_channel.sync_data().expect("synced");
     };
-    runtime().block_on(async {
+    let is_held = std::env::var_os(CHILD_HELD).is_some();
+    let runtime = if is_held {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    } else {
+        runtime()
+    };
+    runtime.block_on(async {
         let (store, directory) = start(&root).await;
         let actor = || Actor::new(Principal::System);
         let now = || SystemClock.now_unix_ms();
@@ -181,22 +227,36 @@ fn child_process() {
             let local_part = format!("user{number}-{}", std::process::id());
             record(format!("asked {local_part}"));
             let address = Address::new(&local_part, domain.clone()).expect("an address");
-            let created = directory
-                .create_account(&store, actor(), now(), address, |_, _| Ok(()))
-                .await
-                .expect("created");
+            let created = directory.create_account(&store, actor(), now(), address, |_, _| Ok(()));
+            if is_held {
+                held_child(&store, created).await;
+                unreachable!("it stopped");
+            }
+            let created = created.await.expect("created");
             assert!(created.store_ready, "nothing keeps it from its store");
             record(format!("created {local_part} {}", created.id));
         }
     });
 }
 
-/// Starts a child on the files under `root` and kills it: after `early`, or
-/// so long after it began to create accounts.
-fn run_and_kill(root: &Path, early: bool, after: Duration) {
+/// What a kill comes after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum From {
+    /// The start of the process.
+    Start,
+    /// Its first account.
+    Ready,
+    /// The moment it stopped between an account and its store.
+    Held,
+}
+
+/// Starts a child on the files under `root` and kills it so long after `from`.
+fn run_and_kill(root: &Path, from: From, after: Duration) {
+    let awaited = if from == From::Held { HELD } else { READY };
     let mut child = Command::new(std::env::current_exe().expect("this executable"))
         .args(["--exact", "child_process", "--nocapture"])
         .env(CHILD, root)
+        .envs((from == From::Held).then_some((CHILD_HELD, "1")))
         .stdout(Stdio::piped())
         .spawn()
         .expect("started");
@@ -205,17 +265,17 @@ fn run_and_kill(root: &Path, early: bool, after: Duration) {
     let reader = std::thread::spawn(move || {
         for line in output.lines().map_while(Result::ok) {
             // The harness prints the name of the test on the same line.
-            if line.contains(READY) {
+            if line.contains(awaited) {
                 let _ = send.send(());
             }
         }
     });
-    let started = early || ready.recv_timeout(START_WAIT).is_ok();
+    let started = from == From::Start || ready.recv_timeout(START_WAIT).is_ok();
     std::thread::sleep(after);
     child.kill().expect("killed");
     let status = child.wait().expect("waited");
     reader.join().expect("read to its end");
-    assert!(started, "the child did not start: {status}");
+    assert!(started, "the child never said \"{awaited}\": {status}");
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
 }
@@ -342,32 +402,28 @@ fn accounts_survive_forced_kills() {
     let runtime = runtime();
     let (mut accounts, mut left_open) = (0, 0);
     let mut kill = 0;
-    // The accounts are those of the directories that are done with.
-    let has_all = |accounts, left_open| accounts > 0 && left_open > 0;
-    while kill < kills || (!has_all(accounts, left_open) && kill < KILLS_AT_MOST_TIMES * kills) {
+    let kills = kills.max(HELD_KILL + 1);
+    while kill < kills {
         let site = Site::new(kill);
         let mut known = BTreeMap::new();
-        // Past the kills asked for, a whole directory at a time.
-        let until = if kill < kills {
-            kills.min(kill + KILLS_PER_SITE)
-        } else {
-            kill + KILLS_PER_SITE
-        };
+        let until = kills.min(kill + KILLS_PER_SITE);
         while kill < until {
-            let early = rng.below(EARLY_EVERY) == 0;
-            let within = if early {
-                EARLY_WITHIN_MS
-            } else {
-                CREATING_WITHIN_MS
+            let (from, within) = match rng.below(EARLY_EVERY) {
+                _ if kill == HELD_KILL => (From::Held, CREATING_WITHIN_MS),
+                0 => (From::Start, EARLY_WITHIN_MS),
+                _ => (From::Ready, CREATING_WITHIN_MS),
             };
             let after = Duration::from_millis(rng.below(within));
-            println!("kill {kill}: early {early}, after {after:?}");
-            run_and_kill(&site.0, early, after);
+            println!("kill {kill}: {after:?} after {from:?}");
+            run_and_kill(&site.0, from, after);
             left_open += runtime.block_on(check(&site.0, &mut known));
             kill += 1;
         }
         accounts += known.len();
     }
     println!("accounts: {kill} kills, {accounts} accounts, {left_open} completed at a start");
-    assert!(has_all(accounts, left_open), "no kill landed in a creation");
+    assert!(
+        accounts > 0 && left_open > 0,
+        "no kill landed in a creation"
+    );
 }

@@ -25,18 +25,24 @@
 //! now and then the parent has both built again, as a new version does. After
 //! each kill the index must have the messages there are, those excepted that
 //! a build was still to come to.
+//!
+//! The kills land at random moments, but for two that are placed ([`Held`]):
+//! what the machine is slow at decides where the others land, and what the
+//! loop is there for is seen in each run.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::num::NonZeroU64;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tabellarius_delivery::{
@@ -56,6 +62,7 @@ use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
+use tokio::sync::oneshot;
 
 #[path = "support/filter.rs"]
 mod filter;
@@ -66,6 +73,8 @@ use support::{Rng, add_account, change, check_mail, mailbox_of, start, start_wit
 
 /// The directory of the files of a child process; unset in the parent.
 const CHILD: &str = "TABELLARIUS_DELIVERY_DURABILITY_CHILD";
+/// Set to the code of a [`Held`] for a child whose kill is placed.
+const CHILD_HELD: &str = "TABELLARIUS_DELIVERY_DURABILITY_HELD";
 /// The number of forced kills, as for the loop of `store`.
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
@@ -75,17 +84,17 @@ const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
 const READY: &str = "delivery child ready";
 /// How long a child may take to start.
 const START_WAIT: Duration = Duration::from_secs(60);
+/// Printed by a child once it is where its kill is placed.
+const HELD: &str = "delivery child held";
+/// How long it may take to get there.
+const HELD_WAIT: Duration = Duration::from_secs(120);
 
-/// A kill lands within this time of the first delivery.
+/// A kill lands within this time of the first delivery, or of the moment the
+/// child is held.
 const DELIVERING_WITHIN_MS: usize = 400;
 /// The kills of one data directory. The next starts with none, so that the
 /// checks do not grow with the loop.
 const KILLS_PER_SITE: u64 = 10;
-/// How many times the kills asked for the loop goes on when none of them was
-/// of a sort it is there for ([`Seen::has_all`]): how fast the machine is
-/// moves that, and it may have others to serve. A loop that never sees one
-/// shows nothing.
-const KILLS_AT_MOST_TIMES: u64 = 10;
 
 /// When delivery 0 is said to be received; each other one is as many
 /// milliseconds later as its number.
@@ -97,9 +106,140 @@ const AT_ONCE: usize = 4;
 const SESSIONS: usize = 2;
 /// After one kill in this many, the index is to be built again.
 const REBUILT_EVERY: u64 = 3;
+/// The first kill after which it is.
+const FIRST_REBUILT: u64 = 1;
 /// One message in this many has the bytes of the one before.
 const REPEATED_EVERY: u64 = 5;
 const LONGEST: usize = 300_000;
+
+/// The work on an index a placed kill lands in. The child stops that work
+/// between two of its steps, and one delivery in the middle of its bytes, once
+/// it told of a delivery and of a message destroyed. Everything else goes on
+/// until the kill.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Merge,
+    Build,
+}
+
+impl Held {
+    const ALL: [Self; 2] = [Self::Merge, Self::Build];
+    /// The kills the loop makes at least, so that each of them is placed.
+    const KILLS: u64 = FIRST_REBUILT + 2;
+
+    /// What `kill` is placed in: a merge comes in any directory, a build only
+    /// after the index was dropped.
+    fn of(kill: u64) -> Option<Self> {
+        const REBUILDS: u64 = FIRST_REBUILT + 1;
+        match kill {
+            0 => Some(Self::Merge),
+            REBUILDS => Some(Self::Build),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Build => "build",
+        }
+    }
+
+    fn is_under_way(self, work: IndexWork) -> bool {
+        match self {
+            Self::Merge => work.is_merging,
+            Self::Build => work.is_building,
+        }
+    }
+}
+
+/// The start of a message whose rest never comes.
+struct NeverWhole {
+    start: Cursor<Vec<u8>>,
+    /// Told once the start was read.
+    is_read: Option<oneshot::Sender<()>>,
+}
+
+impl Read for NeverWhole {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.start.read(buffer)?;
+        if read > 0 || buffer.is_empty() {
+            return Ok(read);
+        }
+        if let Some(is_read) = self.is_read.take() {
+            let _ = is_read.send(());
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+/// The clock of the upkeep of `account`, which asks it for the time between two
+/// steps, when none is asked for. Once `held` is under way it never answers.
+struct HoldingClock<'a> {
+    held: Held,
+    store: &'a Store,
+    account: AccountId,
+    is_reached: &'a Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Clock for HoldingClock<'_> {
+    fn now_unix_ms(&self) -> i64 {
+        SystemClock.now_unix_ms()
+    }
+
+    fn monotonic(&self) -> Duration {
+        let work = wait_here(index_work(self.store, self.account));
+        if self.held.is_under_way(work) {
+            let mut is_reached = self.is_reached.lock().expect("no other holder");
+            let _ = is_reached.take().expect("reached once").send(());
+            loop {
+                std::thread::park();
+            }
+        }
+        SystemClock.monotonic()
+    }
+}
+
+/// Polls `future`, a read of the store, to its end on this thread.
+fn wait_here<T>(future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Looks after the index of `accounts` until `held` is under way in one of
+/// them, and leaves it there. It has a thread of its own, which stops for good.
+async fn tend_until(held: Held, store: Arc<Store>, turns: Arc<Delivery>, accounts: [AccountId; 2]) {
+    let (reached, is_reached) = oneshot::channel();
+    std::thread::spawn(move || {
+        let reached = Mutex::new(Some(reached));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            for account in accounts.into_iter().cycle() {
+                let clock = HoldingClock {
+                    held,
+                    store: &store,
+                    account,
+                    is_reached: &reached,
+                };
+                let tended = tend(&store, &clock, &*turns, account).await;
+                tended.expect("built and merged");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+    });
+    is_reached.await.expect("reached");
+}
 
 /// The index as another version of the builder writes it: opening an account
 /// with it drops the rows there are, and so does the next one without it.
@@ -163,6 +303,9 @@ impl Site {
 fn acknowledgements(root: &Path) -> PathBuf {
     root.join("acknowledgements")
 }
+
+/// What the side channel says of a message that is gone for good.
+const DESTROYED: &str = "destroyed";
 
 /// The side channel of the changes to the second account.
 fn changes(root: &Path) -> PathBuf {
@@ -310,7 +453,19 @@ async fn change_mail(
     let uid = trashed.expect("the last copy goes there").uid;
     record(format!("destroying {}", appended.id));
     change(MailboxOp::remove_messages(trash, vec![uid])).await;
-    record(format!("destroyed {}", appended.id));
+    record(format!("{DESTROYED} {}", appended.id));
+}
+
+/// Delivery `number`, of `size` bytes.
+fn incoming(number: u64, size: usize, bytes: impl Read + Send + 'static) -> IncomingMessage {
+    IncomingMessage::mail(
+        &ReturnPath::null(),
+        &[],
+        OriginalClient::default(),
+        FIRST_RECEIVED_AT + number.cast_signed(),
+        size,
+        bytes,
+    )
 }
 
 /// Not a test on its own: the process the loop starts and kills.
@@ -323,6 +478,21 @@ fn child_process() {
     let next = Arc::new(AtomicU64::new(next));
     let record = recorder(&acknowledgements(&root));
     let record_change = recorder(&changes(&root));
+    let held = std::env::var(CHILD_HELD).ok();
+    let held = held.map(|code| {
+        let mut all = Held::ALL.into_iter();
+        all.find(|held| held.code() == code).expect("a known one")
+    });
+    // Whether a delivery was told of, and a message destroyed.
+    let (has_delivered, has_destroyed) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+    let record_change = {
+        let has_destroyed = Arc::clone(&has_destroyed);
+        move |line: String| {
+            let is_destroyed = line.starts_with(DESTROYED);
+            record_change(line);
+            has_destroyed.fetch_or(is_destroyed, Ordering::SeqCst);
+        }
+    };
     runtime().block_on(async {
         let (store, directory) = start(&root, Arc::new(SystemClock)).await;
         let [account, changed] = users(&store, &directory).await;
@@ -333,21 +503,13 @@ fn child_process() {
         for _ in 0..AT_ONCE {
             let (store, directory) = (Arc::clone(&store), Arc::clone(&directory));
             let (delivery, next) = (Arc::clone(&delivery), Arc::clone(&next));
-            let record = record.clone();
+            let (record, has_delivered) = (record.clone(), Arc::clone(&has_delivered));
             deliveries.spawn(async move {
                 loop {
                     let number = next.fetch_add(1, Ordering::Relaxed);
                     let received = received(number);
-                    let message = || {
-                        IncomingMessage::mail(
-                            &ReturnPath::null(),
-                            &[],
-                            OriginalClient::default(),
-                            FIRST_RECEIVED_AT + number.cast_signed(),
-                            received.len(),
-                            Cursor::new(received.clone()),
-                        )
-                    };
+                    let message =
+                        || incoming(number, received.len(), Cursor::new(received.clone()));
                     record(format!("asked {number}"));
                     let recipients = [Recipient { account, tag: None }];
                     let delivered = loop {
@@ -361,6 +523,7 @@ fn child_process() {
                     };
                     let place = delivered.place;
                     record(format!("delivered {number} {} {}", place.id, place.uid));
+                    has_delivered.store(true, Ordering::SeqCst);
                 }
             });
         }
@@ -376,13 +539,42 @@ fn child_process() {
         }
         let (indexed, turns) = (Arc::clone(&store), Arc::clone(&delivery));
         deliveries.spawn(async move {
-            loop {
-                for account in [account, changed] {
-                    tend(&indexed, &SystemClock, &*turns, account)
-                        .await
-                        .expect("built and merged");
+            let Some(held) = held else {
+                loop {
+                    for account in [account, changed] {
+                        tend(&indexed, &SystemClock, &*turns, account)
+                            .await
+                            .expect("built and merged");
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            let (store, delivery) = (Arc::clone(&indexed), Arc::clone(&turns));
+            tend_until(held, store, delivery, [account, changed]).await;
+            for has_happened in [has_delivered, has_destroyed] {
+                while !has_happened.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            let number = next.fetch_add(1, Ordering::Relaxed);
+            record(format!("asked {number}"));
+            let whole = received(number);
+            let (is_read, halfway) = oneshot::channel();
+            let bytes = NeverWhole {
+                start: Cursor::new(whole[..whole.len() / 2].to_vec()),
+                is_read: Some(is_read),
+            };
+            let recipients = [Recipient { account, tag: None }];
+            let message = incoming(number, whole.len(), bytes);
+            let delivered = turns.deliver(&indexed, &directory, message, &recipients);
+            let is_held = async {
+                halfway.await.expect("read");
+                println!("{HELD}");
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                delivered = delivered => panic!("the rest came: {:?}", delivered.is_ok()),
+                () = is_held => {}
             }
         });
         // Without a grace period, so that it takes blobs a delivery is about
@@ -405,11 +597,16 @@ fn child_process() {
 }
 
 /// Starts a child on the files under `root` and kills it so long after it
-/// began to deliver.
-fn run_and_kill(root: &Path, after: Duration) {
+/// began to deliver, or after it is where `held` places the kill.
+fn run_and_kill(root: &Path, held: Option<Held>, after: Duration) {
+    let (awaited, wait) = match held {
+        None => (READY, START_WAIT),
+        Some(_) => (HELD, HELD_WAIT),
+    };
     let mut child = Command::new(std::env::current_exe().expect("this executable"))
         .args(["--exact", "child_process", "--nocapture"])
         .env(CHILD, root)
+        .envs(held.map(|held| (CHILD_HELD, held.code())))
         .stdout(Stdio::piped())
         .spawn()
         .expect("started");
@@ -418,17 +615,17 @@ fn run_and_kill(root: &Path, after: Duration) {
     let reader = std::thread::spawn(move || {
         for line in output.lines().map_while(Result::ok) {
             // The harness prints the name of the test on the same line.
-            if line.contains(READY) {
+            if line.contains(awaited) {
                 let _ = send.send(());
             }
         }
     });
-    let started = ready.recv_timeout(START_WAIT).is_ok();
+    let started = ready.recv_timeout(wait).is_ok();
     std::thread::sleep(after);
     child.kill().expect("killed");
     let status = child.wait().expect("waited");
     reader.join().expect("read to its end");
-    assert!(started, "the child did not start: {status}");
+    assert!(started, "the child never said \"{awaited}\": {status}");
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
 }
@@ -589,8 +786,14 @@ struct Seen {
     merges_cut: usize,
 }
 
-/// Whether a build of the index of `account` and a merge are under way.
-async fn index_work(store: &Store, account: AccountId) -> [bool; 2] {
+/// The work on an index that is under way.
+#[derive(Clone, Copy)]
+struct IndexWork {
+    is_building: bool,
+    is_merging: bool,
+}
+
+async fn index_work(store: &Store, account: AccountId) -> IndexWork {
     let name = DatabaseName::Account(account);
     let build = store.derived_build::<SearchFamily>(name, "search_words");
     let is_merging = store.read(name, |connection| {
@@ -601,7 +804,10 @@ async fn index_work(store: &Store, account: AccountId) -> [bool; 2] {
         build.await.expect("read"),
         DerivedBuild::Waiting { position: Some(_) }
     );
-    [is_building, is_merging.await.expect("read")]
+    IndexWork {
+        is_building,
+        is_merging: is_merging.await.expect("read"),
+    }
 }
 
 impl Seen {
@@ -633,11 +839,11 @@ async fn check_changes(root: &Path, store: &Store, account: AccountId) -> usize 
         match what {
             "appended" => assert!(is_there, "{id} was appended and is lost"),
             "destroying" => {}
-            "destroyed" => assert!(!is_there, "{id} was destroyed and is back"),
+            DESTROYED => assert!(!is_there, "{id} was destroyed and is back"),
             _ => panic!("{what}"),
         }
     }
-    last.values().filter(|&&what| what == "destroyed").count()
+    last.values().filter(|&&what| what == DESTROYED).count()
 }
 
 async fn close(store: Arc<Store>, directory: Directory) {
@@ -659,12 +865,11 @@ async fn drop_the_indexes(root: &Path) {
 async fn check(root: &Path) -> Seen {
     let (store, directory) = start(root, Arc::new(SystemClock)).await;
     let [account, changed] = users(&store, &directory).await;
-    let work = [account, changed].map(async |account| index_work(&store, account).await);
-    let mut cut = [0, 0];
-    for work in work {
-        for (count, is_cut) in cut.iter_mut().zip(work.await) {
-            *count += usize::from(is_cut);
-        }
+    let (mut builds_cut, mut merges_cut) = (0, 0);
+    for account in [account, changed] {
+        let work = index_work(&store, account).await;
+        builds_cut += usize::from(work.is_building);
+        merges_cut += usize::from(work.is_merging);
     }
     check_mail(&store, account).await;
     let destroyed = check_changes(root, &store, changed).await;
@@ -717,8 +922,8 @@ async fn check(root: &Path) -> Seen {
         committed: rows.len() - answered,
         lost: asked.len() - rows.len(),
         destroyed,
-        builds_cut: cut[0],
-        merges_cut: cut[1],
+        builds_cut,
+        merges_cut,
     };
     close(store, directory).await;
     seen
@@ -728,6 +933,7 @@ async fn check(root: &Path) -> Seen {
 #[ignore = "slow: sh scripts/check.sh kills"]
 fn deliveries_survive_forced_kills() {
     let kills = std::env::var(KILLS).map_or(DEFAULT_KILLS, |kills| kills.parse().expect("kills"));
+    let kills = kills.max(Held::KILLS);
     let seed = std::env::var(SEED).map_or_else(
         |_| SystemClock.now_unix_ms().cast_unsigned(),
         |seed| seed.parse().expect("the seed is a number"),
@@ -737,26 +943,22 @@ fn deliveries_survive_forced_kills() {
     let runtime = runtime();
     let mut total = Seen::default();
     let mut kill = 0;
-    let goes_on = |kill, total: &Seen| {
-        kill < kills || (!total.has_all() && kill < KILLS_AT_MOST_TIMES * kills)
-    };
-    while goes_on(kill, &total) {
+    while kill < kills {
         let site = Site::new(kill);
         let mut seen = Seen::default();
-        // Past the kills asked for, a whole directory at a time.
-        let until = if kill < kills {
-            kills.min(kill + KILLS_PER_SITE)
-        } else {
-            kill + KILLS_PER_SITE
-        };
+        let until = kills.min(kill + KILLS_PER_SITE);
         while kill < until {
             let after = Duration::from_millis(rng.below(DELIVERING_WITHIN_MS) as u64);
-            println!("kill {kill}: after {after:?}");
-            run_and_kill(&site.0, after);
+            let held = Held::of(kill);
+            println!(
+                "kill {kill}: {}, after {after:?}",
+                held.map_or("anywhere", Held::code)
+            );
+            run_and_kill(&site.0, held, after);
             seen = runtime.block_on(check(&site.0));
             total.builds_cut += seen.builds_cut;
             total.merges_cut += seen.merges_cut;
-            if kill % REBUILT_EVERY == 1 {
+            if kill % REBUILT_EVERY == FIRST_REBUILT {
                 runtime.block_on(drop_the_indexes(&site.0));
             }
             kill += 1;

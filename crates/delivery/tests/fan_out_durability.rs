@@ -35,8 +35,9 @@ use std::time::Duration;
 
 use tabellarius_delivery::{Destination, FanOut, Receipt, ReceivedMail, Reception};
 use tabellarius_directory::Directory;
+use tabellarius_search::{IndexError, SearchFamily};
 use tabellarius_spam::Refusals;
-use tabellarius_store::{DatabaseName, Store, WhichMessage};
+use tabellarius_store::{DatabaseName, DerivedTx, Store, WhichMessage};
 use tabellarius_types::alert::RecordingAlerts;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::{Clock, SystemClock};
@@ -50,6 +51,8 @@ use support::{Rng, add_account, envelope, start};
 
 /// The directory of the files of a child process; unset in the parent.
 const CHILD: &str = "TABELLARIUS_FAN_OUT_DURABILITY_CHILD";
+/// Set for a child whose kill is placed.
+const CHILD_HELD: &str = "TABELLARIUS_FAN_OUT_DURABILITY_HELD";
 /// The number of forced kills, as for the loop of `store`.
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
@@ -57,6 +60,8 @@ const DEFAULT_KILLS: u64 = 20;
 const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
 
 const READY: &str = "fan-out child ready";
+/// Printed by a child once a message is where its kill is placed.
+const HELD: &str = "fan-out child held";
 /// How long a child may take to start, and the flows to end.
 const WAIT: Duration = Duration::from_secs(120);
 /// The time between two passes of the fan-out.
@@ -70,10 +75,14 @@ const KILLS_PER_SITE: u64 = 10;
 /// The kills in a row, at most, after which the flows are not run to their
 /// end, so that the flows left do not grow with the loop either.
 const KILLS_IN_A_ROW: u32 = 3;
-/// How many times the kills asked for the loop goes on when none of them was
-/// of a sort it is there for ([`Seen::has_all`]): nearly each one is, and how
-/// fast the disk is moves that. A loop that never sees one shows nothing.
-const KILLS_AT_MOST_TIMES: u64 = 10;
+/// The kill that is placed between two copies of a message: nothing can be
+/// written to the last account of its child ([`hold_writes`]). The one after
+/// it lands in a run that goes on with the flows left, so none is checked in
+/// between. Nearly each of the others lands in both too, but how fast the
+/// machine is moves that.
+const HELD_KILL: u64 = 0;
+const KILLS_AT_LEAST: u64 = HELD_KILL + 2;
+const _: () = assert!(KILLS_PER_SITE >= KILLS_AT_LEAST);
 
 /// When message 0 is said to be received; each other one is as many
 /// milliseconds later as its number.
@@ -241,6 +250,33 @@ impl Server {
     }
 }
 
+/// Begins a transaction in `account` that never ends, and returns once every
+/// other one waits for it.
+async fn hold_writes(store: &Arc<Store>, account: AccountId) {
+    let (begun, has_begun) = tokio::sync::oneshot::channel();
+    let store = Arc::clone(store);
+    tokio::spawn(async move {
+        let name = DatabaseName::Account(account);
+        let hold = move |_: &DerivedTx<'_>| -> Result<(), IndexError> {
+            let _ = begun.send(());
+            loop {
+                std::thread::park();
+            }
+        };
+        let held = store.tend_derived::<SearchFamily, _>(name, "search_words", hold);
+        held.await.expect("it never ends");
+    });
+    has_begun.await.expect("begun");
+}
+
+/// Whether a message for the last account has a copy in another one. The last
+/// account has none while its writes are held.
+fn is_held(copies: &[BTreeMap<u64, MessageId>]) -> bool {
+    let (last, others) = copies.split_last().expect("some accounts");
+    let mut numbers = others.iter().flat_map(BTreeMap::keys);
+    numbers.any(|number| accounts_of(*number).contains(&others.len()) && !last.contains_key(number))
+}
+
 /// Not a test on its own: the process the loop starts and kills.
 #[test]
 fn child_process() {
@@ -262,7 +298,18 @@ fn child_process() {
         side_channel.sync_data().expect("synced");
     };
     runtime().block_on(async {
-        let server = Server::start(&root).await;
+        let server = Arc::new(Server::start(&root).await);
+        if std::env::var_os(CHILD_HELD).is_some() {
+            let last = *server.accounts.last().expect("some accounts");
+            hold_writes(&server.store, last).await;
+            let server = Arc::clone(&server);
+            tokio::spawn(async move {
+                while !is_held(&server.copies().await) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                println!("{HELD}");
+            });
+        }
         println!("{READY}");
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..AT_ONCE {
@@ -293,11 +340,13 @@ fn child_process() {
 }
 
 /// Starts a child on the files under `root` and kills it so long after it
-/// began to receive.
-fn run_and_kill(root: &Path, after: Duration) {
+/// began to receive, or after a message is where a kill is placed.
+fn run_and_kill(root: &Path, is_placed: bool, after: Duration) {
+    let awaited = if is_placed { HELD } else { READY };
     let mut child = Command::new(std::env::current_exe().expect("this executable"))
         .args(["--exact", "child_process", "--nocapture"])
         .env(CHILD, root)
+        .envs(is_placed.then_some((CHILD_HELD, "1")))
         .stdout(Stdio::piped())
         .spawn()
         .expect("started");
@@ -306,7 +355,7 @@ fn run_and_kill(root: &Path, after: Duration) {
     let reader = std::thread::spawn(move || {
         for line in output.lines().map_while(Result::ok) {
             // The harness prints the name of the test on the same line.
-            if line.contains(READY) {
+            if line.contains(awaited) {
                 let _ = send.send(());
             }
         }
@@ -316,7 +365,7 @@ fn run_and_kill(root: &Path, after: Duration) {
     child.kill().expect("killed");
     let status = child.wait().expect("waited");
     reader.join().expect("read to its end");
-    assert!(started, "the child did not start: {status}");
+    assert!(started, "the child never said \"{awaited}\": {status}");
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
 }
@@ -470,25 +519,22 @@ fn fanned_out_mail_survives_forced_kills() {
     let runtime = runtime();
     let mut total = Seen::default();
     let mut kill = 0;
-    let goes_on = |kill, total: &Seen| {
-        kill < kills || (!total.has_all() && kill < KILLS_AT_MOST_TIMES * kills)
-    };
-    while goes_on(kill, &total) {
+    let kills = kills.max(KILLS_AT_LEAST);
+    while kill < kills {
         let site = Site::new(kill);
         let mut last = Seen::default();
         // The kills since the flows were last run to their end, and the flows
         // the last of them left.
         let (mut in_a_row, mut left_open) = (0, 0);
-        let in_site = match kills.saturating_sub(kill) {
-            0 => KILLS_PER_SITE,
-            left => left.min(KILLS_PER_SITE),
-        };
+        let in_site = KILLS_PER_SITE.min(kills - kill);
         for number in 1..=in_site {
             let after = Duration::from_millis(rng.below(RECEIVING_WITHIN_MS) as u64);
+            let is_placed = kill == HELD_KILL;
             // The last one of a directory is always followed by the checks.
-            let is_checked = in_a_row == KILLS_IN_A_ROW || number == in_site || rng.below(2) == 0;
-            println!("kill {kill}: after {after:?}, checked: {is_checked}");
-            run_and_kill(&site.0, after);
+            let is_checked = !is_placed
+                && (in_a_row == KILLS_IN_A_ROW || number == in_site || rng.below(2) == 0);
+            println!("kill {kill}: after {after:?}, placed: {is_placed}, checked: {is_checked}");
+            run_and_kill(&site.0, is_placed, after);
             total.resumed += usize::from(left_open > 0);
             if is_checked {
                 last = runtime.block_on(check(&site.0));

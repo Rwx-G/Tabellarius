@@ -41,6 +41,8 @@ use tabellarius_types::{Clock, SystemClock};
 
 /// The directory of the files of a child process; unset in the parent.
 const CHILD: &str = "TABELLARIUS_QUEUE_DURABILITY_CHILD";
+/// Set for a child whose kill is placed.
+const CHILD_HELD: &str = "TABELLARIUS_QUEUE_DURABILITY_HELD";
 /// The number of forced kills, as for the loop of `store`.
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
@@ -48,6 +50,8 @@ const DEFAULT_KILLS: u64 = 20;
 const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
 
 const READY: &str = "queue child ready";
+/// Printed by a child each time a message stopped where its kill is placed.
+const HELD: &str = "queue child held";
 /// How long a child may take to start.
 const START_WAIT: Duration = Duration::from_secs(60);
 
@@ -70,10 +74,10 @@ const EARLY_WITHIN_MS: u64 = 60;
 const RUNNING_WITHIN_MS: u64 = 400;
 /// The kills of one data directory: the checks do not grow with the loop.
 const KILLS_PER_SITE: u64 = 10;
-/// How many times the kills asked for the loop goes on when none of them left
-/// a record open: how fast the machine is moves that, and it may have others
-/// to serve. A loop that never sees one shows nothing.
-const KILLS_AT_MOST_TIMES: u64 = 10;
+/// The kill that is placed in the life of a record: its child stops every
+/// message once some of its accounts have their outcome and others wait. The
+/// other kills land anywhere, and how fast the machine is moves that.
+const HELD_KILL: u64 = 0;
 
 /// A splitmix64 generator: the test needs reproducible draws, not
 /// cryptographic ones.
@@ -206,10 +210,12 @@ impl SideChannel {
 /// Gives every target of a record its outcome, one commit each, in an order
 /// drawn from `rng`: a flow cut short does not know which it set. The side
 /// channel is told before the commit that closes the record, which is the one
-/// of the last of those `waiting`, wherever it comes in that order.
+/// of the last of those `waiting`, wherever it comes in that order. When
+/// `is_held`, it never gets there: it stops after the first of several.
 async fn end(
     store: &Store,
     side_channel: &SideChannel,
+    is_held: bool,
     rng: &mut Rng,
     id: InboundId,
     mut targets: Vec<AccountId>,
@@ -226,6 +232,10 @@ async fn end(
             .await
             .expect("set");
         side_channel.record(&format!("set {id} {account}"));
+        if is_held && !waiting.is_empty() {
+            println!("{HELD}");
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -305,6 +315,7 @@ fn child_process() {
         .open(acknowledgements(&root))
         .expect("side channel");
     let side_channel = Arc::new(SideChannel(Mutex::new(file)));
+    let is_held = std::env::var_os(CHILD_HELD).is_some();
     let mut seeds = Rng(SystemClock.now_unix_ms().cast_unsigned() ^ u64::from(std::process::id()));
     runtime().block_on(async {
         let store = Arc::new(open(&root).await);
@@ -316,7 +327,16 @@ fn child_process() {
                 .map(|target| target.target.account)
                 .collect();
             let targets = accounts(&found);
-            end(&store, &side_channel, &mut seeds, id, targets, waiting).await;
+            end(
+                &store,
+                &side_channel,
+                false,
+                &mut seeds,
+                id,
+                targets,
+                waiting,
+            )
+            .await;
         }
         println!("{READY}");
         let mut flows = tokio::task::JoinSet::new();
@@ -329,7 +349,16 @@ fn child_process() {
                     let accounts: Vec<String> = targets.iter().map(ToString::to_string).collect();
                     side_channel.record(&format!("accepted {id} {}", accounts.join(",")));
                     let waiting = targets.iter().copied().collect();
-                    end(&store, &side_channel, &mut rng, id, targets, waiting).await;
+                    end(
+                        &store,
+                        &side_channel,
+                        is_held,
+                        &mut rng,
+                        id,
+                        targets,
+                        waiting,
+                    )
+                    .await;
                 }
             });
         }
@@ -350,12 +379,24 @@ fn child_process() {
     });
 }
 
-/// Starts a child on the files under `root` and kills it: after `early`, or
-/// so long after it began to accept messages.
-fn run_and_kill(root: &Path, early: bool, after: Duration) {
+/// What a kill comes after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum From {
+    /// The start of the process.
+    Start,
+    /// Its first message.
+    Ready,
+    /// The first message that stopped halfway.
+    Held,
+}
+
+/// Starts a child on the files under `root` and kills it so long after `from`.
+fn run_and_kill(root: &Path, from: From, after: Duration) {
+    let awaited = if from == From::Held { HELD } else { READY };
     let mut child = Command::new(std::env::current_exe().expect("this executable"))
         .args(["--exact", "child_process", "--nocapture"])
         .env(CHILD, root)
+        .envs((from == From::Held).then_some((CHILD_HELD, "1")))
         .stdout(Stdio::piped())
         .spawn()
         .expect("started");
@@ -364,17 +405,17 @@ fn run_and_kill(root: &Path, early: bool, after: Duration) {
     let reader = std::thread::spawn(move || {
         for line in output.lines().map_while(Result::ok) {
             // The harness prints the name of the test on the same line.
-            if line.contains(READY) {
+            if line.contains(awaited) {
                 let _ = send.send(());
             }
         }
     });
-    let started = early || ready.recv_timeout(START_WAIT).is_ok();
+    let started = from == From::Start || ready.recv_timeout(START_WAIT).is_ok();
     std::thread::sleep(after);
     child.kill().expect("killed");
     let status = child.wait().expect("waited");
     reader.join().expect("read to its end");
-    assert!(started, "the child did not start: {status}");
+    assert!(started, "the child never said \"{awaited}\": {status}");
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
     drop_cut_line(&acknowledgements(root));
@@ -528,24 +569,19 @@ fn inbound_records_survive_forced_kills() {
     let runtime = runtime();
     let (mut total, mut records) = (Left::default(), 0);
     let mut kill = 0;
-    while kill < kills || (total.open == 0 && kill < KILLS_AT_MOST_TIMES * kills) {
+    let kills = kills.max(HELD_KILL + 1);
+    while kill < kills {
         let site = Site::new(kill);
-        // Past the kills asked for, a whole directory at a time.
-        let until = if kill < kills {
-            kills.min(kill + KILLS_PER_SITE)
-        } else {
-            kill + KILLS_PER_SITE
-        };
+        let until = kills.min(kill + KILLS_PER_SITE);
         while kill < until {
-            let early = rng.below(EARLY_EVERY) == 0;
-            let within = if early {
-                EARLY_WITHIN_MS
-            } else {
-                RUNNING_WITHIN_MS
+            let (from, within) = match rng.below(EARLY_EVERY) {
+                _ if kill == HELD_KILL => (From::Held, RUNNING_WITHIN_MS),
+                0 => (From::Start, EARLY_WITHIN_MS),
+                _ => (From::Ready, RUNNING_WITHIN_MS),
             };
             let after = Duration::from_millis(rng.below(within));
-            println!("kill {kill}: early {early}, after {after:?}");
-            run_and_kill(&site.0, early, after);
+            println!("kill {kill}: {after:?} after {from:?}");
+            run_and_kill(&site.0, from, after);
             let left = runtime.block_on(check(&site.0));
             total.open += left.open;
             total.halfway += left.halfway;
@@ -555,5 +591,8 @@ fn inbound_records_survive_forced_kills() {
         records += answered(&site.0).len();
     }
     println!("inbound records: {kill} kills, {records} records, left behind: {total:?}");
-    assert!(total.open > 0, "no kill landed in the life of a record");
+    assert!(
+        total.open > 0 && total.halfway > 0,
+        "no kill landed in the life of a record, or none between two outcomes"
+    );
 }

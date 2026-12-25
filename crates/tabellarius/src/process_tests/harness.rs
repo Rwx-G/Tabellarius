@@ -443,6 +443,17 @@ impl Server {
         kill_process(Pid::from_raw(pid).expect("a pid"), signal).expect("signalled");
     }
 
+    /// Whether every thread is stopped by a signal: one that waits for the
+    /// disk stops after that.
+    pub(super) fn is_stopped(&self) -> bool {
+        let tasks = format!("/proc/{}/task", self.child.id());
+        std::fs::read_dir(tasks).expect("listed").all(|task| {
+            // A thread may end meanwhile.
+            let status = task.and_then(|task| std::fs::read_to_string(task.path().join("status")));
+            status.map_or(true, |status| status.contains("\nState:\tT"))
+        })
+    }
+
     /// Waits for the process to end, checks its whole log for personal data
     /// and returns its status with that log.
     #[track_caller]

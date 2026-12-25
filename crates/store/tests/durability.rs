@@ -54,6 +54,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU64;
+use std::ops::Add;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -153,8 +154,15 @@ const CHILD_MAINTENANCE_PAUSE: Duration = Duration::from_millis(50);
 /// took meanwhile.
 const WRITE_ATTEMPTS: u32 = 3;
 
+/// The run from which a loop waits for the key generations it has not seen
+/// yet ([`Running::wait_for_keys`]). The first child starts on a new store,
+/// which rotates only after [`CHILD_ROTATION_SEALS`]; it is not killed before
+/// it is ready, so that the next one rotates at once.
+const KEYS_FROM_RUN: u64 = 1;
+
 /// One run in this many tears a write.
 const TEAR_EVERY: u64 = 3;
+const _: () = assert!(KEYS_FROM_RUN % TEAR_EVERY != TEAR_EVERY - 1);
 /// The armed write to a WAL is drawn among this many first WAL writes of
 /// the child.
 const TEAR_WITHIN_WRITES: u64 = 300;
@@ -167,7 +175,10 @@ const TEAR_WITHIN_DATABASE_WRITES: u64 = 8;
 const BOTH_ROLES_FROM_ARMED: u64 = 4;
 /// How long the parent waits for an armed child to tear its write before
 /// it kills it anyway.
-const TEAR_WAIT: Duration = Duration::from_secs(30);
+const TEAR_WAIT: Duration = Duration::from_secs(120);
+/// How long it waits for a child to start, or to do what the loop has not
+/// seen yet.
+const EVENT_WAIT: Duration = Duration::from_secs(120);
 
 /// The accounts the child writes in.
 const ACCOUNTS: u64 = 3;
@@ -1012,6 +1023,19 @@ impl Running {
         }
     }
 
+    /// Lets the child run until its maintenance added and retired key
+    /// generations, those counted in `before` included: how fast the machine
+    /// is decides whether a random moment comes after that.
+    fn wait_for_keys(&mut self, before: KeyGenerations) {
+        while !(before + self.keys).has_both() {
+            assert!(
+                self.wait_for(CHILD_KEYS, EVENT_WAIT),
+                "the maintenance changed no key generation: {:?}",
+                self.errors
+            );
+        }
+    }
+
     /// Lets a child that is to tear a write run until it does, or for
     /// `otherwise` when it is not.
     fn run_on(&mut self, tear: Option<Tear>, otherwise: Duration) {
@@ -1064,6 +1088,23 @@ impl Running {
 struct KeyGenerations {
     added: u64,
     retired: u64,
+}
+
+impl KeyGenerations {
+    fn has_both(self) -> bool {
+        self.added > 0 && self.retired > 0
+    }
+}
+
+impl Add for KeyGenerations {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            added: self.added + other.added,
+            retired: self.retired + other.retired,
+        }
+    }
 }
 
 /// What a killed child reported: its errors, the writes and starts the
@@ -1647,7 +1688,7 @@ struct Capped {
 #[test]
 #[ignore = "the nightly forced-kill loop: sh scripts/check.sh kills"]
 fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
-    let runs = count(KILLS, DEFAULT_KILLS);
+    let runs = count(KILLS, DEFAULT_KILLS).max(KEYS_FROM_RUN + 1);
     let seed = seed();
     println!("forced kills: {runs} runs, seed {seed} (replay with {SEED}={seed})");
     let fixture = common::Fixture::new("forced-kills");
@@ -1728,16 +1769,23 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         // Until a nearly full file system refused a write, its runs wait for
         // that: on a slow machine a random moment may always come before.
         let awaits_refusal = refused_nothing_yet && tear.is_none();
+        // The same of the key generations, on the roomy one.
+        let awaits_keys = run >= KEYS_FROM_RUN && !near_full && tear.is_none() && !keys.has_both();
         // One kill in four of the runs that tear nothing lands at a random
         // point of the start, recovery included; the others once the child
         // writes, or once it tore its write.
-        if tear.is_none() && !awaits_refusal && rng.below(4) == 0 {
+        if run >= KEYS_FROM_RUN
+            && tear.is_none()
+            && !awaits_refusal
+            && !awaits_keys
+            && rng.below(4) == 0
+        {
             early_kills += 1;
             std::thread::sleep(rng.millis(300));
         } else {
             // A nearly full file system may refuse the start itself, for
             // lack of space only; a torn write may stop it.
-            let ready = running.wait_for(READY, Duration::from_secs(120));
+            let ready = running.wait_for(READY, EVENT_WAIT);
             assert!(
                 ready || running.torn || (near_full && !running.refused.is_empty()),
                 "run {run}: the child never got ready: {:?}",
@@ -1745,10 +1793,13 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
             );
             if awaits_refusal && running.refused.is_empty() {
                 assert!(
-                    running.wait_for(CHILD_REFUSED, Duration::from_secs(120)),
+                    running.wait_for(CHILD_REFUSED, EVENT_WAIT),
                     "run {run}: the nearly full file system refused no write: {:?}",
                     running.errors
                 );
+            }
+            if awaits_keys {
+                running.wait_for_keys(keys);
             }
             running.run_on(tear, rng.millis(800));
         }
@@ -1763,8 +1814,7 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         refused.extend(ended.refused);
         retried += ended.retried;
         collected += ended.collected;
-        keys.added += ended.keys.added;
-        keys.retired += ended.keys.retired;
+        keys = keys + ended.keys;
         if let Some(filler) = filler {
             filler.remove();
         }
@@ -1829,7 +1879,7 @@ fn forced_kills_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         );
     }
     assert!(
-        keys.added > 0 && keys.retired > 0,
+        keys.has_both(),
         "the children's maintenance added {} and retired {} key generations: no rotation \
          was killed through",
         keys.added,
@@ -1901,7 +1951,7 @@ fn the_recovery_time_of_a_large_account_is_reported() {
 #[test]
 #[ignore = "the release-tier power-loss test: sh scripts/check.sh powerloss"]
 fn power_cuts_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
-    let runs = count(POWER_CUTS, DEFAULT_POWER_CUTS);
+    let runs = count(POWER_CUTS, DEFAULT_POWER_CUTS).max(KEYS_FROM_RUN + 1);
     let seed = seed();
     println!("power cuts: {runs} runs, seed {seed} (replay with {SEED}={seed})");
     let fixture = common::Fixture::new("power-cuts");
@@ -1926,12 +1976,15 @@ fn power_cuts_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         let tear = Tear::of_run(run, &mut rng);
         tears.arm(tear);
         let mut running = Running::start(&subject, &credentials, rng.next(), false, tear);
-        let ready = running.wait_for(READY, Duration::from_secs(120));
+        let ready = running.wait_for(READY, EVENT_WAIT);
         assert!(
             ready || running.torn,
             "run {run}: the child never got ready: {:?}",
             running.errors
         );
+        if run >= KEYS_FROM_RUN && tear.is_none() {
+            running.wait_for_keys(keys);
+        }
         running.run_on(tear, Duration::from_millis(100) + rng.millis(900));
         let ended = running.kill();
         assert!(
@@ -1942,8 +1995,7 @@ fn power_cuts_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
         tears.count(ended.torn_role);
         retried += ended.retried;
         collected += ended.collected;
-        keys.added += ended.keys.added;
-        keys.retired += ended.keys.retired;
+        keys = keys + ended.keys;
         lazy.cut_power();
         let checked = subject.check(&fixture, run, true, false);
         opens.push(checked.open);
@@ -1971,7 +2023,7 @@ fn power_cuts_lose_no_acknowledged_write_and_leave_no_row_without_its_blob() {
     );
     tears.check();
     assert!(
-        keys.added > 0 && keys.retired > 0,
+        keys.has_both(),
         "the children's maintenance added {} and retired {} key generations: no rotation \
          was cut through",
         keys.added,

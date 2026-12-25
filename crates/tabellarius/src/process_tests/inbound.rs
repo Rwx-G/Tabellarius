@@ -46,22 +46,14 @@ const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
 const KILLS_PER_DIRECTORY: u64 = 10;
 /// A kill lands within this time of the first message.
 const SENDING_WITHIN_MS: u64 = 400;
-/// From this many power cuts on, one of them must have landed in a message:
-/// nearly each one does.
-const IN_MESSAGE_FROM_CUTS: u64 = 5;
-/// How many times the kills asked for the loop goes on when none of them was
-/// of a sort it is there for ([`Seen::has_all`]): how fast the machine is
-/// moves that, and it may have others to serve. A loop that never sees one
-/// shows nothing.
-const KILLS_AT_MOST_TIMES: u64 = 10;
 /// The peers that send at once.
 const PEERS: usize = 4;
 /// The longest text of a loop, which goes to a file of the spool.
 const LONGEST: u64 = 1_500_000;
 
-/// From this many power cuts on, one of them must have left a record open:
-/// more than one in three does.
-const OPEN_RECORD_FROM_CUTS: u64 = 40;
+/// How long the server may take to have a record open at a moment it is
+/// stopped at.
+const PLACED_WITHIN: Duration = Duration::from_secs(120);
 
 /// The accounts of a loop, and an Alias of all of them.
 const USERS: [&str; 3] = [USER, "user02@example.org", "user03@example.org"];
@@ -298,15 +290,17 @@ async fn check_databases(store: &Store, accounts: &[AccountId]) {
     }
 }
 
+/// The records of `store` that have copies to make.
+async fn open_records(store: &Store) -> usize {
+    let page = store.owned_flows::<FanOut>(None).await.expect("read");
+    assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
+    page.flows.len()
+}
+
 /// Has every record of `store` make its copies, and says how many had some to
 /// make.
 async fn make_the_copies(store: &Arc<Store>) -> usize {
-    let open = async || {
-        let page = store.owned_flows::<FanOut>(None).await.expect("read");
-        assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
-        page.flows.len()
-    };
-    let open_records = open().await;
+    let open_records = open_records(store).await;
     let host = HostSet::new(DomainName::parse(MAIL_HOST).expect("a name")).expect("short");
     let directory = Directory::load(host, Vec::new(), store).await;
     let directory = Arc::new(directory.expect("loaded"));
@@ -314,7 +308,7 @@ async fn make_the_copies(store: &Arc<Store>) -> usize {
     let delivery = Arc::new(Delivery::new(Arc::clone(&clock)));
     let reception = Reception::new(clock, delivery, Arc::clone(&directory));
     let are_made = async {
-        while open().await > 0 {
+        while self::open_records(store).await > 0 {
             sleep(Duration::from_millis(1)).await;
         }
     };
@@ -618,22 +612,10 @@ impl Seen {
         self.lost += other.lost;
     }
 
-    /// Whether a kill landed in a message, one left a file in the spool, and
-    /// one a record with copies to make.
-    fn has_all(&self) -> bool {
-        self.acknowledged > 0
-            && self.committed + self.lost > 0
-            && self.in_the_spool > 0
-            && self.in_the_fan_out > 0
-    }
-
-    /// Fails when `cuts` of them tested nothing.
-    fn assert_worth(&self, cuts: u64) {
-        if cuts >= IN_MESSAGE_FROM_CUTS {
-            assert!(self.acknowledged > 0, "nothing was acknowledged");
-            let in_message = self.committed + self.lost;
-            assert!(in_message > 0, "nothing was cut in a message");
-        }
+    /// Whether a cut landed in a message, and one left a record with copies to
+    /// make.
+    fn has_both(&self) -> bool {
+        self.acknowledged > 0 && self.committed + self.lost > 0 && self.in_the_fan_out > 0
     }
 }
 
@@ -653,6 +635,25 @@ impl Ledger {
             is_cut.load(Ordering::SeqCst),
             "the server left a peer before it was killed"
         );
+    }
+
+    /// Sends the first half of a message that goes to a file of the spool, and
+    /// gives the peer that never sends the rest.
+    fn send_half(&self, at: SocketAddr) -> Peer {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut peer = Peer::connect(at).expect("connected");
+        self.note(number, Known::Begun);
+        peer.begin(recipients_of(number).0).expect("begun");
+        self.note(number, Known::UnderWay);
+        let text = on_the_wire(&text_of(number, LONGEST));
+        let half = &text.as_bytes()[..text.len() / 2];
+        peer.0.get_mut().write_all(half).expect("sent");
+        peer
+    }
+
+    fn has_acknowledged(&self) -> bool {
+        let messages = self.messages.lock().expect("no peer panicked");
+        messages.values().any(|known| *known == Known::Acknowledged)
     }
 
     /// Never gives anything but `None`, once the peer is answered no more.
@@ -706,15 +707,47 @@ impl Ledger {
     }
 }
 
+/// Stops the server at one moment after another until a record has copies to
+/// make in its data directory `data`, and leaves it stopped then: what is
+/// found is what a kill leaves.
+fn stop_with_an_open_record(server: &Server, data: &Path) {
+    let deadline = now() + PLACED_WITHIN;
+    loop {
+        server.signal(Signal::STOP);
+        wait_until("every thread of the server is stopped", || {
+            server.is_stopped()
+        });
+        let copy = Site::new();
+        copy_files(data, &copy.data());
+        let open = current_thread().block_on(async {
+            let store = open_store(&copy, Registries::assemble(), Arc::new(SystemClock)).await;
+            let open = open_records(&store).await;
+            store.close().await.expect("closed");
+            open
+        });
+        if open > 0 {
+            return;
+        }
+        assert!(now() < deadline, "no record was open");
+        server.signal(Signal::CONT);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Starts the server of `site`, has the peers send to it, and kills it so
 /// long after they began. Says whether a file was left in the spool of
 /// `data`.
+///
+/// How fast the machine is decides what a random moment lands in. So a kill
+/// that `is_placed` comes with a message acknowledged, one whose text is
+/// halfway, in the spool, and a record that has copies to make.
 fn run_and_kill(
     site: &Site,
     at: SocketAddr,
     ledger: &Arc<Ledger>,
     data: &Path,
     after: Duration,
+    is_placed: bool,
 ) -> bool {
     let files_in_the_spool = || {
         let entries = std::fs::read_dir(data.join("spool")).expect("listed");
@@ -723,6 +756,10 @@ fn run_and_kill(
     let mut server = site.serve();
     server.wait_ready();
     assert_eq!(files_in_the_spool(), 0, "the start leaves nothing there");
+    let halfway = is_placed.then(|| ledger.send_half(at));
+    if is_placed {
+        wait_until("the half is in the spool", || files_in_the_spool() > 0);
+    }
     let is_cut = Arc::new(AtomicBool::new(false));
     let peers: Vec<_> = (0..PEERS)
         .map(|_| {
@@ -731,9 +768,14 @@ fn run_and_kill(
         })
         .collect();
     std::thread::sleep(after);
+    if is_placed {
+        wait_until("a message is acknowledged", || ledger.has_acknowledged());
+        stop_with_an_open_record(&server, data);
+    }
     is_cut.store(true, Ordering::SeqCst);
     server.signal(Signal::KILL);
     let (status, log) = server.wait_exit();
+    drop(halfway);
     for peer in peers {
         peer.join().expect("a peer");
     }
@@ -761,24 +803,17 @@ fn received_mail_survives_forced_kills() {
     let mut rng = seeded("received mail");
     let mut total = Seen::default();
     let mut kill = 0;
-    let goes_on = |kill, total: &Seen| {
-        kill < kills || (!total.has_all() && kill < KILLS_AT_MOST_TIMES * kills)
-    };
-    while goes_on(kill, &total) {
+    while kill < kills {
         let site = Site::new();
         let (at, accounts) = prepare(&site);
         let ledger = Arc::new(Ledger::default());
         let mut seen = Seen::default();
-        // Past the kills asked for, a whole directory at a time.
-        let until = if kill < kills {
-            kills.min(kill + KILLS_PER_DIRECTORY)
-        } else {
-            kill + KILLS_PER_DIRECTORY
-        };
+        let until = kills.min(kill + KILLS_PER_DIRECTORY);
         while kill < until {
             let after = Duration::from_millis(rng.below(SENDING_WITHIN_MS));
-            println!("kill {kill}: after {after:?}");
-            if run_and_kill(&site, at, &ledger, &site.data(), after) {
+            let is_placed = kill == 0;
+            println!("kill {kill}: after {after:?}, placed: {is_placed}");
+            if run_and_kill(&site, at, &ledger, &site.data(), after, is_placed) {
                 total.in_the_spool += 1;
             }
             let found = found_in(&site.data(), &accounts);
@@ -795,7 +830,7 @@ fn received_mail_survives_forced_kills() {
         total.acknowledged, total.committed, total.lost, total.in_the_spool, total.in_the_fan_out
     );
     assert!(
-        total.has_all(),
+        total.has_both() && total.in_the_spool > 0,
         "no kill landed in a message, or none left a file in the spool, or a record open"
     );
 }
@@ -828,8 +863,11 @@ fn received_mail_survives_power_cuts() {
         let until = cuts.min(cut + KILLS_PER_DIRECTORY);
         while cut < until {
             let after = Duration::from_millis(SENDING_WITHIN_MS + rng.below(SENDING_WITHIN_MS));
-            println!("cut {cut}: after {after:?}");
-            run_and_kill(&site, at, &ledger, &data, after);
+            // The commit that opened the record may not be on the disk yet:
+            // the next cut is placed too then.
+            let is_placed = total.in_the_fan_out == 0;
+            println!("cut {cut}: after {after:?}, placed: {is_placed}");
+            run_and_kill(&site, at, &ledger, &data, after, is_placed);
             lazy.cut_power();
             let found = found_in(&data, &accounts);
             total.in_the_fan_out += usize::from(found.open_records > 0);
@@ -845,10 +883,10 @@ fn received_mail_survives_power_cuts() {
          copies to make",
         total.acknowledged, total.committed, total.lost, total.in_the_fan_out
     );
-    total.assert_worth(cuts);
-    if cuts >= OPEN_RECORD_FROM_CUTS {
-        assert!(total.in_the_fan_out > 0, "no cut left a record open");
-    }
+    assert!(
+        total.has_both(),
+        "no cut landed in a message, or none left a record open"
+    );
 }
 
 /// The burst of NFR-2.
