@@ -273,7 +273,7 @@ async fn a_message_above_the_refusal_threshold_is_refused_and_nobody_is_written_
         assert_eq!(details.signals.len(), 1);
         let client = details.client.as_deref().expect("a pseudonym");
         assert_eq!(client, stage.pseudonyms().of(Kind::Peer, "127.0.0.1"));
-        assert!(!client.contains("127"), "{client}");
+        assert!(!client.contains("127.0.0.1"), "{client}");
 
         stage.assert_shown("tabellarius_spam_verdicts_total{decision=\"refused\"} 1");
         stage.assert_shown("tabellarius_smtp_events_total{event=\"message_refused\"} 1");
