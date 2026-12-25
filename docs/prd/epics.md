@@ -2725,7 +2725,7 @@ So that the next similar message is filed correctly without any setting.
 
 **Given** a User who moves mail from a Known correspondent address to Junk
 **When** the learner applies it
-**Then** that address loses Known correspondent status for that account through a `pim` op (FR-32)
+**Then** that address loses Known correspondent status for that account through a `pim` op (FR-32), unless the verdict says that the message was not aligned with its `From` domain: a forged message must not cost the real correspondent their status (from story 4.3)
 
 **Given** the replay property test (PR tier)
 **When** it runs with the new op variants
@@ -2865,6 +2865,7 @@ This view ships before the bmad-ux contract exists, on purpose: it states behavi
 **Given** labeled messages
 **When** the Operator opens the report, in the view or from the CLI
 **Then** it shows, per ISO week, missed spam, false positives and Known correspondent false positives on the labeled sample, the per-layer not-evaluated shares, and progress against the SM-3 minimum of 300 labeled messages including 50 spam
+**And** it says that no Known correspondent exists before the import of epic 6 when that is so, since a count of zero then proves nothing (from story 4.3)
 **And** the view works in the current and previous major versions of Firefox, Chrome, Edge and Safari (NFR-28), in English
 **And** at 320 CSS pixels wide the view reflows to a single column with every action available, its tables scrolling inside their own container (NFR-28)
 
@@ -3438,7 +3439,7 @@ So that nothing is lost at Cutover and my contacts count as Known correspondents
 
 **Given** the storage calendars and contacts need before CalDAV and CardDAV exist (epic 10)
 **When** this story lands
-**Then** `pim` gains op-logged tables in `account.db` for calendar and address-book collections (display name, colour, description) and their resources (UID, original iCalendar or vCard text sealed as an account blob), and a derived table of contact email addresses for the Known correspondent lookup
+**Then** `pim` gains op-logged tables in `account.db` for calendar and address-book collections (display name, colour, description) and their resources (UID, original iCalendar or vCard text sealed as an account blob), and the ops that write a contact carry its email addresses into the `contact_addresses` table of story 4.3 for the Known correspondent lookup, so no builder has to read each vCard
 **And** this is the schema epic 10 serves over DAV, its sync tokens coming from the account `seq` (AD-6), so epic 10 adds the protocol and no storage migration [ASSUMPTION: the smallest storage that keeps the original text and lets epic 10 build on it unchanged]
 
 **Given** a Radicale collection root with one directory per user and per collection and its `.Radicale.props`
@@ -3479,7 +3480,7 @@ So that filtering is personal from day one instead of after months of correction
 
 **Given** the Sent-role Mailbox
 **When** Known correspondents are seeded
-**Then** the `To`, `Cc` and `Bcc` recipients of sent messages are added to the Collected recipients book through `pim`, except for messages marked `Auto-Submitted` or recognized as vacation replies, delivery reports or redirects (FR-32)
+**Then** the `To`, `Cc` and `Bcc` recipients of sent messages are added to the Collected recipients book through `pim`, except for messages marked `Auto-Submitted` or recognized as vacation replies, delivery reports or redirects (FR-32), with an op of its own that never restores the status of an address that a Junk move took it from, so a second import changes nothing (from story 4.3)
 
 **Given** the import report
 **When** the bootstrap completes or runs as a dry run
