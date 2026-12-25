@@ -2714,7 +2714,9 @@ So that filtering is effective on day one and becomes personal as I correct it.
 
 **Given** an account with fewer than 200 spam or fewer than 200 non-spam training examples
 **When** it is scored
-**Then** server-wide statistics supplement it; this is on by default for every Install type and the Administrator can turn it off through an audited setting
+**Then** server-wide statistics supplement it, for the share of the 200 it lacks; this is on by default for every Install type and the Administrator can turn it off through an audited setting
+**And** below 200 of each label the layer has less than a point for spam, whatever it learned, and its full weight from 400 on: no honest message of the corpus, without any proof of its author, reaches Junk by what a small account learned (as built)
+**And** past that the points need words that several examples of spam have and a language the account wants mail in, are fewer for a proved author it has wanted mail of, and never come from the sizes of the two labels (as built)
 **And** the server-wide statistics are a `spam`-owned derived table in `global.db`, rebuilt from per-account training state (AD-4 row: server-wide spam statistics, derived, owned by `spam`)
 
 **Given** per-account spam statistics
@@ -2733,7 +2735,7 @@ So that the next similar message is filed correctly without any setting.
 
 **Given** the `spam` learner
 **When** an account's op log moves past its watermark
-**Then** the learner reads the new ops behind its watermark (AD-11), keeps one watermark per store it writes (`account.db` for training state, `global.db` for reputation votes), advances each in the same transaction as its effects there, and its effects are idempotent on the source `(store, seq)`
+**Then** the learner reads the new ops behind its watermark (AD-11), trains with `statistics::train` and `untrain`, planning again when `is_outdated` says so (from story 4.11; `train` is given the time, by which old examples leave before later ones of a weaker source), keeps one watermark per store it writes (`account.db` for training state, `global.db` for reputation votes), advances each in the same transaction as its effects there, and its effects are idempotent on the source `(store, seq)`
 **And** a forced-kill test between the two stores' commits replays only the missing half (nightly, NFR-11)
 
 **Given** one pure classification function
@@ -3526,6 +3528,7 @@ So that filtering is personal from day one instead of after months of correction
 **Given** a bootstrap already applied
 **When** the import runs again
 **Then** already trained messages are not trained twice, newly imported ones are, and a later Junk move by the User reverses a bootstrap label like any other training
+**And** of each label the newest are given alone, no more than an account keeps (`SPAM_EXAMPLES_PER_LABEL_MAX`), in batches of `SPAM_EXAMPLES_PER_BATCH`, the oldest first (from story 4.11)
 
 **Given** the bootstrap
 **When** it trains
@@ -5441,7 +5444,7 @@ So that I know the store is sound after a crash, a disk incident or a restore.
 
 **Given** derived tables (search index, Bayes tokens and spam statistics)
 **When** the check finds a builder version mismatch or a divergence
-**Then** it rebuilds them with their versioned builder
+**Then** it rebuilds them with their versioned builder; the server-wide spam statistics, made of the accounts, are emptied and made again by their daily job (from story 4.11)
 
 **Given** a finished run
 **When** its result is recorded in the `global.db` consistency check results (journal)

@@ -303,7 +303,7 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             signals: views(record.signals),
             signals_left_out: record.signals_left_out,
             authentication: methods.collect(),
-            text_hash: record.text_hash.map(|hash| hash.to_string()),
+            text_hash: record.facts.text_hash().map(|hash| hash.to_string()),
         }
     }
 }

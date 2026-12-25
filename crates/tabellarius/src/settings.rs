@@ -429,8 +429,19 @@ const SPAM_MACROS: Setting<String> = file_rule(
     "what is done with a message that has an Office document with macros attached: `refuse` tells its sender at once; `score` sends it to Junk, and to the Inbox when the account knows the sender, for those who work with such documents; a change holds for the messages received after it",
 );
 
+const SPAM_SERVER_STATISTICS: Setting<bool> = Setting {
+    key: "spam.server_statistics",
+    reason: "whether an account that has learned little yet is helped by what the others learned: it is told how common a word is in the spam and in the wanted mail of several accounts, never whose; off, each account has its own examples alone, and what was learned together is deleted",
+    default: true,
+    bounds: (),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
 /// The `spam` section: what the filter does with a score and with some files,
-/// and whom it believes.
+/// whom it believes and whom it learns from.
 #[derive(Clone)]
 pub(crate) struct SpamSettings {
     junk_threshold: Handle<i64>,
@@ -438,6 +449,7 @@ pub(crate) struct SpamSettings {
     trusted_forwarders: Handle<String>,
     programs: Handle<String>,
     macros: Handle<String>,
+    server_statistics: Handle<bool>,
 }
 
 impl SpamSettings {
@@ -448,6 +460,7 @@ impl SpamSettings {
             trusted_forwarders: settings.register(SPAM_TRUSTED_FORWARDERS),
             programs: settings.register(SPAM_PROGRAMS),
             macros: settings.register(SPAM_MACROS),
+            server_statistics: settings.register(SPAM_SERVER_STATISTICS),
         }
     }
 
@@ -471,6 +484,12 @@ impl SpamSettings {
         let forwarders = self.trusted_forwarders.clone();
         // The registry takes no other text. Nobody is believed for one.
         move || TrustedForwarders::parse(&forwarders.get()).unwrap_or_default()
+    }
+
+    /// Whether an account uses what the others learned, read for each copy.
+    pub(crate) fn server_statistics(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let server_statistics = self.server_statistics.clone();
+        move || server_statistics.get()
     }
 
     /// The thresholds, read for each message.

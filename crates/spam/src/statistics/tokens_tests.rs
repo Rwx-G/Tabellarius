@@ -18,6 +18,15 @@ pub(crate) fn sign(data: &[u8]) -> [u8; 32] {
 }
 
 pub(crate) fn tokens_with(mail: &str, facts: &Facts, proof: AuthorProof) -> Tokens {
+    tokens_signed(mail, facts, proof, &sign)
+}
+
+pub(crate) fn tokens_signed(
+    mail: &str,
+    facts: &Facts,
+    proof: AuthorProof,
+    sign: Sign<'_>,
+) -> Tokens {
     let bytes = mail.as_bytes();
     let message = tabellarius_mime::read(bytes);
     let content = Content::of(&message, bytes);
@@ -28,7 +37,7 @@ pub(crate) fn tokens_with(mail: &str, facts: &Facts, proof: AuthorProof) -> Toke
         facts,
         proof,
     };
-    Tokens::of(&said, &sign, &mut || true).expect("nothing stopped it")
+    Tokens::of(&said, sign, &mut || true).expect("nothing stopped it")
 }
 
 pub(crate) const ALIGNED: AuthorProof = AuthorProof::Aligned(AlignedBy::Dkim);
@@ -64,14 +73,72 @@ fn a_word_is_compared_without_what_changes_in_each_message() {
     assert_eq!(single("FREE f\u{200b}ree Free"), ["free"]);
     assert_eq!(single("order 48213 and 99001, a b"), ["#5", "and", "order"]);
     assert_eq!(single("abc123def"), ["abc#3def"]);
-    assert_eq!(
-        single("\u{c9}T\u{c9} e\u{301}t"),
-        ["e\u{301}t", "\u{e9}t\u{e9}"]
-    );
+    assert_eq!(single("\u{c9}T\u{c9} e\u{301}te\u{301}"), ["\u{e9}t\u{e9}"]);
     let longest = "x".repeat(SPAM_WORD_MAX_CHARACTERS);
     assert_eq!(single(&longest), [longest.as_str()]);
     assert_eq!(single(&format!("{longest}y")), ["~0"]);
     assert_eq!(single(&longest.repeat(4)), ["~2"]);
+}
+
+/// Another way to write what looks the same is no way past what was learned.
+#[test]
+fn what_looks_the_same_is_the_same() {
+    let mail = |name: &str, text: &str| {
+        let head = "Content-Type: text/plain; charset=utf-8";
+        numbers(&tokens_of(&format!(
+            "From: {name} <a@example.org>\n{head}\n\n{text}"
+        )))
+    };
+    let plain = mail("caf\u{e9}", "buy viagra caf\u{e9}");
+    for (name, text) in [
+        ("cafe\u{301}", "buy viagra cafe\u{301}"),
+        (
+            "caf\u{e9}",
+            "buy \u{ff56}\u{ff49}\u{ff41}\u{ff47}\u{ff52}\u{ff41} caf\u{e9}",
+        ),
+        ("\u{1d41c}af\u{e9}", "\u{1d41b}uy viagra caf\u{e9}"),
+    ] {
+        assert_eq!(mail(name, text), plain, "{text}");
+    }
+    // The kana of half its width are those of a whole one.
+    assert_eq!(single("\u{ff76}\u{ff85}"), single("\u{30ab}\u{30ca}"));
+}
+
+/// A character that stands for many makes no more words than a text has room for, and
+/// there is memory for them.
+#[test]
+fn the_words_that_are_read_are_bounded() {
+    for text in [
+        "\u{fdfa}",
+        "\u{3300}",
+        "ab ",
+        "\u{4e00}\u{4e8c}",
+        "\u{fdfa} \u{3300}",
+    ] {
+        let text = text.repeat(SPAM_SHOWN_TEXT_MAX_BYTES / text.len());
+        let mut words = Words::default();
+        words.read(&text, &mut || true).expect("nothing stopped it");
+        assert!(
+            words.places.len() <= SPAM_WORDS_READ_MAX + 1,
+            "{}",
+            words.places.len()
+        );
+        assert!(words.text.len() <= WORDS_MAX_BYTES + 4 * SPAM_WORD_MAX_CHARACTERS);
+        let mail = format!("Content-Type: text/plain; charset=utf-8\n\n{text}");
+        let message = tabellarius_mime::read(mail.as_bytes());
+        let content = Content::of(&message, mail.as_bytes());
+        let memory = Tokens::memory_to_make(&message, &content);
+        let taken = words.text.capacity()
+            + words.places.capacity() * size_of::<Range<usize>>()
+            + words.places.len() * SPAM_TOKEN_WINDOW * (size_of::<Found>() + size_of::<u64>() + 1);
+        assert!(memory > taken, "{memory}, {taken}");
+        assert!(memory < 10_000_000, "{memory}");
+    }
+    let mut short = Words::default();
+    short.read("a few words", &mut || true).expect("read");
+    let message = tabellarius_mime::read(b"\na few words");
+    let content = Content::of(&message, b"\na few words");
+    assert!(Tokens::memory_to_make(&message, &content) < 200_000);
 }
 
 #[test]
@@ -203,6 +270,32 @@ fn two_copies_of_a_long_message_keep_the_same_words() {
     let other = numbers(&tokens_of(&format!("{mail} one more thing")));
     let shared = other.iter().filter(|token| kept.contains(token)).count();
     assert!(shared + 10 > SPAM_TOKENS_PER_MESSAGE_MAX, "{shared}");
+}
+
+/// Of the words past the start those with the lowest hash stay: nobody without the key
+/// can tell which.
+#[test]
+fn the_words_past_the_start_are_drawn_by_their_hash() {
+    let mail = long_mail(5_000);
+    let all = |mail: &str| {
+        let words = mail.split("\n\n").nth(1).expect("a text").split(' ');
+        let words: Vec<_> = words.map(str::to_owned).collect();
+        // Each piece is short enough to keep all its words.
+        let pieces = words
+            .chunks(100)
+            .map(|piece| format!("\n{}", piece.join(" ")));
+        pieces
+            .flat_map(|piece| numbers(&tokens_of(&piece)))
+            .collect::<BTreeSet<_>>()
+    };
+    let kept: BTreeSet<_> = numbers(&tokens_of(&mail)).into_iter().collect();
+    let start: Vec<&str> = mail.split(' ').take(300).collect();
+    let start: BTreeSet<_> = numbers(&tokens_of(&start.join(" "))).into_iter().collect();
+    let highest = kept.difference(&start).max().expect("some are drawn");
+    let left_out = all(&mail).into_iter().filter(|it| !kept.contains(it));
+    let left_out: Vec<_> = left_out.collect();
+    assert!(left_out.len() > 5_000);
+    assert!(left_out.iter().all(|it| it > highest), "{highest}");
 }
 
 #[test]

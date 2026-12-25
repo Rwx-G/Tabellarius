@@ -1,6 +1,7 @@
 //! The `spam` family. In `global.db`: the rejection log and the greylist, which no
-//! op writes, and the list of texts, which ops alone do. In each `account.db`: the
-//! examples of the account, with the counts of their tokens.
+//! op writes, the list of texts, which ops alone do, and what the accounts learned
+//! together. In each `account.db`: the examples of the account, with the counts of
+//! their tokens.
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
@@ -12,13 +13,14 @@ use tabellarius_types::lifecycle::{
     DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
 };
 use tabellarius_types::limits::{
-    GREYLIST_CLIENT_RETENTION, REJECTION_LOG_RETENTION, SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION,
-    SPAM_TEXTS_MAX,
+    GREYLIST_CLIENT_RETENTION, REJECTION_LOG_RETENTION, SPAM_SERVER_REFRESH_INTERVAL,
+    SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX,
 };
 
 use crate::statistics::examples::{
     self, EXAMPLES, ForgetExamples, RecordExample, RelabelExamples, TOKENS,
 };
+use crate::statistics::server::{self, SERVER_LABELS, SERVER_TOKENS};
 use crate::texts::TextHash;
 
 /// The table of the rejection log.
@@ -179,14 +181,15 @@ impl OpFamily for SpamFamily {
             schema: "CREATE TABLE spam_examples (
                      message_id INTEGER PRIMARY KEY,
                      label TEXT NOT NULL CHECK (label IN ('spam', 'wanted')),
-                     source TEXT NOT NULL,
+                     source TEXT NOT NULL CHECK (source <> 'obvious' OR label = 'spam'),
+                     strength INTEGER NOT NULL,
                      learned_at INTEGER NOT NULL,
                      recorded_seq INTEGER NOT NULL,
                      tokens BLOB NOT NULL,
                      pictures BLOB
                  ) STRICT;
                  CREATE INDEX spam_examples_label
-                     ON spam_examples (label, learned_at, message_id);
+                     ON spam_examples (label, strength, learned_at, message_id);
                  CREATE INDEX spam_examples_pictures ON spam_examples (label, pictures)
                      WHERE pictures IS NOT NULL;",
             keyed_hash: None,
@@ -201,23 +204,44 @@ impl OpFamily for SpamFamily {
             keyed_hash: None,
         },
     ];
-    // In how many examples of spam and of wanted mail each token is; it has no
-    // row for none.
-    const DERIVED: &'static [DerivedTable<RejectionLogError>] = &[DerivedTable {
-        name: TOKENS,
-        companions: &[],
-        database: DatabaseKind::Account,
-        form: DerivedForm::Rows,
-        schema: "CREATE TABLE spam_tokens (
-                     token INTEGER PRIMARY KEY,
-                     spam INTEGER NOT NULL CHECK (spam >= 0),
-                     wanted INTEGER NOT NULL CHECK (wanted >= 0)
-                 ) STRICT;",
-        builder: "spam-tokens",
-        builder_version: 1,
-        rebuild: Rebuild::AtOnce(examples::rebuild),
-        carried_by: &[],
-    }];
+    // In how many examples of spam and of wanted mail each token is, and in how many
+    // of that spam nobody but the filter judged; it has no row for none. `global.db` has
+    // in what share of the examples of the accounts each token is, and the labels enough
+    // of them have learned.
+    const DERIVED: &'static [DerivedTable<RejectionLogError>] = &[
+        DerivedTable {
+            name: TOKENS,
+            companions: &[],
+            database: DatabaseKind::Account,
+            form: DerivedForm::Rows,
+            schema: "CREATE TABLE spam_tokens (
+                         token INTEGER PRIMARY KEY,
+                         spam INTEGER NOT NULL CHECK (spam >= 0),
+                         wanted INTEGER NOT NULL CHECK (wanted >= 0),
+                         obvious INTEGER NOT NULL CHECK (obvious BETWEEN 0 AND spam)
+                     ) STRICT;",
+            builder: "spam-tokens",
+            builder_version: 1,
+            rebuild: Rebuild::AtOnce(examples::rebuild),
+            carried_by: &[],
+        },
+        DerivedTable {
+            name: SERVER_TOKENS,
+            companions: &[SERVER_LABELS],
+            database: DatabaseKind::Global,
+            form: DerivedForm::Rows,
+            schema: "CREATE TABLE spam_server_tokens (
+                         token INTEGER PRIMARY KEY,
+                         spam REAL NOT NULL,
+                         wanted REAL NOT NULL
+                     ) STRICT;
+                     CREATE TABLE spam_server_labels (label TEXT PRIMARY KEY) STRICT;",
+            builder: "spam-server-tokens",
+            builder_version: 1,
+            rebuild: Rebuild::AtOnce(server::rebuild),
+            carried_by: &[],
+        },
+    ];
     const JOURNAL: &'static [JournalTable] = &[
         JournalTable {
             name: REJECTIONS,
@@ -314,6 +338,8 @@ impl OpFamily for SpamFamily {
             lifecycle: OF_EXAMPLES,
             residue: None,
         },
+        of_the_server(SERVER_TOKENS, PersonalData::Content),
+        of_the_server(SERVER_LABELS, PersonalData::None),
     ];
 
     type Op = SpamOp;
@@ -410,6 +436,21 @@ impl OpFamily for SpamFamily {
         });
         let of_examples = examples::golden_samples();
         texts.chain([prune]).chain(of_examples).collect()
+    }
+}
+
+/// Made again once a day from the accounts there are then.
+const fn of_the_server(table: &'static str, personal_data: PersonalData) -> TableLifecycle {
+    TableLifecycle {
+        table,
+        database: DatabaseKind::Global,
+        class: LifecycleClass::Derived,
+        lifecycle: Lifecycle {
+            personal_data,
+            retention: Retention::Fixed(SPAM_SERVER_REFRESH_INTERVAL),
+            deletion: &[DeletionHook::BuilderRebuild],
+        },
+        residue: None,
     }
 }
 

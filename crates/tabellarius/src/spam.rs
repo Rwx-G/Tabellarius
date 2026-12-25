@@ -6,20 +6,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_delivery::{Delivery, Judgements, Refused};
+use tabellarius_directory::{AccountState, Directory};
 use tabellarius_sandbox::Sandbox;
 use tabellarius_smtp::RefusedRecipients;
 use tabellarius_spam::reputation::Reputation;
+use tabellarius_spam::statistics::{AccountStatistics, forget_the_others, refresh_the_others};
 use tabellarius_spam::{
-    Connection, Decision, Files, Filter, Greylist, Greylisting, HardSignal, InvalidLayers,
-    KnownCorrespondents, LayerFailure, Layers, MessageContent, OrdinarySigns, Pictures,
-    RefusalReason, Rejection, SenderAuthentication, SenderChecks, ServerFindings, ServerLayer,
-    ServerReport, ServerRound, Texts, log_rejection,
+    AccountRound, Connection, Decision, Files, Filter, Greylist, Greylisting, HardSignal,
+    InvalidLayers, KnownCorrespondents, LayerFailure, Layers, MessageContent, OrdinarySigns,
+    Pictures, RefusalReason, Rejection, SenderAuthentication, SenderChecks, ServerFindings,
+    ServerLayer, ServerReport, ServerRound, Texts, log_rejection,
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
-use tabellarius_types::limits::{GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX};
+use tabellarius_types::id::AccountId;
+use tabellarius_types::limits::{
+    GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX, SPAM_SERVER_REFRESH_DELAY,
+    SPAM_SERVER_REFRESH_INTERVAL,
+};
 use tabellarius_types::peer::source_network;
-use tokio::time::timeout;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
 
 use crate::logging::describe;
 use crate::metrics::Metrics;
@@ -33,8 +40,8 @@ use crate::settings::SpamSettings;
 /// of them is for the layers to come. Then, once the author is proved or not, what the
 /// message says and where it leads, which `services` are asked about as well, while
 /// the greylist in `store` has a suspicious client come again. What honest mail has as
-/// well is bounded together. The mail of those an account knows is protected by its
-/// books in `store`.
+/// well is bounded together. Each copy is then compared with what its account learned,
+/// in `store`. The mail of those an account knows is protected by its books there.
 pub(crate) fn server_layers(
     senders: SenderChecks,
     services: Arc<Reputation>,
@@ -53,9 +60,11 @@ pub(crate) fn server_layers(
         .with(OrdinarySigns)
         .with(MessageContent::new(services))
         .with(Greylist::new(store));
+    let learned = AccountStatistics::new(store, settings.server_statistics());
     Layers::none()
         .then_server(first)
         .then_server(second)
+        .then_account(AccountRound::new().with(learned))
         .protected_by(KnownCorrespondents::new(store))
 }
 
@@ -69,6 +78,64 @@ pub(crate) fn delivery(
     let filter = Filter::new(layers, settings.thresholds())?;
     let judgements = Counted(Arc::clone(metrics));
     Ok(Delivery::with_filter(clock, filter, Arc::new(judgements)))
+}
+
+/// The accounts the others learn from: not those that are closed, which nobody uses
+/// and whose mail is to go.
+pub(crate) fn teachers(directory: &Directory) -> Vec<AccountId> {
+    let snapshot = directory.snapshot();
+    let accounts = snapshot.accounts().iter();
+    let open = accounts.filter(|(_, account)| account.state() != AccountState::Closed);
+    open.map(|(&id, _)| id).collect()
+}
+
+/// Makes what the accounts learned together again, once a day and when
+/// `is_wanted` begins to say so, which `changes` tells of; empties it when that
+/// says no. It never ends.
+pub(crate) async fn learn_together(
+    store: Arc<Store>,
+    clock: Arc<dyn Clock>,
+    accounts: impl Fn() -> Vec<AccountId>,
+    is_wanted: impl Fn() -> bool,
+    mut changes: watch::Receiver<u64>,
+) {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+    let mut wanted = is_wanted();
+    let mut wait = if wanted {
+        SPAM_SERVER_REFRESH_DELAY
+    } else {
+        Duration::ZERO
+    };
+    loop {
+        // One that came while it was made counts, too.
+        let changed = async {
+            while is_wanted() == wanted {
+                if changes.changed().await.is_err() {
+                    // No setting changes any more: the server stops.
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            () = changed => {}
+            () = sleep(wait) => {}
+        }
+        wanted = is_wanted();
+        let done = if wanted {
+            let day = clock.now_unix_ms().div_euclid(DAY_MS);
+            refresh_the_others(&store, accounts(), day).await
+        } else {
+            forget_the_others(&store).await
+        };
+        wait = match done {
+            Ok(()) => SPAM_SERVER_REFRESH_INTERVAL,
+            Err(error) => {
+                let error = describe(&error);
+                tracing::error!("what the accounts learned together is not up to date: {error}");
+                SPAM_SERVER_REFRESH_DELAY
+            }
+        };
+    }
 }
 
 /// Counts what the filter decides.
@@ -185,6 +252,119 @@ impl RejectionLog {
                 let waited: Duration = REJECTION_LOG_TIME_MAX;
                 tracing::error!(id, ?waited, "a refusal is perhaps not in the rejection log");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use tabellarius_spam::AuthorProof;
+    use tabellarius_spam::content::Content;
+    use tabellarius_spam::statistics::{
+        Example, Label, Said, Source, Tokens, is_outdated, sign_with, train,
+    };
+    use tabellarius_store::test_families::create_test_account;
+    use tabellarius_store::{Batch, DatabaseName};
+    use tabellarius_types::actor::{Actor, Origin, Principal};
+    use tabellarius_types::id::{AllocatedId, MessageId};
+    use tabellarius_types::limits::{SPAM_SERVER_ACCOUNTS_MIN, SPAM_SERVER_EXAMPLES_MIN};
+
+    use super::*;
+    use crate::maintenance::tests::Site;
+
+    fn number(number: u64) -> NonZeroU64 {
+        NonZeroU64::new(number).expect("not zero")
+    }
+
+    /// Has a new account learn the same spam as often as makes it count.
+    async fn learn(store: &Store, account: AccountId) {
+        let created = create_test_account(store, account).await;
+        created.expect("an account");
+        let mail = b"Subject: cheap watches\n\nBuy one today";
+        let message = tabellarius_mime::read(mail);
+        let said = Said {
+            message: &message,
+            bytes: mail,
+            content: &Content::of(&message, mail),
+            facts: &tabellarius_spam::Facts::new(),
+            proof: AuthorProof::Undetermined,
+        };
+        let tokens = Tokens::of(&said, &sign_with(store), &mut || true).expect("made");
+        let examples = (1..=u64::from(SPAM_SERVER_EXAMPLES_MIN)).map(|id| {
+            let id = MessageId::from_allocated(number(id));
+            Example::new(id, Label::Spam, Source::User, 0, &tokens)
+        });
+        let training = train(store, account, examples.collect(), 0).await;
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::User, 0);
+        training.expect("planned").add_to(&mut batch);
+        let committed = store.submit(DatabaseName::Account(account), batch).await;
+        assert!(!committed.as_ref().is_err_and(is_outdated));
+        committed.expect("committed");
+    }
+
+    async fn is_there(store: &Store) -> bool {
+        let count = store.read(DatabaseName::Global, |connection| {
+            let count = "SELECT count(*) FROM spam_server_labels";
+            connection.query_row(count, [], |row| row.get::<_, i64>(0))
+        });
+        count.await.expect("read") > 0
+    }
+
+    /// Given enough accounts that learned, then what they learned together is there
+    /// once the server has started, gone when the setting says so, and back with it.
+    #[tokio::test]
+    async fn what_is_learned_together_follows_the_setting() {
+        let site = Site::open("together").await;
+        let accounts = 1..=SPAM_SERVER_ACCOUNTS_MIN as u64;
+        let accounts: Vec<_> = accounts
+            .map(|id| AccountId::from_allocated(number(id)))
+            .collect();
+        for &account in &accounts {
+            learn(&site.store, account).await;
+        }
+        let (told, changes) = watch::channel(0);
+        let is_wanted = Arc::new(AtomicBool::new(true));
+        let wanted = Arc::clone(&is_wanted);
+        let asked = AtomicUsize::new(0);
+        let learning = learn_together(
+            Arc::clone(&site.store),
+            Arc::clone(&site.clock) as _,
+            || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                accounts.clone()
+            },
+            move || wanted.load(Ordering::Relaxed),
+            changes,
+        );
+        let set = |to| {
+            is_wanted.store(to, Ordering::Relaxed);
+            told.send_modify(|version| *version += 1);
+        };
+        let followed = async {
+            tokio::time::pause();
+            sleep(SPAM_SERVER_REFRESH_DELAY - Duration::from_secs(1)).await;
+            assert_eq!(asked.load(Ordering::Relaxed), 0);
+            while !is_there(&site.store).await {
+                sleep(Duration::from_millis(100)).await;
+            }
+            // From here on the day never passes.
+            tokio::time::resume();
+            set(false);
+            while is_there(&site.store).await {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let before = asked.load(Ordering::Relaxed);
+            set(true);
+            while asked.load(Ordering::Relaxed) == before {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            () = learning => unreachable!("it never ends"),
+            () = followed => {}
         }
     }
 }

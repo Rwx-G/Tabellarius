@@ -60,8 +60,8 @@
 //!
 //! # What an account learned
 //!
-//! [`statistics`] has the examples of an account, and what they say of a message.
-//! No layer uses them yet.
+//! [`statistics`] has the examples of an account, and what they say of a message:
+//! [`statistics::AccountStatistics`] is the layer that does.
 //!
 //! # Judging changes nothing
 //!

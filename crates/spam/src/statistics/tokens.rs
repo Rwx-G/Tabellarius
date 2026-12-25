@@ -4,18 +4,20 @@ use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
+use icu_normalizer::ComposingNormalizerBorrowed;
 use tabellarius_mime::{Message, fields, text_parts};
 use tabellarius_sandbox::ImageHash;
 use tabellarius_store::Store;
 use tabellarius_types::limits::{
-    SPAM_TOKEN_TEXT_MAX_BYTES, SPAM_TOKEN_WINDOW, SPAM_TOKENS_FROM_THE_START,
-    SPAM_TOKENS_OF_HEADER_MAX, SPAM_TOKENS_OF_LINKS_MAX, SPAM_TOKENS_OF_STRUCTURE_MAX,
-    SPAM_TOKENS_PER_MESSAGE_MAX, SPAM_WORD_MAX_CHARACTERS,
+    SPAM_SHOWN_TEXT_MAX_BYTES, SPAM_TOKEN_TEXT_MAX_BYTES, SPAM_TOKEN_WINDOW,
+    SPAM_TOKENS_FROM_THE_START, SPAM_TOKENS_OF_HEADER_MAX, SPAM_TOKENS_OF_LINKS_MAX,
+    SPAM_TOKENS_OF_STRUCTURE_MAX, SPAM_TOKENS_PER_MESSAGE_MAX, SPAM_WORD_MAX_CHARACTERS,
+    SPAM_WORDS_READ_MAX,
 };
 use tabellarius_types::text::searched;
 
 use crate::author::{AuthorProof, author};
-use crate::content::{Content, registered};
+use crate::content::{Content, is_mail_of_anybody, registered};
 use crate::facts::Facts;
 
 /// Of the key that signs the tokens, which has other uses.
@@ -128,12 +130,25 @@ pub struct Said<'m> {
 /// let tokens = Tokens::of(&said, &sign, &mut || true).expect("nothing stopped it");
 /// assert!(!tokens.is_empty());
 /// ```
-#[derive(Default)]
 pub struct Tokens {
     /// In the order of the tokens.
     pub(super) seen: Vec<Seen>,
     pub(super) pictures: Vec<ImageHash>,
     pub(super) is_author_proved: bool,
+    /// What tells the author from others: the domain, or the address where anybody
+    /// can have one.
+    pub(super) author: Kind,
+}
+
+impl Default for Tokens {
+    fn default() -> Self {
+        Self {
+            seen: Vec::new(),
+            pictures: Vec::new(),
+            is_author_proved: false,
+            author: Kind::AuthorDomain,
+        }
+    }
 }
 
 impl fmt::Debug for Tokens {
@@ -170,6 +185,7 @@ impl Tokens {
             data: LABEL.to_vec(),
             known: HashSet::new(),
             seen: Vec::new(),
+            author: Kind::AuthorDomain,
         };
         making.header(said);
         making.links(said.facts);
@@ -187,7 +203,22 @@ impl Tokens {
                 .filter_map(|kept| ImageHash::from_kept(kept))
                 .collect(),
             is_author_proved: said.proof.is_aligned(),
+            author: making.author,
         })
+    }
+
+    /// The memory it takes to make those of `message`, whose texts say `content`, for
+    /// as long as they are made.
+    pub(super) fn memory_to_make(message: &Message, content: &Content) -> usize {
+        // A character may stand for several words, and each word is there alone and
+        // in pairs. A table that grows is there twice.
+        let text = message.subject.len() + content.text.len();
+        let words = (2 * text).min(SPAM_WORDS_READ_MAX) + 1;
+        let tokens = words * SPAM_TOKEN_WINDOW + SPAM_TOKENS_PER_MESSAGE_MAX;
+        let known = 4 * (size_of::<u64>() + 1);
+        2 * (words * size_of::<Range<usize>>() + tokens * size_of::<Found>())
+            + tokens * known
+            + 4 * WORDS_MAX_BYTES.min(11 * text)
     }
 
     /// How many tokens there are.
@@ -211,13 +242,29 @@ impl Tokens {
     }
 }
 
+/// The characters of `text` without what shows nothing. Those that are written in
+/// several ways and look the same, as with an accent of their own or in full width,
+/// are the same (NFKC): another way to write a word would make another token of it.
+fn letters(text: &str) -> impl Iterator<Item = char> {
+    const FORM: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfkc();
+    FORM.normalize_iter(text.chars().filter_map(searched))
+}
+
 /// `text` on one line in lower case without what shows nothing, and cut.
 fn plain(text: &str) -> String {
-    let letters = text.chars().filter_map(searched);
-    let mut plain: String = letters.flat_map(char::to_lowercase).collect();
-    plain.truncate(plain.floor_char_boundary(SPAM_TOKEN_TEXT_MAX_BYTES));
+    let mut plain = String::new();
+    for letter in letters(text).flat_map(char::to_lowercase) {
+        if plain.len() + letter.len_utf8() > SPAM_TOKEN_TEXT_MAX_BYTES {
+            break;
+        }
+        plain.push(letter);
+    }
     plain.trim().to_owned()
 }
+
+/// A token of the words, the place of its last word, and how far before it the other
+/// one is, if there is one.
+type Found = (u64, usize, usize);
 
 struct Making<'k> {
     sign: Sign<'k>,
@@ -225,6 +272,7 @@ struct Making<'k> {
     data: Vec<u8>,
     known: HashSet<u64>,
     seen: Vec<Seen>,
+    author: Kind,
 }
 
 impl Making<'_> {
@@ -275,6 +323,9 @@ impl Making<'_> {
             self.add_of(Kind::AuthorDomain, &[whose, domain.as_bytes()]);
             if let Some(name) = author.name {
                 self.add_of(Kind::AuthorName, &[whose, plain(name).as_bytes()]);
+            }
+            if is_mail_of_anybody(domain) {
+                self.author = Kind::AuthorAddress;
             }
             own_domain = Some(domain.to_owned());
         }
@@ -338,7 +389,7 @@ impl Making<'_> {
         let subject = &said.message.subject;
         words.read(said.message.as_searched(subject), go_on)?;
         words.read(&said.content.text, go_on)?;
-        let mut found = Vec::new();
+        let mut found: Vec<Found> = Vec::new();
         for last in 0..words.places.len() {
             if last % WORDS_IN_A_STEP == 0 && !go_on() {
                 return None;
@@ -381,6 +432,10 @@ impl Making<'_> {
         Some(())
     }
 }
+
+/// The most the words that are read take: those of a script without spaces are there
+/// with each of their neighbours.
+const WORDS_MAX_BYTES: usize = 2 * SPAM_SHOWN_TEXT_MAX_BYTES;
 
 /// The words of some texts, as they are compared.
 #[derive(Default)]
@@ -428,14 +483,14 @@ const fn is_of_no_spaces(character: char) -> bool {
         character,
         // Thai, Lao, Myanmar, Khmer.
         '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}'
-        // Hiragana, Katakana, also in half its width, and the characters of Han.
-        | '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}'
+        // Hiragana, Katakana and the characters of Han.
+        | '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}'
         | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
         | '\u{20000}'..='\u{3ffff}'
     )
 }
 
-/// The accents that are written after their letter.
+/// The accents that are written after their letter, where no letter has them.
 const fn is_accent(character: char) -> bool {
     matches!(character, '\u{300}'..='\u{36f}')
 }
@@ -463,14 +518,22 @@ impl Words {
         *word = Word::default();
     }
 
+    /// Whether there is no room for more.
+    fn is_full(&self) -> bool {
+        self.places.len() >= SPAM_WORDS_READ_MAX || self.text.len() >= WORDS_MAX_BYTES
+    }
+
     /// Adds those of `text`, `None` once `go_on` says to stop. In a script without
     /// spaces, each two neighbours are a word.
     fn read(&mut self, text: &str, go_on: &mut dyn FnMut() -> bool) -> Option<()> {
         let mut word = Word::default();
         let mut neighbour: Option<char> = None;
-        for (at, character) in text.chars().filter_map(searched).enumerate() {
+        for (at, character) in letters(text).enumerate() {
             if at % (WORDS_IN_A_STEP * 8) == 0 && !go_on() {
                 return None;
+            }
+            if self.is_full() {
+                return Some(());
             }
             if is_of_no_spaces(character) {
                 self.end(&mut word);

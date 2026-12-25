@@ -34,6 +34,7 @@ use crate::mail::Mail;
 
 pub use layer::MessageContent;
 pub use links::{Address, Link, Picture, PictureFile, Place, Target};
+pub use names::is_mail_of_anybody;
 pub(crate) use names::registered;
 pub use redirects::Unwrapped;
 
@@ -212,6 +213,6 @@ pub(crate) async fn read(mail: &Arc<Mail>, compute: &Compute) -> Result<Content,
 }
 
 #[cfg(test)]
-mod joined_tests;
+pub(crate) mod joined_tests;
 #[cfg(test)]
 mod tests;

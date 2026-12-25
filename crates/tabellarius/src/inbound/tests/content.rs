@@ -25,7 +25,12 @@ pub(super) fn advertisement() -> String {
 impl Stage {
     /// The record of the one message in `mailbox` of the account.
     pub(super) async fn verdict_in(&self, mailbox: &str) -> VerdictRecord {
-        let verdict = self.verdict_of(mailbox, 1).await;
+        self.verdict_at(mailbox, 1).await
+    }
+
+    /// The record of the message with this UID in `mailbox`.
+    pub(super) async fn verdict_at(&self, mailbox: &str, uid: u32) -> VerdictRecord {
+        let verdict = self.verdict_of(mailbox, uid).await;
         verdict.unwrap_or_else(|| panic!("it is not in {mailbox}"))
     }
 

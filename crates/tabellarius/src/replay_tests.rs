@@ -1089,7 +1089,7 @@ impl Run<'_> {
                 proof: AuthorProof::Undetermined,
             };
             let tokens = Tokens::of(&said, &sign_with(&run.store), &mut || true);
-            let at = AT + i64::try_from(run.generator.below(1000)).expect("small");
+            let at = AT - i64::try_from(run.generator.below(1000)).expect("small");
             let tokens = tokens.expect("nothing stopped it");
             Example::new(picked, label, Source::User, at, &tokens)
         };
@@ -1101,13 +1101,13 @@ impl Run<'_> {
         let unknown = untrain(&store, home, vec![picked]).await.expect("planned");
         self.write_training(unknown).await;
         let given = example(self, labels[0]);
-        let first = train(&store, home, vec![given]).await.expect("planned");
+        let first = train(&store, home, vec![given], AT).await.expect("planned");
         self.write_training(first).await;
         match name {
             "RecordExample" => {}
             "RelabelExamples" => {
                 let given = example(self, labels[1]);
-                let other = train(&store, home, vec![given]).await.expect("planned");
+                let other = train(&store, home, vec![given], AT).await.expect("planned");
                 assert!(!other.is_empty());
                 self.write_training(other).await;
             }

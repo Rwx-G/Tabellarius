@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hasher};
 
 use tabellarius_mime::read;
 use tabellarius_spam::content::Content;
-use tabellarius_spam::statistics::{Counts, Learned, Said, Supplement, Tokens, judge};
+use tabellarius_spam::statistics::{Counts, Judgement, Learned, Said, Supplement, Tokens, judge};
 use tabellarius_spam::{AuthorProof, MessageContent, Score};
 use tabellarius_types::limits::{SPAM_TOKENS_PER_MESSAGE_MAX, SPAM_WORDS_NAMED_MAX};
 
@@ -63,7 +63,7 @@ pub fn check(bytes: &[u8]) {
     });
     let judged = judge(&tokens, &spam, &Supplement::default());
     assert!(judged.probability.is_none_or(|it| it > 0.5));
-    assert!((Score::ZERO..=Score::points(5)).contains(&judged.points));
+    assert!((Score::ZERO..=Judgement::MOST_POINTS).contains(&judged.points));
     assert!(judged.words.len() <= SPAM_WORDS_NAMED_MAX);
     // Learned as wanted, a message nobody proves the author of gains nothing.
     let wanted = with(Counts {

@@ -15,6 +15,7 @@ fn tokens(kinds: &[Kind], is_author_proved: bool) -> Tokens {
         seen: seen.collect(),
         pictures: Vec::new(),
         is_author_proved,
+        author: Kind::AuthorDomain,
     }
 }
 
@@ -32,6 +33,17 @@ fn learned(spam: u32, wanted: u32, tokens: Vec<Counts>) -> Learned {
 
 const WORDS: [Kind; 20] = [Kind::Word; 20];
 
+/// A message with as many words of its own as common ones, those of the language.
+const TEXT: [Kind; 40] = [Kind::Word; 40];
+
+/// What was learned of [`TEXT`], whose own words are in `own` examples and whose common
+/// ones are in nearly all.
+fn of_text(examples: Counts, own: Counts) -> Learned {
+    let common = counts(examples.spam * 9 / 10, examples.wanted * 9 / 10);
+    let tokens = [vec![own; 20], vec![common; 20]].concat();
+    learned(examples.spam, examples.wanted, tokens)
+}
+
 fn alone(tokens: &Tokens, learned: &Learned) -> Judgement {
     judge(tokens, learned, &Supplement::default())
 }
@@ -48,7 +60,7 @@ fn what_nobody_trained_says_nothing() {
         wanted: Some(vec![0.0; 20]),
     };
     let helped = judge(&tokens, &spam_alone, &others);
-    assert_eq!(helped.points, Score::points(3));
+    assert_eq!(helped.points, MOST_OF_FEW);
     // Without examples of the other label, nothing can be compared.
     let half = Supplement {
         wanted: None,
@@ -59,8 +71,10 @@ fn what_nobody_trained_says_nothing() {
 
 #[test]
 fn an_account_that_learned_enough_tells_its_spam() {
+    let text = tokens(&TEXT, false);
     let tokens = tokens(&WORDS, false);
-    let spam = alone(&tokens, &learned(200, 200, vec![counts(60, 1); 20]));
+    let sure = SPAM_EXAMPLES_SURE;
+    let spam = alone(&text, &of_text(counts(sure, sure), counts(120, 2)));
     assert_eq!(spam.points, MOST);
     assert!(spam.probability.expect("known") > 0.99);
     assert_eq!(spam.words.len(), SPAM_WORDS_NAMED_MAX);
@@ -72,14 +86,14 @@ fn an_account_that_learned_enough_tells_its_spam() {
 
 #[test]
 fn the_other_accounts_fade_one_example_at_a_time() {
-    let tokens = tokens(&WORDS, false);
+    let tokens = tokens(&TEXT, false);
     let others = Supplement {
-        spam: Some(vec![0.3; 20]),
-        wanted: Some(vec![0.01; 20]),
+        spam: Some([vec![0.3; 20], vec![0.9; 20]].concat()),
+        wanted: Some([vec![0.01; 20], vec![0.9; 20]].concat()),
     };
     let mut before: Option<i32> = None;
-    for examples in 0..=SPAM_EXAMPLES_ENOUGH + 5 {
-        let known = learned(examples, examples, vec![counts(examples * 3 / 10, 0); 20]);
+    for examples in 0..=SPAM_EXAMPLES_SURE + 5 {
+        let known = of_text(counts(examples, examples), counts(examples * 3 / 10, 0));
         let points = judge(&tokens, &known, &others).points.in_hundredths();
         if let Some(before) = before {
             assert!(
@@ -147,6 +161,184 @@ fn a_word_only_the_others_know_is_not_named() {
     assert!(!format!("{judged:?}").contains("word"));
 }
 
+/// Whoever writes both spam and wanted mail is judged by what the account has more of.
+#[test]
+fn an_author_the_account_has_more_spam_of_takes_nothing_away() {
+    let kinds = [&WORDS[..], &[Kind::AuthorDomain]].concat();
+    let with = |author| {
+        let known = learned(200, 200, [vec![counts(0, 60); 20], vec![author]].concat());
+        alone(&tokens(&kinds, true), &known).points
+    };
+    assert_eq!(with(counts(80, 20)), Score::ZERO);
+    assert_eq!(with(counts(20, 80)), Score::points(-3));
+}
+
+/// Where anybody has an address, the domain vouches for nobody.
+#[test]
+fn an_author_is_known_by_what_tells_them_from_others() {
+    let kinds = [&WORDS[..], &[Kind::AuthorDomain, Kind::AuthorAddress]].concat();
+    let points = |author, address| {
+        let of_words = vec![counts(0, 60); 20];
+        let known = [of_words, vec![counts(0, 60), address]].concat();
+        let tokens = Tokens {
+            author,
+            ..tokens(&kinds, true)
+        };
+        alone(&tokens, &learned(200, 200, known)).points
+    };
+    let nobody = Counts::default();
+    assert_eq!(points(Kind::AuthorDomain, nobody), Score::points(-3));
+    assert_eq!(points(Kind::AuthorAddress, nobody), Score::ZERO);
+    assert_eq!(points(Kind::AuthorAddress, counts(0, 1)), Score::points(-3));
+}
+
+/// The points against a proved author are the share of spam in what the account has of
+/// them.
+#[test]
+fn wanted_mail_of_a_proved_author_weighs_against_the_points() {
+    let kinds = [&TEXT[..], &[Kind::AuthorDomain]].concat();
+    let sure = SPAM_EXAMPLES_SURE;
+    let points = |is_proved, author| {
+        let mut known = of_text(counts(sure, sure), counts(120, 2));
+        known.tokens.push(author);
+        alone(&tokens(&kinds, is_proved), &known).points
+    };
+    assert_eq!(points(true, counts(9, 0)), MOST);
+    assert_eq!(points(true, counts(9, 3)), part_of(MOST, 0.75));
+    assert_eq!(points(true, counts(0, 1)), Score::ZERO);
+    assert_eq!(points(false, counts(0, 1)), MOST);
+}
+
+/// Each of these words is in as many examples of spam, and in none of wanted mail.
+#[test]
+fn points_grow_with_the_examples_the_words_are_in() {
+    let (text, sure) = (tokens(&TEXT, false), SPAM_EXAMPLES_SURE);
+    let points = (0..=SPAM_EXAMPLES_SEVERAL).map(|several| {
+        let known = of_text(counts(sure, sure), counts(several, 0));
+        alone(&text, &known).points
+    });
+    let points: Vec<_> = points.collect();
+    println!("{points:?}");
+    assert_eq!(points[0], Score::ZERO);
+    assert!(points[1] <= MOST_OF_FEW);
+    assert!(points.is_sorted() && points[3] < Score::points(3));
+    assert_eq!(points[points.len() - 1], MOST);
+}
+
+/// What only spam has of a language is no evidence, until the account wants mail that
+/// has it as well.
+#[test]
+fn the_common_words_have_to_be_in_wanted_mail_too() {
+    let (text, sure) = (tokens(&TEXT, false), SPAM_EXAMPLES_SURE);
+    let points = |common_in_wanted| {
+        let common = counts(sure * 9 / 10, common_in_wanted);
+        let known = [vec![counts(120, 2); 20], vec![common; 20]].concat();
+        alone(&text, &learned(sure, sure, known)).points
+    };
+    for few in [0, 4, sure / 10] {
+        assert_eq!(points(few), MOST_OF_FEW, "{few}");
+    }
+    assert_eq!(points(sure * 9 / 10), MOST);
+}
+
+/// The most that is counted is the most that says something, not the least.
+#[test]
+fn the_tokens_that_say_the_most_are_counted() {
+    let most = SPAM_TOKENS_COUNTED_MAX;
+    let kinds = vec![Kind::Word; 2 * most];
+    let known = [vec![counts(100, 0); most], vec![counts(10, 30); most]].concat();
+    let judged = alone(&tokens(&kinds, false), &learned(400, 400, known));
+    assert!(judged.probability.expect("known") > 0.99, "{judged:?}");
+}
+
+/// What the others learned makes a message spam sooner, and never wanted.
+#[test]
+fn the_others_take_no_points_away() {
+    let kinds = [&WORDS[..], &[Kind::AuthorDomain]].concat();
+    let known = learned(100, 100, vec![counts(0, 60); 21]);
+    let others = Supplement {
+        spam: Some(vec![0.0; 21]),
+        wanted: Some(vec![0.6; 21]),
+    };
+    let half = Score::hundredths(-150);
+    assert_eq!(judge(&tokens(&kinds, true), &known, &others).points, half);
+    assert_eq!(alone(&tokens(&kinds, true), &known).points, half);
+    let close = |one: f64, other: f64| (one - other).abs() < 1e-9;
+    assert!(close(trust(0.0, true), 0.6) && close(trust(0.5, true), 0.8));
+    assert!(close(trust(0.5, false), 0.5) && close(trust(1.0, true), 1.0));
+}
+
+/// The numbers of the method, worked out by hand.
+#[test]
+fn the_method_is_that_of_robinson_and_fisher() {
+    let close = |one: f64, other: f64| (one - other).abs() < 1e-6;
+    // One of a hundred: half of what is known is that nothing is.
+    assert!(close(likeness(1.0, 100.0, 0.0, 100.0), 0.75));
+    assert!(close(likeness(0.0, 100.0, 4.0, 100.0), 0.1));
+    // As in 100 of each: four of 1,000 are no more than one of 250.
+    assert!(close(likeness(10.0, 1_000.0, 0.0, 100.0), 0.75));
+    assert!(close(likeness(0.0, 1_000.0, 0.0, 50.0), UNKNOWN));
+    let telling = (0..10).map(|token| Telling {
+        likeness: 0.75,
+        spam: 1.0,
+        token,
+        kind: Some(Kind::Word),
+        words: None,
+    });
+    let message = Known {
+        telling: telling.collect(),
+        in_examples: Vec::new(),
+        spams: 100.0,
+        wanteds: 100.0,
+    };
+    let probability = message.probability(1).expect("enough");
+    assert!(close(probability, 0.902_420), "{probability}");
+    // Nobody speaks for spam that is in one example, when two are asked for.
+    assert_eq!(message.probability(2), None);
+}
+
+/// Words a little more common in spam say nothing, however many there are.
+#[test]
+fn what_is_nearly_as_common_in_both_says_nothing() {
+    let kinds = [Kind::Word; 200];
+    let known = learned(400, 400, vec![counts(60, 40); 200]);
+    assert_eq!(alone(&tokens(&kinds, false), &known), Judgement::default());
+}
+
+#[test]
+fn only_words_that_speak_for_the_verdict_are_named() {
+    let kinds = [Kind::Word; 21];
+    let named = |telling, other| {
+        let known = learned(200, 200, [vec![other], vec![telling; 20]].concat());
+        alone(&tokens(&kinds, false), &known).words
+    };
+    // The first is the strongest of all, for the other side.
+    for (telling, other) in [
+        (counts(0, 60), counts(150, 0)),
+        (counts(60, 0), counts(0, 150)),
+    ] {
+        let words = named(telling, other);
+        assert_eq!(words.len(), SPAM_WORDS_NAMED_MAX, "{words:?}");
+        assert!(!words.contains(&"word0".to_owned()), "{words:?}");
+    }
+}
+
+/// A word the account has in wanted mail alone would say, were it named, that the
+/// others have it in spam.
+#[test]
+fn a_word_only_the_others_have_in_spam_is_not_named() {
+    let tokens = tokens(&WORDS, false);
+    let mut own = vec![counts(0, 1); 20];
+    own[3] = counts(5, 0);
+    let others = Supplement {
+        spam: Some(vec![0.9; 20]),
+        wanted: Some(vec![0.0; 20]),
+    };
+    let judged = judge(&tokens, &learned(10, 10, own), &others);
+    assert!(judged.probability.expect("known") > 0.9);
+    assert_eq!(judged.words, ["word3"]);
+}
+
 /// The most and the least there can be, and anything between.
 #[test]
 fn points_stay_in_their_bounds_whatever_was_learned() {
@@ -159,6 +351,7 @@ fn points_stay_in_their_bounds_whatever_was_learned() {
         u32::try_from(state >> 33).expect("31 bits") % bound
     };
     let kinds = [Kind::Word, Kind::Pair, Kind::AuthorDomain, Kind::Structure];
+    let mut has_the_most_of_few = false;
     for case in 0..3_000 {
         let examples = [0, 1, 20, 199, 200, most];
         let pick = |below: &mut dyn FnMut(u32) -> u32| examples[below(6) as usize];
@@ -182,14 +375,18 @@ fn points_stay_in_their_bounds_whatever_was_learned() {
         } else {
             Score::ZERO
         };
+        let is_small = spam.min(wanted) < SPAM_EXAMPLES_ENOUGH;
+        let highest = if is_small { MOST_OF_FEW } else { MOST };
+        has_the_most_of_few |= is_small && judged.points == MOST_OF_FEW;
         assert!(
-            (least..=MOST).contains(&judged.points),
+            (least..=highest).contains(&judged.points),
             "{case}: {judged:?}"
         );
         if let Some(probability) = judged.probability {
             assert!((0.0..=1.0).contains(&probability), "{case}: {probability}");
         }
     }
+    assert!(has_the_most_of_few);
     let sure = |counted| {
         let known = learned(most, most, vec![counted; 400]);
         alone(&tokens(&[Kind::Word; 400], false), &known)
@@ -198,4 +395,22 @@ fn points_stay_in_their_bounds_whatever_was_learned() {
     };
     assert!(sure(counts(most, 0)) > 0.999_999);
     assert!(sure(counts(0, most)) < 0.000_001);
+}
+
+/// What the others lend of a rare word is less than one example, of either label.
+#[test]
+fn a_rare_word_of_the_others_says_as_much_for_spam_as_against_it() {
+    let tokens = tokens(&WORDS, false);
+    let judged = |spam: f32, wanted: f32| {
+        let others = Supplement {
+            spam: Some(vec![spam; 20]),
+            wanted: Some(vec![wanted; 20]),
+        };
+        let own = learned(10, 10, vec![Counts::default(); 20]);
+        judge(&tokens, &own, &others).probability
+    };
+    let spam = judged(0.0048, 0.0).expect("known");
+    let wanted = judged(0.0, 0.0048).expect("known");
+    assert!(spam > 0.8, "{spam}");
+    assert!((spam + wanted - 1.0).abs() < 1e-9, "{spam} and {wanted}");
 }

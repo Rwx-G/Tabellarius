@@ -144,7 +144,7 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `global.db` | certificates, ACME account | `acme` | op-logged |
 | `global.db` | sender reputation and per-account vote rows | `spam` | op-logged |
 | `global.db` | texts of spam known again, by their fuzzy hash (`spam_texts`) | `spam` | op-logged |
-| `global.db` | server-wide spam statistics | `spam` | derived |
+| `global.db` | server-wide spam statistics, made of the counts of the accounts once a day (AD-17) | `spam` | derived |
 | `global.db` | rejection log, greylist (keyed hashes, no address) | `spam` | journal |
 | `global.db` | DNS check results | `dnscheck` | ephemeral |
 | `queue.db` | queue entries, holds, inbound records, Delivery history | `queue` | op-logged |
@@ -154,9 +154,9 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `account.db` | mailboxes, messages, memberships, threads, keywords, quota counters, changelog, vanished records, blob references, uploads | `store` | op-logged |
 | `account.db` | op log, consumer watermarks, schema version | `store` | bookkeeping |
 | `account.db` | full-text index | `search` | derived |
-| `account.db` | Bayes tokens, per-account spam statistics | `spam` | derived |
+| `account.db` | how many examples of each label have a token (`spam_tokens`) | `spam` | derived |
 | `account.db` | the verdict of each message, as bytes only `spam` reads (`verdicts`) | `store` | op-logged |
-| `account.db` | per-message training state | `spam` | op-logged |
+| `account.db` | the messages an account learned from, with their label, hashed tokens and hashes of pictures (`spam_examples`): so many of each label, and longer than the message | `spam` | op-logged |
 | `account.db` | address books, contacts and the addresses they are found by (`address_books`, `contacts`, `contact_addresses`); Collected recipients is a book with a role | `pim` | op-logged |
 | `account.db` | calendars | `pim` | op-logged |
 | `account.db` | Sieve scripts, vacation, User Forwarding, redirect confirmations | `filters` | op-logged |
@@ -291,7 +291,7 @@ Backups go to a separate target (FR-63, AD-26). The Master key never lives in th
 | Class | Meaning |
 | --- | --- |
 | op-logged | changed only by ops (AD-5); rebuilt by replay |
-| derived | rebuilt from op-logged state by a versioned builder; excluded from replay equality; rebuilt in the background when the builder version changes; never an op |
+| derived | rebuilt from op-logged state by a versioned builder; excluded from replay equality; rebuilt in the background when the builder version changes; never an op. A table of `global.db` may be made of the account databases: a job reads them one after the other, the table is empty until it ran, and an account that is gone is out of it at the next run (story 4.11) |
 | journal | durable, batched with group commit at most every second, outside the op log and replay, pruned by retention, never referenced by op-logged rows |
 | bookkeeping | durable and written in the same transaction as the ops it accompanies, never logged: op logs, intents, consumer watermarks, schema versions |
 | ephemeral | may be lost at restart or replay |
@@ -319,7 +319,7 @@ Other file kinds register category, retention and deletion hook without a class:
 
 - **Binds:** FR-31 to FR-35, FR-74, SM-3, SM-4; `spam`
 - **Prevents:** training twice or backwards, deletions counted as false positives, each protocol implementing "report spam" differently.
-- **Rule:** only the `spam` learner trains, from account op logs behind its watermark (AD-11). A Junk-role membership added by an op with `origin = User` trains as spam. A Junk-role membership removed by a user action trains as not-spam only when the message then has a membership in a mailbox whose role is neither Trash nor Junk; removal into Trash, destruction and system moves never train. The classification is a pure function tested against IMAP MOVE, COPY plus EXPUNGE, STORE `\Deleted` plus EXPUNGE, and JMAP `mailboxIds` patches. Keyword-only `$Junk` and `$NotJunk` changes are recorded but do not train until §13 Q5 is answered. The only other training origin is an `ImportBootstrap` op emitted by `migrate` with an explicit labeled list (FR-74). Each training event records the client identification; per-message training state makes training idempotent and reversible. Server-wide reputation is computed from per-account vote rows, so deleting an account removes its votes. The verdict and explanation are computed before the delivery op and stored on the message.
+- **Rule:** only the `spam` learner trains, from account op logs behind its watermark (AD-11). A Junk-role membership added by an op with `origin = User` trains as spam. A Junk-role membership removed by a user action trains as not-spam only when the message then has a membership in a mailbox whose role is neither Trash nor Junk; removal into Trash, destruction and system moves never train. The classification is a pure function tested against IMAP MOVE, COPY plus EXPUNGE, STORE `\Deleted` plus EXPUNGE, and JMAP `mailboxIds` patches. Keyword-only `$Junk` and `$NotJunk` changes are recorded but do not train until §13 Q5 is answered. The only other training origin is an `ImportBootstrap` op emitted by `migrate` with an explicit labeled list (FR-74). Each training event records the client identification; per-message training state makes training idempotent and reversible. That state is an example: it holds the tokens of the message, so what an account learned can be counted again, or undone, once the message is gone. Each has its source, and the word of the User is the strongest: a weaker one never changes it. An account keeps so many examples of each label. The latest stay whatever their source, but for spam that only the filter judged, which never takes the place of a word of the User; of the others the old leave first, then those of the weaker source; its counts are always the sum of them. A training is refused when the examples changed since it was planned, and its caller plans it again (story 4.11). Server-wide reputation is computed from per-account vote rows, so deleting an account removes its votes. The verdict and explanation are computed before the delivery op and stored on the message.
 
 ### AD-21: One query language for search
 

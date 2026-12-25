@@ -305,7 +305,7 @@ The attacker is whoever sends junk or a forged message. They want it in the Inbo
 Not protected:
 
 - **A plain lie in a link.** A name that is shown over a link that leads elsewhere is no deceit of `DECEITS`, for newsletters that count clicks do the same: alone, or with a shape and a text that is hidden in few letters, it stops short of Junk. The reputation services, a policy of the domain that is forged, and what is learned are to add the rest.
-- **A picture that says it all.** One picture with a link, and no hidden text, stops short of Junk: the note of a small shop looks the same. The fingerprints of pictures and what each User files as Junk are to tell them apart (stories 4.9 and 4.11).
+- **A picture that says it all.** One picture with a link, and no hidden text, stops short of Junk: the note of a small shop looks the same. The fingerprint of its picture tells it apart for an account that learned it as spam, once it has learned enough.
 - **A newsletter that follows the rules.** Whoever sends from a domain of their own, with a proof and a way to leave the list, may show the name of another and lead elsewhere through one counter of clicks, once enough of its links go through it. The reputation services are what stands against that.
 - **A forger while the DNS is out.** A link that shows the domain of the author and leads elsewhere has points when nothing proves the author. While a failure of the DNS hides whether anything does, it has none, for an honest newsletter looks the same. The sender of a forged message cannot bring that failure about for a domain that is not theirs.
 - **Decoys.** `REPUTATION_ASKED_PER_MESSAGE_MAX` domains of a message are asked about, those of the links its reader sees most first. More than that is a sign, and a bad one may be among those left out.
@@ -316,6 +316,30 @@ Not protected:
 - **A name that stands alone** and has an ending that files and products have too, such as `bank.net` or `bank.info`, is not taken for a site: `ASP.NET` and `main.go` are written so. With `www.`, a scheme or a path it is; but with an ending of two letters that is that of files, such as `bank.ai/login`, a path is not enough.
 - **A page whose room a picture takes**: a file of a picture written in the page, longer than what is read. The text behind it is not read, and it costs the points of the limit alone, for a mail program writes such pages too.
 - **Names that look alike**, for story 4.10.
+
+## What accounts learn of their mail
+
+The attackers are a sender who wants past the filter, or wants it to stop good mail, an account that trains it to harm the others, and whoever wants to learn from it what somebody else receives.
+
+- **Words that are kept.** An example has the first 40 bits of an HMAC of each word, pair of words, author and link, under the lookup key of the server. No word is in a table, an op, a log or a metric. `explain` names words of the message it explains, and those alone that are like the verdict by what the account itself learned.
+- **Good words behind an advertisement.** Whatever words a message has, they take no points away: only an author that is proved, and is among what this account wants, does. A test has thousands of common words after an advertisement.
+- **A small account and one bad day.** Up to `SPAM_EXAMPLES_ENOUGH` examples of a label the layer gives less than half a point, whatever was learned: with all the ordinary signs an honest message may have and a missing proof of its author, that stops short of Junk. The build checks the sum, and a test sends the honest messages of the corpus to accounts whose spam has their words.
+- **A larger account.** All the points need words that several examples of spam have, common words that are in wanted mail as well, and no wanted mail of the proved author. So one message filed by mistake, a forged copy of a letter, or a language the account only gets spam in, does not send honest mail to Junk. The sizes of the two labels count for nothing. Tests hold each of these, and the corpus stays out of Junk for accounts of 400 and 1,000 of each label that know its words from spam alone.
+- **A stranger at a large mail provider** has no points taken away for what others there wrote: the address itself has to be wanted. A provider missing from the list (`crates/spam/src/content/names.rs`) is taken for a domain whose users answer for each other.
+- **Another way to write a word.** Accents of their own, full width and letters of mathematics are the same as plain ones (NFKC). Letters of another script that look alike are not.
+- **It never files to Junk alone**, nor with the point for a missing proof. The limits hold that when the server is built.
+- **One account against the others.** What the accounts learned together has, for each word, the mean of how common it is in each, without the highest. An account counts once, however much it trains. One that trains `invoice` as spam a thousand times moves the others no further than what the next account says.
+- **What nobody said.** Spam the filter alone was sure of has a source of its own among the examples. A word of the User replaces it, it never takes the place of a word of the User, and the other accounts learn nothing from it.
+- **What crosses from one account to another.** A word counts when `SPAM_SERVER_ACCOUNTS_MIN` accounts learned it, closed ones not among them. A User can find out that others did, never who, and `explain` does not name a word for what others learned. The setting `spam.server_statistics` turns all of it off, and what was made is deleted.
+- **What a message costs.** `SPAM_TOKENS_PER_MESSAGE_MAX` of them, each read by its key; those of a message for a hundred accounts are made once.
+
+Not protected:
+
+- **Who holds the key of the server** can test whether an account learned a word. They can open its mail as well.
+- **A deleted message** leaves its hashes with its example, until newer ones take its place or the account is deleted; its ops stay in the op log for as long as that is kept.
+- **Whoever has all the accounts but one that a word needs** can ask whether one more account has it: they learn it in theirs, and look at the score of a message to themselves the day after. The number is chosen above what one person usually has. With the setting off, nothing can be asked.
+- **Two accounts that act together**, where few have learned, can make a word look like spam to those that learned little. That is worth less than half a point.
+- **A sender who writes like the mail an account wants** gets no points here. The other layers stand against that.
 
 ## Pictures in messages
 

@@ -19,9 +19,9 @@ use crate::connection::tests::{CLIENT, Stage, Zone, address};
 use crate::reputation::Reputation;
 use crate::test_support::{Site, made};
 use crate::{
-    Cause, ClientCheck, Compute, Connection, Envelope, FilePolicy, Files, Filter, Greylisting,
-    HardSignal, Layers, Mail, MessageContent, OrdinarySigns, RefusalReason, Refusals, Score,
-    SenderAuthentication, ServerFindings, ServerLayer, ServerReport, ServerRound, Session,
+    AccountRound, Cause, ClientCheck, Compute, Connection, Envelope, FilePolicy, Files, Filter,
+    Greylisting, HardSignal, Layers, Mail, MessageContent, OrdinarySigns, RefusalReason, Refusals,
+    Score, SenderAuthentication, ServerFindings, ServerLayer, ServerReport, ServerRound, Session,
     Thresholds,
 };
 
@@ -51,6 +51,15 @@ impl ServerLayer for Proves {
 }
 
 fn filter(reputation: &Arc<Reputation>, proof: AuthorProof) -> Filter {
+    filter_of(reputation, proof, AccountRound::new())
+}
+
+/// All the layers for a message, and these for each account.
+pub(crate) fn filter_of(
+    reputation: &Arc<Reputation>,
+    proof: AuthorProof,
+    of_the_account: AccountRound,
+) -> Filter {
     let first = ServerRound::new()
         .with(Proves(proof))
         .with(Connection::new(Arc::clone(reputation)))
@@ -58,7 +67,10 @@ fn filter(reputation: &Arc<Reputation>, proof: AuthorProof) -> Filter {
     let second = ServerRound::new()
         .with(OrdinarySigns)
         .with(MessageContent::new(Arc::clone(reputation)));
-    let layers = Layers::none().then_server(first).then_server(second);
+    let layers = Layers::none()
+        .then_server(first)
+        .then_server(second)
+        .then_account(of_the_account);
     let filter = Filter::new(layers, Thresholds::default).expect("a filter");
     filter.borrowing_from(Arc::new(Lends))
 }
@@ -73,7 +85,7 @@ impl Lender for Lends {
 }
 
 /// `text` from the client of `check`, for so many recipients.
-fn mail(text: &[u8], check: &ClientCheck, recipients: usize) -> Arc<Mail> {
+pub(crate) fn mail(text: &[u8], check: &ClientCheck, recipients: usize) -> Arc<Mail> {
     let envelope = Envelope {
         recipients: vec!["user01@example.org".to_owned(); recipients],
         session: Some(Session {
@@ -91,7 +103,7 @@ fn mail(text: &[u8], check: &ClientCheck, recipients: usize) -> Arc<Mail> {
 }
 
 /// The messages of one side of the corpus, `ham` or `spam`.
-fn corpus(side: &str) -> BTreeMap<String, Vec<u8>> {
+pub(crate) fn corpus(side: &str) -> BTreeMap<String, Vec<u8>> {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let directory = directory.join(side);
     let files = std::fs::read_dir(directory).expect("the corpus");
@@ -104,7 +116,7 @@ fn corpus(side: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The clients an honest small server is, each with what knows it.
-async fn honest_clients() -> Vec<(&'static str, Stage, ClientCheck)> {
+pub(crate) async fn honest_clients() -> Vec<(&'static str, Stage, ClientCheck)> {
     const LINE: &str = "198-51-100-7.dsl.example.net";
     const SERVER: &str = "server.example.net";
     let there = |name| vec![(name, Zone::Addresses(vec![CLIENT]))];
@@ -129,11 +141,11 @@ async fn honest_clients() -> Vec<(&'static str, Stage, ClientCheck)> {
 }
 
 /// One file of a message: the name it has there and its bytes.
-type Attached = (&'static str, Vec<u8>);
+pub(crate) type Attached = (&'static str, Vec<u8>);
 
 /// What people attach, each alone and then all of it: what weighs something has a word
 /// of the layer, and an invoice weighs nothing.
-fn ordinary_files() -> Vec<(&'static str, Vec<Attached>)> {
+pub(crate) fn ordinary_files() -> Vec<(&'static str, Vec<Attached>)> {
     let project = ["app/package.json", "app/README.md", "app/src/index.js"];
     let locked = made::zip(&[made::Zipped {
         flags: 1,
@@ -151,7 +163,7 @@ fn ordinary_files() -> Vec<(&'static str, Vec<Attached>)> {
 }
 
 /// `mail` as it is when its author attaches `files` to it.
-fn with_files(mail: &[u8], files: &[Attached]) -> Vec<u8> {
+pub(crate) fn with_files(mail: &[u8], files: &[Attached]) -> Vec<u8> {
     let mut headers = Vec::new();
     let mut of_content = Vec::new();
     let mut is_of_content = false;

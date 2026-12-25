@@ -10,7 +10,10 @@ use tabellarius_store::{
     StoreError, Tx,
 };
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
-use tabellarius_types::limits::{SPAM_EXAMPLES_PER_BATCH, SPAM_EXAMPLES_PER_LABEL_MAX};
+use tabellarius_types::limits::{
+    SPAM_EXAMPLES_OLD_AFTER, SPAM_EXAMPLES_PER_BATCH, SPAM_EXAMPLES_PER_LABEL_MAX,
+    SPAM_EXAMPLES_RECENT,
+};
 
 use crate::family::{RejectionLogError, SpamFamily, SpamOp};
 
@@ -36,38 +39,25 @@ impl Label {
     pub const ALL: [Self; 2] = [Self::Spam, Self::Wanted];
 
     /// As the table has it.
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Spam => "spam",
             Self::Wanted => "wanted",
         }
     }
 
-    fn stored(text: &str) -> Self {
+    pub(super) fn stored(text: &str) -> Self {
         match text {
             "spam" => Self::Spam,
             // The schema has no third one.
             _ => Self::Wanted,
         }
     }
-
-    const fn other(self) -> Self {
-        match self {
-            Self::Spam => Self::Wanted,
-            Self::Wanted => Self::Spam,
-        }
-    }
-
-    /// `count` of this label, of spam and of wanted mail.
-    const fn counts(self, count: i64) -> (i64, i64) {
-        match self {
-            Self::Spam => (count, 0),
-            Self::Wanted => (0, count),
-        }
-    }
 }
 
-/// What told the label of an example.
+/// What told the label of an example. That of a stronger one is never changed by a
+/// weaker one. When there is no room for all, the weaker also leaves first, but age
+/// counts as well: see [`train`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     /// The User moved the message to Junk or out of it.
@@ -76,6 +66,9 @@ pub enum Source {
     Kept,
     /// It was in or out of Junk where it was imported from.
     Import,
+    /// Spam the filter was sure of, and nobody took out of Junk. It is no example
+    /// of wanted mail, and what it teaches stays with its account.
+    Obvious,
 }
 
 impl Source {
@@ -84,6 +77,18 @@ impl Source {
             Self::User => "user",
             Self::Kept => "kept",
             Self::Import => "import",
+            Self::Obvious => "obvious",
+        }
+    }
+
+    /// How much its word is worth, beside that of the others: what the User did
+    /// about this message comes before what they did not do.
+    const fn strength(self) -> i64 {
+        match self {
+            Self::Obvious => 1,
+            Self::Kept => 2,
+            Self::Import => 3,
+            Self::User => 4,
         }
     }
 }
@@ -103,8 +108,8 @@ pub struct Example {
 
 impl Example {
     /// The `message` with these `tokens`, whose `label` the account was told by
-    /// `source` at `learned_at` (UTC Unix milliseconds): the examples learned
-    /// last are kept the longest.
+    /// `source` at `learned_at` (UTC Unix milliseconds), which says how old the
+    /// example is.
     pub fn new(
         message: MessageId,
         label: Label,
@@ -180,7 +185,7 @@ struct Relabeled {
     learned_at: i64,
 }
 
-/// Gives examples the other label.
+/// Gives examples the other label, or the same one by a stronger source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelabelExamples {
     examples: Vec<Relabeled>,
@@ -218,15 +223,42 @@ fn count(label: Label, prepare: &Prepare<'_>) -> Result<usize, RejectionLogError
     Ok(usize::try_from(count.unwrap_or(0)).unwrap_or(0))
 }
 
-/// The label of an example, when it is still as it was read.
-fn found(known: Known, prepare: &Prepare<'_>) -> Result<Label, RejectionLogError> {
-    let label: Option<String> = prepare.query_optional(
-        "SELECT label FROM spam_examples WHERE message_id = ?1 AND recorded_seq = ?2",
+/// The label of an example, and how strong its source is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Word {
+    label: Label,
+    strength: i64,
+}
+
+impl Word {
+    fn new(label: Label, source: Source) -> Self {
+        let strength = source.strength();
+        Self { label, strength }
+    }
+
+    /// Whether nobody said so, and the other accounts are not to learn it.
+    fn is_obvious(self) -> bool {
+        self.strength == Source::Obvious.strength()
+    }
+
+    /// Whether it takes the place of `known`. Of two as strong the later has the
+    /// last word, and the same again says nothing.
+    fn replaces(self, known: Word) -> bool {
+        self.strength > known.strength
+            || (self.strength == known.strength && self.label != known.label)
+    }
+}
+
+/// What is known of an example, when it is still as it was read.
+fn found(known: Known, prepare: &Prepare<'_>) -> Result<Word, RejectionLogError> {
+    let word: Option<(String, i64)> = prepare.query_optional(
+        "SELECT label, strength FROM spam_examples WHERE message_id = ?1 AND recorded_seq = ?2",
         (stored(known.message), known.seq.cast_signed()),
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let label = label.ok_or(RejectionLogError::Outdated)?;
-    Ok(Label::stored(&label))
+    let (label, strength) = word.ok_or(RejectionLogError::Outdated)?;
+    let label = Label::stored(&label);
+    Ok(Word { label, strength })
 }
 
 /// Refuses an op that was made for another state than there is, and gives the
@@ -247,17 +279,21 @@ pub(crate) fn prepare(op: SpamOp, prepare: &Prepare<'_>) -> Result<SpamOp, Rejec
             Ok(SpamOp::RecordExample(RecordExample { seq, ..record }))
         }
         SpamOp::RelabelExamples(relabel) => {
+            // The labels of those that get another one.
+            let mut given = Vec::new();
             for relabeled in &relabel.examples {
-                if found(relabeled.example, prepare)? == relabeled.label {
+                let known = found(relabeled.example, prepare)?;
+                if !Word::new(relabeled.label, relabeled.source).replaces(known) {
                     return refused;
+                }
+                if relabeled.label != known.label {
+                    given.push(relabeled.label);
                 }
             }
             for label in Label::ALL {
-                let all = relabel.examples.len();
-                let joining = relabel.examples.iter().filter(|it| it.label == label);
-                let joining = joining.count();
+                let joining = given.iter().filter(|&&it| it == label).count();
                 let after = count(label, prepare)? + joining;
-                if after > SPAM_EXAMPLES_PER_LABEL_MAX + (all - joining) {
+                if after > SPAM_EXAMPLES_PER_LABEL_MAX + (given.len() - joining) {
                     return refused;
                 }
             }
@@ -282,12 +318,14 @@ pub(crate) fn apply(op: &SpamOp, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
             let pictures = Some(&record.pictures).filter(|hashes| !hashes.is_empty());
             tx.execute(
                 "INSERT INTO spam_examples
-                     (message_id, label, source, learned_at, recorded_seq, tokens, pictures)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     (message_id, label, source, strength, learned_at, recorded_seq, tokens,
+                      pictures)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 (
                     stored(record.message),
                     record.label.as_str(),
                     record.source.as_str(),
+                    record.source.strength(),
                     record.learned_at,
                     seq.cast_signed(),
                     &record.tokens,
@@ -300,12 +338,14 @@ pub(crate) fn apply(op: &SpamOp, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
             for relabeled in &relabel.examples {
                 tx.execute(
                     "UPDATE spam_examples
-                     SET label = ?2, source = ?3, learned_at = ?4, recorded_seq = ?5
+                     SET label = ?2, source = ?3, strength = ?4, learned_at = ?5,
+                         recorded_seq = ?6
                      WHERE message_id = ?1",
                     (
                         stored(relabeled.example.message),
                         relabeled.label.as_str(),
                         relabeled.source.as_str(),
+                        relabeled.source.strength(),
                         relabeled.learned_at,
                         seq.cast_signed(),
                     ),
@@ -375,66 +415,89 @@ pub(crate) fn rebuild(tx: &DerivedTx<'_>) -> Result<(), RejectionLogError> {
     tx.execute("DELETE FROM spam_tokens", ())?;
     let examples: Vec<i64> =
         tx.query_rows("SELECT message_id FROM spam_examples", (), |row| row.get(0))?;
-    // The token, then a bit for its label.
+    // The token, then a bit for its label and one for what is obvious.
     let mut seen: Vec<i64> = Vec::new();
     {
-        let mut read =
-            tx.statement("SELECT label, tokens FROM spam_examples WHERE message_id = ?1")?;
+        let mut read = tx
+            .statement("SELECT label, strength, tokens FROM spam_examples WHERE message_id = ?1")?;
         for message in examples {
             let example = read.query_optional([message], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                let label = Label::stored(&row.get::<_, String>(0)?);
+                let strength = row.get(1)?;
+                Ok((Word { label, strength }, row.get::<_, Vec<u8>>(2)?))
             })?;
-            if let Some((label, tokens)) = example {
-                let bit = i64::from(Label::stored(&label) == Label::Wanted);
-                seen.extend(unpacked(&tokens).map(|token| token << 1 | bit));
+            if let Some((word, tokens)) = example {
+                let is_wanted = i64::from(word.label == Label::Wanted);
+                let bits = is_wanted << 1 | i64::from(word.is_obvious());
+                seen.extend(unpacked(&tokens).map(|token| token << 2 | bits));
             }
         }
     }
     seen.sort_unstable();
-    let mut insert =
-        tx.statement("INSERT INTO spam_tokens (token, spam, wanted) VALUES (?1, ?2, ?3)")?;
-    for same in seen.chunk_by(|one, other| one >> 1 == other >> 1) {
-        let wanted: i64 = same.iter().map(|it| it & 1).sum();
-        let spam: i64 = same.iter().map(|it| 1 - (it & 1)).sum();
-        insert.execute((same[0] >> 1, spam, wanted))?;
+    let mut insert = tx.statement(
+        "INSERT INTO spam_tokens (token, spam, wanted, obvious) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for same in seen.chunk_by(|one, other| one >> 2 == other >> 2) {
+        let wanted: i64 = same.iter().map(|it| it >> 1 & 1).sum();
+        let spam: i64 = same.iter().map(|it| 1 - (it >> 1 & 1)).sum();
+        let obvious: i64 = same.iter().map(|it| it & 1).sum();
+        insert.execute((same[0] >> 2, spam, wanted, obvious))?;
     }
     Ok(())
 }
 
+/// How the counts of one token change.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Change {
+    spam: i64,
+    wanted: i64,
+    /// Of the spam, that of [`Source::Obvious`].
+    obvious: i64,
+}
+
 /// How the counts of the tokens change with a batch.
 #[derive(Default)]
-struct Changes(BTreeMap<i64, (i64, i64)>);
+struct Changes(BTreeMap<i64, Change>);
 
 impl Changes {
-    fn add(&mut self, tokens: &[u8], label: Label, count: i64) {
-        let (spam, wanted) = label.counts(count);
+    fn add(&mut self, tokens: &[u8], word: Word, count: i64) {
         for token in unpacked(tokens) {
             let change = self.0.entry(token).or_default();
-            *change = (change.0 + spam, change.1 + wanted);
+            match word.label {
+                Label::Spam => change.spam += count,
+                Label::Wanted => change.wanted += count,
+            }
+            if word.is_obvious() {
+                change.obvious += count;
+            }
         }
     }
 
     fn write(&self, tx: &DerivedTx<'_>) -> Result<(), RejectionLogError> {
         let mut add = tx.statement(
-            "INSERT INTO spam_tokens (token, spam, wanted) VALUES (?1, ?2, ?3)
+            "INSERT INTO spam_tokens (token, spam, wanted, obvious) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (token) DO UPDATE
-                 SET spam = spam + excluded.spam, wanted = wanted + excluded.wanted",
+                 SET spam = spam + excluded.spam, wanted = wanted + excluded.wanted,
+                     obvious = obvious + excluded.obvious",
         )?;
         // What is taken away was counted, so there is a row.
         let mut take = tx.statement(
-            "UPDATE spam_tokens SET spam = spam + ?2, wanted = wanted + ?3 WHERE token = ?1",
+            "UPDATE spam_tokens
+             SET spam = spam + ?2, wanted = wanted + ?3, obvious = obvious + ?4 WHERE token = ?1",
         )?;
         let mut clear =
             tx.statement("DELETE FROM spam_tokens WHERE token = ?1 AND spam = 0 AND wanted = 0")?;
-        for (&token, &(spam, wanted)) in &self.0 {
-            if (spam, wanted) == (0, 0) {
+        for (&token, &change) in &self.0 {
+            if change == Change::default() {
                 continue;
             }
-            if spam >= 0 && wanted >= 0 {
-                add.execute((token, spam, wanted))?;
+            let row = (token, change.spam, change.wanted, change.obvious);
+            // More obvious ones than spam: some of what was there left.
+            if change.wanted >= 0 && change.obvious >= 0 && change.spam >= change.obvious {
+                add.execute(row)?;
                 continue;
             }
-            if take.execute((token, spam, wanted))? != 1 {
+            if take.execute(row)? != 1 {
                 return Err(RejectionLogError::NotCounted);
             }
             clear.execute([token])?;
@@ -511,7 +574,7 @@ pub fn is_outdated(error: &StoreError) -> bool {
 /// An example of the table.
 struct Kept {
     known: Known,
-    label: Label,
+    word: Word,
     tokens: Vec<u8>,
 }
 
@@ -519,7 +582,8 @@ struct Reader<'s>(tabellarius_store::SnapshotStatement<'s>);
 
 impl<'s> Reader<'s> {
     fn new(snapshot: &'s Snapshot<'_>) -> Result<Self, StoreError> {
-        let read = "SELECT label, recorded_seq, tokens FROM spam_examples WHERE message_id = ?1";
+        let read = "SELECT label, recorded_seq, tokens, strength FROM spam_examples
+                    WHERE message_id = ?1";
         snapshot.statement(read).map(Self)
     }
 
@@ -531,7 +595,10 @@ impl<'s> Reader<'s> {
                     message,
                     seq: row.get::<_, i64>(1)?.cast_unsigned(),
                 },
-                label: Label::stored(&row.get::<_, String>(0)?),
+                word: Word {
+                    label: Label::stored(&row.get::<_, String>(0)?),
+                    strength: row.get(3)?,
+                },
                 tokens: row.get(2)?,
             });
             Ok(())
@@ -540,18 +607,61 @@ impl<'s> Reader<'s> {
     }
 }
 
-/// What `examples` change, given what there is. Of all of a label, there and new,
-/// the latest are kept.
+/// An example that may have to leave.
+struct Place {
+    strength: i64,
+    learned_at: i64,
+    message: MessageId,
+}
+
+/// The turn in which an example of this strength leaves, the first first. An old one
+/// goes before any later one of a source that says what the User wants or did. What
+/// only the filter said takes no place of what the User said, however old that is.
+fn turn(strength: i64, is_old: bool) -> i64 {
+    const USER: i64 = Source::User.strength();
+    const OBVIOUS: i64 = Source::Obvious.strength();
+    match (is_old, strength) {
+        (true, USER) => USER + 1,
+        (true, weaker) => weaker,
+        // After all that is old but the word of the User.
+        (false, OBVIOUS) => USER,
+        (false, stronger) => USER + stronger,
+    }
+}
+
+/// Which of the examples of a label leave when `excess` are too many at `now`. The
+/// latest [`SPAM_EXAMPLES_RECENT`] stay whatever told their label, but for what only
+/// the filter said.
+fn leaving(mut there: Vec<Place>, excess: usize, now: i64) -> Vec<MessageId> {
+    let old_after = i64::try_from(SPAM_EXAMPLES_OLD_AFTER.as_millis()).unwrap_or(i64::MAX);
+    let old_before = now.saturating_sub(old_after);
+    there.sort_unstable_by_key(|it| std::cmp::Reverse((it.learned_at, it.message)));
+    let mut recent = 0;
+    there.retain(|it| {
+        let stays = it.strength != Source::Obvious.strength() && recent < SPAM_EXAMPLES_RECENT;
+        recent += usize::from(stays);
+        !stays
+    });
+    there.sort_by_key(|it| {
+        let turn = turn(it.strength, it.learned_at < old_before);
+        (turn, it.learned_at, it.message)
+    });
+    there.iter().take(excess).map(|it| it.message).collect()
+}
+
+/// What `examples` change at `now`, given what there is.
 fn plan(
     snapshot: &Snapshot<'_>,
     examples: BTreeMap<MessageId, Example>,
+    now: i64,
 ) -> Result<Training, StoreError> {
     let mut reader = Reader::new(snapshot)?;
     // With what the message is now, when it is an example.
     let mut coming = BTreeMap::new();
     for (message, example) in examples {
         let kept = reader.read(message)?;
-        if kept.as_ref().is_none_or(|kept| kept.label != example.label) {
+        let word = Word::new(example.label, example.source);
+        if kept.as_ref().is_none_or(|kept| word.replaces(kept.word)) {
             coming.insert(message, (example, kept));
         }
     }
@@ -560,13 +670,16 @@ fn plan(
         let of_label = coming
             .values()
             .filter(|(example, _)| example.label == label);
-        let mut oldest: Vec<_> = of_label
-            .map(|(example, _)| (example.learned_at, example.message))
+        let mut after: Vec<_> = of_label
+            .map(|(example, _)| Place {
+                strength: example.source.strength(),
+                learned_at: example.learned_at,
+                message: example.message,
+            })
             .collect();
-        let relabeled = coming
-            .values()
-            .filter(|(example, kept)| kept.is_some() && example.label == label.other());
-        let leaving = relabeled.count();
+        // Those of this label that are replaced, some of them by the same label.
+        let replaced = coming.values().filter_map(|(_, kept)| kept.as_ref());
+        let replaced = replaced.filter(|kept| kept.word.label == label).count();
         let mut there = 0;
         snapshot
             .statement(COUNT)?
@@ -574,25 +687,27 @@ fn plan(
                 there = usize::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
                 Ok(())
             })?;
-        let excess = (there + oldest.len()).saturating_sub(leaving + SPAM_EXAMPLES_PER_LABEL_MAX);
+        let excess = (there + after.len()).saturating_sub(replaced + SPAM_EXAMPLES_PER_LABEL_MAX);
         if excess == 0 {
             continue;
         }
-        let most = i64::try_from(excess + leaving).unwrap_or(i64::MAX);
         snapshot
-            .statement(OLDEST)?
-            .each_row((label.as_str(), most), |row| {
-                let message = u64::try_from(row.get::<_, i64>(1)?).ok();
+            .statement(PLACES)?
+            .each_row([label.as_str()], |row| {
+                let message = u64::try_from(row.get::<_, i64>(2)?).ok();
                 if let Some(message) = message.and_then(std::num::NonZeroU64::new) {
                     let message = MessageId::from_allocated(message);
                     if !coming.contains_key(&message) {
-                        oldest.push((row.get(0)?, message));
+                        after.push(Place {
+                            strength: row.get(0)?,
+                            learned_at: row.get(1)?,
+                            message,
+                        });
                     }
                 }
                 Ok(())
             })?;
-        oldest.sort_unstable();
-        forgotten.extend(oldest.into_iter().take(excess).map(|(_, message)| message));
+        forgotten.extend(leaving(after, excess, now));
     }
 
     let mut changes = Changes::default();
@@ -602,17 +717,18 @@ fn plan(
             Some((_, kept)) => kept,
             None => reader.read(message)?,
         };
-        // One that is new and older than all those kept is none.
+        // One that is new and would be the first to leave is none.
         if let Some(kept) = kept {
-            changes.add(&kept.tokens, kept.label, -1);
+            changes.add(&kept.tokens, kept.word, -1);
             forget.push(kept.known);
         }
     }
     let (mut relabeled, mut recorded) = (Vec::new(), Vec::new());
     for (example, kept) in coming.into_values() {
+        let word = Word::new(example.label, example.source);
         if let Some(kept) = kept {
-            changes.add(&kept.tokens, kept.label, -1);
-            changes.add(&kept.tokens, example.label, 1);
+            changes.add(&kept.tokens, kept.word, -1);
+            changes.add(&kept.tokens, word, 1);
             relabeled.push(Relabeled {
                 example: kept.known,
                 label: example.label,
@@ -620,7 +736,7 @@ fn plan(
                 learned_at: example.learned_at,
             });
         } else {
-            changes.add(&example.tokens, example.label, 1);
+            changes.add(&example.tokens, word, 1);
             recorded.push(SpamOp::RecordExample(RecordExample {
                 message: example.message,
                 label: example.label,
@@ -646,8 +762,8 @@ fn plan(
     Ok(Training { ops, changes })
 }
 
-pub(crate) const OLDEST: &str = "SELECT learned_at, message_id FROM spam_examples
-     WHERE label = ?1 ORDER BY learned_at, message_id LIMIT ?2";
+pub(crate) const PLACES: &str = "SELECT strength, learned_at, message_id FROM spam_examples
+     WHERE label = ?1";
 
 /// Whether the counts wait for their builder, as those of an account that was
 /// there before this table.
@@ -678,25 +794,38 @@ fn check(count: usize) -> Result<(), TrainingError> {
     }
 }
 
-/// What `account` has to write to learn from `examples`, of which there are
-/// [`SPAM_EXAMPLES_PER_BATCH`] at most.
+/// What `account` has to write to learn from `examples` at `now` (UTC Unix
+/// milliseconds), of which there are [`SPAM_EXAMPLES_PER_BATCH`] at most.
 ///
-/// A message is one example, whose label is the last it was given; the same label
-/// again changes nothing. The latest [`SPAM_EXAMPLES_PER_LABEL_MAX`] of each label
-/// are kept.
+/// A message is one example, whose label is the last it was given by the strongest
+/// [`Source`] that spoke of it; the same again changes nothing.
+///
+/// Of each label [`SPAM_EXAMPLES_PER_LABEL_MAX`] are kept. The latest
+/// [`SPAM_EXAMPLES_RECENT`] of them stay whatever told their label. Of the others
+/// those older than [`SPAM_EXAMPLES_OLD_AFTER`] leave first, then the weakest, then the
+/// oldest: what an account wants changes, and one that imported years of mail or
+/// moved much of it learns the new as well. [`Source::Obvious`] has no such share and
+/// never takes the place of a word of the User.
 pub async fn train(
     store: &Store,
     account: AccountId,
     examples: Vec<Example>,
+    now: i64,
 ) -> Result<Training, TrainingError> {
     check(examples.len())?;
     build_counts(store, account).await?;
-    let examples = examples
-        .into_iter()
-        .map(|example| (example.message, example));
-    let examples: BTreeMap<_, _> = examples.collect();
+    let mut last: BTreeMap<MessageId, Example> = BTreeMap::new();
+    for mut example in examples {
+        // One of the future would be the latest for ever.
+        example.learned_at = example.learned_at.min(now);
+        let strength = example.source.strength();
+        let known = last.get(&example.message);
+        if known.is_none_or(|known| known.source.strength() <= strength) {
+            last.insert(example.message, example);
+        }
+    }
     let name = DatabaseName::Account(account);
-    let planned = store.read_snapshot(name, move |snapshot| plan(snapshot, examples));
+    let planned = store.read_snapshot(name, move |snapshot| plan(snapshot, last, now));
     Ok(planned.await?)
 }
 
@@ -717,7 +846,7 @@ pub async fn untrain(
         let mut examples = Vec::new();
         for message in messages {
             if let Some(kept) = reader.read(message)? {
-                changes.add(&kept.tokens, kept.label, -1);
+                changes.add(&kept.tokens, kept.word, -1);
                 examples.push(kept.known);
             }
         }
@@ -734,6 +863,51 @@ pub(crate) const TOTALS: &str = "SELECT label, count(*) FROM spam_examples GROUP
 pub(crate) const COUNTS: &str = "SELECT spam, wanted FROM spam_tokens WHERE token = ?1";
 pub(crate) const PICTURES: &str =
     "SELECT label, pictures FROM spam_examples WHERE pictures IS NOT NULL";
+
+/// How many examples `account` has; none while its counts wait for their builder.
+/// Asking is no use of the account.
+pub(super) async fn totals(
+    store: &Store,
+    account: AccountId,
+) -> Result<Option<Counts>, StoreError> {
+    if is_waiting(store, account).await? {
+        return Ok(None);
+    }
+    let count = store.read_aside(DatabaseName::Account(account), |connection| {
+        let mut counts = Counts::default();
+        let mut totals = connection.prepare(TOTALS)?;
+        let mut totals = totals.query(())?;
+        while let Some(row) = totals.next()? {
+            match Label::stored(&row.get::<_, String>(0)?) {
+                Label::Spam => counts.spam = row.get(1)?,
+                Label::Wanted => counts.wanted = row.get(1)?,
+            }
+        }
+        Ok(counts)
+    });
+    count.await.map(Some)
+}
+
+pub(crate) const OBVIOUS: &str =
+    "SELECT count(*) FROM spam_examples WHERE label = 'spam' AND strength = ?1";
+
+/// How many of the examples of `account` the others may learn from, as
+/// [`totals`] says how many there are.
+pub(super) async fn totals_for_others(
+    store: &Store,
+    account: AccountId,
+) -> Result<Option<Counts>, StoreError> {
+    let Some(all) = totals(store, account).await? else {
+        return Ok(None);
+    };
+    let obvious = store.read_aside(DatabaseName::Account(account), |connection| {
+        connection.query_row(OBVIOUS, [Source::Obvious.strength()], |row| {
+            row.get::<_, u32>(0)
+        })
+    });
+    let spam = all.spam.saturating_sub(obvious.await?);
+    Ok(Some(Counts { spam, ..all }))
+}
 
 /// What `account` learned that is about the message `tokens` are of; none while
 /// its counts wait for their builder ([`build_counts`]).
@@ -794,4 +968,4 @@ pub async fn learned(
 
 #[cfg(test)]
 #[path = "examples_tests.rs"]
-mod tests;
+pub(super) mod tests;

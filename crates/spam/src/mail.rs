@@ -170,6 +170,12 @@ impl Mail {
         bytes.get(self.received_from..).unwrap_or(bytes)
     }
 
+    /// Whether a layer had its texts read.
+    #[cfg(test)]
+    pub(crate) fn has_read_content(&self) -> bool {
+        self.content.initialized()
+    }
+
     /// Its bytes. Work on them goes through
     /// [`Compute::run`](crate::Compute::run).
     pub fn bytes(&self) -> &[u8] {

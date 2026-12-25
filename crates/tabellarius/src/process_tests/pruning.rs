@@ -1,10 +1,12 @@
 //! The old changes of every account, which the shipped server prunes: it
 //! finds the accounts in its directory, one after the other.
 
+use tabellarius_directory::AccountChange;
 use tabellarius_store::{MailboxFamily, MailboxName, MailboxOp, MailboxRole};
 use tabellarius_types::limits::MAINTENANCE_INTERVAL;
 
 use super::*;
+use crate::spam::teachers;
 use crate::supervisor::account_after;
 
 const COUNT_CHANGES: &str = "SELECT count(*) FROM changelog";
@@ -65,6 +67,14 @@ fn the_server_prunes_the_old_changes_of_every_account_it_has() {
         assert_eq!(account_after(&directory, Some(first)), Some(second));
         assert_eq!(account_after(&directory, Some(second)), None);
         assert!(changes(&store, first).await > 0);
+        // A closed account keeps its turn, and teaches the filter of nobody else.
+        assert_eq!(teachers(&directory), [first, second]);
+        let actor = Actor::new(Principal::System);
+        let closed = AccountChange::Delete;
+        let closed = directory.change_account(&store, actor, 0, address("user02"), closed);
+        closed.await.expect("closed");
+        assert_eq!(teachers(&directory), [first]);
+        assert_eq!(account_after(&directory, Some(first)), Some(second));
         directory.finish().await;
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");

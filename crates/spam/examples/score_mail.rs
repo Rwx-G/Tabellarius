@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tabellarius_spam::content::Content;
-use tabellarius_spam::statistics::{Counts, Learned, Said, Supplement, Tokens, judge as compare};
+use tabellarius_spam::statistics::{
+    Counts, Judgement, Learned, Said, Supplement, Tokens, judge as compare,
+};
 use tabellarius_spam::{AuthorProof, MessageContent, Score, ServerFindings};
 use tabellarius_types::limits::{
     SPAM_EXAMPLES_ENOUGH, SPAM_EXAMPLES_PER_LABEL_MAX, SPAM_JUNK_THRESHOLD_DEFAULT,
@@ -346,7 +348,7 @@ fn learn(directories: [&Path; 2], how: ReadTokens, out: &mut impl Write) -> Exit
                         let junk = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
                         told.messages += 1;
                         told.points += usize::from(points > Score::ZERO);
-                        told.most += usize::from(points >= Score::points(5));
+                        told.most += usize::from(points >= Judgement::MOST_POINTS);
                         told.junk[0] += usize::from(score >= junk);
                         told.junk[1] += usize::from(score + points >= junk);
                     }

@@ -7,8 +7,9 @@
 //! pipeline is slower than that, messages pile up, and the test fails.
 //!
 //! Its spam filter has the layers that say who sent a message, which client brought
-//! it and what it says, the greylist, as a server has, and one of the test, which
-//! reads every byte of a message on a thread of the store as the layers to come do.
+//! it and what it says, the greylist and the one that compares it with what its
+//! account learned, which is as much as an account keeps, as a server has, and one of
+//! the test, which reads every byte of a message on a thread of the store.
 //! No two messages come from one domain, so that every one has lookups to wait for,
 //! at a nameserver near by. The client has no name, so the greylist is read for each.
 //!
@@ -30,23 +31,26 @@ use tabellarius_delivery::{
 use tabellarius_directory::Directory;
 use tabellarius_dns::{BlocklistAnswer, Question, TestResult};
 use tabellarius_spam::reputation::{Ask, Pending, Reputation, Settings, Wanted};
+use tabellarius_spam::statistics::{AccountStatistics, Label};
 use tabellarius_spam::{
-    Cause, ClientChecks, Compute, Connection, FilePolicy, Files, Greylist, Greylisting, Layers,
-    Mail, MessageContent, OrdinarySigns, Patience, Refusals, Score, SenderAuthentication,
-    SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound, Session,
-    TrustedForwarders,
+    AccountLayer, AccountRound, Cause, ClientChecks, Compute, Connection, FilePolicy, Files,
+    Greylist, Greylisting, Layers, Mail, MessageContent, OrdinarySigns, Patience, Refusals, Score,
+    SenderAuthentication, SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound,
+    Session, TrustedForwarders, VerdictRecord,
 };
-use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, Store};
+use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, MailboxName, Store, WhichMessage};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Standing, Switch};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
-use tabellarius_types::limits::{GLIBC_MALLOC_ARENAS, GREYLIST_WAIT};
+use tabellarius_types::limits::{GLIBC_MALLOC_ARENAS, GREYLIST_WAIT, SPAM_EXAMPLES_PER_LABEL_MAX};
 use tabellarius_types::peer::{OriginalClient, Peer};
 use tabellarius_types::{Clock, SystemClock};
 
 #[path = "support/filter.rs"]
 mod filter;
+#[path = "support/learned.rs"]
+mod learned;
 #[path = "support/mix.rs"]
 mod mix;
 mod support;
@@ -219,6 +223,16 @@ impl Site {
             let (now, name) = (SystemClock.now_unix_ms(), format!("user{number:02}"));
             accounts.push(add_account(&store, &directory, now, &name).await);
         }
+        // Of messages that never come.
+        let examples = (1..=2 * SPAM_EXAMPLES_PER_LABEL_MAX).map(|number| {
+            let label = Label::ALL[number % 2];
+            let text = received(1_000_000 + number);
+            learned::example(&store, number as u64, label, &text)
+        });
+        let examples: Vec<_> = examples.collect();
+        for &account in &accounts {
+            learned::learn(&store, account, &examples).await;
+        }
         let clock = Arc::new(SystemClock);
         let dns = Arc::new(resolver_of(&root, nameserver, answer_after, published).await);
         let lists = Arc::new(Lists {
@@ -237,7 +251,11 @@ impl Site {
             .with(OrdinarySigns)
             .with(MessageContent::new(Arc::clone(&services)))
             .with(Greylist::new(&store));
-        let layers = Layers::none().then_server(round).then_server(second);
+        let learned = AccountStatistics::new(&store, || true);
+        let layers = Layers::none()
+            .then_server(round)
+            .then_server(second)
+            .then_account(AccountRound::new().with(learned));
         let delivery = judged_by(clock.clone(), layers);
         let directory = Arc::new(directory);
         Self {
@@ -535,6 +553,17 @@ fn the_pipeline_sustains_the_required_rate() {
         for found in ["spf=pass ", "dkim=fail ", "dmarc=pass "] {
             assert!(text.contains(found), "{found}: {}", &text[..500]);
         }
+        // Nor was the one that has the account look at what it learned.
+        let mailbox = MailboxName::parse("INBOX").expect("a name");
+        let uid = last.place.uid;
+        let which = WhichMessage::Place { mailbox, uid };
+        let found = site.store.judged_messages(last.account, which).await;
+        let found = found.expect("read");
+        let verdict = found[0].verdict.as_deref().expect("it was judged");
+        let verdict = VerdictRecord::from_bytes(verdict).expect("of this build");
+        let mut signals = verdict.signals.iter();
+        let compared = signals.any(|signal| signal.layer == AccountStatistics::NAME);
+        assert!(compared, "{verdict:?}");
         site.directory.finish().await;
     });
 }

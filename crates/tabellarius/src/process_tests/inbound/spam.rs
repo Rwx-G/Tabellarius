@@ -43,6 +43,7 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
         "    sender         arc none",
         "    sender         dkim none",
         "    layer          pictures",
+        "    layer          statistics",
     ] {
         assert!(explained.lines().any(|shown| shown == line), "{explained}");
     }
@@ -51,6 +52,7 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
     // The threshold holds for the next message, and the verdict of the first
     // one stays as it was.
     site.administer(&["config", "set", "spam.junk_threshold", "9"]);
+    site.administer(&["config", "set", "spam.server_statistics", "false"]);
     send(at, 2);
     let second = explain(&["--mailbox", "INBOX", "--uid", "2"]);
     assert!(second.contains("    junk from      9.00\n"), "{second}");

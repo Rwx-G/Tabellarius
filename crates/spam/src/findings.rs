@@ -251,6 +251,8 @@ pub struct JudgedLayer {
     /// Why it was not evaluated, by the name of the [`Cause`]; none when it
     /// was.
     pub not_evaluated: Option<String>,
+    /// The points of its signals, the ones not kept included.
+    pub score: Score,
 }
 
 /// What some layers found together.
@@ -268,9 +270,12 @@ pub(crate) struct Found {
 
 impl Found {
     fn add(&mut self, layer: &str, report: Result<AccountReport, Cause>) {
+        let signals = report.iter().flat_map(|report| &report.signals);
+        let score: Score = signals.map(|signal| signal.score).sum();
         self.layers.push(JudgedLayer {
             name: layer.to_owned(),
             not_evaluated: report.as_ref().err().map(|cause| cause.name().to_owned()),
+            score,
         });
         let Ok(AccountReport {
             mut signals,
@@ -282,7 +287,7 @@ impl Found {
         };
         self.files_to_junk |= files_to_junk;
         self.facts = std::mem::take(&mut self.facts).and(facts);
-        self.score = self.score + signals.iter().map(|signal| signal.score).sum();
+        self.score = self.score + score;
         if signals.len() > SPAM_SIGNALS_PER_LAYER_MAX {
             let left_out = signals.len() - SPAM_SIGNALS_PER_LAYER_MAX;
             let left_out = u32::try_from(left_out).unwrap_or(u32::MAX);

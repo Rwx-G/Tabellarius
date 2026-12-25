@@ -3600,6 +3600,10 @@ const _: () = assert!(
 /// this many in all.
 pub const SPAM_TOKEN_WINDOW: usize = 3;
 
+/// The words read of a message. As many as its shown text can have between spaces, so
+/// this cuts only one whose characters stand for several each.
+pub const SPAM_WORDS_READ_MAX: usize = SPAM_SHOWN_TEXT_MAX_BYTES / 3;
+
 /// The longest word that is a token as it is, in characters.
 pub const SPAM_WORD_MAX_CHARACTERS: usize = 32;
 
@@ -3637,7 +3641,65 @@ pub const SPAM_WORDS_NAMED_MAX: usize = 5;
 /// own (FR-31).
 pub const SPAM_EXAMPLES_ENOUGH: u32 = 200;
 
-const _: () = assert!((SPAM_EXAMPLES_ENOUGH as usize) < SPAM_EXAMPLES_PER_LABEL_MAX);
+/// The examples of each kind from which what an account learned has all its
+/// weight against a message.
+pub const SPAM_EXAMPLES_SURE: u32 = 400;
+
+const _: () = assert!(
+    SPAM_EXAMPLES_ENOUGH < SPAM_EXAMPLES_SURE
+        && (SPAM_EXAMPLES_SURE as usize) < SPAM_EXAMPLES_PER_LABEL_MAX
+);
+
+/// The examples of spam that must have the words a message is told by before what
+/// they say has all its weight: one or two may be a mistake, or the forged copy of a
+/// letter the account wants.
+pub const SPAM_EXAMPLES_SEVERAL: u32 = 6;
+
+/// The examples of a label that are kept because they are the latest, whatever told
+/// their label: as many as an account needs to stand on what is recent alone. They
+/// are a fifth, so what the User said long ago is still most of it.
+pub const SPAM_EXAMPLES_RECENT: usize = SPAM_EXAMPLES_ENOUGH as usize;
+
+/// How long an example is worth more than a later one of a weaker source. It is a year
+/// and a month, so that mail that comes once a year finds that of the last time.
+pub const SPAM_EXAMPLES_OLD_AFTER: Duration = Duration::from_secs(395 * 24 * 60 * 60);
+
+const _: () = assert!(
+    SPAM_EXAMPLES_RECENT < SPAM_EXAMPLES_PER_LABEL_MAX / 2
+        && SPAM_EXAMPLES_SEVERAL < SPAM_EXAMPLES_ENOUGH
+);
+
+/// The messages whose tokens are kept in memory, for the copies of the other
+/// accounts they are for.
+pub const SPAM_TOKENS_KEPT_MESSAGES: usize = 4;
+
+/// The accounts that must have a token, and examples of a label, before the
+/// server tells the others: fewer could tell whose they are. Whoever has all of them
+/// but one can ask about that one, and one person often has two or three.
+pub const SPAM_SERVER_ACCOUNTS_MIN: usize = 5;
+
+/// The accounts the statistics of the server are made of, drawn anew each day.
+pub const SPAM_SERVER_ACCOUNTS_MAX: usize = 100;
+
+/// The examples of a label an account has to have to count for that label.
+pub const SPAM_SERVER_EXAMPLES_MIN: u32 = 20;
+
+/// The examples of an account a token has to be in.
+pub const SPAM_SERVER_TOKEN_EXAMPLES_MIN: u32 = 3;
+
+/// The tokens the statistics of the server have, those that tell the most.
+pub const SPAM_SERVER_TOKENS_MAX: usize = 500_000;
+
+/// The parts of the tokens the statistics of the server are made in, one after the
+/// other: the memory it takes and the time `global.db` waits are those of one.
+pub const SPAM_SERVER_PARTS: usize = 256;
+
+/// How often the statistics of the server are made again.
+pub const SPAM_SERVER_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long after a start they are first made again: a server that starts again and
+/// again has other things to do.
+pub const SPAM_SERVER_REFRESH_DELAY: Duration = Duration::from_secs(10 * 60);
 
 /// The signals kept of one spam layer for one message. The points of the
 /// others count all the same.
@@ -3725,21 +3787,23 @@ const SPAM_FACT_GROWTH: usize = 20;
 pub const SPAM_SIGNAL_POINTS_MAX: i32 = 1_000;
 
 /// The longest verdict beside a message, in bytes. The texts that explain the
-/// signals are cut first, then the signals that tell the least are left out.
-pub const SPAM_RECORD_MAX_BYTES: usize = 8 * 1024;
+/// signals are cut first, then the signals that tell the least are left out. The
+/// facts are whole.
+pub const SPAM_RECORD_MAX_BYTES: usize = 8 * 1024 + SPAM_FACTS_MAX_BYTES;
 
 /// The longest findings beside the envelope of a message that waits for its
-/// accounts, in bytes: as much as in a verdict, and the facts whole.
-pub const SPAM_FINDINGS_RECORD_MAX_BYTES: usize = SPAM_RECORD_MAX_BYTES + SPAM_FACTS_MAX_BYTES;
+/// accounts, in bytes: as much as in a verdict.
+pub const SPAM_FINDINGS_RECORD_MAX_BYTES: usize = SPAM_RECORD_MAX_BYTES;
 
 const _: () = assert!(
     // The name of the cause a layer was not evaluated for is a short word.
-    SPAM_LAYERS_MAX * (SPAM_LAYER_NAME_MAX_BYTES + 16) <= SPAM_RECORD_MAX_BYTES / 4,
+    SPAM_LAYERS_MAX * (SPAM_LAYER_NAME_MAX_BYTES + 16)
+        <= (SPAM_RECORD_MAX_BYTES - SPAM_FACTS_MAX_BYTES) / 4,
     "the names of the layers leave too little room for what they found"
 );
 
 const _: () = assert!(
-    2 * AUTHENTICATION_HEADER_MAX_BYTES <= SPAM_RECORD_MAX_BYTES / 2,
+    2 * AUTHENTICATION_HEADER_MAX_BYTES <= (SPAM_RECORD_MAX_BYTES - SPAM_FACTS_MAX_BYTES) / 2,
     "who sent a message leaves too little room for what the layers found"
 );
 

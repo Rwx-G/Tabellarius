@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent, is_known};
+use tabellarius_spam::statistics::{AccountStatistics, Label};
+use tabellarius_spam::{AccountRound, Layers, SpamFamily, VerdictRecord};
 use tabellarius_store::{
-    Batch, ChangePosition, DatabaseName, Departed, FlagAction, FlagChange, Keyword, MailboxName,
-    MailboxOp, MailboxRole, Store, WhichMessage,
+    Batch, ChangePosition, DatabaseName, Departed, DerivedBuild, FlagAction, FlagChange, Keyword,
+    MailboxName, MailboxOp, MailboxRole, Store, WhichMessage,
 };
 use tabellarius_types::actor::Origin;
 use tabellarius_types::id::AccountId;
@@ -23,6 +25,10 @@ use tabellarius_types::limits::CHANGE_LOG_RETENTION;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
 
+#[path = "support/filter.rs"]
+mod filter;
+#[path = "support/learned.rs"]
+mod learned;
 mod support;
 
 use support::{change, check_mail, mailbox_of, start, system};
@@ -156,6 +162,66 @@ async fn a_delivery_counts_the_messages_that_were_there() {
         let judged: Vec<_> = found.iter().map(|one| one.verdict.is_some()).collect();
         assert_eq!(judged, [uid == 6], "{uid}");
     }
+}
+
+/// It has no table of examples: the counts wait for their builder, and the first
+/// message that comes has them built.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_learns_and_its_mail_is_judged_by_that() {
+    let copy = copy("learns");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT + 1_000));
+    let (store, directory) = start(&copy.0, Arc::clone(&clock)).await;
+    let account = the_account(&store, &directory).await;
+    let statistics = AccountStatistics::new(&store, || true);
+    let layers = Layers::none().then_account(AccountRound::new().with(statistics));
+    let delivery = filter::judged_by(clock, layers);
+    let judged = async |uid: u32, text: &str| {
+        let length = text.len();
+        let (client, text) = (OriginalClient::default(), Cursor::new(text.to_owned()));
+        let from = ReturnPath::null();
+        let message = IncomingMessage::mail(&from, &[], client, AT + 1_000, length, text);
+        let to = [Recipient { account, tag: None }];
+        let delivered = delivery.deliver(&store, &directory, message, &to).await;
+        assert_eq!(delivered.expect("delivered").place.uid, uid);
+        let mailbox = MailboxName::parse("INBOX").expect("a name");
+        let which = WhichMessage::Place { mailbox, uid };
+        let found = store.judged_messages(account, which).await.expect("read");
+        let verdict = found[0].verdict.as_deref().expect("it was judged");
+        VerdictRecord::from_bytes(verdict).expect("of this build")
+    };
+    let is_waiting = async || {
+        let name = DatabaseName::Account(account);
+        let build = store.derived_build::<SpamFamily>(name, "spam_tokens").await;
+        build.expect("read") != DerivedBuild::Done
+    };
+    let spam = "Subject: Cheap watches\r\n\r\nBuy the best cheap watches online today\r\n";
+    let wanted = "Subject: Lunch\r\n\r\nShall we have lunch near the station at noon\r\n";
+    assert!(is_waiting().await, "the older build had no such table");
+    let first = judged(6, spam).await;
+    assert!(!is_waiting().await);
+    assert_eq!(first.signals, []);
+    assert!(
+        first
+            .layers
+            .iter()
+            .all(|layer| layer.not_evaluated.is_none())
+    );
+
+    // The first message was there before the table.
+    let examples = [(1, Label::Wanted, wanted), (6, Label::Spam, spam)];
+    let examples =
+        examples.map(|(id, label, text)| learned::example(&store, id, label, text.as_bytes()));
+    learned::learn(&store, account, &examples).await;
+    let second = judged(7, spam).await;
+    let [signal] = &second.signals[..] else {
+        panic!("{:?}", second.signals);
+    };
+    let detail = signal.detail.as_deref().expect("it says why");
+    assert!(
+        detail.contains("learned from 1 spam and 1 wanted"),
+        "{detail}"
+    );
+    assert_eq!(check_mail(&store, account).await, 7);
 }
 
 /// It has neither floors nor what wakes a session, until this build gives them.

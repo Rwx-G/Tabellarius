@@ -352,7 +352,7 @@ pub(crate) fn auth_of_nobody() -> Arc<Auth> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{self, Cursor};
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
@@ -492,10 +492,10 @@ mod tests {
     }
 
     /// A store of its own directory, with the clock it reads.
-    struct Site {
+    pub(crate) struct Site {
         root: PathBuf,
-        clock: Arc<ManualClock>,
-        store: Arc<Store>,
+        pub(crate) clock: Arc<ManualClock>,
+        pub(crate) store: Arc<Store>,
     }
 
     impl Drop for Site {
@@ -505,7 +505,7 @@ mod tests {
     }
 
     impl Site {
-        async fn open(label: &str) -> Self {
+        pub(crate) async fn open(label: &str) -> Self {
             let root =
                 std::env::temp_dir().join(format!("tabellarius-{label}-{}", std::process::id()));
             std::fs::create_dir_all(root.join("data")).expect("created");

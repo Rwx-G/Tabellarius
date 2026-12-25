@@ -3,10 +3,12 @@
 use std::fmt;
 
 use tabellarius_types::limits::{
-    SPAM_EXAMPLES_ENOUGH, SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_TOKENS_COUNTED_MAX,
-    SPAM_TOKENS_COUNTED_MIN, SPAM_WORDS_NAMED_MAX,
+    SPAM_EXAMPLES_ENOUGH, SPAM_EXAMPLES_SEVERAL, SPAM_EXAMPLES_SURE, SPAM_JUNK_THRESHOLD_DEFAULT,
+    SPAM_TOKENS_COUNTED_MAX, SPAM_TOKENS_COUNTED_MIN, SPAM_WORDS_NAMED_MAX,
 };
 
+use crate::authentication::SenderAuthentication;
+use crate::ordinary;
 use crate::score::Score;
 
 use super::tokens::{Kind, Tokens};
@@ -66,8 +68,14 @@ pub struct Judgement {
     /// How much it is like spam, from 0 to 1; none when too little of it is
     /// known.
     pub probability: Option<f64>,
-    /// The words the account has learned that weighed most in that direction.
+    /// The words that weighed most in that direction, of those that are like that by
+    /// what the account itself learned.
     pub words: Vec<String>,
+}
+
+impl Judgement {
+    /// The most points for spam there are.
+    pub const MOST_POINTS: Score = MOST;
 }
 
 impl fmt::Debug for Judgement {
@@ -100,10 +108,44 @@ const POINTS: [(f64, Score); 3] = [
     (0.80, Score::hundredths(150)),
 ];
 
-/// The points for this layer alone, which never file a message in Junk.
-const MOST: Score = Score::points(5);
-const _: () =
-    assert!(MOST.in_hundredths() < Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths());
+/// The most points for spam. With those of a message nothing vouches for, they do
+/// not file it in Junk.
+const MOST: Score = Score::hundredths(490);
+const _: () = assert!(
+    MOST.in_hundredths() + SenderAuthentication::WITHOUT_PROOF.in_hundredths()
+        < Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths()
+);
+
+/// The most while what is known may be an accident: the account has less than
+/// [`SPAM_EXAMPLES_ENOUGH`] of a label, one example alone has the words, or it
+/// wants no mail that has the common words of this one. These points decide
+/// nothing: with all the ordinary signs honest mail may have and a missing proof of
+/// its author, they do not file a message in Junk.
+const MOST_OF_FEW: Score = Score::hundredths(49);
+const _: () = assert!(
+    MOST_OF_FEW.in_hundredths()
+        + ordinary::MOST.in_hundredths()
+        + SenderAuthentication::IN_DOUBT.in_hundredths()
+        < Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths()
+);
+
+/// The most points for spam that is known this well, from 0 to 1.
+fn most_known(share: f64) -> Score {
+    let more = Score::hundredths(MOST.in_hundredths() - MOST_OF_FEW.in_hundredths());
+    MOST_OF_FEW + part_of(more, share)
+}
+
+/// How far `value` is on the way from `none` to `all`, from 0 to 1.
+fn way(value: f64, (none, all): (f64, f64)) -> f64 {
+    ((value - none) / (all - none)).clamp(0.0, 1.0)
+}
+
+/// How much of what its words are in spam they have to be in wanted mail for the
+/// points to grow, and for all of them. The common words of a language are in
+/// nearly all mail of it, so one the account wants mail in has them on both sides;
+/// one that only its spam is in has them on one, and then they say which language
+/// it is and nothing else.
+const FAMILIAR: (f64, f64) = (0.3, 0.6);
 
 /// The points up to each probability, the lowest first.
 const POINTS_OF_WANTED: [(f64, Score); 2] = [(0.01, Score::points(-3)), (0.05, Score::points(-2))];
@@ -116,12 +158,13 @@ const TRUST_IN_THE_OTHERS: f64 = 0.6;
 struct Telling<'t> {
     /// How much it is like spam.
     likeness: f64,
+    /// How many examples of spam have it.
+    spam: f64,
     token: u64,
     /// None for the pictures.
     kind: Option<Kind>,
-    /// Those the account may be told, for it has learned them.
+    /// None when what the account itself learned is not like that.
     words: Option<&'t str>,
-    is_wanted_here: bool,
 }
 
 /// The examples of one label, those the account lacks taken from the others.
@@ -154,9 +197,13 @@ impl<'l> Label<'l> {
 
 /// How much what is in `spam` of all `spams` examples, and in `wanted` of all
 /// `wanteds`, is like spam, by the method of Robinson.
+///
+/// What was seen is counted as if there were as many examples of the label that has
+/// more as of the other: as they are, words seen a few times would nearly all be of
+/// the larger label.
 fn likeness(spam: f64, spams: f64, wanted: f64, wanteds: f64) -> f64 {
     let (spam_rate, wanted_rate) = (spam / spams, wanted / wanteds);
-    let seen = spam + wanted;
+    let seen = (spam_rate + wanted_rate) * spams.min(wanteds);
     if seen <= 0.0 {
         return UNKNOWN;
     }
@@ -164,9 +211,65 @@ fn likeness(spam: f64, spams: f64, wanted: f64, wanteds: f64) -> f64 {
     (UNKNOWN_WEIGHT * UNKNOWN + seen * found) / (UNKNOWN_WEIGHT + seen)
 }
 
+fn says_something(likeness: f64) -> bool {
+    (likeness - UNKNOWN).abs() >= STRENGTH_MIN
+}
+
+/// How much more a token of this likeness says for spam than against it.
+fn weight(likeness: f64) -> f64 {
+    likeness.ln() - (1.0 - likeness).ln()
+}
+
+/// What the sizes of the labels say alone. Of the words that are in a few examples,
+/// more are in none of the smaller label, for it had fewer chances to have them. So
+/// any message has some that seem to speak for the larger one, and what they come to
+/// is taken away again.
+struct Chance {
+    /// For the tokens in so many examples: what one of them says on the mean when
+    /// each example was dealt to a label at random.
+    of_one: [f64; Self::EXAMPLES_MAX + 1],
+}
+
+impl Chance {
+    /// In more examples than this, chance alone hardly ever says anything.
+    const EXAMPLES_MAX: usize = 64;
+
+    /// With `spams` and `wanteds` examples, when a token in fewer than `several` of
+    /// spam does not speak for spam.
+    fn new(spams: f64, wanteds: f64, several: u32) -> Self {
+        let share = spams / (spams + wanteds);
+        let mut of_one = [0.0; Self::EXAMPLES_MAX + 1];
+        for (all, mean) in (0_u32..).zip(&mut of_one) {
+            // How likely so many of them are spam.
+            let mut chance = (1.0 - share).powf(all.into());
+            for spam in 0..=all {
+                let likeness = likeness(spam.into(), spams, (all - spam).into(), wanteds);
+                if says_something(likeness) && (likeness < UNKNOWN || spam >= several) {
+                    *mean += chance * weight(likeness);
+                }
+                chance *= f64::from(all - spam) / f64::from(spam + 1) * share / (1.0 - share);
+            }
+        }
+        Self { of_one }
+    }
+
+    /// What tokens that are `in_examples` say by it, all together.
+    fn of(&self, in_examples: &[f64]) -> f64 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few thousand at most, not negative"
+        )]
+        let means = in_examples
+            .iter()
+            .map(|count| self.of_one.get(count.round() as usize));
+        means.map(|mean| mean.copied().unwrap_or(0.0)).sum()
+    }
+}
+
 /// How likely a sum of `pairs` squares and as many again is to be more than
 /// twice `half`, by chance (the distribution of chi-squared).
-fn by_chance(half: f64, pairs: u32) -> f64 {
+fn at_random(half: f64, pairs: u32) -> f64 {
     let mut term = (-half).exp();
     let mut sum = term;
     for step in 1..pairs {
@@ -176,28 +279,79 @@ fn by_chance(half: f64, pairs: u32) -> f64 {
     sum.min(1.0)
 }
 
-/// How much a message is like spam, by the method of Fisher.
-fn combined(telling: &[Telling<'_>]) -> f64 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a small number, not negative"
-    )]
-    let pairs = ((telling.len() as f64 * INDEPENDENCE).round() as u32).max(1);
-    let side = |likeness: &dyn Fn(f64) -> f64| {
-        let sum: f64 = telling.iter().map(|it| likeness(it.likeness).ln()).sum();
-        1.0 - by_chance(-sum * INDEPENDENCE, pairs)
-    };
-    let spam = side(&|likeness| 1.0 - likeness);
-    let wanted = side(&|likeness| likeness);
-    f64::midpoint(1.0, spam - wanted)
+/// What is known of a message.
+struct Known<'t> {
+    /// The tokens that say something, the strongest first.
+    telling: Vec<Telling<'t>>,
+    /// In how many examples each of its tokens is, whatever it says.
+    in_examples: Vec<f64>,
+    /// How many examples of spam there are.
+    spams: f64,
+    /// And of wanted mail.
+    wanteds: f64,
+}
+
+impl Known<'_> {
+    /// How much the message is like spam, by the method of Fisher, when a token in
+    /// fewer than `several` examples of spam does not speak for spam. None when too
+    /// little is known of it: how it is made is not enough.
+    fn probability(&self, several: u32) -> Option<f64> {
+        // What the others lent of a word may come to a part of one example.
+        let has_enough =
+            |it: &&Telling<'_>| it.likeness < UNKNOWN || it.spam.round() >= several.into();
+        let all = self.telling.iter().filter(has_enough);
+        let telling: Vec<_> = all.clone().take(SPAM_TOKENS_COUNTED_MAX).collect();
+        let is_structure_alone = telling.iter().all(|it| it.kind == Some(Kind::Structure));
+        if telling.len() < SPAM_TOKENS_COUNTED_MIN || is_structure_alone {
+            return None;
+        }
+        // Of those that say something, only so many are counted.
+        let counted = telling.len() as f64 / all.count() as f64;
+        let by_chance = Chance::new(self.spams, self.wanteds, several).of(&self.in_examples);
+        let by_chance = by_chance * counted;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a small number, not negative"
+        )]
+        let pairs = ((telling.len() as f64 * INDEPENDENCE).round() as u32).max(1);
+        let side = |likeness: &dyn Fn(f64) -> f64, by_chance: f64| {
+            let sum: f64 = telling.iter().map(|it| -likeness(it.likeness).ln()).sum();
+            let sum = (sum - by_chance.max(0.0)).max(0.0);
+            1.0 - at_random(sum * INDEPENDENCE, pairs)
+        };
+        let spam = side(&|likeness| 1.0 - likeness, by_chance);
+        let wanted = side(&|likeness| likeness, -by_chance);
+        Some(f64::midpoint(1.0, spam - wanted))
+    }
+
+    /// The points for spam. The more examples of spam have the words it is told by,
+    /// the more there are: one alone may have been a mistake, or the copy of a letter
+    /// the account wants. None for a message that is not like spam by all of them, as
+    /// `probability` says.
+    fn against(&self, probability: f64) -> Score {
+        let points = |probability: f64| POINTS.iter().find(|(from, _)| probability >= *from);
+        if points(probability).is_none() {
+            return Score::ZERO;
+        }
+        let of = |several: u32| {
+            let (_, points) = points(self.probability(several)?)?;
+            let share = way(several.into(), (1.0, SPAM_EXAMPLES_SEVERAL.into()));
+            Some((*points).min(most_known(share)))
+        };
+        let points = (1..=SPAM_EXAMPLES_SEVERAL).filter_map(of);
+        points.max().unwrap_or(Score::ZERO)
+    }
 }
 
 /// Judges the message `tokens` are of by what its account `learned` and, as far as
 /// that is too little, by what the others did.
 ///
-/// It adds less points than Junk takes. It takes some away only when its author
-/// is proved and the account has wanted mail of theirs: anybody can write words.
+/// It adds less points than Junk takes, and less than half of one until the account has
+/// [`SPAM_EXAMPLES_ENOUGH`] examples of each label, several of the spam have the words
+/// that tell, and the account wants mail in the language of the message. It takes some
+/// away only when its author is proved and the account has wanted mail of theirs:
+/// anybody can write words. Of such an author it also adds less.
 ///
 /// ```
 /// use tabellarius_spam::statistics::{Learned, Supplement, Tokens, judge};
@@ -212,68 +366,93 @@ pub fn judge(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Judgeme
     if spam.all() == 0.0 || wanted.all() == 0.0 {
         return Judgement::default();
     }
-    let found = tokens.seen.iter().zip(&learned.tokens).enumerate();
-    let mut telling: Vec<Telling<'_>> = found
-        .map(|(place, (seen, own))| Telling {
-            likeness: likeness(
-                spam.with(place, own.spam),
-                spam.all(),
-                wanted.with(place, own.wanted),
-                wanted.all(),
-            ),
+    let own_spam_rate = |own: Counts| rate(own.spam, learned.examples.spam);
+    let own_wanted_rate = |own: Counts| rate(own.wanted, learned.examples.wanted);
+    // How common the words are in spam, and how much of that they are in wanted mail.
+    let (mut in_spam, mut in_both) = (0.0, 0.0);
+    // How the account knows the author.
+    let mut author = Counts::default();
+    let mut telling = Vec::with_capacity(tokens.seen.len() + 1);
+    let mut in_examples = Vec::with_capacity(tokens.seen.len() + 1);
+    for (place, (seen, own)) in tokens.seen.iter().zip(&learned.tokens).enumerate() {
+        let in_these = (spam.with(place, own.spam), wanted.with(place, own.wanted));
+        let likeness = likeness(in_these.0, spam.all(), in_these.1, wanted.all());
+        if seen.kind == Kind::Word {
+            let rates = (in_these.0 / spam.all(), in_these.1 / wanted.all());
+            in_spam += rates.0;
+            in_both += rates.0.min(rates.1);
+        }
+        if seen.kind == tokens.author {
+            author = *own;
+        }
+        let is_like_it = match likeness >= UNKNOWN {
+            true => own_spam_rate(*own) > own_wanted_rate(*own),
+            false => own_wanted_rate(*own) > own_spam_rate(*own),
+        };
+        in_examples.push(in_these.0 + in_these.1);
+        telling.push(Telling {
+            likeness,
+            spam: in_these.0,
             token: seen.token,
             kind: Some(seen.kind),
-            words: seen.words.as_deref().filter(|_| *own != Counts::default()),
-            is_wanted_here: own.wanted > 0,
-        })
-        .collect();
+            words: seen.words.as_deref().filter(|_| is_like_it),
+        });
+    }
     let pictures = learned.pictures;
+    let in_these = (pictures.spam.into(), pictures.wanted.into());
+    in_examples.push(in_these.0 + in_these.1);
     telling.push(Telling {
-        likeness: likeness(
-            pictures.spam.into(),
-            spam.all(),
-            pictures.wanted.into(),
-            wanted.all(),
-        ),
+        likeness: likeness(in_these.0, spam.all(), in_these.1, wanted.all()),
+        spam: in_these.0,
         token: 0,
         kind: None,
         words: None,
-        is_wanted_here: pictures.wanted > 0,
     });
+    telling.retain(|it| says_something(it.likeness));
     let strength = |it: &Telling<'_>| (it.likeness - UNKNOWN).abs();
-    telling.retain(|it| strength(it) >= STRENGTH_MIN);
     telling.sort_unstable_by(|one, other| {
         let by_strength = strength(other).total_cmp(&strength(one));
         by_strength.then(one.token.cmp(&other.token))
     });
-    telling.truncate(SPAM_TOKENS_COUNTED_MAX);
-    let is_structure_alone = telling.iter().all(|it| it.kind == Some(Kind::Structure));
-    if telling.len() < SPAM_TOKENS_COUNTED_MIN || is_structure_alone {
+    let message = Known {
+        telling,
+        in_examples,
+        spams: spam.all(),
+        wanteds: wanted.all(),
+    };
+    let Some(probability) = message.probability(1) else {
         return Judgement::default();
-    }
+    };
 
-    let probability = combined(&telling);
-    let is_author_wanted = tokens.is_author_proved
-        && telling.iter().any(|it| {
-            it.kind == Some(Kind::AuthorDomain) && it.likeness < UNKNOWN && it.is_wanted_here
-        });
     let least = learned.examples.spam.min(learned.examples.wanted);
     let share = f64::from(least.min(SPAM_EXAMPLES_ENOUGH)) / f64::from(SPAM_EXAMPLES_ENOUGH);
-    let has_others = others.spam.is_some() && others.wanted.is_some();
-    let share_of_spam = match has_others {
-        true => share + TRUST_IN_THE_OTHERS * (1.0 - share),
-        false => share,
-    };
-    let above = POINTS.iter().find(|(from, _)| probability >= *from);
+    // How much of what the account knows of a proved author is spam.
+    let is_author_wanted = tokens.is_author_proved && author.wanted > 0;
+    let (spam_rate, wanted_rate) = (own_spam_rate(author), own_wanted_rate(author));
     let below = POINTS_OF_WANTED.iter().find(|(to, _)| probability <= *to);
-    let points = match (above, below) {
-        (Some((_, points)), _) => part_of(*points, share_of_spam),
-        (_, Some((_, points))) if is_author_wanted => part_of(*points, share),
-        _ => Score::ZERO,
+    let points = match below {
+        Some((_, points)) if is_author_wanted && spam_rate < wanted_rate => part_of(*points, share),
+        Some(_) => Score::ZERO,
+        None => {
+            let has_others = others.spam.is_some() && others.wanted.is_some();
+            let enough = (SPAM_EXAMPLES_ENOUGH.into(), SPAM_EXAMPLES_SURE.into());
+            let familiar = if in_spam > 0.0 {
+                in_both / in_spam
+            } else {
+                1.0
+            };
+            let known = way(least.into(), enough).min(way(familiar, FAMILIAR));
+            let points = part_of(message.against(probability), trust(share, has_others));
+            let points = points.min(most_known(known));
+            match is_author_wanted {
+                true => part_of(points, spam_rate / (spam_rate + wanted_rate)),
+                false => points,
+            }
+        }
     };
     let is_like_spam = probability >= UNKNOWN;
-    let words = telling
-        .iter()
+    let words = message.telling.iter();
+    let words = words
         .filter(|it| (it.likeness > UNKNOWN) == is_like_spam)
         .filter_map(|it| it.words)
         .take(SPAM_WORDS_NAMED_MAX)
@@ -283,6 +462,20 @@ pub fn judge(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Judgeme
         probability: Some(probability),
         words: words.collect(),
     }
+}
+
+/// What the points for spam are worth with this `share` of the examples an account
+/// needs, when it has the others beside it or not.
+fn trust(share: f64, has_others: bool) -> f64 {
+    match has_others {
+        true => share + TRUST_IN_THE_OTHERS * (1.0 - share),
+        false => share,
+    }
+}
+
+/// How common what `count` of `examples` have is.
+fn rate(count: u32, examples: u32) -> f64 {
+    f64::from(count) / f64::from(examples.max(1))
 }
 
 fn part_of(points: Score, share: f64) -> Score {

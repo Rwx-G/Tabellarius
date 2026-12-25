@@ -564,6 +564,18 @@ impl Server {
             let accounts = || users.snapshot().accounts().keys().copied().collect();
             tabellarius_search::run(&indexed, &*clock, &*reading, accounts).await;
         }));
+        let (users, wanted) = (Arc::clone(&directory), self.spam.server_statistics());
+        background.spawn(job(
+            "spam-statistics",
+            stop.child_token(),
+            spam::learn_together(
+                Arc::clone(store),
+                Arc::clone(&self.clock),
+                move || spam::teachers(&users),
+                wanted,
+                settings.changes(),
+            ),
+        ));
         background.spawn(job("acme", stop.child_token(), issuance.run()));
         background.spawn(job(
             "secrets",

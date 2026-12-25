@@ -2610,6 +2610,7 @@ name = "tabellarius-spam"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "icu_normalizer",
  "mail-auth-tab",
  "serde",
  "tabellarius-dns",

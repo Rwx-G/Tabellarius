@@ -111,6 +111,150 @@ const SHARED: &[&str] = &[
     "wordpress.com",
 ];
 
+/// The domains where anybody gets an address for the asking. Mail from one of them
+/// says nothing of what the next sender there is.
+///
+/// Nobody has a list of all of them. What a name that is missing costs is that its
+/// users answer for each other.
+const MAIL_OF_ANYBODY: &[&str] = &[
+    "126.com",
+    "139.com",
+    "163.com",
+    "abv.bg",
+    "aim.com",
+    "alice.it",
+    "aliyun.com",
+    "anonaddy.me",
+    "aol.com",
+    "att.net",
+    "bbox.fr",
+    "bellsouth.net",
+    "bigpond.com",
+    "bk.ru",
+    "bluewin.ch",
+    "bol.com.br",
+    "btinternet.com",
+    "centrum.cz",
+    "charter.net",
+    "comcast.net",
+    "cox.net",
+    "daum.net",
+    "disroot.org",
+    "docomo.ne.jp",
+    "duck.com",
+    "email.com",
+    "email.cz",
+    "ezweb.ne.jp",
+    "fastmail.com",
+    "fastmail.fm",
+    "foxmail.com",
+    "free.fr",
+    "freenet.de",
+    "gmail.com",
+    "googlemail.com",
+    "hanmail.net",
+    "hey.com",
+    "home.nl",
+    "icloud.com",
+    "inbox.lv",
+    "inbox.ru",
+    "interia.pl",
+    "kpnmail.nl",
+    "laposte.net",
+    "libero.it",
+    "list.ru",
+    "live.co.uk",
+    "live.com",
+    "live.fr",
+    "live.nl",
+    "mac.com",
+    "mail.com",
+    "mail.ru",
+    "mailbox.org",
+    "me.com",
+    "mozmail.com",
+    "msn.com",
+    "naver.com",
+    "neuf.fr",
+    "numericable.fr",
+    "o2.pl",
+    "onet.pl",
+    "optusnet.com.au",
+    "orange.fr",
+    "passport.com",
+    "pm.me",
+    "posteo.de",
+    "privaterelay.appleid.com",
+    "proton.me",
+    "protonmail.ch",
+    "protonmail.com",
+    "qq.com",
+    "rambler.ru",
+    "rediffmail.com",
+    "riseup.net",
+    "rocketmail.com",
+    "rogers.com",
+    "sapo.pt",
+    "sbcglobal.net",
+    "seznam.cz",
+    "sfr.fr",
+    "shaw.ca",
+    "simplelogin.com",
+    "sina.com",
+    "skynet.be",
+    "softbank.ne.jp",
+    "sohu.com",
+    "sympatico.ca",
+    "t-online.de",
+    "talktalk.net",
+    "telenet.be",
+    "terra.com.br",
+    "tin.it",
+    "tiscali.it",
+    "tuta.com",
+    "tuta.io",
+    "tutanota.com",
+    "tutanota.de",
+    "ukr.net",
+    "uol.com.br",
+    "verizon.net",
+    "videotron.ca",
+    "virgilio.it",
+    "virginmedia.com",
+    "vp.pl",
+    "wanadoo.fr",
+    "web.de",
+    "wp.pl",
+    "xs4all.nl",
+    "ya.ru",
+    "yandex.com",
+    "yandex.ru",
+    "yeah.net",
+    "ymail.com",
+    "ziggo.nl",
+    "zoho.com",
+    "zohomail.com",
+];
+
+/// Those that have a domain in many countries, by its first label. Somebody else's
+/// that begins the same is taken for one, which only asks more of its users.
+const MAIL_OF_ANYBODY_ANYWHERE: &[&str] = &["gmx", "hotmail", "outlook", "yahoo"];
+
+/// Whether anybody can have an address at `domain`, or at one above it: what one
+/// sender there does is nothing the others answer for. `domain` is in lower case.
+///
+/// ```
+/// use tabellarius_spam::content::is_mail_of_anybody;
+///
+/// assert!(is_mail_of_anybody("gmail.com") && is_mail_of_anybody("yahoo.co.uk"));
+/// assert!(!is_mail_of_anybody("example.org"));
+/// ```
+pub fn is_mail_of_anybody(domain: &str) -> bool {
+    let is_below = |listed: &&str| domain == *listed || before(domain, listed).is_some();
+    let first = registered(domain).split('.').next().unwrap_or_default();
+    MAIL_OF_ANYBODY.iter().any(is_below) || MAIL_OF_ANYBODY_ANYWHERE.contains(&first)
+}
+
 /// The start of `name` before `ending` and a dot.
 fn before<'n>(name: &'n str, ending: &str) -> Option<&'n str> {
     name.strip_suffix(ending)?.strip_suffix('.')
@@ -290,6 +434,21 @@ mod tests {
             names.is_sorted_by(|one, other| one < other),
             "one is there twice"
         );
+    }
+
+    #[test]
+    fn whoever_gives_addresses_to_anybody_is_known() {
+        assert!(MAIL_OF_ANYBODY.is_sorted() && MAIL_OF_ANYBODY_ANYWHERE.is_sorted());
+        for listed in MAIL_OF_ANYBODY {
+            assert!(is_mail_of_anybody(listed), "{listed}");
+            assert!(is_mail_of_anybody(&format!("mail.{listed}")));
+            assert!(!is_mail_of_anybody(&format!("not{listed}")), "{listed}");
+        }
+        for name in MAIL_OF_ANYBODY_ANYWHERE {
+            assert!(is_mail_of_anybody(&format!("{name}.fr")));
+            assert!(is_mail_of_anybody(&format!("{name}.co.uk")));
+            assert!(!is_mail_of_anybody(&format!("{name}.example.org")));
+        }
     }
 
     #[test]

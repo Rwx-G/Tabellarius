@@ -23,7 +23,6 @@ use crate::findings::{
 };
 use crate::score::Score;
 use crate::standing::Standing;
-use crate::texts::TextHash;
 
 /// The most bytes `postcard` takes for the length of a list, more than for the
 /// empty one.
@@ -135,7 +134,8 @@ struct VerdictV1 {
     withheld_deferral: bool,
     authentication: Vec<MethodResultV1>,
     standing: Option<Standing>,
-    text_hash: Option<TextHash>,
+    facts: Facts,
+    author_proof: AuthorProof,
 }
 
 const VERDICT_V1: u8 = 1;
@@ -171,9 +171,11 @@ pub struct VerdictRecord {
     /// What the author was to the account then, wherever the copy went; none
     /// when nobody could tell.
     pub standing: Option<Standing>,
-    /// The fuzzy hash of the text it shows, by which it is put on the list of
-    /// texts; none for a short one.
-    pub text_hash: Option<TextHash>,
+    /// What the layers told each other of the message, for the account to learn
+    /// from it later: they are never cut, and nobody could find them again.
+    pub facts: Facts,
+    /// Whether the author was proved, likewise.
+    pub author_proof: AuthorProof,
 }
 
 impl VerdictRecord {
@@ -200,8 +202,16 @@ impl VerdictRecord {
                 .authentication()
                 .map_or_else(Vec::new, |found| found.results().to_vec()),
             standing: account.standing,
-            text_hash: server.facts().text_hash(),
+            facts: server.facts().clone().and(account.found.facts.clone()),
+            author_proof: server.author_proof(),
         }
+    }
+
+    /// The score without the points of `layer`: what the others say alone, for
+    /// whoever would teach that layer by it.
+    pub fn score_without(&self, layer: &str) -> Score {
+        let others = self.layers.iter().filter(|judged| judged.name != layer);
+        others.map(|judged| judged.score).sum()
     }
 
     /// The bytes to keep: [`SPAM_RECORD_MAX_BYTES`] at most. In a longer one the
@@ -222,7 +232,8 @@ impl VerdictRecord {
             withheld_deferral: self.withheld_deferral,
             authentication: self.authentication.iter().map(From::from).collect(),
             standing: self.standing,
-            text_hash: self.text_hash,
+            facts: self.facts.clone(),
+            author_proof: self.author_proof,
         };
         let taken = in_format(VERDICT_V1, &record)?.len();
         record.signals.clone_from(&self.signals);
@@ -265,7 +276,8 @@ impl From<VerdictV1> for VerdictRecord {
             withheld_deferral: record.withheld_deferral,
             authentication: read_results(record.authentication),
             standing: record.standing,
-            text_hash: record.text_hash,
+            facts: Facts::new().and(record.facts),
+            author_proof: record.author_proof,
         }
     }
 }
@@ -443,6 +455,22 @@ mod tests {
         pairs.map(|pair| byte(pair).expect("hex")).collect()
     }
 
+    /// Each layer has its own points, also those of the signals nobody kept.
+    #[test]
+    fn the_score_can_be_told_without_one_of_the_layers() {
+        let verdict = verdict();
+        let read = VerdictRecord::from_bytes(&verdict.to_bytes().expect("encoded"));
+        let read = read.expect("read");
+        assert_eq!(read.score, Score::hundredths(325));
+        assert_eq!(read.score_without("words"), Score::hundredths(450));
+        assert_eq!(read.score_without("senders"), Score::hundredths(-125));
+        assert_eq!(read.score_without("nobody"), read.score);
+        let long = longest(0);
+        let layers = long.found.layers.iter().map(|layer| layer.score);
+        assert_eq!(layers.sum::<Score>(), long.score());
+        assert!(long.found.left_out > 0);
+    }
+
     /// The messages of an account keep the bytes they were stored with.
     #[test]
     fn the_first_formats_are_read_and_written_as_they_were() {
@@ -573,6 +601,12 @@ mod tests {
         assert!(read.found.left_out > 0);
         assert_eq!(read.facts(), &facts);
         assert_eq!(read.found.layers, findings.found.layers);
+
+        let bytes = verdict_of(&findings).to_bytes().expect("encoded");
+        assert!(bytes.len() <= SPAM_RECORD_MAX_BYTES);
+        let read = VerdictRecord::from_bytes(&bytes).expect("read");
+        assert!(read.signals_left_out > 0);
+        assert_eq!(read.facts, facts);
     }
 
     #[test]

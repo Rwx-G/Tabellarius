@@ -30,8 +30,10 @@
 #                                 (the nightly workflow)
 #   sh scripts/check.sh corpus    the points of the content layer on the
 #                                 messages of crates/spam/tests/corpus, with
-#                                 the shares in Junk (the nightly workflow;
-#                                 the PR tier runs the test without them)
+#                                 the shares in Junk, and those with all the
+#                                 layers, by what an account learned (the
+#                                 nightly workflow; the PR tier runs the
+#                                 tests without them)
 #   sh scripts/check.sh throughput
 #                                 the deliveries two cores sustain, against
 #                                 the rate of NFR-4 (the nightly workflow)
@@ -86,9 +88,9 @@
 #
 # The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) of
 # mixed writes, as many of account creations, of deliveries, of inbound
-# messages, of their fan-out and of the server while it receives mail on
-# port 25, and times the recovery of an account of TABELLARIUS_RECOVERY_BYTES
-# of blobs (32 MiB unless set); the powerloss tier runs
+# messages, of their fan-out, of an account that learns and of the server
+# while it receives mail on port 25, and times the recovery of an account of
+# TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB unless set); the powerloss tier runs
 # TABELLARIUS_POWER_CUTS power cuts (5 unless set) of mixed writes, and as
 # many of the server while it receives mail, in a privileged container of the
 # image built from
@@ -136,6 +138,7 @@ FAN_OUT_KILLS=fanned_out_mail_survives_forced_kills
 # The room for the data set of the startup tier.
 STARTUP_DATA_BYTES=8589934592
 CORPUS_TEST=each_message_has_the_signals_it_is_there_for
+JOINED_TESTS="no_honest_message_is_in_junk_for_what_few_examples_say an_account_with_enough_examples_finds_more_spam"
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
 THROUGHPUT_WITHOUT_DNS=a_silent_nameserver_does_not_have_the_mail_pile_up
 # NFR-4 states its rate for this many cores.
@@ -152,12 +155,15 @@ RESYNC_LATENCY_TEST=a_client_is_soon_back_in_step_with_a_large_mailbox
 LATENCY_CPUS=2
 # The room for the messages before they are moved to the disk.
 LATENCY_DATA=2g
+LEARNING_KILLS_TEST='cargo test -p tabellarius-spam --test durability --locked -- --ignored --nocapture --exact'
+LEARNING_KILLS=what_an_account_learned_survives_forced_kills
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
 SENDER_COST=the_largest_message_with_the_most_signatures_costs_little
 HEADER_COST=the_header_with_the_most_to_compare_costs_little
 HASH_COST=the_header_with_the_most_to_hash_costs_little
+LEARNED_COST=an_account_at_its_bounds_costs_little
 FLOOD_COST=a_flood_of_costly_messages_has_no_forged_one_accepted
 FILES_COST=the_files_of_the_largest_messages_are_judged_in_time
 FILES_LOAD=the_layer_is_in_time_for_many_recipients_under_load
@@ -412,6 +418,7 @@ case $TIER in
       run_tests_named $QUEUE_KILLS -- $QUEUE_KILLS_TEST $QUEUE_KILLS
       run_tests_named $DELIVERY_KILLS -- $DELIVERY_KILLS_TEST $DELIVERY_KILLS
       run_tests_named $FAN_OUT_KILLS -- $FAN_OUT_KILLS_TEST $FAN_OUT_KILLS
+      run_tests_named $LEARNING_KILLS -- $LEARNING_KILLS_TEST $LEARNING_KILLS
       run_tests_named $MAIL_KILLS -- $MAIL_TEST::$MAIL_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES
@@ -466,12 +473,19 @@ case $TIER in
           cargo test -p tabellarius-spam --release --lib --locked -- \
             --ignored --nocapture --exact files::tests::$test"
     done
+    in_ci_image "
+      run_tests_named $LEARNED_COST -- \
+        cargo test -p tabellarius-spam --release --lib --locked -- \
+          --ignored --nocapture --exact statistics::layer::tests::$LEARNED_COST"
     ;;
   corpus)
     in_ci_image "
       run_tests_named $CORPUS_TEST -- \
         cargo test -p tabellarius-spam --test corpus --locked -- \
-          --nocapture --exact $CORPUS_TEST"
+          --nocapture --exact $CORPUS_TEST
+      run_tests_named $JOINED_TESTS -- \
+        cargo test -p tabellarius-spam --lib --locked -- \
+          --nocapture statistics::joined_tests"
     ;;
   throughput)
     in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"

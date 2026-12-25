@@ -43,6 +43,7 @@ mod authenticated;
 mod content;
 mod greylisted;
 mod judged;
+mod learned;
 mod listed;
 
 #[path = "../../../smtp/tests/support/certificate.rs"]

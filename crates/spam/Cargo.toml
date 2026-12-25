@@ -16,6 +16,8 @@ publish = false
 test-addresses = []
 
 [dependencies]
+# One form of what is written in several ways (NFKC), for the words that are learned.
+icu_normalizer.workspace = true
 # SPF, DKIM, DMARC and ARC. Its lookups are those of the resolver it is given.
 mail-auth-tab.workspace = true
 serde.workspace = true

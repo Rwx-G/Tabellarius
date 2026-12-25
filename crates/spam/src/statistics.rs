@@ -8,9 +8,16 @@
 //!   the count of each token is always the sum of the examples there are.
 //! - [`learned`] reads what is about a message, and [`judge`] compares them, by the
 //!   method of Robinson and Fisher.
+//! - What some accounts learned together stands in for what an account has not
+//!   learned yet. [`refresh_the_others`] makes it, once a day.
+//! - [`AccountStatistics`] is the layer of the filter that does this for each copy.
 
 mod combine;
 pub(crate) mod examples;
+#[cfg(test)]
+mod joined_tests;
+mod layer;
+pub(crate) mod server;
 mod tokens;
 
 pub use combine::{Counts, Judgement, Learned, Supplement, judge};
@@ -18,4 +25,6 @@ pub use examples::{
     Example, Label, Source, Training, TrainingError, build_counts, is_outdated, learned, train,
     untrain,
 };
+pub use layer::AccountStatistics;
+pub use server::{forget_the_others, refresh_the_others};
 pub use tokens::{Said, Sign, Tokens, sign_with};

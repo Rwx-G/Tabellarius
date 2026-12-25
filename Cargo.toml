@@ -44,7 +44,8 @@ hyper = { version = "1.13.1", default-features = false }
 # graph (AD-14).
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 # The Unicode forms of passwords and of the names of Mailboxes (owner decision
-# 2026-12-23), at the version `idna` brings.
+# 2026-12-23), and of the words the spam filter learns, at the version `idna`
+# brings.
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # Internationalized domain names (owner decision 2026-12-22), at the version
 # hickory-resolver brings.
