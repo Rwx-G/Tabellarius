@@ -17,11 +17,12 @@ use std::time::Duration;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use rustix::net::{AddressFamily, SocketType};
 use tabellarius_sandbox::{
-    Answer, Program, REPLY_BYTES, Role, Sandbox, Seen, Unknown, run, run_with,
+    Answer, Patience, Program, REPLY_BYTES, Role, Sandbox, Seen, Unknown, run, run_with,
 };
 use tabellarius_types::limits::{
-    IMAGE_FILE_MAX_BYTES, IMAGES_PER_MESSAGE_MAX, SANDBOX_CHECK_TRIES, SANDBOX_CHILD_ANON_BYTES,
-    SANDBOX_CHILD_CPU_SECONDS_MAX, SANDBOX_MESSAGE_TIME_MAX,
+    IMAGE_FILE_MAX_BYTES, IMAGES_PER_MESSAGE_MAX, IMAGES_TRIED_PER_MESSAGE_MAX,
+    SANDBOX_CHECK_TRIES, SANDBOX_CHILD_ANON_BYTES, SANDBOX_CHILD_CPU_SECONDS_MAX,
+    SANDBOX_MESSAGE_TIME_MAX,
 };
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         a_message_waits_for_a_place_until_its_deadline
         a_flood_of_slow_messages_starves_the_others_from_a_known_count_on
         what_a_message_holds_is_free_once_its_child_is_gone
+        a_message_without_memory_for_a_child_starts_none
         a_child_that_is_slow_to_start_ends_like_any_other
         a_child_that_starts_with_nonsense_is_ended
         a_slow_start_is_tried_again_before_it_is_an_error
@@ -210,6 +212,7 @@ fn obey(order: &[u8]) -> Seen {
             say(&[1]);
             std::process::exit(0);
         }
+        "no picture" => return Seen::Undecodable,
         "loop" => loop {
             std::hint::spin_loop();
         },
@@ -256,7 +259,12 @@ fn sandbox_of(program: Program) -> (Arc<Sandbox>, Told, CancellationToken) {
 
 async fn ask(sandbox: &Sandbox, orders: &[&str], within: Duration) -> Vec<Answer> {
     let pictures = orders.iter().map(|order| order.as_bytes().to_vec());
-    sandbox.hashes(pictures.collect(), within, ()).await
+    sandbox.hashes(pictures.collect(), within, nothing).await
+}
+
+/// The memory of a child nobody counts.
+fn nothing() -> Option<()> {
+    Some(())
 }
 
 /// How long `work` takes.
@@ -327,7 +335,7 @@ async fn pictures_are_hashed_in_their_order() {
         encoded(&two, ImageFormat::Jpeg),
         encoded(&one, ImageFormat::Jpeg),
     ];
-    let answers = sandbox.hashes(pictures, LONG, ()).await;
+    let answers = sandbox.hashes(pictures, LONG, nothing).await;
     let [
         Answer::Hash(first),
         Answer::Unknown(Unknown::Undecodable),
@@ -340,7 +348,7 @@ async fn pictures_are_hashed_in_their_order() {
     };
     assert!(first.is_copy_of(again) && !first.is_copy_of(turned));
     assert_eq!(told_by(&told), answers);
-    assert_eq!(sandbox.hashes(Vec::new(), LONG, ()).await, []);
+    assert_eq!(sandbox.hashes(Vec::new(), LONG, nothing).await, []);
 }
 
 async fn the_check_at_the_start_needs_a_child_that_works() {
@@ -373,7 +381,7 @@ async fn a_large_picture_of_each_format_fits_in_a_child() {
     ];
     for (format, file) in files {
         let bytes = file.len();
-        let (answers, taken) = timed(sandbox.hashes(vec![file], LONG, ())).await;
+        let (answers, taken) = timed(sandbox.hashes(vec![file], LONG, nothing)).await;
         println!("  {format}, {bytes} bytes: {taken:?}");
         assert!(
             matches!(answers[..], [Answer::Hash(_)]),
@@ -566,7 +574,7 @@ async fn a_server_whose_file_was_replaced_starts_its_own_version() {
 async fn what_is_past_a_limit_starts_no_child() {
     let (sandbox, ..) = sandbox_of(Program::new("/nowhere", ["x"]));
     let huge = vec![0; IMAGE_FILE_MAX_BYTES + 1];
-    let answers = sandbox.hashes(vec![huge], LONG, ()).await;
+    let answers = sandbox.hashes(vec![huge], LONG, nothing).await;
     assert_eq!(answers, [Answer::Unknown(Unknown::TooLarge)]);
 
     let (sandbox, ..) = self::sandbox("obedient");
@@ -574,6 +582,22 @@ async fn what_is_past_a_limit_starts_no_child() {
     let (seen, others) = answers.split_at(IMAGES_PER_MESSAGE_MAX);
     assert_eq!(seen, [Answer::Plain; IMAGES_PER_MESSAGE_MAX]);
     assert_eq!(others, [Answer::Unknown(Unknown::TooMany); 2]);
+
+    // Those that are none take no place, up to so many.
+    let none = Answer::Unknown(Unknown::Undecodable);
+    let mut orders = vec!["no picture"; IMAGES_TRIED_PER_MESSAGE_MAX - 1];
+    orders.extend(["x"; 2]);
+    let answers = ask(&sandbox, &orders, LONG).await;
+    let (tried, others) = answers.split_at(IMAGES_TRIED_PER_MESSAGE_MAX - 1);
+    assert!(tried.iter().all(|answer| *answer == none));
+    let expected = [Answer::Plain, Answer::Unknown(Unknown::TooMany)];
+    assert_eq!(others, expected);
+    // One that costs a child takes one.
+    let answers = ask(&sandbox, &["exit"; IMAGES_PER_MESSAGE_MAX + 1], LONG).await;
+    let died = answers
+        .iter()
+        .filter(|answer| **answer == Answer::Unknown(Unknown::Died));
+    assert_eq!(died.count(), IMAGES_PER_MESSAGE_MAX);
 }
 
 async fn slow_pictures_end_with_the_time_of_their_message() {
@@ -606,6 +630,21 @@ async fn a_message_waits_for_a_place_until_its_deadline() {
     let (_, hurried, patient) = tokio::join!(slow, hurried, patient);
     assert_eq!(hurried, [Answer::Unknown(Unknown::Busy)]);
     assert_eq!(patient, [Answer::Plain]);
+
+    // It may have less time to wait than to be looked at.
+    let slow = ask(&sandbox, &["loop"], LONG);
+    let leaving = async {
+        until_a_child_runs().await;
+        let patience = Patience {
+            for_a_place: SANDBOX_MESSAGE_TIME_MAX / 5,
+            within: LONG,
+        };
+        let order = vec![b"x".to_vec()];
+        timed(sandbox.hashes(order, patience, nothing)).await
+    };
+    let (_, (answers, taken)) = tokio::join!(slow, leaving);
+    assert_eq!(answers, [Answer::Unknown(Unknown::Busy)]);
+    assert!(taken < SANDBOX_MESSAGE_TIME_MAX, "{taken:?}");
 }
 
 /// The figure of the threat model: how many messages of the slowest pictures
@@ -637,6 +676,12 @@ async fn a_flood_of_slow_messages_starves_the_others_from_a_known_count_on() {
 /// Counts those of it that are left.
 struct Held(Arc<AtomicUsize>);
 
+/// What a message is lent, one of those `held` counts.
+fn holding(held: &Arc<AtomicUsize>) -> impl FnOnce() -> Option<Held> + Send + 'static {
+    let held = Held(Arc::clone(held));
+    move || Some(held)
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         let children = children();
@@ -654,14 +699,45 @@ async fn what_a_message_holds_is_free_once_its_child_is_gone() {
     let order = || vec![b"loop".to_vec()];
     // One that waits for its answer, and one that leaves.
     let within = SANDBOX_MESSAGE_TIME_MAX / 5;
-    sandbox
-        .hashes(order(), within, Held(Arc::clone(&held)))
-        .await;
-    let left = sandbox.hashes(order(), LONG, Held(Arc::clone(&held)));
+    sandbox.hashes(order(), within, holding(&held)).await;
+    let left = sandbox.hashes(order(), LONG, holding(&held));
     assert!(timeout(within, left).await.is_err());
     until_free(&held).await;
     let causes = [Unknown::Late, Unknown::Stopped];
     assert_eq!(told_by(&told), causes.map(Answer::Unknown));
+}
+
+/// It is asked for once, with the place, and never while others have it.
+async fn a_message_without_memory_for_a_child_starts_none() {
+    let (sandbox, told, _stop) = sandbox("obedient");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = |is_there: bool| {
+        let asked = Arc::clone(&asked);
+        move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            is_there.then_some(())
+        }
+    };
+    let too_long = vec![0; IMAGE_FILE_MAX_BYTES + 1];
+    let pictures = vec![b"plain".to_vec(), too_long, b"plain".to_vec()];
+    let answers = sandbox.hashes(pictures, LONG, counted(false)).await;
+    let causes = [Unknown::NoMemory, Unknown::TooLarge, Unknown::NoMemory];
+    assert_eq!(answers, causes.map(Answer::Unknown));
+    assert_eq!((asked.load(Ordering::SeqCst), children()), (1, vec![]));
+
+    let slow = ask(&sandbox, &["loop"], LONG);
+    let waits = async {
+        until_a_child_runs().await;
+        let within = SANDBOX_MESSAGE_TIME_MAX / 10;
+        let order = vec![b"plain".to_vec()];
+        sandbox.hashes(order, within, counted(true)).await
+    };
+    let (_, waited) = tokio::join!(slow, waits);
+    assert_eq!(waited, [Answer::Unknown(Unknown::Busy)]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "it had no place");
+    assert_eq!(ask(&sandbox, &["plain"], LONG).await, [Answer::Plain]);
+    sandbox.count(Answer::Faint);
+    assert_eq!(told_by(&told).last(), Some(&Answer::Faint));
 }
 
 /// Until nothing is held any more, which has to be soon.
@@ -684,7 +760,7 @@ async fn a_child_that_is_slow_to_start_ends_like_any_other() {
     let held = Arc::new(AtomicUsize::new(0));
     let hashes = |within| {
         held.fetch_add(1, Ordering::SeqCst);
-        sandbox.hashes(vec![vec![0]], within, Held(Arc::clone(&held)))
+        sandbox.hashes(vec![vec![0]], within, holding(&held))
     };
 
     assert_eq!(hashes(short).await, [slow]);
@@ -712,7 +788,7 @@ async fn a_child_that_is_slow_to_start_ends_like_any_other() {
 async fn a_child_that_starts_with_nonsense_is_ended() {
     let (sandbox, ..) = sandbox("nonsense");
     let held = Arc::new(AtomicUsize::new(1));
-    let hashes = sandbox.hashes(vec![vec![0]], LONG, Held(Arc::clone(&held)));
+    let hashes = sandbox.hashes(vec![vec![0]], LONG, holding(&held));
     assert_eq!(hashes.await, [Answer::Unknown(Unknown::Unavailable)]);
     until_free(&held).await;
 }
@@ -781,7 +857,10 @@ async fn the_answers_do_not_wait_for_the_end_of_the_child() {
             for _ in 0..20 {
                 let held = Arc::new(());
                 sandbox
-                    .hashes(vec![b"x".to_vec()], LONG, Arc::clone(&held))
+                    .hashes(vec![b"x".to_vec()], LONG, {
+                        let held = Arc::clone(&held);
+                        move || Some(held)
+                    })
                     .await;
                 before += usize::from(Arc::strong_count(&held) > 1);
             }

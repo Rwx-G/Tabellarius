@@ -7,6 +7,8 @@
 
 use std::ops::Range;
 
+use crate::message::TransferEncoding;
+
 /// Bytes that are read from any place, a stretch at a time.
 pub trait Stretches {
     /// Why they cannot be read.
@@ -99,6 +101,20 @@ impl Decoding {
             end: range.end,
             encoding,
         })
+    }
+
+    /// The body of a part that says it is in `encoding`, in `range`. One nobody
+    /// knows is given as it is.
+    pub fn of(encoding: &TransferEncoding, range: Range<u64>) -> Self {
+        let known = match encoding {
+            TransferEncoding::QuotedPrintable => Self::new("quoted-printable", range.clone()),
+            TransferEncoding::Base64 => Self::new("base64", range.clone()),
+            TransferEncoding::SevenBit
+            | TransferEncoding::EightBit
+            | TransferEncoding::Binary
+            | TransferEncoding::Other(_) => None,
+        };
+        known.unwrap_or_else(|| Self::raw(range))
     }
 
     /// The same bytes, not decoded.
@@ -438,6 +454,28 @@ mod tests {
                 let given = decoded(name, &body, stretch, most);
                 assert_eq!(given, expected.as_ref(), "{name} {body:?} {stretch} {most}");
             }
+        }
+    }
+
+    #[test]
+    fn the_body_of_a_part_decodes_by_what_the_part_says() {
+        let body: &[u8] = b"=41QUJD";
+        for encoding in [
+            TransferEncoding::SevenBit,
+            TransferEncoding::EightBit,
+            TransferEncoding::Binary,
+            TransferEncoding::QuotedPrintable,
+            TransferEncoding::Base64,
+            TransferEncoding::Other("x-uuencode".to_owned()),
+        ] {
+            let mut decoding = Decoding::of(&encoding, 0..body.len() as u64);
+            let mut out = Vec::new();
+            let Ok(_) = decoding.decode(&mut { body }, 100, &mut out);
+            assert_eq!(
+                out,
+                encoding.decoder().decode(body).as_ref(),
+                "{encoding:?}"
+            );
         }
     }
 

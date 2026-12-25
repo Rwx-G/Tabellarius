@@ -795,14 +795,58 @@ pub const SANDBOX_CHECK_TRIES: usize = 5;
 /// See [`SANDBOX_CHECK_TRIES`].
 pub const SANDBOX_CHECK_PAUSE: Duration = Duration::from_secs(1);
 
-/// The pictures of one message that are looked at.
+/// How long a large message waits for the pictures of others, at most. It keeps
+/// its bytes in [`DELIVERY_LARGE_MEMORY_BYTES`] meanwhile, where few fit, and the
+/// large ones after it wait for them. See [`is_large_delivery`].
+///
+/// Story 4.9 measured a text of 11 MB behind 40 messages as long, whose pictures
+/// take all their time: 19 seconds when these wait as long as their layer lets
+/// them, 12 when they wait for 500 ms, and 6 for this as for no wait at all.
+pub const SANDBOX_LARGE_WAIT_MAX: Duration = Duration::from_millis(100);
+
+const _: () = assert!(SANDBOX_LARGE_WAIT_MAX.as_millis() < SANDBOX_MESSAGE_TIME_MAX.as_millis());
+
+/// The pictures of one message that are looked at. One that cannot be decoded
+/// does not count: see [`IMAGES_TRIED_PER_MESSAGE_MAX`].
 pub const IMAGES_PER_MESSAGE_MAX: usize = 8;
+
+/// The pictures of one message a child is given at most, those that turn out to
+/// be none included. An initial value, not measured.
+pub const IMAGES_TRIED_PER_MESSAGE_MAX: usize = 32;
+
+const _: () = assert!(IMAGES_PER_MESSAGE_MAX < IMAGES_TRIED_PER_MESSAGE_MAX);
+
+/// The pixels a byte of a file is believed to stand for, at most, when the
+/// pictures of a message are ranked by their size: a few bytes that say they are
+/// a large picture come after a real one. A photograph has about ten. A screen
+/// with much blank may have more, and then ranks lower than it is large. An
+/// initial value, not measured.
+pub const IMAGE_PIXELS_PER_BYTE_MAX: u64 = 64;
 
 /// The longest file of a picture that is looked at.
 pub const IMAGE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// The files of the pictures of one message that are looked at, together. They
+/// are taken from the memory of the deliveries, and wait there for their turn:
+/// more would keep other mail waiting. An initial value, not measured.
+pub const IMAGE_FILES_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+const _: () = assert!(
+    IMAGE_FILE_MAX_BYTES < IMAGE_FILES_MAX_BYTES
+        && IMAGE_FILES_MAX_BYTES as u64 + SANDBOX_CHILDREN_MAX as u64 * SANDBOX_CHILD_ANON_BYTES
+            - SANDBOX_OWN_BYTES
+            < DELIVERY_JUDGED_MEMORY_BYTES,
+    "the pictures of one message leave no memory to judge another"
+);
+
 /// The most pixels of a picture that is looked at.
 pub const IMAGE_PIXELS_MAX: u64 = 4 * 1024 * 1024;
+
+/// How much of the file of a picture is read for its sides, at most. A JPEG has
+/// them behind whatever its writer adds: a camera puts a small copy there, and a
+/// program a color profile. Past it the child that decodes the picture finds
+/// them. An initial value, not measured.
+pub const IMAGE_HEADER_MAX_BYTES: usize = 256 * 1024;
 
 /// The longest side of a picture that is looked at, in pixels.
 pub const IMAGE_SIDE_MAX: u32 = 16 * 1024;
@@ -2744,6 +2788,12 @@ pub const DELIVERY_SMALL_MEMORY_BYTES: u64 = 80 * MIB;
 /// The share of [`DELIVERY_MEMORY_BYTES`] of the other messages.
 pub const DELIVERY_LARGE_MEMORY_BYTES: u64 = 176 * MIB;
 
+/// Whether a message of `size` bytes takes its memory of
+/// [`DELIVERY_LARGE_MEMORY_BYTES`].
+pub const fn is_large_delivery(size: usize) -> bool {
+    size.saturating_add(mime_read_memory_max_bytes(size)) as u64 > DELIVERY_SMALL_NEED_MAX_BYTES
+}
+
 /// The most memory a message may need, its bytes included, to be a small
 /// one: so little that such messages can take every place at once.
 pub const DELIVERY_SMALL_NEED_MAX_BYTES: u64 =
@@ -3008,6 +3058,8 @@ pub const SPAM_FINDINGS_BYTES: usize = SPAM_LAYERS_MAX
     * (SPAM_LAYER_NAME_MAX_BYTES + SPAM_SIGNAL_NAME_MAX_BYTES + SPAM_SIGNAL_DETAIL_MAX_BYTES + 128)
     + (SPAM_LINK_DOMAINS_MAX_BYTES + SPAM_TOKENS_MAX_BYTES) * SPAM_FACT_GROWTH
     + SPAM_PICTURE_HASHES_MAX * 2 * SPAM_PICTURE_HASH_MAX_BYTES
+    + SPAM_PICTURE_KINDS_MAX * 2 * 8
+    + SPAM_NOT_LOOKED_AT_MAX * 2
     // The header of the results, and the results: each takes more memory than
     // text, but not that much.
     + 16 * AUTHENTICATION_HEADER_MAX_BYTES;
@@ -3017,7 +3069,15 @@ pub const SPAM_FINDINGS_BYTES: usize = SPAM_LAYERS_MAX
 pub const SPAM_PICTURE_HASHES_MAX: usize = 32;
 
 /// See [`SPAM_PICTURE_HASHES_MAX`].
-pub const SPAM_PICTURE_HASH_MAX_BYTES: usize = 64;
+pub const SPAM_PICTURE_HASH_MAX_BYTES: usize = 65;
+
+/// The kinds of pictures without a hash the spam layers tell each other of, each
+/// with how many of them one message has.
+pub const SPAM_PICTURE_KINDS_MAX: usize = 16;
+
+/// The causes for which not all of a message was looked at the spam layers tell
+/// each other of.
+pub const SPAM_NOT_LOOKED_AT_MAX: usize = 8;
 
 /// The domains of links the spam layers tell each other of one message,
 /// together, in bytes of a record.
@@ -3033,8 +3093,11 @@ pub const SPAM_TOKENS_MAX_BYTES: usize = 1024;
 pub const SPAM_FACTS_MAX_BYTES: usize = SPAM_PICTURE_HASHES_MAX * (SPAM_PICTURE_HASH_MAX_BYTES + 1)
     + SPAM_LINK_DOMAINS_MAX_BYTES
     + SPAM_TOKENS_MAX_BYTES
-    // The lengths of the three lists, and how many were left out.
-    + 3 * 2
+    // Each kind, and how many.
+    + SPAM_PICTURE_KINDS_MAX * (1 + 5)
+    + SPAM_NOT_LOOKED_AT_MAX
+    // The lengths of the lists, and how many were left out.
+    + 5 * 2
     + 5;
 
 /// How many times its bytes in a record a text among the facts takes in memory:

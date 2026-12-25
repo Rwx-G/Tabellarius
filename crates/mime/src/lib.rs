@@ -36,6 +36,7 @@ mod header_texts;
 mod headers;
 mod html;
 mod identifiers;
+mod image_header;
 mod kept;
 mod message;
 mod parameters;
@@ -66,6 +67,9 @@ pub use header_texts::header_texts;
 pub use html::{
     BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, MessageUrl,
     RewriteUrl, Shown, StyledText, StyledTexts, TextStyle, UrlKind, UrlUse,
+};
+pub use image_header::{
+    ImageFormat, ImageHeader, image_header, is_animation, is_other_picture, show_first_frame,
 };
 pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,

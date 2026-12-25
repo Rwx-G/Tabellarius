@@ -4,6 +4,7 @@
 use std::net::Ipv4Addr;
 
 use tabellarius_mime::authentication_results;
+use tabellarius_sandbox::{Program, Role, Sandbox};
 
 use super::*;
 
@@ -47,7 +48,10 @@ impl Stage {
         std::fs::remove_dir_all(&directory).expect("removed");
         let senders = SenderChecks::new(Arc::new(dns), Arc::new(SystemClock));
         let spam = crate::settings::assemble().expect("settings").spam;
-        let layers = crate::spam::server_layers(senders.clone(), &spam);
+        // Its messages have no picture, so it starts no child.
+        let stop = CancellationToken::new();
+        let sandbox = Sandbox::new(Program::this_one(Role::Image), stop, |_| {});
+        let layers = crate::spam::server_layers(senders.clone(), Arc::new(sandbox), &spam);
         let mut stage = Self::judged_by(layers).await;
         stage.senders = senders;
         (stage, asked)

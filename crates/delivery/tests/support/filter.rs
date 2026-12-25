@@ -1,4 +1,5 @@
-//! A spam filter for the tests: the server that is released has no layer yet.
+//! A spam filter for the tests: that of the server that is released gives no
+//! points.
 
 use std::sync::Arc;
 

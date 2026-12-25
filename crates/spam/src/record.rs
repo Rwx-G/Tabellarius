@@ -356,6 +356,7 @@ mod tests {
 
     use super::*;
     use crate::author::AlignedBy;
+    use crate::facts::{NotLookedAt, PictureWithoutHash};
     use crate::findings::{AccountReport, Cause, ServerReport};
     use crate::mail::Session;
     use crate::refusal::HardSignal;
@@ -371,7 +372,9 @@ mod tests {
                 Facts::new()
                     .picture_hash(&[1, 2, 3])
                     .link_domain("example.net")
-                    .token("html-only"),
+                    .token("html-only")
+                    .pictures_without_hash(PictureWithoutHash::Faint, 2)
+                    .not_looked_at(NotLookedAt::Encoded),
             )
             .author_proof(AuthorProof::Aligned(AlignedBy::Dkim))
             .authentication(vec![MethodResult {

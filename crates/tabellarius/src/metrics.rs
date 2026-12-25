@@ -78,9 +78,11 @@ const fn picture_name(answer: Answer) -> &'static str {
     };
     match cause {
         Unknown::Undecodable => "undecodable",
+        Unknown::NotRead => "not_read",
         Unknown::TooLarge => "too_large",
         Unknown::TooMany => "too_many",
         Unknown::Busy => "busy",
+        Unknown::NoMemory => "no_memory",
         Unknown::Late => "late",
         Unknown::SlowStart => "slow_start",
         Unknown::Died => "died",

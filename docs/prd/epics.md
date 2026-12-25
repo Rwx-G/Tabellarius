@@ -2566,6 +2566,7 @@ So that the image-heavy junk I receive daily is caught without decoding images i
 **Given** a message with a large image share, a single large image, remote-only images and little text, and no `List-Unsubscribe` header
 **When** the content layer runs
 **Then** image-count, image-bytes-to-text and remote-only signals fire from MIME structure, headers and image magic bytes only; no image is decoded in the main process (AD-19)
+**And** a picture written into the HTML as a `data:` address counts as an image of the message, and is told to the later layers as such: Story 4.9 hashes the parts of a message alone, and says nothing of these
 **And** a bulk-shaped message (bulk headers or sending-platform markers) without `List-Unsubscribe` emits the bulk-without-unsubscribe signal
 
 **Given** the image header and magic-byte readers

@@ -1,13 +1,17 @@
 //! What the spam filter decides, over real sockets, with layers written here:
-//! the server that is released has none.
+//! that of the server that is released gives no points.
 
+use tabellarius_sandbox::{Answer, HASH_VERSION, Program, REPLY_BYTES, Sandbox, Unknown};
 use tabellarius_spam::{
-    Cause, Compute, Decision, HardSignal, Logged, LoggedRejection, Mail, RefusalReason,
+    Cause, Compute, Decision, HardSignal, Logged, LoggedRejection, Mail, Pictures, RefusalReason,
     RejectionQuery, Score, ServerFindings, ServerLayer, ServerReport, ServerRound, VerdictRecord,
 };
 use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, JudgedMessage, WhichMessage};
 use tabellarius_types::ManualClock;
-use tabellarius_types::limits::{REJECTION_LOG_TIME_MAX, REJECTIONS_PER_NETWORK_PER_HOUR};
+use tabellarius_types::limits::{
+    REJECTION_LOG_TIME_MAX, REJECTIONS_PER_NETWORK_PER_HOUR, SANDBOX_MESSAGE_TIME_MAX,
+    SPAM_LAYER_TIME_MAX,
+};
 
 use super::*;
 
@@ -505,6 +509,71 @@ async fn a_message_being_judged_at_a_stop_is_given_up_and_never_stored() {
         assert!(reply.starts_with("451 4.3.0 "), "{reply}");
         listening.stop().await;
         stage.assert_nothing_was_written().await;
+        stage.close().await;
+    }
+}
+
+/// A child that says it is confined, is sent the picture, and never answers.
+fn hanging_decoder() -> Program {
+    let ready = [&[0, HASH_VERSION][..], &[0; REPLY_BYTES - 2]].concat();
+    let length = u32::try_from(REPLY_BYTES).expect("short").to_le_bytes();
+    let frame = length.iter().chain(&ready);
+    let frame: String = frame.map(|byte| format!("\\{byte:03o}")).collect();
+    // The socket is its standard input.
+    let script = format!("printf '{frame}' >&0; while :; do :; done");
+    Program::new("/bin/sh", ["-c", &script])
+}
+
+/// The peer has its answer once the time of the pictures is over, and the
+/// message is where it would be without them.
+#[tokio::test]
+async fn a_picture_that_hangs_its_decoder_does_not_keep_the_sender_waiting() {
+    for way in WAYS {
+        let told: Arc<std::sync::Mutex<Vec<Answer>>> = Arc::default();
+        let tell = Arc::clone(&told);
+        let sandbox = Arc::new(Sandbox::new(
+            hanging_decoder(),
+            CancellationToken::new(),
+            move |answer| tell.lock().expect("told").push(answer),
+        ));
+        let pictures = Pictures::new(Arc::clone(&sandbox));
+        let round = ServerRound::new().with(pictures).with(Told);
+        let stage = Stage::judged_by(Layers::none().then_server(round)).await;
+        let listening = Listening::start(stage.smtp(PATIENCE)).await;
+        let mut peer = Peer::ready_to_send(listening.at, way).await;
+        let picture = "R0lGODlhQAHwAIAAAA==";
+        let subject = "points 7";
+        let mail = format!(
+            "Message-ID: <{}>\r\nSubject: {subject}\r\nContent-Type: image/gif\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{picture}\r\n",
+            message_id(subject)
+        );
+        let sent = SystemClock.monotonic();
+        let reply = peer.say(&whole(&mail)).await;
+        let took = SystemClock.monotonic() - sent;
+        assert!(reply.starts_with("250 "), "{reply}");
+        assert!(
+            took >= SANDBOX_MESSAGE_TIME_MAX,
+            "it was looked at: {took:?}"
+        );
+        assert!(took < SPAM_LAYER_TIME_MAX, "{took:?}");
+        let answers = told.lock().expect("told").clone();
+        assert_eq!(answers, [Answer::Unknown(Unknown::Late)]);
+        stage.assert_stored(way, 1).await;
+        for account in stage.accounts(way) {
+            let (message, verdict) = stage.judged(account, subject).await;
+            assert_eq!(message.places[0].0.as_str(), "Junk");
+            assert_eq!(verdict.score, Score::points(7));
+            assert!(
+                verdict
+                    .layers
+                    .iter()
+                    .all(|layer| layer.not_evaluated.is_none())
+            );
+            assert_eq!(verdict.signals.len(), 1, "a picture is no signal");
+        }
+        listening.stop().await;
+        sandbox.finish().await;
         stage.close().await;
     }
 }

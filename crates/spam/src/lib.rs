@@ -65,6 +65,7 @@ mod filter;
 mod findings;
 mod layer;
 mod mail;
+mod pictures;
 mod record;
 mod refusal;
 mod rejections;
@@ -79,7 +80,7 @@ pub use authentication::{
 pub use author::{AlignedBy, Author, AuthorProof, author};
 pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};
 pub use decision::{Decision, Thresholds};
-pub use facts::Facts;
+pub use facts::{Facts, NotLookedAt, PictureWithoutHash};
 pub use family::{RejectionLogError, SpamFamily};
 pub use filter::{AccountVerdict, Filter, LayerFailure, MessageVerdict, Refusals};
 pub use findings::{
@@ -91,6 +92,7 @@ pub use layer::{
     ServerRound,
 };
 pub use mail::{Envelope, Mail, Session};
+pub use pictures::Pictures;
 pub use record::{RecordError, VerdictRecord};
 pub use refusal::{HardSignal, RefusalReason};
 pub use rejections::{

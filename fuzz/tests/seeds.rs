@@ -1375,10 +1375,12 @@ fn smtp_reply_seeds() -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The small pictures the tests of `sandbox` read, one of each kind of file.
+/// The pictures of the tests, and one a fuzzer found.
 fn picture_seeds() -> BTreeMap<String, Vec<u8>> {
     let files = fs::read_dir(manifest_dir().join(PICTURES)).expect("the pictures");
-    named(files.map(|file| {
-        let path = file.expect("a picture").path();
+    let files = files.map(|file| file.expect("a picture").path());
+    let found = manifest_dir().join("fixtures/blended.webp");
+    named(files.chain([found]).map(|path| {
         let name = path.file_name().and_then(|name| name.to_str());
         let name = name.expect("a UTF-8 name").to_owned();
         (name, fs::read(&path).expect("a picture is readable"))
@@ -1622,6 +1624,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("css", &css_seeds());
     derived_seeds("query", &query_seeds());
     derived_seeds("sandbox_picture", &picture_seeds());
+    derived_seeds("image_header", &picture_seeds());
     derived_seeds("sandbox_answer", &answer_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("spam_record", &spam_record_seeds());

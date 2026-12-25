@@ -31,6 +31,14 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// One that is over, or not.
+    #[cfg(test)]
+    pub(crate) fn that_is(is_over: bool) -> Self {
+        Self {
+            is_over: Arc::new(AtomicBool::new(is_over)),
+        }
+    }
+
     /// Fails once the work has to stop. Every loop over a message calls it, once
     /// every few kilobytes at least: it costs one read of the memory.
     pub fn step(&self) -> Result<(), Stopped> {

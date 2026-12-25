@@ -30,6 +30,9 @@ const SOON: Duration = Duration::from_secs(20);
 
 const NOTHING: [&str; 0] = [];
 
+/// Has a type: other crates of the build let a number be compared to more.
+const NO_MAIL: [u32; 0] = [];
+
 /// A site whose INBOX has a message for each of `mails`, and a client that
 /// selected it.
 async fn with(mails: &[&str]) -> (Site, Client) {
@@ -197,7 +200,7 @@ async fn messages_are_found_by_their_numbers() {
     for keys in ["ALL", "1", "*", "1:*", "UID *", "UID 1:*"] {
         assert_eq!(
             find(&mut client, &format!("SEARCH {keys}")).await,
-            [],
+            NO_MAIL,
             "{keys}"
         );
     }
@@ -393,7 +396,7 @@ async fn a_saved_result_is_named_by_any_command() {
     let (site, mut client) = with_some(6).await;
     // Nothing is saved at first, and a command may name none.
     assert_eq!(client.hear("FETCH $ UID").await, NOTHING);
-    assert_eq!(find(&mut client, "SEARCH $").await, []);
+    assert_eq!(find(&mut client, "SEARCH $").await, NO_MAIL);
     client.hear("STORE 2,4:5 +FLAGS.SILENT (\\Flagged)").await;
     client.hear("SEARCH RETURN (SAVE) FLAGGED").await;
     let fetched = |numbers: &[u32]| -> Vec<String> {
@@ -463,11 +466,11 @@ async fn what_is_saved_follows_the_search_the_mailbox_and_its_messages() {
         assert_eq!(find(&mut client, "SEARCH $").await, [1, 2, 3, 4]);
         let answer = client.ask(&format!("SEARCH RETURN (SAVE) {refused}")).await;
         assert!(answer.starts_with("NO "), "{answer}");
-        assert_eq!(find(&mut client, "SEARCH $").await, [], "{refused}");
+        assert_eq!(find(&mut client, "SEARCH $").await, NO_MAIL, "{refused}");
     }
     client.hear("SEARCH RETURN (SAVE) ALL").await;
     client.hear("SELECT INBOX").await;
-    assert_eq!(find(&mut client, "SEARCH $").await, []);
+    assert_eq!(find(&mut client, "SEARCH $").await, NO_MAIL);
 }
 
 /// The MODSEQ of each message of the selected Mailbox, in order.
@@ -610,7 +613,7 @@ async fn what_left_while_the_client_waited_is_not_found() {
             "{awareness}"
         );
         assert_eq!(find(&mut client, "UID SEARCH $").await, [5, 7, 8]);
-        assert_eq!(find(&mut client, "UID SEARCH NOT $").await, []);
+        assert_eq!(find(&mut client, "UID SEARCH NOT $").await, NO_MAIL);
     }
 }
 
@@ -639,7 +642,7 @@ async fn nothing_is_saved_once_a_client_came_back() {
     // The first three left before what it knew last changed too.
     let vanished = "* VANISHED (EARLIER) 1:3,5".to_owned();
     assert!(told.contains(&vanished), "{told:?}");
-    assert_eq!(find(&mut client, "SEARCH $").await, []);
+    assert_eq!(find(&mut client, "SEARCH $").await, NO_MAIL);
     assert_eq!(find(&mut client, "SEARCH ALL").await, [1, 2, 3, 4]);
     assert_eq!(client.hear("FETCH $ (UID)").await, NOTHING);
 }
@@ -714,7 +717,7 @@ async fn a_result_there_is_no_room_for_is_not_saved() {
     client.hear("SELECT Archive").await;
     let answer = client.ask("SEARCH RETURN (SAVE) 1").await;
     assert_eq!(answer, "NO [NOTSAVED] There is no room to save the result");
-    assert_eq!(find(&mut client, "SEARCH $").await, []);
+    assert_eq!(find(&mut client, "SEARCH $").await, NO_MAIL);
     let told = client.hear("SEARCH RETURN (COUNT) ALL").await;
     assert_eq!(told, [format!("* ESEARCH (TAG \"t\") COUNT {messages}")]);
     // Again and again in a small one: the room of the one before is given back.
@@ -785,7 +788,7 @@ async fn the_words_of_a_message_go_with_it() {
     client.hear("EXPUNGE").await;
     // The copy is the same message.
     assert_eq!(indexed("alpha").await, 2);
-    assert_eq!(find(&mut client, "SEARCH TEXT alphabody").await, []);
+    assert_eq!(find(&mut client, "SEARCH TEXT alphabody").await, NO_MAIL);
     client.hear("STORE 1:2 +FLAGS.SILENT (\\Deleted)").await;
     let told = client.hear("UID EXPUNGE 2").await;
     assert_eq!(told, ["* 1 EXPUNGE"]);
@@ -802,7 +805,7 @@ async fn the_words_of_a_message_go_with_it() {
     assert_eq!(find(&mut client, "SEARCH TEXT alphabody").await, [1]);
     client.hear("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
     client.hear("EXPUNGE").await;
-    assert_eq!(find(&mut client, "SEARCH TEXT alphabody").await, []);
+    assert_eq!(find(&mut client, "SEARCH TEXT alphabody").await, NO_MAIL);
     client.hear("SELECT Trash").await;
     assert_eq!(find(&mut client, "SEARCH TEXT alphabody").await, [2]);
     client.hear("STORE 2 +FLAGS.SILENT (\\Deleted)").await;

@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::harness::{SERVICE_UID, Site, server_binary, wait_until};
 
 /// How many processes `server` has started and are not gone.
-fn children_of(server: u32) -> usize {
+pub(super) fn children_of(server: u32) -> usize {
     let processes = std::fs::read_dir("/proc").expect("processes");
     let parents = processes.filter_map(|entry| {
         let status = std::fs::read_to_string(entry.ok()?.path().join("stat")).ok()?;

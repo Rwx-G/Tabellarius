@@ -2581,10 +2581,12 @@ dependencies = [
  "serde",
  "tabellarius-dns",
  "tabellarius-mime",
+ "tabellarius-sandbox",
  "tabellarius-store",
  "tabellarius-types",
  "thiserror",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

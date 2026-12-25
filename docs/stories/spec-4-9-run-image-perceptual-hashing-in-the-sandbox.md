@@ -2,7 +2,7 @@
 title: 'Story 4.9: Run image perceptual hashing in the sandbox'
 type: 'feature'
 created: '2026-12-24'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -75,11 +75,11 @@ context:
 - [x] measures -- calls used by each format, memory and time by size, cost of a start, matches and false matches
 - [x] spine AD-19, `docs/testing.md`, `docs/security/threat-model.md`, `docs/operations`, `CHANGELOG.md`
 
-**Execution, pass B (after 4.1):**
-- [ ] `crates/spam` -- choose the pictures of a message by the header check of `mime`, call the sandbox within the time of the layer, put the hashes in the features; `unknown` is "not evaluated" and never a signal
-- [ ] the memory a child has beyond its own line is taken from that of the deliveries, without waiting; none left is `unknown`
-- [ ] a test through port 25: a picture that hangs the decoder, and the answer to `DATA` within the budget
-- [ ] for 4.11: the tokens of a hash are its bands, not the hash (Design Notes)
+**Execution, pass B (done):**
+- [x] `crates/spam` -- choose the pictures of a message by the header check of `mime`, call the sandbox within the time of the layer, put the hashes in the features; `unknown` is "not evaluated" and never a signal
+- [x] the memory a child has beyond its own line is taken from that of the deliveries, without waiting; none left is `unknown`
+- [x] a test through port 25: a picture that hangs the decoder, and the answer to `DATA` within the budget
+- [x] for 4.11: `Facts` has the hash whole and in its version, which gives its bands; the tokens of a hash are its bands, not the hash (Design Notes)
 
 **Acceptance Criteria:**
 - Given the running server, when a child is at work, then `/proc/<pid>/fd` has the standard three alone, its environment is empty, and it has one thread
@@ -114,6 +114,17 @@ Measured in pass A: see "Sandbox" in `docs/testing.md` (calls, memory, time, mat
 - 2026-12-25, review: a picture that is its own mirror image or half turn is hashed by other frequencies, in the place of those its symmetry leaves at zero.
 - 2026-12-25, review: `plain` is told from `faint`, and a start that the time cuts (`slow start`) from a picture that is late. The metric `sandbox_pictures` counts every picture by its answer.
 - 2026-12-25, review: the child also refuses an output that is not `/dev/null`, sets `RLIMIT_DATA`, and makes itself the first process to end without memory.
+- 2026-12-25, pass B: the check of the first bytes did not exist in `mime`, so `image_header` is written here, with a fuzz target; story 4.7 and the image proxy (FR-84) have it to use.
+- 2026-12-25, pass B: the sandbox asks for the memory of a child once the message has its place, and no longer before. A message that waits would otherwise hold the share of a child it has not, and the third one to wait would find none. An answer `no memory` is counted like the others.
+- 2026-12-25, pass B: the largest pictures of a message are looked at, not the first ones, which icons and decoys could fill.
+- 2026-12-25, pass B: `Facts` counts the pictures without a hash by kind, each cause of an `unknown` apart, and tells a picture that says it is small from one that is large and `plain`. A layer that knows nothing of any picture is evaluated all the same: only then are its facts kept.
+- 2026-12-25, pass B: the field is added to the first format of the findings and not to a second one, as story 4.3 did: no released server ever wrote it.
+- 2026-12-25, pass B: the files of one message are bounded together too (`IMAGE_FILES_MAX_BYTES`), so that one message cannot take the memory others are judged with.
+- 2026-12-25, pass B: the fuzzer found an animated WebP on which a debug assertion of `image-webp` fails. The server is built without it, and there the product wraps and a pixel gets another color. The fuzz targets let that assertion pass, and no other.
+- 2026-12-25, review of pass B: a file that is no picture takes no place, and a picture ranks by no more pixels than its file is long enough for. The bound of tries, 32, and the 64 pixels for each byte are initial values.
+- 2026-12-25, review of pass B: a large message waits for the sandbox for 100 ms at most, and is then `busy`. Few large messages waiting at once was the other way: it leaves those that wait their memory, for as long. A text of 11 MB behind 40 slow messages took 19 s before, 12 s with a wait of 500 ms, 6 s with 100 ms and as much with none.
+- 2026-12-25, review of pass B: `Facts` has `not_looked_at`, the causes for which a message may have pictures nobody looked at, and a kind `not_read` for the formats no child decodes. Texts are looked at too. As before, the first format of the findings is changed in place, since no released server wrote it.
+- 2026-12-25, review of pass B: PDF files, office documents and archives are not told of here. They are known by their type, for story 4.8.
 
 ## Review Triage Log
 
@@ -133,6 +144,20 @@ Review of 2026-12-25, independent, with probes and mutants. It found no way out 
 | Found on the way | the memory of the decoded picture was not counted, so a picture too large died at the limit in place of an answer | patch | low | it is reserved before the decoder runs: `too large`, and the child goes on |
 | Found on the way | the host run compared messages by a number the reader may give itself, and took a service just killed for one started again | patch | low | it compares their content, and reads the process first |
 
+Review of pass B, 2026-12-25, independent, with probes and mutants. Nothing high.
+
+| Finding | What | Verdict | Severity | What was done |
+| --- | --- | --- | --- | --- |
+| M1 | files of a few bytes take every place, and the picture is not hashed | patch | medium | they take none, up to a bound of tries, and rank by their length; tests with such files before and beyond that bound |
+| M2 | large mail waits behind slow pictures | patch | medium | a large message waits a short time for its place; `picture_flood.rs` holds it |
+| M3 | pictures that leave no trace | patch | medium | every part is looked at whatever its type; `not_read` and `not_looked_at`; criteria of story 4.7 for `data:` addresses |
+| L1 | files that fit are too many by the ends of their lines | patch | low | those are not counted |
+| L2 | a GIF of 1x1 with a larger frame passes for small | patch | low | its sides are those of its first frame too, and the child is given a screen that holds it |
+| L3 | an animation is hashed by its first frame, and nothing says so | patch | low | `LaterFrames` among the causes; threat model |
+| L4 | the exception of the fuzzer lets a whole file pass | patch | low | its words are compared too |
+| Mutants | those that survived | patch | low | each has a test |
+| Found on the way | a GIF with a long comment before its frame would be decoded by its screen | patch | low | the screen is corrected on the whole file |
+
 ## Design Notes
 
 **No idle child.** `RLIMIT_CPU` counts over the whole life of a process, so a child that is kept would die sooner or later of honest work. One that was taken over by a picture would answer for the mail of others. Neither is worth 1 ms.
@@ -141,7 +166,7 @@ Review of 2026-12-25, independent, with probes and mutants. It found no way out 
 
 **Filter by names.** `seccompiler` takes numbers, which only `libc` has, a dependency nobody approved, or names, with its feature `json` (`serde`, `serde_json`, both in the tree). Names it is; they also resolve for each architecture. NFR-30 has x86_64 alone for now: the filter is built for aarch64 in a test, but the calls are measured on x86_64 only, and the first aarch64 build has to measure them again.
 
-**Unused code.** Nothing calls the sandbox before pass B. The server therefore checks it once, in the background after it is ready, on a picture of its own, and logs an error when it does not work. That check stays: it is what tells an Operator that a host refuses the confinement.
+**The check at the start.** The server checks the sandbox once, in the background after it is ready, on a picture of its own, and logs an error when it does not work. That check stays: it is what tells an Operator that a host refuses the confinement.
 
 **Bands.** Story 4.11 counts tokens, which match exactly, while two copies of a picture differ by some bits. A hash as one token would almost never recur. Cut into bands, two hashes that differ in fewer bits than there are bands share at least one. Pass A measures bands of 16 and 32 bits on the generated pictures and gives the crate a function for the better one; 4.11 uses it.
 

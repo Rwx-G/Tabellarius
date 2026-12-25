@@ -4,9 +4,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tabellarius_sandbox::fuzzing::look_at;
+use tabellarius_fuzz::{pass_the_known_assertion, seen};
 
-fuzz_target!(|picture: &[u8]| {
+fuzz_target!(init: pass_the_known_assertion(), |picture: &[u8]| {
     // A hash that depended on anything but the picture would find no copy.
-    assert_eq!(look_at(picture), look_at(picture));
+    assert_eq!(seen(picture), seen(picture));
 });

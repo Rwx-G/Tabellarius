@@ -8,10 +8,110 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use tabellarius_sandbox::Unknown;
 use tabellarius_types::limits::{
-    SPAM_LINK_DOMAINS_MAX_BYTES, SPAM_PICTURE_HASH_MAX_BYTES, SPAM_PICTURE_HASHES_MAX,
-    SPAM_TOKENS_MAX_BYTES,
+    SPAM_LINK_DOMAINS_MAX_BYTES, SPAM_NOT_LOOKED_AT_MAX, SPAM_PICTURE_HASH_MAX_BYTES,
+    SPAM_PICTURE_HASHES_MAX, SPAM_PICTURE_KINDS_MAX, SPAM_TOKENS_MAX_BYTES,
 };
+
+/// Declares an enum with the list of its values, which cannot miss one.
+macro_rules! listed {
+    ($(#[$about_all:meta])* $name:ident { $($(#[$about:meta])* $value:ident,)* }) => {
+        $(#[$about_all])*
+        ///
+        /// A record has them by their place in this list: a new one goes at its
+        /// end.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $($(#[$about])* $value,)*
+        }
+
+        impl $name {
+            /// Every one of them.
+            pub const ALL: &[Self] = &[$(Self::$value,)*];
+        }
+    };
+}
+
+listed! {
+    /// What is known of a picture that has no hash. None of it says that the
+    /// picture is harmless: a sender can make one that is any of these.
+    PictureWithoutHash {
+        /// It says it is an icon, a line or a point.
+        Small,
+        /// It is large enough, and of one color.
+        Plain,
+        /// It has too little detail to be told from another.
+        Faint,
+        /// It is damaged, or says it is a picture and is none that is known.
+        Undecodable,
+        /// Its file, its pixels or the memory they take are past the limits.
+        TooLarge,
+        /// The message has larger ones, as many or as long as are looked at.
+        TooMany,
+        /// It ended the process that decoded it.
+        Died,
+        /// That process answered nonsense.
+        Garbled,
+        /// The time of the pictures of the message was over.
+        Late,
+        /// This server had other pictures to look at.
+        Busy,
+        /// This server had no memory left for it.
+        NoMemory,
+        /// This server was too slow to begin.
+        SlowStart,
+        /// This server could not look at any picture.
+        Unavailable,
+        /// This server stopped.
+        Stopped,
+        /// It is of a format that is known and not read, which some readers show.
+        NotRead,
+    }
+}
+
+listed! {
+    /// Why not all of a message was looked at for pictures: it may have one that
+    /// is counted nowhere.
+    NotLookedAt {
+        /// The reading of the message stopped at a limit, such as that of its parts,
+        /// or one of its parts could not be read.
+        Limits,
+        /// This server had no memory left to look for them.
+        NoMemory,
+        /// A file is encoded as is not read: with uuencode in a text, or in a
+        /// transfer encoding nobody knows.
+        Encoded,
+        /// The files are in one of Outlook, `winmail.dat` (TNEF).
+        Winmail,
+        /// A message is there as a file, and does not say that it is a message.
+        MessageAsFile,
+        /// A picture is an animation, of which the first frame alone is looked at.
+        LaterFrames,
+    }
+}
+
+const _: () = assert!(PictureWithoutHash::ALL.len() <= SPAM_PICTURE_KINDS_MAX);
+const _: () = assert!(NotLookedAt::ALL.len() <= SPAM_NOT_LOOKED_AT_MAX);
+
+impl From<Unknown> for PictureWithoutHash {
+    fn from(cause: Unknown) -> Self {
+        match cause {
+            Unknown::Undecodable => Self::Undecodable,
+            Unknown::NotRead => Self::NotRead,
+            Unknown::TooLarge => Self::TooLarge,
+            Unknown::TooMany => Self::TooMany,
+            Unknown::Died => Self::Died,
+            Unknown::Garbled => Self::Garbled,
+            Unknown::Late => Self::Late,
+            Unknown::Busy => Self::Busy,
+            Unknown::NoMemory => Self::NoMemory,
+            Unknown::SlowStart => Self::SlowStart,
+            Unknown::Unavailable => Self::Unavailable,
+            Unknown::Stopped => Self::Stopped,
+        }
+    }
+}
 
 /// What `text` takes in a record: its bytes, and their number.
 fn taken(text: &str) -> usize {
@@ -39,6 +139,8 @@ pub struct Facts {
     link_domains: Vec<String>,
     tokens: Vec<String>,
     left_out: u32,
+    pictures_without_hash: Vec<(PictureWithoutHash, u32)>,
+    not_looked_at: Vec<NotLookedAt>,
 }
 
 impl Facts {
@@ -47,7 +149,8 @@ impl Facts {
         Self::default()
     }
 
-    /// The same, with the perceptual `hash` of a picture.
+    /// The same, with the perceptual `hash` of a picture, as
+    /// [`ImageHash::to_kept`](tabellarius_sandbox::ImageHash::to_kept) gives it.
     #[must_use]
     pub fn picture_hash(mut self, hash: &[u8]) -> Self {
         if self.picture_hashes.iter().any(|known| known == hash) {
@@ -59,6 +162,26 @@ impl Facts {
             self.picture_hashes.push(hash.to_vec());
         } else {
             self.left_out = self.left_out.saturating_add(1);
+        }
+        self
+    }
+
+    /// The same, with `count` more pictures without a hash, of one `kind`.
+    #[must_use]
+    pub fn pictures_without_hash(mut self, kind: PictureWithoutHash, count: u32) -> Self {
+        let mut known = self.pictures_without_hash.iter_mut();
+        match known.find(|(known, _)| *known == kind) {
+            Some((_, known)) => *known = known.saturating_add(count),
+            None => self.pictures_without_hash.push((kind, count)),
+        }
+        self
+    }
+
+    /// The same, of a message not all of which was looked at, for this `cause`.
+    #[must_use]
+    pub fn not_looked_at(mut self, cause: NotLookedAt) -> Self {
+        if !self.not_looked_at.contains(&cause) {
+            self.not_looked_at.push(cause);
         }
         self
     }
@@ -93,6 +216,14 @@ impl Facts {
             .iter()
             .fold(facts, |facts, hash| facts.picture_hash(hash));
         let facts = others
+            .pictures_without_hash
+            .iter()
+            .fold(facts, |facts, &(kind, count)| {
+                facts.pictures_without_hash(kind, count)
+            });
+        let causes = others.not_looked_at.iter();
+        let facts = causes.fold(facts, |facts, &cause| facts.not_looked_at(cause));
+        let facts = others
             .link_domains
             .iter()
             .fold(facts, |facts, domain| facts.link_domain(domain));
@@ -100,9 +231,22 @@ impl Facts {
         tokens.fold(facts, |facts, token| facts.token(token))
     }
 
-    /// The perceptual hashes of its pictures.
+    /// The perceptual hashes of its pictures, each once.
+    /// [`ImageHash::from_kept`](tabellarius_sandbox::ImageHash::from_kept) reads
+    /// one.
     pub fn picture_hashes(&self) -> &[Vec<u8>] {
         &self.picture_hashes
+    }
+
+    /// Its pictures without a hash: the kinds there are, and how many of each.
+    pub fn kinds_without_hash(&self) -> &[(PictureWithoutHash, u32)] {
+        &self.pictures_without_hash
+    }
+
+    /// Why not all of it was looked at for pictures; nothing when all was, by
+    /// what the layers know.
+    pub fn causes_not_looked_at(&self) -> &[NotLookedAt] {
+        &self.not_looked_at
     }
 
     /// The domains its links lead to.
@@ -131,7 +275,13 @@ impl Facts {
         let texts = self.link_domains.iter().chain(&self.tokens);
         let count =
             self.picture_hashes.capacity() + self.link_domains.capacity() + self.tokens.capacity();
-        count * size_of::<String>() + hashes.sum::<usize>() + texts.map(String::len).sum::<usize>()
+        let kinds = self.pictures_without_hash.capacity() * size_of::<(PictureWithoutHash, u32)>();
+        let causes = self.not_looked_at.capacity() * size_of::<NotLookedAt>();
+        kinds
+            + causes
+            + count * size_of::<String>()
+            + hashes.sum::<usize>()
+            + texts.map(String::len).sum::<usize>()
     }
 }
 
@@ -154,6 +304,8 @@ impl fmt::Debug for Facts {
         formatter
             .debug_struct("Facts")
             .field("picture_hashes", &self.picture_hashes.len())
+            .field("pictures_without_hash", &self.pictures_without_hash)
+            .field("not_looked_at", &self.not_looked_at)
             .field("link_domains", &self.link_domains.len())
             .field("tokens", &self.tokens.len())
             .field("left_out", &self.left_out)
@@ -164,7 +316,7 @@ impl fmt::Debug for Facts {
 #[cfg(test)]
 mod tests {
     use tabellarius_store::encode_payload;
-    use tabellarius_types::limits::SPAM_FACTS_MAX_BYTES;
+    use tabellarius_types::limits::{SPAM_FACTS_MAX_BYTES, SPAM_FINDINGS_BYTES};
 
     use super::*;
 
@@ -177,6 +329,12 @@ mod tests {
                 .picture_hash(&[number.to_string().as_bytes(), &[7; 60]].concat())
                 .link_domain(&text)
                 .token(&text);
+        }
+        for &kind in PictureWithoutHash::ALL {
+            facts = facts.pictures_without_hash(kind, u32::MAX);
+        }
+        for &cause in NotLookedAt::ALL {
+            facts = facts.not_looked_at(cause);
         }
         facts
     }
@@ -205,6 +363,44 @@ mod tests {
         assert!(facts.left_out() > left_out + 2, "the token took a place");
         // One that is there already takes none.
         assert_eq!(facts.clone().and(facts.clone()).tokens(), facts.tokens());
+    }
+
+    #[test]
+    fn pictures_of_a_kind_are_counted_together() {
+        let (faint, late) = (PictureWithoutHash::Faint, PictureWithoutHash::Late);
+        let facts = Facts::new().pictures_without_hash(faint, 2);
+        let others = Facts::new()
+            .pictures_without_hash(late, 1)
+            .pictures_without_hash(faint, 1);
+        let facts = facts.and(others);
+        assert_eq!(facts.kinds_without_hash(), [(faint, 3), (late, 1)]);
+        let many = facts.pictures_without_hash(faint, u32::MAX);
+        assert_eq!(many.kinds_without_hash()[0], (faint, u32::MAX));
+        assert_eq!(many.left_out(), 0);
+    }
+
+    #[test]
+    fn a_cause_is_told_once() {
+        let (limits, encoded) = (NotLookedAt::Limits, NotLookedAt::Encoded);
+        let facts = Facts::new().not_looked_at(limits).not_looked_at(limits);
+        let others = Facts::new().not_looked_at(encoded).not_looked_at(limits);
+        assert_eq!(facts.and(others).causes_not_looked_at(), [limits, encoded]);
+    }
+
+    /// Each list takes its room, that of the short values too.
+    #[test]
+    fn the_memory_of_every_fact_is_counted() {
+        let kinds = PictureWithoutHash::ALL.iter();
+        let kinds = kinds.fold(Facts::new(), |facts, &kind| {
+            facts.pictures_without_hash(kind, 1)
+        });
+        let least = PictureWithoutHash::ALL.len() * size_of::<(PictureWithoutHash, u32)>();
+        assert!(kinds.memory() >= least);
+        let causes = NotLookedAt::ALL.iter();
+        let causes = causes.fold(Facts::new(), |facts, &cause| facts.not_looked_at(cause));
+        assert!(causes.memory() >= NotLookedAt::ALL.len());
+        assert!(most(1).memory() <= SPAM_FINDINGS_BYTES);
+        assert_eq!(Facts::new().memory(), 0);
     }
 
     #[test]

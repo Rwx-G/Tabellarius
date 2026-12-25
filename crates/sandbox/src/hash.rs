@@ -29,7 +29,7 @@ pub(crate) const HASH_BYTES: usize = 2 * LOOK_BYTES;
 /// The version of the hash, in each of its [`Band`]s. It moves with anything
 /// that gives a picture another hash: those that were kept then match nothing
 /// any more, and nothing wrongly.
-pub(crate) const HASH_VERSION: u8 = 1;
+pub const HASH_VERSION: u8 = 1;
 
 /// How many of the bits of two copies of a picture may differ. Measured, with
 /// the shares of copies and of other pictures within it, by `hash_tests.rs`.
@@ -240,6 +240,24 @@ impl ImageHash {
         Self { whole, within }
     }
 
+    /// How long [`ImageHash::to_kept`] is.
+    pub const KEPT_BYTES: usize = 1 + HASH_BYTES;
+
+    /// The hash as it is kept, with its version.
+    pub fn to_kept(self) -> [u8; Self::KEPT_BYTES] {
+        let mut kept = [HASH_VERSION; Self::KEPT_BYTES];
+        kept[1..].copy_from_slice(&self.to_bytes());
+        kept
+    }
+
+    /// The hash [`ImageHash::to_kept`] gave, or none when it was of another
+    /// version, whose hashes match none of this one.
+    pub fn from_kept(kept: &[u8]) -> Option<Self> {
+        let (&version, hash) = kept.split_first()?;
+        let hash = hash.try_into().ok()?;
+        (version == HASH_VERSION).then(|| Self::from_bytes(hash))
+    }
+
     pub(crate) fn to_bytes(self) -> [u8; HASH_BYTES] {
         let mut bytes = [0; HASH_BYTES];
         bytes.copy_from_slice([self.whole, self.within].as_flattened());
@@ -308,6 +326,17 @@ fn middle(mut values: [i64; KEPT * KEPT]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hash_that_is_kept_is_read_in_its_version_alone() {
+        let hash = ImageHash::from_bytes(std::array::from_fn(|at| u8::try_from(at).expect("few")));
+        let mut kept = hash.to_kept();
+        assert_eq!(ImageHash::from_kept(&kept), Some(hash));
+        assert_eq!(ImageHash::from_kept(&kept[1..]), None);
+        assert_eq!(ImageHash::from_kept(&[]), None);
+        kept[0] += 1;
+        assert_eq!(ImageHash::from_kept(&kept), None);
+    }
 
     #[test]
     fn the_cosines_are_those_of_the_angles_they_stand_for() {

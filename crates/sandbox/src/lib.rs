@@ -31,8 +31,8 @@ mod picture;
 
 pub use child::{Role, run, run_with};
 pub use frame::REPLY_BYTES;
-pub use hash::{Band, ImageHash};
-pub use parent::{Answer, Program, Sandbox, Unknown};
+pub use hash::{Band, HASH_VERSION, ImageHash};
+pub use parent::{Answer, Patience, Program, Sandbox, Unknown};
 pub use picture::Seen;
 
 /// What a child does with bytes of strangers, and the server with those of a

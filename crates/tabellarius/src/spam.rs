@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_delivery::{Delivery, Judgements, Refused};
+use tabellarius_sandbox::Sandbox;
 use tabellarius_spam::{
-    Decision, Filter, InvalidLayers, LayerFailure, Layers, Rejection, SenderAuthentication,
-    SenderChecks, ServerRound, log_rejection,
+    Decision, Filter, InvalidLayers, LayerFailure, Layers, Pictures, Rejection,
+    SenderAuthentication, SenderChecks, ServerRound, log_rejection,
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
@@ -20,10 +21,19 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
 use crate::settings::SpamSettings;
 
-/// The layers of this server: who sent a message, found out with `senders`.
-pub(crate) fn server_layers(senders: SenderChecks, settings: &SpamSettings) -> Layers {
+/// The layers of this server: who sent a message, found out with `senders`, and
+/// what its pictures are, which `sandbox` looks at. The pictures give no points:
+/// what is known of them is for the layers to come.
+pub(crate) fn server_layers(
+    senders: SenderChecks,
+    sandbox: Arc<Sandbox>,
+    settings: &SpamSettings,
+) -> Layers {
     let authentication = SenderAuthentication::new(senders, settings.trusted_forwarders());
-    Layers::none().then_server(ServerRound::new().with(authentication))
+    let first = ServerRound::new()
+        .with(authentication)
+        .with(Pictures::new(sandbox));
+    Layers::none().then_server(first)
 }
 
 /// The deliveries judged by `layers`, at the thresholds of `settings`.

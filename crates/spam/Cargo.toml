@@ -21,6 +21,7 @@ serde.workspace = true
 # The lookups in the reputation services.
 tabellarius-dns.workspace = true
 tabellarius-mime.workspace = true
+tabellarius-sandbox.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
@@ -35,3 +36,9 @@ base64.workspace = true
 # The test KEK of a store opened by a test.
 tabellarius-store = { workspace = true, features = ["test-families"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio-util.workspace = true
+
+# It starts itself again as the children of the sandbox, which have one thread.
+[[test]]
+name = "pictures"
+harness = false

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tabellarius_types::limits::{
-    IMAGE_FILE_MAX_BYTES, IMAGES_PER_MESSAGE_MAX, SANDBOX_CHECK_PAUSE, SANDBOX_CHECK_TRIES,
-    SANDBOX_CHILDREN_MAX, SANDBOX_MESSAGE_TIME_MAX,
+    IMAGE_FILE_MAX_BYTES, IMAGES_PER_MESSAGE_MAX, IMAGES_TRIED_PER_MESSAGE_MAX,
+    SANDBOX_CHECK_PAUSE, SANDBOX_CHECK_TRIES, SANDBOX_CHILDREN_MAX, SANDBOX_MESSAGE_TIME_MAX,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -47,12 +47,17 @@ pub enum Unknown {
     /// It is damaged, or no picture of a format that is read. So does the
     /// decoder of JPEG call one it has not the memory for.
     Undecodable,
+    /// It is a picture of a format no child reads. The caller alone says so: a
+    /// child does not know it from any other file.
+    NotRead,
     /// Its file, its pixels or the memory they take are past the limits.
     TooLarge,
     /// The message has more pictures than are looked at.
     TooMany,
     /// The pictures of other messages had the sandbox until the deadline.
     Busy,
+    /// The caller had no memory left for a child.
+    NoMemory,
     /// The time of the message was over.
     Late,
     /// It was over before a child was ready: the host is slow, or the disk.
@@ -71,9 +76,11 @@ impl Unknown {
     /// Every cause.
     pub const ALL: &[Self] = &[
         Self::Undecodable,
+        Self::NotRead,
         Self::TooLarge,
         Self::TooMany,
         Self::Busy,
+        Self::NoMemory,
         Self::Late,
         Self::SlowStart,
         Self::Died,
@@ -106,6 +113,27 @@ impl Program {
         Self {
             path: path.into(),
             arguments: arguments.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// How long the pictures of a message may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Patience {
+    /// Until the message has a place, at most: those of others may be looked at
+    /// before.
+    pub for_a_place: Duration,
+    /// Until there is an answer for each picture, at most, the wait for a place
+    /// included.
+    pub within: Duration,
+}
+
+/// All of it may go by without a place.
+impl From<Duration> for Patience {
+    fn from(within: Duration) -> Self {
+        Self {
+            for_a_place: within,
+            within,
         }
     }
 }
@@ -147,30 +175,44 @@ impl Sandbox {
     }
 
     /// Looks at the pictures of one message, given as their files. There is an
-    /// answer for each, in their order, once `within` has passed at the latest,
+    /// answer for each, in their order, once `patience` is over at the latest,
     /// whatever the pictures do and however many others wait.
     ///
-    /// `held` is dropped once no child of the message is left: what it stands
-    /// for, such as a share of a memory budget, is taken until then, even when
-    /// the caller has its answers or has gone.
-    pub async fn hashes(
+    /// They are looked at in their order until [`IMAGES_PER_MESSAGE_MAX`] were
+    /// decoded, or were too much for a child. Those that turn out to be no
+    /// picture do not count, up to [`IMAGES_TRIED_PER_MESSAGE_MAX`] in all: a
+    /// few bytes would otherwise take the place of a picture. The rest are
+    /// [`Unknown::TooMany`].
+    ///
+    /// `lend` is called once the message has its place, before its child starts.
+    /// What it gives, such as a share of a memory budget, is dropped once no
+    /// child of the message is left, even when the caller has its answers or has
+    /// gone. When it gives nothing no child starts, and the pictures are
+    /// [`Unknown::NoMemory`].
+    pub async fn hashes<H: Send + 'static>(
         &self,
         pictures: Vec<Vec<u8>>,
-        within: Duration,
-        held: impl Send + 'static,
+        patience: impl Into<Patience>,
+        lend: impl FnOnce() -> Option<H> + Send + 'static,
     ) -> Vec<Answer> {
-        let (answers, start) = self.look_at(pictures, within, held).await;
+        let (answers, start) = self.look_at(pictures, patience.into(), lend).await;
         self.shared.log(start);
         answers
     }
 
+    /// Counts the `answer` for a picture the caller knows enough of not to have
+    /// it looked at.
+    pub fn count(&self, answer: Answer) {
+        (self.shared.tell)(answer);
+    }
+
     /// [`Sandbox::hashes`], with how the last start of a child went, if one was
     /// tried.
-    async fn look_at(
+    async fn look_at<H: Send + 'static>(
         &self,
         pictures: Vec<Vec<u8>>,
-        within: Duration,
-        held: impl Send + 'static,
+        patience: Patience,
+        lend: impl FnOnce() -> Option<H> + Send + 'static,
     ) -> (Vec<Answer>, Start) {
         let count = pictures.len();
         let (answer, answers) = oneshot::channel();
@@ -181,14 +223,13 @@ impl Sandbox {
             let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
             while messages.try_join_next().is_some() {}
             messages.spawn(async move {
-                let mut message = Message::new(shared);
-                let answers = message.look_at(&pictures, within, &stop).await;
+                let mut message = Message::new(shared, lend);
+                let answers = message.look_at(&pictures, patience, &stop).await;
                 if let Err((_, start)) = answer.send((answers, message.start.take())) {
                     // The caller has gone, and says nothing.
                     message.shared.log(start);
                 }
-                message.end().await;
-                drop(held);
+                message.end(pictures).await;
             });
         }
         let stopped = |_| (vec![Answer::Unknown(Unknown::Stopped); count], None);
@@ -206,7 +247,7 @@ impl Sandbox {
             let picture = vec![PICTURE.to_vec()];
             // Its own time ends it, and not the wait for a place.
             let within = 2 * SANDBOX_MESSAGE_TIME_MAX;
-            let (answers, start) = self.look_at(picture, within, ()).await;
+            let (answers, start) = self.look_at(picture, within.into(), || Some(())).await;
             let slow = matches!(
                 answers[..],
                 [Answer::Unknown(
@@ -244,9 +285,13 @@ impl Sandbox {
 
 /// The pictures of one message, with the child that looks at them and its
 /// place among all the children.
-struct Message {
+struct Message<L, H> {
     shared: Arc<Shared>,
     place: Option<OwnedSemaphorePermit>,
+    /// Gives `lent` once the message has its place.
+    lend: Option<L>,
+    /// What stands for the memory of the child.
+    lent: Option<H>,
     /// The child, from its first moment on: whatever cuts its start short, it is
     /// here to be ended.
     running: Option<Running>,
@@ -298,22 +343,24 @@ impl From<io::Error> for Lost {
     }
 }
 
-impl Message {
-    const fn new(shared: Arc<Shared>) -> Self {
+impl<H, L: FnOnce() -> Option<H>> Message<L, H> {
+    const fn new(shared: Arc<Shared>, lend: L) -> Self {
         Self {
             shared,
             place: None,
+            lend: Some(lend),
+            lent: None,
             running: None,
             start: None,
         }
     }
 
-    /// The answers for `pictures`, at the end of `within` at the latest. A
+    /// The answers for `pictures`, at the end of `patience` at the latest. A
     /// child may be left at work, for [`Message::end`].
     async fn look_at(
         &mut self,
         pictures: &[Vec<u8>],
-        within: Duration,
+        patience: Patience,
         stop: &CancellationToken,
     ) -> Vec<Answer> {
         let mut answers = Vec::with_capacity(pictures.len());
@@ -321,11 +368,11 @@ impl Message {
         let cut = tokio::select! {
             biased;
             () = stop.cancelled() => Unknown::Stopped,
-            () = self.look_at_each(pictures, &mut answers) => {
+            () = self.look_at_each(pictures, patience.for_a_place, &mut answers) => {
                 had_its_time = true;
                 Unknown::Late
             }
-            () = sleep(within) => {
+            () = sleep(patience.within) => {
                 if self.place.is_some() { Unknown::Late } else { Unknown::Busy }
             }
         };
@@ -348,25 +395,44 @@ impl Message {
 
     /// Adds an answer for each of `pictures` to `answers`, but for those the
     /// time of a message does not suffice for.
-    async fn look_at_each(&mut self, pictures: &[Vec<u8>], answers: &mut Vec<Answer>) {
-        let looked_at = |(index, picture): (usize, &Vec<u8>)| {
-            index < IMAGES_PER_MESSAGE_MAX && picture.len() <= IMAGE_FILE_MAX_BYTES
+    async fn look_at_each(
+        &mut self,
+        pictures: &[Vec<u8>],
+        for_a_place: Duration,
+        answers: &mut Vec<Answer>,
+    ) {
+        // For all of them, but for those no child would be given.
+        let of_all = |cause| {
+            let causes = pictures.iter().enumerate();
+            causes.map(move |(index, picture)| {
+                Answer::Unknown(refused(index, picture, 0).unwrap_or(cause))
+            })
         };
-        if !pictures.iter().enumerate().any(looked_at) {
+        if of_all(Unknown::Busy).all(|answer| answer != Answer::Unknown(Unknown::Busy)) {
             // Without a place, which others may wait for.
-            answers.extend((0..pictures.len()).map(|index| Answer::Unknown(refused(index))));
+            answers.extend(of_all(Unknown::Busy));
             return;
         }
         let places = Arc::clone(&self.shared.places);
-        // It is never closed.
-        self.place = places.acquire_owned().await.ok();
+        let Ok(place) = timeout(for_a_place, places.acquire_owned()).await else {
+            answers.extend(of_all(Unknown::Busy));
+            return;
+        };
+        // They are never closed.
+        self.place = place.ok();
+        self.lent = self.lend.take().and_then(|lend| lend());
+        if self.lent.is_none() {
+            answers.extend(of_all(Unknown::NoMemory));
+            return;
+        }
         let in_turn = async {
+            let mut decoded = 0;
             for (index, picture) in pictures.iter().enumerate() {
-                let answer = if looked_at((index, picture)) {
-                    self.look_at_one(picture).await
-                } else {
-                    Answer::Unknown(refused(index))
+                let answer = match refused(index, picture, decoded) {
+                    None => self.look_at_one(picture).await,
+                    Some(cause) => Answer::Unknown(cause),
                 };
+                decoded += usize::from(takes_a_place(answer));
                 answers.push(answer);
             }
         };
@@ -411,19 +477,33 @@ impl Message {
         self.running = None;
     }
 
-    /// Ends the child and gives up the place.
-    async fn end(mut self) {
+    /// Ends the child, then gives up the memory of `pictures`, what stands for
+    /// it, and the place.
+    async fn end(mut self, pictures: Vec<Vec<u8>>) {
         self.end_child().await;
+        drop(pictures);
     }
 }
 
-/// Why the picture at `index` of a message is not looked at.
-const fn refused(index: usize) -> Unknown {
-    if index < IMAGES_PER_MESSAGE_MAX {
-        Unknown::TooLarge
+/// Why no child is given `picture`, the one at `index` of a message `decoded`
+/// ones of which had their place; or nothing.
+const fn refused(index: usize, picture: &[u8], decoded: usize) -> Option<Unknown> {
+    if picture.len() > IMAGE_FILE_MAX_BYTES {
+        Some(Unknown::TooLarge)
+    } else if index >= IMAGES_TRIED_PER_MESSAGE_MAX || decoded >= IMAGES_PER_MESSAGE_MAX {
+        Some(Unknown::TooMany)
     } else {
-        Unknown::TooMany
+        None
     }
+}
+
+/// Whether a picture with this `answer` is one of the
+/// [`IMAGES_PER_MESSAGE_MAX`]: one that was decoded, or that cost a child.
+const fn takes_a_place(answer: Answer) -> bool {
+    !matches!(
+        answer,
+        Answer::Unknown(Unknown::Undecodable | Unknown::TooLarge | Unknown::TooMany)
+    )
 }
 
 impl Running {
@@ -520,7 +600,7 @@ mod tests {
         let sandbox = Sandbox::new(nowhere, CancellationToken::new(), |_| ());
         for _ in 0..20 {
             sandbox
-                .hashes(vec![vec![0]], SANDBOX_MESSAGE_TIME_MAX, ())
+                .hashes(vec![vec![0]], SANDBOX_MESSAGE_TIME_MAX, || Some(()))
                 .await;
             // The task ends after it has answered.
             tokio::task::yield_now().await;

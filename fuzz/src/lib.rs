@@ -48,6 +48,45 @@ pub mod imap_grammar;
 #[path = "../../crates/imap/tests/mail_store/mod.rs"]
 mod imap_mail;
 
+/// The one assertion of a decoder that is let pass, by its file and its words: a
+/// debug assertion of `image-webp`, on the blending of an animated picture. The
+/// server is built without it, and there a pixel gets another color.
+const KNOWN_ASSERTION: KnownAssertion = KnownAssertion {
+    package: "/image-webp-",
+    file: "/src/alpha_blending.rs",
+    words: "assertion failed: u64::from(blend_unscaled) < (1u64 << 32) / u64::from(scale)",
+};
+
+struct KnownAssertion {
+    package: &'static str,
+    file: &'static str,
+    words: &'static str,
+}
+
+impl KnownAssertion {
+    fn is(&self, path: &str, words: Option<&str>) -> bool {
+        path.contains(self.package) && path.ends_with(self.file) && words == Some(self.words)
+    }
+}
+
+/// Lets [`seen`] go on after [`KNOWN_ASSERTION`]. Any other panic still ends the
+/// fuzzer: this is for the `init` of a target, after that of `libfuzzer-sys`.
+pub fn pass_the_known_assertion() {
+    let ends = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let words = panic.payload_as_str();
+        let at = panic.location().map(std::panic::Location::file);
+        if !at.is_some_and(|path| KNOWN_ASSERTION.is(path, words)) {
+            ends(panic);
+        }
+    }));
+}
+
+/// What a child makes of `picture`, or `None` where [`KNOWN_ASSERTION`] fails.
+pub fn seen(picture: &[u8]) -> Option<tabellarius_sandbox::Seen> {
+    std::panic::catch_unwind(|| tabellarius_sandbox::fuzzing::look_at(picture)).ok()
+}
+
 /// A message with parts of each kind, one of them a message.
 pub const MAIL: &str = "From: \"A B\" <a@example.org>\r\nTo: g: b@example.org;\r\n\
     Subject: =?utf-8?q?=C3=A9?=\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
@@ -1073,4 +1112,22 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .enable_time()
         .build()
         .expect("a current-thread runtime")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another assertion of that file is still a finding.
+    #[test]
+    fn one_assertion_alone_is_let_pass() {
+        let path = "/registry/image-webp-0.2.5/src/alpha_blending.rs";
+        let words = KNOWN_ASSERTION.words;
+        assert!(KNOWN_ASSERTION.is(path, Some(words)));
+        let other = "assertion failed: u32::from(src_a) + dst_factor_a < 256";
+        assert!(!KNOWN_ASSERTION.is(path, Some(other)));
+        assert!(!KNOWN_ASSERTION.is(path, None));
+        assert!(!KNOWN_ASSERTION.is("/registry/image-webp-0.2.5/src/vp8.rs", Some(words)));
+        assert!(!KNOWN_ASSERTION.is("/work/src/alpha_blending.rs", Some(words)));
+    }
 }

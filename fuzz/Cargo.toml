@@ -301,6 +301,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "image_header"
+path = "fuzz_targets/image_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "sandbox_answer"
 path = "fuzz_targets/sandbox_answer.rs"
 test = false

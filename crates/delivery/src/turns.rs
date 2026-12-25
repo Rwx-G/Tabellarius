@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tabellarius_spam::{Borrowed, Lender};
 use tabellarius_types::limits::{
     DELIVERIES_LARGE_READ_AT_ONCE, DELIVERIES_READ_AT_ONCE, DELIVERY_JUDGED_MEMORY_BYTES,
-    DELIVERY_LARGE_MEMORY_BYTES, DELIVERY_SMALL_MEMORY_BYTES, DELIVERY_SMALL_NEED_MAX_BYTES,
+    DELIVERY_LARGE_MEMORY_BYTES, DELIVERY_SMALL_MEMORY_BYTES, is_large_delivery,
     mime_read_memory_max_bytes,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -50,7 +50,7 @@ fn needed_for(size: usize) -> usize {
 /// Whether a message of `size` bytes is one of the large ones, which have a
 /// share of their own.
 pub(crate) fn is_large(size: usize) -> bool {
-    needed_for(size) as u64 > DELIVERY_SMALL_NEED_MAX_BYTES
+    is_large_delivery(size)
 }
 
 /// Memory counted for a message, given back when it is dropped.

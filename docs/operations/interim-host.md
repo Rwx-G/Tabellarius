@@ -173,7 +173,7 @@ Each message is found by its text as soon as it is in an account: the subject, t
 
 ### Spam
 
-Each message that comes in gets a score from the layers of the spam filter. This version has one: it checks who sent the message, by SPF, DKIM, DMARC and ARC. Each later version that adds one says so in the change log.
+Each message that comes in gets a score from the layers of the spam filter. This version has two. `authentication` checks who sent the message, by SPF, DKIM, DMARC and ARC. `pictures` looks at the pictures of the message for the layers to come, and gives no points. Each later version that adds one says so in the change log.
 
 - **What the score does.** From `spam.junk_threshold` on, 6 points unless set, a message goes to Junk. From `spam.refusal_threshold` on, 15 points unless set, the server refuses it at its end, and nothing of it is stored. Some findings decide alone, whatever the score. `tabellarius admin config set` changes both thresholds, for the next message.
 - **A forged sender.** The domain of the author says in the DNS what to do with mail that is not its own. Where it says `reject`, the message is refused; where it says `quarantine`, it goes to Junk. So does a message whose author is open to doubt: an address in `From` that nobody can read, more than one `From`, or a header too long to be read. The rest of what the checks find is worth a few points, never enough for Junk by itself. When the DNS does not say what the domain asks for, nor any domain above it, nothing is held against the message.
@@ -185,6 +185,7 @@ Each message that comes in gets a score from the layers of the spam filter. This
 - **Why a message is where it is.** `tabellarius admin spam explain user01@example.org --message-id "<1@mail.example.net>"` shows its score, the thresholds there were, who sent it as the checks found it, and what each layer found or why it was not evaluated. `--mailbox Junk --uid 12` names a message by its place.
 - **What was refused.** `tabellarius admin spam rejections` lists the refusals of the last 30 days, the latest first and one page at a time; `--since`, `--until`, `--sender-domain`, `--recipient` and `--reason` choose among them. Times are in UTC. A client is shown by a pseudonym. Past some refusals in an hour, for a network of clients or for all of them, the others are counted by reason and not detailed. That count is of a whole hour: `--since` a moment within the hour shows it too.
 - **Both commands show who writes to whom**, so each is in the audit log before it shows anything. When that fails, it shows nothing.
+- **Pictures** that could not be looked at change nothing in this version, and are no failure of the layer. `tabellarius_sandbox_pictures_total` counts all of them by what is known of each: many under `busy`, `late` or `no_memory` say that more slow pictures come in than the server looks at.
 - **When a layer fails**, the others decide. The metrics count it (`tabellarius_spam_layer_failures_total`), and `explain` names the layer. The cause `lost` is for a message whose results could not be kept, or read again, before its copies were made: the copies are filed by the rest, and every `Authentication-Results` goes from them, since nobody knows any more which ones are forged.
 
 ### Mail that comes through another server
