@@ -1,0 +1,15 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author
+From: X <news@gage.example>
+To: user01@example.org
+Subject: =?utf-8?b?7KO866y4IO2ZleyduA==?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<div itemscope itemtype=http://schema.org/Order style=display:none><span itemprop=merchant>가게</span><span>orderNumber 2026 1226 price 32000 currency KRW status processing seller gage</span></div>
+<p>주문해 주셔서 감사합니다. 상품은 화요일에 도착합니다.</p>
+<a href="https://click.platform.example/ls/c?u=1">www.gage.example</a>
+</body></html>

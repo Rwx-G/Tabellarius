@@ -18,6 +18,12 @@ use crate::score::Score;
 const SPF_FAIL: Score = Score::hundredths(150);
 const SPF_SOFT_FAIL: Score = Score::hundredths(50);
 pub(crate) const UNAUTHENTICATED: Score = Score::hundredths(100);
+
+/// The most points of a message that nothing vouches for and that no policy denies:
+/// its domain only doubts the host it came from.
+pub(super) const MOST_IN_DOUBT: Score =
+    Score::hundredths(UNAUTHENTICATED.in_hundredths() + SPF_SOFT_FAIL.in_hundredths());
+
 const DMARC_FAIL: Score = Score::hundredths(150);
 
 /// Everything that was found out about who sent a message.
@@ -613,7 +619,7 @@ mod tests {
         let fails = score(|evidence| evidence.sender.outcome = Outcome::Fail);
         assert_eq!(fails, UNAUTHENTICATED + SPF_FAIL);
         let soft = score(|evidence| evidence.sender.outcome = Outcome::SoftFail);
-        assert_eq!(soft, UNAUTHENTICATED + SPF_SOFT_FAIL);
+        assert_eq!(soft, MOST_IN_DOUBT);
     }
 
     #[test]

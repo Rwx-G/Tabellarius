@@ -96,7 +96,7 @@ development_status:
   4-4-enable-only-reputation-services-whose-terms-allow-the-deploy: done
   4-5-score-connection-and-envelope-greylisting-only-suspicious-se: done
   4-6-sanitize-message-html-and-css: done
-  4-7-score-message-content-links-hidden-text-image-heavy-and-bulk: backlog
+  4-7-score-message-content-links-hidden-text-image-heavy-and-bulk: done
   4-8-enforce-the-dangerous-attachment-policy-and-hash-lists: backlog
   4-9-run-image-perceptual-hashing-in-the-sandbox: done
   4-10-flag-first-contacts-display-name-impersonation-and-lookalike: backlog

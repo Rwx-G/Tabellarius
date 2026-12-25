@@ -1,6 +1,7 @@
 //! The HTML of a message: read once into a tree, from which a clean page is
 //! written and the style of each text is worked out.
 
+pub(crate) mod abridged;
 mod attributes;
 mod clean;
 pub(crate) mod elements;
@@ -17,11 +18,12 @@ use std::fmt;
 use tabellarius_types::limits::{CSS_SHEETS_MAX_BYTES, HTML_SOURCE_MAX_BYTES};
 
 pub use clean::{CONTAINER_CLASS, CleanHtml, ImagesLeftOut};
-pub use outline::{Outline, PageLink, PagePicture, PictureSource};
+pub use outline::{LinkKind, Outline, PageLink, PagePicture, PictureSource};
 pub use style::{Hiding, Hidings, Shown, StyledText, StyledTexts, TextStyle};
-pub use urls::{BlockRemote, LinkTarget, MessageUrl, RewriteUrl, UrlKind, UrlUse};
+pub use urls::{BlockRemote, LinkTarget, MessageUrl, RewriteUrl, UrlKind, UrlUse, percent_decoded};
 
 use crate::css::sheet::Sheets;
+use outline::Places;
 use tree::{Step, Tree};
 
 /// An HTML text of a message, read as a browser that runs no script reads it.
@@ -114,6 +116,26 @@ fn sheets_of(tree: &Tree) -> Vec<Sheet<'_>> {
     sheets
 }
 
+/// The address of the `<base>` of a page: that of the first one that has any.
+fn base_of(tree: &Tree) -> Option<&str> {
+    let mut walk = tree.walk(Tree::top());
+    while let Some(step) = walk.next() {
+        let Step::Enter(id) = step else {
+            continue;
+        };
+        match tree.name(id) {
+            Some("template") => walk.pass(id),
+            Some("base") => {
+                if let Some(address) = tree.attribute(id, "href") {
+                    return Some(address);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The type of a style sheet.
 const CSS: &str = "text/css";
 
@@ -202,7 +224,13 @@ impl Html {
     /// ```
     pub fn outline(&self, go_on: &mut dyn FnMut() -> bool) -> Option<Outline<'_>> {
         let sheets = self.sheets();
-        style::outline(&self.tree, &sheets, self.other_sheets, self.is_cut, go_on)
+        let found = StyledTexts {
+            other_sheets: self.other_sheets + sheets.imports,
+            is_cut: self.is_cut || sheets.is_cut,
+            ..StyledTexts::default()
+        };
+        let places = Places::of(base_of(&self.tree));
+        style::outline(&self.tree, &sheets, found, places, go_on)
     }
 }
 

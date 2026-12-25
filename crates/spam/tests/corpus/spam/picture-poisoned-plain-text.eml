@@ -1,0 +1,20 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: picture-large, pictures-remote, plain-text-apart
+From: Watches <sale@watch.example>
+To: user01@example.org
+Subject: Last day
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="part"
+
+--part
+Content-Type: text/plain; charset=utf-8
+
+river candle orchard ninety velvet harbor quiet lantern meadow copper thunder pillow seven garden window marble forest silver button winter kettle pepper island feather mirror basket orange saddle blanket hammer violet cotton anchor bridge pocket ribbon turtle walnut ladder needle castle ginger puzzle rocket sailor temple throne valley wagon yellow zipper acorn beetle cactus dragon engine falcon goblet hermit igloo jacket kitten lemon magnet napkin oyster parrot quiver rabbit sponge tunnel urchin vessel whistle
+--part
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://watch.example/x"><img src="https://watch.example/b.png" width="600" height="820" alt=""></a>
+</body></html>
+--part--

@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: link-shows-another
+From: Ann <ann@firm.example>
+To: user01@example.org
+Subject: The offer
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Hello, here is the offer we spoke about on the phone. Tell me whether the dates suit you.</p>
+<p>Ann Smith, Sales<br><a href="https://www.firm-group.com/fr">www.firm.fr</a></p>
+</body></html>

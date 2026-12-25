@@ -14,9 +14,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use choice::Choice;
-use support::{Marks, Piece, Tag, check, pieces};
+use support::{Marks, Piece, Tag, check, check_start, pieces};
 use tabellarius_mime::{
-    BlockRemote, Hiding, Html, ImagesLeftOut, LinkTarget, PictureSource, Shown, UrlKind, UrlUse,
+    BlockRemote, Hiding, Html, ImagesLeftOut, LinkKind, LinkTarget, PictureSource, Shown, UrlKind,
+    UrlUse,
 };
 use tabellarius_types::limits::{
     CSS_RULES_MAX, CSS_SELECTORS_MAX, CSS_SHEETS_MAX_BYTES, CSS_TOKENS_MAX, HTML_ADDRESSES_MAX,
@@ -111,6 +112,216 @@ fn no_attack_is_left_in_a_clean_page() {
         for end in (0..text.len()).step_by(7) {
             check(&text[..text.floor_char_boundary(end)]);
         }
+    }
+}
+
+/// With one a table ends the paragraph before it, without one it does not.
+#[test]
+fn a_page_starts_as_its_doctype_says() {
+    let page = "<p>\n<table><tr><td>a</table>";
+    for doctype in [
+        "",
+        "<!DOCTYPE>",
+        "<!doctype html>",
+        "<!-- a --><!DOCTYPE html>",
+    ] {
+        check(&format!("{doctype}{page}"));
+    }
+}
+
+/// What the parser of a page takes one for depends on those before it.
+const PIECES: &[&str] = &[
+    "<!--",
+    "-->",
+    "--!>",
+    "<!-->",
+    "<!--->",
+    "<!",
+    "<!>",
+    "<!-",
+    "<!a>",
+    "<?x",
+    "</ ",
+    "</>",
+    "<![CDATA[",
+    "]]>",
+    "<!doctype html>",
+    "<!doctype",
+    "<!DocType x '>'",
+    "<!--[if mso]>",
+    "<!--[if !mso]><!-->",
+    "<!--<![endif]-->",
+    "<![if !mso]>",
+    "<![endif]>",
+    "<script>",
+    "</script>",
+    "<script",
+    "</scrip",
+    "<script><!--",
+    "<style>",
+    "</style>",
+    "</style ",
+    "p{display:none}",
+    "/*",
+    "*/",
+    "url(",
+    "<title>",
+    "</title>",
+    "<textarea>",
+    "</textarea>",
+    "<textarea/",
+    "<xmp>",
+    "</xmp>",
+    "<iframe>",
+    "</iframe>",
+    "<noembed>",
+    "</noembed>",
+    "<noframes>",
+    "</noframes>",
+    "<noscript>",
+    "</noscript>",
+    "<plaintext>",
+    "<select>",
+    "<option>",
+    "</select>",
+    "<svg>",
+    "</svg>",
+    "<math>",
+    "<mi>",
+    "</math>",
+    "<foreignObject>",
+    "<desc>",
+    "<template>",
+    "</template>",
+    "<frameset>",
+    "<frame>",
+    "</frameset>",
+    "<html hidden>",
+    "<head>",
+    "</head>",
+    "<body bgcolor=red>",
+    "</body>",
+    "</html>",
+    "<table>",
+    "<tr>",
+    "<td>",
+    "</td>",
+    "</table>",
+    "<caption>",
+    "<colgroup>",
+    "<col>",
+    "<p>",
+    "</p>",
+    "<b>",
+    "</b>",
+    "<a href=//a.example/>",
+    "</a>",
+    "<a href=\"//b.example/",
+    "<div title='",
+    "<div title=",
+    "'",
+    "\"",
+    ">",
+    "<",
+    "/",
+    "=",
+    " ",
+    "\n",
+    "\t",
+    "\0",
+    "\r",
+    "\u{c}",
+    "a",
+    "b c",
+    "&am",
+    "p;",
+    "&",
+    "&#x3c",
+    "&lt;",
+    "-",
+    "--",
+    "!",
+    "<img src=//c.example/1>",
+    "<image src=//c.example/2>",
+    "<pre>",
+    "\n\n",
+    "<li>",
+    "<br>",
+    "<form action=//f.example/>",
+    "<button>",
+    "<ruby><rt>",
+    "<base href=//d.example/>",
+    "<object>",
+    "<video>",
+    "\u{e9}",
+    "\u{65e5}",
+    "\u{feff}",
+];
+
+/// Pages out of these pieces, and out of bytes that some charsets read otherwise.
+#[test]
+fn the_start_of_a_page_means_what_the_page_does() {
+    const OTHERS: &[&[u8]] = &[
+        b"\x1b$B",
+        b"\x1b(B",
+        b"~{",
+        b"~}",
+        b"+ADw-",
+        b"\xff\xfe",
+        b"\xfe\xff",
+        b"\x0e",
+        b"\x0f",
+        b"\x81<",
+        b"\x81-",
+        b"\xe0>",
+        b"\xe9",
+        b"\xa4\xa2",
+    ];
+    let pieces: Vec<&[u8]> = PIECES.iter().map(|it| it.as_bytes()).collect();
+    let mut choice = Choice(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..40_000 {
+        check_start(&choice.row(&pieces, 13), "utf-8");
+    }
+    let all = [&pieces[..], OTHERS, OTHERS, OTHERS].concat();
+    for charset in [
+        "shift_jis",
+        "gb18030",
+        "big5",
+        "euc-kr",
+        "iso-2022-jp",
+        "iso-2022-kr",
+        "hz-gb-2312",
+        "utf-16le",
+        "utf-16",
+        "utf-7",
+        "windows-1252",
+        "x-user-defined",
+        "ibm037",
+        "euc-jp",
+        "unknown-1",
+        "us-ascii",
+        "utf-8",
+    ] {
+        for _ in 0..1_000 {
+            check_start(&choice.row(&all, 13), charset);
+        }
+    }
+}
+
+/// The parser ignores the tag of that script, so its content is the page.
+#[test]
+fn nothing_is_dropped_in_silence() {
+    let told = "<p>Told<a href=//a.example/>here</a>".repeat(1_000);
+    for start in [
+        "<template><col><script></template>",
+        "<template><col><style></template>",
+        "<template><tr><script></template>",
+        "<script>",
+        "<style>",
+        "<svg><script></svg>",
+        "<table><col><script></table>",
+    ] {
+        check(&format!("{start}{told}"));
     }
 }
 
@@ -583,7 +794,9 @@ fn an_outline_has_the_links_and_pictures_of_the_page() {
         style=width:50%;max-width:40em></a> and<br>that<map><area href=javascript:run()></map>\
         <a name=x>place</a><table background=//b.example/1><td>cell</table>\
         <div style=background-image:url(//c.example/2)><p style=background:url(//d.example/)>x</div>\
-        <svg><a href=//no.example>";
+        <svg><a xlink:href=//e.example/>f</a></svg><form action=//f.example/>g\
+        <button formaction=mailto:h@h.example></form><blockquote><a href=//i.example/>i</a>\
+        <p itemscope>j</blockquote><div class='x gmail_quote_container'>k";
     let html = Html::read(page);
     let page = html.outline(&mut || true).expect("nothing stops it");
     let address = |url: &str| LinkTarget::Address {
@@ -591,13 +804,32 @@ fn an_outline_has_the_links_and_pictures_of_the_page() {
         url: url.to_owned(),
         is_disguised: false,
     };
-    let links: Vec<_> = page
-        .links
+    let links: Vec<_> = page.links.iter().map(|it| (&it.target, it.kind)).collect();
+    let [a, e, f, i] = ["a", "e", "f", "i"].map(|it| address(&format!("https://{it}.example/")));
+    let mail = LinkTarget::Address {
+        kind: UrlKind::Mail,
+        url: "mailto:h@h.example".to_owned(),
+        is_disguised: false,
+    };
+    assert_eq!(
+        links,
+        [
+            (&a, LinkKind::Around),
+            (&LinkTarget::Script, LinkKind::Area),
+            (&e, LinkKind::Area),
+            (&f, LinkKind::Form),
+            (&mail, LinkKind::Form),
+            (&i, LinkKind::Around),
+        ]
+    );
+    let marks: Vec<_> = page
+        .texts
+        .texts
         .iter()
-        .map(|it| (&it.target, it.is_area))
+        .map(|it| (it.is_quoted, it.is_for_programs))
         .collect();
-    let first = address("https://a.example/");
-    assert_eq!(links, [(&first, false), (&LinkTarget::Script, true)]);
+    assert!(marks[..8].iter().all(|it| *it == (false, false)));
+    assert_eq!(marks[8..], [(true, false), (true, true), (true, false)]);
     let texts: Vec<_> = page
         .texts
         .texts
@@ -614,6 +846,10 @@ fn an_outline_has_the_links_and_pictures_of_the_page() {
             ("place", None, false),
             ("cell", None, true),
             ("x", None, true),
+            ("g", None, true),
+            ("i", Some(5), true),
+            ("j", None, true),
+            ("k", None, true),
         ]
     );
     let pictures: Vec<_> = page
@@ -636,6 +872,37 @@ fn an_outline_has_the_links_and_pictures_of_the_page() {
             (PictureSource::Unknown, None, None, true),
         ]
     );
+}
+
+/// As a browser has it: the first `<base>` with an address, wherever it is.
+#[test]
+fn the_links_without_a_scheme_are_read_against_the_base() {
+    for (page, wanted) in [
+        (
+            "<base><base href=//b.example/a/b><base href=//c.example>",
+            "https://b.example/a/x",
+        ),
+        (
+            "<template><base href=//c.example></template><p><base href=http://b.example>",
+            "http://b.example/x",
+        ),
+    ] {
+        let html = Html::read(&format!("{page}<a href=x>a</a><img src=x>"));
+        let page = html.outline(&mut || true).expect("nothing stops it");
+        let LinkTarget::Address { url, .. } = &page.links[0].target else {
+            panic!("an address");
+        };
+        assert_eq!(url, wanted);
+        assert_eq!(
+            page.pictures[0].source,
+            PictureSource::Remote(wanted.to_owned())
+        );
+    }
+    for page in ["", "<base href=a>", "<base href=mailto:a@b.example>"] {
+        let html = Html::read(&format!("{page}<a href=x>a</a>"));
+        let page = html.outline(&mut || true).expect("nothing stops it");
+        assert_eq!(page.links[0].target, LinkTarget::Nowhere);
+    }
 }
 
 #[test]

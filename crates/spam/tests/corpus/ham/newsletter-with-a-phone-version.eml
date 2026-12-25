@@ -1,0 +1,13 @@
+X-Corpus-Proof: undetermined
+X-Corpus-Signals: 
+From: Paper <daily@paper.example>
+To: user01@example.org
+Subject: This morning
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+List-Unsubscribe: <https://paper.example/leave>
+
+<html><body>
+<style>.phone { display: none } @media (max-width: 600px) { .phone { display: block } }</style><p>Dear customer, the winter collection is here. We made forty new pairs in our workshop, from the walking shoe to the riding boot, and every one of them can be mended by the hand that made it. Come and try them on Saturday from nine to six, or write to us and we will keep your size aside until the end of the month.</p><div class="phone">Dear customer, the winter collection is here. We made forty new pairs in our workshop, from the walking shoe to the riding boot, and every one of them can be mended by the hand that made it. Come and try them on Saturday from nine to six, or write to us and we will keep your size aside until the end of the month.</div>
+</body></html><a href="https://paper.example/a">Read on</a>

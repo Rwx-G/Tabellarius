@@ -1,0 +1,23 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals:
+From: Code <no-reply@code.example>
+To: user01@example.org
+Subject: Bob commented on your change
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Bob left a comment on each of these files:</p>
+<ul>
+<li><a href="https://code.example/a/pull/3">main.go</a></li>
+<li><a href="https://code.example/a/pull/4">lib.rs</a></li>
+<li><a href="https://code.example/a/pull/5">jquery.min.js</a></li>
+<li><a href="https://code.example/a/pull/6">foo.cc</a></li>
+<li><a href="https://code.example/a/pull/7">ASP.NET</a></li>
+<li><a href="https://code.example/a/pull/8">README.md</a></li>
+<li><a href="https://code.example/a/pull/9">build.gradle.kt</a></li>
+<li><a href="https://code.example/a/pull/10">setup.py</a></li>
+<li><a href="https://code.example/a/pull/11">Makefile.am</a></li>
+</ul>
+</body></html>

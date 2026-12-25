@@ -767,6 +767,7 @@ const DOCKER_OPTIONS_WITH_VALUE: &[&str] = &[
     "--env-file",
     "--hostname",
     "--label",
+    "--log-driver",
     "--mount",
     "--name",
     "--network",
@@ -3210,4 +3211,79 @@ fn a_new_branch_checks_every_commit_it_reaches() {
         report.contains(" base: no Signed-off-by: Fixture <fixture@example.com>"),
         "the first commit was not checked:\n{report}"
     );
+}
+
+/// A Docker that only writes down what it is asked, and whose container goes on
+/// until it is killed by its name.
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+case "$1" in
+kill) printf '%s' "$2" >"$FAKE/killed" ;;
+run)
+  case "$*" in
+  *score_mail\ /mail*)
+    trap '' HUP INT TERM
+    printf '%s\n' "$@" >"$FAKE/asked.part"
+    mv "$FAKE/asked.part" "$FAKE/asked"
+    while [ ! -e "$FAKE/killed" ]; do sleep 0.05; done
+    exit 137
+    ;;
+  esac
+  ;;
+esac
+"#;
+
+/// The container has somebody's mail, so it goes with who asked for it.
+#[test]
+fn a_signal_ends_the_container_that_measures_the_mail() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    for signal in ["INT", "TERM", "HUP"] {
+        let scratch = scratch_dir(&format!("score-mail-{signal}"));
+        let (spam, ham) = (scratch.join("spam, \"old\""), scratch.join("ham"));
+        for directory in [&spam, &ham] {
+            std::fs::create_dir_all(directory).expect("created");
+        }
+        let docker = scratch.join("docker");
+        std::fs::write(&docker, FAKE_DOCKER).expect("written");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&docker, executable).expect("set");
+        let path = std::env::var("PATH").expect("a path");
+        let mut script = Command::new("sh")
+            .arg(workspace_root().join("scripts/score-mail.sh"))
+            .args([&spam, &ham])
+            .env("FAKE", &*scratch)
+            .env("PATH", format!("{}:{path}", scratch.display()))
+            .spawn()
+            .expect("sh runs");
+        let mut waits = 0;
+        let mut wait = || {
+            waits += 1;
+            assert!(waits < 3_000, "nothing came of {signal}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        while !scratch.join("asked").exists() {
+            wait();
+        }
+        let sent = Command::new("kill")
+            .args(["-s", signal, &script.id().to_string()])
+            .status();
+        assert!(sent.expect("kill runs").success());
+        let status = loop {
+            if let Some(status) = script.try_wait().expect("its status") {
+                break status;
+            }
+            wait();
+        };
+        assert_eq!(status.code(), Some(130), "{signal}");
+        let asked = read(&scratch.join("asked"));
+        let asked: Vec<_> = asked.lines().collect();
+        let name = asked.iter().position(|argument| *argument == "--name");
+        let killed = read(&scratch.join("killed"));
+        assert_eq!(name.map(|at| asked[at + 1]), Some(&*killed), "{asked:?}");
+        assert!(asked.contains(&"--init"), "{asked:?}");
+        // Neither a comma nor a quote in the name of a folder ends the field.
+        let source = spam.display().to_string().replace('"', "\"\"");
+        let mount = format!("type=bind,\"source={source}\",target=/mail/spam,readonly");
+        assert!(asked.contains(&&*mount), "{asked:?}");
+    }
 }

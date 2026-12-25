@@ -2043,6 +2043,44 @@ fn the_texts_of_a_message_are_not_those_it_attaches() {
 }
 
 #[test]
+fn the_start_of_a_page_is_that_of_what_shows() {
+    let filler = format!("<!--{}-->", "a".repeat(100_000));
+    for (header, page) in [
+        ("", format!("{filler}<p>caf\u{e9}</p>")),
+        (
+            "\nContent-Transfer-Encoding: quoted-printable",
+            format!("{filler}<p>caf=C3=\n=A9</p>"),
+        ),
+    ] {
+        let mail = format!("Content-Type: text/html; charset=utf-8{header}\n\n{page}");
+        let message = tabellarius_mime::read(mail.as_bytes());
+        let mut bodies = Bodies::new(&message, mail.as_bytes());
+        for (most, passed, wanted) in [
+            (100, 1_000_000, ("<!><p>caf\u{e9}</p>", 15, false)),
+            (15, 1_000_000, ("<!><p>caf\u{e9}</p>", 15, false)),
+            // Half of a character is none.
+            (10, 1_000_000, ("<!><p>caf", 10, true)),
+            (100, 1_000, ("<!>", 3, true)),
+        ] {
+            let start = bodies.start_of_page(0, most, passed, &mut || true);
+            let start = start.expect("a part").expect("nothing stops it");
+            assert_eq!((&*start.text, start.kept, start.is_cut), wanted, "{most}");
+            assert!(start.passed >= passed.min(filler.len()));
+        }
+        assert_eq!(bodies.start_of_page(0, 100, 100, &mut || false), Ok(None));
+        let none = bodies.start_of_page(1, 1, 1, &mut || true);
+        assert_eq!(none, Err(BodyError::NoSuchPart));
+    }
+    // Where a `<` may be half of a character, nothing is left out.
+    let mail = "Content-Type: text/html; charset=iso-2022-jp\n\n<!--a--><p>b";
+    let message = tabellarius_mime::read(mail.as_bytes());
+    let mut bodies = Bodies::new(&message, mail.as_bytes());
+    let start = bodies.start_of_page(0, 100, 100, &mut || true);
+    let start = start.expect("a part").expect("nothing stops it");
+    assert_eq!(start.text, "<!--a--><p>b");
+}
+
+#[test]
 fn the_start_of_a_text_is_decoded_alone() {
     let mail = "Content-Type: text/plain; charset=utf-8\n\
         Content-Transfer-Encoding: quoted-printable\n\na=C3=A9b=C3=A9\n";

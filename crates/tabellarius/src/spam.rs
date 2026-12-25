@@ -11,7 +11,7 @@ use tabellarius_smtp::RefusedRecipients;
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_spam::{
     Connection, Decision, Filter, Greylist, Greylisting, HardSignal, InvalidLayers,
-    KnownCorrespondents, LayerFailure, Layers, Pictures, RefusalReason, Rejection,
+    KnownCorrespondents, LayerFailure, Layers, MessageContent, Pictures, RefusalReason, Rejection,
     SenderAuthentication, SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound,
     log_rejection,
 };
@@ -29,9 +29,10 @@ use crate::settings::SpamSettings;
 /// The layers of this server: who sent a message, found out with `senders`, which
 /// client brought it, on the lists of `reputation` or not, and what its pictures
 /// are, which `sandbox` looks at. The pictures give no points: what is known of
-/// them is for the layers to come. Once the author is known, the greylist in
-/// `store` has a suspicious client come again. The mail of those an account knows
-/// is protected by its books there.
+/// them is for the layers to come. Then, once the author is proved or not, what the
+/// message says and where it leads, which `reputation` is asked about as well, while
+/// the greylist in `store` has a suspicious client come again. The mail of those an
+/// account knows is protected by its books there.
 pub(crate) fn server_layers(
     senders: SenderChecks,
     reputation: Arc<Reputation>,
@@ -42,11 +43,14 @@ pub(crate) fn server_layers(
     let authentication = SenderAuthentication::new(senders, settings.trusted_forwarders());
     let first = ServerRound::new()
         .with(authentication)
-        .with(Connection::new(reputation))
+        .with(Connection::new(Arc::clone(&reputation)))
         .with(Pictures::new(sandbox));
+    let second = ServerRound::new()
+        .with(MessageContent::new(reputation))
+        .with(Greylist::new(store));
     Layers::none()
         .then_server(first)
-        .then_server(ServerRound::new().with(Greylist::new(store)))
+        .then_server(second)
         .protected_by(KnownCorrespondents::new(store))
 }
 

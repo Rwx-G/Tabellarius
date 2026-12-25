@@ -1,0 +1,12 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: link-shows-the-author
+From: Bank <safety@bank.example>
+To: user01@example.org
+Subject: Your account is blocked
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>We noticed a new device. For your safety, your account can no longer send money until you confirm that it is yours. This takes two minutes and has to be done today, or a member of our staff will call you to close it for good.</p><a href="https://login.evil.example/a">https://www.bank.example/confirm</a>
+</body></html>

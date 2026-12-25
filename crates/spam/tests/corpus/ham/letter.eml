@@ -1,0 +1,20 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: 
+From: Frank <frank@friend.example>
+To: user01@example.org
+Subject: Your visit
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="part"
+
+--part
+Content-Type: text/plain; charset=utf-8
+
+Dear customer, the winter collection is here. We made forty new pairs in our workshop, from the walking shoe to the riding boot, and every one of them can be mended by the hand that made it. Come and try them on Saturday from nine to six, or write to us and we will keep your size aside until the end of the month.
+--part
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Dear customer, the winter collection is here. We made forty new pairs in our workshop, from the walking shoe to the riding boot, and every one of them can be mended by the hand that made it. Come and try them on Saturday from nine to six, or write to us and we will keep your size aside until the end of the month.</p><a href="https://www.friend.example/map">https://www.friend.example/map</a>
+</body></html>
+--part--

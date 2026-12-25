@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals:
+From: Eve <eve@friend.example>
+To: user01@example.org
+Subject: Lunch on Friday
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<div itemscope itemtype="http://schema.org/Event" style="display:none"><span itemprop="name">Lunch with the walking group</span><time itemprop="startDate" datetime="2026-12-25T12:00">Friday noon</time><span itemprop="location">Old Mill, 3 Example Lane, upstairs room</span></div>
+<p>Eve invites you: lunch?</p><p><a href="https://calendar.example/e/1">Yes</a></p>
+</body></html>

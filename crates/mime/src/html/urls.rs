@@ -53,8 +53,8 @@ pub struct MessageUrl<'x> {
     /// space, no control character of ASCII, no `"`, no backtick and neither
     /// `<` nor `>`; those are percent-encoded. It may have a `'`. One of [`UrlKind::Remote`] has `://` after its
     /// scheme, no `\` before its query, and the host a browser goes to:
-    /// decoded but for those characters, in the form the DNS holds, or an
-    /// address in its usual form.
+    /// decoded but for those characters, in the form the DNS holds, without the
+    /// dot of its root, or an address in its usual form.
     pub url: &'x str,
 }
 
@@ -217,6 +217,83 @@ impl LinkTarget {
     }
 }
 
+/// What the addresses of a page that have no scheme are read against, by its
+/// `<base>`.
+pub(super) struct Base {
+    /// `http` or `https`.
+    scheme: String,
+    /// The scheme, the user, the host and the port.
+    origin: String,
+    /// The path up to its last `/`, with it.
+    folder: String,
+    /// The path and the query.
+    page: String,
+}
+
+/// No longer path of a [`Base`] is kept, in bytes: each link has a copy of it. Of
+/// a longer one the host counts alone.
+const BASE_PATH_MAX_BYTES: usize = 256;
+
+impl Base {
+    /// That of a page with a `<base>` of this address, `None` when a browser reads
+    /// nothing against it.
+    pub(super) fn of(address: &str) -> Option<Self> {
+        let (kind, url) = read(address, UrlUse::Link)?;
+        if kind != UrlKind::Remote {
+            return None;
+        }
+        let url = url.split('#').next()?;
+        let (scheme, rest) = url.split_once("://")?;
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (host, page) = rest.split_at(end);
+        let page = Some(page).filter(|page| page.len() <= BASE_PATH_MAX_BYTES);
+        let page = page.unwrap_or_default();
+        let path = page.split('?').next().unwrap_or_default();
+        let folder = path.rfind('/').map_or("/", |at| &path[..=at]);
+        Some(Self {
+            scheme: scheme.to_owned(),
+            origin: format!("{scheme}://{host}"),
+            folder: folder.to_owned(),
+            page: page.to_owned(),
+        })
+    }
+
+    /// The address `text` is once it is read against this one (URL standard,
+    /// section 4.4). `None` when it is one by itself.
+    pub(super) fn with(&self, text: &str) -> Option<String> {
+        let text = as_read(text);
+        // The scheme alone, without the `//`, is that of this page.
+        let own = text
+            .split_once(':')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(&self.scheme))
+            .map(|(_, rest)| rest)
+            .filter(|rest| !(rest.starts_with(['/', '\\']) && rest[1..].starts_with(['/', '\\'])));
+        let has_scheme = text.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|it| it.is_ascii_alphanumeric() || "+-.".contains(it))
+        });
+        let rest = match own {
+            Some(rest) => rest,
+            None if has_scheme => return None,
+            None => &text,
+        };
+        let mut start = rest.chars().map(|it| if it == '\\' { '/' } else { it });
+        let Self { origin, page, .. } = self;
+        Some(match (start.next(), start.next()) {
+            (Some('/'), Some('/')) => format!("{}:{rest}", self.scheme),
+            (Some('/'), _) => format!("{origin}{rest}"),
+            (Some('?'), _) => {
+                let path = page.split('?').next().unwrap_or_default();
+                format!("{origin}{path}{rest}")
+            }
+            (Some('#') | None, _) => format!("{origin}{page}{rest}"),
+            _ => format!("{origin}{}{rest}", self.folder),
+        })
+    }
+}
+
 /// Whether the address `text` holds what it is for.
 pub(super) fn is_data(text: &str) -> bool {
     let shown = text.chars().filter(|it| *it > ' ');
@@ -358,6 +435,7 @@ fn remote(scheme: &str, rest: &str) -> Option<Allowed> {
 
 /// Whether `written` hides from its reader that it is `host`.
 fn is_disguised(written: &str, host: &str) -> bool {
+    let written = written.strip_suffix(STOPS).unwrap_or(written);
     if host.starts_with('[') {
         return false;
     }
@@ -368,8 +446,7 @@ fn is_disguised(written: &str, host: &str) -> bool {
     let hides =
         |it: char| it == '%' || (shows_nothing(it) && !matches!(it, '\u{200c}' | '\u{200d}'));
     let mut labels = host.split('.');
-    // The full stop of Chinese and Japanese is one of a name.
-    let are_same = written.split(['.', '\u{3002}']).all(|label| {
+    let are_same = written.split(STOPS).all(|label| {
         labels.next().is_some_and(|it| {
             label.eq_ignore_ascii_case(it) || (it.starts_with("xn--") && !label.contains(hides))
         })
@@ -377,12 +454,17 @@ fn is_disguised(written: &str, host: &str) -> bool {
     !are_same || labels.next().is_some()
 }
 
+/// What stands between two labels of a name: the full stop of Chinese and Japanese
+/// is one too.
+const STOPS: [char; 2] = ['.', '\u{3002}'];
+
 /// No name of a host is longer, in bytes, however it is written. The work of
 /// its conversion grows faster than its length.
 const HOST_MAX_BYTES: usize = 1024;
 
-/// The host a browser goes to for `text` (URL standard, section 3.5). `None`
-/// when it goes nowhere.
+/// The host a browser goes to for `text` (URL standard, section 3.5), without the
+/// dot of the root: with it or without, it is the same one. `None` when it goes
+/// nowhere.
 fn host(text: &str) -> Option<String> {
     if text.len() > HOST_MAX_BYTES {
         return None;
@@ -394,10 +476,10 @@ fn host(text: &str) -> Option<String> {
     let decoded = percent_decoded(text);
     let decoded = String::from_utf8_lossy(&decoded);
     let name = idna::domain_to_ascii_cow(decoded.as_bytes(), AsciiDenyList::URL).ok()?;
-    if name.is_empty() {
+    let labels = name.strip_suffix('.').unwrap_or(&name);
+    if labels.is_empty() {
         return None;
     }
-    let labels = name.strip_suffix('.').unwrap_or(&name);
     let last = labels.rsplit('.').next().unwrap_or_default();
     let is_number = !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit());
     if is_number || number(last).is_some() {
@@ -405,7 +487,7 @@ fn host(text: &str) -> Option<String> {
     }
     // A host may have a quote, and a wildcard of the DNS answers for it. It
     // stays encoded, as everywhere in an address.
-    let name = as_read(&name);
+    let name = as_read(labels);
     // What is written here is read again by who takes the page.
     (name.len() <= HOST_MAX_BYTES).then_some(name)
 }
@@ -443,7 +525,13 @@ fn ipv4(text: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(address))
 }
 
-fn percent_decoded(text: &str) -> Cow<'_, [u8]> {
+/// The bytes `text` stands for, each `%` and two digits after it being one. A
+/// `%` without them stands for itself.
+///
+/// ```
+/// assert_eq!(*tabellarius_mime::percent_decoded("a%2Fb%zz"), *b"a/b%zz");
+/// ```
+pub fn percent_decoded(text: &str) -> Cow<'_, [u8]> {
     if !text.contains('%') {
         return Cow::Borrowed(text.as_bytes());
     }
@@ -523,6 +611,12 @@ mod tests {
             ("https://pay\u{ad}pal.example/", "https://paypal.example/"),
             ("https://\u{ff45}vil.example/", "https://evil.example/"),
             ("https://EVIL.example", "https://evil.example"),
+            ("https://evil.example./a.", "https://evil.example/a."),
+            ("https://evil.example%2E:8080", "https://evil.example:8080"),
+            (
+                "https://\u{4f8b}.example\u{3002}/",
+                "https://xn--fsq.example/",
+            ),
             (
                 "https://b\u{fc}cher.example/",
                 "https://xn--bcher-kva.example/",
@@ -655,6 +749,7 @@ mod tests {
             "https://h%2fexample/",
             "https://h example/",
             "https://@/",
+            "https://./",
             "https://[::1/",
             "https://1.2.3.4.5/",
             "https://256.1.1.1/",
@@ -696,6 +791,9 @@ mod tests {
         for (text, wanted) in [
             ("https://h.example/%61?a%62", false),
             ("https://EVIL.example./", false),
+            ("https://192.0.2.1./", false),
+            ("https://example\u{3002}org\u{3002}/", false),
+            ("https://evil.example%2e/", true),
             ("https://b\u{fc}cher.example/", false),
             ("https://\u{4f8b}\u{3048}\u{3002}example/", false),
             ("https://\u{645}\u{6cc}\u{200c}\u{62e}.example/", false),
@@ -741,6 +839,76 @@ mod tests {
                 is_disguised: false,
             };
             assert!(LinkTarget::of(&url) == again, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_address_without_a_scheme_is_read_against_the_base() {
+        for (base, text, wanted) in [
+            (
+                "https://evil.example/a/b?c#d",
+                "login",
+                Some("https://evil.example/a/login"),
+            ),
+            (
+                "https://evil.example/a/b?c#d",
+                "/x:y",
+                Some("https://evil.example/x:y"),
+            ),
+            (
+                "https://evil.example/a/b?c#d",
+                "?e",
+                Some("https://evil.example/a/b?e"),
+            ),
+            (
+                "https://evil.example/a/b?c#d",
+                "#e",
+                Some("https://evil.example/a/b?c#e"),
+            ),
+            (
+                "https://evil.example/a/b?c#d",
+                " ",
+                Some("https://evil.example/a/b?c"),
+            ),
+            (
+                "https://evil.example",
+                "login",
+                Some("https://evil.example/login"),
+            ),
+            (
+                "http://evil.example",
+                "\\/h.example/a",
+                Some("http:\\/h.example/a"),
+            ),
+            // One of its own scheme is no address of a host without the `//`.
+            (
+                "https://evil.example/a",
+                "https:bank.example",
+                Some("https://evil.example/bank.example"),
+            ),
+            ("https://evil.example/a", "http:bank.example", None),
+            ("https://evil.example/a", "https://bank.example", None),
+            ("https://evil.example/a", "mailto:a@b.example", None),
+            ("https://evil.example/a", "javascript:run()", None),
+        ] {
+            let base = Base::of(base).expect("a base");
+            assert_eq!(base.with(text).as_deref(), wanted, "{text}");
+        }
+        for text in [
+            "",
+            "a/b",
+            "#a",
+            "mailto:a@b.example",
+            "data:text/html,a",
+            "https://",
+        ] {
+            assert!(Base::of(text).is_none(), "{text}");
+        }
+        let longest = format!("/{}/", "a".repeat(BASE_PATH_MAX_BYTES - 2));
+        let longer = format!("/a{longest}");
+        for (path, kept) in [(&*longest, &*longest), (&*longer, "/")] {
+            let base = Base::of(&format!("https://h.example{path}")).expect("a base");
+            assert_eq!(base.with("x"), Some(format!("https://h.example{kept}x")));
         }
     }
 

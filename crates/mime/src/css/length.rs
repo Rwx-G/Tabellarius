@@ -125,11 +125,6 @@ impl Length {
             && self.parts().iter().any(|part| *part < 0.0)
     }
 
-    /// Whether this is surely nothing or more.
-    pub(crate) fn is_positive(self) -> bool {
-        !self.is_open && self.parts().iter().all(|part| *part >= 0.0)
-    }
-
     /// The lesser of the two, or the greater. One that is not known when it
     /// depends on the page which it is.
     fn either(self, other: Self, wants_less: bool) -> Self {
@@ -142,6 +137,15 @@ impl Length {
             return Self::OPEN;
         }
         if is_less == wants_less { self } else { other }
+    }
+
+    /// This length where a percentage is one of `whole` pixels.
+    pub(crate) fn of_a_whole(self, whole: f32) -> Self {
+        Self {
+            pixels: limited(self.pixels + limited(self.share * whole)),
+            share: 0.0,
+            ..self
+        }
     }
 
     /// In pixels, for these sizes of the font and of that of the page, and for

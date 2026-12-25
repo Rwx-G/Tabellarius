@@ -1,0 +1,16 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: picture-large, pictures-many, pictures-remote
+From: Loans <cash@loan.example>
+To: user01@example.org
+Subject: Approved
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://loan.example/x"><img src="https://loan.example/0.png" width="600" height="140" alt=""></a>
+<a href="https://loan.example/x"><img src="https://loan.example/1.png" width="600" height="140" alt=""></a>
+<a href="https://loan.example/x"><img src="https://loan.example/2.png" width="600" height="140" alt=""></a>
+<a href="https://loan.example/x"><img src="https://loan.example/3.png" width="600" height="140" alt=""></a>
+<a href="https://loan.example/x"><img src="https://loan.example/4.png" width="600" height="140" alt=""></a>
+</body></html>

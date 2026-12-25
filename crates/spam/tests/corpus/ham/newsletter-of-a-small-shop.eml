@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: picture-large, pictures-remote
+From: Florist <hello@florist.example>
+To: user01@example.org
+Subject: Open on Sunday
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://florist.example/"><img src="https://florist.example/poster.jpg" width="600" height="820" alt="Poster"></a>
+<p>See you soon!</p>
+</body></html>

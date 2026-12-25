@@ -1,0 +1,12 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: link-shortened, picture-large, pictures-remote
+From: Survey <ask@survey.example>
+To: user01@example.org
+Subject: A reward for your opinion
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://bit.ly/3example"><img src="https://survey.example/b.png" width="600" height="820" alt=""></a>
+</body></html>

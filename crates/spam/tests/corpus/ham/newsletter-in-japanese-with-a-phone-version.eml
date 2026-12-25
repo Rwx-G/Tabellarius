@@ -1,0 +1,16 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author
+From: X <news@mise.example>
+To: user01@example.org
+Subject: =?utf-8?b?5Yas44Gu5paw5L2c?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<style>@media (max-width:600px){.d{display:none!important}.m{display:block!important;max-height:none!important}}</style>
+<div class=d>冬の新作が届きました。今週末まで全品送料無料でお届けします。ぜひご覧ください。会員の皆様には特別な割引をご用意しております。</div>
+<div class=m style='display:none'>冬の新作が届きました。<br>今週末まで全品送料無料で<br>お届けします。ぜひ<br>ご覧ください。</div>
+<a href="https://click.platform.example/ls/c?u=1">www.mise.example</a>
+</body></html>

@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use tabellarius_types::id::AllocatedId;
 use tabellarius_types::limits::{
-    SPAM_COMPUTE_AT_ONCE, SPAM_LAYER_TIME_MAX, SPAM_LAYERS_MAX, SPAM_LONG_COMPUTE_AT_ONCE,
+    DELIVERY_JUDGED_MEMORY_BYTES, DELIVERY_SMALL_KEPT_MAX_BYTES, SPAM_COMPUTE_AT_ONCE,
+    SPAM_CONTENT_MAX_BYTES, SPAM_LAYER_TIME_MAX, SPAM_LAYERS_MAX, SPAM_LONG_COMPUTE_AT_ONCE,
     SPAM_SHORT_WORK_TIME, SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX,
+    SPAM_TEXT_SOURCE_MAX_BYTES, spam_text_memory_bytes,
 };
 use tokio::sync::Barrier;
 use tokio::time::timeout;
@@ -21,7 +23,7 @@ use crate::findings::{AccountReport, ServerReport};
 use crate::layer::{AccountLayer, AccountRound, Protection, ServerLayer, ServerRound};
 use crate::refusal::HardSignal;
 use crate::score::Score;
-use crate::test_support::Site;
+use crate::test_support::{Site, by_hand};
 
 /// Far more than anything here takes, unless it hangs.
 const SOON: Duration = Duration::from_secs(4);
@@ -53,25 +55,6 @@ names! {
 
 /// More than the clock rounds a time up by.
 const A_BIT: Duration = Duration::from_millis(5);
-
-/// Runs `test` on a clock that stands still but when the test moves it, however
-/// slow the machine is.
-async fn by_hand<T>(test: impl Future<Output = T>) -> T {
-    tokio::time::pause();
-    // The clock would jump to the next timer once every task waits, and work on
-    // the threads of the store is none it knows of.
-    let hangs = async {
-        for _ in 0..600_000 {
-            std::thread::sleep(Duration::from_micros(100));
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::select! {
-        biased;
-        given = test => given,
-        () = hangs => panic!("it hangs"),
-    }
-}
 
 async fn until(is_so: impl Fn() -> bool) {
     while !is_so() {
@@ -1201,6 +1184,31 @@ async fn an_account_has_what_time_late_layers_leave() {
     assert!(taken >= 2 * SPAM_LAYER_TIME_MAX && taken <= SPAM_EVALUATION_TIME_MAX + A_BIT);
 }
 
+/// It keeps some of what is left to tell what it has.
+#[tokio::test]
+async fn a_layer_knows_when_the_time_of_the_message_ends() {
+    const SLOW: Duration = Duration::from_secs(4);
+    let left = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let told = Arc::clone(&left);
+    let slow = |_, _, _| async {
+        sleep(SLOW).await;
+        Ok(ServerReport::new())
+    };
+    let looks = server::<Third, _>(move |_, _, compute: Compute| {
+        *told.lock().expect("held") = compute.until() - now();
+        std::future::ready(Ok(ServerReport::new()))
+    });
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(server::<First, _>(slow)))
+        .then_server(ServerRound::new().with(server::<Second, _>(slow)))
+        .then_server(ServerRound::new().with(looks));
+    let judge = Judge::with("end-of-message", layers).await;
+    tokio::time::pause();
+    assert_eq!(judge.one().await.failures, []);
+    let left = *left.lock().expect("held");
+    assert!(left <= SPAM_EVALUATION_TIME_MAX - 2 * SLOW, "{left:?}");
+}
+
 /// Whatever it asks for.
 #[tokio::test]
 async fn no_layer_has_more_time_than_there_is_for_one() {
@@ -1635,6 +1643,99 @@ async fn without_memory_nothing_is_read_and_it_is_told() {
         })
         .collect();
     assert_eq!(told, [("", true, false), ("Hello", false, false)]);
+}
+
+/// Has two pages read at the same moment: who has the memory for one waits a while
+/// for another to have some too.
+#[derive(Default)]
+struct Meeting {
+    /// The pages that are read, and the most there were at once.
+    pages: std::sync::Mutex<(usize, usize)>,
+    changed: std::sync::Condvar,
+}
+
+struct Met {
+    purse: Purse,
+    meeting: Arc<Meeting>,
+}
+
+/// The memory of a page that is read.
+struct Page {
+    meeting: Arc<Meeting>,
+    _lent: Borrowed,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.meeting.pages.lock().expect("not poisoned").0 -= 1;
+    }
+}
+
+impl Lender for Met {
+    fn lend(&self, bytes: usize) -> Option<Borrowed> {
+        let lent = self.purse.lend(bytes)?;
+        // What is kept of a page is borrowed apart.
+        if bytes <= SPAM_CONTENT_MAX_BYTES {
+            return Some(lent);
+        }
+        let mut pages = self.meeting.pages.lock().expect("not poisoned");
+        pages.0 += 1;
+        pages.1 = pages.1.max(pages.0);
+        self.meeting.changed.notify_all();
+        // The first one has no other beside it until its short turn is over.
+        let a_while = 10 * SPAM_SHORT_WORK_TIME;
+        let waited = self
+            .meeting
+            .changed
+            .wait_timeout_while(pages, a_while, |pages| pages.1 < 2);
+        drop(waited.expect("not poisoned"));
+        Some(Borrowed::new(Page {
+            meeting: Arc::clone(&self.meeting),
+            _lent: lent,
+        }))
+    }
+}
+
+/// Each is judged by its text, however little memory the other left it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_of_the_largest_pages_are_judged_at_once() {
+    let line = format!("<p>{}</p>\r\n", "word ".repeat(200));
+    let page = line.repeat(SPAM_TEXT_SOURCE_MAX_BYTES / line.len());
+    let bytes = format!("Content-Type: text/html\r\n\r\n{page}").into_bytes();
+    let mail = || {
+        let message = Arc::new(tabellarius_mime::read(&bytes));
+        Arc::new(Mail::new(bytes.clone(), message, Arc::default()))
+    };
+    // Two messages that keep the most hold the rest.
+    let free = DELIVERY_JUDGED_MEMORY_BYTES - 2 * DELIVERY_SMALL_KEPT_MAX_BYTES;
+    let free = usize::try_from(free).expect("it fits");
+    assert!(free < 2 * spam_text_memory_bytes(page.len()));
+    let purse = Arc::new(tokio::sync::Semaphore::new(free));
+    let meeting = Arc::new(Meeting::default());
+    let given = Arc::default();
+    let round = ServerRound::new().with(reads_texts::<First>(&given));
+    let mut judge = Judge::with("two-pages", Layers::none().then_server(round)).await;
+    judge.filter = judge.filter.borrowing_from(Arc::new(Met {
+        purse: Purse(Arc::clone(&purse)),
+        meeting: Arc::clone(&meeting),
+    }));
+    let (one, other) = (mail(), mail());
+    let both = async {
+        tokio::join!(
+            judge.mail(&one, &[1], Refusals::Made),
+            judge.mail(&other, &[1], Refusals::Made)
+        )
+    };
+    let (first, second) = timeout(2 * SOON, both).await.expect("nothing waits");
+    for verdict in [first, second] {
+        assert_eq!(causes(&verdict.findings), [None]);
+    }
+    assert_eq!(*meeting.pages.lock().expect("not poisoned"), (0, 2));
+    let given = given.lock().expect("not poisoned");
+    assert_eq!(given.len(), 2);
+    assert!(given.iter().all(|content| content.characters > 10_000));
+    let kept: usize = given.iter().map(|content| content.memory()).sum();
+    assert_eq!(free - purse.available_permits(), kept);
 }
 
 /// Lends all that is asked for, once the reader has kept its thread for long.

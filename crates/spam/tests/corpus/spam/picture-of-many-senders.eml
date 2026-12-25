@@ -1,0 +1,14 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals:
+From: Batteries <hello@volt.example>
+To: user01@example.org
+Subject: It charges in one minute
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+List-Unsubscribe: <mailto:leave@volt.example>
+
+<html><body>
+<a href="https://volt.example/x"><img src="https://volt.example/b.png" width="100%" alt=""></a>
+<p>Volt, 1 Example Road</p>
+</body></html>

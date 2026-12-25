@@ -2612,6 +2612,7 @@ So that malware never reaches my Mailbox even without signature scanning.
 **Given** the catalog of story 4.4, where Spamhaus HBL alone says that a file is malware, with a paid key
 **When** another hash service knows a file
 **Then** it adds a score and never refuses, and the digest of empty content is never asked about (from story 4.4)
+**And** the text to hash is the shown text of `Mail::content`, which is read once for all layers, without what the message hides (from story 4.7)
 **And** the digests go to one call of `Reputation::ask`, those of the most dangerous types first, and files past the number that is asked about (`left_out`) are never taken for clean (from story 4.4)
 
 **Given** a message body
@@ -2675,6 +2676,7 @@ So that phishing written to look legitimate is caught even when its wording is c
 **Given** a `From` domain or link domain whose UTS #39 skeleton equals that of a Hosted domain or a Known correspondent's domain without being identical, or that mixes scripts outside the Highly Restrictive profile
 **When** it is scored
 **Then** a lookalike-domain signal fires
+**And** the hosts come from `Mail::content` and from the link domains among the facts, past the redirectors the links name; a punycode name has no points before this story (from story 4.7)
 **And** the confusables table is generated from the Unicode data files at build time without a new runtime dependency [ASSUMPTION]
 
 **Given** a maintained corpus of rewritten phishing, lookalike-domain and impersonation messages
@@ -2694,6 +2696,7 @@ So that filtering is effective on day one and becomes personal as I correct it.
 **Given** a message and a recipient account
 **When** the statistical layer runs
 **Then** it tokenizes the message into OSB tokens and structural tokens (image count, text length, unsubscribe header present, link domains, hidden text, HTML only, perceptual hashes from Story 4.9 [ASSUMPTION: perceptual hashes reach the score as statistical tokens, so image spam the User trains on is recognized when it recurs]) and combines them with Robinson-Fisher into a per-account signal
+**And** the words are those of the shown text of `Mail::content`, never the hidden ones, and the structural tokens and link domains are the facts of the content layer: a closed vocabulary, with counts in steps (from story 4.7)
 
 **Given** the token tables
 **When** they are created

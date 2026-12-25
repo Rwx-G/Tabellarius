@@ -7,8 +7,10 @@ use std::sync::Arc;
 use tabellarius_types::limits::CSS_MATCH_STEPS_MAX;
 use tabellarius_types::text::shows_nothing;
 
-use super::elements::{Fate, breaks_the_line, fate, is_address, is_in_a_line, is_of_a_table};
-use super::outline::{Outline, PagePicture, Places};
+use super::elements::{
+    Fate, breaks_the_line, fate, is_a_quote, is_address, is_in_a_line, is_of_a_table,
+};
+use super::outline::{LinkKind, Outline, PagePicture, Places};
 use super::tree::{Data, Id, Step, Tree};
 use crate::css::colors::{self, Color, Read, legacy};
 use crate::css::length::{Length, limited};
@@ -24,6 +26,10 @@ const FONT_SIZE: f32 = 16.0;
 
 /// The height of a line no style speaks of, times the size of its text.
 const LINE_HEIGHT: f32 = 1.2;
+
+/// The width a share of the page is taken of, in pixels: that of the narrowest
+/// window. What is as many times as wide out of its place is out of any.
+const NARROW_PAGE: f32 = 320.0;
 
 /// No text is larger, in pixels.
 const FONT_SIZE_MAX: f32 = 1e6;
@@ -173,15 +179,16 @@ pub enum Hiding {
     Clip,
     /// `clip-path` does.
     ClipPath,
-    /// `transform`, `translate` or `scale` moves or shrinks it.
+    /// `transform`, `translate` or `scale` moves it far or makes it much smaller,
+    /// or turns it so that it may not show.
     Transform,
-    /// `zoom` makes it smaller.
+    /// `zoom` makes it half as large, or less.
     Zoom,
     /// A `letter-spacing` puts each letter over the one before.
     LetterSpacing,
     /// `-webkit-text-fill-color` paints it in another colour than its own.
     TextFill,
-    /// `filter` changes how it is painted.
+    /// `filter` may paint it so that nobody reads it.
     Filter,
     /// `content-visibility: hidden` skips it.
     ContentVisibility,
@@ -190,11 +197,15 @@ pub enum Hiding {
     /// It is in a `<video>` or an `<audio>`, for a reader that has none of
     /// them.
     Media,
+    /// A `mask` lets a part of an element show.
+    Mask,
+    /// It is in an element with `popover`, which shows once something opens it.
+    Popover,
 }
 
 impl Hiding {
     /// All of them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Clip,
         Self::ClipPath,
         Self::Transform,
@@ -205,6 +216,8 @@ impl Hiding {
         Self::ContentVisibility,
         Self::ClosedDetails,
         Self::Media,
+        Self::Mask,
+        Self::Popover,
     ];
 }
 
@@ -249,8 +262,8 @@ pub struct TextStyle {
     /// That of the text.
     pub color: Shown<Color>,
     /// The colour behind the text: that of the nearest elements around which
-    /// have one, white behind them all. Images are not counted: a reader sees
-    /// it while they are blocked.
+    /// have one, white behind them all. A gradient of one colour is one. Images
+    /// are not counted: a reader sees it while they are blocked.
     pub background: Shown<Color>,
     /// Whether an image is over that colour, behind the text.
     pub is_over_image: Shown<bool>,
@@ -265,9 +278,12 @@ pub struct TextStyle {
     /// cuts what is too large for it (`overflow`). Infinite when none does, or
     /// when its size is a share of what is around.
     pub room: Shown<f32>,
-    /// How far, in pixels, the text is moved out of its place: by a margin
-    /// less than nothing, by `text-indent`, and by the sides of an element
-    /// that is positioned. Those of the elements around are added.
+    /// How far, in pixels, the text is moved out of the page: up or to the left,
+    /// by a margin less than nothing, by `text-indent`, and by the sides of an
+    /// element that is positioned; to the right where an element around cuts
+    /// what goes past its side. Down the page and to the right a reader goes
+    /// there. A share is taken of a narrow window. Those of the elements around
+    /// are added.
     pub shift: Shown<f32>,
     /// `false` when `mso-hide` hides it in Outlook.
     pub is_shown_by_office: Shown<bool>,
@@ -296,6 +312,8 @@ struct Around {
     indent: Shown<f32>,
     /// The rest of that shift.
     shift: Shown<f32>,
+    /// Whether an element cuts what goes past its right side.
+    is_cut_aside: Shown<bool>,
     /// How many closed `<details>` hide what is here.
     closed: usize,
 }
@@ -335,6 +353,7 @@ impl Around {
         line: Shown::certain(Line::Times(LINE_HEIGHT)),
         indent: Shown::certain(0.0),
         shift: Shown::certain(0.0),
+        is_cut_aside: Shown::certain(false),
         closed: 0,
     };
 }
@@ -354,6 +373,12 @@ pub struct StyledText<'x> {
     /// stands between it and the text before. By the elements alone, not by
     /// their style.
     pub starts_line: bool,
+    /// Whether it is in a message that is answered or forwarded: in a
+    /// `<blockquote>`, or in an element a mail program puts one in.
+    pub is_quoted: bool,
+    /// Whether it is in an element with `itemscope`, which tells a program what
+    /// the message is about (Schema.org).
+    pub is_for_programs: bool,
     /// The link it is in, by its place among those of the page.
     pub link: Option<usize>,
     /// How it shows. Shared by the texts one after the other that show alike.
@@ -367,6 +392,8 @@ impl std::fmt::Debug for StyledText<'_> {
             .field("characters", &self.characters)
             .field("before", &self.before)
             .field("starts_line", &self.starts_line)
+            .field("is_quoted", &self.is_quoted)
+            .field("is_for_programs", &self.is_for_programs)
             .field("link", &self.link)
             .field("style", &self.style)
             .finish_non_exhaustive()
@@ -542,7 +569,10 @@ impl Said {
         self.settled(
             property,
             |value| match value {
-                None | Some(Value::Initial | Value::Unset) => Shown::certain(false),
+                // A gradient of one colour is no image: it is told with the colour.
+                None | Some(Value::Initial | Value::Unset | Value::Is(Says::Color(_))) => {
+                    Shown::certain(false)
+                }
                 Some(Value::Is(Says::Flag(flag))) => Shown::certain(flag),
                 Some(_) => Shown::UNKNOWN,
             },
@@ -794,6 +824,9 @@ fn hide_by_element(found: &mut Around, tree: &Tree, element: Id, steps: &mut usi
         "audio" | "video" => found.style.hidings.set(Hiding::Media, true),
         _ => {}
     }
+    if tree.attribute(element, "popover").is_some() {
+        found.style.hidings.set(Hiding::Popover, true);
+    }
     found
         .style
         .hidings
@@ -908,6 +941,22 @@ fn computed(said: &Said, around: &Around, root: Shown<f32>) -> Around {
         },
         &nearest(color.value),
     );
+    let painted = said.settled(
+        Property::BackgroundImage,
+        |value| match value {
+            Some(Value::Is(Says::Color(Read::Color(color)))) => Shown::certain(color),
+            _ => Shown::certain(Color::TRANSPARENT),
+        },
+        &nearest(color.value),
+    );
+    let own = painted.with(
+        own,
+        |painted, own| match painted {
+            Some(Color::TRANSPARENT) => own,
+            painted => Some(painted?.over(own?)),
+        },
+        &nearest(color.value),
+    );
     // What is behind an element that lets nothing through does not matter.
     let hides = |own: Option<Color>| own.map(|own| own.alpha >= 1.0);
     let background = own.with(
@@ -994,14 +1043,16 @@ fn computed(said: &Said, around: &Around, root: Shown<f32>) -> Around {
         },
     );
     let room = room(said, &pixels, layout, position);
-    let shift = shift(said, &pixels, position);
+    let cut = said.has(Property::OverflowX);
+    let is_cut_aside = around.is_cut_aside.with(cut, or, &either);
+    let shift = shift(said, &pixels, position, around.is_cut_aside);
     let shift = around
         .shift
         .with(shift, |one, other| Some(limited(one? + other?)), &greater);
     let indent = said.settled(
         Property::TextIndent,
         |value| match value {
-            Some(Value::Is(Says::Length(length))) => pixels(length),
+            Some(Value::Is(Says::Length(length))) => pixels(length.of_a_whole(NARROW_PAGE)),
             Some(Value::Initial) => page.indent,
             Some(Value::Inherited | Value::Unset) | None => around.indent,
             Some(_) => Shown::UNKNOWN,
@@ -1027,6 +1078,7 @@ fn computed(said: &Said, around: &Around, root: Shown<f32>) -> Around {
         (Property::Zoom, Hiding::Zoom),
         (Property::Filter, Hiding::Filter),
         (Property::ContentVisibility, Hiding::ContentVisibility),
+        (Property::Mask, Hiding::Mask),
     ] {
         if said.may(property) {
             hidings.set(hiding, true);
@@ -1068,9 +1120,10 @@ fn computed(said: &Said, around: &Around, root: Shown<f32>) -> Around {
     );
     hidings.set(Hiding::LetterSpacing, is_pressed);
 
+    let indented = indent.with(is_cut_aside, out_of_the_page, &greater);
     let whole_shift = shift.with(
-        indent,
-        |shift, indent| Some(limited(shift? + indent?.abs())),
+        indented,
+        |shift, indented| Some(limited(shift? + indented?)),
         &greater,
     );
     let room = around
@@ -1095,6 +1148,7 @@ fn computed(said: &Said, around: &Around, root: Shown<f32>) -> Around {
         line,
         indent,
         shift,
+        is_cut_aside,
         closed: around.closed,
     }
 }
@@ -1170,41 +1224,60 @@ fn room(
     )
 }
 
-/// How far the margins and the sides of an element move it.
-fn shift(said: &Said, pixels: Pixels<'_>, position: Shown<Position>) -> Shown<f32> {
-    // A margin moves only below nothing: above, it leaves space.
-    let moved = |property: Property, is_margin: bool| {
-        let by = move |pixels: f32| {
-            if is_margin {
-                (-pixels).max(0.0)
-            } else {
-                pixels.abs()
-            }
+/// How far a text is out of the page that is moved by so many pixels to the
+/// right, by whether an element around cuts it there. To the left there is
+/// nothing to scroll to.
+fn out_of_the_page(right: Option<f32>, is_cut: Option<bool>) -> Option<f32> {
+    let right = right?;
+    if right <= 0.0 {
+        Some(-right)
+    } else if is_cut? {
+        Some(right)
+    } else {
+        Some(0.0)
+    }
+}
+
+/// How far the margins and the sides of an element move it out of the page, by
+/// whether an element around cuts what goes past its right side.
+fn shift(
+    said: &Said,
+    pixels: Pixels<'_>,
+    position: Shown<Position>,
+    is_cut_aside: Shown<bool>,
+) -> Shown<f32> {
+    // To the right, or down.
+    let moved = |property: Property| {
+        let sign = match property {
+            Property::Right | Property::Bottom => -1.0,
+            _ => 1.0,
         };
         said.settled(
             property,
             |value| match value {
-                Some(Value::Is(Says::Length(length))) if is_margin && length.is_positive() => {
-                    Shown::certain(0.0)
+                Some(Value::Is(Says::Length(length))) => {
+                    pixels(length.of_a_whole(NARROW_PAGE)).map(|by| sign * by, &greater)
                 }
-                Some(Value::Is(Says::Length(length))) => pixels(length).map(by, &greater),
                 None | Some(Value::Initial | Value::Unset) => Shown::certain(0.0),
                 Some(_) => Shown::UNKNOWN,
             },
-            &greater,
+            // The farthest out of the page.
+            &|one: f32, other: f32| if other.abs() > one.abs() { other } else { one },
         )
     };
     let sum = |one: Option<f32>, other: Option<f32>| Some(limited(one? + other?));
-    let margins =
-        moved(Property::MarginTop, true).with(moved(Property::MarginLeft, true), sum, &greater);
+    let up = |property: Property| moved(property).map(|down| (-down).max(0.0), &greater);
+    let aside = |property: Property| moved(property).with(is_cut_aside, out_of_the_page, &greater);
+    // A margin to the right leaves space, and seldom more than there is.
+    let left = moved(Property::MarginLeft).map(|right| (-right).max(0.0), &greater);
+    let margins = up(Property::MarginTop).with(left, sum, &greater);
     let sides = [
-        Property::Top,
-        Property::Right,
-        Property::Bottom,
-        Property::Left,
+        up(Property::Top),
+        up(Property::Bottom),
+        aside(Property::Left),
+        aside(Property::Right),
     ]
     .into_iter()
-    .map(|side| moved(side, false))
     .fold(Shown::certain(0.0), |all, side| {
         all.with(side, sum, &greater)
     });
@@ -1280,14 +1353,34 @@ struct Open {
     around: Around,
     /// The link it is in, or is.
     link: Option<usize>,
+    /// See [`StyledText`].
+    is_quoted: bool,
+    is_for_programs: bool,
+}
+
+/// The links in the element `id`, which is none of HTML: a reader follows those
+/// of an SVG, whose texts are not told.
+fn drawn_links(tree: &Tree, id: Id, places: &mut Places) {
+    for step in tree.walk(id) {
+        let Step::Enter(id) = step else {
+            continue;
+        };
+        if matches!(tree.data(id), Data::Element { name, .. } if &**name == "a") {
+            let address = |name: &str| tree.attribute(id, name);
+            if let Some(address) = address("href").or_else(|| address("xlink:href")) {
+                places.link(address, LinkKind::Area);
+            }
+        }
+    }
 }
 
 /// What a page shows, `None` once `go_on` says to stop. It is asked at each node.
+/// `found` says what is known of the page, and has no text yet.
 pub(super) fn outline<'x>(
     tree: &'x Tree,
     sheets: &Sheets<'_>,
-    other_sheets: usize,
-    is_cut: bool,
+    mut found: StyledTexts<'x>,
+    mut places: Places,
     go_on: &mut dyn FnMut() -> bool,
 ) -> Option<Outline<'x>> {
     let mut rules = Rules::of(sheets);
@@ -1298,13 +1391,6 @@ pub(super) fn outline<'x>(
         .and_then(colors::legacy)
         .unwrap_or(Color::LINK);
     let mut root = Around::PAGE.style.font_size;
-    let mut found = StyledTexts {
-        texts: Vec::new(),
-        characters: 0,
-        other_sheets: other_sheets + sheets.imports,
-        is_cut: is_cut || sheets.is_cut,
-    };
-    let mut places = Places::new();
     let mut last = None;
     let mut starts_line = true;
     let mut open: Vec<Open> = Vec::new();
@@ -1315,6 +1401,8 @@ pub(super) fn outline<'x>(
         }
         let around = open.last().map_or(&Around::PAGE, |open| &open.around);
         let in_link = open.last().and_then(|open| open.link);
+        let in_quote = open.last().is_some_and(|open| open.is_quoted);
+        let in_scope = open.last().is_some_and(|open| open.is_for_programs);
         match step {
             Step::Enter(id) => match tree.data(id) {
                 Data::Text(text) => {
@@ -1330,6 +1418,8 @@ pub(super) fn outline<'x>(
                             characters,
                             before: found.characters,
                             starts_line: std::mem::take(&mut starts_line),
+                            is_quoted: in_quote,
+                            is_for_programs: in_scope,
                             link: in_link,
                             style: shared(&mut last, around.style),
                         });
@@ -1349,9 +1439,24 @@ pub(super) fn outline<'x>(
                     }
                     starts_line |= breaks_the_line(name);
                     let address = |attribute: &str| tree.attribute(id, attribute);
+                    let is_quoted = in_quote || is_a_quote(name, address("class"), address("id"));
                     let mut leads_to = in_link;
-                    if let Some(target) = address("href").filter(|_| matches!(name, "a" | "area")) {
-                        leads_to = places.link(target, name == "area");
+                    let mut link =
+                        |target: Option<&str>, kind| target.map(|target| places.link(target, kind));
+                    match name {
+                        "a" => {
+                            leads_to = link(address("href"), LinkKind::Around).unwrap_or(in_link)
+                        }
+                        "area" => {
+                            leads_to = link(address("href"), LinkKind::Area).unwrap_or(in_link);
+                        }
+                        "form" => {
+                            link(address("action"), LinkKind::Form);
+                        }
+                        "button" | "input" => {
+                            link(address("formaction"), LinkKind::Form);
+                        }
+                        _ => {}
                     }
                     let is_image = name == "img";
                     let behind = address("background")
@@ -1381,7 +1486,13 @@ pub(super) fn outline<'x>(
                         id,
                         around: style,
                         link: leads_to,
+                        is_quoted,
+                        is_for_programs: in_scope || address("itemscope").is_some(),
                     });
+                }
+                Data::Element { is_html: false, .. } => {
+                    drawn_links(tree, id, &mut places);
+                    walk.pass(id);
                 }
                 _ => walk.pass(id),
             },
@@ -1521,16 +1632,33 @@ mod tests {
         for page in [
             "<div style='background:url(x) red'>a",
             "<table background=x bgcolor=red><td>a",
-            "<div style='background:linear-gradient(red,red),red'><p>a",
+            "<div style='background:linear-gradient(red,blue),red'><p>a",
         ] {
             let style = last(page);
             assert_eq!(style.is_over_image, Shown::certain(true), "{page}");
             let red = color("red").expect("a color");
             assert_eq!(style.background, Shown::certain(red), "{page}");
         }
+        // One of one colour is no image.
+        for image in [
+            "background:linear-gradient(red,red),url(x)",
+            "background:linear-gradient(red,#fe0000 50%)",
+            "background:blue;background-image:radial-gradient(circle,red,red)",
+        ] {
+            let style = last(&format!("<div style='{image}'><p>a"));
+            assert_eq!(
+                style.is_over_image,
+                Shown::certain(image.contains("url")),
+                "{image}"
+            );
+            if !image.contains("url") {
+                let red = color("red").expect("a color");
+                assert_eq!(style.background, Shown::certain(red), "{image}");
+            }
+        }
         let hidden = last("<div style='background:url(x)'><p style='background:red'>a");
         assert_eq!(hidden.is_over_image, Shown::certain(false));
-        let unknown = last("<div style='background:canvas'>a");
+        let unknown = last("<div style='background:highlight'>a");
         assert_eq!(unknown.background, Shown::UNKNOWN);
     }
 
@@ -1894,8 +2022,20 @@ mod tests {
             ("margin:-10px 0 0 -20px", 30.0),
             ("margin:50px 5%", 0.0),
             ("position:absolute;left:-9999px", 9999.0),
-            ("position:absolute;top:10px;right:20px", 30.0),
-            ("position:relative;inset:-1px", 4.0),
+            // Down the page, and to its right, a reader goes there.
+            ("position:absolute;top:9999px;left:80px", 0.0),
+            ("position:absolute;bottom:-9999px;right:-9999px", 0.0),
+            ("position:absolute;top:-10px;right:20px", 30.0),
+            ("position:absolute;bottom:9999px", 9999.0),
+            ("position:relative;inset:-1px", 2.0),
+            ("text-indent:9999px", 0.0),
+            ("text-indent:9999px;overflow:hidden", 9999.0),
+            ("position:absolute;left:9999px;overflow:hidden", 0.0),
+            ("margin-left:9999px", 0.0),
+            // Shares, of a narrow window.
+            ("position:absolute;left:-500%", 1600.0),
+            ("text-indent:-500%", 1600.0),
+            ("margin-left:-50%", 160.0),
             ("left:-9999px", 0.0),
             ("position:static;left:-9999px", 0.0),
         ] {
@@ -1907,7 +2047,16 @@ mod tests {
             last("<div style=text-indent:-99px><p style=text-indent:0>a").shift,
             Shown::certain(0.0)
         );
-        assert_eq!(last("<p style=margin-left:-50%>a").shift, Shown::UNKNOWN);
+        // To the right of what cuts it.
+        for (style, wanted) in [
+            ("position:absolute;left:9999px", 9999.0),
+            ("top:9999px", 0.0),
+        ] {
+            let page =
+                format!("<div style=overflow-x:hidden><p style='position:relative;{style}'>a");
+            assert_eq!(last(&page).shift, Shown::certain(wanted), "{style}");
+        }
+        assert_eq!(last("<p style=margin-left:-9vw>a").shift, Shown::UNKNOWN);
         let page =
             "<style>@media(min-width:1px){p{position:absolute}}</style><p style=left:-99px>a";
         assert_eq!(last(page).shift, maybe(0.0, 99.0));
@@ -1946,6 +2095,11 @@ mod tests {
             (Hiding::TextFill, "-webkit-text-fill-color:transparent"),
             (Hiding::Filter, "filter:opacity(0)"),
             (Hiding::ContentVisibility, "content-visibility:hidden"),
+            (
+                Hiding::Mask,
+                "mask-image:linear-gradient(transparent,transparent)",
+            ),
+            (Hiding::Mask, "-webkit-mask:url(x) no-repeat"),
         ] {
             let page = format!("<div style='{style}'><p>a");
             let hidings = last(&page).hidings;
@@ -1957,7 +2111,7 @@ mod tests {
             assert!(last(&page).hidings.has(hiding), "{style}");
             let undone = "clip:auto;clip-path:none;transform:none;scale:none;translate:none;\
                           zoom:1;letter-spacing:normal;-webkit-text-fill-color:currentcolor;\
-                          filter:none;content-visibility:visible";
+                          filter:none;content-visibility:visible;mask:none";
             let page = format!("<style>p{{{style}}}</style><p style='{undone}'>a");
             assert!(last(&page).hidings.is_empty(), "{style}");
         }
@@ -1978,6 +2132,7 @@ mod tests {
             assert_eq!(hidings.has(Hiding::ClosedDetails), is_closed, "{page}");
         }
         assert!(last("<video><p>a").hidings.has(Hiding::Media));
+        assert!(last("<div popover><p>a").hidings.has(Hiding::Popover));
         assert_eq!(
             last("<div style=mso-hide:all><p>a").is_shown_by_office,
             Shown::certain(false)

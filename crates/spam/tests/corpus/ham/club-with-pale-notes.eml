@@ -1,0 +1,15 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author
+From: X <news@kulup.example>
+To: user01@example.org
+Subject: =?utf-8?b?UGF6YXIgecO8csO8ecO8xZ/DvA==?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Merhaba, pazar yürüyüşü saat dokuzda başlıyor. Su ve ayakkabı getirin.</p>
+<p style='color:#eee'>Bu e-postayı kulübe üye olduğunuz için aldınız, adresinizi değiştirmek için bize yazın lütfen teşekkürler</p>
+<a href="https://click.platform.example/ls/c?u=1">www.kulup.example</a>
+</body></html>

@@ -17,8 +17,8 @@ use memory::peak_of;
 use pages::{SHAPES, filled, numbered};
 use tabellarius_spam::content::Content;
 use tabellarius_types::limits::{
-    SPAM_CONTENT_MAX_BYTES, SPAM_TEXT_SOURCE_MAX_BYTES, SPAM_TEXT_SOURCE_MIN_BYTES,
-    spam_text_memory_bytes,
+    SPAM_CONTENT_MAX_BYTES, SPAM_TEXT_PASSED_MAX_BYTES, SPAM_TEXT_SOURCE_MAX_BYTES,
+    SPAM_TEXT_SOURCE_MIN_BYTES, spam_text_memory_bytes,
 };
 
 /// The most it may take, on a machine that does nothing else.
@@ -45,9 +45,9 @@ const SIZES: [usize; 8] = [
     SPAM_TEXT_SOURCE_MIN_BYTES / 4,
 ];
 
-/// No page is made smaller: what some start with would not fit. A smaller one is
-/// the start of one of this size.
-const MADE_MIN: usize = SPAM_TEXT_SOURCE_MAX_BYTES / 4;
+/// A smaller message is made of its size, and is also the start of one of this
+/// size: when there is not the memory, the start of a page is what is read.
+const CUT_FROM: usize = SPAM_TEXT_SOURCE_MAX_BYTES / 4;
 
 fn typed(kind: &str, text: &str) -> Vec<u8> {
     format!("Content-Type: text/{kind}; charset=utf-8\r\n\r\n{text}").into_bytes()
@@ -65,6 +65,53 @@ const MESSAGES: &[Shape] = &[
     ("links that lead to one place", |size| {
         let start = format!("<a href='//h.example/{}'>", "a".repeat(size / 4));
         typed("html", &numbered(&start, size, |at| format!("<p>w{at}")))
+    }),
+    ("links below a base", |size| {
+        let start = format!(
+            "<base href=//h.example/{}/>",
+            "a".repeat(size.min(4_096) / 2)
+        );
+        let link = |at| format!("<a href=../{at}>a</a>");
+        typed("html", &numbered(&start, size, link))
+    }),
+    ("forms and links in drawings", |size| {
+        typed(
+            "html",
+            &filled(
+                "",
+                "<form action=//a.example><svg><a href=//b.example></svg></form>",
+                size,
+            ),
+        )
+    }),
+    ("a text after a comment", |size| {
+        // Beyond what is read, as much as is passed over.
+        let is_most = size == SPAM_TEXT_SOURCE_MAX_BYTES;
+        let past = if is_most {
+            SPAM_TEXT_PASSED_MAX_BYTES - size
+        } else {
+            0
+        };
+        let comment = format!("<!--{}-->", "- ".repeat((past + size / 2) / 2));
+        typed("html", &filled(&comment, "<p>a", past + size))
+    }),
+    ("short comments in a text", |size| {
+        typed("html", &filled("", "a<!-- -->b<!---->", size))
+    }),
+    ("a text in Chinese", |size| {
+        let word = |at: usize| {
+            let letter = |at: usize| char::from_u32(0x4e00 + (at % 20_000) as u32).unwrap_or('a');
+            [letter(at), letter(at / 7)].iter().collect()
+        };
+        let shown = numbered("<p>", size / 2, word);
+        let hidden = |at: usize| word(at * 3 + 1);
+        typed(
+            "html",
+            &numbered(&format!("{shown}<p hidden>"), size, hidden),
+        )
+    }),
+    ("lines of a header", |size| {
+        typed("html", &filled("", "<p>a: b<p>c", size))
     }),
     ("pictures that all differ", |size| {
         let picture = |at| format!("<img src=//h{at}.example/{at} width={at}>");
@@ -106,36 +153,41 @@ const MESSAGES: &[Shape] = &[
     }),
 ];
 
-type Mail = Box<dyn Fn(usize) -> Vec<u8>>;
+type Mail = Box<dyn Fn(usize) -> Vec<Vec<u8>>>;
 
 /// Every message by its name.
 fn messages() -> impl Iterator<Item = (&'static str, Mail)> {
     let of_pages = SHAPES.iter().map(|&(name, page)| {
         let mail = move |size: usize| {
-            let page = page(size.max(MADE_MIN));
-            typed("html", &page[..page.floor_char_boundary(size)])
+            let whole = page(size);
+            let longer = page(size.max(CUT_FROM));
+            let start = &longer[..longer.floor_char_boundary(size)];
+            vec![typed("html", &whole), typed("html", start)]
         };
         (name, Box::new(mail) as Mail)
     });
     let own = MESSAGES
         .iter()
-        .map(|&(name, mail)| (name, Box::new(mail) as Mail));
+        .map(|&(name, mail)| (name, Box::new(move |size| vec![mail(size)]) as Mail));
     of_pages.chain(own)
 }
 
 /// Reads the message, prints its line of the table and checks its cost.
 #[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
 fn measure(name: &str, mail: &Mail, size: usize) {
-    let bytes = mail(size);
-    let message = tabellarius_mime::read(&bytes);
-    let mut time = Duration::MAX;
+    let mut time = Duration::ZERO;
     let (mut most, mut kept) = (0, 0);
-    for _ in 0..RUNS {
-        let start = Instant::now();
-        let (content, peak) = peak_of(|| Content::of(&message, &bytes));
-        time = time.min(start.elapsed());
-        most = most.max(peak);
-        kept = kept.max(content.memory());
+    for bytes in mail(size) {
+        let message = tabellarius_mime::read(&bytes);
+        let mut shortest = Duration::MAX;
+        for _ in 0..RUNS {
+            let start = Instant::now();
+            let (content, peak) = peak_of(|| Content::of(&message, &bytes));
+            shortest = shortest.min(start.elapsed());
+            most = most.max(peak);
+            kept = kept.max(content.memory());
+        }
+        time = time.max(shortest);
     }
     println!(
         "\n| {name} | {} | {:.1} | {:.2} | {:.1} | {:.2} |",

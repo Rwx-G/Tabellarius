@@ -1,0 +1,19 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: link-shows-another-in-a-quote
+From: Eve <eve@friend.example>
+To: user01@example.org
+Subject: TR: Long evenings
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Regarde les lampes !</p>
+<p><b>De :</b> Lamps &lt;news@lamps.example&gt;<br><b>Envoyé :</b> vendredi 18 décembre 2026 08:00<br><b>À :</b> eve@friend.example<br><b>Sujet :</b> Long evenings</p>
+<div style="display:none;max-height:0;overflow:hidden">New lamps for the long evenings, and free delivery in the whole country until Sunday at midnight</div>
+<table><tr><td><p>Hello, the evenings are long again and our new lamps are here. Each is turned from one piece of oak by hand,
+and takes any bulb you have at home. You find them in both of our shops and on our site, with a drawing of how
+the light falls in a room. On Saturday we show how they are made, with tea and cake.</p>
+<a href="https://count.sender.example/c/1a">See the lamps</a> <a href="https://count.sender.example/c/1b">www.lamps.example</a>
+<a href="https://count.sender.example/c/1c">Leave this list</a></td></tr></table>
+</body></html>

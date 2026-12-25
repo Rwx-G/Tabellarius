@@ -246,6 +246,8 @@ struct Clocked {
     left: Duration,
     /// Until when its work may wait.
     may_wait_until: Instant,
+    /// When nobody waits for its answer any more, whatever is left.
+    end: Instant,
     /// Since when `left` goes by; none while it does not.
     since: Option<Instant>,
     waiting: usize,
@@ -325,19 +327,21 @@ pub struct Compute {
 }
 
 impl Compute {
-    /// For a layer that has `time`, and may wait for a thread until
-    /// `may_wait_until`. `changed` is told when that time stops or goes on.
+    /// For a layer that has `time`, may wait for a thread until
+    /// `may_wait_until` and ends at `end` at the latest. `changed` is told when
+    /// that time stops or goes on.
     pub(crate) fn new(
         pool: Blocking,
         lender: Arc<dyn Lender>,
         jobs: LayerJobs,
         time: Duration,
-        may_wait_until: Instant,
+        (may_wait_until, end): (Instant, Instant),
         changed: Arc<Notify>,
     ) -> Self {
         let clocked = Clocked {
             left: time,
             may_wait_until,
+            end,
             since: Some(now()),
             waiting: 0,
             working: 0,
@@ -359,7 +363,7 @@ impl Compute {
     pub(crate) fn until(&self) -> Instant {
         let clocked = lock(&self.question.clocked);
         let of_work = clocked.since.map(|since| since + clocked.left);
-        of_work.unwrap_or(clocked.may_wait_until)
+        of_work.unwrap_or(clocked.may_wait_until).min(clocked.end)
     }
 
     /// Nobody waits for the layer any more. Once this returns, what goes on of

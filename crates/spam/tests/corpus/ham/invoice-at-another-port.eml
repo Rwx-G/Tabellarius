@@ -1,0 +1,13 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: link-odd-port, link-with-a-user-of-the-author
+From: X <news@artisan.example>
+To: user01@example.org
+Subject: Votre facture
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Votre facture est disponible : <a href="https://artisan.example:8443/f/12">www.artisan.example</a></p>
+<p>Cordialement</p><a href="http://user01@artisan.example/">site</a>
+</body></html>

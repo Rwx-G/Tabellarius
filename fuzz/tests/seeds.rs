@@ -1441,6 +1441,39 @@ fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// Addresses that lead elsewhere, one for each way they say where.
+fn link_seeds() -> BTreeMap<String, Vec<u8>> {
+    let seeds = [
+        (
+            "plain",
+            "https://www.example.org/a?u=https%3A%2F%2Fexample.net%2F",
+        ),
+        (
+            "parameter",
+            "https://www.google.com/url?sa=t&q=https://example.org/a%3Fb",
+        ),
+        ("path", "https://www.google.com/amp/s/example.org/a"),
+        (
+            "proofpoint-v2",
+            "https://urldefense.proofpoint.com/v2/url?u=https-3A__example.org_a-5Fb&d=Dw",
+        ),
+        (
+            "proofpoint-v3",
+            "https://urldefense.com/v3/__https:/example.org/a__;!!AAA!bbb$",
+        ),
+        (
+            "bing",
+            "https://www.bing.com/ck/a?p=1&u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy8",
+        ),
+        (
+            "nested",
+            "https://l.facebook.com/l.php?u=https%3A%2F%2Fvk.com%2Faway.php%3Fto%3D%2F%2Fexample.org",
+        ),
+        ("odd-host", "http://user@0x7f.1:8080/#a"),
+    ];
+    named(seeds.map(|(name, address)| (name, address.as_bytes().to_vec())))
+}
+
 /// Messages with links, pictures and hidden texts.
 fn content_seeds() -> BTreeMap<String, Vec<u8>> {
     let newsletter = manifest_dir().join(MARKUP).join("mail/newsletter.html");
@@ -1724,6 +1757,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("html", &html_seeds());
     derived_seeds("message_content", &content_seeds());
+    derived_seeds("links", &link_seeds());
     derived_seeds("css", &css_seeds());
     derived_seeds("picture_header", &picture_header_seeds());
     derived_seeds("content_url", &content_url_seeds());

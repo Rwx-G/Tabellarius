@@ -1,0 +1,42 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: plain-text-apart
+From: Lamps <news@lamps.example>
+To: user01@example.org
+Subject: Your invoice
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=b
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+Your invoice is attached.
+1. lamp shade item0 ordered0 shipped0
+2. shade hook item41 ordered1 shipped1
+3. cable plug item82 ordered2 shipped2
+4. bulb lamp item123 ordered3 shipped3
+5. hook bulb item164 ordered4 shipped4
+6. frame screw item205 ordered5 shipped5
+7. screw stand item246 ordered6 shipped6
+8. plug cable item287 ordered7 shipped7
+9. switch frame item328 ordered8 shipped8
+10. stand switch item369 ordered9 shipped9
+11. lamp shade item410 ordered10 shipped10
+12. shade hook item451 ordered11 shipped11
+13. cable plug item492 ordered12 shipped12
+14. bulb lamp item533 ordered13 shipped13
+15. hook bulb item574 ordered14 shipped14
+16. frame screw item615 ordered15 shipped15
+17. screw stand item656 ordered16 shipped16
+18. plug cable item697 ordered17 shipped17
+19. switch frame item738 ordered18 shipped18
+20. stand switch item779 ordered19 shipped19
+21. lamp shade item820 ordered20 shipped20
+22. shade hook item861 ordered21 shipped21
+23. cable plug item902 ordered22 shipped22
+24. bulb lamp item943 ordered23 shipped23
+--b
+Content-Type: text/html; charset=utf-8
+
+<p>Hello, your invoice is attached. Thank you for your order.</p>
+--b--

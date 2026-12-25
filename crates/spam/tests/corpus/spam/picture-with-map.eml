@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: picture-large, pictures-remote
+From: Travel <go@travel.example>
+To: user01@example.org
+Subject: A week in the sun
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<img src="https://travel.example/b.png" width="600" height="820" usemap="#m" alt="">
+<map name="m"><area shape="rect" coords="0,0,600,700" href="https://travel.example/x"><area shape="rect" coords="0,700,600,820" href="https://travel.example/leave"></map>
+</body></html>

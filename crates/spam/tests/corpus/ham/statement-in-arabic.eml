@@ -1,0 +1,14 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: link-shows-the-author
+From: X <news@bank.example>
+To: user01@example.org
+Subject: =?utf-8?b?2YPYtNmBINin2YTYrdiz2KfYqA==?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<div dir=rtl><p>عزيزي العميل، كشف حسابك لشهر ديسمبر جاهز الآن في الخدمة الإلكترونية. شكرا لثقتكم بنا.</p>
+<a href="https://click.platform.example/ls/c?u=1">www.bank.example</a>
+</div>
+</body></html>

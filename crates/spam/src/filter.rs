@@ -101,13 +101,6 @@ struct Asked {
     task: AbortHandle,
 }
 
-impl Asked {
-    /// Until when its answer is waited for, and not after `end`.
-    fn until(&self, end: Instant) -> Instant {
-        self.compute.until().min(end)
-    }
-}
-
 impl Drop for Asked {
     fn drop(&mut self) {
         self.compute.give_up();
@@ -145,7 +138,7 @@ where
             Arc::clone(means.lender),
             layer.jobs.clone(),
             layer.time,
-            may_wait_until,
+            (may_wait_until, end),
             Arc::clone(&changed),
         );
         let task = tasks.spawn(judging(Arc::clone(&layer.layer), compute.clone()));
@@ -160,7 +153,7 @@ where
     }
     // The time is kept here: a layer that blocks its thread does not see its own
     // go by. What has not answered counts as late.
-    while let Some(next) = asked.values().map(|layer| layer.until(end)).min() {
+    while let Some(next) = asked.values().map(|layer| layer.compute.until()).min() {
         tokio::select! {
             biased;
             Some(ended) = tasks.join_next_with_id() => {
@@ -175,7 +168,7 @@ where
             () = changed.notified() => {}
             () = sleep_until(next) => {
                 let now = now();
-                asked.retain(|_, layer| layer.until(end) > now);
+                asked.retain(|_, layer| layer.compute.until() > now);
             }
         }
     }

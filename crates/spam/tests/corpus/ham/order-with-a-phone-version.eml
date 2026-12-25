@@ -1,0 +1,18 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, hidden-text-perhaps, link-shows-the-author, picture-large, pictures-remote
+From: X <news@boutique.example>
+To: user01@example.org
+Subject: Votre commande est partie
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<style>@media (max-width:600px){.d{display:none!important}.m{display:block!important;max-height:none!important}}</style>
+<div style="display:none;font-size:1px;color:#fff;line-height:1px;max-height:0;opacity:0;overflow:hidden">Votre colis est en route, il arrivera mardi entre neuf heures et midi</div>
+<p>Bonjour Camille, votre commande est partie ce matin de notre atelier et arrivera mardi. Vous pouvez suivre le colis à tout moment. Merci pour votre confiance et à très bientôt dans notre boutique de la rue des Lilas.</p>
+<div class=d><img src="https://cdn.platform.example/600x300.png" width="600" height="300"></div>
+<div class=m style='display:none;max-height:0;overflow:hidden'>Suivre mon colis avec mon mobile, puis retrouver toutes les offres de la semaine et les horaires de la boutique</div>
+<a href="https://click.platform.example/ls/c?u=1">www.boutique.example</a>
+</body></html>

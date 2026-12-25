@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: picture-large, pictures-remote
+From: Keto <slim@diet.example>
+To: user01@example.org
+Subject: Without effort
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://diet.example/x"><img src="https://diet.example/b.png" width="600" height="820" alt=""></a>
+<p>If you cannot see the picture, click here.</p>
+</body></html>

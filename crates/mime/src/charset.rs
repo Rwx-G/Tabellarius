@@ -80,6 +80,14 @@ pub(crate) fn is_misread(label: &[u8], bytes: &[u8]) -> bool {
     (known != charset || is_marked(bytes)) && known.decode(bytes) != without_marks(charset, bytes)
 }
 
+/// Whether each byte below 128 is the character of ASCII in the charset of
+/// `label`, wherever it is, but for one that ends a character: never a bracket
+/// of HTML.
+pub(crate) fn is_ascii_kept(label: Option<&str>) -> bool {
+    let charset = charset_of(label.unwrap_or_default().as_bytes());
+    !is_utf_16(charset) && !matches!(charset, Charset::Utf7 | Charset::Iso2022Jp)
+}
+
 /// Whether what `label` names is read by `encoding_rs`, which has the marks
 /// of [`is_misread`], or by nobody but this crate.
 pub(crate) fn is_of_several_bytes(label: &[u8]) -> bool {

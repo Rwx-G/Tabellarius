@@ -36,6 +36,28 @@ fn deep(tag: impl Fn(usize) -> String) -> String {
     (0..HTML_OPEN_MAX / 2 - 40).map(tag).collect()
 }
 
+/// Bold in a quarter of `size` at most, each with an attribute the filter reads:
+/// no two are the same, so the parser opens every one again.
+fn kept_bold(size: usize) -> String {
+    let most = HTML_OPEN_MAX / 2 - 40;
+    let bold = |at| format!("<b id={at:x}>");
+    let mut all = String::new();
+    for tag in (0..most).map(bold) {
+        if all.len() + tag.len() > size / 4 {
+            break;
+        }
+        all.push_str(&tag);
+    }
+    all
+}
+
+/// Such bold under a sheet of `rule`, half of the page.
+fn bold_under(rule: &str, size: usize) -> String {
+    let sheet = filled("", rule, CSS_SHEETS_MAX_BYTES.min(size / 2));
+    let start = format!("<style>{sheet}</style><p>{}", kept_bold(size));
+    filled(&start, "<p>a", size)
+}
+
 fn attributes(count: usize) -> String {
     (0..count).map(|at| format!(" a{at}=b")).collect()
 }
@@ -81,6 +103,22 @@ pub const SHAPES: &[Shape] = &[
             filled(&format!("<p><b title={title}>{bold}"), "<p>", size)
         },
     ),
+    (
+        "as much bold as is kept opened again in each paragraph",
+        |size| filled(&format!("<p>{}", kept_bold(size)), "<p>a", size),
+    ),
+    ("bold opened again under rules in rules", |size| {
+        bold_under("p{q &,&{color:red}", size)
+    }),
+    ("bold opened again under the shortest rules", |size| {
+        bold_under("p{color:red}", size)
+    }),
+    ("bold opened again under a sheet of blocks", |size| {
+        bold_under("a{", size)
+    }),
+    ("bold opened again under addresses in a sheet", |size| {
+        bold_under("p{background:url(//a/)}", size)
+    }),
     ("a long title opened again in each paragraph", |size| {
         let title = "x".repeat(size / 2);
         filled(&format!("<p><b title={title}>"), "<p>a", size)

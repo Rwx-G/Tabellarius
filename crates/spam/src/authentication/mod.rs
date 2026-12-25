@@ -53,6 +53,7 @@ use crate::compute::{Compute, now};
 use crate::findings::{Cause, ServerFindings, ServerReport};
 use crate::layer::ServerLayer;
 use crate::mail::Mail;
+use crate::score::Score;
 use lookups::{Known, Lookups};
 use sender::SenderResult;
 use signed::Signature;
@@ -123,6 +124,12 @@ pub struct SenderAuthentication {
 }
 
 impl SenderAuthentication {
+    /// The points of a message nothing vouches for: neither SPF nor a signature.
+    pub const WITHOUT_PROOF: Score = weigh::UNAUTHENTICATED;
+
+    /// The same when its domain says besides that it probably sends from elsewhere.
+    pub const IN_DOUBT: Score = weigh::MOST_IN_DOUBT;
+
     /// The layer that looks up with `checks`, and believes the forwarders
     /// `forwarders` gives, asked again for each message.
     pub fn new(

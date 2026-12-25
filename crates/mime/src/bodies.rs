@@ -10,8 +10,10 @@ use mail_parser::Encoding;
 use tabellarius_types::limits::{MIME_DECODED_SIZE_FACTOR, MIME_TEXT_MAX_BYTES};
 
 use crate::charset;
+use crate::html::abridged::Abridged;
 use crate::kept::{self, Stops};
 use crate::message::{Message, Part, Source, TransferEncoding};
+use crate::transfer::Decoding;
 
 /// The bytes that may still be decoded for one message.
 #[derive(Debug)]
@@ -219,6 +221,80 @@ impl<'x> Bodies<'x> {
         Ok((text.into_owned(), is_cut))
     }
 
+    /// The start of that text, that of a page: its first `most` bytes once its
+    /// transfer encoding is decoded and once the comments are left out, what the
+    /// scripts have beyond a few kilobytes, and of a longer body what its style
+    /// sheets have beyond half of `most`. It looks for them in the first `passed`
+    /// bytes. The page is read the same but for these.
+    ///
+    /// `None` once `go_on`, which is asked every few kilobytes, answers that nobody
+    /// waits for it.
+    ///
+    /// ```
+    /// use tabellarius_mime::{Bodies, read};
+    ///
+    /// let mail = b"Content-Type: text/html\n\n<p><!-- nobody sees this -->See</p>";
+    /// let message = read(mail);
+    /// let mut bodies = Bodies::new(&message, mail);
+    /// let start = bodies.start_of_page(0, 13, 1_000, &mut || true)?.expect("nothing stops it");
+    /// assert_eq!((&*start.text, start.kept, start.is_cut), ("<p><!>See</p>", 13, false));
+    /// # Ok::<(), tabellarius_mime::BodyError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Bodies::raw`].
+    pub fn start_of_page(
+        &mut self,
+        part: usize,
+        most: usize,
+        passed: usize,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<PageStart>, BodyError> {
+        const PIECE_BYTES: usize = 16 * 1024;
+        let part = self.part(part)?;
+        self.open(part.source)?;
+        let mut body = in_source(self.bytes, &self.opened, part.source)
+            .and_then(|source| source.get(part.body.clone()))
+            .ok_or(BodyError::NoSuchPart)?;
+        let charset = part.charset.as_deref();
+        let is_read = charset::is_ascii_kept(charset);
+        let mut decoding = Decoding::of(&part.encoding, 0..body.len() as u64);
+        let mut start = Abridged::new(if body.len() > most { most / 2 } else { most });
+        start.kept.reserve(body.len().min(most) + PIECE_BYTES);
+        let mut piece = Vec::with_capacity(PIECE_BYTES);
+        let (mut taken, mut is_cut) = (0, false);
+        loop {
+            if !go_on() {
+                return Ok(None);
+            }
+            piece.clear();
+            let Ok(read) = decoding.decode(&mut body, PIECE_BYTES, &mut piece);
+            if read == 0 {
+                break;
+            }
+            if taken >= passed || start.kept.len() >= most {
+                is_cut = true;
+                break;
+            }
+            taken += read;
+            if is_read {
+                start.add(&piece);
+            } else {
+                start.kept.extend_from_slice(&piece);
+            }
+        }
+        is_cut |= start.kept.len() > most;
+        start.kept.truncate(most);
+        Ok(Some(PageStart {
+            text: charset::body(charset, &start.kept, is_cut).into_owned(),
+            kept: start.kept.len(),
+            passed: taken,
+            is_cut: is_cut || start.is_sheet_cut || start.is_script_cut,
+            is_sheet_cut: start.is_sheet_cut,
+        }))
+    }
+
     fn part(&self, part: usize) -> Result<&'x Part, BodyError> {
         self.message.parts.get(part).ok_or(BodyError::NoSuchPart)
     }
@@ -269,6 +345,33 @@ fn in_source<'a>(
     match source {
         Source::Message => Some(bytes),
         Source::DecodedBody(holder) => opened.get(&holder).map(Vec::as_slice),
+    }
+}
+
+/// The start of a page: see [`Bodies::start_of_page`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct PageStart {
+    /// Its text.
+    pub text: String,
+    /// The bytes that text is made of.
+    pub kept: usize,
+    /// Those that were looked at.
+    pub passed: usize,
+    /// Whether there is more, or was more in a style sheet or a script.
+    pub is_cut: bool,
+    /// Whether it was in a style sheet: nobody knows which texts the rest hides.
+    pub is_sheet_cut: bool,
+}
+
+/// Shows nothing of the text.
+impl fmt::Debug for PageStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageStart")
+            .field("kept", &self.kept)
+            .field("passed", &self.passed)
+            .field("is_cut", &self.is_cut)
+            .field("is_sheet_cut", &self.is_sheet_cut)
+            .finish_non_exhaustive()
     }
 }
 

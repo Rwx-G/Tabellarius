@@ -39,8 +39,8 @@ use crate::logging::tests::Captured;
 use crate::registry::Registries;
 
 mod authenticated;
-mod greylisted;
 mod content;
+mod greylisted;
 mod judged;
 mod listed;
 

@@ -13,8 +13,8 @@ use html5ever::buffer_queue::BufferQueue;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
 use tabellarius_mime::{
-    CONTAINER_CLASS, Html, LinkTarget, MessageUrl, Outline, PictureSource, RewriteUrl, Shown,
-    UrlKind, UrlUse,
+    Bodies, CONTAINER_CLASS, Html, LinkTarget, MessageUrl, Outline, PictureSource, RewriteUrl,
+    Shown, UrlKind, UrlUse, read,
 };
 use tabellarius_types::limits::HTML_DEPTH_MAX;
 
@@ -539,6 +539,7 @@ pub fn check(text: &str) {
 
     let page = html.outline(&mut || true).expect("nothing stops it");
     check_places(&page);
+    check_start(text.as_bytes(), "utf-8");
     let styled = html.texts();
     assert_eq!(styled, page.texts);
     let mut before = 0;
@@ -559,6 +560,31 @@ pub fn check(text: &str) {
         check_shown(style.is_visible, |_| true);
     }
     assert_eq!(styled.characters, before);
+}
+
+/// What is left out of the start of `page`, in this charset, changes nothing of
+/// what it shows, or the start says so.
+///
+/// # Panics
+///
+/// When it changes something.
+pub fn check_start(page: &[u8], charset: &str) {
+    let mut mail = format!("Content-Type: text/html; charset={charset}\n\n").into_bytes();
+    mail.extend_from_slice(page);
+    let message = read(&mail);
+    let mut bodies = Bodies::new(&message, &mail);
+    let (whole, _) = bodies.start_of_text(0, usize::MAX).expect("a part");
+    let start = bodies.start_of_page(0, 2 * page.len() + 1, usize::MAX, &mut || true);
+    let start = start.expect("a part").expect("nothing stops it");
+    // `<?` at the end gets the `>` of a comment.
+    assert!(start.kept <= page.len() + 1);
+    let (page, abridged) = (Html::read(&whole), Html::read(&start.text));
+    let [page, abridged] =
+        [&page, &abridged].map(|it| it.outline(&mut || true).expect("nothing stops it"));
+    // A limit on what the parser does may be met in one of them alone.
+    if !start.is_cut && !page.texts.is_cut && !abridged.texts.is_cut {
+        assert_eq!(abridged, page, "{whole:?} as {:?}", start.text);
+    }
 }
 
 fn check_places(page: &Outline<'_>) {

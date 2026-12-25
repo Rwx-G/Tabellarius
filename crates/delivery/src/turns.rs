@@ -264,7 +264,7 @@ impl Turns {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::task::{Context, Poll, Waker};
 
     use tabellarius_types::limits::{
@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// The size of the largest small message.
-    fn largest_small() -> usize {
+    pub(crate) fn largest_small() -> usize {
         (0..MESSAGE_SIZE_MAX_DEFAULT_BYTES)
             .rev()
             .find(|size| !is_large(*size))

@@ -59,7 +59,7 @@ mod hostile;
 
 pub use at_sign::has_at_sign;
 pub use authentication::{AuthenticationResults, MethodResult, Unclaimed, authentication_results};
-pub use bodies::{Bodies, BodyError};
+pub use bodies::{Bodies, BodyError, PageStart};
 pub use charset::decoded_text;
 pub use css::colors::Color;
 pub use described::{
@@ -68,9 +68,9 @@ pub use described::{
 };
 pub use header_texts::header_texts;
 pub use html::{
-    BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, LinkTarget,
-    MessageUrl, Outline, PageLink, PagePicture, PictureSource, RewriteUrl, Shown, StyledText,
-    StyledTexts, TextStyle, UrlKind, UrlUse,
+    BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, LinkKind,
+    LinkTarget, MessageUrl, Outline, PageLink, PagePicture, PictureSource, RewriteUrl, Shown,
+    StyledText, StyledTexts, TextStyle, UrlKind, UrlUse, percent_decoded,
 };
 pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,

@@ -10,4 +10,8 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|bytes: &[u8]| {
     markup::check(&String::from_utf8_lossy(bytes));
+    // What is left out before the page is decoded, in charsets that read bytes otherwise.
+    for charset in ["shift_jis", "gb18030", "windows-1252"] {
+        markup::check_start(bytes, charset);
+    }
 });

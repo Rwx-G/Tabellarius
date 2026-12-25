@@ -6,11 +6,11 @@
 //! server must sustain, whatever became of the messages before: when the
 //! pipeline is slower than that, messages pile up, and the test fails.
 //!
-//! Its spam filter has the layers that say who sent a message and which client
-//! brought it, the greylist, as a server has, and one of the test, which reads
-//! every byte of a message on a thread of the store as the layers to come do. No
-//! two messages come from one domain, so that every one has lookups to wait for, at
-//! a nameserver near by. The client has no name, so the greylist is read for each.
+//! Its spam filter has the layers that say who sent a message, which client brought
+//! it and what it says, the greylist, as a server has, and one of the test, which
+//! reads every byte of a message on a thread of the store as the layers to come do.
+//! No two messages come from one domain, so that every one has lookups to wait for,
+//! at a nameserver near by. The client has no name, so the greylist is read for each.
 //!
 //! A second test has the nameserver and the lists answer nobody: what waits for
 //! them must not have the messages pile up either.
@@ -31,13 +31,13 @@ use tabellarius_directory::Directory;
 use tabellarius_dns::{BlocklistAnswer, Question, TestResult};
 use tabellarius_spam::reputation::{Ask, Pending, Reputation, Settings, Wanted};
 use tabellarius_spam::{
-    Cause, ClientChecks, Compute, Connection, Greylist, Greylisting, Layers, Mail, Patience,
-    Refusals, Score, SenderAuthentication, SenderChecks, ServerFindings, ServerLayer, ServerReport,
-    ServerRound, Session, TrustedForwarders,
+    Cause, ClientChecks, Compute, Connection, Greylist, Greylisting, Layers, Mail, MessageContent,
+    Patience, Refusals, Score, SenderAuthentication, SenderChecks, ServerFindings, ServerLayer,
+    ServerReport, ServerRound, Session, TrustedForwarders,
 };
 use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, Store};
 use tabellarius_types::alert::NoAlerts;
-use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
+use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Standing, Switch};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{GLIBC_MALLOC_ARENAS, GREYLIST_WAIT};
@@ -106,8 +106,11 @@ const CLIENT: Ipv6Addr = Ipv6Addr::new(0x2002, 0xc000, 0x207, 0, 0, 0, 0, 1);
 const NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 42);
 const SILENT_NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 43);
 
-/// Lists that have nothing, and say so after this time.
-struct Lists(Duration);
+/// Lists that have nothing, and say so after a time.
+struct Lists {
+    answer_after: Duration,
+    asked_about_domains: AtomicUsize,
+}
 
 impl Ask for Lists {
     fn ready(&self) -> Pending<'_, ()> {
@@ -136,20 +139,24 @@ impl Ask for Lists {
         &'a self,
         _: &'a Service,
         _: Option<&'a str>,
-        _: Question<'a>,
+        question: Question<'a>,
     ) -> Pending<'a, Option<BlocklistAnswer>> {
+        if matches!(question, Question::Domain(_)) {
+            self.asked_about_domains.fetch_add(1, Ordering::Relaxed);
+        }
         Box::pin(async {
-            tokio::time::sleep(self.0).await;
+            tokio::time::sleep(self.answer_after).await;
             Some(BlocklistAnswer::NotListed)
         })
     }
 }
 
-/// The reputation services of a Personal install, once they are in use.
-async fn services(answer_after: Duration) -> Arc<Reputation> {
+/// The reputation services of a Personal install, which `lists` answers for, once
+/// they are in use.
+async fn services(lists: Arc<Lists>) -> Arc<Reputation> {
     let services = Arc::new(Reputation::new(Settings {
         catalog: Service::CATALOG,
-        asks: Arc::new(Lists(answer_after)),
+        asks: lists,
         wanted: Box::new(|_| Wanted {
             install_type: InstallType::Personal,
             switch: Switch::Auto,
@@ -190,6 +197,7 @@ struct Site {
     reception: Reception,
     senders: SenderChecks,
     clients: ClientChecks,
+    lists: Arc<Lists>,
     accounts: Vec<AccountId>,
 }
 
@@ -212,16 +220,21 @@ impl Site {
         }
         let clock = Arc::new(SystemClock);
         let dns = Arc::new(resolver_of(&root, nameserver, answer_after, published).await);
-        let services = services(answer_after).await;
+        let lists = Arc::new(Lists {
+            answer_after,
+            asked_about_domains: AtomicUsize::new(0),
+        });
+        let services = services(Arc::clone(&lists)).await;
         let senders = SenderChecks::new(dns.clone(), clock.clone());
         let authentication = SenderAuthentication::new(senders.clone(), TrustedForwarders::default);
         let round = ServerRound::new()
             .with(authentication)
             .with(Connection::new(Arc::clone(&services)))
             .with(EveryByte);
-        let layers = Layers::none()
-            .then_server(round)
-            .then_server(ServerRound::new().with(Greylist::new(&store)));
+        let second = ServerRound::new()
+            .with(MessageContent::new(Arc::clone(&services)))
+            .with(Greylist::new(&store));
+        let layers = Layers::none().then_server(round).then_server(second);
         let delivery = judged_by(clock.clone(), layers);
         let directory = Arc::new(directory);
         Self {
@@ -231,6 +244,7 @@ impl Site {
             directory,
             senders,
             clients: ClientChecks::new(services, dns),
+            lists,
             accounts,
         }
     }
@@ -325,10 +339,13 @@ fn domain(number: usize) -> String {
     format!("d{number}.example.net")
 }
 
-/// Message `number` of the mix: a text, and a file in base64 when it is long
-/// enough to have one.
+/// The links of a message.
+const LINKS: usize = 4;
+
+/// Message `number` of the mix: a page with links to domains of its own, and a file
+/// in base64 when it is long enough to have one.
 fn received(number: usize) -> Vec<u8> {
-    const TEXT: usize = 3_000;
+    const TEXT: usize = 2_600;
     let mut rng = Rng(number as u64);
     let size = SIZES[number % SIZES.len()];
     let domain = domain(number);
@@ -340,11 +357,16 @@ fn received(number: usize) -> Vec<u8> {
          Subject: Message {number}\r\nMessage-ID: <{number}@mail.example.org>\r\n\
          References: <{}@mail.example.org>\r\nMIME-Version: 1.0\r\n\
          Content-Type: multipart/mixed; boundary=\"part\"\r\n\r\n\
-         --part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+         --part\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
         number / 2
     )
     .into_bytes();
     message.extend(rng.text(TEXT));
+    for link in 0..LINKS {
+        // The services are asked about what was registered, so each has its own.
+        let host = format!("l{link}-{number}.example");
+        message.extend(format!("\r\n<p><a href=https://{host}/a?b=c>More of it</a>").into_bytes());
+    }
     message.extend_from_slice(
         b"\r\n--part\r\nContent-Type: application/octet-stream\r\n\
           Content-Disposition: attachment; filename=\"report.bin\"\r\n\
@@ -488,6 +510,19 @@ fn the_pipeline_sustains_the_required_rate() {
             rate >= f64::from(REQUIRED_PER_SECOND),
             "too slow: {rate:.1}"
         );
+        // Each service in use that has domains was asked about that of the author and of
+        // each link. Flat out, a few messages come when there is no memory to read their
+        // links, and are judged without.
+        let is_asked = |service: &&Service| {
+            let standing = service.standing(InstallType::Personal, Switch::Auto, false);
+            standing == Standing::On && service.self_test(Asked::Domain).is_some()
+        };
+        let services = Service::CATALOG.iter().filter(is_asked).count();
+        let messages = FLAT_OUT_MESSAGES + backlogs.len();
+        let all = services * (1 + LINKS) * messages;
+        let asked = site.lists.asked_about_domains.load(Ordering::Relaxed);
+        println!("the lists were asked {asked} times about domains, {all} without a second name");
+        assert!(asked >= all / 10 * 9, "{asked} of {all}");
         // The layer was not left out for its time.
         let last = site.deliver(0).await;
         let stored = site.store.message(last.account, last.place.id).await;

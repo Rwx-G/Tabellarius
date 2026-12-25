@@ -1,0 +1,28 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals:
+From: Lamps <news@lamps.example>
+To: user01@example.org
+Subject: Lamps
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=b
+List-Unsubscribe: <https://lamps.example/leave>
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+冬の新しいランプが届きました。すべ
+て職人が一本の木から手で削り出した
+ものです。土曜日には店で作り方をお
+見せします。お茶とお菓子を用意して
+お待ちしています。配送は日曜日の夜
+まで無料です。ご家族やお友だちとぜ
+ひお越しください。詳しくは店までお
+電話ください。
+--b
+Content-Type: text/html; charset=utf-8
+
+<html><body><style>.phone { display: none } @media (max-width: 480px) { .phone { display: block } .wide { display: none } }</style>
+<div class="wide"><p>冬の新しいランプが届きました。すべて職人が一本の木から手で削り出したものです。土曜日には店で作り方をお見せします。お茶とお菓子を用意してお待ちしています。</p><p>配送は日曜日の夜まで無料です。ご家族やお友だちとぜひお越しください。詳しくは店までお電話ください。</p></div>
+<div class="phone"><p>冬の新しいランプが届きました。すべて職人が一本の木から手で削り出したも</p><p>のです。土曜日には店で作り方をお見せします。お茶とお菓子を用意してお待ちしています。配送は日曜日の夜まで無料です。ご家族やお友だちとぜひお越しください。詳しくは店までお電話ください。</p></div></body></html>
+--b--

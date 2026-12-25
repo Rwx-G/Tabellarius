@@ -1,0 +1,12 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: link-shortened, link-shows-another
+From: X <news@friend.example>
+To: user01@example.org
+Subject: Photos
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Here: <a href="https://bit.ly/3xYz">https://photos.example/album</a></p>
+</body></html>

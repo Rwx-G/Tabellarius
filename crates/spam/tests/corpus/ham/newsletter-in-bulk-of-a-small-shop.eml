@@ -1,0 +1,18 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author
+From: Lamps <news@lamps.example>
+To: user01@example.org
+Subject: Long evenings
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Precedence: bulk
+
+<html><body>
+<div style="display:none;max-height:0;overflow:hidden">New lamps for the long evenings, and free delivery in the whole country until Sunday at midnight</div>
+<table><tr><td><p>Hello, the evenings are long again and our new lamps are here. Each is turned from one piece of oak by hand,
+and takes any bulb you have at home. You find them in both of our shops and on our site, with a drawing of how
+the light falls in a room. On Saturday we show how they are made, with tea and cake.</p>
+<a href="https://count.sender.example/c/1a">See the lamps</a> <a href="https://count.sender.example/c/1b">www.lamps.example</a>
+<a href="https://count.sender.example/c/1c">Leave this list</a></td></tr></table>
+</body></html>

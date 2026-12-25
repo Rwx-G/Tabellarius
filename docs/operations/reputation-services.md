@@ -47,7 +47,7 @@ No service here compares files or texts that only look alike: none was found who
 
 ## What a service learns
 
-The question is a DNS name, which passes through the nameservers of the host. It holds the address of the sending server, or a domain of the message, or the SHA-256 digest of an attached file; never the file, its name or the text of the message. `Egress` in `crates/types` states it for each service.
+The question is a DNS name, which passes through the nameservers of the host. It holds the address of the sending server, or a domain of the message, or the SHA-256 digest of an attached file; never the file, its name or the text of the message. The domains are those the links and the remote pictures of a message lead to, `REPUTATION_ASKED_PER_MESSAGE_MAX` at most of each message (`crates/types/src/limits.rs`), without the rest of the address. Of a name such as `a1b2.news.shop.example` the service is asked about `shop.example` alone, the part that somebody registered: what stands before it may be made for one recipient, and the services list the registered name. Below a name that many share, such as `github.io`, one more label is asked, which says whose page it is. The table of these names is that of `crates/spam/src/content/names.rs`: below a shared name it does not have, the shared name is asked about, which lists nothing. `Egress` in `crates/types` states it for each service.
 
 ## Keys
 
@@ -78,6 +78,8 @@ These services take a key as a part of the name they are asked. **Whoever runs t
 | `spamhaus-hbl` | high | the operator analyzed the files it calls malware, and tells the suspicious ones apart | <https://check.spamhaus.org/> |
 
 `high` means that the operator recommends to refuse mail on such an answer or, of a file, that it analyzed it as malware. Everything else only counts among other signs. A server whose address has a `high` answer is refused at each recipient, before its message is sent; the domains and the files are looked at once the message is there. An answer the operator does not document counts as none, and opens an alert.
+
+A domain of a link that one service lists adds to the score of a message, but not enough for Junk by itself at the default threshold. One that two or more services list is enough. The worst domain counts, once. A service that did not answer in time gives none, and the record of the message names it: `tabellarius admin spam explain` shows `link-lists-silent`.
 
 ## The codes
 

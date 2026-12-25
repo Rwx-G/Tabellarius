@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tabellarius_pim::PimFamily;
 use tabellarius_store::test_families::test_master_keys;
@@ -15,6 +16,25 @@ use crate::SpamFamily;
 
 /// 2026-12-06T00:00:00Z.
 pub(crate) const AT: i64 = 1_796_515_200_000;
+
+/// Runs `test` on a clock that stands still but when the test moves it, however
+/// slow the machine is.
+pub(crate) async fn by_hand<T>(test: impl Future<Output = T>) -> T {
+    tokio::time::pause();
+    // The clock would jump to the next timer once every task waits, and work on
+    // the threads of the store is none it knows of.
+    let hangs = async {
+        for _ in 0..600_000 {
+            std::thread::sleep(Duration::from_micros(100));
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        given = test => given,
+        () = hangs => panic!("it hangs"),
+    }
+}
 
 /// A store in a directory of its own, removed on drop.
 pub(crate) struct Site {

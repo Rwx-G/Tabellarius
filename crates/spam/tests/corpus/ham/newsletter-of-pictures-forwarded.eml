@@ -1,0 +1,17 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: link-shows-another-in-a-quote, picture-large, pictures-remote
+From: X <news@friend.example>
+To: user01@example.org
+Subject: FW: Winter
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Look at this</p><hr>
+<p><b>From:</b> Shop &lt;news@shop.example&gt;<br><b>Sent:</b> Monday<br><b>To:</b> Eve<br><b>Subject:</b> Winter</p>
+<div style="display:none;font-size:1px;color:#fff;line-height:1px;max-height:0;opacity:0;overflow:hidden">Discover the winter collection and enjoy free delivery until Sunday evening only</div>
+<p>Our boots are here, come and try them on.</p>
+<a href="https://click.platform.example/ls/c?u=1"><img src="https://cdn.platform.example/600x400.png" width="600" height="400"></a>
+<a href="https://click.platform.example/ls/c?u=2">www.shop.example</a>
+</body></html>

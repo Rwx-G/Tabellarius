@@ -47,10 +47,11 @@ pub(crate) enum Property {
     TextFill,
     Filter,
     ContentVisibility,
+    Mask,
 }
 
 impl Property {
-    pub(crate) const COUNT: usize = Self::ContentVisibility as usize + 1;
+    pub(crate) const COUNT: usize = Self::Mask as usize + 1;
 }
 
 /// How an element is laid out.
@@ -84,7 +85,7 @@ pub(crate) enum Says {
     Position(Position),
     /// For the other properties, whether they do what they are read for: show
     /// (`visibility`), have an image, cut what is too large (`overflow`), or
-    /// have a value that may hide a text.
+    /// have a value that may hide a text. An image of one colour is that colour.
     Flag(bool),
 }
 
@@ -109,6 +110,8 @@ type Read = Vec<(Property, Value)>;
 const NAMES: &[(&str, &[Property])] = &[
     ("-webkit-clip-path", &[Property::ClipPath]),
     ("-webkit-filter", &[Property::Filter]),
+    ("-webkit-mask", &[Property::Mask]),
+    ("-webkit-mask-image", &[Property::Mask]),
     ("-webkit-text-fill-color", &[Property::TextFill]),
     ("-webkit-transform", &[Property::Transform]),
     // It takes no value but where the others come from. Outlook does not know
@@ -151,6 +154,7 @@ const NAMES: &[(&str, &[Property])] = &[
             Property::TextFill,
             Property::Filter,
             Property::ContentVisibility,
+            Property::Mask,
         ],
     ),
     (
@@ -195,6 +199,8 @@ const NAMES: &[(&str, &[Property])] = &[
     ("margin-inline-start", &[Property::MarginLeft]),
     ("margin-left", &[Property::MarginLeft]),
     ("margin-top", &[Property::MarginTop]),
+    ("mask", &[Property::Mask]),
+    ("mask-image", &[Property::Mask]),
     ("max-block-size", &[Property::MaxHeight]),
     ("max-height", &[Property::MaxHeight]),
     ("max-inline-size", &[Property::MaxWidth]),
@@ -517,15 +523,48 @@ const GRADIENTS: &[&str] = &[
     "repeating-radial-gradient",
 ];
 
-/// Whether a browser draws the gradient of these arguments.
-fn is_gradient(arguments: &[Token<'_>]) -> bool {
-    let is_stop = |stop: &[Token<'_>]| {
-        let Some((_, taken)) = colors::read(stop) else {
-            return false;
-        };
+/// What a browser paints for an image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Painting {
+    Nothing,
+    /// One colour everywhere: that of a gradient whose colours nobody tells
+    /// apart.
+    Plain(colors::Color),
+    Image,
+    /// Not worked out.
+    Unknown,
+}
+
+impl Painting {
+    /// What this one shows over `other`. A colour over an image is taken for an
+    /// image: it may let some through.
+    fn over(self, other: Self) -> Self {
+        match (self, other) {
+            (one, Self::Nothing) | (Self::Nothing, one) => one,
+            (Self::Image, _) | (_, Self::Image) => Self::Image,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Plain(one), Self::Plain(other)) => Self::Plain(one.over(other)),
+        }
+    }
+
+    fn value(self) -> Value {
+        match self {
+            Self::Nothing => Value::Is(Says::Flag(false)),
+            Self::Plain(color) => Value::Is(Says::Color(colors::Read::Color(color))),
+            Self::Image => Value::Is(Says::Flag(true)),
+            Self::Unknown => Value::Unknown,
+        }
+    }
+}
+
+/// The gradient a browser draws of these arguments, `None` when it draws none.
+fn gradient(arguments: &[Token<'_>]) -> Option<Painting> {
+    let color_of = |stop: &[Token<'_>]| {
+        let (color, taken) = colors::read(stop)?;
         let places = trimmed(&stop[taken..]);
-        places.is_empty() || sides(places, 2).is_some()
+        (places.is_empty() || sides(places, 2).is_some()).then_some(color)
     };
+    let is_stop = |stop: &[Token<'_>]| color_of(stop).is_some();
     let parts: Vec<_> = parted(arguments).into_iter().map(trimmed).collect();
     let has_first = parts.first().is_some_and(|first| !is_stop(first));
     let stops = &parts[usize::from(has_first)..];
@@ -539,42 +578,55 @@ fn is_gradient(arguments: &[Token<'_>]) -> bool {
         }) && !parts[0].is_empty();
     // A length alone, between two stops, is where they meet.
     let is_hint = |stop: &[Token<'_>]| whole(stop).and_then(to_length).is_some();
-    is_direction
+    let is_drawn = is_direction
         && stops.len() >= 2
         && is_stop(stops[0])
-        && stops[1..].iter().all(|stop| is_stop(stop) || is_hint(stop))
+        && stops[1..].iter().all(|stop| is_stop(stop) || is_hint(stop));
+    if !is_drawn {
+        return None;
+    }
+    let mut colors = stops.iter().filter_map(|stop| color_of(stop));
+    let first = match colors.next()? {
+        colors::Read::Color(color) => color,
+        _ => return Some(Painting::Image),
+    };
+    let is_same =
+        |color: colors::Read| matches!(color, colors::Read::Color(it) if it.is_like(first));
+    Some(if colors.all(is_same) {
+        Painting::Plain(first)
+    } else {
+        Painting::Image
+    })
 }
 
-/// Whether an image is at the start of `value`, and the tokens it takes.
-fn image(value: &[Token<'_>]) -> Option<(Option<bool>, usize)> {
+/// The image at the start of `value`, and the tokens it takes.
+fn image(value: &[Token<'_>]) -> Option<(Painting, usize)> {
     let end = past(value, 0);
     match value.first()? {
-        Token::Url(_) => Some((Some(true), 1)),
-        Token::Ident(name) if name.eq_ignore_ascii_case("none") => Some((Some(false), 1)),
+        Token::Url(_) => Some((Painting::Image, 1)),
+        Token::Ident(name) if name.eq_ignore_ascii_case("none") => Some((Painting::Nothing, 1)),
         Token::Function(name) => {
             let is_closed = value[end - 1] == Token::Close(')');
             let arguments = trimmed(&value[1..end - usize::from(is_closed && end > 1)]);
             let is_in = |list: &[&str]| list.iter().any(|it| name.eq_ignore_ascii_case(it));
             let image = if is_in(&["src", "url"]) {
-                matches!(arguments, [Token::Text(_)]).then_some(true)
+                matches!(arguments, [Token::Text(_)]).then_some(Painting::Image)
             } else if is_in(GRADIENTS) {
-                is_gradient(arguments).then_some(true)
-            } else if is_in(IMAGES) {
-                return Some((None, end));
+                gradient(arguments)
             } else {
-                None
+                is_in(IMAGES).then_some(Painting::Unknown)
             };
-            image.map(|image| (Some(image), end))
+            image.map(|image| (image, end))
         }
         _ => None,
     }
 }
 
-/// What the layers of a `background` say: whether any has an image, `None`
-/// when that is not known, and the colour, which only the last one may have.
+/// What a layer of a `background` says: its image, and the colour, which only
+/// the last one may have.
 #[derive(Default)]
 struct Layer {
-    image: Option<Option<bool>>,
+    image: Option<Painting>,
     color: Option<colors::Read>,
     /// What each word of its place is: across, down, the centre or a length.
     place: String,
@@ -701,7 +753,7 @@ fn size_of_a_background(tokens: &[Token<'_>]) -> Option<usize> {
 fn background(value: &[Token<'_>]) -> Option<Read> {
     let layers = parted(value);
     let last = layers.len() - 1;
-    let mut images = Some(false);
+    let mut images = Painting::Nothing;
     let mut color = colors::Read::Color(colors::Color::TRANSPARENT);
     for (at, tokens) in layers.into_iter().enumerate() {
         let layer = layer(trimmed(tokens))?;
@@ -709,24 +761,17 @@ fn background(value: &[Token<'_>]) -> Option<Read> {
             return None;
         }
         color = layer.color.unwrap_or(color);
-        images = either(images, layer.image.unwrap_or(Some(false)));
+        let image = match layer.image {
+            // A line below a text, and not what is behind it.
+            Some(Painting::Plain(_)) if layer.has_size || layer.repeats > 0 => Painting::Image,
+            image => image.unwrap_or(Painting::Nothing),
+        };
+        images = images.over(image);
     }
     Some(vec![
         (Property::Background, Value::Is(Says::Color(color))),
-        (Property::BackgroundImage, flag(images)),
+        (Property::BackgroundImage, images.value()),
     ])
-}
-
-fn either(one: Option<bool>, other: Option<bool>) -> Option<bool> {
-    match (one, other) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
-    }
-}
-
-fn flag(flag: Option<bool>) -> Value {
-    flag.map_or(Value::Unknown, |flag| Value::Is(Says::Flag(flag)))
 }
 
 /// The words of `display`, by what each says: where the element is, what is
@@ -795,6 +840,67 @@ fn is_functions(value: &[Token<'_>], list: &[&str]) -> bool {
         rest = trimmed(&rest[past(rest, 0)..]);
     }
     !value.is_empty()
+}
+
+/// What makes a text smaller than so many times its size may hide it.
+const SMALL: f32 = 0.5;
+
+/// What moves a text so many pixels may hide it.
+const FAR: f32 = 500.0;
+
+/// The same in times its own size, or that of its font.
+const FAR_TIMES: f32 = 2.0;
+
+/// Whether an `amount` a text is moved by may take it out of the page.
+fn is_far(amount: Amount) -> bool {
+    match amount {
+        Amount::Number(_) => false,
+        Amount::Length(length) => {
+            let pixels = length.pixels + 16.0 * (length.font + length.root);
+            length.is_open || pixels.abs() >= FAR || length.share.abs() >= FAR_TIMES
+        }
+        Amount::Unknown => true,
+    }
+}
+
+/// Whether to make a text `amount` times as large may hide it.
+fn is_shrinking(amount: Amount) -> bool {
+    match amount {
+        Amount::Number(times) => times.abs() < SMALL,
+        Amount::Length(length) => length.is_open || length.share.abs() < SMALL,
+        Amount::Unknown => true,
+    }
+}
+
+/// Whether one of the functions of a `transform` or a `filter`, each of which a
+/// browser takes, may hide a text.
+fn may_hide(value: &[Token<'_>]) -> bool {
+    let mut rest = value;
+    while let Some(first) = rest.first() {
+        let end = past(rest, 0);
+        let Token::Function(name) = first else {
+            return true;
+        };
+        let has = |test: fn(Amount) -> bool| {
+            let is_closed = rest[end - 1] == Token::Close(')') && end > 1;
+            let arguments = &rest[1..end - usize::from(is_closed)];
+            parted(arguments)
+                .into_iter()
+                .any(|it| whole(trimmed(it)).is_none_or(test))
+        };
+        let hides = match name.to_ascii_lowercase().as_str() {
+            "drop-shadow" | "grayscale" | "hue-rotate" | "perspective" | "rotate" | "rotatez"
+            | "saturate" | "scalez" | "sepia" | "translatez" => false,
+            "scale" | "scale3d" | "scalex" | "scaley" | "opacity" => has(is_shrinking),
+            "translate" | "translate3d" | "translatex" | "translatey" => has(is_far),
+            _ => true,
+        };
+        if hides {
+            return true;
+        }
+        rest = trimmed(&rest[end..]);
+    }
+    false
 }
 
 const TRANSFORMS: &[&str] = &[
@@ -866,16 +972,25 @@ fn read(name: &str, properties: &[Property], value: &[Token<'_>]) -> Option<Read
             (taken == value.len()).then(|| vec![(first, Value::Is(Says::Color(color)))])
         }
         Property::BackgroundImage => {
-            let mut images = Some(false);
+            let mut images = Painting::Nothing;
             for layer in parted(value) {
                 let layer = trimmed(layer);
                 let (image, taken) = image(layer)?;
                 if taken != layer.len() {
                     return None;
                 }
-                images = either(images, image);
+                images = images.over(image);
             }
-            one(flag(images))
+            one(images.value())
+        }
+        Property::Mask if is_word("none") => is(Says::Flag(false)),
+        Property::Mask => {
+            let has_image =
+                |layer: &[Token<'_>]| (0..layer.len()).any(|at| image(&layer[at..]).is_some());
+            parted(value)
+                .into_iter()
+                .any(has_image)
+                .then(|| vec![(first, Value::Is(Says::Flag(true)))])
         }
         Property::Display => is(Says::Layout(layout(value)?)),
         Property::Visibility => match word(value)?.as_str() {
@@ -994,38 +1109,40 @@ fn read(name: &str, properties: &[Property], value: &[Token<'_>]) -> Option<Read
         Property::ClipPath => {
             is_functions(value, CLIP_PATHS).then(|| vec![(first, Value::Is(Says::Flag(true)))])
         }
-        Property::Transform => {
-            is_functions(value, TRANSFORMS).then(|| vec![(first, Value::Is(Says::Flag(true)))])
-        }
-        Property::Filter => {
-            is_functions(value, FILTERS).then(|| vec![(first, Value::Is(Says::Flag(true)))])
-        }
+        Property::Transform => is_functions(value, TRANSFORMS)
+            .then(|| vec![(first, Value::Is(Says::Flag(may_hide(value))))]),
+        Property::Filter => is_functions(value, FILTERS)
+            .then(|| vec![(first, Value::Is(Says::Flag(may_hide(value))))]),
         Property::Translate | Property::Scale => {
             if is_word("none") {
                 return is(Says::Flag(false));
             }
             let mut rest = value;
             let mut count = 0;
+            let mut hides = false;
             while !rest.is_empty() {
                 let (amount, taken) = amount(rest)?;
-                if first == Property::Translate {
+                hides |= if first == Property::Translate {
                     to_length(amount)?;
-                }
+                    is_far(amount)
+                } else {
+                    is_shrinking(amount)
+                };
                 count += 1;
                 rest = trimmed(&rest[taken..]);
             }
             (1..=3)
                 .contains(&count)
-                .then(|| vec![(first, Value::Is(Says::Flag(true)))])
+                .then(|| vec![(first, Value::Is(Says::Flag(hides)))])
         }
         Property::Zoom => {
             if is_word("normal") || is_word("reset") {
                 return is(Says::Flag(false));
             }
             match whole(value)? {
-                Amount::Number(times) if times >= 0.0 => is(Says::Flag(times < 1.0)),
+                Amount::Number(times) if times >= 0.0 => is(Says::Flag(times < SMALL)),
                 Amount::Length(length) => is(Says::Flag(
-                    share(length, value).filter(|it| *it >= 0.0)? < 1.0,
+                    share(length, value).filter(|it| *it >= 0.0)? < SMALL,
                 )),
                 Amount::Unknown => one(Value::Unknown),
                 _ => None,
@@ -1161,6 +1278,7 @@ mod tests {
             "zoom:1px",
             "letter-spacing:1",
             "filter:x",
+            "mask:x",
             "content-visibility:x",
         ] {
             assert_eq!(read(text), [], "{text}");
@@ -1234,22 +1352,38 @@ mod tests {
             ("url(a) center/1px auto , white", white, Some(true)),
             ("right 1px bottom 2px / 10% repeat-x", clear, Some(false)),
             ("linear-gradient(white, black)", clear, Some(true)),
+            ("linear-gradient(white,currentcolor)", clear, Some(true)),
+            ("url(a), linear-gradient(red,red)", clear, Some(true)),
+            (
+                "linear-gradient(red,red) 0 100%/100% 2px no-repeat",
+                clear,
+                Some(true),
+            ),
             (
                 "linear-gradient(to right,rgba(0,0,0,.5) 0% 1%,20%,#fff 100%)",
                 clear,
                 Some(true),
             ),
-            ("radial-gradient(circle at 1px,red,red)", clear, Some(true)),
             ("image-set('a' 1x) white", white, None),
         ] {
+            let image = image.map_or(Value::Unknown, |image| Value::Is(Says::Flag(image)));
             assert_eq!(
                 read(&format!("background:{text}")),
                 [
                     (Property::Background, Value::Is(Says::Color(color))),
-                    (Property::BackgroundImage, flag(image)),
+                    (Property::BackgroundImage, image),
                 ],
                 "{text}"
             );
+        }
+        for text in [
+            "radial-gradient(circle at 1px,white,#fdfdfd 50%)",
+            "none, linear-gradient(white, white)",
+            "linear-gradient(white, white), linear-gradient(red, red)",
+        ] {
+            let plain = Value::Is(Says::Color(white));
+            let read = read(&format!("background-image:{text}"));
+            assert_eq!(read, [(Property::BackgroundImage, plain)], "{text}");
         }
     }
 
@@ -1282,12 +1416,30 @@ mod tests {
             ("clip:rect(0 0 0 0)", is_flag(true)),
             ("clip-path:inset(100%)", is_flag(true)),
             ("transform:rotate(1deg) scale(0)", is_flag(true)),
-            ("translate:-9px 1px", is_flag(true)),
+            ("transform:scaleX(.1)", is_flag(true)),
+            ("transform:translate(-9999px, 0)", is_flag(true)),
+            ("transform:translateX(-90vw)", is_flag(true)),
+            ("transform:rotateX(90deg)", is_flag(true)),
+            ("transform:matrix(0,0,0,0,0,0)", is_flag(true)),
+            // What moves a text a little, or turns it, hides nothing.
+            (
+                "transform:translate(-50%,-50%) rotate(3deg)",
+                is_flag(false),
+            ),
+            ("transform:scale(1.05)", is_flag(false)),
+            ("translate:-9px 1px", is_flag(false)),
+            ("translate:-900px 1px", is_flag(true)),
             ("scale:0", is_flag(true)),
+            ("scale:1 .9", is_flag(false)),
             ("zoom:.01", is_flag(true)),
+            ("zoom:.9", is_flag(false)),
             ("zoom:1", is_flag(false)),
-            ("zoom:50%", is_flag(true)),
+            ("zoom:20%", is_flag(true)),
             ("filter:opacity(0)", is_flag(true)),
+            ("filter:sepia(1) opacity(90%)", is_flag(false)),
+            ("filter:brightness(0)", is_flag(true)),
+            ("mask:url(a) no-repeat", is_flag(true)),
+            ("mask-image:none", is_flag(false)),
             ("content-visibility:hidden", is_flag(true)),
         ] {
             let read = read(text);

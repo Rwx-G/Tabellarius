@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: platform-without-unsubscribe
+From: Shop <orders@shop.example>
+To: user01@example.org
+Subject: Your order 1207
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Feedback-ID: 1207:orders:shop
+
+<html><body>
+<img src="https://cdn.shop.example/logo.png" width="120" height="40" alt=""><p>Thank you. Your order 1207 leaves tomorrow.</p><a href="https://shop.example/orders/1207">Follow it</a>
+</body></html>

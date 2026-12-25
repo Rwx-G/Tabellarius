@@ -29,6 +29,8 @@ pub struct Address {
     pub port: Option<u16>,
     /// Whether something stands before an `@` in front of the host.
     pub has_user: bool,
+    /// Whether that is one plain word, which looks like no host.
+    pub is_user_a_word: bool,
     /// Whether the host is written so that a reader takes it for something else.
     pub is_disguised: bool,
     /// The start of the address, whole when `is_cut` is not set.
@@ -60,8 +62,10 @@ pub enum Target {
 pub enum Place {
     /// Around a text or a picture of a page.
     Page,
-    /// On a part of a picture of a page (`<area>`).
+    /// On a part of a picture of a page (`<area>`, or a link in an SVG).
     Area,
+    /// Where a form of a page sends what is written in it.
+    Form,
     /// In a text, whose reader makes a link of it.
     Text,
 }
@@ -82,6 +86,9 @@ pub struct Link {
     pub seen: usize,
     /// How many times it is there.
     pub times: usize,
+    /// Whether it is only in a message that is quoted, by an answer or by who
+    /// forwards it.
+    pub is_quoted: bool,
 }
 
 /// Where the file of a picture is.
@@ -163,6 +170,7 @@ impl fmt::Debug for Link {
             .field("place", &self.place)
             .field("seen", &self.seen)
             .field("times", &self.times)
+            .field("is_quoted", &self.is_quoted)
             .finish_non_exhaustive()
     }
 }
@@ -197,6 +205,8 @@ impl Address {
         let authority = &rest[..end];
         let (user, place) = authority.rsplit_once('@').unwrap_or(("", authority));
         let has_user = authority.len() > place.len() && !user.is_empty();
+        let is_of_words = |letter: char| letter.is_ascii_alphanumeric() || "-_+".contains(letter);
+        let is_user_a_word = has_user && user.chars().all(is_of_words);
         let (host, port) = match place.rsplit_once(':') {
             Some((host, port)) if !port.contains(']') => (host, port.parse().ok()),
             _ => (place, None),
@@ -208,6 +218,7 @@ impl Address {
             host,
             port,
             has_user,
+            is_user_a_word,
             is_disguised,
             url,
             is_cut,
@@ -289,7 +300,7 @@ impl Picture {
     }
 }
 
-/// What a link on a part of a picture is counted for.
+/// What a link on a part of a picture, or a form, is counted for.
 pub(super) fn letters_of_an_area() -> usize {
     letters(UNKNOWN_PLACE)
 }
@@ -336,6 +347,7 @@ pub(super) fn settled(mut links: Vec<Link>, room: &mut usize) -> (Vec<Link>, usi
         {
             links[first].seen = links[first].seen.saturating_add(links[at].seen);
             links[first].times += links[at].times;
+            links[first].is_quoted &= links[at].is_quoted;
             links[at].times = 0;
         } else {
             first = Some(at);

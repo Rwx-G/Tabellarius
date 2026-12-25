@@ -1,0 +1,12 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: link-to-an-address, picture-large, pictures-remote
+From: Parcel <post@parcel.example>
+To: user01@example.org
+Subject: Your parcel waits
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="http://192.0.2.44/x"><img src="http://192.0.2.44/b.png" width="600" height="820" alt=""></a>
+</body></html>

@@ -39,6 +39,9 @@ impl Color {
 
     /// This colour in front of `behind`.
     pub(crate) fn over(self, behind: Self) -> Self {
+        if behind.alpha == 0.0 {
+            return self;
+        }
         let mix = |front: u8, back: u8| {
             byte(f32::from(front) * self.alpha + f32::from(back) * (1.0 - self.alpha))
         };
@@ -48,6 +51,15 @@ impl Color {
             blue: mix(self.blue, behind.blue),
             alpha: self.alpha + behind.alpha * (1.0 - self.alpha),
         }
+    }
+
+    /// Whether nobody tells the two apart.
+    pub(crate) fn is_like(self, other: Self) -> bool {
+        let is_near = |one: u8, other: u8| one.abs_diff(other) <= 8;
+        is_near(self.red, other.red)
+            && is_near(self.green, other.green)
+            && is_near(self.blue, other.blue)
+            && (self.alpha - other.alpha).abs() <= 0.05
     }
 }
 
@@ -397,7 +409,23 @@ const OTHER_FUNCTIONS: &[&str] = &[
     "oklch",
 ];
 
-/// The colours of the system of the reader, those of old included.
+/// Those of the letters of the system of the reader, which are black on a screen in
+/// light colours, or nearly: a mail program writes `windowtext` for its own.
+const LETTERS_OF_THE_SYSTEM: &[&str] = &[
+    "buttontext",
+    "canvastext",
+    "captiontext",
+    "fieldtext",
+    "infotext",
+    "marktext",
+    "menutext",
+    "windowtext",
+];
+
+/// Those behind these letters, which are white there.
+const GROUNDS_OF_THE_SYSTEM: &[&str] = &["canvas", "field", "window"];
+
+/// The other colours of the system, those of old included.
 const OF_THE_SYSTEM: &[&str] = &[
     "accentcolor",
     "accentcolortext",
@@ -410,12 +438,6 @@ const OF_THE_SYSTEM: &[&str] = &[
     "buttonface",
     "buttonhighlight",
     "buttonshadow",
-    "buttontext",
-    "canvas",
-    "canvastext",
-    "captiontext",
-    "field",
-    "fieldtext",
     "graytext",
     "highlight",
     "highlighttext",
@@ -423,12 +445,9 @@ const OF_THE_SYSTEM: &[&str] = &[
     "inactivecaption",
     "inactivecaptiontext",
     "infobackground",
-    "infotext",
     "linktext",
     "mark",
-    "marktext",
     "menu",
-    "menutext",
     "scrollbar",
     "selecteditem",
     "selecteditemtext",
@@ -438,9 +457,7 @@ const OF_THE_SYSTEM: &[&str] = &[
     "threedlightshadow",
     "threedshadow",
     "visitedtext",
-    "window",
     "windowframe",
-    "windowtext",
 ];
 
 /// The colour at the start of `tokens` and how many tokens it takes. `None`
@@ -450,8 +467,14 @@ pub(crate) fn read(tokens: &[Token<'_>]) -> Option<(Read, usize)> {
         Token::Ident(name) if name.eq_ignore_ascii_case("currentcolor") => Some((Read::Current, 1)),
         Token::Ident(name) => {
             let of_the_system = || {
-                let is_one = OF_THE_SYSTEM.iter().any(|it| name.eq_ignore_ascii_case(it));
-                is_one.then_some(Read::Unknown)
+                let is_in = |names: &[&str]| names.iter().any(|it| name.eq_ignore_ascii_case(it));
+                if is_in(LETTERS_OF_THE_SYSTEM) {
+                    Some(Read::Color(Color::BLACK))
+                } else if is_in(GROUNDS_OF_THE_SYSTEM) {
+                    Some(Read::Color(Color::of(0xff_ffff)))
+                } else {
+                    is_in(OF_THE_SYSTEM).then_some(Read::Unknown)
+                }
             };
             let read = named(name).map(Read::Color).or_else(of_the_system)?;
             Some((read, 1))
@@ -561,10 +584,12 @@ mod tests {
             "rgb(from red r g b)",
             "lab(100% 0 0)",
             "color-mix(in srgb, red, blue)",
-            "Canvas",
+            "ButtonFace",
         ] {
             assert_eq!(color(text), Some(Read::Unknown), "{text}");
         }
+        assert_eq!(color("WindowText"), Some(Read::Color(Color::BLACK)));
+        assert_eq!(color("Canvas"), color("white"));
     }
 
     #[test]

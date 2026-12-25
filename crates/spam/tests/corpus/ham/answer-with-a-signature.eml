@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: pictures-remote
+From: Dan <dan@office.example>
+To: user01@example.org
+Subject: Re: Lunch
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+In-Reply-To: <a1@example.org>
+
+<html><body>
+<p>Yes, at noon.</p><p>Dan, Office, 1 Example Street</p><a href="https://office.example/"><img src="https://office.example/banner.png" width="600" height="150" alt="Office"></a>
+</body></html>

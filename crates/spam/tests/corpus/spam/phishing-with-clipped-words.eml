@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: hidden-text-much-perhaps, link-shows-another
+From: Bank <info@post.example>
+To: user01@example.org
+Subject: Your account
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Dear customer, your account is closed tomorrow unless you confirm who you are.</p><p><a href="https://evil.example/">www.bank.example</a></p>
+<div style="transform:scale(0)">lamp0 bulbs0 shade1 lamps1 cable2 plugs2 bulb3 hooks3 hook4 shades4 frame5 switches5 screw6 frames6 plug7 cables7 switch8 stands8 stand9 screws9 lamp10 bulbs10 shade11 lamps11 cable12 plugs12 bulb13 hooks13 hook14 shades14 frame15 switches15 screw16 frames16 plug17 cables17 switch18 stands18 stand19 screws19 lamp20 bulbs20 shade21 lamps21 cable22 plugs22 bulb23 hooks23 hook24 shades24 frame25 switches25 screw26 frames26 plug27 cables27 switch28 stands28 stand29 screws29 lamp30 bulbs30 shade31 lamps31 cable32 plugs32 bulb33 hooks33 hook34 shades34 frame35 switches35 screw36 frames36 plug37 cables37 switch38 stands38 stand39 screws39 lamp40 bulbs40 shade41 lamps41 cable42 plugs42 bulb43 hooks43 hook44 shades44 frame45 switches45 screw46 frames46 plug47 cables47 switch48 stands48 stand49 screws49 lamp50 bulbs50 shade51 lamps51 cable52 plugs52 bulb53 hooks53 hook54 shades54 frame55 switches55 screw56 frames56 plug57 cables57 switch58 stands58 stand59 screws59</div>
+</body></html>

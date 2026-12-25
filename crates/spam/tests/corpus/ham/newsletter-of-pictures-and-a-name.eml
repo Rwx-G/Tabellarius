@@ -1,0 +1,17 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author, picture-large, pictures-many, pictures-remote
+From: X <news@tienda.example>
+To: user01@example.org
+Subject: Nueva temporada
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://click.platform.example/ls/c?u=1"><img src="https://cdn.platform.example/600x500.png" width="600" height="500"></a>
+<a href="https://click.platform.example/ls/c?u=2"><img src="https://cdn.platform.example/600x500.png" width="600" height="500"></a>
+<a href="https://click.platform.example/ls/c?u=3"><img src="https://cdn.platform.example/600x300.png" width="600" height="300"></a>
+<p>Ver en <a href="https://click.platform.example/ls/c?u=4">www.tienda.example</a>
+</p>
+</body></html>

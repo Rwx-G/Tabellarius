@@ -3,6 +3,7 @@
 //! written here, and at its recipient.
 
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::task::Poll;
 
 use tabellarius_dns::{Dns, TrustAnchor};
@@ -104,6 +105,19 @@ impl Peer {
     }
 }
 
+/// The resolver that asks the nameserver `resolv_conf` names.
+pub(super) async fn resolver_of(resolv_conf: &Path) -> Arc<Dns> {
+    let dns = Dns::new(tabellarius_dns::Settings {
+        resolv_conf: resolv_conf.to_owned(),
+        trust_anchor: TrustAnchor::root(),
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(SystemClock),
+        cache_usage: Box::new(|_| ()),
+    });
+    dns.check().await;
+    Arc::new(dns)
+}
+
 /// A list that answers wrongly fails its test, so it is never asked about a
 /// client and refuses nobody.
 #[tokio::test]
@@ -118,16 +132,9 @@ async fn a_list_refuses_a_client_only_while_it_answers_as_it_documents() {
     nameserver.name_in(&resolv_conf);
     for answers in [Answers::AsDocumented].into_iter().chain(Answers::WRONG) {
         *how.lock().expect("held") = answers;
-        let dns = Dns::new(tabellarius_dns::Settings {
-            resolv_conf: resolv_conf.clone(),
-            trust_anchor: TrustAnchor::root(),
-            alerts: Arc::new(NoAlerts),
-            clock: Arc::new(SystemClock),
-            cache_usage: Box::new(|_| ()),
-        });
-        dns.check().await;
-        let changes = tokio::sync::watch::Sender::new(0);
-        let services = services(Arc::new(dns), changes.subscribe());
+        let dns = resolver_of(&resolv_conf).await;
+        let changes = watch::Sender::new(0);
+        let services = services(dns, changes.subscribe());
         let services = Arc::new(services.with_test_addresses());
         let running = tokio::spawn(Arc::clone(&services).run());
         let zen = services.test(Some("spamhaus-zen")).await.expect("known");
@@ -167,14 +174,7 @@ async fn a_listed_client_is_refused_at_its_recipient_and_has_a_row() {
     let resolv_conf =
         std::env::temp_dir().join(format!("tabellarius-refused-{}", std::process::id()));
     nameserver.name_in(&resolv_conf);
-    let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
-        resolv_conf: resolv_conf.clone(),
-        trust_anchor: TrustAnchor::root(),
-        alerts: Arc::new(NoAlerts),
-        clock: Arc::new(SystemClock),
-        cache_usage: Box::new(|_| ()),
-    }));
-    dns.check().await;
+    let dns = resolver_of(&resolv_conf).await;
     let changes = watch::Sender::new(0);
     let services = services(Arc::clone(&dns) as _, changes.subscribe());
     let services = Arc::new(services.with_test_addresses());

@@ -222,11 +222,45 @@ const ADDRESSES: &[(&str, &str, UrlUse)] = &[
 ];
 
 /// The attributes that are read and never kept as the message has them: they
-/// say what an image had, what a sheet is, how the page shows. The last two
-/// are those this crate writes itself, which it reads again.
+/// say what an image had, what a sheet is, how the page shows, what a program
+/// reads of it, where a form and a link of an SVG lead. The last two are those
+/// this crate writes itself, which it reads again.
 const READ_ONLY: &[&str] = &[
-    "hidden", "link", "media", "open", "srcset", "text", "type", "rel", "target",
+    "action",
+    "formaction",
+    "hidden",
+    "itemscope",
+    "link",
+    "media",
+    "open",
+    "popover",
+    "srcset",
+    "text",
+    "type",
+    "xlink:href",
+    "rel",
+    "target",
 ];
+
+/// The classes and the ids of the elements in which mail programs put the message
+/// that is answered or forwarded, beside `<blockquote>`.
+const QUOTES: &[&str] = &[
+    "gmail_quote",
+    "moz-forward-container",
+    "protonmail_quote",
+    "yahoo_quoted",
+    "zmail_extra",
+];
+
+/// Whether the element holds a message that is quoted, by its name, its `class`
+/// and its `id`.
+pub(super) fn is_a_quote(name: &str, class: Option<&str>, id: Option<&str>) -> bool {
+    let mut words = class
+        .into_iter()
+        .chain(id)
+        .flat_map(str::split_ascii_whitespace);
+    name == "blockquote" || words.any(|word| QUOTES.iter().any(|known| word.starts_with(known)))
+}
 
 /// The elements that are in the line of a text, for a browser. One it does not
 /// know is too.

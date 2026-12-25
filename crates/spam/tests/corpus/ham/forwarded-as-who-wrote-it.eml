@@ -1,0 +1,16 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: link-shows-another-in-a-quote
+From: X <news@friend.example>
+To: user01@example.org
+Subject: Fwd: Winter
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>For you, look at the boots!</p><p>They are the ones we saw together last winter, I think.</p>
+<div>On Mon, 5 Jan 2026, Shop &lt;news@shop.example&gt; wrote:</div>
+<div style="display:none;font-size:1px;color:#fff;line-height:1px;max-height:0;opacity:0;overflow:hidden">Discover the winter collection and enjoy free delivery until Sunday evening only</div>
+<p>Our boots are here, come and try them on this week in the shop at the market.</p>
+<a href="https://click.platform.example/ls/c?u=2">www.shop.example</a>
+</body></html>

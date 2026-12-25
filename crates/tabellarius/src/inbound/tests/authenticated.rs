@@ -36,7 +36,7 @@ fn published(name: &str) -> Option<String> {
 impl Stage {
     /// A server that asks the nameserver of [`published`], at `address`, and
     /// what that one is asked.
-    async fn that_asks(address: Ipv4Addr) -> (Self, Arc<Mutex<Vec<String>>>) {
+    pub(super) async fn that_asks(address: Ipv4Addr) -> (Self, Arc<Mutex<Vec<String>>>) {
         Self::that_asks_and(address, |released| released).await
     }
 
@@ -85,7 +85,7 @@ impl Stage {
 
 impl Peer {
     /// Says that `sender` has `text` for `recipients`, and gives the reply.
-    async fn sends(&mut self, sender: &str, recipients: &[&str], text: &str) -> String {
+    pub(super) async fn sends(&mut self, sender: &str, recipients: &[&str], text: &str) -> String {
         let mail = format!("MAIL FROM:<{sender}>\r\n");
         let to = recipients.iter().map(|to| format!("RCPT TO:<{to}>\r\n"));
         for command in [mail].into_iter().chain(to) {
@@ -96,7 +96,7 @@ impl Peer {
         self.say(&whole(text)).await
     }
 
-    async fn greeted(at: SocketAddr) -> Self {
+    pub(super) async fn greeted(at: SocketAddr) -> Self {
         let mut peer = Self::connect(at).await;
         assert!(peer.reply().await.starts_with("220 "));
         let reply = peer.say("EHLO mx.example.net\r\n").await;

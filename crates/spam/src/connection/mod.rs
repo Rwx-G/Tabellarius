@@ -54,6 +54,27 @@ const EACH_OTHER_LIST: Score = Score::hundredths(75);
 const MANY_RECIPIENTS: [(usize, Score); 2] =
     [(30, Score::hundredths(100)), (10, Score::hundredths(50))];
 
+const ABSENT: &str = "no-reverse-name";
+const UNCONFIRMED: &str = "reverse-name-unconfirmed";
+const DYNAMIC: &str = "dynamic-name";
+const MANY: &str = "many-recipients";
+
+/// What the client of an honest message has when nobody set it up well, or when a
+/// club writes to its members.
+const OF_HONEST_CLIENTS: [&str; 4] = [ABSENT, UNCONFIRMED, DYNAMIC, MANY];
+
+/// The most points of these together. A client without a name has no dynamic one.
+const MOST_OF_HONEST_CLIENTS: Score = {
+    let unconfirmed = REVERSE_NAME_UNCONFIRMED.in_hundredths() + DYNAMIC_NAME.in_hundredths();
+    let absent = NO_REVERSE_NAME.in_hundredths();
+    let of_name = if absent > unconfirmed {
+        absent
+    } else {
+        unconfirmed
+    };
+    Score::hundredths(of_name + MANY_RECIPIENTS[0].1.in_hundredths())
+};
+
 /// The points for being on lists that do not refuse alone.
 struct Listing {
     name: &'static str,
@@ -99,11 +120,10 @@ impl Evidence {
     fn weigh(&self) -> ServerReport {
         let mut report = ServerReport::new();
         let (name, is_dynamic) = match &self.name {
-            Some(ReverseName::Absent) => (Some(("no-reverse-name", NO_REVERSE_NAME)), false),
-            Some(ReverseName::Unconfirmed { is_dynamic }) => (
-                Some(("reverse-name-unconfirmed", REVERSE_NAME_UNCONFIRMED)),
-                *is_dynamic,
-            ),
+            Some(ReverseName::Absent) => (Some((ABSENT, NO_REVERSE_NAME)), false),
+            Some(ReverseName::Unconfirmed { is_dynamic }) => {
+                (Some((UNCONFIRMED, REVERSE_NAME_UNCONFIRMED)), *is_dynamic)
+            }
             Some(ReverseName::Confirmed { is_dynamic, .. }) => (None, *is_dynamic),
             Some(ReverseName::Unavailable) | None => (None, false),
         };
@@ -111,7 +131,7 @@ impl Evidence {
             report = report.signal(signal, score, None);
         }
         if is_dynamic {
-            report = report.signal("dynamic-name", DYNAMIC_NAME, None);
+            report = report.signal(DYNAMIC, DYNAMIC_NAME, None);
         }
         if self.talked_early {
             report = report.signal("talks-early", TALKS_EARLY, None);
@@ -131,7 +151,7 @@ impl Evidence {
             .find(|(least, _)| self.recipients >= *least);
         if let Some((_, score)) = many {
             let count = self.recipients.to_string();
-            report = report.signal("many-recipients", *score, Some(&count));
+            report = report.signal(MANY, *score, Some(&count));
         }
         report
     }
@@ -144,6 +164,27 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// The most points of what honest clients have, whatever their messages say.
+    pub(crate) const MOST_OF_HONEST_CLIENTS: Score = MOST_OF_HONEST_CLIENTS;
+
+    /// The points `findings` have for what honest clients have as well: not those of
+    /// the lists, nor of a client that talks before it is greeted.
+    pub(crate) fn of_honest_clients(findings: &ServerFindings) -> Score {
+        let signals = findings.signals().iter();
+        let ordinary = signals.filter(|signal| {
+            signal.layer == Self::NAME && OF_HONEST_CLIENTS.contains(&&*signal.name)
+        });
+        ordinary.map(|signal| signal.score).sum()
+    }
+
+    /// The points `findings` have for the lists the domains of the message are on.
+    pub(crate) fn of_listed_domains(findings: &ServerFindings) -> Score {
+        let mut signals = findings.signals().iter();
+        let listed =
+            signals.find(|signal| signal.layer == Self::NAME && signal.name == DOMAIN_LISTED.name);
+        listed.map_or(Score::ZERO, |signal| signal.score)
+    }
+
     /// The one that asks `reputation` about the domains of a message.
     pub fn new(reputation: Arc<Reputation>) -> Self {
         Self { reputation }
@@ -152,7 +193,7 @@ impl Connection {
 
 /// The domains to ask about for `mail`: that of its author, then that of its
 /// sender.
-fn domains(mail: &Mail) -> Vec<DomainName> {
+pub(crate) fn domains(mail: &Mail) -> Vec<DomainName> {
     let author = author(mail.message()).map(|author| author.domain);
     let sender = mail.envelope().sender.as_deref();
     let of_sender = sender
@@ -184,8 +225,7 @@ impl ServerLayer for Connection {
             let check = session.client_check.as_ref()?;
             Some(tokio::join!(check.name(until), check.answers(until)))
         };
-        let (said, of_client) =
-            tokio::join!(self.reputation.ask_until(Some(until), subjects), of_client);
+        let (said, of_client) = tokio::join!(self.reputation.ask_until(subjects, until), of_client);
         let (name, of_address) = of_client.unzip();
         let of_domains = said.domains.each.into_iter();
         let evidence = Evidence {

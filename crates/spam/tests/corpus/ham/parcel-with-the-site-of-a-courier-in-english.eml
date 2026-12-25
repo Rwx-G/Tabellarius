@@ -1,0 +1,14 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: link-shows-the-author
+From: X <news@shop.example>
+To: user01@example.org
+Subject: Your parcel
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Hello, your parcel left our shop this morning.</p>
+<a href="https://click.platform.example/ls/c?u=1">www.shop.example</a>
+<a href="https://click.platform.example/ls/c?u=2">www.courier.example/track</a>
+</body></html>

@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: hidden-text, picture-large, pictures-remote
+From: Prizes <win@prize.example>
+To: user01@example.org
+Subject: You are chosen
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://prize.example/x"><img src="https://prize.example/b.png" width="640" height="700" alt=""></a>
+<table bgcolor="#ffffff"><tr><td><font color="#fefefe">river candle orchard ninety velvet harbor quiet lantern meadow copper thunder pillow seven garden</font></td></tr></table>
+</body></html>

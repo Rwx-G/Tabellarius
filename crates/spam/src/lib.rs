@@ -94,6 +94,7 @@ pub use authentication::{
 pub use author::{AlignedBy, Author, AuthorProof, author};
 pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};
 pub use connection::{ClientCheck, ClientChecks, Connection};
+pub use content::MessageContent;
 pub use decision::{Decision, Thresholds};
 pub use facts::{Facts, NotLookedAt, PictureWithoutHash};
 pub use family::{RejectionLogError, SpamFamily};

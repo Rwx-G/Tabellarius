@@ -1,0 +1,17 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: picture-large, pictures-many, pictures-remote
+From: Shop <news@shop.example>
+To: user01@example.org
+Subject: The boots are back
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+List-Unsubscribe: <https://shop.example/leave?u=1>, <mailto:leave@shop.example>
+
+<html><body>
+<a href="https://click.platform.example/0"><img src="https://cdn.shop.example/0.jpg" width="600" height="400" alt="Boots"></a>
+<a href="https://click.platform.example/1"><img src="https://cdn.shop.example/1.jpg" width="600" height="400" alt="Boots"></a>
+<a href="https://click.platform.example/2"><img src="https://cdn.shop.example/2.jpg" width="600" height="400" alt="Boots"></a>
+<a href="https://click.platform.example/3"><img src="https://cdn.shop.example/3.jpg" width="600" height="400" alt="Boots"></a>
+<p>Shop, 1 Example Street</p>
+</body></html>

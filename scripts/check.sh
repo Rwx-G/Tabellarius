@@ -27,6 +27,10 @@
 #                                 for who sent them, and the worst pages to be
 #                                 cleaned, against their bounds
 #                                 (the nightly workflow)
+#   sh scripts/check.sh corpus    the points of the content layer on the
+#                                 messages of crates/spam/tests/corpus, with
+#                                 the shares in Junk (the nightly workflow;
+#                                 the PR tier runs the test without them)
 #   sh scripts/check.sh throughput
 #                                 the deliveries two cores sustain, against
 #                                 the rate of NFR-4 (the nightly workflow)
@@ -130,6 +134,7 @@ FAN_OUT_KILLS_TEST='cargo test -p tabellarius-delivery --test fan_out_durability
 FAN_OUT_KILLS=fanned_out_mail_survives_forced_kills
 # The room for the data set of the startup tier.
 STARTUP_DATA_BYTES=8589934592
+CORPUS_TEST=each_message_has_the_signals_it_is_there_for
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
 THROUGHPUT_WITHOUT_DNS=a_silent_nameserver_does_not_have_the_mail_pile_up
 # NFR-4 states its rate for this many cores.
@@ -357,9 +362,9 @@ pr_tier() {
 }
 
 case $TIER in
-  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|latency|burst|sign-ins|memory|cov) ;;
+  pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|corpus|throughput|latency|burst|sign-ins|memory|cov) ;;
   *)
-    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|throughput|latency|burst|sign-ins|memory|cov]" >&2
+    echo "usage: sh scripts/check.sh [pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|corpus|throughput|latency|burst|sign-ins|memory|cov]" >&2
     exit 2
     ;;
 esac
@@ -452,6 +457,12 @@ case $TIER in
           cargo test -p tabellarius-spam --release --lib --locked -- \
             --ignored --nocapture --exact authentication::tests::$test"
     done
+    ;;
+  corpus)
+    in_ci_image "
+      run_tests_named $CORPUS_TEST -- \
+        cargo test -p tabellarius-spam --test corpus --locked -- \
+          --nocapture --exact $CORPUS_TEST"
     ;;
   throughput)
     in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"

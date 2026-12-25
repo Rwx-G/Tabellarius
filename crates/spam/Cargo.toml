@@ -44,3 +44,8 @@ tokio-util.workspace = true
 [[test]]
 name = "pictures"
 harness = false
+
+# Its tests hold that it writes nothing of the mail it reads.
+[[example]]
+name = "score_mail"
+test = true

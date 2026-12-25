@@ -61,6 +61,8 @@ extend-ignore-re = [
     "class=\"pn\"",
     # The end of "expression", whose x is written as an escape of CSS.
     "e\\\\\\\\78 pression",
+    # The host of the pages of a design service.
+    "canva\\.site",
     # A trait of rustls and the method that gives one.
     "\\bMessageEncrypter\\b",
     "\\bencrypter\\(",

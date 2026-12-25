@@ -1,0 +1,12 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: pictures-remote
+From: Health <info@pills.example>
+To: user01@example.org
+Subject: Read this
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<a href="https://pills.example/x"><img src="https://pills.example/b.png"  alt=""></a>
+</body></html>

@@ -708,7 +708,14 @@ impl Reputation {
     /// together, that time once more for an address a service would refuse, and a
     /// caller that stops waiting ends the lookups.
     pub async fn ask(self: &Arc<Self>, subjects: Subjects<'_>) -> Said {
-        self.ask_until(None, subjects).await
+        self.ask_about(subjects, None).await
+    }
+
+    /// The same, for who has no more time than `until`: a service that has said
+    /// nothing by then is [unavailable](Opinion::Unavailable), and the answers of
+    /// the others are not lost.
+    pub async fn ask_until(self: &Arc<Self>, subjects: Subjects<'_>, until: Instant) -> Said {
+        self.ask_about(subjects, Some(until)).await
     }
 
     /// The services a recipient of the client at `address` waits for: those that
@@ -726,8 +733,9 @@ impl Reputation {
     }
 
     /// Asks each service but those of `answered` about `address`, the one of a
-    /// client, and gives `heard` each answer as it comes. A lookup waits for its turn until the caller stops
-    /// waiting: who sends the message is known once it is there, if not before.
+    /// client, and gives `heard` each answer as it comes. A lookup waits for its turn
+    /// until the caller stops waiting: who sends the message is known once it is
+    /// there, if not before.
     pub(crate) async fn ask_about_client(
         self: &Arc<Self>,
         address: IpAddr,
@@ -760,13 +768,8 @@ impl Reputation {
         }
     }
 
-    /// As [`Reputation::ask`]. What has no answer at the time `until`, when there
-    /// is one, is unavailable.
-    pub(crate) async fn ask_until(
-        self: &Arc<Self>,
-        until: Option<Instant>,
-        subjects: Subjects<'_>,
-    ) -> Said {
+    /// As [`Reputation::ask_until`], when there is such a time.
+    async fn ask_about(self: &Arc<Self>, subjects: Subjects<'_>, until: Option<Instant>) -> Said {
         let mut lookups = self.no_lookups(Some(REPUTATION_TURN_WAIT_MAX));
         let address = subjects.address.map(|address| {
             let refused = (!self.may_ask_about(address)).then_some(NotAsked::NotPublic);
@@ -856,7 +859,7 @@ impl Reputation {
         until: Option<Instant>,
         mut heard: impl FnMut(usize, &Opinion),
     ) -> Vec<Opinion> {
-        // What stands if a task panics.
+        // What stands if a task panics, or is late.
         let mut opinions = vec![Opinion::Unavailable; lookups.things.len()];
         let mut under_way = JoinSet::new();
         let turn_wait = lookups.turn_wait;

@@ -2,6 +2,7 @@
 
 use tabellarius_mime::read;
 use tabellarius_spam::content::{Content, PictureFile, Place, Target};
+use tabellarius_spam::{AuthorProof, MessageContent, Score};
 use tabellarius_types::limits::{
     SPAM_CONTENT_MAX_BYTES, SPAM_LINK_TEXT_MAX_BYTES, SPAM_LINKS_MAX, SPAM_SHOWN_TEXT_MAX_BYTES,
 };
@@ -29,6 +30,8 @@ pub fn check(bytes: &[u8]) -> Content {
     } else {
         assert_eq!(characters, content.characters);
     }
+
+    assert!(content.surely_shown <= content.characters);
 
     assert!(content.links.len() <= SPAM_LINKS_MAX);
     assert!(
@@ -62,6 +65,11 @@ pub fn check(bytes: &[u8]) -> Content {
             PictureFile::Part(part) => assert!(message.parts[*part].content_id.is_some()),
             PictureFile::Page(_) | PictureFile::Unknown => {}
         }
+    }
+    for proof in [AuthorProof::NotAligned, AuthorProof::Undetermined] {
+        let found = MessageContent::found_offline(&message, bytes, proof);
+        // Alone it refuses none, and speaks for none.
+        assert!((Score::ZERO..=Score::points(12)).contains(&found.score()));
     }
     content
 }

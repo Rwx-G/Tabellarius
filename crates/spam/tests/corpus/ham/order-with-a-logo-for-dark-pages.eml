@@ -1,0 +1,18 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author, picture-large, pictures-remote
+From: X <news@obchod.example>
+To: user01@example.org
+Subject: =?utf-8?q?Objedn=C3=A1vka?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<style>@media (prefers-color-scheme:dark){.l{display:none!important}.k{display:block!important}}</style>
+<div class=l><a href="https://click.platform.example/ls/c?u=1"><img src="https://cdn.platform.example/600x260.png" width="600" height="260"></a>
+</div><div class=k style=display:none><a href="https://click.platform.example/ls/c?u=2"><img src="https://cdn.platform.example/600x260.png" width="600" height="260"></a>
+</div>
+<p>Dobrý den, vaše objednávka je připravena k vyzvednutí.</p>
+<a href="https://click.platform.example/ls/c?u=3">www.obchod.example</a>
+</body></html>

@@ -1,12 +1,13 @@
 //! Where a page leads and what it shows beside its texts.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
 use tabellarius_types::limits::{HTML_ADDRESSES_MAX, HTML_ADDRESSES_MAX_BYTES};
 
 use super::style::{StyledTexts, TextStyle};
-use super::urls::{self, LinkTarget};
+use super::urls::{self, Base, LinkTarget};
 
 /// What a page shows and where it leads, by [`Html::outline`].
 ///
@@ -15,10 +16,23 @@ use super::urls::{self, LinkTarget};
 pub struct Outline<'x> {
     /// Its texts. Their `is_cut` is that of all of this.
     pub texts: StyledTexts<'x>,
-    /// Its links, in its order: the `<a>` and `<area>` with an address.
+    /// Its links, in its order. An address without a scheme is read against the
+    /// `<base>` of the page.
     pub links: Vec<PageLink>,
     /// Its pictures, in its order.
     pub pictures: Vec<PagePicture>,
+}
+
+/// What a link of a page is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// An `<a>`, around a text or a picture.
+    Around,
+    /// A place on a picture, whose text is not told: an `<area>`, or a link in an
+    /// SVG.
+    Area,
+    /// Where a `<form>`, or a button of one, sends what is written in it.
+    Form,
 }
 
 /// A link of a page.
@@ -26,8 +40,8 @@ pub struct Outline<'x> {
 pub struct PageLink {
     /// Where it leads.
     pub target: LinkTarget,
-    /// Whether it is an `<area>`: a place on a picture, without a text.
-    pub is_area: bool,
+    /// What it is.
+    pub kind: LinkKind,
 }
 
 /// Where the file of a picture is.
@@ -79,16 +93,19 @@ pub struct PagePicture {
 pub(super) struct Places {
     pub(super) links: Vec<PageLink>,
     pub(super) pictures: Vec<PagePicture>,
+    base: Option<Base>,
     addresses: usize,
     room: usize,
     pub(super) is_cut: bool,
 }
 
 impl Places {
-    pub(super) fn new() -> Self {
+    /// Those of a page whose `<base>` has the address `base`.
+    pub(super) fn of(base: Option<&str>) -> Self {
         Self {
             links: Vec::new(),
             pictures: Vec::new(),
+            base: base.and_then(Base::of),
             addresses: 0,
             room: HTML_ADDRESSES_MAX_BYTES,
             is_cut: false,
@@ -107,12 +124,19 @@ impl Places {
         Some(())
     }
 
+    /// `address` as it is read against the base of the page.
+    fn whole<'a>(&self, address: &'a str) -> Cow<'a, str> {
+        let whole = self.base.as_ref().and_then(|base| base.with(address));
+        whole.map_or(Cow::Borrowed(address), Cow::Owned)
+    }
+
     /// The place of the link to `address`.
-    pub(super) fn link(&mut self, address: &str, is_area: bool) -> Option<usize> {
-        self.take(address)?;
+    pub(super) fn link(&mut self, address: &str, kind: LinkKind) -> Option<usize> {
+        let address = self.whole(address);
+        self.take(&address)?;
         self.links.push(PageLink {
-            target: LinkTarget::of(address),
-            is_area,
+            target: LinkTarget::of(&address),
+            kind,
         });
         Some(self.links.len() - 1)
     }
@@ -126,8 +150,9 @@ impl Places {
             // Its length says enough, and it is held once already.
             return PictureSource::Page(address.len());
         }
-        match self.take(address) {
-            Some(()) => urls::picture(address),
+        let address = self.whole(address);
+        match self.take(&address) {
+            Some(()) => urls::picture(&address),
             None => PictureSource::Unknown,
         }
     }

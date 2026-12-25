@@ -1,6 +1,6 @@
 use tabellarius_types::limits::{
     SPAM_LINK_ADDRESS_MAX_BYTES, SPAM_LINK_TEXT_MAX_BYTES, SPAM_LINKS_MAX,
-    SPAM_SHOWN_TEXT_MAX_BYTES,
+    SPAM_SHOWN_TEXT_MAX_BYTES, SPAM_TEXT_PASSED_MAX_BYTES,
 };
 
 use super::*;
@@ -44,6 +44,12 @@ fn address(content: &Content) -> &Address {
 }
 
 const LOREM: &str = "Fifty letters and more that nobody but a filter would ever read in here";
+
+/// A text none of whose words another text of these tests has.
+const ALONE: &str = "beaucoup mots perdus dont personne sauf les filtres saurait parler ensuite";
+
+/// More than the line that may stand before the start of a newsletter.
+const SEEN: &str = "<p>Seen</p><p>Twice</p>";
 
 fn letters(text: &str) -> usize {
     text.chars().filter(|it| it.is_alphanumeric()).count()
@@ -97,21 +103,67 @@ fn each_way_to_hide_a_text_is_found() {
         "font-size:0",
         "font-size:1px",
         "opacity:0",
+        "opacity:.1",
+        "font-size:3px",
         "color:#fff",
         "color:#fdfdfd",
         "color:transparent",
         "background:#000;color:#010101",
         "height:0;overflow:hidden",
+        "height:3px;overflow:hidden",
+        "background:linear-gradient(#fff,#fff);color:#fff",
+        "position:absolute;left:-500%",
         "position:absolute;left:-9999px",
         "text-indent:-5000px",
     ] {
-        let content = page(&format!("<p>Seen</p><div style='{style}'>{LOREM}</div>"));
-        assert_eq!(content.hidden.surely, letters(LOREM), "{style}");
-        assert_eq!(
-            (&*content.text, content.hidden.maybe),
-            ("Seen", 0),
-            "{style}"
-        );
+        let content = page(&format!("{SEEN}<div style='{style}'>{LOREM}</div>"));
+        let wanted = Hidden {
+            surely: letters(LOREM),
+            ..Hidden::default()
+        };
+        assert_eq!(content.hidden, wanted, "{style}");
+        assert_eq!(content.text, "Seen\nTwice", "{style}");
+    }
+}
+
+/// Of these nobody works out whether the text shows, so it counts for neither.
+#[test]
+fn what_may_be_hidden_is_told_and_no_letters_are_counted_for_it() {
+    let styles = [
+        "clip-path:circle(0)",
+        "position:absolute;clip:rect(0,0,0,0)",
+        "transform:scale(0)",
+        "zoom:.01",
+        "filter:opacity(0)",
+        "-webkit-text-fill-color:transparent",
+        "content-visibility:hidden",
+        "mask-image:linear-gradient(transparent,transparent)",
+        "position:absolute;left:-600px",
+        "line-height:0",
+        "color:#eee",
+        // One nobody works out here.
+        "color:oklch(1 0 0)",
+        "color:color-mix(in srgb,#fff,#fff)",
+        "color:light-dark(#fff,#fff)",
+        "color:#fff;background:var(--a)",
+        "display:var(--a)",
+        "visibility:var(--a,hidden)",
+        "opacity:var(--a)",
+    ];
+    let elements = styles.map(|style| format!("<div style='{style}'>{LOREM}</div>"));
+    let others = [
+        format!("<div popover>{LOREM}</div>"),
+        format!("<details style=zoom:.01>{LOREM}</details>"),
+    ];
+    for element in elements.iter().chain(&others) {
+        let content = page(&format!("{SEEN}{element}"));
+        let wanted = Hidden {
+            doubtful: letters(LOREM),
+            ..Hidden::default()
+        };
+        assert_eq!(content.hidden, wanted, "{element}");
+        assert!(content.text.contains(LOREM), "{element}");
+        assert_eq!(content.surely_shown, letters("SeenTwice"), "{element}");
     }
 }
 
@@ -121,9 +173,16 @@ fn what_shows_is_not_hidden() {
         "",
         "color:#888",
         "font-size:9px",
-        "line-height:0",
+        "line-height:3px",
+        "color:#ddd",
+        // What a mail program writes for its own colours.
+        "color:windowtext",
+        "position:absolute;top:5000px",
+        "position:absolute;left:5000px",
+        "transform:rotate(1deg)",
         "background:#000;color:#fff",
         "background:url(//h.example/dark.png);color:#fff",
+        "background:url(//h.example/dark.png);color:oklch(1 0 0)",
     ] {
         let content = page(&format!("<p>Seen</p><div style='{style}'>{LOREM}</div>"));
         assert_eq!(content.hidden, Hidden::default(), "{style}");
@@ -136,11 +195,45 @@ fn what_shows_is_not_hidden() {
     );
 }
 
+/// Its reader sees that there is more, and opens it.
+#[test]
+fn what_is_folded_away_is_not_hidden() {
+    let hours = format!("<details><summary>Hours</summary><p>{LOREM}</p><p>{ALONE}</p></details>");
+    let content = page(&format!("{SEEN}{hours}"));
+    assert_eq!(content.hidden, Hidden::default());
+    assert!(content.text.contains(ALONE));
+    // It is no text that surely shows.
+    assert_eq!(content.surely_shown, letters("SeenTwiceHours"));
+    let unseen = hours.replace("<summary>", "<summary style=font-size:0>");
+    let content = page(&format!("{SEEN}{unseen}"));
+    assert_eq!(content.hidden.doubtful, letters(LOREM) + letters(ALONE));
+}
+
+/// The rule that hides a text may be in what was cut.
+#[test]
+fn nothing_surely_shows_when_a_sheet_was_cut() {
+    let rules = "p{color:red}".repeat(SPAM_TEXT_SOURCE_MAX_BYTES / 12);
+    for (sheet, are_sure) in [(&*rules, false), ("p{color:red}", true)] {
+        let content = page(&format!("<style>{sheet}</style>{SEEN}<div>{LOREM}</div>"));
+        assert_eq!(content.surely_shown > 0, are_sure);
+        assert_eq!(content.unread.is_sheet_cut, !are_sure);
+        let of_the_start = content.hidden.maybe_at_the_start;
+        assert_eq!(of_the_start > 0, !are_sure);
+        assert!(content.text.contains(LOREM));
+    }
+}
+
 #[test]
 fn a_hidden_text_counts_for_what_the_page_does_not_say() {
     let start = page(&format!("<div style=display:none>{LOREM}</div><p>Hello"));
     let wanted = Hidden {
         at_the_start: letters(LOREM),
+        ..Hidden::default()
+    };
+    assert_eq!(start.hidden, wanted);
+    let start = page(&format!("<details>{LOREM}</details><p>Hello"));
+    let wanted = Hidden {
+        maybe_at_the_start: letters(LOREM),
         ..Hidden::default()
     };
     assert_eq!(start.hidden, wanted);
@@ -151,7 +244,7 @@ fn a_hidden_text_counts_for_what_the_page_does_not_say() {
     assert_eq!(twice.hidden, Hidden::default());
     let by_width = page(&format!(
         "<style>@media (max-width:600px){{.m{{display:block}}}}</style>\
-         <p>Hello<div class=m style='display:none'>{LOREM}</div>"
+         {SEEN}<div class=m style='display:none'>{LOREM}</div>"
     ));
     assert_eq!(
         by_width.hidden.surely,
@@ -160,12 +253,226 @@ fn a_hidden_text_counts_for_what_the_page_does_not_say() {
     );
     let by_width = page(&format!(
         "<style>.m{{display:none}}@media (max-width:600px){{.m{{display:block}}}}</style>\
-         <p>Hello<div class=m>{LOREM}</div>"
+         {SEEN}<div class=m>{LOREM}</div>"
     ));
     let hidden = by_width.hidden;
     assert_eq!((hidden.surely, hidden.maybe), (0, letters(LOREM)));
-    let cut = page(&format!("<p>Hello<p style=clip-path:circle(0)>{LOREM}"));
-    assert_eq!(cut.hidden.doubtful, letters(LOREM));
+}
+
+/// A page links to itself for who sees it badly, before anything else.
+#[test]
+fn the_start_goes_on_after_one_short_line() {
+    let hidden = format!("<div style=display:none>{ALONE}</div>");
+    let short = "View it in your browser";
+    let long = "This line says more than that the message has a page of its own, and so it is one of the message, not the one that offers another place to read it";
+    for (before, is_the_start) in [
+        (String::new(), true),
+        (format!("<a href=//a.example>{short}</a>"), true),
+        (format!("<p>{short}</p>\n<p>&nbsp;</p>"), true),
+        (format!("<p>{short}</p><p>Hello</p>"), false),
+        (format!("<p>{short}<br>Hello</p>"), false),
+        (format!("<p>{long}</p>"), false),
+    ] {
+        let found = page(&format!("{before}{hidden}<p>Hello</p>")).hidden;
+        let counts = (found.at_the_start, found.surely);
+        let count = letters(ALONE);
+        let wanted = if is_the_start { (count, 0) } else { (0, count) };
+        assert_eq!(counts, wanted, "{before}");
+    }
+}
+
+#[test]
+fn what_is_forwarded_is_told_by_the_shape_of_its_header() {
+    let hidden = format!("<div style=display:none>{ALONE}</div>");
+    let shown = "<a href=//a.example>www.b.example</a>";
+    for (header, is_one) in [
+        (
+            "<div>From: A &lt;a@b.example><br>Date: today<br>Subject: Shoes<br></div>",
+            true,
+        ),
+        (
+            "<p><b>De :</b> A<br><b>Envoy\u{e9} :</b> lundi 12:30<br><b>\u{c0} :</b> c@d.example</p>",
+            true,
+        ),
+        (
+            "<p>\u{5dee}\u{51fa}\u{4eba}\u{ff1a}a@b.example<br>\u{65e5}\u{6642}\u{ff1a}1<br>\u{4ef6}\u{540d}\u{ff1a}2</p>",
+            true,
+        ),
+        (
+            "<table><tr><td>From:<td>A<tr><td>To:<td>a@b.example<tr><td>Date:<td>today</table>",
+            true,
+        ),
+        // Names alone.
+        (
+            "<p><b>From:</b> Winter Shop<br><b>Sent:</b> Monday<br><b>To:</b> Eve<br><b>Subject:</b> Shoes</p>",
+            true,
+        ),
+        ("<p>On Monday, Shop wrote:</p>", true),
+        (
+            "<p>Le lun. 5 janv. 2026 \u{e0} 10:00, Shop a \u{e9}crit\u{a0}:</p>",
+            true,
+        ),
+        (
+            "<p>2026\u{5e74}1\u{6708}5\u{65e5} 10:00 Shop &lt;a@b.example&gt;:</p>",
+            true,
+        ),
+        (
+            "<p>---------- Forwarded message ---------<br>From: Shop</p>",
+            true,
+        ),
+        (
+            "<p>-------- Message transf\u{e9}r\u{e9} --------<br>Sujet : Lampes</p>",
+            true,
+        ),
+        ("<p>Forwarded message</p>", false),
+        ("<p>Forwarded message<br>Hello<br>From: Shop</p>", false),
+        ("<p>I like what he wrote</p>", false),
+        ("<p>See:</p>", false),
+        ("<blockquote>See:</blockquote>", false),
+        // Nobody reads it.
+        (
+            "<p style=font-size:7px>From: a@b.example<br>Date: today<br>Subject: Shoes</p>",
+            false,
+        ),
+        ("<p>From: A<br>Date: today<br>Subject: Shoes</p>", false),
+        ("<p>From: a@b.example<br>Date: today</p>", false),
+        (
+            "<p>From: a@b.example<br>Date: today<br>Hello<br>Subject: Shoes</p>",
+            false,
+        ),
+        (
+            "<p>From: A<br>Hello<br>Date: today<br>To: a@b.example</p>",
+            false,
+        ),
+        (
+            "<p>From: a@b.example<br>Date: today<br>This is no name of a line of a header: no</p>",
+            false,
+        ),
+    ] {
+        let content = page(&format!("{SEEN}{header}{hidden}<p>Hello</p>{shown}"));
+        let counts = (content.hidden.quoted, content.hidden.surely);
+        let count = letters(ALONE);
+        let wanted = if is_one { (count, 0) } else { (0, count) };
+        assert_eq!(counts, wanted, "{header}");
+        assert_eq!(content.links[0].is_quoted, is_one, "{header}");
+    }
+    let wrote = "<p>On Monday, Shop wrote:</p>";
+    let count = letters(ALONE);
+    let maybe = format!("<div style=zoom:.01>{ALONE}</div>");
+    for (body, quoted, is_quoted) in [
+        // An element alone is no quote, and nor is a header with nothing above it.
+        (
+            format!("{SEEN}<blockquote>{hidden}{shown}</blockquote>"),
+            (0, 0),
+            false,
+        ),
+        (
+            format!("{SEEN}<div class=gmail_quote>{hidden}{shown}</div>"),
+            (0, 0),
+            false,
+        ),
+        (
+            format!("{wrote}<p>One</p><p>Two</p>{hidden}{shown}"),
+            (0, 0),
+            false,
+        ),
+        (
+            format!("{SEEN}{wrote}<blockquote>{hidden}{maybe}{shown}</blockquote>"),
+            (count, count),
+            true,
+        ),
+        // What is below the quote is the answer.
+        (
+            format!("{SEEN}{wrote}<blockquote>Hello</blockquote>{hidden}{shown}"),
+            (0, 0),
+            false,
+        ),
+        // One that stands outside as well is the author's own.
+        (
+            format!("{shown}{SEEN}{wrote}<blockquote>{hidden}{shown}</blockquote>"),
+            (count, 0),
+            false,
+        ),
+    ] {
+        let content = page(&body);
+        let hidden = content.hidden;
+        assert_eq!((hidden.quoted, hidden.maybe_quoted), quoted, "{body}");
+        assert_eq!(content.links[0].is_quoted, is_quoted, "{body}");
+    }
+}
+
+#[test]
+fn the_details_for_a_program_are_told_apart() {
+    let details =
+        format!("<div itemscope style=display:none><span itemprop=name>{ALONE}</span></div>");
+    let content = page(&format!("{SEEN}{details}"));
+    let wanted = Hidden {
+        for_programs: letters(ALONE),
+        ..Hidden::default()
+    };
+    assert_eq!(content.hidden, wanted);
+}
+
+/// These put no space between their words, and a plain text breaks its lines
+/// anywhere.
+#[test]
+fn words_that_nothing_parts_are_compared() {
+    for (text, other) in [
+        (
+            "\u{51ac}\u{306e}\u{65b0}\u{4f5c}\u{304c}\u{5c4a}\u{304d}\u{307e}\u{3057}\u{305f}",
+            "\u{590f}\u{7269}\u{306f}\u{5b89}\u{3044}",
+        ),
+        (
+            "\u{51ac}\u{5b63}\u{65b0}\u{54c1}\u{5df2}\u{7ecf}\u{5230}\u{8d27}",
+            "\u{590f}\u{88c5}\u{4fbf}\u{5b9c}",
+        ),
+        (
+            "\u{e02}\u{e2d}\u{e07}\u{e43}\u{e2b}\u{e21}\u{e21}\u{e32}",
+            "\u{e25}\u{e14}\u{e23}\u{e32}\u{e04}\u{e32}",
+        ),
+    ] {
+        let half = text.floor_char_boundary(text.len() / 2);
+        let (start, end) = text.split_at(half);
+        // The pair the break parts is not lost: the page has both letters in it.
+        let same = both(&format!("{start}\n{end}"), &format!("<p>{text}"));
+        assert_eq!(same.unsaid, 0, "{text}");
+        let phone = page(&format!(
+            "<p>{text} ok<p>b<p style=display:none>{start}<p style=display:none>{end}"
+        ));
+        assert_eq!(phone.hidden, Hidden::default(), "{text}");
+        assert_eq!(
+            both(other, &format!("<p>{text}")).unsaid,
+            letters(other),
+            "{text}"
+        );
+        // Beside Latin letters.
+        assert_eq!(
+            both(&format!("ab{text}cd"), &format!("<p>{text}")).unsaid,
+            4,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_form_and_a_base_lead_somewhere() {
+    let content = page(
+        "<base href=https://evil.example/a/><form action=in><button>Go</button></form>\
+         <svg><a href=//svg.example/><text>x</text></a></svg><a href=b.html>See</a>",
+    );
+    let mut places: Vec<_> = content
+        .links
+        .iter()
+        .map(|link| link.place)
+        .zip(hosts(&content))
+        .collect();
+    places.sort_unstable();
+    let wanted = [
+        (Place::Page, "evil.example"),
+        (Place::Area, "svg.example"),
+        (Place::Form, "evil.example"),
+    ];
+    assert_eq!(places, wanted);
 }
 
 #[test]
@@ -345,10 +652,60 @@ fn what_goes_past_a_limit_is_told() {
     let content = page(&format!("{long}<a href=//last.example>x</a>"));
     assert!(content.unread.past_a_limit && !content.unread.for_want_of_memory);
     assert!(content.links.is_empty() && content.characters > 0);
+    // Of a file of a picture in the page the reading says so.
+    let picture = format!(
+        "<img src='data:image/png;base64,{}",
+        "A".repeat(SPAM_TEXT_SOURCE_MAX_BYTES)
+    );
+    let hidden = picture.replace("<img", "<img style=display:none");
+    let bare = picture.replace('\'', "");
+    for (picture, is_seen) in [(&picture, true), (&bare, true), (&hidden, false)] {
+        for end in ["'>Hello", ""] {
+            let content = page(&format!("{picture}{end}"));
+            assert_eq!(content.pictures.len(), 1);
+            assert!(content.unread.past_a_limit);
+            assert_eq!(content.unread.is_of_pictures, is_seen, "{end}");
+        }
+    }
+    assert!(!page(&long).unread.is_of_pictures);
     // What most readers see is read first, whatever comes before it.
     let content = both(&"word\n".repeat(SPAM_TEXT_SOURCE_MAX_BYTES / 5), "<p>Seen");
     assert_eq!(content.text, "Seen");
     assert!(content.unread.past_a_limit);
+}
+
+/// Whoever wants the text unread has to write more than comments before it.
+#[test]
+fn what_shows_nothing_takes_no_room_from_the_text() {
+    let most = SPAM_TEXT_SOURCE_MAX_BYTES;
+    let words = "a ".repeat(most);
+    for filler in [
+        format!("<!--{words}-->"),
+        "<!-- a -->".repeat(most / 10),
+        format!("<style>/*{words}*/</style>"),
+    ] {
+        let content = page(&format!("{filler}<p>Seen"));
+        assert_eq!(
+            (&*content.text, content.unread),
+            ("Seen", Unread::default())
+        );
+    }
+    let past = Unread {
+        past_a_limit: true,
+        ..Unread::default()
+    };
+    // Half of the room is for the text, and what of the others is left out is known.
+    for name in ["style", "script"] {
+        let content = page(&format!("<{name}>{words}</{name}><p>Seen"));
+        let past = Unread {
+            is_sheet_cut: name == "style",
+            ..past
+        };
+        assert_eq!((&*content.text, content.unread), ("Seen", past));
+    }
+    let comment = format!("<!--{}-->", "a".repeat(SPAM_TEXT_PASSED_MAX_BYTES));
+    let content = page(&format!("{comment}<p>Seen"));
+    assert_eq!((&*content.text, content.unread), ("", past));
 }
 
 #[test]

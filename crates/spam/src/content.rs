@@ -1,14 +1,21 @@
 //! What the texts of a message say and where they lead, read once for all the
 //! layers: see [`Mail::content`](crate::Mail::content).
 //!
-//! It tells facts and gives no points. Of the texts of the message itself it
+//! [`Content`] tells facts and gives no points: [`MessageContent`] is the layer
+//! that does. Of the texts of the message itself it
 //! reads those that are no attachment, never those of a message it holds, which
 //! a reader opens on its own. The files are not read here: a layer that wants
 //! them reads them by pieces, each what it needs.
 
+mod headers;
+mod layer;
 mod links;
+mod names;
 mod reading;
+mod redirects;
 mod sight;
+mod signs;
+mod weigh;
 
 use std::fmt;
 use std::sync::Arc;
@@ -23,7 +30,9 @@ use crate::compute::{Borrowed, Compute, Stopped};
 use crate::findings::Cause;
 use crate::mail::Mail;
 
+pub use layer::MessageContent;
 pub use links::{Address, Link, Picture, PictureFile, Place, Target};
+pub use redirects::Unwrapped;
 
 /// What the texts of a message say and where they lead.
 #[derive(Default)]
@@ -37,6 +46,8 @@ pub struct Content {
     pub is_text_cut: bool,
     /// The characters of all of that text that show something.
     pub characters: usize,
+    /// Those of them that surely show: see [`Hidden::doubtful`].
+    pub surely_shown: usize,
     /// The text of the pages that is hidden.
     pub hidden: Hidden,
     /// The letters and digits of the words that only the texts most readers do
@@ -63,9 +74,20 @@ pub struct Content {
 /// text its reader sees has: a page with a version for phones says all twice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hidden {
-    /// Those before any text that shows, however they are hidden. A newsletter
-    /// has there what a list of messages shows after the subject.
+    /// Those at the start of the page that surely do not show: before any text
+    /// that shows, or after one short line such as "View in your browser". A
+    /// newsletter has there what a list of messages shows after the subject.
     pub at_the_start: usize,
+    /// Those there that may show, by a rule or a style that is not worked out.
+    pub maybe_at_the_start: usize,
+    /// Those that surely do not show in a message that is answered or forwarded:
+    /// whoever quotes a newsletter quotes the start of it as well.
+    pub quoted: usize,
+    /// Those there that may show.
+    pub maybe_quoted: usize,
+    /// Those in an element that tells a program what the message is about, such as
+    /// the time and the place of an invitation.
+    pub for_programs: usize,
     /// Those that surely do not show on a screen in light colours.
     pub surely: usize,
     /// Those that a rule may show, by the width of the window or something else.
@@ -80,6 +102,12 @@ pub struct Hidden {
 pub struct Unread {
     /// They go past a limit: whoever wrote the message chose their size.
     pub past_a_limit: bool,
+    /// A part of a style sheet is among what goes past it, so that nobody knows which
+    /// texts show: all that seem to are [doubtful](Hidden::doubtful).
+    pub is_sheet_cut: bool,
+    /// Most of what was read is the files of pictures, which a page may hold: they
+    /// leave little room for the text.
+    pub is_of_pictures: bool,
     /// The server had no memory for more.
     pub for_want_of_memory: bool,
     /// None of them was read.
@@ -115,7 +143,8 @@ impl Content {
     /// let content = Content::of(&tabellarius_mime::read(mail), mail);
     /// assert_eq!(content.text, "See this");
     /// assert_eq!(content.links[0].text, "this");
-    /// assert_eq!(content.hidden.surely, 12);
+    /// // As short, and at the start, it is what an inbox shows below a subject.
+    /// assert_eq!(content.hidden.at_the_start, 12);
     /// ```
     pub fn of(message: &Message, bytes: &[u8]) -> Self {
         let content = reading::read(message, bytes, SPAM_TEXT_SOURCE_MAX_BYTES, &mut || true);
@@ -179,5 +208,7 @@ pub(crate) async fn read(mail: &Arc<Mail>, compute: &Compute) -> Result<Content,
     content.await
 }
 
+#[cfg(test)]
+mod joined_tests;
 #[cfg(test)]
 mod tests;

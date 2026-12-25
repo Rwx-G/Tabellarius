@@ -366,6 +366,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "links"
+path = "fuzz_targets/links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "message_content"
 path = "fuzz_targets/message_content.rs"
 test = false

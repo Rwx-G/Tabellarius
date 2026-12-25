@@ -55,7 +55,11 @@ fn service(name: &str) -> &'static Service {
 
 /// The codes with which a list says that it has something.
 fn code_of(name: &str) -> Ipv4Addr {
-    service(name).codes.listings[0].address
+    let listings = service(name).codes.listings;
+    // SURBL tells its lists by the bits of one code.
+    listings
+        .first()
+        .map_or(Ipv4Addr::new(127, 0, 0, 64), |code| code.address)
 }
 
 /// The lists, which have nothing unless told otherwise, and the DNS.
@@ -94,6 +98,13 @@ impl World {
     fn answer(&self, name: &'static str, after: Duration, says: BlocklistAnswer) {
         let mut lists = self.lists.lock().expect("held");
         lists.insert(name, (after, says));
+    }
+
+    /// Has no list have anything, and say so without a wait.
+    pub(crate) fn know_nothing_at_once(&self) {
+        for service in Service::CATALOG {
+            self.list(service.name(), Duration::ZERO, None);
+        }
     }
 
     pub(crate) fn lists(&self, name: &'static str) {

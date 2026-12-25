@@ -1,0 +1,16 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals:
+From: Ann <ann@firm.example>
+To: user01@example.org
+Subject: Re: Monday
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+In-Reply-To: <a1@example.org>
+
+<html><body>
+<p>Good, until Monday.</p><p>Ann Smith</p>
+<a href="https://social.example/a"><img src="https://firm.example/a.png" alt=""></a>
+<a href="https://social.example/b"><img src="https://firm.example/b.png" alt=""></a>
+<a href="https://social.example/c"><img src="https://firm.example/c.png" alt=""></a>
+</body></html>

@@ -1,0 +1,93 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals:
+From: Lamps <news@lamps.example>
+To: user01@example.org
+Subject: Your invoice
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<div style="position:relative">
+<div style="position:absolute;left:60px;top:0px">lamp lamp number 0</div>
+<div style="position:absolute;left:60px;top:24px">shade shade number 37</div>
+<div style="position:absolute;left:60px;top:48px">cable cable number 74</div>
+<div style="position:absolute;left:60px;top:72px">bulb bulb number 111</div>
+<div style="position:absolute;left:60px;top:96px">hook hook number 148</div>
+<div style="position:absolute;left:60px;top:120px">frame frame number 185</div>
+<div style="position:absolute;left:60px;top:144px">screw screw number 222</div>
+<div style="position:absolute;left:60px;top:168px">plug plug number 259</div>
+<div style="position:absolute;left:60px;top:192px">switch switch number 296</div>
+<div style="position:absolute;left:60px;top:216px">stand stand number 333</div>
+<div style="position:absolute;left:60px;top:240px">lamp shade number 370</div>
+<div style="position:absolute;left:60px;top:264px">shade cable number 407</div>
+<div style="position:absolute;left:60px;top:288px">cable bulb number 444</div>
+<div style="position:absolute;left:60px;top:312px">bulb hook number 481</div>
+<div style="position:absolute;left:60px;top:336px">hook frame number 518</div>
+<div style="position:absolute;left:60px;top:360px">frame screw number 555</div>
+<div style="position:absolute;left:60px;top:384px">screw plug number 592</div>
+<div style="position:absolute;left:60px;top:408px">plug switch number 629</div>
+<div style="position:absolute;left:60px;top:432px">switch stand number 666</div>
+<div style="position:absolute;left:60px;top:456px">stand lamp number 703</div>
+<div style="position:absolute;left:60px;top:480px">lamp cable number 740</div>
+<div style="position:absolute;left:60px;top:504px">shade bulb number 777</div>
+<div style="position:absolute;left:60px;top:528px">cable hook number 814</div>
+<div style="position:absolute;left:60px;top:552px">bulb frame number 851</div>
+<div style="position:absolute;left:60px;top:576px">hook screw number 888</div>
+<div style="position:absolute;left:60px;top:600px">frame plug number 925</div>
+<div style="position:absolute;left:60px;top:624px">screw switch number 962</div>
+<div style="position:absolute;left:60px;top:648px">plug stand number 999</div>
+<div style="position:absolute;left:60px;top:672px">switch lamp number 1036</div>
+<div style="position:absolute;left:60px;top:696px">stand shade number 1073</div>
+<div style="position:absolute;left:60px;top:720px">lamp bulb number 1110</div>
+<div style="position:absolute;left:60px;top:744px">shade hook number 1147</div>
+<div style="position:absolute;left:60px;top:768px">cable frame number 1184</div>
+<div style="position:absolute;left:60px;top:792px">bulb screw number 1221</div>
+<div style="position:absolute;left:60px;top:816px">hook plug number 1258</div>
+<div style="position:absolute;left:60px;top:840px">frame switch number 1295</div>
+<div style="position:absolute;left:60px;top:864px">screw stand number 1332</div>
+<div style="position:absolute;left:60px;top:888px">plug lamp number 1369</div>
+<div style="position:absolute;left:60px;top:912px">switch shade number 1406</div>
+<div style="position:absolute;left:60px;top:936px">stand cable number 1443</div>
+<div style="position:absolute;left:60px;top:960px">lamp hook number 1480</div>
+<div style="position:absolute;left:60px;top:984px">shade frame number 1517</div>
+<div style="position:absolute;left:60px;top:1008px">cable screw number 1554</div>
+<div style="position:absolute;left:60px;top:1032px">bulb plug number 1591</div>
+<div style="position:absolute;left:60px;top:1056px">hook switch number 1628</div>
+<div style="position:absolute;left:60px;top:1080px">frame stand number 1665</div>
+<div style="position:absolute;left:60px;top:1104px">screw lamp number 1702</div>
+<div style="position:absolute;left:60px;top:1128px">plug shade number 1739</div>
+<div style="position:absolute;left:60px;top:1152px">switch cable number 1776</div>
+<div style="position:absolute;left:60px;top:1176px">stand bulb number 1813</div>
+<div style="position:absolute;left:60px;top:1200px">lamp frame number 1850</div>
+<div style="position:absolute;left:60px;top:1224px">shade screw number 1887</div>
+<div style="position:absolute;left:60px;top:1248px">cable plug number 1924</div>
+<div style="position:absolute;left:60px;top:1272px">bulb switch number 1961</div>
+<div style="position:absolute;left:60px;top:1296px">hook stand number 1998</div>
+<div style="position:absolute;left:60px;top:1320px">frame lamp number 2035</div>
+<div style="position:absolute;left:60px;top:1344px">screw shade number 2072</div>
+<div style="position:absolute;left:60px;top:1368px">plug cable number 2109</div>
+<div style="position:absolute;left:60px;top:1392px">switch bulb number 2146</div>
+<div style="position:absolute;left:60px;top:1416px">stand hook number 2183</div>
+<div style="position:absolute;left:60px;top:1440px">lamp screw number 2220</div>
+<div style="position:absolute;left:60px;top:1464px">shade plug number 2257</div>
+<div style="position:absolute;left:60px;top:1488px">cable switch number 2294</div>
+<div style="position:absolute;left:60px;top:1512px">bulb stand number 2331</div>
+<div style="position:absolute;left:60px;top:1536px">hook lamp number 2368</div>
+<div style="position:absolute;left:60px;top:1560px">frame shade number 2405</div>
+<div style="position:absolute;left:60px;top:1584px">screw cable number 2442</div>
+<div style="position:absolute;left:60px;top:1608px">plug bulb number 2479</div>
+<div style="position:absolute;left:60px;top:1632px">switch hook number 2516</div>
+<div style="position:absolute;left:60px;top:1656px">stand frame number 2553</div>
+<div style="position:absolute;left:60px;top:1680px">lamp plug number 2590</div>
+<div style="position:absolute;left:60px;top:1704px">shade switch number 2627</div>
+<div style="position:absolute;left:60px;top:1728px">cable stand number 2664</div>
+<div style="position:absolute;left:60px;top:1752px">bulb lamp number 2701</div>
+<div style="position:absolute;left:60px;top:1776px">hook shade number 2738</div>
+<div style="position:absolute;left:60px;top:1800px">frame cable number 2775</div>
+<div style="position:absolute;left:60px;top:1824px">screw bulb number 2812</div>
+<div style="position:absolute;left:60px;top:1848px">plug hook number 2849</div>
+<div style="position:absolute;left:60px;top:1872px">switch frame number 2886</div>
+<div style="position:absolute;left:60px;top:1896px">stand screw number 2923</div>
+</div>
+</body></html>

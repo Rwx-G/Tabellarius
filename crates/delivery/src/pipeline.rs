@@ -1013,8 +1013,12 @@ impl io::Read for Sealed {
 
 #[cfg(test)]
 mod tests {
+    use tabellarius_types::limits::{DELIVERY_SMALL_KEPT_MAX_BYTES, SMTP_RECIPIENTS_MAX};
+
     use super::*;
     use crate::flows::tests::at_once;
+    use crate::turns::is_large;
+    use crate::turns::tests::largest_small;
 
     /// A message holds what is counted for it, and not a part of it more.
     #[test]
@@ -1063,6 +1067,82 @@ mod tests {
         assert!((all..=all + slack).contains(&counted), "{counted}: {all}");
         drop(message);
         assert_eq!(turns.memory_in_use(), 0);
+    }
+
+    /// The limit on the memory of the pages stands on it.
+    #[test]
+    fn a_small_message_keeps_little_while_it_is_judged() {
+        let size = largest_small();
+        let list = |name: &str, one: &str| {
+            let of_all = size / 5 / (one.len() + 4);
+            format!("{name}: {}\r\n", vec![one; of_all].join(",\r\n "))
+        };
+        let lists = |one: &str| {
+            let names = ["From", "Reply-To", "To", "Cc"];
+            names.map(|name| list(name, one)).concat()
+        };
+        let parts = |one: &str| {
+            let head = "Content-Type: multipart/mixed; boundary=b\r\n\r\n";
+            let part = format!("--b\r\n{one}\r\n");
+            format!("{head}{}", part.repeat((size - head.len()) / part.len()))
+        };
+        let text = |charset: &str, letter: &[u8]| {
+            let head = format!("Content-Type: text/plain; charset={charset}\r\n\r\n");
+            [
+                head.as_bytes(),
+                &letter.repeat((size - head.len()) / letter.len()),
+            ]
+            .concat()
+        };
+        let messages = [
+            ("letters", text("utf-8", b"a")),
+            ("letters that grow", text("windows-1252", b"\x80")),
+            // One character that is searched as a whole sentence.
+            ("a ligature", text("utf-8", "\u{fdfa}".as_bytes())),
+            ("addresses", lists("a@b.example").into_bytes()),
+            ("short addresses", lists("a@b").into_bytes()),
+            ("nothing in lists", lists("a").into_bytes()),
+            (
+                "names",
+                lists("=?utf-8?q?=EF=B7=BA?= <a@b.example>").into_bytes(),
+            ),
+            ("groups", lists("a:;").into_bytes()),
+            ("references", list("References", "<a@b>").into_bytes()),
+            ("parts", parts("\r\na").into_bytes()),
+            ("files", {
+                let name = "\u{fdfa}".repeat(60);
+                parts(&format!("Content-Type: a/b; name=\"{name}\"\r\n\r\na")).into_bytes()
+            }),
+            (
+                "a header",
+                format!("Subject: {}\r\n\r\n", "a\r\n ".repeat(size / 5)).into_bytes(),
+            ),
+        ];
+        let recipient = format!("{}@{}.example", "a".repeat(64), "b".repeat(180));
+        let mut most = 0;
+        for (name, bytes) in messages {
+            assert!(bytes.len() > size / 6 && !is_large(bytes.len()), "{name}");
+            let envelope = Envelope {
+                recipients: vec![recipient.clone(); SMTP_RECIPIENTS_MAX],
+                ..Envelope::default()
+            };
+            let turns = Turns::new();
+            let turn = at_once(turns.next_judged(bytes.len())).flatten();
+            let (memory, _place) = turn.expect("a turn");
+            let assembled = Assembled {
+                bytes,
+                received_from: 0,
+                has_fields: true,
+            };
+            let _held = parsed(assembled, memory, Arc::new(envelope));
+            let kept = turns.memory_in_use();
+            most = most.max(kept);
+            assert!(kept <= DELIVERY_SMALL_KEPT_MAX_BYTES, "{name}: {kept}");
+        }
+        assert!(
+            most > DELIVERY_SMALL_KEPT_MAX_BYTES / 4,
+            "{most}: a loose limit"
+        );
     }
 
     /// The name is what a stranger chose.

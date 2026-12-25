@@ -1,0 +1,15 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author
+From: X <news@magazi.example>
+To: user01@example.org
+Subject: =?utf-8?b?zp3Orc61z4Igz47Pgc61z4I=?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Καλημέρα, οι νέες ώρες του καταστήματος.</p>
+<details><summary>Ώρες</summary>Δευτέρα έως Παρασκευή από τις εννέα το πρωί μέχρι τις οκτώ το βράδυ και Σάββατο έως τις τρεις το μεσημέρι</details>
+<a href="https://click.platform.example/ls/c?u=1">www.magazi.example</a>
+</body></html>

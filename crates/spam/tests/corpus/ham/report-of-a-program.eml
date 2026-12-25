@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: 
+From: Backup <backup@example.org>
+To: user01@example.org
+Subject: Backup finished
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain
+Precedence: bulk
+Auto-Submitted: auto-generated
+
+The backup of host01 finished.
+See http://192.168.1.20:8080/report

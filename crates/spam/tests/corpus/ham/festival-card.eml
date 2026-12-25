@@ -1,0 +1,15 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author, picture-large, pictures-remote
+From: X <news@dukaan.example>
+To: user01@example.org
+Subject: =?utf-8?b?4KS24KWB4KStIOCkpuClgOCkquCkvuCkteCksuClgA==?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>शुभ दीपावली</p>
+<a href="https://click.platform.example/ls/c?u=1"><img src="https://cdn.platform.example/600x800.png" width="600" height="800"></a>
+<a href="https://click.platform.example/ls/c?u=2">www.dukaan.example</a>
+</body></html>

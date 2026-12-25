@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: 
+From: Eve <eve@office.example>
+To: user01@example.org
+Subject: Re: Contract
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+In-Reply-To: <a2@example.org>
+
+<html><body>
+<p>Signed, thank you.</p><a href="https://office.example/"><img src="https://office.example/logo.png" width="180" height="50" alt="Office"></a>
+</body></html>

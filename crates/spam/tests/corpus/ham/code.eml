@@ -1,0 +1,13 @@
+X-Corpus-Proof: aligned
+X-Corpus-Signals: platform-without-unsubscribe
+From: Service <no-reply@service.example>
+To: user01@example.org
+Subject: Your code
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+X-SES-Outgoing: 2026.12.18-192.0.2.4
+
+<html><body>
+<p>Your code is <b>493 201</b>. It is good for ten minutes.</p>
+</body></html>

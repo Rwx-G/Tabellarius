@@ -2,7 +2,7 @@
 title: 'Story 4.7: Score message content: links, hidden text, image-heavy and bulk mail'
 type: 'feature'
 created: '2026-12-25'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -97,12 +97,12 @@ Initial, tuned on the corpora. Junk is at 6, refusal at 15.
 - [x] A. `crates/types` -- limits, with their assertions against the time of a layer and the memory lent
 - [x] A. `crates/mime` -- `Html::outline(go_on)`: texts with the link they are in, links (address, or kind when refused, in disguise or not), pictures (kind of address, stated size, link, style); `text_parts`; fuzz target `html` covers it; cost tier has it
 - [x] A. `crates/spam/src/content/` -- `Mail::content`: reading, links, hidden text, pictures; fuzz target `message_content` with seeds; cost case
-- [ ] B. `crates/spam` -- the layer: unwrapping, names, shape, points; fuzz target `links` (unwrapping) with seeds
-- [ ] `crates/tabellarius` -- the layer in service, after authentication
-- [ ] `crates/spam/tests/corpus/` -- synthetic messages by kind, honest and not, with a `README.md`; test in the PR tier
-- [ ] `crates/spam/examples/score_mail.rs`, `scripts/score-mail.sh` -- the owner's measure
-- [ ] `scripts/check.sh corpus`, nightly; throughput tier with the layer
-- [ ] `docs/testing.md`, threat model, `docs/operations`, epics 4.8 to 4.11 (what `Content` gives), `CHANGELOG.md`
+- [x] B. `crates/spam` -- the layer: unwrapping, names, shape, points; fuzz target `links` (unwrapping) with seeds
+- [x] `crates/tabellarius` -- the layer in service, after authentication
+- [x] `crates/spam/tests/corpus/` -- synthetic messages by kind, honest and not, with a `README.md`; test in the PR tier
+- [x] `crates/spam/examples/score_mail.rs`, `scripts/score-mail.sh` -- the owner's measure
+- [x] `scripts/check.sh corpus`, nightly; throughput tier with the layer
+- [x] `docs/testing.md`, threat model, `docs/operations`, epics 4.8 to 4.11 (what `Content` gives), `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given the table of points, then no signal reaches the refusal threshold, no group but "listed" reaches Junk, and the layer never passes its cap, tested over the table and on random contents
@@ -133,6 +133,31 @@ Initial, tuned on the corpora. Junk is at 6, refusal at 15.
 **Criteria read otherwise than written:**
 - Corrected in the epics, with reasons.
 - *Corpus.* Synthetic in the repository, as the owner decided. The baseline of SM-3 comes from the script and from Shadow mode.
+
+## Notes of step B
+
+- **Where it is.** `crates/spam/src/content/`: `signs.rs` (the table of points and the caps), `weigh.rs` (what is found), `headers.rs`, `names.rs`, `redirects.rs`, `layer.rs`. `MessageContent::found_offline` is the same without a service, for the corpus and the script of the owner.
+- **The start of a message** is an honest preheader only where 50 characters show after it, or where there is a way to leave the list. A picture with a few hidden words below it has a start and nothing after it.
+- **The time of the lookups.** `Reputation::ask_until` ends with what came by then. A layer now knows the end of the evaluation (`Compute::until`), so that a dead DNS costs neither its own signs nor the message.
+- **A forger while the DNS is out.** Where the domain of the author publishes no policy, nothing aligns and the proof is denied: the forger has the 3 points. The proof is undetermined only while the DNS does not answer about what could prove the author, or a Trusted relay names no client. A newsletter looks the same then, so there are no points, and the signal `link-counts-clicks` tells of it.
+- **Shares on the corpus,** by this layer alone: 4 of 16 messages of spam in a picture are in Junk, and none of 18 honest ones. The usual advertisement, a linked picture without a way to leave, has 4.5 to 5. The four have hidden words, a poisoned plain text or a link to an address as their second sign.
+- **Other points, measured and left.** 1.5 more for a linked picture with less than 50 characters beside it and no way to leave, with a cap of 4 on the shape, puts 11 of the 16 in Junk instead of 4, and 2 of the 18 honest ones instead of none: the poster of a small shop, and a one-line answer above a banner with a link. Honest mail in Junk is not worth that. The table stays as approved: the lists, the hashes (4.8, 4.9) and the learned words (4.11) are there for the rest.
+
+## After the review
+
+The rule that decides a doubt: no honest message reaches Junk from this layer and a missing proof of its author together. It is held by a bound, not by a list of cases (the first point). What changed of the table and of the matrix above, which stay as they were approved:
+
+- **The bound.** All signs but those of the reputation services have 4 points at most together, unless one of them is a deceit, which honest mail does not do by accident (`DECEITS` in `signs.rs`). 4, for a missing proof with an SPF that only doubts has 1.5 and Junk begins at 6. A shown name that leads elsewhere is not among them: honest newsletters do it with their own name and with those of others. More signs never give fewer points.
+- **With the client (story 4.5).** Each layer kept its bound and both together did not: of the 70 honest messages, 41 were in Junk from a client without a reverse name that nothing proves, and 26 from one with a good name, for thirty recipients. What honest clients have (no reverse name, one that does not lead back, the name of a line, many recipients: 3.5 at most) now counts in the same 4 points, so the content has what is left of them. The points of the client stay as they were. None of the 70 is in Junk from any of these clients.
+- **One entry of one list** gives its points once, though the author, the sender and the links are of its domain: the layer of the links gives only what it has beyond those of the client's layer. Both together had 7 of one entry.
+- **A mailbox for a site.** `http://name@shop.example/` in a message of `shop.example` is `link-with-a-user-of-the-author`: the same 3 points, but no deceit. Only one plain word before the `@` and the own domain of the author behind it make it one, since either alone is what a forger writes.
+- **Shape and Bulk** have one cap of 3 together: a small shop does both. A linked picture alone does not make a message bulk. `bulk-without-unsubscribe` has 1.5 points. A picture is large from 150,000 pixels, all of them together, so the banner of a signature is not. A remote picture without a size is the mark of a firm unless the message says nothing in letters.
+- **Hidden.** The start of a page goes on after one line of 80 characters at most, "View in your browser" for instance. The 200 letters are free once for the start and the quoted message together, and once in what `itemscope` marks for programs; only what is beyond them counts. Hidden much is 400 letters, or more than 200 that are more than what shows. What is folded away in a `<details>` below a summary that shows is not hidden. A colour that is not worked out (`oklch()`, `var()`) leaves a doubt; the colours of the system are those of a light screen. Letters that a style may hide have half the points and count for no text that shows. `content-behind-filler` (3.5) is a message past the limit that shows less than 200 characters, but for one whose room the file of a picture took.
+- **Quoted.** What follows a header its reader sees, below some text of the sender's own: three lines in a row of the shape "name: value" with an `@` in one, four without, one below a line such as "Forwarded message", or a line such as "On Monday, Shop wrote:", as the common mail programs write these in their languages. A `<blockquote>` or a class alone makes no quote. What is hidden there has the points it has anywhere. A link there that shows a name and leads elsewhere has 0.5, unless it is the name of an author who is not proved.
+- **Reading.** Comments are left out before a page is parsed, those of style sheets too, scripts have 16 KiB, and style sheets half of the room of a longer page. From a `<template>`, a `<select>` or an SVG on nothing is left out. The page is read the same but for these: the check of `crates/mime/tests/support/markup.rs` holds it, on the corpus and in the fuzz target `html`.
+- **Redirectors.** Each address in the parameters of each one passed is told and asked about. Where it has two addresses to choose from, with a scheme or without, a shown name has to go with both, and the record names the one it does not go with. The names shown over one host count once when one of them is the author's. Its own name, shown over an address that leads elsewhere, deceives, unless the text is that whole address.
+- **Names.** Alone, a name is a site with `www.`, a scheme, a path or an ending of a short list. It gives up `bank.net` alone, for `ASP.NET` and `main.go` are written so. A name below what a country gives to anybody (`bank.com.br`) is a site, and one that starts as a file does (`messages.fr`) is none. The services are asked about the registered domain, for what stands before it may be made for one reader; the later layers still have the whole hosts.
+- **Figures on the corpus**, by this layer alone and then with the most points of a missing proof: 1 and 2 of 17 messages of spam in a picture are in Junk, 1 and 2 of the 11 others, none of 70 honest ones in either. The bound costs what was in Junk by many small signs: a picture with little hidden text, or beside a plain text of other words. The lists and the learning are there for these.
 
 ## Verification
 

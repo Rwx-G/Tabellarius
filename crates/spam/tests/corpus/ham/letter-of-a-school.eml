@@ -1,0 +1,14 @@
+X-Corpus-Proof: not-aligned
+X-Corpus-Signals: bulk-without-unsubscribe, link-shows-the-author
+From: X <news@school.example>
+To: user01@example.org
+Subject: =?utf-8?b?0KDQvtC00LjRgtC10LvRjNGB0LrQvtC1INGB0L7QsdGA0LDQvdC40LU=?=
+Date: Mon, 21 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Precedence: bulk
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Уважаемые родители, собрание состоится в среду в шесть часов вечера в актовом зале. Просим принести дневники.</p>
+<a href="https://sites.example/school">www.school.example</a>
+</body></html>

@@ -3055,6 +3055,12 @@ pub const fn is_large_delivery(size: usize) -> bool {
 pub const DELIVERY_SMALL_NEED_MAX_BYTES: u64 =
     DELIVERY_SMALL_MEMORY_BYTES / DELIVERIES_READ_AT_ONCE as u64;
 
+/// The most memory a small message holds once it was read, for as long as it is
+/// judged and stored: its bytes, what is known of it and room for what the spam
+/// layers find. A test of the deliveries holds the messages that keep the most for
+/// their size to it.
+pub const DELIVERY_SMALL_KEPT_MAX_BYTES: u64 = 4 * MIB;
+
 /// The part of [`DELIVERY_SMALL_MEMORY_BYTES`] the small messages the spam filter
 /// judges may hold together, with what its layers borrow. They hold it for as
 /// long as an answer takes to come, so the rest is left to what waits for
@@ -3473,6 +3479,11 @@ const _: () = assert!(
 /// 4.7: ten times what Gmail shows, and half of what a page may have.
 pub const SPAM_TEXT_SOURCE_MAX_BYTES: usize = 1024 * 1024;
 
+/// The bytes of the pages of one message, once decoded, in which those that are
+/// read are looked for: comments, scripts and long style sheets are passed over.
+/// A value chosen by story 4.7: a few milliseconds of work.
+pub const SPAM_TEXT_PASSED_MAX_BYTES: usize = 8 * SPAM_TEXT_SOURCE_MAX_BYTES;
+
 /// How little of those texts is still read while there is not the memory for
 /// more.
 pub const SPAM_TEXT_SOURCE_MIN_BYTES: usize = 16 * 1024;
@@ -3496,22 +3507,31 @@ pub const fn spam_text_memory_bytes(source: usize) -> usize {
 }
 
 /// See [`spam_text_memory_bytes`]. These four are chosen by story 4.7 from what
-/// it measured: a style sheet of the shortest rules takes the most for its size,
-/// and the limits on rules and nodes slow the growth, then end it.
-pub const SPAM_TEXT_FIRST_BYTES: usize = 32 * 1024;
+/// it measured: a few kilobytes are enough for [`HTML_NODES_MAX`] elements, since
+/// each paragraph opens again what was open. Style sheets take the most beyond
+/// that, until the limits on their rules end it.
+pub const SPAM_TEXT_FIRST_BYTES: usize = 4 * 1024;
 
 /// See [`spam_text_memory_bytes`].
-pub const SPAM_TEXT_MEMORY_PER_FIRST_BYTE: usize = 320;
+pub const SPAM_TEXT_MEMORY_PER_FIRST_BYTE: usize = 1792;
 
 /// See [`spam_text_memory_bytes`].
-pub const SPAM_TEXT_MEMORY_PER_BYTE: usize = 128;
+pub const SPAM_TEXT_MEMORY_PER_BYTE: usize = 160;
 
 /// See [`spam_text_memory_bytes`].
 pub const SPAM_TEXT_MEMORY_MAX_BYTES: usize = 28 * 1024 * 1024;
 
+// Beside a small message whose page takes the most, all it holds itself counted,
+// any other small message has the memory to be read. A large one holds its own in
+// DELIVERY_LARGE_MEMORY_BYTES, so its page leaves more. A second such page at the
+// same time is read as far as there is memory, and the third message waits until
+// one of them is read, which the time of a layer bounds.
 const _: () = assert!(
-    spam_text_memory_bytes(SPAM_TEXT_SOURCE_MAX_BYTES) as u64 <= DELIVERY_JUDGED_MEMORY_BYTES / 2,
-    "the largest page leaves no memory to judge another message"
+    DELIVERY_SMALL_KEPT_MAX_BYTES
+        + spam_text_memory_bytes(SPAM_TEXT_SOURCE_MAX_BYTES) as u64
+        + DELIVERY_SMALL_NEED_MAX_BYTES
+        <= DELIVERY_JUDGED_MEMORY_BYTES,
+    "the largest page leaves no memory to judge another small message"
 );
 
 /// The shown text kept of one message for its spam layers, in bytes.
@@ -3523,6 +3543,11 @@ pub const SPAM_LINKS_MAX: usize = 256;
 
 /// The start kept of the address of one link, in bytes. Its host is kept apart.
 pub const SPAM_LINK_ADDRESS_MAX_BYTES: usize = 2 * 1024;
+
+/// The redirectors that are followed one in the other, by reading the address of
+/// a link: nothing is fetched. A value chosen by story 4.7: a filter that rewrites
+/// links and a click counter make two, and nobody needs more than four.
+pub const SPAM_LINK_UNWRAPPING_MAX: usize = 5;
 
 /// The start kept of the text of one link, in bytes.
 pub const SPAM_LINK_TEXT_MAX_BYTES: usize = 256;
