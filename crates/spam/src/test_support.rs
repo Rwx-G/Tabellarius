@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
@@ -30,7 +31,10 @@ impl Drop for Site {
 
 impl Site {
     pub(crate) async fn open(name: &str) -> Self {
-        let root = format!("tabellarius-spam-{}-{name}", std::process::id());
+        // The store of one that was dropped may still be closing.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = format!("tabellarius-spam-{}-{number}-{name}", std::process::id());
         let root = std::env::temp_dir().join(root);
         std::fs::create_dir_all(root.join("data")).expect("created");
         let mut site = Self {

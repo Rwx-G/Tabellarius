@@ -8,7 +8,7 @@ use std::time::Duration;
 use tabellarius_types::id::AllocatedId;
 use tabellarius_types::limits::{
     SPAM_COMPUTE_AT_ONCE, SPAM_LAYER_TIME_MAX, SPAM_LAYERS_MAX, SPAM_LONG_COMPUTE_AT_ONCE,
-    SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX,
+    SPAM_SHORT_WORK_TIME, SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX,
 };
 use tokio::sync::Barrier;
 use tokio::time::timeout;
@@ -48,6 +48,42 @@ names! {
     AlsoHasty = "also-hasty" within Duration::from_millis(50);
     Quick = "quick" within Duration::from_secs(1);
     Greedy = "greedy" within Duration::from_secs(60);
+}
+
+/// More than the clock rounds a time up by.
+const A_BIT: Duration = Duration::from_millis(5);
+
+/// Runs `test` on a clock that stands still but when the test moves it, however
+/// slow the machine is.
+async fn by_hand<T>(test: impl Future<Output = T>) -> T {
+    tokio::time::pause();
+    // The clock would jump to the next timer once every task waits, and work on
+    // the threads of the store is none it knows of.
+    let hangs = async {
+        for _ in 0..600_000 {
+            std::thread::sleep(Duration::from_micros(100));
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        given = test => given,
+        () = hangs => panic!("it hangs"),
+    }
+}
+
+async fn until(is_so: impl Fn() -> bool) {
+    while !is_so() {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Moves the clock by `time`, once the tasks know what the threads did before.
+async fn pass(time: Duration) {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(time).await;
 }
 
 type ServerJudge =
@@ -307,55 +343,51 @@ async fn a_round_reads_what_the_one_before_found_and_its_layers_run_at_once() {
     assert_eq!(verdict.failures, []);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_layer_that_fails_is_named_and_the_others_count() {
-    let failing: [(Cause, Layers); 4] = [
+    // Gone at the end of the test, whatever its end is.
+    let (_blocked_until, blocks) = std::sync::mpsc::channel::<()>();
+    let blocks = std::sync::Mutex::new(blocks);
+    let blocks = Arc::new(blocks);
+    let round = ServerRound::new;
+    let failing = [
         (
+            First::NAME,
             Cause::Panicked,
-            Layers::none().then_server(
-                ServerRound::new()
-                    .with(server::<Hasty, _>(|_, _, _| async { panic!("on purpose") }))
-                    .with(finds::<First>(points(7))),
-            ),
+            round().with(server::<First, _>(|_, _, _| async { panic!("on purpose") })),
         ),
         (
+            First::NAME,
+            Cause::Unavailable,
+            round().with(server::<First, _>(|_, _, _| async {
+                Err(Cause::Unavailable)
+            })),
+        ),
+        (
+            Hasty::NAME,
             Cause::Late,
-            Layers::none().then_server(
-                ServerRound::new()
-                    .with(server::<Hasty, _>(|_, _, _| std::future::pending()))
-                    .with(finds::<First>(points(7))),
-            ),
+            round().with(server::<Hasty, _>(|_, _, _| std::future::pending())),
         ),
         // It does not even let its time go by.
         (
+            Hasty::NAME,
             Cause::Late,
-            Layers::none().then_server(
-                ServerRound::new()
-                    .with(server::<Hasty, _>(|_, _, _| async {
-                        std::thread::sleep(Duration::from_secs(1));
-                        Ok(points(50))
-                    }))
-                    .with(finds::<First>(points(7))),
-            ),
-        ),
-        (
-            Cause::Unavailable,
-            Layers::none().then_server(
-                ServerRound::new()
-                    .with(server::<Hasty, _>(|_, _, _| async {
-                        Err(Cause::Unavailable)
-                    }))
-                    .with(finds::<First>(points(7))),
-            ),
+            round().with(server::<Hasty, _>(move |_, _, _| {
+                let blocks = Arc::clone(&blocks);
+                async move {
+                    let _ = blocks.lock().expect("no panic").recv();
+                    Ok(points(50))
+                }
+            })),
         ),
     ];
-    for (place, (cause, layers)) in failing.into_iter().enumerate() {
+    for (place, (layer, cause, round)) in failing.into_iter().enumerate() {
+        let layers = Layers::none().then_server(round.with(finds::<Second>(points(7))));
         let judge = Judge::with(&format!("failing-{place}"), layers).await;
-        let verdict = timeout(Duration::from_millis(900), judge.one()).await;
+        let verdict = timeout(SOON, judge.one()).await;
         let verdict = verdict.expect("nobody waits for it");
         assert_eq!(causes(&verdict.findings), [Some(cause.name()), None]);
         assert_eq!(verdict.findings.score(), Score::points(7));
-        let layer = Hasty::NAME;
         assert_eq!(verdict.failures, [LayerFailure { layer, cause }]);
         let copy = judge.copy(&verdict, 1).await;
         assert_eq!(copy.decision, Decision::Junk);
@@ -524,11 +556,14 @@ async fn a_judgement_that_is_dropped_leaves_nothing_behind() {
             Ok(points(1))
         }
     });
+    let is_at_work = Arc::new(AtomicBool::new(false));
+    let begins = Arc::clone(&is_at_work);
     let works = server::<Second, _>(move |_, _, compute| {
-        let holds = Arc::clone(&also);
+        let (holds, begins) = (Arc::clone(&also), Arc::clone(&begins));
         async move {
             let work = compute.run(move |budget| {
                 let _holds = &holds;
+                begins.store(true, Ordering::SeqCst);
                 loop {
                     budget.step()?;
                     std::thread::yield_now();
@@ -539,8 +574,10 @@ async fn a_judgement_that_is_dropped_leaves_nothing_behind() {
     });
     let round = ServerRound::new().with(waits).with(works);
     let judge = Judge::with("dropped", Layers::none().then_server(round)).await;
-    let ended = timeout(Duration::from_millis(100), judge.one()).await;
-    assert!(ended.is_err());
+    tokio::select! {
+        _ = judge.one() => panic!("it ended"),
+        () = until(|| is_at_work.load(Ordering::SeqCst)) => {}
+    }
     let gone = async {
         while Arc::strong_count(&held) > 3 {
             tokio::task::yield_now().await;
@@ -936,141 +973,222 @@ async fn no_layer_has_more_time_than_there_is_for_one() {
     assert!(taken < SPAM_LAYER_TIME_MAX + Duration::from_millis(100));
 }
 
-/// How many are at work, and the most there were.
+/// Work that goes on until the test ends it, or its budget.
 #[derive(Default)]
 struct AtWork {
-    now: AtomicUsize,
+    begun: AtomicUsize,
+    /// Those that began before this many had are to end.
+    may_end: AtomicUsize,
+    ended: AtomicUsize,
+    /// How many ended for their budget.
+    stopped: AtomicUsize,
+    /// The most there were at once.
     most: AtomicUsize,
 }
 
-/// Work of so many milliseconds, counted in `at_work`.
+impl AtWork {
+    fn works(&self, budget: &crate::Budget) -> Result<(), crate::Stopped> {
+        let place = self.begun.fetch_add(1, Ordering::SeqCst);
+        self.most.fetch_max(self.now(), Ordering::SeqCst);
+        let mut done = Ok(());
+        while done.is_ok() && place >= self.may_end.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_micros(100));
+            done = budget.step();
+        }
+        if done.is_err() {
+            self.stopped.fetch_add(1, Ordering::SeqCst);
+        }
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        done
+    }
+
+    /// Those that ended are read first: they are among those that began.
+    fn now(&self) -> usize {
+        let ended = self.ended.load(Ordering::SeqCst);
+        self.begun.load(Ordering::SeqCst) - ended
+    }
+
+    /// Waits until so many had to stop, and so many are at work.
+    async fn are(&self, stopped: usize, now: usize) {
+        until(|| self.stopped.load(Ordering::SeqCst) == stopped && self.now() == now).await;
+    }
+
+    /// Ends what is at work, and waits for it.
+    async fn end(&self) {
+        let begun = self.begun.load(Ordering::SeqCst);
+        self.may_end.store(begun, Ordering::SeqCst);
+        until(|| self.ended.load(Ordering::SeqCst) >= begun).await;
+    }
+}
+
+/// A layer whose work is that of `at_work`.
 fn takes(
-    millis: u64,
     at_work: &Arc<AtWork>,
 ) -> impl Fn(Arc<Mail>, ServerFindings, Compute) -> Judging<ServerReport> + use<> {
     let at_work = Arc::clone(at_work);
     move |_, _, compute| {
         let at_work = Arc::clone(&at_work);
         Box::pin(async move {
-            let work = compute.run(move |budget| {
-                let now = at_work.now.fetch_add(1, Ordering::SeqCst) + 1;
-                at_work.most.fetch_max(now, Ordering::SeqCst);
-                let done = spend(millis, budget);
-                at_work.now.fetch_sub(1, Ordering::SeqCst);
-                done.map(|()| points(1))
-            });
-            work.await
+            let work = compute.run(move |budget| at_work.works(budget));
+            work.await.map(|()| points(1))
         })
     }
 }
 
-/// A step each millisecond, for so many of them.
-fn spend(millis: u64, budget: &crate::Budget) -> Result<(), crate::Stopped> {
-    for _ in 0..millis {
-        budget.step()?;
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    Ok(())
-}
-
 /// Each layer has one thread for its short work, all of them those there are,
 /// and what waits for one is judged by it in the end.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn the_work_of_the_layers_takes_no_more_threads_than_it_may() {
-    let judge = async |name: &str, round| {
-        let judge = Judge::with(name, Layers::none().then_server(round)).await;
-        // Together they need more time than the layer has for each.
+    const MESSAGES: usize = 40;
+    // Together the messages need more time than the layer has for each.
+    const EACH: Duration = Duration::from_millis(30);
+    let most = async |name: &str, round, layers: usize, at_once, at_work: Arc<AtWork>| {
+        let judge = Arc::new(Judge::with(name, Layers::none().then_server(round)).await);
         let mut judged = JoinSet::new();
-        let judge = Arc::new(judge);
-        for _ in 0..40 {
+        for _ in 0..MESSAGES {
             let judge = Arc::clone(&judge);
             judged.spawn(async move { judge.one().await.failures });
         }
+        let began = now();
+        at_work.are(0, at_once).await;
+        while at_work.ended.load(Ordering::SeqCst) < layers * MESSAGES {
+            until(|| at_work.now() > 0).await;
+            pass(EACH).await;
+            at_work.end().await;
+        }
+        assert!(now() - began > Quick::TIME);
         while let Some(failures) = judged.join_next().await {
             assert_eq!(failures.expect("no panic"), []);
         }
+        assert_eq!(at_work.stopped.load(Ordering::SeqCst), 0);
+        at_work.most.load(Ordering::SeqCst)
     };
     let alone = Arc::default();
-    let round = ServerRound::new().with(server::<Quick, _>(takes(40, &alone)));
-    judge("one-turn", round).await;
-    assert_eq!(alone.most.load(Ordering::SeqCst), 1);
-
+    let round = ServerRound::new().with(server::<Quick, _>(takes(&alone)));
     let all = Arc::default();
-    let round = ServerRound::new()
-        .with(server::<First, _>(takes(10, &all)))
-        .with(server::<Second, _>(takes(10, &all)))
-        .with(server::<Third, _>(takes(10, &all)))
-        .with(server::<Quick, _>(takes(10, &all)));
-    judge("all-turns", round).await;
-    assert_eq!(all.most.load(Ordering::SeqCst), SPAM_COMPUTE_AT_ONCE);
+    let rounds = ServerRound::new()
+        .with(server::<First, _>(takes(&all)))
+        .with(server::<Second, _>(takes(&all)))
+        .with(server::<Third, _>(takes(&all)))
+        .with(server::<Quick, _>(takes(&all)));
+    by_hand(async {
+        assert_eq!(most("one-turn", round, 1, 1, alone).await, 1);
+        let at_once = SPAM_COMPUTE_AT_ONCE;
+        assert_eq!(most("all-turns", rounds, 4, at_once, all).await, at_once);
+    })
+    .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn long_work_has_a_thread_of_its_own_and_no_more() {
-    let at_work = Arc::default();
+    let at_work = Arc::<AtWork>::default();
     let round = ServerRound::new()
-        .with(server::<First, _>(takes(400, &at_work)))
-        .with(server::<Second, _>(takes(400, &at_work)))
-        .with(server::<Third, _>(takes(400, &at_work)))
-        .with(server::<Greedy, _>(takes(400, &at_work)));
+        .with(server::<First, _>(takes(&at_work)))
+        .with(server::<Second, _>(takes(&at_work)))
+        .with(server::<Third, _>(takes(&at_work)))
+        .with(server::<Greedy, _>(takes(&at_work)));
     let judge = Judge::with("long", Layers::none().then_server(round)).await;
-    let verdict = judge.one().await;
-    assert_eq!(verdict.failures, []);
-    let most = at_work.most.load(Ordering::SeqCst);
     let there_are = SPAM_COMPUTE_AT_ONCE + SPAM_LONG_COMPUTE_AT_ONCE;
-    assert!(most > 1 && most <= there_are, "{most}");
+    assert_eq!(SPAM_COMPUTE_AT_ONCE, 2, "the four layers are two after two");
+    let works = async {
+        at_work.are(0, SPAM_COMPUTE_AT_ONCE).await;
+        pass(SPAM_SHORT_WORK_TIME + A_BIT).await;
+        at_work.are(2, there_are).await;
+        pass(SPAM_SHORT_WORK_TIME + A_BIT).await;
+        for _ in 0..4 {
+            at_work.are(4, SPAM_LONG_COMPUTE_AT_ONCE).await;
+            at_work.end().await;
+        }
+    };
+    let (verdict, ()) = by_hand(async { tokio::join!(judge.one(), works) }).await;
+    assert_eq!(verdict.failures, []);
+    assert_eq!(at_work.most.load(Ordering::SeqCst), there_are);
 }
 
 /// Eight messages that need more time than their layer has together, then small
-/// ones: those are judged in time. What waits for its turn leaves the rounds
+/// ones: those are judged at once. What waits for its turn leaves the rounds
 /// after it the time they need.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn slow_messages_cost_the_others_nothing() {
-    let works = |mail: Arc<Mail>, _, compute: Compute| async move {
-        let millis = if mail.envelope().smtputf8 { 1_500 } else { 1 };
-        let work = compute.run(move |budget| spend(millis, budget));
-        work.await.map(|()| points(20))
+    const SLOW: usize = 8;
+    let at_work = Arc::<AtWork>::default();
+    let slow_work = Arc::clone(&at_work);
+    let works = move |mail: Arc<Mail>, _, compute: Compute| {
+        let slow_work = Arc::clone(&slow_work);
+        async move {
+            let is_slow = mail.envelope().smtputf8;
+            let work = compute.run(move |budget| {
+                if is_slow {
+                    slow_work.works(budget)
+                } else {
+                    budget.step()
+                }
+            });
+            work.await.map(|()| points(20))
+        }
     };
     let layers = Layers::none()
         .then_server(ServerRound::new().with(server::<First, _>(works)))
         .then_server(ServerRound::new().with(finds::<Second>(points(1))));
     let judge = Arc::new(Judge::with("slow", layers).await);
-    let mut slow = JoinSet::new();
-    for _ in 0..8 {
-        let judge = Arc::clone(&judge);
-        slow.spawn(async move { judge.mail(&marked(true), &[1], Refusals::Made).await });
-    }
-    sleep(Duration::from_millis(50)).await;
-    for _ in 0..3 {
-        let small = marked(false);
-        let small = judge.mail(&small, &[1], Refusals::Made);
-        let small = timeout(SOON, small).await.expect("in time");
-        assert_eq!(small.refusal, Some(RefusalReason::ScoreTooHigh));
-    }
-    let mut late = 0;
-    while let Some(verdict) = slow.join_next().await {
-        let findings = verdict.expect("no panic").findings;
-        assert!(findings.has_evaluated(Second::NAME));
-        late += usize::from(!findings.has_evaluated(First::NAME));
-    }
-    assert!((1..8).contains(&late), "{late} waited too long");
+    by_hand(async {
+        let began = now();
+        let mut slow = JoinSet::new();
+        for _ in 0..SLOW {
+            let judge = Arc::clone(&judge);
+            slow.spawn(async move { judge.mail(&marked(true), &[1], Refusals::Made).await });
+        }
+        // Each has its short time, beside the first one that goes on.
+        for stopped in 0..SLOW {
+            at_work.are(stopped, 1 + usize::from(stopped > 0)).await;
+            pass(SPAM_SHORT_WORK_TIME + A_BIT).await;
+        }
+        at_work.are(SLOW, 1).await;
+        let small_began = now();
+        for _ in 0..3 {
+            let small = marked(false);
+            let small = judge.mail(&small, &[1], Refusals::Made).await;
+            assert_eq!(small.refusal, Some(RefusalReason::ScoreTooHigh));
+        }
+        assert_eq!(now(), small_began, "they waited");
+        // One is done, the next one goes on, and the others have waited half of
+        // the evaluation: they are judged without the layer.
+        at_work.end().await;
+        at_work.are(SLOW, 1).await;
+        pass(SPAM_EVALUATION_TIME_MAX / 2 + A_BIT - (now() - began)).await;
+        let mut evaluated = Vec::new();
+        while let Some(verdict) = slow.join_next().await {
+            let findings = verdict.expect("no panic").findings;
+            assert!(findings.has_evaluated(Second::NAME));
+            evaluated.push(findings.has_evaluated(First::NAME));
+            if evaluated.len() == SLOW - 1 {
+                at_work.end().await;
+            }
+        }
+        let evaluated = evaluated.iter().filter(|&&is| is).count();
+        assert_eq!(evaluated, 2, "of {SLOW}");
+    })
+    .await;
 }
 
 /// Those that wait for a turn know at once that there is none to come.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn nobody_waits_for_a_layer_whose_work_does_not_stop() {
     let spinning = Spinning::default();
     let round = ServerRound::new().with(server::<Hasty, _>(spinning.spins()));
     let judge = Judge::with("waiting-for-it", Layers::none().then_server(round)).await;
-    let all = async || {
-        let all = async { tokio::join!(judge.one(), judge.one(), judge.one()) };
-        timeout(SOON, all).await.expect("in time")
-    };
-    let (one, two, three) = spinning.keeping(1, &judge, all).await;
-    let mut found = [one, two, three].map(|one| one.failures[0].cause.name());
-    found.sort_unstable();
-    assert_eq!(found, ["held", "held", "late"]);
-    spinning.let_go(&judge).await;
+    by_hand(async {
+        let is_late = async {
+            until(|| spinning.threads.load(Ordering::SeqCst) == 1).await;
+            pass(Hasty::TIME + A_BIT).await;
+        };
+        let (one, two, three, ()) = tokio::join!(judge.one(), judge.one(), judge.one(), is_late);
+        let mut found = [one, two, three].map(|one| one.failures[0].cause.name());
+        found.sort_unstable();
+        assert_eq!(found, ["held", "held", "late"]);
+        spinning.let_go(&judge).await;
+    })
+    .await;
 }
 
 struct PanicsAtDrop;
@@ -1122,17 +1240,19 @@ impl Lender for Purse {
 }
 
 /// Not when its layer is given up.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn borrowed_memory_is_back_once_the_work_it_is_for_ended() {
     let end = Arc::new(AtomicBool::new(false));
-    let until = Arc::clone(&end);
+    let is_at_work = Arc::new(AtomicBool::new(false));
+    let (ends, begins) = (Arc::clone(&end), Arc::clone(&is_at_work));
     let borrows = server::<Hasty, _>(move |_, _, compute: Compute| {
-        let until = Arc::clone(&until);
+        let (ends, begins) = (Arc::clone(&ends), Arc::clone(&begins));
         async move {
             let memory = compute.borrow(60).ok_or(Cause::Unavailable)?;
             let work = compute.run(move |_| {
                 let _memory = &memory;
-                while !until.load(Ordering::Relaxed) {
+                begins.store(true, Ordering::SeqCst);
+                while !ends.load(Ordering::Relaxed) {
                     std::thread::yield_now();
                 }
                 Ok(points(1))
@@ -1150,16 +1270,18 @@ async fn borrowed_memory_is_back_once_the_work_it_is_for_ended() {
     judge.filter = judge
         .filter
         .borrowing_from(Arc::new(Purse(Arc::clone(&purse))));
-    let verdict = judge.one().await;
-    assert_eq!(causes(&verdict.findings), [Some("late"), None]);
-    assert_eq!(purse.available_permits(), 40, "the work goes on");
-    end.store(true, Ordering::Relaxed);
-    let is_back = async {
-        while purse.available_permits() < 100 {
-            tokio::task::yield_now().await;
-        }
-    };
-    timeout(SOON, is_back).await.expect("it ended");
+    by_hand(async {
+        let is_late = async {
+            until(|| is_at_work.load(Ordering::SeqCst)).await;
+            pass(Hasty::TIME + A_BIT).await;
+        };
+        let (verdict, ()) = tokio::join!(judge.one(), is_late);
+        assert_eq!(causes(&verdict.findings), [Some("late"), None]);
+        assert_eq!(purse.available_permits(), 40, "the work goes on");
+        end.store(true, Ordering::Relaxed);
+        until(|| purse.available_permits() == 100).await;
+    })
+    .await;
 }
 
 /// Before anything else runs: the task of the layer had no turn to end yet.
@@ -1169,20 +1291,25 @@ async fn work_left_behind_is_counted_at_once() {
         let spinning = Spinning::default();
         let round = ServerRound::new().with(server::<Hasty, _>(spinning.spins()));
         let judge = Judge::with(name, Layers::none().then_server(round)).await;
-        let one = async || {
-            let until = if is_dropped {
-                Duration::from_millis(20)
-            } else {
-                SOON
+        by_hand(async {
+            let ends = async {
+                until(|| spinning.threads.load(Ordering::SeqCst) == 1).await;
+                if !is_dropped {
+                    pass(Hasty::TIME + A_BIT).await;
+                    std::future::pending::<()>().await;
+                }
             };
-            let ended = timeout(until, judge.one()).await;
+            let verdict = tokio::select! {
+                verdict = judge.one() => Some(verdict),
+                () = ends => None,
+            };
             let is_held = judge.filter.rounds.server[0][0].jobs.is_held();
-            (ended.ok(), is_held)
-        };
-        let (ended, is_held) = spinning.keeping(1, &judge, one).await;
-        let causes = ended.as_ref().map(|verdict| causes(&verdict.findings));
-        let late = (!is_dropped).then(|| vec![Some("late")]);
-        assert_eq!((causes, is_held), (late, true), "{name}");
-        spinning.let_go(&judge).await;
+            let causes = verdict.as_ref().map(|verdict| causes(&verdict.findings));
+            let late = (!is_dropped).then(|| vec![Some("late")]);
+            assert_eq!((causes, is_held), (late, true), "{name}");
+            spinning.let_go(&judge).await;
+        })
+        .await;
+        tokio::time::resume();
     }
 }
