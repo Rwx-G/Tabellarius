@@ -85,4 +85,5 @@ Author: Romain G.
 - A fault of the server that makes TLS handshakes fail on port 25 or on an `https` listener, such as a TLS setting it cannot use, is an error in the log once an hour for each kind, not at every handshake, so whoever connects again and again cannot fill the log with it. The metrics count every one.
 - Hashing passwords uses the same memory again and again. The allocator kept much of what each hash gave back, and a minute of failed sign-ins could leave the server with 740 MB.
 - A sign-in the server cannot judge is an error in the log once an hour, not each time.
+- `tabellarius admin alerts list` no longer says that an older alert is not shown when a new one is stored while it reads them.
 - The maintenance no longer fails, nor makes a session fail, when every read connection of a database is in use: it waits for its turn, and it lists the blobs before it takes a connection.

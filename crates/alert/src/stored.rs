@@ -37,13 +37,17 @@ pub struct Listing {
 pub async fn list(store: &Store) -> Result<Listing, StoreError> {
     store
         .read(DatabaseName::Global, |connection| {
+            // One statement: an alert stored between two would count as left out.
+            let mut stored = 0_u64;
             let alerts = connection
                 .prepare(
-                    "SELECT kind, subject, text, raised_at, cleared_at FROM alerts
+                    "SELECT kind, subject, text, raised_at, cleared_at, count(*) OVER ()
+                     FROM alerts
                      ORDER BY cleared_at IS NOT NULL, cleared_at DESC, raised_at DESC, id DESC
                      LIMIT ?1",
                 )?
                 .query_map([ALERTS_LISTED_MAX as i64], |row| {
+                    stored = row.get::<_, i64>(5)?.unsigned_abs();
                     Ok(StoredAlert {
                         kind: row.get(0)?,
                         subject: row.get(1)?,
@@ -53,10 +57,8 @@ pub async fn list(store: &Store) -> Result<Listing, StoreError> {
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let stored: i64 =
-                connection.query_row("SELECT count(*) FROM alerts", [], |row| row.get(0))?;
             Ok(Listing {
-                omitted: (stored as u64).saturating_sub(alerts.len() as u64),
+                omitted: stored.saturating_sub(alerts.len() as u64),
                 alerts,
             })
         })

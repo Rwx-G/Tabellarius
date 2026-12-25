@@ -543,6 +543,26 @@ async fn a_listing_shows_the_open_alerts_first_and_counts_what_it_leaves_out() {
 }
 
 #[tokio::test]
+async fn an_alert_stored_during_a_listing_is_not_said_to_be_left_out() {
+    let site = Site::new();
+    let (store, alerts) = site.open("data").await;
+    let is_over = std::sync::atomic::AtomicBool::new(false);
+    let storing = async {
+        for number in 0..ALERTS_OPEN_MAX {
+            alerts.raise(growth_of(&format!("account-{number}")));
+            settle(&alerts, &store).await;
+        }
+        is_over.store(true, Ordering::Relaxed);
+    };
+    let listing = async {
+        while !is_over.load(Ordering::Relaxed) {
+            assert_eq!(list(&store).await.expect("listed").omitted, 0);
+        }
+    };
+    tokio::join!(storing, listing);
+}
+
+#[tokio::test]
 async fn replay_rebuilds_the_same_alerts() {
     let site = Site::new();
     let (store, alerts) = site.open("data").await;
