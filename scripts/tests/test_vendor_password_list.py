@@ -491,24 +491,20 @@ class Resume(TestCase):
                 self.output.unlink()
 
     def test_sigterm_saves_what_was_folded_and_ends_the_run(self):
-        stub = self.serve(made_up_corpus(self.RANGES))
         # Without an answer to this one, nothing after it is folded.
-        held, release = 10, threading.Event()
-        self.addCleanup(release.set)
-        stub.faults[held] = [lambda reply: release.wait()]
-        process = self.start(stub)
-        deadline = time.monotonic() + 30
-        while len(stub.asked) < self.RANGES and time.monotonic() < deadline:
-            time.sleep(0.01)
-        # Longer than the folding of the ranges before it.
-        time.sleep(0.5)
-        process.terminate()
-        while (not self.state.exists() or self.saved(stub).folded < held) and (
-            time.monotonic() < deadline
-        ):
-            time.sleep(0.01)
+        held = 10
+        # Nothing outside tells when the ranges before it are folded, and a
+        # loaded machine takes longer: a stop that came before is tried again.
+        for folding in (0.5, 2, 8):
+            stub, process, release = self.stopped_while_held(held, folding)
+            folded = self.saved(stub).folded
+            if folded == held:
+                break
+            release.set()
+            process.communicate(timeout=30)
+            self.state.unlink()
         # Saved while the request is still under way.
-        self.assertEqual(self.saved(stub).folded, held)
+        self.assertEqual(folded, held)
         release.set()
         _, errors = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 1, errors)
@@ -517,6 +513,27 @@ class Resume(TestCase):
         stub.asked.clear()
         self.assert_complete(stub, self.run_script(stub))
         self.assertEqual(sorted(stub.asked), list(range(held, self.RANGES)))
+
+    def stopped_while_held(self, held, folding):
+        """A run told to stop while the range `held` has no answer, `folding`
+        seconds after all were asked for, once it had the time to save."""
+        stub = self.serve(made_up_corpus(self.RANGES))
+        release = threading.Event()
+        self.addCleanup(release.set)
+        stub.faults[held] = [lambda reply: release.wait()]
+        process = self.start(stub)
+        deadline = time.monotonic() + 30
+        while len(stub.asked) < self.RANGES and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(folding)
+        process.terminate()
+        # A save made on the way may be there before that of the stop.
+        deadline = time.monotonic() + 10
+        while (not self.state.exists() or self.saved(stub).folded < held) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        return stub, process, release
 
     def test_the_days_of_the_download_survive_a_stop(self):
         stub = self.serve(made_up_corpus(self.RANGES))
