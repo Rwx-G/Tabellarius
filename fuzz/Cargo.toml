@@ -364,3 +364,10 @@ path = "fuzz_targets/authentication_results.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "message_content"
+path = "fuzz_targets/message_content.rs"
+test = false
+doc = false
+bench = false

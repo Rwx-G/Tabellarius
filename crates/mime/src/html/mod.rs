@@ -4,6 +4,7 @@
 mod attributes;
 mod clean;
 pub(crate) mod elements;
+mod outline;
 mod parse;
 mod style;
 pub(crate) mod tree;
@@ -16,8 +17,9 @@ use std::fmt;
 use tabellarius_types::limits::{CSS_SHEETS_MAX_BYTES, HTML_SOURCE_MAX_BYTES};
 
 pub use clean::{CONTAINER_CLASS, CleanHtml, ImagesLeftOut};
+pub use outline::{Outline, PageLink, PagePicture, PictureSource};
 pub use style::{Hiding, Hidings, Shown, StyledText, StyledTexts, TextStyle};
-pub use urls::{BlockRemote, MessageUrl, RewriteUrl, UrlKind, UrlUse};
+pub use urls::{BlockRemote, LinkTarget, MessageUrl, RewriteUrl, UrlKind, UrlUse};
 
 use crate::css::sheet::Sheets;
 use tree::{Step, Tree};
@@ -180,7 +182,27 @@ impl Html {
     /// assert_eq!((texts.texts[1].before, texts.texts[1].characters), (3, 6));
     /// ```
     pub fn texts(&self) -> StyledTexts<'_> {
-        style::texts(&self.tree, &self.sheets(), self.other_sheets, self.is_cut)
+        let outline = self.outline(&mut || true);
+        // Nothing stopped it.
+        outline.map_or_else(StyledTexts::default, |outline| outline.texts)
+    }
+
+    /// Those texts, with the links and the pictures of the page. `None` once
+    /// `go_on` answers that nobody waits for them: it is asked at each element
+    /// and at each text.
+    ///
+    /// ```
+    /// use tabellarius_mime::{Html, LinkTarget};
+    ///
+    /// let html = Html::read("<a href=https://example.com>See <img src=cid:a width=600></a>");
+    /// let page = html.outline(&mut || true).expect("nothing stops it");
+    /// assert!(matches!(page.links[0].target, LinkTarget::Address { .. }));
+    /// assert_eq!(page.texts.texts[0].link, Some(0));
+    /// assert_eq!((page.pictures[0].link, page.pictures[0].width), (Some(0), Some(600.0)));
+    /// ```
+    pub fn outline(&self, go_on: &mut dyn FnMut() -> bool) -> Option<Outline<'_>> {
+        let sheets = self.sheets();
+        style::outline(&self.tree, &sheets, self.other_sheets, self.is_cut, go_on)
     }
 }
 

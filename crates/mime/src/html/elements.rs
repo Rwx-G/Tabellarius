@@ -240,6 +240,12 @@ pub(super) fn is_in_a_line(name: &str) -> bool {
     IN_A_LINE.binary_search(&name).is_ok() || name.contains(['-', ':'])
 }
 
+/// Whether what follows the start or the end of the element is in another line
+/// than what comes before.
+pub(super) fn breaks_the_line(name: &str) -> bool {
+    !is_in_a_line(name) && !matches!(name, "area" | "img" | "map" | "wbr")
+}
+
 pub(super) fn is_of_a_table(name: &str) -> bool {
     matches!(
         name,
@@ -299,6 +305,11 @@ pub(super) fn address(element: &str, name: &str) -> Option<UrlUse> {
         .iter()
         .find(|(holder, attribute, _)| (*holder, *attribute) == (element, name))
         .map(|&(_, _, usage)| usage)
+}
+
+/// Whether the attribute `name` of `element` holds an address.
+pub(super) fn is_address(element: &str, name: &str) -> bool {
+    address(element, name).is_some()
 }
 
 /// Whether the attribute `name` is looked at on any element. The others are

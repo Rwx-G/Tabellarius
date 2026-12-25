@@ -437,8 +437,9 @@ case $TIER in
     ;;
   cost)
     in_ci_image '
-      for test in cost markup_cost; do
-        cargo test -p tabellarius-mime --release --test $test --locked -- --ignored --nocapture \
+      for of in mime:cost mime:markup_cost spam:content_cost; do
+        test=${of#*:}
+        cargo test -p tabellarius-${of%:*} --release --test $test --locked -- --ignored --nocapture \
           | tee /tmp/cost.log
         if ! grep -q "^test result: ok\. 1 passed" /tmp/cost.log; then
           echo "the test $test failed or did not run" >&2

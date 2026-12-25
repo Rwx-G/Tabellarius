@@ -68,6 +68,7 @@ mod authentication;
 mod author;
 mod compute;
 mod connection;
+pub mod content;
 mod decision;
 mod facts;
 mod family;

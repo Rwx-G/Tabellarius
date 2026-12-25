@@ -6,6 +6,11 @@ use std::sync::Arc;
 use tabellarius_mime::Message;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::peer::OriginalClient;
+use tokio::sync::OnceCell;
+
+use crate::compute::Compute;
+use crate::content::{self, Content};
+use crate::findings::Cause;
 
 use crate::authentication::SenderCheck;
 use crate::connection::ClientCheck;
@@ -86,6 +91,14 @@ pub struct Mail {
     received_from: usize,
     message: Arc<Message>,
     envelope: Arc<Envelope>,
+    content: OnceCell<Arc<Content>>,
+}
+
+/// Why what was read of a message is not kept for the next layer.
+enum NotKept {
+    Failed(Cause),
+    /// There was no memory to read any of it. There may be for the next one.
+    Nothing(Arc<Content>),
 }
 
 impl Mail {
@@ -102,6 +115,43 @@ impl Mail {
             received_from: 0,
             message,
             envelope,
+            content: OnceCell::new(),
+        }
+    }
+
+    /// What its texts say and where they lead. The first layer that asks has them
+    /// read, in its own time; the others wait for it, and theirs does not go by.
+    /// The memory is borrowed, and there may be less than it takes:
+    /// [`Content::unread`] says so.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use tabellarius_spam::{Cause, Compute, Mail};
+    ///
+    /// async fn leads_somewhere(mail: &Arc<Mail>, compute: &Compute) -> Result<bool, Cause> {
+    ///     Ok(!mail.content(compute).await?.links.is_empty())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Why the texts were not read: that of the work of this layer. The next
+    /// layer that asks tries again.
+    pub async fn content(self: &Arc<Self>, compute: &Compute) -> Result<Arc<Content>, Cause> {
+        let _waits = compute.waits();
+        let read = self.content.get_or_try_init(|| async {
+            let content = content::read(self, compute).await;
+            let content = Arc::new(content.map_err(NotKept::Failed)?);
+            if content.unread.is_nothing_read {
+                return Err(NotKept::Nothing(content));
+            }
+            Ok(content)
+        });
+        match read.await {
+            Ok(content) => Ok(Arc::clone(content)),
+            Err(NotKept::Nothing(content)) => Ok(content),
+            Err(NotKept::Failed(cause)) => Err(cause),
         }
     }
 

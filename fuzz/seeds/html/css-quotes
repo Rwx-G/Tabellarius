@@ -2,3 +2,4 @@
 <p style="background:url(//evil.example/a\)b)">c</p><p style="background:url('//evil.example/\a ;color:red')">d</p>
 <p style="font-family:'\27 ;background:url(//evil.example/3);x:\27'">e</p><p style="font-family:&quot;\22 }*{color:red}&quot;">f</p>
 <style>p{background:url("//evil.example/\22 \29;}*{color:red}")}</style>
+<p style="background:url('//a%22);color:red;x:url(%22.evil.example/')">g</p><style>q{background:url("//a%22)}*{color:red}.evil.example/")}</style>

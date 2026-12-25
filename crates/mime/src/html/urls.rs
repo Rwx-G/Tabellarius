@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use idna::AsciiDenyList;
+use tabellarius_types::text::shows_nothing;
 
+use super::outline::PictureSource;
 use crate::transfer::Decoding;
 
 /// What a page uses an address for.
@@ -48,10 +50,11 @@ pub struct MessageUrl<'x> {
     /// Its kind.
     pub kind: UrlKind,
     /// The address, whole: `//host/` is `https://host/` here. It has no
-    /// space, no control character, no quote and neither `<` nor `>`; those
-    /// are percent-encoded. One of [`UrlKind::Remote`] has `://` after its
+    /// space, no control character of ASCII, no `"`, no backtick and neither
+    /// `<` nor `>`; those are percent-encoded. It may have a `'`. One of [`UrlKind::Remote`] has `://` after its
     /// scheme, no `\` before its query, and the host a browser goes to:
-    /// decoded, in the form the DNS holds, or an address in its usual form.
+    /// decoded but for those characters, in the form the DNS holds, or an
+    /// address in its usual form.
     pub url: &'x str,
 }
 
@@ -104,9 +107,143 @@ const DATA_TYPES: &[&str] = &[
     "image/webp",
 ];
 
+/// Where a link leads.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// An address a reader may follow, which the cleaned page keeps.
+    Address {
+        /// Its kind.
+        kind: UrlKind,
+        /// The address, as [`MessageUrl::url`] has it.
+        url: String,
+        /// Whether the host is written so that a reader takes it for something
+        /// else: percent-encoded, as a number, in letters of another form, with
+        /// characters that show nothing. A name of another script, and capital
+        /// letters, are no disguise.
+        is_disguised: bool,
+    },
+    /// `javascript:` with something to run.
+    Script,
+    /// `javascript:` with nothing to run, as `void(0)`.
+    IdleScript,
+    /// `vbscript:`.
+    VisualBasic,
+    /// `data:`: a page in the address itself.
+    Data,
+    /// Any other scheme.
+    Other,
+    /// Nowhere: no scheme, or a host no browser finds.
+    Nowhere,
+}
+
+/// Shows nothing of the address.
+impl std::fmt::Debug for LinkTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address {
+                kind, is_disguised, ..
+            } => f
+                .debug_struct("Address")
+                .field("kind", kind)
+                .field("is_disguised", is_disguised)
+                .finish_non_exhaustive(),
+            Self::Script => f.write_str("Script"),
+            Self::IdleScript => f.write_str("IdleScript"),
+            Self::VisualBasic => f.write_str("VisualBasic"),
+            Self::Data => f.write_str("Data"),
+            Self::Other => f.write_str("Other"),
+            Self::Nowhere => f.write_str("Nowhere"),
+        }
+    }
+}
+
+/// What `javascript:` has when it does nothing, without spaces and `;`.
+const IDLE_SCRIPTS: &[&str] = &["", "//", "void(0)", "void0", "void('')", "returnfalse"];
+
+impl LinkTarget {
+    /// Where a link to `text` leads, as a browser reads it.
+    ///
+    /// ```
+    /// use tabellarius_mime::{LinkTarget, UrlKind};
+    ///
+    /// let LinkTarget::Address { kind, url, is_disguised } = LinkTarget::of("//%65xample.com/a")
+    /// else {
+    ///     panic!("an address");
+    /// };
+    /// assert_eq!((kind, &*url), (UrlKind::Remote, "https://example.com/a"));
+    /// assert!(is_disguised);
+    /// assert_eq!(LinkTarget::of("JavaScript:void(0);"), LinkTarget::IdleScript);
+    /// ```
+    pub fn of(text: &str) -> Self {
+        let written = as_read(text);
+        if let Some(address) = allowed(&written, UrlUse::Link) {
+            return Self::Address {
+                kind: address.kind,
+                url: address.url,
+                is_disguised: address.is_disguised,
+            };
+        }
+        let Some((scheme, rest)) = written.split_once(':') else {
+            return Self::Nowhere;
+        };
+        let is = |known: &str| scheme.eq_ignore_ascii_case(known);
+        if is("javascript") {
+            // A space is percent-encoded here.
+            let left = rest.replace("%20", "").replace(';', "");
+            let is_idle = IDLE_SCRIPTS.iter().any(|it| left.eq_ignore_ascii_case(it));
+            return if is_idle {
+                Self::IdleScript
+            } else {
+                Self::Script
+            };
+        }
+        if is("vbscript") {
+            return Self::VisualBasic;
+        }
+        if is("data") {
+            return Self::Data;
+        }
+        // Without the shape of a scheme it is a relative address.
+        let is_scheme = scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|it| it.is_ascii_alphanumeric() || "+-.".contains(it));
+        let is_known = SCHEMES.iter().any(|(known, ..)| is(known));
+        if is_scheme && !(is_known && !is("cid")) {
+            Self::Other
+        } else {
+            Self::Nowhere
+        }
+    }
+}
+
+/// Whether the address `text` holds what it is for.
+pub(super) fn is_data(text: &str) -> bool {
+    let shown = text.chars().filter(|it| *it > ' ');
+    let mut scheme = shown.take(5).map(|it| it.to_ascii_lowercase());
+    "data:".chars().all(|wanted| scheme.next() == Some(wanted))
+}
+
+/// Where the picture at the address `text` is.
+pub(super) fn picture(text: &str) -> PictureSource {
+    match read(text, UrlUse::Image) {
+        Some((UrlKind::Remote, url)) => PictureSource::Remote(url),
+        Some((UrlKind::Part, url)) => {
+            let id = url.split_once(':').map_or("", |(_, id)| id);
+            PictureSource::Part(String::from_utf8_lossy(&percent_decoded(id)).into_owned())
+        }
+        _ => PictureSource::Unknown,
+    }
+}
+
 /// The address `text` gives when it is used for `usage`, with its kind.
 /// `None` when it is empty, relative, or of a scheme that is not allowed.
 pub(super) fn read(text: &str, usage: UrlUse) -> Option<(UrlKind, String)> {
+    allowed(&as_read(text), usage).map(|address| (address.kind, address.url))
+}
+
+/// `text` as a browser takes it for an address.
+fn as_read(text: &str) -> String {
     // As the URL standard has it (section 4.4): nothing up to the space
     // around, no tab and no line break anywhere.
     let trimmed = text.trim_matches(|character| character <= ' ');
@@ -125,11 +262,34 @@ pub(super) fn read(text: &str, usage: UrlUse) -> Option<(UrlKind, String)> {
             _ => url.push(character),
         }
     }
+    url
+}
+
+/// An address that is allowed.
+struct Allowed {
+    kind: UrlKind,
+    url: String,
+    /// See [`LinkTarget::Address`].
+    is_disguised: bool,
+}
+
+impl Allowed {
+    fn plain(kind: UrlKind, url: String) -> Self {
+        Self {
+            kind,
+            url,
+            is_disguised: false,
+        }
+    }
+}
+
+/// The address `url` gives, once [`as_read`], when it is allowed for `usage`.
+fn allowed(url: &str, usage: UrlUse) -> Option<Allowed> {
     if url.len() > 1 && url.starts_with('#') {
-        return (usage == UrlUse::Link).then_some((UrlKind::Place, url));
+        return (usage == UrlUse::Link).then(|| Allowed::plain(UrlKind::Place, url.to_owned()));
     }
     if url.starts_with(['/', '\\']) && url[1..].starts_with(['/', '\\']) {
-        return remote("https", &url);
+        return remote("https", url);
     }
     let (scheme, rest) = url.split_once(':')?;
     let &(scheme, kind, in_link, in_image) = SCHEMES
@@ -151,13 +311,13 @@ pub(super) fn read(text: &str, usage: UrlUse) -> Option<(UrlKind, String)> {
             return None;
         }
     }
-    Some((kind, format!("{scheme}:{rest}")))
+    Some(Allowed::plain(kind, format!("{scheme}:{rest}")))
 }
 
 /// An address of `scheme` for what follows its colon. A browser takes any
 /// number of `/` and `\` before the host, none included, and a `\` for a `/`
 /// up to the query.
-fn remote(scheme: &str, rest: &str) -> Option<(UrlKind, String)> {
+fn remote(scheme: &str, rest: &str) -> Option<Allowed> {
     let rest = rest.trim_start_matches(['/', '\\']);
     let place = rest.find(['?', '#']).unwrap_or(rest.len());
     let (before, query) = rest.split_at(place);
@@ -189,7 +349,32 @@ fn remote(scheme: &str, rest: &str) -> Option<(UrlKind, String)> {
     }
     url.push_str(&path.replace('\\', "/"));
     url.push_str(query);
-    Some((UrlKind::Remote, url))
+    Some(Allowed {
+        kind: UrlKind::Remote,
+        url,
+        is_disguised: is_disguised(name, &host),
+    })
+}
+
+/// Whether `written` hides from its reader that it is `host`.
+fn is_disguised(written: &str, host: &str) -> bool {
+    if host.starts_with('[') {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return written != host;
+    }
+    // Two characters some scripts need show nothing either.
+    let hides =
+        |it: char| it == '%' || (shows_nothing(it) && !matches!(it, '\u{200c}' | '\u{200d}'));
+    let mut labels = host.split('.');
+    // The full stop of Chinese and Japanese is one of a name.
+    let are_same = written.split(['.', '\u{3002}']).all(|label| {
+        labels.next().is_some_and(|it| {
+            label.eq_ignore_ascii_case(it) || (it.starts_with("xn--") && !label.contains(hides))
+        })
+    });
+    !are_same || labels.next().is_some()
 }
 
 /// No name of a host is longer, in bytes, however it is written. The work of
@@ -218,7 +403,11 @@ fn host(text: &str) -> Option<String> {
     if is_number || number(last).is_some() {
         return ipv4(labels).map(|address| address.to_string());
     }
-    Some(name.into_owned())
+    // A host may have a quote, and a wildcard of the DNS answers for it. It
+    // stays encoded, as everywhere in an address.
+    let name = as_read(&name);
+    // What is written here is read again by who takes the page.
+    (name.len() <= HOST_MAX_BYTES).then_some(name)
 }
 
 /// A part of an IPv4 address: in base 16 after `0x`, in base 8 after `0`.
@@ -347,6 +536,7 @@ mod tests {
                 "https://bank.example@h.example/",
             ),
             ("https://a@b@h.example/", "https://a%40b@h.example/"),
+            ("https://a\"%60b.example/", "https://a%22%60b.example/"),
             ("https://@h.example/", "https://h.example/"),
             ("http://2130706433/", "http://127.0.0.1/"),
             ("http://0x7f.1/", "http://127.0.0.1/"),
@@ -363,6 +553,46 @@ mod tests {
             link("http://h/a b\"<>`\u{b}").as_deref(),
             Some("http://h/a%20b%22%3C%3E%60")
         );
+    }
+
+    /// Whoever writes an address between quotes, in a page or in a style, or
+    /// finds one in a text, has it whole.
+    #[test]
+    fn nothing_that_ends_an_address_is_left_in_one() {
+        let mut found = Vec::new();
+        for byte in 0..=0x7f_u8 {
+            for piece in [char::from(byte).to_string(), format!("%{byte:02x}")] {
+                for (before, after) in [
+                    ("https://", "h.example/"),
+                    ("https://h", ".example/"),
+                    ("https://\u{fc}", ".example/"),
+                    ("https://h.example", ""),
+                    ("https://u", "@h.example/"),
+                    ("https://u:p", "@h.example/"),
+                    ("https://h.example:", "/"),
+                    ("https://h.example:8", "0/"),
+                    ("https://[::1", "]/"),
+                    ("https://192.0.2.1", "/"),
+                    ("https://h.example/a", "b"),
+                    ("https://h.example/?a", "b"),
+                    ("https://h.example/#a", "b"),
+                    ("mailto:a", "@h.example"),
+                    ("tel:1", "2"),
+                    ("cid:a", "@h.example"),
+                    ("data:image/png,a", "b"),
+                    ("#a", "b"),
+                ] {
+                    let text = format!("{before}{piece}{after}");
+                    for url in [link(&text), image(&text)].into_iter().flatten() {
+                        let ends = |it: char| it.is_ascii_control() || " \"<>`".contains(it);
+                        if url.contains(ends) {
+                            found.push((text.clone(), url));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(found, []);
     }
 
     #[test]
@@ -435,6 +665,99 @@ mod tests {
             for usage in [UrlUse::Link, UrlUse::Image, UrlUse::StyleImage] {
                 assert_eq!(read(text, usage), None, "{text:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_link_says_what_it_does_when_it_leads_nowhere() {
+        for (text, wanted) in [
+            ("javascript:alert(1)", LinkTarget::Script),
+            (" java\nscript:a", LinkTarget::Script),
+            ("javascript:", LinkTarget::IdleScript),
+            ("JavaScript: void(0) ;", LinkTarget::IdleScript),
+            ("javascript:return false;", LinkTarget::IdleScript),
+            ("vbscript:a", LinkTarget::VisualBasic),
+            ("data:text/html,a", LinkTarget::Data),
+            ("file:///a", LinkTarget::Other),
+            ("cid:a@b", LinkTarget::Other),
+            ("ms-word:ofe|u|https://h.example/", LinkTarget::Other),
+            ("", LinkTarget::Nowhere),
+            ("a.html", LinkTarget::Nowhere),
+            ("/a?b=c:d", LinkTarget::Nowhere),
+            ("https://", LinkTarget::Nowhere),
+            ("https://h example/", LinkTarget::Nowhere),
+        ] {
+            assert_eq!(LinkTarget::of(text), wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_host_is_in_disguise_when_its_reader_sees_another() {
+        for (text, wanted) in [
+            ("https://h.example/%61?a%62", false),
+            ("https://EVIL.example./", false),
+            ("https://b\u{fc}cher.example/", false),
+            ("https://\u{4f8b}\u{3048}\u{3002}example/", false),
+            ("https://\u{645}\u{6cc}\u{200c}\u{62e}.example/", false),
+            ("https://192.0.2.1/", false),
+            ("https://[2001:DB8:0::1]/", false),
+            ("https://user@h.example/", false),
+            ("https://a\"b.example/", false),
+            ("https://ex%61mple.com/", true),
+            ("https://pay\u{ad}pal.example/", true),
+            ("https://\u{ff45}vil.example/", true),
+            ("https://evil\u{ff0e}example/", true),
+            ("https://3221225985/", true),
+            ("https://0xc0.0.2.1/", true),
+        ] {
+            let LinkTarget::Address { is_disguised, .. } = LinkTarget::of(text) else {
+                panic!("an address: {text}");
+            };
+            assert_eq!(is_disguised, wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_is_read_again_is_the_same_and_in_no_disguise() {
+        let letters = "\u{fc}\u{4f8b}".repeat(200);
+        for host in [
+            "a\"b.example",
+            "a`b.example",
+            "\u{fc}\"b.example",
+            "ex%61mple.com",
+            "3221225985",
+            &"\"".repeat(HOST_MAX_BYTES / 3),
+            &"\"".repeat(HOST_MAX_BYTES / 3 + 1),
+            &letters,
+        ] {
+            let LinkTarget::Address { url, .. } = LinkTarget::of(&format!("https://{host}/"))
+            else {
+                assert!(host.len() > HOST_MAX_BYTES / 3, "{host}");
+                continue;
+            };
+            let again = LinkTarget::Address {
+                kind: UrlKind::Remote,
+                url: url.clone(),
+                is_disguised: false,
+            };
+            assert!(LinkTarget::of(&url) == again, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_elsewhere_in_the_message_or_in_the_page() {
+        let remote = PictureSource::Remote("https://h.example/a".to_owned());
+        assert_eq!(picture("//h.example/a"), remote);
+        assert_eq!(picture("CID:a%40b"), PictureSource::Part("a@b".to_owned()));
+        for text in ["", "a.png", "file:///a.png", "mailto:a@b"] {
+            assert_eq!(picture(text), PictureSource::Unknown, "{text}");
+        }
+        for (text, wanted) in [
+            ("data:,", true),
+            (" DA\nta:image/png,", true),
+            ("data", false),
+        ] {
+            assert_eq!(is_data(text), wanted, "{text}");
         }
     }
 

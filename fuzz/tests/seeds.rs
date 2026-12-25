@@ -1441,6 +1441,31 @@ fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// Messages with links, pictures and hidden texts.
+fn content_seeds() -> BTreeMap<String, Vec<u8>> {
+    let newsletter = manifest_dir().join(MARKUP).join("mail/newsletter.html");
+    let page = fs::read(newsletter).expect("a page is readable");
+    let typed = |start: &str, text: &[u8]| [start.as_bytes(), text].concat();
+    named([
+        (
+            "newsletter",
+            typed("Content-Type: text/html; charset=utf-8\r\n\r\n", &page),
+        ),
+        (
+            "addresses",
+            b"\r\nSee (https://a.example/x?y=http://b.example), www.c.example.\r\n".to_vec(),
+        ),
+        (
+            "alternative",
+            b"Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\n\r\nplain\r\n\
+              --b\r\nContent-Type: text/html\r\n\r\n<style>.a{display:none}@media print\
+              {.a{display:block}}</style><a href=//u@%61.example:8/><img src=cid:a width=600>\
+              shown</a><p class=a>hidden<p style=color:#fff>white\r\n--b--\r\n"
+                .to_vec(),
+        ),
+    ])
+}
+
 /// The hostile pages of `mime` and its ordinary ones.
 fn html_seeds() -> BTreeMap<String, Vec<u8>> {
     let mut wanted = BTreeMap::new();
@@ -1698,6 +1723,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("imap_signed_in", &imap_signed_in_seeds());
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("html", &html_seeds());
+    derived_seeds("message_content", &content_seeds());
     derived_seeds("css", &css_seeds());
     derived_seeds("picture_header", &picture_header_seeds());
     derived_seeds("content_url", &content_url_seeds());

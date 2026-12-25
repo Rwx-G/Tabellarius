@@ -2565,23 +2565,25 @@ So that the image-heavy junk I receive daily is caught without decoding images i
 **Then** the layer gives the names as they are, those that say the most first, to one call of `Reputation::ask`, which knows the form each service holds a domain in, asks once about each and leaves out the domains of this server
 **And** the domain of the sender and that of the author are asked about by the layer `connection` already: this layer leaves both out, or one listing would count twice (from story 4.5)
 **And** a message with more domains than are asked about (`left_out`) emits a signal of its own, since its author chose their number (from story 4.4)
+**And** the lists are asked about names alone: a link to an IP address has a signal of its own, since a list of domains holds none (from story 4.7)
 
-**Given** HTML with text hidden by zero font size, a colour equal to its background or `display:none`
+**Given** HTML with text hidden by a font size, a colour close to its background, `display:none` or another way Story 4.6 works out
 **When** the content layer runs
-**Then** a hidden-text signal fires with a strong score on its own, computed with the Story 4.6 CSS tokenizer
+**Then** a hidden-text signal fires with a strong score on its own, computed with the Story 4.6 CSS tokenizer, unless the text is one that honest mail hides: a short start before any text that shows, a few words, or what the page also shows (from story 4.7: nearly every newsletter has `display:none`, for its preheader and for its version for phones, and a colour one step off is as hidden as the same one)
 
 **Given** a message with a large image share, a single large image, remote-only images and little text, and no `List-Unsubscribe` header
 **When** the content layer runs
 **Then** image-count, image-bytes-to-text and remote-only signals fire from MIME structure, headers and image magic bytes only; no image is decoded in the main process (AD-19)
 **And** a picture written into the HTML as a `data:` address counts as an image of the message, and is told to the later layers as such: Story 4.9 hashes the parts of a message alone, and says nothing of these
+**And** they fire whether the header is there or not, and its absence adds points of its own (from story 4.7: the header says nothing of the shape, and anybody can write one)
 **And** a bulk-shaped message (bulk headers or sending-platform markers) without `List-Unsubscribe` emits the bulk-without-unsubscribe signal
 
 **Given** the image header and magic-byte readers
 **When** the PR tier runs
-**Then** they have a fuzz target, and MIME traversal keeps the 32-level and 1,000-part limits with the cyclic `message/rfc822` regression test passing (NFR-17)
+**Then** they have a fuzz target, which comes with the reader of image headers of Stories 4.9 and 4.14 (from story 4.7: this layer reads no image header itself), and MIME traversal keeps the 32-level and 1,000-part limits with the cyclic `message/rfc822` regression test passing (NFR-17)
 
-**Given** a corpus of the owner's image-heavy spam and of legitimate newsletters [ASSUMPTION: corpus collected from the owner's Modoboa Junk and Inbox, redacted]
-**When** the nightly tier runs
+**Given** a synthetic corpus of image-heavy spam and of legitimate newsletters in the repository, and a script the owner runs on an export of their own mail, kept outside of it, that prints shares only (from story 4.7: a decision of the owner, since no redaction makes real mail safe to publish)
+**When** the nightly tier runs, and the owner runs the script
 **Then** the share of image-heavy spam scored at or above the Junk threshold and the share of newsletters below it are reported, as the baseline SM-3 starts from
 
 ### Story 4.8: Enforce the dangerous-attachment policy and hash lists

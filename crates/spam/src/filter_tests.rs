@@ -1558,3 +1558,120 @@ async fn work_left_behind_is_counted_at_once() {
         tokio::time::resume();
     }
 }
+
+/// Asks for the texts of the message, and gives them to the test.
+fn reads_texts<N: Named>(
+    given: &Arc<std::sync::Mutex<Vec<Arc<crate::content::Content>>>>,
+) -> Server<N> {
+    let given = Arc::clone(given);
+    server::<N, _>(move |mail: Arc<Mail>, _, compute: Compute| {
+        let given = Arc::clone(&given);
+        async move {
+            let content = mail.content(&compute).await?;
+            given.lock().expect("not poisoned").push(content);
+            Ok(ServerReport::new())
+        }
+    })
+}
+
+/// Those of one round at once, and that of the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_texts_of_a_message_are_read_once_for_all_its_layers() {
+    let given = Arc::default();
+    let first = ServerRound::new()
+        .with(reads_texts::<First>(&given))
+        .with(reads_texts::<Second>(&given));
+    let layers = Layers::none()
+        .then_server(first)
+        .then_server(ServerRound::new().with(reads_texts::<Third>(&given)));
+    let memory = 64 * 1024 * 1024;
+    let purse = Arc::new(tokio::sync::Semaphore::new(memory));
+    let mut judge = Judge::with("reads-once", layers).await;
+    judge.filter = judge
+        .filter
+        .borrowing_from(Arc::new(Purse(Arc::clone(&purse))));
+    let mail = mail();
+    let verdict = judge.mail(&mail, &[1], Refusals::Made).await;
+    assert_eq!(causes(&verdict.findings), [None, None, None]);
+    {
+        let given = given.lock().expect("not poisoned");
+        assert_eq!((given.len(), &*given[0].text), (3, "Hello"));
+        assert!(given.iter().all(|it| Arc::ptr_eq(it, &given[0])));
+        // What is kept is counted, and no more than that.
+        assert_eq!(memory - purse.available_permits(), given[0].memory());
+    }
+    drop((given, mail));
+    drop(judge);
+    assert_eq!(purse.available_permits(), memory);
+}
+
+/// Without memory for a page the layers go on, and it is tried again for the
+/// next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_memory_nothing_is_read_and_it_is_told() {
+    let given: Arc<std::sync::Mutex<Vec<Arc<crate::content::Content>>>> = Arc::default();
+    let purse = Arc::new(tokio::sync::Semaphore::new(1_000));
+    let fills = Arc::clone(&purse);
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(reads_texts::<First>(&given)))
+        .then_server(ServerRound::new().with(server::<Second, _>(move |_, _, _| {
+            fills.add_permits(64 * 1024 * 1024);
+            async { Ok(points(1)) }
+        })))
+        .then_server(ServerRound::new().with(reads_texts::<Third>(&given)));
+    let mut judge = Judge::with("reads-nothing", layers).await;
+    judge.filter = judge.filter.borrowing_from(Arc::new(Purse(purse)));
+    let verdict = timeout(SOON, judge.one()).await.expect("it waits for none");
+    assert_eq!(causes(&verdict.findings), [None, None, None]);
+    let given = given.lock().expect("not poisoned");
+    let told: Vec<_> = given
+        .iter()
+        .map(|it| {
+            (
+                &*it.text,
+                it.unread.for_want_of_memory,
+                it.unread.past_a_limit,
+            )
+        })
+        .collect();
+    assert_eq!(told, [("", true, false), ("Hello", false, false)]);
+}
+
+/// Lends all that is asked for, once the reader has kept its thread for long.
+struct SlowLender(Arc<AtomicBool>);
+
+impl Lender for SlowLender {
+    fn lend(&self, _: usize) -> Option<Borrowed> {
+        if !self.0.swap(true, Ordering::Relaxed) {
+            std::thread::sleep(Quick::TIME * 5 / 4);
+        }
+        Some(Borrowed::new(()))
+    }
+}
+
+/// A layer whose own time is short is not late for what another one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_of_a_layer_does_not_go_by_while_another_reads() {
+    let given = Arc::default();
+    let has_started = Arc::new(AtomicBool::new(false));
+    let started = Arc::clone(&has_started);
+    let waits = server::<Quick, _>(move |mail: Arc<Mail>, _, compute: Compute| {
+        let started = Arc::clone(&started);
+        async move {
+            while !started.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+            mail.content(&compute).await?;
+            Ok(ServerReport::new())
+        }
+    });
+    let round = ServerRound::new()
+        .with(reads_texts::<First>(&given))
+        .with(waits);
+    let mut judge = Judge::with("waits-for-texts", Layers::none().then_server(round)).await;
+    judge.filter = judge
+        .filter
+        .borrowing_from(Arc::new(SlowLender(has_started)));
+    let verdict = timeout(SOON, judge.one()).await.expect("in time");
+    assert_eq!(causes(&verdict.findings), [None, None]);
+}

@@ -15,10 +15,13 @@ use std::path::PathBuf;
 
 use choice::Choice;
 use support::{Marks, Piece, Tag, check, pieces};
-use tabellarius_mime::{BlockRemote, Hiding, Html, ImagesLeftOut, Shown, UrlUse};
+use tabellarius_mime::{
+    BlockRemote, Hiding, Html, ImagesLeftOut, LinkTarget, PictureSource, Shown, UrlKind, UrlUse,
+};
 use tabellarius_types::limits::{
-    CSS_RULES_MAX, CSS_SELECTORS_MAX, CSS_SHEETS_MAX_BYTES, CSS_TOKENS_MAX, HTML_DEPTH_MAX,
-    HTML_NODES_MAX, HTML_PASSES_MAX_BYTES, HTML_SOURCE_MAX_BYTES, HTML_TAG_ATTRIBUTES_MAX,
+    CSS_RULES_MAX, CSS_SELECTORS_MAX, CSS_SHEETS_MAX_BYTES, CSS_TOKENS_MAX, HTML_ADDRESSES_MAX,
+    HTML_DEPTH_MAX, HTML_NODES_MAX, HTML_PASSES_MAX_BYTES, HTML_SOURCE_MAX_BYTES,
+    HTML_TAG_ATTRIBUTES_MAX,
 };
 
 /// What is around the body in a page that is clean.
@@ -269,6 +272,30 @@ fn an_address_is_asked_for_with_its_use() {
         uses("<a href=ftp://h.example/><img src=ftp://h.example/>"),
         []
     );
+}
+
+/// An address stays in its value whatever is in its host, its user or its port.
+#[test]
+fn no_character_of_an_address_ends_its_value() {
+    for byte in 0..=0x7f_u8 {
+        for (before, after) in [
+            ("//h", ".example/"),
+            ("//u", "@h.example/"),
+            ("//h.example:8", "/"),
+            ("//h.example/", ""),
+        ] {
+            // Encoded for the address, for the page and for the style.
+            let address =
+                format!("{before}%{byte:02x} onerror=alert(1){after}").replace(' ', "/**/");
+            let in_page = format!("{before}&#{byte};onclick=alert(1){after}");
+            let in_style = format!("{before}\\{byte:x} );color:red{after}");
+            check(&format!(
+                "<a href='{address}'>a</a><img src='{address}'><a href='{in_page}'>b</a>\
+                 <img src='{in_page}'><p style='background:url(\"{in_style}\")'>c</p>\
+                 <style>p{{background:url(\"{address}\")}}</style>"
+            ));
+        }
+    }
 }
 
 /// The message draws in its own place, whatever it says, and what speaks of
@@ -548,6 +575,100 @@ fn a_preheader_is_told_with_its_place_and_length() {
     let last = texts.texts.last().expect("the hidden text");
     assert_eq!((last.before, last.characters), (12, 250));
     assert_eq!(last.style.font_size, surely(0.0));
+}
+
+#[test]
+fn an_outline_has_the_links_and_pictures_of_the_page() {
+    let page = "<p>See <a href=https://a.example/><b>this</b> <img src=cid:x width=600px \
+        style=width:50%;max-width:40em></a> and<br>that<map><area href=javascript:run()></map>\
+        <a name=x>place</a><table background=//b.example/1><td>cell</table>\
+        <div style=background-image:url(//c.example/2)><p style=background:url(//d.example/)>x</div>\
+        <svg><a href=//no.example>";
+    let html = Html::read(page);
+    let page = html.outline(&mut || true).expect("nothing stops it");
+    let address = |url: &str| LinkTarget::Address {
+        kind: UrlKind::Remote,
+        url: url.to_owned(),
+        is_disguised: false,
+    };
+    let links: Vec<_> = page
+        .links
+        .iter()
+        .map(|it| (&it.target, it.is_area))
+        .collect();
+    let first = address("https://a.example/");
+    assert_eq!(links, [(&first, false), (&LinkTarget::Script, true)]);
+    let texts: Vec<_> = page
+        .texts
+        .texts
+        .iter()
+        .map(|it| (it.text.trim(), it.link, it.starts_line))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            ("See", None, true),
+            ("this", Some(0), false),
+            ("and", None, false),
+            ("that", None, true),
+            ("place", None, false),
+            ("cell", None, true),
+            ("x", None, true),
+        ]
+    );
+    let pictures: Vec<_> = page
+        .pictures
+        .iter()
+        .map(|it| (it.source.clone(), it.link, it.width, it.is_background))
+        .collect();
+    let behind = PictureSource::Remote("https://b.example/1".to_owned());
+    assert_eq!(
+        pictures,
+        [
+            // The share is of something nobody knows: what the attribute says.
+            (
+                PictureSource::Part("x".to_owned()),
+                Some(0),
+                Some(600.0),
+                false
+            ),
+            (behind, None, None, true),
+            (PictureSource::Unknown, None, None, true),
+        ]
+    );
+}
+
+#[test]
+fn an_outline_stops_when_it_is_told_to_and_keeps_to_the_limits() {
+    let html = Html::read(&"<p>a".repeat(100));
+    let mut left = 50;
+    let mut go_on = || {
+        left -= 1;
+        left > 0
+    };
+    assert!(html.outline(&mut go_on).is_none());
+    assert_eq!(left, 0);
+    for (count, is_cut) in [(HTML_ADDRESSES_MAX, false), (HTML_ADDRESSES_MAX + 1, true)] {
+        let html = Html::read(&"<a href=//a.example>a</a>".repeat(count));
+        let page = html.outline(&mut || true).expect("nothing stops it");
+        assert_eq!(page.links.len(), HTML_ADDRESSES_MAX);
+        assert_eq!(page.texts.is_cut, is_cut);
+    }
+}
+
+#[test]
+fn the_contrast_of_a_text_is_that_of_its_letters_as_they_show() {
+    for (style, wanted) in [
+        ("", 765.0),
+        ("color:#fff", 0.0),
+        ("color:#fefefe", 3.0),
+        ("color:rgba(0,0,0,0)", 0.0),
+        ("background:#123456;color:#123456", 0.0),
+    ] {
+        let html = Html::read(&format!("<p style='{style}'>a"));
+        let contrast = html.texts().texts[0].style.contrast();
+        assert_eq!(contrast, surely(wanted), "{style}");
+    }
 }
 
 #[test]

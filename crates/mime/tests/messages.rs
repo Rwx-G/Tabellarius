@@ -1989,3 +1989,75 @@ fn a_search_reads_a_text_without_what_turns_a_line() {
         assert_eq!(message.as_searched("another text"), "another text");
     }
 }
+
+/// The texts of `mail`: their part, whether they are HTML, whether they show.
+fn texts_of(mail: &str) -> Vec<(usize, bool, bool)> {
+    let texts = tabellarius_mime::text_parts(&tabellarius_mime::read(mail.as_bytes()));
+    texts
+        .iter()
+        .map(|it| (it.part, it.is_html, it.is_shown))
+        .collect()
+}
+
+#[test]
+fn of_an_alternative_the_part_most_readers_show_is_told() {
+    let alternative = |parts: &str| {
+        texts_of(&format!(
+            "Content-Type: multipart/alternative; boundary=b\n\n{parts}--b--\n"
+        ))
+    };
+    let (plain, html) = ("--b\n\na\n", "--b\nContent-Type: text/html\n\na\n");
+    assert_eq!(
+        alternative(&[plain, html].concat()),
+        [(1, false, false), (2, true, true)]
+    );
+    // Whatever their order: a page is what is shown.
+    assert_eq!(
+        alternative(&[html, plain].concat()),
+        [(1, true, true), (2, false, false)]
+    );
+    assert_eq!(
+        alternative(&[html, html].concat()),
+        [(1, true, false), (2, true, true)]
+    );
+    assert_eq!(
+        alternative(&[plain, plain].concat()),
+        [(1, false, false), (2, false, true)]
+    );
+    let related = "--b\nContent-Type: multipart/related; boundary=c\n\n\
+        --c\nContent-Type: text/html\n\na\n--c\n\nb\n--c--\n";
+    assert_eq!(
+        alternative(&[plain, related].concat()),
+        [(1, false, false), (3, true, true), (4, false, true)]
+    );
+}
+
+#[test]
+fn the_texts_of_a_message_are_not_those_it_attaches() {
+    let mail = "Content-Type: multipart/mixed; boundary=b\n\n--b\n\na\n\
+        --b\nContent-Type: message/rfc822\n\n\na\n\
+        --b\nContent-Disposition: attachment\n\na\n\
+        --b\nContent-Type: text/csv\n\na\n--b\nContent-Type: text/html\n\na\n--b--\n";
+    let texts: Vec<_> = texts_of(mail).iter().map(|it| (it.1, it.2)).collect();
+    assert_eq!(texts, [(false, true), (true, true)]);
+}
+
+#[test]
+fn the_start_of_a_text_is_decoded_alone() {
+    let mail = "Content-Type: text/plain; charset=utf-8\n\
+        Content-Transfer-Encoding: quoted-printable\n\na=C3=A9b=C3=A9\n";
+    let message = tabellarius_mime::read(mail.as_bytes());
+    let mut bodies = Bodies::new(&message, mail.as_bytes());
+    for (most, wanted) in [
+        (0, ("", true)),
+        (1, ("a", true)),
+        // Half of a character is none.
+        (4, ("a", true)),
+        (7, ("a\u{e9}", true)),
+        (100, ("a\u{e9}b\u{e9}\n", false)),
+    ] {
+        let (text, is_cut) = bodies.start_of_text(0, most).expect("a part");
+        assert_eq!((&*text, is_cut), wanted, "{most}");
+    }
+    assert_eq!(bodies.start_of_text(1, 1), Err(BodyError::NoSuchPart));
+}

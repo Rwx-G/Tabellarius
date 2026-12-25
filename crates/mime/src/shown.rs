@@ -1,6 +1,8 @@
 //! What a person sees of a message: whether it has a file, and the text of
 //! its parts, whose start is the preview.
 
+use std::collections::BTreeMap;
+
 use mail_parser::html_to_text;
 use tabellarius_types::limits::{MIME_PREVIEW_MAX_CHARS, MIME_PREVIEW_SOURCE_MAX_BYTES};
 use tabellarius_types::text::{on_one_line, shows_nothing};
@@ -8,7 +10,7 @@ use tabellarius_types::text::{on_one_line, shows_nothing};
 use crate::bodies::Budget;
 use crate::charset;
 use crate::kept::Stops;
-use crate::message::{Content, Disposition, Limit, Part};
+use crate::message::{Content, Disposition, Limit, Message, Part};
 
 /// The parts of the message itself, with their places: not those of the
 /// messages it holds.
@@ -75,6 +77,60 @@ pub(crate) fn has_attachment(parts: &[Part]) -> bool {
             && !is_shown_by_the_html
             && !(is_nameless && (is_text(part) || is_a_way_to_read_it))
     })
+}
+
+/// A text among the parts of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextPart {
+    /// Its place in [`Message::parts`].
+    pub part: usize,
+    /// Whether it is HTML; plain otherwise.
+    pub is_html: bool,
+    /// Whether most readers show it. Of a `multipart/alternative` they show the
+    /// last part that has HTML, or the last one that has a text.
+    pub is_shown: bool,
+}
+
+/// The texts of `message` that are no attachment, in their order. Those of the
+/// messages it holds are not among them: a reader opens each on its own.
+///
+/// ```
+/// use tabellarius_mime::{read, text_parts};
+///
+/// let mail = b"Content-Type: multipart/alternative; boundary=b\n\n\
+///     --b\n\nplain\n--b\nContent-Type: text/html\n\n<p>page\n--b--\n";
+/// let parts = text_parts(&read(mail));
+/// let seen: Vec<_> = parts.iter().map(|it| (it.part, it.is_html, it.is_shown)).collect();
+/// assert_eq!(seen, [(1, false, false), (2, true, true)]);
+/// ```
+pub fn text_parts(message: &Message) -> Vec<TextPart> {
+    let parts = &message.parts;
+    // Each part up from a text with the alternative that holds it.
+    let ways_up = |part: usize| {
+        let above = |part: usize| parts[part].parent.map(|holder| (part, holder));
+        std::iter::successors(above(part), move |&(_, holder)| above(holder))
+            .filter(|&(_, holder)| is_multipart(&parts[holder], "alternative"))
+    };
+    let mut texts: Vec<_> = own(parts)
+        .filter(|(_, part)| is_text(part))
+        .map(|(place, part)| TextPart {
+            part: place,
+            is_html: part.media_subtype == "html",
+            is_shown: true,
+        })
+        .collect();
+    let mut chosen: BTreeMap<usize, (bool, usize)> = BTreeMap::new();
+    for text in &texts {
+        for (way, holder) in ways_up(text.part) {
+            let best = chosen.entry(holder).or_default();
+            *best = (*best).max((text.is_html, way));
+        }
+    }
+    for text in &mut texts {
+        text.is_shown = ways_up(text.part)
+            .all(|(way, holder)| chosen.get(&holder).is_none_or(|&(_, best)| best == way));
+    }
+    texts
 }
 
 /// How much of a text is wanted.

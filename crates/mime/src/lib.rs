@@ -68,8 +68,9 @@ pub use described::{
 };
 pub use header_texts::header_texts;
 pub use html::{
-    BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, MessageUrl,
-    RewriteUrl, Shown, StyledText, StyledTexts, TextStyle, UrlKind, UrlUse,
+    BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, LinkTarget,
+    MessageUrl, Outline, PageLink, PagePicture, PictureSource, RewriteUrl, Shown, StyledText,
+    StyledTexts, TextStyle, UrlKind, UrlUse,
 };
 pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,
@@ -78,4 +79,5 @@ pub use message::{
 pub use picture::{GifFrames, PictureHeader, PictureType, is_other_picture, show_first_frame};
 pub use read::read;
 pub use searchable::searchable_text;
+pub use shown::{TextPart, text_parts};
 pub use transfer::{Decoding, Stretches};

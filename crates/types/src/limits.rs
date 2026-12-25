@@ -3467,6 +3467,74 @@ const _: () = assert!(
     "one message fills the share of its network, or a few networks the table"
 );
 
+/// The bytes of the texts of one message, as transferred, that are read for the
+/// spam layers, all parts together: those a reader sees first. Gmail cuts a page
+/// at 102 kilobytes. What follows is told as not read. A value chosen by story
+/// 4.7: ten times what Gmail shows, and half of what a page may have.
+pub const SPAM_TEXT_SOURCE_MAX_BYTES: usize = 1024 * 1024;
+
+/// How little of those texts is still read while there is not the memory for
+/// more.
+pub const SPAM_TEXT_SOURCE_MIN_BYTES: usize = 16 * 1024;
+
+/// The most memory it takes to read `source` bytes of those texts, what is kept
+/// of them included. `sh scripts/check.sh cost` holds the code to it.
+pub const fn spam_text_memory_bytes(source: usize) -> usize {
+    let first = if source < SPAM_TEXT_FIRST_BYTES {
+        source
+    } else {
+        SPAM_TEXT_FIRST_BYTES
+    };
+    let by_size =
+        SPAM_TEXT_MEMORY_PER_FIRST_BYTE * first + SPAM_TEXT_MEMORY_PER_BYTE * (source - first);
+    SPAM_CONTENT_MAX_BYTES
+        + if by_size < SPAM_TEXT_MEMORY_MAX_BYTES {
+            by_size
+        } else {
+            SPAM_TEXT_MEMORY_MAX_BYTES
+        }
+}
+
+/// See [`spam_text_memory_bytes`]. These four are chosen by story 4.7 from what
+/// it measured: a style sheet of the shortest rules takes the most for its size,
+/// and the limits on rules and nodes slow the growth, then end it.
+pub const SPAM_TEXT_FIRST_BYTES: usize = 32 * 1024;
+
+/// See [`spam_text_memory_bytes`].
+pub const SPAM_TEXT_MEMORY_PER_FIRST_BYTE: usize = 320;
+
+/// See [`spam_text_memory_bytes`].
+pub const SPAM_TEXT_MEMORY_PER_BYTE: usize = 128;
+
+/// See [`spam_text_memory_bytes`].
+pub const SPAM_TEXT_MEMORY_MAX_BYTES: usize = 28 * 1024 * 1024;
+
+const _: () = assert!(
+    spam_text_memory_bytes(SPAM_TEXT_SOURCE_MAX_BYTES) as u64 <= DELIVERY_JUDGED_MEMORY_BYTES / 2,
+    "the largest page leaves no memory to judge another message"
+);
+
+/// The shown text kept of one message for its spam layers, in bytes.
+pub const SPAM_SHOWN_TEXT_MAX_BYTES: usize = 64 * 1024;
+
+/// The links kept of one message for its spam layers, those most seen first,
+/// and as many pictures, the largest first. The others are counted.
+pub const SPAM_LINKS_MAX: usize = 256;
+
+/// The start kept of the address of one link, in bytes. Its host is kept apart.
+pub const SPAM_LINK_ADDRESS_MAX_BYTES: usize = 2 * 1024;
+
+/// The start kept of the text of one link, in bytes.
+pub const SPAM_LINK_TEXT_MAX_BYTES: usize = 256;
+
+/// The addresses, hosts and texts of those links and pictures, together.
+pub const SPAM_LINKS_MAX_BYTES: usize = 256 * 1024;
+
+/// The most memory taken by what is kept of the texts of one message for as long
+/// as it is judged.
+pub const SPAM_CONTENT_MAX_BYTES: usize =
+    2 * SPAM_SHOWN_TEXT_MAX_BYTES + SPAM_LINKS_MAX_BYTES + SPAM_LINKS_MAX * 512;
+
 /// The signals kept of one spam layer for one message. The points of the
 /// others count all the same.
 pub const SPAM_SIGNALS_PER_LAYER_MAX: usize = 32;

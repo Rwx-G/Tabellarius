@@ -284,7 +284,7 @@ impl Question {
 }
 
 /// Counted as waiting, until this is dropped.
-struct ForATurn<'a>(&'a Question);
+pub(crate) struct ForATurn<'a>(&'a Question);
 
 impl<'a> ForATurn<'a> {
     fn new(question: &'a Question) -> Self {
@@ -373,6 +373,12 @@ impl Compute {
         for job in jobs.iter().filter_map(Weak::upgrade) {
             job.pass(Phase::LeftAlone);
         }
+    }
+
+    /// Counts the layer as waiting until the answer is dropped, for work of
+    /// another layer: its time goes by only while work of its own runs.
+    pub(crate) fn waits(&self) -> ForATurn<'_> {
+        ForATurn::new(&self.question)
     }
 
     /// `bytes` of memory beside that of the message, or none when there are not

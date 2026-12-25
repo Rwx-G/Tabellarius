@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tabellarius_types::limits::CSS_MATCH_STEPS_MAX;
 use tabellarius_types::text::shows_nothing;
 
-use super::elements::{Fate, fate, is_in_a_line, is_of_a_table};
+use super::elements::{Fate, breaks_the_line, fate, is_address, is_in_a_line, is_of_a_table};
+use super::outline::{Outline, PagePicture, Places};
 use super::tree::{Data, Id, Step, Tree};
 use crate::css::colors::{self, Color, Read, legacy};
 use crate::css::length::{Length, limited};
@@ -274,6 +275,18 @@ pub struct TextStyle {
     pub hidings: Hidings,
 }
 
+impl TextStyle {
+    /// How far the colour of the letters, as it shows, is from the one behind
+    /// them: 0 for the same, 765 for black on white.
+    pub fn contrast(&self) -> Shown<f32> {
+        self.color.with(
+            self.background,
+            |color, behind| Some(distance(color?.over(behind?), behind)),
+            &lesser,
+        )
+    }
+}
+
 /// What the elements in one take from it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Around {
@@ -337,6 +350,12 @@ pub struct StyledText<'x> {
     /// The characters of the texts before it in the page, counted likewise,
     /// whether they show or not.
     pub before: usize,
+    /// Whether it starts a line: something that is not in the line of a text
+    /// stands between it and the text before. By the elements alone, not by
+    /// their style.
+    pub starts_line: bool,
+    /// The link it is in, by its place among those of the page.
+    pub link: Option<usize>,
     /// How it shows. Shared by the texts one after the other that show alike.
     pub style: Arc<TextStyle>,
 }
@@ -347,6 +366,8 @@ impl std::fmt::Debug for StyledText<'_> {
         f.debug_struct("StyledText")
             .field("characters", &self.characters)
             .field("before", &self.before)
+            .field("starts_line", &self.starts_line)
+            .field("link", &self.link)
             .field("style", &self.style)
             .finish_non_exhaustive()
     }
@@ -354,7 +375,7 @@ impl std::fmt::Debug for StyledText<'_> {
 
 /// The texts of a page, in its order. One whose characters all show nothing
 /// is left out.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StyledTexts<'x> {
     /// The texts.
     pub texts: Vec<StyledText<'x>>,
@@ -642,16 +663,8 @@ impl<'s> Rules<'s> {
         }
     }
 
-    /// The style of `element`, which is in one of the style `around`. `root`
-    /// is the size of the text of the page.
-    fn style_of(
-        &mut self,
-        tree: &Tree,
-        element: Id,
-        around: &Around,
-        root: Shown<f32>,
-        link: Color,
-    ) -> Around {
+    /// What is said of `element`, whose colour is `link` when it is one.
+    fn said_of(&mut self, tree: &Tree, element: Id, link: Color) -> Said {
         let mut said = Said::new();
         add_hints(&mut said, tree, element, link);
         self.add_to(&mut said, tree, element);
@@ -669,7 +682,20 @@ impl<'s> Rules<'s> {
         for saying in &says {
             said.say(saying, rank, Holds::Yes);
         }
-        let mut found = computed(&said, around, root);
+        said
+    }
+
+    /// The style of `element`, of which this is `said` and which is in one of
+    /// the style `around`. `root` is the size of the text of the page.
+    fn style_by(
+        &mut self,
+        said: &Said,
+        tree: &Tree,
+        element: Id,
+        around: &Around,
+        root: Shown<f32>,
+    ) -> Around {
+        let mut found = computed(said, around, root);
         hide_by_element(&mut found, tree, element, &mut self.steps);
         if self.is_spent() {
             // Any rule may say something else.
@@ -1196,22 +1222,74 @@ fn shift(said: &Said, pixels: Pixels<'_>, position: Shown<Position>) -> Shown<f3
     margins.with(sides, sum, &greater)
 }
 
+/// The width and the height the page gives a picture, in pixels: those of its
+/// style, before those of its attributes, before the most its style allows.
+fn stated_size(
+    said: &Said,
+    tree: &Tree,
+    element: Id,
+    font: Option<f32>,
+    root: Option<f32>,
+) -> [Option<f32>; 2] {
+    let styled = |property: Property| {
+        let Some((_, Value::Is(Says::Length(length)))) = said.surely[property as usize] else {
+            return None;
+        };
+        let size = length.resolved(font.unwrap_or(FONT_SIZE), root.unwrap_or(FONT_SIZE), None)?;
+        Some(size.max(0.0))
+    };
+    let attribute = |name: &str| {
+        let value = tree.attribute(element, name)?.trim();
+        let digits = value.trim_end_matches(|it: char| it.is_ascii_alphabetic());
+        let size: f32 = digits.trim_end().parse().ok()?;
+        (size.is_finite() && size >= 0.0).then_some(size)
+    };
+    [
+        (Property::Width, "width", Property::MaxWidth),
+        (Property::Height, "height", Property::MaxHeight),
+    ]
+    .map(|(own, name, most)| {
+        styled(own)
+            .or_else(|| attribute(name))
+            .or_else(|| styled(most))
+    })
+}
+
 /// The size of the text of the page, in pixels, when a style surely sets it.
 pub(super) fn root_size(tree: &Tree, sheets: &Sheets<'_>) -> Option<f32> {
     let page = tree.elements().find(|&id| tree.name(id) == Some("html"))?;
     let mut rules = Rules::of(sheets);
     let around = Around::PAGE;
-    let style = rules.style_of(tree, page, &around, around.style.font_size, Color::LINK);
+    let said = rules.said_of(tree, page, Color::LINK);
+    let style = rules.style_by(&said, tree, page, &around, around.style.font_size);
     let size = style.style.font_size.value?;
     (size != FONT_SIZE).then_some(size)
 }
 
-pub(super) fn texts<'x>(
+/// `style`, shared with the one before when it is the same.
+fn shared(last: &mut Option<Arc<TextStyle>>, style: TextStyle) -> Arc<TextStyle> {
+    match last {
+        Some(known) if **known == style => Arc::clone(known),
+        _ => Arc::clone(last.insert(Arc::new(style))),
+    }
+}
+
+/// An element that is open.
+struct Open {
+    id: Id,
+    around: Around,
+    /// The link it is in, or is.
+    link: Option<usize>,
+}
+
+/// What a page shows, `None` once `go_on` says to stop. It is asked at each node.
+pub(super) fn outline<'x>(
     tree: &'x Tree,
     sheets: &Sheets<'_>,
     other_sheets: usize,
     is_cut: bool,
-) -> StyledTexts<'x> {
+    go_on: &mut dyn FnMut() -> bool,
+) -> Option<Outline<'x>> {
     let mut rules = Rules::of(sheets);
     let link = tree
         .elements()
@@ -1226,10 +1304,17 @@ pub(super) fn texts<'x>(
         other_sheets: other_sheets + sheets.imports,
         is_cut: is_cut || sheets.is_cut,
     };
-    let mut open: Vec<(Id, Around)> = Vec::new();
+    let mut places = Places::new();
+    let mut last = None;
+    let mut starts_line = true;
+    let mut open: Vec<Open> = Vec::new();
     let mut walk = tree.walk(Tree::top());
     while let Some(step) = walk.next() {
-        let around = open.last().map_or(&Around::PAGE, |(_, around)| around);
+        if !go_on() {
+            return None;
+        }
+        let around = open.last().map_or(&Around::PAGE, |open| &open.around);
+        let in_link = open.last().and_then(|open| open.link);
         match step {
             Step::Enter(id) => match tree.data(id) {
                 Data::Text(text) => {
@@ -1240,16 +1325,13 @@ pub(super) fn texts<'x>(
                         })
                         .count();
                     if characters > 0 {
-                        let before = found.texts.last().map(|text| &text.style);
-                        let style = match before {
-                            Some(style) if **style == around.style => Arc::clone(style),
-                            _ => Arc::new(around.style),
-                        };
                         found.texts.push(StyledText {
                             text,
                             characters,
                             before: found.characters,
-                            style,
+                            starts_line: std::mem::take(&mut starts_line),
+                            link: in_link,
+                            style: shared(&mut last, around.style),
                         });
                         found.characters += characters;
                     }
@@ -1259,23 +1341,64 @@ pub(super) fn texts<'x>(
                     is_html: true,
                     ..
                 } if fate(name) != Fate::Removed => {
-                    let style = rules.style_of(tree, id, around, root, link);
-                    if &**name == "html" {
+                    let said = rules.said_of(tree, id, link);
+                    let style = rules.style_by(&said, tree, id, around, root);
+                    let name = &**name;
+                    if name == "html" {
                         root = style.style.font_size;
                     }
-                    open.push((id, style));
+                    starts_line |= breaks_the_line(name);
+                    let address = |attribute: &str| tree.attribute(id, attribute);
+                    let mut leads_to = in_link;
+                    if let Some(target) = address("href").filter(|_| matches!(name, "a" | "area")) {
+                        leads_to = places.link(target, name == "area");
+                    }
+                    let is_image = name == "img";
+                    let behind = address("background")
+                        .filter(|it| is_address(name, "background") && !it.trim().is_empty());
+                    let is_over = |style: &TextStyle| style.is_over_image.value == Some(true);
+                    let has_behind =
+                        behind.is_some() || (is_over(&style.style) && !is_over(&around.style));
+                    if is_image || has_behind {
+                        let source = if is_image { address("src") } else { behind };
+                        let [width, height] = if is_image {
+                            let font = style.style.font_size.value;
+                            stated_size(&said, tree, id, font, root.value)
+                        } else {
+                            [None; 2]
+                        };
+                        let source = places.source(source);
+                        places.pictures.push(PagePicture {
+                            source,
+                            is_background: !is_image,
+                            width,
+                            height,
+                            link: leads_to,
+                            style: shared(&mut last, style.style),
+                        });
+                    }
+                    open.push(Open {
+                        id,
+                        around: style,
+                        link: leads_to,
+                    });
                 }
                 _ => walk.pass(id),
             },
             Step::Leave(id) => {
-                if open.last().is_some_and(|&(entered, _)| entered == id) {
+                if open.last().is_some_and(|open| open.id == id) {
                     open.pop();
+                    starts_line |= tree.name(id).is_some_and(breaks_the_line);
                 }
             }
         }
     }
-    found.is_cut |= rules.is_cut || rules.is_spent();
-    found
+    found.is_cut |= rules.is_cut || rules.is_spent() || places.is_cut;
+    Some(Outline {
+        texts: found,
+        links: places.links,
+        pictures: places.pictures,
+    })
 }
 
 fn uncertain(style: TextStyle) -> TextStyle {
@@ -1893,13 +2016,8 @@ mod tests {
             let mut rules = Rules::of(&sheets);
             let paragraph = html.tree.elements().last().expect("the paragraph");
             let page = Around::PAGE;
-            rules.style_of(
-                &html.tree,
-                paragraph,
-                &page,
-                page.style.font_size,
-                Color::LINK,
-            );
+            let said = rules.said_of(&html.tree, paragraph, Color::LINK);
+            rules.style_by(&said, &html.tree, paragraph, &page, page.style.font_size);
             rules.steps
         };
         assert_eq!(steps("color:red;opacity:0;width:0") - steps("color:red"), 2);

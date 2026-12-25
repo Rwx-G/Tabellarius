@@ -199,6 +199,26 @@ impl<'x> Bodies<'x> {
         Ok(charset::body(charset, &decoded, false).into_owned())
     }
 
+    /// The start of that text: what the first `most` bytes of the body give, as
+    /// transferred, and whether there are more.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Bodies::decoded`].
+    pub fn start_of_text(&mut self, part: usize, most: usize) -> Result<(String, bool), BodyError> {
+        let part = self.part(part)?;
+        self.open(part.source)?;
+        let body = in_source(self.bytes, &self.opened, part.source)
+            .and_then(|source| source.get(part.body.clone()))
+            .ok_or(BodyError::NoSuchPart)?;
+        let start = &body[..body.len().min(most)];
+        let is_cut = start.len() < body.len();
+        let decoded = self.budget.decode(&part.encoding, start);
+        let decoded = decoded.ok_or(BodyError::OverBudget)?;
+        let text = charset::body(part.charset.as_deref(), &decoded, is_cut);
+        Ok((text.into_owned(), is_cut))
+    }
+
     fn part(&self, part: usize) -> Result<&'x Part, BodyError> {
         self.message.parts.get(part).ok_or(BodyError::NoSuchPart)
     }

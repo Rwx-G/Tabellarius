@@ -12,7 +12,10 @@ use html5ever::TokenizerResult;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
-use tabellarius_mime::{CONTAINER_CLASS, Html, MessageUrl, RewriteUrl, Shown, UrlUse};
+use tabellarius_mime::{
+    CONTAINER_CLASS, Html, LinkTarget, MessageUrl, Outline, PictureSource, RewriteUrl, Shown,
+    UrlKind, UrlUse,
+};
 use tabellarius_types::limits::HTML_DEPTH_MAX;
 
 /// A start tag, its attributes as a browser has them.
@@ -534,7 +537,10 @@ pub fn check(text: &str) {
         );
     }
 
+    let page = html.outline(&mut || true).expect("nothing stops it");
+    check_places(&page);
     let styled = html.texts();
+    assert_eq!(styled, page.texts);
     let mut before = 0;
     for text in &styled.texts {
         assert_eq!(text.before, before);
@@ -553,6 +559,36 @@ pub fn check(text: &str) {
         check_shown(style.is_visible, |_| true);
     }
     assert_eq!(styled.characters, before);
+}
+
+fn check_places(page: &Outline<'_>) {
+    let is_one = |link: Option<usize>| link.is_none_or(|link| link < page.links.len());
+    assert!(page.texts.texts.iter().all(|text| is_one(text.link)));
+    for link in &page.links {
+        if let LinkTarget::Address { kind, url, .. } = &link.target {
+            assert_ne!(*kind, UrlKind::Data);
+            // What is read of an address is read the same again.
+            let LinkTarget::Address {
+                url: again,
+                is_disguised,
+                ..
+            } = LinkTarget::of(url)
+            else {
+                panic!("no address any more: {url}");
+            };
+            assert_eq!((&again, is_disguised), (url, false));
+        }
+    }
+    for picture in &page.pictures {
+        assert!(is_one(picture.link));
+        for side in [picture.width, picture.height].into_iter().flatten() {
+            assert!(side.is_finite() && side >= 0.0);
+        }
+        check_shown(picture.style.contrast(), |it| (0.0..=765.0).contains(&it));
+        if let PictureSource::Remote(url) = &picture.source {
+            assert!(url.starts_with("http://") || url.starts_with("https://"));
+        }
+    }
 }
 
 fn check_shown<T: Copy + PartialEq + std::fmt::Debug>(shown: Shown<T>, is_one: impl Fn(T) -> bool) {
