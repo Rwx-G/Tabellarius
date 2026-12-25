@@ -118,7 +118,7 @@ fn before<'n>(name: &'n str, ending: &str) -> Option<&'n str> {
 
 /// The part of `host` that somebody registered: its last two labels, or one more
 /// than what is shared. An address is its own.
-pub(super) fn registered(host: &str) -> &str {
+pub(crate) fn registered(host: &str) -> &str {
     if address_of(host).is_some() {
         return host;
     }

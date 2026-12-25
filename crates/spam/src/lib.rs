@@ -58,6 +58,11 @@
 //! ([`TextHash`]) with the list of the server, which the ops of [`SpamFamily`]
 //! change.
 //!
+//! # What an account learned
+//!
+//! [`statistics`] has the examples of an account, and what they say of a message.
+//! No layer uses them yet.
+//!
 //! # Judging changes nothing
 //!
 //! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
@@ -94,6 +99,7 @@ mod rejections;
 pub mod reputation;
 mod score;
 mod standing;
+pub mod statistics;
 #[cfg(test)]
 mod test_support;
 mod texts;

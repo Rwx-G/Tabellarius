@@ -40,10 +40,14 @@ use tabellarius_queue::{
     DropReason, Envelope, Findings, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
     Recipient as EnvelopeRecipient, Returned,
 };
+use tabellarius_spam::content::Content;
+use tabellarius_spam::statistics::{
+    Example, Label, Said, Source, Tokens, Training, sign_with, train, untrain,
+};
 use tabellarius_spam::{
-    AddSpamText, Cause, Compute, Filter, Layers, Mail, PruneSpamTexts, Refusals, RemoveSpamText,
-    Score, ServerFindings, ServerLayer, ServerReport, ServerRound, SpamFamily, SpamOp, TextHash,
-    Thresholds,
+    AddSpamText, AuthorProof, Cause, Compute, Facts, Filter, Layers, Mail, PruneSpamTexts,
+    Refusals, RemoveSpamText, Score, ServerFindings, ServerLayer, ServerReport, ServerRound,
+    SpamFamily, SpamOp, TextHash, Thresholds,
 };
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
@@ -55,7 +59,7 @@ use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId};
+use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId, MessageId};
 use tabellarius_types::limits::{
     CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
 };
@@ -310,7 +314,7 @@ impl Run<'_> {
 
     /// Ops the last of which is of the variant `name`, about one of a few texts
     /// that are on the list or not.
-    fn spam(&mut self, name: &str) -> Vec<SpamOp> {
+    fn spam_text(&mut self, name: &str) -> Vec<SpamOp> {
         let hash = |run: &mut Self| {
             let byte = u8::try_from(run.generator.below(5)).expect("small");
             TextHash::try_from(vec![byte; SPAM_TEXT_HASH_BYTES]).expect("a hash")
@@ -1064,6 +1068,65 @@ impl Run<'_> {
         }
     }
 
+    /// Has the first account learn from some of nine messages, then makes an op
+    /// of the variant `name`: a label for one it did not learn from, the other one
+    /// for one it did, or none any more.
+    async fn submit_example(&mut self, name: &str) {
+        let (home, store) = (account(HOME), Arc::clone(&self.store));
+        let picked = MessageId::from_allocated(
+            NonZeroU64::new(1 + self.generator.below(9)).expect("not zero"),
+        );
+        let example = |run: &mut Self, label| {
+            let words = (0..run.generator.below(9)).map(|_| run.generator.below(20));
+            let words: String = words.map(|word| format!("word{word:b} ")).collect();
+            let mail = format!("From: user@example.net\r\n\r\n{words}\r\n");
+            let (message, facts) = (tabellarius_mime::read(mail.as_bytes()), Facts::new());
+            let said = Said {
+                message: &message,
+                bytes: mail.as_bytes(),
+                content: &Content::of(&message, mail.as_bytes()),
+                facts: &facts,
+                proof: AuthorProof::Undetermined,
+            };
+            let tokens = Tokens::of(&said, &sign_with(&run.store), &mut || true);
+            let at = AT + i64::try_from(run.generator.below(1000)).expect("small");
+            let tokens = tokens.expect("nothing stopped it");
+            Example::new(picked, label, Source::User, at, &tokens)
+        };
+        let labels = match self.generator.below(2) {
+            0 => [Label::Spam, Label::Wanted],
+            _ => [Label::Wanted, Label::Spam],
+        };
+        // Each step is made for the state the one before it leaves.
+        let unknown = untrain(&store, home, vec![picked]).await.expect("planned");
+        self.write_training(unknown).await;
+        let given = example(self, labels[0]);
+        let first = train(&store, home, vec![given]).await.expect("planned");
+        self.write_training(first).await;
+        match name {
+            "RecordExample" => {}
+            "RelabelExamples" => {
+                let given = example(self, labels[1]);
+                let other = train(&store, home, vec![given]).await.expect("planned");
+                assert!(!other.is_empty());
+                self.write_training(other).await;
+            }
+            "ForgetExamples" => {
+                let undone = untrain(&store, home, vec![picked]).await.expect("planned");
+                assert!(!undone.is_empty());
+                self.write_training(undone).await;
+            }
+            _ => panic!("no generator for {name} of spam: add one here with the variant"),
+        }
+    }
+
+    async fn write_training(&mut self, training: Training) {
+        if !training.is_empty() {
+            let home = DatabaseName::Account(account(HOME));
+            self.commit(home, |_, batch| training.add_to(batch)).await;
+        }
+    }
+
     /// Commits a random op of the variant `name` of `family`.
     async fn submit(&mut self, family: &str, name: &str) {
         match (family, name) {
@@ -1214,6 +1277,9 @@ impl Run<'_> {
             ("mailbox", name) => self.submit_mailbox(name).await,
             ("queue", name) => self.submit_queue(name).await,
             ("pim", name) => self.submit_pim(name).await,
+            ("spam", name @ ("RecordExample" | "RelabelExamples" | "ForgetExamples")) => {
+                self.submit_example(name).await;
+            }
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);
@@ -1223,7 +1289,7 @@ impl Run<'_> {
             }
             ("spam", name) => {
                 self.commit(GLOBAL, |run, batch| {
-                    for op in run.spam(name) {
+                    for op in run.spam_text(name) {
                         batch.push::<SpamFamily>(op);
                     }
                 })

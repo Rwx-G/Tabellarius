@@ -392,3 +392,10 @@ path = "fuzz_targets/message_content.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "spam_tokens"
+path = "fuzz_targets/spam_tokens.rs"
+test = false
+doc = false
+bench = false

@@ -2,7 +2,7 @@
 # Measures the content layer of the spam filter on your own mail: what share of
 # your spam and of your honest mail it files in Junk, and for which signs.
 #
-#   sh scripts/score-mail.sh SPAM_DIR HAM_DIR
+#   sh scripts/score-mail.sh [--learn] SPAM_DIR HAM_DIR
 #
 # Each directory is a Maildir or a tree of files with one message each. They
 # are mounted read only in a container without a network, and only shares are
@@ -10,8 +10,12 @@
 # place of a file, not in an error either. A file that cannot be judged is
 # counted, by why. Keep the mail outside of the repository.
 #
-# No reputation service is asked, who sent a message is not checked and no
-# word is learned, so the scores of spam are lower than those of a server.
+# With --learn, the statistics learn from the older two thirds of the mail, by the
+# dates of the messages, and judge the rest: with a few examples and with many,
+# and with words taken together within two distances.
+#
+# No reputation service is asked, who sent a message is not checked and, without
+# --learn, no word is learned, so the scores of spam are lower than those of a server.
 #
 # The first run builds the program in the CI image, with the network and
 # without the mail. TABELLARIUS_TARGET_VOLUME names the volume of the build
@@ -22,8 +26,13 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(cd "$HERE" && (pwd -W 2>/dev/null || pwd))
 export MSYS_NO_PATHCONV=1
 
+LEARN=
+if [ "${1:-}" = --learn ]; then
+  LEARN=--learn
+  shift
+fi
 if [ $# -ne 2 ]; then
-  echo "usage: sh scripts/score-mail.sh SPAM_DIR HAM_DIR" >&2
+  echo "usage: sh scripts/score-mail.sh [--learn] SPAM_DIR HAM_DIR" >&2
   exit 2
 fi
 
@@ -82,7 +91,7 @@ docker run --rm --init --name "$NAME" --platform linux/amd64 --network none --re
   --mount "type=bind,\"source=$SPAM\",target=/mail/spam,readonly" \
   --mount "type=bind,\"source=$HAM\",target=/mail/ham,readonly" \
   -v "$TARGET:/target:ro" "$IMAGE" \
-  /target/release/examples/score_mail /mail/spam /mail/ham 2>/dev/null &
+  /target/release/examples/score_mail $LEARN /mail/spam /mail/ham 2>/dev/null &
 RUNNING=$!
 if ! wait "$RUNNING"; then
   echo "the mail could not be measured: a directory has no message that can be read, or Docker cannot mount it" >&2

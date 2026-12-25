@@ -1,0 +1,10 @@
+Content-Type: multipart/alternative; boundary=b
+
+--b
+
+plain
+--b
+Content-Type: text/html
+
+<style>.a{display:none}@media print{.a{display:block}}</style><a href=//u@%61.example:8/><img src=cid:a width=600>shown</a><p class=a>hidden<p style=color:#fff>white
+--b--

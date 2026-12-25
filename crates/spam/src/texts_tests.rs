@@ -210,7 +210,7 @@ async fn a_text_is_listed_until_it_is_taken_off_or_old() {
     // Once more dates it anew.
     submit(&site, [add(first, AT + 3)]).await;
     let remove = SpamOp::RemoveSpamText(RemoveSpamText { hash: third });
-    submit(&site, [remove, remove]).await;
+    submit(&site, [remove.clone(), remove]).await;
     site.start_again().await;
     let hashes = |texts: Vec<ListedText>| texts.iter().map(|text| text.hash).collect::<Vec<_>>();
     assert_eq!(hashes(listed(&site).await), [first, second]);

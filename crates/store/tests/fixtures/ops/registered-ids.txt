@@ -85,5 +85,8 @@
 12 spam 1 AddSpamText grows
 12 spam 2 RemoveSpamText does-not-grow
 12 spam 3 PruneSpamTexts does-not-grow
+12 spam 4 RecordExample grows
+12 spam 5 RelabelExamples grows
+12 spam 6 ForgetExamples does-not-grow
 13 pim 1 RecordRecipients grows
 13 pim 2 DemoteAddress grows

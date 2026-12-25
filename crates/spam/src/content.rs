@@ -34,6 +34,7 @@ use crate::mail::Mail;
 
 pub use layer::MessageContent;
 pub use links::{Address, Link, Picture, PictureFile, Place, Target};
+pub(crate) use names::registered;
 pub use redirects::Unwrapped;
 
 /// What the texts of a message say and where they lead.

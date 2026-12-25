@@ -3570,6 +3570,75 @@ pub const SPAM_LINKS_MAX_BYTES: usize = 256 * 1024;
 pub const SPAM_CONTENT_MAX_BYTES: usize =
     2 * SPAM_SHOWN_TEXT_MAX_BYTES + SPAM_LINKS_MAX_BYTES + SPAM_LINKS_MAX * 512;
 
+/// The tokens the statistics of the spam filter take of one message. A value
+/// chosen by story 4.11: a message of three hundred words has fewer.
+pub const SPAM_TOKENS_PER_MESSAGE_MAX: usize = 1_000;
+
+/// Those of its words that come from its start when it has more than there is
+/// room for. The others are drawn from the rest of it.
+pub const SPAM_TOKENS_FROM_THE_START: usize = 500;
+
+/// The domains of its links that are tokens, those the reader sees most first.
+pub const SPAM_TOKENS_OF_LINKS_MAX: usize = 200;
+
+/// The tokens of how it is made.
+pub const SPAM_TOKENS_OF_STRUCTURE_MAX: usize = 100;
+
+/// The tokens of its header, those of its author included.
+pub const SPAM_TOKENS_OF_HEADER_MAX: usize = 16;
+
+const _: () = assert!(
+    SPAM_TOKENS_FROM_THE_START
+        + SPAM_TOKENS_OF_LINKS_MAX
+        + SPAM_TOKENS_OF_STRUCTURE_MAX
+        + SPAM_TOKENS_OF_HEADER_MAX
+        < SPAM_TOKENS_PER_MESSAGE_MAX,
+    "whoever writes a message leaves no room for its words"
+);
+
+/// The words that are taken together: each one with those that follow it, up to
+/// this many in all.
+pub const SPAM_TOKEN_WINDOW: usize = 3;
+
+/// The longest word that is a token as it is, in characters.
+pub const SPAM_WORD_MAX_CHARACTERS: usize = 32;
+
+/// The start kept of a name or a field of the header that is a token, in bytes.
+pub const SPAM_TOKEN_TEXT_MAX_BYTES: usize = 256;
+
+/// The tokens the statistics decide by: those that say the most.
+pub const SPAM_TOKENS_COUNTED_MAX: usize = 150;
+
+/// How few tokens that say something are too few to decide.
+pub const SPAM_TOKENS_COUNTED_MIN: usize = 5;
+
+/// The examples of spam an account keeps, and as many of wanted mail: the latest
+/// ones. A value chosen by story 4.11, with [`SPAM_TOKENS_PER_MESSAGE_MAX`]: they
+/// bound what the statistics of an account take, however long it learns.
+pub const SPAM_EXAMPLES_PER_LABEL_MAX: usize = 1_000;
+
+/// What one example takes in the log of its database: five bytes for each token,
+/// and the hashes of its pictures.
+pub const SPAM_EXAMPLE_MAX_BYTES: usize = 7 * KIB as usize;
+
+const _: () = assert!(
+    5 * SPAM_TOKENS_PER_MESSAGE_MAX + SPAM_PICTURE_HASHES_MAX * SPAM_PICTURE_HASH_MAX_BYTES
+        < SPAM_EXAMPLE_MAX_BYTES
+);
+
+/// The examples learned or forgotten in one batch: a few megabytes of the log of
+/// the database, for which the other changes of the account wait.
+pub const SPAM_EXAMPLES_PER_BATCH: usize = 50;
+
+/// The words of a message a verdict names, those that weighed most.
+pub const SPAM_WORDS_NAMED_MAX: usize = 5;
+
+/// The examples of each kind from which an account needs no statistics but its
+/// own (FR-31).
+pub const SPAM_EXAMPLES_ENOUGH: u32 = 200;
+
+const _: () = assert!((SPAM_EXAMPLES_ENOUGH as usize) < SPAM_EXAMPLES_PER_LABEL_MAX);
+
 /// The signals kept of one spam layer for one message. The points of the
 /// others count all the same.
 pub const SPAM_SIGNALS_PER_LAYER_MAX: usize = 32;

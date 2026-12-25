@@ -1827,6 +1827,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("html", &html_seeds());
     derived_seeds("message_content", &content_seeds());
     derived_seeds("links", &link_seeds());
+    derived_seeds("spam_tokens", &content_seeds());
     derived_seeds("css", &css_seeds());
     derived_seeds("picture_header", &picture_header_seeds());
     derived_seeds("content_url", &content_url_seeds());

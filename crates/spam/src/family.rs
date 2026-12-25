@@ -1,10 +1,11 @@
-//! The `spam` family, in `global.db`: the rejection log and the greylist, which no
-//! op writes, and the list of texts, which ops alone do.
+//! The `spam` family. In `global.db`: the rejection log and the greylist, which no
+//! op writes, and the list of texts, which ops alone do. In each `account.db`: the
+//! examples of the account, with the counts of their tokens.
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
-    CodecError, DatabaseKind, JournalTable, OpFamily, StorageEffect, Table, TableLifecycle, Tx,
-    TxError, Variant, decode_payload, encode_payload,
+    CodecError, DatabaseKind, DerivedForm, DerivedTable, JournalTable, OpFamily, Prepare, Rebuild,
+    StorageEffect, Table, TableLifecycle, Tx, TxError, Variant, decode_payload, encode_payload,
 };
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::lifecycle::{
@@ -15,6 +16,9 @@ use tabellarius_types::limits::{
     SPAM_TEXTS_MAX,
 };
 
+use crate::statistics::examples::{
+    self, EXAMPLES, ForgetExamples, RecordExample, RelabelExamples, TOKENS,
+};
 use crate::texts::TextHash;
 
 /// The table of the rejection log.
@@ -34,6 +38,36 @@ pub enum RejectionLogError {
     /// Its details could not be encoded.
     #[error(transparent)]
     Codec(#[from] CodecError),
+    /// The examples of the account are no longer those the op was made for.
+    #[error("the examples changed since they were read")]
+    Outdated,
+    /// An op reached `apply` without the position `prepare` gives it.
+    #[error("the op has no position")]
+    NotPrepared,
+    /// A token of an example that is taken away has no count.
+    #[error("a token of an example was not counted")]
+    NotCounted,
+}
+
+/// The numbers of the variants. They never change once released.
+mod number {
+    pub(super) const ADD_SPAM_TEXT: u16 = 1;
+    pub(super) const REMOVE_SPAM_TEXT: u16 = 2;
+    pub(super) const PRUNE_SPAM_TEXTS: u16 = 3;
+    pub(super) const RECORD_EXAMPLE: u16 = 4;
+    pub(super) const RELABEL_EXAMPLES: u16 = 5;
+    pub(super) const FORGET_EXAMPLES: u16 = 6;
+}
+
+const fn of_examples(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
+    Variant {
+        number,
+        name,
+        version: 1,
+        database: DatabaseKind::Account,
+        storage,
+        derived: &[TOKENS],
+    }
 }
 
 /// Puts a text on the list, or dates it anew when it is there.
@@ -73,20 +107,26 @@ pub struct PruneSpamTexts {
 }
 
 /// The ops of [`SpamFamily`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpamOp {
-    /// Variant 1.
+    /// Puts a text on the list.
     AddSpamText(AddSpamText),
-    /// Variant 2.
+    /// Takes one off.
     RemoveSpamText(RemoveSpamText),
-    /// Variant 3.
+    /// Takes off the old ones.
     PruneSpamTexts(PruneSpamTexts),
+    /// An account learns from a message.
+    RecordExample(RecordExample),
+    /// The label of messages it learned from is the other one.
+    RelabelExamples(RelabelExamples),
+    /// It forgets messages it learned from.
+    ForgetExamples(ForgetExamples),
 }
 
 /// The family of the spam filter.
 pub struct SpamFamily;
 
-const fn variant(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
+const fn of_texts(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
     Variant {
         number,
         name,
@@ -100,18 +140,83 @@ const fn variant(number: u16, name: &'static str, storage: StorageEffect) -> Var
 impl OpFamily for SpamFamily {
     const ID: FamilyId = FamilyId::SPAM;
     const VARIANTS: &'static [Variant] = &[
-        variant(1, "AddSpamText", StorageEffect::Grows),
-        variant(2, "RemoveSpamText", StorageEffect::DoesNotGrow),
-        variant(3, "PruneSpamTexts", StorageEffect::DoesNotGrow),
+        of_texts(number::ADD_SPAM_TEXT, "AddSpamText", StorageEffect::Grows),
+        of_texts(
+            number::REMOVE_SPAM_TEXT,
+            "RemoveSpamText",
+            StorageEffect::DoesNotGrow,
+        ),
+        of_texts(
+            number::PRUNE_SPAM_TEXTS,
+            "PruneSpamTexts",
+            StorageEffect::DoesNotGrow,
+        ),
+        of_examples(
+            number::RECORD_EXAMPLE,
+            "RecordExample",
+            StorageEffect::Grows,
+        ),
+        // A position takes the more bytes the higher it is.
+        of_examples(
+            number::RELABEL_EXAMPLES,
+            "RelabelExamples",
+            StorageEffect::Grows,
+        ),
+        of_examples(
+            number::FORGET_EXAMPLES,
+            "ForgetExamples",
+            StorageEffect::DoesNotGrow,
+        ),
     ];
-    const TABLES: &'static [Table] = &[Table {
-        name: TEXTS,
-        database: DatabaseKind::Global,
-        schema: "CREATE TABLE spam_texts (
+    // An example outlives its message, whose id nothing else ever has.
+    // `recorded_seq` is the position of the op that recorded it or gave it its
+    // label. `tokens` has five bytes for each, sorted, and `pictures` the hashes,
+    // one after the other.
+    const TABLES: &'static [Table] = &[
+        Table {
+            name: EXAMPLES,
+            database: DatabaseKind::Account,
+            schema: "CREATE TABLE spam_examples (
+                     message_id INTEGER PRIMARY KEY,
+                     label TEXT NOT NULL CHECK (label IN ('spam', 'wanted')),
+                     source TEXT NOT NULL,
+                     learned_at INTEGER NOT NULL,
+                     recorded_seq INTEGER NOT NULL,
+                     tokens BLOB NOT NULL,
+                     pictures BLOB
+                 ) STRICT;
+                 CREATE INDEX spam_examples_label
+                     ON spam_examples (label, learned_at, message_id);
+                 CREATE INDEX spam_examples_pictures ON spam_examples (label, pictures)
+                     WHERE pictures IS NOT NULL;",
+            keyed_hash: None,
+        },
+        Table {
+            name: TEXTS,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE spam_texts (
                      hash BLOB PRIMARY KEY NOT NULL,
                      added_at INTEGER NOT NULL
                  ) STRICT, WITHOUT ROWID;",
-        keyed_hash: None,
+            keyed_hash: None,
+        },
+    ];
+    // In how many examples of spam and of wanted mail each token is; it has no
+    // row for none.
+    const DERIVED: &'static [DerivedTable<RejectionLogError>] = &[DerivedTable {
+        name: TOKENS,
+        companions: &[],
+        database: DatabaseKind::Account,
+        form: DerivedForm::Rows,
+        schema: "CREATE TABLE spam_tokens (
+                     token INTEGER PRIMARY KEY,
+                     spam INTEGER NOT NULL CHECK (spam >= 0),
+                     wanted INTEGER NOT NULL CHECK (wanted >= 0)
+                 ) STRICT;",
+        builder: "spam-tokens",
+        builder_version: 1,
+        rebuild: Rebuild::AtOnce(examples::rebuild),
+        carried_by: &[],
     }];
     const JOURNAL: &'static [JournalTable] = &[
         JournalTable {
@@ -192,6 +297,23 @@ impl OpFamily for SpamFamily {
                 bounded_by: &ResidueBound::REQUIRED,
             }),
         },
+        TableLifecycle {
+            table: EXAMPLES,
+            database: DatabaseKind::Account,
+            class: LifecycleClass::OpLogged,
+            lifecycle: OF_EXAMPLES,
+            residue: Some(OpLogResidue {
+                what: "the ops that recorded what an account learned from its mail, with the keyed hashes of the words",
+                bounded_by: &ResidueBound::REQUIRED,
+            }),
+        },
+        TableLifecycle {
+            table: TOKENS,
+            database: DatabaseKind::Account,
+            class: LifecycleClass::Derived,
+            lifecycle: OF_EXAMPLES,
+            residue: None,
+        },
     ];
 
     type Op = SpamOp;
@@ -199,9 +321,12 @@ impl OpFamily for SpamFamily {
 
     fn variant(op: &SpamOp) -> u16 {
         match op {
-            SpamOp::AddSpamText(_) => 1,
-            SpamOp::RemoveSpamText(_) => 2,
-            SpamOp::PruneSpamTexts(_) => 3,
+            SpamOp::AddSpamText(_) => number::ADD_SPAM_TEXT,
+            SpamOp::RemoveSpamText(_) => number::REMOVE_SPAM_TEXT,
+            SpamOp::PruneSpamTexts(_) => number::PRUNE_SPAM_TEXTS,
+            SpamOp::RecordExample(_) => number::RECORD_EXAMPLE,
+            SpamOp::RelabelExamples(_) => number::RELABEL_EXAMPLES,
+            SpamOp::ForgetExamples(_) => number::FORGET_EXAMPLES,
         }
     }
 
@@ -210,16 +335,26 @@ impl OpFamily for SpamFamily {
             SpamOp::AddSpamText(payload) => encode_payload(payload),
             SpamOp::RemoveSpamText(payload) => encode_payload(payload),
             SpamOp::PruneSpamTexts(payload) => encode_payload(payload),
+            SpamOp::RecordExample(payload) => encode_payload(payload),
+            SpamOp::RelabelExamples(payload) => encode_payload(payload),
+            SpamOp::ForgetExamples(payload) => encode_payload(payload),
         }
     }
 
     fn decode(variant: u16, version: u16, payload: &[u8]) -> Result<SpamOp, CodecError> {
         match (variant, version) {
-            (1, 1) => decode_payload(payload).map(SpamOp::AddSpamText),
-            (2, 1) => decode_payload(payload).map(SpamOp::RemoveSpamText),
-            (3, 1) => decode_payload(payload).map(SpamOp::PruneSpamTexts),
+            (number::ADD_SPAM_TEXT, 1) => decode_payload(payload).map(SpamOp::AddSpamText),
+            (number::REMOVE_SPAM_TEXT, 1) => decode_payload(payload).map(SpamOp::RemoveSpamText),
+            (number::PRUNE_SPAM_TEXTS, 1) => decode_payload(payload).map(SpamOp::PruneSpamTexts),
+            (number::RECORD_EXAMPLE, 1) => decode_payload(payload).map(SpamOp::RecordExample),
+            (number::RELABEL_EXAMPLES, 1) => decode_payload(payload).map(SpamOp::RelabelExamples),
+            (number::FORGET_EXAMPLES, 1) => decode_payload(payload).map(SpamOp::ForgetExamples),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
+    }
+
+    fn prepare(op: SpamOp, prepare: &mut Prepare<'_>) -> Result<SpamOp, RejectionLogError> {
+        examples::prepare(op, prepare)
     }
 
     fn apply(op: &SpamOp, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
@@ -250,6 +385,9 @@ impl OpFamily for SpamFamily {
                 "DELETE FROM spam_texts WHERE added_at < ?1",
                 [added_before_unix_ms],
             )?,
+            SpamOp::RecordExample(_) | SpamOp::RelabelExamples(_) | SpamOp::ForgetExamples(_) => {
+                return examples::apply(op, tx);
+            }
         };
         Ok(())
     }
@@ -270,6 +408,15 @@ impl OpFamily for SpamFamily {
         let prune = SpamOp::PruneSpamTexts(PruneSpamTexts {
             added_before_unix_ms: 1_796_515_200_000,
         });
-        texts.chain([prune]).collect()
+        let of_examples = examples::golden_samples();
+        texts.chain([prune]).chain(of_examples).collect()
     }
 }
+
+/// What a message said, as keyed hashes. An example goes when the User takes its
+/// label back or when newer ones take its place, and with its account.
+const OF_EXAMPLES: Lifecycle = Lifecycle {
+    personal_data: PersonalData::Content,
+    retention: Retention::WhileAccountExists,
+    deletion: &[DeletionHook::OwningOp, DeletionHook::AccountDestruction],
+};
