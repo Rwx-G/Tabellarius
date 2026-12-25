@@ -46,6 +46,8 @@ fn number(field: &[u8]) -> Option<u64> {
 pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
     let mut position = 0;
     let mut is_after_zeros = false;
+    // What the attributes before an entry say of its size.
+    let mut said_size: Option<u64> = None;
     loop {
         let block: [u8; BLOCK] = match file.array(position)? {
             Some(block) => block,
@@ -84,17 +86,40 @@ pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(
                 if block[156] == b'L' {
                     listing.name(&text(&long));
                 } else {
-                    for path in paths(&long) {
-                        listing.name(path);
+                    let attributes = Attributes::of(&long);
+                    for name in attributes.names {
+                        listing.name(name);
+                    }
+                    listing.found.is_unread |= attributes.is_disputed;
+                    // Those of all the entries that follow give no size that
+                    // tools agree on.
+                    if block[156] == b'g' {
+                        listing.found.is_unread |= attributes.size.is_some();
+                    } else {
+                        said_size = attributes.size.or(said_size);
                     }
                 }
             }
-            // A link and a folder have no bytes, whatever they say.
-            b'1' | b'2' | b'3' | b'4' | b'5' | b'6' => size = 0,
-            _ => {
-                let name = text(&block[..100]);
-                listing.count(BLOCK)?;
-                listing.name(&name);
+            kind => {
+                // It counts, and a tool that does not know it goes on
+                // elsewhere.
+                if let Some(said) = said_size.take() {
+                    listing.found.is_unread |= said != size;
+                    size = said;
+                }
+                // A link and a folder have no bytes, whatever they say.
+                if matches!(kind, b'1'..=b'6') {
+                    size = 0;
+                } else {
+                    let mut name = text(&block[..100]);
+                    // The folders of a long name, in the form of POSIX alone.
+                    let folders = text(&block[345..500]);
+                    if block[257..263] == *b"ustar\0" && !folders.is_empty() {
+                        name = [&folders[..], b"/", &name].concat();
+                    }
+                    listing.count(BLOCK)?;
+                    listing.name(&name);
+                }
             }
         }
         let padded = size.checked_next_multiple_of(BLOCK as u64);
@@ -108,12 +133,64 @@ pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(
     }
 }
 
-/// The values of `path` among the records of `long`: the length of each, a
-/// blank, a name, `=`, a value and the end of a line.
-fn paths(long: &[u8]) -> impl Iterator<Item = &[u8]> {
-    // The lengths may lie, so each line is taken for what it is.
-    long.split(|&byte| byte == b'\n').filter_map(|record| {
-        let at = record.windows(6).position(|bytes| bytes == b" path=")?;
-        Some(&record[at + 6..])
-    })
+/// What the attributes of an entry say that counts here.
+#[derive(Default)]
+struct Attributes<'x> {
+    names: Vec<&'x [u8]>,
+    size: Option<u64>,
+    /// Whether two tools may read them otherwise.
+    is_disputed: bool,
+}
+
+impl<'x> Attributes<'x> {
+    /// Reads the records in `long`: the length of each, a blank, a name, `=`, a
+    /// value and the end of a line.
+    fn of(long: &'x [u8]) -> Self {
+        let mut read = Self::default();
+        let mut rest = long;
+        while !rest.is_empty() {
+            let Some((record, after)) = record(rest) else {
+                // Tools stop here, or go by the lines.
+                read.is_disputed = true;
+                for line in rest.split(|&byte| byte == b'\n') {
+                    let blank = line.iter().position(|&byte| byte == b' ');
+                    read.take(&line[blank.map_or(0, |at| at + 1)..]);
+                }
+                break;
+            };
+            read.take(record);
+            rest = after;
+        }
+        read
+    }
+
+    /// Takes a record without its length and the end of its line.
+    fn take(&mut self, record: &'x [u8]) {
+        let Some(at) = record.iter().position(|&byte| byte == b'=') else {
+            self.is_disputed = true;
+            return;
+        };
+        let (name, value) = (&record[..at], &record[at + 1..]);
+        match name {
+            b"path" | b"GNU.sparse.name" => self.names.push(value),
+            b"size" => {
+                let size = std::str::from_utf8(value).ok();
+                let size = size.and_then(|size| size.parse().ok());
+                self.is_disputed |= size.is_none() || self.size.is_some_and(|_| self.size != size);
+                self.size = size.or(self.size);
+            }
+            _ => return,
+        }
+        self.is_disputed |= value.contains(&b'\n');
+    }
+}
+
+/// The first record of `rest`, by its length, and what is after it: none when
+/// the length is no number, or the line does not end where it says.
+fn record(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let blank = rest.iter().position(|&byte| byte == b' ')?;
+    let length = std::str::from_utf8(&rest[..blank]).ok()?.parse().ok()?;
+    let (record, after) = rest.split_at_checked(length)?;
+    let record = record.get(blank + 1..)?.strip_suffix(b"\n")?;
+    Some((record, after))
 }

@@ -11,6 +11,7 @@
 mod compound;
 mod gzip;
 mod kinds;
+mod layout;
 mod rar;
 mod reader;
 mod scan;
@@ -27,8 +28,8 @@ use std::fmt;
 
 use tabellarius_types::limits::{ARCHIVE_DIRECTORY_MAX_BYTES, ARCHIVE_ENTRIES_MAX};
 
-pub use kinds::{FileKind, Format, extension, extension_of_type, without_loose_end};
-pub(crate) use kinds::{compressed_extension, cut_extensions, known_extension};
+pub use kinds::{FileKind, Format, extension, extension_of_type, saved_name};
+pub(crate) use kinds::{compressed_extension, cut_extensions, held_extension, known_extension};
 pub use reader::FileReader;
 
 /// Why the bytes of a file are not given.
@@ -70,17 +71,22 @@ impl Error for Stopped {}
 pub struct FileNames {
     /// The [`extension`] of each name.
     pub ends: BTreeSet<&'static str>,
-    /// Those a reader may take that cuts a name before its end, when
-    /// [`file_names_differ`](crate::Part::file_names_differ).
+    /// Those a reader may take that cuts before its end a name that is not well
+    /// written: one without the quotes it needs, for instance.
     pub cut_ends: BTreeSet<&'static str>,
     /// What a compressed file is once it is decompressed: `exe` for
     /// `setup.exe.gz`.
     pub compressed: BTreeSet<&'static str>,
+    /// What each type the part declares says, by [`extension_of_type`].
+    pub declared: BTreeSet<&'static str>,
 }
 
 impl FileNames {
     pub(crate) fn memory(&self) -> usize {
-        let count = self.ends.len() + self.cut_ends.len() + self.compressed.len();
+        let count = [&self.ends, &self.cut_ends, &self.compressed, &self.declared]
+            .iter()
+            .map(|ends| ends.len())
+            .sum::<usize>();
         // A node of the tree has room for eleven.
         count * 11 * size_of::<&str>()
     }
@@ -109,6 +115,13 @@ pub struct Examined {
     pub is_unread: bool,
     /// Whether it is a document of the office suites that are a zip.
     pub is_office_zip: bool,
+    /// Whether it is an archive with several files that are nothing to run, and
+    /// all of it was read.
+    pub has_several_files: bool,
+    /// Whether it is an archive with scripts that are parts of a project, and
+    /// all of it was read: beside or below a file that only a project has, such
+    /// as `package.json`, or in a folder of an archive with several other files.
+    pub is_project: bool,
 }
 
 /// What an archive says it holds, as it is read.
@@ -117,6 +130,12 @@ struct Listing {
     found: Examined,
     entries: usize,
     bytes: usize,
+    /// Whether it has files where OpenDocument keeps macros.
+    has_scripts: bool,
+    /// Of the two files each OpenDocument has, those that were seen.
+    has_manifest: bool,
+    has_content: bool,
+    layout: layout::Layout,
 }
 
 /// The directory of an archive is not read further: it is unread.
@@ -149,11 +168,27 @@ impl Listing {
     /// Takes the `name` of a file it holds.
     fn name(&mut self, name: &[u8]) {
         // Some tools end a name at a NUL.
+        const LISTS: [&str; 2] = ["/script-lc.xml", "/script-lb.xml"];
         for name in name.split(|&byte| byte == 0) {
             let name = String::from_utf8_lossy(name);
-            self.found.names.extend(known_extension(&name));
+            self.found.names.extend(held_extension(&name));
             self.found.names.extend(compressed_extension(&name));
             let lower = name.to_ascii_lowercase().replace('\\', "/");
+            // A program of macOS is a folder.
+            if lower.contains(".app/contents/macos/") {
+                self.found.names.extend(known_extension(".app"));
+            }
+            // The office suite writes the lists of its libraries in a document
+            // without a macro too.
+            let is_folder = lower.ends_with('/');
+            if !is_folder {
+                self.layout.take(&lower);
+            }
+            let is_list = LISTS.iter().any(|list| lower.ends_with(list));
+            self.has_scripts |= !is_folder
+                && (lower.starts_with("scripts/") || lower.starts_with("basic/") && !is_list);
+            self.has_manifest |= lower == "meta-inf/manifest.xml";
+            self.has_content |= lower == "content.xml";
             self.found.has_macros |= lower.rsplit('/').next() == Some("vbaproject.bin")
                 || lower.starts_with("xl/macrosheets/");
             self.found.is_office_zip |= lower == "[content_types].xml";
@@ -162,8 +197,10 @@ impl Listing {
 }
 
 /// Says what `file` is and holds. `expected` are the extensions its names and
-/// its type give it, those of [`FileNames::compressed`] among them: one that is named as an archive and reads as none is
-/// unread, and a zip is looked for behind other bytes then, as tools do.
+/// its type give it, those of [`FileNames::compressed`] among them: one that is
+/// named as an archive and reads as none is unread, a zip is looked for behind
+/// other bytes, as tools do, and one that is named as a drawing is searched for
+/// scripts, whatever it starts with.
 ///
 /// ```
 /// use tabellarius_mime::{Bodies, Format, examine, read};
@@ -181,20 +218,77 @@ impl Listing {
 ///
 /// [`Stopped`] when the reading was told to stop.
 pub fn examine(file: &mut FileReader<'_>, expected: &[&str]) -> Result<Examined, Stopped> {
+    /// Those that may have macros, and no name of their own for it.
+    const OPEN_DOCUMENTS: &[&str] = &["odt", "ott", "ods", "ots", "odp", "otp", "odg"];
     let mut listing = Listing::default();
     match look(file, expected, &mut listing) {
         Ok(()) => {}
         Err(End::Unread) => listing.found.is_unread = true,
         Err(End::Stopped) => return Err(Stopped),
     }
-    Ok(listing.found)
+    let is_open_document = listing.has_manifest && listing.has_content;
+    let is_named_so = expected.iter().any(|end| OPEN_DOCUMENTS.contains(end));
+    let mut found = listing.found;
+    found.is_office_zip |= is_open_document;
+    found.has_macros |= listing.has_scripts && (is_open_document || is_named_so);
+    // What a tool may read otherwise, or what nobody sees, is no project. Nor are
+    // the files of a message, which Outlook shows one beside the other.
+    let is_plain = !found.is_unread && !found.is_locked && found.format != Some(Format::Tnef);
+    found.has_several_files = is_plain && listing.layout.has_several_files();
+    found.is_project = is_plain && listing.layout.is_project();
+    Ok(found)
+}
+
+fn kinds_of(ends: &[&str]) -> impl Iterator<Item = FileKind> {
+    ends.iter().filter_map(|end| FileKind::of_extension(end))
+}
+
+/// Whether what opens a file called by one of the `expected` ends reads a zip,
+/// and `format` is none it reads too: it looks for the end of the zip.
+fn is_opened_as_a_zip(expected: &[&str], format: Option<Format>) -> bool {
+    expected
+        .iter()
+        .any(|&end| match FileKind::of_extension(end) {
+            Some(FileKind::Archive) => matches!(end, "zip" | "zipx"),
+            Some(kind) => {
+                Format::Zip.is_usual_for(kind)
+                    && !format.is_some_and(|format| format.is_usual_for(kind))
+            }
+            None => false,
+        })
+}
+
+/// Reads the entries of `format`, if it is that of an archive, for as long as
+/// they read: whether it is one.
+fn list(
+    file: &mut FileReader<'_>,
+    format: Format,
+    expected: &[&str],
+    listing: &mut Listing,
+) -> Result<bool, Stopped> {
+    let listed = match format {
+        Format::Rar5 => rar::list_5(file, listing),
+        Format::Rar4 => rar::list_4(file, listing),
+        Format::Tar => tar::list(file, listing),
+        Format::Tnef => tnef::list(file, listing),
+        Format::Gzip => gzip::list(file, expected, listing),
+        // Nobody knows what it holds, but by its own name.
+        Format::Compressed if gzip::says_what_it_holds(expected) => Ok(()),
+        Format::Compressed | Format::ClosedArchive => Err(End::Unread),
+        _ => return Ok(false),
+    };
+    match listed {
+        Ok(()) => {}
+        Err(End::Unread) => listing.found.is_unread = true,
+        Err(End::Stopped) => return Err(Stopped),
+    }
+    Ok(true)
 }
 
 fn look(file: &mut FileReader<'_>, expected: &[&str], listing: &mut Listing) -> Result<(), End> {
-    let mut kinds = expected
-        .iter()
-        .filter_map(|end| FileKind::of_extension(end));
-    let is_archive = kinds.any(|kind| kind == FileKind::Archive);
+    /// Those of OpenDocument that are one text of XML.
+    const FLAT_DOCUMENTS: &[&str] = &["fodt", "fods", "fodp", "fodg"];
+    let is_archive = kinds_of(expected).any(|kind| kind == FileKind::Archive);
     // A piece holds more than the head.
     let head = file.at(0)?;
     let is_empty = head.is_empty();
@@ -209,26 +303,39 @@ fn look(file: &mut FileReader<'_>, expected: &[&str], listing: &mut Listing) -> 
     listing.found.format = format;
     match format {
         Some(Format::Zip) => return zip::list(file, listing),
-        Some(Format::Rar5) => return rar::list_5(file, listing),
-        Some(Format::Rar4) => return rar::list_4(file, listing),
-        Some(Format::Tar) => return tar::list(file, listing),
-        Some(Format::Tnef) => return tnef::list(file, listing),
-        Some(Format::Gzip) => return gzip::list(file, expected, listing),
-        // Nobody knows what it holds, but by its own name.
-        Some(Format::Compressed) => {
-            listing.found.is_unread = !gzip::says_what_it_holds(expected);
-            return Ok(());
-        }
-        Some(Format::ClosedArchive) => return Err(End::Unread),
         Some(Format::Compound) => compound::look(file, &mut listing.found)?,
-        Some(Format::Svg) => listing.found.is_active = scan::holds(file, &scan::DRAWING)?,
-        Some(Format::Rtf) => listing.found.is_active = scan::holds(file, &scan::RICH_TEXT)?,
+        Some(Format::Rtf) => listing.found.is_active = scan::holds_an_object(file)?,
         _ => {}
+    }
+    // A browser goes by the name or the type, whatever the file starts with.
+    let is_drawing = kinds_of(expected).any(|kind| kind == FileKind::Drawing);
+    if is_drawing || format == Some(Format::Svg) {
+        let holds = scan::in_a_drawing(file)?;
+        listing.found.is_active |= holds == scan::Holds::Wanted;
+        listing.found.is_unread |= holds == scan::Holds::Disputed;
+    }
+    let is_flat = expected.iter().any(|end| FLAT_DOCUMENTS.contains(end));
+    if is_flat || format == Some(Format::FlatDocument) {
+        let holds = scan::in_a_flat_document(file)?;
+        listing.found.has_macros |= holds == scan::Holds::Wanted;
+        listing.found.is_unread |= holds == scan::Holds::Disputed;
+    }
+    if let Some(format) = format
+        && list(file, format, expected, listing).map_err(|Stopped| End::Stopped)?
+    {
+        // Behind another archive too. One that holds a zip as it is has the end
+        // of that one, and something after it.
+        let is_zip = zip::has_end_of_all(file)?
+            || is_opened_as_a_zip(expected, Some(format)) && zip::has_end(file)?;
+        if is_zip {
+            listing.found.is_unread = true;
+            return zip::list(file, listing);
+        }
+        return Ok(());
     }
     // A zip may stand behind anything else: its tools look for the end of it.
     // Those of other files do not, and an old document may hold a new one.
-    let is_known = matches!(format, Some(format) if format.kind() != FileKind::Archive);
-    if is_archive || !is_known {
+    if is_archive || format.is_none() || is_opened_as_a_zip(expected, format) {
         if zip::has_end(file)? {
             listing.found.format.get_or_insert(Format::Zip);
             // Whoever goes by the start of it sees something else.

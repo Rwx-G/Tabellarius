@@ -23,6 +23,7 @@ use crate::findings::{
 };
 use crate::score::Score;
 use crate::standing::Standing;
+use crate::texts::TextHash;
 
 /// The most bytes `postcard` takes for the length of a list, more than for the
 /// empty one.
@@ -134,6 +135,7 @@ struct VerdictV1 {
     withheld_deferral: bool,
     authentication: Vec<MethodResultV1>,
     standing: Option<Standing>,
+    text_hash: Option<TextHash>,
 }
 
 const VERDICT_V1: u8 = 1;
@@ -169,6 +171,9 @@ pub struct VerdictRecord {
     /// What the author was to the account then, wherever the copy went; none
     /// when nobody could tell.
     pub standing: Option<Standing>,
+    /// The fuzzy hash of the text it shows, by which it is put on the list of
+    /// texts; none for a short one.
+    pub text_hash: Option<TextHash>,
 }
 
 impl VerdictRecord {
@@ -195,6 +200,7 @@ impl VerdictRecord {
                 .authentication()
                 .map_or_else(Vec::new, |found| found.results().to_vec()),
             standing: account.standing,
+            text_hash: server.facts().text_hash(),
         }
     }
 
@@ -216,6 +222,7 @@ impl VerdictRecord {
             withheld_deferral: self.withheld_deferral,
             authentication: self.authentication.iter().map(From::from).collect(),
             standing: self.standing,
+            text_hash: self.text_hash,
         };
         let taken = in_format(VERDICT_V1, &record)?.len();
         record.signals.clone_from(&self.signals);
@@ -258,6 +265,7 @@ impl From<VerdictV1> for VerdictRecord {
             withheld_deferral: record.withheld_deferral,
             authentication: read_results(record.authentication),
             standing: record.standing,
+            text_hash: record.text_hash,
         }
     }
 }
@@ -345,6 +353,7 @@ impl ServerFindings {
                 facts: Facts::new().and(record.facts),
             },
             hard: None,
+            refused_file: None,
             defers: false,
             author_proof: record.author_proof,
             results: Vec::new(),
@@ -382,7 +391,8 @@ mod tests {
                     .link_domain("example.net")
                     .token("html-only")
                     .pictures_without_hash(PictureWithoutHash::Faint, 2)
-                    .not_looked_at(NotLookedAt::Encoded),
+                    .not_looked_at(NotLookedAt::Encoded)
+                    .of_text(format!("T1{}", "2D".repeat(35)).parse().expect("a hash")),
             )
             .author_proof(AuthorProof::Aligned(AlignedBy::Dkim))
             .authentication(vec![MethodResult {

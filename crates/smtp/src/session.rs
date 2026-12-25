@@ -1055,6 +1055,7 @@ impl Session {
                 };
                 self.refuse_now(list.map_or_else(|| Reply::rejected(reason), Reply::listed))
             }
+            Outcome::RejectedForFile(file) => self.refuse_now(Reply::rejected_for(file)),
             Outcome::Deferred => self.refuse_now(Reply::DEFERRED),
             Outcome::Temporary => self.refuse_now(Reply::NOT_NOW),
         };

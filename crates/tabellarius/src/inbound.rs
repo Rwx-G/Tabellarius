@@ -36,7 +36,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tabellarius_delivery::{DeliveryError, Destination, ReceiveError, ReceivedMail, Reception};
+use tabellarius_delivery::{
+    DeliveryError, Destination, ReceiveError, ReceivedMail, Reception, Refused,
+};
 use tabellarius_directory::{Directory, Resolution};
 use tabellarius_smtp::{
     Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Returned, Server,
@@ -195,7 +197,11 @@ impl Drop for Fate {
                 tracing::info!(id, account, size, "message stored after its session ended");
             }
             Some(
-                Outcome::Refused | Outcome::Rejected(_) | Outcome::Deferred | Outcome::Temporary,
+                Outcome::Refused
+                | Outcome::Rejected(_)
+                | Outcome::RejectedForFile(_)
+                | Outcome::Deferred
+                | Outcome::Temporary,
             ) => {
                 tracing::info!(id, "message not stored, and its session had ended");
             }
@@ -270,7 +276,7 @@ impl Deliveries {
             }
             Some(Err(ReceiveError::NotDelivered(DeliveryError::Refused(refused)))) => {
                 self.rejections.note(&self.store, &id, &refused).await;
-                Outcome::Rejected(refused.reason)
+                rejected(&refused)
             }
             // As it should be, and no row of the rejection log: a sender the
             // filter does not know yet comes back, and a flood of them would
@@ -323,13 +329,19 @@ impl Deliveries {
     }
 }
 
+/// What the peer is told of a message the filter refused.
+fn rejected(refused: &Refused) -> Outcome {
+    let file = refused.findings.refused_file();
+    file.map_or(Outcome::Rejected(refused.reason), Outcome::RejectedForFile)
+}
+
 /// What the peer is told of `error`.
 fn outcome_of(error: &ReceiveError) -> Outcome {
     match error {
         ReceiveError::NotDelivered(error) => match error {
             // It was closed after the peer named it, or all of them were.
             DeliveryError::AccountClosed => Outcome::Refused,
-            DeliveryError::Refused(refused) => Outcome::Rejected(refused.reason),
+            DeliveryError::Refused(refused) => rejected(refused),
             DeliveryError::Deferred => Outcome::Deferred,
             // Too late, or the server stops: the sender tries again.
             DeliveryError::GivenUp => Outcome::Temporary,

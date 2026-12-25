@@ -10,7 +10,7 @@ use super::*;
 use crate::test_nameserver::{Nameserver, Reply};
 
 /// A page of advertising in one picture, with words for the filters below it.
-fn advertisement() -> String {
+pub(super) fn advertisement() -> String {
     let words = "Dear sir the weather of the river was calm and nine horses drank there ";
     let hidden: String = (0..8).map(|at| format!("{words}{at}part{at} ")).collect();
     format!(
@@ -24,17 +24,21 @@ fn advertisement() -> String {
 
 impl Stage {
     /// The record of the one message in `mailbox` of the account.
-    async fn verdict_in(&self, mailbox: &str) -> VerdictRecord {
+    pub(super) async fn verdict_in(&self, mailbox: &str) -> VerdictRecord {
+        let verdict = self.verdict_of(mailbox, 1).await;
+        verdict.unwrap_or_else(|| panic!("it is not in {mailbox}"))
+    }
+
+    /// The record of the message with this UID in `mailbox`, if there is one.
+    pub(super) async fn verdict_of(&self, mailbox: &str, uid: u32) -> Option<VerdictRecord> {
         let which = WhichMessage::Place {
             mailbox: MailboxName::parse(mailbox).expect("a name"),
-            uid: 1,
+            uid,
         };
         let found = self.store.judged_messages(self.account, which).await;
-        let [message] = &found.expect("read")[..] else {
-            panic!("it is not in {mailbox}");
-        };
-        let verdict = message.verdict.as_ref().expect("it was judged");
-        VerdictRecord::from_bytes(verdict).expect("of this build")
+        let verdict = found.expect("read").pop()?.verdict;
+        let verdict = verdict.expect("it was judged");
+        Some(VerdictRecord::from_bytes(&verdict).expect("of this build"))
     }
 }
 
@@ -44,7 +48,7 @@ fn names(verdict: &VerdictRecord) -> Vec<&str> {
 
 #[tokio::test]
 async fn an_advertisement_in_a_picture_is_in_junk_and_the_record_says_why() {
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 74)).await;
+    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 75)).await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     let mut peer = Peer::greeted(listening.at).await;
     let to = ["user01@example.org"];
@@ -77,7 +81,7 @@ async fn honest_mail_nothing_proves_stays_in_the_inbox() {
         .filter(|mail| !mail.contains("Content-Type: image/"))
         .collect();
     assert!(mails.len() > 20);
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 75)).await;
+    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 78)).await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     for mail in &mails {
         let from = mail.lines().find(|line| line.starts_with("From: "));

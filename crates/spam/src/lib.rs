@@ -51,6 +51,13 @@
 //! [`reputation::Reputation`] knows which services are in use and asks them for the layers.
 //! It gives answers, and neither points nor refusals.
 //!
+//! # Files and texts
+//!
+//! [`Files`] is the policy on attachments, with what the services know of
+//! files. [`Texts`] compares the fuzzy hash of the text of a message
+//! ([`TextHash`]) with the list of the server, which the ops of [`SpamFamily`]
+//! change.
+//!
 //! # Judging changes nothing
 //!
 //! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
@@ -72,12 +79,14 @@ pub mod content;
 mod decision;
 mod facts;
 mod family;
+mod files;
 mod filter;
 mod findings;
 mod greylist;
 mod greylisting;
 mod layer;
 mod mail;
+mod ordinary;
 mod pictures;
 mod record;
 mod refusal;
@@ -87,6 +96,7 @@ mod score;
 mod standing;
 #[cfg(test)]
 mod test_support;
+mod texts;
 
 pub use authentication::{
     Authentication, SenderAuthentication, SenderCheck, SenderChecks, TrustedForwarders,
@@ -97,7 +107,10 @@ pub use connection::{ClientCheck, ClientChecks, Connection};
 pub use content::MessageContent;
 pub use decision::{Decision, Thresholds};
 pub use facts::{Facts, NotLookedAt, PictureWithoutHash};
-pub use family::{RejectionLogError, SpamFamily};
+pub use family::{
+    AddSpamText, PruneSpamTexts, RejectionLogError, RemoveSpamText, SpamFamily, SpamOp,
+};
+pub use files::{DangerousFile, FileClass, FilePolicy, FileRule, Files, SCORED_INSTEAD};
 pub use filter::{AccountVerdict, Filter, LayerFailure, MessageVerdict, Refusals};
 pub use findings::{
     AccountFindings, AccountReport, Cause, JudgedLayer, ServerFindings, ServerReport, Signal,
@@ -110,6 +123,7 @@ pub use layer::{
     ServerRound,
 };
 pub use mail::{Envelope, Mail, Session};
+pub use ordinary::OrdinarySigns;
 pub use pictures::Pictures;
 pub use record::{RecordError, VerdictRecord};
 pub use refusal::{HardSignal, RefusalReason};
@@ -119,3 +133,4 @@ pub use rejections::{
 };
 pub use score::Score;
 pub use standing::{KnownCorrespondents, Standing};
+pub use texts::{InvalidTextHash, ListedText, TextHash, Texts, listed_texts, prune_texts};

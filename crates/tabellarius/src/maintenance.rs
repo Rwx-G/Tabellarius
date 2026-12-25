@@ -76,6 +76,10 @@ pub(crate) async fn run(
                     tabellarius_spam::prune_greylist(&store).await,
                 ),
                 (
+                    "texts of spam",
+                    tabellarius_spam::prune_texts(&store, now).await,
+                ),
+                (
                     "Activation links and sign-ins",
                     auth.prune(&store, now).await,
                 ),

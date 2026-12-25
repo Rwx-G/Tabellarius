@@ -1596,6 +1596,25 @@ fn a_header_that_describes_a_part_counts_by_its_last_occurrence() {
         (Some(Disposition::Inline), true)
     );
     assert_eq!(name_of(&part), Some("b"));
+    // What the others say is told.
+    let part = read(&format!(
+        "{html}Content-Type: text/csv; name=a.csv\n\
+         Content-Disposition: attachment; filename=\"b.exe\"\n{attached}"
+    ));
+    assert_eq!(
+        (name_of(&part), part.file_names_differ),
+        (Some("a.csv"), true)
+    );
+    let ends: Vec<_> = part.file_names.ends.iter().copied().collect();
+    let declared: Vec<_> = part.file_names.declared.iter().copied().collect();
+    assert_eq!((ends, declared), (vec!["csv", "exe"], vec!["html", "txt"]));
+    let part = read(&format!(
+        "Content-Disposition: attachment; filename=\"b.exe\"\n{attached}"
+    ));
+    assert_eq!(
+        (name_of(&part), part.file_names_differ),
+        (Some("b.exe"), true)
+    );
     let encoding = |name: &str| format!("Content-Transfer-Encoding: {name}\n");
     let part = read(&(encoding("base64") + &encoding("8bit")));
     assert_eq!(
@@ -1605,6 +1624,8 @@ fn a_header_that_describes_a_part_counts_by_its_last_occurrence() {
     let part = read("Content-ID: <1@example.com>\nContent-ID: <2@example.com>\n");
     assert_eq!(part.content_id.as_deref(), Some("2@example.com"));
     assert!(part.repeated);
+    // One that comes back says no more.
+    assert!(!read(&format!("{html}{html}{attached}{attached}")).repeated);
     let part = read(&format!(
         "{html}{attached}{}Content-ID: <1@x>\n",
         encoding("base64")

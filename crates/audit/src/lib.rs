@@ -280,6 +280,10 @@ pub enum Action {
     /// Somebody read the log of the messages the spam filter refused, which
     /// names who wrote to whom. The entry does not tell what was looked for.
     SpamRejectionLogRead,
+    /// A text was put on the list of those the spam filter knows again.
+    SpamTextAdd,
+    /// A text was taken off this list.
+    SpamTextRemove,
 }
 
 impl Action {
@@ -317,6 +321,8 @@ impl Action {
             Action::AliasDelete { .. } => "alias.delete",
             Action::SpamVerdictRead => "spam.verdict.read",
             Action::SpamRejectionLogRead => "spam.rejection_log.read",
+            Action::SpamTextAdd => "spam.text.add",
+            Action::SpamTextRemove => "spam.text.remove",
         }
     }
 }
@@ -334,6 +340,8 @@ pub enum Target {
     Alias(AliasId),
     /// The log of the messages the spam filter refused.
     SpamRejectionLog,
+    /// A text of the list of the spam filter, by its fuzzy hash.
+    SpamText(String),
 }
 
 /// The op recording that `action` was done to `target`, for a batch of

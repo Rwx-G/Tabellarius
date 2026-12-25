@@ -41,6 +41,8 @@ extend-ignore-re = [
     "\\bMMHS-Originator-PLAD\\b",
     # "caf\u{e9}", a word written with a Rust escape.
     "caf\\\\u\\{e9\\}",
+    # "contrase\u{f1}a", password in Spanish, written the same way.
+    "contrase\\\\u\\{f1\\}a",
     # A full line of base64 in a mail fixture (RFC 2045: 76 characters).
     "\\b[A-Za-z0-9+/]{76}",
     # A full line of a key in PEM (RFC 7468: 64 characters).
@@ -92,3 +94,9 @@ unparseable = "unparseable"
 caf = "caf"
 # Capitalis, the Roman square capitals, a lettering the UX logos study.
 capitalis = "capitalis"
+# The end of the name of an add-in of Word.
+wll = "wll"
+# That of a piece of a document kept on the desk of old Windows.
+shs = "shs"
+# The first bytes of the end of a virtual disk (VHD).
+conectix = "conectix"

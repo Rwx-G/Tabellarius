@@ -8,6 +8,7 @@
 use std::net::Ipv6Addr;
 use std::process::{Command, Stdio};
 
+use super::spam::with_file;
 use super::*;
 
 #[path = "../../../../smtp/tests/support/smuggling.rs"]
@@ -529,4 +530,28 @@ fn a_client_of_the_internet_is_taken_told_to_come_back_or_refused() {
         panic!("{} messages", mail.len());
     };
     assert!(stored.ends_with("\r\n123456\r\n"), "{stored}");
+}
+
+/// The user of the other server reads what it says in its notice of failure.
+#[test]
+#[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
+fn another_server_hears_which_file_is_not_taken() {
+    let harness = Harness::start();
+    let from = length_of_the_log();
+    let text = with_file(1, "Payroll.xlsm", "Some text");
+    harness.relay(&[RECIPIENT], &on_the_wire(&text));
+    let dialogue = dialogue_since(from);
+    let reply = "< 550 5.7.1 An attachment is of a kind not taken here: a document with macros \
+                 (.xlsm), attached";
+    assert!(dialogue.iter().any(|line| line == reply), "{dialogue:#?}");
+    let set = ["config", "set", "spam.macros", "score"];
+    harness.site.administer(&set);
+    harness.relay_all(&[text]);
+    let place = ["--mailbox", "Junk", "--uid", "1"];
+    let command = [&["spam", "explain", RECIPIENT][..], &place].concat();
+    let explained = harness.site.administer(&command);
+    let found = "files: macros (a document with macros (.xlsm), attached)";
+    assert!(explained.contains(found), "{explained}");
+    let (mail, []) = harness.stop([]);
+    assert_eq!(mail.len(), 1);
 }

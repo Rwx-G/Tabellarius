@@ -27,6 +27,8 @@ tabellarius-sandbox.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
+# The fuzzy hash of a text.
+tlsh2.workspace = true
 # `macros`: an answer and the end of its time are waited for together. `rt`: each
 # layer runs in a task of its own. `sync`: the work of the layers on the blocking
 # pool is bounded. `time`: the budgets.

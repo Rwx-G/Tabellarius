@@ -397,11 +397,13 @@ pub struct Part {
     /// How the sender wants the part shown.
     pub disposition: Option<Disposition>,
     /// The name the sender gives the file: the first of the parameters
-    /// `filename*`, `filename`, `name*` and `name` that is not blank. A long
-    /// one is cut before its end, so it keeps its extension.
+    /// `filename*`, `filename`, `name*` and `name` that is not blank. Of a
+    /// header that is repeated the last one counts, and the others only when it
+    /// gives no name. A long name is cut before its end, so it keeps its
+    /// extension.
     pub file_name: Option<FileName>,
     /// Whether another reader may take another name: two of these parameters
-    /// differ, or the one there is is not well written and readers do not
+    /// differ, those of repeated headers included, or the one there is is not well written and readers do not
     /// agree on it. A name without quotes may be cut at a character that
     /// needs them, one in sections where a number is missing or a charset is
     /// named again, any one at a NUL; a charset that is not decoded here may
@@ -409,13 +411,14 @@ pub struct Part {
     /// word may be decoded. Some senders write such names, or add one without
     /// accents to the encoded one; it can also hide what a file is.
     pub file_names_differ: bool,
-    /// The ends of all the names these parameters give, for who judges the
-    /// file: [`Part::file_name`] is the first alone.
+    /// The ends of all the names and types these headers give, for who judges
+    /// the file: [`Part::file_name`] is the first alone.
     pub file_names: FileNames,
     /// `Content-ID`, without its angle brackets.
     pub content_id: Option<String>,
-    /// Whether a header that describes the part appears more than once. The
-    /// last one counts, as for the headers of [`Message::repeated`].
+    /// Whether a header that describes the part appears more than once and does
+    /// not say the same each time. The last one counts, as for the headers of
+    /// [`Message::repeated`].
     pub repeated: bool,
     /// The bytes the ranges of this part count in.
     pub source: Source,

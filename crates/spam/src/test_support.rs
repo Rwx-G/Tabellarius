@@ -14,6 +14,9 @@ use tabellarius_types::ManualClock;
 
 use crate::SpamFamily;
 
+#[path = "../../mime/tests/support/files.rs"]
+pub(crate) mod made;
+
 /// 2026-12-06T00:00:00Z.
 pub(crate) const AT: i64 = 1_796_515_200_000;
 

@@ -13,7 +13,7 @@ use common::{Scratch, admin, call, open_store, uri};
 use serde_json::{Value, json};
 use tabellarius_admin::{
     ACCOUNTS_PATH, DOMAINS_PATH, RejectionList, RejectionWhat, SPAM_REJECTIONS_PATH,
-    SPAM_VERDICTS_SEGMENT, for_local_peer, router,
+    SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, SpamTextList, SpamTextView, for_local_peer, router,
 };
 use tabellarius_config::SettingsBuilder;
 use tabellarius_spam::{RefusalReason, Rejection, ServerFindings, log_rejection};
@@ -54,11 +54,15 @@ impl Api {
     }
 
     async fn post(&self, path: &str, body: &Value) -> (StatusCode, String) {
+        self.request(Method::POST, path, &body.to_string()).await
+    }
+
+    async fn request(&self, method: Method, path: &str, body: &str) -> (StatusCode, String) {
         let request = Request::builder()
-            .method(Method::POST)
+            .method(method)
             .uri(uri(path))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
+            .body(Body::from(body.to_owned()))
             .expect("valid");
         let (status, _, body) = call(self.peer.clone(), request).await;
         (status, String::from_utf8(body).expect("text"))
@@ -86,7 +90,7 @@ impl Api {
         self.store.commit_due_journals().await.expect("committed");
     }
 
-    /// The audited readings, each with its target and its reason.
+    /// What was audited, each with its target and its reason.
     async fn readings(&self) -> Vec<(String, String, Option<String>)> {
         let readings = self.store.read(DatabaseName::Global, |connection| {
             let mut entries = connection.prepare(
@@ -235,4 +239,54 @@ async fn each_page_that_says_something_is_audited() {
         assert_eq!(api.readings().await.len(), readings);
         after = Some(page.next.expect("others follow"));
     }
+}
+
+/// The list is what the filter looks in, and each change of it is audited.
+#[tokio::test]
+async fn a_text_is_listed_and_taken_off_with_an_entry_in_the_audit_log() {
+    let api = Api::new("texts").await;
+    let hash = format!("T1{}", "2D".repeat(35));
+    let path = format!("{SPAM_TEXTS_PATH}/{hash}");
+    let listed = async || {
+        let (status, text) = api.request(Method::GET, SPAM_TEXTS_PATH, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let list: SpamTextList = serde_json::from_str(&text).expect("a list");
+        list.texts
+    };
+    assert_eq!(listed().await, []);
+    let (status, _) = api.request(Method::DELETE, &path, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let addition = json!({ "hash": hash.to_lowercase().replace('t', "T"), "reason": "a test" });
+    let (status, text) = api.post(SPAM_TEXTS_PATH, &addition).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let view = SpamTextView {
+        hash: hash.clone(),
+        added_at_unix_ms: AT,
+    };
+    assert_eq!(
+        serde_json::from_str::<SpamTextView>(&text).ok(),
+        Some(view.clone())
+    );
+    assert_eq!(listed().await, [view]);
+    let (status, text) = api.post(SPAM_TEXTS_PATH, &json!({ "hash": "Hello" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(text.contains("hexadecimal"), "{text}");
+    let (status, _) = api.request(Method::DELETE, &path, "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed().await, []);
+    let entry = |action: &str, reason: Option<&str>| {
+        let target = "spam_text".to_owned();
+        (action.to_owned(), target, reason.map(str::to_owned))
+    };
+    let entries = [
+        entry("spam.text.add", Some("a test")),
+        entry("spam.text.remove", None),
+    ];
+    assert_eq!(api.readings().await, entries);
+
+    // Without an entry, nothing changes.
+    api.alter_the_audit_log().await;
+    let (status, _) = api.post(SPAM_TEXTS_PATH, &json!({ "hash": hash })).await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(listed().await, []);
 }

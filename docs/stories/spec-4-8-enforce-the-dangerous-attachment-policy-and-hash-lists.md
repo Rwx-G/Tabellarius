@@ -2,7 +2,7 @@
 title: 'Story 4.8: Enforce the dangerous-attachment policy and hash lists'
 type: 'feature'
 created: '2026-12-25'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -61,7 +61,7 @@ context:
 |----------|--------------|---------------------------|----------------|
 | Two names | `filename=a.pdf`, `name=a.exe` | refused | N/A |
 | Turned name | `invoice[U+202E]fdp.exe` | refused | N/A |
-| Project of a developer | zip with `.js` files | 6: Junk, or the Inbox if protected | N/A |
+| Project of a developer | zip with `.js` files among others | 4: the Inbox | N/A |
 | Accountant, known correspondent, `.xlsm` | default / `score` | refused / Inbox | sender told at once |
 | Zip with a second directory | names differ | names of both judged, unread | N/A |
 | 1,001 parts, a program last | not whole | 4 | N/A |
@@ -88,29 +88,37 @@ Fit to use. Whole source read on 2026-12-25: 660 lines in 5 files, SHA-256 of th
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `Cargo.toml`, `deny.toml`, `NOTICE`, spine Stack row -- `tlsh2 = "=1.1.0"`, for `spam` alone
-- [ ] `crates/types` -- limits: entries (65,535), bytes of a directory (8 MiB), bytes decoded again for it, texts; the list in the memory budget
-- [ ] `crates/crypto` -- a digest made piece by piece, still none for empty content
-- [ ] `crates/mime` -- all the names of a part; reader by pieces; `file_kind` (bytes, name, type), pure, for the Webmail too; archive directories; OLE and RTF scans
-- [ ] `fuzz` -- `file_kind`, `archive`, with seeds
-- [ ] `crates/spam` -- layers `files` and `texts`; the fact of the text hash in the next format of the record; the list, its ops, prune and lifecycle row
-- [ ] `crates/admin`, `crates/tabellarius` -- the two settings; `admin spam texts add HASH`, `remove`, `list`, audited; the layers in the server
-- [ ] `docs/operations/attachments.md` -- the policy, its tables checked against the constants by a test; what is missed; that the policy and the hash lists are the whole of malware handling; whose digests are sent, to whom, how to stop it
-- [ ] threat model, spine AD-4, `docs/testing.md`, `CHANGELOG.md`, `tests/e2e`
+- [x] `Cargo.toml`, `deny.toml`, `NOTICE`, spine Stack row -- `tlsh2 = "=1.1.0"`, for `spam` alone
+- [x] `crates/types` -- limits: entries (65,535), bytes of a directory (24 MiB), bytes decoded again for it, texts
+- [x] `crates/crypto` -- a digest made piece by piece, still none for empty content
+- [x] `crates/mime` -- all the names of a part; reader by pieces; `file_kind` (bytes, name, type), pure, for the Webmail too; archive directories; OLE and RTF scans
+- [x] `fuzz` -- `file_kind`, `archive`, with seeds
+- [x] `crates/spam` -- layers `files` and `texts`; the fact of the text hash in the record; the list, its ops, prune and lifecycle row
+- [x] `crates/admin`, `crates/tabellarius` -- the two settings; `admin spam texts add HASH`, `remove`, `list`, audited; the layers in the server
+- [x] `docs/operations/attachments.md` -- the policy, its tables checked against the constants by a test; what is missed; that the policy and the hash lists are the whole of malware handling; whose digests are sent, to whom, how to stop it
+- [x] threat model, spine AD-4, `docs/testing.md`, `CHANGELOG.md`, `tests/e2e`
 
 **Acceptance Criteria:**
 - Given each extension and signature of the constants, when a message carries it, then the class of the table is what port 25 answers
 - Given the same file in base64, quoted-printable and 8bit, cut anywhere, then the reader by pieces gives what `Bodies::decoded` gives
 - Given a message of 50 MB, or 1,000 parts, or an archive of as many entries as are read, or directories that point at each other, then the layer ends within its time, and borrows nothing unless a message is attached in base64
-- Given a refused message, then the reply has neither the file, nor its class, nor a service
+- Given a message refused for the kind of a file, then the reply has the class and the end of its name out of our table, never the name; given one refused for a listed digest, then the reply names no service
 - Given a listed digest from a `High` and from a `Low` fixture service, then the first refuses, the second scores, and the row names the service
 - Given a picture, a text or an empty file, then no digest of it reaches the fixture nameserver
 - Given a text on the list, sent again with another name, amount and link, then it scores; given the synthetic newsletters of one template, then the share that matches is reported, and sets the distance
-- Given a verdict and an account of an older build, then both are read
+- Given a verdict and an account written by this build, then both are read, and a fixture holds their bytes
 
 ## Design Notes
 
-**Who loses mail.** The sender of a refused message learns of it at once, and can send a link. A developer loses a script attached alone; a project in an archive goes to Junk. The hard case is the accountant with `.xlsm` files or an old `.xls` with macros. The criterion asks for a refusal, so that is the default, and `spam.macros = score` is the way out for the whole server, with the protection of 4.3.
+**The reply.** The approved text kept the fixed reply. The coordinator then asked that the sender learn which file is refused and why, so the reply has the class and the end of the name.
+
+**The record.** The text hash is added to the first formats of the record in place, as 4.3 and 4.9 did: no released server wrote any.
+
+**The list of texts** is read from `global.db` for each message that has a hash, and nothing of it is in memory: it adds nothing to the idle budget, empty or full. A test measures a full list.
+
+**The distance** is 30. Of synthetic letters of one template, 65 % of the short ones (8 sentences), 93 % of the middle ones (20) and all of the long ones (60) are known by the first. The nearest of another template is at 57, of 2,000 templates at each length. At 40 the share grows by 1, 4 and 0 points, and each text is compared with up to 4,096 others.
+
+**Who loses mail.** The sender of a refused message learns of it at once, and can send a link. A developer loses a script attached alone; a script that is all an archive has goes to Junk. The hard case is the accountant with `.xlsm` files or an old `.xls` with macros. The criterion asks for a refusal, so that is the default, and `spam.macros = score` is the way out for the whole server, with the protection of 4.3.
 
 **7z** is unread: its directory is itself compressed in nearly every archive.
 
@@ -124,7 +132,29 @@ Fit to use. Whole source read on 2026-12-25: 660 lines in 5 files, SHA-256 of th
 
 **What it misses,** and the guide says: what is inside compressed or encrypted content (PDF scripts, 7z, nested archives, S/MIME and PGP), a macro project under another name in a file with an old extension, a file behind a link, uuencoded text.
 
-**Neighbours.** 4.9 also adds a fact: both go in one new format of the record. The signal of a message that is not whole is given here only. 4.14 cleans names for downloads: the rule for the end of a name is one function of `mime`. 17.3 reads the class from `mime`.
+**Neighbours.** 4.9 also adds a fact: both go in one new format of the record. The signal of a message that is not whole is given here only. 4.14 cleans names for downloads: what a file is called once it is saved is one function of `mime`, `saved_name`, for the filter and for the downloads. 17.3 reads the class from `mime`.
+
+**The review of 2026-12-25** changed the policy in these points. The table above stays as it was approved.
+- The declared type also counts when no name has a known end. The types and names of every copy of a repeated header are judged, and the copy adds the point of an odd name.
+- A part that holds others is judged by its name.
+- An end that is found by cutting a name never refuses: 4 points, as `unclear-file-name`. Two well written names that differ are each judged whole, and neither is cut.
+- In an archive, a name with a dot or an `@` before `.com` is an address, and any other `.com` may be one: 4 points, where the table has a refusal.
+- What is named, declared or recognised as SVG is searched for scripts, whatever it starts with. `.svgz` is unread.
+- A sheet with macros in an Office document gets 4 points, so it goes to the Inbox when nothing else is said.
+- A document with a password is `locked-file`, as an archive is.
+- `;` and `,` at the end of a name are taken off it, as dots and quotes are. `_` is not: nothing opens `setup.exe_`, and people rename a program so to have it so. Such a name gets the 4 points of `unclear-file-name`.
+- A file that is called or declared a text is asked about when its bytes are none.
+- The rule that decides a doubt, as in 4.7: the files of an ordinary message and a missing proof of its author, 1 point, do not put it in Junk together. So what only raises a doubt gets 4 points at most, and of all that the files of a message show the heaviest counts alone. A script and a document with macros in an archive keep their 6 points only when they are what the archive is sent for. The exception that is kept is a file with a password beside its password. A table of 29 ordinary messages and 6 with what malware sends, each from five domains, holds it over real sockets.
+- A script in an archive gets 4 points, as `risky-file`, when a mark of a project (`package.json`, `Makefile`, `index.html` and the like) is beside it or above it with one more ordinary file, or when it is in a folder and there are five ordinary files. A document with macros does with five ordinary files, wherever it is, for it is a document like the others there. The folder that has everything is not counted, names given twice count once, and an archive that is locked or not read whole never gets it. Whoever imitates a project gains 2 points; the guide says so.
+- `pyc`, `pyo` and `desktop` get 4 points in an archive, and compiled Python beside its sources none. `prg` gets 4 points, attached or not: machine tools have it.
+- A declared type says all of a file whose name has no end. Beside an end that is not in the table it gets 4 points. Beside `.com` it says nothing: Debian declares every `.com` a program.
+- `invoice.pdf.com` in an archive gets the 4 points of `format.com`.
+- A named text of a `multipart/alternative` is the text of the message, unless it is attached.
+- The tags and attributes of a drawing are read, not its words. One with entities of its own is unread, unless they stand for addresses, which is what Illustrator writes. A flat document of OpenDocument with a module has macros.
+- LibreOffice 7.4 was seen to write `Basic/VBAProject/Sheet1.xml` and one file for each other sheet and for `ThisWorkbook` in an `.ods` it makes of an `.xls` with macros, whether they are empty or not. Their names do not tell, so the file is refused, and the guide says it.
+- **With the client and the content (stories 4.5 and 4.7).** `MOST` in `ordinary.rs` is the one bound of 4 points for what honest mail has as well: how its client is set up, its files but for scripts and macros they are sent for, and the signs of the content that are no deceit. Files and client are judged in one round and do not see each other, so the layer `ordinary` takes away what they have beyond it in the next one, and the content takes what is left. That one waits for nothing, so the bound holds when the content is late. Assertions at compile time hold that the bound and the most points of a missing proof stay below Junk, that neither the client nor one file passes it alone, and that a deceit beside it still reaches Junk. The points of a list, of a listed file and of a password given beside what it opens are apart.
+- **What the bound costs,** in `joined_tests.rs`, on 70 honest messages and 28 of spam from five kinds of client, with a project, a locked archive, a page or all of them attached, and an author nothing proves: no honest message is in Junk, with 5.5 points at most. Of the spam 5 are, where 27 or 28 were without the bound: a file that is only a doubt no longer brings spam to Junk. A list, a deceit or what is learned has to.
+- The ends follow the list Outlook blocks, a dated copy of which is in `crates/mime/tests/files.rs`, with the reason for each one that is taken.
 
 ## Verification
 

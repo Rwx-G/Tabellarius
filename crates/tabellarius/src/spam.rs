@@ -10,10 +10,10 @@ use tabellarius_sandbox::Sandbox;
 use tabellarius_smtp::RefusedRecipients;
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_spam::{
-    Connection, Decision, Filter, Greylist, Greylisting, HardSignal, InvalidLayers,
-    KnownCorrespondents, LayerFailure, Layers, MessageContent, Pictures, RefusalReason, Rejection,
-    SenderAuthentication, SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound,
-    log_rejection,
+    Connection, Decision, Files, Filter, Greylist, Greylisting, HardSignal, InvalidLayers,
+    KnownCorrespondents, LayerFailure, Layers, MessageContent, OrdinarySigns, Pictures,
+    RefusalReason, Rejection, SenderAuthentication, SenderChecks, ServerFindings, ServerLayer,
+    ServerReport, ServerRound, Texts, log_rejection,
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
@@ -26,16 +26,18 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
 use crate::settings::SpamSettings;
 
-/// The layers of this server: who sent a message, found out with `senders`, which
-/// client brought it, on the lists of `reputation` or not, and what its pictures
-/// are, which `sandbox` looks at. The pictures give no points: what is known of
-/// them is for the layers to come. Then, once the author is proved or not, what the
-/// message says and where it leads, which `reputation` is asked about as well, while
-/// the greylist in `store` has a suspicious client come again. The mail of those an
-/// account knows is protected by its books there.
+/// The layers of this server: who sent a message, found out with `senders`; which
+/// client brought it, on the lists of `services` or not; what its files are, some of
+/// which `services` know; whether its text is on the list in `store`; and what its
+/// pictures are, which `sandbox` looks at. The pictures give no points: what is known
+/// of them is for the layers to come. Then, once the author is proved or not, what the
+/// message says and where it leads, which `services` are asked about as well, while
+/// the greylist in `store` has a suspicious client come again. What honest mail has as
+/// well is bounded together. The mail of those an account knows is protected by its
+/// books in `store`.
 pub(crate) fn server_layers(
     senders: SenderChecks,
-    reputation: Arc<Reputation>,
+    services: Arc<Reputation>,
     sandbox: Arc<Sandbox>,
     settings: &SpamSettings,
     store: &Arc<Store>,
@@ -43,10 +45,13 @@ pub(crate) fn server_layers(
     let authentication = SenderAuthentication::new(senders, settings.trusted_forwarders());
     let first = ServerRound::new()
         .with(authentication)
-        .with(Connection::new(Arc::clone(&reputation)))
+        .with(Connection::new(Arc::clone(&services)))
+        .with(Files::new(settings.files(), Arc::clone(&services)))
+        .with(Texts::new(store))
         .with(Pictures::new(sandbox));
     let second = ServerRound::new()
-        .with(MessageContent::new(reputation))
+        .with(OrdinarySigns)
+        .with(MessageContent::new(services))
         .with(Greylist::new(store));
     Layers::none()
         .then_server(first)

@@ -29,6 +29,7 @@ use tabellarius_types::limits::{
 };
 
 use crate::bodies::Budget;
+use crate::file::extension_of_type;
 use crate::file_name::file_name;
 use crate::growth::Hidden;
 use crate::headers;
@@ -449,7 +450,7 @@ impl Reading {
                     stops.add(Limit::HeaderValues);
                 }
             } else if let Some(seen) = describing.of(&field.name()) {
-                seen.repeated |= seen.last.replace(field.raw_value()).is_some();
+                seen.values.push(field.raw_value());
             }
         }
         if content_type
@@ -459,16 +460,22 @@ impl Reading {
         {
             stops.add(Limit::HeaderValues);
         }
-        for value in [describing.media_type.last, describing.disposition.last] {
-            if may_drop_parameters(value.unwrap_or_default()) {
+        let types = &describing.media_type.values;
+        for value in types.iter().chain(&describing.disposition.values) {
+            if may_drop_parameters(value) {
                 stops.add(Limit::HeaderValues);
             }
         }
-        let (file_name, file_names_differ, file_names) = file_name(
-            describing.disposition.last,
-            describing.media_type.last,
-            stops,
-        );
+        let (file_name, file_names_differ, mut file_names) =
+            file_name(&describing.disposition.values, types, stops);
+        let other_types = types.iter().rev().skip(1).filter_map(|value| {
+            let (media_type, media_subtype) = declared_type(value)?;
+            extension_of_type(&media_type, &media_subtype)
+        });
+        file_names.declared = extension_of_type(&media_type, &media_subtype)
+            .into_iter()
+            .chain(other_types)
+            .collect();
         let header = found.offset_header() as usize..found.offset_body() as usize;
         Part {
             parent,
@@ -486,11 +493,11 @@ impl Reading {
                 .map(|charset| {
                     let not_lost = charset
                         .contains(char::REPLACEMENT_CHARACTER)
-                        .then(|| charset_not_lost(describing.media_type.last, stops));
+                        .then(|| charset_not_lost(describing.media_type.last(), stops));
                     kept::text(not_lost.flatten().as_deref().unwrap_or(charset), stops)
                 })
                 .filter(|charset| !charset.is_empty()),
-            encoding: TransferEncoding::of(describing.encoding.last.unwrap_or_default(), stops),
+            encoding: TransferEncoding::of(describing.encoding.last().unwrap_or_default(), stops),
             disposition: found.content_disposition().map(|given| {
                 let wanted = given.ctype();
                 if wanted.eq_ignore_ascii_case("inline") {
@@ -506,7 +513,7 @@ impl Reading {
             file_names,
             content_id: describing
                 .identifier
-                .last
+                .last()
                 .and_then(|value| identifier_of(value, stops)),
             repeated: describing.repeated(),
             source,
@@ -543,11 +550,16 @@ struct Describing<'x> {
     identifier: Seen<'x>,
 }
 
-/// The last value of a header, and whether it appeared before.
+/// The values of a header, in their order. The last one counts.
 #[derive(Default)]
 struct Seen<'x> {
-    last: Option<&'x [u8]>,
-    repeated: bool,
+    values: Vec<&'x [u8]>,
+}
+
+impl<'x> Seen<'x> {
+    fn last(&self) -> Option<&'x [u8]> {
+        self.values.last().copied()
+    }
 }
 
 impl<'x> Describing<'x> {
@@ -569,8 +581,24 @@ impl<'x> Describing<'x> {
             &self.identifier,
         ]
         .iter()
-        .any(|seen| seen.repeated)
+        .any(|seen| {
+            let mut values = seen.values.iter().map(|value| value.trim_ascii());
+            let first = values.next();
+            values.any(|value| Some(value) != first)
+        })
     }
+}
+
+/// The type and the subtype in a raw `value` of `Content-Type`, in lower case.
+fn declared_type(value: &[u8]) -> Option<(String, String)> {
+    /// Far more than any type has.
+    const READ: usize = 256;
+    let end = value.iter().position(|&byte| byte == b';');
+    let value = &value[..end.unwrap_or(value.len()).min(READ)];
+    let parsed = HeaderForm::ContentType.parse(value);
+    let given = parsed.value().as_content_type()?;
+    let subtype = given.subtype()?.to_lowercase();
+    Some((given.ctype().to_lowercase(), subtype))
 }
 
 /// Whether `name` is what is left of it once kept.

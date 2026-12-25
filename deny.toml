@@ -116,6 +116,7 @@ deny = [
 
     { crate = "image", wrappers = ["tabellarius-sandbox"], reason = "AD-19: only the children of the sandbox decode pictures" },
     { crate = "seccompiler", wrappers = ["tabellarius-sandbox"], reason = "AD-19: only the children of the sandbox confine themselves" },
+    { crate = "tlsh2", wrappers = ["tabellarius-spam"], reason = "AD-24: only spam compares texts, and the hash never leaves it" },
 
     { crate = "rusqlite", wrappers = ["tabellarius-store", "tabellarius-vfs"], reason = "AD-3: only store and vfs touch SQLite" },
     { crate = "libsqlite3-sys", wrappers = ["tabellarius-store", "tabellarius-vfs", "rusqlite"], reason = "AD-3: only store and vfs touch SQLite" },

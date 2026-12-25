@@ -58,7 +58,9 @@ use std::time::Duration;
 
 use tabellarius_dns::Dns;
 /// What an [`Ask`] takes and gives.
-pub use tabellarius_dns::{BlocklistAnswer, FileDigest, Question, TestResult, Unusable};
+pub use tabellarius_dns::{
+    BlocklistAnswer, FileDigest, FileHasher, Question, TestResult, Unusable,
+};
 use tabellarius_types::Clock;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::egress::reputation::{
@@ -1032,6 +1034,16 @@ impl Reputation {
         if is_to_test {
             slot.requests.send_modify(|requests| *requests += 1);
         }
+    }
+
+    /// Whether a service in use tells of files: without one there is no digest
+    /// to make.
+    pub fn tells_of_files(&self) -> bool {
+        self.slots.iter().any(|slot| {
+            let asked = slot.turns.iter().map(|(asked, _)| *asked);
+            let mut about_files = asked.filter(|asked| matches!(asked, Asked::File(_)));
+            about_files.any(|asked| slot.in_use((self.wanted)(slot.service), asked).is_ok())
+        })
     }
 
     /// Each service as it stands, in the order of the catalog.

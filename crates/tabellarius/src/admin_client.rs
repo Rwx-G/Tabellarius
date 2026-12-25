@@ -27,10 +27,11 @@ use tabellarius_admin::{
     PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH,
     REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal,
     ReputationKeyChange, ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SPAM_REJECTIONS_PATH,
-    SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView, SettingChange, SettingChanged, SettingView,
-    StandingView, Status, TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList,
-    VerdictQuery, WriterState,
+    SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView, SettingChange,
+    SettingChanged, SettingView, SpamTextAddition, SpamTextList, SpamTextView, StandingView,
+    Status, TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
 };
+use tabellarius_spam::TextHash;
 use tabellarius_types::address::Address;
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
 use tabellarius_types::utc::Utc;
@@ -453,6 +454,33 @@ impl AdminClient {
             }
             search.after = page.next;
         }
+    }
+
+    /// The texts the spam filter knows again.
+    pub(crate) fn spam_texts(&self) -> Result<SpamTextList, ClientError> {
+        self.call(Method::GET, SPAM_TEXTS_PATH, Bytes::new())
+    }
+
+    /// Puts the text of `hash` on this list for `reason`.
+    pub(crate) fn add_spam_text(
+        &self,
+        hash: TextHash,
+        reason: Option<&str>,
+    ) -> Result<SpamTextView, ClientError> {
+        let addition = SpamTextAddition {
+            hash: hash.to_string(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, SPAM_TEXTS_PATH, &addition)
+    }
+
+    /// Takes the text of `hash` off this list for `reason`.
+    pub(crate) fn remove_spam_text(
+        &self,
+        hash: TextHash,
+        reason: Option<&str>,
+    ) -> Result<SpamTextView, ClientError> {
+        self.remove(&format!("{SPAM_TEXTS_PATH}/{hash}"), reason)
     }
 
     /// Makes `change` to the account at `address` for `reason`.

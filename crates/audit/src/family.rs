@@ -228,6 +228,7 @@ impl RecordEntry {
             Target::Domain(name) => ("domain", name),
             Target::Alias(alias) => ("alias", names.of_alias(alias)?),
             Target::SpamRejectionLog => ("log", "spam_rejections".to_owned()),
+            Target::SpamText(hash) => ("spam_text", hash),
         };
         let name = action.name().to_owned();
         let (old_value, new_value, weakens_security) = match action {
@@ -257,7 +258,9 @@ impl RecordEntry {
             | Action::AccountPasswordSet
             | Action::AccountPasswordRevoke
             | Action::SpamVerdictRead
-            | Action::SpamRejectionLogRead => (None, None, false),
+            | Action::SpamRejectionLogRead
+            | Action::SpamTextAdd
+            | Action::SpamTextRemove => (None, None, false),
             Action::AccountAppPasswordCreate { app_password } => {
                 (None, Some(app_password.to_string()), false)
             }

@@ -28,7 +28,7 @@ use tabellarius_directory::{AccountState, Resolution, Step};
 use tabellarius_smtp::{
     Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, Returned,
 };
-use tabellarius_spam::{RefusalReason, Refusals};
+use tabellarius_spam::{DangerousFile, FileClass, RefusalReason, Refusals};
 use tabellarius_types::Clock;
 use tabellarius_types::limits::{
     DRAIN_LINGER, SESSION_READ_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT, SMTP_DATA_READ_TIMEOUT,
@@ -1323,6 +1323,36 @@ async fn each_reason_of_the_spam_filter_has_a_reply_of_its_own() {
         scratch.assert_spool_is_empty();
     }
     assert_eq!(told.len(), RefusalReason::all().count());
+}
+
+/// Whoever sent a file that is not taken learns which, and why.
+#[tokio::test]
+async fn the_reply_tells_the_file_that_is_not_taken() {
+    let scratch = Scratch::open("rejected-file").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    for &class in FileClass::ALL {
+        for (extension, is_in_archive, told) in [
+            (
+                Some("appinstaller"),
+                true,
+                " (.appinstaller), in an archive",
+            ),
+            (None, false, ", attached"),
+        ] {
+            let file = DangerousFile {
+                class,
+                extension,
+                is_in_archive,
+            };
+            stage.answer_with(move |_| Outcome::RejectedForFile(file));
+            let heard = stage.say(&format!("{READY}DATA\r\n.\r\n")).await;
+            assert_eq!(after_ready(&heard), ["354", "550 5.7.1"], "{class:?}");
+            let reply = heard.lines.last().expect("a reply");
+            let words = class.words();
+            let text = format!("An attachment is of a kind not taken here: {words}{told}");
+            assert!(reply.contains(&text) && reply.len() < 512, "{reply}");
+        }
+    }
 }
 
 /// A message to `postmaster` or `abuse` is never refused for what it holds, so

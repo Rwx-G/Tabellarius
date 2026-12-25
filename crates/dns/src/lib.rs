@@ -125,4 +125,4 @@ pub use reputation::{Question, reversed};
 pub use resolver::{TrustAnchor, TrustAnchorError};
 pub use service::{Dns, OwnCaches, Settings, Status, Validation};
 /// What a file is asked about by ([`Question::File`]).
-pub use tabellarius_crypto::FileDigest;
+pub use tabellarius_crypto::{FileDigest, FileHasher};

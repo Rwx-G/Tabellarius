@@ -20,14 +20,18 @@ mod texts;
 const SIGNED: &str = include_str!("../../../../spam/tests/fixtures/signed.eml");
 const KEY: &str = include_str!("../../../../spam/tests/fixtures/signed.key");
 
-/// What the DNS says of the domains here, of which one refuses what it did not
-/// send and one has it put aside.
+/// What the DNS says of the domains here. One refuses what it did not send, one
+/// has it put aside, one only watches; two others say that the client of these
+/// tests is none of theirs, or perhaps.
 fn published(name: &str) -> Option<String> {
     let text = match name {
         "example.net" | "friend.example" => "v=spf1 ip4:127.0.0.1 -all",
+        "doubts.example" => "v=spf1 ~all",
+        "denies.example" | "watches.example" => "v=spf1 -all",
         "s._domainkey.example.net" => KEY.trim_end(),
         "_dmarc.example.net" | "_dmarc.refuses.example" => "v=DMARC1; p=reject",
         "_dmarc.sets-aside.example" => "v=DMARC1; p=quarantine",
+        "_dmarc.watches.example" => "v=DMARC1; p=none",
         _ => return None,
     };
     Some(text.to_owned())
@@ -42,7 +46,7 @@ impl Stage {
 
     /// The same, whose filter has what `more` makes of the layers that are
     /// released.
-    async fn that_asks_and(
+    pub(super) async fn that_asks_and(
         address: Ipv4Addr,
         more: impl FnOnce(Layers) -> Layers,
     ) -> (Self, Arc<Mutex<Vec<String>>>) {

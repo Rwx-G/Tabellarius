@@ -37,6 +37,8 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
         "    refused from   15.00",
         "    author         not-known",
         "    layer          authentication",
+        "    layer          files",
+        "    layer          texts",
         "    sender         x-tls none smtp.version=plaintext",
         "    sender         arc none",
         "    sender         dkim none",
@@ -129,5 +131,85 @@ fn the_pictures_of_a_message_are_looked_at_by_a_child_that_ends() {
         assert!(explained.lines().any(|shown| shown == line), "{explained}");
     }
     assert!(!explained.contains("pictures:"), "{explained}");
+    server.stop();
+}
+
+/// Message `number`, with a file named `name`.
+pub(super) fn with_file(number: u64, name: &str, content: &str) -> String {
+    format!(
+        "Message-ID: <{number}@mail.example.net>\r\nFrom: <{SENDER}>\r\nSubject: A file\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\n\r\nHere it is.\r\n--b\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{content}\r\n--b--\r\n"
+    )
+}
+
+/// Each setting holds for the next message, and for what it is about.
+#[test]
+fn the_operator_says_what_is_done_with_programs_and_macros() {
+    let site = Site::new();
+    let (at, _) = prepare(&site);
+    let mut server = site.serve();
+    server.wait_ready();
+    let send = |number, name: &str| {
+        let mut peer = Peer::connect(at).expect("connected");
+        let text = with_file(number, name, "Some text");
+        peer.send(USER, &text).expect("told")
+    };
+    for (number, name, setting) in [(1, "setup.exe", "programs"), (2, "sheet.xlsm", "macros")] {
+        assert!(send(number, name).starts_with("550 5.7.1 "));
+        let key = format!("spam.{setting}");
+        site.administer_refused(&["config", "set", &key, "allow"]);
+        site.administer(&["config", "set", &key, "score"]);
+        assert!(send(number, name).starts_with("250 "));
+        let id = format!("<{number}@mail.example.net>");
+        let explained = site.administer(&["spam", "explain", USER, "--message-id", &id]);
+        for line in ["    score          8.00", "    decision       junk"] {
+            assert!(explained.lines().any(|shown| shown == line), "{explained}");
+        }
+        site.administer(&["config", "set", &key, "refuse"]);
+        assert!(send(number, name).starts_with("550 5.7.1 "));
+    }
+    server.stop();
+}
+
+/// What `explain` shows is what the list takes.
+#[test]
+fn a_text_put_on_the_list_is_known_in_another_message() {
+    let site = Site::new();
+    let (at, _) = prepare(&site);
+    let mut server = site.serve();
+    server.wait_ready();
+    let send = |number: u64, name: &str| {
+        let reasons = (0..20).map(|day| format!("Reason {day} to buy a lamp on this winter day. "));
+        let text = format!(
+            "Message-ID: <{number}@mail.example.net>\r\nFrom: <{SENDER}>\r\nSubject: Lamps\r\n\r\n\
+             Dear {name}, only {number}.99 today!\r\n{}\r\n",
+            reasons.collect::<String>()
+        );
+        let mut peer = Peer::connect(at).expect("connected");
+        let reply = peer.send(USER, &text).expect("told");
+        assert!(reply.starts_with("250 "), "{reply}");
+        let id = format!("<{number}@mail.example.net>");
+        site.administer(&["spam", "explain", USER, "--message-id", &id])
+    };
+    let first = send(1, "Alice");
+    assert!(!first.contains("listed-text"), "{first}");
+    let hash = first
+        .lines()
+        .find_map(|line| line.strip_prefix("    text           "));
+    let hash = hash.expect("the hash of the text");
+    let texts = |command: &[&str]| site.administer(&[&["spam", "texts"], command].concat());
+    assert_eq!(texts(&["list"]), "no text is on the list\n");
+    assert_eq!(texts(&["add", hash]), format!("{hash} is on the list\n"));
+    assert!(texts(&["list"]).starts_with(&format!("{hash}  added ")));
+    let second = send(2, "Bob");
+    let found = "    signal       3.00  texts: listed-text (";
+    assert!(second.contains(found), "{second}");
+    let removed = texts(&["remove", hash, "--reason", "a test"]);
+    assert_eq!(removed, format!("{hash} is off the list\n"));
+    site.administer_refused(&["spam", "texts", "remove", hash]);
+    let third = send(3, "Charlotte");
+    assert!(!third.contains("listed-text"), "{third}");
     server.stop();
 }

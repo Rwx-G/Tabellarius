@@ -143,6 +143,7 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `global.db` | alerts | `alert` | op-logged |
 | `global.db` | certificates, ACME account | `acme` | op-logged |
 | `global.db` | sender reputation and per-account vote rows | `spam` | op-logged |
+| `global.db` | texts of spam known again, by their fuzzy hash (`spam_texts`) | `spam` | op-logged |
 | `global.db` | server-wide spam statistics | `spam` | derived |
 | `global.db` | rejection log, greylist (keyed hashes, no address) | `spam` | journal |
 | `global.db` | DNS check results | `dnscheck` | ephemeral |
@@ -491,7 +492,7 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | webauthn-rs (`MVP-A+`) | 0.6.2 |
 | seccompiler (`default-features = false`, `json`: the calls by their names; upstream moved to the `rust-vmm/rust-vmm` monorepo; the archived repository is not abandonment) | 0.5.0 |
 | image (sandbox role `image` alone, owner decision of 2026-12-24; `default-features = false`, `png`, `jpeg`, `gif`, `webp`) | 0.25.10 |
-| tlsh2 (fuzzy hashes in `spam`, owner decision of 2026-12-24, once its code is read) | 1.1.0 |
+| tlsh2 (fuzzy hashes in `spam`, owner decision of 2026-12-24, its code read on 2026-12-25) | 1.1.0, exact pin, `default-features = false`, `diff` |
 | rustix | 1.1.6 |
 | qrcode (`default-features = false`, `std` and `svg`; TOTP enrollment and Activation links, rendered as server-side SVG) | 0.15.0 |
 | zeroize | 1.9.2 |

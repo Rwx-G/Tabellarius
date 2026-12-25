@@ -310,10 +310,11 @@ pub enum PayloadFamily {
     Queue,
     Auth,
     Pim,
+    Spam,
 }
 
 impl PayloadFamily {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Keyring,
         Self::Sequence,
         Self::Audit,
@@ -325,6 +326,7 @@ impl PayloadFamily {
         Self::Queue,
         Self::Auth,
         Self::Pim,
+        Self::Spam,
     ];
 }
 

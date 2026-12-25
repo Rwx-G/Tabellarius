@@ -128,7 +128,9 @@ fn macros_are_found_and_documents_without_them_let_be() {
     for (bytes, has_macros) in [
         (old(&[]), false),
         (old(&[("Macros", 1), ("VBA", 1), ("_VBA_PROJECT", 2)]), true),
-        (old(&[("_VBA_PROJECT_CUR", 1)]), true),
+        (old(&[("_VBA_PROJECT_CUR", 1), ("VBA", 1)]), true),
+        // The folder of a project, and no project in it.
+        (old(&[("_VBA_PROJECT_CUR", 1)]), false),
         // An entry that is not in use.
         (old(&[("_VBA_PROJECT", 0)]), false),
         (show(&says(1)), true),
@@ -264,6 +266,230 @@ fn a_wrong_end_of_a_zip_does_not_hide_its_files() {
     }
 }
 
+/// Tools look for a zip by its end, whatever the file starts with.
+#[test]
+fn a_zip_behind_another_archive_is_read_too() {
+    let zip = zip_of(&["setup.exe"]);
+    let rar4 = files::rar4(&[files::rar4_file(b"notes.txt", 0, b"text")]);
+    for (what, first, expected) in [
+        (
+            "a tar",
+            files::tar(&[files::tar_file("notes.txt", b"text")]),
+            "exe txt",
+        ),
+        ("a tar of a tool", written("ustar.tar"), "exe js txt"),
+        ("a RAR 4", rar4, "exe txt"),
+        ("a RAR 5", written("rar5.rar"), "exe js txt"),
+        (
+            "a gzip",
+            b"\x1f\x8b\x08\x08\0\0\0\0\0\xffnotes.txt\0-".to_vec(),
+            "exe txt",
+        ),
+        ("a 7z", b"7z\xbc\xaf\x27\x1c\0\x04".to_vec(), "exe"),
+        ("a bzip2", b"BZh91AY&SY".to_vec(), "exe"),
+        (
+            "a winmail.dat",
+            files::tnef("A.TXT", "a.txt", b"-"),
+            "exe txt",
+        ),
+    ] {
+        let both = [first, zip.clone()].concat();
+        for ends in [&[][..], &["zip"], &["tar"]] {
+            let found = examined(&both, ends);
+            assert_eq!(names(&found), expected, "{what} {ends:?}");
+            assert!(found.is_unread, "{what} {ends:?}");
+        }
+    }
+    // Named as a zip, it is opened as one with bytes after it too.
+    let more = [
+        &files::tar(&[files::tar_file("a.txt", b"")])[..],
+        &zip,
+        b"xx",
+    ]
+    .concat();
+    assert_eq!(names(&examined(&more, &["zip"])), "exe txt");
+    // One an archive holds is its own.
+    let zipped = files::tar(&[files::tar_file("files.zip", &zip)]);
+    let rar = files::rar4(&[files::rar4_file(b"files.zip", 0, &zip)]);
+    for (bytes, end) in [(zipped, "tar"), (rar, "rar")] {
+        let found = examined(&bytes, &[end]);
+        assert_eq!((names(&found).as_str(), found.is_unread), ("zip", false));
+    }
+}
+
+/// The end of a zip that a tool takes by its comment, though another one comes
+/// after it, and the other way round.
+#[test]
+fn each_end_a_tool_may_take_is_read() {
+    let (mut bytes, start) = zip_body(&[zipped("setup.exe")]);
+    let size = bytes.len() - start;
+    // Its comment ends with the file, and holds the end of nothing.
+    let nothing = zip_end(0, 0, 0, b"more");
+    let nothing = &nothing[..nothing.len() - 2];
+    let end = zip_end(1, size, start, nothing);
+    bytes.extend(end);
+    let found = examined(&bytes, &["zip"]);
+    assert_eq!((names(&found).as_str(), found.is_unread), ("exe", true));
+    // Files that are read as they come alone would not say it: the header
+    // before the file has another name.
+    let file = Zipped {
+        local_name: b"notes.txt".to_vec(),
+        ..zipped("setup.exe")
+    };
+    let (mut bytes, start) = zip_body(&[file]);
+    let size = bytes.len() - start;
+    bytes.extend(zip_end(1, size, start, nothing));
+    assert_eq!(names(&examined(&bytes, &["zip"])), "exe txt");
+}
+
+/// One that stands between two files of the directory, and in it nowhere.
+#[test]
+fn a_file_no_directory_has_is_found_between_two() {
+    let first = |name: &str| {
+        let (bytes, start) = zip_body(&[zipped(name)]);
+        bytes[..start].to_vec()
+    };
+    let (body, start) = zip_body(&[zipped("a.txt"), zipped("b.txt")]);
+    let (files_of, directory) = body.split_at(start);
+    let hidden = first("setup.exe");
+    let (one, two) = files_of.split_at(start / 2);
+    let mut directory = directory.to_vec();
+    let second = directory.len() / 2;
+    let place = u32::try_from(one.len() + hidden.len()).expect("small");
+    directory[second + 42..second + 46].copy_from_slice(&place.to_le_bytes());
+    let files_of = [one, &hidden, two].concat();
+    let end = zip_end(2, directory.len(), files_of.len(), b"");
+    let bytes = [files_of, directory, end].concat();
+    let found = examined(&bytes, &["zip"]);
+    assert_eq!((names(&found).as_str(), found.is_unread), ("exe txt", true));
+}
+
+/// The attributes before an entry say more than its header.
+#[test]
+fn a_tar_is_read_by_the_attributes_of_its_entries() {
+    use files::{tar, tar_attributes, tar_entry, tar_file};
+    let hidden = tar_file("setup.exe", b"content");
+    let attributes = |size: String, path: &str| {
+        let size = format!("size={size}");
+        tar_attributes(&["mtime=1700000000.5", &size, &format!("path={path}")])
+    };
+    for (what, entries, expected, is_unread) in [
+        (
+            "an honest one",
+            vec![
+                attributes("4".to_owned(), "long.md"),
+                tar_file("a.txt", b"text"),
+            ],
+            "md txt",
+            false,
+        ),
+        (
+            "a size of none, and an entry in the data",
+            vec![tar_attributes(&["size=0"]), tar_file("a.txt", &hidden)],
+            "exe txt",
+            true,
+        ),
+        (
+            "a size the header has not",
+            vec![
+                tar_attributes(&[&format!("size={}", hidden.len())]),
+                tar_entry("a.txt", b'0', 0, &hidden),
+                tar_file("b.md", b""),
+            ],
+            "md txt",
+            true,
+        ),
+        (
+            "a size for all",
+            vec![
+                tar_entry("all", b'g', 9, b"9 size=0\n"),
+                tar_file("a.txt", b""),
+            ],
+            "txt",
+            true,
+        ),
+        (
+            "two sizes in one list",
+            vec![
+                tar_attributes(&["size=0", "size=7"]),
+                tar_file("a.txt", b"content"),
+            ],
+            "txt",
+            true,
+        ),
+        (
+            "one size twice",
+            vec![
+                tar_attributes(&["size=7", "size=7"]),
+                tar_file("a.txt", b"content"),
+            ],
+            "txt",
+            false,
+        ),
+        (
+            "a name of a file with holes",
+            vec![
+                tar_attributes(&["GNU.sparse.name=setup.exe"]),
+                tar_file("a.txt", b""),
+            ],
+            "exe txt",
+            false,
+        ),
+        (
+            "a name in two lines",
+            vec![
+                tar_attributes(&["path=notes\nsetup.exe"]),
+                tar_file("a.txt", b""),
+            ],
+            "exe txt",
+            true,
+        ),
+        (
+            "a line in another record",
+            vec![
+                tar_attributes(&["comment=a\n18 path=setup.exe"]),
+                tar_file("a.txt", b""),
+            ],
+            "txt",
+            false,
+        ),
+        (
+            "a length that is wrong",
+            vec![
+                tar_entry("all", b'x', 18, b"90 path=setup.exe\n"),
+                tar_file("a.txt", b""),
+            ],
+            "exe txt",
+            true,
+        ),
+        (
+            "a folder with a size",
+            vec![tar_entry("folder", b'5', 512, b""), hidden.clone()],
+            "exe",
+            false,
+        ),
+    ] {
+        let found = examined(&tar(&entries), &["tar"]);
+        assert_eq!(
+            (names(&found).as_str(), found.is_unread),
+            (expected, is_unread),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_header_of_rar_5_whose_sum_is_wrong_is_read_and_said() {
+    let mut bytes = written("rar5.rar");
+    // The first byte of the sum of the first header.
+    bytes[8] ^= 1;
+    let found = examined(&bytes, &["rar"]);
+    assert_eq!(
+        (names(&found).as_str(), found.is_unread),
+        ("exe js txt", true)
+    );
+}
+
 /// GNU tar goes on after both.
 #[test]
 fn a_damaged_tar_is_read_to_its_end() {
@@ -299,6 +525,9 @@ fn an_honest_zip_is_read_whole_however_it_was_made() {
     }
     // Behind other bytes: tools open it, and who goes by the start does not.
     let found = examined(&behind, &["zip"]);
+    assert_eq!((names(&found).as_str(), found.is_unread), ("txt", true));
+    // Whatever the file is called, when its start says nothing.
+    let found = examined(&behind, &["dat"]);
     assert_eq!((names(&found).as_str(), found.is_unread), ("txt", true));
     // An old document may hold a new one, and is not an archive for it.
     let document = files::compound(files::OLD_DOCUMENT, [0; 16]);
@@ -412,6 +641,104 @@ fn the_files_of_a_message_of_outlook_are_named() {
     }
 }
 
+/// A message that is a file of a message is read, and one in that is not.
+#[test]
+fn a_message_in_a_message_of_outlook_is_read_once() {
+    let inner = files::tnef("SETUP.EXE", "setup.exe", b"-");
+    let once = files::tnef_holding(&inner);
+    let twice = files::tnef_holding(&once);
+    let as_a_file = files::tnef("A.DAT", "a.dat", &inner);
+    for (bytes, expected, is_unread) in [
+        (&once, "exe", false),
+        (&as_a_file, "exe", false),
+        (&twice, "", true),
+        (
+            &files::tnef_holding(b"an object of another program"),
+            "",
+            true,
+        ),
+        (&files::tnef_holding(&inner[..inner.len() - 1]), "exe", true),
+    ] {
+        let found = examined(bytes, &[]);
+        assert_eq!(
+            (names(&found).as_str(), found.is_unread),
+            (expected, is_unread)
+        );
+    }
+}
+
+#[test]
+fn macros_of_open_document_are_macros() {
+    let own = ["mimetype", "content.xml", "META-INF/manifest.xml"];
+    let of = |more: &[&str]| zip_of(&[&own[..], more].concat());
+    for (what, bytes, expected, has_macros) in [
+        // What the office suite writes in a text without a macro.
+        (
+            "lists alone",
+            of(&["Basic/script-lc.xml", "Basic/Standard/script-lb.xml"]),
+            "odt",
+            false,
+        ),
+        ("folders alone", of(&["Basic/", "Scripts/"]), "odt", false),
+        (
+            "a dialog",
+            of(&["Dialogs/Standard/dialog-lb.xml"]),
+            "odt",
+            false,
+        ),
+        (
+            "a macro",
+            of(&["Basic/script-lc.xml", "Basic/Standard/Module1.xml"]),
+            "ods",
+            true,
+        ),
+        ("a script", of(&["Scripts/python/run.py"]), "odt", true),
+        (
+            "a macro under another name",
+            of(&["Basic/Standard/Module1.xml"]),
+            "dat",
+            true,
+        ),
+        (
+            "without a manifest",
+            zip_of(&["Basic/Standard/Module1.xml"]),
+            "odt",
+            true,
+        ),
+        (
+            "sources",
+            zip_of(&["scripts/build.sh", "basic/one.txt"]),
+            "zip",
+            false,
+        ),
+        (
+            "a book",
+            zip_of(&["mimetype", "META-INF/manifest.xml", "scripts/page.js"]),
+            "epub",
+            false,
+        ),
+    ] {
+        let found = examined(&bytes, &[expected]);
+        assert_eq!(found.has_macros, has_macros, "{what}");
+        assert!(!found.is_unread, "{what}");
+    }
+}
+
+#[test]
+fn a_program_of_macos_is_known_by_its_folder() {
+    let bytes = zip_of(&[
+        "Setup.app/Contents/Info.plist",
+        "Setup.app/Contents/MacOS/Setup",
+    ]);
+    assert_eq!(names(&examined(&bytes, &["zip"])), "app");
+    let bytes = zip_of(&[
+        "app/Contents/one.txt",
+        "www.example.com",
+        "user@example.com",
+    ]);
+    assert_eq!(names(&examined(&bytes, &["zip"])), "txt");
+}
+
 #[test]
 fn what_runs_in_a_drawing_or_in_rich_text_is_found() {
     let svg = |inner: &str| format!("<svg xmlns='http://www.w3.org/2000/svg'>{inner}</svg>");
@@ -426,6 +753,30 @@ fn what_runs_in_a_drawing_or_in_rich_text_is_found() {
         (svg("<rect/onclick='x'/>"), true),
         (svg("<a href='javascript:x'/>"), true),
         (svg(&format!("{far}<script>")), true),
+        (svg("<a href='&#74;avascript:x'/>"), true),
+        (svg("<a href='&#x4A;avascript:x'/>"), true),
+        (svg("<a href = \"x\" id='\"' onclick=\"x\"/>"), true),
+        (svg("<a title='\u{2227}\u{2722}' onclick='x'/>"), true),
+        (svg("<g><set to='x;javascript:y'/></g>"), true),
+        (svg("<a href='java<script>"), true),
+        (svg("<a href='&#106;avascript&#58'/>"), true),
+        // Words, and not tags or attributes.
+        (
+            svg("<text>only = 3, onload = 4, javascript:x</text>"),
+            false,
+        ),
+        (svg("<text>&#60;script></text>"), false),
+        (
+            svg("<a href='https://example.org/online=1 onload=2'/>"),
+            false,
+        ),
+        (svg("<text style='unicode-bidi:embed'>a</text>"), false),
+        (svg("<style>a:object{fill:red}</style>"), false),
+        (
+            svg("<g aria-label='on' data-on='1' one='2' only='3'/>"),
+            false,
+        ),
+        (svg("<metadata/><formula/><g onx/>"), false),
         ("{\\rtf1 plain \\object text}".to_owned(), false),
         (
             "{\\rtf1{\\object\\objemb{\\*\\objdata 0105}}}".to_owned(),
@@ -444,6 +795,200 @@ fn what_runs_in_a_drawing_or_in_rich_text_is_found() {
     }
 }
 
+/// A browser goes by the name or the type.
+#[test]
+fn a_drawing_is_searched_whatever_it_starts_with() {
+    let script = "<svg><script>x</script></svg>";
+    let far = format!("<!--{}-->{script}", "x".repeat(5_000));
+    for (text, is_active) in [
+        (far, true),
+        (format!("<!DOCTYPE other>{script}"), true),
+        (
+            "<s:svg xmlns:s='x'><s:script>x</s:script></s:svg>".to_owned(),
+            true,
+        ),
+        ("<svg><a href='&#106;avascript:x'/></svg>".to_owned(), true),
+        (
+            "<svg><a href='&#x6A;&#x61vascript&#58;x'/></svg>".to_owned(),
+            true,
+        ),
+        ("<svg><a href='java&#10;script:x'/></svg>".to_owned(), true),
+        ("<svg><a href='java\n\tscript:x'/></svg>".to_owned(), true),
+        (
+            "<svg><a href='R&#38;D &amp; &#; & &#99999999999;javascript:x'/></svg>".to_owned(),
+            true,
+        ),
+        (
+            "<svg><text>R&#38;D &amp; & &#x; &#233;t&#233;</text></svg>".to_owned(),
+            false,
+        ),
+        (
+            format!("<!--{}--><svg><path/></svg>", "x".repeat(5_000)),
+            false,
+        ),
+    ] {
+        let found = examined(text.as_bytes(), &["svg"]);
+        assert_eq!(found.is_active, is_active, "{text:.80}");
+    }
+    // What stands for something else may be a part of a script, unless it is the
+    // address of a vocabulary, as Illustrator writes them.
+    for (declared, is_unread) in [
+        ("<!ENTITY ns_svg 'http://www.w3.org/2000/svg'>", false),
+        ("<!ENTITY ns_x \"https://ns.example.org/\" >", false),
+        ("<!ENTITY j 'java'><!ENTITY s 'script:x'>", true),
+        ("<!ENTITY a 'http://&#60;script>'>", true),
+        ("<!ENTITY % a 'x'>", true),
+        ("<!ATTLIST svg onload CDATA 'x'>", true),
+    ] {
+        let text = format!("<!DOCTYPE svg [{declared}]><svg><path/></svg>");
+        let found = examined(text.as_bytes(), &["svg"]);
+        assert_eq!(
+            (found.is_unread, found.is_active),
+            (is_unread, false),
+            "{text}"
+        );
+        // It is no way to hide the script that is there.
+        let text = text.replace("<path/>", "<script/>");
+        assert!(examined(text.as_bytes(), &["svg"]).is_active, "{text}");
+    }
+    assert!(examined(b"<svg>\x1b$B</svg>", &["svg"]).is_unread);
+    // Compressed, nobody sees whether it does.
+    for ends in [&["svgz"][..], &["svg", "gz"], &["svg"]] {
+        assert!(examined(b"\x1f\x8b\x08\0\0\0\0\0\0\xff-", ends).is_unread);
+    }
+    let named = b"\x1f\x8b\x08\x08\0\0\0\0\0\xffplan.svg\0-";
+    assert!(examined(named, &["gz"]).is_unread);
+}
+
+/// A document of OpenDocument in one text has its macros in elements.
+#[test]
+fn macros_in_a_flat_document_are_found() {
+    let document = |scripts: &str| {
+        format!(
+            "<?xml version='1.0'?>\n<office:document><office:scripts>{scripts}</office:scripts>"
+        )
+    };
+    let library = "<ooo:library-embedded ooo:name='Standard'/>";
+    let module = "<ooo:module ooo:name='Module1'>Sub x</ooo:module>";
+    for (text, ends, has_macros) in [
+        (document(library), &["fods"][..], false),
+        (document("<script:event-listener/>module"), &["fods"], false),
+        (document(module), &["fods"], true),
+        (document(module), &["xml"], true),
+        (document(module), &[], true),
+        // Whatever it starts with, by its name.
+        (format!("<x/>{module}"), &["fodt"], true),
+        (format!("<x/>{module}"), &["xml"], false),
+    ] {
+        let found = examined(text.as_bytes(), ends);
+        assert_eq!(found.has_macros, has_macros, "{ends:?} {text}");
+        assert!(!found.is_unread);
+    }
+}
+
+/// A script is a part of a project, or what the archive is sent for.
+#[test]
+fn a_project_is_told_from_a_script_with_a_decoy() {
+    let pictures = ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg"];
+    let with = |more: &[&'static str]| [&pictures[..], more].concat();
+    // Whether it has several files, and whether it is a project.
+    for (names, expected) in [
+        (vec!["index.html", "style.css", "script.js"], (false, true)),
+        (
+            vec!["site/index.html", "site/a.css", "site/js/a.js"],
+            (false, true),
+        ),
+        (
+            vec!["app\\package.json", "app\\README.md", "app\\index.js"],
+            (false, true),
+        ),
+        (vec!["./Tool.sln", "./a/a.cs", "./build.cmd"], (false, true)),
+        (with(&["tools/build.bat"]), (true, true)),
+        // Nothing but scripts, and what one opens.
+        (vec!["a.js"], (false, false)),
+        (
+            vec!["a.js", "b.js", "c.ps1", "d.js", "e.js", "f/g.js"],
+            (false, false),
+        ),
+        (vec!["invoice.js", "read me.txt"], (false, false)),
+        (vec!["index.html", "invoice.js"], (false, false)),
+        (with(&["invoice.js"]), (true, false)),
+        // One folder around all of them is none.
+        (
+            vec![
+                "p/1.jpg", "p/2.jpg", "p/3.jpg", "p/4.jpg", "p/5.jpg", "p/a.js",
+            ],
+            (true, false),
+        ),
+        // The mark of something else that lies deeper, and names that are there
+        // twice or come from macOS.
+        (
+            vec!["a.js", "lib/package.json", "lib/a.txt"],
+            (false, false),
+        ),
+        (
+            vec!["x/a.js", "1.jpg", "1.jpg", "1.jpg", "1.jpg", "1.jpg"],
+            (false, false),
+        ),
+        (
+            vec![
+                "p/package.json",
+                "p/a.js",
+                "__MACOSX/p/._a.js",
+                "p/.DS_Store",
+            ],
+            (false, false),
+        ),
+        // Nothing here is one of the files a project has beside its scripts.
+        (
+            vec!["x/a.js", "1.lnk", "2.bat", "3.zip", "4.docm", "5.pyc"],
+            (false, false),
+        ),
+        (with(&[]), (true, false)),
+    ] {
+        let found = examined(&files::zip_of(&names), &["zip"]);
+        assert_eq!(
+            (found.has_several_files, found.is_project),
+            expected,
+            "{names:?}"
+        );
+    }
+    let site = ["index.html", "a.css", "a.js"];
+    // In a tar, whose long names are in two parts.
+    let mut tar: Vec<u8> = Vec::new();
+    for name in with(&["a.js"]) {
+        let mut entry = files::tar_file(name, b"");
+        if name == "a.js" {
+            entry[345..350].copy_from_slice(b"tools");
+            let sum = entry[..148].iter().chain(&entry[156..512]);
+            let sum = sum.map(|&byte| u32::from(byte)).sum::<u32>() + 8 * 32;
+            entry[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        }
+        tar.extend(entry);
+    }
+    tar.extend([0; 1024]);
+    assert!(examined(&tar, &["tar"]).is_project);
+    // Nobody sees what is locked, and what two tools may read otherwise.
+    let locked = site.map(|name| Zipped {
+        flags: 1,
+        ..zipped(name)
+    });
+    assert!(!examined(&zip(&locked), &["zip"]).is_project);
+    let disputed = [files::zip_of(&site), files::zip_of(&["a.js"])].concat();
+    let found = examined(&disputed, &["zip"]);
+    assert!(found.is_unread && !found.is_project);
+}
+
+/// What runs on both sides of the end of a piece.
+#[test]
+fn a_script_is_found_across_two_pieces() {
+    let script = "<script>";
+    for before in 1..script.len() {
+        let text = format!("<svg>{}{script}", "x".repeat(PIECE - 5 - before));
+        assert!(examined(text.as_bytes(), &[]).is_active, "{before}");
+    }
+}
+
 /// An archive of more files than are read, and one whose headers lead back.
 #[test]
 fn past_a_limit_a_directory_is_unread() {
@@ -458,6 +1003,15 @@ fn past_a_limit_a_directory_is_unread() {
     let found = examined(&zip(&many), &["zip"]);
     assert!(found.is_unread);
     assert_eq!(names(&found), "");
+
+    // Each file counts in the directory and by its own header.
+    for (count, is_unread) in [
+        (ARCHIVE_ENTRIES_MAX, false),
+        (ARCHIVE_ENTRIES_MAX + 1, true),
+    ] {
+        let found = examined(&zip(&vec![zipped("a"); count]), &["zip"]);
+        assert_eq!(found.is_unread, is_unread, "{count}");
+    }
 
     let text = "QUJD".repeat(10 * PIECE);
     let mut file = FileReader::new(text.as_bytes(), &TransferEncoding::Base64, &|| true);

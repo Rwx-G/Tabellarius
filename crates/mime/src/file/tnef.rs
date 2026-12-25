@@ -1,5 +1,6 @@
 //! The files in a `winmail.dat` (MS-OXTNEF): what Outlook makes of a message it
-//! sends to another server of its kind.
+//! sends to another server of its kind. A message that is in one is another of
+//! these, which is read too, and no other in that.
 
 use super::kinds::{format_of, is_program};
 use super::reader::FileReader;
@@ -11,6 +12,10 @@ pub(super) const START: &[u8] = b"\x78\x9f\x3e\x22";
 const TEXT_MAX: usize = 1024 * 1024;
 
 pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
+    list_one(file, listing, false)
+}
+
+fn list_one(file: &mut FileReader<'_>, listing: &mut Listing, is_held: bool) -> Result<(), End> {
     const HEADER: usize = 9;
     const TITLE: u32 = 0x0001_8010;
     const DATA: u32 = 0x0006_800f;
@@ -46,7 +51,12 @@ pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(
             PROPERTIES => {
                 let properties = file.bytes(position, limit)?;
                 listing.count(properties.len())?;
-                names(&properties, listing).ok_or(End::Unread)?;
+                let mut held = Vec::new();
+                let read = names(&properties, listing, &mut held);
+                for message in held {
+                    list_held(file, message, listing, is_held)?;
+                }
+                read.ok_or(End::Unread)?;
             }
             DATA => {
                 let head = file.bytes(position, limit.min(4096))?;
@@ -56,6 +66,11 @@ pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(
                     let is_one = head.starts_with(b"MZ") && is_program(new);
                     is_one.then_some(Format::Executable)
                 });
+                if format == Some(Format::Tnef) {
+                    let message = file.bytes(position, limit)?;
+                    listing.count(message.len())?;
+                    list_held(file, &message, listing, is_held)?;
+                }
                 listing.found.formats.extend(format);
             }
             _ => {}
@@ -68,9 +83,32 @@ pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(
     }
 }
 
-/// Takes the names among the `properties` of a file, or says that they do not
-/// read.
-fn names(properties: &[u8], listing: &mut Listing) -> Option<()> {
+/// Reads a `message` that `file` holds, unless `file` is held itself.
+fn list_held(
+    file: &FileReader<'_>,
+    message: &[u8],
+    listing: &mut Listing,
+    is_held: bool,
+) -> Result<(), End> {
+    let read = if is_held {
+        Err(End::Unread)
+    } else {
+        list_one(&mut file.beside(message), listing, true)
+    };
+    match read {
+        Err(End::Unread) => {
+            listing.found.is_unread = true;
+            Ok(())
+        }
+        read => read,
+    }
+}
+
+/// Takes the names among the `properties` of a file, and adds the messages they
+/// hold to `held`; none when they do not read.
+fn names<'x>(properties: &'x [u8], listing: &mut Listing, held: &mut Vec<&'x [u8]>) -> Option<()> {
+    const OBJECT: u16 = 0x3701;
+    const IS_OBJECT: u16 = 0x0d;
     const NAMED_FROM: u16 = 0x8000;
     const SEVERAL: u16 = 0x1000;
     const EXTENSION: u16 = 0x3703;
@@ -120,6 +158,14 @@ fn names(properties: &[u8], listing: &mut Listing) -> Option<()> {
             };
             let value = take(length.checked_next_multiple_of(4)?)?;
             let value = &value[..length];
+            if id == OBJECT && kind & !SEVERAL == IS_OBJECT {
+                // Its class, then a message in this format, or an object of
+                // another program.
+                match value.get(16..).filter(|held| held.starts_with(START)) {
+                    Some(message) => held.push(message),
+                    None => listing.found.is_unread = true,
+                }
+            }
             if !matches!(id, EXTENSION | SHORT_NAME | LONG_NAME) {
                 continue;
             }

@@ -82,5 +82,8 @@
 10 auth 7 CreateAppPassword grows
 10 auth 8 RevokeAppPassword does-not-grow
 10 auth 9 RehashAppPassword grows
+12 spam 1 AddSpamText grows
+12 spam 2 RemoveSpamText does-not-grow
+12 spam 3 PruneSpamTexts does-not-grow
 13 pim 1 RecordRecipients grows
 13 pim 2 DemoteAddress grows

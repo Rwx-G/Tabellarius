@@ -13,6 +13,7 @@ use tabellarius_types::text::on_one_line;
 use crate::authentication::Authentication;
 use crate::author::AuthorProof;
 use crate::facts::Facts;
+use crate::files::DangerousFile;
 use crate::mail::Session;
 use crate::refusal::HardSignal;
 use crate::score::Score;
@@ -163,6 +164,7 @@ impl AccountReport {
 pub struct ServerReport {
     found: AccountReport,
     refuses: Option<HardSignal>,
+    refused_file: Option<DangerousFile>,
     defers: bool,
     author_proof: Option<AuthorProof>,
     authentication: Vec<MethodResult>,
@@ -195,6 +197,13 @@ impl ServerReport {
         self.found = self.found.with(signal.code(), Score::ZERO, detail, true);
         self.refuses.get_or_insert(signal);
         self
+    }
+
+    /// Has the message refused for `file`, of a kind that is not taken.
+    #[must_use]
+    pub fn refuse_file(mut self, file: DangerousFile) -> Self {
+        self.refused_file.get_or_insert(file);
+        self.refuse(HardSignal::ForbiddenAttachment, Some(&file.to_string()))
     }
 
     /// Has the sender try again later, for `name`: the message may be welcome,
@@ -317,6 +326,8 @@ pub struct ServerFindings {
     /// What refuses the message whatever its score. It is only read before the
     /// message is stored.
     pub(crate) hard: Option<HardSignal>,
+    /// The file `hard` is about: read as it is.
+    pub(crate) refused_file: Option<DangerousFile>,
     /// Whether a layer defers it: read as `hard` is.
     pub(crate) defers: bool,
     pub(crate) author_proof: Option<AuthorProof>,
@@ -330,7 +341,10 @@ pub struct ServerFindings {
 impl ServerFindings {
     pub(crate) fn add(&mut self, layer: &str, report: Result<ServerReport, Cause>) {
         let report = report.map(|report| {
-            self.hard = self.hard.or(report.refuses);
+            if self.hard.is_none() {
+                self.hard = report.refuses;
+                self.refused_file = report.refused_file;
+            }
             self.defers |= report.defers;
             self.author_proof = self.author_proof.or(report.author_proof);
             self.results.extend(report.authentication);
@@ -394,6 +408,12 @@ impl ServerFindings {
     /// in. None for a message that came in no session.
     pub fn authentication(&self) -> Option<&Authentication> {
         self.authentication.as_ref()
+    }
+
+    /// The file for which the message is refused, when it is refused for one.
+    pub fn refused_file(&self) -> Option<DangerousFile> {
+        let is_the_reason = self.hard == Some(HardSignal::ForbiddenAttachment);
+        self.refused_file.filter(|_| is_the_reason)
     }
 
     /// The refusal that was not made, for whom the message is for.

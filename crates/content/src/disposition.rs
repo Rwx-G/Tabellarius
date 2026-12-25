@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use tabellarius_types::text::shows_nothing;
+use tabellarius_mime::saved_name;
 
 /// The bytes of a name of a file, as the file systems count them.
 const NAME_MAX_BYTES: usize = 255;
@@ -63,20 +63,17 @@ pub fn attachment(name: Option<&str>) -> String {
     header
 }
 
-/// What a file is called here when its sender calls it `name`: no path, no
-/// hidden file, no device, nothing that shows nothing, turns the line around or
-/// moves the extension out of sight, and as long as a file system takes. `None`
-/// when nothing is left.
+/// What a file is called here when its sender calls it `name`: what a system
+/// makes of it, which is also what the filter goes by, with no hidden file, no
+/// device, nothing that moves the extension out of sight, and as long as a file
+/// system takes. `None` when nothing is left.
 pub fn clean_name(name: &str) -> Option<String> {
-    let name = name.rsplit(['/', '\\']).next()?;
-    let characters = name
-        .chars()
-        .filter(|character| !character.is_control() && !shows_nothing(*character))
-        .map(|character| match character {
-            blank if blank.is_whitespace() => ' ',
-            reserved if RESERVED.contains(&reserved) => '_',
-            other => other,
-        });
+    let name = saved_name(name);
+    let characters = name.chars().map(|character| match character {
+        blank if blank.is_whitespace() => ' ',
+        reserved if RESERVED.contains(&reserved) => '_',
+        other => other,
+    });
     let mut name = String::new();
     for character in characters {
         // One blank says as much as many, and none belongs before an extension.
@@ -88,10 +85,7 @@ pub fn clean_name(name: &str) -> Option<String> {
         }
         name.push(character);
     }
-    // Windows leaves out the dots and the spaces at the end by itself, which
-    // would show another extension than the one that opens the file.
-    let is_edge = |character: char| matches!(character, '.' | ' ');
-    let mut name = name.trim_matches(is_edge).to_owned();
+    let mut name = name.trim_start_matches(['.', ' ']).to_owned();
     if is_device(&name) {
         name.insert(0, '_');
     }
@@ -106,9 +100,14 @@ pub fn clean_name(name: &str) -> Option<String> {
     } else {
         let stem = &name[..name.len() - extension.len()];
         let kept = stem.floor_char_boundary(NAME_MAX_BYTES - extension.len());
-        // The cut may leave a space or a dot before the extension, or at the
-        // end when there is none.
-        format!("{}{extension}", stem[..kept].trim_end_matches(is_edge))
+        let kept = &stem[..kept];
+        if extension.is_empty() {
+            // The cut makes no extension out of what is none.
+            saved_name(&kept.replace(['.', '\u{ff0e}'], "_")).into_owned()
+        } else {
+            // It may leave a space or a dot before the extension.
+            format!("{}{extension}", kept.trim_end_matches(['.', ' ']))
+        }
     };
     (!name.is_empty()).then_some(name)
 }
@@ -119,12 +118,16 @@ mod strict;
 
 #[cfg(test)]
 mod tests {
+    use tabellarius_mime::{FileKind, extension};
+
     use super::*;
 
     #[test]
     fn a_hostile_name_is_a_name_and_nothing_else() {
         let long = format!("{}.pdf", "\u{e9}".repeat(400));
         let cut = format!("{}.pdf", "\u{e9}".repeat(125));
+        let no_program = format!("{}.exe{}", "a".repeat(251), "b".repeat(40));
+        let no_program_cut = format!("{}_exe", "a".repeat(251));
         for (name, expected) in [
             ("report.pdf", Some("report.pdf")),
             ("a\"\r\nX: y", Some("a_X_ y")),
@@ -153,12 +156,54 @@ mod tests {
             ("contract.pdf", Some("contract.pdf")),
             ("100%.txt", Some("100%.txt")),
             (&long, Some(&cut)),
+            // The cut has no program of what is none.
+            (&no_program, Some(&no_program_cut)),
+            ("notes.txt;", Some("notes.txt")),
+            ("setup.js::$DATA", Some("setup.js")),
+            // What the reader of the header leaves for what turns the line.
+            (
+                "photo\u{fffd}gpj.e\u{fffd}xe\u{fffd}",
+                Some("photo\u{fffd}gpj.exe"),
+            ),
         ] {
             let clean = clean_name(name);
             assert_eq!(clean.as_deref(), expected, "{name:?}");
             strict::check(&attachment(Some(name)), clean.as_deref());
         }
         assert_eq!(attachment(None), "attachment");
+    }
+
+    /// The filter judged the message by what its files are called.
+    #[test]
+    fn no_file_is_saved_as_what_the_filter_did_not_see() {
+        let long = "b".repeat(300);
+        let drawn = [
+            ".", ".", "exe", "js", "pdf", "a", " ", "\u{a0}", "\u{200b}", "\u{fffd}", "\u{ff0e}",
+            ";", ",", "_", "'", "\"", "*", "::$DATA", ":", "$", "/", "<", "\0", &long,
+        ];
+        let mut draw = draws();
+        let mut count = 0;
+        for _ in 0..200_000 {
+            let name: String = (0..=draw(7)).map(|_| drawn[draw(drawn.len())]).collect();
+            let kind = |name: &str| FileKind::of_extension(&extension(name)?);
+            let saved = clean_name(&name);
+            if let Some(kind_saved) = saved.as_deref().and_then(kind) {
+                assert_eq!(kind(&name), Some(kind_saved), "{name:?} as {saved:?}");
+                count += 1;
+            }
+        }
+        assert!(count > 1_000, "{count}");
+    }
+
+    /// Numbers under a bound, the same each time.
+    fn draws() -> impl FnMut(usize) -> usize {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        move |bound| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        }
     }
 
     /// Names drawn from the characters that end something.
@@ -188,14 +233,10 @@ mod tests {
             '\u{1f600}',
             '\u{2028}',
             '\u{7f}',
+            '\u{fffd}',
+            '\u{ff0e}',
         ];
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut draw = |bound: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % bound as u64) as usize
-        };
+        let mut draw = draws();
         for _ in 0..20_000 {
             let length = if draw(20) == 0 { 400 } else { draw(12) };
             let name: String = (0..length).map(|_| DRAWN[draw(DRAWN.len())]).collect();

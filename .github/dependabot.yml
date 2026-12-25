@@ -52,6 +52,7 @@ updates:
       - dependency-name: "mail-parser"
       - dependency-name: "postcard"
       - dependency-name: "rusqlite"
+      - dependency-name: "tlsh2"
 
   - package-ecosystem: docker
     directories:

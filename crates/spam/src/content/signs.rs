@@ -2,9 +2,8 @@
 
 use tabellarius_types::limits::SPAM_JUNK_THRESHOLD_DEFAULT;
 
-use crate::authentication::SenderAuthentication;
-use crate::connection::Connection;
 use crate::findings::ServerReport;
+use crate::ordinary;
 use crate::score::Score;
 
 /// Signs that say the same of a message: together they have no more points than
@@ -67,19 +66,10 @@ const ADVERTISING_CAPPED: &str = "advertising-capped";
 /// ones it has together: so they reach Junk in no number, nor with a missing proof of
 /// the author.
 ///
-/// The points an honest client has for how it is set up count in it
-/// ([`Found::shares_with`]): a small server without a name writes such messages too.
-pub(super) const CAP_WITHOUT_DECEIT: Score = Score::points(4);
-
-const _: () = assert!(
-    CAP_WITHOUT_DECEIT.in_hundredths() + SenderAuthentication::IN_DOUBT.in_hundredths()
-        < Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths()
-);
-
-/// The client alone does not pass it.
-const _: () = assert!(
-    Connection::MOST_OF_HONEST_CLIENTS.in_hundredths() <= CAP_WITHOUT_DECEIT.in_hundredths()
-);
+/// The points an honest client has for how it is set up count in it, and those of
+/// ordinary files ([`Found::shares_with`]): a small server without a name writes such
+/// messages too, and people attach a page or a locked archive to them.
+pub(super) const CAP_WITHOUT_DECEIT: Score = ordinary::MOST;
 
 /// The signal that takes away what is beyond it.
 const WITHOUT_DECEIT_CAPPED: &str = "without-deceit-capped";
@@ -191,6 +181,17 @@ pub(super) const DECEITS: &[&Sign] = &[
     BEHIND_FILLER,
 ];
 
+// The bound of the client and the files costs a message that deceives nothing it
+// needs to be in Junk.
+const _: () = {
+    let mut at = 0;
+    while at < DECEITS.len() {
+        let together = DECEITS[at].points.in_hundredths() + ordinary::MOST.in_hundredths();
+        assert!(together >= Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths());
+        at += 1;
+    }
+};
+
 /// The signs of one message.
 pub(super) struct Found {
     signs: Vec<(&'static Sign, Option<String>)>,
@@ -238,10 +239,10 @@ impl Found {
         self.shape_cap = CAP_WITHOUT_LINK;
     }
 
-    /// Has the signs of honest mail share their cap with `of_the_client`, the points
-    /// its client has for what honest clients have.
-    pub(super) fn shares_with(&mut self, of_the_client: Score) {
-        let left = CAP_WITHOUT_DECEIT.in_hundredths() - of_the_client.in_hundredths();
+    /// Has the signs of honest mail share their cap with those of the first round,
+    /// which took so many points of it.
+    pub(super) fn shares_with(&mut self, taken: Score) {
+        let left = CAP_WITHOUT_DECEIT.in_hundredths() - taken.in_hundredths();
         self.cap_without_deceit = Score::hundredths(left.max(0));
     }
 
@@ -306,16 +307,58 @@ impl Found {
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_types::limits::SPAM_REFUSAL_THRESHOLD_DEFAULT;
+    use tabellarius_types::limits::{
+        SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_RECORD_MAX_BYTES, SPAM_REFUSAL_THRESHOLD_DEFAULT,
+        SPAM_SIGNAL_DETAIL_MAX_BYTES,
+    };
 
     use super::*;
-    use crate::findings::ServerFindings;
+    use crate::authentication::SenderAuthentication;
+    use crate::decision::{Decision, Thresholds};
+    use crate::files::{FileClass, SCORED_INSTEAD};
+    use crate::findings::{AccountFindings, ServerFindings};
+    use crate::record::VerdictRecord;
 
     const JUNK: Score = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
     const REFUSAL: Score = Score::points(SPAM_REFUSAL_THRESHOLD_DEFAULT);
 
     fn score(found: Found) -> Score {
         ServerFindings::of_one_layer("content", found.report()).score()
+    }
+
+    /// The names of all there is take their place, and the texts are cut for them.
+    #[test]
+    fn a_record_has_room_for_every_sign_beside_every_class_of_file() {
+        let detail = "d".repeat(SPAM_SIGNAL_DETAIL_MAX_BYTES);
+        let mut findings = ServerFindings::default();
+        let of_files = FileClass::ALL
+            .iter()
+            .fold(ServerReport::new(), |report, class| {
+                report.signal(class.name(), SCORED_INSTEAD, Some(&detail))
+            });
+        let of_files = ["message-not-whole", "password-given", "listed-file"]
+            .iter()
+            .fold(of_files, |report, name| {
+                report.signal(name, SCORED_INSTEAD, Some(&detail))
+            });
+        findings.add("files", Ok(of_files));
+        let mut found = Found::new();
+        for sign in ALL {
+            found.add(sign, Some(detail.clone()));
+        }
+        findings.add("content", Ok(found.report()));
+        let verdict = VerdictRecord::of(
+            &findings,
+            &AccountFindings::default(),
+            Thresholds::default(),
+            Decision::Junk,
+            false,
+        );
+        let bytes = verdict.to_bytes().expect("encoded");
+        assert!(bytes.len() <= SPAM_RECORD_MAX_BYTES);
+        let read = VerdictRecord::from_bytes(&bytes).expect("read");
+        assert_eq!(read.signals.len(), findings.signals().len());
+        assert!(read.signals.len() > ALL.len());
     }
 
     #[test]
@@ -376,19 +419,19 @@ mod tests {
         }
     }
 
-    /// The client, the content and a missing proof together, whatever honest signs
-    /// there are. A client that has more points never makes for fewer.
+    /// The client and the files, the content and a missing proof together, whatever
+    /// honest signs there are. More points of the first never make for fewer.
     #[test]
-    fn the_client_and_the_content_share_what_honest_mail_may_have() {
+    fn the_first_round_and_the_content_share_what_honest_mail_may_have() {
         let is_free = |sign: &&&Sign| !DECEITS.contains(*sign) && sign.group != Group::Listed;
         let all: Vec<_> = ALL.iter().filter(is_free).copied().collect();
-        let most_of_clients = Connection::MOST_OF_HONEST_CLIENTS.in_hundredths();
+        let most = CAP_WITHOUT_DECEIT.in_hundredths();
         for count in 0..=all.len() {
             let mut before = Score::ZERO;
-            for of_the_client in (0..=most_of_clients).step_by(50).map(Score::hundredths) {
+            for taken in (0..=most).step_by(50).map(Score::hundredths) {
                 let mut found = of(&all[..count], true);
-                found.shares_with(of_the_client);
-                let together = of_the_client + score(found);
+                found.shares_with(taken);
+                let together = taken + score(found);
                 assert!(together <= CAP_WITHOUT_DECEIT && together >= before);
                 assert!(together + SenderAuthentication::IN_DOUBT < JUNK);
                 before = together;

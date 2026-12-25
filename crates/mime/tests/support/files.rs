@@ -106,6 +106,47 @@ pub fn office(names: &[&str]) -> Vec<u8> {
     )
 }
 
+/// An entry of a tar of this `kind`, whose header says `size`.
+pub fn tar_entry(name: &str, kind: u8, size: usize, data: &[u8]) -> Vec<u8> {
+    let mut entry = vec![0; 512];
+    entry[..name.len()].copy_from_slice(name.as_bytes());
+    entry[100..108].copy_from_slice(b"0000644\0");
+    entry[108..116].copy_from_slice(b"0000000\0");
+    entry[116..124].copy_from_slice(b"0000000\0");
+    entry[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    entry[136..148].copy_from_slice(b"00000000000\0");
+    entry[148..156].copy_from_slice(b"        ");
+    entry[156] = kind;
+    entry[257..265].copy_from_slice(b"ustar\x0000");
+    let sum: u32 = entry.iter().map(|&byte| u32::from(byte)).sum();
+    entry[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    entry.extend_from_slice(data);
+    entry.resize(entry.len().next_multiple_of(512), 0);
+    entry
+}
+
+pub fn tar_file(name: &str, data: &[u8]) -> Vec<u8> {
+    tar_entry(name, b'0', data.len(), data)
+}
+
+/// The attributes of the entry after it, as POSIX has them.
+pub fn tar_attributes(records: &[&str]) -> Vec<u8> {
+    let mut data = String::new();
+    for record in records {
+        // The length counts itself.
+        let mut length = record.len() + 2;
+        while length != record.len() + 2 + length.to_string().len() {
+            length = record.len() + 2 + length.to_string().len();
+        }
+        data.push_str(&format!("{length} {record}\n"));
+    }
+    tar_entry("attributes", b'x', data.len(), data.as_bytes())
+}
+
+pub fn tar(entries: &[Vec<u8>]) -> Vec<u8> {
+    [&entries.concat()[..], &[0; 1024]].concat()
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0_u32, |sum, &byte| {
         (0..8).fold(sum ^ u32::from(byte), |sum, _| {
@@ -193,6 +234,27 @@ pub fn tnef_attribute(id: u32, data: &[u8]) -> Vec<u8> {
         &sized(data.len()),
         data,
         &sum.to_le_bytes(),
+    ]
+    .concat()
+}
+
+/// A `winmail.dat` with an object of Outlook: a message that is a `winmail.dat`
+/// itself, or something else.
+pub fn tnef_holding(object: &[u8]) -> Vec<u8> {
+    let value = [&[7; 16], object].concat();
+    let mut properties = [
+        &1_u32.to_le_bytes()[..],
+        &[0x0d, 0, 0x01, 0x37, 1, 0, 0, 0],
+        &sized(value.len()),
+        &value,
+    ]
+    .concat();
+    properties.resize(properties.len().next_multiple_of(4), 0);
+    [
+        &b"\x78\x9f\x3e\x22\x01\0"[..],
+        &tnef_attribute(0x0006_9002, &[0; 14]),
+        &tnef_attribute(0x0001_8010, b"A message\0"),
+        &tnef_attribute(0x0006_9005, &properties),
     ]
     .concat()
 }

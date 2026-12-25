@@ -72,7 +72,7 @@ pub use described::{
 };
 pub use file::{
     Examined, FileKind, FileNames, FileReader, Format, Stopped, Unread, examine, extension,
-    extension_of_type, without_loose_end,
+    extension_of_type, saved_name,
 };
 pub use header_texts::header_texts;
 pub use html::{

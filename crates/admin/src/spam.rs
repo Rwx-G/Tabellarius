@@ -1,27 +1,30 @@
-//! Why messages are where the spam filter filed them, and those it refused.
+//! Why messages are where the spam filter filed them, those it refused, and the
+//! texts it knows again.
 //!
-//! Both show who wrote to whom, so the audit log has an entry before anything
+//! The first two show who wrote to whom, so the audit log has an entry before anything
 //! is shown: without it, nothing is.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use tabellarius_audit::{Action, NotRecorded, Target};
+use tabellarius_audit::{Action, AuditFamily, NotRecorded, Target};
 use tabellarius_http::problem;
 use tabellarius_spam::{
-    Logged, LoggedRejection, RecordError, RefusalReason, RejectionQuery, Signal, VerdictRecord,
+    AddSpamText, ListedText, Logged, LoggedRejection, RecordError, RefusalReason, RejectionQuery,
+    RemoveSpamText, Signal, SpamFamily, SpamOp, TextHash, VerdictRecord, listed_texts,
 };
-use tabellarius_store::{JudgedMessage, MailboxName, WhichMessage};
+use tabellarius_store::{Batch, DatabaseName, JudgedMessage, MailboxName, WhichMessage};
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::limits::VERDICT_PLACES_SHOWN_MAX;
 
 use crate::accounts::{AddressView, PathAccount};
 use crate::app_passwords::account_at;
-use crate::domains::{Body, acting};
+use crate::domains::{Body, Removal, acting};
 use crate::failure::{Refused, store_failure};
 use crate::{Admin, LocalPeer};
 
@@ -117,6 +120,9 @@ pub enum Verdict {
         /// What was found of who sent it, as its `Authentication-Results`
         /// header says it. Empty for a message no client sent.
         authentication: Vec<MethodView>,
+        /// The fuzzy hash of the text it shows, by which it can be put on the
+        /// list of texts; none for a short one.
+        text_hash: Option<String>,
     },
     /// It did not: the message was imported, or added by a mail client, or
     /// received by a version without a filter.
@@ -297,6 +303,7 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             signals: views(record.signals),
             signals_left_out: record.signals_left_out,
             authentication: methods.collect(),
+            text_hash: record.text_hash.map(|hash| hash.to_string()),
         }
     }
 }
@@ -346,6 +353,44 @@ impl From<LoggedRejection> for RejectionView {
             },
         }
     }
+}
+
+/// The body that puts a text on the list of the spam filter, or dates it anew.
+/// The answer is its [`SpamTextView`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpamTextAddition {
+    /// Its fuzzy hash, as a [`Verdict`] has it.
+    pub hash: String,
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// A text the spam filter knows again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpamTextView {
+    /// Its fuzzy hash.
+    pub hash: String,
+    /// When it was last added (UTC Unix milliseconds).
+    pub added_at_unix_ms: i64,
+}
+
+impl From<ListedText> for SpamTextView {
+    fn from(text: ListedText) -> Self {
+        Self {
+            hash: text.hash.to_string(),
+            added_at_unix_ms: text.added_at_unix_ms,
+        }
+    }
+}
+
+/// The texts the spam filter knows again, the latest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpamTextList {
+    /// The texts:
+    /// [`SPAM_TEXTS_MAX`](tabellarius_types::limits::SPAM_TEXTS_MAX) at most.
+    pub texts: Vec<SpamTextView>,
 }
 
 /// The message `name` names, or the answer that says why it names none.
@@ -465,6 +510,78 @@ pub(crate) async fn rejections(
         next: page.next.map(|next| next.to_string()),
     })
     .into_response())
+}
+
+const TEXTS_NOT_READ: &str = "the list of texts cannot be read";
+
+pub(crate) async fn texts(State(admin): State<Arc<Admin>>) -> Response {
+    match listed_texts(&admin.store).await {
+        Ok(texts) => Json(SpamTextList {
+            texts: texts.into_iter().map(SpamTextView::from).collect(),
+        })
+        .into_response(),
+        Err(error) => store_failure(&error, TEXTS_NOT_READ),
+    }
+}
+
+/// Has `op` done to the text of `hash`, with its entry in the audit log.
+async fn change_text(
+    admin: &Admin,
+    actor: Actor,
+    (op, action): (SpamOp, Action),
+    text: ListedText,
+) -> Response {
+    let mut batch = Batch::new(actor, Origin::Administrator, admin.clock.now_unix_ms());
+    batch.push::<SpamFamily>(op);
+    let target = Target::SpamText(text.hash.to_string());
+    batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
+    match admin.store.submit(DatabaseName::Global, batch).await {
+        Ok(_) => Json(SpamTextView::from(text)).into_response(),
+        Err(error) => store_failure(&error, "the list of texts was not changed"),
+    }
+}
+
+pub(crate) async fn add_text(
+    peer: LocalPeer,
+    State(admin): State<Arc<Admin>>,
+    headers: HeaderMap,
+    Body(SpamTextAddition { hash, reason }): Body<SpamTextAddition>,
+) -> Result<Response, Refused> {
+    let hash = hash
+        .trim()
+        .parse::<TextHash>()
+        .map_err(|error| Refused::because(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    let actor = acting(peer, &headers, reason)?;
+    let text = ListedText {
+        hash,
+        added_at_unix_ms: admin.clock.now_unix_ms(),
+    };
+    let op = SpamOp::AddSpamText(AddSpamText::new(hash, text.added_at_unix_ms));
+    Ok(change_text(&admin, actor, (op, Action::SpamTextAdd), text).await)
+}
+
+pub(crate) async fn remove_text(
+    peer: LocalPeer,
+    State(admin): State<Arc<Admin>>,
+    hash: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    Body(Removal { reason }): Body<Removal>,
+) -> Result<Response, Refused> {
+    let Path(hash) = hash?;
+    let hash = hash
+        .parse::<TextHash>()
+        .map_err(|error| Refused::because(StatusCode::NOT_FOUND, error.to_string()))?;
+    let actor = acting(peer, &headers, reason)?;
+    let texts = match listed_texts(&admin.store).await {
+        Ok(texts) => texts,
+        Err(error) => return Ok(store_failure(&error, TEXTS_NOT_READ)),
+    };
+    let Some(text) = texts.into_iter().find(|text| text.hash == hash) else {
+        let why = "the text is not on the list".to_owned();
+        return Err(Refused::because(StatusCode::NOT_FOUND, why));
+    };
+    let op = SpamOp::RemoveSpamText(RemoveSpamText { hash });
+    Ok(change_text(&admin, actor, (op, Action::SpamTextRemove), text).await)
 }
 
 #[cfg(test)]

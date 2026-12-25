@@ -7,9 +7,9 @@ use crate::parameters::{self, Parameter, Section, Sections, parameters};
 use crate::read::PARAMETERS_READ;
 use crate::words::Word;
 
-/// The file name in the raw values of `Content-Disposition` and
-/// `Content-Type`, whether another reader may take a different one, and what
-/// all of them end with.
+/// The file name in the raw values of every `Content-Disposition` and every
+/// `Content-Type` of a part, the ones that count at the end, whether another
+/// reader may take a different one, and what all of them end with.
 ///
 /// The first of `filename*`, `filename`, `name*` and `name` that is not
 /// blank counts: the encoded form is the one the sender means when both are
@@ -20,18 +20,23 @@ use crate::words::Word;
 /// Each name is read alone: the parser would join the sections of one to the
 /// text of the other, and miss those a comment or a quote is beside.
 pub(crate) fn file_name(
-    disposition: Option<&[u8]>,
-    media_type: Option<&[u8]>,
+    dispositions: &[&[u8]],
+    media_types: &[&[u8]],
     stops: &mut Stops,
 ) -> (Option<FileName>, bool, FileNames) {
     let mut first = None;
     let mut differ = false;
     let mut names = FileNames::default();
-    for (value, name) in [(disposition, "filename"), (media_type, "name")] {
+    // A reader may go by a header that does not count here.
+    let mut headers = Vec::new();
+    for (values, name) in [(dispositions, "filename"), (media_types, "name")] {
+        let values = values.iter().rev().enumerate();
+        headers.extend(values.map(|(place, value)| (place > 0, *value, name)));
+    }
+    headers.sort_by_key(|(is_other, ..)| *is_other);
+    for (is_other, value, name) in headers {
         let mut found = Found::of(name);
-        parameters(value.unwrap_or_default(), |parameter| {
-            found.take(parameter, stops)
-        });
+        parameters(value, |parameter| found.take(parameter, stops));
         found.end(stops);
         differ |= found.differ;
         names.ends.append(&mut found.names.ends);
@@ -40,12 +45,12 @@ pub(crate) fn file_name(
         for name in [found.encoded, found.plain].into_iter().flatten() {
             match &first {
                 Some(first) => differ |= *first != name,
-                None => first = Some(name),
+                None => {
+                    differ |= is_other;
+                    first = Some(name);
+                }
             }
         }
-    }
-    if !differ {
-        names.cut_ends.clear();
     }
     (first.map(FileName), differ, names)
 }
@@ -61,9 +66,11 @@ struct Found<'x> {
     names: FileNames,
     /// The name that is being read (RFC 2231).
     open: Sections<'x>,
+    /// Whether one of its sections may be cut before its end.
+    is_open_loose: bool,
     count: usize,
-    /// Whether the last parameter was a name between quotes.
-    was_quoted_name: bool,
+    /// The last parameter, when it was a name between quotes.
+    quoted_name: Option<&'x [u8]>,
 }
 
 impl<'x> Found<'x> {
@@ -75,22 +82,31 @@ impl<'x> Found<'x> {
             differ: false,
             names: FileNames::default(),
             open: Sections::default(),
+            is_open_loose: false,
             count: 0,
-            was_quoted_name: false,
+            quoted_name: None,
         }
     }
 
     /// `false` when there are more names than are read.
     fn take(&mut self, parameter: Parameter<'_, 'x>, stops: &mut Stops) -> bool {
-        let was_quoted_name = std::mem::take(&mut self.was_quoted_name);
-        let Parameter::Value {
-            name,
-            value,
-            is_quoted,
-        } = parameter
-        else {
-            self.differ |= was_quoted_name;
-            return true;
+        let quoted_name = self.quoted_name.take();
+        let (name, value, is_quoted) = match parameter {
+            Parameter::Value {
+                name,
+                value,
+                is_quoted,
+            } => (name, value, is_quoted),
+            Parameter::Rest(rest) => {
+                if let Some(quoted) = quoted_name {
+                    self.differ = true;
+                    // Some join them.
+                    let joined = [quoted, rest].concat();
+                    let joined = known_extension(&String::from_utf8_lossy(&joined));
+                    self.names.cut_ends.extend(joined);
+                }
+                return true;
+            }
         };
         let form = match name.strip_prefix(self.name.as_bytes()) {
             Some(form) if form.is_empty() || form[0] == b'*' => form,
@@ -101,19 +117,37 @@ impl<'x> Found<'x> {
             return false;
         }
         self.count += 1;
-        self.was_quoted_name = is_quoted;
-        self.differ |= !is_quoted && may_end_early(value);
-        let ended = self.open.add(Section::of(form, value, is_quoted));
-        self.add(ended, !form.is_empty(), stops);
+        self.quoted_name = is_quoted.then_some(value);
+        let is_loose = !is_quoted && may_end_early(value);
+        self.differ |= is_loose;
+        let section = Section::of(form, value, is_quoted);
+        let is_one_of_several = section.number.is_some();
+        let ended = self.open.add(section);
+        let ended_loose = if is_one_of_several {
+            // Those that ended are of the name before this one.
+            let was_loose = self.is_open_loose;
+            self.is_open_loose = is_loose || ended.is_empty() && was_loose;
+            was_loose
+        } else {
+            is_loose
+        };
+        self.add(ended, !form.is_empty(), ended_loose, stops);
         true
     }
 
     fn end(&mut self, stops: &mut Stops) {
         let ended = self.open.end();
-        self.add(ended, true, stops);
+        self.add(ended, true, self.is_open_loose, stops);
     }
 
-    fn add(&mut self, sections: Vec<Section<'_>>, is_encoded: bool, stops: &mut Stops) {
+    /// Takes the name in `sections`, which some readers cut when it `is_loose`.
+    fn add(
+        &mut self,
+        sections: Vec<Section<'_>>,
+        is_encoded: bool,
+        is_loose: bool,
+        stops: &mut Stops,
+    ) {
         if sections.is_empty() {
             return;
         }
@@ -125,7 +159,12 @@ impl<'x> Found<'x> {
         self.differ |= read.is_disputed;
         // Of all that was read: what is kept may be cut.
         self.names.ends.extend(known_extension(&read.text));
-        self.names.cut_ends.extend(cut_extensions(&read.text));
+        if is_loose || read.is_disputed {
+            self.names.cut_ends.extend(cut_extensions(&read.text));
+            // Some leave out the quotes in the middle of it.
+            let without_quotes = known_extension(&read.text.replace('"', ""));
+            self.names.cut_ends.extend(without_quotes);
+        }
         let compressed = compressed_extension(&read.text);
         self.names.compressed.extend(compressed);
         let found = kept::file_name(&read.text, stops);
@@ -167,8 +206,8 @@ mod tests {
     fn read(disposition: &str, media_type: &str) -> (Option<String>, bool) {
         let mut stops = Stops::default();
         let (name, differ, _) = file_name(
-            Some(disposition.as_bytes()),
-            Some(media_type.as_bytes()),
+            &[disposition.as_bytes()],
+            &[media_type.as_bytes()],
             &mut stops,
         );
         assert_eq!(stops.into_limits(), []);
@@ -435,8 +474,8 @@ mod tests {
     fn the_end_of_every_name_is_told() {
         let ends = |disposition: &str, media_type: &str| {
             let (_, _, names) = file_name(
-                Some(disposition.as_bytes()),
-                Some(media_type.as_bytes()),
+                &[disposition.as_bytes()],
+                &[media_type.as_bytes()],
                 &mut Stops::default(),
             );
             let all = [names.ends, names.cut_ends, names.compressed];
@@ -444,24 +483,45 @@ mod tests {
         };
         for (disposition, media_type, expected) in [
             ("a; filename=a.pdf", "a/b; name=a.pdf", ["pdf", "", ""]),
-            (
-                "a; filename=a.pdf",
-                "a/b; name=a.exe",
-                ["exe pdf", "exe pdf", ""],
-            ),
+            ("a; filename=a.pdf", "a/b; name=a.exe", ["exe pdf", "", ""]),
             (
                 "a; filename=a.pdf; filename*=utf-8''b%2Eexe%20",
                 "a/b",
-                ["exe pdf", "exe pdf", ""],
+                ["exe pdf", "", ""],
+            ),
+            // Two well written names differ, and neither is cut.
+            (
+                "a; filename=\"Notes vue.js ete.txt\"; filename*=utf-8''Notes%20vue.js%20%C3%A9t%C3%A9.txt",
+                "a/b",
+                ["txt", "", ""],
+            ),
+            // One is cut, and the other is not.
+            (
+                "a; filename=my notes.txt; filename*=utf-8''On%20vue.js%20too.txt",
+                "a/b",
+                ["txt", "txt", ""],
+            ),
+            (
+                "a; filename*0=a.exe b; filename*1=.txt",
+                "a/b",
+                ["txt", "exe txt", ""],
+            ),
+            (
+                "a; filename*0=a b; filename*1=.txt; filename*0=\"c.js d.md\"",
+                "a/b",
+                ["md txt", "txt", ""],
             ),
             ("a; filename=\"a.exe (1).txt\"", "a/b", ["txt", "", ""]),
+            // Some join what is in quotes and what is not.
+            ("a; filename=\"a.txt\".exe", "a/b", ["txt", "exe", ""]),
+            ("a; filename=\"a.e\"xe", "a/b", ["", "exe", ""]),
+            ("a; filename=a.\"exe\"", "a/b", ["", "exe", ""]),
             ("a; filename=a.exe (1).txt", "a/b", ["txt", "exe txt", ""]),
             (
                 "a; filename*=utf-8''a.exe%00.txt",
                 "a/b",
                 ["txt", "exe txt", ""],
             ),
-            ("a; filename=\"a.txt\".exe", "a/b", ["txt", "txt", ""]),
             ("a; filename=a.exe.gz", "a/b", ["gz", "", "exe"]),
             ("a; filename=a.unknown", "a/b", ["", "", ""]),
             ("a", "a/b", ["", "", ""]),
@@ -480,7 +540,7 @@ mod tests {
     /// What is read of a disposition, and whether a limit was reached.
     fn read_start(disposition: &str) -> (Option<String>, bool) {
         let mut stops = Stops::default();
-        let (name, _, _) = file_name(Some(disposition.as_bytes()), None, &mut stops);
+        let (name, _, _) = file_name(&[disposition.as_bytes()], &[], &mut stops);
         let is_stopped = stops.into_limits() == [Limit::HeaderValues];
         (name.map(|name| name.0), is_stopped)
     }

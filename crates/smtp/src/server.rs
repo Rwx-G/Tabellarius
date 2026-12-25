@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tabellarius_directory::{Resolution, Snapshot};
-use tabellarius_spam::{ClientCheck, RefusalReason, Refusals, SenderCheck, Session};
+use tabellarius_spam::{ClientCheck, DangerousFile, RefusalReason, Refusals, SenderCheck, Session};
 use tabellarius_store::{Spool, Spooled};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::Clock;
@@ -261,6 +261,9 @@ pub enum Outcome {
     /// to its sender, who may be forged. The peer is told the reason and
     /// nothing of what was found.
     Rejected(RefusalReason),
+    /// The same, for a file of a kind that is not taken: the peer is told which,
+    /// for its sender to know what to send otherwise.
+    RejectedForFile(DangerousFile),
     /// The spam filter has its sender try again in some minutes, which a server
     /// does and a sender of spam seldom. Nothing of it is stored.
     Deferred,

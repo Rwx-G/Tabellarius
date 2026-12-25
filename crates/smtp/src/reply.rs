@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::io;
 
 use smtp_proto_tab::Response;
-use tabellarius_spam::{HardSignal, RefusalReason};
+use tabellarius_spam::{DangerousFile, HardSignal, RefusalReason};
 use tabellarius_types::egress::reputation::Service;
 
 /// The longest line of a reply a client has to take, its CRLF included
@@ -137,6 +137,17 @@ impl Reply {
             code: 550,
             enhanced: Some((7, 1)),
             text: format!("The sending address is on the blocklist {name}: {removal}").into(),
+        }
+    }
+
+    /// The spam filter refuses the message for `file`, which has the end of a
+    /// name from a table of the server and nothing else the peer said.
+    pub(crate) fn rejected_for(file: DangerousFile) -> Self {
+        let reason = RefusalReason::Hard(HardSignal::ForbiddenAttachment);
+        let rejected = Self::rejected(reason);
+        Self {
+            text: format!("{}: {file}", rejected.text).into(),
+            ..rejected
         }
     }
 

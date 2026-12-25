@@ -14,6 +14,8 @@ use tabellarius_types::limits::{
     SPAM_PICTURE_HASHES_MAX, SPAM_PICTURE_KINDS_MAX, SPAM_TOKENS_MAX_BYTES,
 };
 
+use crate::texts::TextHash;
+
 /// Declares an enum with the list of its values, which cannot miss one.
 macro_rules! listed {
     ($(#[$about_all:meta])* $name:ident { $($(#[$about:meta])* $value:ident,)* }) => {
@@ -141,6 +143,7 @@ pub struct Facts {
     left_out: u32,
     pictures_without_hash: Vec<(PictureWithoutHash, u32)>,
     not_looked_at: Vec<NotLookedAt>,
+    text_hash: Option<TextHash>,
 }
 
 impl Facts {
@@ -207,10 +210,22 @@ impl Facts {
         self
     }
 
+    /// The same, with the fuzzy `hash` of the text it shows. The first one is
+    /// kept.
+    #[must_use]
+    pub fn of_text(mut self, hash: TextHash) -> Self {
+        self.text_hash.get_or_insert(hash);
+        self
+    }
+
     /// The same, with those of `others` there is room for.
     pub(crate) fn and(self, others: Self) -> Self {
         let left_out = self.left_out.saturating_add(others.left_out);
-        let facts = Self { left_out, ..self };
+        let facts = Self {
+            left_out,
+            text_hash: self.text_hash.or(others.text_hash),
+            ..self
+        };
         let facts = others
             .picture_hashes
             .iter()
@@ -264,6 +279,11 @@ impl Facts {
         self.tokens.iter().any(|known| known == token)
     }
 
+    /// The fuzzy hash of the text it shows; none for a short one.
+    pub fn text_hash(&self) -> Option<TextHash> {
+        self.text_hash
+    }
+
     /// The facts there was no room for: nobody knows which.
     pub fn left_out(&self) -> u32 {
         self.left_out
@@ -308,6 +328,7 @@ impl fmt::Debug for Facts {
             .field("not_looked_at", &self.not_looked_at)
             .field("link_domains", &self.link_domains.len())
             .field("tokens", &self.tokens.len())
+            .field("has_text_hash", &self.text_hash.is_some())
             .field("left_out", &self.left_out)
             .finish()
     }
@@ -316,7 +337,9 @@ impl fmt::Debug for Facts {
 #[cfg(test)]
 mod tests {
     use tabellarius_store::encode_payload;
-    use tabellarius_types::limits::{SPAM_FACTS_MAX_BYTES, SPAM_FINDINGS_BYTES};
+    use tabellarius_types::limits::{
+        SPAM_FACTS_MAX_BYTES, SPAM_FINDINGS_BYTES, SPAM_TEXT_HASH_BYTES,
+    };
 
     use super::*;
 
@@ -336,7 +359,21 @@ mod tests {
         for &cause in NotLookedAt::ALL {
             facts = facts.not_looked_at(cause);
         }
-        facts
+        facts.of_text(text_hash('F'))
+    }
+
+    fn text_hash(digit: char) -> TextHash {
+        let digits = digit.to_string().repeat(2 * SPAM_TEXT_HASH_BYTES);
+        format!("T1{digits}").parse().expect("a hash")
+    }
+
+    #[test]
+    fn a_message_has_one_text() {
+        let (first, second) = (text_hash('1'), text_hash('2'));
+        let of = |hash| Facts::new().of_text(hash);
+        assert_eq!(of(first).and(of(second)).text_hash(), Some(first));
+        assert_eq!(Facts::new().and(of(second)).text_hash(), Some(second));
+        assert_eq!(of(first).of_text(second).text_hash(), Some(first));
     }
 
     #[test]

@@ -31,9 +31,10 @@ use tabellarius_directory::Directory;
 use tabellarius_dns::{BlocklistAnswer, Question, TestResult};
 use tabellarius_spam::reputation::{Ask, Pending, Reputation, Settings, Wanted};
 use tabellarius_spam::{
-    Cause, ClientChecks, Compute, Connection, Greylist, Greylisting, Layers, Mail, MessageContent,
-    Patience, Refusals, Score, SenderAuthentication, SenderChecks, ServerFindings, ServerLayer,
-    ServerReport, ServerRound, Session, TrustedForwarders,
+    Cause, ClientChecks, Compute, Connection, FilePolicy, Files, Greylist, Greylisting, Layers,
+    Mail, MessageContent, OrdinarySigns, Patience, Refusals, Score, SenderAuthentication,
+    SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound, Session,
+    TrustedForwarders,
 };
 use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, Store};
 use tabellarius_types::alert::NoAlerts;
@@ -230,8 +231,10 @@ impl Site {
         let round = ServerRound::new()
             .with(authentication)
             .with(Connection::new(Arc::clone(&services)))
+            .with(Files::new(FilePolicy::default, Arc::clone(&services)))
             .with(EveryByte);
         let second = ServerRound::new()
+            .with(OrdinarySigns)
             .with(MessageContent::new(Arc::clone(&services)))
             .with(Greylist::new(&store));
         let layers = Layers::none().then_server(round).then_server(second);

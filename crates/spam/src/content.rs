@@ -17,6 +17,8 @@ mod sight;
 mod signs;
 mod weigh;
 
+pub(crate) use links::has_address;
+
 use std::fmt;
 use std::sync::Arc;
 

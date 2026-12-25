@@ -35,7 +35,8 @@ pub(super) fn look(file: &mut FileReader<'_>, found: &mut Examined) -> Result<()
                 continue;
             };
             match (name.as_str(), kind) {
-                ("_vba_project" | "_vba_project_cur" | "vba", _) => found.has_macros = true,
+                // Beside them, `_VBA_PROJECT_CUR` is the folder of both.
+                ("_vba_project" | "vba", _) => found.has_macros = true,
                 ("encryptedpackage", STREAM) => found.is_locked = true,
                 ("powerpoint document", STREAM) => is_a_show = true,
                 // A message of Outlook, whose files are in streams of their own.

@@ -2,6 +2,7 @@
 //! first bytes of it. The tables here are the only ones: whoever judges a file
 //! goes by a [`FileKind`], and a document that lists them derives it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -39,7 +40,8 @@ file_kinds! {
         "vbe" "wsf" "wsh" "wsc" "sct" "shb" "msc" "msi" "msp" "mst" "msix" "msixbundle" "appx"
         "appxbundle" "appinstaller" "application" "appref-ms" "gadget" "jar" "jnlp" "apk" "xapk"
         "aab" "ipa" "scf" "settingcontent-ms" "library-ms" "search-ms" "diagcab" "cab" "iso" "img"
-        "vhd" "vhdx" "dmg" "pkg" "udf"
+        "vhd" "vhdx" "dmg" "pkg" "udf" "app" "appcontent-ms" "msu" "wsb" "searchconnector-ms"
+        "diagcfg" "xbap" "hlp" "shs" "deb" "rpm" "webpnp" "printerexport" "osd" "its" "bgi"
     ],
     /// A name that is the end of an address as often as that of a program of
     /// the first PCs: `www.example.com`.
@@ -47,26 +49,38 @@ file_kinds! {
     /// A program that is a text, which developers send each other.
     Script = [
         "js" "mjs" "cjs" "vb" "vbs" "ps1" "ps1xml" "psm1" "psd1" "psc1" "bat" "cmd" "reg" "ws"
-        "inf"
+        "inf" "msh1" "msh2" "mshxml" "msh1xml" "msh2xml" "ps2" "ps2xml" "psc2" "psdm1" "pssc"
+        "pyw" "pyz" "pyzw" "command" "scpt" "fxp"
     ],
+    /// A program that honest projects have among their files, and nobody sends
+    /// alone: compiled Python, and what starts an application on Linux.
+    ProjectScript = ["pyc" "pyo" "desktop"],
     /// A document or a database that has macros by its name.
     MacroDocument = [
         "docm" "dotm" "xlsm" "xltm" "xlam" "xlm" "xla" "pptm" "potm" "ppam" "ppsm" "sldm" "ppa"
         "mdb" "mde" "accdb" "accde" "accdr" "accda" "ade" "adp"
+        "mam" "mda" "mdt" "mdw" "mdz" "vsmacros"
     ],
     /// A page a browser opens, with what runs in it.
-    Page = ["html" "htm" "xhtml" "xht" "shtml" "mht" "mhtml"],
+    Page = ["html" "htm" "xhtml" "xht" "shtml" "mht" "mhtml" "htc"],
     /// A drawing a browser opens, which may hold a script.
     Drawing = ["svg" "svgz"],
     /// What leads elsewhere, or holds other files to open.
-    Shortcut = ["url" "website" "webloc" "rdp" "one" "onepkg"],
+    Shortcut = [
+        "url" "website" "webloc" "rdp" "one" "onepkg" "iqy" "dqy" "oqy" "rqy" "slk" "udl" "asx"
+        "theme" "grp" "prf" "ops" "vsw" "xnk" "mad" "maf" "mag" "maq" "mas" "mau" "mav" "maw"
+        "isp"
+        // A program of FoxPro, and the work of a machine tool.
+        "prg"
+    ],
     /// Rich text, which may hold an object.
     RichText = ["rtf"],
     /// A document of an office suite whose name says it has no macro.
     Document = [
         "doc" "dot" "docx" "dotx" "xls" "xlt" "xlsx" "xltx" "xlsb" "ppt" "pot" "pps" "pptx"
         "potx" "ppsx" "odt" "ott" "ods" "ots" "odp" "otp" "odg" "vsd" "vsdx" "pub" "pages"
-        "numbers" "key" "epub" "wps" "msg"
+        "numbers" "key" "epub" "wps" "msg" "wbk"
+        "wiz" "fodt" "fods" "fodp" "fodg"
     ],
     /// PDF.
     Pdf = ["pdf"],
@@ -131,8 +145,16 @@ const TYPES: &[(&str, &str)] = &[
     ("application/x-virtualbox-vhd", "vhd"),
     ("application/javascript", "js"),
     ("application/x-javascript", "js"),
+    ("application/ecmascript", "js"),
     ("text/javascript", "js"),
+    ("text/x-javascript", "js"),
+    ("text/ecmascript", "js"),
     ("text/vbscript", "vbs"),
+    ("text/scriptlet", "sct"),
+    ("application/vnd.debian.binary-package", "deb"),
+    ("application/x-debian-package", "deb"),
+    ("application/x-rpm", "rpm"),
+    ("application/x-desktop", "desktop"),
     ("application/x-bat", "bat"),
     ("application/x-msdos-batch", "bat"),
     ("application/x-powershell", "ps1"),
@@ -206,6 +228,7 @@ const TYPES: &[(&str, &str)] = &[
     ("application/pkcs7-mime", "p7m"),
     ("application/x-pkcs7-mime", "p7m"),
     ("application/pgp-signature", "sig"),
+    ("application/pgp-encrypted", "asc"),
     ("application/pgp-keys", "asc"),
 ];
 
@@ -265,36 +288,83 @@ pub fn extension_of_type(media_type: &str, media_subtype: &str) -> Option<&'stat
     }
 }
 
-/// `name` without what a system takes off the end of it when a file gets that
-/// name: dots and white space, characters that show nothing, controls, and the
-/// marks this crate leaves in their place. What is left ends with what decides
-/// how the file is opened.
+/// What a system calls a file that a stranger calls `name`: its last component,
+/// without the characters that show nothing or are controls, nor what is taken
+/// off the end of a name: dots and white space, quotes, wildcards, what ends a
+/// name in a header, and the name Windows has for the content of a file itself.
+/// The marks this crate leaves for characters that were taken out of a name are
+/// taken out of its end too. What is left ends with what decides how the file is
+/// opened.
 ///
 /// Whoever writes a file under a name of a message goes by this, and so does
 /// [`extension`]: were there two rules, one would take for a text what the
 /// other writes as a program.
 ///
 /// ```
-/// use tabellarius_mime::without_loose_end;
+/// use tabellarius_mime::saved_name;
 ///
-/// assert_eq!(without_loose_end("setup.exe. . "), "setup.exe");
-/// assert_eq!(without_loose_end("notes.txt"), "notes.txt");
-/// assert_eq!(without_loose_end("..."), "");
+/// assert_eq!(saved_name("C:\\new\\setup.exe. . "), "setup.exe");
+/// assert_eq!(saved_name("setup.exe::$DATA"), "setup.exe");
+/// assert_eq!(saved_name("setup.e\u{200b}xe;"), "setup.exe");
+/// assert_eq!(saved_name("notes.txt"), "notes.txt");
+/// // Whoever renames a program so has it opened by nothing.
+/// assert_eq!(saved_name("setup.exe_"), "setup.exe_");
+/// assert_eq!(saved_name("..."), "");
 /// ```
-pub fn without_loose_end(name: &str) -> &str {
-    name.trim_end_matches(|character: char| {
-        character == '.' || character.is_whitespace() || is_mark(character)
-    })
+pub fn saved_name(name: &str) -> Cow<'_, str> {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if name.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+        return Cow::Borrowed(without_loose_end(name));
+    }
+    let is_there = |character: &char| !character.is_control() && !shows_nothing(*character);
+    let shown: String = name.chars().filter(is_there).collect();
+    let shown = without_loose_end(&shown);
+    let (stem, end) = shown.split_at(shown.rfind(is_dot).unwrap_or(shown.len()));
+    let end = end.replace(char::REPLACEMENT_CHARACTER, "");
+    Cow::Owned(without_loose_end(&format!("{stem}{end}")).to_owned())
 }
 
-/// What is no part of a name: it shows nothing, or stands for what did.
-fn is_mark(character: char) -> bool {
-    character == char::REPLACEMENT_CHARACTER || character.is_control() || shows_nothing(character)
+/// `name` without what follows what decides how the file is opened.
+fn without_loose_end(name: &str) -> &str {
+    /// What follows a name of Windows to say its content, which is what a
+    /// name says alone.
+    const CONTENT: &str = "::$data";
+    let mut name = name;
+    loop {
+        name = name.trim_end_matches(|character: char| {
+            // No underscore: that is how people have a file opened by nothing.
+            matches!(
+                character,
+                '*' | '?' | ';' | ',' | char::REPLACEMENT_CHARACTER
+            ) || is_dot(character)
+                || is_quote(character)
+                || character.is_whitespace()
+        });
+        let before = name.len().checked_sub(CONTENT.len());
+        let Some((before, content)) = before.and_then(|at| name.split_at_checked(at)) else {
+            return name;
+        };
+        if !content.eq_ignore_ascii_case(CONTENT) {
+            return name;
+        }
+        name = before;
+    }
+}
+
+/// A dot, or the wide one that programs without Unicode take for it.
+fn is_dot(character: char) -> bool {
+    matches!(character, '.' | '\u{ff0e}')
+}
+
+fn is_quote(character: char) -> bool {
+    matches!(
+        character,
+        '"' | '\'' | '`' | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}'
+    )
 }
 
 /// The end of `name` that decides how the file is opened, in lower case: what
-/// follows the last dot of its last component, once its
-/// [loose end](without_loose_end) is off.
+/// follows the last dot of the [name it is saved under](saved_name).
 ///
 /// ```
 /// use tabellarius_mime::extension;
@@ -304,12 +374,9 @@ fn is_mark(character: char) -> bool {
 /// assert_eq!(extension("folder.d/README"), None);
 /// ```
 pub fn extension(name: &str) -> Option<String> {
-    let name = without_loose_end(name);
-    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let (_, end) = name.rsplit_once('.')?;
-    let end = end.chars().filter(|&character| !is_mark(character));
-    let end: String = end.flat_map(char::to_lowercase).collect();
-    (!end.is_empty()).then_some(end)
+    let name = saved_name(name);
+    let (_, end) = name.rsplit_once(is_dot)?;
+    Some(end.to_lowercase())
 }
 
 /// The [`extension`] of `name` when the table has it.
@@ -323,11 +390,29 @@ pub(crate) fn compressed_extension(name: &str) -> Option<&'static str> {
     /// The ends a program that compresses one file adds to its name.
     const ADDED: &[&str] = &["gz", "bz2", "xz", "lz", "lzma", "zst", "z"];
     let last = extension(name)?;
-    let (before, _) = without_loose_end(name).rsplit_once('.')?;
+    let name = saved_name(name);
+    let (before, _) = name.rsplit_once(is_dot)?;
     ADDED
         .contains(&last.as_str())
-        .then(|| known_extension(before))
+        .then(|| held_extension(before))
         .flatten()
+}
+
+/// The [`known_extension`] of a file that is in another one, where the bytes do
+/// not tell a program from what is called by an address: `www.example.com` and
+/// `user@example.com` say nothing, and `invoice.pdf.com` does.
+pub(crate) fn held_extension(name: &str) -> Option<&'static str> {
+    let end = known_extension(name)?;
+    if FileKind::of_extension(end) == Some(FileKind::OldProgram) {
+        let name = saved_name(name);
+        let (before, _) = name.rsplit_once(is_dot)?;
+        let is_address = before.contains(|character| is_dot(character) || character == '@');
+        // `invoice.pdf.com` is no address: it passes for an invoice.
+        if is_address && known_extension(before).is_none() {
+            return None;
+        }
+    }
+    Some(end)
 }
 
 /// The known extensions of `name` for a reader that ends it before its end, at
@@ -358,6 +443,8 @@ pub enum Format {
     DiskImage,
     /// A compound file: what Office wrote before 2007, and others.
     Compound,
+    /// A document of OpenDocument in one text of XML.
+    FlatDocument,
     /// A notebook of OneNote.
     Notebook,
     /// A page.
@@ -402,7 +489,7 @@ impl Format {
             | Self::CompiledHelp
             | Self::Cabinet
             | Self::DiskImage => FileKind::Program,
-            Self::Compound => FileKind::Document,
+            Self::Compound | Self::FlatDocument => FileKind::Document,
             Self::Notebook => FileKind::Shortcut,
             Self::Html => FileKind::Page,
             Self::Svg => FileKind::Drawing,
@@ -439,11 +526,13 @@ impl Format {
                         | FileKind::Document
                         | FileKind::MacroDocument
                         | FileKind::Shortcut
+                        | FileKind::Script
                 ),
                 Self::Compound => matches!(kind, FileKind::MacroDocument | FileKind::Program),
                 Self::Gzip => kind == FileKind::Drawing,
                 // Sources and saved pages are texts as well.
                 Self::Html | Self::Svg => matches!(kind, FileKind::Text | FileKind::Page),
+                Self::FlatDocument => kind == FileKind::Text,
                 Self::Cabinet => kind == FileKind::Shortcut,
                 _ => false,
             }
@@ -561,7 +650,8 @@ pub(crate) fn is_program(at_new: &[u8]) -> bool {
             .any(|new| at_new.starts_with(*new))
 }
 
-/// The page or the drawing that `head` starts, in UTF-8 or in UTF-16.
+/// The page, the drawing or the flat document that `head` starts, in UTF-8 or
+/// in UTF-16.
 fn markup(head: &[u8]) -> Option<Format> {
     /// What browsers take for the start of a page (the MIME sniffing standard
     /// of the WHATWG, section 7.1), but for the tags a mail or a source may
@@ -598,8 +688,15 @@ fn markup(head: &[u8]) -> Option<Format> {
         let at = rest.windows(end.len()).position(|bytes| bytes == end)?;
         rest = rest[at + end.len()..].trim_ascii_start();
     }
-    if rest.starts_with(b"<svg") {
+    // Its name may have a prefix.
+    let is_part = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
+    let name = rest.strip_prefix(b"<").unwrap_or_default();
+    let prefix = name.iter().take_while(|byte| is_part(byte)).count();
+    if name.starts_with(b"svg") || name[prefix..].starts_with(b":svg") {
         return Some(Format::Svg);
+    }
+    if rest.starts_with(b"<office:document") {
+        return Some(Format::FlatDocument);
     }
     let is_page = PAGES.iter().any(|tag| rest.starts_with(tag.as_bytes()));
     is_page.then_some(Format::Html)
@@ -632,6 +729,28 @@ mod tests {
             ("a.exe\u{200b}\u{202e}\0", Some("exe")),
             ("a.e\u{200b}xe", Some("exe")),
             ("a.exe\u{fffd}", Some("exe")),
+            ("a.exe.\u{fffd}", Some("exe")),
+            ("a.exe.\u{200b} ", Some("exe")),
+            ("a.exe\u{ff0e}", Some("exe")),
+            ("a\u{ff0e}exe", Some("exe")),
+            ("a.exe::$DATA", Some("exe")),
+            ("a.exe\\readme", None),
+            ("readme\\a.exe", Some("exe")),
+            ("a.exe::$Data. ", Some("exe")),
+            ("a.exe:other", Some("exe:other")),
+            ("'a.exe'", Some("exe")),
+            ("a.exe\" ", Some("exe")),
+            ("a.exe\u{201d}", Some("exe")),
+            ("a.exe?", Some("exe")),
+            ("a.exe*", Some("exe")),
+            ("a.exe;", Some("exe")),
+            ("a.exe, ", Some("exe")),
+            ("report.pdf;", Some("pdf")),
+            // Nothing opens it, and people name a file so to have it so.
+            ("a.exe_", Some("exe_")),
+            ("a.exe;1", Some("exe;1")),
+            ("a.js::$DA\u{200b}TA", Some("js")),
+            ("\u{e9}\u{e9}\u{e9}\u{e9}", None),
             ("a\u{202e}fdp.exe", Some("exe")),
             ("a.pdf                                   .exe", Some("exe")),
             (".exe", Some("exe")),
@@ -647,6 +766,21 @@ mod tests {
         assert_eq!(compressed_extension("a.exe.GZ. "), Some("exe"));
         assert_eq!(compressed_extension("a.gz"), None);
         assert_eq!(compressed_extension("a.exe.zip"), None);
+        assert_eq!(compressed_extension("www.example.com.gz"), None);
+        assert_eq!(compressed_extension("photo.jpg.com.gz"), Some("com"));
+        for (name, end) in [
+            ("format.com", Some("com")),
+            ("dos/FORMAT.COM", Some("com")),
+            ("www.example.com", None),
+            ("mail/user@example.com", None),
+            ("v1.2/format.com", Some("com")),
+            ("invoice.pdf.com", Some("com")),
+            ("setup.exe.com", Some("com")),
+            ("invoice.2026.com", None),
+            ("www.example.exe", Some("exe")),
+        ] {
+            assert_eq!(held_extension(name), end, "{name}");
+        }
     }
 
     #[test]
@@ -666,6 +800,12 @@ mod tests {
             ("<script>", Some(Format::Html)),
             ("<?xml?><svg xmlns='x'>", Some(Format::Svg)),
             ("<!DOCTYPE svg PUBLIC", Some(Format::Svg)),
+            ("<s:svg xmlns:s='x'>", Some(Format::Svg)),
+            ("<s:other>", None),
+            (
+                "<?xml version='1.0'?>\n<office:document xmlns:office='x'>",
+                Some(Format::FlatDocument),
+            ),
             ("<?xml version='1.0'?><feedback>", None),
             ("<!-- never closed <html>", None),
             ("Hello <html>", None),

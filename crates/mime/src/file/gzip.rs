@@ -29,8 +29,9 @@ pub(super) fn list(
         let end = name.iter().position(|&byte| byte == 0);
         let name = &name[..end.ok_or(End::Unread)?];
         listing.name(name);
-        if known_extension(&String::from_utf8_lossy(name)).is_some() {
-            return Ok(());
+        if let Some(end) = known_extension(&String::from_utf8_lossy(name)) {
+            let is_said = says_what_it_holds(&[expected, &[end]].concat());
+            return if is_said { Ok(()) } else { Err(End::Unread) };
         }
     }
     if says_what_it_holds(expected) {
@@ -41,10 +42,11 @@ pub(super) fn list(
 }
 
 /// Whether the names of a compressed file say what it is once it is not, as in
-/// `report.xml.gz`.
+/// `report.xml.gz`. A drawing may hold a script, and nobody reads it here.
 pub(super) fn says_what_it_holds(expected: &[&str]) -> bool {
     let mut kinds = expected
         .iter()
         .filter_map(|end| FileKind::of_extension(end));
-    kinds.any(|kind| kind != FileKind::Archive)
+    let is_drawing = kinds.clone().any(|kind| kind == FileKind::Drawing);
+    !is_drawing && kinds.any(|kind| kind != FileKind::Archive)
 }

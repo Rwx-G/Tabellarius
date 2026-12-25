@@ -14,7 +14,7 @@ use tabellarius_config::{
 use tabellarius_directory::Directory;
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
 use tabellarius_spam::reputation::{Key, Wanted};
-use tabellarius_spam::{Score, Thresholds, TrustedForwarders};
+use tabellarius_spam::{FilePolicy, FileRule, Score, Thresholds, TrustedForwarders};
 use tabellarius_types::egress::reputation::{InstallType, Provider, Service, Standing, Switch};
 use tabellarius_types::host::{DomainName, HostRole, HostSet};
 use tabellarius_types::limits::{
@@ -403,13 +403,41 @@ const SPAM_TRUSTED_FORWARDERS: Setting<String> = Setting {
     personal: false,
 };
 
-/// The `spam` section: what the filter does with a score, and whom it
-/// believes.
+const fn file_rule(key: &'static str, reason: &'static str) -> Setting<String> {
+    Setting {
+        key,
+        reason,
+        default: FileRule::Refuse.name(),
+        bounds: TextBounds::rule(
+            |text| FileRule::from_name(text).is_some(),
+            || one_of(&FileRule::ALL.map(FileRule::name)),
+        ),
+        needs_restart: false,
+        weakens_security: true,
+        public: false,
+        personal: false,
+    }
+}
+
+const SPAM_PROGRAMS: Setting<String> = file_rule(
+    "spam.programs",
+    "what is done with a message that has a program or a script attached, or a program in an archive: `refuse` tells its sender at once; `score` sends it to Junk, and to the Inbox when the account knows the sender, so anyone who takes over the mailbox of a correspondent can have a program there; a change holds for the messages received after it",
+);
+
+const SPAM_MACROS: Setting<String> = file_rule(
+    "spam.macros",
+    "what is done with a message that has an Office document with macros attached: `refuse` tells its sender at once; `score` sends it to Junk, and to the Inbox when the account knows the sender, for those who work with such documents; a change holds for the messages received after it",
+);
+
+/// The `spam` section: what the filter does with a score and with some files,
+/// and whom it believes.
 #[derive(Clone)]
 pub(crate) struct SpamSettings {
     junk_threshold: Handle<i64>,
     refusal_threshold: Handle<i64>,
     trusted_forwarders: Handle<String>,
+    programs: Handle<String>,
+    macros: Handle<String>,
 }
 
 impl SpamSettings {
@@ -418,6 +446,20 @@ impl SpamSettings {
             junk_threshold: settings.register(SPAM_JUNK_THRESHOLD),
             refusal_threshold: settings.register(SPAM_REFUSAL_THRESHOLD),
             trusted_forwarders: settings.register(SPAM_TRUSTED_FORWARDERS),
+            programs: settings.register(SPAM_PROGRAMS),
+            macros: settings.register(SPAM_MACROS),
+        }
+    }
+
+    /// What is done with the files that are refused at first, read for each
+    /// message.
+    pub(crate) fn files(&self) -> impl Fn() -> FilePolicy + Send + Sync + 'static {
+        let (programs, macros) = (self.programs.clone(), self.macros.clone());
+        // The registry takes no other text. The stricter rule stands for it.
+        let rule = |rule: &Handle<String>| FileRule::from_name(&rule.get()).unwrap_or_default();
+        move || FilePolicy {
+            programs: rule(&programs),
+            macros: rule(&macros),
         }
     }
 
@@ -782,5 +824,6 @@ mod tests {
     fn the_spam_filter_has_the_thresholds_the_crate_says_by_default() {
         let sections = assemble().expect("valid");
         assert_eq!(sections.spam.thresholds()(), Thresholds::default());
+        assert_eq!(sections.spam.files()(), FilePolicy::default());
     }
 }

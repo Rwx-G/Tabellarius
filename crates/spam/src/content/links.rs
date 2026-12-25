@@ -372,7 +372,7 @@ pub(super) fn largest(mut pictures: Vec<Picture>, room: &mut usize) -> (Vec<Pict
 pub(super) const ROOM: usize = SPAM_LINKS_MAX_BYTES;
 
 /// Whether `word` has an address in it: no word of a language.
-pub(super) fn has_address(word: &str) -> bool {
+pub(crate) fn has_address(word: &str) -> bool {
     start_of_address(word).is_some()
 }
 

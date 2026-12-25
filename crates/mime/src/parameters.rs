@@ -38,15 +38,15 @@ pub(crate) enum Parameter<'n, 'x> {
         value: &'x [u8],
         is_quoted: bool,
     },
-    /// Text after the end of a quoted value.
-    Rest,
+    /// Text after the end of a quoted value, in lower case.
+    Rest(&'n [u8]),
 }
 
 /// A parameter, or one of the sections it is cut in (RFC 2231).
 #[derive(Clone, Copy)]
 pub(crate) struct Section<'x> {
     /// `None` for one that is not cut.
-    number: Option<u32>,
+    pub(crate) number: Option<u32>,
     /// Whether it has escapes, and may name a charset.
     is_encoded: bool,
     value: &'x [u8],
@@ -298,7 +298,7 @@ pub(crate) fn parameters<'x>(value: &'x [u8], mut each: impl FnMut(Parameter<'_,
                 continue;
             }
             b';' => {
-                if !name.is_empty() && !each(Parameter::Rest) {
+                if !name.is_empty() && !each(Parameter::Rest(&name)) {
                     return;
                 }
                 name.clear();
@@ -321,7 +321,7 @@ pub(crate) fn parameters<'x>(value: &'x [u8], mut each: impl FnMut(Parameter<'_,
         at += 1;
     }
     if !name.is_empty() {
-        each(Parameter::Rest);
+        each(Parameter::Rest(&name));
     }
 }
 

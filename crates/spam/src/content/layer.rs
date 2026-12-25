@@ -16,6 +16,7 @@ use crate::connection::{Connection, domains};
 use crate::findings::{Cause, ServerFindings, ServerReport};
 use crate::layer::ServerLayer;
 use crate::mail::Mail;
+use crate::ordinary;
 use crate::reputation::{About, NotAsked, Opinion, Reputation, Subjects};
 
 /// What of its time the layer keeps to tell what it has, whatever the services
@@ -27,7 +28,8 @@ const TIME_TO_ANSWER: Duration = Duration::from_millis(250);
 ///
 /// It reads whether the author is proved, so it goes in a round after
 /// [`SenderAuthentication`](crate::SenderAuthentication), and what [`Connection`] says
-/// of the client, which its points are bounded with. What it finds alone refuses no
+/// of the client and [`Files`](crate::Files) of the files, which its points are bounded
+/// with. What it finds alone refuses no
 /// message. A service that does not answer costs the message nothing
 /// but the points of that one.
 pub struct MessageContent {
@@ -86,7 +88,7 @@ impl ServerLayer for MessageContent {
             facts,
             ..
         } = weighed.await?;
-        found.shares_with(Connection::of_honest_clients(earlier));
+        found.shares_with(ordinary::taken(earlier));
         if !names.is_empty() {
             let subjects = Subjects {
                 domains: &names,

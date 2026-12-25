@@ -61,6 +61,11 @@ pub(super) fn has_end(file: &mut FileReader<'_>) -> Result<bool, Unread> {
     Ok(!candidates(file)?.is_empty())
 }
 
+/// Whether the file ends where a zip does, as one ends that nothing holds.
+pub(super) fn has_end_of_all(file: &mut FileReader<'_>) -> Result<bool, Unread> {
+    Ok(candidates(file)?.iter().any(|end| end.is_exact))
+}
+
 pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
     let ends = candidates(file)?;
     let Some(last) = ends.last().map(|end| end.position) else {

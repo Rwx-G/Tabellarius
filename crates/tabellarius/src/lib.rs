@@ -76,12 +76,12 @@ use tabellarius_admin::{
     AccountChange, AuditVerification, IssuedLink, MessageName, MessagePlace, RejectionSearch,
 };
 
-use crate::admin_client::{AdminClient, ClientError};
+use crate::admin_client::{AdminClient, ClientError, OneLine};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand,
-    DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, ReputationCommand,
-    ReputationKeyCommand, SpamCommand,
+    DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText,
+    ReputationCommand, ReputationKeyCommand, SpamCommand, SpamTextCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -321,6 +321,17 @@ fn show_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Failed> 
             })?;
             print(spam_reports::Rejections(&found))
         }
+        SpamCommand::Texts { command } => match command {
+            SpamTextCommand::Add(OfText { hash, reason }) => {
+                let text = server.add_spam_text(*hash, reason.text.as_deref())?;
+                print(format_args!("{} is on the list\n", OneLine(&text.hash)))
+            }
+            SpamTextCommand::Remove(OfText { hash, reason }) => {
+                let text = server.remove_spam_text(*hash, reason.text.as_deref())?;
+                print(format_args!("{} is off the list\n", OneLine(&text.hash)))
+            }
+            SpamTextCommand::List => print(spam_reports::Texts(&server.spam_texts()?)),
+        },
     }
 }
 

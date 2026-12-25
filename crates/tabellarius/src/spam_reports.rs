@@ -3,8 +3,8 @@
 use std::fmt;
 
 use tabellarius_admin::{
-    MethodView, RejectionList, RejectionView, RejectionWhat, SignalView, Verdict, VerdictList,
-    VerdictView,
+    MethodView, RejectionList, RejectionView, RejectionWhat, SignalView, SpamTextList, Verdict,
+    VerdictList, VerdictView,
 };
 use tabellarius_spam::Score;
 use tabellarius_types::utc::Utc;
@@ -47,6 +47,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
         signals,
         left_out,
         found,
+        text,
     ) = match &message.verdict {
         Verdict::Judged {
             score,
@@ -61,6 +62,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             signals,
             signals_left_out,
             authentication,
+            text_hash,
         } => (
             *score,
             *junk_threshold,
@@ -74,6 +76,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             signals,
             *signals_left_out,
             authentication,
+            text_hash,
         ),
         Verdict::NotJudged => {
             return writeln!(formatter, "    not judged by the spam filter");
@@ -131,6 +134,9 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
     for method in found {
         write_method(formatter, method)?;
     }
+    if let Some(hash) = text {
+        writeln!(formatter, "    text           {}", OneLine(hash))?;
+    }
     write_signals(formatter, signals, left_out)
 }
 
@@ -164,6 +170,21 @@ fn write_signals(
         writeln!(formatter, "    signals        {left_out} others, not kept")?;
     }
     Ok(())
+}
+
+/// The texts the filter knows again, one on a line.
+pub(crate) struct Texts<'a>(pub(crate) &'a SpamTextList);
+
+impl fmt::Display for Texts<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.texts.is_empty() {
+            writeln!(formatter, "no text is on the list")?;
+        }
+        self.0.texts.iter().try_for_each(|text| {
+            let added = Utc(text.added_at_unix_ms);
+            writeln!(formatter, "{}  added {added}", OneLine(&text.hash))
+        })
+    }
 }
 
 /// A page of the refusals, a block for each row.
@@ -233,7 +254,9 @@ fn write_rejection(formatter: &mut fmt::Formatter<'_>, row: &RejectionView) -> f
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_admin::{AddressView, JudgedLayerView, MessagePlace, WithheldRefusal};
+    use tabellarius_admin::{
+        AddressView, JudgedLayerView, MessagePlace, SpamTextView, WithheldRefusal,
+    };
 
     use super::*;
 
@@ -279,6 +302,7 @@ mod tests {
             signals,
             signals_left_out: 0,
             authentication: Vec::new(),
+            text_hash: None,
         }
     }
 
@@ -317,6 +341,7 @@ mod tests {
             author,
             signals_left_out,
             authentication,
+            text_hash,
             ..
         } = &mut verdict
         {
@@ -327,6 +352,7 @@ mod tests {
             });
             (*protected, *author, *signals_left_out) = (true, None, 3);
             *withheld_deferral = true;
+            *text_hash = Some("T12D".to_owned());
             let property = |name: &str, value: &str| (name.to_owned(), value.to_owned());
             authentication.push(MethodView {
                 method: "dkim".to_owned(),
@@ -348,6 +374,7 @@ mod tests {
             "    layer          reputation, not evaluated: late",
             "    signal       7.50  links: shortened (a\\u{1b}[2Jb)",
             "    signals        3 others, not kept",
+            "    text           T12D",
             "    sender         dkim pass header.d=example.net header.s=a\\u{1b}",
         ] {
             assert!(shown.lines().any(|shown| shown == line), "{line}: {shown}");
@@ -378,6 +405,17 @@ mod tests {
         let why = "a later version wrote this record, in format 9".to_owned();
         let shown = shown(Verdict::Unreadable { why });
         assert!(shown.contains("a later version wrote"), "{shown}");
+    }
+
+    #[test]
+    fn the_texts_are_listed_with_their_day() {
+        let list = |texts| Texts(&SpamTextList { texts }).to_string();
+        assert_eq!(list(Vec::new()), "no text is on the list\n");
+        let text = SpamTextView {
+            hash: "T12D".to_owned(),
+            added_at_unix_ms: 0,
+        };
+        assert_eq!(list(vec![text]), "T12D  added 1970-01-01 00:00:00 UTC\n");
     }
 
     #[test]

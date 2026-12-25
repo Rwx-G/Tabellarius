@@ -60,6 +60,7 @@ use tabellarius_query::LimitPassed;
 use tabellarius_queue::QueueFamily;
 use tabellarius_sandbox::Seen;
 use tabellarius_sandbox::fuzzing::{Reply, look_at};
+use tabellarius_spam::SpamFamily;
 use tabellarius_store::fuzzing::{decode_envelope, decode_server_keys};
 use tabellarius_store::{
     IntentId, KeyringFamily, MailboxFamily, OpFamily, Registry, SequenceFamily, Store,
@@ -562,6 +563,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<QueueFamily>(PayloadFamily::Queue, &mut wanted);
     payload_seeds_of::<AuthFamily>(PayloadFamily::Auth, &mut wanted);
     payload_seeds_of::<PimFamily>(PayloadFamily::Pim, &mut wanted);
+    payload_seeds_of::<SpamFamily>(PayloadFamily::Spam, &mut wanted);
     wanted
 }
 

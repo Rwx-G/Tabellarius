@@ -159,6 +159,8 @@ SENDER_COST=the_largest_message_with_the_most_signatures_costs_little
 HEADER_COST=the_header_with_the_most_to_compare_costs_little
 HASH_COST=the_header_with_the_most_to_hash_costs_little
 FLOOD_COST=a_flood_of_costly_messages_has_no_forged_one_accepted
+FILES_COST=the_files_of_the_largest_messages_are_judged_in_time
+FILES_LOAD=the_layer_is_in_time_for_many_recipients_under_load
 # Followed by two colons and the name of a test: these start the server and
 # send mail to its port 25.
 MAIL_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::inbound'
@@ -457,6 +459,12 @@ case $TIER in
         run_tests_named $test -- \
           cargo test -p tabellarius-spam --release --lib --locked -- \
             --ignored --nocapture --exact authentication::tests::$test"
+    done
+    for test in $FILES_COST $FILES_LOAD; do
+      in_ci_image "
+        run_tests_named $test -- \
+          cargo test -p tabellarius-spam --release --lib --locked -- \
+            --ignored --nocapture --exact files::tests::$test"
     done
     ;;
   corpus)

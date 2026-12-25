@@ -79,8 +79,8 @@ pub use reputation::{
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use spam::{
     JudgedLayerView, MessageName, MessagePlace, MethodView, RejectionList, RejectionSearch,
-    RejectionView, RejectionWhat, SignalView, Verdict, VerdictList, VerdictQuery, VerdictView,
-    WithheldRefusal,
+    RejectionView, RejectionWhat, SignalView, SpamTextAddition, SpamTextList, SpamTextView,
+    Verdict, VerdictList, VerdictQuery, VerdictView, WithheldRefusal,
 };
 pub use status::{DatabaseStatus, Status, WriterState};
 
@@ -162,6 +162,11 @@ pub const SPAM_VERDICTS_SEGMENT: &str = "spam-verdicts";
 /// Where a [`RejectionSearch`] is posted, under [`API_PREFIX`], which gives a
 /// [`RejectionList`].
 pub const SPAM_REJECTIONS_PATH: &str = "/spam/rejections";
+
+/// The path of the [`SpamTextList`], under [`API_PREFIX`], where a
+/// [`SpamTextAddition`] is posted. A text is one segment below, its hash, which
+/// a [`Removal`] deletes.
+pub const SPAM_TEXTS_PATH: &str = "/spam/texts";
 
 /// Where an [`Activation`] is posted, under [`API_PREFIX`]: the link says of
 /// which account it is.
@@ -293,6 +298,11 @@ pub fn router(admin: Admin) -> Router {
             post(spam::verdicts),
         )
         .route(SPAM_REJECTIONS_PATH, post(spam::rejections))
+        .route(SPAM_TEXTS_PATH, get(spam::texts).post(spam::add_text))
+        .route(
+            &format!("{SPAM_TEXTS_PATH}/{{hash}}"),
+            delete(spam::remove_text),
+        )
         .route(ACTIVATION_PATH, post(activation::activate))
         .route(
             &format!("{REPUTATION_KEYS_PATH}/{{provider}}"),

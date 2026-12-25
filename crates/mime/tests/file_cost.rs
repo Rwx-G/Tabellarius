@@ -105,6 +105,17 @@ const SHAPES: &[Shape] = &[
         let title = files::tnef_attribute(0x0001_8010, b"a.txt\0");
         filled(b"\x78\x9f\x3e\x22\0\0", &title)
     }),
+    ("a winmail.dat of messages", || {
+        let held = files::tnef_attribute(0x0001_8010, b"a.txt\0").repeat(4_000);
+        let held = [b"\x78\x9f\x3e\x22\0\0", &held[..]].concat();
+        let one = files::tnef_holding(&held);
+        filled(&one, &one[6..])
+    }),
+    ("a tar of attributes", || {
+        let records = vec!["path=a.txt"; 40_000];
+        let one = files::tar_attributes(&records);
+        filled(&files::tar_file("a.txt", b""), &one)
+    }),
     ("an old presentation", || {
         let names = [files::OLD_DOCUMENT, &[("PowerPoint Document", 2)]].concat();
         filled(&files::compound(&names, [0; 16]), b"\xff\x03\x14\0\0\0\x02")
@@ -114,11 +125,13 @@ const SHAPES: &[Shape] = &[
         filled(&document, &document[1024..1152])
     }),
     ("a drawing of names that start as events do", || {
-        filled(b"<svg>", &[&b" on"[..], &[b'a'; 61]].concat())
+        filled(b"<svg", &[&b" on"[..], &[b'a'; 61]].concat())
     }),
     ("a drawing of blanks and quotes", || {
-        filled(b"<svg>", b" 'on<:j")
+        filled(b"<svg", b" a='on' a=\"j\"")
     }),
+    ("a drawing of references", || filled(b"<svg a='", b"&#x6A;")),
+    ("a drawing of tags", || filled(b"<svg>", b"<g>")),
     ("rich text of objects", || filled(b"{\\rtf1", b"\\obj")),
 ];
 

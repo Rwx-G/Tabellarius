@@ -125,7 +125,7 @@ fn says_it_is_a_text(part: &Part) -> bool {
 
 /// Whether what starts with `start` may be a text: one could start with the
 /// letters of a picture.
-fn reads_as_text(start: &[u8]) -> bool {
+pub(crate) fn reads_as_text(start: &[u8]) -> bool {
     let mut start = start.iter().take(FIRST_LOOK_BYTES);
     start.all(|byte| !byte.is_ascii_control() || b"\t\n\x0b\x0c\r\x1b".contains(byte))
 }
@@ -207,7 +207,7 @@ impl Uuencode {
 
 /// The memory the encoded messages take that `message` holds, once they are
 /// decoded to read their parts.
-fn opened_bytes(message: &Message) -> usize {
+pub(crate) fn opened_bytes(message: &Message) -> usize {
     let holders = message.parts.iter().filter_map(|part| match part.source {
         Source::Message => None,
         Source::DecodedBody(holder) => Some(holder),

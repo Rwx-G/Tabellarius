@@ -9,7 +9,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 use tabellarius_directory::MtaStsMode;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
 use tabellarius_sandbox::Role;
-use tabellarius_spam::RefusalReason;
+use tabellarius_spam::{RefusalReason, TextHash};
 use tabellarius_types::egress::reputation::{Provider, Service};
 use tabellarius_types::utc::Utc;
 
@@ -190,7 +190,8 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: AliasCommand,
     },
-    /// Show why the spam filter did what it did.
+    /// Show why the spam filter did what it did, and change the texts it knows
+    /// again.
     Spam {
         #[command(subcommand)]
         command: SpamCommand,
@@ -598,6 +599,33 @@ pub(crate) enum SpamCommand {
     /// time. Past some refusals in an hour, for a network of clients or for
     /// all of them, the others are counted and not detailed.
     Rejections(RejectionOptions),
+    /// Read and change the list of texts that count as spam when a message says
+    /// nearly the same.
+    Texts {
+        #[command(subcommand)]
+        command: SpamTextCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SpamTextCommand {
+    /// Put the text of a message on the list, or begin its 90 days again. The
+    /// change goes to the audit log.
+    Add(OfText),
+    /// Take a text off the list. The change goes to the audit log.
+    Remove(OfText),
+    /// List the texts, the latest first.
+    List,
+}
+
+/// The text a change is about, and why it is made.
+#[derive(Debug, Args)]
+pub(crate) struct OfText {
+    /// The hash of the text, as `tabellarius admin spam explain` shows it.
+    #[arg(value_name = "HASH")]
+    pub(crate) hash: TextHash,
+    #[command(flatten)]
+    pub(crate) reason: Reason,
 }
 
 /// Those that agree to every option are listed.
@@ -718,6 +746,7 @@ fn verify_statuses() -> String {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+    use tabellarius_types::limits::SPAM_TEXT_RETENTION;
 
     use super::*;
 
@@ -847,6 +876,22 @@ mod tests {
         ] {
             assert!(explain(message).is_err(), "{message:?}");
         }
+    }
+
+    #[test]
+    fn a_text_is_named_by_its_hash_and_nothing_else() {
+        let hash = format!("T1{}", "2D".repeat(35));
+        for command in ["add", "remove"] {
+            let line = ["admin", "spam", "texts", command];
+            assert!(parse(&[&line[..], &[&hash, "--reason", "a test"]].concat()).is_ok());
+            assert!(parse(&[&line[..], &["Buy one more lamp"]].concat()).is_err());
+            assert!(parse(&line).is_err());
+        }
+        assert!(parse(&["admin", "spam", "texts", "list"]).is_ok());
+        let help = parse(&["admin", "spam", "texts", "add", "--help"]);
+        let days = SPAM_TEXT_RETENTION.as_secs() / (24 * 60 * 60);
+        let help = help.expect_err("the help").to_string();
+        assert!(help.contains(&format!("its {days} days")), "{help}");
     }
 
     #[test]

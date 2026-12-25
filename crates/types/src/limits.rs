@@ -3616,6 +3616,23 @@ pub const SPAM_LINK_DOMAINS_MAX_BYTES: usize = 2 * 1024;
 /// of a record.
 pub const SPAM_TOKENS_MAX_BYTES: usize = 1024;
 
+/// The fuzzy hash of the text of a message, in bytes.
+pub const SPAM_TEXT_HASH_BYTES: usize = 35;
+
+/// The shortest text that has a fuzzy hash, in bytes and once it is brought to
+/// its plain form: two short ones look alike whatever they say.
+pub const SPAM_TEXT_HASHED_MIN_BYTES: usize = 512;
+
+/// How far two texts may be from each other, by their fuzzy hashes, to be taken
+/// for the same one. Set by the newsletters `spam` has in its tests.
+pub const SPAM_TEXT_DISTANCE_MAX: u32 = 30;
+
+/// The texts the local list has at most. One more takes the place of the oldest.
+pub const SPAM_TEXTS_MAX: u32 = 4096;
+
+/// How long a text is on the list after it was last added.
+pub const SPAM_TEXT_RETENTION: Duration = Duration::from_secs(90 * DAY_SECONDS);
+
 /// The most a record has of the facts of one message. They are never cut there,
 /// for a later layer decides on them: what goes past it is left out before
 /// anybody reads it.
@@ -3625,6 +3642,8 @@ pub const SPAM_FACTS_MAX_BYTES: usize = SPAM_PICTURE_HASHES_MAX * (SPAM_PICTURE_
     // Each kind, and how many.
     + SPAM_PICTURE_KINDS_MAX * (1 + 5)
     + SPAM_NOT_LOOKED_AT_MAX
+    // Whether there is one, and its length.
+    + 1 + 1 + SPAM_TEXT_HASH_BYTES
     // The lengths of the lists, and how many were left out.
     + 5 * 2
     + 5;

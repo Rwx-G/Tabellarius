@@ -81,6 +81,82 @@ fn the_files_of_ordinary_mail_are_what_they_say() {
     }
 }
 
+/// The ends of the names Outlook blocks, as Microsoft published them ("Blocked
+/// attachments in Outlook") on 2026-11-26; read on 2026-12-25.
+const BLOCKED_BY_OUTLOOK: &str = "\
+    ade adp apk app appcontent-ms application appref-ms appx asp aspx asx bas bat bgi cab cdxml \
+    cer chm cmd cnt com cpl crt csh der diagcab exe fxp gadget grp hlp hpj hta htc img inf ins \
+    iso isp its jar jnlp js jse ksh library-ms lnk mad maf mag mam maq mar mas mat mau mav maw \
+    mcf mda mdb mde mdt mdw mdz msc mht mhtml msh msh1 msh2 mshxml msh1xml msh2xml msi msp mst \
+    msu ops osd pcd pif pl plg prf prg printerexport ps1 ps1xml ps2 ps2xml psc1 psc2 psd1 psdm1 \
+    pssc pst py pyc pyo pyw pyz pyzw reg scf scr sct search-ms settingcontent-ms shb shs theme \
+    tmp udl url vb vbe vbp vbs vhd vhdx vsmacros vsw webpnp website ws wsb wsc wsf wsh xbap xll \
+    xnk";
+
+/// Those that are taken here on purpose, and why.
+const TAKEN_ON_PURPOSE: &[(&str, &str)] = &[
+    ("asp aspx", "a source, which runs on a server alone"),
+    ("bas vbp", "a source, which an editor opens"),
+    (
+        "csh ksh pl py",
+        "a source developers send, which runs where its language is installed",
+    ),
+    (
+        "cer crt der",
+        "a certificate, which mail about certificates has",
+    ),
+    (
+        "ins",
+        "the way to install a package of LaTeX, in most of them",
+    ),
+    ("mat", "data of MATLAB"),
+    (
+        "mar",
+        "an archive of other programs, and a report of Access only on its host",
+    ),
+    (
+        "msh",
+        "a mesh of an engineer: the shell never came out under that name",
+    ),
+    ("cdxml", "a drawing of a molecule"),
+    ("mcf pcd", "a picture or a film today"),
+    ("pst", "a mailbox, in which nothing runs"),
+    (
+        "cnt hpj plg",
+        "a text beside a help file or a project, which runs nothing alone",
+    ),
+    (
+        "tmp",
+        "it says nothing, and nothing opens it: the bytes are judged",
+    ),
+];
+
+/// Each kind that has a rule against it, or a reason to have none.
+#[test]
+fn what_outlook_blocks_has_a_rule_or_a_reason() {
+    let taken: Vec<&str> = TAKEN_ON_PURPOSE
+        .iter()
+        .flat_map(|(ends, _)| ends.split(' '))
+        .collect();
+    let blocked: Vec<&str> = BLOCKED_BY_OUTLOOK.split_whitespace().collect();
+    for end in &blocked {
+        let has_rule = matches!(
+            FileKind::of_extension(end),
+            Some(
+                FileKind::Program
+                    | FileKind::OldProgram
+                    | FileKind::Script
+                    | FileKind::ProjectScript
+                    | FileKind::MacroDocument
+                    | FileKind::Page
+                    | FileKind::Shortcut
+            )
+        );
+        assert_ne!(has_rule, taken.contains(end), "{end}");
+    }
+    assert!(taken.iter().all(|end| blocked.contains(end)));
+}
+
 /// Random files out of those that are known, and random names.
 #[test]
 fn what_is_true_of_any_file_is_true_of_these() {

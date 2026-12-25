@@ -3,7 +3,7 @@
 
 #![allow(dead_code, reason = "each of those that include it uses a part of it")]
 
-use tabellarius_mime::{Bodies, Examined, FileKind, examine, extension, read, without_loose_end};
+use tabellarius_mime::{Bodies, Examined, FileKind, examine, extension, read, saved_name};
 
 use super::files::{Zipped, zip, zipped};
 
@@ -44,7 +44,7 @@ pub fn check_file(bytes: &[u8], base64: impl Fn(&[u8]) -> String, expected: &[&s
 pub fn check_name(name: &str) {
     let end = extension(name);
     if let Some(end) = &end {
-        let whole = without_loose_end(name).to_lowercase();
+        let whole = saved_name(name).to_lowercase();
         // What follows the last dot, but for the characters that show nothing.
         let mut last = whole.rsplit('.').next().unwrap_or_default().chars();
         let is_there = end.chars().all(|wanted| last.any(|found| found == wanted));

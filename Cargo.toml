@@ -126,6 +126,9 @@ thiserror = "2.0.21"
 # No default features: each crate turns on the ones it uses.
 tokio = { version = "1.55.0", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false }
+# The fuzzy hash of the text of a message, named by `spam` alone (owner decision
+# 2026-12-25). `diff`: the distance between two.
+tlsh2 = { version = "=1.1.0", default-features = false, features = ["diff"] }
 # The cancellation token only.
 tokio-util = { version = "0.7.20", default-features = false }
 toml = "1.2.3"

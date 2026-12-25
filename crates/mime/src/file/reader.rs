@@ -110,6 +110,15 @@ impl<'x> FileReader<'x> {
         }
     }
 
+    /// A file that this one holds as it is in `raw`, read until this one has to
+    /// stop.
+    pub(crate) fn beside<'y>(&self, raw: &'y [u8]) -> FileReader<'y>
+    where
+        'x: 'y,
+    {
+        FileReader::new(raw, &TransferEncoding::Binary, self.goes_on)
+    }
+
     /// A file that is not encoded.
     #[cfg(test)]
     pub(crate) fn plain(raw: &'x [u8]) -> Self {

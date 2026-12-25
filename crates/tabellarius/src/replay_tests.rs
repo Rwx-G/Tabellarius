@@ -41,8 +41,9 @@ use tabellarius_queue::{
     Recipient as EnvelopeRecipient, Returned,
 };
 use tabellarius_spam::{
-    Cause, Compute, Filter, Layers, Mail, Refusals, Score, ServerFindings, ServerLayer,
-    ServerReport, ServerRound, Thresholds,
+    AddSpamText, Cause, Compute, Filter, Layers, Mail, PruneSpamTexts, Refusals, RemoveSpamText,
+    Score, ServerFindings, ServerLayer, ServerReport, ServerRound, SpamFamily, SpamOp, TextHash,
+    Thresholds,
 };
 use tabellarius_store::test_families::TEST_KEK_HEX;
 use tabellarius_store::{
@@ -55,7 +56,9 @@ use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId};
-use tabellarius_types::limits::{CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION};
+use tabellarius_types::limits::{
+    CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
+};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
 
@@ -303,6 +306,26 @@ impl Run<'_> {
             }),
             _ => panic!("no generator for {name} of alert: add one here with the variant"),
         }
+    }
+
+    /// Ops the last of which is of the variant `name`, about one of a few texts
+    /// that are on the list or not.
+    fn spam(&mut self, name: &str) -> Vec<SpamOp> {
+        let hash = |run: &mut Self| {
+            let byte = u8::try_from(run.generator.below(5)).expect("small");
+            TextHash::try_from(vec![byte; SPAM_TEXT_HASH_BYTES]).expect("a hash")
+        };
+        let at = |run: &mut Self| AT + i64::try_from(run.generator.below(1000)).expect("small");
+        let added = AddSpamText::new(hash(self), at(self));
+        let op = match name {
+            "AddSpamText" => SpamOp::AddSpamText(AddSpamText::new(hash(self), at(self))),
+            "RemoveSpamText" => SpamOp::RemoveSpamText(RemoveSpamText { hash: hash(self) }),
+            "PruneSpamTexts" => SpamOp::PruneSpamTexts(PruneSpamTexts {
+                added_before_unix_ms: at(self),
+            }),
+            _ => panic!("no generator for {name} of spam: add one here with the variant"),
+        };
+        vec![SpamOp::AddSpamText(added), op]
     }
 
     /// Ops the last of which is of the variant `name`, after those it needs,
@@ -1195,6 +1218,14 @@ impl Run<'_> {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);
                     batch.push::<AlertFamily>(op);
+                })
+                .await;
+            }
+            ("spam", name) => {
+                self.commit(GLOBAL, |run, batch| {
+                    for op in run.spam(name) {
+                        batch.push::<SpamFamily>(op);
+                    }
                 })
                 .await;
             }

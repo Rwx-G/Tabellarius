@@ -38,6 +38,7 @@ use super::*;
 use crate::logging::tests::Captured;
 use crate::registry::Registries;
 
+mod attached;
 mod authenticated;
 mod content;
 mod greylisted;
