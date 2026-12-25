@@ -278,6 +278,8 @@ struct Metadata {
 struct Package {
     id: String,
     name: String,
+    #[serde(default)]
+    version: String,
     source: Option<String>,
     manifest_path: PathBuf,
     #[serde(default)]
@@ -699,9 +701,14 @@ struct DisallowedMethod {
     allow_invalid: bool,
 }
 
-/// The banned functions their crate gates one by one, with the feature: the
-/// path does not name it, as it does for a module.
-const GATED_FUNCTIONS: [(&str, &str); 2] = [
+/// The banned functions behind a feature the path does not name, as it does for
+/// a module, with that feature.
+const GATED_FUNCTIONS: [(&str, &str); 4] = [
+    (
+        "hyper_util::client::legacy::Client::builder",
+        "client-legacy",
+    ),
+    ("hyper_util::client::legacy::Builder::new", "client-legacy"),
     ("hickory_resolver::Resolver::builder", "system-config"),
     ("hickory_resolver::Resolver::builder_tokio", "system-config"),
 ];
@@ -765,6 +772,22 @@ fn check_allow_invalid(conf: &ClippyConf, metadata: &Metadata) -> Vec<String> {
         .collect()
 }
 
+/// The other side: clippy only warns of a path that it cannot resolve, and the
+/// entry looks like a ban that holds. The standard library is in no graph.
+fn check_resolvable(conf: &ClippyConf, metadata: &Metadata) -> Vec<String> {
+    conf.disallowed_methods
+        .iter()
+        .filter(|entry| !entry.allow_invalid && entry.package() != "std")
+        .filter(|entry| !entry.resolvable_in(metadata))
+        .map(|entry| {
+            format!(
+                "clippy.toml entry `{}` bans nothing: no crate enables what gates it, and it lacks `allow-invalid`",
+                entry.path
+            )
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Inputs
 
@@ -790,17 +813,70 @@ fn fixture_metadata(name: &str) -> Metadata {
 }
 
 fn real_metadata() -> Metadata {
+    metadata_of(&workspace_root().join("Cargo.toml"))
+}
+
+/// What cargo says of the workspace of `manifest`, with the features it builds.
+///
+/// `cargo metadata` also has those that a dependency asks for only if another,
+/// which nobody asks for, is there (`hyper-rustls?/aws-lc-rs`). `cargo tree`
+/// has what is built.
+fn metadata_of(manifest: &Path) -> Metadata {
+    let mut metadata = Metadata::parse(&cargo(manifest, &["metadata", "--format-version", "1"]));
+    let tree = cargo(
+        manifest,
+        &[
+            "tree",
+            "--workspace",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}|{f}",
+        ],
+    );
+    let mut built: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for line in tree.lines() {
+        let Some((package, features)) = line.split_once('|') else {
+            continue;
+        };
+        let mut words = package.split(' ');
+        let (Some(name), Some(version)) = (words.next(), words.next()) else {
+            panic!("cargo tree prints a name and a version: {line}");
+        };
+        let features = features.trim_end_matches(" (*)").split(',');
+        built
+            .entry((name, version.trim_start_matches('v')))
+            .or_default()
+            .extend(features);
+    }
+    let packages = &metadata.packages;
+    for node in &mut metadata.resolve.nodes {
+        let package = packages.iter().find(|package| package.id == node.id);
+        let package = package.expect("a node is a package");
+        let features = built.get(&(package.name.as_str(), package.version.as_str()));
+        node.features = features
+            .into_iter()
+            .flatten()
+            .map(|feature| (*feature).to_owned())
+            .collect();
+    }
+    metadata
+}
+
+fn cargo(manifest: &Path, arguments: &[&str]) -> String {
     let output = Command::new(env!("CARGO"))
         .current_dir(workspace_root())
-        .args(["metadata", "--format-version", "1", "--locked"])
+        .args(arguments)
+        .args(["--locked", "--manifest-path"])
+        .arg(manifest)
         .output()
-        .expect("cargo metadata runs");
+        .expect("cargo runs");
     assert!(
         output.status.success(),
-        "cargo metadata failed: {}",
+        "cargo {arguments:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Metadata::parse(&String::from_utf8(output.stdout).expect("cargo metadata prints UTF-8"))
+    String::from_utf8(output.stdout).expect("cargo prints UTF-8")
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,6 +1460,12 @@ fn no_landed_crate_keeps_allow_invalid() {
 }
 
 #[test]
+fn every_ban_without_the_flag_holds() {
+    let problems = check_resolvable(&real_clippy_conf(), &real_metadata());
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
 fn allow_invalid_on_a_landed_crate_fails() {
     let conf = real_clippy_conf();
     let waiting: Vec<&DisallowedMethod> = conf
@@ -1471,7 +1553,12 @@ fn allow_invalid_follows_the_feature_gating_a_module() {
 /// fail, and the ban has to be proven by the fixture again.
 #[test]
 fn allow_invalid_follows_the_feature_gating_a_function() {
-    let (path, feature) = GATED_FUNCTIONS[0];
+    for (path, feature) in GATED_FUNCTIONS {
+        follows_the_feature(path, feature);
+    }
+}
+
+fn follows_the_feature(path: &str, feature: &str) {
     let conf: ClippyConf = toml::from_str(&format!(
         r#"disallowed-methods = [{{ path = "{path}", allow-invalid = true }}]"#
     ))
@@ -1482,7 +1569,7 @@ fn allow_invalid_follows_the_feature_gating_a_function() {
                 "workspace_root": "/ws",
                 "workspace_members": [],
                 "packages": [{
-                    "id": "gated", "name": "hickory-resolver", "source": null,
+                    "id": "gated", "name": conf.disallowed_methods[0].package(), "source": null,
                     "manifest_path": "/registry/gated/Cargo.toml",
                     "features": { feature: [] }
                 }],
@@ -1497,17 +1584,32 @@ fn allow_invalid_follows_the_feature_gating_a_function() {
         &check_allow_invalid(&conf, &metadata(&[feature])),
         &format!("clippy.toml entry `{path}` keeps `allow-invalid`"),
     );
+    let without_the_flag = ClippyConf {
+        disallowed_methods: vec![DisallowedMethod {
+            path: path.to_owned(),
+            allow_invalid: false,
+        }],
+    };
+    assert_names(
+        &check_resolvable(&without_the_flag, &metadata(&[])),
+        &format!("clippy.toml entry `{path}` bans nothing"),
+    );
+    let problems = check_resolvable(&without_the_flag, &metadata(&[feature]));
+    assert!(problems.is_empty(), "{problems:#?}");
 }
 
 /// The fixture calls every path clippy can resolve today, which is every
-/// entry without `allow-invalid`, once per `pub fn`: deleting, breaking or
-/// leaving an entry uncalled turns this red.
+/// entry without `allow-invalid`, and those it enables the feature of itself,
+/// once per `pub fn`: deleting, breaking or leaving an entry uncalled turns
+/// this red.
 #[test]
 fn clippy_refuses_every_resolvable_banned_method() {
+    let root = workspace_root();
+    let of_fixture = metadata_of(&root.join("tests/fixtures/clock-gate/Cargo.toml"));
     let resolvable: Vec<String> = real_clippy_conf()
         .disallowed_methods
         .into_iter()
-        .filter(|entry| !entry.allow_invalid)
+        .filter(|entry| !entry.allow_invalid || entry.resolvable_in(&of_fixture))
         .map(|entry| entry.path)
         .collect();
     assert!(
@@ -1515,7 +1617,6 @@ fn clippy_refuses_every_resolvable_banned_method() {
         "clippy.toml bans nothing resolvable"
     );
 
-    let root = workspace_root();
     let output = Command::new(env!("CARGO"))
         .current_dir(&root)
         .env("CLIPPY_CONF_DIR", &root)

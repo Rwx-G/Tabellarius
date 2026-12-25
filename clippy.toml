@@ -4,11 +4,13 @@
 #
 # `allow-invalid = true` marks an entry clippy cannot resolve yet: its crate
 # is not in the dependency graph, or the crate gates the path behind a
-# feature that nothing enables (`Resolver::builder` needs `system-config`).
-# The story that brings the path in removes the flag and adds a
-# fixture call proving the entry fires: `tests/fixtures/clock-gate` must call
-# every entry without the flag, and the policy test fails on a flag whose
-# path is resolvable.
+# feature that nothing enables (`Resolver::builder` needs `system-config`, and
+# `hyper_util::client::legacy` needs `client-legacy`). Nobody can call it
+# before then, and the ban holds from the moment somebody can.
+# The story that brings the path in removes the flag. The policy test fails on
+# a flag whose path is resolvable, and on a path that is not and has no flag.
+# `tests/fixtures/clock-gate` calls every entry without the flag, and those
+# with it whose feature it enables: each has to fire.
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "read time through the injected types::Clock (Time convention)" },
     { path = "std::time::Instant::now", reason = "read time through the injected types::Clock (Time convention)" },
@@ -27,8 +29,8 @@ disallowed-methods = [
 
     { path = "hyper::client::conn::http1::handshake", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
     { path = "hyper::client::conn::http1::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
-    { path = "hyper_util::client::legacy::Client::builder", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
-    { path = "hyper_util::client::legacy::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)" },
+    { path = "hyper_util::client::legacy::Client::builder", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
+    { path = "hyper_util::client::legacy::Builder::new", reason = "URLs from outside go through fetch; other HTTP clients only in acme and the CLI socket client (AD-14)", allow-invalid = true },
 
     { path = "hickory_resolver::Resolver::builder", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
     { path = "hickory_resolver::Resolver::builder_tokio", reason = "the dns crate owns the only resolver (AD-29)", allow-invalid = true },
