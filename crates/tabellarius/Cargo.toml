@@ -27,6 +27,7 @@ tabellarius-alert.workspace = true
 tabellarius-audit.workspace = true
 tabellarius-auth.workspace = true
 tabellarius-config.workspace = true
+tabellarius-content.workspace = true
 tabellarius-crypto.workspace = true
 tabellarius-delivery.workspace = true
 tabellarius-directory.workspace = true
@@ -55,6 +56,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 rcgen.workspace = true
 # What the tests of the IMAP server share reads messages.
 tabellarius-mime.workspace = true
@@ -66,6 +68,7 @@ tabellarius-store = { workspace = true, features = ["test-families"] }
 # The peer that sends handshake messages of its own.
 tabellarius-tls = { workspace = true, features = ["test-verifier"] }
 tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
 
 # It starts itself again as the children of the sandbox, which have one thread.
 [[test]]

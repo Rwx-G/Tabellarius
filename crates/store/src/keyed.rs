@@ -3,8 +3,9 @@
 //! every live generation, newest first, and the owning family re-hashes a
 //! row found under an older generation with the newest on its next
 //! successful use. The daily key of the log pseudonyms comes from the same
-//! DEK, and so do the keys that check the audit log. The signing keys of
-//! the server are sealed under it: a row names the generation the same way.
+//! DEK, and so do the keys that check the audit log and those of the URLs the
+//! server signs. The signing keys of the server are sealed under it: a row
+//! names the generation the same way.
 
 use tabellarius_crypto::{
     BlobHeader, CredentialLabel, KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel, SigningKey,
@@ -128,6 +129,18 @@ impl Store {
         lock(&self.state()?.server_deks)
             .get(generation)
             .and_then(|dek| dek.mac_key(MacLabel::AuditMac, b""))
+            .map_err(StoreError::Key)
+    }
+
+    /// The key that signs the URLs of `scope` under server DEK generation
+    /// `generation`: that of a new URL is [`Store::newest_server_dek_generation`],
+    /// which the URL names. A generation that is not live is refused
+    /// ([`StoreError::Key`]): its retirement ends the URLs it signed. The key of
+    /// one scope verifies no URL of another.
+    pub fn url_key(&self, generation: KeyGeneration, scope: &[u8]) -> Result<MacKey, StoreError> {
+        lock(&self.state()?.server_deks)
+            .get(generation)
+            .and_then(|dek| dek.mac_key(MacLabel::ServerUrlKey, scope))
             .map_err(StoreError::Key)
     }
 

@@ -37,6 +37,7 @@ pebble    A    10.253.53.140
 brief     A    10.253.53.141
 mx        A    10.253.53.80
 content.mx A   10.253.53.80
+usercontent A  10.253.53.80
 bare      A    10.253.53.80
 mta-sts.club    A     10.253.53.80
 autoconfig.club CNAME mx

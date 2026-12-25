@@ -55,6 +55,7 @@ tabellarius-alert = { path = "../crates/alert" }
 tabellarius-audit = { path = "../crates/audit" }
 tabellarius-auth = { path = "../crates/auth" }
 tabellarius-config = { path = "../crates/config" }
+tabellarius-content = { path = "../crates/content", features = ["fuzzing"] }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-delivery = { path = "../crates/delivery" }
 tabellarius-directory = { path = "../crates/directory" }
@@ -288,6 +289,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "picture_header"
+path = "fuzz_targets/picture_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_url"
+path = "fuzz_targets/content_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "query"
 path = "fuzz_targets/query.rs"
 test = false
@@ -297,13 +312,6 @@ bench = false
 [[bin]]
 name = "sandbox_picture"
 path = "fuzz_targets/sandbox_picture.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "image_header"
-path = "fuzz_targets/image_header.rs"
 test = false
 doc = false
 bench = false

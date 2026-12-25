@@ -183,6 +183,31 @@ impl Spool {
         })
     }
 
+    /// Keeps the bytes of `pieces`, one after the other, in a file: for what is
+    /// made at once and read slowly. They take none of the memory of the
+    /// messages, and `held` stands for theirs: it is given back, or dropped,
+    /// once they are written, whether or not this is still waited for.
+    pub async fn keep_in_a_file<H: Send + 'static>(
+        &self,
+        pieces: Vec<String>,
+        held: H,
+    ) -> Result<(Spooled, H), StoreError> {
+        let shared = Arc::clone(&self.shared);
+        let work = move |on_pool: &OnPool| {
+            // Dropped before `held`, also by an error.
+            let (held, pieces) = (held, pieces);
+            let mut writer = FileWriter::create(on_pool, &shared)?;
+            let mut size = 0;
+            for piece in pieces {
+                size += piece.len();
+                writer.append(on_pool, piece.as_bytes())?;
+            }
+            let contents = Arc::new(writer.finish(on_pool)?);
+            Ok((Spooled { contents, size }, held))
+        };
+        self.shared.pool.run(work).await
+    }
+
     /// The memory the messages of this spool hold together, in bytes: at
     /// most [`SPOOL_MEMORY_BYTES`].
     pub fn memory_in_use(&self) -> usize {
@@ -515,6 +540,32 @@ pub struct SpoolReader {
 }
 
 impl SpoolReader {
+    /// The next bytes, up to `most` of them and none at the end alone, read on
+    /// the blocking pool. `held` is what they are counted by: the reading has it
+    /// until it is over, though nobody waits for it any more.
+    pub async fn piece<H: Send + 'static>(
+        mut self,
+        most: usize,
+        held: H,
+    ) -> Result<(Self, Vec<u8>, H), StoreError> {
+        let Contents::File { file, .. } = &*self.message.contents else {
+            let mut piece = Vec::new();
+            // Memory: nothing fails.
+            let _ = self.by_ref().take(most as u64).read_to_end(&mut piece);
+            return Ok((self, piece, held));
+        };
+        let pool = file.pool.clone();
+        let work = move |_: &OnPool| {
+            let mut piece = Vec::with_capacity(most.min(self.message.size - self.position));
+            let read = self.by_ref().take(most as u64).read_to_end(&mut piece);
+            if let (Err(error), Contents::File { file, .. }) = (read, &*self.message.contents) {
+                return Err(StoreError::io("read", &file.path)(error));
+            }
+            Ok((self, piece, held))
+        };
+        pool.run(work).await
+    }
+
     /// Reads and opens chunk `index` of the file.
     fn load(&mut self, index: usize) -> io::Result<()> {
         let Contents::File { file, opener } = &*self.message.contents else {
@@ -614,6 +665,7 @@ fn remove_entry(entry: &fs::DirEntry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::task::{Context, Waker};
 
     use super::*;
     use crate::pool::BlockingPool;
@@ -725,6 +777,85 @@ mod tests {
                 assert_eq!(fixture.spool.memory_in_use(), 0);
             }
         }
+    }
+
+    /// What is kept takes no memory of the messages, and what it is counted by
+    /// comes back once it is written, and with each piece that is read.
+    #[test]
+    fn what_is_kept_is_in_a_file_and_read_in_pieces() {
+        let fixture = Fixture::new("spool-kept", SHARES);
+        for lengths in [&[][..], &[0, 1], &[CHUNK_LEN, 7, 2 * CHUNK_LEN]] {
+            let pieces: Vec<String> = lengths.iter().map(|length| "a".repeat(*length)).collect();
+            let whole = pieces.concat();
+            let kept = fixture.spool.keep_in_a_file(pieces, "held");
+            let (kept, held) = fixture.runtime.block_on(kept).expect("kept");
+            assert_eq!((kept.size(), held), (whole.len(), "held"));
+            assert_eq!(fixture.files().len(), 1);
+            assert_eq!(fixture.spool.memory_in_use(), 0);
+            let on_disk = fs::read(&fixture.files()[0]).expect("read");
+            assert!(!on_disk.windows(4).any(|bytes| bytes == b"aaaa"));
+
+            let mut reader = kept.reader();
+            drop(kept);
+            let mut read = Vec::new();
+            loop {
+                let next = reader.piece(CHUNK_LEN / 2 + 1, "held");
+                let (rest, piece, _) = fixture.runtime.block_on(next).expect("read");
+                reader = rest;
+                assert!(piece.len() <= CHUNK_LEN / 2 + 1);
+                if piece.is_empty() {
+                    break;
+                }
+                read.extend(piece);
+            }
+            assert_eq!(read, whole.as_bytes());
+            drop(reader);
+            assert!(fixture.files().is_empty());
+        }
+
+        let shares = Shares {
+            files: CHUNK_LEN,
+            ..SHARES
+        };
+        let fixture = Fixture::new("spool-kept-full", shares);
+        let pieces = vec!["a".repeat(CHUNK_LEN); 2];
+        let refused = fixture.spool.keep_in_a_file(pieces, ());
+        let refused = fixture.runtime.block_on(refused).map(|_| ());
+        let refused = refused.expect_err("no room");
+        assert!(matches!(refused, StoreError::SpoolFull), "{refused:?}");
+        assert!(refused.is_disk_full());
+        assert!(fixture.files().is_empty());
+    }
+
+    /// What nobody waits for any more is still counted until its job is over.
+    #[test]
+    fn a_job_of_what_is_kept_has_its_memory_to_its_end() {
+        let fixture = Fixture::new("spool-kept-held", SHARES);
+        let kept = fixture.spool.keep_in_a_file(vec!["kept".to_owned()], ());
+        let (kept, ()) = fixture.runtime.block_on(kept).expect("kept");
+        let held = Arc::new(());
+        let (lets_go, waits) = std::sync::mpsc::channel::<()>();
+        fixture.runtime.block_on(async {
+            let context = &mut Context::from_waker(Waker::noop());
+            // It has the one thread.
+            let mut busy = Box::pin(fixture.pool.run(move |_| {
+                let _ = waits.recv();
+                Ok(())
+            }));
+            assert!(busy.as_mut().poll(context).is_pending());
+            {
+                let writes = fixture.spool.keep_in_a_file(Vec::new(), Arc::clone(&held));
+                let reads = kept.reader().piece(1, Arc::clone(&held));
+                let (mut writes, mut reads) = (Box::pin(writes), Box::pin(reads));
+                assert!(writes.as_mut().poll(context).is_pending());
+                assert!(reads.as_mut().poll(context).is_pending());
+            }
+            assert_eq!(Arc::strong_count(&held), 3, "they are under way");
+            drop(lets_go);
+            busy.await.expect("ran");
+        });
+        assert_eq!(fixture.files().len(), 1);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[test]

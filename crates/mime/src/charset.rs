@@ -114,6 +114,21 @@ pub(crate) fn alias(label: &[u8]) -> Option<&'static str> {
         .map(|(_, known)| *known)
 }
 
+/// The text of a body, once its transfer encoding is decoded, in the charset
+/// of `label`, for whoever decodes it with [`Decoding`](crate::Decoding). When
+/// it `is_cut`, `bytes` are its start, and what the cut leaves of a character is
+/// left out.
+///
+/// ```
+/// use tabellarius_mime::decoded_text;
+///
+/// assert_eq!(decoded_text(Some("iso-8859-1"), b"caf\xe9", false), "caf\u{e9}");
+/// assert_eq!(decoded_text(None, b"caf\xc3", true), "caf");
+/// ```
+pub fn decoded_text<'x>(label: Option<&str>, bytes: &'x [u8], is_cut: bool) -> Cow<'x, str> {
+    body(label, bytes, is_cut)
+}
+
 /// The text of a body in the charset of `label`. The end of `bytes` is no
 /// end of the text when it `is_cut`, and what the cut leaves of a character
 /// is left out.

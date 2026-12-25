@@ -136,7 +136,30 @@ impl Directory {
         usage: Vec<UsageHook>,
         store: &Store,
     ) -> Result<Self, LoadError> {
+        Self::load_with_content_host(server, |_| None, usage, store).await
+    }
+
+    /// The same with the content of messages under the name `content_host`
+    /// gives, of every name the server has, those of the Hosted domains
+    /// included. One of them is not taken for it: the default stays, as it does
+    /// for `None`.
+    pub async fn load_with_content_host(
+        mut server: HostSet,
+        content_host: impl FnOnce(&HostSet) -> Option<DomainName>,
+        usage: Vec<UsageHook>,
+        store: &Store,
+    ) -> Result<Self, LoadError> {
         let contents = load::contents(store).await?;
+        let mut all = server.clone();
+        for (domain, host_names) in &contents.domains {
+            all.add_domain(domain, host_names)
+                .map_err(|rule| load::no_derived_name(domain, rule))?;
+        }
+        if let Some(name) = content_host(&all)
+            && all.with_content_host(name.clone()).is_some()
+        {
+            server = server.clone().with_content_host(name).unwrap_or(server);
+        }
         warn_of_names_kept_by_the_server(&server, &contents.domains);
         let snapshot = Snapshot::new(&server, contents)
             .map_err(|(domain, rule)| load::no_derived_name(&domain, rule))?;
@@ -790,8 +813,10 @@ fn make_in(account: &mut Account, change: &AccountChange, at_unix_ms: i64) {
 }
 
 /// Says in the log which names of `domains` are names of `server` itself, so
-/// serve nothing for their domain: no change can bring that about, only
-/// another mail host in the bootstrap file.
+/// serve nothing for their domain. A change of a domain is refused for that, but
+/// the names of the server change at a start: another mail host in the bootstrap
+/// file, or the content of messages back under its default name, which a domain
+/// took before.
 fn warn_of_names_kept_by_the_server(server: &HostSet, domains: &Domains) {
     for (domain, host_names) in domains {
         // One without derived names stops the start.

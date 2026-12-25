@@ -893,6 +893,46 @@ impl SearchMemory for Delivery {
     }
 }
 
+/// Memory of the deliveries that something else holds, given back when it is
+/// dropped.
+pub struct LentMemory(Memory);
+
+impl LentMemory {
+    /// Gives back what is counted beyond `bytes`.
+    pub fn shrink_to(&mut self, bytes: u64) {
+        self.0
+            .shrink_to(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
+}
+
+/// What the server does with the mail beside delivering it takes its memory of
+/// that of the deliveries, which the ceiling of NFR-2 has room for once.
+impl Delivery {
+    /// Waits for `bytes` of the memory of the small messages, which may be held
+    /// for long: they are of a part that is kept for it, or of the one that waits
+    /// for the answers of the spam filter. `None` never comes.
+    pub async fn lend_for_long(&self, bytes: u64) -> Option<LentMemory> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.turns.memory_for_long(bytes).await.map(LentMemory)
+    }
+
+    /// `bytes` of the memory of the large messages to make the page of a message,
+    /// unless somebody waits for it or has it. Whoever takes it holds up the next
+    /// message, so gives it back within seconds, whatever others do.
+    pub fn lend_for_a_page_now(&self, bytes: u64) -> Option<LentMemory> {
+        let bytes = usize::try_from(bytes).ok()?;
+        self.turns.page_memory_now(bytes).map(LentMemory)
+    }
+
+    /// Waits for the same among the large messages: one page at a time goes
+    /// before the message that is next, and that message before the next page.
+    /// `None` never comes.
+    pub async fn lend_for_a_page(&self, bytes: u64) -> Option<LentMemory> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.turns.page_memory(bytes).await.map(LentMemory)
+    }
+}
+
 fn unreadable(error: io::Error) -> DeliveryError {
     DeliveryError::Unreadable(error.kind())
 }

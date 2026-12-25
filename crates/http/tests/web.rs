@@ -79,11 +79,6 @@ async fn port_80_redirects_the_names_of_the_server_and_refuses_others() {
             Some("other.example.net"),
             Some(page),
         ),
-        (
-            "/",
-            Some("content.mail.example.com"),
-            Some("https://content.mail.example.com/"),
-        ),
         ("*", Some(MAIL), Some("https://mail.example.com/")),
         (
             "//other.example.net/",
@@ -116,6 +111,46 @@ async fn port_80_redirects_the_names_of_the_server_and_refuses_others() {
     hosts.send_replace(Arc::new(more));
     let (status, ..) = ask(&web, Method::POST, "/", Some("imap.example.org")).await;
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+}
+
+/// A URL of the content host that was asked for in the clear is not repeated,
+/// kept or told to anybody.
+#[tokio::test]
+async fn port_80_says_nothing_of_the_paths_of_the_content_host() {
+    let hosts = watch::Sender::new(Arc::new(HostSet::new(name(MAIL)).expect("short")));
+    let challenges = Arc::new(HttpChallenges::default());
+    let web = plain_web(Arc::clone(&challenges), hosts.subscribe());
+    let host = "content.mail.example.com";
+    for (method, target, host) in [
+        (Method::GET, "/a-secret", host),
+        (Method::GET, "/", "Content.Mail.Example.com:80"),
+        (
+            Method::POST,
+            "http://content.mail.example.com/a-secret",
+            MAIL,
+        ),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(target)
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .expect("a request");
+        let response = web.clone().oneshot(request).await.expect("answered");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let headers = response.headers();
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert!(!headers.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        assert!(!format!("{headers:?}").contains("secret"), "{headers:?}");
+        let body = to_bytes(response.into_body(), 4096).await.expect("read");
+        assert!(body.is_empty());
+    }
+    // Its certificate is ordered like any other.
+    let _held = challenges.answer("the-token", "the-answer");
+    let path = "/.well-known/acme-challenge/the-token";
+    let (status, _, body) = ask(&web, Method::GET, path, Some(host)).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "the-answer"));
 }
 
 #[tokio::test]

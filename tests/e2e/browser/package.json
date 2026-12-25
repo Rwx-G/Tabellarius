@@ -1,0 +1,10 @@
+{
+  "name": "tabellarius-browser-test",
+  "private": true,
+  "description": "Opens the messages of the tests in three browsers. Nothing of it is shipped.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.66.0"
+  }
+}

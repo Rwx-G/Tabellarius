@@ -2791,20 +2791,22 @@ So that hostile mail rendered in any web interface can neither run script nor re
 
 **Given** a body, attachment or download of an account or of the Shadow sample
 **When** a URL for it is issued
-**Then** it is signed with a key derived from the server DEK under an HKDF label from `crypto`, bound to the principal (account or Shadow sample) and the object, and expires after 10 minutes
-**And** an expired, altered or other-principal URL is refused with no content
+**Then** it is signed with a key derived from the server DEK under an HKDF label from `crypto`, bound to the principal (account or Shadow sample) and the object, and expires after 10 minutes at the most
+**And** an expired or altered URL is refused with no content, and so is one in which another principal is named: whoever has a URL reads what it names, since the origin has no cookie to know them by
+**And** the Shadow sample is a principal of the format; nothing issues or opens such a URL before stories 4.15 and 4.16
 
 **Given** a request to the Content origin
 **When** it is served
-**Then** no cookie is set or read, the message frame carries its own CSP (`default-src 'none'`, images only from the Content origin, inline styles only, framing only by the web host and the admin listener origin [ASSUMPTION: the exact `frame-ancestors` list]) and is meant for a sandboxed iframe without `allow-scripts`
+**Then** no cookie is set or read, the message frame carries its own CSP (`default-src 'none'`, images only from the Content origin, inline styles only, framing only by the web host; story 4.16 adds the origin of the admin listener) and a sandbox without `allow-scripts`, and it opens in a frame alone
 
 **Given** an attachment
 **When** it is requested
 **Then** it is served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and a sandboxing CSP, and is never rendered as active content in an application origin
 
 **Given** the XSS and CSS-exfiltration corpus of Story 4.6
-**When** each payload is rendered through the Content origin in a headless browser in the e2e Docker harness
-**Then** no script executes and no request leaves for any host other than the Content origin
+**When** each payload is rendered through the Content origin in Chromium, Firefox and WebKit in the e2e Docker harness
+**Then** no script executes and no request or DNS query leaves for any host other than the Content origin and the web host that frames it
+**And** the same holds of the cleaned page without the headers, no script executes in the message as it came under the headers, and a script and a request are seen in it without either
 
 **Given** an Operator who wants full site isolation
 **When** they set the Content origin to a separate registrable domain
@@ -2836,6 +2838,7 @@ So that I can prove the filter meets SM-3 before Cutover.
 **Given** the Shadow sample
 **When** a message is classified
 **Then** it is stored under `shadow/` with its own DEK (AD-9), as a `spam`-owned journal store registered as excluded from backups, with the per-recipient verdicts, up to 5,000 messages; beyond that, messages are classified and counted but not sampled and the report says how many [ASSUMPTION]
+**And** the Content origin reads a message of the sample for a URL whose principal is the Shadow sample, which it answers with 404 until then (from story 4.14)
 
 **Given** the Operator ends Shadow mode
 **When** the setting is turned off
@@ -2874,7 +2877,8 @@ This view ships before the bmad-ux contract exists, on purpose: it states behavi
 **Given** the labeling page
 **When** the Operator opens it
 **Then** it proposes every message scored as spam plus a random share of the rest [ASSUMPTION: 10 percent], shows each message's score, signals and decision, and renders the message in a sandboxed iframe from the Content origin bound to the Shadow sample principal
-**And** opening a sample message is recorded through `audit::record` before it is served [ASSUMPTION]
+**And** opening a sample message is recorded through `audit::record` before it is served [ASSUMPTION]: `content` gets a form that issues a URL for an actor and records it before it gives the URL out, the only form for the sample (from story 4.14)
+**And** the origin of the admin listener is added to the `frame-ancestors` of the pages of messages, and the iframe has `sandbox="allow-popups allow-popups-to-escape-sandbox"` and `referrerpolicy="no-referrer"` (from story 4.14)
 
 **Given** a proposed message
 **When** the Operator labels it spam or not spam

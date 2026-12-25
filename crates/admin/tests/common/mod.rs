@@ -131,6 +131,7 @@ pub async fn admin(
         internal_failures: Box::new(|| 0),
         reputation_services: Box::new(|_| Vec::new()),
         reputation: reputation(),
+        setting_refusal: Box::new(|_, _| None),
     }
 }
 

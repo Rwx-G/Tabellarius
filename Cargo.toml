@@ -102,6 +102,7 @@ tabellarius-alert = { path = "crates/alert" }
 tabellarius-audit = { path = "crates/audit" }
 tabellarius-auth = { path = "crates/auth" }
 tabellarius-config = { path = "crates/config" }
+tabellarius-content = { path = "crates/content" }
 tabellarius-crypto = { path = "crates/crypto" }
 tabellarius-delivery = { path = "crates/delivery" }
 tabellarius-directory = { path = "crates/directory" }
@@ -189,6 +190,9 @@ overflow-checks = true
 overflow-checks = true
 
 [profile.release.package.imap-codec]
+overflow-checks = true
+
+[profile.release.package.tabellarius-content]
 overflow-checks = true
 
 [profile.release.package.tabellarius-imap]

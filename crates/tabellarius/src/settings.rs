@@ -16,6 +16,7 @@ use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
 use tabellarius_spam::reputation::{Key, Wanted};
 use tabellarius_spam::{Score, Thresholds, TrustedForwarders};
 use tabellarius_types::egress::reputation::{InstallType, Provider, Service, Standing, Switch};
+use tabellarius_types::host::{DomainName, HostRole, HostSet};
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
     MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SIGN_IN_ACCOUNT_BURST_DEFAULT, SIGN_IN_BURST_MAX,
@@ -210,6 +211,79 @@ const MTA_STS_MAX_AGE: Setting<Duration> = Setting {
     public: false,
     personal: false,
 };
+
+const CONTENT_HOST_NAME: Setting<String> = Setting {
+    key: "content.host_name",
+    reason: "the host the content of messages is served under, on an origin without any session; by default `content` below the name of the server; a name in a domain that serves nothing else keeps that content further from the webmail, and one that is a name of something else puts it at risk; publish the addresses of the server for the name before you set it",
+    default: "",
+    bounds: TextBounds::rule(allows_content_host, describe_content_host),
+    needs_restart: true,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+fn allows_content_host(text: &str) -> bool {
+    text.is_empty() || DomainName::parse(text).is_ok_and(|name| name.as_str() == text)
+}
+
+fn describe_content_host() -> String {
+    "a host name in lowercase, in the form the DNS holds, without a final dot, or nothing"
+        .to_owned()
+}
+
+/// The `content` section: where the content of messages is served.
+pub(crate) struct ContentSettings {
+    host_name: Handle<String>,
+}
+
+impl ContentSettings {
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            host_name: settings.register(CONTENT_HOST_NAME),
+        }
+    }
+
+    /// The name that is set for the content of messages, when `all`, every name
+    /// of the server, does not have it for something else: that would give the
+    /// content of messages the origin of a session, or take the policy of a
+    /// Hosted domain away.
+    pub(crate) fn host_among(&self, all: &HostSet) -> Option<DomainName> {
+        let name = self.host_name.get();
+        let host = DomainName::parse(&name).ok()?;
+        let Some(refusal) = content_host_refusal(CONTENT_HOST_NAME.key, &name, all) else {
+            return Some(host);
+        };
+        tracing::error!(
+            setting = CONTENT_HOST_NAME.key,
+            used = %all.content_host(),
+            "the content of messages needs a name of its own, and the one that is set is not taken: {refusal}"
+        );
+        None
+    }
+}
+
+/// Why the setting `key` cannot be `value` while the server has the names
+/// `all`, which no rule on the value alone can tell.
+pub(crate) fn content_host_refusal(key: &str, value: &str, all: &HostSet) -> Option<String> {
+    if key != CONTENT_HOST_NAME.key {
+        return None;
+    }
+    // Nothing stands for the default, which a Hosted domain may have taken while
+    // another name was set.
+    let name = if value.is_empty() {
+        all.default_content_host().ok()?
+    } else {
+        DomainName::parse(value).ok()?
+    };
+    let host = all
+        .get(&name)
+        .filter(|host| host.role != HostRole::Content)?;
+    Some(match &host.domain {
+        Some(domain) => format!("{name} is a name of the Hosted domain {domain}"),
+        None => format!("{name} is the mail host"),
+    })
+}
 
 /// The `mta_sts` section: what the policies of all Hosted domains share.
 #[derive(Clone)]
@@ -629,6 +703,7 @@ pub(crate) struct Sections {
     pub(crate) spam: SpamSettings,
     pub(crate) auth_limits: AuthLimitsSettings,
     pub(crate) reputation: ReputationSettings,
+    pub(crate) content: ContentSettings,
 }
 
 impl Sections {
@@ -645,6 +720,7 @@ impl Sections {
         let spam = SpamSettings::register(&mut settings);
         let auth_limits = AuthLimitsSettings::register(&mut settings);
         let reputation = ReputationSettings::register(&mut settings);
+        let content = ContentSettings::register(&mut settings);
         more(&mut settings);
         Ok(Self {
             registry: settings.build()?,
@@ -656,6 +732,7 @@ impl Sections {
             spam,
             auth_limits,
             reputation,
+            content,
         })
     }
 }

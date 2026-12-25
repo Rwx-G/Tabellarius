@@ -114,7 +114,7 @@ Measured in pass A: see "Sandbox" in `docs/testing.md` (calls, memory, time, mat
 - 2026-12-25, review: a picture that is its own mirror image or half turn is hashed by other frequencies, in the place of those its symmetry leaves at zero.
 - 2026-12-25, review: `plain` is told from `faint`, and a start that the time cuts (`slow start`) from a picture that is late. The metric `sandbox_pictures` counts every picture by its answer.
 - 2026-12-25, review: the child also refuses an output that is not `/dev/null`, sets `RLIMIT_DATA`, and makes itself the first process to end without memory.
-- 2026-12-25, pass B: the check of the first bytes did not exist in `mime`, so `image_header` is written here, with a fuzz target; story 4.7 and the image proxy (FR-84) have it to use.
+- 2026-12-25, pass B: the check of the first bytes did not exist in `mime`, so it is written here, with a fuzz target (since story 4.14 it is `PictureHeader`, one reader for both); story 4.7 and the image proxy (FR-84) have it to use.
 - 2026-12-25, pass B: the sandbox asks for the memory of a child once the message has its place, and no longer before. A message that waits would otherwise hold the share of a child it has not, and the third one to wait would find none. An answer `no memory` is counted like the others.
 - 2026-12-25, pass B: the largest pictures of a message are looked at, not the first ones, which icons and decoys could fill.
 - 2026-12-25, pass B: `Facts` counts the pictures without a hash by kind, each cause of an `unknown` apart, and tells a picture that says it is small from one that is large and `plain`. A layer that knows nothing of any picture is evaluated all the same: only then are its facts kept.

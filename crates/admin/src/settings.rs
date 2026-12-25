@@ -148,6 +148,10 @@ pub(crate) async fn change(
         Ok(actor) => actor,
         Err(detail) => return problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&detail)),
     };
+    if let Some(refusal) = (admin.setting_refusal)(&key, &value) {
+        let detail = format!("the setting {key} cannot be {value}: {refusal}");
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&detail));
+    }
     let at_unix_ms = admin.clock.now_unix_ms();
     match admin
         .settings

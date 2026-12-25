@@ -7,6 +7,7 @@
 //! for it: the child runs the binary's own code with injected registries
 //! and routes.
 
+mod content;
 mod harness;
 mod imap;
 pub(crate) mod inbound;
@@ -408,7 +409,12 @@ fn child() {
             let registries = registries.unwrap_or_else(|error| panic!("{error}"));
             // Beside the bootstrap file, where a test may write one.
             let resolv_conf = Path::new(&config).with_file_name("resolv.conf");
-            crate::supervisor::serve(config.as_ref(), &resolv_conf, registries, breakable)
+            if role == content::ISSUING {
+                let extend = content::issuing;
+                crate::supervisor::serve(config.as_ref(), &resolv_conf, registries, extend)
+            } else {
+                crate::supervisor::serve(config.as_ref(), &resolv_conf, registries, breakable)
+            }
         }
         Some((_, kind)) => {
             let arguments = ["tabellarius", "serve", "--config"].map(OsString::from);

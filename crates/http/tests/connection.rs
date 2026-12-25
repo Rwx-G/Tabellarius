@@ -8,7 +8,9 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
+use axum::response::Response;
 use axum::routing::{get, post};
+use tabellarius_content::SentWithin;
 use tabellarius_http::{ConnectionError, ConnectionLimits, serve_connection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::task::JoinHandle;
@@ -48,6 +50,15 @@ fn router() -> Router {
             }),
         )
         .route("/large", get(|| async { Body::from(vec![b'x'; 1 << 20]) }))
+        .route("/timed", get(|| async { timed(vec![b'x'; 1 << 20]) }))
+        .route("/timed-short", get(|| async { timed(b"short".to_vec()) }))
+}
+
+/// An answer that has [`SHORT`] to be read.
+fn timed(body: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(body));
+    response.extensions_mut().insert(SentWithin(SHORT));
+    response
 }
 
 struct Connection {
@@ -235,4 +246,78 @@ async fn a_peer_that_stops_reading_is_closed() {
         .send("GET /large HTTP/1.1\r\nHost: a\r\n\r\n")
         .await;
     connection.ended().await.expect_err("stalled");
+}
+
+/// An answer with a time is cut by its rate: neither a peer that reads now and
+/// then, which never stalls, nor one that reads nothing keeps what it holds.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_is_read_too_slowly_is_cut() {
+    for reads in [true, false] {
+        for says_goodbye in [true, false] {
+            let mut connection = Connection::open(LIMITS);
+            connection
+                .send("GET /timed HTTP/1.1\r\nhost: a\r\n\r\n")
+                .await;
+            if says_goodbye {
+                sleep(SHORT / 4).await;
+                connection.goodbye.cancel();
+            }
+            let Connection {
+                mut client, served, ..
+            } = connection;
+            let reader = tokio::spawn(async move {
+                let mut piece = [0; 512];
+                while reads && client.read(&mut piece).await.is_ok_and(|read| read > 0) {
+                    sleep(SHORT / 20).await;
+                }
+                sleep(LONG).await;
+            });
+            // Long before the stall is one.
+            let ended = timeout(SHORT * 2, served).await.expect("it is cut");
+            let ended = ended.expect("no panic");
+            assert!(matches!(ended, Err(ConnectionError::TooSlow)), "{ended:?}");
+            reader.abort();
+        }
+    }
+}
+
+/// A handler that takes long is not cut by the time of the answer before.
+#[tokio::test(start_paused = true)]
+async fn the_time_of_an_answer_ends_at_the_next_request() {
+    let mut connection = Connection::open(LIMITS);
+    let mut received = [0; 16 * 1024];
+    for (path, answer) in [("/timed-short", &b"short"[..]), ("/slow", b"done")] {
+        sleep(SHORT / 2).await;
+        let request = format!("GET {path} HTTP/1.1\r\nhost: a\r\n\r\n");
+        connection.send(&request).await;
+        let read = connection.client.read(&mut received).await.expect("read");
+        assert!(received[..read].ends_with(answer), "{path}");
+    }
+}
+
+/// The time is that of its answer: the next one on the connection has its own,
+/// or none.
+#[tokio::test(start_paused = true)]
+async fn the_time_of_an_answer_ends_with_it() {
+    let mut connection = Connection::open(LIMITS);
+    connection
+        .send("GET /timed-short HTTP/1.1\r\nhost: a\r\n\r\n")
+        .await;
+    let mut received = [0; 16 * 1024];
+    let read = connection.client.read(&mut received).await.expect("read");
+    assert!(received[..read].ends_with(b"short"));
+    connection
+        .send("GET /large HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")
+        .await;
+    let mut length = 0;
+    loop {
+        let read = connection.client.read(&mut received).await.expect("read");
+        if read == 0 {
+            break;
+        }
+        length += read;
+        sleep(SHORT / 4).await;
+    }
+    assert!(length > 1 << 20, "it was cut");
+    connection.ended().await.expect("it ends by itself");
 }

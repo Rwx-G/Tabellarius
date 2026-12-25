@@ -216,7 +216,8 @@ pub enum HostRole {
     /// The host mail is exchanged with, which also serves the web until a
     /// web host of its own can be set (epic 7).
     Mail,
-    /// The content of messages, on an origin of its own.
+    /// The content of messages, on an origin of its own, so that nothing a
+    /// message holds acts with the session of its reader.
     Content,
     /// The MTA-STS policy of a Hosted domain.
     MtaSts,
@@ -236,6 +237,12 @@ pub struct Host {
     pub domain: Option<DomainName>,
 }
 
+impl Host {
+    fn of_the_server(role: HostRole) -> Self {
+        Self { role, domain: None }
+    }
+}
+
 /// Every name the server answers to.
 ///
 /// ```
@@ -250,6 +257,7 @@ pub struct Host {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSet {
     mail_host: DomainName,
+    content_host: DomainName,
     hosts: BTreeMap<DomainName, Host>,
 }
 
@@ -257,12 +265,47 @@ impl HostSet {
     /// The names of a server without a Hosted domain; refused when a name
     /// derived from `mail_host` is too long.
     pub fn new(mail_host: DomainName) -> Result<Self, InvalidDomainName> {
-        let server = |role| Host { role, domain: None };
+        let content_host = mail_host.child(CONTENT_LABEL)?;
         let hosts = BTreeMap::from([
-            (mail_host.child(CONTENT_LABEL)?, server(HostRole::Content)),
-            (mail_host.clone(), server(HostRole::Mail)),
+            (content_host.clone(), Host::of_the_server(HostRole::Content)),
+            (mail_host.clone(), Host::of_the_server(HostRole::Mail)),
         ]);
-        Ok(Self { mail_host, hosts })
+        Ok(Self {
+            mail_host,
+            content_host,
+            hosts,
+        })
+    }
+
+    /// The same names with `name` as the one the content of messages is
+    /// served under. `None` when the set has it for something else: the
+    /// content of messages never shares a name.
+    ///
+    /// ```
+    /// use tabellarius_types::host::{DomainName, HostSet};
+    ///
+    /// let name = |text| DomainName::parse(text).expect("a name");
+    /// let hosts = || HostSet::new(name("mail.example.com")).expect("short enough");
+    /// let apart = hosts().with_content_host(name("content.example.net"));
+    /// let apart = apart.expect("a name of its own");
+    /// assert_eq!(apart.content_host(), &name("content.example.net"));
+    /// assert!(hosts().with_content_host(name("mail.example.com")).is_none());
+    /// ```
+    pub fn with_content_host(mut self, name: DomainName) -> Option<Self> {
+        self.hosts.remove(&self.content_host);
+        if self.hosts.contains_key(&name) {
+            return None;
+        }
+        self.content_host = name.clone();
+        self.hosts
+            .insert(name, Host::of_the_server(HostRole::Content));
+        Some(self)
+    }
+
+    /// The name the content of messages is served under unless another one is
+    /// set, whatever the set has it for.
+    pub fn default_content_host(&self) -> Result<DomainName, InvalidDomainName> {
+        self.mail_host.child(CONTENT_LABEL)
     }
 
     /// The names the server derives from the Hosted domain `domain`, each
@@ -298,6 +341,11 @@ impl HostSet {
     /// The host mail is exchanged with.
     pub fn mail_host(&self) -> &DomainName {
         &self.mail_host
+    }
+
+    /// The host the content of messages is served under, and nothing else.
+    pub fn content_host(&self) -> &DomainName {
+        &self.content_host
     }
 
     /// What `name` is, when it is a name of the server.
@@ -508,6 +556,35 @@ mod tests {
         );
         assert_eq!(hosts.mail_host(), &name("mail.example.com"));
         assert_eq!(hosts.get(&domain), None);
+    }
+
+    #[test]
+    fn the_content_of_messages_has_one_name_that_nothing_shares() {
+        let mail_host = name("mail.example.com");
+        let default = name("content.mail.example.com");
+        let mut hosts = HostSet::new(mail_host.clone()).expect("short enough");
+        hosts
+            .add_domain(&name("example.org"), &[].into())
+            .expect("short enough");
+        assert_eq!(hosts.content_host(), &default);
+        assert_eq!(
+            hosts.clone().with_content_host(default.clone()),
+            Some(hosts.clone())
+        );
+        for taken in [mail_host, name("mta-sts.example.org")] {
+            assert_eq!(hosts.clone().with_content_host(taken), None);
+        }
+
+        let other = name("content.example.net");
+        let moved = hosts.with_content_host(other.clone()).expect("free");
+        let served: Vec<_> = moved
+            .iter()
+            .filter(|(_, host)| host.role == HostRole::Content)
+            .collect();
+        let host = Host::of_the_server(HostRole::Content);
+        assert_eq!(served, [(&other, &host)]);
+        assert_eq!(moved.get(&default), None);
+        assert_eq!(moved.default_content_host(), Ok(default));
     }
 
     #[test]

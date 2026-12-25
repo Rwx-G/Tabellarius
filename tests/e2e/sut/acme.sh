@@ -164,5 +164,23 @@ if [ "$PROTOCOL" = https ]; then
   done
   handshake "$HOST_NAME" > /dev/null || fail "the server lost its certificate with the domain"
   echo "ok: the certificate of a domain goes with it"
+
+  # The content of messages in a domain of its own. What a URL that was not
+  # signed gets on the host $1 is a refusal that no other host gives.
+  content() {
+    curl -sS --max-time 10 --cacert "$SITE/issuer.pem" --resolve "$1:443:127.0.0.1" \
+      -o /dev/null -w '%{http_code}' "https://$1/unsigned"
+  }
+  CONTENT=usercontent.test
+  [ "$(content "content.$HOST_NAME")" = 403 ] || fail "the content host does not refuse a URL that is none"
+  admin config set content.host_name "$CONTENT" > /dev/null
+  stop_server
+  start_server
+  answers
+  served "$CONTENT" 90 || fail "the content host of the setting got no certificate"
+  [ "$(content "$CONTENT")" = 403 ] || fail "the content host of the setting does not serve"
+  refused "content.$HOST_NAME" 10 || fail "the content host before the setting is still served"
+  [ "$(content "$HOST_NAME")" = 404 ] || fail "the mail host serves the content"
+  echo "ok: the content of messages follows its setting to another domain, with a certificate"
 fi
 stop_server

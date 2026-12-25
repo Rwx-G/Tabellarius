@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|host
+#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -44,6 +44,10 @@
 #           script that is skipped and each kind of error of the clients has to
 #           be in tests/e2e/imaptest/divergences.tsv with its reason, and
 #           whatever is there has to be found.
+#   browser Chromium, Firefox and WebKit open each message of the tests of
+#           `mime` as the Content origin serves it, then with the filter alone,
+#           with the headers alone, and with neither, where a script and a
+#           request have to be seen. Starts no other service.
 #   host    docs/operations/interim-host.md, followed with the commands it
 #           gives on a host that runs systemd: the Master key, the checks of
 #           the host, which first do not pass, the service under its unit,
@@ -58,13 +62,13 @@
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|host|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns | acme | mail | imap | host) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme | mail | imap | browser | host) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -87,7 +91,7 @@ teardown() {
   if [ "$status" -ne 0 ]; then
     compose logs --no-color --tail 50 >&2 || true
   fi
-  compose --profile runner --profile mail --profile imaptest down --volumes --remove-orphans --timeout 5 || true
+  compose --profile runner --profile mail --profile imaptest --profile browser down --volumes --remove-orphans --timeout 5 || true
   exit "$status"
 }
 
@@ -98,11 +102,22 @@ trap teardown EXIT
 trap 'exit 130' INT TERM
 
 # A run killed before its trap ran leaves its project behind.
-compose --profile runner --profile mail --profile imaptest down --volumes --remove-orphans --timeout 5
+compose --profile runner --profile mail --profile imaptest --profile browser down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
   compose build online offline
   compose run --rm offline sh /sut/quiet.sh
   compose run --rm online sh /sut/online.sh
+  exit 0
+fi
+if [ "$COMMAND" = browser ]; then
+  compose --profile browser build
+  compose up --detach --wait --wait-timeout 120 content-site
+  compose run --rm browser
+  compose wait content-site
+  compose logs --no-color content-site | grep -q 'test result: ok\. 1 passed' || {
+    echo "FAIL: the site of the browsers failed or did not run" >&2
+    exit 1
+  }
   exit 0
 fi
 compose --profile runner build

@@ -16,7 +16,7 @@ use memory::peak_of;
 use tabellarius_mime::{Html, MessageUrl, RewriteUrl};
 use tabellarius_types::limits::{
     CSS_RULES_MAX, CSS_SHEETS_MAX_BYTES, HTML_MEMORY_MAX_BYTES, HTML_OPEN_MAX,
-    HTML_SOURCE_MAX_BYTES, HTML_TAG_ATTRIBUTES_MAX,
+    HTML_SOURCE_MAX_BYTES, HTML_TAG_ATTRIBUTES_MAX, html_memory_max_bytes,
 };
 
 /// The most each of the three steps may take, on a machine that does nothing
@@ -48,7 +48,7 @@ impl RewriteUrl for Signed {
 
 /// `start` followed by `piece` as often as it fits in `size` bytes.
 fn filled(start: &str, piece: &str, size: usize) -> String {
-    start.to_owned() + &piece.repeat((size - start.len()) / piece.len())
+    start.to_owned() + &piece.repeat(size.saturating_sub(start.len()) / piece.len())
 }
 
 /// `start` followed by pieces that all differ.
@@ -112,6 +112,19 @@ const SHAPES: &[Shape] = &[
     ("bold opened again in each paragraph", |size| {
         filled(&deep(|at| format!("<b class={at}>")), "<p>a", size)
     }),
+    ("much bold opened again in many paragraphs", |size| {
+        // The most elements a short page can have.
+        let bold = numbered("", size.min(8_000) / 2, |at| format!("<b {at:x}>"));
+        filled(&bold, "<p>", size)
+    }),
+    (
+        "much bold with a title opened again in many paragraphs",
+        |size| {
+            let title = "x".repeat(size.min(16_000) / 4);
+            let bold = numbered("", size.min(8_000) / 4, |at| format!("<b {at:x}>"));
+            filled(&format!("<p><b title={title}>{bold}"), "<p>", size)
+        },
+    ),
     ("a long title opened again in each paragraph", |size| {
         let title = "x".repeat(size / 2);
         filled(&format!("<p><b title={title}>"), "<p>a", size)
@@ -414,6 +427,13 @@ fn cost_once(page: &str) -> Cost {
 
 /// Reads one page, prints its line of the table and checks its cost.
 fn measure((name, shape): &Shape) {
+    // Shorter ones are given less memory.
+    for halvings in 1..=13 {
+        let page = shape(HTML_SOURCE_MAX_BYTES >> halvings);
+        let (size, memory) = (page.len(), cost_once(&page).memory);
+        let most = html_memory_max_bytes(size);
+        assert!(memory <= most, "{name}: {memory} bytes for {size}");
+    }
     let quarter = cost_of(&shape(HTML_SOURCE_MAX_BYTES / 4));
     let cost = cost_of(&shape(HTML_SOURCE_MAX_BYTES));
     let milliseconds = |time: Duration| time.as_secs_f64() * 1e3;

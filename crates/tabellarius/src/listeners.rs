@@ -20,7 +20,7 @@ use std::time::Duration;
 use axum::Router;
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
-use tabellarius_http::{ConnectionLimits, SecureWeb, serve_connection};
+use tabellarius_http::{AnswerTime, ConnectionLimits, SecureWeb, serve_long_answers};
 use tabellarius_tls::{Accepted, ServerTls, Serves};
 use tabellarius_types::limits::{
     WEB_BODY_MAX_BYTES, WEB_CONNECTION_LIFE, WEB_CONNECTIONS_MAX, WEB_CONNECTIONS_PER_ADDRESS_MAX,
@@ -345,18 +345,25 @@ impl Web {
         let goodbye = stop.child_token();
         connections.spawn(
             async move {
-                let served = web.serve(scheme, stream, goodbye.clone());
-                for_a_life(served, goodbye).await;
+                let time = AnswerTime::default();
+                let served = web.serve(scheme, stream, goodbye.clone(), time.clone());
+                for_a_life(served, goodbye, &time).await;
                 drop(admitted);
             }
             .instrument(span),
         );
     }
 
-    async fn serve(&self, scheme: Scheme, stream: TcpStream, goodbye: CancellationToken) {
+    async fn serve(
+        &self,
+        scheme: Scheme,
+        stream: TcpStream,
+        goodbye: CancellationToken,
+        time: AnswerTime,
+    ) {
         tracing::debug!("connection accepted");
         match scheme {
-            Scheme::Http => converse(stream, self.plain.clone(), goodbye).await,
+            Scheme::Http => converse(stream, self.plain.clone(), goodbye, time).await,
             Scheme::Https => {
                 let accepted = tokio::select! {
                     () = goodbye.cancelled() => return,
@@ -367,7 +374,7 @@ impl Web {
                         let secure = self
                             .secure
                             .after_handshake(stream.get_ref().1.server_name());
-                        converse(stream, secure, goodbye).await;
+                        converse(stream, secure, goodbye, time).await;
                     }
                     Ok(Accepted::Challenge) => {
                         tracing::info!("a TLS-ALPN-01 challenge was answered")
@@ -390,22 +397,36 @@ impl Web {
 }
 
 /// Lets `connection` last [`WEB_CONNECTION_LIFE`], then tells it `goodbye`
-/// and cuts it when it does not end.
-async fn for_a_life(connection: impl Future<Output = ()>, goodbye: CancellationToken) {
+/// and cuts it when it does not end, once the answer under way had its `time`.
+async fn for_a_life(
+    connection: impl Future<Output = ()>,
+    goodbye: CancellationToken,
+    time: &AnswerTime,
+) {
     let mut connection = pin!(connection);
     if timeout(WEB_CONNECTION_LIFE, &mut connection).await.is_err() {
         goodbye.cancel();
-        if timeout(WEB_REQUEST_TIMEOUT, connection).await.is_err() {
-            tracing::debug!("connection cut at the end of its longest life");
+        let mut ends = pin!(sleep(WEB_REQUEST_TIMEOUT));
+        loop {
+            tokio::select! {
+                () = &mut connection => return,
+                () = &mut ends => {}
+            }
+            // That of the last answer, which may have started since.
+            match time.until() {
+                Some(until) if until > ends.deadline() => ends.as_mut().reset(until),
+                _ => break,
+            }
         }
+        tracing::debug!("connection cut at the end of its longest life");
     }
 }
 
-async fn converse<S>(stream: S, router: Router, goodbye: CancellationToken)
+async fn converse<S>(stream: S, router: Router, goodbye: CancellationToken, time: AnswerTime)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    match serve_connection(stream, router, LIMITS, goodbye).await {
+    match serve_long_answers(stream, router, LIMITS, goodbye, time).await {
         Ok(()) => tracing::debug!("connection closed"),
         Err(error) => tracing::debug!(%error, "connection ended"),
     }
@@ -516,6 +537,14 @@ impl Drop for Admitted {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use axum::body::Body;
+    use axum::response::Response;
+    use hyper::body::{Bytes, Frame};
+    use tabellarius_content::SentWithin;
     use tabellarius_tls::verifier::connect_to_go_on_with_handshakes;
     use tabellarius_tls::{PolicySource, PolicyText};
     use tabellarius_types::host::{DomainName, HostSet};
@@ -540,6 +569,21 @@ mod tests {
             metrics: Arc::new(Metrics::new()),
             pseudonyms: Arc::new(Pseudonyms::new(clock)),
             admission: Admission::of_the_web(),
+        }
+    }
+
+    /// A body without an end.
+    struct Endless;
+
+    impl hyper::body::Body for Endless {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[b'a'; 1_000])))))
         }
     }
 
@@ -612,7 +656,8 @@ mod tests {
                 };
                 let serve = async {
                     let (stream, _) = listener.accept().await.expect("accepted");
-                    web.serve(Scheme::Https, stream, CancellationToken::new())
+                    let time = AnswerTime::default();
+                    web.serve(Scheme::Https, stream, CancellationToken::new(), time)
                         .await;
                 };
                 let (is_connected, ()) = tokio::join!(connect, serve);
@@ -737,13 +782,56 @@ mod tests {
         let started = tokio::time::Instant::now();
         let goodbye = CancellationToken::new();
         // One that says goodbye, then one that does not listen.
-        for_a_life(goodbye.clone().cancelled_owned(), goodbye).await;
+        let time = AnswerTime::default();
+        for_a_life(goodbye.clone().cancelled_owned(), goodbye, &time).await;
         assert_eq!(started.elapsed(), WEB_CONNECTION_LIFE);
-        for_a_life(std::future::pending(), CancellationToken::new()).await;
+        for_a_life(std::future::pending(), CancellationToken::new(), &time).await;
         let both = WEB_CONNECTION_LIFE * 2 + WEB_REQUEST_TIMEOUT;
         assert_eq!(started.elapsed(), both);
-        for_a_life(async {}, CancellationToken::new()).await;
+        for_a_life(async {}, CancellationToken::new(), &time).await;
         assert_eq!(started.elapsed(), both);
+    }
+
+    /// A long download goes on after the longest life of its connection, for
+    /// the time it was given and no more, and nothing else starts. A short one is
+    /// cut long before that life ends.
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the paused time of the test, which is that of the timers"
+    )]
+    async fn a_long_answer_outlives_its_connection_for_its_time() {
+        const PIECE: usize = 1_000;
+        for granted in [WEB_CONNECTION_LIFE * 3, WEB_CONNECTION_LIFE / 10] {
+            let router = Router::new().fallback(async move || {
+                let mut response = Response::new(Body::new(Endless));
+                response.extensions_mut().insert(SentWithin(granted));
+                response
+            });
+            let (mut client, server) = tokio::io::duplex(PIECE);
+            let started = tokio::time::Instant::now();
+            let (goodbye, time) = (CancellationToken::new(), AnswerTime::default());
+            let connection = converse(server, router, goodbye.clone(), time.clone());
+            let served = tokio::spawn(async move {
+                for_a_life(connection, goodbye, &time).await;
+                started.elapsed()
+            });
+            tokio::time::sleep(WEB_IDLE_TIMEOUT / 2).await;
+            let asked = started.elapsed();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n")
+                .await
+                .expect("sent");
+            // Read slowly, and never to its end.
+            let mut piece = [0; PIECE];
+            while client.read(&mut piece).await.is_ok_and(|read| read > 0) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let ended = served.await.expect("ran");
+            let least = asked + granted;
+            assert!(ended >= least, "{ended:?} {least:?}");
+            assert!(ended < least + Duration::from_secs(1), "{ended:?}");
+        }
     }
 
     #[test]

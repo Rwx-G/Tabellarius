@@ -2244,6 +2244,7 @@ name = "tabellarius"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "clap",
  "hyper",
  "hyper-util",
@@ -2259,6 +2260,7 @@ dependencies = [
  "tabellarius-audit",
  "tabellarius-auth",
  "tabellarius-config",
+ "tabellarius-content",
  "tabellarius-crypto",
  "tabellarius-delivery",
  "tabellarius-directory",
@@ -2281,6 +2283,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "zeroize",
@@ -2389,6 +2392,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabellarius-content"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "hyper",
+ "tabellarius-crypto",
+ "tabellarius-mime",
+ "tabellarius-store",
+ "tabellarius-types",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tabellarius-crypto"
 version = "0.1.0"
 dependencies = [
@@ -2466,6 +2484,7 @@ dependencies = [
  "hyper-util",
  "serde_json",
  "tabellarius-acme",
+ "tabellarius-content",
  "tabellarius-directory",
  "tabellarius-types",
  "thiserror",

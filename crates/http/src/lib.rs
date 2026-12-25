@@ -27,7 +27,9 @@ mod problem;
 mod stall;
 mod web;
 
-pub use connection::{ConnectionError, ConnectionLimits, serve_connection};
+pub use connection::{
+    AnswerTime, ConnectionError, ConnectionLimits, serve_connection, serve_long_answers,
+};
 pub use mta_sts::{MtaStsPolicies, MtaStsPolicy};
 pub use problem::{problem, problem_with};
 pub use web::{SecureWeb, plain_web};

@@ -14,6 +14,8 @@
 //! one line, not to put in a page without escaping it. The crate does not
 //! check that the sender is who the message says.
 //!
+//! [`PictureHeader`] reads what a picture says of itself, without decoding it.
+//!
 //! Text is read in the charset it names, those of several bytes per
 //! character included, which `mail-parser` leaves to `encoding_rs`. One in a
 //! charset nobody knows, or that the encoding standard of the WHATWG does not
@@ -36,10 +38,10 @@ mod header_texts;
 mod headers;
 mod html;
 mod identifiers;
-mod image_header;
 mod kept;
 mod message;
 mod parameters;
+mod picture;
 mod read;
 mod scan;
 mod searchable;
@@ -58,6 +60,7 @@ mod hostile;
 pub use at_sign::has_at_sign;
 pub use authentication::{AuthenticationResults, MethodResult, Unclaimed, authentication_results};
 pub use bodies::{Bodies, BodyError};
+pub use charset::decoded_text;
 pub use css::colors::Color;
 pub use described::{
     address_entries, fields, unfolded, written_address_entries, written_identifier,
@@ -68,13 +71,11 @@ pub use html::{
     BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, MessageUrl,
     RewriteUrl, Shown, StyledText, StyledTexts, TextStyle, UrlKind, UrlUse,
 };
-pub use image_header::{
-    ImageFormat, ImageHeader, image_header, is_animation, is_other_picture, show_first_frame,
-};
 pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,
     Message, Part, Source, TransferEncoding,
 };
+pub use picture::{GifFrames, PictureHeader, PictureType, is_other_picture, show_first_frame};
 pub use read::read;
 pub use searchable::searchable_text;
 pub use transfer::{Decoding, Stretches};

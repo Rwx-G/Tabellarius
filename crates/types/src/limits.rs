@@ -844,8 +844,9 @@ pub const IMAGE_PIXELS_MAX: u64 = 4 * 1024 * 1024;
 
 /// How much of the file of a picture is read for its sides, at most. A JPEG has
 /// them behind whatever its writer adds: a camera puts a small copy there, and a
-/// program a color profile. Past it the child that decodes the picture finds
-/// them. An initial value, not measured.
+/// program a color profile. Past it the child that decodes the picture for the
+/// spam filter finds them, and the Content origin does not show the picture. An
+/// initial value, not measured.
 pub const IMAGE_HEADER_MAX_BYTES: usize = 256 * 1024;
 
 /// The longest side of a picture that is looked at, in pixels.
@@ -990,6 +991,139 @@ pub const WEB_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long one web request may take, its body and its handler (AD-15).
 pub const WEB_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a signed URL of the Content origin opens what it names, at most.
+/// Whoever has it reads that until then, so it is as short as a page of the
+/// webmail that is left open allows.
+pub const CONTENT_URL_LIFE: Duration = Duration::from_secs(10 * 60);
+
+/// How long a request to the Content origin may wait for its turn and for
+/// memory. It is then told to come back.
+pub const CONTENT_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a request to the Content origin may take to its answer, so that the
+/// refusal is its own and not that of [`WEB_REQUEST_TIMEOUT`].
+pub const CONTENT_ANSWER_TIMEOUT: Duration = Duration::from_secs(9);
+
+const _: () = assert!(
+    CONTENT_WAIT.as_secs() < CONTENT_ANSWER_TIMEOUT.as_secs()
+        && CONTENT_ANSWER_TIMEOUT.as_secs() < WEB_REQUEST_TIMEOUT.as_secs()
+);
+
+/// The pages of messages made at once. Each has a thread of
+/// [`STORE_BLOCKING_THREADS`] for as long as it takes. While a large message
+/// waits, there is one.
+pub const CONTENT_PAGES_AT_ONCE: usize = 2;
+
+/// The page of a message, as it is sent: a longer one is cut, and says so. The
+/// text it is made of has [`HTML_SOURCE_MAX_BYTES`].
+pub const CONTENT_PAGE_MAX_BYTES: usize = 8 * MIB as usize;
+
+/// The most memory making the page of a message takes: reading and cleaning one
+/// text, the page as it is so far, the text itself as it came and in UTF-8,
+/// where a byte may take three, and the row of the message. One with little text
+/// asks for less. It is of the memory of the large messages that are delivered,
+/// [`DELIVERY_LARGE_MEMORY_BYTES`].
+pub const CONTENT_PAGE_BYTES: u64 =
+    (HTML_MEMORY_MAX_BYTES + CONTENT_PAGE_MAX_BYTES + 4 * HTML_SOURCE_MAX_BYTES) as u64 + MIB;
+
+const _: () = assert!((MESSAGE_DETAILS_GROWTH_MAX * MESSAGE_METADATA_MAX_BYTES) as u64 <= MIB / 2);
+
+const _: () = assert!(
+    CONTENT_PAGES_AT_ONCE as u64 * CONTENT_PAGE_BYTES <= DELIVERY_LARGE_MEMORY_BYTES,
+    "the pages of messages take more than the memory they share"
+);
+
+/// A page that is kept in memory until it is read, which most are. A longer one
+/// waits in a file of the spool, whatever its reader takes: the memory of the
+/// large messages is given back once it is made.
+pub const CONTENT_PAGE_IN_MEMORY_BYTES: usize = 2 * CONTENT_PIECE_BYTES;
+
+/// How long the shortest page has to be read. A longer one has the time its
+/// bytes take over the slowest link that is waited for on top, and is cut after
+/// it.
+pub const CONTENT_PAGE_READ_MIN: Duration = Duration::from_secs(30);
+
+/// How often a page that waits for the memory of the large messages looks for
+/// it. It stands in no queue at first, so that no message waits behind it.
+pub const CONTENT_MEMORY_POLL: Duration = Duration::from_millis(50);
+
+/// How long it only looks. After that it waits for a turn among the messages:
+/// while they keep coming, nothing is ever free. An initial value, not measured.
+pub const CONTENT_MEMORY_LOOK: Duration = Duration::from_secs(2);
+
+const _: () = assert!(CONTENT_MEMORY_LOOK.as_secs() < CONTENT_WAIT.as_secs());
+
+/// The pixels of a picture that is shown, which the browser holds in memory
+/// with four bytes each. A photo of 48 million pixels fits. A larger one can be
+/// downloaded.
+pub const CONTENT_IMAGE_PIXELS_MAX: u64 = 64 * 1024 * 1024;
+
+/// What is sent at once of a file of a message.
+pub const CONTENT_PIECE_BYTES: usize = 64 * KIB as usize;
+
+/// The memory one answer takes until it is read whole, be it a file, a picture
+/// or a page: a chunk of its blob or of its file of the spool, the piece it
+/// gives and the ones the connection still holds. It is of the memory of the
+/// small messages, in [`CONTENT_KEPT_BYTES`] or in what those that are judged may
+/// take, [`DELIVERY_JUDGED_MEMORY_BYTES`], so the messages that wait for nobody
+/// keep theirs.
+pub const CONTENT_FILE_BYTES: u64 = 4 * CONTENT_PIECE_BYTES as u64;
+
+/// What finding a file takes beside: the row of its message, and the start of a
+/// picture.
+pub const CONTENT_FILE_START_BYTES: u64 =
+    (MESSAGE_DETAILS_GROWTH_MAX * MESSAGE_METADATA_MAX_BYTES + IMAGE_HEADER_MAX_BYTES) as u64;
+
+const _: () = assert!(
+    CONTENT_PAGE_IN_MEMORY_BYTES + 2 * CONTENT_PIECE_BYTES <= CONTENT_FILE_BYTES as usize,
+    "a page in memory takes more than its answer has"
+);
+
+/// The part of [`DELIVERY_SMALL_MEMORY_BYTES`] that is kept for the answers of
+/// the Content origin: messages that wait for the answers of the spam filter may
+/// take all the rest for as long as they come. Half of the answers there may be
+/// fit in it.
+pub const CONTENT_KEPT_BYTES: u64 = 4 * MIB;
+
+const _: () = assert!(
+    CONTENT_SENT_MAX as u64 / 2 * CONTENT_FILE_BYTES <= CONTENT_KEPT_BYTES
+        && CONTENT_FILE_BYTES + CONTENT_FILE_START_BYTES <= CONTENT_KEPT_BYTES / 4,
+    "too few answers are read while the messages are judged"
+);
+
+/// The answers that are being read at once.
+pub const CONTENT_SENT_MAX: usize = 32;
+
+/// Those of them for whoever has one already. The rest is for the first answer
+/// of an account that has none, so that a few accounts never take them all.
+pub const CONTENT_SENT_MORE_MAX: usize = 12;
+
+/// The answers under way for one account, or whoever else has its content on
+/// the Content origin: a browser has six connections to a host.
+pub const CONTENT_ANSWERS_PER_PRINCIPAL_MAX: usize = 12;
+
+const _: () = assert!(
+    CONTENT_SENT_MORE_MAX < CONTENT_SENT_MAX
+        && CONTENT_SENT_MAX as u64 * CONTENT_FILE_BYTES <= DELIVERY_SMALL_MEMORY_BYTES / 10
+        && CONTENT_SENT_MAX * CONTENT_PAGE_MAX_BYTES <= SPOOL_FILES_BYTES / 16,
+    "what is read slowly keeps the mail from coming in"
+);
+
+/// How long a damaged message that is asked for again is not logged again.
+pub const CONTENT_FAULT_LOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// How long `bytes` take over the slowest link that is waited for.
+///
+/// ```
+/// use std::time::Duration;
+/// use tabellarius_types::limits::time_over_the_slowest_link;
+///
+/// assert_eq!(time_over_the_slowest_link(62_500), Duration::from_secs(1));
+/// ```
+pub const fn time_over_the_slowest_link(bytes: u64) -> Duration {
+    Duration::from_secs(bytes.saturating_mul(8).div_ceil(SMTP_SLOWEST_LINK_BITS))
+}
 
 /// How long the web connections left at a stop have to end by themselves,
 /// inside the drain.
@@ -1167,8 +1301,8 @@ pub const SMTP_DATA_READ_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// count too, so a message has what they leave of it.
 pub const SMTP_SESSION_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-/// The slowest link the largest message is sure to come in time over, in
-/// bits a second.
+/// The slowest link the largest message is sure to come in time over, or to be
+/// downloaded over, in bits a second.
 const SMTP_SLOWEST_LINK_BITS: u64 = 500_000;
 
 const _: () = assert!(
@@ -1801,6 +1935,8 @@ const _: () = assert!(
 /// together, as many as run at once: the share of the small messages, and
 /// that of the large ones or the largest message an Operator may allow, which
 /// takes more than this share and is then the only large one.
+///
+/// The pages and the files of the Content origin take theirs of it.
 pub const INBOUND_DELIVERIES_BYTES: u64 = {
     let largest =
         SMTP_MESSAGE_SIZE_MAX_BYTES + mime_read_memory_max_bytes(SMTP_MESSAGE_SIZE_MAX_BYTES);
@@ -2414,6 +2550,33 @@ pub const CSS_MATCH_STEPS_MAX: usize = 20_000_000;
 /// holds the code to it.
 pub const HTML_MEMORY_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// AD-15: the same for a text of `size` bytes: [`HTML_MEMORY_MAX_BYTES`], less
+/// for a short one. A few kilobytes are enough for [`HTML_NODES_MAX`] elements
+/// and [`HTML_ATTRIBUTES_MAX_BYTES`]: each paragraph opens again what was open.
+/// `sh scripts/check.sh cost` holds texts of each length to it.
+///
+/// ```
+/// use tabellarius_types::limits::{
+///     HTML_MEMORY_MAX_BYTES, HTML_SOURCE_MAX_BYTES, html_memory_max_bytes,
+/// };
+///
+/// assert!(html_memory_max_bytes(100) < HTML_MEMORY_MAX_BYTES / 30);
+/// assert_eq!(html_memory_max_bytes(HTML_SOURCE_MAX_BYTES), HTML_MEMORY_MAX_BYTES);
+/// ```
+pub const fn html_memory_max_bytes(size: usize) -> usize {
+    const AT_LEAST: usize = 1024 * 1024;
+    /// What the elements and their attributes take, however short the text.
+    const ELEMENTS: usize = 16 * 1024 * 1024;
+    let short = AT_LEAST.saturating_add(size.saturating_mul(8 * 1024));
+    let long = ELEMENTS.saturating_add(size.saturating_mul(96));
+    let most = if short < long { short } else { long };
+    if most < HTML_MEMORY_MAX_BYTES {
+        most
+    } else {
+        HTML_MEMORY_MAX_BYTES
+    }
+}
+
 /// FR-62: the text of the parts of one message that is indexed, in bytes of
 /// UTF-8, without the characters that show nothing. What follows is not found
 /// by a search of the text, nor what [`SEARCH_SOURCE_MAX_BYTES`] leaves out:
@@ -2802,9 +2965,10 @@ pub const DELIVERY_SMALL_NEED_MAX_BYTES: u64 =
 /// The part of [`DELIVERY_SMALL_MEMORY_BYTES`] the small messages the spam filter
 /// judges may hold together, with what its layers borrow. They hold it for as
 /// long as an answer takes to come, so the rest is left to what waits for
-/// nobody: the messages a client appends and the searches.
+/// nobody: the messages a client appends and the searches. What the Content
+/// origin needs to answer is kept too.
 pub const DELIVERY_JUDGED_MEMORY_BYTES: u64 =
-    DELIVERY_SMALL_MEMORY_BYTES - DELIVERY_SMALL_NEED_MAX_BYTES;
+    DELIVERY_SMALL_MEMORY_BYTES - DELIVERY_SMALL_NEED_MAX_BYTES - CONTENT_KEPT_BYTES;
 
 /// How many of the [`DELIVERIES_READ_AT_ONCE`] may be of large messages,
 /// whose reading and writing last longest: the other places are left to the

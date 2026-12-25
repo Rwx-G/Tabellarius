@@ -1,5 +1,8 @@
 use std::convert::Infallible;
+use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::RequestExt;
@@ -12,7 +15,9 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use tabellarius_content::SentWithin;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
@@ -42,10 +47,60 @@ pub struct ConnectionLimits {
     pub write_stall: Duration,
 }
 
+/// Until when the answer under way on a connection may take, when it says how
+/// long it does ([`SentWithin`]): the connection is cut then, however the peer
+/// reads it. Whoever gives a connection a longest life lets that answer end, and
+/// no other request start.
+#[derive(Clone, Default)]
+pub struct AnswerTime(Arc<Mutex<Option<Instant>>>);
+
+impl AnswerTime {
+    /// When the answer under way is cut.
+    pub fn until(&self) -> Option<Instant> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, until: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = until;
+    }
+
+    /// The time of `response` starts now. It is over when the next request comes,
+    /// not when the body ends: what is left of it may wait for the peer still.
+    fn starts(&self, response: &Response) {
+        let time = response.extensions().get();
+        // The clock of the timers, as for every limit of a connection.
+        self.set(time.map(|SentWithin(time)| sleep(*time).deadline()));
+    }
+
+    /// Ends when an answer had its time, and never without one. It looks at the
+    /// time each time it is polled, so it is polled with the connection.
+    async fn over(&self) {
+        let mut ends = None;
+        poll_fn(|context| {
+            let Some(until) = self.until() else {
+                ends = None;
+                return Poll::Pending;
+            };
+            let ends = ends.get_or_insert_with(|| Box::pin(sleep_until(until)));
+            if ends.deadline() != until {
+                ends.as_mut().reset(until);
+            }
+            ends.as_mut().poll(context)
+        })
+        .await;
+    }
+}
+
 /// A connection that ended other than by a close between two requests.
 #[derive(Debug, thiserror::Error)]
-#[error("the HTTP connection failed: {0}")]
-pub struct ConnectionError(#[from] hyper::Error);
+pub enum ConnectionError {
+    /// The peer, its network or its request.
+    #[error("the HTTP connection failed: {0}")]
+    Http(#[from] hyper::Error),
+    /// The peer did not read an answer within the time it had.
+    #[error("the peer read an answer too slowly")]
+    TooSlow,
+}
 
 /// Serves HTTP/1.1 requests of `stream` with `router` until the peer closes
 /// it, a limit is passed, or `goodbye` is cancelled: the request under way
@@ -63,9 +118,31 @@ pub async fn serve_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    serve_long_answers(stream, router, limits, goodbye, AnswerTime::default()).await
+}
+
+/// The same, for whoever gives the connection a longest life: `time` has when
+/// the answer under way is cut.
+pub async fn serve_long_answers<S>(
+    stream: S,
+    router: Router,
+    limits: ConnectionLimits,
+    goodbye: CancellationToken,
+    time: AnswerTime,
+) -> Result<(), ConnectionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let answers = time.clone();
     let service = service_fn(move |request: Request<Incoming>| {
         let answer = answer(router.clone(), request.map(Body::new), limits);
-        async move { Ok::<_, Infallible>(answer.await) }
+        let time = answers.clone();
+        async move {
+            time.set(None);
+            let answer = answer.await;
+            time.starts(&answer);
+            Ok::<_, Infallible>(answer)
+        }
     });
     let stream = TokioIo::new(StallGuard::new(stream, limits.write_stall));
     let connection = http1::Builder::new()
@@ -76,11 +153,19 @@ where
         .max_buf_size(limits.header_bytes)
         .serve_connection(stream, service);
     let mut connection = pin!(connection);
+    let mut over = pin!(time.over());
+    // The connection goes first: what it does changes the time.
     tokio::select! {
+        biased;
         ended = connection.as_mut() => return Ok(ended?),
+        () = over.as_mut() => return Err(ConnectionError::TooSlow),
         () = goodbye.cancelled() => connection.as_mut().graceful_shutdown(),
     }
-    Ok(connection.await?)
+    tokio::select! {
+        biased;
+        ended = connection => Ok(ended?),
+        () = over => Err(ConnectionError::TooSlow),
+    }
 }
 
 /// The response of `router` to `request`, whose body fails past its limit

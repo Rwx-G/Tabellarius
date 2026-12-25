@@ -32,6 +32,7 @@ pub mod bootstrap;
 mod admin_client;
 mod admin_socket;
 mod command_line;
+mod content;
 mod dns_status;
 mod exit_status;
 mod imap;
@@ -52,6 +53,8 @@ mod spam_reports;
 mod supervisor;
 mod watchdog;
 
+#[cfg(test)]
+mod content_tests;
 #[cfg(test)]
 mod dist_tests;
 #[cfg(test)]

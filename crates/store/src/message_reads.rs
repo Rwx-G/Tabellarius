@@ -185,9 +185,22 @@ impl Store {
         place: impl Future<Output = P>,
         look: impl FnOnce(&mut MessageBytes<'_>, P) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
+        self.look_at_blob(account, row.blob, row.size, place, look)
+            .await
+    }
+
+    /// The same for the blob `id` of `size` bytes, as
+    /// [`StoredMessage`](crate::StoredMessage) names them.
+    pub async fn look_at_blob<P: Send + 'static, T: Send + 'static>(
+        &self,
+        account: AccountId,
+        id: BlobId,
+        size: u64,
+        place: impl Future<Output = P>,
+        look: impl FnOnce(&mut MessageBytes<'_>, P) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
         let (keyring, _) = self.account_blob_keys(account).await?;
         let state = Arc::clone(self.state()?);
-        let (id, size) = (row.blob, row.size);
         let place = place.await;
         self.pool
             .run(move |on_pool| {

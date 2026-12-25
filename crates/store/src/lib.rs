@@ -682,6 +682,10 @@
 //! process left, before any caller has the store. What it cannot remove it
 //! logs, and opens: nobody has the key of it.
 //!
+//! What the server makes at once and a client reads slowly waits there too, in
+//! a file of its own whatever its size ([`Spool::keep_in_a_file`]), so that it
+//! takes no memory meanwhile.
+//!
 //! # Mail
 //!
 //! The mailbox family ([`MailboxFamily`]) holds the mail of an account: its

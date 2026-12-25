@@ -36,8 +36,8 @@ use tabellarius_audit::AuditFamily;
 use tabellarius_auth::AuthFamily;
 use tabellarius_config::{Kind, SettingsFamily, Value};
 use tabellarius_crypto::{
-    BlobId, CHUNK_LEN, KeyGeneration, KeyKind, Keyring, SigningKey, SigningKeyType, open_blob,
-    open_item, open_queue_blob, seal_blob, seal_item, seal_queue_blob,
+    BlobId, CHUNK_LEN, KeyGeneration, KeyKind, Keyring, MacKey, SigningKey, SigningKeyType,
+    open_blob, open_item, open_queue_blob, seal_blob, seal_item, seal_queue_blob,
 };
 use tabellarius_directory::{DirectoryFamily, RESERVED_LOCAL_PARTS, Step};
 use tabellarius_fuzz::recipients::{Answer, expected, resolved};
@@ -52,6 +52,7 @@ use tabellarius_fuzz::{
     has_signed_in, imap_commands, imap_stage, is_like, master_keys, read_imap, runtime,
     scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
 };
+use tabellarius_mime::PictureHeader;
 use tabellarius_pim::PimFamily;
 use tabellarius_query::LimitPassed;
 use tabellarius_queue::QueueFamily;
@@ -65,7 +66,7 @@ use tabellarius_tls::Certificate;
 use tabellarius_types::SystemClock;
 use tabellarius_types::address::Address;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
     IMAP_BAD_COMMANDS_MAX, IMAP_COMMAND_MAX_BYTES, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
     MIME_PARTS_MAX, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
@@ -1475,6 +1476,80 @@ fn css_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// The start of a picture of each type, one of them with what makes it move, and
+/// the pictures the decoders are tested with.
+fn picture_header_seeds() -> BTreeMap<String, Vec<u8>> {
+    let png = |chunk: &[u8]| {
+        let start = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03\x08\x02\0\0\0crc.";
+        [&start[..], chunk, b"\0\0\0\0IDATcrc."].concat()
+    };
+    let webp = |chunk: &[u8]| [&b"RIFF\0\0\0\0WEBP"[..], chunk].concat();
+    let frame = b"\xff\xc0\0\x0b\x08\0\x03\0\x02\x01\x01\x11\0";
+    let seeds = named([
+        ("png", png(b"")),
+        ("png-animated", png(b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0crc.")),
+        ("jpeg", [&b"\xff\xd8\xff\xe0\0\x04ab"[..], frame].concat()),
+        (
+            "gif",
+            b"GIF89a\x02\0\x03\0\0\0\0,\0\0\0\0\x02\0\x03\0\0\x02\x01\0\0;".to_vec(),
+        ),
+        ("gif-cut", b"GIF89a\x02\0\x03\0\0".to_vec()),
+        (
+            "webp-extended",
+            webp(b"VP8X\x0a\0\0\0\x02\0\0\0\x01\0\0\x02\0\0"),
+        ),
+        ("webp-lossless", webp(b"VP8L\x05\0\0\0\x2f\x01\x80\0\0")),
+        (
+            "webp-lossy",
+            webp(b"VP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a\x02\0\x03\0"),
+        ),
+    ]);
+    for (name, bytes) in &seeds {
+        let header = PictureHeader::read(bytes).unwrap_or_else(|| panic!("{name} has no type"));
+        let is_known = name != "gif-cut";
+        assert_eq!(header.size, is_known.then_some((2, 3)), "{name}");
+        let moves = ["png-animated", "webp-extended"].contains(&name.as_str());
+        assert_eq!(header.is_animated, is_known.then_some(moves), "{name}");
+    }
+    seeds.into_iter().chain(picture_seeds()).collect()
+}
+
+/// Names of files, and what is signed of a URL under a MAC of nobody.
+fn content_url_seeds() -> BTreeMap<String, Vec<u8>> {
+    use tabellarius_content::fuzzing::{Object, Principal, Purpose, open, write};
+    /// The characters that have nothing of the MAC, for a time whose last two
+    /// bits are zero.
+    const SIGNED_CHARACTERS: usize = 45;
+    const NOW: i64 = 1_798_156_800_000;
+    let id = NonZeroU64::new(7).expect("not zero");
+    let mut seeds = named([
+        ("name-path", b"../../etc/a b.pdf".to_vec()),
+        ("name-header", b"a\"\r\nX: y; filename=b.exe".to_vec()),
+        ("name-turned", "photo\u{202e}gpj.exe".as_bytes().to_vec()),
+        ("name-long", "\u{e9}.".repeat(200).into_bytes()),
+    ]);
+    for (at, purpose) in Purpose::ALL.into_iter().enumerate() {
+        let object = Object {
+            purpose,
+            principal: Principal::Account(AccountId::from_allocated(id)),
+            message: MessageId::from_allocated(id),
+            part: (at > 0).then_some(3),
+        };
+        let generation = KeyGeneration::new(1).expect("small");
+        let key = MacKey::ephemeral().expect("drawn");
+        let written = write(&object, NOW + 1_000, generation, &key);
+        // The key is another one each time.
+        let mac = "A".repeat(written.len() - SIGNED_CHARACTERS);
+        let token = written[..SIGNED_CHARACTERS].to_owned() + &mac;
+        assert_eq!(
+            open(&token, NOW, |_, _, _| true),
+            Some((object, NOW + 1_000))
+        );
+        seeds.insert(format!("token-{at}"), token.into_bytes());
+    }
+    seeds
+}
+
 /// Searches as programs of the model: one with every step, one at each limit
 /// and one past it.
 fn query_seeds() -> BTreeMap<String, Vec<u8>> {
@@ -1624,9 +1699,10 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("html", &html_seeds());
     derived_seeds("css", &css_seeds());
+    derived_seeds("picture_header", &picture_header_seeds());
+    derived_seeds("content_url", &content_url_seeds());
     derived_seeds("query", &query_seeds());
     derived_seeds("sandbox_picture", &picture_seeds());
-    derived_seeds("image_header", &picture_seeds());
     derived_seeds("sandbox_answer", &answer_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("spam_record", &spam_record_seeds());

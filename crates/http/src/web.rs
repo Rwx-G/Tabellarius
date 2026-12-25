@@ -7,10 +7,11 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, Version, header};
-use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::middleware::{Next, from_fn, from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tabellarius_acme::HttpChallenges;
+use tabellarius_content::{Content, protected};
 use tabellarius_types::host::{DomainName, Host, HostRole, HostSet};
 use tokio::sync::watch;
 
@@ -19,7 +20,9 @@ use crate::problem;
 
 /// Port 80: the answers to the HTTP-01 challenges in progress, which
 /// `challenges` holds, and for the names of `hosts` a redirection of
-/// everything else to HTTPS. Nothing else is served without TLS.
+/// everything else to HTTPS. Nothing else is served without TLS, and the content
+/// host redirects nothing: its paths are secrets, which an answer in the clear
+/// does not repeat.
 pub fn plain_web(challenges: Arc<HttpChallenges>, hosts: watch::Receiver<Arc<HostSet>>) -> Router {
     let answers = Router::new()
         .route("/.well-known/acme-challenge/{token}", get(answer))
@@ -32,12 +35,14 @@ pub fn plain_web(challenges: Arc<HttpChallenges>, hosts: watch::Receiver<Arc<Hos
 /// chose the certificate the client verified, and the policy of a Hosted
 /// domain holds because of that certificate (RFC 8461, section 3.3).
 ///
-/// The names `mta-sts` of the Hosted domains serve their MTA-STS policy. No
+/// The names `mta-sts` of the Hosted domains serve their MTA-STS policy, and
+/// the content host the content of messages, which no other name serves. No
 /// other page is served yet.
 #[derive(Clone)]
 pub struct SecureWeb {
     hosts: watch::Receiver<Arc<HostSet>>,
     policies: MtaStsPolicies,
+    content: Option<Content>,
 }
 
 /// The name of the handshake a request came after.
@@ -46,9 +51,22 @@ struct Handshake(DomainName);
 
 impl SecureWeb {
     /// What is served for the names of `hosts`, with the policies `policies`
-    /// finds; both are read at each request.
+    /// finds; both are read at each request. The content host has nothing yet:
+    /// see [`SecureWeb::with_content`].
     pub fn new(hosts: watch::Receiver<Arc<HostSet>>, policies: MtaStsPolicies) -> Self {
-        Self { hosts, policies }
+        Self {
+            hosts,
+            policies,
+            content: None,
+        }
+    }
+
+    /// The same with `content` as what the content host serves.
+    pub fn with_content(self, content: Content) -> Self {
+        Self {
+            content: Some(content),
+            ..self
+        }
     }
 
     /// What a connection serves whose handshake named `server_name`; nothing
@@ -60,7 +78,20 @@ impl SecureWeb {
                 .fallback(async || problem(StatusCode::MISDIRECTED_REQUEST, None))
                 .layer(from_fn(of_one_host));
         };
+        let role = self.host(&named).map(|host| host.role);
         let served = (self.clone(), Handshake(named));
+        if role == Some(HostRole::Content) {
+            let content = self.content.clone();
+            let answer = async move |request: Request| match content {
+                Some(content) => content.answer(request).await,
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+            return Router::new()
+                .fallback(answer)
+                .layer(from_fn_with_state(served, of_the_handshake))
+                .layer(from_fn(of_one_host))
+                .layer(map_response(async |response: Response| protected(response)));
+        }
         Router::new()
             .route(POLICY_PATH, get(policy))
             .fallback(async || problem(StatusCode::NOT_FOUND, None))
@@ -134,10 +165,21 @@ async fn redirect(
     State(hosts): State<watch::Receiver<Arc<HostSet>>>,
     request: Request,
 ) -> Response {
-    let host = asked_host(&request).filter(|host| hosts.borrow().get(host).is_some());
-    let Some(host) = host else {
+    let host = asked_host(&request);
+    let role = host
+        .as_ref()
+        .and_then(|host| hosts.borrow().get(host).map(|known| known.role));
+    let (Some(host), Some(role)) = (host, role) else {
         return problem(StatusCode::MISDIRECTED_REQUEST, None);
     };
+    if role == HostRole::Content {
+        let mut refusal = protected(StatusCode::FORBIDDEN.into_response());
+        // It means nothing without TLS (RFC 6797, section 7.2).
+        refusal
+            .headers_mut()
+            .remove(header::STRICT_TRANSPORT_SECURITY);
+        return refusal;
+    }
     let path = request
         .uri()
         .path_and_query()

@@ -36,7 +36,9 @@
 #                                 Mailbox of as many (the nightly workflow)
 #   sh scripts/check.sh burst     the memory of the release binary under a
 #                                 burst of mail on port 25, against the
-#                                 ceiling of NFR-2 (the nightly workflow)
+#                                 ceiling of NFR-2, and whether messages are
+#                                 read beside mail that keeps coming (the
+#                                 nightly workflow)
 #   sh scripts/check.sh sign-ins  what a flood of guesses leaves of the
 #                                 release binary on two cores, against NFR-2
 #                                 and NFR-3, and whether the time of a
@@ -156,6 +158,8 @@ MAIL_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --e
 MAIL_KILLS=received_mail_survives_forced_kills
 MAIL_POWER_CUTS=received_mail_survives_power_cuts
 MAIL_BURST=a_burst_of_mail_stays_within_the_memory_ceiling
+CONTENT_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact content_tests'
+READ_BESIDE_MAIL=what_is_read_is_served_whatever_mail_keeps_coming
 # The same for those that sign in to it.
 SIGN_IN_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::imap::limits'
 SIGN_IN_FLOOD=a_flood_of_guesses_leaves_the_server_to_the_others
@@ -470,7 +474,8 @@ case $TIER in
     in_ci_image "
       $TEST_SERVER_BUILD
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
-      run_tests_named $MAIL_BURST -- $MAIL_TEST::$MAIL_BURST"
+      run_tests_named $MAIL_BURST -- $MAIL_TEST::$MAIL_BURST
+      run_tests_named $READ_BESIDE_MAIL -- $CONTENT_TEST::$READ_BESIDE_MAIL"
     ;;
   sign-ins)
     in_ci_image "

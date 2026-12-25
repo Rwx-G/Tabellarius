@@ -905,7 +905,7 @@ const FILE_KINDS: &[FileKind] = &[
             retention: Retention::UntilEvent(LifecycleEvent::InboundTransactionEnds),
             deletion: &[DeletionHook::StartupSweep],
         },
-        note: "an inbound message before its reply, under a key of the process: ephemeral, written by the spool, which removes it when the transaction ends; the startup sweep removes what a stopped process left",
+        note: "an inbound message before its reply, or the page of a message while it is read on the Content origin, under a key of the process: ephemeral, written by the spool, which removes it when the transaction ends, or the answer; the startup sweep removes what a stopped process left",
     },
     FileKind {
         path: "shadow/**",

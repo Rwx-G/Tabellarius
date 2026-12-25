@@ -101,6 +101,7 @@ mod fan_out;
 mod flows;
 mod gauge;
 mod holds;
+mod large;
 mod metadata;
 mod outgoing;
 mod pipeline;
@@ -118,7 +119,8 @@ pub use content::{IncomingMessage, MayBeStored};
 pub use fan_out::FanOut;
 pub use outgoing::{OutgoingMail, OutgoingOrigin, adds_correspondents};
 pub use pipeline::{
-    Delivered, Delivery, DeliveryError, Judgements, ReadingTurn, Recipient, Refused, TakenMemory,
+    Delivered, Delivery, DeliveryError, Judgements, LentMemory, ReadingTurn, Recipient, Refused,
+    TakenMemory,
 };
 pub use read_again::read_message;
 pub use reception::{Destination, Receipt, ReceiveError, ReceivedMail, Reception};

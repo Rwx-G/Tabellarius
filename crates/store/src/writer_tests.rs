@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
-use tabellarius_crypto::MasterKeys;
+use tabellarius_crypto::{KeyGeneration, MasterKeys};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId};
@@ -1396,6 +1396,24 @@ fn a_probe_of_a_dead_writer_fails_and_one_of_a_closed_writer_does_not() {
             "{answer:?}"
         );
     }
+}
+
+#[test]
+fn the_key_of_a_url_is_of_its_scope_and_of_its_generation() {
+    let fixture = Fixture::new("url-key");
+    let store = fixture.open();
+    let first = store.newest_server_dek_generation().expect("one");
+    let sign = |generation, scope: &[u8]| {
+        store
+            .url_key(generation, scope)
+            .map(|key| key.sign(b"what it names"))
+    };
+    let signed = sign(first, b"content").expect("live");
+    assert_eq!(sign(first, b"content").expect("live"), signed);
+    assert_ne!(sign(first, b"unsubscribe").expect("live"), signed);
+    let unknown = KeyGeneration::new(first.get() + 1).expect("small");
+    assert!(matches!(sign(unknown, b"content"), Err(StoreError::Key(_))));
+    fixture.close(store);
 }
 
 #[test]

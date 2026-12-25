@@ -2,7 +2,7 @@
 //! gives no points: it tells the layers after it the hash of each picture, or
 //! why there is none, and whether the message may have others, as [`Facts`].
 //!
-//! The server reads the first bytes of a picture alone ([`image_header`]). A
+//! The server reads the first bytes of a picture alone ([`PictureHeader`]). A
 //! child of the [`Sandbox`] decodes it.
 
 use std::collections::BTreeSet;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_mime::{
-    Bodies, Content, Decoding, Message, Part, Source, TransferEncoding, image_header, is_animation,
+    Bodies, Content, Decoding, Message, Part, PictureHeader, Source, TransferEncoding,
     is_other_picture, show_first_frame,
 };
 use tabellarius_sandbox::{Answer, ImageHash, Patience, Sandbox, Unknown};
@@ -282,8 +282,8 @@ fn look(
         if !decode(bodies, index, most, start, &mut decoding, budget)? {
             return Ok(Some(Look::Closed(NotLookedAt::Limits)));
         }
-        let header = image_header(start);
-        let may_say_more = header.is_some_and(|header| header.sides.is_none());
+        let header = PictureHeader::read(start);
+        let may_say_more = header.is_some_and(|header| header.size.is_none());
         if !may_say_more || start.len() < most || most >= IMAGE_HEADER_MAX_BYTES {
             break header;
         }
@@ -304,18 +304,18 @@ fn look(
         let has_a_file = is_shown_as_it_is && has_uuencode(bodies, (index, part), start, budget)?;
         return Ok(has_a_file.then_some(Look::Closed(NotLookedAt::Encoded)));
     };
-    if let Some((width, height)) = header.sides {
+    if let Some((width, height)) = header.size {
         if width.min(height) < IMAGE_SIDE_MIN {
             return Ok(Some(Look::Known(Answer::Plain)));
         }
-        let pixels = u64::from(width) * u64::from(height);
-        if width.max(height) > IMAGE_SIDE_MAX || pixels > IMAGE_PIXELS_MAX {
+        let is_large = header
+            .pixels()
+            .is_some_and(|pixels| pixels > IMAGE_PIXELS_MAX);
+        if width.max(height) > IMAGE_SIDE_MAX || is_large {
             return Ok(known(Unknown::TooLarge));
         }
     }
-    let said = header.sides.map_or(IMAGE_PIXELS_MAX, |(width, height)| {
-        u64::from(width) * u64::from(height)
-    });
+    let said = header.pixels().unwrap_or(IMAGE_PIXELS_MAX);
     let plausible = decoded_bytes(part) as u64 * IMAGE_PIXELS_PER_BYTE_MAX;
     Ok(Some(Look::Worth(Picture {
         part: index,
@@ -376,7 +376,8 @@ fn files(
             let mut decoding = decoding_of(part);
             decode(&mut bodies, index, most, &mut file, &mut decoding, budget)?;
         }
-        has_an_animation |= is_animation(&file);
+        let header = PictureHeader::read(&file);
+        has_an_animation |= header.is_some_and(|header| header.is_animated == Some(true));
         show_first_frame(&mut file);
         files.push(file);
     }

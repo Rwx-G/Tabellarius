@@ -2503,6 +2503,8 @@ struct DependabotFacts {
     dockerfile_dirs: BTreeSet<String>,
     /// Directories holding a Compose file.
     compose_dirs: BTreeSet<String>,
+    /// Directories holding a lock file of npm.
+    npm_dirs: BTreeSet<String>,
     /// Crates pinned with `=`: the exact-pins list and the `=`
     /// requirements of `[workspace.dependencies]`.
     exact_pins: BTreeSet<String>,
@@ -2524,6 +2526,7 @@ fn dependabot_facts() -> DependabotFacts {
         lock_dirs: BTreeSet::new(),
         dockerfile_dirs: BTreeSet::new(),
         compose_dirs: BTreeSet::new(),
+        npm_dirs: BTreeSet::new(),
         exact_pins: exact_pins().into_iter().collect(),
         toolchain_image: String::new(),
     };
@@ -2543,6 +2546,9 @@ fn dependabot_facts() -> DependabotFacts {
         }
         if (file.ends_with("/Cargo.lock") || file == "Cargo.lock") && file != FUZZ_LOCK {
             facts.lock_dirs.insert(dependabot_dir(&file));
+        }
+        if file.ends_with("/package-lock.json") {
+            facts.npm_dirs.insert(dependabot_dir(&file));
         }
         match pinned_kind(&file) {
             Some(PinnedKind::Compose) => {
@@ -2595,6 +2601,7 @@ fn check_dependabot(text: &str, facts: &DependabotFacts) -> Vec<String> {
     covers("cargo", &facts.lock_dirs);
     covers("docker", &facts.dockerfile_dirs);
     covers("docker-compose", &facts.compose_dirs);
+    covers("npm", &facts.npm_dirs);
     if block("github-actions").is_none() {
         problems.push(format!("{DEPENDABOT} has no github-actions updates"));
     }
@@ -2673,6 +2680,12 @@ fn dependabot_drifting_from_the_tree_fails() {
         &problems,
         "the github-actions updates run `daily`, not weekly",
     );
+    let without_npm =
+        root_file(DEPENDABOT).replace("package-ecosystem: npm", "package-ecosystem: x");
+    assert_names(
+        &check_dependabot(&without_npm, &facts),
+        &format!("{DEPENDABOT} has no npm updates"),
+    );
     let without_rust = root_file(DEPENDABOT).replace(
         &format!("      - dependency-name: \"{}\"\n", facts.toolchain_image),
         "",
@@ -2684,6 +2697,32 @@ fn dependabot_drifting_from_the_tree_fails() {
             facts.toolchain_image
         ),
     );
+}
+
+/// The browsers of the image are those of one version of the library, which
+/// finds no other. They come from two registries, so an update of one alone has
+/// to wait for the other.
+#[test]
+fn the_browsers_of_the_e2e_image_are_those_of_the_library() {
+    let lock = root_file("tests/e2e/browser/package-lock.json");
+    let lock: serde_json::Value = serde_json::from_str(&lock).expect("JSON");
+    let packages = lock["packages"].as_object().expect("the packages");
+    let library = &packages["node_modules/playwright"]["version"];
+    let library = library.as_str().expect("a version");
+    let dockerfile = root_file("tests/e2e/browser/Dockerfile");
+    let image = format!("FROM mcr.microsoft.com/playwright:v{library}-noble@sha256:");
+    assert!(
+        dockerfile.lines().any(|line| line.starts_with(&image)),
+        "the image is not the one of Playwright {library}"
+    );
+    for (name, package) in packages.iter().filter(|(name, _)| !name.is_empty()) {
+        let integrity = package["integrity"].as_str();
+        assert!(
+            integrity.is_some_and(|digest| digest.starts_with("sha512-")),
+            "{name} is not pinned by its digest"
+        );
+        assert_eq!(package["license"], "Apache-2.0", "{name}");
+    }
 }
 
 #[test]

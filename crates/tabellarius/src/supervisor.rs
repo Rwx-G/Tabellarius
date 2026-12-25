@@ -29,6 +29,7 @@ use tabellarius_admin::Admin;
 use tabellarius_alert::Alerts;
 use tabellarius_auth::{Auth, BreachedPasswords};
 use tabellarius_config::{Ignored, Settings, SettingsRegistry};
+use tabellarius_content::Content;
 use tabellarius_crypto::MasterKeys;
 use tabellarius_delivery::Reception;
 use tabellarius_directory::Directory;
@@ -42,6 +43,7 @@ use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
 use tabellarius_types::egress;
+use tabellarius_types::host::HostSet;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
@@ -56,6 +58,7 @@ use tracing::Instrument;
 
 use crate::admin_socket::{self, AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};
+use crate::content::ContentSite;
 use crate::imap::{Imap, Mail, SignInFaults, StoredCredentials};
 use crate::inbound::{Deliveries, InboundSite, Smtp};
 use crate::listeners::{Admission, Listeners, Protocol, Scheme, Web};
@@ -64,8 +67,8 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
 use crate::settings::{
-    AcmeSettings, AuthLimitsSettings, MtaStsSettings, ReputationSettings, Sections, ServerSettings,
-    SmtpInboundSettings, SpamSettings, TlsSettings,
+    AcmeSettings, AuthLimitsSettings, ContentSettings, MtaStsSettings, ReputationSettings,
+    Sections, ServerSettings, SmtpInboundSettings, SpamSettings, TlsSettings, content_host_refusal,
 };
 use crate::spam::{self, RejectionLog};
 use crate::{dns_status, exit_status, logging, maintenance, secrets, watchdog};
@@ -135,6 +138,7 @@ pub(crate) fn serve(
                 spam,
                 auth_limits,
                 reputation,
+                content,
             },
     } = registries;
     let server = Server {
@@ -146,6 +150,7 @@ pub(crate) fn serve(
         spam,
         auth_limits,
         reputation,
+        content,
         bootstrap,
         resolv_conf: resolv_conf.to_owned(),
         uid,
@@ -214,6 +219,7 @@ struct Server {
     spam: SpamSettings,
     auth_limits: AuthLimitsSettings,
     reputation: ReputationSettings,
+    content: ContentSettings,
     bootstrap: Bootstrap,
     resolv_conf: PathBuf,
     uid: u32,
@@ -285,7 +291,9 @@ impl Server {
                 .map_err(|error| format!("cannot read the alerts: {}", describe(&error)))?;
             // No other crate has rows that use a domain.
             let usage = Vec::new();
-            let directory = Directory::load(self.bootstrap.hosts.clone(), usage, &store)
+            let hosts = self.bootstrap.hosts.clone();
+            let content_host = |all: &HostSet| self.content.host_among(all);
+            let directory = Directory::load_with_content_host(hosts, content_host, usage, &store)
                 .await
                 .map_err(|error| {
                     format!(
@@ -377,22 +385,6 @@ impl Server {
             .await
             .map_err(|error| format!("cannot read the certificates: {}", describe(&error)))?;
         let (smtp_tls, imap_tls) = (Arc::clone(&tls), Arc::clone(&tls));
-        let web = Web {
-            secure: SecureWeb::new(
-                directory.hosts(),
-                self.mta_sts.policies(Arc::clone(&directory)),
-            ),
-            plain: tabellarius_http::plain_web(issuance.http_challenges(), directory.hosts()),
-            tls,
-            metrics: Arc::clone(&self.metrics),
-            pseudonyms: Arc::clone(&self.pseudonyms),
-            admission: Admission::of_the_web(),
-        };
-        let drain_deadline = Arc::new(OnceLock::new());
-        let decided = Arc::clone(&drain_deadline);
-        // What the connections left at a stop have.
-        let patience =
-            move || *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE;
         let stop = CancellationToken::new();
         let sandbox = Arc::new(Sandbox::new(
             Program::this_one(Role::Image),
@@ -407,6 +399,32 @@ impl Server {
             spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
                 .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;
         let delivery = Arc::new(delivery);
+        let content = Content::new(
+            Arc::clone(store),
+            Arc::clone(&self.clock),
+            &directory.hosts().borrow().clone(),
+            Arc::new(ContentSite {
+                directory: Arc::clone(&directory),
+                delivery: Arc::clone(&delivery),
+            }),
+        );
+        let web = Web {
+            secure: SecureWeb::new(
+                directory.hosts(),
+                self.mta_sts.policies(Arc::clone(&directory)),
+            )
+            .with_content(content),
+            plain: tabellarius_http::plain_web(issuance.http_challenges(), directory.hosts()),
+            tls,
+            metrics: Arc::clone(&self.metrics),
+            pseudonyms: Arc::clone(&self.pseudonyms),
+            admission: Admission::of_the_web(),
+        };
+        let drain_deadline = Arc::new(OnceLock::new());
+        let decided = Arc::clone(&drain_deadline);
+        // What the connections left at a stop have.
+        let patience =
+            move || *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE;
         let reception = Arc::new(Reception::new(
             Arc::clone(&self.clock),
             Arc::clone(&delivery),
@@ -473,6 +491,7 @@ impl Server {
         let services = self.reputation_services(&dns, &settings, &directory, alerts);
         let metrics = Arc::clone(&self.metrics);
         let reputation = self.reputation.clone();
+        let names = directory.hosts();
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
             settings: Arc::clone(&settings),
@@ -486,6 +505,9 @@ impl Server {
             internal_failures: Box::new(move || metrics.internal_failures.get()),
             reputation_services: Box::new(move |provider| reputation.services_of(provider)),
             reputation: Arc::clone(&services),
+            setting_refusal: Box::new(move |key, value| {
+                content_host_refusal(key, value, &names.borrow())
+            }),
         });
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();

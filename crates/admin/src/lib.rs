@@ -212,7 +212,13 @@ pub struct Admin {
     pub reputation_services: ReputationServices,
     /// The reputation services, with their tests.
     pub reputation: Arc<Reputation>,
+    /// Says why a setting cannot have a value now, by its key, when what else
+    /// the server holds is against it.
+    pub setting_refusal: SettingRefusal,
 }
+
+/// Judges the value of a setting, as [`Admin::setting_refusal`] says.
+pub type SettingRefusal = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// Reads the services of a provider, as [`Admin::reputation_services`] says.
 pub type ReputationServices =

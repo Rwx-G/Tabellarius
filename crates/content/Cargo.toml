@@ -1,0 +1,28 @@
+[package]
+name = "tabellarius-content"
+description = "The content of messages on an origin of its own: signed URLs, cleaned pages, pictures and downloads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# What reads the bytes of strangers, for the fuzz targets.
+fuzzing = []
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+# The trait of a body and its frames, no protocol.
+hyper.workspace = true
+tabellarius-crypto.workspace = true
+tabellarius-mime.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+# `sync`: the answers under way are bounded. `time`: how long they wait.
+# `macros`: for one of two kinds of place.
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tracing.workspace = true
