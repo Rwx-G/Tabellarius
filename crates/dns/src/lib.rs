@@ -60,6 +60,11 @@
 //!   [`DNS_KEY_COUNT_DEADLINE`](tabellarius_types::limits::DNS_KEY_COUNT_DEADLINE),
 //!   beyond the flat charge of the question.
 //!
+//! One answer has a bound too, for its owner chooses what it says (`short`): past
+//! [`DNS_ANSWER_MAX_BYTES`](tabellarius_types::limits::DNS_ANSWER_MAX_BYTES) or
+//! [`DNS_ANSWER_RECORDS_MAX`](tabellarius_types::limits::DNS_ANSWER_RECORDS_MAX),
+//! the lookup is `Unavailable`.
+//!
 //! What blocklists answer has caches and a budget of its own
 //! ([`DNS_LISTS_CACHE_BYTES`](tabellarius_types::limits::DNS_LISTS_CACHE_BYTES)):
 //! the author of a message chooses the domains that are asked about. A name a list
@@ -110,6 +115,7 @@ mod mail_auth;
 mod reputation;
 mod resolver;
 mod service;
+mod short;
 
 pub use answer::{Absence, Answer, Found};
 pub use authoritative::{PublishedText, ServerSays, ServerText};

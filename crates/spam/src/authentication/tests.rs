@@ -18,7 +18,8 @@ use tabellarius_types::ManualClock;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     AUTHENTICATED_HEADER_MAX_BYTES, AUTHENTICATION_COMPARISONS_MAX, AUTHENTICATION_KEYS_TIME_MAX,
-    AUTHOR_KEYS_AT_ONCE, DKIM_SIGNATURES_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
+    AUTHOR_KEYS_AT_ONCE, DKIM_SIGNATURES_MAX, KEY_ANSWER_MAX_BYTES, KEY_LOOKUPS_COUNTED,
+    MESSAGE_SIZE_MAX_DEFAULT_BYTES, SENDER_CHECK_TURN_TIME, SENDER_CHECKS_AT_ONCE,
     SIGNED_HEADER_BYTES_MAX, SPF_REVERSE_TIME_MAX,
 };
 use tabellarius_types::peer::OriginalClient;
@@ -29,7 +30,7 @@ use memory::peak_of;
 
 use super::*;
 use crate::author::{AlignedBy, AuthorProof};
-use crate::compute::now;
+use crate::compute::{Borrowed, Lender, now};
 use crate::decision::{Decision, Thresholds};
 use crate::filter::{Filter, MessageVerdict, Refusals};
 use crate::layer::{Account, Layers, ServerRound};
@@ -122,6 +123,15 @@ fn name(text: &str) -> DomainName {
     DomainName::parse(text).expect("a name")
 }
 
+/// Lends all that is asked for.
+struct Plenty;
+
+impl Lender for Plenty {
+    fn lend(&self, _: usize) -> Option<Borrowed> {
+        Some(Borrowed::new(()))
+    }
+}
+
 /// A server whose filter has the layer alone.
 struct Judge {
     site: Site,
@@ -162,7 +172,9 @@ impl Judge {
         let layers = Layers::none().then_server(ServerRound::new().with(layer));
         Self {
             site: Site::open(&format!("authentication-{test}")).await,
-            filter: Filter::new(layers, Thresholds::default).expect("a filter"),
+            filter: Filter::new(layers, Thresholds::default)
+                .expect("a filter")
+                .borrowing_from(Arc::new(Plenty)),
             zone,
         }
     }
@@ -973,6 +985,129 @@ async fn the_check_of_a_sender_goes_on_alone_and_stops_with_its_transaction() {
     assert!(zone.asked().len() <= 5, "{:?}", zone.asked());
 }
 
+/// Checks whose nameservers are silent keep nobody waiting for long, and one that
+/// waits ends one of them.
+#[tokio::test]
+async fn a_silent_nameserver_leaves_its_turn_to_who_waits() {
+    let zone = Zone::default()
+        .text("example.com", "v=spf1 ip4:192.0.2.25 -all")
+        .text("slow.example", "v=spf1 ip4:192.0.2.25 -all")
+        .slow("slow.example", SENDER_CHECK_TURN_TIME * 3 / 2)
+        .slow("silent.example", SILENT);
+    let checks = checks(&Arc::new(zone));
+    let client = from_client(None).client;
+    let begin = |domain: &str| {
+        checks.begin(
+            &client,
+            Some(&format!("x@{domain}")),
+            &name("a.example.org"),
+        )
+    };
+    // It has all its time when nobody waits.
+    let check = begin("slow.example");
+    let result = check.result(sleep(SOON).deadline()).await;
+    assert_eq!(result.outcome, Outcome::Pass);
+
+    let silent: Vec<_> = (0..SENDER_CHECKS_AT_ONCE)
+        .map(|number| begin(&format!("d{number}.silent.example")))
+        .collect();
+    for _ in 0..2 {
+        let check = begin("example.com");
+        let result = check.result(sleep(SOON).deadline()).await;
+        assert_eq!(result.outcome, Outcome::Pass);
+    }
+    sleep(SENDER_CHECK_TURN_TIME).await;
+    let is_under_way = |check: &&SenderCheck| check.is_under_way();
+    let left = silent.iter().filter(is_under_way).count();
+    assert_eq!(left, SENDER_CHECKS_AT_ONCE - 1);
+    // Whoever is gone waits no more.
+    let last = begin("silent.example");
+    drop((begin("silent.example"), last));
+    sleep(SENDER_CHECK_TURN_TIME).await;
+    assert_eq!(silent.iter().filter(is_under_way).count(), left);
+}
+
+/// The records of one check have so much memory together, however short they are.
+#[tokio::test]
+async fn a_check_whose_records_take_too_much_is_a_permanent_error() {
+    let networks = |of: u8, count: usize| -> String {
+        let all =
+            (0..count).map(|number| format!(" ip4:10.{of}.{}.{}", number / 256, number % 256));
+        all.collect()
+    };
+    let last = "ip4:192.0.2.25 -all";
+    let (one, two, three) = (networks(1, 150), networks(2, 150), networks(3, 150));
+    let zone = Zone::default()
+        .text(
+            "large.example",
+            &format!("v=spf1{one} include:b.example {last}"),
+        )
+        .text("b.example", &format!("v=spf1{two} include:c.example -all"))
+        .text("c.example", &format!("v=spf1{three} -all"))
+        .text(
+            "short.example",
+            &format!("v=spf1{} {last}", " ip4:10.4.1.1".repeat(700)),
+        )
+        .text(
+            "macros.example",
+            &format!("v=spf1 exists:{} {last}", "%-".repeat(2_000)),
+        )
+        .text(
+            "nested.example",
+            &format!(
+                "v=spf1 include:c.example{} {last}",
+                " ip4:10.4.1.1".repeat(450)
+            ),
+        );
+    let checks = checks(&Arc::new(zone));
+    let client = from_client(None).client;
+    for (domain, expected) in [
+        ("large.example", Outcome::Pass),
+        ("short.example", Outcome::PermError),
+        ("macros.example", Outcome::PermError),
+        ("nested.example", Outcome::PermError),
+    ] {
+        let sender = format!("x@{domain}");
+        let check = checks.begin(&client, Some(&sender), &name("mail.example.org"));
+        let result = check.result(sleep(SOON).deadline()).await;
+        assert_eq!(result.outcome, expected, "{domain}");
+    }
+}
+
+/// The other texts of a domain are not kept, and count for nothing.
+#[tokio::test]
+async fn a_check_has_the_records_of_spf_alone() {
+    struct Texts(Vec<&'static str>);
+    impl Resolver for Texts {
+        fn resolve<'x>(&'x self, _: &'x str, asked: RecordType) -> ResolverFuture<'x> {
+            assert_eq!(asked, RecordType::Txt);
+            let long = "x".repeat(100_000);
+            let texts = self.0.iter().map(|text| text.replace("long", &long));
+            let records = texts.map(|text| Record::Txt(text.into_bytes())).collect();
+            Box::pin(std::future::ready(Answer::Records {
+                records,
+                expires: None,
+            }))
+        }
+    }
+    let record = "V=SPF1 ip4:192.0.2.25 -all";
+    let client = from_client(None).client;
+    for (texts, expected) in [
+        (vec!["long", record, "proof=1"], Outcome::Pass),
+        (vec!["long", "proof=1", "", "v=sp"], Outcome::None),
+        (vec!["v=spf10 -all"], Outcome::None),
+        (vec![record, record], Outcome::PermError),
+    ] {
+        let checks = SenderChecks::new(
+            Arc::new(Texts(texts.clone())),
+            Arc::new(ManualClock::new(AT)),
+        );
+        let check = checks.begin(&client, Some("x@example.com"), &name("mail.example.org"));
+        let result = check.result(sleep(SOON).deadline()).await;
+        assert_eq!(result.outcome, expected, "{texts:?}");
+    }
+}
+
 /// Nothing of the message changes what `mail-auth` is asked for a sender.
 #[tokio::test]
 async fn a_sender_without_a_domain_has_no_spf() {
@@ -1043,6 +1178,73 @@ async fn silent_signers_take_no_turn_of_the_author() {
         let judge = Judge::over(test, zone, "").await;
         let (fate, _) = judge.fate(&text, None).await;
         assert_eq!(fate, Fate::Refused, "{author}");
+    }
+}
+
+/// Without memory for more, the first lookups are made, and those of the policy of
+/// the author are among them.
+#[tokio::test]
+async fn without_memory_a_message_has_the_lookups_counted_for_it() {
+    let zone = || {
+        Zone::default()
+            .dmarc("example.com", "p=reject")
+            .signer("example.com")
+    };
+    let mut text = signed(&message("a@example.com"), "example.com", &["From"]);
+    for signer in 1..DKIM_SIGNATURES_MAX {
+        text = signed(&text, &format!("d{signer}.signer.example"), &["From"]);
+    }
+    let mut judge = Judge::over("rich", zone(), "").await;
+    judge.judge(&text, from_client(None)).await;
+    let keys = |judge: &Judge| {
+        let asked = judge.zone.asked();
+        asked
+            .iter()
+            .filter(|name| name.contains("_domainkey"))
+            .count()
+    };
+    assert_eq!(keys(&judge), DKIM_SIGNATURES_MAX);
+    judge = Judge::over("poor", zone(), "").await;
+    judge.filter = judge
+        .filter
+        .borrowing_from(Arc::new(crate::compute::NoMemory));
+    let verdict = judge.judge(&text, from_client(None)).await;
+    let policies = record_names("example.com").len();
+    assert_eq!(keys(&judge), KEY_LOOKUPS_COUNTED - policies);
+    assert!(said(&verdict, "dmarc")[0].starts_with("pass "));
+
+    // Those of a long name have none left for the rest.
+    let mut judge = Judge::over("poor-policies", zone(), "").await;
+    judge.filter = judge
+        .filter
+        .borrowing_from(Arc::new(crate::compute::NoMemory));
+    let authors = "a@a.b.c.d.e.f.one.example, a@a.b.c.d.e.f.two.example";
+    judge.judge(&message(authors), from_client(None)).await;
+    let asked = judge.zone.asked();
+    let policies = asked.iter().filter(|name| name.starts_with("_dmarc"));
+    assert_eq!(policies.count(), KEY_LOOKUPS_COUNTED);
+}
+
+/// Whoever signs chooses what stands at the name of the key.
+#[tokio::test]
+async fn a_key_that_is_too_long_is_not_kept() {
+    let public = STANDARD.encode(key().public_key());
+    let of = |length: usize| {
+        let key = format!("v=DKIM1; k=ed25519; p={public}; n=");
+        let filled = key.clone() + &"x".repeat(length - key.len());
+        Zone::default().text("s._domainkey.example.com", &filled)
+    };
+    let text = signed(&message("a@example.com"), "example.com", &["From"]);
+    // A record and what the allocator takes beside its text.
+    let beside = size_of::<Record>() + 32;
+    for (length, expected) in [
+        (KEY_ANSWER_MAX_BYTES - beside, "pass"),
+        (KEY_ANSWER_MAX_BYTES - beside + 1, "temperror"),
+    ] {
+        let judge = Judge::over(&format!("long-key-{length}"), of(length), "").await;
+        let verdict = judge.judge(&text, from_client(None)).await;
+        let said = said(&verdict, "dkim");
+        assert!(said[0].starts_with(expected), "{length}: {said:?}");
     }
 }
 
@@ -1554,7 +1756,7 @@ async fn the_names_of_a_client_share_one_short_time() {
             })
         }
     }
-    let lookups = lookups::ReverseInShort::new(Arc::new(Reverse));
+    let lookups = lookups::SpfLookups::new(Arc::new(Reverse));
     let began = now();
     lookups.resolve("25.in-addr.arpa.", RecordType::Ptr).await;
     assert!(!lookups.has_run_out());

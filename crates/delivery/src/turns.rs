@@ -17,7 +17,7 @@ use tabellarius_spam::{Borrowed, Lender};
 use tabellarius_types::limits::{
     CONTENT_KEPT_BYTES, DELIVERIES_LARGE_READ_AT_ONCE, DELIVERIES_READ_AT_ONCE,
     DELIVERY_JUDGED_MEMORY_BYTES, DELIVERY_LARGE_MEMORY_BYTES, DELIVERY_SMALL_MEMORY_BYTES,
-    is_large_delivery, mime_read_memory_max_bytes,
+    KEY_LOOKUPS_BYTES, is_large_delivery, mime_read_memory_max_bytes,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -169,7 +169,12 @@ impl Turns {
     }
 
     async fn turn(&self, size: usize, is_judged: bool) -> Option<(Memory, Place)> {
-        let units = units_of(needed_for(size));
+        let mut needed = needed_for(size);
+        if is_judged && !is_large(size) {
+            // Reading a short message takes less than what is kept for the layers.
+            needed += KEY_LOOKUPS_BYTES;
+        }
+        let units = units_of(needed);
         let memory = if is_large(size) {
             let units = units.unwrap_or(LARGE_UNITS);
             Memory::Large(self.large_memory.message(units).await?)
@@ -347,10 +352,10 @@ mod tests {
         let mut held = Vec::new();
         while let Some((mut memory, place)) = judged(75_000) {
             drop(place);
-            memory.shrink_to(600_000);
+            memory.shrink_to(600_000 + KEY_LOOKUPS_BYTES);
             held.push(memory);
         }
-        assert!(held.len() > 80, "{} wait at once", held.len());
+        assert!(held.len() > 50, "{} wait at once", held.len());
         let left = DELIVERY_SMALL_MEMORY_BYTES - DELIVERY_JUDGED_MEMORY_BYTES;
         assert!(turns.memory_in_use() <= DELIVERY_JUDGED_MEMORY_BYTES);
         let search = at_once(turns.memory(left as usize)).flatten();

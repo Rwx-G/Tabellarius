@@ -5,14 +5,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hickory_resolver::Resolver;
 use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::NetError;
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::dnssec::TrustAnchors;
 use hickory_resolver::proto::rr::Name;
 use hickory_resolver::proto::serialize::txt::trust_anchor::{Entry, Parser};
-use hickory_resolver::{Resolver, TokioResolver};
-use tabellarius_types::limits::{DNS_AUTHORITATIVE_TIMEOUT, DNS_CACHED_QUESTIONS_MAX};
+use tabellarius_types::limits::{
+    DNS_AUTHORITATIVE_TIMEOUT, DNS_CACHED_QUESTIONS_MAX, DNS_UDP_ANSWER_MAX_BYTES,
+};
+
+use crate::short::ShortAnswers;
+
+/// A resolver that takes no long answer.
+pub(crate) type ShortResolver = Resolver<ShortAnswers>;
 
 /// The most the C library takes from the `timeout` option, in seconds.
 const RESOLV_CONF_TIMEOUT_MAX: u8 = 30;
@@ -197,7 +203,7 @@ fn is_scoped(address: &str) -> bool {
 
 /// A resolver asking the nameserver at `address` for what it holds itself,
 /// which remembers nothing.
-pub(crate) fn authoritative(address: IpAddr) -> Result<TokioResolver, NetError> {
+pub(crate) fn authoritative(address: IpAddr) -> Result<ShortResolver, NetError> {
     let mut options = ResolverOpts::default();
     options.timeout = DNS_AUTHORITATIVE_TIMEOUT;
     options.attempts = 1;
@@ -224,10 +230,11 @@ pub(crate) fn build(
     config: ResolverConfig,
     mut options: ResolverOpts,
     anchor: Option<&TrustAnchor>,
-) -> Result<TokioResolver, NetError> {
+) -> Result<ShortResolver, NetError> {
     options.validate = anchor.is_some();
-    let builder = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
-        .with_options(options);
+    options.edns_payload_len = DNS_UDP_ANSWER_MAX_BYTES;
+    let builder =
+        Resolver::builder_with_config(config, ShortAnswers::default()).with_options(options);
     // `ResolverOpts::trust_anchor` names a file too, but the resolver reads
     // it only to turn validation on, and keeps the root keys.
     match anchor.and_then(|anchor| anchor.keys.clone()) {

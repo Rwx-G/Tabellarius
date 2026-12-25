@@ -11,6 +11,9 @@
 //!    at once. A key that comes late is a `temperror`. Those that may prove an
 //!    author wait for no other: a stranger may sign for as many domains whose
 //!    nameservers are silent as there are turns.
+//!    Each takes memory while it is under way, of which the message has some for
+//!    [`KEY_LOOKUPS_COUNTED`]. The layer borrows it for the others, and does
+//!    without them when there is none.
 //! 4. The signatures are checked with the keys that came, then DMARC.
 
 mod forwarders;
@@ -34,8 +37,9 @@ use mail_auth_tab::{
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     ARC_SETS_MAX, AUTHENTICATION_KEYS_AT_ONCE, AUTHENTICATION_KEYS_TIME_MAX,
-    AUTHENTICATION_TIME_MAX, AUTHOR_KEYS_AT_ONCE, SIGNED_HEADER_BYTES_MAX, SPAM_LAYER_TIME_MAX,
-    SPF_LOOKUPS_MAX, SPF_MX_NAMES_MAX, SPF_PTR_NAMES_MAX, SPF_VOID_LOOKUPS_MAX,
+    AUTHENTICATION_TIME_MAX, AUTHOR_KEYS_AT_ONCE, KEY_ANSWER_MAX_BYTES, KEY_LOOKUP_BYTES,
+    KEY_LOOKUPS_COUNTED, SIGNED_HEADER_BYTES_MAX, SPAM_LAYER_TIME_MAX, SPF_LOOKUPS_MAX,
+    SPF_MX_NAMES_MAX, SPF_PTR_NAMES_MAX, SPF_VOID_LOOKUPS_MAX,
 };
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
@@ -182,16 +186,31 @@ impl ServerLayer for SenderAuthentication {
         // Dropped, it stops what is under way.
         let mut asked = JoinSet::new();
         let (of_authors, others) = by_author(&read.keys, domains);
-        for keys in &of_authors {
-            lookups.ask_ahead(&mut asked, keys, AUTHOR_KEYS_AT_ONCE);
+        let policies = domains.iter().map(|domain| record_names(domain.as_str()));
+        let policies: Vec<_> = policies.collect();
+        let policies = policies.iter().map(|names| (names, names.len()));
+        let of_authors = of_authors.iter().map(|keys| (keys, AUTHOR_KEYS_AT_ONCE));
+        let others = [&others, &read.chain_keys].map(|keys| (keys, AUTHENTICATION_KEYS_AT_ONCE));
+        // The first ones matter most. One policy without an answer keeps no other
+        // waiting.
+        let names: Vec<_> = policies.chain(of_authors).chain(others).collect();
+        let count = names.iter().map(|(names, _)| names.len()).sum::<usize>();
+        let at_once = names.iter().map(|(names, most)| names.len().min(*most));
+        let at_once = at_once.sum::<usize>().saturating_sub(KEY_LOOKUPS_COUNTED);
+        let uncounted = count.saturating_sub(KEY_LOOKUPS_COUNTED);
+        let borrowed =
+            compute.borrow(at_once * KEY_LOOKUP_BYTES + uncounted * KEY_ANSWER_MAX_BYTES);
+        let mut left = KEY_LOOKUPS_COUNTED;
+        if borrowed.is_some() {
+            lookups.make_room(uncounted);
+            left += uncounted;
         }
-        for keys in [&others, &read.chain_keys] {
-            lookups.ask_ahead(&mut asked, keys, AUTHENTICATION_KEYS_AT_ONCE);
+        for (names, at_once) in names {
+            let asked_for = &names[..names.len().min(left)];
+            left -= asked_for.len();
+            lookups.ask_ahead(&mut asked, asked_for, at_once);
         }
         for domain in domains {
-            // One without an answer keeps no other waiting.
-            let names = record_names(domain.as_str());
-            lookups.ask_ahead(&mut asked, &names, names.len());
             let (online, domain) = (Arc::clone(&online), domain.clone());
             asked.spawn(async move {
                 // Its lookups are kept, not its result.

@@ -465,7 +465,8 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB;
 
 /// All `moka` caches together, but the resolver's
-/// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none).
+/// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none): whoever brings the
+/// first one measures it.
 pub const MOKA_CACHES_BYTES: u64 = 3 * MIB / 4;
 
 /// What the resolver of `dns` keeps of the answers it got: the answers, and
@@ -539,6 +540,22 @@ pub const DNS_LOOKUP_DEADLINE: Duration = Duration::from_secs(20);
 /// the same number again. An initial value: enough for a reversed IPv6
 /// address in a blocklist, of more than 32 labels.
 pub const DNS_QUESTIONS_PER_LOOKUP_MAX: usize = 64;
+
+/// The longest answer the resolver of `dns` asks for over UDP: what goes through
+/// any network in one piece, as the operators of nameservers agreed on for the
+/// DNS flag day of 2020. A longer one comes over TCP. Each question holds a buffer
+/// of that size for each time it is sent.
+pub const DNS_UDP_ANSWER_MAX_BYTES: u16 = 1232;
+
+/// The longest answer it takes over TCP, where one may have 64 KiB. Whoever owns
+/// a domain chooses what is answered about it, and the resolver library makes many
+/// times its size of an answer. The texts of a domain that has proved itself to
+/// dozens of services take some 8 KiB. A longer answer is none.
+pub const DNS_ANSWER_MAX_BYTES: usize = 16 * KIB as usize;
+
+/// The most records of one answer over TCP, for each takes some hundred bytes
+/// however short it is. Over UDP there is room for some hundred.
+pub const DNS_ANSWER_RECORDS_MAX: usize = 128;
 
 /// How many aliases the resolver of `dns` follows by itself for one name.
 pub const DNS_ALIASES_MAX: usize = 8;
@@ -620,6 +637,49 @@ pub const ARC_SETS_MAX: usize = 50;
 /// 4.6.4, asks for this much at least). One that takes longer is a
 /// `temperror`.
 pub const SPF_TIME_MAX: Duration = Duration::from_secs(20);
+
+/// The memory the records of one SPF check may take together once read, those
+/// they include with them. There is room for some 500 networks. A check that needs
+/// more is a `permerror`.
+pub const SPF_RECORDS_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// The SPF checks made at once; the others wait for their turn. An initial value: a
+/// burst of 50 messages a second (NFR-2) has as many under way when each takes
+/// 0.6 s.
+pub const SENDER_CHECKS_AT_ONCE: usize = 32;
+
+/// How long a check keeps its turn while others wait for one: a stranger may have
+/// as many silent nameservers as there are turns. With twice as many checks ahead
+/// of it, that of a message still ends within [`AUTHENTICATION_KEYS_TIME_MAX`]. An
+/// initial value.
+pub const SENDER_CHECK_TURN_TIME: Duration = Duration::from_secs(1);
+
+/// The memory one check may hold: a lookup under way, the longest answer read
+/// while the signatures over it are looked for, and [`SPF_RECORDS_MAX_BYTES`].
+/// `crates/spam/tests/sender_memory.rs` measures it.
+pub const SENDER_CHECK_BYTES: u64 = 256 * KIB;
+
+/// [`SENDER_CHECK_BYTES`] of all the checks made at once. No line of
+/// [`MEMORY_BUDGET`]: an idle server makes none.
+pub const SENDER_CHECKS_BYTES: u64 = SENDER_CHECKS_AT_ONCE as u64 * SENDER_CHECK_BYTES;
+
+/// The longest answer about a key or a policy that is kept, in memory. The key of
+/// an RSA signature of 4096 bits takes less than a quarter of it. A longer answer
+/// is a `temperror`.
+pub const KEY_ANSWER_MAX_BYTES: usize = 4 * KIB as usize;
+
+/// The memory the lookup of a key or of a policy may hold while it is under way,
+/// more than its answer takes. `crates/spam/tests/key_memory.rs` measures it.
+pub const KEY_LOOKUP_BYTES: usize = 36 * KIB as usize;
+
+/// The lookups of keys and policies counted for each message. Nearly all need
+/// fewer, one a list and two servers signed among them. The memory for the others
+/// is borrowed, and they have no answer when there is none.
+pub const KEY_LOOKUPS_COUNTED: usize = 8;
+
+/// [`KEY_LOOKUP_BYTES`] of [`KEY_LOOKUPS_COUNTED`], counted in
+/// [`DELIVERY_MEMORY_BYTES`] for each message that is judged.
+pub const KEY_LOOKUPS_BYTES: usize = KEY_LOOKUPS_COUNTED * KEY_LOOKUP_BYTES;
 
 /// The part of [`SPF_TIME_MAX`] the names of the client's address may take,
 /// all together. Whoever holds the address holds its reverse zone. A check that
@@ -1972,6 +2032,7 @@ const _: () = assert!(
         + SMTP_SESSIONS_BYTES
         + SMTP_GUESSERS_BYTES
         + CLIENT_CHECKS_BYTES
+        + SENDER_CHECKS_BYTES
         + INBOUND_DELIVERIES_BYTES
         + INBOUND_RECORDINGS_BYTES
         + IMAP_SESSIONS_BYTES
@@ -2392,7 +2453,7 @@ const _: () = assert!(MIME_HEADER_BLOCK_MAX_BYTES >= 4 * MIME_HEADER_VALUE_MAX_B
 /// [`MIME_HEADER_TEXT_MAX_BYTES`] and the texts kept of
 /// [`MIME_PARTS_MAX`] parts. A server that accepts longer messages needs
 /// more than this.
-pub const MIME_READ_MEMORY_MAX_BYTES: usize = 128 * 1024 * 1024;
+pub const MIME_READ_MEMORY_MAX_BYTES: usize = 120 * 1024 * 1024;
 
 /// The most memory reading a message of `size` bytes may take, the message
 /// excluded: [`MIME_READ_MEMORY_MAX_BYTES`], less for a message that is too

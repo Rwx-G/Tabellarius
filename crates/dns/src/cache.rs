@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::proto::rr::{Name, Record, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::BinEncodable;
 use tabellarius_types::limits::{
     DNS_ABSENT_FROM_LIST_REMEMBERED_MAX, DNS_ABSENT_PER_LIST_MAX, DNS_CACHE_BYTES_PER_QUESTION,
@@ -23,6 +23,10 @@ use tabellarius_types::limits::{
 /// An answered record is held twice: in the answer, and in the entry of the
 /// signature verified over it.
 const COPIES: u64 = 2;
+
+/// What a string of a text takes beside its bytes: its place in the text, and the
+/// least the allocator gives.
+const STRING_BYTES: usize = 48;
 
 /// The questions one resolver was asked, and the bytes it may hold for them.
 pub(crate) struct Usage {
@@ -143,7 +147,11 @@ impl Held {
         };
         for record in records {
             let data = record.data.to_bytes().unwrap_or_default();
-            held.bytes += (size_of::<Record>() + data.len()) as u64;
+            let strings = match &record.data {
+                RData::TXT(text) => text.txt_data.len(),
+                _ => 0,
+            };
+            held.bytes += (size_of::<Record>() + data.len() + strings * STRING_BYTES) as u64;
             held.aliases += u64::from(record.record_type() == RecordType::CNAME);
             let mut hasher = DefaultHasher::new();
             (&record.name, record.record_type(), data).hash(&mut hasher);
@@ -191,8 +199,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use hickory_resolver::proto::op::Query;
-    use hickory_resolver::proto::rr::RData;
-    use hickory_resolver::proto::rr::rdata::A;
+    use hickory_resolver::proto::rr::rdata::{A, TXT};
     use tabellarius_types::limits::{DNS_CACHE_BYTES, DNS_CACHED_QUESTIONS_MAX};
 
     use super::*;
@@ -278,5 +285,20 @@ mod tests {
         assert!(renewed > one + DNS_CACHE_BYTES_PER_QUESTION);
         let large = count(addresses(&name, 200, 60));
         assert!(large > renewed + 2 * DNS_CACHE_BYTES_PER_QUESTION);
+    }
+
+    #[test]
+    fn a_text_counts_for_its_strings_too() {
+        let counted = |strings: usize| {
+            let usage = Usage::new(DNS_CACHE_BYTES);
+            let text = TXT::try_new(std::iter::repeat_n(vec![b'a'; 200 / strings], strings))
+                .expect("short");
+            let record = Record::from_rdata(name(0), 60, RData::TXT(text));
+            let query = Query::query(name(0), RecordType::TXT);
+            let lookup = Lookup::new_with_max_ttl(query, [record]);
+            usage.count(&name(0), RecordType::TXT, &Ok(lookup));
+            usage.bytes()
+        };
+        assert!(counted(200) > counted(1) + 199 * STRING_BYTES as u64);
     }
 }

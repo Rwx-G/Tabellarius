@@ -22,7 +22,7 @@ use tabellarius_types::actor::{self, Actor, Principal};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     AUTHENTICATED_HEADER_MAX_BYTES, AUTHENTICATION_HEADER_MAX_BYTES, DELIVERY_BLOB_WRITES_MAX,
-    MESSAGE_METADATA_MAX_BYTES, SPAM_FINDINGS_BYTES, SPAM_RECORD_MAX_BYTES,
+    KEY_LOOKUPS_BYTES, MESSAGE_METADATA_MAX_BYTES, SPAM_FINDINGS_BYTES, SPAM_RECORD_MAX_BYTES,
 };
 use tabellarius_types::peer::OriginalClient;
 use tokio::sync::Semaphore;
@@ -204,7 +204,8 @@ impl ParsedMessage {
         let kept = bytes.len() + of_the_text + message.memory() + beside;
         let header = message.parts.first().map_or(0, |part| part.header.end);
         let header = header.min(AUTHENTICATED_HEADER_MAX_BYTES);
-        let judged = memory.split_to(kept, SPAM_FINDINGS_BYTES + envelope.memory() + header);
+        let of_the_layers = SPAM_FINDINGS_BYTES + KEY_LOOKUPS_BYTES;
+        let judged = memory.split_to(kept, of_the_layers + envelope.memory() + header);
         let (bytes, message) = (StoredBytes::new(bytes, memory), Arc::new(message));
         let mail =
             Mail::new(bytes.clone(), Arc::clone(&message), envelope).with_trace(received_from);
@@ -1040,6 +1041,7 @@ mod tests {
             2 * MESSAGE_METADATA_MAX_BYTES,
             2 * SPAM_RECORD_MAX_BYTES,
             SPAM_FINDINGS_BYTES,
+            KEY_LOOKUPS_BYTES,
             envelope.memory(),
             // The copy of its header with the results, which are stored too.
             message.parts[0].header.end,

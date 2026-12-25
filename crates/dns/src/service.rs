@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::NetError;
@@ -22,7 +21,7 @@ use tokio::sync::watch;
 use crate::answer::{Absence, Answer, Found};
 use crate::cache::{Absent, Usage};
 use crate::inquiry::Inquiry;
-use crate::resolver::{Host, TrustAnchor, build};
+use crate::resolver::{Host, ShortResolver, TrustAnchor, build};
 
 /// What a [`Dns`] is made of.
 pub struct Settings {
@@ -99,7 +98,7 @@ pub(crate) struct Serving {
     options: ResolverOpts,
     /// The keys it validates from, if it does.
     anchor: Option<TrustAnchor>,
-    resolver: TokioResolver,
+    resolver: ShortResolver,
     pub(crate) usage: Usage,
     /// The questions found to have no valid answer, each with that answer and
     /// when it was found. Every one is counted by `usage`, which bounds them.
@@ -152,6 +151,13 @@ impl Serving {
         record_type: RecordType,
     ) -> Result<Lookup, NetError> {
         self.resolver.lookup(name.clone(), record_type).await
+    }
+
+    /// Empties what it can of its caches: a lookup whose nameserver is silent has
+    /// it live on, and each of many could keep another one.
+    fn forget(&self) {
+        self.resolver.clear_cache();
+        self.refuted().clear();
     }
 
     fn refuted(&self) -> MutexGuard<'_, HashMap<(Name, RecordType), (Answer, Duration)>> {
@@ -377,7 +383,9 @@ impl Dns {
             .map(Arc::new)
             .map_err(|error| error.to_string())?;
         fresh.usage.ask(name, RecordType::A);
-        lists.serving = Some(Arc::clone(&fresh));
+        if let Some(full) = lists.serving.replace(Arc::clone(&fresh)) {
+            full.forget();
+        }
         Ok(fresh)
     }
 
@@ -562,6 +570,7 @@ impl Dns {
         }
         state.serving = fresh;
         drop(state);
+        full.forget();
         self.report_usage();
     }
 
@@ -780,5 +789,19 @@ mod tests {
         dns.state().serving = None;
         dns.replace(&full);
         assert!(dns.serving().is_none());
+    }
+
+    /// A lookup that still uses it does not keep its caches.
+    #[test]
+    fn a_resolver_that_is_replaced_forgets_its_answers() {
+        let dns = dns(PathBuf::new());
+        let full = serving(None);
+        dns.state().serving = Some(Arc::clone(&full));
+        let question = (complete("example.com").expect("a name"), RecordType::A);
+        let refuted = (Answer::Bogus, Duration::ZERO);
+        full.refuted().insert(question, refuted);
+        dns.replace(&full);
+        assert!(!dns.is_serving(&full));
+        assert!(full.refuted().is_empty());
     }
 }

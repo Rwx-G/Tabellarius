@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use hickory_resolver::TokioResolver;
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
@@ -24,7 +23,7 @@ use tabellarius_types::limits::{
 use tokio::task::JoinSet;
 
 use crate::answer::{Answer, Found, refusal};
-use crate::resolver::authoritative;
+use crate::resolver::{ShortResolver, authoritative};
 use crate::service::{Dns, OwnCaches, complete};
 
 /// The addresses of one nameserver that are asked.
@@ -291,7 +290,7 @@ const NOT_OF_THE_ZONE: &str = "it answers, but not as a nameserver of the zone";
 
 /// The `record_type` records `server` gives for `name` itself.
 async fn said_by(
-    server: &TokioResolver,
+    server: &ShortResolver,
     name: &Name,
     record_type: RecordType,
 ) -> Result<Vec<RData>, String> {

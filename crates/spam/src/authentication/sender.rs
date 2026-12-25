@@ -8,13 +8,13 @@ use mail_auth_tab::spf::verify::SpfParameters;
 use mail_auth_tab::{MessageAuthenticator, SpfOutput, SpfResult};
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::limits::SPF_TIME_MAX;
+use tabellarius_types::limits::{SENDER_CHECK_TURN_TIME, SENDER_CHECKS_AT_ONCE, SPF_TIME_MAX};
 use tabellarius_types::peer::OriginalClient;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit, watch};
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use super::lookups::ReverseInShort;
+use super::lookups::SpfLookups;
 use super::{Outcome, limits};
 
 /// Starts the checks of senders.
@@ -22,6 +22,96 @@ use super::{Outcome, limits};
 pub struct SenderChecks {
     resolver: Arc<dyn Resolver>,
     clock: Arc<dyn Clock>,
+    turns: Arc<Turns>,
+}
+
+/// The checks that are made at once: whoever sends chooses what the DNS answers
+/// one, and what it holds of that times all the sessions is too much.
+///
+/// One whose nameservers do not answer keeps its turn for
+/// [`SENDER_CHECK_TURN_TIME`] when others wait for one: a stranger may have as
+/// many such domains as there are turns.
+struct Turns {
+    turns: Semaphore,
+    queue: watch::Sender<Queue>,
+    /// Held by the one that is next to give up its turn, the first that had it for
+    /// that long.
+    is_next: Mutex<()>,
+}
+
+/// Those that wait for a turn.
+#[derive(Clone, Copy, Default)]
+struct Queue {
+    waiting: usize,
+    /// Those that waited and do no more.
+    gone: u64,
+}
+
+/// Counted among those that wait, until this is dropped.
+struct Waiting<'a>(&'a watch::Sender<Queue>);
+
+impl<'a> Waiting<'a> {
+    fn begin(queue: &'a watch::Sender<Queue>) -> Self {
+        queue.send_modify(|queue| queue.waiting += 1);
+        Self(queue)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|queue| {
+            queue.waiting -= 1;
+            queue.gone += 1;
+        });
+    }
+}
+
+/// A turn that is over.
+struct Over<'a> {
+    _next: MutexGuard<'a, ()>,
+    queue: watch::Receiver<Queue>,
+    gone: u64,
+}
+
+impl Turns {
+    fn new() -> Self {
+        Self {
+            turns: Semaphore::new(SENDER_CHECKS_AT_ONCE),
+            queue: watch::Sender::new(Queue::default()),
+            is_next: Mutex::new(()),
+        }
+    }
+
+    async fn turn(&self) -> Option<SemaphorePermit<'_>> {
+        let _waiting = Waiting::begin(&self.queue);
+        // It fails when they are closed, which nobody does.
+        self.turns.acquire().await.ok()
+    }
+
+    /// Ends once who has a turn now has to leave it to another.
+    async fn is_over(&self) -> Over<'_> {
+        sleep(SENDER_CHECK_TURN_TIME).await;
+        let next = self.is_next.lock().await;
+        let mut queue = self.queue.subscribe();
+        // The sender lives as long as `self`.
+        let found = queue.wait_for(|queue| queue.waiting > 0).await;
+        let gone = found.map_or(0, |queue| queue.gone);
+        Over {
+            _next: next,
+            queue,
+            gone,
+        }
+    }
+}
+
+impl Over<'_> {
+    /// Leaves `turn` to the first that waits, and has it taken before another turn
+    /// is over: one that waits ends one check.
+    async fn leave(mut self, turn: Option<SemaphorePermit<'_>>) {
+        drop(turn);
+        let gone = self.gone;
+        let _ = self.queue.wait_for(|queue| queue.gone != gone).await;
+    }
 }
 
 /// What SPF says.
@@ -76,7 +166,11 @@ impl Eq for SenderCheck {}
 impl SenderChecks {
     /// Those that ask `resolver`, `clock` saying when.
     pub fn new(resolver: Arc<dyn Resolver>, clock: Arc<dyn Clock>) -> Self {
-        Self { resolver, clock }
+        Self {
+            resolver,
+            clock,
+            turns: Arc::new(Turns::new()),
+        }
     }
 
     pub(super) fn authenticator(&self, resolver: Arc<dyn Resolver>) -> MessageAuthenticator {
@@ -90,7 +184,8 @@ impl SenderChecks {
 
     /// Checks `sender`, or the name of `HELO` when there is none, for
     /// `client`, on `mail_host`. It goes on in a task of its own, for
-    /// [`SPF_TIME_MAX`] at most, and a client nobody knows needs no lookup.
+    /// [`SPF_TIME_MAX`] at most once it has its turn, and a client nobody knows
+    /// needs no lookup.
     pub fn begin(
         &self,
         client: &OriginalClient,
@@ -125,18 +220,28 @@ impl SenderChecks {
             }));
         };
         let sender = local.map(|local| format!("{local}@{domain}"));
-        let resolver = ReverseInShort::new(self.resolver());
-        let authenticator = self.authenticator(Arc::clone(&resolver) as _);
+        let checks = self.clone();
         let mail_host = mail_host.clone();
         let mut found = late.clone();
         let task = tokio::spawn(async move {
+            let turn = checks.turns.turn().await;
+            let resolver = SpfLookups::new(checks.resolver());
+            let authenticator = checks.authenticator(Arc::clone(&resolver) as _);
             let host = mail_host.as_str();
             let parameters = match &sender {
                 Some(sender) => SpfParameters::mail_from(address, &helo, host, sender),
                 None => SpfParameters::helo(address, domain.as_str(), host),
             };
-            let checked = timeout(SPF_TIME_MAX, authenticator.verify_spf(parameters)).await;
-            if let Ok(output) = checked {
+            // Those that wait for their turn do not hold what it takes.
+            let checked = Box::pin(authenticator.verify_spf(parameters));
+            let (checked, over) = tokio::select! {
+                biased;
+                checked = timeout(SPF_TIME_MAX, checked) => {
+                    (checked.ok(), None)
+                }
+                over = checks.turns.is_over() => (None, Some(over)),
+            };
+            if let Some(output) = checked {
                 found.outcome = match Outcome::from(output.result()) {
                     // The names of the client may have been a match.
                     outcome if outcome != Outcome::Pass && resolver.has_run_out() => {
@@ -146,6 +251,9 @@ impl SenderChecks {
                 };
             }
             tell.send_replace(Some(found));
+            if let Some(over) = over {
+                over.leave(turn).await;
+            }
         });
         SenderCheck(Arc::new(UnderWay {
             result,
@@ -156,6 +264,11 @@ impl SenderChecks {
 }
 
 impl SenderCheck {
+    #[cfg(test)]
+    pub(super) fn is_under_way(&self) -> bool {
+        self.0.result.borrow().is_none()
+    }
+
     /// Its result, or a temporary error when there is none at `until`.
     pub(super) async fn result(&self, until: Instant) -> SenderResult {
         let mut result = self.0.result.clone();

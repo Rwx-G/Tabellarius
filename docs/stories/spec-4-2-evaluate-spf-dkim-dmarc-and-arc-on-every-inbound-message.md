@@ -127,6 +127,13 @@ context:
 
 **Points,** initial, tuned by 4.7: `spf-fail` 1.5, `spf-softfail` 0.5, `unauthenticated` (no DMARC record, no SPF or DKIM pass) 1, `dmarc-fail` 1.5. Nothing when DMARC passes, nothing for a `temperror`. Their sum stays under the Junk threshold.
 
+**Memory (2026-12-25, with story 4.5).** What the lookups hold was neither measured nor counted. SPF begins with the first recipient, before any message: a zone of ten nested records of 64 KB full of terms of two bytes had one session hold 21 MB, and all of them 5 GB. Now:
+- An answer over TCP has 16 KiB, 128 records and as many strings, and one over UDP 1,232 bytes; a longer one is unavailable. The others on the same connection go on.
+- The records of one check have 64 KiB together once read, room for some 500 networks. More is a `permerror`, as too many lookups are.
+- 32 checks run at once, each of 175 KB at most as measured, for which 256 KiB are reserved (`SENDER_CHECKS_BYTES`, 8 MiB). The others wait for a turn. A check keeps its own for a second while others wait, and one that waits ends one.
+- The keys and the policies of a message are asked for once it is there. Eight lookups are counted for each message in the memory of the deliveries, and the layer borrows it for the others. Without it they are a `temperror`.
+- The 8 MiB come from `MIME_READ_MEMORY_MAX_BYTES`, 120 MiB instead of 128: the worst message known takes 116 MB.
+
 **Criteria read otherwise than written:**
 - *`dns` builds the `MessageAuthenticator`.* `dns` gives it its lookups instead.
 - *SPF at `MAIL FROM`.* At the first accepted recipient: strangers cannot make us query for nothing.
