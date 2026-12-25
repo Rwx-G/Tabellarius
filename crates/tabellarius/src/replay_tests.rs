@@ -35,6 +35,7 @@ use tabellarius_delivery::{
     ReceivedMail, Reception, Recipient, ReturnPath,
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
+use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
     DropReason, Envelope, Findings, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
     Recipient as EnvelopeRecipient, Returned,
@@ -1007,6 +1008,39 @@ impl Run<'_> {
         }
     }
 
+    /// Has the first account write to some of six people, then moves mail of
+    /// one of them to Junk when the variant is `DemoteAddress`: from the
+    /// position of that op, or of an earlier one.
+    async fn submit_pim(&mut self, name: &str) {
+        let home = DatabaseName::Account(account(HOME));
+        let person = |run: &mut Self| format!("user{:02}@example.net", run.generator.below(6));
+        let mut positions = Vec::new();
+        for _ in 0..2 {
+            let mut batch = Batch::new(self.actor(), Origin::User, AT);
+            let written_to = (0..=self.generator.below(3)).filter_map(|_| {
+                let name = (self.generator.below(3) == 0).then_some("User");
+                Correspondent::new(&person(self), name)
+            });
+            for op in PimOp::record(written_to.collect::<Vec<_>>()) {
+                batch.push::<PimFamily>(op);
+            }
+            let committed = self.store.submit(home, batch).await.expect("committed");
+            positions.push(committed.seq(0).expect("an op"));
+        }
+        match name {
+            "RecordRecipients" => {}
+            "DemoteAddress" => {
+                let address = AddressKey::of(&person(self)).expect("a key");
+                let moved = positions[usize::from(self.generator.below(2) == 0)];
+                self.commit(home, |_, batch| {
+                    batch.push::<PimFamily>(PimOp::demote(address, moved));
+                })
+                .await;
+            }
+            _ => panic!("no generator for {name} of pim: add one here with the variant"),
+        }
+    }
+
     /// Commits a random op of the variant `name` of `family`.
     async fn submit(&mut self, family: &str, name: &str) {
         match (family, name) {
@@ -1156,6 +1190,7 @@ impl Run<'_> {
             ("mailbox", "DeliverMessage") => self.deliver().await,
             ("mailbox", name) => self.submit_mailbox(name).await,
             ("queue", name) => self.submit_queue(name).await,
+            ("pim", name) => self.submit_pim(name).await,
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);

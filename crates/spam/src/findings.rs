@@ -16,6 +16,7 @@ use crate::facts::Facts;
 use crate::mail::Session;
 use crate::refusal::HardSignal;
 use crate::score::Score;
+use crate::standing::Standing;
 
 /// Declares [`Cause`] with the list of its values, which cannot miss one.
 macro_rules! causes {
@@ -428,11 +429,24 @@ impl ServerFindings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountFindings {
     pub(crate) found: Found,
+    pub(crate) standing: Option<Standing>,
 }
 
 impl AccountFindings {
     pub(crate) fn add(&mut self, layer: &str, report: Result<AccountReport, Cause>) {
         self.found.add(layer, report);
+    }
+
+    /// Notes that `protection` could not tell what the author is to the
+    /// account.
+    pub(crate) fn untold(&mut self, protection: &str, cause: Cause) {
+        self.found.add(protection, Err(cause));
+    }
+
+    /// What the author of the message is to the account; none when nobody
+    /// could tell, or not soon enough.
+    pub fn standing(&self) -> Option<Standing> {
+        self.standing
     }
 
     /// The sum of the points, those of the server layers not included.

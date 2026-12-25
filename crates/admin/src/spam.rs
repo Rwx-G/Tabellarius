@@ -104,6 +104,10 @@ pub enum Verdict {
         /// Whether its account protects it, which its score alone would have
         /// sent to Junk.
         protected: bool,
+        /// What its author was to the account then, by the name of the
+        /// [`Standing`](tabellarius_spam::Standing); none when nobody could
+        /// tell.
+        author: Option<String>,
         /// The layers in service then.
         layers: Vec<JudgedLayerView>,
         /// What they found, those that tell the most first.
@@ -288,6 +292,7 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             }),
             withheld_deferral: record.withheld_deferral,
             protected: record.is_protected,
+            author: record.standing.map(|standing| standing.code().to_owned()),
             layers: layers.collect(),
             signals: views(record.signals),
             signals_left_out: record.signals_left_out,

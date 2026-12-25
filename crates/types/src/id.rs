@@ -175,6 +175,16 @@ allocated_id! {
     ThreadId
 }
 
+allocated_id! {
+    /// The id of an address book, among those of its account.
+    AddressBookId
+}
+
+allocated_id! {
+    /// The id of a contact, among those of its account.
+    ContactId
+}
+
 /// Bytes of a 256-bit id: a [`QueueBlobId`] here, and the content-keyed
 /// blob id of `crypto`, which share one external form.
 pub const ID256_BYTES: usize = 32;

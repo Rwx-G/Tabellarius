@@ -1,23 +1,31 @@
 //! Runs the layers on a message, then on the copy of each account.
 
 use std::collections::HashMap;
+use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use tabellarius_store::Blocking;
 use tabellarius_types::id::AccountId;
-use tabellarius_types::limits::SPAM_EVALUATION_TIME_MAX;
+use tabellarius_types::limits::{
+    SPAM_EVALUATION_TIME_MAX, SPAM_LAYER_TIME_MAX, SPAM_STANDING_TIME,
+};
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
+use crate::author::AuthorProof;
 use crate::compute::{Compute, Lender, NoMemory, now};
 use crate::decision::{Decision, Filing, Thresholds, filing, refusal};
 use crate::findings::{AccountFindings, Cause, ServerFindings, Withheld};
-use crate::layer::{Account, InvalidLayers, Layers, Placed, Rounds};
+use crate::layer::{Account, Answer, InvalidLayers, Layers, Placed, Rounds};
 use crate::mail::Mail;
 use crate::record::VerdictRecord;
 use crate::refusal::RefusalReason;
+use crate::standing::Standing;
 
 /// Whether a message may be refused for what the filter finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +66,10 @@ pub struct AccountVerdict {
     pub decision: Decision,
     /// What explains it.
     pub record: VerdictRecord,
+    /// Whether it is Junk only for want of an answer: the author is proved, and
+    /// nobody could tell whether the account knows them. Asked again later, it
+    /// may be the Inbox.
+    pub is_unsure: bool,
     /// The account layers that were not evaluated.
     pub failures: Vec<LayerFailure>,
 }
@@ -170,6 +182,23 @@ where
     answers
 }
 
+/// The answer of a [`Protection`](crate::Protection), in the task of the
+/// caller, waited for as long as `time`, and until `end` at most.
+async fn answer_in_time<T>(
+    mut answer: Answer<'_, T>,
+    time: Duration,
+    end: Instant,
+) -> Result<T, Cause> {
+    // One that panicked is not polled again.
+    let answer = poll_fn(|context| {
+        let polled = catch_unwind(AssertUnwindSafe(|| answer.as_mut().poll(context)));
+        polled.unwrap_or(Poll::Ready(Err(Cause::Panicked)))
+    });
+    let until = end.min(sleep(time).deadline());
+    let answer = timeout_at(until, answer).await;
+    answer.unwrap_or(Err(Cause::Late))
+}
+
 fn failures<L: ?Sized, T>(
     layers: &[Placed<L>],
     answers: &[Result<T, Cause>],
@@ -231,8 +260,12 @@ impl Filter {
     /// Before the score alone refuses it, or a layer [defers](crate::ServerReport::defer)
     /// it or is [late](crate::ServerLayer::DEFERS_WHEN_LATE) for it, the protection
     /// is asked for each account, whether `refusals` are made or not: one that
-    /// protects the sender, or an answer that does not come, has the message
-    /// accepted. A hard signal needs no question.
+    /// knows the author, or an answer that does not come, has the message
+    /// accepted. That is so for an author who is proved, and against the score
+    /// for one nobody could judge too: to come again later costs a friend
+    /// little, and a forger the most. Nobody is asked when authentication says
+    /// that the author is forged: a flood of such mail opens no account. A hard
+    /// signal needs no question either.
     ///
     /// It takes [`SPAM_EVALUATION_TIME_MAX`] at most. Dropped, it leaves
     /// nothing behind but work that does not stop when it is told.
@@ -269,10 +302,15 @@ impl Filter {
         let found = refusal(&findings, (self.thresholds)().refusal);
         let is_for_the_score = found == Some(RefusalReason::ScoreTooHigh);
         let is_deferred = found.is_none() && findings.defers;
-        let is_protected = if is_for_the_score || is_deferred {
-            let protects = self.protects(pool, mail, accounts, &findings, end).await;
-            failed.extend(protects.err());
-            protects.unwrap_or(true)
+        let is_asked = match findings.author_proof() {
+            AuthorProof::NotAligned => false,
+            AuthorProof::Undetermined => is_for_the_score,
+            AuthorProof::Aligned(_) => is_for_the_score || is_deferred,
+        };
+        let is_protected = if is_asked {
+            let known = self.is_perhaps_known(mail, accounts, &findings, end).await;
+            failed.extend(known.err());
+            known.unwrap_or(true)
         } else {
             false
         };
@@ -315,6 +353,10 @@ impl Filter {
     /// Where the copy of `account` goes, once the server layers found
     /// `of_the_server` in `mail`: then or in an earlier run of the server.
     ///
+    /// The account is asked what the author is to it, for a short time, and
+    /// its layers are told, or that nobody could tell. It is asked again, for as
+    /// long as a layer, when only the answer can keep the copy out of Junk.
+    ///
     /// It takes [`SPAM_EVALUATION_TIME_MAX`] at most, and leaves what
     /// [`Filter::judge_message`] leaves when it is dropped.
     pub async fn judge_account(
@@ -326,8 +368,13 @@ impl Filter {
     ) -> AccountVerdict {
         let end = sleep(SPAM_EVALUATION_TIME_MAX).deadline();
         let means = self.means(pool);
-        let mut findings = Arc::new(AccountFindings::default());
         let mut failed = Vec::new();
+        let asked = |time| self.standing(mail, account.id, of_the_server, time, end);
+        let mut standing = asked(SPAM_STANDING_TIME).await;
+        let mut findings = Arc::new(AccountFindings {
+            standing: standing.as_ref().ok().copied(),
+            ..AccountFindings::default()
+        });
         for layers in &self.rounds.account {
             let answers = ask(layers, &means, end, |layer, compute| {
                 let (mail, account) = (Arc::clone(mail), account.clone());
@@ -351,14 +398,19 @@ impl Filter {
             of_the_server.score() + findings.score(),
             thresholds.junk,
         );
-        let is_protected = if filed == Filing::JunkUnlessProtected {
-            let of = [account.id];
-            let protects = self.protects(pool, mail, &of, of_the_server, end).await;
-            failed.extend(protects.err());
-            protects.unwrap_or(false)
-        } else {
-            false
-        };
+        let is_for_the_account = filed == Filing::JunkUnlessProtected;
+        let is_worth_a_wait = is_for_the_account && of_the_server.author_proof().is_aligned();
+        if is_worth_a_wait && standing.is_err() {
+            standing = asked(SPAM_LAYER_TIME_MAX).await;
+        }
+        let told = Arc::make_mut(&mut findings);
+        told.standing = standing.as_ref().ok().copied();
+        if let Err(failure) = standing {
+            told.untold(failure.layer, failure.cause);
+            failed.push(failure);
+        }
+        let is_protected =
+            is_for_the_account && findings.standing().is_some_and(Standing::protects);
         let decision = if filed == Filing::Inbox || is_protected {
             Decision::Inbox
         } else {
@@ -367,39 +419,45 @@ impl Filter {
         AccountVerdict {
             decision,
             record: VerdictRecord::of(of_the_server, &findings, thresholds, decision, is_protected),
+            is_unsure: is_worth_a_wait && findings.standing().is_none(),
             failures: failed,
         }
     }
 
-    /// Whether one of `accounts` protects `mail` from its score. No account
-    /// does without a protection.
-    async fn protects(
+    /// Whether the author of `mail` may be somebody one of `accounts` knows.
+    async fn is_perhaps_known(
         &self,
-        pool: &Blocking,
         mail: &Arc<Mail>,
         accounts: &[AccountId],
-        findings: &Arc<ServerFindings>,
+        findings: &ServerFindings,
         end: Instant,
     ) -> Result<bool, LayerFailure> {
-        let Some(protection) = &self.rounds.protection else {
-            return Ok(false);
+        for account in accounts {
+            let asked = self.standing(mail, *account, findings, SPAM_LAYER_TIME_MAX, end);
+            if asked.await?.may_protect() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What the author of `mail` is to `account`, asked for as long as `time`:
+    /// nobody it knows without a protection to say otherwise.
+    async fn standing(
+        &self,
+        mail: &Arc<Mail>,
+        account: AccountId,
+        findings: &ServerFindings,
+        time: Duration,
+        end: Instant,
+    ) -> Result<Standing, LayerFailure> {
+        let Some(asked) = &self.rounds.protection else {
+            return Ok(Standing::NotKnown);
         };
-        let (protections, means) = (std::slice::from_ref(protection), self.means(pool));
-        let asked = ask(protections, &means, end, |layer, _| {
-            let (mail, findings) = (Arc::clone(mail), Arc::clone(findings));
-            let accounts = accounts.to_vec();
-            Box::pin(async move {
-                for account in accounts {
-                    if layer.protects(&mail, account, &findings).await? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
-        });
-        let answer = asked.await.pop().unwrap_or(Err(Cause::Unavailable));
+        let answer = asked.protection.standing(mail, account, findings);
+        let answer = answer_in_time(answer, time, end).await;
         answer.map_err(|cause| LayerFailure {
-            layer: protection.name,
+            layer: asked.name,
             cause,
         })
     }

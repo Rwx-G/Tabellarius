@@ -11,6 +11,7 @@ use tabellarius_types::limits::{SPAM_LAYER_NAME_MAX_BYTES, SPAM_LAYER_TIME_MAX, 
 use crate::compute::{AllJobs, Compute, LayerJobs};
 use crate::findings::{AccountFindings, AccountReport, Cause, ServerFindings, ServerReport};
 use crate::mail::Mail;
+use crate::standing::Standing;
 
 /// An account a copy is judged for.
 #[derive(Clone, PartialEq, Eq)]
@@ -102,22 +103,28 @@ pub trait AccountLayer: Send + Sync + 'static {
 }
 
 /// Says whose mail an account does not lose to a score.
+///
+/// It is asked for each copy, before a message is refused for its score unless
+/// authentication says that the author is forged, and before one whose author is
+/// proved is deferred. Unlike a layer, it
+/// answers in the task of its caller, so that one that is dropped has let go of
+/// all it held.
 pub trait Protection: Send + Sync + 'static {
     /// Its name in the metrics, which never changes.
     const NAME: &'static str;
 
-    /// Whether `account` has `mail` out of Junk, and not refused, whatever its
-    /// score. What the server layers found says whether the sender is who it
-    /// claims to be. It never blocks its thread.
-    fn protects(
+    /// What the author of `mail` is to `account`. What the server layers found
+    /// says whether the author is who the message says. It never blocks its
+    /// thread.
+    fn standing(
         &self,
         mail: &Arc<Mail>,
         account: AccountId,
         of_the_server: &ServerFindings,
-    ) -> impl Future<Output = Result<bool, Cause>> + Send;
+    ) -> impl Future<Output = Result<Standing, Cause>> + Send;
 }
 
-type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, Cause>> + Send + 'a>>;
+pub(crate) type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, Cause>> + Send + 'a>>;
 
 /// What a [`ServerLayer`] is asked, whichever it is.
 pub(crate) trait AnyServerLayer: Send + Sync {
@@ -174,22 +181,22 @@ impl<L: AccountLayer> AnyAccountLayer for L {
 
 /// What a [`Protection`] is asked, whichever it is.
 pub(crate) trait AnyProtection: Send + Sync {
-    fn protects<'a>(
+    fn standing<'a>(
         &'a self,
         mail: &'a Arc<Mail>,
         account: AccountId,
         of_the_server: &'a ServerFindings,
-    ) -> Answer<'a, bool>;
+    ) -> Answer<'a, Standing>;
 }
 
 impl<P: Protection> AnyProtection for P {
-    fn protects<'a>(
+    fn standing<'a>(
         &'a self,
         mail: &'a Arc<Mail>,
         account: AccountId,
         of_the_server: &'a ServerFindings,
-    ) -> Answer<'a, bool> {
-        Box::pin(Protection::protects(self, mail, account, of_the_server))
+    ) -> Answer<'a, Standing> {
+        Box::pin(Protection::standing(self, mail, account, of_the_server))
     }
 }
 
@@ -212,6 +219,12 @@ impl<L: ?Sized> Clone for Placed<L> {
             jobs: self.jobs.clone(),
         }
     }
+}
+
+/// The protection of a filter.
+pub(crate) struct Protecting {
+    pub(crate) name: &'static str,
+    pub(crate) protection: Box<dyn AnyProtection>,
 }
 
 /// What a layer is before the jobs of the filter are there.
@@ -312,14 +325,14 @@ pub enum InvalidLayers {
 pub struct Layers {
     server: Vec<ServerRound>,
     account: Vec<AccountRound>,
-    protection: Option<Added<dyn AnyProtection>>,
+    protection: Option<Protecting>,
 }
 
 /// The layers as a filter runs them.
 pub(crate) struct Rounds {
     pub(crate) server: Vec<Vec<Placed<dyn AnyServerLayer>>>,
     pub(crate) account: Vec<Vec<Placed<dyn AnyAccountLayer>>>,
-    pub(crate) protection: Option<Placed<dyn AnyProtection>>,
+    pub(crate) protection: Option<Protecting>,
 }
 
 impl Layers {
@@ -346,11 +359,9 @@ impl Layers {
     #[must_use]
     pub fn protected_by<P: Protection>(mut self, protection: P) -> Self {
         const { assert!(fits(P::NAME), "the name of a protection is a short text") };
-        self.protection = Some(Added {
+        self.protection = Some(Protecting {
             name: P::NAME,
-            time: SPAM_LAYER_TIME_MAX,
-            defers_when_late: false,
-            layer: Arc::new(protection),
+            protection: Box::new(protection),
         });
         self
     }
@@ -386,7 +397,7 @@ impl Layers {
         Ok(Rounds {
             server: self.server.into_iter().map(placed_server).collect(),
             account: self.account.into_iter().map(placed_account).collect(),
-            protection: self.protection.map(|protection| protection.placed(&jobs)),
+            protection: self.protection,
         })
     }
 }

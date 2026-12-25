@@ -22,6 +22,7 @@ use crate::findings::{
     AccountFindings, Found, JudgedLayer, ServerFindings, Signal, Withheld, short, sort_by_weight,
 };
 use crate::score::Score;
+use crate::standing::Standing;
 
 /// The most bytes `postcard` takes for the length of a list, more than for the
 /// empty one.
@@ -132,6 +133,7 @@ struct VerdictV1 {
     signals_left_out: u32,
     withheld_deferral: bool,
     authentication: Vec<MethodResultV1>,
+    standing: Option<Standing>,
 }
 
 const VERDICT_V1: u8 = 1;
@@ -164,6 +166,9 @@ pub struct VerdictRecord {
     /// What was found of who sent the message, as its `Authentication-Results`
     /// header says it. Empty for a message no client sent.
     pub authentication: Vec<MethodResult>,
+    /// What the author was to the account then, wherever the copy went; none
+    /// when nobody could tell.
+    pub standing: Option<Standing>,
 }
 
 impl VerdictRecord {
@@ -189,6 +194,7 @@ impl VerdictRecord {
             authentication: server
                 .authentication()
                 .map_or_else(Vec::new, |found| found.results().to_vec()),
+            standing: account.standing,
         }
     }
 
@@ -209,6 +215,7 @@ impl VerdictRecord {
             signals_left_out: u32::MAX,
             withheld_deferral: self.withheld_deferral,
             authentication: self.authentication.iter().map(From::from).collect(),
+            standing: self.standing,
         };
         let taken = in_format(VERDICT_V1, &record)?.len();
         record.signals.clone_from(&self.signals);
@@ -250,6 +257,7 @@ impl From<VerdictV1> for VerdictRecord {
             signals_left_out: record.signals_left_out,
             withheld_deferral: record.withheld_deferral,
             authentication: read_results(record.authentication),
+            standing: record.standing,
         }
     }
 }
@@ -399,6 +407,7 @@ mod tests {
         let mut account = AccountFindings::default();
         let report = AccountReport::new().signal("learned", Score::hundredths(-125), None);
         account.add("words", Ok(report));
+        account.standing = Some(Standing::Known(server.author_proof()));
         (server, account)
     }
 

@@ -105,6 +105,11 @@ impl AuthorProof {
             (false, false) => None,
         }
     }
+
+    /// Whether the author is proved.
+    pub const fn is_aligned(self) -> bool {
+        matches!(self, Self::Aligned(_))
+    }
 }
 
 #[cfg(test)]

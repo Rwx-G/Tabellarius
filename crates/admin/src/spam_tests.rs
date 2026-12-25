@@ -74,7 +74,9 @@ fn the_largest_answers_are_within_what_a_command_reads() {
                 }),
                 withheld_deferral: false,
                 protected: false,
-                layers: vec![layer; SPAM_LAYERS_MAX],
+                author: Some("a".repeat(SPAM_LAYER_NAME_MAX_BYTES)),
+                // The protection is named beside them when it could not tell.
+                layers: vec![layer; SPAM_LAYERS_MAX + 1],
                 signals,
                 signals_left_out: u32::MAX,
                 authentication: authentication(),

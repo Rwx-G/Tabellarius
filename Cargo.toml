@@ -110,6 +110,7 @@ tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-http = { path = "crates/http" }
 tabellarius-imap = { path = "crates/imap" }
 tabellarius-mime = { path = "crates/mime" }
+tabellarius-pim = { path = "crates/pim" }
 tabellarius-query = { path = "crates/query" }
 tabellarius-queue = { path = "crates/queue" }
 tabellarius-sandbox = { path = "crates/sandbox" }

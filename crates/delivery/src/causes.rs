@@ -37,6 +37,9 @@ pub(crate) enum Cause {
     Files,
     /// The database of the account failed or refused the copy.
     Database,
+    /// The account cannot say whether it knows the author, who is proved, and
+    /// the score has the copy go to Junk unless it does.
+    AuthorUntold,
     /// The server stops.
     Stopping,
 }
@@ -123,6 +126,7 @@ impl fmt::Display for Cause {
             Cause::NoStore => "the account has no store yet",
             Cause::Files => "the files of the account cannot be read or written",
             Cause::Database => "the database of the account failed",
+            Cause::AuthorUntold => "the account cannot say whether it knows the author",
             Cause::Stopping => "the server stops",
         })
     }
@@ -168,6 +172,7 @@ impl Failure {
                 cause: Cause::of_body_io(*kind),
                 io: Some(*kind),
             },
+            CopyError::Delivery(DeliveryError::AuthorUntold) => Cause::AuthorUntold.into(),
             CopyError::AccountHangs => Cause::TooLong.into(),
             // They are about the recipients, of which a copy has one that was
             // looked up, or about a message that is not recorded yet.
@@ -261,6 +266,9 @@ mod tests {
         assert_eq!(of_store(StoreError::EmptyBatch), Cause::Database);
         let hangs = Failure::of_copy(&CopyError::AccountHangs);
         assert_eq!(hangs.cause, Cause::TooLong);
+        let untold = Failure::of_copy(&DeliveryError::AuthorUntold.into());
+        assert_eq!(untold.cause, Cause::AuthorUntold);
+        assert!(!untold.cause.is_loss());
         assert_eq!(of_store(StoreError::Closed), Cause::Stopping);
     }
 }

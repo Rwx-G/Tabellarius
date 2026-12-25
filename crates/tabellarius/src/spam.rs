@@ -7,8 +7,8 @@ use std::time::Duration;
 use tabellarius_delivery::{Delivery, Judgements, Refused};
 use tabellarius_sandbox::Sandbox;
 use tabellarius_spam::{
-    Decision, Filter, InvalidLayers, LayerFailure, Layers, Pictures, Rejection,
-    SenderAuthentication, SenderChecks, ServerRound, log_rejection,
+    Decision, Filter, InvalidLayers, KnownCorrespondents, LayerFailure, Layers, Pictures,
+    Rejection, SenderAuthentication, SenderChecks, ServerRound, log_rejection,
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
@@ -23,17 +23,21 @@ use crate::settings::SpamSettings;
 
 /// The layers of this server: who sent a message, found out with `senders`, and
 /// what its pictures are, which `sandbox` looks at. The pictures give no points:
-/// what is known of them is for the layers to come.
+/// what is known of them is for the layers to come. The mail of those an
+/// account knows is protected by its books in `store`.
 pub(crate) fn server_layers(
     senders: SenderChecks,
     sandbox: Arc<Sandbox>,
     settings: &SpamSettings,
+    store: &Arc<Store>,
 ) -> Layers {
     let authentication = SenderAuthentication::new(senders, settings.trusted_forwarders());
     let first = ServerRound::new()
         .with(authentication)
         .with(Pictures::new(sandbox));
-    Layers::none().then_server(first)
+    Layers::none()
+        .then_server(first)
+        .protected_by(KnownCorrespondents::new(store))
 }
 
 /// The deliveries judged by `layers`, at the thresholds of `settings`.

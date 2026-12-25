@@ -60,6 +60,7 @@ tabellarius-delivery = { path = "../crates/delivery" }
 tabellarius-directory = { path = "../crates/directory" }
 tabellarius-imap = { path = "../crates/imap" }
 tabellarius-mime = { path = "../crates/mime" }
+tabellarius-pim = { path = "../crates/pim" }
 tabellarius-query = { path = "../crates/query" }
 tabellarius-queue = { path = "../crates/queue" }
 tabellarius-sandbox = { path = "../crates/sandbox", features = ["fuzzing"] }

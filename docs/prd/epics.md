@@ -2743,7 +2743,7 @@ So that the next similar message is filed correctly without any setting.
 
 **Given** a User who moves mail from a Known correspondent address to Junk
 **When** the learner applies it
-**Then** that address loses Known correspondent status for that account through a `pim` op (FR-32), unless the verdict says that the message was not aligned with its `From` domain: a forged message must not cost the real correspondent their status (from story 4.3)
+**Then** that address loses Known correspondent status for that account through a `pim` op (FR-32), only when the verdict says that the message was aligned with its `From` domain: a message that was forged, or that nothing proved, must not cost the real correspondent their status (from story 4.3)
 
 **Given** the replay property test (PR tier)
 **When** it runs with the new op variants
@@ -3468,6 +3468,10 @@ So that nothing is lost at Cutover and my contacts count as Known correspondents
 **Given** an imported address book holding a sender's address
 **When** mail from that address with aligned authentication is scored
 **Then** the sender is a Known correspondent (FR-32)
+
+**Given** a contact whose mail the User moved to Junk after it was imported
+**When** the same card is imported again, changed or not
+**Then** its address is not vouched for again and stays without the status, since only an act of the User gives it back (from story 4.3)
 
 **Given** a re-run
 **When** items were added, changed or removed in Radicale
@@ -5507,6 +5511,7 @@ So that deleted Users' data is really gone and I can tell when it is gone from b
 **When** the PR-tier test dumps every store and lists the data directory
 **Then** no row, file or live key names the account, except audit entries under its pseudonym
 **And** every table registered with a personal-data category in the AD-17 registry has a deletion hook exercised by this test
+**And** the account of the test had contacts in its address books, Collected recipients included, and none of `address_books`, `contacts` and `contact_addresses` is left of it (from story 4.3)
 
 **Given** the purge has committed
 **When** the next verified backup snapshot of `global.db` and `queue.db` completes

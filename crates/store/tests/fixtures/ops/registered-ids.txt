@@ -82,3 +82,5 @@
 10 auth 7 CreateAppPassword grows
 10 auth 8 RevokeAppPassword does-not-grow
 10 auth 9 RehashAppPassword grows
+13 pim 1 RecordRecipients grows
+13 pim 2 DemoteAddress grows

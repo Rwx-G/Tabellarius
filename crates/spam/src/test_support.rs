@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tabellarius_pim::PimFamily;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
     DatabaseName, JOURNAL_COMMIT_INTERVAL, KeyringFamily, Registry, SequenceFamily, Store,
@@ -19,7 +20,7 @@ pub(crate) const AT: i64 = 1_796_515_200_000;
 pub(crate) struct Site {
     root: PathBuf,
     clock: Arc<ManualClock>,
-    pub(crate) store: Option<Store>,
+    pub(crate) store: Option<Arc<Store>>,
 }
 
 impl Drop for Site {
@@ -51,22 +52,24 @@ impl Site {
             .family::<KeyringFamily>()
             .family::<SequenceFamily>()
             .family::<SpamFamily>()
+            .family::<PimFamily>()
             .build()
             .expect("registry");
         let keys = test_master_keys(&self.root.join("credentials")).expect("KEK");
         let data = self.root.join("data");
         let clock = Arc::clone(&self.clock);
         let store = Store::open(data, keys, Arc::new(registry), clock).await;
-        self.store = Some(store.expect("opened"));
+        self.store = Some(Arc::new(store.expect("opened")));
     }
 
     pub(crate) async fn start_again(&mut self) {
-        let store = self.store.take().expect("open");
+        let store = self.store.take().and_then(Arc::into_inner);
+        let store = store.expect("the last holder");
         store.close().await.expect("closed");
         self.start().await;
     }
 
-    pub(crate) fn store(&self) -> &Store {
+    pub(crate) fn store(&self) -> &Arc<Store> {
         self.store.as_ref().expect("open")
     }
 

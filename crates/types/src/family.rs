@@ -102,6 +102,13 @@ impl FamilyId {
         name: "spam",
     };
 
+    /// The address books of `pim` in each `account.db`, Collected recipients
+    /// among them (AD-4).
+    pub const PIM: FamilyId = FamilyId {
+        code: 13,
+        name: "pim",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -116,6 +123,7 @@ impl FamilyId {
         FamilyId::AUTH,
         FamilyId::SEARCH,
         FamilyId::SPAM,
+        FamilyId::PIM,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).

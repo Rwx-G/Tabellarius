@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 tabellarius-directory.workspace = true
 tabellarius-mime.workspace = true
+tabellarius-pim.workspace = true
 tabellarius-queue.workspace = true
 tabellarius-search.workspace = true
 tabellarius-spam.workspace = true

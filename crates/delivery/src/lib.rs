@@ -38,6 +38,13 @@
 //! what its row had no room for. It waits for the same turns, one at a time,
 //! so mail waits for one reading more at most.
 //!
+//! # Mail that leaves
+//!
+//! Whom a User writes to becomes a Known correspondent of the account
+//! ([`tabellarius_pim`]), whose mail the spam filter protects.
+//! [`OutgoingMail::correspondents`] gives the ops for that, and
+//! [`adds_correspondents`] says for which [`OutgoingOrigin`] there are any.
+//!
 //! # Mail for several accounts
 //!
 //! [`Reception::receive`] is what a session calls for the mail it takes, and
@@ -95,9 +102,11 @@ mod flows;
 mod gauge;
 mod holds;
 mod metadata;
+mod outgoing;
 mod pipeline;
 mod read_again;
 mod reception;
+mod silences;
 mod steps;
 mod tasks;
 mod trace;
@@ -107,6 +116,7 @@ mod turns;
 pub use append::{AppendError, AppendTarget, AppendedBytes};
 pub use content::{IncomingMessage, MayBeStored};
 pub use fan_out::FanOut;
+pub use outgoing::{OutgoingMail, OutgoingOrigin, adds_correspondents};
 pub use pipeline::{
     Delivered, Delivery, DeliveryError, Judgements, ReadingTurn, Recipient, Refused, TakenMemory,
 };

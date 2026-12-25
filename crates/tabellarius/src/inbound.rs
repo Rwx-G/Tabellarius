@@ -292,6 +292,8 @@ fn outcome_of(error: &ReceiveError) -> Outcome {
             DeliveryError::Deferred => Outcome::Deferred,
             // Too late, or the server stops: the sender tries again.
             DeliveryError::GivenUp => Outcome::Temporary,
+            // Its account answers when the sender tries again.
+            DeliveryError::AuthorUntold => Outcome::Temporary,
             // The disk, the store, or a spool file that changed.
             DeliveryError::Unreadable(_) | DeliveryError::NotStored(_) => Outcome::Temporary,
             // An account is closed long before it is gone, and a closed one

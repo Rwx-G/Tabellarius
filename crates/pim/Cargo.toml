@@ -1,0 +1,21 @@
+[package]
+name = "tabellarius-pim"
+description = "The address books of Tabellarius: whom each User knows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+tabellarius-store.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The test KEK, and an account to have books in.
+tabellarius-store = { workspace = true, features = ["test-families"] }
+tokio = { workspace = true, features = ["macros", "rt"] }

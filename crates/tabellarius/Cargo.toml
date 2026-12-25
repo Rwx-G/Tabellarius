@@ -34,6 +34,7 @@ tabellarius-dns.workspace = true
 tabellarius-dnscheck.workspace = true
 tabellarius-http.workspace = true
 tabellarius-imap.workspace = true
+tabellarius-pim.workspace = true
 tabellarius-queue.workspace = true
 tabellarius-sandbox.workspace = true
 tabellarius-search.workspace = true

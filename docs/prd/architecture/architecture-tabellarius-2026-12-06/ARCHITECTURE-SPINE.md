@@ -156,7 +156,8 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `account.db` | Bayes tokens, per-account spam statistics | `spam` | derived |
 | `account.db` | the verdict of each message, as bytes only `spam` reads (`verdicts`) | `store` | op-logged |
 | `account.db` | per-message training state | `spam` | op-logged |
-| `account.db` | calendars, address books, Collected recipients | `pim` | op-logged |
+| `account.db` | address books, contacts and the addresses they are found by (`address_books`, `contacts`, `contact_addresses`); Collected recipients is a book with a role | `pim` | op-logged |
+| `account.db` | calendars | `pim` | op-logged |
 | `account.db` | Sieve scripts, vacation, User Forwarding, redirect confirmations | `filters` | op-logged |
 | `account.db` | JMAP Identities (id, address, display name, reply-to, signatures; plus-address Identities included) | `directory` | op-logged |
 | `account.db` | per-sender remote image allowances | `content` | op-logged |

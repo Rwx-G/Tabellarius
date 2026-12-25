@@ -13,6 +13,13 @@
 //!   nothing one account says can cause it: the function that refuses takes
 //!   no [`AccountFindings`].
 //!
+//! Before the account layers, a [`Protection`] says what the author of the
+//! message is to the account ([`Standing`]), which they can read. The mail of
+//! somebody the account knows, proved to be so, stays out of Junk whatever its
+//! score. When no answer comes and it would change that, the verdict is
+//! [unsure](AccountVerdict::is_unsure). [`KnownCorrespondents`] is the one of
+//! the server.
+//!
 //! A layer waits for what it asks the network or the store. Work on the bytes
 //! of the message goes through [`Compute::run`], on the blocking pool, and
 //! stops when its [`Budget`] says so. Memory beside that of the message comes
@@ -71,6 +78,7 @@ mod refusal;
 mod rejections;
 pub mod reputation;
 mod score;
+mod standing;
 #[cfg(test)]
 mod test_support;
 
@@ -100,3 +108,4 @@ pub use rejections::{
     RejectionQuery, log_rejection, prune_rejections, rejections,
 };
 pub use score::Score;
+pub use standing::{KnownCorrespondents, Standing};

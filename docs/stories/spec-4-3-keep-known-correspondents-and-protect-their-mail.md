@@ -2,9 +2,9 @@
 title: 'Story 4.3: Keep Known correspondents and protect their mail'
 type: 'feature'
 created: '2026-12-25'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
-review_loop_iteration: 0
+review_loop_iteration: 2
 context:
   - '{project-root}/docs/stories/epic-4-context.md'
   - '{project-root}/docs/stories/spec-4-1-score-every-message-and-decide-inbox-junk-or-refusal.md'
@@ -78,13 +78,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- `FamilyId::PIM`, ids of books and contacts, limits
-- [ ] `crates/pim` -- the family, the address key, `is_known`, functions that return ops for the batch of a caller; lifecycle: `Identity`, kept while the account exists, deleted with it, residue in the op log; it says that epic 10 adds the deletion of one entry
-- [ ] `crates/spam` -- `author`, `AuthorProof`, `ServerReport::author_proof`, `Standing` as the answer of `Protection`, `KnownCorrespondents` over `pim`; both records extended
-- [ ] `crates/delivery` -- `OutgoingOrigin`, the pure function, and the ops for a composed message
-- [ ] `crates/tabellarius`, `crates/admin` -- family registered, protection in service, one line of `explain` for the standing, without the address
-- [ ] golden fixtures, `registered-ids.txt`, replay generator, property test of the two ops in any order against a model
-- [ ] spine AD-4 (the three tables), epics 6.4 and 4.12 (Design Notes), `docs/testing.md`, `CHANGELOG.md`
+- [x] `crates/types` -- `FamilyId::PIM`, ids of books and contacts, limits
+- [x] `crates/pim` -- the family, the address key, `is_known`, functions that return ops for the batch of a caller; lifecycle: `Identity`, kept while the account exists, deleted with it, residue in the op log; it says that epic 10 adds the deletion of one entry
+- [x] `crates/spam` -- `author`, `AuthorProof`, `ServerReport::author_proof`, `Standing` as the answer of `Protection`, `KnownCorrespondents` over `pim`; both records extended
+- [x] `crates/delivery` -- `OutgoingOrigin`, the pure function, and the ops for a composed message
+- [x] `crates/tabellarius`, `crates/admin` -- family registered, protection in service, one line of `explain` for the standing, without the address
+- [x] golden fixtures, `registered-ids.txt`, replay generator, property test of the two ops in any order against a model
+- [x] spine AD-4 (the three tables), epics 6.4 and 4.12 (Design Notes), `docs/testing.md`, `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given each value of `OutgoingOrigin::ALL`, automatic or not, when the function decides, then only a User submission that is not automatic adds
@@ -120,8 +120,10 @@ No report, or a layer not evaluated, is *undetermined*. Until 4.2 lands, tests g
 **What is visible.** `explain` tells the standing, and its reading is audited already. No command lists entries: they are the contacts of a User, whose editing is story 10.6, and no released path writes one before submission exists. The protection is in service at once, and finds nobody until then. So the Shadow report has no Known correspondent either before the import of epic 6.
 
 **Criteria read otherwise than written:**
-- *Retention.* "Until the User deletes the entry" waits for epic 10, which brings that op and its hook. Until then an entry goes with its account. `DemoteAddress` is here, for 4.12.
-- *Story 4.12, demotion.* As written, a User who moves a forged message to Junk takes the status from the friend it imitates. 4.12 should demote only when the record of the message does not say "not aligned". The record kept here lets it.
+- *Deferral.* It is lifted only for an author who is proved. An undetermined one is spared the refusal by score alone: to come again later costs a friend little, and a forger the most.
+- *An account that does not answer.* Its own failure never sends the mail of a proven author to Junk at once: the copy of a record is made later (`SPAM_STANDING_RECORD_WAIT_MAX`), a direct delivery is a temporary failure (`SPAM_STANDING_SENDER_WAIT_MAX`, for each account). Both count from the first silence, in memory, so a restart begins them again. A silence ends when the books are read for a message, which the standing `no-author` is no sign of, or when nobody met it for `SPAM_STANDING_FORGOTTEN_AFTER`. A sender that waits longer than that between two tries is not filed before the account answers: its own queue is the bound. The mail of others waits `SPAM_STANDING_TIME` at most.
+- *Retention.* The book of the Collected recipients keeps `PIM_COLLECTED_MAX` contacts, and those the User has not written to for the longest time leave. The review asked for it, so `RecordRecipients` does delete, in that book alone. "Until the User deletes the entry" waits for epic 10, which brings that op and its hook. Until then an entry goes with its account. `DemoteAddress` is here, for 4.12.
+- *Story 4.12, demotion.* As written, a User who moves a forged message to Junk takes the status from the friend it imitates. 4.12 demotes only when the record of the message says that the author was aligned. The record kept here lets it.
 
 ## Verification
 
@@ -129,3 +131,21 @@ No report, or a layer not evaluated, is *undetermined*. Until 4.2 lands, tests g
 - `sh scripts/check.sh pr` -- expected: exit 0
 - `sh scripts/check.sh kills`, `throughput`, `memory` -- expected: exit 0
 - `sh tests/e2e/run.sh` -- expected: exit 0
+
+## Review Triage Log
+
+Two independent reviews of 2026-12-25. The second one read the retries alone: nothing is lost, delivered twice or left in clear.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1-M1 | A friend whom nothing proves passes a deferral | patch | A deferral is lifted for an aligned author alone |
+| 1-M2 | A busy account sends a proven friend to Junk, and holds the mail of strangers | patch | The copy comes again for a bounded time, then goes to Junk with the cause; the first question is short |
+| 1-M3 | No test holds the protection against a forged message below the refusal score | patch | Every proof in a unit test, and over a socket |
+| 1-L1, L2 | The `author` line is not tested; waits of the inbound tests have no bound | patch | Tested; bounded |
+| 1-L3 | The book of the Collected recipients grows for ever | patch | `PIM_COLLECTED_MAX`, held by the op |
+| 1-L4, L5, L7 | Rules for later stories | plan | Lines in stories 4.12, 6.4 and 12.5 |
+| 1-L6 | The change log promises too much | patch | Corrected |
+| 2-1 | A message without an author the books can hold ends a silence | patch | The standing `no-author`: the protection says that it read no book |
+| 2-2 | One old silence takes the whole wait from the next one | patch | The last time a silence was met is kept too, and it is forgotten after `SPAM_STANDING_FORGOTTEN_AFTER` |
+| 2-3 | A record older than its wait is not waited for | patch | One state for both paths, where a record counts from its first silence in this run |
+| 2-4 | No test holds that the friend is told to come again, nor what ends a silence | patch | A socket test; the mail that ends none, against real books |

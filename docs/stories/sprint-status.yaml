@@ -92,7 +92,7 @@ development_status:
   epic-4: in-progress
   4-1-score-every-message-and-decide-inbox-junk-or-refusal: done
   4-2-evaluate-spf-dkim-dmarc-and-arc-on-every-inbound-message: done
-  4-3-keep-known-correspondents-and-protect-their-mail: backlog
+  4-3-keep-known-correspondents-and-protect-their-mail: done
   4-4-enable-only-reputation-services-whose-terms-allow-the-deploy: done
   4-5-score-connection-and-envelope-greylisting-only-suspicious-se: backlog
   4-6-sanitize-message-html-and-css: done

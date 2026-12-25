@@ -14,6 +14,7 @@ use tokio::sync::Barrier;
 use tokio::time::timeout;
 
 use super::*;
+use crate::author::AlignedBy;
 use crate::compute::Borrowed;
 use crate::facts::Facts;
 use crate::findings::{AccountReport, ServerReport};
@@ -159,24 +160,48 @@ impl<N: Named> AccountLayer for Points<N> {
     }
 }
 
-/// Protects the messages of some accounts, or fails.
+/// Some accounts know the author of every message, or nobody can tell.
 struct Protects(Result<Vec<AccountId>, Cause>);
 
 impl Protection for Protects {
     const NAME: &'static str = "protects";
 
-    async fn protects(
+    async fn standing(
         &self,
         _: &Arc<Mail>,
         account: AccountId,
-        _: &ServerFindings,
-    ) -> Result<bool, Cause> {
-        self.0
-            .as_ref()
-            .map(|of| of.contains(&account))
-            .map_err(|cause| *cause)
+        of_the_server: &ServerFindings,
+    ) -> Result<Standing, Cause> {
+        Ok(
+            if self.0.as_ref().map_err(|cause| *cause)?.contains(&account) {
+                Standing::Known(of_the_server.author_proof())
+            } else {
+                Standing::NotKnown
+            },
+        )
     }
 }
+
+/// Never answers, or panics.
+struct Broken {
+    panics: bool,
+}
+
+impl Protection for Broken {
+    const NAME: &'static str = "broken";
+
+    async fn standing(
+        &self,
+        _: &Arc<Mail>,
+        _: AccountId,
+        _: &ServerFindings,
+    ) -> Result<Standing, Cause> {
+        assert!(!self.panics, "on purpose");
+        std::future::pending().await
+    }
+}
+
+const ALIGNED: AuthorProof = AuthorProof::Aligned(AlignedBy::Dkim);
 
 fn number(number: u64) -> AccountId {
     AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
@@ -590,7 +615,7 @@ async fn a_judgement_that_is_dropped_leaves_nothing_behind() {
 async fn a_refusal_for_the_score_is_withheld_for_one_protected_account() {
     let of = |protection| {
         Layers::none()
-            .then_server(ServerRound::new().with(finds::<First>(points(15))))
+            .then_server(ServerRound::new().with(finds::<First>(points(15).author_proof(ALIGNED))))
             .protected_by(protection)
     };
     let nobody = Judge::with("nobody", of(Protects(Ok(vec![number(9)])))).await;
@@ -621,7 +646,7 @@ async fn a_refusal_for_the_score_is_withheld_for_one_protected_account() {
 #[tokio::test]
 async fn a_protected_account_has_a_message_below_the_refusal_in_its_inbox() {
     let layers = Layers::none()
-        .then_server(ServerRound::new().with(finds::<First>(points(6))))
+        .then_server(ServerRound::new().with(finds::<First>(points(6).author_proof(ALIGNED))))
         .protected_by(Protects(Ok(vec![number(1)])));
     let judge = Judge::with("protected", layers).await;
     let verdict = judge.one().await;
@@ -629,10 +654,110 @@ async fn a_protected_account_has_a_message_below_the_refusal_in_its_inbox() {
     assert_eq!(judge.copy(&verdict, 2).await.decision, Decision::Junk);
 }
 
+/// Its friends are not turned away while a resolver is down, nor is whoever
+/// takes their name let in.
+#[tokio::test]
+async fn mail_that_may_be_that_of_a_known_author_is_accepted_and_goes_to_junk() {
+    for (proof, score, refusal) in [
+        (AuthorProof::Undetermined, 15, None),
+        (AuthorProof::Undetermined, 6, None),
+        (
+            AuthorProof::NotAligned,
+            15,
+            Some(RefusalReason::ScoreTooHigh),
+        ),
+        (AuthorProof::NotAligned, 6, None),
+    ] {
+        let report = points(score).author_proof(proof);
+        let layers = Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(report)))
+            .protected_by(Protects(Ok(vec![number(1)])));
+        let judge = Judge::with(&format!("proof-{proof:?}-{score}"), layers).await;
+        let verdict = judge.one().await;
+        assert_eq!(verdict.refusal, refusal, "{proof:?} {score}");
+        let copy = judge.copy(&verdict, 1).await;
+        assert_eq!(copy.decision, Decision::Junk, "{proof:?} {score}");
+        assert_eq!(copy.record.standing, Some(Standing::Known(proof)));
+        assert!(!copy.record.is_protected);
+    }
+}
+
+/// Reads what the author is to the account.
+struct ReadsStanding;
+
+impl AccountLayer for ReadsStanding {
+    const NAME: &'static str = "reads-standing";
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &Account,
+        _: &ServerFindings,
+        earlier: &AccountFindings,
+        _: &Compute,
+    ) -> Result<AccountReport, Cause> {
+        let standing = earlier.standing().map_or("untold", Standing::code);
+        Ok(AccountReport::new().signal(standing, Score::ZERO, None))
+    }
+}
+
+/// The score decides nothing here: the standing is told all the same.
+#[tokio::test]
+async fn the_standing_is_asked_for_each_copy_read_by_its_layers_and_kept() {
+    let of = |protection| {
+        let report = ServerReport::new().author_proof(ALIGNED);
+        Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(report)))
+            .then_account(AccountRound::new().with(ReadsStanding))
+            .protected_by(protection)
+    };
+    let judge = Judge::with("standing", of(Protects(Ok(vec![number(1)])))).await;
+    let verdict = judge.message(&[1, 2], Refusals::Made).await;
+    let silent = Judge::with("untold", of(Protects(Err(Cause::Unavailable)))).await;
+    for (judge, id, standing) in [
+        (&judge, 1, Some(Standing::Known(ALIGNED))),
+        (&judge, 2, Some(Standing::NotKnown)),
+        (&silent, 1, None),
+    ] {
+        let copy = judge.copy(&verdict, id).await;
+        assert_eq!(copy.decision, Decision::Inbox);
+        assert_eq!(copy.record.standing, standing);
+        let read = copy.record.signals.iter().map(|signal| &*signal.name);
+        let read: Vec<_> = read.collect();
+        assert_eq!(read, [standing.map_or("untold", Standing::code)]);
+        assert_eq!(copy.failures.len(), usize::from(standing.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn a_protection_that_panics_or_is_late_leaves_the_message_in_junk() {
+    for (panics, cause) in [(true, Cause::Panicked), (false, Cause::Late)] {
+        let report = points(15).author_proof(ALIGNED);
+        let layers = Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(report)))
+            .protected_by(Broken { panics });
+        let judge = Judge::with(&format!("protection-{panics}"), layers).await;
+        tokio::time::pause();
+        let verdict = judge.one().await;
+        let copy = judge.copy(&verdict, 1).await;
+        tokio::time::resume();
+        assert_eq!(verdict.refusal, None);
+        assert_eq!(copy.decision, Decision::Junk);
+        assert_eq!(copy.record.standing, None);
+        assert!(copy.is_unsure);
+        let layer = Broken::NAME;
+        for failures in [verdict.failures, copy.failures] {
+            assert_eq!(failures, [LayerFailure { layer, cause }]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_hard_signal_passes_over_the_protection() {
     for &signal in HardSignal::ALL {
-        let report = ServerReport::new().refuse(signal, None);
+        let report = ServerReport::new()
+            .refuse(signal, None)
+            .author_proof(ALIGNED);
         let layers = Layers::none()
             .then_server(ServerRound::new().with(finds::<First>(report)))
             .protected_by(Protects(Ok(vec![number(1)])));
@@ -685,13 +810,17 @@ struct Proven;
 impl Protection for Proven {
     const NAME: &'static str = "proven";
 
-    async fn protects(
+    async fn standing(
         &self,
         _: &Arc<Mail>,
         _: AccountId,
         found: &ServerFindings,
-    ) -> Result<bool, Cause> {
-        Ok(found.facts().has_token("proven"))
+    ) -> Result<Standing, Cause> {
+        Ok(if found.facts().has_token("proven") {
+            Standing::Known(ALIGNED)
+        } else {
+            Standing::NotKnown
+        })
     }
 }
 
@@ -818,44 +947,48 @@ async fn a_withheld_refusal_says_whether_a_protection_holds_it_back() {
     }
 }
 
+/// To come again later costs a friend little: only one who is proved is spared.
 #[tokio::test]
 async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused() {
-    let defers = || ServerReport::new().defer("unknown", Some("first contact"));
-    let refuses = || defers().refuse(HardSignal::DmarcReject, None);
-    let spam = || defers().signal("points", Score::points(15), None);
-    let (nobody, one) = (vec![number(9)], vec![number(1)]);
+    let defers = |proof| {
+        let report = ServerReport::new().defer("unknown", Some("first contact"));
+        report.author_proof(proof)
+    };
+    let refuses = defers(ALIGNED).refuse(HardSignal::DmarcReject, None);
+    let spam = |proof| defers(proof).signal("points", Score::points(15), None);
+    let (undetermined, forged) = (AuthorProof::Undetermined, AuthorProof::NotAligned);
+    let known = || Protects(Ok(vec![number(1)]));
+    let nobody = || Protects(Ok(vec![number(9)]));
+    let silent = || Protects(Err(Cause::Late));
+    let (made, withheld) = (Refusals::Made, Refusals::Withheld);
     // Whether it is deferred, refused, and not deferred for whom it is for.
-    for (place, (report, protects, refusals, expected)) in [
-        (
-            defers(),
-            nobody.clone(),
-            Refusals::Made,
-            [true, false, false],
-        ),
-        (defers(), one.clone(), Refusals::Made, [false; 3]),
-        (
-            defers(),
-            nobody.clone(),
-            Refusals::Withheld,
-            [false, false, true],
-        ),
-        (defers(), one.clone(), Refusals::Withheld, [false; 3]),
-        (
-            refuses(),
-            nobody.clone(),
-            Refusals::Made,
-            [false, true, false],
-        ),
-        (refuses(), nobody.clone(), Refusals::Withheld, [false; 3]),
-        (spam(), nobody, Refusals::Made, [false, true, false]),
-        (spam(), one, Refusals::Made, [false; 3]),
+    let (is_deferred, is_refused) = ([true, false, false], [false, true, false]);
+    let (is_accepted, is_withheld) = ([false; 3], [false, false, true]);
+    for (place, (report, protection, refusals, expected)) in [
+        (defers(ALIGNED), known(), made, is_accepted),
+        (defers(ALIGNED), known(), withheld, is_accepted),
+        (defers(ALIGNED), nobody(), made, is_deferred),
+        (defers(ALIGNED), nobody(), withheld, is_withheld),
+        // Nobody can say: the message is not kept waiting for that.
+        (defers(ALIGNED), silent(), made, is_accepted),
+        (defers(undetermined), known(), made, is_deferred),
+        (defers(undetermined), known(), withheld, is_withheld),
+        (defers(undetermined), silent(), made, is_deferred),
+        (defers(forged), known(), made, is_deferred),
+        (defers(forged), silent(), made, is_deferred),
+        (refuses.clone(), known(), made, is_refused),
+        (refuses, known(), withheld, is_accepted),
+        (spam(ALIGNED), nobody(), made, is_refused),
+        (spam(ALIGNED), known(), made, is_accepted),
+        (spam(undetermined), known(), made, is_accepted),
+        (spam(forged), known(), made, is_refused),
     ]
     .into_iter()
     .enumerate()
     {
         let layers = Layers::none()
             .then_server(ServerRound::new().with(finds::<First>(report)))
-            .protected_by(Protects(Ok(protects)));
+            .protected_by(protection);
         let judge = Judge::with(&format!("defers-{place}"), layers).await;
         let mut verdict = judge.message(&[1], refusals).await;
         let found = [
@@ -865,7 +998,7 @@ async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused()
         ];
         assert_eq!(found, expected, "{place}");
         // It says nothing of the copy but in what explains it.
-        if expected[2] {
+        if expected == is_withheld {
             let bytes = verdict.findings.to_bytes().expect("encoded");
             verdict.findings = Arc::new(ServerFindings::from_bytes(&bytes).expect("read"));
             let copy = judge.copy(&verdict, 1).await;
@@ -874,33 +1007,33 @@ async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused()
         }
     }
     // A layer that has to be in time defers what it is late for, and nothing
-    // for any other cause.
+    // for any other cause. It leaves the protection of a proven friend whole.
     for &cause in Cause::ALL {
-        for (refusals, protects) in [
-            (Refusals::Made, false),
-            (Refusals::Made, true),
-            (Refusals::Withheld, false),
+        for (refusals, protects, proof) in [
+            (Refusals::Made, false, ALIGNED),
+            (Refusals::Made, true, ALIGNED),
+            (Refusals::Made, true, undetermined),
+            (Refusals::Withheld, false, ALIGNED),
         ] {
+            let proves = finds::<First>(ServerReport::new().author_proof(proof));
             let layers = Layers::none()
-                .then_server(ServerRound::new().with(Awaited(cause)))
+                .then_server(ServerRound::new().with(Awaited(cause)).with(proves))
                 .protected_by(Protects(Ok(vec![number(if protects { 1 } else { 9 })])));
-            let name = format!("awaited-{}-{refusals:?}-{protects}", cause.name());
+            let name = format!(
+                "awaited-{}-{refusals:?}-{protects}-{}",
+                cause.name(),
+                proof == ALIGNED
+            );
             let judge = Judge::with(&name, layers).await;
             let verdict = judge.message(&[1], refusals).await;
             let is_late = cause == Cause::Late;
-            let expected = is_late && refusals == Refusals::Made && !protects;
+            let is_lifted = protects && proof == ALIGNED;
+            let expected = is_late && refusals == Refusals::Made && !is_lifted;
             assert_eq!(verdict.is_deferred, expected, "{name}");
             let expected = is_late && refusals == Refusals::Withheld;
             assert_eq!(verdict.findings.withheld_deferral(), expected, "{name}");
         }
     }
-    // Nobody can say: the message is not kept waiting for that.
-    let layers = Layers::none()
-        .then_server(ServerRound::new().with(finds::<First>(defers())))
-        .protected_by(Protects(Err(Cause::Late)));
-    let judge = Judge::with("defers-unknown", layers).await;
-    let verdict = judge.one().await;
-    assert!(!verdict.is_deferred && verdict.failures.len() == 1);
 }
 
 #[tokio::test]
@@ -954,6 +1087,118 @@ async fn what_fails_for_a_copy_is_named() {
         failure(Protects::NAME, Cause::Late),
     ];
     assert_eq!(copy.failures, expected);
+    let layers = copy.record.layers.iter();
+    let layers: Vec<_> = layers
+        .filter_map(|layer| Some((&*layer.name, layer.not_evaluated.as_deref()?)))
+        .collect();
+    let named = expected.map(|failure| (failure.layer, failure.cause.name()));
+    assert_eq!(layers, named);
+}
+
+/// Tells that every author is known, after so long.
+struct Slow(Duration);
+
+impl Protection for Slow {
+    const NAME: &'static str = "slow";
+
+    async fn standing(
+        &self,
+        _: &Arc<Mail>,
+        _: AccountId,
+        found: &ServerFindings,
+    ) -> Result<Standing, Cause> {
+        tokio::time::sleep(self.0).await;
+        Ok(Standing::Known(found.author_proof()))
+    }
+}
+
+/// An account that is busy holds back the mail whose place it decides, and no
+/// other.
+#[tokio::test]
+async fn an_account_is_waited_for_when_its_answer_decides() {
+    let busy = 4 * SPAM_STANDING_TIME;
+    let never = 2 * SPAM_EVALUATION_TIME_MAX;
+    let not_aligned = AuthorProof::NotAligned;
+    for (place, (score, proof, takes, decision, is_unsure)) in [
+        (0, ALIGNED, never, Decision::Inbox, false),
+        (5, ALIGNED, never, Decision::Inbox, false),
+        (7, not_aligned, never, Decision::Junk, false),
+        (7, AuthorProof::Undetermined, never, Decision::Junk, false),
+        (7, ALIGNED, busy, Decision::Inbox, false),
+        (7, ALIGNED, never, Decision::Junk, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report = points(score).author_proof(proof);
+        let layers = Layers::none()
+            .then_server(ServerRound::new().with(finds::<First>(report)))
+            .then_account(AccountRound::new().with(ReadsStanding))
+            .protected_by(Slow(takes));
+        let judge = Judge::with(&format!("waits-{place}"), layers).await;
+        let verdict = judge.one().await;
+        tokio::time::pause();
+        let began = now();
+        let copy = judge.copy(&verdict, 1).await;
+        let taken = now() - began;
+        tokio::time::resume();
+        assert_eq!(
+            (copy.decision, copy.is_unsure),
+            (decision, is_unsure),
+            "{place}"
+        );
+        // Its layers are not kept waiting.
+        assert_eq!(copy.record.signals.last().expect("one").name, "untold");
+        let is_waited_for = score == 7 && proof == ALIGNED;
+        assert_eq!(copy.record.standing.is_some(), is_waited_for && !is_unsure);
+        assert_eq!(
+            copy.failures.len(),
+            usize::from(copy.record.standing.is_none())
+        );
+        let most = match (is_waited_for, is_unsure) {
+            (false, _) => SPAM_STANDING_TIME,
+            (true, false) => SPAM_STANDING_TIME + busy,
+            (true, true) => SPAM_STANDING_TIME + SPAM_LAYER_TIME_MAX,
+        };
+        let slack = Duration::from_millis(100);
+        assert!((most..most + slack).contains(&taken), "{place}: {taken:?}");
+    }
+}
+
+/// One account does not take the time of all the layers.
+#[tokio::test]
+async fn no_account_is_asked_for_longer_than_a_layer() {
+    let report = points(15).author_proof(ALIGNED);
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(finds::<First>(report)))
+        .protected_by(Slow(2 * SPAM_EVALUATION_TIME_MAX));
+    let judge = Judge::with("one-account", layers).await;
+    tokio::time::pause();
+    let began = now();
+    let verdict = judge.message(&[1], Refusals::Made).await;
+    let taken = now() - began;
+    assert_eq!(verdict.refusal, None);
+    assert_eq!(verdict.failures.len(), 1);
+    assert!(taken >= SPAM_LAYER_TIME_MAX && taken < SPAM_LAYER_TIME_MAX + SPAM_STANDING_TIME);
+}
+
+/// Layers that are late leave less time to the account, and none beyond that of
+/// the message.
+#[tokio::test]
+async fn an_account_has_what_time_late_layers_leave() {
+    let late = || server::<Greedy, _>(|_, _, _| std::future::pending());
+    let proves = finds::<First>(points(15).author_proof(ALIGNED));
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(late()).with(proves))
+        .protected_by(Slow(2 * SPAM_EVALUATION_TIME_MAX));
+    let judge = Judge::with("late-layers", layers).await;
+    tokio::time::pause();
+    let began = now();
+    let verdict = judge.one().await;
+    let taken = now() - began;
+    assert_eq!(verdict.refusal, None);
+    assert_eq!(verdict.failures.len(), 2);
+    assert!(taken >= 2 * SPAM_LAYER_TIME_MAX && taken <= SPAM_EVALUATION_TIME_MAX + A_BIT);
 }
 
 /// Whatever it asks for.

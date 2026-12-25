@@ -15,14 +15,18 @@ use tabellarius_delivery::{
 };
 use tabellarius_directory::Directory;
 use tabellarius_spam::{
-    Account, AccountFindings, AccountLayer, AccountReport, AccountRound, Cause, Compute, Decision,
-    Filter, LayerFailure, Layers, Mail, Protection, RefusalReason, Refusals, Score, ServerFindings,
-    ServerLayer, ServerReport, ServerRound, Thresholds, VerdictRecord,
+    Account, AccountFindings, AccountLayer, AccountReport, AccountRound, AlignedBy, AuthorProof,
+    Cause, Compute, Decision, Filter, KnownCorrespondents, LayerFailure, Layers, Mail, Protection,
+    RefusalReason, Refusals, Score, ServerFindings, ServerLayer, ServerReport, ServerRound,
+    Standing, Thresholds, VerdictRecord,
 };
 use tabellarius_store::{DatabaseName, MailboxName, MailboxOp, MailboxRole, Store, WhichMessage};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
-use tabellarius_types::limits::{DELIVERIES_READ_AT_ONCE, SPAM_COMPUTE_AT_ONCE};
+use tabellarius_types::limits::{
+    DELIVERIES_READ_AT_ONCE, SPAM_COMPUTE_AT_ONCE, SPAM_STANDING_RECORD_WAIT_MAX,
+    SPAM_STANDING_SENDER_WAIT_MAX,
+};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::task::JoinSet;
@@ -72,19 +76,20 @@ impl AccountLayer for Harsh {
     }
 }
 
-/// Protects the mail of every account.
+/// Every account knows every author, who is proved.
 struct Everyone;
 
 impl Protection for Everyone {
     const NAME: &'static str = "everyone";
 
-    async fn protects(
+    async fn standing(
         &self,
         _: &Arc<Mail>,
         _: AccountId,
         _: &ServerFindings,
-    ) -> Result<bool, Cause> {
-        Ok(true)
+    ) -> Result<Standing, Cause> {
+        let proof = AuthorProof::Aligned(AlignedBy::SpfAndDkim);
+        Ok(Standing::Known(proof))
     }
 }
 
@@ -185,29 +190,35 @@ struct Unsure;
 impl Protection for Unsure {
     const NAME: &'static str = "unsure";
 
-    async fn protects(
+    async fn standing(
         &self,
         _: &Arc<Mail>,
         _: AccountId,
         _: &ServerFindings,
-    ) -> Result<bool, Cause> {
+    ) -> Result<Standing, Cause> {
         Err(Cause::Late)
     }
 }
 
-/// Protects the mail of these accounts.
+/// These accounts know every author, who is proved.
 struct Only(Arc<Mutex<Vec<AccountId>>>);
 
 impl Protection for Only {
     const NAME: &'static str = "only";
 
-    async fn protects(
+    async fn standing(
         &self,
         _: &Arc<Mail>,
         account: AccountId,
         _: &ServerFindings,
-    ) -> Result<bool, Cause> {
-        Ok(self.0.lock().expect("no panic").contains(&account))
+    ) -> Result<Standing, Cause> {
+        let is_known = self.0.lock().expect("no panic").contains(&account);
+        let proof = AuthorProof::Aligned(AlignedBy::Dkim);
+        Ok(if is_known {
+            Standing::Known(proof)
+        } else {
+            Standing::NotKnown
+        })
     }
 }
 
@@ -796,14 +807,245 @@ async fn what_fails_for_a_copy_or_for_a_protection_is_told() {
         .protected_by(Unsure);
     let site = Site::new("told", manual(), layers).await;
     let told = || std::mem::take(&mut *site.told.failures.lock().expect("no panic"));
-    site.deliver(1).await.expect("delivered");
     let of_the_layer = ("failing", Cause::Unavailable);
-    assert_eq!(told(), [of_the_layer]);
-    // It would be refused: the protection is asked for the message, then for
-    // the copy.
-    site.deliver(15).await.expect("delivered");
     let of_the_protection = ("unsure", Cause::Late);
+    // The protection is asked for each copy.
+    site.deliver(1).await.expect("delivered");
+    assert_eq!(told(), [of_the_layer, of_the_protection]);
+    // It would be refused: the protection is asked for the message as well.
+    site.deliver(15).await.expect("delivered");
     assert_eq!(told(), [of_the_protection, of_the_layer, of_the_protection]);
+}
+
+/// Proves the author of every message, and gives it 7 points, but for those
+/// that say to be harmless.
+struct Proves;
+
+impl ServerLayer for Proves {
+    const NAME: &'static str = "proves";
+
+    async fn judge(
+        &self,
+        mail: &Arc<Mail>,
+        _: &ServerFindings,
+        _: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        let is_harmless = mail.bytes().ends_with(HARMLESS.as_bytes());
+        let points = Score::points(if is_harmless { 0 } else { 7 });
+        let report = ServerReport::new().signal("points", points, None);
+        Ok(report.author_proof(AuthorProof::Aligned(AlignedBy::Dkim)))
+    }
+}
+
+const HARMLESS: &str = "Harmless\r\n";
+
+/// A message `author` sends, which says `body`.
+fn message_from(author: &str, body: &str) -> IncomingMessage {
+    let text = format!("From: {author}\r\n\r\n{body}");
+    IncomingMessage::mail(
+        &ReturnPath::null(),
+        &[],
+        OriginalClient::default(),
+        AT,
+        text.len(),
+        Cursor::new(text),
+    )
+}
+
+/// Accounts that know every author, and cannot say it while they are busy.
+struct Busy(Arc<AtomicBool>);
+
+impl Protection for Busy {
+    const NAME: &'static str = "busy";
+
+    async fn standing(
+        &self,
+        _: &Arc<Mail>,
+        _: AccountId,
+        found: &ServerFindings,
+    ) -> Result<Standing, Cause> {
+        if self.0.load(Ordering::SeqCst) {
+            return Err(Cause::Late);
+        }
+        Ok(Standing::Known(found.author_proof()))
+    }
+}
+
+/// A site whose accounts are busy, its clock, and what has them so.
+async fn busy_site(label: &str) -> (Arc<Site>, Arc<ManualClock>, Arc<AtomicBool>) {
+    let (clock, is_busy) = (Arc::new(ManualClock::new(AT)), Arc::default());
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(Proves))
+        .protected_by(Busy(Arc::clone(&is_busy)));
+    is_busy.store(true, Ordering::SeqCst);
+    let site = Site::new(label, clock.clone(), layers).await;
+    (site, clock, is_busy)
+}
+
+/// What the verdict of a copy says of an account that could not answer.
+fn assert_says_that_nobody_told(verdict: Option<VerdictRecord>) {
+    let verdict = verdict.expect("judged");
+    assert_eq!(verdict.standing, None);
+    let mut layers = verdict.layers.iter();
+    let busy = layers
+        .find(|layer| layer.name == Busy::NAME)
+        .expect("named");
+    assert_eq!(busy.not_evaluated.as_deref(), Some(Cause::Late.name()));
+}
+
+/// The server of the sender keeps the message until then, or until it was long
+/// enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_account_has_the_mail_of_a_proven_author_come_again() {
+    let (site, clock, is_busy) = busy_site("busy-direct").await;
+    let deliver = async || {
+        let message = message_from("friend@example.net", "Yes\r\n");
+        site.deliver_message(message).await
+    };
+    let written = site.written().await;
+    let is_put_off = async || {
+        let put_off = deliver().await.expect_err("not stored");
+        assert!(
+            matches!(put_off, DeliveryError::AuthorUntold),
+            "{put_off:?}"
+        );
+        assert!(put_off.is_temporary());
+        assert_eq!(site.written().await, written);
+    };
+    is_put_off().await;
+    clock.elapse(SPAM_STANDING_SENDER_WAIT_MAX - Duration::from_secs(1));
+    is_put_off().await;
+    clock.elapse(Duration::from_secs(1));
+    let (role, verdict) = site.found(deliver().await.expect("filed")).await;
+    assert_eq!(role, MailboxRole::Junk);
+    assert_says_that_nobody_told(verdict);
+
+    is_busy.store(false, Ordering::SeqCst);
+    let (role, verdict) = site.found(deliver().await.expect("answered")).await;
+    assert_eq!(role, MailboxRole::Inbox);
+    assert!(verdict.expect("judged").is_protected);
+    // It has all its time again.
+    is_busy.store(true, Ordering::SeqCst);
+    let put_off = deliver().await.expect_err("not stored");
+    assert!(
+        matches!(put_off, DeliveryError::AuthorUntold),
+        "{put_off:?}"
+    );
+}
+
+/// The books of an account cannot be read, and other mail comes between the
+/// tries of a friend: none of it has the wait begin again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_the_books_were_not_read_for_ends_no_silence() {
+    let long = format!("{}@example.com", "a".repeat(300));
+    for (place, (author, body)) in [
+        ("\"\"@example.com", "Yes\r\n"),
+        (&long, "Yes\r\n"),
+        ("one@example.com, two@example.com", "Yes\r\n"),
+        // The books are asked, and nothing depends on it.
+        ("stranger@example.com", HARMLESS),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let clock = Arc::new(ManualClock::new(AT));
+        let site = Site::new(&format!("unread-{place}"), clock.clone(), Layers::none()).await;
+        let of = DatabaseName::Account(site.accounts[0]);
+        let damaged = site.store.tamper(of, "DROP TABLE contact_addresses").await;
+        damaged.expect("altered");
+        let layers = Layers::none()
+            .then_server(ServerRound::new().with(Proves))
+            .protected_by(KnownCorrespondents::new(&site.store));
+        let filter = Filter::new(layers, Thresholds::default).expect("a filter");
+        let delivery = Delivery::with_filter(clock.clone(), filter, Arc::new(()));
+        let to = [Recipient {
+            account: site.accounts[0],
+            tag: None,
+        }];
+        let deliver = async |message| {
+            delivery
+                .deliver(&site.store, &site.directory, message, &to)
+                .await
+        };
+        let tries = 4;
+        for _ in 0..tries {
+            let put_off = deliver(message_from("friend@example.net", "Yes\r\n")).await;
+            let put_off = put_off.expect_err("not stored");
+            assert!(matches!(put_off, DeliveryError::AuthorUntold), "{place}");
+            deliver(message_from(author, body)).await.expect("filed");
+            clock.elapse(SPAM_STANDING_SENDER_WAIT_MAX / tries);
+        }
+        let filed = deliver(message_from("friend@example.net", "Yes\r\n")).await;
+        let (role, _) = site.found(filed.expect("filed")).await;
+        assert_eq!(role, MailboxRole::Junk, "{place}");
+    }
+}
+
+/// Nothing was asked of the account in between, so nothing says that it was
+/// silent all along.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_silence_takes_no_time_from_the_next_one() {
+    let (site, clock, is_busy) = busy_site("quiet").await;
+    for _ in 0..2 {
+        is_busy.store(true, Ordering::SeqCst);
+        let put_off = site.deliver_message(message_from("friend@example.net", "Yes\r\n"));
+        let put_off = put_off.await.expect_err("not stored");
+        assert!(
+            matches!(put_off, DeliveryError::AuthorUntold),
+            "{put_off:?}"
+        );
+        is_busy.store(false, Ordering::SeqCst);
+        clock.elapse(Duration::from_secs(3 * 60 * 60));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_account_has_its_copy_of_a_recorded_message_made_later() {
+    // The server may have been down for longer than a copy waits.
+    let down = 2 * SPAM_STANDING_RECORD_WAIT_MAX;
+    for (is_ever_answered, down) in [
+        (true, Duration::ZERO),
+        (false, Duration::ZERO),
+        (true, down),
+        (false, down),
+    ] {
+        let label = format!("busy-record-{is_ever_answered}-{}", down.as_secs());
+        let (site, clock, is_busy) = busy_site(&label).await;
+        let received = site.receive(0, 2, Box::new(|| true)).await;
+        received.expect("received");
+        clock.elapse(down);
+        let is_put_off = async || {
+            // Once for each of the two accounts.
+            while site.told.failures.lock().expect("no panic").len() < 2 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            // A turn after that one says that it was over.
+            sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            () = site.reception.run(&site.store, &NoAlerts, Duration::from_millis(10)) => {
+                unreachable!("it never ends")
+            }
+            is_put_off = timeout(WAIT, is_put_off()) => is_put_off.expect("tried"),
+        }
+        assert_eq!(site.open_flows().await, 1, "it waits");
+        assert_eq!(site.written().await.1, 0);
+        if is_ever_answered {
+            is_busy.store(false, Ordering::SeqCst);
+        } else {
+            clock.elapse(SPAM_STANDING_RECORD_WAIT_MAX);
+        }
+        site.fan_out().await;
+        for account in site.accounts {
+            let (role, verdict) = site.only(account).await;
+            if is_ever_answered {
+                assert_eq!(role, MailboxRole::Inbox);
+            } else {
+                assert_eq!(role, MailboxRole::Junk);
+                assert_says_that_nobody_told(verdict);
+            }
+        }
+    }
 }
 
 /// The message was judged, and the server dies before it is on the disk.

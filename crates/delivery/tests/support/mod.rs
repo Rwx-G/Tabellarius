@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tabellarius_audit::AuditFamily;
 use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily};
+use tabellarius_pim::PimFamily;
 use tabellarius_queue::{Envelope, QueueFamily, Recipient};
 use tabellarius_search::{SearchFamily, carry};
 use tabellarius_store::test_families::test_master_keys;
@@ -91,6 +92,7 @@ pub async fn start_with_index<Index: OpFamily>(
         .family::<MailboxFamily>()
         .family::<Index>()
         .family::<QueueFamily>()
+        .family::<PimFamily>()
         .build()
         .expect("registry");
     let intents = IntentRegistry::builder()

@@ -42,6 +42,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
         withheld,
         deferral,
         protected,
+        author,
         layers,
         signals,
         left_out,
@@ -55,6 +56,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             withheld,
             withheld_deferral,
             protected,
+            author,
             layers,
             signals,
             signals_left_out,
@@ -67,6 +69,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             withheld,
             *withheld_deferral,
             *protected,
+            author,
             layers,
             signals,
             *signals_left_out,
@@ -104,6 +107,13 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             formatter,
             "    protected      its score alone does not send it to Junk"
         )?;
+    }
+    match author {
+        Some(standing) => writeln!(formatter, "    author         {}", OneLine(standing))?,
+        None => writeln!(
+            formatter,
+            "    author         known or not: the account could not say"
+        )?,
     }
     if layers.is_empty() {
         writeln!(formatter, "    layers         none was in service")?;
@@ -264,6 +274,7 @@ mod tests {
             withheld: None,
             withheld_deferral: false,
             protected: false,
+            author: Some("not-known".to_owned()),
             layers,
             signals,
             signals_left_out: 0,
@@ -281,6 +292,7 @@ mod tests {
              score          0.00\n    \
              junk from      6.00\n    \
              refused from   15.00\n    \
+             author         not-known\n    \
              layers         none was in service\n"
         );
     }
@@ -302,6 +314,7 @@ mod tests {
             withheld,
             withheld_deferral,
             protected,
+            author,
             signals_left_out,
             authentication,
             ..
@@ -312,7 +325,7 @@ mod tests {
                 for_the_score: false,
                 protected: false,
             });
-            (*protected, *signals_left_out) = (true, 3);
+            (*protected, *author, *signals_left_out) = (true, None, 3);
             *withheld_deferral = true;
             let property = |name: &str, value: &str| (name.to_owned(), value.to_owned());
             authentication.push(MethodView {
@@ -330,6 +343,7 @@ mod tests {
             "    not refused    though it could be: dmarc-reject",
             "    protected      its score alone does not send it to Junk",
             "    not deferred   though it could be",
+            "    author         known or not: the account could not say",
             "    layer          links",
             "    layer          reputation, not evaluated: late",
             "    signal       7.50  links: shortened (a\\u{1b}[2Jb)",

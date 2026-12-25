@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use tabellarius_directory::{AccountState, Directory, Snapshot};
 use tabellarius_mime as mime;
+use tabellarius_queue::InboundId;
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
 use tabellarius_search::{IndexedText, ReadingTurns, SearchMemory, carry};
 use tabellarius_spam::{
     Account, Decision, Envelope, Filter, LayerFailure, Mail, RefusalReason, Refusals,
-    ServerFindings,
+    ServerFindings, Standing,
 };
 use tabellarius_store::{
     AppendedMessage, Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp,
@@ -34,6 +35,7 @@ use crate::content::{
 use crate::fan_out::FanOut;
 use crate::holds::{Hand, Hold, Thing};
 use crate::metadata;
+use crate::silences::Silences;
 use crate::steps::{Origin, Step};
 use crate::turns::{Memory, Place, Turns};
 
@@ -98,6 +100,10 @@ pub enum DeliveryError {
     /// written.
     #[error("the sender is to try again later")]
     Deferred,
+    /// The score sends it to Junk unless the account knows its author, who is
+    /// proved, and the account could not say. Nothing of it was written.
+    #[error("the account cannot say whether it knows the author")]
+    AuthorUntold,
     /// Whoever handed it over gave it up before anything of it was written.
     #[error("the message was given up before it was stored")]
     GivenUp,
@@ -147,6 +153,7 @@ impl DeliveryError {
         match self {
             DeliveryError::Unreadable(_)
             | DeliveryError::Deferred
+            | DeliveryError::AuthorUntold
             | DeliveryError::GivenUp
             | DeliveryError::NotStored(_) => true,
             DeliveryError::NoRecipient
@@ -350,6 +357,7 @@ pub struct Delivery {
     pub(crate) reading_again: Arc<Semaphore>,
     filter: Filter,
     judgements: Arc<dyn Judgements>,
+    silences: Silences,
 }
 
 impl Delivery {
@@ -371,6 +379,7 @@ impl Delivery {
             clock,
             filter: filter.borrowing_from(turns.lender()),
             judgements,
+            silences: Silences::default(),
             turns,
             reading_again: Arc::new(Semaphore::new(1)),
         }
@@ -396,9 +405,11 @@ impl Delivery {
     /// came a moment before.
     ///
     /// The filter may refuse the message ([`DeliveryError::Refused`]) or defer it
-    /// ([`DeliveryError::Deferred`]), and nothing is written then. While it waits
-    /// for an answer, the delivery has its memory and no place among those that are
-    /// read.
+    /// ([`DeliveryError::Deferred`]), and nothing is written then. Nor is
+    /// anything, for a while, when the score sends the message to Junk and the
+    /// account cannot say whether it knows its proved author
+    /// ([`DeliveryError::AuthorUntold`]). While it waits for an answer, the
+    /// delivery has its memory and no place among those that are read.
     ///
     /// On an error, nothing of the message is in an account, but for the one
     /// [`DeliveryError::NotStored`] tells of. After that one, or when the
@@ -441,8 +452,8 @@ impl Delivery {
             let findings = self.judged(store, &message, &[account], refusals).await?;
             let tag = recipients.first().and_then(|first| first.tag.clone());
             let account = Account { id: account, tag };
-            let filing = self.filed(store, &message, &findings, &account).await;
-            (filing, Some(findings))
+            let filing = self.filed(store, &message, &findings, &account, None);
+            (filing.await?, Some(findings))
         } else {
             let filing = Filing {
                 decision: None,
@@ -536,14 +547,18 @@ impl Delivery {
         }
     }
 
-    /// Asks the account layers about `message`, and has the decision.
+    /// Asks the account layers about `message`, and has the decision. Without
+    /// an answer that would change it, there is none for a while
+    /// ([`DeliveryError::AuthorUntold`]). `record` is that of the message, if
+    /// it has one.
     async fn filed(
         &self,
         store: &Store,
         message: &ParsedMessage,
         findings: &Arc<ServerFindings>,
         account: &Account,
-    ) -> Filing {
+        record: Option<InboundId>,
+    ) -> Result<Filing, DeliveryError> {
         let pool = store.blocking();
         let judging = self
             .filter
@@ -552,15 +567,25 @@ impl Delivery {
         for failure in verdict.failures {
             self.judgements.layer_failed(failure);
         }
+        let waiting = (account.id, record);
+        if verdict.is_unsure {
+            let now = self.clock.monotonic();
+            if self.silences.is_waited_for(waiting, now) {
+                return Err(DeliveryError::AuthorUntold);
+            }
+        } else if let Some(Standing::NotKnown | Standing::Known(_)) = verdict.record.standing {
+            // Its books were read.
+            self.silences.are_over(waiting);
+        }
         let bytes = verdict.record.to_bytes();
         if let Err(error) = &bytes {
             // The message matters more than what explains it.
             tracing::error!(%error, "a verdict cannot be kept");
         }
-        Filing {
+        Ok(Filing {
             decision: Some(verdict.decision),
             verdict: bytes.ok(),
-        }
+        })
     }
 
     /// Puts `message` in the Mailbox `target` names, with its flags, and
@@ -696,7 +721,9 @@ impl Delivery {
             }
             Arc::new(findings)
         });
-        let filing = self.filed(store, &message, &findings, &judged).await;
+        let record = Some(copy.flow.payload);
+        let filing = self.filed(store, &message, &findings, &judged, record);
+        let filing = filing.await?;
         let place = self.turns.place(size).await;
         let _place = place.ok_or(DeliveryError::from(StoreError::Closed))?;
         let ready = move || {

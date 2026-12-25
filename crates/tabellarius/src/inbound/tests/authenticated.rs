@@ -5,6 +5,11 @@ use std::net::Ipv4Addr;
 
 use tabellarius_mime::authentication_results;
 use tabellarius_sandbox::{Program, Role, Sandbox};
+use tabellarius_spam::{
+    AlignedBy, AuthorProof, Cause, Compute, Mail, Score, ServerFindings, ServerLayer, ServerReport,
+    ServerRound, Standing, VerdictRecord,
+};
+use tabellarius_store::WhichMessage;
 
 use super::*;
 
@@ -19,7 +24,7 @@ const KEY: &str = include_str!("../../../../spam/tests/fixtures/signed.key");
 /// send and one has it put aside.
 fn published(name: &str) -> Option<String> {
     let text = match name {
-        "example.net" => "v=spf1 ip4:127.0.0.1 -all",
+        "example.net" | "friend.example" => "v=spf1 ip4:127.0.0.1 -all",
         "s._domainkey.example.net" => KEY.trim_end(),
         "_dmarc.example.net" | "_dmarc.refuses.example" => "v=DMARC1; p=reject",
         "_dmarc.sets-aside.example" => "v=DMARC1; p=quarantine",
@@ -32,6 +37,15 @@ impl Stage {
     /// A server that asks the nameserver of [`published`], at `address`, and
     /// what that one is asked.
     async fn that_asks(address: Ipv4Addr) -> (Self, Arc<Mutex<Vec<String>>>) {
+        Self::that_asks_and(address, |released| released).await
+    }
+
+    /// The same, whose filter has what `more` makes of the layers that are
+    /// released.
+    async fn that_asks_and(
+        address: Ipv4Addr,
+        more: impl FnOnce(Layers) -> Layers,
+    ) -> (Self, Arc<Mutex<Vec<String>>>) {
         let directory = std::env::temp_dir().join(format!(
             "tabellarius-asks-{}-{}",
             std::process::id(),
@@ -51,8 +65,16 @@ impl Stage {
         // Its messages have no picture, so it starts no child.
         let stop = CancellationToken::new();
         let sandbox = Sandbox::new(Program::this_one(Role::Image), stop, |_| {});
-        let layers = crate::spam::server_layers(senders.clone(), Arc::new(sandbox), &spam);
-        let mut stage = Self::judged_by(layers).await;
+        let layers = |store: &Arc<Store>| {
+            let asks = senders.clone();
+            more(crate::spam::server_layers(
+                asks,
+                Arc::new(sandbox),
+                &spam,
+                store,
+            ))
+        };
+        let mut stage = Self::with_filter(layers).await;
         stage.senders = senders;
         (stage, asked)
     }
@@ -172,6 +194,77 @@ async fn the_policy_of_the_author_is_followed() {
             )
         });
     assert_eq!(mailboxes.await.expect("one"), "Junk");
+    drop(peer);
+    listening.stop().await;
+    stage.close().await;
+}
+
+/// Has every message look like spam.
+struct Suspects;
+
+impl ServerLayer for Suspects {
+    const NAME: &'static str = "suspects";
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &ServerFindings,
+        _: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        Ok(ServerReport::new().signal("suspect", Score::points(7), None))
+    }
+}
+
+/// Whom the User wrote to is kept out of Junk by what the layer in service
+/// proves, and by nothing else.
+#[tokio::test]
+async fn a_known_author_is_kept_out_of_junk_by_a_real_proof_alone() {
+    let suspects = |released: Layers| released.then_server(ServerRound::new().with(Suspects));
+    let (stage, _) = Stage::that_asks_and(Ipv4Addr::new(127, 0, 53, 73), suspects).await;
+    stage.writes_to("ann@friend.example").await;
+    stage.writes_to("ann@example.net").await;
+    let listening = Listening::start(stage.smtp(PATIENCE)).await;
+    let mut peer = Peer::greeted(listening.at).await;
+    let unsigned = "From: ann@friend.example\r\nSubject: hello\r\n\r\nThe body.\r\n";
+    let by = |by| Standing::Known(AuthorProof::Aligned(by));
+    let mut uids = std::collections::BTreeMap::new();
+    for way in WAYS {
+        for (sender, text, standing, mailbox) in [
+            ("ann@friend.example", unsigned, by(AlignedBy::Spf), "Inbox"),
+            // Its envelope is of another domain, as that of a list is.
+            ("ann@friend.example", SIGNED, by(AlignedBy::Dkim), "Inbox"),
+            (
+                "ann@stranger.example",
+                unsigned,
+                Standing::Known(AuthorProof::NotAligned),
+                "Junk",
+            ),
+        ] {
+            let reply = peer.sends(sender, way.recipients(), text).await;
+            assert!(reply.starts_with("250 "), "{sender}: {reply}");
+            stage.fan_out().await;
+            for account in stage.accounts(way) {
+                let (mailbox, standing) = if account == stage.account {
+                    (mailbox, standing)
+                } else {
+                    ("Junk", Standing::NotKnown)
+                };
+                let uid = uids.entry((account, mailbox)).or_insert(0);
+                *uid += 1;
+                let which = WhichMessage::Place {
+                    mailbox: tabellarius_store::MailboxName::parse(mailbox).expect("a name"),
+                    uid: *uid,
+                };
+                let found = stage.store.judged_messages(account, which).await;
+                let [message] = &found.expect("read")[..] else {
+                    panic!("{way:?} {sender}: it is not in {mailbox}");
+                };
+                let verdict = message.verdict.as_ref().expect("it was judged");
+                let verdict = VerdictRecord::from_bytes(verdict).expect("of this build");
+                assert_eq!(verdict.standing, Some(standing), "{way:?} {sender}");
+            }
+        }
+    }
     drop(peer);
     listening.stop().await;
     stage.close().await;

@@ -2267,6 +2267,7 @@ dependencies = [
  "tabellarius-http",
  "tabellarius-imap",
  "tabellarius-mime",
+ "tabellarius-pim",
  "tabellarius-queue",
  "tabellarius-sandbox",
  "tabellarius-search",
@@ -2405,6 +2406,7 @@ dependencies = [
  "tabellarius-directory",
  "tabellarius-dns",
  "tabellarius-mime",
+ "tabellarius-pim",
  "tabellarius-queue",
  "tabellarius-search",
  "tabellarius-spam",
@@ -2504,6 +2506,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabellarius-pim"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tabellarius-query"
 version = "0.1.0"
 dependencies = [
@@ -2581,6 +2594,7 @@ dependencies = [
  "serde",
  "tabellarius-dns",
  "tabellarius-mime",
+ "tabellarius-pim",
  "tabellarius-sandbox",
  "tabellarius-store",
  "tabellarius-types",

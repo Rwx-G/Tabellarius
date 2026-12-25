@@ -2958,6 +2958,42 @@ pub const SPAM_EVALUATION_TIME_MAX: Duration = Duration::from_secs(10);
 
 const _: () = assert!(SPAM_LAYER_TIME_MAX.as_secs() <= SPAM_EVALUATION_TIME_MAX.as_secs());
 
+/// How long a copy waits to hear whether its account knows the author, when
+/// only what the layers read depends on it: an account that is busy is no
+/// reason to hold the mail of strangers. A value chosen by story 4.3, not
+/// measured.
+pub const SPAM_STANDING_TIME: Duration = Duration::from_millis(500);
+
+const _: () = assert!(SPAM_STANDING_TIME.as_millis() < SPAM_LAYER_TIME_MAX.as_millis());
+
+/// How long the copy of a recorded message is made again and again, from the
+/// first time its account cannot say whether it knows an author who is proved:
+/// then it goes to Junk, as its score has it. A value chosen by story 4.3, not measured.
+pub const SPAM_STANDING_RECORD_WAIT_MAX: Duration = Duration::from_secs(5 * 60);
+
+const _: () = assert!(
+    SPAM_STANDING_RECORD_WAIT_MAX.as_secs() + FAN_OUT_RETRY_MAX.as_secs()
+        <= INBOUND_WAIT_ALERT.as_secs(),
+    "an alert comes for a record that waits for no more than that"
+);
+
+/// The same for a message that is delivered at once: since when the account
+/// cannot say it. The server of the sender keeps the message meanwhile, and
+/// most try again within the hour. A value chosen by story 4.3, not measured.
+pub const SPAM_STANDING_SENDER_WAIT_MAX: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// After how long an account that could not say it, and was not found so again
+/// since, has all of its time again. It is longer than a sender waits between
+/// two tries, or each would count as the first one: one that waits longer has
+/// its message filed when the account answers, or gives it up. A value chosen
+/// by story 4.3, not measured.
+pub const SPAM_STANDING_FORGOTTEN_AFTER: Duration = Duration::from_secs(150 * 60);
+
+const _: () = assert!(
+    SPAM_STANDING_SENDER_WAIT_MAX.as_secs() < SPAM_STANDING_FORGOTTEN_AFTER.as_secs(),
+    "a message is never filed"
+);
+
 const _: () = assert!(
     4 * SPAM_EVALUATION_TIME_MAX.as_secs() <= SMTP_DELIVERY_TIMEOUT.as_secs(),
     "judging a message leaves too little of the time it has to be delivered"
@@ -3173,6 +3209,26 @@ pub const REJECTIONS_PER_PAGE: usize = 50;
 
 /// The rows of the rejection log one page of a search looks at.
 pub const REJECTIONS_READ_PER_PAGE: u32 = 5_000;
+
+/// The recipients of a message one op adds to an address book at most. A
+/// message with more takes several.
+pub const PIM_RECIPIENTS_PER_OP: usize = SMTP_RECIPIENTS_MAX;
+
+/// The contacts of the book of Collected recipients at most. Past it, those the
+/// User has not written to for the longest time leave. An initial value, not
+/// measured.
+pub const PIM_COLLECTED_MAX: usize = 10_000;
+
+const _: () = assert!(
+    PIM_RECIPIENTS_PER_OP <= PIM_COLLECTED_MAX,
+    "those a message is for would leave at once"
+);
+
+/// The longest address an address book has, in bytes: that of an envelope.
+pub const PIM_ADDRESS_MAX_BYTES: usize = INBOUND_ADDRESS_MAX_BYTES;
+
+/// The longest name of a contact, in bytes. A longer one is cut.
+pub const PIM_NAME_MAX_BYTES: usize = 256;
 
 /// How long an inbound record left open waits before it is tried again; each
 /// time after that it waits twice as long, up to [`FAN_OUT_RETRY_MAX`].

@@ -19,6 +19,8 @@
 //! message somewhere or takes it away, and one in two is destroyed at the end.
 //! The parent checks what must hold of any account, that each message appended
 //! is there unless it was being destroyed, and that none destroyed came back.
+//! With each of them the child writes to two people and takes the status of a
+//! Known correspondent back from one: the parent checks whom the account knows.
 //!
 //! Meanwhile the child looks after the full-text index of both accounts: it
 //! merges that of the second one each time enough messages were destroyed, and
@@ -50,14 +52,15 @@ use tabellarius_delivery::{
     ReturnPath,
 };
 use tabellarius_directory::Directory;
+use tabellarius_pim::{AddressKey, PimFamily, PimOp};
 use tabellarius_search::{IndexError, SearchFamily, tend};
 use tabellarius_spam::{Decision, VerdictRecord};
 use tabellarius_store::{
-    BlobRefusal, CodecError, DatabaseName, DerivedBuild, DerivedTable, FlagAction, FlagChange,
-    Keyword, MailboxOp, MailboxRole, OpFamily, Rebuild, Store, StoreError, Table, TableLifecycle,
-    Tx, Variant,
+    Batch, BlobRefusal, CodecError, DatabaseName, DerivedBuild, DerivedTable, FlagAction,
+    FlagChange, Keyword, MailboxOp, MailboxRole, OpFamily, Rebuild, Seq, Store, StoreError, Table,
+    TableLifecycle, Tx, Variant,
 };
-use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::peer::OriginalClient;
@@ -307,6 +310,12 @@ fn acknowledgements(root: &Path) -> PathBuf {
 /// What the side channel says of a message that is gone for good.
 const DESTROYED: &str = "destroyed";
 
+/// What it says of the two people written to with a message, once the account
+/// knows them, then before and after one of them loses that.
+const KNOWN: &str = "known";
+const DEMOTING: &str = "demoting";
+const DEMOTED: &str = "demoted";
+
 /// The side channel of the changes to the second account.
 fn changes(root: &Path) -> PathBuf {
     root.join("changes")
@@ -386,6 +395,40 @@ fn lost_its_blob(error: &DeliveryError) -> bool {
     )
 }
 
+/// The two people the User writes to with the message `id`.
+fn friends(id: MessageId) -> [String; 2] {
+    ["first", "second"].map(|name| format!("{name}{id}@example.net"))
+}
+
+/// Writes to the friends of the message `id`, and has the first one lose the
+/// status for a move to Junk that came after.
+async fn change_books(store: &Store, account: AccountId, id: MessageId, record: &impl Fn(String)) {
+    let submit = async |ops: Vec<PimOp>| -> Seq {
+        let actor = Actor::new(Principal::Account(account));
+        let mut batch = Batch::new(actor, Origin::User, SystemClock.now_unix_ms());
+        for op in ops {
+            batch.push::<PimFamily>(op);
+        }
+        let committed = store.submit(DatabaseName::Account(account), batch).await;
+        committed.expect("committed").seq(0).expect("an op")
+    };
+    let [first, second] = friends(id);
+    let mut later = None;
+    for friend in [&first, &second] {
+        let friend = tabellarius_pim::Recipient::new(friend, None);
+        later = Some(submit(PimOp::record(friend)).await);
+    }
+    record(format!("{KNOWN} {id}"));
+    let first = AddressKey::of(&first).expect("an address");
+    record(format!("{DEMOTING} {id}"));
+    submit(vec![PimOp::demote(
+        first,
+        later.expect("two were written to"),
+    )])
+    .await;
+    record(format!("{DEMOTED} {id}"));
+}
+
 /// Appends a message to the Inbox of `account` and takes it through every op
 /// that puts a message somewhere or takes it away. One in two is destroyed.
 async fn change_mail(
@@ -427,6 +470,7 @@ async fn change_mail(
         }
     };
     record(format!("appended {}", appended.id));
+    change_books(store, account, appended.id, record).await;
     let change = async |op| change(store, account, now, op).await;
     let transfer = async |op| match change(op).await {
         MailboxOp::CopyMessages(op) | MailboxOp::MoveMessages(op) => {
@@ -781,6 +825,8 @@ struct Seen {
     lost: usize,
     /// Messages of the second account that were destroyed.
     destroyed: usize,
+    /// People the second account does not know any more.
+    demoted: usize,
     /// Builds and merges of an index that a kill cut.
     builds_cut: usize,
     merges_cut: usize,
@@ -812,27 +858,33 @@ async fn index_work(store: &Store, account: AccountId) -> IndexWork {
 
 impl Seen {
     /// Whether a kill landed in a delivery, one in the build of an index and
-    /// one in a merge, and a message went through every op down to its
-    /// destruction.
+    /// one in a merge, a message went through every op down to its destruction,
+    /// and somebody lost the status of a Known correspondent.
     fn has_all(&self) -> bool {
         self.delivered > 0
             && self.lost > 0
             && self.destroyed > 0
+            && self.demoted > 0
             && self.builds_cut > 0
             && self.merges_cut > 0
     }
 }
 
-/// Checks the mail of the account that sessions changed, and gives how many
-/// messages were destroyed.
-async fn check_changes(root: &Path, store: &Store, account: AccountId) -> usize {
+/// Checks the mail and the books of the account that sessions changed, and
+/// gives how many messages were destroyed and how many people demoted.
+async fn check_changes(root: &Path, store: &Store, account: AccountId) -> [usize; 2] {
     check_mail(store, account).await;
     let text = std::fs::read_to_string(changes(root)).expect("side channel");
     // What was last said of each message.
     let mut last: BTreeMap<MessageId, &str> = BTreeMap::new();
+    let mut books: BTreeMap<MessageId, &str> = BTreeMap::new();
     for line in text.lines() {
         let (what, id) = line.split_once(' ').expect("two words");
-        last.insert(id.parse().expect("an id"), what);
+        let of = match what {
+            KNOWN | DEMOTING | DEMOTED => &mut books,
+            _ => &mut last,
+        };
+        of.insert(id.parse().expect("an id"), what);
     }
     for (&id, &what) in &last {
         let is_there = store.message(account, id).await.expect("read").is_some();
@@ -843,7 +895,22 @@ async fn check_changes(root: &Path, store: &Store, account: AccountId) -> usize 
             _ => panic!("{what}"),
         }
     }
-    last.values().filter(|&&what| what == DESTROYED).count()
+    for (&id, &what) in &books {
+        let is_known = async |friend: String| {
+            let friend = AddressKey::of(&friend).expect("an address");
+            let known = tabellarius_pim::is_known(store, account, friend).await;
+            known.expect("read")
+        };
+        let [first, second] = friends(id).map(is_known);
+        assert!(second.await, "whom {id} was written to is lost");
+        match what {
+            KNOWN => assert!(first.await, "whom {id} was written to is lost"),
+            DEMOTING => {}
+            _ => assert!(!first.await, "whom {id} was written to is known again"),
+        }
+    }
+    let count = |of: &BTreeMap<_, &str>, last| of.values().filter(|&&what| what == last).count();
+    [count(&last, DESTROYED), count(&books, DEMOTED)]
 }
 
 async fn close(store: Arc<Store>, directory: Directory) {
@@ -872,7 +939,7 @@ async fn check(root: &Path) -> Seen {
         merges_cut += usize::from(work.is_merging);
     }
     check_mail(&store, account).await;
-    let destroyed = check_changes(root, &store, changed).await;
+    let [destroyed, demoted] = check_changes(root, &store, changed).await;
     let rows = delivered(&store, account).await;
 
     let asked = asked(root);
@@ -922,6 +989,7 @@ async fn check(root: &Path) -> Seen {
         committed: rows.len() - answered,
         lost: asked.len() - rows.len(),
         destroyed,
+        demoted,
         builds_cut,
         merges_cut,
     };
@@ -967,19 +1035,21 @@ fn deliveries_survive_forced_kills() {
         total.committed += seen.committed;
         total.lost += seen.lost;
         total.destroyed += seen.destroyed;
+        total.demoted += seen.demoted;
     }
     println!(
         "deliveries: {kill} kills, {} messages, {} of them never answered, {} deliveries cut, \
-         {} messages of the other account destroyed, {} builds and {} merges of an index cut",
+         {} messages of the other account destroyed and {} people demoted, {} builds and {} merges of an index cut",
         total.delivered,
         total.committed,
         total.lost,
         total.destroyed,
+        total.demoted,
         total.builds_cut,
         total.merges_cut
     );
     assert!(
         total.has_all(),
-        "nothing was delivered or destroyed, or no kill landed in a delivery, a build or a merge"
+        "nothing was delivered, destroyed or demoted, or no kill landed in a delivery, a build or a merge"
     );
 }

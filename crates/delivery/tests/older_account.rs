@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
+use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent, is_known};
 use tabellarius_store::{
-    ChangePosition, Departed, FlagAction, FlagChange, Keyword, MailboxName, MailboxOp, MailboxRole,
-    Store, WhichMessage,
+    Batch, ChangePosition, DatabaseName, Departed, FlagAction, FlagChange, Keyword, MailboxName,
+    MailboxOp, MailboxRole, Store, WhichMessage,
 };
+use tabellarius_types::actor::Origin;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::CHANGE_LOG_RETENTION;
 use tabellarius_types::peer::OriginalClient;
@@ -23,7 +25,7 @@ use tabellarius_types::{Clock, ManualClock};
 
 mod support;
 
-use support::{change, check_mail, mailbox_of, start};
+use support::{change, check_mail, mailbox_of, start, system};
 
 /// When the account was written.
 const AT: i64 = 1_796_515_200_000;
@@ -213,4 +215,25 @@ async fn the_mail_is_changed_like_any_other() {
     assert_eq!(check_mail(&store, account).await, 4);
     let left: u64 = sizes()[1..].iter().sum();
     assert_eq!(store.mail_usage(account).await.expect("read"), left);
+}
+
+/// It has no address book until this build opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_knows_nobody_until_the_user_writes_to_somebody() {
+    let copy = copy("books");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT + 1_000));
+    let (store, directory) = start(&copy.0, clock).await;
+    let account = the_account(&store, &directory).await;
+    let knows = async || {
+        let friend = AddressKey::of("friend@example.net").expect("a key");
+        is_known(&store, account, friend).await.expect("read")
+    };
+    assert!(!knows().await);
+    let mut batch = Batch::new(system(), Origin::User, AT + 1_000);
+    for op in PimOp::record(Correspondent::new("friend@example.net", None)) {
+        batch.push::<PimFamily>(op);
+    }
+    let committed = store.submit(DatabaseName::Account(account), batch).await;
+    committed.expect("committed");
+    assert!(knows().await);
 }

@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 
-use tabellarius_delivery::FanOut;
+use tabellarius_delivery::{FanOut, OutgoingMail, OutgoingOrigin};
 use tabellarius_directory::AccountChange;
+use tabellarius_pim::PimFamily;
 use tabellarius_smtp::Envelope;
-use tabellarius_spam::{Layers, Refusals};
+use tabellarius_spam::{KnownCorrespondents, Layers, Refusals};
 use tabellarius_store::test_families::test_master_keys;
-use tabellarius_store::{DatabaseName, PausePoint, Spooled, StoredMessage, WalSync};
+use tabellarius_store::{Batch, DatabaseName, PausePoint, Spooled, StoredMessage, WalSync};
 use tabellarius_tls::{Certificates, ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address::Address;
@@ -103,6 +104,34 @@ impl Way {
     }
 }
 
+/// What `future` gives, or a panic when it gives nothing within [`PATIENCE`].
+/// That is the time of the machine: a test may have stopped that of the runtime.
+async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
+    let (waiting, is_over) = mpsc::channel::<()>();
+    let (late, is_late) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        if is_over.recv_timeout(PATIENCE) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let _ = late.send(());
+        }
+    });
+    let given = tokio::select! {
+        given = future => given,
+        Ok(()) = is_late => panic!("not in time: {what}"),
+    };
+    drop(waiting);
+    given
+}
+
+/// Waits until `is_so`, as [`soon`] waits.
+async fn until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let waited = async {
+        while !is_so() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    soon(what, waited).await;
+}
+
 /// The clock of the deliveries, which fails when it is told to.
 #[derive(Default)]
 struct FragileClock {
@@ -166,13 +195,45 @@ fn user() -> Address {
     address("user01")
 }
 
+/// The protection of the server that is released, without its layers.
+fn protecting(store: &Arc<Store>) -> Layers {
+    Layers::none().protected_by(KnownCorrespondents::new(store))
+}
+
 impl Stage {
+    /// Has the User of the first account send a message to `recipient`: what
+    /// the account commits is what the filter goes by when the answer comes.
+    async fn writes_to(&self, recipient: &str) {
+        let sent = format!("To: Friend <{recipient}>\r\n\r\nHello\r\n");
+        let sent = OutgoingMail {
+            origin: OutgoingOrigin::UserSubmission,
+            sender: Some("user01@example.org"),
+            recipients: &[recipient.to_owned()],
+            bytes: sent.as_bytes(),
+            message: &tabellarius_mime::read(sent.as_bytes()),
+        };
+        let user = Actor::new(Principal::Account(self.account));
+        let mut batch = Batch::new(user, tabellarius_types::actor::Origin::User, 0);
+        for op in sent.correspondents() {
+            batch.push::<PimFamily>(op);
+        }
+        let of_the_user = DatabaseName::Account(self.account);
+        let committed = self.store.submit(of_the_user, batch).await;
+        committed.expect("committed");
+    }
+
+    /// With a spam filter that has no layer, and the protection of the server
+    /// that is released.
     async fn new() -> Self {
-        Self::judged_by(Layers::none()).await
+        Self::with_filter(protecting).await
     }
 
     /// The same server, whose spam filter has `layers`.
     async fn judged_by(layers: Layers) -> Self {
+        Self::with_filter(|_| layers).await
+    }
+
+    async fn with_filter(layers: impl FnOnce(&Arc<Store>) -> Layers) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("tabellarius-inbound-{}-{number}", std::process::id());
@@ -213,7 +274,7 @@ impl Stage {
         let directory = Arc::new(directory);
         let metrics = Arc::new(Metrics::new());
         let spam = crate::settings::assemble().expect("settings").spam;
-        let delivery = crate::spam::delivery(clock.clone(), layers, &spam, &metrics);
+        let delivery = crate::spam::delivery(clock.clone(), layers(&store), &spam, &metrics);
         let reception = Reception::new(
             clock.clone(),
             Arc::new(delivery.expect("a filter")),
@@ -333,7 +394,7 @@ impl Stage {
             () = self.reception.run(&self.store, &NoAlerts, interval) => {
                 unreachable!("it never ends")
             }
-            () = is_done => {}
+            () = soon("every copy is made", is_done) => {}
         }
     }
 
@@ -391,9 +452,8 @@ impl Stage {
 
     /// Waits until a job of the store is held at `point`.
     async fn paused_at(&self, point: PausePoint) {
-        while !self.store.wait_paused(point, Duration::ZERO).expect("open") {
-            sleep(Duration::from_millis(1)).await;
-        }
+        let is_paused = || self.store.wait_paused(point, Duration::ZERO).expect("open");
+        until("a job is held", is_paused).await;
     }
 
     /// Takes every turn to be read there is.
@@ -422,7 +482,7 @@ impl Stage {
             });
         }
         for _ in 0..count {
-            reading.recv().await.expect("a reader");
+            soon("a reader", reading.recv()).await.expect("a reader");
         }
         HeldTurns {
             releases,
@@ -441,9 +501,10 @@ impl Stage {
 
     /// Waits until the metrics show `line`, whole.
     async fn shown(&self, line: &str) {
-        while !self.metrics.exposed().lines().any(|shown| shown == line) {
-            sleep(Duration::from_millis(1)).await;
-        }
+        until(line, || {
+            self.metrics.exposed().lines().any(|shown| shown == line)
+        })
+        .await;
     }
 
     /// Closes the store, which everything else has to have let go.
@@ -515,7 +576,7 @@ struct HeldTurns {
 impl HeldTurns {
     async fn release(mut self) {
         self.releases.clear();
-        while let Some(delivery) = self.deliveries.join_next().await {
+        while let Some(delivery) = soon("a delivery", self.deliveries.join_next()).await {
             delivery.expect("a delivery");
         }
     }
@@ -539,7 +600,9 @@ impl Listening {
 
     async fn stop(self) {
         self.stop.cancel();
-        self.serving.await.expect("ended");
+        soon("the listener ends", self.serving)
+            .await
+            .expect("ended");
     }
 }
 
@@ -630,7 +693,8 @@ impl Peer {
         let mut lines = Vec::new();
         loop {
             let mut line = String::new();
-            self.0.read_line(&mut line).await.expect("read");
+            let read = soon("a reply", self.0.read_line(&mut line)).await;
+            read.expect("read");
             let is_last = line.as_bytes().get(3) != Some(&b'-');
             lines.push(line);
             if is_last {
@@ -688,7 +752,7 @@ async fn a_message_is_stored_below_the_trace_headers_of_the_server() {
         ];
         for line in lines {
             // What a copy held is given back after its commit.
-            timeout(PATIENCE, stage.shown(line)).await.expect(line);
+            stage.shown(line).await;
         }
         listening.stop().await;
         // They hold nothing of the store, which closes while they are there.
@@ -766,9 +830,8 @@ async fn an_address_that_guesses_waits_and_keeps_its_place_when_it_leaves() {
     }
     stage.assert_shown("tabellarius_smtp_guessers 1");
     assert!(!stage.metrics.exposed().contains(SLOWED));
-    while places() < SMTP_CONNECTIONS_PER_ADDRESS_MAX {
-        sleep(Duration::from_millis(1)).await;
-    }
+    let are_free = || places() == SMTP_CONNECTIONS_PER_ADDRESS_MAX;
+    until("the sessions ended", are_free).await;
 
     let mut peer = Peer::connect(listening.at).await;
     peer.reply().await;
@@ -788,9 +851,8 @@ async fn an_address_that_guesses_waits_and_keeps_its_place_when_it_leaves() {
     stage.assert_shown(&format!("{SLOWED} 1"));
 
     peer.send(GUESS).await;
-    while !stage.metrics.exposed().contains(&format!("{SLOWED} 2")) {
-        sleep(Duration::from_millis(1)).await;
-    }
+    let twice = format!("{SLOWED} 2");
+    until(&twice, || stage.metrics.exposed().contains(&twice)).await;
     tokio::time::pause();
     drop(peer);
     for _ in 0..100 {
@@ -799,9 +861,8 @@ async fn an_address_that_guesses_waits_and_keeps_its_place_when_it_leaves() {
     assert_eq!(places(), SMTP_CONNECTIONS_PER_ADDRESS_MAX - 1);
     sleep(SMTP_GUESS_WAIT).await;
     tokio::time::resume();
-    while places() < SMTP_CONNECTIONS_PER_ADDRESS_MAX {
-        sleep(Duration::from_millis(1)).await;
-    }
+    let are_free = || places() == SMTP_CONNECTIONS_PER_ADDRESS_MAX;
+    until("the sessions ended", are_free).await;
     drop(smtp);
     listening.stop().await;
     stage.close().await;
@@ -1045,13 +1106,12 @@ async fn mail_for_several_accounts_is_put_off_while_too_many_records_are_open() 
             .run(&stage.store, &alerts, Duration::from_millis(10));
         let there_is = async {
             stage.shown(&line).await;
-            while alerts.raised().contains(&Alert::InboundRecordsFull) != is_told {
-                sleep(Duration::from_millis(1)).await;
-            }
+            let is_there = || alerts.raised().contains(&Alert::InboundRecordsFull);
+            until("the alert", || is_there() == is_told).await;
         };
         tokio::select! {
             () = run => unreachable!("it never ends"),
-            there_is = timeout(PATIENCE, there_is) => there_is.expect("room"),
+            () = there_is => {}
         }
     };
     run_until_there_is_room(false).await;
@@ -1131,7 +1191,7 @@ async fn the_longest_client_name_a_relay_gives_is_recorded() {
         let known = Some(longest.clone());
         assert_eq!(given, [None, None, known.clone(), known]);
     }
-    while let Some(session) = sessions.join_next().await {
+    while let Some(session) = soon("a session", sessions.join_next()).await {
         session.expect("a session");
     }
     drop(smtp);
@@ -1485,16 +1545,17 @@ async fn a_message_half_read_when_it_is_too_late_is_never_stored() {
             let mut delivery = pin!(deliveries.in_time(&gate, receiving));
             tokio::select! {
                 _ = &mut delivery => panic!("the text is not read"),
-                reached = reading.recv() => reached.expect("a reader"),
+                reached = soon("a reader", reading.recv()) => reached.expect("a reader"),
             }
             tokio::time::pause();
             assert!(delivery.await.is_none());
             tokio::time::resume();
         }
         drop(release);
-        while stage.reception.memory_in_use() > 0 || Arc::strong_count(&stage.store) > 2 {
-            sleep(Duration::from_millis(1)).await;
-        }
+        until("the delivery lets go of what it held", || {
+            stage.reception.memory_in_use() == 0 && Arc::strong_count(&stage.store) == 2
+        })
+        .await;
         stage.assert_stored(way, 0).await;
         drop(deliveries);
         stage.close().await;
@@ -1539,7 +1600,7 @@ async fn a_delivery_dropped_in_its_reading_lets_the_store_go_at_once() {
         let mut delivery = pin!(deliveries.in_time(&gate, delivery));
         tokio::select! {
             _ = &mut delivery => panic!("the text is not read"),
-            reached = reading.recv() => reached.expect("a reader"),
+            reached = soon("a reader", reading.recv()) => reached.expect("a reader"),
         }
         deliveries.giving_up.cancel();
         assert!(delivery.await.is_none());
@@ -1550,9 +1611,7 @@ async fn a_delivery_dropped_in_its_reading_lets_the_store_go_at_once() {
         .expect("nothing holds the store");
     assert!(reception.memory_in_use() > 0, "it is still reading");
     drop(release);
-    while reception.memory_in_use() > 0 {
-        sleep(Duration::from_millis(1)).await;
-    }
+    until("the reading is over", || reception.memory_in_use() == 0).await;
 }
 
 /// The answer has to say what became of it.
@@ -1650,9 +1709,12 @@ async fn a_connection_past_a_limit_is_told_so_and_counted() {
     stage.assert_shown("tabellarius_smtp_refused_connections_total 1");
     // The place of one that left is free once its session has ended.
     held.pop();
-    while Peer::connect(listening.at).await.reply().await.as_bytes() == TURNED_AWAY {
-        sleep(Duration::from_millis(1)).await;
-    }
+    let is_free = async {
+        while Peer::connect(listening.at).await.reply().await.as_bytes() == TURNED_AWAY {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    soon("a place is free", is_free).await;
 
     let admission = Admission::new(CAPS);
     let from = |network: usize, link: usize| {
@@ -1711,7 +1773,8 @@ async fn a_stop_takes_the_patience_of_the_drain_once() {
         let mut waiting = Peer::ready_to_send(busy.at, way).await;
         waiting.send(&whole(TEXT)).await;
         let mut under_way = smtp.deliveries.under_way.subscribe();
-        under_way.wait_for(|count| *count == 1).await.expect("one");
+        let are_there = under_way.wait_for(|count| *count == 1);
+        soon("1 deliveries", are_there).await.expect("one");
         drop(under_way);
 
         tokio::time::pause();
@@ -1766,7 +1829,8 @@ async fn a_stop_waits_for_the_commits_under_way_and_gives_up_the_rest() {
         let held = stage.hold(way, way.turns_beside_a_commit()).await;
         waiting.send(&whole(TEXT)).await;
         let mut under_way = smtp.deliveries.under_way.subscribe();
-        under_way.wait_for(|count| *count == 2).await.expect("two");
+        let are_there = under_way.wait_for(|count| *count == 2);
+        soon("2 deliveries", are_there).await.expect("two");
         drop((under_way, smtp));
 
         listening.stop.cancel();
@@ -1814,7 +1878,8 @@ async fn a_message_whose_session_was_dropped_has_one_line_and_one_count() {
                 peer.send(&whole(TEXT)).await;
             }
             let mut under_way = smtp.deliveries.under_way.subscribe();
-            under_way.wait_for(|count| *count == 1).await.expect("one");
+            let are_there = under_way.wait_for(|count| *count == 1);
+            soon("1 deliveries", are_there).await.expect("one");
             listening.serving.abort();
             assert!(listening.serving.await.expect_err("cut").is_cancelled());
             assert_eq!(peer.reply().await, "", "cut");

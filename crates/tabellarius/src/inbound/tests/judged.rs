@@ -1,10 +1,12 @@
 //! What the spam filter decides, over real sockets, with layers written here:
-//! that of the server that is released gives no points.
+//! that of the server that is released gives no points. The Known correspondents
+//! of the server are protected.
 
 use tabellarius_sandbox::{Answer, HASH_VERSION, Program, REPLY_BYTES, Sandbox, Unknown};
 use tabellarius_spam::{
-    Cause, Compute, Decision, HardSignal, Logged, LoggedRejection, Mail, Pictures, RefusalReason,
-    RejectionQuery, Score, ServerFindings, ServerLayer, ServerReport, ServerRound, VerdictRecord,
+    AlignedBy, AuthorProof, Cause, Compute, Decision, HardSignal, Logged, LoggedRejection, Mail,
+    Pictures, RefusalReason, RejectionQuery, Score, ServerFindings, ServerLayer, ServerReport,
+    ServerRound, Standing, VerdictRecord,
 };
 use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, JudgedMessage, WhichMessage};
 use tabellarius_types::ManualClock;
@@ -15,7 +17,8 @@ use tabellarius_types::limits::{
 
 use super::*;
 
-/// Finds what the subject of a message says.
+/// Finds what the subject of a message says, and what `X-Proof` says of its
+/// author.
 struct Told;
 
 impl ServerLayer for Told {
@@ -30,7 +33,11 @@ impl ServerLayer for Told {
         let text = String::from_utf8_lossy(mail.bytes());
         let of_subject = text.lines().find_map(|line| line.strip_prefix("Subject: "));
         let subject = of_subject.unwrap_or_default();
-        let report = ServerReport::new();
+        let report = match text.lines().find_map(|line| line.strip_prefix("X-Proof: ")) {
+            Some("aligned") => ServerReport::new().author_proof(ALIGNED),
+            Some("forged") => ServerReport::new().author_proof(AuthorProof::NotAligned),
+            _ => ServerReport::new(),
+        };
         Ok(match subject.strip_prefix("points ") {
             Some(points) => {
                 let points = Score::points(points.parse().expect("a number"));
@@ -75,6 +82,8 @@ impl<const MILLIS: u64> ServerLayer for Silent<MILLIS> {
         std::future::pending().await
     }
 }
+
+const ALIGNED: AuthorProof = AuthorProof::Aligned(AlignedBy::SpfAndDkim);
 
 fn told() -> Layers {
     Layers::none().then_server(ServerRound::new().with(Told))
@@ -136,6 +145,86 @@ impl Stage {
             }
         }
     }
+}
+
+/// What the account commits when it sends a message is what the filter goes by
+/// when the answer comes.
+#[tokio::test]
+async fn the_answer_of_whom_a_user_wrote_to_is_never_lost_to_its_score() {
+    for way in WAYS {
+        let stage = Stage::with_filter(|store| {
+            protecting(store).then_server(ServerRound::new().with(Told))
+        })
+        .await;
+        stage.writes_to("friend@example.net").await;
+        let listening = Listening::start(stage.smtp(PATIENCE)).await;
+        let from = |author: &str, proof: &str, subject: &str| {
+            whole(&format!(
+                "From: {author}\r\nX-Proof: {proof}\r\n{}",
+                text(subject)
+            ))
+        };
+        for (author, proof, reply) in [
+            ("friend@example.net", "forged", "550 5.7.1 "),
+            ("stranger@example.net", "aligned", "550 5.7.1 "),
+            ("Friend@Example.net", "aligned", "250 "),
+        ] {
+            let mut peer = Peer::ready_to_send(listening.at, way).await;
+            let answer = peer.say(&from(author, proof, "points 40")).await;
+            assert!(answer.starts_with(reply), "{author} {proof}: {answer}");
+        }
+        // Below the score that refuses, the proof decides alone.
+        for (proof, subject) in [("forged", "points 7"), ("none", "points 8")] {
+            let mut peer = Peer::ready_to_send(listening.at, way).await;
+            let answer = peer.say(&from("friend@example.net", proof, subject)).await;
+            assert!(answer.starts_with("250 "), "{proof}: {answer}");
+        }
+        stage.assert_stored(way, 3).await;
+        for account in stage.accounts(way) {
+            for (subject, proof, mailbox) in [
+                ("points 40", ALIGNED, "Inbox"),
+                ("points 7", AuthorProof::NotAligned, "Junk"),
+                ("points 8", AuthorProof::Undetermined, "Junk"),
+            ] {
+                let (message, verdict) = stage.judged(account, subject).await;
+                let (mailbox, standing) = if account == stage.account {
+                    (mailbox, Standing::Known(proof))
+                } else {
+                    ("Junk", Standing::NotKnown)
+                };
+                let place = message.places[0].0.as_str();
+                assert_eq!(place, mailbox, "{way:?} {subject}");
+                assert_eq!(verdict.standing, Some(standing));
+            }
+        }
+        listening.stop().await;
+        stage.close().await;
+    }
+}
+
+/// A refusal would have the server of a friend give the message up: it is told
+/// to come again, and the text is not told why.
+#[tokio::test]
+async fn the_mail_of_a_proven_author_comes_again_when_the_books_cannot_be_read() {
+    let stage =
+        Stage::with_filter(|store| protecting(store).then_server(ServerRound::new().with(Told)))
+            .await;
+    let of_the_user = DatabaseName::Account(stage.account);
+    let damage = "ALTER TABLE contact_addresses RENAME TO away";
+    let damaged = stage.store.tamper(of_the_user, damage).await;
+    damaged.expect("altered");
+    let listening = Listening::start(stage.smtp(PATIENCE)).await;
+    let mail = text("points 7");
+    let mail = whole(&format!(
+        "From: friend@example.net\r\nX-Proof: aligned\r\n{mail}"
+    ));
+    let mut peer = Peer::ready_to_send(listening.at, Way::OneAccount).await;
+    let reply = peer.say(&mail).await;
+    assert!(reply.starts_with("451 4.3.0 "), "{reply}");
+    stage.assert_nothing_was_written().await;
+    drop(peer);
+    listening.stop().await;
+    stage.close().await;
 }
 
 /// A forged sender that asked for every report has none: the listener stands
@@ -449,9 +538,11 @@ async fn a_peer_that_leaves_while_its_message_is_judged_loses_nothing() {
             let mut peer = Peer::ready_to_send(listening.at, way).await;
             peer.send(&whole(&text(subject))).await;
             let mut under_way = smtp.deliveries.under_way.subscribe();
-            under_way.wait_for(|count| *count == 1).await.expect("one");
+            let are_there = under_way.wait_for(|count| *count == 1);
+            soon("1 deliveries", are_there).await.expect("one");
             drop(peer);
-            under_way.wait_for(|count| *count == 0).await.expect("over");
+            let are_there = under_way.wait_for(|count| *count == 0);
+            soon("0 deliveries", are_there).await.expect("over");
             drop((under_way, smtp));
             stage.assert_stored(way, stored).await;
             listening.stop().await;
@@ -497,11 +588,10 @@ async fn a_message_being_judged_at_a_stop_is_given_up_and_never_stored() {
         let mut peer = Peer::ready_to_send(listening.at, way).await;
         peer.send(&whole(TEXT)).await;
         let mut under_way = smtp.deliveries.under_way.subscribe();
-        under_way.wait_for(|count| *count == 1).await.expect("one");
+        let are_there = under_way.wait_for(|count| *count == 1);
+        soon("1 deliveries", are_there).await.expect("one");
         drop((under_way, smtp));
-        while stage.reception.memory_in_use() == 0 {
-            sleep(Duration::from_millis(1)).await;
-        }
+        until("it is judged", || stage.reception.memory_in_use() > 0).await;
         listening.stop.cancel();
         // Sooner than the layer gives up.
         let reply = timeout(Duration::from_secs(3), peer.reply()).await;

@@ -35,6 +35,7 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
         "    decision       inbox",
         "    junk from      6.00",
         "    refused from   15.00",
+        "    author         not-known",
         "    layer          authentication",
         "    sender         x-tls none smtp.version=plaintext",
         "    sender         arc none",

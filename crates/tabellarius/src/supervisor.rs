@@ -401,7 +401,8 @@ impl Server {
         ));
         // The only ones of the server: their limits are those of all the mail.
         let senders = SenderChecks::new(Arc::clone(&dns) as Arc<_>, Arc::clone(&self.clock));
-        let layers = spam::server_layers(senders.clone(), Arc::clone(&sandbox), &self.spam);
+        let pictures = Arc::clone(&sandbox);
+        let layers = spam::server_layers(senders.clone(), pictures, &self.spam, store);
         let delivery =
             spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
                 .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;
