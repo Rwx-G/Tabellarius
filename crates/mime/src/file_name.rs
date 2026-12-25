@@ -1,5 +1,6 @@
 //! The name a part gives its file.
 
+use crate::file::{FileNames, compressed_extension, cut_extensions, known_extension};
 use crate::kept::{self, Stops};
 use crate::message::{FileName, Limit};
 use crate::parameters::{self, Parameter, Section, Sections, parameters};
@@ -7,7 +8,8 @@ use crate::read::PARAMETERS_READ;
 use crate::words::Word;
 
 /// The file name in the raw values of `Content-Disposition` and
-/// `Content-Type`, and whether another reader may take a different one.
+/// `Content-Type`, whether another reader may take a different one, and what
+/// all of them end with.
 ///
 /// The first of `filename*`, `filename`, `name*` and `name` that is not
 /// blank counts: the encoded form is the one the sender means when both are
@@ -21,9 +23,10 @@ pub(crate) fn file_name(
     disposition: Option<&[u8]>,
     media_type: Option<&[u8]>,
     stops: &mut Stops,
-) -> (Option<FileName>, bool) {
+) -> (Option<FileName>, bool, FileNames) {
     let mut first = None;
     let mut differ = false;
+    let mut names = FileNames::default();
     for (value, name) in [(disposition, "filename"), (media_type, "name")] {
         let mut found = Found::of(name);
         parameters(value.unwrap_or_default(), |parameter| {
@@ -31,6 +34,9 @@ pub(crate) fn file_name(
         });
         found.end(stops);
         differ |= found.differ;
+        names.ends.append(&mut found.names.ends);
+        names.cut_ends.append(&mut found.names.cut_ends);
+        names.compressed.append(&mut found.names.compressed);
         for name in [found.encoded, found.plain].into_iter().flatten() {
             match &first {
                 Some(first) => differ |= *first != name,
@@ -38,7 +44,10 @@ pub(crate) fn file_name(
             }
         }
     }
-    (first.map(FileName), differ)
+    if !differ {
+        names.cut_ends.clear();
+    }
+    (first.map(FileName), differ, names)
 }
 
 /// The names one header gives a file.
@@ -48,6 +57,8 @@ struct Found<'x> {
     encoded: Option<String>,
     plain: Option<String>,
     differ: bool,
+    /// What every one of them ends with, or may.
+    names: FileNames,
     /// The name that is being read (RFC 2231).
     open: Sections<'x>,
     count: usize,
@@ -62,6 +73,7 @@ impl<'x> Found<'x> {
             encoded: None,
             plain: None,
             differ: false,
+            names: FileNames::default(),
             open: Sections::default(),
             count: 0,
             was_quoted_name: false,
@@ -111,6 +123,11 @@ impl<'x> Found<'x> {
         }
         // Also when nothing is left of it here: others may find a name.
         self.differ |= read.is_disputed;
+        // Of all that was read: what is kept may be cut.
+        self.names.ends.extend(known_extension(&read.text));
+        self.names.cut_ends.extend(cut_extensions(&read.text));
+        let compressed = compressed_extension(&read.text);
+        self.names.compressed.extend(compressed);
         let found = kept::file_name(&read.text, stops);
         if found.is_empty() {
             return;
@@ -149,7 +166,7 @@ mod tests {
 
     fn read(disposition: &str, media_type: &str) -> (Option<String>, bool) {
         let mut stops = Stops::default();
-        let (name, differ) = file_name(
+        let (name, differ, _) = file_name(
             Some(disposition.as_bytes()),
             Some(media_type.as_bytes()),
             &mut stops,
@@ -413,10 +430,57 @@ mod tests {
         }
     }
 
+    /// The first name counts to show it, and every name to judge the file.
+    #[test]
+    fn the_end_of_every_name_is_told() {
+        let ends = |disposition: &str, media_type: &str| {
+            let (_, _, names) = file_name(
+                Some(disposition.as_bytes()),
+                Some(media_type.as_bytes()),
+                &mut Stops::default(),
+            );
+            let all = [names.ends, names.cut_ends, names.compressed];
+            all.map(|ends| ends.into_iter().collect::<Vec<_>>().join(" "))
+        };
+        for (disposition, media_type, expected) in [
+            ("a; filename=a.pdf", "a/b; name=a.pdf", ["pdf", "", ""]),
+            (
+                "a; filename=a.pdf",
+                "a/b; name=a.exe",
+                ["exe pdf", "exe pdf", ""],
+            ),
+            (
+                "a; filename=a.pdf; filename*=utf-8''b%2Eexe%20",
+                "a/b",
+                ["exe pdf", "exe pdf", ""],
+            ),
+            ("a; filename=\"a.exe (1).txt\"", "a/b", ["txt", "", ""]),
+            ("a; filename=a.exe (1).txt", "a/b", ["txt", "exe txt", ""]),
+            (
+                "a; filename*=utf-8''a.exe%00.txt",
+                "a/b",
+                ["txt", "exe txt", ""],
+            ),
+            ("a; filename=\"a.txt\".exe", "a/b", ["txt", "txt", ""]),
+            ("a; filename=a.exe.gz", "a/b", ["gz", "", "exe"]),
+            ("a; filename=a.unknown", "a/b", ["", "", ""]),
+            ("a", "a/b", ["", "", ""]),
+        ] {
+            assert_eq!(ends(disposition, media_type), expected, "{disposition}");
+        }
+        // Though what is kept of it is cut, and has blanks at its end.
+        let long = format!(
+            "a; filename=\"{}.exe{}\"",
+            "a".repeat(9_000),
+            " .".repeat(500)
+        );
+        assert_eq!(ends(&long, "a/b"), ["exe", "", ""]);
+    }
+
     /// What is read of a disposition, and whether a limit was reached.
     fn read_start(disposition: &str) -> (Option<String>, bool) {
         let mut stops = Stops::default();
-        let (name, _) = file_name(Some(disposition.as_bytes()), None, &mut stops);
+        let (name, _, _) = file_name(Some(disposition.as_bytes()), None, &mut stops);
         let is_stopped = stops.into_limits() == [Limit::HeaderValues];
         (name.map(|name| name.0), is_stopped)
     }

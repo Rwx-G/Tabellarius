@@ -16,7 +16,7 @@ Author: Romain G.
 | powerloss | `sh scripts/check.sh powerloss` | `release.yml`, with 100 power cuts | the power cuts through LazyFS, of mixed writes and of the server while it receives mail (below) |
 | fuzz | `sh scripts/check.sh fuzz` | `nightly.yml`, 600 seconds a target | every fuzz target for `TABELLARIUS_FUZZ_SECONDS` seconds each (below) |
 | startup | `sh scripts/check.sh startup` | `nightly.yml` | the start of the release binary against the limit of NFR-7 (Process tests, below) |
-| cost | `sh scripts/check.sh cost` | `nightly.yml` | the time and the memory the largest messages take to be read, and the worst pages to be cleaned, against their bounds, and what the spam filter reads of the texts of a message (Message reading tests, Message HTML tests and Spam filter tests, below) |
+| cost | `sh scripts/check.sh cost` | `nightly.yml` | the time and the memory the largest messages take to be read, and the worst pages to be cleaned, the worst files to be examined, against their bounds, and what the spam filter reads of the texts of a message (Message reading tests, File and archive tests, Message HTML tests and Spam filter tests, below) |
 | corpus | `sh scripts/check.sh corpus` | `nightly.yml` | the points the content layer of the spam filter gives to the messages of `crates/spam/tests/corpus`, with the shares in Junk; the pr tier runs the same test without its output (Spam filter tests, below) |
 | throughput | `sh scripts/check.sh throughput` | `nightly.yml` | the deliveries two cores sustain, against the rate of NFR-4 (Delivery tests, below) |
 | latency | `sh scripts/check.sh latency` | `nightly.yml` | what a search takes in an account of 50,000 messages, against the limits of NFR-6, and a sort and the Conversations of all of them (Search tests, below); and what a client that comes back to a Mailbox of as many waits for what it missed (`crates/imap/tests/latency.rs`) |
@@ -245,6 +245,14 @@ What the parser allocates is measured, never derived from a second model of it. 
 
 The text for a search (`searchable_text`) comes from the same code as the preview, and the properties compare the two: the text of a message that holds no other one starts with its preview, without the characters that show nothing, and a lower limit only ends the text sooner. The bound on its memory is on the memory in use, the message read included. The figures `check.sh cost` prints for it come from an allocator tuned to give back what is freed (`GIVE_BACK` in `tests/support/memory.rs`), since the reading comes first in the same process: with glibc untuned that process holds more, up to 135.4 MB at its highest in December 2026, on a message of many kept texts, where the bound is 134.2 MB.
 
+## File and archive tests
+
+What a file of a message is, and what an archive names, is `crates/mime/src/file/`. Its tests read the archives of `crates/mime/tests/files/`, written in December 2026 by WinRAR 7.13, by Windows and by Python: each has `setup.exe`, `notes.txt` and a file in a folder, all of them short texts, or some of these. Cut at any byte, each is unread. No tool of today writes RAR 4, so `crates/mime/tests/support/files.rs` builds it, as it builds the archives that lie: two directories, two names for one file, a file in no directory. UnRAR 7.13 took one built this way for sound. An archive in which two tools may see different files has to give the names of both, and to be unread. What must hold of any file and any name is in `tests/support/examined.rs`, which the fuzz targets `file_kind` and `archive` check too.
+
+`crates/mime/tests/files.rs` holds the neighbours of what a policy refuses, such as a `.doc` without macros or a zip of the sources of a site, to being neither locked, unread nor active.
+
+`sh scripts/check.sh cost` also runs `crates/mime/tests/file_cost.rs`: files that fill a message of the largest default size, ordinary ones, archives of as many files as are read, directories that point at one file and 1,000 parts with a zip in each. It fails when all the files of a message take more than 5 seconds or 12 MiB beside the message. On a development machine in December 2026 the worst took 0.2 s and 2 MB.
+
 ## Message HTML tests
 
 `crates/mime/tests/markup.rs` cleans the pages of `crates/mime/tests/markup/`, written for this project: hostile ones in `attacks/`, one file for each technique, and ordinary ones in `mail/`. The `README.md` there says what each file holds, and which advisories of `ammonia` and of DOMPurify each technique comes from, or why one cannot apply. A test holds that table to the files. A new advisory gets a payload or a reason there: see the threat model.
@@ -393,6 +401,8 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 | `imap_list` | The options of `LIST` and of `CREATE` (`imap`), which no codec reads: one that reads is written back in a form that reads to the same |
 | `imap_pattern` | A pattern of `LIST` and the name of a Mailbox (`imap`), as a client sends them: what reads in modified UTF-7 is the only form of its text, and the pattern finds the names a slow matcher in `fuzz/src/lib.rs`, written from RFC 3501, finds |
 | `mime_message` | A message as anyone may send it (`mime`), any bytes: its tree of parts, its texts and its ranges hold what the tests of the crate check |
+| `file_kind` | The name of a file and its first bytes (`mime`), any: the end of the name is the same read alone and out of a message, and what the bytes are holds what is said of `archive` |
+| `archive` | A file of a message (`mime`), any bytes: what it is and holds is the same plain and in base64, names only extensions that are known, and is not lost when the file stands in a zip |
 | `html` | The HTML of a message (`mime`), any text: what is cleaned holds nothing that runs or loads, no address but those the caller gave, and stays the same when it is cleaned again |
 | `css` | The style sheets and the style attributes of a message (`mime`), any text, held to the same |
 | `picture_header` | The first bytes of a picture (`mime`), any bytes, as the server reads them: no picture a child knows is passed over for its type or its size, a start says the same as all of it or less, a GIF whose screen is made to hold its first frame is still the same picture, and its frames give the same size in pieces of any length |

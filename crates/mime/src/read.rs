@@ -464,7 +464,7 @@ impl Reading {
                 stops.add(Limit::HeaderValues);
             }
         }
-        let (file_name, file_names_differ) = file_name(
+        let (file_name, file_names_differ, file_names) = file_name(
             describing.disposition.last,
             describing.media_type.last,
             stops,
@@ -503,6 +503,7 @@ impl Reading {
             }),
             file_name,
             file_names_differ,
+            file_names,
             content_id: describing
                 .identifier
                 .last

@@ -16,6 +16,9 @@
 //!
 //! [`PictureHeader`] reads what a picture says of itself, without decoding it.
 //!
+//! [`examine`] says what a file is by its bytes and what an archive names, for
+//! who decides whether it may be taken. It decompresses nothing.
+//!
 //! Text is read in the charset it names, those of several bytes per
 //! character included, which `mail-parser` leaves to `encoding_rs`. One in a
 //! charset nobody knows, or that the encoding standard of the WHATWG does not
@@ -32,6 +35,7 @@ mod bodies;
 mod charset;
 mod css;
 mod described;
+mod file;
 mod file_name;
 mod growth;
 mod header_texts;
@@ -65,6 +69,10 @@ pub use css::colors::Color;
 pub use described::{
     address_entries, fields, unfolded, written_address_entries, written_identifier,
     written_parameters,
+};
+pub use file::{
+    Examined, FileKind, FileNames, FileReader, Format, Stopped, Unread, examine, extension,
+    extension_of_type, without_loose_end,
 };
 pub use header_texts::header_texts;
 pub use html::{

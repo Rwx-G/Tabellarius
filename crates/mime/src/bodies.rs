@@ -10,6 +10,7 @@ use mail_parser::Encoding;
 use tabellarius_types::limits::{MIME_DECODED_SIZE_FACTOR, MIME_TEXT_MAX_BYTES};
 
 use crate::charset;
+use crate::file::FileReader;
 use crate::html::abridged::Abridged;
 use crate::kept::{self, Stops};
 use crate::message::{Message, Part, Source, TransferEncoding};
@@ -293,6 +294,23 @@ impl<'x> Bodies<'x> {
             is_cut: is_cut || start.is_sheet_cut || start.is_script_cut,
             is_sheet_cut: start.is_sheet_cut,
         }))
+    }
+
+    /// The same bytes as [`Bodies::decoded`], to read by pieces and from any
+    /// place: a long file is never held whole. `goes_on` is asked at every few
+    /// kilobytes whether to go on.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Bodies::raw`].
+    pub fn file<'a>(
+        &'a mut self,
+        part: usize,
+        goes_on: &'a dyn Fn() -> bool,
+    ) -> Result<FileReader<'a>, BodyError> {
+        let part = self.part(part)?;
+        let raw = self.range(part.source, &part.body)?;
+        Ok(FileReader::new(raw, &part.encoding, goes_on))
     }
 
     fn part(&self, part: usize) -> Result<&'x Part, BodyError> {

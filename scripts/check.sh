@@ -24,8 +24,9 @@
 #                                 NFR-7 (the nightly workflow)
 #   sh scripts/check.sh cost      the time and the memory the largest
 #                                 messages take to be read and to be checked
-#                                 for who sent them, and the worst pages to be
-#                                 cleaned, against their bounds
+#                                 for who sent them, the worst pages to be
+#                                 cleaned and the worst files to be examined,
+#                                 against their bounds
 #                                 (the nightly workflow)
 #   sh scripts/check.sh corpus    the points of the content layer on the
 #                                 messages of crates/spam/tests/corpus, with
@@ -442,7 +443,7 @@ case $TIER in
     ;;
   cost)
     in_ci_image '
-      for of in mime:cost mime:markup_cost spam:content_cost; do
+      for of in mime:cost mime:markup_cost mime:file_cost spam:content_cost; do
         test=${of#*:}
         cargo test -p tabellarius-${of%:*} --release --test $test --locked -- --ignored --nocapture \
           | tee /tmp/cost.log

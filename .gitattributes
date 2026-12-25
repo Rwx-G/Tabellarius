@@ -35,6 +35,9 @@ crates/delivery/tests/fixtures/account-before-usage/data/** binary
 crates/sandbox/data/*.png binary
 crates/sandbox/tests/pictures/** binary
 
+# Archives as the tools write them.
+crates/mime/tests/files/** binary
+
 # Fuzz seeds and the key material they were sealed with are raw bytes.
 fuzz/seeds/** binary
 fuzz/fixtures/** binary

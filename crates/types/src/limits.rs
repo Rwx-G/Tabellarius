@@ -2432,6 +2432,16 @@ pub const MIME_ENCODED_NESTING_MAX: usize = 3;
 /// [`MIME_ENCODED_NESTING_MAX`] levels together decode to less than this.
 pub const MIME_DECODED_SIZE_FACTOR: usize = 2;
 
+/// AD-15: the files read of the directory of an archive in a message. What
+/// comes after them is said not to have been read. Chosen by story 4.8: as many
+/// as a zip counts without its larger form.
+pub const ARCHIVE_ENTRIES_MAX: usize = 65_535;
+
+/// AD-15: the bytes read of the directory of an archive in a message, the names
+/// in it included. Chosen by story 4.8: [`ARCHIVE_ENTRIES_MAX`] files with a
+/// path of ordinary length, named twice as in a zip.
+pub const ARCHIVE_DIRECTORY_MAX_BYTES: usize = 24 * 1024 * 1024;
+
 /// The bytes of a message that are read. `mail-parser` keeps offsets of 32
 /// bits and refuses a longer input, so what lies past this is not read.
 /// Far above any message size a server accepts.

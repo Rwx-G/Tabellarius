@@ -275,6 +275,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "file_kind"
+path = "fuzz_targets/file_kind.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "html"
 path = "fuzz_targets/html.rs"
 test = false

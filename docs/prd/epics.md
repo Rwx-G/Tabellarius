@@ -2590,20 +2590,27 @@ So that the image-heavy junk I receive daily is caught without decoding images i
 
 As a User,
 I want executables and other dangerous attachments refused or flagged, known-bad files refused, and near-duplicate spam recognized by fuzzy hashes,
-So that malware never reaches my Mailbox even without signature scanning.
+So that the malware the policy and the lists recognize never reaches my Mailbox, even without signature scanning.
 
 **Covers:** FR-30 (dangerous attachments, fuzzy content hashes, malware bullet, fuzzy-hash bullet), FR-27 (malicious hash and forbidden type refusal), FR-36 (digest only), NFR-17, NFR-22
 
 **Acceptance Criteria:**
 
 **Given** the dangerous-attachment policy documented as a table
-**When** a message carries an executable or a macro-enabled office document (by magic bytes, declared type and name)
+**When** a message carries an executable or a macro-enabled office document (by magic bytes and by every name the headers give it, and by its declared type when it has no name)
 **Then** it is a forbidden type and is refused at SMTP time with a permanent error naming the policy, and a rejection log entry is written
-**And** HTML attachments and password-protected archives emit strong signals instead of a refusal [ASSUMPTION: the split between refused and scored types]
+**And** the declared type of a file that has a name only adds a small score when the two disagree, since mail clients open a file by its name and many senders declare a wrong type (from story 4.8)
+**And** HTML attachments and password-protected archives emit strong signals instead of a refusal; the policy table of story 4.8 has the split
+
+**Given** the settings `spam.programs` and `spam.macros` of the Operator
+**When** one of them is changed from `refuse`, the default, to `score`
+**Then** what it covers scores enough for Junk instead of being refused, live and audited: accountants exchange documents with macros, and a refusal without a way out would cost them mail (from story 4.8)
 
 **Given** an archive attachment
 **When** the policy checks it
-**Then** only the archive directory is read (entry names and encryption flags), never decompressed content, by a reader in `mime` with a fuzz target and size caps [ASSUMPTION: an in-house directory reader, no new dependency]
+**Then** only the archive directory is read (entry names and encryption flags), never decompressed content, by a reader in `mime` with a fuzz target and size caps, in-house and without a new dependency
+**And** a program named in it is refused, while scripts and documents with macros named in it score, since developers send each other projects (from story 4.8)
+**And** an archive whose directory is not read is scored as unread and never taken for clean: 7z compresses its directory, others are damaged, pass a cap, or may be read in two ways (from story 4.8)
 
 **Given** an attachment whose hash is on an enabled known-bad hash list
 **When** the end of DATA is received
@@ -2614,10 +2621,12 @@ So that malware never reaches my Mailbox even without signature scanning.
 **Then** it adds a score and never refuses, and the digest of empty content is never asked about (from story 4.4)
 **And** the text to hash is the shown text of `Mail::content`, which is read once for all layers, without what the message hides (from story 4.7)
 **And** the digests go to one call of `Reputation::ask`, those of the most dangerous types first, and files past the number that is asked about (`left_out`) are never taken for clean (from story 4.4)
+**And** no digest of a picture, a sound, a film, a plain text, a calendar, a contact or a signature leaves the host: malware is not sent as one, and the digest of a personal file tells a service who else has it (from story 4.8)
 
 **Given** a message body
 **When** fuzzy hashes are computed
-**Then** they are computed locally, compared with local lists, since no shared fuzzy-hash service has terms that fit (story 4.4), and nothing leaves the host [ASSUMPTION: TLSH as in the architecture research, implemented in-house or through a crate the owner approves]
+**Then** they are computed locally, compared with local lists, since no shared fuzzy-hash service has terms that fit (story 4.4), and nothing leaves the host: TLSH, through the crate `tlsh2` the owner approved
+**And** the local list is filled by the Operator with `tabellarius admin spam texts`, and by moves to Junk from story 4.12 on, since nothing else would fill it (from story 4.8)
 
 **Given** there is no antivirus signature scanning in MVP-A
 **When** the documentation describes malware handling
@@ -2752,6 +2761,11 @@ So that the next similar message is filed correctly without any setting.
 **When** it is applied
 **Then** sender reputation (address, domain, client network) gets a per-account vote row in `global.db` (op-logged, `spam`); on an Organization install a sender's server-wide reputation changes only when at least 2 accounts agree, on a Personal install one account suffices
 **And** votes are pruned after 180 days by an op with an absolute cutoff (NFR-23), and deleting an account removes its votes through the registered deletion hook
+
+**Given** a message with a fuzzy hash of its text in its verdict
+**When** a User moves it to Junk, and later back out
+**Then** the hash joins the local list of texts, under the same rule as reputation (two accounts on an Organization install, one on a Personal install), and leaves it with the move back: without this only the Operator fills the list (from story 4.8)
+**And** an entry the Operator added stays whatever Users move (from story 4.8)
 
 **Given** a User who moves mail from a Known correspondent address to Junk
 **When** the learner applies it

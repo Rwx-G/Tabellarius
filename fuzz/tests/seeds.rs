@@ -12,6 +12,8 @@
 #![forbid(unsafe_code)]
 
 /// The hostile messages the tests of `mime` read.
+#[path = "../../crates/mime/tests/support/files.rs"]
+mod mime_files;
 #[path = "../../crates/mime/tests/support/shapes.rs"]
 mod mime_shapes;
 /// What the tests of `query` compare its searches with.
@@ -77,6 +79,7 @@ const WRITE_DERIVED: &str = "derived";
 const WRITE_ALL: &str = "all";
 const GOLDEN_ENVELOPES: &str = "../crates/store/tests/fixtures/ops";
 const MAIL_FIXTURES: &str = "../crates/mime/tests/fixtures";
+const ARCHIVES: &str = "../crates/mime/tests/files";
 const MARKUP: &str = "../crates/mime/tests/markup";
 const PICTURES: &str = "../crates/sandbox/tests/pictures/small";
 
@@ -1410,6 +1413,68 @@ fn answer_seeds() -> BTreeMap<String, Vec<u8>> {
 
 /// The mail fixtures of `mime`, and its hostile messages just past the
 /// limits, where a small change goes either way.
+/// A name, the end of a line and the start of a file.
+fn file_kind_seeds() -> BTreeMap<String, Vec<u8>> {
+    let office = mime_files::office(&["word/vbaProject.bin"]);
+    let document = mime_files::compound(mime_files::OLD_DOCUMENT, [0; 16]);
+    named(
+        [
+            ("program", "invoice.pdf .exe ", mime_files::program()),
+            (
+                "two-ends",
+                "report.xml.gz",
+                b"\x1f\x8b\x08\0\0\0\0\0\0\x03".to_vec(),
+            ),
+            ("macros", "a.docm", office),
+            ("old-document", "a.doc", document),
+            (
+                "drawing",
+                "a.svg",
+                b"<svg onload='x'><script/></svg>".to_vec(),
+            ),
+            (
+                "rich-text",
+                "a.rtf",
+                b"{\\rtf1{\\object{\\*\\objdata 01}}}".to_vec(),
+            ),
+            ("pdf", "a.pdf", b"%PDF-1.7\n".to_vec()),
+            ("text", "\u{e9}t\u{e9}\u{202e}txt.js", b"a text".to_vec()),
+        ]
+        .map(|(seed, name, bytes)| (seed, [name.as_bytes(), b"\n", &bytes].concat())),
+    )
+}
+
+/// What the tools write, and what no tool here does.
+fn archive_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = named([
+        (
+            "rar4.rar",
+            mime_files::rar4(&[
+                mime_files::rar4_file(b"a.exe", 0, b"content"),
+                mime_files::rar4_file(b"?.exe\0\x04\x40\x10.tx\0t", 0x200, b""),
+            ]),
+        ),
+        (
+            "winmail.dat",
+            mime_files::tnef("INVOIC~1.DOC", "invoice of may.docm", b"content"),
+        ),
+        ("empty.zip", mime_files::zip(&[])),
+        (
+            "two-names.zip",
+            mime_files::zip(&[mime_files::Zipped {
+                local_name: b"setup.exe".to_vec(),
+                ..mime_files::zipped("notes.txt")
+            }]),
+        ),
+    ]);
+    let dir = manifest_dir().join(ARCHIVES);
+    for name in entry_names(&dir, false) {
+        let bytes = fs::read(dir.join(&name)).expect("the archive is readable");
+        wanted.insert(name, bytes);
+    }
+    wanted
+}
+
 fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
     let encoded = |encoding, encode| {
         mime_shapes::encoded_chain(MIME_ENCODED_NESTING_MAX + 1, encoding, encode)
@@ -1755,6 +1820,8 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("imap_fetch", &imap_fetch_seeds());
     derived_seeds("imap_signed_in", &imap_signed_in_seeds());
     derived_seeds("mime_message", &mime_seeds());
+    derived_seeds("file_kind", &file_kind_seeds());
+    derived_seeds("archive", &archive_seeds());
     derived_seeds("html", &html_seeds());
     derived_seeds("message_content", &content_seeds());
     derived_seeds("links", &link_seeds());

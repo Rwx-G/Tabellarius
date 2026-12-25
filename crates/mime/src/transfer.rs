@@ -126,6 +126,11 @@ impl Decoding {
         }
     }
 
+    /// Where what it decodes next starts.
+    pub(crate) fn position(&self) -> u64 {
+        self.position
+    }
+
     /// Goes past the next `count` bytes without reading them, when what is
     /// given is what is stored. Says how many are still to skip.
     pub fn skip_unread(&mut self, count: u64) -> u64 {

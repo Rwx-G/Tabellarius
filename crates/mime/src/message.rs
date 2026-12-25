@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::mem::size_of_val;
 use std::ops::Range;
 
+use crate::file::FileNames;
+
 /// What a message says about itself.
 ///
 /// Every text is valid Unicode on one line
@@ -407,6 +409,9 @@ pub struct Part {
     /// word may be decoded. Some senders write such names, or add one without
     /// accents to the encoded one; it can also hide what a file is.
     pub file_names_differ: bool,
+    /// The ends of all the names these parameters give, for who judges the
+    /// file: [`Part::file_name`] is the first alone.
+    pub file_names: FileNames,
     /// `Content-ID`, without its angle brackets.
     pub content_id: Option<String>,
     /// Whether a header that describes the part appears more than once. The
@@ -436,6 +441,7 @@ impl Part {
             + encoding
             + disposition
             + self.file_name.as_ref().map_or(0, |name| name.0.len())
+            + self.file_names.memory()
             + length(&self.content_id)
     }
 }
