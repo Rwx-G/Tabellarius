@@ -4,7 +4,22 @@ use std::fmt;
 use std::sync::Arc;
 
 use tabellarius_mime::Message;
+use tabellarius_types::host::DomainName;
 use tabellarius_types::peer::OriginalClient;
+
+use crate::authentication::SenderCheck;
+
+/// The SMTP session a message came in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The name of the server then.
+    pub mail_host: DomainName,
+    /// The version of TLS that protected it, such as `TLSv1.3`; none without
+    /// TLS.
+    pub tls_version: Option<&'static str>,
+    /// The check of the sender, if it started before the message was there.
+    pub sender_check: Option<SenderCheck>,
+}
 
 /// What is known of a message beside its bytes. A peer said nearly all of
 /// it: nothing here was checked. Nothing is known of a message no client sent.
@@ -22,6 +37,9 @@ pub struct Envelope {
     pub recipients: Vec<String>,
     /// When the server received the message, UTC Unix milliseconds.
     pub received_at_unix_ms: i64,
+    /// The session it came in. None for a message no client sent: nothing is
+    /// said then of who sent it.
+    pub session: Option<Session>,
 }
 
 impl Envelope {
@@ -29,7 +47,12 @@ impl Envelope {
     pub fn memory(&self) -> usize {
         let text = |text: &Option<String>| text.as_ref().map_or(0, String::len);
         let recipients = self.recipients.iter();
+        let host = self
+            .session
+            .iter()
+            .map(|session| session.mail_host.as_str().len());
         text(&self.client.helo)
+            + host.sum::<usize>()
             + text(&self.sender)
             + recipients
                 .map(|recipient| size_of::<String>() + recipient.len())
@@ -50,6 +73,8 @@ impl fmt::Debug for Envelope {
 /// A message to judge.
 pub struct Mail {
     bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Where what the client sent starts: our trace is before it.
+    received_from: usize,
     message: Arc<Message>,
     envelope: Arc<Envelope>,
 }
@@ -57,6 +82,7 @@ pub struct Mail {
 impl Mail {
     /// The message of `bytes`, as it is stored, trace headers included, that
     /// says `message` of itself and came with `envelope`.
+    /// See [`Mail::with_trace`].
     pub fn new(
         bytes: impl AsRef<[u8]> + Send + Sync + 'static,
         message: Arc<Message>,
@@ -64,9 +90,25 @@ impl Mail {
     ) -> Self {
         Self {
             bytes: Arc::new(bytes),
+            received_from: 0,
             message,
             envelope,
         }
+    }
+
+    /// The same, whose first `length` bytes are headers of ours and not what
+    /// the client sent.
+    #[must_use]
+    pub fn with_trace(mut self, length: usize) -> Self {
+        self.received_from = length;
+        self
+    }
+
+    /// The bytes the client sent, which signatures are about. See
+    /// [`Mail::bytes`].
+    pub fn as_received(&self) -> &[u8] {
+        let bytes = self.bytes();
+        bytes.get(self.received_from..).unwrap_or(bytes)
     }
 
     /// Its bytes. Work on them goes through

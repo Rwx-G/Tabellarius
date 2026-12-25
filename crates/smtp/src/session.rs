@@ -12,7 +12,7 @@ use smtp_proto_tab::{
 };
 use tabellarius_crypto::CryptoError;
 use tabellarius_directory::{AccountState, Recipients, Resolution};
-use tabellarius_spam::Refusals;
+use tabellarius_spam::{Refusals, Session as Judged};
 use tabellarius_tls::Negotiated;
 use tabellarius_types::id::{AccountId, QueueBlobId};
 use tabellarius_types::limits::{
@@ -114,6 +114,8 @@ struct Transaction {
     recipients: Vec<Recipient>,
     /// Set by the first recipient taken.
     refusals: Option<Refusals>,
+    /// Set with it: the check of the sender is under way from then on.
+    judged: Option<Judged>,
     /// The `RCPT` commands, whatever came of them.
     recipient_commands: usize,
     is_recipient_refused: bool,
@@ -481,6 +483,7 @@ impl Session {
             max_size,
             recipients: Vec::new(),
             refusals: None,
+            judged: None,
             recipient_commands: 0,
             is_recipient_refused: false,
             is_recipient_deferred: false,
@@ -559,6 +562,19 @@ impl Session {
         // One reply after the message is for all its recipients.
         if *transaction.refusals.get_or_insert(refusals) != refusals {
             return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
+        }
+        if transaction.judged.is_none() {
+            let hello = self.introduction.as_ref();
+            let hello = hello.map_or("", |introduction| introduction.name.as_str());
+            let client = transaction.peer.original_client(hello);
+            let sender = transaction.sender.as_deref();
+            let site = &self.server.site;
+            let mail_host = site.mail_host();
+            transaction.judged = Some(Judged {
+                sender_check: site.check_sender(&client, sender, &mail_host),
+                tls_version: self.tls.as_ref().map(|tls| tls.version),
+                mail_host,
+            });
         }
         transaction.recipients.push(Recipient {
             address,
@@ -740,6 +756,7 @@ impl Session {
             id: envelope_id,
             recipients,
             refusals: Some(refusals),
+            judged: Some(session),
             incoming: Some(incoming),
             ..
         }) = self.transaction.take()
@@ -787,6 +804,7 @@ impl Session {
                 received_at_unix_ms,
             ),
             envelope,
+            session,
             text: text.clone(),
         };
         let size = text.size();

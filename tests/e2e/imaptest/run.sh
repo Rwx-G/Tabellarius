@@ -135,11 +135,11 @@ for USER in clients checkpoints shared; do
 done
 for NUMBER in 1 2 3 4 5 6 7 8 9; do
   {
-    printf 'Message-ID: <%s@example.net>\r\nSubject: %s\r\n\r\n' "$NUMBER" "$NUMBER"
+    printf 'Message-ID: <%s@example.net>\r\nFrom: sender@example.invalid\r\nSubject: %s\r\n\r\n' "$NUMBER" "$NUMBER"
     head -c "${NUMBER}0000" /dev/urandom | base64 -w 76 | sed 's/$/\r/'
   } > "$SITE/message"
   curl -sS --max-time 60 "smtp://127.0.0.1:25/client.example.net" --upload-file "$SITE/message" \
-    --mail-from sender@example.net --mail-rcpt "clients@$DOMAIN" || fail "the mail was not taken"
+    --mail-from sender@example.invalid --mail-rcpt "clients@$DOMAIN" || fail "the mail was not taken"
 done
 at_once clients clients box=INBOX clients=10 secs=30 copybox=Archive copy=30,5
 note_errors clients

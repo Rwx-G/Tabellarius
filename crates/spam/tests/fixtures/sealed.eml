@@ -1,0 +1,17 @@
+ARC-Seal: i=1; a=ed25519-sha256; s=s; d=example.net; cv=none;
+	b=jHlpW2dN6CcxzedDtJzwsNhy55vcRQWdSC1ZA8N/UETSX46/dzb3rtwiR4TFxQQNbL9B39DcZ
+	4EtwuPlP28aCg==;
+ARC-Message-Signature: i=1; a=ed25519-sha256; s=s; d=example.net; c=relaxed/relaxed;
+	h=Subject:From; t=1798163682; bh=u4RYyvYVkvDhQM5pEtiq/XYJTnadnG35cJ4Cgy56xc
+	k=; b=avXuwDrWsmop0IsqiA/QsL3ahAghGxYyafzGsfWaVecgYCt/owTPrDzV7wMzQRWQ5PTQp
+	Ufhv8bIhSTkV8nOCw==;
+ARC-Authentication-Results: i=1; example.net;
+	dmarc=none header.from=example.com policy.dmarc=none
+DKIM-Signature: v=1; a=ed25519-sha256; s=s; d=example.com; c=relaxed/relaxed;
+	h=Subject:From; t=1798163682; bh=u4RYyvYVkvDhQM5pEtiq/XYJTnadnG35cJ4Cgy56xc
+	k=; b=EhcDMH00XN5kZt8ktNDLUQ5SRUqh8HyhjRij8N7O/MDu6C+NKGZRp/b0IvO825PmnUIuo
+	EwzDIFdHiHesBk8Cw==;
+From: a@example.com
+Subject: [list] hello
+
+The body.

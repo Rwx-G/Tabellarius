@@ -21,7 +21,7 @@ use hickory_resolver::proto::dnssec::{
     Algorithm, DigestType, DnssecSigner, Nsec3HashAlgorithm, PublicKeyBuf, SigningKey, TBS,
 };
 use hickory_resolver::proto::op::{Message, ResponseCode};
-use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, NULL, SOA, TXT};
+use hickory_resolver::proto::rr::rdata::{A, CNAME, MX, NS, NULL, PTR, SOA, TXT};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
 use tabellarius_dns::{Dns, Settings, TrustAnchor};
@@ -115,6 +115,11 @@ fn new_signer(apex: &Name) -> DnssecSigner {
 
 fn nameserver() -> RData {
     RData::NS(NS(name("ns.test.")))
+}
+
+fn text(strings: &[&str]) -> RData {
+    let strings = strings.iter().map(|text| text.as_bytes());
+    RData::TXT(TXT::try_new(strings).expect("short strings"))
 }
 
 fn alias(target: &str) -> RData {
@@ -902,8 +907,7 @@ fn zones() -> Vec<Zone> {
         apex.address(&format!("{entry}.test."), *code);
     }
     // It has a record, and no address.
-    let text = TXT::try_from("no code".to_owned()).expect("short");
-    apex.add(&name("text.passes.test."), RData::TXT(text));
+    apex.add(&name("text.passes.test."), text(&["no code"]));
     // Its zone answers with nothing for the addresses of this name.
     apex.add(&name("empty.bl.test."), nameserver());
     apex.delegate(&insecure);
@@ -915,6 +919,31 @@ fn zones() -> Vec<Zone> {
     insecure.add(&name("alias.insecure.test."), alias("secure.test."));
     insecure.add(&name("nowhere.insecure.test."), alias("absent.test."));
     bogus.address("www.bogus.test.", [192, 0, 2, 3]);
+    bogus.add(&name("bogus.test."), text(&["v=spf1 +all"]));
+    apex.add(
+        &name("mail.test."),
+        text(&["v=spf1 a:host.ma", "il.test mx -all"]),
+    );
+    apex.add(
+        &name("mail.test."),
+        RData::MX(MX::new(5, name("mx.mail.test."))),
+    );
+    apex.address("mx.mail.test.", [192, 0, 2, 25]);
+    apex.add(
+        &name("host.mail.test."),
+        RData::AAAA("2001:db8::25".parse().expect("an address")),
+    );
+    apex.add(
+        &name("ptr.mail.test."),
+        RData::PTR(PTR(name("mx.mail.test."))),
+    );
+    apex.add(
+        &name("local.mail.test."),
+        text(&["v=spf1 exists:%{l}.allowed.mail.test -all"]),
+    );
+    // Not a host name.
+    let local = Name::from_labels(["srs0=x+y", "allowed", "mail", "test"].map(str::as_bytes));
+    apex.add(&local.expect("a name"), RData::A(A::new(127, 0, 0, 2)));
     let hashed = hashed_zone("hashed.test.", false, 0);
     let opt_out = hashed_zone("optout.test.", true, 0);
     let costly = hashed_zone("costly.test.", false, 200);

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -462,6 +462,41 @@ async fn one_message_leads_to_every_account_of_its_recipients() {
     ];
     assert_eq!(recipients, taken);
     assert_eq!(message.envelope.only_account(), None);
+}
+
+/// A peer that names nobody we know has no question of the DNS asked for it.
+#[tokio::test]
+async fn the_sender_is_checked_once_at_the_first_recipient_taken() {
+    let scratch = Scratch::open("checked").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let from = "MAIL FROM:<ann@example.net>\r\n";
+    let nobody = "RCPT TO:<nobody@example.org>\r\nRCPT TO:<abuse@example.org>\r\n\
+                  RCPT TO:<user01@example.net>\r\nRCPT TO:<closed@example.org>\r\n";
+    let hello = "EHLO mx.example.net\r\n";
+    let probes = format!("{hello}{from}RSET\r\n{from}{nobody}DATA\r\nRSET\r\n{from}");
+    stage.say(&probes).await;
+    assert!(stage.site.checked.lock().unwrap().is_empty());
+
+    let to = "RCPT TO:<user01@example.org>\r\n";
+    let two =
+        format!("{hello}{from}{nobody}{to}{to}DATA\r\n.\r\nMAIL FROM:<>\r\n{to}DATA\r\n.\r\n");
+    let heard = stage.say(&two).await;
+    assert_eq!(heard.delivered.len(), 2);
+    assert!(
+        heard
+            .delivered
+            .iter()
+            .all(|mail| mail.tls_version.is_none())
+    );
+    let client = OriginalClient {
+        address: Some(PEER),
+        helo: Some("mx.example.net".to_owned()),
+    };
+    let expected = [
+        (client.clone(), Some("ann@example.net".to_owned())),
+        (client, None),
+    ];
+    assert_eq!(*stage.site.checked.lock().unwrap(), expected);
 }
 
 #[tokio::test]
@@ -2150,11 +2185,16 @@ async fn a_site_that_panics_at_each_call_ends_its_session_alone() {
     ] {
         let stage = Stage::new(scratch.store.spool().clone());
         let site = stage.site.clone();
+        // The first one has the sender checked, which asks the site as well.
+        let is_second = AtomicBool::new(false);
         stage.resolve_with(move |_, _| {
-            site.is_broken.store(true, Ordering::Relaxed);
+            let breaks = is_second.swap(true, Ordering::Relaxed);
+            site.is_broken.store(breaks, Ordering::Relaxed);
             found(&[1], AccountState::Active, None)
         });
-        let heard = stage.say(&format!("{READY}{sent}")).await;
+        let second = "RCPT TO:<user02@example.org>\r\n";
+        let heard = stage.say(&format!("{READY}{second}{sent}")).await;
+        let codes = [vec!["250 2.1.5"], codes].concat();
         assert_eq!(after_ready(&heard), codes, "{sent}");
         assert_eq!(scratch.store.spool().memory_in_use(), 0);
     }
@@ -2283,6 +2323,7 @@ async fn the_debug_form_of_a_message_shows_nothing_the_peer_said() {
             received_at_unix_ms: 0,
             received: [marker(), marker(), marker()],
             envelope: envelope.clone(),
+            session: message.session.clone(),
             text: message.text.clone(),
         };
         let account = account(1).to_string();

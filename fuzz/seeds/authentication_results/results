@@ -1,0 +1,3 @@
+ mx.example.net;
+	spf=pass (sender) smtp.mailfrom=a@example.org;
+	dkim/1=fail reason="no \" key" header.d=example.org header.s=s

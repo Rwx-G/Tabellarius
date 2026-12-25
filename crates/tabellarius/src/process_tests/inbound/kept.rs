@@ -29,7 +29,8 @@ fn made_directory() -> PathBuf {
 /// one that is received in a file and sealed in many parts. `sending` makes
 /// them others than those sent before.
 fn texts(sending: &str) -> [Vec<u8>; 5] {
-    let headers = "Message-ID: <1@mail.example.net>\r\nSubject: Mail\r\n\r\n";
+    let headers =
+        format!("Message-ID: <1@mail.example.net>\r\nFrom: <{SENDER}>\r\nSubject: Mail\r\n\r\n");
     let with = |body: &[u8]| [headers.as_bytes(), body, b"\r\n"].concat();
     let every_byte: Vec<u8> = (0..=u8::MAX)
         .filter(|byte| !matches!(byte, b'\r' | b'\n'))

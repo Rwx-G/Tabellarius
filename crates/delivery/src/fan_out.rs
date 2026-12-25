@@ -19,7 +19,7 @@ use tabellarius_directory::Directory;
 use tabellarius_queue::{
     Envelope, Findings, InboundId, Outcome, count_open, record, set_outcomes, waiting,
 };
-use tabellarius_spam::{self as spam, RecordError, ServerFindings};
+use tabellarius_spam::{self as spam, ServerFindings};
 use tabellarius_store::{
     DatabaseKind, IntentHome, IntentId, IntentIdError, OpenFlow, OwnedFlow, Store, StoreError,
 };
@@ -390,9 +390,9 @@ impl FanOuts {
         };
         let (intent, trace) = (Arc::new(intent), Arc::from(trace));
         let size = usize::try_from(found.envelope.size).unwrap_or(usize::MAX);
-        let envelope = judged_envelope(found.envelope, found.accepted_at_unix_ms);
+        let envelope = judged_envelope(found.envelope, found.accepted_at_unix_ms, None);
         let envelope = Arc::new(envelope);
-        let findings = Arc::new(findings_of(record, &found.findings));
+        let findings = findings_of(record, &found.findings).map(Arc::new);
         let mut outcomes = Vec::new();
         for target in found.targets {
             let account = target.account;
@@ -402,7 +402,7 @@ impl FanOuts {
                 trace: Arc::clone(&trace),
                 size,
                 envelope: Arc::clone(&envelope),
-                findings: Arc::clone(&findings),
+                findings: findings.clone(),
                 recipient: Recipient {
                     account,
                     tag: target.tag,
@@ -566,9 +566,14 @@ impl FanOuts {
     }
 }
 
-/// What the spam filter is told of a message received at `at_unix_ms`, from
-/// what the peer said of it.
-pub(crate) fn judged_envelope(envelope: Envelope, at_unix_ms: i64) -> spam::Envelope {
+/// What the spam filter is told of a message received at `at_unix_ms` in
+/// `session`, from what the peer said of it. A recorded message has no session
+/// any more, and needs none: who sent it was found out before.
+pub(crate) fn judged_envelope(
+    envelope: Envelope,
+    at_unix_ms: i64,
+    session: Option<spam::Session>,
+) -> spam::Envelope {
     let recipients = envelope.recipients.into_iter();
     spam::Envelope {
         client: envelope.client,
@@ -576,19 +581,19 @@ pub(crate) fn judged_envelope(envelope: Envelope, at_unix_ms: i64) -> spam::Enve
         smtputf8: envelope.smtputf8,
         recipients: recipients.map(|recipient| recipient.address).collect(),
         received_at_unix_ms: at_unix_ms,
+        session,
     }
 }
 
 /// What the server layers found in the message of `record` before it was
-/// accepted. Nothing for a message of an older build, or when this one cannot
-/// read it: the message was accepted, so its copies are made all the same.
-fn findings_of(record: InboundId, findings: &Findings) -> ServerFindings {
+/// accepted. None when it could not be kept, or this build cannot read it: the
+/// message was accepted, so its copies are made all the same.
+fn findings_of(record: InboundId, findings: &Findings) -> Option<ServerFindings> {
     match ServerFindings::from_bytes(&findings.0) {
-        Ok(findings) => findings,
-        Err(RecordError::Empty) => ServerFindings::default(),
+        Ok(findings) => Some(findings),
         Err(error) => {
-            tracing::warn!(%record, %error, "the findings of a message are left out");
-            ServerFindings::default()
+            tracing::warn!(%record, %error, "the findings of a message are lost");
+            None
         }
     }
 }

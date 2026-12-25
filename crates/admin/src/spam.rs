@@ -110,6 +110,9 @@ pub enum Verdict {
         signals: Vec<SignalView>,
         /// The signals the record had no room for.
         signals_left_out: u32,
+        /// What was found of who sent it, as its `Authentication-Results`
+        /// header says it. Empty for a message no client sent.
+        authentication: Vec<MethodView>,
     },
     /// It did not: the message was imported, or added by a mail client, or
     /// received by a version without a filter.
@@ -141,6 +144,17 @@ pub struct JudgedLayerView {
     pub name: String,
     /// Why it was not evaluated, if it was not.
     pub not_evaluated: Option<String>,
+}
+
+/// What one method of `Authentication-Results` found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MethodView {
+    /// Its name, such as `dkim`.
+    pub method: String,
+    /// Its result, such as `pass`.
+    pub result: String,
+    /// What the result is about: names, such as `header.d`, and values.
+    pub properties: Vec<(String, String)>,
 }
 
 /// Something a layer found.
@@ -257,6 +271,11 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             name: layer.name,
             not_evaluated: layer.not_evaluated,
         });
+        let methods = record.authentication.into_iter().map(|found| MethodView {
+            method: found.method,
+            result: found.result,
+            properties: found.properties,
+        });
         Self::Judged {
             score: record.score.in_hundredths(),
             junk_threshold: record.thresholds.junk.in_hundredths(),
@@ -272,6 +291,7 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             layers: layers.collect(),
             signals: views(record.signals),
             signals_left_out: record.signals_left_out,
+            authentication: methods.collect(),
         }
     }
 }

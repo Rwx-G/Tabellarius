@@ -7,11 +7,14 @@
 //! for as long as its bytes may be read.
 
 use serde::{Deserialize, Serialize};
+use tabellarius_mime::MethodResult;
 use tabellarius_store::{CodecError, decode_payload, encode_payload};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     SPAM_FINDINGS_RECORD_MAX_BYTES, SPAM_RECORD_MAX_BYTES, SPAM_SIGNAL_DETAIL_MAX_BYTES,
 };
 
+use crate::authentication::Authentication;
 use crate::author::AuthorProof;
 use crate::decision::{Decision, Thresholds};
 use crate::facts::Facts;
@@ -36,6 +39,9 @@ pub enum RecordError {
     /// The bytes are not those of the format.
     #[error("the record is damaged: {0}")]
     Damaged(#[from] CodecError),
+    /// The server it says judged the message has no name.
+    #[error("the record is damaged: the mail host is no name")]
+    NoMailHost,
 }
 
 /// What the texts that explain the signals are cut to, one after the other,
@@ -83,6 +89,35 @@ pub(crate) fn in_format<T: Serialize>(format: u8, payload: &T) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// One result of [`Authentication`] in the first formats.
+#[derive(Serialize, Deserialize)]
+struct MethodResultV1 {
+    method: String,
+    result: String,
+    properties: Vec<(String, String)>,
+}
+
+impl From<&MethodResult> for MethodResultV1 {
+    fn from(result: &MethodResult) -> Self {
+        Self {
+            method: result.method.clone(),
+            result: result.result.clone(),
+            properties: result.properties.clone(),
+        }
+    }
+}
+
+fn read_results(results: Vec<MethodResultV1>) -> Vec<MethodResult> {
+    let results = results.into_iter();
+    results
+        .map(|result| MethodResult {
+            method: result.method,
+            result: result.result,
+            properties: result.properties,
+        })
+        .collect()
+}
+
 /// The first format of a verdict. It never changes.
 #[derive(Serialize, Deserialize)]
 struct VerdictV1 {
@@ -96,6 +131,7 @@ struct VerdictV1 {
     signals: Vec<Signal>,
     signals_left_out: u32,
     withheld_deferral: bool,
+    authentication: Vec<MethodResultV1>,
 }
 
 const VERDICT_V1: u8 = 1;
@@ -125,6 +161,9 @@ pub struct VerdictRecord {
     /// Whether the sender would have been told to try again later, had the
     /// message been for others.
     pub withheld_deferral: bool,
+    /// What was found of who sent the message, as its `Authentication-Results`
+    /// header says it. Empty for a message no client sent.
+    pub authentication: Vec<MethodResult>,
 }
 
 impl VerdictRecord {
@@ -147,6 +186,9 @@ impl VerdictRecord {
             signals,
             signals_left_out: server.found.left_out.saturating_add(account.found.left_out),
             withheld_deferral: server.withheld_deferral,
+            authentication: server
+                .authentication()
+                .map_or_else(Vec::new, |found| found.results().to_vec()),
         }
     }
 
@@ -166,6 +208,7 @@ impl VerdictRecord {
             // The longest there is, until it is known.
             signals_left_out: u32::MAX,
             withheld_deferral: self.withheld_deferral,
+            authentication: self.authentication.iter().map(From::from).collect(),
         };
         let taken = in_format(VERDICT_V1, &record)?.len();
         record.signals.clone_from(&self.signals);
@@ -206,6 +249,7 @@ impl From<VerdictV1> for VerdictRecord {
             signals: record.signals,
             signals_left_out: record.signals_left_out,
             withheld_deferral: record.withheld_deferral,
+            authentication: read_results(record.authentication),
         }
     }
 }
@@ -222,6 +266,15 @@ struct FindingsV1 {
     facts: Facts,
     withheld_deferral: bool,
     author_proof: Option<AuthorProof>,
+    authentication: Option<AuthenticationV1>,
+}
+
+/// The first format of [`Authentication`].
+#[derive(Serialize, Deserialize)]
+struct AuthenticationV1 {
+    mail_host: String,
+    header: String,
+    results: Vec<MethodResultV1>,
 }
 
 const FINDINGS_V1: u8 = 1;
@@ -242,6 +295,11 @@ impl ServerFindings {
             facts: self.found.facts.clone(),
             withheld_deferral: self.withheld_deferral,
             author_proof: self.author_proof,
+            authentication: self.authentication.as_ref().map(|found| AuthenticationV1 {
+                mail_host: found.mail_host.to_string(),
+                header: found.header.clone(),
+                results: found.results.iter().map(From::from).collect(),
+            }),
         };
         let taken = in_format(FINDINGS_V1, &record)?.len();
         record.signals.clone_from(&self.found.signals);
@@ -261,6 +319,14 @@ impl ServerFindings {
             Some((&FINDINGS_V1, record)) => decode_payload(record)?,
             Some((&format, _)) => return Err(RecordError::LaterFormat(format)),
         };
+        let authentication = record.authentication.map(|found| {
+            let mail_host = DomainName::parse(&found.mail_host);
+            Ok::<_, RecordError>(Authentication {
+                mail_host: mail_host.map_err(|_| RecordError::NoMailHost)?,
+                header: found.header,
+                results: read_results(found.results),
+            })
+        });
         Ok(Self {
             found: Found {
                 score: record.score,
@@ -273,6 +339,8 @@ impl ServerFindings {
             hard: None,
             defers: false,
             author_proof: record.author_proof,
+            results: Vec::new(),
+            authentication: authentication.transpose()?,
             withheld: record.withheld,
             withheld_deferral: record.withheld_deferral,
         })
@@ -289,6 +357,7 @@ mod tests {
     use super::*;
     use crate::author::AlignedBy;
     use crate::findings::{AccountReport, Cause, ServerReport};
+    use crate::mail::Session;
     use crate::refusal::HardSignal;
 
     /// One of each field, none with its default value.
@@ -304,8 +373,18 @@ mod tests {
                     .link_domain("example.net")
                     .token("html-only"),
             )
-            .author_proof(AuthorProof::Aligned(AlignedBy::Dkim));
+            .author_proof(AuthorProof::Aligned(AlignedBy::Dkim))
+            .authentication(vec![MethodResult {
+                method: "dkim".to_owned(),
+                result: "pass".to_owned(),
+                properties: vec![("header.d".to_owned(), "example.org".to_owned())],
+            }]);
         server.add("senders", Ok(report));
+        server.authenticate(&Session {
+            mail_host: DomainName::parse("mail.example.org").expect("a name"),
+            tls_version: Some("TLSv1.3"),
+            sender_check: None,
+        });
         server.add("links", Err(Cause::Late));
         server.withheld = Some(Withheld {
             reason: "dmarc-reject".to_owned(),

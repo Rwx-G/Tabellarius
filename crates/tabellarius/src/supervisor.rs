@@ -36,6 +36,7 @@ use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
 use tabellarius_http::SecureWeb;
 use tabellarius_sandbox::{Program, Role, Sandbox};
+use tabellarius_spam::SenderChecks;
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
@@ -391,7 +392,8 @@ impl Server {
         let patience =
             move || *decided.get().unwrap_or(&DRAIN_DEADLINE_DEFAULT) - DRAIN_STORE_RESERVE;
         // The only ones of the server: their limits are those of all the mail.
-        let layers = spam::server_layers();
+        let senders = SenderChecks::new(Arc::clone(&dns) as Arc<_>, Arc::clone(&self.clock));
+        let layers = spam::server_layers(senders.clone(), &self.spam);
         let delivery =
             spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
                 .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;
@@ -407,6 +409,7 @@ impl Server {
                 settings: self.smtp_inbound.clone(),
                 pseudonyms: Arc::clone(&self.pseudonyms),
                 metrics: Arc::clone(&self.metrics),
+                senders,
             },
             Deliveries::new(
                 Arc::clone(store),

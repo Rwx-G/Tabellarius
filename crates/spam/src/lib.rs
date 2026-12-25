@@ -1,8 +1,8 @@
 //! The spam filter (FR-27): what each layer finds in a message, the decision
 //! made of it, the record that explains the decision, and the rejection log.
 //!
-//! [`Filter`] runs its [`Layers`] and decides. It has none of its own: each
-//! comes with its story, and a server without any scores every message zero.
+//! [`Filter`] runs its [`Layers`] and decides. The server says which there are:
+//! without any, every message scores zero.
 //!
 //! # Two kinds of layer
 //!
@@ -46,6 +46,7 @@
 
 #![forbid(unsafe_code)]
 
+mod authentication;
 mod author;
 mod compute;
 mod decision;
@@ -62,6 +63,9 @@ mod score;
 #[cfg(test)]
 mod test_support;
 
+pub use authentication::{
+    Authentication, SenderAuthentication, SenderCheck, SenderChecks, TrustedForwarders,
+};
 pub use author::{AlignedBy, Author, AuthorProof, author};
 pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};
 pub use decision::{Decision, Thresholds};
@@ -76,7 +80,7 @@ pub use layer::{
     Account, AccountLayer, AccountRound, InvalidLayers, Layers, Protection, ServerLayer,
     ServerRound,
 };
-pub use mail::{Envelope, Mail};
+pub use mail::{Envelope, Mail, Session};
 pub use record::{RecordError, VerdictRecord};
 pub use refusal::{HardSignal, RefusalReason};
 pub use rejections::{

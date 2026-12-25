@@ -2327,11 +2327,11 @@ So that forged senders are refused or filed to Junk and the results travel with 
 
 **Given** the one resolver of `dns` (story 2.3) and `mail-auth`, whose constructors build their own
 **When** this story lands
-**Then** `dns` builds the `MessageAuthenticator` and takes its resolver for every other lookup (spike S6), with the cache budget, the replacement of a full resolver and the validation state of story 2.3 kept, and the signed zone of the harness, whose trust anchor no `mail-auth` constructor accepts, still tested
+**Then** `mail-auth` is the fork `mail-auth-tab`, which takes its lookups from outside, and `dns` gives them, with the cache budget, the replacement of a full resolver and the validation state of story 2.3 kept, and the signed zone of the harness, whose trust anchor no `mail-auth` constructor accepts, still tested
 
 **Given** the `spam` crate of Story 4.1
 **When** this story lands
-**Then** the authentication layer lives in it, and `smtp` calls it at MAIL FROM (SPF) and at end of DATA (DKIM, DMARC, ARC)
+**Then** the authentication layer lives in it, and `smtp` has SPF start at the first accepted recipient, so that nobody makes the server ask the DNS for a message it will not take, and the rest at end of DATA (DKIM, DMARC, ARC)
 **And** every DNS query goes through `dns` as fixed by the S6 exit; a `Bogus` or `Unavailable` answer yields `temperror`, never `pass`
 
 **Given** a message on port 25 from a domain publishing SPF, a valid aligned DKIM signature and a DMARC record
@@ -2344,21 +2344,23 @@ So that forged senders are refused or filed to Junk and the results travel with 
 **When** the nightly tier runs (CR-3)
 **Then** every vector yields the expected policy and result
 **And** a policy discovered through the tree walk is applied with its `np` value for non-existent subdomains
-**And** the vectors of spike S6 run first against the `mail-auth` release that holds upstream commit `a71e8be17c29` (2026-12-23, not in 0.17.3), which corrects the four divergences the spike found (stalwartlabs/mail-auth issues 81 and 82): when all of them pass, the own DMARC policy layer of the spike's verdict is not built, and `mail-auth` decides (from story 1.18)
+**And** the vectors of spike S6 run first against the fork, which holds upstream commit `a71e8be17c29` (2026-12-23, not in 0.17.3) that corrects the four divergences the spike found (stalwartlabs/mail-auth issues 81 and 82): when all of them pass, the own DMARC policy layer of the spike's verdict is not built, and `mail-auth` decides (from story 1.18)
 
 **Given** a message that fails DMARC under a `p=reject` policy, with no trusted ARC chain and no `List-Id` exception
 **When** the end of DATA is received
 **Then** the server answers a permanent `550 5.7.1` refusal before acceptance, and nothing is stored or sent to the sender
+**And** when nothing passes and the DNS gives no answer about what would align, the message is deferred with `451 4.7.1` instead, or goes to Junk under `p=quarantine`: whoever forges a sender could otherwise have the policy set aside
+**And** a message whose authentication does not end in time is deferred as well, so that a flood of costly messages has no forged one accepted
 
 **Given** a message that fails DMARC `reject` but carries an ARC chain sealed by a host on the trusted-forwarder list whose ARC-Authentication-Results show authentication passed before forwarding
 **When** it is evaluated
 **Then** it is accepted and scored instead of refused
-**And** the same holds for a message carrying a `List-Id` header and a valid DKIM signature from the domain of that `List-Id`
+**And** a message carrying a `List-Id` header and a valid DKIM signature from the domain of that `List-Id` goes to Junk instead of being refused, and is scored only when that domain is on the trusted-forwarder list: anybody can sign for a list of their own
 **And** an ARC chain sealed by a host not on the list is ignored and recorded as ignored
 
 **Given** the trusted-forwarder list
 **When** the Operator inspects or changes it through the CLI
-**Then** it shows the shipped default entries plus Administrator additions held in a registered setting (AD-23), and every change is an audited setting change
+**Then** it shows the entries held in a registered setting (AD-23), of which none is shipped, and every change is an audited setting change
 
 **Given** a message that fails DMARC under a `p=quarantine` policy
 **When** it is accepted

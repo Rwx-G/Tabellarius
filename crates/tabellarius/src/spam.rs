@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tabellarius_delivery::{Delivery, Judgements, Refused};
 use tabellarius_spam::{
-    Decision, Filter, InvalidLayers, LayerFailure, Layers, Rejection, log_rejection,
+    Decision, Filter, InvalidLayers, LayerFailure, Layers, Rejection, SenderAuthentication,
+    SenderChecks, ServerRound, log_rejection,
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
@@ -19,9 +20,10 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
 use crate::settings::SpamSettings;
 
-/// The layers this build has: none yet, so every message scores zero.
-pub(crate) fn server_layers() -> Layers {
-    Layers::none()
+/// The layers of this server: who sent a message, found out with `senders`.
+pub(crate) fn server_layers(senders: SenderChecks, settings: &SpamSettings) -> Layers {
+    let authentication = SenderAuthentication::new(senders, settings.trusted_forwarders());
+    Layers::none().then_server(ServerRound::new().with(authentication))
 }
 
 /// The deliveries judged by `layers`, at the thresholds of `settings`.
@@ -87,16 +89,5 @@ impl RejectionLog {
                 tracing::error!(id, ?waited, "a refusal is perhaps not in the rejection log");
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A layer comes with its story, and never one that is there to be tested.
-    #[test]
-    fn this_build_has_no_layer() {
-        assert!(server_layers().is_empty());
     }
 }

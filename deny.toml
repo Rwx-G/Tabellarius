@@ -81,7 +81,7 @@ deny = [
     { crate = "boring", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
     { crate = "boring-sys", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
     { crate = "mbedtls", reason = "AD-10: aws-lc-rs is the sole cryptographic provider" },
-    { crate = "aws-lc-sys", deny-multiple-versions = true, reason = "AD-24: one aws-lc-sys version; an aws-lc-rs upgrade waits for mail-auth to follow" },
+    { crate = "aws-lc-sys", deny-multiple-versions = true, reason = "AD-24: one aws-lc-sys version, whatever depends on aws-lc-rs" },
 
     { crate = "aes", reason = "AD-10: ciphers come from aws-lc-rs only" },
     { crate = "aes-gcm", reason = "AD-10: ciphers come from aws-lc-rs only" },

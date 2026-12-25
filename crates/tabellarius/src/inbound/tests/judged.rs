@@ -111,7 +111,7 @@ impl Stage {
 
     /// Nothing of a message is left in the data directory: neither a blob nor
     /// a record.
-    async fn assert_nothing_was_written(&self) {
+    pub(super) async fn assert_nothing_was_written(&self) {
         for account in [self.account, self.other] {
             assert_eq!(self.stored(account).await, Vec::<String>::new());
         }

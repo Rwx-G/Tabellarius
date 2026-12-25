@@ -21,6 +21,7 @@ use scratch::Scratch;
 use tabellarius_crypto::CHUNK_LEN;
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
 use tabellarius_smtp::{Deliver, Event, Guesses, Message, Outcome, Server, Site, serve};
+use tabellarius_spam::SenderCheck;
 use tabellarius_tls::verifier::{KEY_UPDATE, connect_to_go_on_with_handshakes};
 use tabellarius_tls::{Certificates, PolicyText, ServerTls};
 use tabellarius_types::SystemClock;
@@ -30,7 +31,7 @@ use tabellarius_types::limits::{
     ALIAS_TARGETS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SESSION_READ_BUFFER_BYTES,
     SMTP_RECIPIENTS_MAX, SMTP_SESSION_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
-use tabellarius_types::peer::Peer;
+use tabellarius_types::peer::{OriginalClient, Peer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +70,15 @@ impl Site for Anybody {
 
     fn max_message_size(&self) -> usize {
         MESSAGE_SIZE_MAX_DEFAULT_BYTES
+    }
+
+    fn check_sender(
+        &self,
+        _: &OriginalClient,
+        _: Option<&str>,
+        _: &DomainName,
+    ) -> Option<SenderCheck> {
+        None
     }
 
     fn peer_pseudonym(&self, _: IpAddr) -> String {

@@ -304,12 +304,15 @@ impl Dns {
 
     /// The `record_type` records of `name`, a complete name in ASCII form.
     pub async fn lookup(&self, name: &str, record_type: RecordType) -> Answer {
-        let asked = complete(name).and_then(|name| {
-            let serving = self.with_room(&name, record_type)?;
-            Ok((serving, name))
-        });
-        match asked {
-            Ok((serving, name)) => self.ask(&serving, &name, record_type).await,
+        match complete(name) {
+            Ok(name) => self.lookup_name(&name, record_type).await,
+            Err(reason) => Answer::unavailable(reason),
+        }
+    }
+
+    pub(crate) async fn lookup_name(&self, name: &Name, record_type: RecordType) -> Answer {
+        match self.with_room(name, record_type) {
+            Ok(serving) => self.ask(&serving, name, record_type).await,
             Err(reason) => Answer::unavailable(reason),
         }
     }

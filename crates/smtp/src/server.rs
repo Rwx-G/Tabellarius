@@ -7,13 +7,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use tabellarius_directory::{Resolution, Snapshot};
-use tabellarius_spam::{RefusalReason, Refusals};
+use tabellarius_spam::{RefusalReason, Refusals, SenderCheck, Session};
 use tabellarius_store::{Spool, Spooled};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
-use tabellarius_types::peer::Peer;
+use tabellarius_types::peer::{OriginalClient, Peer};
 
 use crate::guesses::Guesses;
 
@@ -48,6 +48,17 @@ pub trait Site: Send + Sync {
 
     /// The largest message taken now, in bytes.
     fn max_message_size(&self) -> usize;
+
+    /// Starts the lookups that tell whether `client` may send mail for
+    /// `sender`, in the name of `mail_host`. It is asked once for a message,
+    /// at the first recipient taken: a peer that has none to name learns
+    /// nothing from the DNS and costs nothing. `None` when nobody checks.
+    fn check_sender(
+        &self,
+        client: &OriginalClient,
+        sender: Option<&str>,
+        mail_host: &DomainName,
+    ) -> Option<SenderCheck>;
 
     /// The name of a peer in the logs.
     fn peer_pseudonym(&self, peer: IpAddr) -> String;
@@ -221,6 +232,8 @@ pub struct Message {
     pub received: [String; 3],
     /// What the peer said of it.
     pub envelope: Envelope,
+    /// What the spam filter is told of the session.
+    pub session: Session,
     /// The message as it came.
     pub text: Spooled,
 }

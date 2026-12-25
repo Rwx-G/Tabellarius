@@ -228,7 +228,8 @@ impl Filter {
 
     /// What the server layers say of `mail`, which leads to `accounts`.
     ///
-    /// Before the score alone refuses it, or a layer defers it, the protection
+    /// Before the score alone refuses it, or a layer [defers](crate::ServerReport::defer)
+    /// it or is [late](crate::ServerLayer::DEFERS_WHEN_LATE) for it, the protection
     /// is asked for each account, whether `refusals` are made or not: one that
     /// protects the sender, or an answer that does not come, has the message
     /// accepted. A hard signal needs no question.
@@ -255,8 +256,15 @@ impl Filter {
             failed.extend(failures(layers, &answers));
             let together = Arc::make_mut(&mut findings);
             for (layer, answer) in layers.iter().zip(answers) {
+                let is_late = matches!(answer, Err(Cause::Late));
+                together.defers |= is_late && layer.defers_when_late;
                 together.add(layer.name, answer);
             }
+        }
+        // It is made even when the layer that authenticates failed: the
+        // forged ones go all the same, and how the message came is known.
+        if let Some(session) = &mail.envelope().session {
+            Arc::make_mut(&mut findings).authenticate(session);
         }
         let found = refusal(&findings, (self.thresholds)().refusal);
         let is_for_the_score = found == Some(RefusalReason::ScoreTooHigh);
@@ -284,6 +292,24 @@ impl Filter {
             is_deferred: is_deferred && !is_withheld,
             failures: failed,
         }
+    }
+
+    /// What stands for the findings of a message that are lost once it was
+    /// accepted: each server layer counts as not evaluated, so that the others
+    /// decide and the copy says why. The failures are for the metrics.
+    pub fn lost_findings(&self) -> (ServerFindings, Vec<LayerFailure>) {
+        let mut findings = ServerFindings::default();
+        let layers = self.rounds.server.iter().flatten();
+        let failures = layers.map(|layer| {
+            let cause = Cause::Lost;
+            findings.add(layer.name, Err(cause));
+            LayerFailure {
+                layer: layer.name,
+                cause,
+            }
+        });
+        let failures = failures.collect();
+        (findings, failures)
     }
 
     /// Where the copy of `account` goes, once the server layers found

@@ -13,7 +13,7 @@ use tabellarius_config::{
 };
 use tabellarius_directory::Directory;
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
-use tabellarius_spam::{Score, Thresholds};
+use tabellarius_spam::{Score, Thresholds, TrustedForwarders};
 use tabellarius_types::egress::reputation::{InstallType, Provider, Service, Standing, Switch};
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
@@ -317,11 +317,24 @@ const SPAM_REFUSAL_THRESHOLD: Setting<i64> = spam_threshold(
     SPAM_REFUSAL_THRESHOLD_DEFAULT,
 );
 
-/// The `spam` section: what the filter does with a score.
+const SPAM_TRUSTED_FORWARDERS: Setting<String> = Setting {
+    key: "spam.trusted_forwarders",
+    reason: "the domains whose word is taken for mail they forward or send to a list: a message that breaks the policy of its author's domain on the way is kept when one of them signed that it was authentic before, and anyone who controls one of these domains can then write in the name of anybody, so list only those you would let vouch for a sender; a change holds for the messages received after it",
+    default: "",
+    bounds: TextBounds::rule(TrustedForwarders::allows, TrustedForwarders::describe),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+/// The `spam` section: what the filter does with a score, and whom it
+/// believes.
 #[derive(Clone)]
 pub(crate) struct SpamSettings {
     junk_threshold: Handle<i64>,
     refusal_threshold: Handle<i64>,
+    trusted_forwarders: Handle<String>,
 }
 
 impl SpamSettings {
@@ -329,7 +342,18 @@ impl SpamSettings {
         Self {
             junk_threshold: settings.register(SPAM_JUNK_THRESHOLD),
             refusal_threshold: settings.register(SPAM_REFUSAL_THRESHOLD),
+            trusted_forwarders: settings.register(SPAM_TRUSTED_FORWARDERS),
         }
+    }
+
+    /// The domains believed about the mail they forward, read for each
+    /// message.
+    pub(crate) fn trusted_forwarders(
+        &self,
+    ) -> impl Fn() -> TrustedForwarders + Send + Sync + 'static {
+        let forwarders = self.trusted_forwarders.clone();
+        // The registry takes no other text. Nobody is believed for one.
+        move || TrustedForwarders::parse(&forwarders.get()).unwrap_or_default()
     }
 
     /// The thresholds, read for each message.

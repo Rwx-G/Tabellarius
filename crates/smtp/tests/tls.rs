@@ -154,6 +154,7 @@ async fn the_received_header_says_how_the_message_was_encrypted() {
             Rfc5322(support::NOW_UNIX_MS).to_string(),
         ];
         assert_eq!(heard.delivered[0].received, expected);
+        assert_eq!(heard.delivered[0].tls_version, Some("TLSv1.3"));
     }
 }
 

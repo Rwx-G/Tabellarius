@@ -1,9 +1,9 @@
 use tabellarius_spam::Score;
 use tabellarius_types::limits::{
-    ADMIN_REPLY_MAX_BYTES, INBOUND_ADDRESS_MAX_BYTES, MAILBOX_NAME_MAX_BYTES,
-    REJECTION_DETAILS_MAX_BYTES, REJECTIONS_PER_PAGE, SPAM_LAYER_NAME_MAX_BYTES, SPAM_LAYERS_MAX,
-    SPAM_RECORD_MAX_BYTES, SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX,
-    VERDICTS_SHOWN_MAX,
+    ADMIN_REPLY_MAX_BYTES, AUTHENTICATION_PROPERTIES_MAX, AUTHENTICATION_RESULTS_MAX,
+    INBOUND_ADDRESS_MAX_BYTES, MAILBOX_NAME_MAX_BYTES, REJECTION_DETAILS_MAX_BYTES,
+    REJECTIONS_PER_PAGE, SPAM_LAYER_NAME_MAX_BYTES, SPAM_LAYERS_MAX, SPAM_RECORD_MAX_BYTES,
+    SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX, VERDICTS_SHOWN_MAX,
 };
 
 use super::*;
@@ -30,6 +30,16 @@ fn signals(room: usize) -> [Vec<SignalView>; 2] {
         vec![signal(detail); (room / taken(detail) + 1).min(most)]
     };
     [of(0), of(SPAM_SIGNAL_DETAIL_MAX_BYTES)]
+}
+
+/// As many results as there may be, of properties too short to count.
+fn authentication() -> Vec<MethodView> {
+    let result = MethodView {
+        method: quotes(1),
+        result: quotes(1),
+        properties: vec![(quotes(1), quotes(1)); AUTHENTICATION_PROPERTIES_MAX],
+    };
+    vec![result; AUTHENTICATION_RESULTS_MAX]
 }
 
 fn assert_fits(reply: &impl Serialize) {
@@ -67,6 +77,7 @@ fn the_largest_answers_are_within_what_a_command_reads() {
                 layers: vec![layer; SPAM_LAYERS_MAX],
                 signals,
                 signals_left_out: u32::MAX,
+                authentication: authentication(),
             },
         };
         assert_fits(&VerdictList {

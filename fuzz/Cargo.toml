@@ -37,6 +37,8 @@ html5ever = { version = "=0.40.1", default-features = false }
 imap-codec = { version = "=2.0.0-alpha.10", default-features = false, features = ["ext_condstore_qresync", "ext_id", "ext_namespace", "ext_status_size", "starttls"] }
 imap-types = { version = "=2.0.0-alpha.8", default-features = false }
 libfuzzer-sys = "=0.4.13"
+# The lookups of the check of a sender, which the targets answer.
+mail-auth-tab = { path = "../third_party/mail-auth-tab" }
 # `mime_message` compares the parts it reads with those the parser finds.
 mail-parser = { version = "=1.0.6", default-features = false, features = ["full_encoding"] }
 # Issues the certificate of the server of `smtp_session`, and that of the
@@ -308,6 +310,41 @@ bench = false
 [[bin]]
 name = "spam_record"
 path = "fuzz_targets/spam_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spf_record"
+path = "fuzz_targets/spf_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dkim_signature"
+path = "fuzz_targets/dkim_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dmarc_record"
+path = "fuzz_targets/dmarc_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arc_chain"
+path = "fuzz_targets/arc_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "authentication_results"
+path = "fuzz_targets/authentication_results.rs"
 test = false
 doc = false
 bench = false

@@ -10,6 +10,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# SPF, DKIM, DMARC and ARC. Its lookups are those of the resolver it is given.
+mail-auth-tab.workspace = true
 serde.workspace = true
 tabellarius-mime.workspace = true
 tabellarius-store.workspace = true
@@ -21,6 +23,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+# The keys the tests sign with, as the DNS has them.
+base64.workspace = true
 # The test KEK of a store opened by a test.
 tabellarius-store = { workspace = true, features = ["test-families"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

@@ -9,7 +9,7 @@ use tabellarius_directory::Directory;
 use tabellarius_queue::{
     Envelope, Findings, InboundId, InboundMessage, QueueError, Target, accept,
 };
-use tabellarius_spam::Refusals;
+use tabellarius_spam::{Refusals, Session};
 use tabellarius_store::{IntentStart, OwnedFlow, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Principal};
@@ -39,6 +39,9 @@ pub struct ReceivedMail<S> {
     /// Makes a reader of its bytes, from the first one each time it is
     /// called: bytes the server has already, in memory or on disk.
     pub text: S,
+    /// The session it came in, for the check of who sent it. None for mail no
+    /// client brought, of which nothing is said.
+    pub session: Option<Session>,
     /// Whether the spam filter may refuse it.
     pub refusals: Refusals,
     /// Whether it may still be stored, asked once, when the message is judged
@@ -175,7 +178,7 @@ impl Reception {
         let size = usize::try_from(mail.envelope.size).unwrap_or(usize::MAX);
         let message = IncomingMessage::received(
             trace,
-            judged_envelope(mail.envelope, mail.received_at_unix_ms),
+            judged_envelope(mail.envelope, mail.received_at_unix_ms, mail.session),
             mail.refusals,
             mail.may_be_stored,
             size,
@@ -209,6 +212,7 @@ impl Reception {
             destinations,
             received_at_unix_ms,
             text,
+            session,
             refusals,
             may_be_stored,
         } = mail;
@@ -229,7 +233,7 @@ impl Reception {
             accounts.dedup();
             let message = IncomingMessage::received(
                 trace,
-                judged_envelope(envelope.clone(), received_at_unix_ms),
+                judged_envelope(envelope.clone(), received_at_unix_ms, session),
                 refusals,
                 Box::new(|| true),
                 size,

@@ -18,7 +18,7 @@ use crate::words::readable_name;
 /// The mailboxes of a raw `value`, whose end is missing when it was `cut`.
 pub(crate) fn addresses(value: &[u8], cut: bool, stops: &mut Stops) -> Vec<AddressGroup> {
     let mut list = List::default();
-    if entries(value, cut, stops, |entry| list.take(entry)).is_none() {
+    if entries(value, cut, stops, |entry, _| list.take(entry)).is_none() {
         stops.add(Limit::HeaderValues);
     }
     list.groups
@@ -60,14 +60,14 @@ fn is_angle_open(text: &[u8]) -> bool {
     })
 }
 
-/// Gives what a raw `value` holds to `take`, in order, until it says that it
-/// has no room: nothing then, else how far that went. The end of a value that
+/// Gives what a raw `value` holds to `take`, in order and with how each was
+/// written, until it says that it has no room: nothing then, else how far that went. The end of a value that
 /// was `cut` is missing, and what it was cut in is not given.
 pub(crate) fn entries(
     value: &[u8],
     cut: bool,
     stops: &mut Stops,
-    mut take: impl FnMut(AddressEntry) -> bool,
+    mut take: impl FnMut(AddressEntry, &[u8]) -> bool,
 ) -> Option<usize> {
     // A separator in what the value was cut in separates nothing.
     let mut unclosed = Unclosed::default();
@@ -82,17 +82,19 @@ pub(crate) fn entries(
         let end = match byte {
             b',' | b';' => {
                 let mailbox = std::mem::replace(&mut item, Item::starting_at(at + 1));
+                let written = &value[mailbox.start..at];
                 let mailbox = mailbox.read(value, at, stops);
-                if !mailbox.is_none_or(|mailbox| take(AddressEntry::Mailbox(mailbox)))
-                    || byte == b';' && !take(AddressEntry::GroupEnd)
+                if !mailbox.is_none_or(|mailbox| take(AddressEntry::Mailbox(mailbox), written))
+                    || byte == b';' && !take(AddressEntry::GroupEnd, b";")
                 {
                     return None;
                 }
                 at + 1
             }
             b':' if item.angles.is_none() => {
-                let name = group_name(&value[item.start..at], stops);
-                if !take(AddressEntry::Group(name)) {
+                let written = &value[item.start..at];
+                let name = group_name(written, stops);
+                if !take(AddressEntry::Group(name), written) {
                     return None;
                 }
                 item = Item::starting_at(at + 1);
@@ -160,8 +162,9 @@ pub(crate) fn entries(
     if cut {
         return Some(item.start);
     }
+    let written = &value[item.start..];
     let last = item.read(value, value.len(), stops);
-    let has_room = last.is_none_or(|mailbox| take(AddressEntry::Mailbox(mailbox)));
+    let has_room = last.is_none_or(|mailbox| take(AddressEntry::Mailbox(mailbox), written));
     has_room.then_some(value.len())
 }
 
@@ -455,7 +458,7 @@ mod tests {
         let listed = |value: &[u8], cut| {
             let mut listed = Vec::new();
             let mut stops = Stops::default();
-            let read = entries(value, cut, &mut stops, |entry| {
+            let read = entries(value, cut, &mut stops, |entry, _| {
                 listed.push(entry);
                 true
             });
@@ -546,7 +549,7 @@ mod tests {
             let cut = at + piece.len() < value.len();
             total += piece.len();
             let mut stops = Stops::default();
-            let read = entries(piece, cut, &mut stops, |entry| {
+            let read = entries(piece, cut, &mut stops, |entry, _| {
                 listed.push(entry);
                 true
             });

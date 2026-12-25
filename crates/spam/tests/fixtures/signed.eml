@@ -1,0 +1,9 @@
+Authentication-Results: mail.example.com; dmarc=pass
+DKIM-Signature: v=1; a=ed25519-sha256; s=s; d=example.net; c=relaxed/relaxed;
+	h=Subject:From; t=1798163682; bh=u4RYyvYVkvDhQM5pEtiq/XYJTnadnG35cJ4Cgy56xc
+	k=; b=5Yn5xr84bD8/xFDlE9z9xS9gqIB686KdMi9vIKO/Br/mOmxIIdaQvvYoDWP73t2FyMlh9
+	zHczZ6b5hqi1sD2AQ==;
+From: ann@example.net
+Subject: hello
+
+The body.

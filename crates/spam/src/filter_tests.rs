@@ -82,6 +82,23 @@ where
     Server(Box::new(judge), PhantomData)
 }
 
+/// One that is never evaluated, and has to be in time.
+struct Awaited(Cause);
+
+impl ServerLayer for Awaited {
+    const NAME: &'static str = "awaited";
+    const DEFERS_WHEN_LATE: bool = true;
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &ServerFindings,
+        _: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        Err(self.0)
+    }
+}
+
 /// One that always gives `report`.
 fn finds<N>(report: ServerReport) -> Server<N> {
     server(move |_, _, _| std::future::ready(Ok(report.clone())))
@@ -367,21 +384,57 @@ async fn an_evaluation_ends_in_its_time() {
     assert_eq!(verdict.refusal, None);
 }
 
-fn spins(
-    until: &Arc<AtomicBool>,
-) -> impl Fn(Arc<Mail>, ServerFindings, Compute) -> Judging<ServerReport> + use<> {
-    let until = Arc::clone(until);
-    move |_, _, compute| {
-        let until = Arc::clone(&until);
-        Box::pin(async move {
-            let spun = compute.run(move |_| {
-                while !until.load(Ordering::Relaxed) {
-                    std::thread::yield_now();
-                }
-                Ok(points(1))
-            });
-            spun.await
-        })
+/// Work that keeps its threads until it is let go.
+#[derive(Clone, Default)]
+struct Spinning {
+    may_end: Arc<AtomicBool>,
+    threads: Arc<AtomicUsize>,
+}
+
+impl Spinning {
+    fn spins(
+        &self,
+    ) -> impl Fn(Arc<Mail>, ServerFindings, Compute) -> Judging<ServerReport> + use<> {
+        let spinning = self.clone();
+        move |_, _, compute| {
+            let Self { may_end, threads } = spinning.clone();
+            Box::pin(async move {
+                let spun = compute.run(move |_| {
+                    threads.fetch_add(1, Ordering::SeqCst);
+                    while !may_end.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    threads.fetch_sub(1, Ordering::SeqCst);
+                    Ok(points(1))
+                });
+                spun.await
+            })
+        }
+    }
+
+    /// Lets the work go until every layer of `judge` serves again.
+    async fn let_go(&self, judge: &Judge) {
+        self.may_end.store(true, Ordering::SeqCst);
+        let again = async {
+            while !judge.one().await.failures.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(SOON, again).await.expect("it serves again");
+    }
+
+    /// What `judge` says when `count` threads were kept from it in time. On a
+    /// machine that is busy a layer may be given up before its work has a
+    /// thread: no thread is lost then, and it is done again.
+    async fn keeping<T>(&self, count: usize, judge: &Judge, one: impl AsyncFn() -> T) -> T {
+        loop {
+            let found = one().await;
+            if self.threads.load(Ordering::SeqCst) == count {
+                return found;
+            }
+            self.let_go(judge).await;
+            self.may_end.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -398,42 +451,38 @@ fn reads(_: Arc<Mail>, _: ServerFindings, compute: Compute) -> Judging<ServerRep
 
 #[tokio::test(flavor = "multi_thread")]
 async fn work_that_never_stops_costs_its_layer_and_no_other() {
-    let end = Arc::new(AtomicBool::new(false));
+    let spinning = Spinning::default();
     let round = ServerRound::new()
-        .with(server::<Hasty, _>(spins(&end)))
+        .with(server::<Hasty, _>(spinning.spins()))
         .with(server::<First, _>(reads));
     let judge = Judge::with("spinning", Layers::none().then_server(round)).await;
-    let verdict = judge.one().await;
+    let verdict = spinning.keeping(1, &judge, || judge.one()).await;
     assert_eq!(causes(&verdict.findings), [Some("late"), None]);
     for _ in 0..20 {
         let verdict = timeout(SOON, judge.one()).await.expect("in time");
         assert_eq!(causes(&verdict.findings), [Some("held"), None]);
         assert_eq!(verdict.findings.score(), Score::points(2));
     }
-    end.store(true, Ordering::Relaxed);
-    let again = async {
-        while !judge.one().await.failures.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    };
-    timeout(SOON, again).await.expect("it serves again");
+    spinning.let_go(&judge).await;
 }
 
 /// As many as may run at once: no other work starts, and the layers without any
 /// go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_threads_that_can_be_lost_are_counted() {
-    let end = Arc::new(AtomicBool::new(false));
+    let spinning = Spinning::default();
     let round = ServerRound::new()
-        .with(server::<Hasty, _>(spins(&end)))
-        .with(server::<AlsoHasty, _>(spins(&end)));
+        .with(server::<Hasty, _>(spinning.spins()))
+        .with(server::<AlsoHasty, _>(spinning.spins()));
     let next = ServerRound::new()
         .with(server::<First, _>(reads))
         .with(finds::<Second>(points(7)));
     assert_eq!(SPAM_COMPUTE_AT_ONCE, 2, "one more layer has to spin here");
     let layers = Layers::none().then_server(round).then_server(next);
     let judge = Judge::with("all-spinning", layers).await;
-    let verdict = judge.one().await;
+    let verdict = spinning
+        .keeping(SPAM_COMPUTE_AT_ONCE, &judge, || judge.one())
+        .await;
     let held = Some("held");
     assert_eq!(
         causes(&verdict.findings),
@@ -445,7 +494,7 @@ async fn the_threads_that_can_be_lost_are_counted() {
     // The store has its other threads.
     let other = judge.site.store().run_blocking(|| ());
     timeout(SOON, other).await.expect("a thread").expect("run");
-    end.store(true, Ordering::Relaxed);
+    spinning.let_go(&judge).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -787,6 +836,27 @@ async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused()
             assert!(copy.record.withheld_deferral && copy.record.withheld.is_none());
         }
     }
+    // A layer that has to be in time defers what it is late for, and nothing
+    // for any other cause.
+    for &cause in Cause::ALL {
+        for (refusals, protects) in [
+            (Refusals::Made, false),
+            (Refusals::Made, true),
+            (Refusals::Withheld, false),
+        ] {
+            let layers = Layers::none()
+                .then_server(ServerRound::new().with(Awaited(cause)))
+                .protected_by(Protects(Ok(vec![number(if protects { 1 } else { 9 })])));
+            let name = format!("awaited-{}-{refusals:?}-{protects}", cause.name());
+            let judge = Judge::with(&name, layers).await;
+            let verdict = judge.message(&[1], refusals).await;
+            let is_late = cause == Cause::Late;
+            let expected = is_late && refusals == Refusals::Made && !protects;
+            assert_eq!(verdict.is_deferred, expected, "{name}");
+            let expected = is_late && refusals == Refusals::Withheld;
+            assert_eq!(verdict.findings.withheld_deferral(), expected, "{name}");
+        }
+    }
     // Nobody can say: the message is not kept waiting for that.
     let layers = Layers::none()
         .then_server(ServerRound::new().with(finds::<First>(defers())))
@@ -989,15 +1059,18 @@ async fn slow_messages_cost_the_others_nothing() {
 /// Those that wait for a turn know at once that there is none to come.
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_waits_for_a_layer_whose_work_does_not_stop() {
-    let end = Arc::new(AtomicBool::new(false));
-    let round = ServerRound::new().with(server::<Hasty, _>(spins(&end)));
+    let spinning = Spinning::default();
+    let round = ServerRound::new().with(server::<Hasty, _>(spinning.spins()));
     let judge = Judge::with("waiting-for-it", Layers::none().then_server(round)).await;
-    let all = async { tokio::join!(judge.one(), judge.one(), judge.one()) };
-    let (one, two, three) = timeout(SOON, all).await.expect("in time");
+    let all = async || {
+        let all = async { tokio::join!(judge.one(), judge.one(), judge.one()) };
+        timeout(SOON, all).await.expect("in time")
+    };
+    let (one, two, three) = spinning.keeping(1, &judge, all).await;
     let mut found = [one, two, three].map(|one| one.failures[0].cause.name());
     found.sort_unstable();
     assert_eq!(found, ["held", "held", "late"]);
-    end.store(true, Ordering::Relaxed);
+    spinning.let_go(&judge).await;
 }
 
 struct PanicsAtDrop;
@@ -1092,18 +1165,24 @@ async fn borrowed_memory_is_back_once_the_work_it_is_for_ended() {
 /// Before anything else runs: the task of the layer had no turn to end yet.
 #[tokio::test]
 async fn work_left_behind_is_counted_at_once() {
-    let end = Arc::new(AtomicBool::new(false));
     for (name, is_dropped) in [("left-late", false), ("left-dropped", true)] {
-        end.store(false, Ordering::Relaxed);
-        let round = ServerRound::new().with(server::<Hasty, _>(spins(&end)));
+        let spinning = Spinning::default();
+        let round = ServerRound::new().with(server::<Hasty, _>(spinning.spins()));
         let judge = Judge::with(name, Layers::none().then_server(round)).await;
-        if is_dropped {
-            let dropped = timeout(Duration::from_millis(20), judge.one()).await;
-            assert!(dropped.is_err());
-        } else {
-            assert_eq!(causes(&judge.one().await.findings), [Some("late")]);
-        }
-        assert!(judge.filter.rounds.server[0][0].jobs.is_held(), "{name}");
-        end.store(true, Ordering::Relaxed);
+        let one = async || {
+            let until = if is_dropped {
+                Duration::from_millis(20)
+            } else {
+                SOON
+            };
+            let ended = timeout(until, judge.one()).await;
+            let is_held = judge.filter.rounds.server[0][0].jobs.is_held();
+            (ended.ok(), is_held)
+        };
+        let (ended, is_held) = spinning.keeping(1, &judge, one).await;
+        let causes = ended.as_ref().map(|verdict| causes(&verdict.findings));
+        let late = (!is_dropped).then(|| vec![Some("late")]);
+        assert_eq!((causes, is_held), (late, true), "{name}");
+        spinning.let_go(&judge).await;
     }
 }

@@ -7,7 +7,7 @@ use std::ops::Range;
 use mail_parser::{HeaderForm, MessageParser};
 use tabellarius_mime::{
     AddressGroup, Bodies, BodyError, Content, Disposition, Limit, Message, Part, Source,
-    TransferEncoding, read, searchable_text,
+    TransferEncoding, Unclaimed, read, searchable_text,
 };
 use tabellarius_types::limits::{
     MIME_ADDRESSES_MAX, MIME_DECODED_SIZE_FACTOR, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
@@ -30,12 +30,37 @@ pub fn check(bytes: &[u8]) -> Message {
     check_ranges(&message, bytes);
     check_walk(&message, bytes, budget);
     check_searchable(&message, bytes);
+    check_header_change(bytes);
     if message.is_whole() {
         check_closed(&message, bytes);
         check_structure(&message, bytes);
         check_labels(&message, bytes);
     }
     message
+}
+
+/// A message whose header the server changed is not read again: what was read
+/// follows the change, to what a reading would give.
+fn check_header_change(bytes: &[u8]) {
+    const TRACE: &[u8] = b"Return-Path: <>\r\n";
+    const ADDED: &[u8] = b"Authentication-Results: mail.example.org;\r\n\tspf=pass\r\n";
+    const READ_AGAIN: usize = 1 << 16;
+    if bytes.len() > READ_AGAIN || bytes.starts_with(b" ") || bytes.starts_with(b"\t") {
+        return;
+    }
+    let before = [TRACE, bytes].concat();
+    let mut unclaimed = Unclaimed::from(TRACE.len());
+    let mut after = [TRACE, ADDED].concat();
+    let mut kept = 0;
+    while let Some(piece) = unclaimed.next(&before, None) {
+        kept += piece.len();
+        after.extend_from_slice(&before[piece]);
+    }
+    let (mut message, again) = (read(&before), read(&after));
+    if message.is_whole() && again.is_whole() {
+        message.follow_header(ADDED.len(), bytes.len() - kept);
+        assert_eq!(message, again, "the change of a header");
+    }
 }
 
 /// Charsets the encoding standard of the WHATWG names and does not decode:

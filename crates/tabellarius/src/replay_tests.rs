@@ -755,6 +755,7 @@ impl Run<'_> {
             }],
             received_at_unix_ms: AT,
             text: move || Cursor::new(text.clone()),
+            session: None,
             refusals: Refusals::Made,
             may_be_stored: Box::new(|| true),
         };

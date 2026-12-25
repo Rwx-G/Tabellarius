@@ -29,6 +29,10 @@ axum = { version = "0.8.9", default-features = false, features = ["json"] }
 # The argument parser (owner decision 2026-12-22): no colour and no terminal
 # size detection.
 clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
+# Named by the fork of mail-auth alone, like hashify, rustls-pki-types and
+# simdutf8, at the versions mail-parser and rustls bring.
+encodify = "1.0.3"
+hashify = "0.3.2"
 # Named by `dns` alone (AD-29). No default feature, so no other transport
 # than UDP and TCP, and no reader of resolv.conf: `dns` has its own.
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["dnssec-aws-lc-rs", "tokio"] }
@@ -61,7 +65,11 @@ instant-acme = { version = "0.8.6", default-features = false, features = ["aws-l
 # attaching files; it adds no crate.
 libsqlite3-sys = { version = "=0.40.0", features = ["bundled"] }
 memchr = "2.8.4"
-# Named by `mime` alone, behind its own types. `full_encoding` reads the
+# SPF, DKIM, DMARC and ARC (AD-24), named by `dns`, which answers it, and
+# `spam`, which judges with it.
+mail-auth-tab = { path = "third_party/mail-auth-tab" }
+# Named by `mime` alone, behind its own types, and by the fork of mail-auth.
+# `full_encoding` reads the
 # charsets of several bytes per character, with `encoding_rs`. Not older than
 # 1.0.6, the first with limits on headers.
 mail-parser = { version = "=1.0.6", default-features = false, features = ["full_encoding"] }
@@ -79,12 +87,14 @@ rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled
 rustix = { version = "1.1.6", features = ["fs", "net", "process", "termios"] }
 # Named by `tls` alone (AD-10), like tokio-rustls.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "1.15", default-features = false, features = ["std"] }
 sd-notify = "0.5.0"
 # Named by `sandbox` alone. `json`: the calls by their names, whose numbers only
 # `libc` has otherwise.
 seccompiler = { version = "0.5.0", default-features = false, features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+simdutf8 = "0.1.5"
 smtp-proto-tab = { path = "third_party/smtp-proto-tab" }
 tabellarius-acme = { path = "crates/acme" }
 tabellarius-admin = { path = "crates/admin" }
@@ -172,6 +182,9 @@ panic = "unwind"
 
 # Parsers of hostile input keep their overflow checks (AD-15).
 [profile.release.package.smtp-proto-tab]
+overflow-checks = true
+
+[profile.release.package.mail-auth-tab]
 overflow-checks = true
 
 [profile.release.package.imap-codec]

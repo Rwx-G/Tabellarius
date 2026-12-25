@@ -60,6 +60,12 @@
 //!   [`DNS_KEY_COUNT_DEADLINE`](tabellarius_types::limits::DNS_KEY_COUNT_DEADLINE),
 //!   beyond the flat charge of the question.
 //!
+//! # SPF, DKIM, DMARC and ARC
+//!
+//! `mail-auth` asks through [`Dns`] as well, which is its `Resolver`. What is
+//! `Bogus` or `Unavailable` is an answer it did not have, and gives a
+//! `temperror`.
+//!
 //! # The nameservers of a zone
 //!
 //! [`Dns::published_text`] asks each authoritative nameserver of a zone by
@@ -94,6 +100,7 @@ mod authoritative;
 mod blocklist;
 mod cache;
 mod inquiry;
+mod mail_auth;
 mod reputation;
 mod resolver;
 mod service;

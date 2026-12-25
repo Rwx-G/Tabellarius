@@ -15,11 +15,12 @@ Checked: every directory under `third_party/` has a row and a license file; a `v
 | Fork | Upstream | Version | License | Status |
 | --- | --- | --- | --- | --- |
 | `smtp-proto-tab` | `smtp-proto` | 0.2.5 | Apache-2.0 OR MIT | vendored |
+| `mail-auth-tab` | `mail-auth` | 0.17.3 | Apache-2.0 OR MIT | vendored |
 | `calcard-tab` | `calcard` | 0.3.14 | Apache-2.0 OR MIT | pending |
 | `jmap-tools-tab` | `jmap-tools` | 0.1.8 | Apache-2.0 OR MIT | pending |
 | `mail-auth-reports-tab` | `mail-auth` (report module) | 0.13.3 | Apache-2.0 OR MIT | pending |
 
-The upstream projects moved these crates under the AGPL after the versions above; those are the last permissive releases.
+The upstream projects moved these crates under the AGPL after the versions above; those are the last permissive releases. `mail-auth-tab` is the exception: its upstream is still permissive, and the README of the fork says when it goes.
 
 ## Copied code
 

@@ -24,6 +24,8 @@
 #![forbid(unsafe_code)]
 
 mod addresses;
+mod at_sign;
+mod authentication;
 mod bodies;
 mod charset;
 mod css;
@@ -52,9 +54,14 @@ mod choice;
 #[path = "../tests/support/hostile.rs"]
 mod hostile;
 
+pub use at_sign::has_at_sign;
+pub use authentication::{AuthenticationResults, MethodResult, Unclaimed, authentication_results};
 pub use bodies::{Bodies, BodyError};
 pub use css::colors::Color;
-pub use described::{address_entries, fields, unfolded, written_identifier, written_parameters};
+pub use described::{
+    address_entries, fields, unfolded, written_address_entries, written_identifier,
+    written_parameters,
+};
 pub use header_texts::header_texts;
 pub use html::{
     BlockRemote, CONTAINER_CLASS, CleanHtml, Hiding, Hidings, Html, ImagesLeftOut, MessageUrl,

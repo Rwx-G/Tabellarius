@@ -1,0 +1,25 @@
+[package]
+name = "mail-auth-tab"
+description = "SPF, DKIM, DMARC and ARC: the fork of mail-auth 0.17.3 of Tabellarius, which asks a resolver it is given"
+# The version it was forked at.
+version = "0.17.3"
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0 OR MIT"
+authors = ["Stalwart Labs <hello@stalw.art>", "Romain G."]
+repository.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+encodify.workspace = true
+hashify.workspace = true
+idna.workspace = true
+mail-parser.workspace = true
+memchr.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+simdutf8.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

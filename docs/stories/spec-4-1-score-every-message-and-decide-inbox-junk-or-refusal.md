@@ -53,6 +53,7 @@ context:
 | Hard signal to `abuse@` | reserved class | Junk, reason kept as withheld | N/A |
 | `abuse@` then `user01@` | one transaction | second `RCPT` gets `452 4.5.3`, first goes on | sender sends again |
 | Layer panics or is late | others give 7 | Junk; layer not evaluated; counted | N/A |
+| Layer with `DEFERS_WHEN_LATE` is late (added by 4.2) | not refused, not protected | deferred; layer not evaluated; counted | N/A |
 | Rejection log full or failing | a refusal | still refused | error logged, counted by the store |
 | One client floods, another sender is refused once | the same hour | 20 rows of the first, the row of the second, one row that counts the rest | N/A |
 | Killed after the record | several accounts | copies use the server findings of the record | N/A |

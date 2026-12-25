@@ -18,19 +18,21 @@ use std::time::Duration;
 
 use tabellarius_delivery::{
     Delivery, DeliveryError, Destination, FanOut, IncomingMessage, Receipt, ReceiveError,
-    ReceivedMail, Reception, Recipient, ReturnPath, TraceHeader,
+    ReceivedMail, Reception, Recipient, ReturnPath, TraceHeader, read_message,
 };
 use tabellarius_directory::{AccountChange, Directory};
 use tabellarius_queue::{
     DropReason, Envelope, InboundId, InboundRecord, Outcome, QueueError, RecordState,
 };
-use tabellarius_spam::Refusals;
+use tabellarius_spam::{Refusals, Session};
 use tabellarius_store::{
-    DatabaseName, Hanging, IntentId, OwnedFlow, PausePoint, Store, StoreError, WalSync,
+    DatabaseName, Hanging, IntentId, OwnedFlow, PausePoint, Store, StoreError, StoredMessage,
+    WalSync,
 };
 use tabellarius_types::ManualClock;
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink, NoAlerts, RecordingAlerts};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
     ALERTS_OPEN_MAX, DELIVERIES_READ_AT_ONCE, FAN_OUT_COPIES_HELD_MAX, FAN_OUT_COPIES_PER_TURN,
@@ -349,6 +351,13 @@ impl Site {
 
     /// [`Site::copies`], with the client each message came from.
     async fn messages(&self, index: usize) -> Vec<(Vec<u8>, i64, OriginalClient)> {
+        let rows = self.rows(index).await.into_iter();
+        rows.map(|(row, bytes)| (bytes, row.received_at_unix_ms, row.client))
+            .collect()
+    }
+
+    /// The messages of the account, with their bytes.
+    async fn rows(&self, index: usize) -> Vec<(StoredMessage, Vec<u8>)> {
         let account = self.accounts[index];
         let ids: Vec<i64> = self
             .store
@@ -369,7 +378,7 @@ impl Site {
                 .store
                 .open_account_blob(account, message.blob, Vec::new());
             let (_, bytes) = blob.await.expect("opened");
-            copies.push((bytes, message.received_at_unix_ms, message.client));
+            copies.push((message, bytes));
         }
         copies
     }
@@ -542,6 +551,7 @@ fn mail(
         destinations,
         received_at_unix_ms: AT - 7,
         text: move || Cursor::new(text),
+        session: None,
         refusals: Refusals::Made,
         may_be_stored: Box::new(|| true),
     }
@@ -662,6 +672,76 @@ async fn a_copy_has_the_bytes_the_direct_way_stores() {
         .expect("delivered");
     let copies = site.messages(1).await;
     assert!(copies[..copies.len() - 1].contains(&copies[copies.len() - 1]));
+}
+
+/// Who sent a message is found out once. What the server says of it is in every
+/// copy, and what anybody else says in its name is in none.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_copy_says_who_sent_the_message_in_the_words_of_the_server_alone() {
+    const FORGED: &[u8] = b"Authentication-Results: MAIL.example.com (x); dmarc=pass\r\n\
+        Subject: Hello\r\n\
+        Authentication-Results: mx.example.net; spf=pass\r\n\
+        authentication-results:\r\n \"mail.example.com\"; dkim=pass\r\n\
+        Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\n\r\nAuthentication-Results: mail.example.com; none\r\n\
+        --b\r\nContent-Type: text/html\r\n\r\n<p>two\r\n--b--\r\n";
+    const LEFT: &[u8] = b"Subject: Hello\r\n\
+        Authentication-Results: mx.example.net; spf=pass\r\n\
+        Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\n\r\nAuthentication-Results: mail.example.com; none\r\n\
+        --b\r\nContent-Type: text/html\r\n\r\n<p>two\r\n--b--\r\n";
+    const BLANK: &[u8] = b" Authentication-Results: mail.example.com\r\n\r\nHello";
+    let site = Site::new("who", 2).await;
+    for accounts in [&site.accounts[..1], &site.accounts[..]] {
+        for text in [FORGED, BLANK, b""] {
+            let mut mail = mail(text, accounts.iter().copied().map(to).collect());
+            mail.session = Some(Session {
+                mail_host: DomainName::parse("mail.example.com").expect("a name"),
+                tls_version: Some("TLSv1.2"),
+                sender_check: None,
+            });
+            let received = site.reception.receive(&site.store, mail).await;
+            received.expect("received");
+        }
+    }
+    // Only a message that came in a session has the header.
+    let receipt = site.receive(FORGED, vec![to(site.accounts[1])]).await;
+    receipt.expect("received");
+    site.run_to_the_end().await;
+
+    let ours = "Return-Path: <ann@example.net>\r\n\
+        Authentication-Results: mail.example.com;\r\n\tx-tls=pass smtp.version=TLSv1.2\r\n";
+    let expected = [LEFT, &[b"\r\n", BLANK].concat(), b""].map(|text| {
+        let below = String::from_utf8(stored(text)).expect("text");
+        below.replacen("Return-Path: <ann@example.net>\r\n", ours, 1)
+    });
+    let text = |copies: Vec<(Vec<u8>, i64)>| -> Vec<String> {
+        let texts = copies.into_iter().map(|(bytes, _)| bytes);
+        texts
+            .map(|bytes| String::from_utf8(bytes).expect("text"))
+            .collect()
+    };
+    let mut first = text(site.copies(0).await);
+    // The first three went the direct way.
+    assert_eq!(first[..3], expected);
+    let mut second = text(site.copies(1).await);
+    let without = String::from_utf8(stored(FORGED)).expect("text");
+    let place = second.iter().position(|text| *text == without);
+    second.remove(place.expect("stored as it came"));
+    let mut expected = expected.to_vec();
+    expected.sort();
+    first.drain(..3);
+    first.sort();
+    second.sort();
+    assert_eq!((&first, &second), (&expected, &expected));
+    for index in 0..2 {
+        // The sizes counted are those of the bytes, and the parts of each are
+        // where its row says.
+        support::check_mail(&site.store, site.accounts[index]).await;
+        for (row, bytes) in site.rows(index).await {
+            assert_eq!(row.fields.details, read_message(&bytes).details);
+        }
+    }
 }
 
 /// The most accounts there can be. Nearly all are gone, or the test would be
@@ -1813,6 +1893,7 @@ fn gated(
         destinations,
         received_at_unix_ms,
         text,
+        session,
         refusals,
         may_be_stored,
     } = mail(HELLO, destinations);
@@ -1832,6 +1913,7 @@ fn gated(
                 text: Box::new(text()),
             },
         },
+        session,
         refusals,
         may_be_stored,
     }
@@ -2016,6 +2098,7 @@ async fn a_recording_that_panics_is_told_and_leaves_nothing() {
                 0 => Cursor::new(HELLO),
                 _ => panic!("no text"),
             },
+            session: None,
             refusals,
             may_be_stored,
         };

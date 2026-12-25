@@ -91,7 +91,7 @@ may_depend_on = ["auth", "content", "identity", "directory", "tls", "acme"]
 
 [crates.delivery]
 layer = 2
-may_depend_on = ["queue", "identity", "directory", "filters", "pim", "spam", "search", "audit", "store", "mime", "sieve"]
+may_depend_on = ["queue", "identity", "directory", "filters", "pim", "spam", "search", "audit", "store", "mime", "sieve", "dns"]
 
 [crates.queue]
 layer = 2
@@ -207,6 +207,11 @@ layer = 0
 [forks.smtp-proto-tab]
 layer = 1
 used_by = ["smtp"]
+
+# Signing reads the clock, so it is not a pure crate.
+[forks.mail-auth-tab]
+layer = 2
+used_by = ["dns", "spam"]
 
 [forks.mail-auth-reports-tab]
 layer = 1

@@ -79,16 +79,16 @@ read_mail() {
     --user "$ACCOUNT:$PASSWORD" "$@" "imaps://$HOST_NAME/$path"
 }
 mkdir "$SITE/sent" "$SITE/before" "$SITE/after"
-printf 'Subject: dots\r\n\r\n.\r\n..\r\n.end\r\n' > "$SITE/sent/1"
-printf 'Subject: bytes\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\303\251 \377 {3}\r\n) OK\r\n' \
+printf 'From: sender@example.invalid\r\nSubject: dots\r\n\r\n.\r\n..\r\n.end\r\n' > "$SITE/sent/1"
+printf 'From: sender@example.invalid\r\nSubject: bytes\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\303\251 \377 {3}\r\n) OK\r\n' \
   > "$SITE/sent/2"
 {
-  printf 'Subject: several chunks\r\n\r\n'
+  printf 'From: sender@example.invalid\r\nSubject: several chunks\r\n\r\n'
   head -c 3000000 /dev/urandom | base64 -w 76 | sed 's/$/\r/'
 } > "$SITE/sent/3"
 for MESSAGE in 1 2 3; do
   curl -sS --max-time 60 "smtp://127.0.0.1:25/client.example.net" --upload-file "$SITE/sent/$MESSAGE" \
-    --mail-from sender@example.net --mail-rcpt "$ACCOUNT" || fail "message $MESSAGE was not taken"
+    --mail-from sender@example.invalid --mail-rcpt "$ACCOUNT" || fail "message $MESSAGE was not taken"
 done
 # Reads all of them into the directory $1, with what the Mailbox says of itself.
 read_all() {
@@ -98,7 +98,7 @@ read_all() {
     # What the server added is above.
     tail -c "$(wc -c < "$SITE/sent/$MESSAGE")" "$SITE/$1/$MESSAGE" \
       | cmp - "$SITE/sent/$MESSAGE" || fail "message $MESSAGE is another one"
-    head -n 1 "$SITE/$1/$MESSAGE" | grep -q '^Return-Path: <sender@example.net>' \
+    head -n 1 "$SITE/$1/$MESSAGE" | grep -q '^Return-Path: <sender@example.invalid>' \
       || fail "message $MESSAGE does not begin where it should"
   done
 }

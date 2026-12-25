@@ -17,12 +17,13 @@ use std::time::Duration;
 
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
 use tabellarius_smtp::{Deliver, Envelope, Event, Guesses, Message, Outcome, Server, Site, serve};
+use tabellarius_spam::SenderCheck;
 use tabellarius_store::Spool;
 use tabellarius_tls::{Certificates, PolicyText, ServerTls};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::SMTP_GUESSES_MAX;
-use tabellarius_types::peer::{Peer, TrustedRelays};
+use tabellarius_types::peer::{OriginalClient, Peer, TrustedRelays};
 use tabellarius_types::{Clock, ManualClock};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -151,6 +152,8 @@ pub struct FakeSite {
     resolve: Mutex<Option<Resolve>>,
     pub max_message_size: Mutex<usize>,
     pub events: Mutex<Vec<Event>>,
+    /// The clients and the senders it was asked to check.
+    pub checked: Mutex<Vec<(OriginalClient, Option<String>)>>,
     /// Has every call panic, once `true`.
     pub is_broken: AtomicBool,
 }
@@ -178,6 +181,7 @@ impl FakeSite {
             resolve: Mutex::new(None),
             max_message_size: Mutex::new(MAX_SIZE),
             events: Mutex::new(Vec::new()),
+            checked: Mutex::new(Vec::new()),
             is_broken: AtomicBool::new(false),
         }
     }
@@ -220,6 +224,18 @@ impl Site for FakeSite {
         *self.max_message_size.lock().unwrap()
     }
 
+    fn check_sender(
+        &self,
+        client: &OriginalClient,
+        sender: Option<&str>,
+        mail_host: &DomainName,
+    ) -> Option<SenderCheck> {
+        assert_eq!(*mail_host, self.mail_host());
+        let asked = (client.clone(), sender.map(str::to_owned));
+        self.checked.lock().unwrap().push(asked);
+        None
+    }
+
     /// Tells whom it was asked about.
     fn peer_pseudonym(&self, peer: IpAddr) -> String {
         self.check();
@@ -249,6 +265,7 @@ pub struct Delivered {
     pub received_at_unix_ms: i64,
     pub received: [String; 3],
     pub envelope: Envelope,
+    pub tls_version: Option<&'static str>,
     pub text: Vec<u8>,
 }
 
@@ -288,6 +305,7 @@ impl Deliver for FakeDelivery {
                 received_at_unix_ms: message.received_at_unix_ms,
                 received: message.received,
                 envelope: message.envelope,
+                tls_version: message.session.tls_version,
                 text,
             });
             Outcome::Stored

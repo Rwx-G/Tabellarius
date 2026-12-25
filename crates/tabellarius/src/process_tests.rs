@@ -1387,6 +1387,7 @@ fn one_peer_cannot_take_the_web_listeners() {
 #[test]
 fn the_tls_and_acme_settings_are_followed_and_audited() {
     const TRUSTED_RELAYS: &str = "smtp.inbound.trusted_relays";
+    const TRUSTED_FORWARDERS: &str = "spam.trusted_forwarders";
     let site = Site::new();
     site.take_over_data();
     current_thread().block_on(async {
@@ -1405,6 +1406,9 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
             relays.expect("registered").value,
             Value::Text(String::new())
         );
+        let forwarders = sections.spam.trusted_forwarders();
+        let nobody = tabellarius_spam::TrustedForwarders::default();
+        assert_eq!(forwarders(), nobody);
         // A network. The audit log below does not have it.
         let actor = Actor::new(Principal::System);
         let refused = settings
@@ -1424,6 +1428,7 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
             ("acme.dns_names", "imap.example.org"),
             ("mta_sts.max_age", "0s"),
             (TRUSTED_RELAYS, "192.0.2.1, 2001:db8::1"),
+            (TRUSTED_FORWARDERS, "lists.example.net"),
         ] {
             let actor = Actor::new(Principal::System);
             settings
@@ -1441,6 +1446,8 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
         assert_eq!(source.directory, "https://ca.example.com/directory");
         assert_eq!(source.key_type, "ecdsa-p384");
         assert_eq!(source.dns_names, "imap.example.org");
+        let believed = DomainName::parse("lists.example.net").expect("a name");
+        assert!(forwarders().contains(&believed));
         settings.finish().await;
 
         let audited: Vec<(String, Option<String>, bool)> = store
@@ -1470,6 +1477,7 @@ fn the_tls_and_acme_settings_are_followed_and_audited() {
             ("acme.dns_names", Some("imap.example.org"), false),
             ("mta_sts.max_age", Some("0s"), true),
             (TRUSTED_RELAYS, Some("192.0.2.1, 2001:db8::1"), true),
+            (TRUSTED_FORWARDERS, Some("lists.example.net"), true),
         ];
         let audited: Vec<_> = audited
             .iter()

@@ -388,9 +388,10 @@ The system accepts only the standard SMTP end-of-data sequence, rejects bare lin
 
 The system evaluates SPF, DKIM and DMARC on every inbound message following RFC 9989 (including the `np` tag), and evaluates ARC chains.
 
-- An ARC chain counts only when its sealer is on the trusted-forwarder list (a shipped default plus Administrator additions); other seals are ignored.
-- A DMARC `reject` failure is refused at SMTP time, except when a trusted ARC chain shows the message passed authentication before forwarding, or when the message carries a `List-Id` header and a valid DKIM signature from the domain of that `List-Id`: then it is accepted and scored.
+- An ARC chain counts only when its sealer is on the trusted-forwarder list, which is empty until the Administrator adds a domain; other seals are ignored.
+- A DMARC `reject` failure is refused at SMTP time, except in two cases. When a trusted ARC chain shows the message passed authentication before forwarding, it is accepted and scored. When the message carries a `List-Id` header and a valid DKIM signature from the domain of that `List-Id`, it goes to Junk, or is accepted and scored when that domain is on the trusted-forwarder list.
 - A DMARC `quarantine` failure goes to Junk.
+- When nothing proves the author and the DNS gives no answer about what could, a `reject` policy has the message deferred and a `quarantine` policy has it filed in Junk. A policy that cannot be read is not applied, but that of the organization above it is. The same deferral waits for a message whose checks could not end in time.
 - Authentication results are recorded on the message.
 
 #### FR-27: Refuse or file, never backscatter `MVP-A`

@@ -41,6 +41,7 @@ use tabellarius_crypto::{
 };
 use tabellarius_directory::{DirectoryFamily, RESERVED_LOCAL_PARTS, Step};
 use tabellarius_fuzz::recipients::{Answer, expected, resolved};
+use tabellarius_fuzz::sent;
 use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
@@ -566,6 +567,140 @@ fn spam_record_seeds() -> BTreeMap<String, Vec<u8>> {
         let text = std::fs::read_to_string(file).expect("a fixture");
         (kind, from_hex(&text))
     }))
+}
+
+/// The name of a seed, what its target puts before the message, the DNS, the
+/// message, and what must be found: a method and its result.
+type SentSeed<'x> = (&'x str, &'x str, String, String, (&'x str, &'x str));
+
+/// The seeds of the check of a sender for one target, each of which does what
+/// it is there for.
+fn sent_seeds(target: &str) -> BTreeMap<String, Vec<u8>> {
+    let fixtures = manifest_dir().join("../crates/spam/tests/fixtures");
+    let read = |name: &str| fs::read_to_string(fixtures.join(name)).expect("a fixture");
+    let key = read("signed.key");
+    let key = key.trim_end();
+    let message = "Subject: hello\r\n\r\nThe body.\r\n";
+    let from = "From: ann@example.org\r\n\r\n";
+    let bad = "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple; d=example.org; s=s;\r\n\
+               \th=from:subject; l=3; x=1; q=dns/txt; i=@example.org; bh=AAAA; b=AAAA\r\n";
+    let rsa = "s._domainkey.example.org TXT v=DKIM1; k=rsa; h=sha256; t=s:y; p=AAAA\n";
+    let policy = |name: &str, text: &str| format!("{name} TXT v=DMARC1; {text}\n");
+    let suffix = policy("_dmarc.org", "p=none; psd=y");
+    let absent = policy("_dmarc.example.org", "p=none; sp=quarantine; np=reject");
+    let present = format!("{absent}a.b.example.org A 192.0.2.1\n");
+    let signed = format!("s._domainkey.example.net TXT {key}\n");
+    let sealed = format!("{signed}s._domainkey.example.com TXT {key}\n");
+    let rejects = policy("_dmarc.example.com", "p=reject");
+    let all: Vec<SentSeed> = match target {
+        "spf_record" => {
+            let spf = |text: &str| format!("example.org TXT v=spf1 {text}\n");
+            let hosts = "a.example.org A 192.0.2.25\nexample.org MX a.example.org\n\
+                         25.2.0.192.in-addr.arpa PTR a.example.org\n";
+            [
+                (
+                    "address",
+                    spf("ip4:192.0.2.0/24 ip6:2001:db8::/32 -all"),
+                    "pass",
+                ),
+                ("mx", spf("mx/28//64 ~all") + hosts, "pass"),
+                ("name", spf("ptr -all") + hosts, "pass"),
+                (
+                    "macro",
+                    spf("exists:%{ir}.%{l1r+-}._%{d2}.%{v} ?all") + "* A 127.0.0.2\n",
+                    "pass",
+                ),
+                ("redirect", spf("redirect=_spf.example.net"), "permerror"),
+                ("loop", spf("include:example.org -all"), "permerror"),
+                ("two", spf("+all") + &spf("-all"), "permerror"),
+                (
+                    "fail",
+                    spf("a:nobody.example.org exp=why.%{d} -all"),
+                    "fail",
+                ),
+            ]
+            .map(|(name, dns, found)| (name, "", dns, from.to_owned(), ("spf", found)))
+            .into()
+        }
+        "dkim_signature" => vec![
+            (
+                "bad",
+                "From: ann@example.org\r\n",
+                rsa.to_owned(),
+                format!("{bad}{message}"),
+                ("dkim", "neutral"),
+            ),
+            (
+                "good",
+                "",
+                signed.clone(),
+                read("signed.eml"),
+                ("dkim", "pass"),
+            ),
+        ],
+        "dmarc_record" => [
+            ("absent", absent, "fail"),
+            ("present", present, "fail"),
+            ("suffix", suffix, "fail"),
+            (
+                "strict",
+                policy(
+                    "_dmarc.a.b.example.org",
+                    "p=reject; adkim=s; aspf=s; t=y; pct=0; fo=1:d:s; rua=mailto:a@example.net!10m",
+                ),
+                "fail",
+            ),
+        ]
+        .map(|(name, dns, found)| {
+            let author = "From: ann@a.b.example.org\r\n";
+            (name, author, dns, message.to_owned(), ("dmarc", found))
+        })
+        .into(),
+        "arc_chain" => vec![
+            (
+                "sealed",
+                "",
+                format!("{sealed}{rejects}"),
+                read("sealed.eml"),
+                ("arc", "pass"),
+            ),
+            ("no-key", "", rejects, read("sealed.eml"), ("arc", "fail")),
+        ],
+        other => panic!("no seeds for {other}"),
+    };
+    named(
+        all.into_iter()
+            .map(|(name, start, dns, message, (method, found))| {
+                let seed = sent::input(&dns, &message);
+                let verdict = sent::judged(start.as_bytes(), &seed);
+                assert_eq!(
+                    sent::result(&verdict, method),
+                    Some(found),
+                    "{target}: {name}"
+                );
+                (name, seed)
+            }),
+    )
+}
+
+/// Values of `Authentication-Results`, those of other servers included.
+fn results_seeds() -> BTreeMap<String, Vec<u8>> {
+    named(
+        [
+            ("none", &b" mail.example.com 1; none"[..]),
+            (
+                "results",
+                b" mx.example.net;\r\n\tspf=pass (sender) smtp.mailfrom=a@example.org;\r\n\
+              \tdkim/1=fail reason=\"no \\\" key\" header.d=example.org header.s=s",
+            ),
+            (
+                "quoted",
+                b" (a (b)) \"mail.example.com\" ; arc = pass header . oldest-pass = 0",
+            ),
+            ("cut", b" mail.example.com; dkim=pass header.b=\"abc"),
+        ]
+        .map(|(name, value)| (name, value.to_vec())),
+    )
 }
 
 fn id_seeds() -> BTreeMap<String, Vec<u8>> {
@@ -1490,6 +1625,10 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("sandbox_answer", &answer_seeds());
     derived_seeds("wrapped_key", &wrapped_key_seeds());
     derived_seeds("spam_record", &spam_record_seeds());
+    for target in ["spf_record", "dkim_signature", "dmarc_record", "arc_chain"] {
+        derived_seeds(target, &sent_seeds(target));
+    }
+    derived_seeds("authentication_results", &results_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(
         "master_key_credential",

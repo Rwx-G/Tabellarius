@@ -165,7 +165,7 @@ fn send_with_openssl(authority: &Path, text: &str) {
         .spawn()
         .expect("openssl runs");
     let dialogue = format!(
-        "EHLO openssl.example.net\r\nMAIL FROM:<sender@example.net>\r\n\
+        "EHLO openssl.example.net\r\nMAIL FROM:<{SENDER}>\r\n\
          RCPT TO:<{RECIPIENT}>\r\nDATA\r\n{}QUIT\r\n",
         on_the_wire(text)
     );
@@ -182,8 +182,10 @@ fn send_with_openssl(authority: &Path, text: &str) {
 #[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
 fn mail_is_relayed_in_plaintext_then_over_tls_and_read_as_it_was_sent() {
     let harness = Harness::start();
-    let dots = "Message-ID: <1@mail.example.net>\r\nSubject: Dots\r\n\r\n.\r\n..\r\n.end\r\n";
-    let in_plaintext = [dots.to_owned(), text_of(2, 2 * LONGEST)];
+    let dots = format!(
+        "Message-ID: <1@mail.example.net>\r\nFrom: <{SENDER}>\r\nSubject: Dots\r\n\r\n.\r\n..\r\n.end\r\n"
+    );
+    let in_plaintext = [dots.clone(), text_of(2, 2 * LONGEST)];
     harness.relay_all(&in_plaintext);
     harness.get_a_certificate();
     let over_tls = [dots.replace("<1@", "<3@"), text_of(4, 2 * LONGEST)];
@@ -211,8 +213,10 @@ fn mail_is_relayed_in_plaintext_then_over_tls_and_read_as_it_was_sent() {
             for stored in copies {
                 let trace = &stored[..stored.len() - text.len()];
                 let start =
-                    format!("Return-Path: <sender@example.net>\r\nReceived: from {from} ([");
+                    format!("Return-Path: <{SENDER}>\r\nAuthentication-Results: {HOST_NAME};\r\n");
                 assert!(trace.starts_with(&start), "{trace}");
+                let received = format!("\r\nReceived: from {from} ([");
+                assert!(trace.contains(&received), "{trace}");
                 assert!(trace.contains(transport), "{trace}");
                 assert_eq!(trace.contains(" tls TLS_"), transport.contains("ESMTPS"));
             }
@@ -257,7 +261,7 @@ fn no_second_message_is_smuggled_in_directly_or_through_another_server() {
     let (mail, [smuggled]) = harness.stop([fooled]);
     for stored in &mail {
         assert!(
-            stored.starts_with("Return-Path: <sender@example.net>\r\n"),
+            stored.starts_with(&format!("Return-Path: <{SENDER}>\r\n")),
             "{stored}"
         );
         assert!(!stored.contains(&format!("\r\nReturn-Path: <{SMUGGLED_SENDER}>")));
@@ -391,9 +395,10 @@ fn a_message_relayed_for_several_accounts_is_in_each_of_them() {
     }
 }
 
-/// A forged sender may ask for a report, and gets none: the mail server of its
-/// domain sees no connection but the one of the test, which shows that it
-/// would have seen another.
+/// A forged sender may ask for a report, and gets none, whether its message is
+/// stored, put aside or refused as the domain of its author asks: the mail
+/// server of the sender sees no connection but the one of the test, which
+/// shows that it would have seen another.
 #[test]
 #[ignore = "needs the mail server of the harness: sh tests/e2e/run.sh mail"]
 fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
@@ -401,26 +406,58 @@ fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
     let harness = Harness::start();
     let from = length_of_the_log();
     let own = (Ipv4Addr::LOCALHOST, 25).into();
-    let text = text_of(1, 1_000);
+    let of = |number, domain: &str| {
+        let author = format!("<ann@{domain}>");
+        text_of(number, 1_000).replacen(&format!("<{SENDER}>"), &author, 1)
+    };
+    let recipient = format!("RCPT TO:<{RECIPIENT}> NOTIFY=SUCCESS,FAILURE\r\n");
     let mut peer = Peer::connect(own).expect("connected");
+    let greeted = peer.say("EHLO client.example.net\r\n").expect("told");
+    assert!(greeted.starts_with("250 "), "{greeted}");
+    let mut refuses = |text: &str| {
+        for (said, code) in [
+            (FORGED, "250 "),
+            (&*recipient, "250 "),
+            ("DATA\r\n", "354 "),
+        ] {
+            let reply = peer.say(said).expect("told");
+            assert!(reply.starts_with(code), "{said}: {reply}");
+        }
+        let reply = peer.say(&on_the_wire(text)).expect("told");
+        reply.starts_with("550 5.7.1 ")
+    };
+    assert!(refuses(&of(2, "refuses.test")));
+    assert!(!refuses(&of(3, "sets-aside.test")));
+    let text = text_of(1, 1_000);
     for (said, code) in [
-        ("EHLO client.example.net\r\n", "250 "),
         (FORGED, "250 "),
         (
             "RCPT TO:<nobody@letters.test> NOTIFY=FAILURE\r\n",
             "550 5.1.1 ",
         ),
-        (
-            &format!("RCPT TO:<{RECIPIENT}> NOTIFY=SUCCESS,FAILURE\r\n"),
-            "250 ",
-        ),
+        (&recipient, "250 "),
         ("DATA\r\n", "354 "),
         (&on_the_wire(&text), "250 "),
     ] {
         let reply = peer.say(said).expect("told");
         assert!(reply.starts_with(code), "{said}: {reply}");
     }
-    wait_until("the message is stored", || harness.ended("stored") == 1);
+    wait_until("the messages are stored", || harness.ended("stored") == 2);
+    let explained = |number: u64| {
+        let id = format!("<{number}@mail.example.net>");
+        harness
+            .site
+            .administer(&["spam", "explain", RECIPIENT, "--message-id", &id])
+    };
+    for (number, mailbox) in [(1, "Inbox"), (3, "Junk")] {
+        let explained = explained(number);
+        let place = format!("    in             {mailbox}, UID 1\n");
+        assert!(explained.contains(&place), "{explained}");
+    }
+    let log = &["spam", "rejections", "--reason", "dmarc-reject"];
+    wait_until("the refusal is in the log", || {
+        harness.site.administer(log).contains("forged@peer.test")
+    });
     // A server that writes to its peers has begun by then.
     std::thread::sleep(Duration::from_secs(5));
     let control = Peer::connect(harness.relay).expect("connected");
@@ -440,5 +477,5 @@ fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
     assert_eq!(connections(), 1);
     drop(control);
     let (mail, []) = harness.stop([]);
-    assert_eq!(mail.len(), 1);
+    assert_eq!(mail.len(), 2);
 }

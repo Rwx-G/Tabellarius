@@ -37,6 +37,10 @@ mod relayed;
 #[path = "inbound/spam.rs"]
 mod spam;
 
+/// Who sends the mail: of a domain that never exists (RFC 2606), so that no
+/// record of the DNS decides what becomes of it.
+pub(super) const SENDER: &str = "sender@example.invalid";
+
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
 /// The seed of a run, printed so a failure can be replayed.
@@ -95,7 +99,9 @@ impl Rng {
 /// are of hexadecimal digits, so none begins with a dot.
 fn text_of(number: u64, size: u64) -> String {
     let mut rng = Rng(number);
-    let mut text = format!("Message-ID: <{number}@mail.example.net>\r\nSubject: Mail\r\n\r\n");
+    let mut text = format!(
+        "Message-ID: <{number}@mail.example.net>\r\nFrom: <{SENDER}>\r\nSubject: Mail\r\n\r\n"
+    );
     while (text.len() as u64) < size {
         let line = [rng.next(), rng.next(), rng.next(), rng.next()];
         text.extend(line.map(|word| format!("{word:016x}")));
@@ -167,7 +173,7 @@ impl Peer {
     /// Comes to where the text of a message for `recipients` is waited for;
     /// `None` when the server defers it.
     fn begin(&mut self, recipients: &[&str]) -> Option<()> {
-        let mut commands = vec![("MAIL FROM:<sender@example.net>\r\n".to_owned(), "250 ")];
+        let mut commands = vec![(format!("MAIL FROM:<{SENDER}>\r\n"), "250 ")];
         commands.extend(
             recipients
                 .iter()
@@ -477,7 +483,7 @@ fn port_25_follows_the_directory_and_the_settings() {
     server.wait_ready();
     let mut peer = Peer::connect(at).expect("connected");
     let mut say = |text: &str| peer.say(&format!("{text}\r\n")).expect("a reply");
-    say("MAIL FROM:<sender@example.net>");
+    say(&format!("MAIL FROM:<{SENDER}>"));
     let user = format!("RCPT TO:<{USER}>");
     // Nothing is hosted: that is no reason to take mail for anybody.
     assert!(say(&user).starts_with("550 5.7.1 "));
@@ -489,7 +495,7 @@ fn port_25_follows_the_directory_and_the_settings() {
 
     say("RSET");
     let largest = SMTP_MESSAGE_SIZE_MIN_BYTES;
-    let mail = format!("MAIL FROM:<sender@example.net> SIZE={}", largest + 1);
+    let mail = format!("MAIL FROM:<{SENDER}> SIZE={}", largest + 1);
     assert!(say(&mail).starts_with("250 "));
     say("RSET");
     site.administer(&["config", "set", LARGEST_SETTING, &largest.to_string()]);
@@ -950,7 +956,7 @@ pub(super) async fn bring(text: &str, to: SocketAddr, address: &str) -> Option<(
     let commands = [
         (String::new(), "220 "),
         ("EHLO client.example.net\r\n".to_owned(), "250 "),
-        ("MAIL FROM:<sender@example.net>\r\n".to_owned(), "250 "),
+        (format!("MAIL FROM:<{SENDER}>\r\n"), "250 "),
         (format!("RCPT TO:<{address}>\r\n"), "250 "),
         ("DATA\r\n".to_owned(), "354 "),
         (format!("{text}.\r\n"), "250 "),

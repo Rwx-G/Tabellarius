@@ -76,8 +76,9 @@ pub use reputation::{
 };
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use spam::{
-    JudgedLayerView, MessageName, MessagePlace, RejectionList, RejectionSearch, RejectionView,
-    RejectionWhat, SignalView, Verdict, VerdictList, VerdictQuery, VerdictView, WithheldRefusal,
+    JudgedLayerView, MessageName, MessagePlace, MethodView, RejectionList, RejectionSearch,
+    RejectionView, RejectionWhat, SignalView, Verdict, VerdictList, VerdictQuery, VerdictView,
+    WithheldRefusal,
 };
 pub use status::{DatabaseStatus, Status, WriterState};
 

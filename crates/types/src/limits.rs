@@ -415,7 +415,7 @@ pub const ACTOR_TEXT_MAX_BYTES: usize = 256;
 /// Longest value of a text setting (AD-23), in UTF-8 bytes. A registration
 /// may set a lower bound. A change stores the value three times: in its
 /// row, and in the audit entry as the old and the new value.
-pub const SETTING_TEXT_MAX_BYTES: usize = 1024;
+pub const SETTING_TEXT_MAX_BYTES: usize = 4096;
 
 /// Most Trusted relays. They are the servers mail comes through while a
 /// domain moves here, so a few, and whoever holds one of these addresses is
@@ -564,6 +564,116 @@ pub const DNS_TXT_RECORDS_MAX: usize = 64;
 
 /// See [`DNS_TXT_RECORDS_MAX`]. The value of a DNS-01 challenge has 43.
 pub const DNS_TXT_CHARACTERS_MAX: usize = 64;
+
+/// The mechanisms and modifiers of one SPF evaluation that ask the DNS
+/// (RFC 7208, section 4.6.4). One more is a `permerror`.
+pub const SPF_LOOKUPS_MAX: u32 = 10;
+
+/// The lookups of one SPF evaluation that may find nothing (RFC 7208, section
+/// 4.6.4). One more is a `permerror`.
+pub const SPF_VOID_LOOKUPS_MAX: u32 = 2;
+
+/// The mail exchanges one `mx` mechanism of SPF may lead to (RFC 7208,
+/// section 4.6.4). One more is a `permerror`.
+pub const SPF_MX_NAMES_MAX: usize = 10;
+
+/// The names of an address SPF looks at (RFC 7208, section 4.6.4). The rest
+/// is ignored.
+pub const SPF_PTR_NAMES_MAX: usize = 10;
+
+/// The DKIM signatures of one message that are verified, each at the cost of
+/// a lookup and of the check of a signature. The rest is ignored. The value
+/// of the author of `mail-auth`.
+pub const DKIM_SIGNATURES_MAX: usize = 16;
+
+/// The ARC sets of one message (RFC 8617, section 4.2.1). A chain of more
+/// does not verify.
+pub const ARC_SETS_MAX: usize = 50;
+
+/// How long the SPF check of one transaction may take (RFC 7208, section
+/// 4.6.4, asks for this much at least). One that takes longer is a
+/// `temperror`.
+pub const SPF_TIME_MAX: Duration = Duration::from_secs(20);
+
+/// The part of [`SPF_TIME_MAX`] the names of the client's address may take,
+/// all together. Whoever holds the address holds its reverse zone. A check that
+/// needed more, and did not pass, is a `temperror`. An initial value.
+pub const SPF_REVERSE_TIME_MAX: Duration = Duration::from_secs(1);
+
+const _: () = assert!(
+    SPF_REVERSE_TIME_MAX.as_millis() < AUTHENTICATION_KEYS_TIME_MAX.as_millis(),
+    "a slow reverse zone has SPF end late"
+);
+
+/// How long SPF, DKIM, DMARC and ARC may take for one message once it is
+/// there, the wait for a thread not included. What has no answer by then is a `temperror`, and what is known
+/// counts. An initial value.
+pub const AUTHENTICATION_TIME_MAX: Duration = Duration::from_secs(4);
+
+/// The part of [`AUTHENTICATION_TIME_MAX`] the keys of the signatures and the
+/// SPF check may take: the rest is for DMARC, which needs their results.
+pub const AUTHENTICATION_KEYS_TIME_MAX: Duration = Duration::from_secs(3);
+
+const _: () = assert!(
+    AUTHENTICATION_KEYS_TIME_MAX.as_millis() < AUTHENTICATION_TIME_MAX.as_millis()
+        && AUTHENTICATION_TIME_MAX.as_millis() < SPAM_LAYER_TIME_MAX.as_millis(),
+    "a message is judged without what is known of who sent it"
+);
+
+/// The keys of the DKIM signatures of one message asked for at once, and
+/// again those of its ARC chain: neither waits for the other.
+pub const AUTHENTICATION_KEYS_AT_ONCE: usize = 8;
+
+/// The keys that may prove one author domain asked for at once, beside
+/// [`AUTHENTICATION_KEYS_AT_ONCE`]: those of domains whose nameservers do not
+/// answer would otherwise take every turn.
+pub const AUTHOR_KEYS_AT_ONCE: usize = 4;
+
+/// The longest header whose signatures are checked, in bytes. Those of a
+/// message with a longer one are a `permerror`. The header is copied for them.
+pub const AUTHENTICATED_HEADER_MAX_BYTES: usize = 256 * 1024;
+
+/// The names of fields compared to check the signatures of one message, at
+/// most: the fields it has times the names its signatures cover. Those of a
+/// message that needs more are a `permerror`. An ordinary one needs a few
+/// thousand. It takes some 3 ms: a flood of such messages must not have the
+/// layer end late on the others, which would then have to come again.
+pub const AUTHENTICATION_COMPARISONS_MAX: usize = 1_000_000;
+
+/// The bytes of the header the signatures of one message cover, summed, and
+/// again those its ARC chain covers. One that needs more is not checked, and is
+/// a `temperror`: sixteen of them over one long field would cost as much as a
+/// message of the largest size. An initial value.
+pub const SIGNED_HEADER_BYTES_MAX: usize = 512 * 1024;
+
+const _: () = assert!(
+    SIGNED_HEADER_BYTES_MAX >= AUTHENTICATED_HEADER_MAX_BYTES,
+    "the one signature of a message is not checked"
+);
+
+/// The distinct domains `From` may name. A message with more goes to Junk:
+/// each costs the lookups of a DMARC policy.
+pub const AUTHOR_DOMAINS_MAX: usize = 4;
+
+/// The longest `Authentication-Results` header the server writes, in bytes.
+/// The results that tell the least are left out of a longer one.
+pub const AUTHENTICATION_HEADER_MAX_BYTES: usize = 2 * 1024;
+
+/// Most trusted forwarders. Each is believed about whom a message is from, so
+/// they are few.
+pub const TRUSTED_FORWARDERS_MAX: usize = 16;
+
+/// The longest name of the DNS, with its comma and a space.
+const FORWARDER_TEXT_MAX_BYTES: usize = 253 + ", ".len();
+
+const _: () = assert!(TRUSTED_FORWARDERS_MAX * FORWARDER_TEXT_MAX_BYTES <= SETTING_TEXT_MAX_BYTES);
+
+/// The results read of one `Authentication-Results` header. One that has more
+/// says nothing: a server writes one for each method and signature.
+pub const AUTHENTICATION_RESULTS_MAX: usize = 64;
+
+/// The properties read of one of them. See [`AUTHENTICATION_RESULTS_MAX`].
+pub const AUTHENTICATION_PROPERTIES_MAX: usize = 16;
 
 /// The client host names of one Hosted domain (FR-6). Each is one more name
 /// to certify and to look up when the domain is verified. An initial value:
@@ -2825,7 +2935,10 @@ pub const SPAM_FINDINGS_BYTES: usize = SPAM_LAYERS_MAX
     * SPAM_SIGNALS_PER_LAYER_MAX
     * (SPAM_LAYER_NAME_MAX_BYTES + SPAM_SIGNAL_NAME_MAX_BYTES + SPAM_SIGNAL_DETAIL_MAX_BYTES + 128)
     + (SPAM_LINK_DOMAINS_MAX_BYTES + SPAM_TOKENS_MAX_BYTES) * SPAM_FACT_GROWTH
-    + SPAM_PICTURE_HASHES_MAX * 2 * SPAM_PICTURE_HASH_MAX_BYTES;
+    + SPAM_PICTURE_HASHES_MAX * 2 * SPAM_PICTURE_HASH_MAX_BYTES
+    // The header of the results, and the results: each takes more memory than
+    // text, but not that much.
+    + 16 * AUTHENTICATION_HEADER_MAX_BYTES;
 
 /// The hashes of pictures the spam layers tell each other of one message. Each
 /// has [`SPAM_PICTURE_HASH_MAX_BYTES`] at most.
@@ -2871,6 +2984,11 @@ const _: () = assert!(
     // The name of the cause a layer was not evaluated for is a short word.
     SPAM_LAYERS_MAX * (SPAM_LAYER_NAME_MAX_BYTES + 16) <= SPAM_RECORD_MAX_BYTES / 4,
     "the names of the layers leave too little room for what they found"
+);
+
+const _: () = assert!(
+    2 * AUTHENTICATION_HEADER_MAX_BYTES <= SPAM_RECORD_MAX_BYTES / 2,
+    "who sent a message leaves too little room for what the layers found"
 );
 
 /// The messages with one Message-ID whose verdicts are shown at once, the

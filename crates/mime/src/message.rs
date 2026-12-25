@@ -165,6 +165,32 @@ impl Message {
             + searched.sum::<usize>()
     }
 
+    /// Follows a change of the header of the message: `added` bytes were put
+    /// among its fields, and `removed` bytes of whole fields taken out, none
+    /// of those this reading gives. What it says is then what
+    /// [`read`](crate::read()) says of the new bytes, without reading them
+    /// again.
+    ///
+    /// ```
+    /// let mut message = tabellarius_mime::read(b"A: 1\nB: 2\n\nHello");
+    /// message.follow_header(5, 5);
+    /// assert_eq!(message, tabellarius_mime::read(b"A: 1\nX: 3\n\nHello"));
+    /// ```
+    pub fn follow_header(&mut self, added: usize, removed: usize) {
+        let moved = |at: usize| (at + added).saturating_sub(removed);
+        self.size = moved(self.size);
+        for (index, part) in self.parts.iter_mut().enumerate() {
+            if part.source != Source::Message {
+                continue;
+            }
+            if index > 0 {
+                part.header.start = moved(part.header.start);
+            }
+            part.header.end = moved(part.header.end);
+            part.body = moved(part.body.start)..moved(part.body.end);
+        }
+    }
+
     /// The parts the part at `parent` holds, with their places in
     /// [`Message::parts`].
     ///

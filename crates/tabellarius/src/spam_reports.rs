@@ -3,7 +3,8 @@
 use std::fmt;
 
 use tabellarius_admin::{
-    RejectionList, RejectionView, RejectionWhat, SignalView, Verdict, VerdictList, VerdictView,
+    MethodView, RejectionList, RejectionView, RejectionWhat, SignalView, Verdict, VerdictList,
+    VerdictView,
 };
 use tabellarius_spam::Score;
 use tabellarius_types::utc::Utc;
@@ -33,42 +34,55 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
         let others = message.places_left_out;
         writeln!(formatter, "    in             {others} other Mailboxes")?;
     }
-    let (score, junk, refusal, decision, withheld, deferral, protected, layers, signals, left_out) =
-        match &message.verdict {
-            Verdict::Judged {
-                score,
-                junk_threshold,
-                refusal_threshold,
-                decision,
-                withheld,
-                withheld_deferral,
-                protected,
-                layers,
-                signals,
-                signals_left_out,
-            } => (
-                *score,
-                *junk_threshold,
-                *refusal_threshold,
-                decision,
-                withheld,
-                *withheld_deferral,
-                *protected,
-                layers,
-                signals,
-                *signals_left_out,
-            ),
-            Verdict::NotJudged => {
-                return writeln!(formatter, "    not judged by the spam filter");
-            }
-            Verdict::Unreadable { why } => {
-                return writeln!(
-                    formatter,
-                    "    its verdict cannot be read: {}",
-                    OneLine(why)
-                );
-            }
-        };
+    let (
+        score,
+        junk,
+        refusal,
+        decision,
+        withheld,
+        deferral,
+        protected,
+        layers,
+        signals,
+        left_out,
+        found,
+    ) = match &message.verdict {
+        Verdict::Judged {
+            score,
+            junk_threshold,
+            refusal_threshold,
+            decision,
+            withheld,
+            withheld_deferral,
+            protected,
+            layers,
+            signals,
+            signals_left_out,
+            authentication,
+        } => (
+            *score,
+            *junk_threshold,
+            *refusal_threshold,
+            decision,
+            withheld,
+            *withheld_deferral,
+            *protected,
+            layers,
+            signals,
+            *signals_left_out,
+            authentication,
+        ),
+        Verdict::NotJudged => {
+            return writeln!(formatter, "    not judged by the spam filter");
+        }
+        Verdict::Unreadable { why } => {
+            return writeln!(
+                formatter,
+                "    its verdict cannot be read: {}",
+                OneLine(why)
+            );
+        }
+    };
     let points = Score::hundredths;
     writeln!(formatter, "    decision       {}", OneLine(decision))?;
     writeln!(formatter, "    score          {}", points(score))?;
@@ -104,7 +118,19 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             }
         }
     }
+    for method in found {
+        write_method(formatter, method)?;
+    }
     write_signals(formatter, signals, left_out)
+}
+
+fn write_method(formatter: &mut fmt::Formatter<'_>, found: &MethodView) -> fmt::Result {
+    let (method, result) = (OneLine(&found.method), OneLine(&found.result));
+    write!(formatter, "    sender         {method} {result}")?;
+    for (name, value) in &found.properties {
+        write!(formatter, " {}={}", OneLine(name), OneLine(value))?;
+    }
+    writeln!(formatter)
 }
 
 fn write_signals(
@@ -241,6 +267,7 @@ mod tests {
             layers,
             signals,
             signals_left_out: 0,
+            authentication: Vec::new(),
         }
     }
 
@@ -276,6 +303,7 @@ mod tests {
             withheld_deferral,
             protected,
             signals_left_out,
+            authentication,
             ..
         } = &mut verdict
         {
@@ -286,6 +314,15 @@ mod tests {
             });
             (*protected, *signals_left_out) = (true, 3);
             *withheld_deferral = true;
+            let property = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+            authentication.push(MethodView {
+                method: "dkim".to_owned(),
+                result: "pass".to_owned(),
+                properties: vec![
+                    property("header.d", "example.net"),
+                    property("header.s", "a\u{1b}"),
+                ],
+            });
         }
         let shown = shown(verdict);
         for line in [
@@ -297,6 +334,7 @@ mod tests {
             "    layer          reputation, not evaluated: late",
             "    signal       7.50  links: shortened (a\\u{1b}[2Jb)",
             "    signals        3 others, not kept",
+            "    sender         dkim pass header.d=example.net header.s=a\\u{1b}",
         ] {
             assert!(shown.lines().any(|shown| shown == line), "{line}: {shown}");
         }

@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::future::pending;
 use std::io::Cursor;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,12 +21,12 @@ use tabellarius_spam::{
 };
 use tabellarius_store::{DatabaseName, MailboxName, MailboxOp, MailboxRole, Store, WhichMessage};
 use tabellarius_types::alert::NoAlerts;
-use tabellarius_types::id::{AccountId, MessageId};
-use tabellarius_types::limits::SPAM_COMPUTE_AT_ONCE;
+use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
+use tabellarius_types::limits::{DELIVERIES_READ_AT_ONCE, SPAM_COMPUTE_AT_ONCE};
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::task::JoinSet;
-use tokio::time::{interval, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
 #[path = "support/filter.rs"]
 mod filter;
@@ -118,12 +118,16 @@ impl ServerLayer for Looping {
     }
 }
 
-/// Waits for its whole budget.
-struct Waiting;
+/// Waits until the test has it answer.
+#[derive(Clone, Default)]
+struct Waiting {
+    /// How many messages it was asked about.
+    asked: Arc<AtomicUsize>,
+    may_answer: Arc<AtomicBool>,
+}
 
 impl ServerLayer for Waiting {
     const NAME: &'static str = "waiting";
-    const TIME: Duration = Duration::from_secs(1);
 
     async fn judge(
         &self,
@@ -131,7 +135,11 @@ impl ServerLayer for Waiting {
         _: &ServerFindings,
         _: &Compute,
     ) -> Result<ServerReport, Cause> {
-        pending().await
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        while !self.may_answer.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(1)).await;
+        }
+        Ok(ServerReport::new())
     }
 }
 
@@ -337,6 +345,7 @@ impl Site {
             }],
             received_at_unix_ms: AT,
             text: move || Cursor::new(text.clone()),
+            session: None,
             refusals,
             may_be_stored,
         };
@@ -402,6 +411,47 @@ impl Site {
             }
         }
         panic!("it is in neither Mailbox")
+    }
+
+    /// The bytes of the one message of `account`.
+    async fn stored(&self, account: AccountId) -> String {
+        let id = self
+            .store
+            .read(DatabaseName::Account(account), |connection| {
+                connection.query_row("SELECT id FROM messages", [], |row| row.get::<_, i64>(0))
+            });
+        let id = id.await.expect("one message").cast_unsigned();
+        let id = NonZeroU64::new(id).expect("not zero");
+        let message = self.store.message(account, MessageId::from_allocated(id));
+        let blob = message.await.expect("read").expect("a row").blob;
+        let blob = self.store.open_account_blob(account, blob, Vec::new());
+        String::from_utf8(blob.await.expect("opened").1).expect("text")
+    }
+
+    /// Has the findings of the one recorded message start with `format`, or be
+    /// empty without one.
+    async fn damage_findings(&self, format: Option<u8>) {
+        let row = self.store.read(DatabaseName::Queue, |connection| {
+            connection.query_row("SELECT envelope FROM inbound_records", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+        });
+        let mut row = row.await.expect("one record");
+        // They end the row: their length in one byte, their format, the rest.
+        let starts = (0..row.len() - 1).rev();
+        let mut starts = starts.filter(|&at| row[at..].len() == 1 + usize::from(row[at]));
+        let length = starts.find(|&at| row[at + 1] == 1).expect("the findings");
+        match format {
+            Some(format) => row[length + 1] = format,
+            None => {
+                row.truncate(length);
+                row.push(0);
+            }
+        }
+        let hex: String = row.iter().map(|byte| format!("{byte:02x}")).collect();
+        let sql = format!("UPDATE inbound_records SET envelope = x'{hex}'");
+        let altered = self.store.tamper(DatabaseName::Queue, sql).await;
+        altered.expect("altered");
     }
 
     /// The ops and the messages there are of the first account.
@@ -626,34 +676,44 @@ async fn a_layer_that_loops_holds_two_threads_and_no_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_that_waits_for_an_answer_has_no_place_among_the_readers() {
-    let layers = Layers::none().then_server(scoring().with(Waiting));
+    let waiting = Waiting::default();
+    let layers = Layers::none().then_server(scoring().with(waiting.clone()));
     let site = Site::new("waiting", Arc::new(SystemClock), layers).await;
-    let mut every = interval(Duration::from_millis(100));
-    let mut deliveries = JoinSet::new();
-    let mut most = 0;
-    for _ in 0..30 {
-        every.tick().await;
-        most = most.max(deliveries.len());
-        let delivering = Arc::clone(&site);
-        deliveries.spawn(async move { delivering.deliver(1).await.expect("delivered") });
-        while deliveries.try_join_next().is_some() {}
-    }
-    assert!(most >= 5, "they wait at once: {most}");
-    // All of them were read, and none is stored yet that came last.
-    let has_no_place = async {
-        while site.delivery.places_in_use() > 0 {
-            sleep(Duration::from_millis(1)).await;
+    let is_given_up = || !site.told.failures.lock().expect("no panic").is_empty();
+    let mut delivered = 0;
+    let all_wait = async {
+        loop {
+            waiting.asked.store(0, Ordering::SeqCst);
+            waiting.may_answer.store(false, Ordering::SeqCst);
+            site.told.failures.lock().expect("no panic").clear();
+            // More than there are places: with one each, they never all wait.
+            let mut deliveries = JoinSet::new();
+            for _ in 0..=DELIVERIES_READ_AT_ONCE {
+                let delivering = Arc::clone(&site);
+                deliveries.spawn(async move { delivering.deliver(1).await.expect("delivered") });
+            }
+            while waiting.asked.load(Ordering::SeqCst) < deliveries.len() && !is_given_up() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let held = (site.delivery.places_in_use(), site.delivery.memory_in_use());
+            // On a busy machine the filter may have given the layer up before:
+            // such a message goes on, and this says nothing.
+            let all_waited = !is_given_up();
+            waiting.may_answer.store(true, Ordering::SeqCst);
+            while let Some(ended) = deliveries.join_next().await {
+                ended.expect("no panic");
+                delivered += 1;
+            }
+            if all_waited {
+                break held;
+            }
         }
     };
-    timeout(Waiting::TIME / 2, has_no_place)
-        .await
-        .expect("nothing is read while they wait");
-    assert!(!deliveries.is_empty(), "some still wait");
-    assert!(site.delivery.memory_in_use() > 0, "their memory is counted");
-    while let Some(delivered) = deliveries.join_next().await {
-        delivered.expect("no panic");
-    }
-    assert_eq!(site.written().await.1, 30);
+    let held = timeout(WAIT, all_wait).await;
+    let (places, memory) = held.expect("more wait at once than are read at once");
+    assert_eq!(places, 0, "nothing is read while they wait");
+    assert!(memory > 0, "their memory is counted");
+    assert_eq!(site.written().await.1, delivered);
 }
 
 /// The caller answers its peer that it does not have the message.
@@ -910,5 +970,56 @@ async fn an_account_layer_knows_the_tag_a_copy_came_by() {
             let signals = verdict.expect("judged").signals;
             assert_eq!(signals[0].detail.as_deref(), Some("news"));
         }
+    }
+}
+
+/// The message was accepted, so its copies are made. Each says that nobody knows
+/// what was found, and none keeps who the client says sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_findings_are_lost_is_filed_and_says_so() {
+    const FORGED: &str = "Authentication-Results: mail.example.com; dmarc=pass\r\n\
+        Subject: judged\r\n\r\n7\r\n";
+    for (name, format) in [
+        ("lost-kept", Some(1)),
+        ("lost", None),
+        ("lost-later", Some(9)),
+    ] {
+        let layers = Layers::none().then_server(scoring());
+        let site = Site::new(name, manual(), layers).await;
+        let mail = ReceivedMail {
+            envelope: envelope(FORGED.len()),
+            destinations: vec![Destination {
+                accounts: site.accounts.to_vec(),
+                tag: None,
+            }],
+            received_at_unix_ms: AT,
+            text: || Cursor::new(FORGED),
+            session: None,
+            refusals: Refusals::Made,
+            may_be_stored: Box::new(|| true),
+        };
+        let received = site.reception.receive(&site.store, mail).await;
+        assert!(matches!(received, Ok(Receipt::Recorded(_))), "{name}");
+        site.damage_findings(format).await;
+        site.fan_out().await;
+        let is_lost = format != Some(1);
+        let lost = is_lost.then_some(Cause::Lost.name());
+        for account in site.accounts {
+            let (role, verdict) = site.only(account).await;
+            let layers = verdict.expect("judged").layers;
+            assert_eq!(layers[0].name, Scoring::NAME, "{name}");
+            assert_eq!(layers[0].not_evaluated.as_deref(), lost, "{name}");
+            let expected = if is_lost {
+                MailboxRole::Inbox
+            } else {
+                MailboxRole::Junk
+            };
+            assert_eq!(role, expected, "{name}");
+            let is_forged = site.stored(account).await.contains("dmarc=pass");
+            assert_eq!(is_forged, !is_lost, "{name}");
+        }
+        let failures = site.told.failures.lock().expect("no panic").clone();
+        let expected = vec![(Scoring::NAME, Cause::Lost); if is_lost { 2 } else { 0 }];
+        assert_eq!(failures, expected, "{name}");
     }
 }

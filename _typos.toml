@@ -26,6 +26,8 @@ extend-exclude = [
     # Long texts cut in the middle of words into strings of one length, as
     # the upstream of the fork has them.
     "third_party/smtp-proto-tab/src/response/generate.rs",
+    # Mail and DNS records of the upstream of the fork.
+    "third_party/mail-auth-tab/resources/",
 ]
 
 [default]
@@ -33,8 +35,6 @@ extend-ignore-re = [
     # The plural of an uppercase protocol word (REPORTs, NDRs, SELECTs,
     # APPENDs), which typos splits at the case change.
     "\\b[A-Z]{2,}s\\b",
-    # The RFC 4648 test vector "fo".
-    "b?\"fo\"",
     # A DMARC record split across two TXT strings ("p=rej" "ect; ...").
     "\"ect; rua=",
     # The last word of a header name of RFC 7912 (MMHS-Originator-PLAD).
@@ -43,6 +43,10 @@ extend-ignore-re = [
     "caf\\\\u\\{e9\\}",
     # A full line of base64 in a mail fixture (RFC 2045: 76 characters).
     "\\b[A-Za-z0-9+/]{76}",
+    # A full line of a key in PEM (RFC 7468: 64 characters).
+    "\\b[A-Za-z0-9+/]{64}\\b",
+    # The numbers "123" and "123456" in base64.
+    "\\bMTIz(NDU2)?\\b",
     # A context cut one byte short on purpose, so it must not open.
     "subjec\"",
     # A person's name in a UX mockup.
@@ -67,6 +71,9 @@ extend-ignore-re = [
 ]
 
 [default.extend-words]
+# The tag of a DMARC record for its failure reports, and a test vector of
+# RFC 4648.
+fo = "fo"
 # The SMTP greeting command (RFC 5321).
 helo = "helo"
 # Unbound's Extended DNS Errors option.

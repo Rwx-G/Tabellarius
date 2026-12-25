@@ -20,14 +20,17 @@ use tabellarius_types::Clock;
 use tabellarius_types::actor::{self, Actor, Principal};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    DELIVERY_BLOB_WRITES_MAX, MESSAGE_METADATA_MAX_BYTES, SPAM_FINDINGS_BYTES,
-    SPAM_RECORD_MAX_BYTES,
+    AUTHENTICATED_HEADER_MAX_BYTES, AUTHENTICATION_HEADER_MAX_BYTES, DELIVERY_BLOB_WRITES_MAX,
+    MESSAGE_METADATA_MAX_BYTES, SPAM_FINDINGS_BYTES, SPAM_RECORD_MAX_BYTES,
 };
 use tabellarius_types::peer::OriginalClient;
 use tokio::sync::Semaphore;
 
 use crate::append::{AppendError, AppendTarget, AppendedBytes};
-use crate::content::{Assembly, IncomingMessage, StoredBytes, stored_size};
+use crate::content::{
+    AmendedBytes, AmendedReader, Amendment, Assembled, Assembly, IncomingMessage, StoredBytes,
+    stored_size,
+};
 use crate::fan_out::FanOut;
 use crate::holds::{Hand, Hold, Thing};
 use crate::metadata;
@@ -167,6 +170,8 @@ struct ParsedMessage {
     mail: Arc<Mail>,
     bytes: StoredBytes,
     message: Arc<mime::Message>,
+    received_from: usize,
+    has_fields: bool,
     /// Counted for what the layers may find in it, and for what came with it.
     _judged: Option<Memory>,
 }
@@ -176,28 +181,38 @@ impl ParsedMessage {
     /// `of_the_text` bytes of text kept beside it. All was counted in
     /// `memory`, which keeps what is needed from now on.
     fn of(
-        bytes: Vec<u8>,
+        assembled: Assembled,
         message: mime::Message,
         of_the_text: usize,
         mut memory: Memory,
         envelope: Arc<Envelope>,
     ) -> Self {
+        let Assembled {
+            bytes,
+            received_from,
+            has_fields,
+        } = assembled;
         let answered = message.references.iter().chain(&message.in_reply_to);
         let beside = kept_beside_the_bytes(answered, &envelope.client);
         let kept = bytes.len() + of_the_text + message.memory() + beside;
-        let judged = memory.split_to(kept, SPAM_FINDINGS_BYTES + envelope.memory());
+        let header = message.parts.first().map_or(0, |part| part.header.end);
+        let header = header.min(AUTHENTICATED_HEADER_MAX_BYTES);
+        let judged = memory.split_to(kept, SPAM_FINDINGS_BYTES + envelope.memory() + header);
         let (bytes, message) = (StoredBytes::new(bytes, memory), Arc::new(message));
-        let mail = Mail::new(bytes.clone(), Arc::clone(&message), envelope);
+        let mail =
+            Mail::new(bytes.clone(), Arc::clone(&message), envelope).with_trace(received_from);
         Self {
             mail: Arc::new(mail),
             bytes,
             message,
+            received_from,
+            has_fields,
             _judged: judged,
         }
     }
 
-    /// The same, made into what is stored of it.
-    fn ready(self, text: Arc<IndexedText>) -> ReadMessage {
+    /// The same, made into what is stored of it once its header is amended.
+    fn ready(self, text: Arc<IndexedText>, amendment: Amendment<'_>) -> ReadMessage {
         let envelope = self.mail.envelope();
         let received = Received {
             client: envelope.client.clone(),
@@ -206,10 +221,13 @@ impl ParsedMessage {
         // A layer whose work does not end has the message still.
         drop(self.mail);
         let mut message = Arc::unwrap_or_clone(self.message);
+        let (bytes, added, removed) =
+            AmendedBytes::new(self.bytes, self.received_from, self.has_fields, amendment);
+        message.follow_header(added, removed);
         let answers = metadata::take_answers(&mut message);
         ReadMessage {
             received,
-            bytes: self.bytes,
+            bytes,
             metadata: metadata::metadata(message),
             answers,
             text,
@@ -220,22 +238,22 @@ impl ParsedMessage {
 /// A message once it was read.
 struct ReadMessage {
     received: Received,
-    bytes: StoredBytes,
+    bytes: AmendedBytes,
     metadata: MessageMetadata,
     answers: Vec<String>,
     text: Arc<IndexedText>,
 }
 
-/// Parses the `bytes` to store, for which `memory` was counted, with the text
-/// the message is found by.
+/// Parses the bytes of `assembled`, for which `memory` was counted, with the
+/// text the message is found by.
 fn parsed(
-    bytes: Vec<u8>,
+    assembled: Assembled,
     memory: Memory,
     envelope: Arc<Envelope>,
 ) -> (ParsedMessage, Arc<IndexedText>) {
-    let message = mime::read(&bytes);
-    let text = IndexedText::of(&message, &bytes);
-    let message = ParsedMessage::of(bytes, message, text.memory(), memory, envelope);
+    let message = mime::read(&assembled.bytes);
+    let text = IndexedText::of(&message, &assembled.bytes);
+    let message = ParsedMessage::of(assembled, message, text.memory(), memory, envelope);
     (message, Arc::new(text))
 }
 
@@ -279,8 +297,9 @@ pub(crate) struct RecordedCopy {
     /// The size of its body.
     pub(crate) size: usize,
     pub(crate) envelope: Arc<Envelope>,
-    /// What the server layers found in the message before it was recorded.
-    pub(crate) findings: Arc<ServerFindings>,
+    /// What the server layers found in the message before it was recorded;
+    /// none when nobody can tell any more.
+    pub(crate) findings: Option<Arc<ServerFindings>>,
     pub(crate) recipient: Recipient,
 }
 
@@ -418,21 +437,30 @@ impl Delivery {
             })
             .await?
             .map_err(unreadable)?;
-        let filing = if is_judged {
+        let (filing, findings) = if is_judged {
             let findings = self.judged(store, &message, &[account], refusals).await?;
             let tag = recipients.first().and_then(|first| first.tag.clone());
             let account = Account { id: account, tag };
-            self.filed(store, &message, &findings, &account).await
+            let filing = self.filed(store, &message, &findings, &account).await;
+            (filing, Some(findings))
         } else {
-            Filing {
+            let filing = Filing {
                 decision: None,
                 verdict: None,
-            }
+            };
+            (filing, None)
         };
         let place = self.turns.place(size).await.ok_or(StoreError::Closed)?;
         // Judging takes time too.
         one_account(directory, recipients)?;
-        let message = store.run_blocking(move || message.ready(text)).await?;
+        let ready = move || {
+            let found = findings.as_ref().and_then(|found| found.authentication());
+            message.ready(
+                text,
+                found.map_or(Amendment::None, Amendment::Authenticated),
+            )
+        };
+        let message = store.run_blocking(ready).await?;
         if !may_be_stored() {
             return Err(DeliveryError::GivenUp);
         }
@@ -470,9 +498,9 @@ impl Delivery {
         } = message;
         let message = store
             .run_blocking(move || {
-                let bytes = body.read()?;
-                let read = mime::read(&bytes);
-                let message = ParsedMessage::of(bytes, read, 0, memory, Arc::new(envelope));
+                let assembled = body.read()?;
+                let read = mime::read(&assembled.bytes);
+                let message = ParsedMessage::of(assembled, read, 0, memory, Arc::new(envelope));
                 drop(place);
                 Ok(message)
             })
@@ -567,7 +595,7 @@ impl Delivery {
                 let mut bytes = message.bytes;
                 io::copy(&mut bytes, &mut assembly)?;
                 let (message, text) = parsed(assembly.finish()?, memory, envelope);
-                Ok((message.ready(text), place))
+                Ok((message.ready(text, Amendment::None), place))
             })
             .await?
             .map_err(unreadable)?;
@@ -661,10 +689,26 @@ impl Delivery {
             .map_err(unreadable)?;
         let Recipient { account, tag } = copy.recipient;
         let judged = Account { id: account, tag };
-        let filing = self.filed(store, &message, &copy.findings, &judged).await;
+        let findings = copy.findings.clone().unwrap_or_else(|| {
+            let (findings, failures) = self.filter.lost_findings();
+            for failure in failures {
+                self.judgements.layer_failed(failure);
+            }
+            Arc::new(findings)
+        });
+        let filing = self.filed(store, &message, &findings, &judged).await;
         let place = self.turns.place(size).await;
         let _place = place.ok_or(DeliveryError::from(StoreError::Closed))?;
-        let message = store.run_blocking(move || message.ready(text)).await;
+        let ready = move || {
+            let amendment = match &copy.findings {
+                None => Amendment::Lost,
+                Some(found) => found
+                    .authentication()
+                    .map_or(Amendment::None, Amendment::Authenticated),
+            };
+            message.ready(text, amendment)
+        };
+        let message = store.run_blocking(ready).await;
         let message = message.map_err(DeliveryError::from)?;
         let in_hand = hand.take(Thing::Account(account)).await;
         let _in_hand = in_hand.ok_or(CopyError::AccountHangs)?;
@@ -698,7 +742,7 @@ impl Delivery {
         loop {
             writes += 1;
             let blob = Sealed {
-                bytes: io::Cursor::new(message.bytes.clone()),
+                bytes: message.bytes.reader(),
                 _place: place.clone(),
             };
             let written = store.write_account_blob(account, blob).await;
@@ -826,10 +870,11 @@ fn unreadable(error: io::Error) -> DeliveryError {
     DeliveryError::Unreadable(error.kind())
 }
 
-/// The memory of what the op of a message is made of, beside the bytes of
-/// its blob: the row, with the name of its `client`, the identifiers it
-/// `answers` and the verdict. Each is there twice, for the op has a copy:
-/// another one may have to follow it.
+/// The memory of what is kept of a message beside the bytes that were read:
+/// the header that is put in them, and what its op is made of, which is the
+/// row, with the name of its `client`, the identifiers it `answers` and the
+/// verdict. These are there twice, for the op has a copy: another one may have
+/// to follow it.
 fn kept_beside_the_bytes<'a>(
     answers: impl Iterator<Item = &'a String>,
     client: &OriginalClient,
@@ -837,7 +882,8 @@ fn kept_beside_the_bytes<'a>(
     let of_answers = answers.map(|id| size_of::<String>() + id.len());
     let of_client = client.helo.as_ref().map_or(0, String::len);
     let of_answers = of_answers.sum::<usize>();
-    2 * (MESSAGE_METADATA_MAX_BYTES + SPAM_RECORD_MAX_BYTES + of_client + of_answers)
+    AUTHENTICATION_HEADER_MAX_BYTES
+        + 2 * (MESSAGE_METADATA_MAX_BYTES + SPAM_RECORD_MAX_BYTES + of_client + of_answers)
 }
 
 /// The account of every recipient, as one snapshot of the directory has it
@@ -887,7 +933,7 @@ fn state_of(snapshot: &Snapshot, account: AccountId) -> Result<(), DeliveryError
 /// The bytes of a blob being written, with the place of its delivery, which
 /// is kept until they are sealed even when the caller is gone.
 struct Sealed {
-    bytes: io::Cursor<StoredBytes>,
+    bytes: AmendedReader,
     _place: Option<Arc<Place>>,
 }
 
@@ -910,7 +956,9 @@ mod tests {
                 format!("--b\r\nContent-Type: text/plain; name={number}.txt\r\n\r\ntext\r\n")
             })
             .collect();
-        let header = "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n";
+        let long = "X-Long: text\r\n".repeat(400);
+        let header =
+            format!("{long}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n");
         let bytes = format!("{header}{parts}--b--\r\n").into_bytes();
         let envelope = Arc::new(Envelope {
             recipients: vec!["user01@example.org".to_owned(); 500],
@@ -926,13 +974,21 @@ mod tests {
             2 * SPAM_RECORD_MAX_BYTES,
             SPAM_FINDINGS_BYTES,
             envelope.memory(),
+            // The copy of its header with the results, which are stored too.
+            message.parts[0].header.end,
+            AUTHENTICATION_HEADER_MAX_BYTES,
         ];
-        let slack = 2 * 1024;
+        let slack = 1024;
         assert!(parts.iter().all(|part| *part > slack), "{parts:?}");
         let turns = Turns::new();
         let turn = at_once(turns.next_judged(bytes.len())).flatten();
         let (memory, _place) = turn.expect("a turn");
-        let message = ParsedMessage::of(bytes, message, of_the_text, memory, envelope);
+        let assembled = Assembled {
+            bytes,
+            received_from: 0,
+            has_fields: true,
+        };
+        let message = ParsedMessage::of(assembled, message, of_the_text, memory, envelope);
         let counted = usize::try_from(turns.memory_in_use()).expect("small");
         let all: usize = parts.iter().sum();
         assert!((all..=all + slack).contains(&counted), "{counted}: {all}");

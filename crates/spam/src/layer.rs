@@ -64,6 +64,12 @@ pub trait ServerLayer: Send + Sync + 'static {
     /// How long it may take for one message, up to [`SPAM_LAYER_TIME_MAX`].
     const TIME: Duration = SPAM_LAYER_TIME_MAX;
 
+    /// Whether a message it is [late](Cause::Late) for is to come again, and is
+    /// not judged without it: for a layer whose absence is worth something to
+    /// who can cause it. One that is [held](Cause::Held) defers nothing, or a
+    /// thread that never ends would put off all the mail there is.
+    const DEFERS_WHEN_LATE: bool = false;
+
     /// What it finds in `mail`, once the rounds before found `earlier`. It
     /// never blocks its thread: work on the bytes goes through `compute`.
     fn judge(
@@ -191,6 +197,7 @@ impl<P: Protection> AnyProtection for P {
 pub(crate) struct Placed<L: ?Sized> {
     pub(crate) name: &'static str,
     pub(crate) time: Duration,
+    pub(crate) defers_when_late: bool,
     pub(crate) layer: Arc<L>,
     pub(crate) jobs: LayerJobs,
 }
@@ -200,6 +207,7 @@ impl<L: ?Sized> Clone for Placed<L> {
         Self {
             name: self.name,
             time: self.time,
+            defers_when_late: self.defers_when_late,
             layer: Arc::clone(&self.layer),
             jobs: self.jobs.clone(),
         }
@@ -210,6 +218,7 @@ impl<L: ?Sized> Clone for Placed<L> {
 struct Added<L: ?Sized> {
     name: &'static str,
     time: Duration,
+    defers_when_late: bool,
     layer: Arc<L>,
 }
 
@@ -218,6 +227,7 @@ impl<L: ?Sized> Added<L> {
         Placed {
             name: self.name,
             time: self.time.min(SPAM_LAYER_TIME_MAX),
+            defers_when_late: self.defers_when_late,
             layer: self.layer,
             jobs: jobs.of_one_layer(),
         }
@@ -245,6 +255,7 @@ impl ServerRound {
         self.0.push(Added {
             name: L::NAME,
             time: L::TIME,
+            defers_when_late: L::DEFERS_WHEN_LATE,
             layer: Arc::new(layer),
         });
         self
@@ -268,6 +279,7 @@ impl AccountRound {
         self.0.push(Added {
             name: L::NAME,
             time: L::TIME,
+            defers_when_late: false,
             layer: Arc::new(layer),
         });
         self
@@ -337,14 +349,10 @@ impl Layers {
         self.protection = Some(Added {
             name: P::NAME,
             time: SPAM_LAYER_TIME_MAX,
+            defers_when_late: false,
             layer: Arc::new(protection),
         });
         self
-    }
-
-    /// Whether there is nothing to ask: neither a layer nor a protection.
-    pub fn is_empty(&self) -> bool {
-        self.names().next().is_none() && self.protection.is_none()
     }
 
     /// The names of the layers, in the order of the rounds, those of the

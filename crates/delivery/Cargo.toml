@@ -27,6 +27,9 @@ tracing.workspace = true
 [dev-dependencies]
 # The families and the intent a data directory with accounts needs.
 tabellarius-audit.workspace = true
+# The lookups of the spam filter, which the throughput test makes as a server
+# does.
+tabellarius-dns.workspace = true
 # The test KEK and the seams that hold a writer and stop it.
 tabellarius-store = { workspace = true, features = ["test-families"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

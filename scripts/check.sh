@@ -23,8 +23,9 @@
 #                                 reference data set, against the limit of
 #                                 NFR-7 (the nightly workflow)
 #   sh scripts/check.sh cost      the time and the memory the largest
-#                                 messages take to be read, and the worst
-#                                 pages to be cleaned, against their bounds
+#                                 messages take to be read and to be checked
+#                                 for who sent them, and the worst pages to be
+#                                 cleaned, against their bounds
 #                                 (the nightly workflow)
 #   sh scripts/check.sh throughput
 #                                 the deliveries two cores sustain, against
@@ -141,6 +142,10 @@ LATENCY_DATA=2g
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
+SENDER_COST=the_largest_message_with_the_most_signatures_costs_little
+HEADER_COST=the_header_with_the_most_to_compare_costs_little
+HASH_COST=the_header_with_the_most_to_hash_costs_little
+FLOOD_COST=a_flood_of_costly_messages_has_no_forged_one_accepted
 # Followed by two colons and the name of a test: these start the server and
 # send mail to its port 25.
 MAIL_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::inbound'
@@ -430,6 +435,12 @@ case $TIER in
           exit 1
         fi
       done'
+    for test in $SENDER_COST $HEADER_COST $HASH_COST $FLOOD_COST; do
+      in_ci_image "
+        run_tests_named $test -- \
+          cargo test -p tabellarius-spam --release --lib --locked -- \
+            --ignored --nocapture --exact authentication::tests::$test"
+    done
     ;;
   throughput)
     in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"

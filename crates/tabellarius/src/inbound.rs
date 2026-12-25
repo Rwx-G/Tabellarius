@@ -41,6 +41,7 @@ use tabellarius_directory::{Directory, Resolution};
 use tabellarius_smtp::{
     Deliver, Event, Guesses, Message, Outcome, Returned, Server, Site, TURNED_AWAY, serve,
 };
+use tabellarius_spam::{SenderCheck, SenderChecks};
 use tabellarius_store::{SpoolReader, Store};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::host::DomainName;
@@ -49,6 +50,7 @@ use tabellarius_types::limits::{
     DRAIN_ANSWER_RESERVE, SMTP_CONNECTIONS_MAX, SMTP_CONNECTIONS_PER_ADDRESS_MAX,
     SMTP_CONNECTIONS_PER_NETWORK_MAX, SMTP_DELIVERY_TIMEOUT,
 };
+use tabellarius_types::peer::OriginalClient;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -75,6 +77,7 @@ pub(crate) struct InboundSite {
     pub(crate) settings: SmtpInboundSettings,
     pub(crate) pseudonyms: Arc<Pseudonyms>,
     pub(crate) metrics: Arc<Metrics>,
+    pub(crate) senders: SenderChecks,
 }
 
 impl Site for InboundSite {
@@ -88,6 +91,15 @@ impl Site for InboundSite {
 
     fn max_message_size(&self) -> usize {
         self.settings.largest_message()
+    }
+
+    fn check_sender(
+        &self,
+        client: &OriginalClient,
+        sender: Option<&str>,
+        mail_host: &DomainName,
+    ) -> Option<SenderCheck> {
+        Some(self.senders.begin(client, sender, mail_host))
     }
 
     fn peer_pseudonym(&self, peer: IpAddr) -> String {
@@ -310,6 +322,7 @@ fn received(
         received_at_unix_ms,
         received,
         envelope,
+        session,
         text,
     } = message;
     let client = envelope.peer.original_client(&envelope.hello);
@@ -358,6 +371,7 @@ fn received(
             text: text.reader(),
             gate: Arc::clone(&gate),
         },
+        session: Some(session),
         refusals: envelope.refusals,
         may_be_stored: Box::new(move || at_commit.store()),
     }

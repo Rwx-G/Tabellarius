@@ -1,0 +1,31 @@
+name: Explanation
+records:
+  mx: test.org a::1
+  spf: test.org v=spf1 mx -all exp=explain._spf.%{d}
+tests:
+  - domain: test.org
+    sender: sender@test.org
+    ip: a::1
+    expect: pass
+  - domain: test.org
+    sender: sender@test.org
+    ip: a:b::1
+    expect: fail
+
+---
+# The explanation is not looked up: whatever is there changes nothing.
+
+name: Explanation of a domain without another term
+records:
+  spf: invalid.test.org v=spf1 -all exp=invalid._spf.%{d}
+  spf: notfound.test.org v=spf1 -all exp=notfound._spf.%{d}
+tests:
+  - domain: invalid.test.org
+    sender: sender@invalid.test.org
+    ip: a::1
+    expect: fail
+  - domain: notfound.test.org
+    sender: sender@notfound.test.org
+    ip: a:b::1
+    expect: fail
+

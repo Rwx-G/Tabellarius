@@ -124,8 +124,29 @@ pub fn written_parameters(value: &[u8], most: usize) -> Vec<(Vec<u8>, Vec<u8>)> 
 /// assert_eq!(addresses(value, true), ["a@example.org"]);
 /// ```
 pub fn address_entries(value: &[u8], cut: bool, mut take: impl FnMut(AddressEntry)) -> usize {
-    let take = |entry| {
-        take(entry);
+    written_address_entries(value, cut, |entry, _| take(entry))
+}
+
+/// The same as [`address_entries`], with each entry as it was written: what
+/// stands between its separators, for whoever has to know what is in one that
+/// has no address.
+///
+/// ```
+/// use tabellarius_mime::written_address_entries;
+///
+/// let mut written = Vec::new();
+/// written_address_entries(b"Smith, John <j@example.org>", false, |_, text| {
+///     written.push(text.to_vec());
+/// });
+/// assert_eq!(written, [&b"Smith"[..], b" John <j@example.org>"]);
+/// ```
+pub fn written_address_entries(
+    value: &[u8],
+    cut: bool,
+    mut take: impl FnMut(AddressEntry, &[u8]),
+) -> usize {
+    let take = |entry, written: &[u8]| {
+        take(entry, written);
         true
     };
     entries(value, cut, &mut Stops::default(), take).unwrap_or(value.len())

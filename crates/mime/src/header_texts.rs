@@ -42,7 +42,7 @@ pub fn header_texts(bytes: &[u8], name: &str) -> Vec<String> {
 
 /// The next field of a header with the lines that continue it, and what
 /// follows. `None` at the empty line that ends the header, or at the end.
-fn next_field(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn next_field(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     if bytes.is_empty() || bytes.starts_with(b"\n") || bytes.starts_with(b"\r\n") {
         return None;
     }

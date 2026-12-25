@@ -1,9 +1,12 @@
 //! The bytes of a message: those the caller hands over, then those stored.
 
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::sync::Arc;
 
-use tabellarius_spam::{Envelope, Refusals};
+use tabellarius_mime::Unclaimed;
+use tabellarius_spam::{Authentication, Envelope, Refusals};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::peer::OriginalClient;
 
 use crate::steps::Origin;
@@ -170,7 +173,7 @@ impl IncomingMessage {
 impl Body {
     /// The bytes to store. Fails when there are not as many as announced:
     /// the memory was counted for that number.
-    pub(crate) fn read(self) -> io::Result<Vec<u8>> {
+    pub(crate) fn read(self) -> io::Result<Assembled> {
         let mut assembly = Assembly::new(&self.trace, self.size)?;
         let mut received = self.received;
         io::copy(&mut received, &mut assembly)?;
@@ -196,12 +199,24 @@ pub(crate) fn stored_size(trace: &str, size: usize) -> usize {
     trace.saturating_add(size)
 }
 
+/// The bytes of a message below its trace headers.
+pub(crate) struct Assembled {
+    pub(crate) bytes: Vec<u8>,
+    /// Where what was received starts.
+    pub(crate) received_from: usize,
+    /// Whether the fields of the message continue those of the trace: they do
+    /// not when it begins with a blank.
+    pub(crate) has_fields: bool,
+}
+
 /// Puts the bytes to store together from those of a message, wherever they
 /// are read from: every copy of a message is made here.
 pub(crate) struct Assembly {
     stored: Vec<u8>,
-    has_trace: bool,
+    trace: usize,
     is_begun: bool,
+    /// Whether an empty line went between the trace and the message.
+    is_apart: bool,
     /// The bytes of the message still to come.
     left: usize,
 }
@@ -215,18 +230,24 @@ impl Assembly {
         stored.extend_from_slice(trace.as_bytes());
         Ok(Self {
             stored,
-            has_trace: !trace.is_empty(),
+            trace: trace.len(),
             is_begun: false,
+            is_apart: false,
             left: size,
         })
     }
 
     /// The bytes to store, once the whole message was written.
-    pub(crate) fn finish(self) -> io::Result<Vec<u8>> {
+    pub(crate) fn finish(self) -> io::Result<Assembled> {
         if self.left > 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(self.stored)
+        let apart = if self.is_apart { EMPTY_LINE.len() } else { 0 };
+        Ok(Assembled {
+            bytes: self.stored,
+            received_from: self.trace + apart,
+            has_fields: !self.is_apart,
+        })
     }
 }
 
@@ -238,7 +259,8 @@ impl Write for Assembly {
             .ok_or(io::ErrorKind::InvalidData)?;
         if let (false, [first, ..]) = (self.is_begun, bytes) {
             self.is_begun = true;
-            if self.has_trace && matches!(first, b' ' | b'\t') {
+            if self.trace > 0 && matches!(first, b' ' | b'\t') {
+                self.is_apart = true;
                 self.stored.extend_from_slice(EMPTY_LINE);
             }
         }
@@ -288,6 +310,154 @@ impl<R: Read> Read for Announced<R> {
     }
 }
 
+/// What changes in the header of a message once it was judged.
+#[derive(Clone, Copy)]
+pub(crate) enum Amendment<'a> {
+    /// Nothing: no client sent it.
+    None,
+    /// The server says who sent it, and what others say in its name goes.
+    Authenticated(&'a Authentication),
+    /// What was found of who sent it is lost, and with it the name the server
+    /// had then: whatever says who sent it goes.
+    Lost,
+}
+
+/// The bytes a delivery stores, made from those it read without a copy: the
+/// header of the server is put in, and the forged ones are passed over.
+#[derive(Clone)]
+pub(crate) struct AmendedBytes {
+    bytes: StoredBytes,
+    /// The header, and where it goes: below the `Return-Path`, above the
+    /// `Received`.
+    added: Arc<str>,
+    added_at: usize,
+    /// Where the fields of the client start, some of which go. None when they
+    /// all stay.
+    received_from: Option<usize>,
+    /// Whose name the ones that go take. None for any.
+    host: Option<DomainName>,
+}
+
+impl AmendedBytes {
+    /// The bytes read, amended, with how many bytes were added and how many
+    /// passed over.
+    pub(crate) fn new(
+        bytes: StoredBytes,
+        received_from: usize,
+        has_fields: bool,
+        amendment: Amendment<'_>,
+    ) -> (Self, usize, usize) {
+        let trace = &bytes.as_ref()[..received_from];
+        let (added, host) = match amendment {
+            Amendment::Authenticated(found) => (found.header(), Some(found.mail_host().clone())),
+            Amendment::None | Amendment::Lost => ("", None),
+        };
+        let line = trace.iter().position(|&byte| byte == b'\n');
+        let is_amended = !matches!(amendment, Amendment::None);
+        let amended = Self {
+            added: added.into(),
+            added_at: line.map_or(0, |end| end + 1),
+            received_from: (is_amended && has_fields).then_some(received_from),
+            host,
+            bytes,
+        };
+        let mut kept = 0;
+        let mut pieces = amended.pieces();
+        while let Some(piece) = pieces.next(amended.bytes.as_ref(), amended.host.as_ref()) {
+            kept += piece.len();
+        }
+        let removed = amended.bytes.as_ref().len() - kept;
+        (amended, added.len(), removed)
+    }
+
+    fn pieces(&self) -> Pieces {
+        match self.received_from {
+            Some(from) => Pieces::Trace(from),
+            None => Pieces::Rest(0),
+        }
+    }
+
+    pub(crate) fn reader(&self) -> AmendedReader {
+        AmendedReader {
+            pieces: self.pieces(),
+            from: self.clone(),
+            piece: 0..0,
+            added: 0,
+        }
+    }
+}
+
+/// What is left to give of the bytes that were read.
+enum Pieces {
+    /// The trace headers, which end there, then the message.
+    Trace(usize),
+    Message(Unclaimed),
+    /// All of it from there on.
+    Rest(usize),
+}
+
+impl Pieces {
+    fn next(&mut self, bytes: &[u8], host: Option<&DomainName>) -> Option<Range<usize>> {
+        match self {
+            Self::Trace(end) => {
+                let end = *end;
+                *self = Self::Message(Unclaimed::from(end));
+                if end == 0 {
+                    return self.next(bytes, host);
+                }
+                Some(0..end)
+            }
+            Self::Message(unclaimed) => unclaimed.next(bytes, host),
+            Self::Rest(start) => {
+                let piece = *start..bytes.len();
+                *start = bytes.len();
+                (!piece.is_empty()).then_some(piece)
+            }
+        }
+    }
+}
+
+/// Reads [`AmendedBytes`] from their start.
+pub(crate) struct AmendedReader {
+    from: AmendedBytes,
+    pieces: Pieces,
+    /// What is left of the piece being read.
+    piece: Range<usize>,
+    /// How much of the added header was read.
+    added: usize,
+}
+
+impl Read for AmendedReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.from.bytes.as_ref();
+        if self.piece.is_empty() {
+            let next = self.pieces.next(bytes, self.from.host.as_ref());
+            self.piece = next.unwrap_or(bytes.len()..bytes.len());
+        }
+        let added = &self.from.added.as_bytes()[self.added..];
+        let at = self.from.added_at;
+        let is_before = self.piece.start < at;
+        let next = if !is_before && !added.is_empty() {
+            added
+        } else {
+            let end = if is_before {
+                self.piece.end.min(at)
+            } else {
+                self.piece.end
+            };
+            &bytes[self.piece.start..end]
+        };
+        let read = next.len().min(buffer.len());
+        buffer[..read].copy_from_slice(&next[..read]);
+        if !is_before && !added.is_empty() {
+            self.added += read;
+        } else {
+            self.piece.start += read;
+        }
+        Ok(read)
+    }
+}
+
 /// The bytes a delivery stores, with the memory counted for them, which is
 /// given back when the last holder lets them go.
 #[derive(Clone)]
@@ -317,7 +487,7 @@ mod tests {
     /// The bytes stored of `message`, which the memory was counted for.
     fn stored(message: IncomingMessage) -> String {
         let size = message.stored_size();
-        let stored = message.body.read().expect("read");
+        let stored = message.body.read().expect("read").bytes;
         assert!(stored.len() <= size);
         assert_eq!(stored.capacity(), size, "no more memory than was counted");
         String::from_utf8(stored).expect("text")
@@ -381,11 +551,15 @@ mod tests {
             (4, io::ErrorKind::InvalidData),
             (6, io::ErrorKind::UnexpectedEof),
         ] {
-            let error = message(size, b"Hello").body.read().expect_err("refused");
+            let error = message(size, b"Hello")
+                .body
+                .read()
+                .map(drop)
+                .expect_err("refused");
             assert_eq!(error.kind(), kind);
         }
         assert!(message(5, b"Hello").body.read().is_ok());
-        let error = message(1, b"").body.read().expect_err("refused");
+        let error = message(1, b"").body.read().map(drop).expect_err("refused");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 

@@ -5,7 +5,7 @@ use tabellarius_types::limits::{
     IDLE_ANON_MEMORY_CEILING_BYTES, REFERENCE_LARGEST_MAILBOX_MESSAGES, REFERENCE_SESSIONS,
 };
 
-use super::super::inbound::bring;
+use super::super::inbound::{SENDER, bring};
 use super::*;
 use crate::imap::tests::mail_store::fill;
 use crate::listeners::Protocol;
@@ -138,7 +138,10 @@ fn the_idle_reference_load_stays_within_the_memory_ceiling() {
         for number in 0..MESSAGES_EACH {
             for account in &accounts {
                 let line = "The text of a message that fills a line of it.\r\n";
-                let text = format!("Subject: Mail {number}\r\n\r\n{}", line.repeat(1_000));
+                let text = format!(
+                    "From: <{SENDER}>\r\nSubject: Mail {number}\r\n\r\n{}",
+                    line.repeat(1_000)
+                );
                 let brought = bring(&text, at("smtp"), account).await;
                 brought.expect("one at a time is taken");
             }

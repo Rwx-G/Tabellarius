@@ -6,26 +6,28 @@
 //! server must sustain, whatever became of the messages before: when the
 //! pipeline is slower than that, messages pile up, and the test fails.
 //!
-//! Its spam filter has two layers of the test, which ask of the pipeline what
-//! those of a server do: one reads every byte of a message, on a thread of the
-//! store, and one waits for an answer as a lookup at a resolver near by does.
+//! Its spam filter has the layer that says who sent a message, as a server
+//! has, and one of the test, which reads every byte of a message on a thread of
+//! the store as the layers to come do. No two messages come from one domain, so
+//! that every one has lookups to wait for, at a nameserver near by.
 
 #![forbid(unsafe_code)]
 
 use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tabellarius_delivery::{
-    Delivered, Delivery, DeliveryError, IncomingMessage, Recipient, ReturnPath,
-};
+use tabellarius_delivery::{Delivered, Destination, Receipt, ReceivedMail, Reception};
 use tabellarius_directory::Directory;
 use tabellarius_spam::{
-    Cause, Compute, Layers, Mail, Score, ServerFindings, ServerLayer, ServerReport, ServerRound,
+    Cause, Compute, Layers, Mail, Refusals, Score, SenderAuthentication, SenderChecks,
+    ServerFindings, ServerLayer, ServerReport, ServerRound, Session, TrustedForwarders,
 };
 use tabellarius_store::Store;
+use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::GLIBC_MALLOC_ARENAS;
 use tabellarius_types::peer::OriginalClient;
@@ -36,10 +38,13 @@ mod filter;
 #[path = "support/mix.rs"]
 mod mix;
 mod support;
+#[path = "../../dns/tests/support/texts.rs"]
+mod texts;
 
 use filter::judged_by;
 use mix::{REQUIRED_PER_SECOND, SIZES};
-use support::{Rng, add_account, start};
+use support::{Rng, add_account, envelope, start};
+use texts::resolver_of;
 
 const MEDIAN: usize = 75_000;
 const OFFERED_FOR_SECONDS: usize = 60;
@@ -81,28 +86,33 @@ impl ServerLayer for EveryByte {
     }
 }
 
-/// Waits for an answer.
-struct Lookup;
+/// The client that sends the mail.
+const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
+/// Where the nameserver answers.
+const NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 42);
 
-impl ServerLayer for Lookup {
-    const NAME: &'static str = "lookup";
+/// What the DNS says of the domains of the senders. The key is one of Ed25519:
+/// the signatures do not hold, and are checked all the same.
+fn published(name: &str) -> Option<String> {
+    let text = match name.split('.').next()? {
+        "_spf" => format!("v=spf1 ip4:{CLIENT} -all"),
+        "_dmarc" => "v=DMARC1; p=quarantine".to_owned(),
+        "s" => "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=".to_owned(),
+        _ => format!("v=spf1 include:_spf.{name} -all"),
+    };
+    name.ends_with("example.net").then_some(text)
+}
 
-    async fn judge(
-        &self,
-        _: &Arc<Mail>,
-        _: &ServerFindings,
-        _: &Compute,
-    ) -> Result<ServerReport, Cause> {
-        tokio::time::sleep(LOOKUP_TIME).await;
-        Ok(ServerReport::new())
-    }
+fn mail_host() -> DomainName {
+    DomainName::parse("mail.example.org").expect("a name")
 }
 
 struct Site {
     root: PathBuf,
     store: Arc<Store>,
-    directory: Directory,
-    delivery: Delivery,
+    directory: Arc<Directory>,
+    reception: Reception,
+    senders: SenderChecks,
     accounts: Vec<AccountId>,
 }
 
@@ -122,36 +132,63 @@ impl Site {
             let (now, name) = (SystemClock.now_unix_ms(), format!("user{number:02}"));
             accounts.push(add_account(&store, &directory, now, &name).await);
         }
+        let clock = Arc::new(SystemClock);
+        let dns = resolver_of(&root, NAMESERVER, LOOKUP_TIME, published).await;
+        let senders = SenderChecks::new(Arc::new(dns), clock.clone());
+        let authentication = SenderAuthentication::new(senders.clone(), TrustedForwarders::default);
+        let round = ServerRound::new().with(authentication).with(EveryByte);
+        let delivery = judged_by(clock.clone(), Layers::none().then_server(round));
+        let directory = Arc::new(directory);
         Self {
             root,
             store,
+            reception: Reception::new(clock, Arc::new(delivery), Arc::clone(&directory)),
             directory,
-            delivery: judged_by(
-                Arc::new(SystemClock),
-                Layers::none().then_server(ServerRound::new().with(EveryByte).with(Lookup)),
-            ),
+            senders,
             accounts,
         }
     }
 
-    async fn deliver(&self, number: usize) -> Result<Delivered, DeliveryError> {
+    /// Has message `number` come and be stored.
+    async fn deliver(&self, number: usize) -> Delivered {
         let received = received(number);
-        let message = IncomingMessage::mail(
-            &ReturnPath::to("user01@example.org").expect("an address"),
-            &[],
-            OriginalClient::default(),
-            SystemClock.now_unix_ms(),
-            received.len(),
-            Cursor::new(received),
-        );
-        let recipient = Recipient {
-            account: self.accounts[number % self.accounts.len()],
-            tag: None,
+        let sender = format!("ann@{}", domain(number));
+        let client = OriginalClient {
+            address: Some(IpAddr::V4(CLIENT)),
+            helo: Some("mx.example.net".to_owned()),
         };
-        self.delivery
-            .deliver(&self.store, &self.directory, message, &[recipient])
-            .await
+        let check = self.senders.begin(&client, Some(&sender), &mail_host());
+        let mail = ReceivedMail {
+            envelope: tabellarius_queue::Envelope {
+                client,
+                sender: Some(sender),
+                ..envelope(received.len())
+            },
+            destinations: vec![Destination {
+                accounts: vec![self.accounts[number % self.accounts.len()]],
+                tag: None,
+            }],
+            received_at_unix_ms: SystemClock.now_unix_ms(),
+            text: move || Cursor::new(received.clone()),
+            session: Some(Session {
+                mail_host: mail_host(),
+                tls_version: Some("TLSv1.3"),
+                sender_check: Some(check),
+            }),
+            refusals: Refusals::Made,
+            may_be_stored: Box::new(|| true),
+        };
+        let receipt = self.reception.receive(&self.store, mail).await;
+        match receipt {
+            Ok(Receipt::Delivered(delivered)) => delivered,
+            other => panic!("{other:?}"),
+        }
     }
+}
+
+/// The domain message `number` comes from.
+fn domain(number: usize) -> String {
+    format!("d{number}.example.net")
 }
 
 /// Message `number` of the mix: a text, and a file in base64 when it is long
@@ -160,8 +197,12 @@ fn received(number: usize) -> Vec<u8> {
     const TEXT: usize = 3_000;
     let mut rng = Rng(number as u64);
     let size = SIZES[number % SIZES.len()];
+    let domain = domain(number);
     let mut message = format!(
-        "From: Ann <user01@example.org>\r\nTo: user02@example.org\r\n\
+        "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d={domain}; s=s;\r\n\
+         \th=from:to:subject:message-id; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=;\r\n\
+         \tb=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\r\n\
+         From: Ann <ann@{domain}>\r\nTo: user02@example.org\r\n\
          Subject: Message {number}\r\nMessage-ID: <{number}@mail.example.org>\r\n\
          References: <{}@mail.example.org>\r\nMIME-Version: 1.0\r\n\
          Content-Type: multipart/mixed; boundary=\"part\"\r\n\r\n\
@@ -201,7 +242,7 @@ async fn flat_out(site: &Arc<Site>) -> f64 {
                 if number >= FLAT_OUT_MESSAGES {
                     break;
                 }
-                site.deliver(number).await.expect("delivered");
+                site.deliver(number).await;
             }
         });
     }
@@ -228,9 +269,7 @@ async fn backlogs(site: &Arc<Site>) -> Vec<usize> {
         let (site, under_way) = (Arc::clone(site), Arc::clone(&under_way));
         deliveries.spawn(async move {
             let _done = Done(&under_way);
-            site.deliver(FLAT_OUT_MESSAGES + number)
-                .await
-                .expect("delivered");
+            site.deliver(FLAT_OUT_MESSAGES + number).await;
         });
     }
     while let Some(delivery) = deliveries.join_next().await {
@@ -252,7 +291,7 @@ fn the_mix_has_the_median_it_must_have() {
     assert_eq!(SIZES[SIZES.len() / 2], MEDIAN);
     for (number, size) in SIZES.into_iter().enumerate() {
         let length = received(number).len();
-        assert!((size..size + 500).contains(&length), "{length} for {size}");
+        assert!((size..size + 900).contains(&length), "{length} for {size}");
     }
 }
 
@@ -290,7 +329,15 @@ fn the_pipeline_sustains_the_required_rate() {
             rate >= f64::from(REQUIRED_PER_SECOND),
             "too slow: {rate:.1}"
         );
-        let site = Arc::into_inner(site).expect("every delivery is over");
+        // The layer was not left out for its time.
+        let last = site.deliver(0).await;
+        let stored = site.store.message(last.account, last.place.id).await;
+        let blob = stored.expect("read").expect("a message").blob;
+        let bytes = site.store.open_account_blob(last.account, blob, Vec::new());
+        let text = String::from_utf8(bytes.await.expect("opened").1).expect("text");
+        for found in ["spf=pass ", "dkim=fail ", "dmarc=pass "] {
+            assert!(text.contains(found), "{found}: {}", &text[..500]);
+        }
         site.directory.finish().await;
     });
 }

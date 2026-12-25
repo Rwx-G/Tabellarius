@@ -79,6 +79,7 @@ impl Site {
             }],
             received_at_unix_ms: AT,
             text: || Cursor::new(TEXT),
+            session: None,
             refusals: Refusals::Made,
             may_be_stored: Box::new(|| true),
         };
@@ -230,13 +231,12 @@ async fn an_alert_says_that_mail_for_several_accounts_is_put_off() {
 
 /// Its copies are made all the same: the message was accepted.
 #[test]
-fn findings_this_build_cannot_read_are_those_of_nothing() {
-    let nothing = ServerFindings::default();
+fn findings_this_build_cannot_read_are_left_out() {
     for bytes in [vec![], vec![u8::MAX, 1], vec![1]] {
-        assert_eq!(findings_of(other_record(1), &Findings(bytes)), nothing);
+        assert_eq!(findings_of(other_record(1), &Findings(bytes)), None);
     }
     let report = tabellarius_spam::ServerReport::new().file_to_junk("listed", None);
     let found = ServerFindings::of_one_layer("lists", report);
     let bytes = found.to_bytes().expect("encoded");
-    assert_eq!(findings_of(other_record(1), &Findings(bytes)), found);
+    assert_eq!(findings_of(other_record(1), &Findings(bytes)), Some(found));
 }

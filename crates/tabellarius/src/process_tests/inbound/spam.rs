@@ -1,4 +1,4 @@
-//! What the shipped binary shows of its spam filter, which has no layer yet.
+//! What the shipped binary shows of its spam filter.
 
 use super::*;
 
@@ -30,10 +30,12 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
     for line in [
         "    in             Inbox, UID 1",
         "    decision       inbox",
-        "    score          0.00",
         "    junk from      6.00",
         "    refused from   15.00",
-        "    layers         none was in service",
+        "    layer          authentication",
+        "    sender         x-tls none smtp.version=plaintext",
+        "    sender         arc none",
+        "    sender         dkim none",
     ] {
         assert!(explained.lines().any(|shown| shown == line), "{explained}");
     }

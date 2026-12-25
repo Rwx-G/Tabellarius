@@ -161,6 +161,7 @@ fn mail(
         destinations: destinations.collect(),
         received_at_unix_ms: FIRST_RECEIVED_AT + number.cast_signed(),
         text: move || Cursor::new(text.clone()),
+        session: None,
         refusals: Refusals::Made,
         may_be_stored: Box::new(|| true),
     }

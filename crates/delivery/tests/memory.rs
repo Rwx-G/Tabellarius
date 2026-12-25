@@ -140,6 +140,7 @@ fn largest(
             text: Cursor::new(TEXT),
             is_recorded: readings.fetch_add(1, Ordering::Relaxed) > 0,
         },
+        session: None,
         refusals: Refusals::Made,
         may_be_stored: Box::new(|| true),
     }

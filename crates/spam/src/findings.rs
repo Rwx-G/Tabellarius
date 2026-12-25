@@ -3,14 +3,17 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use tabellarius_mime::MethodResult;
 use tabellarius_types::limits::{
     SPAM_LAYER_NAME_MAX_BYTES, SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNAL_NAME_MAX_BYTES,
     SPAM_SIGNALS_PER_LAYER_MAX,
 };
 use tabellarius_types::text::on_one_line;
 
+use crate::authentication::Authentication;
 use crate::author::AuthorProof;
 use crate::facts::Facts;
+use crate::mail::Session;
 use crate::refusal::HardSignal;
 use crate::score::Score;
 
@@ -46,6 +49,9 @@ causes! {
     Held = "held",
     /// It says that it cannot tell now: what it asks does not answer.
     Unavailable = "unavailable",
+    /// It was, but what it found was not kept until the copy was made, or this
+    /// build cannot read it.
+    Lost = "lost",
 }
 
 /// Something a layer found in a message.
@@ -158,6 +164,7 @@ pub struct ServerReport {
     refuses: Option<HardSignal>,
     defers: bool,
     author_proof: Option<AuthorProof>,
+    authentication: Vec<MethodResult>,
 }
 
 impl ServerReport {
@@ -213,6 +220,15 @@ impl ServerReport {
     #[must_use]
     pub fn author_proof(mut self, proof: AuthorProof) -> Self {
         self.author_proof = Some(proof);
+        self
+    }
+
+    /// Gives what authentication found, those that tell the most first: it is
+    /// written in the `Authentication-Results` header of the message, but for
+    /// what is no plain word or name there.
+    #[must_use]
+    pub fn authentication(mut self, results: Vec<MethodResult>) -> Self {
+        self.authentication = results;
         self
     }
 }
@@ -303,6 +319,9 @@ pub struct ServerFindings {
     /// Whether a layer defers it: read as `hard` is.
     pub(crate) defers: bool,
     pub(crate) author_proof: Option<AuthorProof>,
+    /// What the layers gave for the header, until it is made.
+    pub(crate) results: Vec<MethodResult>,
+    pub(crate) authentication: Option<Authentication>,
     pub(crate) withheld: Option<Withheld>,
     pub(crate) withheld_deferral: bool,
 }
@@ -313,6 +332,7 @@ impl ServerFindings {
             self.hard = self.hard.or(report.refuses);
             self.defers |= report.defers;
             self.author_proof = self.author_proof.or(report.author_proof);
+            self.results.extend(report.authentication);
             report.found
         });
         self.found.add(layer, report);
@@ -333,6 +353,12 @@ impl ServerFindings {
         let mut findings = Self::default();
         findings.add(&short(layer, SPAM_LAYER_NAME_MAX_BYTES), Ok(report));
         findings
+    }
+
+    /// Makes the header of what was found of who sent the message.
+    pub(crate) fn authenticate(&mut self, session: &Session) {
+        let results = std::mem::take(&mut self.results);
+        self.authentication = Some(Authentication::of(session, results));
     }
 
     /// The sum of the points.
@@ -363,6 +389,12 @@ impl ServerFindings {
         self.author_proof.unwrap_or_default()
     }
 
+    /// What the server says of who sent the message, and the header it says it
+    /// in. None for a message that came in no session.
+    pub fn authentication(&self) -> Option<&Authentication> {
+        self.authentication.as_ref()
+    }
+
     /// The refusal that was not made, for whom the message is for.
     pub fn withheld(&self) -> Option<&Withheld> {
         self.withheld.as_ref()
@@ -383,7 +415,9 @@ impl ServerFindings {
             let cause = layer.not_evaluated.as_ref().map_or(0, String::len);
             size_of::<JudgedLayer>() + layer.name.len() + cause
         });
-        signals.sum::<usize>() + layers.sum::<usize>() + self.found.facts.memory()
+        let authentication = self.authentication.as_ref();
+        let authentication = authentication.map_or(0, Authentication::memory);
+        signals.sum::<usize>() + layers.sum::<usize>() + self.found.facts.memory() + authentication
     }
 }
 
@@ -426,8 +460,10 @@ impl AccountFindings {
 
 #[cfg(test)]
 mod tests {
+    use tabellarius_types::host::DomainName;
     use tabellarius_types::limits::{
-        SPAM_FINDINGS_BYTES, SPAM_LAYERS_MAX, SPAM_LINK_DOMAINS_MAX_BYTES, SPAM_TOKENS_MAX_BYTES,
+        AUTHENTICATION_HEADER_MAX_BYTES, SPAM_FINDINGS_BYTES, SPAM_LAYERS_MAX,
+        SPAM_LINK_DOMAINS_MAX_BYTES, SPAM_TOKENS_MAX_BYTES,
     };
 
     use super::*;
@@ -453,6 +489,18 @@ mod tests {
             facts = facts.link_domain(&text).token(&text);
         }
         findings.add("facts", Ok(ServerReport::new().tell(facts)));
+        // As many results as there is room for in the header.
+        let short = MethodResult {
+            method: "m".to_owned(),
+            result: "r".to_owned(),
+            properties: (0..4).map(|_| ("p".to_owned(), "v".to_owned())).collect(),
+        };
+        findings.results = vec![short; AUTHENTICATION_HEADER_MAX_BYTES];
+        findings.authenticate(&Session {
+            mail_host: DomainName::parse("mail.example.org").expect("a name"),
+            tls_version: None,
+            sender_check: None,
+        });
         let taken = findings.memory();
         assert!(taken <= SPAM_FINDINGS_BYTES, "{taken}");
         assert!(taken > SPAM_FINDINGS_BYTES / 2, "{taken}");

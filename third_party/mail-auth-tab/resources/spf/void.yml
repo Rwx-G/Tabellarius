@@ -1,0 +1,34 @@
+name: Void lookup limits
+records:
+  spf: two.test.org v=spf1 a:n1.org exists:n2.org a:here.org -all
+  spf: a.test.org v=spf1 a:n1.org a:n2.org a:n3.org ~all
+  spf: mx.test.org v=spf1 mx:n1.org mx:n2.org mx:n3.org ~all
+  spf: exists.test.org v=spf1 exists:n1.org exists:n2.org exists:n3.org ~all
+  spf: ptr.test.org v=spf1 ptr:n1.org a:n1.org a:n2.org ~all
+  spf: include.test.org v=spf1 a:n1.org include:two.test.org ~all
+  a: here.org 10.0.0.1
+tests:
+  - domain: two.test.org
+    sender: sender@two.test.org
+    ip: 10.0.0.1
+    expect: pass
+  - domain: a.test.org
+    sender: sender@a.test.org
+    ip: 10.0.0.1
+    expect: permerror
+  - domain: mx.test.org
+    sender: sender@mx.test.org
+    ip: 10.0.0.1
+    expect: permerror
+  - domain: exists.test.org
+    sender: sender@exists.test.org
+    ip: 10.0.0.1
+    expect: permerror
+  - domain: ptr.test.org
+    sender: sender@ptr.test.org
+    ip: 10.0.0.1
+    expect: permerror
+  - domain: include.test.org
+    sender: sender@include.test.org
+    ip: 10.0.0.1
+    expect: permerror

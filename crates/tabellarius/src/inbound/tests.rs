@@ -35,6 +35,7 @@ use super::*;
 use crate::logging::tests::Captured;
 use crate::registry::Registries;
 
+mod authenticated;
 mod judged;
 
 #[path = "../../../smtp/tests/support/certificate.rs"]
@@ -131,12 +132,24 @@ struct Stage {
     account: AccountId,
     /// That of `user02@example.org`.
     other: AccountId,
+    senders: SenderChecks,
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// A resolver that knows no nameserver, whose every answer is an error.
+fn no_dns() -> tabellarius_dns::Dns {
+    tabellarius_dns::Dns::new(tabellarius_dns::Settings {
+        resolv_conf: PathBuf::from("/nowhere/resolv.conf"),
+        trust_anchor: tabellarius_dns::TrustAnchor::root(),
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(SystemClock),
+        cache_usage: Box::new(|_| {}),
+    })
 }
 
 fn system() -> Actor {
@@ -215,6 +228,7 @@ impl Stage {
             certificates: Arc::default(),
             account: accounts[0],
             other: accounts[1],
+            senders: SenderChecks::new(Arc::new(no_dns()), Arc::new(SystemClock)),
         }
     }
 
@@ -240,6 +254,7 @@ impl Stage {
             settings: sections.smtp_inbound,
             pseudonyms: Arc::new(Pseudonyms::new(Arc::new(SystemClock))),
             metrics: Arc::clone(&self.metrics),
+            senders: self.senders.clone(),
         }
     }
 
@@ -364,6 +379,11 @@ impl Stage {
                 }],
                 refusals: Refusals::Made,
             },
+            session: tabellarius_spam::Session {
+                mail_host: DomainName::parse("mail.example.org").expect("a name"),
+                tls_version: None,
+                sender_check: None,
+            },
             text: self.spooled(text).await,
         }
     }
@@ -461,6 +481,7 @@ where
         destinations: mail.destinations,
         received_at_unix_ms: mail.received_at_unix_ms,
         text: move || (readers.lock().expect("no panic"))(),
+        session: None,
         refusals: mail.refusals,
         may_be_stored: mail.may_be_stored,
     }
@@ -644,6 +665,8 @@ async fn a_message_is_stored_below_the_trace_headers_of_the_server() {
         let stored = stage.stored(stage.account).await.remove(0);
         let start = format!(
             "Return-Path: <sender@example.net>\r\n\
+             Authentication-Results: {MAIL_HOST};\r\n\
+             \tx-tls=none smtp.version=plaintext\r\n\
              Received: from client.example.net ([127.0.0.1])\r\n\
              \tby {MAIL_HOST} with ESMTP id {id};\r\n\t"
         );
@@ -705,7 +728,9 @@ async fn a_message_is_encrypted_on_its_way_once_there_is_a_certificate() {
     let [stored] = &stored[..] else {
         panic!("{stored:?}");
     };
-    let received = stored.lines().nth(2).expect("a line");
+    let found = "\tx-tls=pass smtp.version=TLSv1.3";
+    assert_eq!(stored.lines().nth(2), Some(found), "{stored}");
+    let received = stored.lines().nth(4).expect("a line");
     let by = format!("\tby {MAIL_HOST} with ESMTPS id ");
     assert!(received.starts_with(&by), "{received}");
     assert!(received.contains(" tls TLS_"), "{received}");

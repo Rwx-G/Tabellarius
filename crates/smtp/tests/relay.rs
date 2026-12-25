@@ -111,6 +111,13 @@ async fn xclient_starts_the_session_afresh_for_another_client() {
         // Until the next one: for each message.
         let client = (client.0.map(address), client.1);
         assert_eq!(clients(&heard), [client, client], "{said}");
+        // Never the relay, whose own address says nothing of the sender.
+        let checked = std::mem::take(&mut *stage.site.checked.lock().unwrap());
+        let checked: Vec<_> = checked
+            .iter()
+            .map(|(checked, _)| (checked.address, checked.helo.as_deref()))
+            .collect();
+        assert_eq!(checked, [client, client], "{said}");
         assert_eq!(heard.events, [Event::MessageStored; 2]);
     }
 
