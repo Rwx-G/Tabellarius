@@ -97,6 +97,9 @@ services:
     environment:
       # No random validation delay: later ACME tests poll with tight budgets.
       PEBBLE_VA_NOSLEEP: "1"
+      # The share of requests refused on purpose, in percent. Three refusals in
+      # a row end an order: 5, the default, fails a run in a few hundred.
+      PEBBLE_WFE_NONCEREJECT: "1"
     volumes:
       - ./pebble:/pebble:ro
       - certs:/certs:ro
@@ -115,6 +118,7 @@ services:
     command: ["-config", "/pebble/brief-config.json", "-dnsserver", "resolver:53", "-strict"]
     environment:
       PEBBLE_VA_NOSLEEP: "1"
+      PEBBLE_WFE_NONCEREJECT: "1"
     volumes:
       - ./pebble:/pebble:ro
       - certs:/certs:ro
