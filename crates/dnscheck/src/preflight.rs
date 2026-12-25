@@ -43,7 +43,9 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::Answering;
-use crate::report::{listed, unreachable};
+use tabellarius_types::reach::unreachable;
+
+use crate::report::listed;
 
 pub use port25::PROVIDERS;
 

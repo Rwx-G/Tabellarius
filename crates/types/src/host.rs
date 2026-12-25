@@ -161,6 +161,13 @@ impl DomainName {
             .is_some_and(|start| start.ends_with('.'))
     }
 
+    /// The name without its first `labels` labels; none when less than two are
+    /// left.
+    pub fn parent(&self, labels: usize) -> Option<Self> {
+        let rest = self.0.splitn(labels + 1, '.').nth(labels)?;
+        rest.contains('.').then(|| Self(rest.to_owned()))
+    }
+
     /// The name `label` has below this one.
     fn child(&self, label: &str) -> Result<Self, InvalidDomainName> {
         Self::parse(&format!("{label}.{self}"))

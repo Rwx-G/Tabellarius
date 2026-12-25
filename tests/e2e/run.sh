@@ -23,7 +23,8 @@
 #   dns     the crate `dns` tells the zones of the knot service apart, the
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC
-#           validation is unavailable.
+#           validation is unavailable. Another one tests its reputation
+#           services against the stand-ins of the knot service.
 #   acme    the server gets a certificate from the ACME test CA, once with
 #           its port 443 alone, where a Hosted domain gets one too, and once
 #           with its port 80 alone; the domain serves its MTA-STS policy.
@@ -52,7 +53,8 @@
 #           address, authenticates the root zone, the only one it asks
 #           about, from its built-in root keys, and `tabellarius preflight`
 #           passes that check too: it asks about the providers it probes, and
-#           connects to them where port 25 is open. Starts no other service.
+#           connects to them where port 25 is open. Its reputation services are
+#           switched off before, without a network. Starts no other service.
 set -eu
 
 usage() {
@@ -98,7 +100,8 @@ trap 'exit 130' INT TERM
 # A run killed before its trap ran leaves its project behind.
 compose --profile runner --profile mail --profile imaptest down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
-  compose build online
+  compose build online offline
+  compose run --rm offline sh /sut/quiet.sh
   compose run --rm online sh /sut/online.sh
   exit 0
 fi
@@ -131,6 +134,7 @@ case $COMMAND in
       exit 1
     }
     compose run --rm offline sh /sut/offline.sh "$LIMIT"
+    compose run --rm web sh /sut/reputation.sh
     ;;
   acme)
     for LISTENER in https http; do

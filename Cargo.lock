@@ -2579,6 +2579,7 @@ dependencies = [
  "base64 0.23.1",
  "mail-auth-tab",
  "serde",
+ "tabellarius-dns",
  "tabellarius-mime",
  "tabellarius-store",
  "tabellarius-types",

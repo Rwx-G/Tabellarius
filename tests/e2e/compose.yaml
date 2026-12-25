@@ -26,6 +26,8 @@ volumes:
   certs: {}
   # The log of the peer MTA, for the tests of the mail.
   peer-log: {}
+  # The site of the server of `run.sh online`, made without a network.
+  online-site: {}
 
 services:
   # Authoritative server for the `test.` zones: `secure.test` is signed,
@@ -297,6 +299,7 @@ services:
     profiles: ["runner"]
     volumes:
       - ./sut:/sut:ro
+      - online-site:/site
     network_mode: none
 
   # The server under test on a host with a route out, asking the nameserver
@@ -312,6 +315,7 @@ services:
     profiles: ["runner"]
     volumes:
       - ./sut:/sut:ro
+      - online-site:/site
     # The default bridge writes the nameserver itself in the resolv.conf; on
     # a network of its own the container would ask the one of Docker.
     network_mode: bridge

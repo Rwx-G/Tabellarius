@@ -2,7 +2,7 @@
 title: 'Story 4.4: Enable only reputation services whose terms allow the deployment'
 type: 'feature'
 created: '2026-12-24'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -103,11 +103,9 @@ Pass A, all that needs no `spam`:
 - [x] `docs/operations/reputation-services.md` (tables checked against the catalog by a test), threat model (key in the name asked), spine AD-14 and AD-23, `CHANGELOG.md`
 
 Pass B, once 4.1 is merged:
-- [ ] `crates/types` -- limits: interval of the self-tests, lookups at once
-- [ ] `crates/spam` -- module `reputation`: state, lookups by address, domain and digest, self-test task, alerts
-- [ ] `crates/admin`, `crates/tabellarius` -- `admin reputation list`, `test [NAME]`; metric `reputation_answers{service,answer}`; `tests/e2e` runs the server against the fixture zones
-
-Until pass B, the settings and the keys are kept and nothing asks a service.
+- [x] `crates/types` -- limits: interval of the self-tests, lookups at once
+- [x] `crates/spam` -- module `reputation`: state, lookups by address, domain and digest, self-test task, alerts
+- [x] `crates/admin`, `crates/tabellarius` -- `admin reputation list`, `test [NAME]`; metric `reputation_answers{service,answer}`; `tests/e2e` runs the server against the fixture zones
 
 **Acceptance Criteria:**
 - Given each Install type, when nothing was set, then the services on are exactly those the catalog marks `Free` for it
@@ -151,6 +149,18 @@ The remedy shown: a recursive resolver on the host, or the free Spamhaus key, wh
 - *The log* hides a replaced key for the time `REPLACED_SECRET_HIDDEN_FOR`, not until the restart. A key is written only while a lookup asks and reads its answer, which its deadline bounds.
 - *The self-test* has one more result: codes nobody documents about the clean entry, which are named.
 - *A name too long* to be asked is a case of its own, and pass B does not count it against the service.
+
+**What pass B settled.**
+- *Turns.* Each service has turns of its own for each kind of thing it is asked about, so neither a slow service nor the domains and files of messages take those of the question about the client. One message has a few of them, and a bound on what is asked about it. An answer says *not asked*, and why, apart from *unavailable* and *not listed*.
+- *Time.* A lookup has less time than a spam layer: one slow service costs a layer its own answer and no other.
+- *Silence* is tested again after `REPUTATION_TEST_RETRY_INTERVAL` and not after an hour, so a host whose network comes up late has its services soon.
+- *An entry the operator does not document.* When such an entry is not listed, the alert and the list say that the test may be what is wrong. The IPv6 entry of `spamhaus-zen` is one: were it wrong, ZEN would be out of use for IPv6 clients alone, and refuse nobody.
+- *Between two tests* a service that begins to list everything is believed, for an hour at most.
+- *What a test rests on.* Each self-test begins with empty caches and has the time a lookup has, twice. A request during a test has one after it, with the others that came.
+- *The interface.* One call takes all there is to ask of a message and fits the time of a layer. It leaves out addresses that are not public and the Hosted domains, asks once about what comes twice, says how many things were left out, and writes a domain in the form the service holds it. A listing that is no bad sign is `Noted`, apart from `Listed`.
+- *The form of a domain.* Spamhaus DBL, SURBL and Abusix list the names below a domain with it. URIBL holds domains without the names of hosts, and Spam Eating Monkey does not say: both are asked about the last two labels and the last three, which needs no list of public suffixes.
+- *Caches.* The lists have a cache apart from that of the resolver, and what a list does not hold is remembered for the time of its zone, ten minutes at most. Its memory is a share of that of the caches that do not exist yet.
+- *No test asks a real service.* A server tests its services as soon as it starts, so the process tests and the tiers build it with a `resolv.conf` that is not there.
 
 **Why `uribl` needs a key for an Organization.** Its free use covers non-profits and schools, and not companies. The Install type does not tell them apart, so the server does not presume it. A non-profit sets the switch to `on`.
 

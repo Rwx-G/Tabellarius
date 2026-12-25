@@ -38,6 +38,7 @@ use tabellarius_config::Settings;
 use tabellarius_directory::Directory;
 use tabellarius_dnscheck::Verifier;
 use tabellarius_http::problem;
+use tabellarius_spam::reputation::Reputation;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
 use tabellarius_types::egress::reputation::{Provider, Service, Standing};
@@ -72,7 +73,8 @@ pub use domains::{
 };
 pub use principal::{LocalPeer, for_local_peer};
 pub use reputation::{
-    KeyOutcome, ReputationKeyChange, ReputationKeyChanged, ServiceStanding, StandingView,
+    KeyOutcome, KindView, ReputationKeyChange, ReputationKeyChanged, ReputationTest,
+    ServiceStanding, ServiceView, StandingView, UseView,
 };
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use spam::{
@@ -175,6 +177,14 @@ pub const MTA_STS_MODE_SEGMENT: &str = "mta-sts-mode";
 /// ever read.
 pub const REPUTATION_KEYS_PATH: &str = "/reputation/keys";
 
+/// The path of the list of [`ServiceView`]s, the reputation services as they
+/// stand, under [`API_PREFIX`].
+pub const REPUTATION_SERVICES_PATH: &str = "/reputation/services";
+
+/// Where a [`ReputationTest`] is posted, under [`API_PREFIX`], which gives the
+/// [`ServiceView`]s of the services that were tested.
+pub const REPUTATION_TESTS_PATH: &str = "/reputation/tests";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
@@ -200,6 +210,8 @@ pub struct Admin {
     /// Reads the reputation services a key of a provider is for, each with
     /// whether it is to be asked.
     pub reputation_services: ReputationServices,
+    /// The reputation services, with their tests.
+    pub reputation: Arc<Reputation>,
 }
 
 /// Reads the services of a provider, as [`Admin::reputation_services`] says.
@@ -280,6 +292,8 @@ pub fn router(admin: Admin) -> Router {
             &format!("{REPUTATION_KEYS_PATH}/{{provider}}"),
             put(reputation::set_key).delete(reputation::remove_key),
         )
+        .route(REPUTATION_SERVICES_PATH, get(reputation::services))
+        .route(REPUTATION_TESTS_PATH, post(reputation::test))
         .with_state(Arc::new(admin));
     Router::new()
         .nest(API_PREFIX, api)

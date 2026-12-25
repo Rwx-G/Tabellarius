@@ -60,6 +60,8 @@ mod issuance_tests;
 mod process_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod test_nameserver;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -81,8 +83,13 @@ use crate::command_line::{
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
 
-/// Where the host names its nameservers (`resolv.conf(5)`).
-const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// Where the host names its nameservers (`resolv.conf(5)`). A server asks the
+/// reputation services as soon as it starts, and no test may ask a real one: the
+/// tests build the binary with a file that is not there.
+const RESOLV_CONF: &str = match option_env!("TABELLARIUS_RESOLV_CONF") {
+    Some(path) => path,
+    None => "/etc/resolv.conf",
+};
 
 /// Refuses a build that carries a test-only feature, `enabled`.
 fn refuse_test_only_build(enabled: bool) -> Result<(), &'static str> {
@@ -96,6 +103,7 @@ fn refuse_test_only_build(enabled: bool) -> Result<(), &'static str> {
 /// Runs the program with the arguments of the process.
 pub fn main() -> ExitCode {
     let enabled = tabellarius_store::TEST_ONLY_FEATURES_ENABLED
+        || tabellarius_spam::TEST_ONLY_FEATURES_ENABLED
         || tabellarius_tls::TEST_ONLY_FEATURES_ENABLED;
     if let Err(reason) = refuse_test_only_build(enabled) {
         complain(reason);
@@ -232,9 +240,16 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
-        AdminCommand::Reputation {
-            command: ReputationCommand::Key { command },
-        } => administer_reputation_keys(server, command),
+        AdminCommand::Reputation { command } => match command {
+            ReputationCommand::List => print(admin_client::ReputationReport(
+                &server.reputation_services()?,
+            )),
+            ReputationCommand::Test { name } => {
+                let tested = server.test_reputation(name.as_deref())?;
+                print(admin_client::ReputationReport(&tested))
+            }
+            ReputationCommand::Key { command } => administer_reputation_keys(server, command),
+        },
     }
 }
 

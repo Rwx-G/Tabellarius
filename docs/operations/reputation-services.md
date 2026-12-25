@@ -171,6 +171,22 @@ Most of them refuse public resolvers, and some do so by staying silent: every se
 | `cymru-mhr` | file digest | `hash.cymru.com` | none | `9b573bc2555d8d35e4a2e927cc14217e.b112f0725cb4ebff4878976a229fde45` (the operator) | 127.0.0.2 | `00000000000000000000000000000000.00000000000000000000000000000000` (ours) |
 | `spamhaus-hbl` | file digest | none | `<key>.hbl.dq.spamhaus.net`, key of `spamhaus` | `E5NAEG57WZEJ4VGUOGEZ67NZ2FTD7RUV5QX6FIWEKOFKX5SR7UHQ._file` (the operator) | any listing | `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA._file` (ours) |
 
+The server does so at its start, every hour, and at once after a change of the setting, the key or the Install type. A service whose test fails is out of use and has an alert, until a test passes; its setting stays as it is. IPv4 and IPv6 are tested apart, so a service may be in use for one and not for the other. A service that gives no answer at all is tested again after five minutes, and has its alert at the second time in a row. Between two tests, a service that begins to list everything is believed for up to an hour.
+
+The server remembers nothing from one test to the next. The nameservers of the host do, for the time the service gives its answers, often some minutes: right after a change on the side of the service, a test may still show what they remember.
+
+```sh
+tabellarius admin reputation list
+tabellarius admin reputation test
+tabellarius admin reputation test spamhaus-zen
+```
+
+`list` shows each service that is on, whether it is in use, what it learns and its terms, then the others and why they are off. `test` tests now, one service or all that are on, and shows the same: use it after a change of the resolver of the host, which the server reads again every few minutes.
+
+No service is asked about an address that no host of the Internet has, such as `10.0.0.5`, nor about a domain of this server. What a service does not list is remembered for the time its zone gives, for ten minutes at most, so that the same senders do not use up the queries the terms allow in a day.
+
+The metric `tabellarius_reputation_answers_total` counts what came of the lookups, by service: `no_turn` is a lookup that was not made because too many were under way.
+
 What helps, best first:
 
 1. A recursive resolver on the host, such as Unbound, that asks the nameservers of each zone itself. It must not forward to the resolver of a provider.

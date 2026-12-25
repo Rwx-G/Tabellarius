@@ -23,6 +23,8 @@
 
 use std::time::Duration;
 
+use crate::egress::reputation::Service;
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
@@ -464,7 +466,7 @@ pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none).
-pub const MOKA_CACHES_BYTES: u64 = 4 * MIB;
+pub const MOKA_CACHES_BYTES: u64 = 3 * MIB / 2;
 
 /// What the resolver of `dns` keeps of the answers it got: the answers, and
 /// the signatures it verified for them (AD-29). A share, taken from
@@ -477,6 +479,30 @@ pub const DNS_CACHE_BYTES: u64 = 4 * MIB;
 /// and at 16 KiB per name of a signed zone of its own with keys of the size
 /// of RSA ones, the records and the keys included.
 pub const DNS_CACHE_BYTES_PER_QUESTION: u64 = 8 * KIB;
+
+/// What the resolver keeps of the answers of blocklists and reputation services,
+/// apart from [`DNS_CACHE_BYTES`]: whoever writes a message chooses the domains
+/// that are asked about, and must not push out the keys and the answers DANE
+/// rests on. A share, taken from [`MOKA_CACHES_BYTES`] with
+/// [`DNS_ABSENT_FROM_LISTS_BYTES`].
+pub const DNS_LISTS_CACHE_BYTES: u64 = MIB;
+
+/// How many names each list is remembered not to hold. Lists answer so about
+/// most of what they are asked, and their operators bound the queries of a day:
+/// the same senders and domains come back all the time.
+pub const DNS_ABSENT_PER_LIST_MAX: usize = 256;
+
+/// The longest a name is remembered as absent from a list, whatever time the
+/// zone gives: a sender may be listed at any moment.
+pub const DNS_ABSENT_FROM_LIST_REMEMBERED_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// What one name absent from a list takes, its place in the table included. A
+/// name has at most 255 bytes.
+const DNS_ABSENT_BYTES: u64 = 512;
+
+/// The most the names absent from every service of the catalog take.
+pub const DNS_ABSENT_FROM_LISTS_BYTES: u64 =
+    (Service::CATALOG.len() * DNS_ABSENT_PER_LIST_MAX) as u64 * DNS_ABSENT_BYTES;
 
 /// The most questions one resolver may cache the answers of: the flat charge
 /// of so many fills [`DNS_CACHE_BYTES`], so a fresh one takes its place by
@@ -2919,6 +2945,52 @@ const _: () = assert!(
     "the spam layers leave no thread to the commits"
 );
 
+/// How often each reputation service in use is asked again whether it answers
+/// this host (FR-16). A test is a few queries, and a service that began to
+/// refuse the host is not believed for longer than this.
+pub const REPUTATION_TEST_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// [`REPUTATION_TEST_INTERVAL`] while a service gives no answer at all: a host
+/// whose network comes up after the server, or is cut for a moment, has its
+/// services back soon after.
+pub const REPUTATION_TEST_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+const _: () = assert!(
+    DNS_CHECK_RETRY_INTERVAL.as_secs() < REPUTATION_TEST_RETRY_INTERVAL.as_secs()
+        && REPUTATION_TEST_RETRY_INTERVAL.as_secs() < REPUTATION_TEST_INTERVAL.as_secs()
+);
+
+/// The lookups made at once in one reputation service about one kind of thing.
+/// Each service and each kind has turns of its own, so neither a service that is
+/// slow nor what a message is made of takes those of another. An initial value,
+/// not measured.
+pub const REPUTATION_LOOKUPS_AT_ONCE: usize = 16;
+
+/// How many of [`REPUTATION_LOOKUPS_AT_ONCE`] one question about a message may have: whoever
+/// writes one chooses how many domains and files it has.
+pub const REPUTATION_LOOKUPS_PER_MESSAGE: usize = 4;
+
+const _: () = assert!(REPUTATION_LOOKUPS_PER_MESSAGE < REPUTATION_LOOKUPS_AT_ONCE);
+
+/// The domains, or the files, of one message a reputation service is asked
+/// about. The others are said not to have been. An initial value, not measured.
+pub const REPUTATION_ASKED_PER_MESSAGE_MAX: usize = 16;
+
+/// How long a lookup waits for its turn in a reputation service. Past it the
+/// service is not asked.
+pub const REPUTATION_TURN_WAIT_MAX: Duration = Duration::from_millis(1500);
+
+/// How long one lookup in a reputation service may take once it has its turn. A
+/// value chosen by story 4.4, not measured: far more than an answer takes, and
+/// far less than [`DNS_LOOKUP_DEADLINE`].
+pub const REPUTATION_LOOKUP_TIME_MAX: Duration = Duration::from_secs(3);
+
+const _: () = assert!(
+    REPUTATION_TURN_WAIT_MAX.as_millis() + REPUTATION_LOOKUP_TIME_MAX.as_millis()
+        < SPAM_LAYER_TIME_MAX.as_millis(),
+    "one slow service would cost a spam layer the answers of all the others"
+);
+
 /// The signals kept of one spam layer for one message. The points of the
 /// others count all the same.
 pub const SPAM_SIGNALS_PER_LAYER_MAX: usize = 32;
@@ -3185,6 +3257,10 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     ),
     line("moka caches", MOKA_CACHES_BYTES),
     line("dns", DNS_CACHE_BYTES),
+    line(
+        "answers of reputation services",
+        DNS_LISTS_CACHE_BYTES + DNS_ABSENT_FROM_LISTS_BYTES,
+    ),
     line("in-flight message bytes", IN_FLIGHT_BYTES),
     BudgetLine {
         component: "sandbox children",

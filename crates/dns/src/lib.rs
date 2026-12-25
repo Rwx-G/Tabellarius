@@ -53,12 +53,18 @@
 //! - a replaced resolver, until the lookups that still use it end;
 //! - the resolvers with empty caches that a check, or an answer about to be
 //!   `Bogus`, uses and drops;
-//! - those of [`OwnCaches`], which have a budget of their own;
+//! - those of [`OwnCaches`] and of a self-test, which have a budget of their own;
 //! - the connections to the nameservers and what is being received on them;
 //! - the proofs that a zone is unsigned, and the keys that did not come again
 //!   within
 //!   [`DNS_KEY_COUNT_DEADLINE`](tabellarius_types::limits::DNS_KEY_COUNT_DEADLINE),
 //!   beyond the flat charge of the question.
+//!
+//! What blocklists answer has caches and a budget of its own
+//! ([`DNS_LISTS_CACHE_BYTES`](tabellarius_types::limits::DNS_LISTS_CACHE_BYTES)):
+//! the author of a message chooses the domains that are asked about. A name a list
+//! does not hold is remembered apart, for the time its zone gives, within a bound
+//! for each list. A self-test begins with empty caches and drops them.
 //!
 //! # SPF, DKIM, DMARC and ARC
 //!
@@ -112,3 +118,5 @@ pub use hickory_resolver::proto::rr::{RData, RecordType, rdata};
 pub use reputation::{Question, reversed};
 pub use resolver::{TrustAnchor, TrustAnchorError};
 pub use service::{Dns, OwnCaches, Settings, Status, Validation};
+/// What a file is asked about by ([`Question::File`]).
+pub use tabellarius_crypto::FileDigest;

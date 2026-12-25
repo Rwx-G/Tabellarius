@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use tabellarius_dns::{Answer, Found, RData, RecordType, rdata};
 use tabellarius_types::host::DomainName;
+use tabellarius_types::reach::unreachable;
 
 use crate::{ADDRESS_TYPES, Addresses};
 
@@ -173,29 +174,6 @@ fn not_known(reasons: &[String], found: &BTreeSet<IpAddr>) -> Outcome {
         reason.push_str(&format!("; found {}", shown(found)));
     }
     Outcome::NotKnown { reason }
-}
-
-/// The kind of `address`, when no host on another network reaches it. The
-/// documentation ranges are none of these: the tests stand on them.
-pub(crate) fn unreachable(address: IpAddr) -> Option<&'static str> {
-    const SHARED: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
-    const SHARED_MASK: u32 = u32::MAX << 22;
-    match address {
-        _ if address.is_loopback() => Some("loopback"),
-        _ if address.is_unspecified() => Some("unspecified"),
-        _ if address.is_multicast() => Some("multicast"),
-        IpAddr::V4(v4) if v4.is_link_local() => Some("link-local"),
-        IpAddr::V4(v4) if v4.is_private() => Some("private"),
-        IpAddr::V4(v4) if v4.is_broadcast() => Some("broadcast"),
-        IpAddr::V4(v4) if v4.to_bits() & SHARED_MASK == SHARED.to_bits() => {
-            Some("shared by the customers of a provider")
-        }
-        IpAddr::V6(v6) if v6.is_unicast_link_local() => Some("link-local"),
-        IpAddr::V6(v6) if v6.is_unique_local() => Some("private"),
-        // On the wire it is an IPv4 address, which belongs in an A record.
-        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Some("IPv4 written as IPv6"),
-        _ => None,
-    }
 }
 
 /// Every one of `items` in one line.

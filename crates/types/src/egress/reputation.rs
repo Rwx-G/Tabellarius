@@ -20,6 +20,7 @@ use std::net::Ipv4Addr;
 use std::str::FromStr;
 
 use super::Egress;
+use crate::host::DomainName;
 
 mod catalog;
 
@@ -215,6 +216,44 @@ pub enum DigestForm {
     Base32,
 }
 
+/// Under which names a service holds the domains it lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainForm {
+    /// The names below a listed domain are listed too, so a name is asked about
+    /// as it is.
+    WithNamesBelow,
+    /// The domain alone, as somebody registered it, and few names of three
+    /// labels.
+    AsRegistered,
+}
+
+impl DomainForm {
+    /// The names to ask about for `domain`. Without a list of the domains names
+    /// are registered under, its last two labels are asked about, and its last
+    /// three: one of them is what was registered, for `example.org` as for
+    /// `example.co.uk`, and nobody lists `co.uk`.
+    ///
+    /// ```
+    /// use tabellarius_types::egress::reputation::DomainForm;
+    /// use tabellarius_types::host::DomainName;
+    ///
+    /// let host = DomainName::parse("a.www.example.org").expect("a name");
+    /// let names = DomainForm::AsRegistered.names(&host);
+    /// let names: Vec<_> = names.iter().map(DomainName::as_str).collect();
+    /// assert_eq!(names, ["example.org", "www.example.org"]);
+    /// assert_eq!(DomainForm::WithNamesBelow.names(&host), [host]);
+    /// ```
+    pub fn names(self, domain: &DomainName) -> Vec<DomainName> {
+        let labels = match self {
+            DomainForm::WithNamesBelow => return vec![domain.clone()],
+            DomainForm::AsRegistered => domain.as_str().split('.').count(),
+        };
+        (2..=labels.min(3))
+            .filter_map(|kept| domain.parent(labels - kept))
+            .collect()
+    }
+}
+
 /// What a code says of what was asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
@@ -384,6 +423,8 @@ pub struct Service {
     /// What it is asked about, each with its test: a host may be answered
     /// about one and refused about another.
     pub asked: &'static [(Asked, SelfTest<'static>)],
+    /// Under which names it holds domains.
+    pub domains: DomainForm,
     /// The zone anyone asks, if there is one.
     pub public_zone: Option<&'static str>,
     /// The zone asked with a key, if there is one.

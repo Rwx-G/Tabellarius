@@ -3,8 +3,8 @@
 use std::net::Ipv4Addr;
 
 use super::{
-    Allowed, Asked, Bit, Class, Code, Codes, DigestForm, Expected, KeyedZone, Provider, Refusal,
-    SelfTest, Service, Source, TestEntry,
+    Allowed, Asked, Bit, Class, Code, Codes, DigestForm, DomainForm, Expected, KeyedZone, Provider,
+    Refusal, SelfTest, Service, Source, TestEntry,
 };
 use crate::egress::Egress;
 
@@ -151,6 +151,7 @@ const ZEN: Service = Service {
         ),
         ipv6_test(Source::Rfc5782, Expected::AnyListing),
     ],
+    domains: DomainForm::WithNamesBelow,
     public_zone: Some("zen.spamhaus.org"),
     keyed_zone: Some(KeyedZone {
         provider: Provider::Spamhaus,
@@ -206,6 +207,7 @@ const SPAMCOP: Service = Service {
         [Source::Rfc5782; 2],
         Expected::Exactly(&[LISTED]),
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: Some("bl.spamcop.net"),
     keyed_zone: None,
     personal: Allowed::Free,
@@ -238,6 +240,7 @@ const PSBL: Service = Service {
         [Source::Rfc5782; 2],
         Expected::Exactly(&[LISTED]),
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: Some("psbl.surriel.com"),
     keyed_zone: None,
     personal: Allowed::Free,
@@ -270,6 +273,7 @@ const SEM_BLACK: Service = Service {
         [Source::Operator; 2],
         Expected::Exactly(&[LISTED]),
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: Some("bl.spameatingmonkey.net"),
     keyed_zone: None,
     personal: Allowed::Free,
@@ -302,6 +306,7 @@ const ABUSIX_COMBINED: Service = Service {
         ipv4_test([Source::Operator, Source::Rfc5782], Expected::AnyListing),
         ipv6_test(Source::Operator, Expected::AnyListing),
     ],
+    domains: DomainForm::WithNamesBelow,
     public_zone: None,
     keyed_zone: Some(KeyedZone {
         provider: Provider::Abusix,
@@ -353,6 +358,7 @@ const DBL: Service = Service {
         Expected::Exactly(&[Ipv4Addr::new(127, 0, 1, 2)]),
         entry("example.com", Source::Operator),
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: Some("dbl.spamhaus.org"),
     keyed_zone: Some(KeyedZone {
         provider: Provider::Spamhaus,
@@ -428,6 +434,7 @@ const SURBL: Service = Service {
         Expected::Bits(126),
         CLEAN_DOMAIN,
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: Some("multi.surbl.org"),
     keyed_zone: None,
     personal: Allowed::Free,
@@ -470,6 +477,9 @@ const URIBL: Service = Service {
         Expected::Bits(14),
         CLEAN_DOMAIN,
     )],
+    // The operator strips the names of hosts from what it adds, but for a few
+    // domains that are abused a lot.
+    domains: DomainForm::AsRegistered,
     public_zone: Some("multi.uribl.com"),
     keyed_zone: Some(KeyedZone {
         provider: Provider::Uribl,
@@ -535,6 +545,8 @@ const SEM_URI: Service = Service {
         Expected::Exactly(&[LISTED]),
         entry("_DNSBLNEG_.test", Source::Operator),
     )],
+    // The operator does not say: this form finds a domain under either.
+    domains: DomainForm::AsRegistered,
     public_zone: Some("uribl.spameatingmonkey.net"),
     keyed_zone: None,
     personal: Allowed::Free,
@@ -564,6 +576,7 @@ const ABUSIX_DOMAIN: Service = Service {
         Expected::AnyListing,
         CLEAN_DOMAIN,
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: None,
     keyed_zone: Some(KeyedZone {
         provider: Provider::Abusix,
@@ -617,6 +630,7 @@ const CYMRU_MHR: Service = Service {
             ),
         },
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: Some("hash.cymru.com"),
     keyed_zone: None,
     personal: Allowed::Free,
@@ -660,6 +674,7 @@ const HBL: Service = Service {
             ),
         },
     )],
+    domains: DomainForm::WithNamesBelow,
     public_zone: None,
     keyed_zone: Some(KeyedZone {
         provider: Provider::Spamhaus,

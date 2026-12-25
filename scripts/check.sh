@@ -131,6 +131,10 @@ STARTUP_DATA_BYTES=8589934592
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
 # NFR-4 states its rate for this many cores.
 THROUGHPUT_CPUS=2
+# The release binary of the tiers that start it. It reads the resolv.conf of no
+# host, whose nameservers would lead it to the real reputation services; the
+# tests refuse to start another one.
+TEST_SERVER_BUILD='env TABELLARIUS_RESOLV_CONF=/nonexistent/resolv.conf cargo build -p tabellarius --release --locked'
 # What the unit tells the server: the cap on the arenas of the allocator.
 UNIT_ENVIRONMENT=$(sed -n 's/^Environment=//p' "$ROOT/dist/tabellarius.service")
 LATENCY_TEST=a_search_of_a_large_account_is_quick_enough
@@ -418,7 +422,7 @@ case $TIER in
     # delivers half a million messages, each synced, which takes minutes that
     # way and hours on a disk.
     in_ci_image "
-      cargo build -p tabellarius --release --locked
+      $TEST_SERVER_BUILD
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
       run_tests_named $STARTUP_TEST -- \
         cargo test -p tabellarius --release --lib --locked -- --ignored --nocapture --exact \
@@ -464,13 +468,13 @@ case $TIER in
     ;;
   burst)
     in_ci_image "
-      cargo build -p tabellarius --release --locked
+      $TEST_SERVER_BUILD
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
       run_tests_named $MAIL_BURST -- $MAIL_TEST::$MAIL_BURST"
     ;;
   sign-ins)
     in_ci_image "
-      cargo build -p tabellarius --release --locked
+      $TEST_SERVER_BUILD
       cargo test -p tabellarius --lib --locked --no-run"
     in_ci_image "
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
@@ -480,7 +484,7 @@ case $TIER in
     ;;
   memory)
     in_ci_image "
-      cargo build -p tabellarius --release --locked
+      $TEST_SERVER_BUILD
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
       run_tests_named $IDLE_MEMORY -- $MEMORY_TEST::$IDLE_MEMORY"
     ;;

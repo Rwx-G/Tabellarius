@@ -15,8 +15,10 @@ use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
 use tabellarius_sandbox::{Answer, Unknown};
 use tabellarius_smtp::{Event, Guesses};
+use tabellarius_spam::reputation::Counted;
 use tabellarius_spam::{Decision, LayerFailure};
 use tabellarius_store::Spool;
+use tabellarius_types::egress::reputation::Service;
 
 /// The name of `event` in the metrics.
 const fn event_name(event: Event) -> &'static str {
@@ -85,6 +87,20 @@ const fn picture_name(answer: Answer) -> &'static str {
         Unknown::Garbled => "garbled",
         Unknown::Unavailable => "unavailable",
         Unknown::Stopped => "stopped",
+    }
+}
+
+/// The name of `counted`, what came of a lookup in a reputation service, in the
+/// metrics.
+const fn lookup_name(counted: Counted) -> &'static str {
+    match counted {
+        Counted::Listed => "listed",
+        Counted::Noted => "noted",
+        Counted::NotListed => "not_listed",
+        Counted::Refused => "refused",
+        Counted::Undocumented => "undocumented",
+        Counted::NoAnswer => "no_answer",
+        Counted::NoTurn => "no_turn",
     }
 }
 
@@ -200,6 +216,9 @@ pub(crate) struct Metrics {
     spam_verdicts: Family<[(&'static str, &'static str); 1], Counter>,
     /// The layers of the filter that were not evaluated, by cause.
     spam_layer_failures: Family<[(&'static str, &'static str); 2], Counter>,
+    /// What came of the lookups in the reputation services, by service, never
+    /// what they were about.
+    reputation_answers: Family<[(&'static str, &'static str); 2], Counter>,
     inbound_usage: InboundUsage,
 }
 
@@ -302,6 +321,12 @@ impl Metrics {
             "Layers of the spam filter that were not evaluated for a message or a copy",
             spam_layer_failures.clone(),
         );
+        let reputation_answers = Family::default();
+        registry.register(
+            "reputation_answers",
+            "Lookups in the reputation services, by what came of them",
+            reputation_answers.clone(),
+        );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
         Self {
@@ -322,6 +347,7 @@ impl Metrics {
             pictures,
             spam_verdicts,
             spam_layer_failures,
+            reputation_answers,
             inbound_usage,
         }
     }
@@ -386,6 +412,19 @@ impl Metrics {
         self.spam_layer_failures
             .get_or_create(&[("layer", layer), ("cause", cause.name())])
             .inc();
+    }
+
+    /// Counts a lookup in a reputation service by what came of it.
+    pub(crate) fn reputation_answers(
+        &self,
+    ) -> impl Fn(&'static Service, Counted) + Send + Sync + 'static {
+        let answers = self.reputation_answers.clone();
+        move |service, counted| {
+            let answer = ("answer", lookup_name(counted));
+            answers
+                .get_or_create(&[("service", service.name()), answer])
+                .inc();
+        }
     }
 
     /// Shows from now on what `inbound` holds.
@@ -522,6 +561,10 @@ mod tests {
         );
         let count = |metrics: &Metrics, cause| metrics.pictures()(Answer::Unknown(cause));
         assert_counted_under_their_names("sandbox_pictures", "answer", Unknown::ALL, count);
+        let service = &Service::CATALOG[0];
+        let label = format!("service=\"{}\",answer", service.name());
+        let count = |metrics: &Metrics, counted| metrics.reputation_answers()(service, counted);
+        assert_counted_under_their_names("reputation_answers", &label, Counted::ALL, count);
         let known = [Answer::Plain, Answer::Faint];
         let count = |metrics: &Metrics, answer| metrics.pictures()(answer);
         assert_counted_under_their_names("sandbox_pictures", "answer", &known, count);

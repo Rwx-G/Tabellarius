@@ -25,10 +25,11 @@ use tabellarius_admin::{
     IssuedLink, KeyOutcome, Leading, Listed, MTA_STS_MODE_SEGMENT, MessageName, MtaStsModeChange,
     MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT,
     PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH,
-    RejectionList, RejectionSearch, Removal, ReputationKeyChange, ReputationKeyChanged,
-    SETTINGS_PATH, SPAM_REJECTIONS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, SettingChange,
-    SettingChanged, SettingView, StandingView, Status, TARGETS_SEGMENT, VERIFICATION_SEGMENT,
-    VerdictList, VerdictQuery, WriterState,
+    REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal,
+    ReputationKeyChange, ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SPAM_REJECTIONS_PATH,
+    SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView, SettingChange, SettingChanged, SettingView,
+    StandingView, Status, TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList,
+    VerdictQuery, WriterState,
 };
 use tabellarius_types::address::Address;
 use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
@@ -406,6 +407,23 @@ impl AdminClient {
         self.remove(&path, reason)
     }
 
+    /// The reputation services as they stand.
+    pub(crate) fn reputation_services(&self) -> Result<Vec<ServiceView>, ClientError> {
+        self.call(Method::GET, REPUTATION_SERVICES_PATH, Bytes::new())
+    }
+
+    /// Has the reputation service named `service` tested now, or every one that
+    /// is on.
+    pub(crate) fn test_reputation(
+        &self,
+        service: Option<&str>,
+    ) -> Result<Vec<ServiceView>, ClientError> {
+        let test = ReputationTest {
+            service: service.map(str::to_owned),
+        };
+        self.send(Method::POST, REPUTATION_TESTS_PATH, &test)
+    }
+
     /// Why the messages of the account at `address` that `message` names are
     /// where they are, asked for `reason`.
     pub(crate) fn spam_verdicts(
@@ -750,6 +768,58 @@ impl fmt::Display for ReputationKeyReport<'_> {
             };
             let (name, setting) = (OneLine(&service.name), OneLine(&service.setting));
             writeln!(formatter, "  {name}: {standing} ({setting})")?;
+        }
+        Ok(())
+    }
+}
+
+/// The reputation services that are on, each with what it learns and its terms,
+/// then the others.
+pub(crate) struct ReputationReport<'a>(pub(crate) &'a [ServiceView]);
+
+impl fmt::Display for ReputationReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let is_off = |service: &&ServiceView| service.standing != StandingView::On;
+        let (off, on): (Vec<_>, Vec<_>) = self.0.iter().partition(is_off);
+        for service in on {
+            writeln!(formatter, "{}: on", OneLine(&service.name))?;
+            for kind in &service.kinds {
+                let asked = OneLine(&kind.asked);
+                match &kind.state {
+                    UseView::InUse => writeln!(formatter, "  {asked}: in use")?,
+                    UseView::NotTested => {
+                        writeln!(formatter, "  {asked}: not in use until its first test ends")?;
+                    }
+                    UseView::TestFailed { reason } => {
+                        let reason = OneLine(reason);
+                        writeln!(
+                            formatter,
+                            "  {asked}: NOT IN USE, its test failed: {reason}"
+                        )?;
+                    }
+                }
+            }
+            if let Some(at) = service.tested_at_unix_ms {
+                writeln!(formatter, "  tested    {}", Utc(at))?;
+            }
+            writeln!(formatter, "  learns    {}", OneLine(&service.discloses))?;
+            let (terms, url) = (OneLine(&service.terms), OneLine(&service.terms_url));
+            let read_on = OneLine(&service.terms_read_on);
+            writeln!(formatter, "  terms     {terms}")?;
+            writeln!(formatter, "            {url}, read on {read_on}")?;
+            writeln!(formatter, "  setting   {}", OneLine(&service.setting))?;
+        }
+        for service in off {
+            let (name, setting) = (OneLine(&service.name), OneLine(&service.setting));
+            let why = match service.standing {
+                StandingView::WithoutKey => "not asked, it is switched on but needs a key",
+                StandingView::On | StandingView::Off => "off",
+            };
+            write!(formatter, "{name}: {why}")?;
+            if let Some(because) = &service.off_because {
+                write!(formatter, ", {}", OneLine(because))?;
+            }
+            writeln!(formatter, " ({setting})")?;
         }
         Ok(())
     }

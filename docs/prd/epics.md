@@ -2478,6 +2478,15 @@ So that bulk spam is stopped early while first-contact codes from well-configure
 **When** an Organization has no key of Spamhaus
 **Then** no list refuses, the others add their score, and the documentation says so (from story 4.4)
 
+**Given** a layer that asks the reputation services
+**When** it judges a message
+**Then** it gives the address of the client and the sender domains to one call of `spam::reputation::Reputation::ask`, which fits the time of one layer, and never to two calls after one another
+**And** only `Opinion::against` counts against the message: `Noted` is no bad sign, and `Unavailable` and `NotAsked` are neither clean nor bad (from story 4.4)
+
+**Given** the running server
+**When** a message is judged
+**Then** a test finds each lookup in the metric `reputation_answers`, by service and answer: story 4.4 has no layer that makes one (from story 4.4)
+
 **Given** a client with no reverse DNS, a reverse name that does not resolve back, or a dynamic-address reverse name, or one that talks before the greeting
 **When** it is scored
 **Then** each condition emits its own connection signal, and the sender-domain blocklists and recipient count emit envelope signals
@@ -2545,6 +2554,11 @@ So that the image-heavy junk I receive daily is caught without decoding images i
 **When** the content layer runs
 **Then** link domains are checked against the enabled domain blocklists (Story 4.4), a link whose visible text names a different domain than its target emits a signal, and known redirector patterns are unwrapped by parsing only, never by fetching, up to a cap from `types::limits` [ASSUMPTION: no network access to unwrap redirectors]
 
+**Given** the names of the hosts the links lead to
+**When** the domain blocklists are asked
+**Then** the layer gives the names as they are, those that say the most first, to one call of `Reputation::ask`, which knows the form each service holds a domain in, asks once about each and leaves out the domains of this server
+**And** a message with more domains than are asked about (`left_out`) emits a signal of its own, since its author chose their number (from story 4.4)
+
 **Given** HTML with text hidden by zero font size, a colour equal to its background or `display:none`
 **When** the content layer runs
 **Then** a hidden-text signal fires with a strong score on its own, computed with the Story 4.6 CSS tokenizer
@@ -2588,6 +2602,7 @@ So that malware never reaches my Mailbox even without signature scanning.
 **Given** the catalog of story 4.4, where Spamhaus HBL alone says that a file is malware, with a paid key
 **When** another hash service knows a file
 **Then** it adds a score and never refuses, and the digest of empty content is never asked about (from story 4.4)
+**And** the digests go to one call of `Reputation::ask`, those of the most dangerous types first, and files past the number that is asked about (`left_out`) are never taken for clean (from story 4.4)
 
 **Given** a message body
 **When** fuzzy hashes are computed

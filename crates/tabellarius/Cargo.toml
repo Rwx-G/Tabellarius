@@ -57,6 +57,8 @@ zeroize.workspace = true
 rcgen.workspace = true
 # What the tests of the IMAP server share reads messages.
 tabellarius-mime.workspace = true
+# The clients of the tests have addresses that are not public.
+tabellarius-spam = { workspace = true, features = ["test-addresses"] }
 # The test op families, opened with this build's families by the
 # fresh-store lifecycle check.
 tabellarius-store = { workspace = true, features = ["test-families"] }

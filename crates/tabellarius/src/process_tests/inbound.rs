@@ -931,7 +931,7 @@ pub(super) fn anonymous_memory(pid: u32) -> Option<u64> {
 }
 
 /// Connects to `to` from the address `from`, both of this host.
-pub(super) fn connect_from(
+pub(crate) fn connect_from(
     from: Ipv4Addr,
     to: SocketAddr,
 ) -> std::io::Result<tokio::net::TcpStream> {

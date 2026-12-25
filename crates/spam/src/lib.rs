@@ -39,12 +39,21 @@
 //! [`SPAM_LONG_COMPUTE_AT_ONCE`](tabellarius_types::limits::SPAM_LONG_COMPUTE_AT_ONCE)
 //! threads can be lost so.
 //!
+//! # The reputation services
+//!
+//! [`reputation::Reputation`] knows which services are in use and asks them for the layers.
+//! It gives answers, and neither points nor refusals.
+//!
 //! # Judging changes nothing
 //!
 //! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
 //! Refusing, storing, counting and logging are for the caller.
 
 #![forbid(unsafe_code)]
+
+/// Whether this build carries a test-only feature: the server refuses to run
+/// with one.
+pub const TEST_ONLY_FEATURES_ENABLED: bool = cfg!(feature = "test-addresses");
 
 mod authentication;
 mod author;
@@ -59,6 +68,7 @@ mod mail;
 mod record;
 mod refusal;
 mod rejections;
+pub mod reputation;
 mod score;
 #[cfg(test)]
 mod test_support;

@@ -10,7 +10,7 @@ use tabellarius_directory::MtaStsMode;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
 use tabellarius_sandbox::Role;
 use tabellarius_spam::RefusalReason;
-use tabellarius_types::egress::reputation::Provider;
+use tabellarius_types::egress::reputation::{Provider, Service};
 use tabellarius_types::utc::Utc;
 
 use crate::admin_socket;
@@ -210,6 +210,16 @@ pub(crate) enum AdminCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ReputationCommand {
+    /// Show each service that is on, with whether it answers this host, what
+    /// it learns and its terms, then the services that are off.
+    List,
+    /// Test now whether a service answers this host, or every service that is
+    /// on. One that is off is not asked.
+    Test {
+        /// The service.
+        #[arg(value_parser = PossibleValuesParser::new(Service::CATALOG.iter().map(Service::name)))]
+        name: Option<String>,
+    },
     /// Set or remove the key a provider gave you for its services.
     Key {
         #[command(subcommand)]

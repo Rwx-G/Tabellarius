@@ -18,7 +18,7 @@ once_cell.workspace = true
 tabellarius-crypto.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "time"] }
+tokio = { workspace = true, features = ["fs", "macros", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

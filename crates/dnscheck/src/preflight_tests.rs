@@ -655,7 +655,7 @@ fn the_routes_are_read_towards_the_internet() {
     for family in Family::ALL {
         let address = family.anywhere();
         assert_eq!(Family::of(address), family);
-        assert_eq!(crate::report::unreachable(address), None);
+        assert_eq!(tabellarius_types::reach::unreachable(address), None);
         let documentation = match address {
             IpAddr::V4(address) => address.is_documentation(),
             IpAddr::V6(address) => address.segments()[..2] == [0x2001, 0xdb8],

@@ -17,12 +17,18 @@ use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
 use tabellarius_spam::SpamFamily;
+use tabellarius_spam::reputation::{
+    self, Ask, BlocklistAnswer, Pending, Question, Reputation, TestResult, Wanted,
+};
 use tabellarius_store::test_families::{Alpha, Beta, GlobalNotes, test_master_keys};
 use tabellarius_store::{
     IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily, Store,
 };
 use tabellarius_types::ManualClock;
+use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::host::{DomainName, HostSet};
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 pub struct Scratch(pub PathBuf);
@@ -124,7 +130,63 @@ pub async fn admin(
         certificates: Default::default(),
         internal_failures: Box::new(|| 0),
         reputation_services: Box::new(|_| Vec::new()),
+        reputation: reputation(),
     }
+}
+
+/// Services that answer as they document, but for those named `spamcop`, which
+/// refuses, and that list nothing.
+pub struct Fixture;
+
+/// The service of [`Fixture`] that fails its test.
+pub const FAILING: &str = "spamcop";
+
+impl Ask for Fixture {
+    fn ready(&self) -> Pending<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn test<'a>(
+        &'a self,
+        service: &'a Service,
+        _: Option<&'a str>,
+        _: Asked,
+    ) -> Pending<'a, Option<TestResult>> {
+        Box::pin(async move {
+            Some(match service.name() == FAILING {
+                true => TestResult::ListsEverything,
+                false => TestResult::Passed,
+            })
+        })
+    }
+
+    fn ask<'a>(
+        &'a self,
+        _: &'a Service,
+        _: Option<&'a str>,
+        _: Question<'a>,
+    ) -> Pending<'a, Option<BlocklistAnswer>> {
+        Box::pin(async { Some(BlocklistAnswer::NotListed) })
+    }
+}
+
+/// The services of a Personal server that has no key, asked through
+/// [`Fixture`].
+fn reputation() -> Arc<Reputation> {
+    Arc::new(Reputation::new(reputation::Settings {
+        catalog: Service::CATALOG,
+        asks: Arc::new(Fixture),
+        wanted: Box::new(|_| Wanted {
+            install_type: InstallType::Personal,
+            switch: Switch::Auto,
+            key: None,
+        }),
+        changes: watch::Sender::new(0).subscribe(),
+        alerts: Arc::new(NoAlerts),
+        clock: Arc::new(ManualClock::new(0)),
+        is_hosted: Box::new(|_| false),
+        counted: Box::new(|_, _| ()),
+    }))
 }
 
 /// The answer of `router` to a request: its status, content type and body.

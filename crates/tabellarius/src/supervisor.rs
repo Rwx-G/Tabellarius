@@ -37,9 +37,11 @@ use tabellarius_dnscheck::Verifier;
 use tabellarius_http::SecureWeb;
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_spam::SenderChecks;
+use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::alert::AlertSink;
+use tabellarius_types::egress;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
@@ -461,6 +463,7 @@ impl Server {
         let admin_socket =
             AdminSocket::bind(admin_socket::path()).map_err(|error| error.to_string())?;
 
+        let services = self.reputation_services(&dns, &settings, &directory, alerts);
         let metrics = Arc::clone(&self.metrics);
         let reputation = self.reputation.clone();
         let api = tabellarius_admin::router(Admin {
@@ -475,6 +478,7 @@ impl Server {
             certificates: issuance.status(),
             internal_failures: Box::new(move || metrics.internal_failures.get()),
             reputation_services: Box::new(move |provider| reputation.services_of(provider)),
+            reputation: Arc::clone(&services),
         });
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();
@@ -514,6 +518,7 @@ impl Server {
         background.spawn(job("dns", stop.child_token(), async move {
             dns.watch().await;
         }));
+        background.spawn(job("reputation", stop.child_token(), services.run()));
         let (fan_out, delivered_in) = (Arc::clone(&reception), Arc::clone(store));
         let raised_to = Arc::clone(alerts);
         background.spawn(job("fan-out", stop.child_token(), async move {
@@ -555,6 +560,28 @@ impl Server {
             background,
             refused_listeners,
         })
+    }
+
+    /// The reputation services, asked through `dns` as `settings` say.
+    fn reputation_services(
+        &self,
+        dns: &Arc<Dns>,
+        settings: &Settings,
+        directory: &Arc<Directory>,
+        alerts: &Arc<Alerts>,
+    ) -> Arc<Reputation> {
+        let wanted = self.reputation.clone();
+        let hosts = Arc::clone(directory);
+        Arc::new(Reputation::new(reputation::Settings {
+            catalog: egress::reputation::Service::CATALOG,
+            asks: Arc::clone(dns) as Arc<dyn reputation::Ask>,
+            wanted: Box::new(move |service| wanted.wanted(service)),
+            changes: settings.changes(),
+            alerts: Arc::clone(alerts) as Arc<dyn AlertSink>,
+            clock: Arc::clone(&self.clock),
+            is_hosted: Box::new(move |domain| hosts.snapshot().domains().contains_key(domain)),
+            counted: Box::new(self.metrics.reputation_answers()),
+        }))
     }
 
     /// Tells the service manager the server is ready, and from then on that

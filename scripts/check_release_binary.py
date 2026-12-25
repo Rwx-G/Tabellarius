@@ -4,7 +4,8 @@
 
 The binary is under 80 MB (NFR-8), and each file of the `Embedded data` table
 of THIRD_PARTY.md is in it once, with the digest of its row, in a section the
-running server cannot write to.
+running server cannot write to. It reads the resolv.conf of its host, and not
+the one the binaries of the tests are built with.
 """
 
 import hashlib
@@ -15,6 +16,10 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARY_LIMIT_BYTES = 80_000_000
+
+# Where the path of the resolv.conf of the tests is said.
+TEST_HARNESS = ROOT / "crates/tabellarius/src/process_tests/harness.rs"
+TEST_RESOLV_CONF = re.compile(r'const NO_RESOLV_CONF: &str = "([^"]+)";')
 
 SECTION_TYPE_NO_BITS = 8
 SECTION_WRITABLE = 1
@@ -48,9 +53,18 @@ def embedded_data(third_party):
     return [(row[file].strip("`"), row[digest].strip("`")) for row in rows]
 
 
-def problems(binary, data_sets):
+def test_resolv_conf(harness):
+    """The path of the resolv.conf of the tests, from the source `harness`."""
+    (path,) = TEST_RESOLV_CONF.findall(harness)
+    return path
+
+
+def problems(binary, data_sets, test_path):
     """What is wrong with `binary`, which must hold `data_sets`: the name,
-    the bytes and the recorded digest of each."""
+    the bytes and the recorded digest of each. `test_path` is what only a
+    binary of the tests holds."""
+    if test_path.encode() in binary:
+        yield f"the binary was built for the tests: it reads {test_path}"
     if len(binary) >= BINARY_LIMIT_BYTES:
         yield f"the binary has {len(binary)} bytes, not under {BINARY_LIMIT_BYTES}"
     sections = list(read_only_sections(binary))
@@ -71,7 +85,8 @@ def main(path):
     print(f"{path} has {len(binary)} bytes")
     rows = embedded_data((ROOT / "THIRD_PARTY.md").read_text(encoding="utf-8"))
     data_sets = [(file, (ROOT / file).read_bytes(), digest) for file, digest in rows]
-    found = list(problems(binary, data_sets))
+    test_path = test_resolv_conf(TEST_HARNESS.read_text(encoding="utf-8"))
+    found = list(problems(binary, data_sets, test_path))
     for problem in found:
         print(f"FAIL: {problem}", file=sys.stderr)
     if not found:

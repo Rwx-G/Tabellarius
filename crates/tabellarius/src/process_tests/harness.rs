@@ -36,6 +36,18 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(30);
 /// the tests build one themselves otherwise.
 const BINARY_VARIABLE: &str = "TABELLARIUS_SERVER_BINARY";
 
+/// Names, when the binary is built, the `resolv.conf` it reads.
+const RESOLV_CONF_VARIABLE: &str = "TABELLARIUS_RESOLV_CONF";
+
+/// The one of the server under test, which is not there: with that of the host
+/// it would ask the real reputation services at each start. A test that needs a
+/// nameserver has its own server ask one of its own.
+pub(super) const NO_RESOLV_CONF: &str = "/nonexistent/resolv.conf";
+
+/// Set where the peer MTA of the end-to-end harness is, on a network without a
+/// way out.
+const PEER_VARIABLE: &str = "TABELLARIUS_E2E_PEER";
+
 /// By which glibc is told how many arenas to allocate from (`mallopt(3)`).
 pub(super) const ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
 
@@ -68,7 +80,13 @@ pub(super) fn server_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
         if let Some(binary) = std::env::var_os(BINARY_VARIABLE) {
-            return PathBuf::from(binary);
+            let binary = PathBuf::from(binary);
+            assert!(
+                std::env::var_os(PEER_VARIABLE).is_some() || asks_nobody(&binary),
+                "{} asks the nameservers of this host: build it with {RESOLV_CONF_VARIABLE}={NO_RESOLV_CONF}",
+                binary.display()
+            );
+            return binary;
         }
         let own = std::env::current_exe().expect("this executable");
         let target = own
@@ -94,6 +112,7 @@ pub(super) fn server_binary() -> &'static Path {
             .arg(&target);
         // The workflows cache the target directory.
         build
+            .env(RESOLV_CONF_VARIABLE, NO_RESOLV_CONF)
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_INCREMENTAL", "0");
         // A coverage run instruments through these; this build is no part
@@ -115,6 +134,13 @@ pub(super) fn server_binary() -> &'static Path {
         );
         target.join("debug/tabellarius")
     })
+}
+
+/// Whether `binary` was built to read [`NO_RESOLV_CONF`].
+fn asks_nobody(binary: &Path) -> bool {
+    let mut search = Command::new("grep");
+    search.args(["--quiet", "--fixed-strings", NO_RESOLV_CONF]);
+    search.arg(binary).status().expect("grep runs").success()
 }
 
 /// The files of one server, owned by the service user, removed on drop.

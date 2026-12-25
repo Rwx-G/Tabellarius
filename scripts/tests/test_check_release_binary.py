@@ -15,6 +15,7 @@ LOADED = checked.SECTION_LOADED
 WRITABLE = checked.SECTION_WRITABLE
 DATA = b"embedded" * 4
 DIGEST = hashlib.sha256(DATA).hexdigest()
+TEST_PATH = checked.test_resolv_conf(checked.TEST_HARNESS.read_text(encoding="utf-8"))
 
 
 def elf(*sections):
@@ -33,7 +34,7 @@ def elf(*sections):
 
 
 def problems(binary, digest=DIGEST):
-    return list(checked.problems(binary, [("list", DATA, digest)]))
+    return list(checked.problems(binary, [("list", DATA, digest)], TEST_PATH))
 
 
 class ReleaseBinary(unittest.TestCase):
@@ -55,6 +56,12 @@ class ReleaseBinary(unittest.TestCase):
         self.assertIn("0 times", problems(elf((LOADED, DATA[1:])))[0])
         twice = elf((LOADED, DATA + b"-" + DATA))
         self.assertIn("2 times", problems(twice)[0])
+
+    def test_a_binary_built_for_the_tests_is_refused(self):
+        self.assertTrue(TEST_PATH.startswith("/"))
+        found = problems(elf((LOADED, DATA + TEST_PATH.encode())))
+        self.assertEqual(len(found), 1)
+        self.assertIn("built for the tests", found[0])
 
     def test_another_digest_than_that_of_the_row_is_refused(self):
         found = problems(elf((LOADED, DATA)), "0" * 64)

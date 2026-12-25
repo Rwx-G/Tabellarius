@@ -10,12 +10,15 @@ use std::collections::HashMap;
 use std::collections::hash_map::{DefaultHasher, Entry};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::rr::{Name, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::BinEncodable;
-use tabellarius_types::limits::DNS_CACHE_BYTES_PER_QUESTION;
+use tabellarius_types::limits::{
+    DNS_ABSENT_FROM_LIST_REMEMBERED_MAX, DNS_ABSENT_PER_LIST_MAX, DNS_CACHE_BYTES_PER_QUESTION,
+};
 
 /// An answered record is held twice: in the answer, and in the entry of the
 /// signature verified over it.
@@ -150,6 +153,39 @@ impl Held {
     }
 }
 
+/// The names each blocklist was found not to hold, until when. The resolver
+/// library keeps no absence while it validates.
+///
+/// Each list has room of its own: the names asked of one push out none of
+/// another.
+#[derive(Default)]
+pub(crate) struct Absent(HashMap<String, HashMap<Name, Duration>>);
+
+impl Absent {
+    pub(crate) fn holds(&self, list: &str, name: &Name, now: Duration) -> bool {
+        let until = self.0.get(list).and_then(|names| names.get(name));
+        until.is_some_and(|until| now < *until)
+    }
+
+    pub(crate) fn add(&mut self, list: &str, name: &Name, now: Duration, time: Duration) {
+        let time = time.min(DNS_ABSENT_FROM_LIST_REMEMBERED_MAX);
+        if time.is_zero() {
+            return;
+        }
+        let names = self.0.entry(list.to_owned()).or_default();
+        if names.len() >= DNS_ABSENT_PER_LIST_MAX && !names.contains_key(name) {
+            names.retain(|_, until| now < *until);
+            if names.len() >= DNS_ABSENT_PER_LIST_MAX {
+                let soonest = names.iter().min_by_key(|(_, until)| **until);
+                if let Some(soonest) = soonest.map(|(name, _)| name.clone()) {
+                    names.remove(&soonest);
+                }
+            }
+        }
+        names.insert(name.clone(), now.saturating_add(time));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -188,6 +224,38 @@ mod tests {
             "it has its place already"
         );
         assert!(!usage.admit(&name(0), RecordType::MX));
+    }
+
+    #[test]
+    fn absences_are_kept_for_their_time_and_each_list_has_its_room() {
+        let mut absent = Absent::default();
+        let (now, minute) = (Duration::from_secs(1_000), Duration::from_secs(60));
+        absent.add("quiet", &name(0), now, minute);
+        assert!(absent.holds("quiet", &name(0), now));
+        assert!(!absent.holds("busy", &name(0), now));
+        assert!(!absent.holds("quiet", &name(0), now + minute));
+        absent.add("quiet", &name(1), now, Duration::ZERO);
+        assert!(!absent.holds("quiet", &name(1), now));
+        absent.add("quiet", &name(2), now, Duration::MAX);
+        let longest = now + DNS_ABSENT_FROM_LIST_REMEMBERED_MAX;
+        assert!(!absent.holds("quiet", &name(2), longest));
+
+        for number in 0..=DNS_ABSENT_PER_LIST_MAX {
+            let later = u32::try_from(number).expect("small");
+            absent.add(
+                "busy",
+                &name(number),
+                now,
+                minute + Duration::from_millis(later.into()),
+            );
+        }
+        assert_eq!(absent.0["busy"].len(), DNS_ABSENT_PER_LIST_MAX);
+        assert!(
+            !absent.holds("busy", &name(0), now),
+            "the first to end left"
+        );
+        assert!(absent.holds("busy", &name(1), now));
+        assert!(absent.holds("quiet", &name(0), now));
     }
 
     #[test]

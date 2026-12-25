@@ -2013,6 +2013,7 @@ fn only_the_delivery_crate_builds_the_ops_that_add_a_message() {
 const TEST_ONLY_FEATURES: &[&str] = &[
     "fault-injection",
     "fuzzing",
+    "test-addresses",
     "test-families",
     "test-verifier",
 ];

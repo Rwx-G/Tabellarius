@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use tabellarius_config::Secret;
 use tabellarius_dns::{BlocklistAnswer, Dns, Question, TestResult, TrustAnchor, Unusable};
 use tabellarius_types::egress::reputation::{
-    Asked, InstallType, KeyedZone, Provider, Service, Switch,
+    Allowed, Asked, Expected, InstallType, KeyedZone, Provider, Service, Switch,
 };
 use tabellarius_types::limits::REPLACED_SECRET_HIDDEN_FOR;
 
 use super::*;
 use crate::logging::Scrubber;
 use crate::secrets;
+use crate::test_nameserver::{Nameserver, Reply};
 
 const KEY: &str = "Zq7testkey0123456789";
 const PROVIDER: Provider = Provider::Spamhaus;
@@ -51,60 +52,23 @@ async fn close(store: Arc<Store>, settings: Arc<Settings>) {
     store.close().await.expect("closed");
 }
 
-/// What the nameserver of [`Answering`] says of every address.
+/// What the nameserver of [`answering`] says of every address.
 const LISTED: u8 = 0;
 const REFUSED: u8 = 1;
 const FAILED: u8 = 2;
 const SILENT: u8 = 3;
 
-/// A nameserver without DNSSEC that answers as it is told.
-struct Answering {
-    how: Arc<AtomicU8>,
-    asked: Arc<Mutex<Vec<String>>>,
-}
-
-impl Answering {
-    fn on(address: &str) -> Self {
-        let socket = std::net::UdpSocket::bind((address, 53)).expect("bound");
-        let how = Arc::new(AtomicU8::new(LISTED));
-        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (told, names) = (Arc::clone(&how), Arc::clone(&asked));
-        // Ends with the process.
-        std::thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            while let Ok((length, peer)) = socket.recv_from(&mut buffer) {
-                let query = &buffer[..length];
-                names.lock().expect("held").push(name_asked(query));
-                let how = told.load(Ordering::SeqCst);
-                if how == SILENT {
-                    continue;
-                }
-                let question = 12
-                    + query[12..]
-                        .iter()
-                        .position(|byte| *byte == 0)
-                        .expect("a name")
-                    + 5;
-                let asks_address = query[question - 4..question] == [0, 1, 0, 1];
-                let mut answer = query[..question].to_vec();
-                answer[2] |= 0x80;
-                answer[3] = if how == FAILED { 0x82 } else { 0x80 };
-                // No record but the address, and the OPT record left out.
-                answer[6..12].fill(0);
-                if asks_address && how != FAILED {
-                    answer[7] = 1;
-                    let code = match how {
-                        LISTED => Ipv4Addr::new(127, 0, 0, 2),
-                        _ => Ipv4Addr::new(127, 255, 255, 254),
-                    };
-                    answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-                    answer.extend(code.octets());
-                }
-                let _ = socket.send_to(&answer, peer);
-            }
-        });
-        Self { how, asked }
-    }
+/// A nameserver that answers every name as it is told.
+fn answering(address: &'static str) -> (Nameserver, Arc<AtomicU8>) {
+    let how = Arc::new(AtomicU8::new(LISTED));
+    let told = Arc::clone(&how);
+    let nameserver = Nameserver::on(address, move |_| match told.load(Ordering::SeqCst) {
+        LISTED => Reply::Addresses(vec![Ipv4Addr::new(127, 0, 0, 2)]),
+        REFUSED => Reply::Addresses(vec![Ipv4Addr::new(127, 255, 255, 254)]),
+        FAILED => Reply::Failure,
+        _ => Reply::Silence,
+    });
+    (nameserver, how)
 }
 
 /// Keeps every alert raised, in all the forms it has.
@@ -130,10 +94,10 @@ fn assert_without_key(what: &str, text: &str) {
 #[test]
 fn the_key_in_the_name_asked_reaches_no_log_no_alert_and_no_answer() {
     const NAMESERVER: &str = "127.0.53.4";
-    let nameserver = Answering::on(NAMESERVER);
+    let (nameserver, answers) = answering(NAMESERVER);
     let site = Site::new();
     let resolv_conf = site.config().with_file_name("resolv.conf");
-    std::fs::write(&resolv_conf, format!("nameserver {NAMESERVER}\n")).expect("written");
+    nameserver.name_in(&resolv_conf);
     // A zone nobody has, so a mistake here asks nobody.
     let zen = Service::named("spamhaus-zen").expect("in the catalog");
     let service = Service {
@@ -168,7 +132,7 @@ fn the_key_in_the_name_asked_reaches_no_log_no_alert_and_no_answer() {
         assert_eq!(key.expose(), KEY);
         let mut told = Vec::new();
         for (last, how) in [LISTED, REFUSED, FAILED, SILENT].into_iter().enumerate() {
-            nameserver.how.store(how, Ordering::SeqCst);
+            answers.store(how, Ordering::SeqCst);
             let address = Ipv4Addr::new(192, 0, 2, u8::try_from(last).expect("small"));
             let question = Question::Address(address.into());
             let answer = dns.reputation(&service, Some(key.expose()), question).await;
@@ -191,7 +155,7 @@ fn the_key_in_the_name_asked_reaches_no_log_no_alert_and_no_answer() {
         told.push(format!("{tested} {tested:?}"));
 
         let lowered = KEY.to_ascii_lowercase();
-        let asked = nameserver.asked.lock().expect("held").clone();
+        let asked = nameserver.asked();
         assert!(
             asked.iter().any(|name| name.contains(&lowered)),
             "{asked:?}"
@@ -493,5 +457,191 @@ fn a_key_is_set_from_the_standard_input_and_shown_nowhere() {
     let none = site.administer(&remove);
     assert!(none.starts_with("there was no key of spamhaus\n"), "{none}");
     assert!(site.administer(VERIFY).contains("intact: 3 entries"));
+    server.stop();
+}
+
+/// The nameserver of a server whose lists work with [`KEY`] and in the public
+/// zones alike, but for the two that are told apart by the tests below.
+fn working(address: &'static str) -> Nameserver {
+    Nameserver::on(address, |name| {
+        let is_of = |service: &&Service| {
+            let public = service.public_zone.map(str::to_owned);
+            let keyed = service.zone(Some(&KEY.to_ascii_lowercase()));
+            let mut zones = public.into_iter().chain(keyed);
+            zones.any(|zone| name.ends_with(&format!(".{zone}")))
+        };
+        let Some(service) = Service::CATALOG.iter().find(is_of) else {
+            return Reply::NoName;
+        };
+        if service.name() == REFUSING {
+            return Reply::Addresses(vec![Ipv4Addr::new(127, 255, 255, 254)]);
+        }
+        let mut tests = service.asked.iter().map(|(_, test)| test);
+        let listed = tests.find(|test| {
+            let entry = test.listed.text.to_ascii_lowercase();
+            name.starts_with(&format!("{entry}."))
+        });
+        match listed.map(|test| test.expected) {
+            None => Reply::NoName,
+            Some(Expected::Exactly(codes)) => Reply::Addresses(codes.to_vec()),
+            Some(Expected::Bits(bits)) => Reply::Addresses(vec![Ipv4Addr::new(127, 0, 0, bits)]),
+            Some(Expected::AnyListing) => Reply::Addresses(vec![service.codes.listings[0].address]),
+        }
+    })
+}
+
+/// The service that refuses the host of [`working`].
+const REFUSING: &str = "spamhaus-dbl";
+
+/// The part of `shown` about the service `name`.
+fn about<'a>(shown: &'a str, name: &str) -> &'a str {
+    let start = shown.find(&format!("{name}: ")).expect("listed");
+    let rest = &shown[start..];
+    let is_next = |(at, _): &(usize, &str)| !rest[at + 1..].starts_with(' ');
+    let end = rest.match_indices('\n').find(is_next);
+    &rest[..end.map_or(rest.len(), |(at, _)| at)]
+}
+
+/// What the commands show of the services the running server tests, and a
+/// change, which it follows at once.
+#[test]
+fn the_server_tests_its_services_and_says_which_are_in_use() {
+    let nameserver = working("127.0.53.6");
+    let site = Site::new();
+    nameserver.name_in(&site.config().with_file_name("resolv.conf"));
+    let server = breakable_server(&site, None);
+    let list = || site.administer(&["reputation", "list"]);
+    wait_until("the first tests", || {
+        !list().contains("until its first test")
+    });
+    let shown = list();
+    for service in Service::CATALOG {
+        let part = about(&shown, service.name());
+        assert!(part.contains(service.setting), "{part}");
+        if service.personal != Allowed::Free {
+            assert!(part.contains(": off, its terms"), "{part}");
+            continue;
+        }
+        for told in [
+            service.egress.discloses,
+            service.terms,
+            service.terms_url,
+            service.read_on,
+        ] {
+            assert!(part.contains(told), "{told}: {part}");
+        }
+        for (asked, _) in service.asked {
+            let state = match service.name() == REFUSING {
+                true => "NOT IN USE, its test failed: it refuses the resolver of this host",
+                false => "in use",
+            };
+            assert!(part.contains(&format!("  {asked}: {state}")), "{part}");
+        }
+    }
+    let alerts = || site.administer(&["alerts", "list"]);
+    let open = |alerts: &str| {
+        let lines: Vec<&str> = alerts.lines().collect();
+        let of_tests = lines.windows(2).filter(|pair| {
+            pair[0].starts_with("open") && pair[1].contains("the reputation service")
+        });
+        of_tests.map(|pair| pair[1].to_owned()).collect::<Vec<_>>()
+    };
+    wait_until("the alert", || open(&alerts()).len() == 1);
+    assert!(open(&alerts())[0].contains(REFUSING), "{}", alerts());
+
+    let refusing = Service::named(REFUSING).expect("in the catalog");
+    let asked_before = nameserver.asked().len();
+    site.administer(&["config", "set", refusing.setting, "off"]);
+    wait_until("the alert is cleared", || open(&alerts()).is_empty());
+    let tested = site.administer(&["reputation", "test", REFUSING]);
+    assert_eq!(
+        tested,
+        format!(
+            "{REFUSING}: off, it is switched off ({})\n",
+            refusing.setting
+        )
+    );
+    let zone = refusing.public_zone.expect("one");
+    let asked = nameserver.asked();
+    let since = asked[asked_before..].iter();
+    assert_eq!(since.filter(|name| name.ends_with(zone)).count(), 0);
+    let tested = site.administer(&["reputation", "test"]);
+    assert_eq!(
+        tested.matches(": in use\n").count(),
+        shown.matches(": in use\n").count()
+    );
+
+    // Every service asked is one the terms allow.
+    for service in Service::CATALOG {
+        let Some(zone) = service.public_zone else {
+            continue;
+        };
+        let was_asked = asked.iter().any(|name| name.ends_with(zone));
+        assert_eq!(
+            was_asked,
+            service.personal == Allowed::Free,
+            "{}",
+            service.name()
+        );
+    }
+    let unknown = site.admin(SERVICE_UID, &["reputation", "test", "nobody"]);
+    assert!(!unknown.status.success());
+    server.stop();
+}
+
+/// The key goes to the nameserver of the host, and nowhere else that can be
+/// read: neither the log at the level that says the most, nor an alert, nor a
+/// command, nor a file.
+#[test]
+fn a_key_in_use_by_the_running_server_is_shown_nowhere() {
+    let nameserver = working("127.0.53.7");
+    let site = Site::new();
+    nameserver.name_in(&site.config().with_file_name("resolv.conf"));
+    site.configure("log_level = \"trace\"\n");
+    let server = breakable_server(&site, None);
+    assert!(set_key(&site, KEY).status.success());
+    let zen = Service::named("spamhaus-zen").expect("in the catalog");
+    let keyed = zen.zone(Some(&KEY.to_ascii_lowercase())).expect("one");
+    let mut shown = site.administer(&["reputation", "test"]);
+    assert!(
+        about(&shown, zen.name()).contains("IPv4: in use"),
+        "{shown}"
+    );
+    let with_key = |names: Vec<String>| names.iter().any(|name| name.ends_with(&keyed));
+    assert!(with_key(nameserver.asked()));
+    wait_until("the alert", || {
+        site.administer(&["alerts", "list"]).contains(REFUSING)
+    });
+    for command in [
+        ["reputation", "list"],
+        ["alerts", "list"],
+        ["config", "list"],
+    ] {
+        shown.push_str(&site.administer(&command));
+    }
+    let log = server.stop();
+    assert!(log.contains("secret-withheld"), "the resolver names it");
+    assert_without_key("what the commands say", &shown);
+    assert_without_key("the log", &log);
+    let database = decrypted(&site, DatabaseName::Global);
+    assert_without_key("the database", &String::from_utf8_lossy(&database));
+    let files = site.data_files().into_iter();
+    for file in files.filter(|path| path.is_file()) {
+        let bytes = std::fs::read(&file).expect("read");
+        assert_without_key("a file", &String::from_utf8_lossy(&bytes));
+    }
+}
+
+/// The process tests start servers by the dozen, and none may reach a real
+/// service.
+#[test]
+fn the_server_under_test_reads_no_nameserver_of_the_host() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    wait_until("the first check", || {
+        let status = site.administer(&["dns", "status"]);
+        status.contains(&format!("cannot read {}", harness::NO_RESOLV_CONF))
+    });
     server.stop();
 }

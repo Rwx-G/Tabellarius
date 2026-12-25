@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::{DnsError, NetError};
@@ -54,6 +55,8 @@ pub(crate) struct Inquiry<'a> {
     linked: BTreeSet<Name>,
     /// The zones whose keys signed what was received.
     signers: BTreeSet<Name>,
+    /// The shortest time a zone lets one of the absences received be kept.
+    absent_for: Option<u32>,
 }
 
 impl<'a> Inquiry<'a> {
@@ -65,7 +68,15 @@ impl<'a> Inquiry<'a> {
             questions_left: DNS_QUESTIONS_PER_LOOKUP_MAX,
             linked: BTreeSet::new(),
             signers: BTreeSet::new(),
+            absent_for: None,
         }
+    }
+
+    /// How long the absences received so far may be kept (RFC 2308, section 5);
+    /// none when no zone said it.
+    pub(crate) fn absent_for(&self) -> Option<Duration> {
+        self.absent_for
+            .map(|seconds| Duration::from_secs(seconds.into()))
     }
 
     /// The resolver it asks.
@@ -279,6 +290,12 @@ impl<'a> Inquiry<'a> {
             Err(NetError::Dns(DnsError::NoRecordsFound(absent))) => absent.authorities.as_deref(),
             _ => None,
         };
+        for record in absent.unwrap_or_default() {
+            if let RData::SOA(soa) = &record.data {
+                let given = record.ttl.min(soa.minimum);
+                self.absent_for = Some(self.absent_for.map_or(given, |least| least.min(given)));
+            }
+        }
         let answered = result
             .iter()
             .flat_map(|lookup| lookup.message().all_sections());

@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use tabellarius_auth::{Limits, Rate};
 use tabellarius_config::{
-    Handle, Range, SecretHandle, SecretSetting, Setting, SettingsBuilder, SettingsRegistry,
+    Handle, Range, Secret, SecretHandle, SecretSetting, Setting, SettingsBuilder, SettingsRegistry,
     SettingsRegistryError, TextBounds,
 };
 use tabellarius_directory::Directory;
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
+use tabellarius_spam::reputation::{Key, Wanted};
 use tabellarius_spam::{Score, Thresholds, TrustedForwarders};
 use tabellarius_types::egress::reputation::{InstallType, Provider, Service, Standing, Switch};
 use tabellarius_types::limits::{
@@ -541,6 +542,15 @@ fn one_of(names: &[impl std::fmt::Display]) -> String {
     names.join(" or ")
 }
 
+/// The key of a provider, for what asks its services.
+struct KeyInUse(Arc<Secret>);
+
+impl Key for KeyInUse {
+    fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
 /// The Install type, the switch of each reputation service and the keys of
 /// their providers.
 #[derive(Clone)]
@@ -577,24 +587,34 @@ impl ReputationSettings {
     /// The services a key of `provider` is for, each with whether it is to be
     /// asked now.
     pub(crate) fn services_of(&self, provider: Provider) -> Vec<(&'static Service, Standing)> {
-        let has_key = self
-            .keys
-            .iter()
-            .any(|(known, key)| *known == provider && key.get().is_some());
-        // The registry takes no other text. The narrower one stands for it.
-        let install_type = self.install_type.get().parse();
-        let install_type = install_type.unwrap_or(InstallType::Organization);
-        self.switches
-            .iter()
-            .filter(|(service, _)| {
+        let services = self.switches.iter().map(|(service, _)| *service);
+        services
+            .filter(|service| {
                 let keyed = service.keyed_zone;
                 keyed.is_some_and(|keyed| keyed.provider == provider)
             })
-            .map(|(service, switch)| {
-                let switch = switch.get().parse().unwrap_or(Switch::Off);
-                (*service, service.standing(install_type, switch, has_key))
-            })
+            .map(|service| (service, self.wanted(service).standing(service)))
             .collect()
+    }
+
+    /// What the Operator wants of `service` now.
+    pub(crate) fn wanted(&self, service: &'static Service) -> Wanted {
+        // The registry takes no other text. The narrower one stands for it.
+        let install_type = self.install_type.get().parse();
+        let install_type = install_type.unwrap_or(InstallType::Organization);
+        let mut switches = self.switches.iter();
+        let switch = switches.find(|(known, _)| known.name() == service.name());
+        let switch = switch.and_then(|(_, switch)| switch.get().parse().ok());
+        let key = service.keyed_zone.and_then(|keyed| {
+            let mut keys = self.keys.iter();
+            let (_, key) = keys.find(|(provider, _)| *provider == keyed.provider)?;
+            Some(Arc::new(KeyInUse(key.get()?)) as Arc<dyn Key>)
+        });
+        Wanted {
+            install_type,
+            switch: switch.unwrap_or(Switch::Off),
+            key,
+        }
     }
 }
 

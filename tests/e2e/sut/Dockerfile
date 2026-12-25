@@ -141,7 +141,7 @@ CMD ["sh", "-c", "signed-zone-dns --ignored --nocapture && signed-zone-dnscheck 
 
 FROM ${CI_IMAGE}
 COPY --from=build /usr/local/bin/tabellarius /usr/local/bin/tabellarius
-RUN useradd --system --uid 10001 tabellarius
+RUN useradd --system --uid 10001 tabellarius && install -d -m 700 -o tabellarius /site
 # As the unit of dist/ sets it.
 ENV MALLOC_ARENA_MAX=2
 USER 10001

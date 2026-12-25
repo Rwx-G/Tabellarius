@@ -9,7 +9,7 @@
 
 mod harness;
 mod imap;
-mod inbound;
+pub(crate) mod inbound;
 mod pruning;
 mod reputation;
 mod sandbox;
@@ -1004,7 +1004,10 @@ impl AskedNames {
             let mut query = [0; 4096];
             while let Ok((length, peer)) = socket.recv_from(&mut query) {
                 let query = &mut query[..length];
-                names.lock().expect("held").push(name_asked(query));
+                names
+                    .lock()
+                    .expect("held")
+                    .push(crate::test_nameserver::name_asked(query));
                 // A response, of the code SERVFAIL.
                 query[2] |= 0x80;
                 query[3] = query[3] & 0xf0 | 2;
@@ -1025,18 +1028,6 @@ impl AskedNames {
     fn forget(&self) {
         self.0.lock().expect("held").clear();
     }
-}
-
-/// The name the DNS message `query` asks for.
-fn name_asked(query: &[u8]) -> String {
-    let mut labels = Vec::new();
-    let mut rest = &query[12..];
-    while let Some((length, after)) = rest.split_first().filter(|(length, _)| **length > 0) {
-        let (label, after) = after.split_at(usize::from(*length));
-        labels.push(String::from_utf8_lossy(label).to_lowercase());
-        rest = after;
-    }
-    labels.join(".")
 }
 
 #[test]

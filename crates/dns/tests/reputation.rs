@@ -7,6 +7,7 @@
 mod support;
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
 
 use hickory_resolver::proto::rr::RecordType;
 use tabellarius_crypto::FileDigest;
@@ -18,6 +19,9 @@ use tabellarius_types::egress::reputation::{
     Asked, DigestForm, Expected, KeyedZone, Provider, SelfTest, Service, Source, TestEntry,
 };
 use tabellarius_types::host::DomainName;
+use tabellarius_types::limits::{
+    DNS_CACHE_BYTES, DNS_CACHE_BYTES_PER_QUESTION, DNS_LISTS_CACHE_BYTES,
+};
 
 use support::{Mode, Nameserver, name};
 
@@ -422,5 +426,145 @@ async fn a_file_is_asked_about_by_its_digest_and_nothing_else_of_it_leaves() {
                 assert!(!packet.windows(6).any(|sent| sent == part));
             }
         }
+    }
+}
+
+/// Before the first check a lookup may have nobody to go to, which a test of a
+/// service would take for its silence.
+#[tokio::test]
+async fn the_end_of_the_first_check_can_be_waited_for() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    let is_over = async |time| tokio::time::timeout(time, dns.first_check()).await.is_ok();
+    let moment = std::time::Duration::from_millis(20);
+    assert!(!is_over(moment).await);
+    let (_, ()) = tokio::join!(dns.check(), dns.first_check());
+    assert!(is_over(moment).await);
+}
+
+/// The listed entry and the clean one of a list at `zone`.
+fn times_tested(server: &Nameserver, zone: &str) -> [usize; 2] {
+    ["2.0.0.127", "1.0.0.127"]
+        .map(|entry| server.times_asked(&format!("{entry}.{zone}"), RecordType::A))
+}
+
+/// A service that began to refuse, or works again, is found out at the next
+/// test, whatever time its last answers were given.
+#[tokio::test]
+async fn each_self_test_asks_the_list_again() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    let tested = async |zone| {
+        let service = at(zone);
+        dns.test_reputation(&service, None, Asked::Ipv4).await
+    };
+    for zone in [
+        "passes.test",
+        "everything.test",
+        "refuses.test",
+        "nothing.test",
+    ] {
+        let first = tested(zone).await;
+        let once = times_tested(&server, zone);
+        assert!(once.iter().all(|times| *times > 0), "{zone}: {once:?}");
+        assert_eq!(tested(zone).await, first, "{zone}");
+        let twice = times_tested(&server, zone);
+        assert_eq!(twice, once.map(|times| 2 * times), "{zone}");
+    }
+    // Lookups of the server do not answer for the list either.
+    let passes = at("passes.test");
+    let test_entry = Question::Address(IpAddr::V4(LISTED));
+    let found = dns.reputation(&passes, None, test_entry).await;
+    assert_eq!(found, Some(listed(&[LISTED])));
+    server.never_answer("2.0.0.127.passes.test", RecordType::A);
+    assert_eq!(tested("passes.test").await, Some(TestResult::NoAnswer));
+}
+
+/// The author of a message chooses the domains asked about: they push out
+/// neither the keys nor the answers the rest of the server relies on.
+#[tokio::test]
+async fn lookups_in_lists_leave_the_other_answers_in_their_cache() {
+    let server = Nameserver::start().await;
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let (dns, _, _) = server.resolver_reporting(Box::new({
+        let reported = Arc::clone(&reported);
+        move |bytes| reported.lock().expect("held").push(bytes)
+    }));
+    dns.check().await;
+    let secure = async || {
+        dns.lookup("secure.test", RecordType::A).await;
+        server.times_asked("secure.test", RecordType::A)
+    };
+    let before = secure().await;
+    let of_the_others = *reported.lock().expect("held").last().expect("reported");
+    let list = at("insecure.test");
+    // More than the whole cache of the others has room for.
+    let more = DNS_CACHE_BYTES / DNS_CACHE_BYTES_PER_QUESTION * 5 / 4;
+    for number in 0..u32::try_from(more).expect("small") {
+        let [_, _, high, low] = number.to_be_bytes();
+        let peer = Ipv4Addr::new(198, 51, high, low);
+        let answer = dns.reputation(&list, None, Question::Address(peer.into()));
+        assert_eq!(answer.await, Some(BlocklistAnswer::NotListed));
+    }
+    assert_eq!(secure().await, before);
+    let highest = *reported
+        .lock()
+        .expect("held")
+        .iter()
+        .max()
+        .expect("reported");
+    let of_lists = highest - of_the_others;
+    // The last answer is counted once it came.
+    let bound = DNS_LISTS_CACHE_BYTES + 2 * DNS_CACHE_BYTES_PER_QUESTION;
+    assert!(of_lists > DNS_LISTS_CACHE_BYTES / 2, "{of_lists}");
+    assert!(of_lists <= bound, "{of_lists}");
+}
+
+/// Other nameservers may answer otherwise, as a resolver of one's own does where
+/// a public one is refused without a word.
+#[tokio::test]
+async fn an_absence_is_forgotten_with_the_nameservers_that_said_it() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    let list = at("insecure.test");
+    let ask = async || dns.reputation(&list, None, Question::Address(PEER)).await;
+    assert_eq!(ask().await, Some(BlocklistAnswer::NotListed));
+    let other = Nameserver::twin_of(&server).await;
+    let named = std::fs::read_to_string(other.resolv_conf()).expect("read");
+    server.write_resolv_conf(&named);
+    dns.check().await;
+    assert_eq!(ask().await, Some(BlocklistAnswer::NotListed));
+    let of_peer = format!("{}.insecure.test", tabellarius_dns::reversed(PEER));
+    assert!(other.times_asked(&of_peer, RecordType::A) > 0);
+}
+
+/// Neither a signed list nor one that is not is asked twice about the same
+/// sender within the time its zone gives.
+#[tokio::test]
+async fn what_a_list_does_not_hold_is_remembered_for_the_time_of_its_zone() {
+    let server = Nameserver::start().await;
+    let (dns, _, clock) = server.resolver();
+    dns.check().await;
+    for zone in ["test", "insecure.test"] {
+        let list = at(zone);
+        let of_peer = format!("{}.{zone}", tabellarius_dns::reversed(PEER));
+        let asked = async || {
+            let answer = dns.reputation(&list, None, Question::Address(PEER)).await;
+            assert_eq!(answer, Some(BlocklistAnswer::NotListed), "{zone}");
+            server.times_asked(&of_peer, RecordType::A)
+        };
+        let once = asked().await;
+        assert!(once > 0);
+        assert_eq!(asked().await, once, "{zone}");
+        // Another name is another question.
+        let other = Question::Address(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)));
+        assert!(dns.reputation(&list, None, other).await.is_some());
+        let of_other = format!("77.2.0.192.{zone}");
+        assert!(server.times_asked(&of_other, RecordType::A) > 0);
+        // The zones of the fixture give a minute.
+        clock.elapse(std::time::Duration::from_secs(61));
+        assert!(asked().await > once, "{zone}");
     }
 }

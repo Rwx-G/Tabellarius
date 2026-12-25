@@ -37,6 +37,7 @@ use crate::registry::Registries;
 
 mod authenticated;
 mod judged;
+mod listed;
 
 #[path = "../../../smtp/tests/support/certificate.rs"]
 pub(crate) mod certificate;

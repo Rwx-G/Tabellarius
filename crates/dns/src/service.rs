@@ -15,11 +15,12 @@ use tabellarius_types::Clock;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::limits::{
     DNS_BOGUS_REMEMBERED, DNS_CACHE_BYTES, DNS_CHECK_INTERVAL, DNS_CHECK_RETRY_INTERVAL,
-    DNS_KEY_COUNT_DEADLINE, DNS_LOOKUP_DEADLINE, DNS_OWN_CACHES_BYTES,
+    DNS_KEY_COUNT_DEADLINE, DNS_LISTS_CACHE_BYTES, DNS_LOOKUP_DEADLINE, DNS_OWN_CACHES_BYTES,
 };
+use tokio::sync::watch;
 
 use crate::answer::{Absence, Answer, Found};
-use crate::cache::Usage;
+use crate::cache::{Absent, Usage};
 use crate::inquiry::Inquiry;
 use crate::resolver::{Host, TrustAnchor, build};
 
@@ -69,6 +70,17 @@ pub struct Dns {
     state: Mutex<State>,
     /// Per blocklist, since when it gave documented answers only.
     quiet_lists: Mutex<HashMap<String, Duration>>,
+    lists: Mutex<Lists>,
+    /// Whether the first check ended.
+    is_checked: watch::Sender<bool>,
+}
+
+/// What is kept of the answers of blocklists.
+#[derive(Default)]
+struct Lists {
+    /// What asks them, with caches of its own.
+    serving: Option<Arc<Serving>>,
+    absent: Absent,
 }
 
 struct State {
@@ -111,6 +123,11 @@ impl Serving {
             usage: Usage::new(budget),
             refuted: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Whether `other` asks the same nameservers and validates as this one does.
+    fn is_like(&self, other: &Self) -> bool {
+        self.anchor.is_some() == other.anchor.is_some() && self.host_text == other.host_text
     }
 
     /// Another one with empty caches, validating from `anchor`.
@@ -169,7 +186,16 @@ impl Dns {
                 logged_host: Vec::new(),
             }),
             quiet_lists: Mutex::new(HashMap::new()),
+            lists: Mutex::default(),
+            is_checked: watch::Sender::new(false),
         }
+    }
+
+    /// Waits until the first check ended. Before that a lookup may have no
+    /// nameserver to ask, which says nothing of what it is about.
+    pub async fn first_check(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.is_checked.subscribe().wait_for(|ended| *ended).await;
     }
 
     /// The state of validation.
@@ -208,6 +234,7 @@ impl Dns {
                 checked_at_unix_ms: Some(self.clock.now_unix_ms()),
             },
         );
+        self.is_checked.send_replace(true);
         match &validation {
             Validation::Available => self.alerts.clear(&AlertKey::dns_validation()),
             Validation::Unavailable { reason } => {
@@ -335,24 +362,102 @@ impl Dns {
         }
     }
 
+    /// What asks the blocklists about `name`, with the question counted.
+    pub(crate) fn for_lists(&self, name: &Name) -> Result<Arc<Serving>, String> {
+        let in_service = self.in_service()?;
+        let mut lists = self.lists_for(&in_service);
+        if let Some(current) = &lists.serving
+            && !current.usage.is_over()
+            && current.usage.admit(name, RecordType::A)
+        {
+            return Ok(Arc::clone(current));
+        }
+        let fresh = in_service
+            .emptied(in_service.anchor.clone(), DNS_LISTS_CACHE_BYTES)
+            .map(Arc::new)
+            .map_err(|error| error.to_string())?;
+        fresh.usage.ask(name, RecordType::A);
+        lists.serving = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// What asks a blocklist with nothing remembered.
+    pub(crate) fn for_test(&self) -> Result<Arc<Serving>, String> {
+        let in_service = self.in_service()?;
+        in_service
+            .emptied(in_service.anchor.clone(), DNS_OWN_CACHES_BYTES)
+            .map(Arc::new)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Whether `list` was found lately not to hold `name`.
+    pub(crate) fn is_absent(&self, list: &str, name: &Name) -> bool {
+        let Some(in_service) = self.serving() else {
+            return false;
+        };
+        let now = self.clock.monotonic();
+        self.lists_for(&in_service).absent.holds(list, name, now)
+    }
+
+    /// Remembers that `list` does not hold `name`, for as long as its zone gives.
+    pub(crate) fn remember_absent(&self, list: &str, name: &Name, time: Duration) {
+        let now = self.clock.monotonic();
+        self.lists().absent.add(list, name, now, time);
+    }
+
+    /// What is kept of the answers of blocklists, emptied when it came from other
+    /// nameservers than those of `in_service`, or with another validation.
+    fn lists_for(&self, in_service: &Serving) -> MutexGuard<'_, Lists> {
+        let mut lists = self.lists();
+        let current = lists.serving.as_ref();
+        if current.is_some_and(|current| !current.is_like(in_service)) {
+            *lists = Lists::default();
+        }
+        lists
+    }
+
+    fn lists(&self) -> MutexGuard<'_, Lists> {
+        self.lists.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the bytes the caches hold.
+    fn report_usage(&self) {
+        let bytes = |serving: Option<Arc<Serving>>| serving.map_or(0, |one| one.usage.bytes());
+        let of_lists = bytes(self.lists().serving.clone());
+        (self.cache_usage)(bytes(self.serving()) + of_lists);
+    }
+
     /// The answer of `serving`, which counted the question.
     async fn ask(&self, serving: &Arc<Serving>, name: &Name, record_type: RecordType) -> Answer {
+        self.ask_with_time(serving, name, record_type).await.0
+    }
+
+    /// The answer of `serving`, which counted the question, and how long an
+    /// absence may be kept when its zone says it.
+    pub(crate) async fn ask_with_time(
+        &self,
+        serving: &Arc<Serving>,
+        name: &Name,
+        record_type: RecordType,
+    ) -> (Answer, Option<Duration>) {
         let mut inquiry = Inquiry::new(self, serving, self.trust_anchor.zone());
         let found = self.find(&mut inquiry, name, record_type);
         let answer = tokio::time::timeout(DNS_LOOKUP_DEADLINE, found)
             .await
             .unwrap_or_else(|_| Answer::unavailable("no answer in time"));
+        let absent_for = inquiry.absent_for();
         if matches!(answer, Answer::Secure(_) | Answer::Insecure(_)) {
             // What it cannot count in time has its flat charge.
             let _ = tokio::time::timeout(DNS_KEY_COUNT_DEADLINE, inquiry.count_keys()).await;
         }
-        match answer {
+        let answer = match answer {
             // A check may have failed since the question was asked.
             Answer::Secure(found) if self.status().validation != Validation::Available => {
                 Answer::Insecure(found)
             }
             answer => answer,
-        }
+        };
+        (answer, absent_for)
     }
 
     /// The answer to `inquiry` about the `record_type` records of `name`. A
@@ -425,14 +530,20 @@ impl Dns {
         result: &Result<Lookup, NetError>,
     ) {
         serving.usage.count(name, record_type, result);
-        if !self.is_serving(serving) {
+        let is_of_lists = || {
+            let lists = self.lists();
+            let current = lists.serving.as_ref();
+            current.is_some_and(|current| Arc::ptr_eq(current, serving))
+        };
+        if self.is_serving(serving) {
+            if serving.usage.is_over() {
+                self.replace(serving);
+                return;
+            }
+        } else if !is_of_lists() {
             return;
         }
-        if serving.usage.is_over() {
-            self.replace(serving);
-        } else {
-            (self.cache_usage)(serving.usage.bytes());
-        }
+        self.report_usage();
     }
 
     /// Puts one with empty caches in the place of `full`, unless another is
@@ -451,7 +562,7 @@ impl Dns {
         }
         state.serving = fresh;
         drop(state);
-        (self.cache_usage)(0);
+        self.report_usage();
     }
 
     fn is_serving(&self, serving: &Arc<Serving>) -> bool {
@@ -478,14 +589,13 @@ impl Dns {
         let mut state = self.state();
         state.status = status;
         if let (Some(current), Some(next)) = (&state.serving, &next)
-            && current.anchor.is_some() == next.anchor.is_some()
-            && current.host_text == next.host_text
+            && current.is_like(next)
         {
             return;
         }
         state.serving = next;
         drop(state);
-        (self.cache_usage)(0);
+        self.report_usage();
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

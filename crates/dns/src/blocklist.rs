@@ -9,12 +9,15 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use hickory_resolver::proto::rr::{RData, RecordType};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use tabellarius_types::alert::{Alert, AlertKey};
 use tabellarius_types::egress::reputation::{Codes, Expected, Reading, SelfTest};
 use tabellarius_types::limits::BLOCKLIST_CODE_QUIET;
 
-use crate::service::complete;
+use crate::service::{Serving, complete};
 use crate::{Absence, Answer, Dns, Found};
 
 /// A blocklist: its name, its zone and the codes its operator documents.
@@ -177,11 +180,26 @@ where
 
 impl Dns {
     /// Whether `list` lists `entry`: a domain, or an address in the reversed
-    /// form the list documents. A code that is no listing raises an alert.
+    /// form the list documents. A code that is no listing raises an alert. That
+    /// it is not listed is remembered for the time the zone gives, within
+    /// [`DNS_ABSENT_FROM_LIST_REMEMBERED_MAX`](tabellarius_types::limits::DNS_ABSENT_FROM_LIST_REMEMBERED_MAX).
     pub async fn blocklist(&self, list: Blocklist<'_>, entry: &str) -> BlocklistAnswer {
         // One list is one alert, however its name is written.
         let name = list.name.trim_end_matches('.').to_ascii_lowercase();
-        let answer = self.ask_list(list, entry).await;
+        let Some(asked) = name_in(list, entry) else {
+            return BlocklistAnswer::Unavailable(Unusable::CannotBeAsked);
+        };
+        if self.is_absent(&name, &asked) {
+            // It says nothing new of the list, whose alert stays as it is.
+            return BlocklistAnswer::NotListed;
+        }
+        let (answer, absent_for) = match self.for_lists(&asked) {
+            Ok(serving) => self.ask_list(list, &asked, &serving).await,
+            Err(_) => (NO_ANSWER, None),
+        };
+        if let (BlocklistAnswer::NotListed, Some(time)) = (&answer, absent_for) {
+            self.remember_absent(&name, &asked, time);
+        }
         match &answer {
             BlocklistAnswer::Unavailable(Unusable::Refused(code, why)) => {
                 self.unusable_code(name, *code, Some(why));
@@ -203,48 +221,36 @@ impl Dns {
 
     /// Whether `list` answers this host as `test` says ([`self_test`]). What
     /// it finds is for the caller to raise: no alert comes from here.
+    ///
+    /// Nothing this server remembers answers in the place of the list. The
+    /// nameservers of the host may, for the time of an answer.
     pub async fn self_test(&self, list: Blocklist<'_>, test: SelfTest<'_>) -> TestResult {
-        self_test(
-            test,
-            |entry| async move { self.ask_list(list, &entry).await },
-        )
+        let Ok(serving) = self.for_test() else {
+            return TestResult::NoAnswer;
+        };
+        self_test(test, |entry| {
+            let serving = Arc::clone(&serving);
+            async move {
+                match name_in(list, &entry) {
+                    Some(asked) => self.ask_list(list, &asked, &serving).await.0,
+                    None => BlocklistAnswer::Unavailable(Unusable::CannotBeAsked),
+                }
+            }
+        })
         .await
     }
 
-    /// The answer of `list` about `entry`. The reason of one that failed is
-    /// left out: it may repeat the name that was asked.
-    async fn ask_list(&self, list: Blocklist<'_>, entry: &str) -> BlocklistAnswer {
-        const NO_ANSWER: BlocklistAnswer = BlocklistAnswer::Unavailable(Unusable::NoAnswer);
-        let zone = list.zone.trim_end_matches('.');
-        let name = format!("{}.{zone}", entry.trim_end_matches('.'));
-        if complete(&name).is_err() {
-            return BlocklistAnswer::Unavailable(Unusable::CannotBeAsked);
-        }
-        match self.lookup(&name, RecordType::A).await {
-            Answer::Secure(Found::Records(records)) | Answer::Insecure(Found::Records(records)) => {
-                let Some(codes) = plain_addresses(&records) else {
-                    return NO_ANSWER;
-                };
-                let mut is_documented = true;
-                for &code in &codes {
-                    match list.codes.read(code) {
-                        Reading::Listed(_) => {}
-                        Reading::Refused(why) => {
-                            return BlocklistAnswer::Unavailable(Unusable::Refused(code, why));
-                        }
-                        Reading::Undocumented => is_documented = false,
-                    }
-                }
-                if is_documented {
-                    BlocklistAnswer::Listed(codes)
-                } else {
-                    BlocklistAnswer::Unavailable(Unusable::Undocumented(codes))
-                }
-            }
-            Answer::Secure(Found::Absent(Absence::Name))
-            | Answer::Insecure(Found::Absent(Absence::Name)) => BlocklistAnswer::NotListed,
-            _ => NO_ANSWER,
-        }
+    /// The answer of `list` about the name `asked`, from `serving`, and how long
+    /// an absence may be kept. The reason of one that failed is left out: it may
+    /// repeat the name that was asked.
+    async fn ask_list(
+        &self,
+        list: Blocklist<'_>,
+        asked: &Name,
+        serving: &Arc<Serving>,
+    ) -> (BlocklistAnswer, Option<Duration>) {
+        let (answer, absent_for) = self.ask_with_time(serving, asked, RecordType::A).await;
+        (read(list, answer), absent_for)
     }
 
     fn unusable_code(&self, list: String, code: Ipv4Addr, refusal: Option<&'static str>) {
@@ -270,6 +276,44 @@ impl Dns {
         if now.saturating_sub(since) >= BLOCKLIST_CODE_QUIET {
             self.alerts.clear(&key);
         }
+    }
+}
+
+const NO_ANSWER: BlocklistAnswer = BlocklistAnswer::Unavailable(Unusable::NoAnswer);
+
+/// The name that asks `list` about `entry`; none when the DNS can hold no such
+/// name.
+fn name_in(list: Blocklist<'_>, entry: &str) -> Option<Name> {
+    let (entry, zone) = (entry.trim_end_matches('.'), list.zone.trim_end_matches('.'));
+    complete(&format!("{entry}.{zone}")).ok()
+}
+
+/// What `answer` says in the codes of `list`.
+fn read(list: Blocklist<'_>, answer: Answer) -> BlocklistAnswer {
+    match answer {
+        Answer::Secure(Found::Records(records)) | Answer::Insecure(Found::Records(records)) => {
+            let Some(codes) = plain_addresses(&records) else {
+                return NO_ANSWER;
+            };
+            let mut is_documented = true;
+            for &code in &codes {
+                match list.codes.read(code) {
+                    Reading::Listed(_) => {}
+                    Reading::Refused(why) => {
+                        return BlocklistAnswer::Unavailable(Unusable::Refused(code, why));
+                    }
+                    Reading::Undocumented => is_documented = false,
+                }
+            }
+            if is_documented {
+                BlocklistAnswer::Listed(codes)
+            } else {
+                BlocklistAnswer::Unavailable(Unusable::Undocumented(codes))
+            }
+        }
+        Answer::Secure(Found::Absent(Absence::Name))
+        | Answer::Insecure(Found::Absent(Absence::Name)) => BlocklistAnswer::NotListed,
+        _ => NO_ANSWER,
     }
 }
 
