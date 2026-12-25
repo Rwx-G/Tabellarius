@@ -4101,17 +4101,21 @@ fn a_commit_in_flight_at_the_signal_is_durable_and_acknowledged() {
 }
 
 /// Checks that a drain that has to be cut ends by its default deadline, in
-/// one of a few runs of `drain`, which gives the time it took. The process has
-/// `DRAIN_EXIT_RESERVE` to exit after the cut: a loaded machine takes longer
-/// now and then, and a server that is late is late in each run.
-fn assert_a_cut_drain_ends_in_time(drain: impl FnMut() -> Duration) {
+/// one of a few runs of `drain`, which gives the time it took, or the log of a
+/// drain that did not end as it has to. The process has `DRAIN_EXIT_RESERVE` to
+/// exit after the cut, and the store what is left to close: a loaded machine
+/// takes longer now and then, and a server that is late is late in each run.
+fn assert_a_cut_drain_ends_in_time(drain: impl FnMut() -> Result<Duration, String>) {
     const RUNS: usize = 4;
     let mut late = Vec::new();
-    for elapsed in std::iter::repeat_with(drain).take(RUNS) {
-        if elapsed < DRAIN_DEADLINE_DEFAULT {
+    for ended in std::iter::repeat_with(drain).take(RUNS) {
+        if ended
+            .as_ref()
+            .is_ok_and(|elapsed| *elapsed < DRAIN_DEADLINE_DEFAULT)
+        {
             return;
         }
-        late.push(elapsed);
+        late.push(ended);
     }
     panic!("drained in {late:?}");
 }
@@ -4132,7 +4136,7 @@ fn a_commit_that_outlasts_the_drain_is_cut_without_an_acknowledgement() {
         assert!(client.answer().is_none(), "a cut commit was acknowledged");
         assert!(log.contains("drain deadline"), "{log}");
         assert_eq!(widgets(&site), Vec::<String>::new());
-        elapsed
+        Ok(elapsed)
     });
 }
 

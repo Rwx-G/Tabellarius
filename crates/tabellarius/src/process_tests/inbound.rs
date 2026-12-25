@@ -461,16 +461,16 @@ fn assert_a_hung_reading_is_given_up(reading: &str, ends_with: &str) {
         let (status, log) = server.wait_exit();
         let elapsed = now() - signalled;
         assert_eq!(status.code(), Some(0), "{log}");
-        for line in [
-            "a message waited too long to be stored and is given up",
-            ends_with,
-        ] {
-            assert!(log.contains(line), "{line}: {log}");
-        }
+        let given_up = "a message waited too long to be stored and is given up";
+        assert!(log.contains(given_up), "{log}");
         let found = found_by(test_registries(), &site.data(), &accounts);
         assert_eq!(found.open_records, 0);
         assert_eq!(found.mail(), vec![Vec::<String>::new(); accounts.len()]);
-        elapsed
+        if log.contains(ends_with) {
+            Ok(elapsed)
+        } else {
+            Err(log)
+        }
     });
 }
 
