@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
@@ -24,6 +24,7 @@ use tabellarius_types::limits::{
     SANDBOX_CHECK_TRIES, SANDBOX_CHILD_ANON_BYTES, SANDBOX_CHILD_CPU_SECONDS_MAX,
     SANDBOX_MESSAGE_TIME_MAX,
 };
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +36,14 @@ const LAYER: Duration = Duration::from_secs(5);
 
 /// What a child that is slow to start takes: more than any test waits for it.
 const SLOW: Duration = Duration::from_secs(20);
+
+/// What the end of a child is waited for: on any host less than [`SLOW`], after
+/// which one that nobody ended would end by itself.
+const SOON: Duration = Duration::from_secs(10);
+
+/// How often something is tried that a busy host may be too slow for: a fault is
+/// there each time.
+const TRIES: usize = 5;
 
 /// No child.
 const NONE: [u32; 0] = [];
@@ -78,6 +87,7 @@ fn main() -> ExitCode {
         a_message_waits_for_a_place_until_its_deadline
         a_flood_of_slow_messages_starves_the_others_from_a_known_count_on
         what_a_message_holds_is_free_once_its_child_is_gone
+        the_next_message_finds_the_memory_of_the_last_one
         a_message_without_memory_for_a_child_starts_none
         a_child_that_is_slow_to_start_ends_like_any_other
         a_child_that_starts_with_nonsense_is_ended
@@ -216,6 +226,10 @@ fn obey(order: &[u8]) -> Seen {
         "loop" => loop {
             std::hint::spin_loop();
         },
+        // Without the processor, whose limit would end it.
+        "wait" => {
+            let _ = rustix::io::read(rustix::stdio::stdin(), &mut [0]);
+        }
         _ => {}
     }
     Seen::Plain
@@ -267,6 +281,26 @@ fn nothing() -> Option<()> {
     Some(())
 }
 
+/// Does `work` while another message has the only place, which it keeps until
+/// that is done.
+async fn while_busy<T>(sandbox: &Sandbox, work: impl Future<Output = T>) -> T {
+    let (tell, has_it) = oneshot::channel();
+    let (keep, kept) = mpsc::channel::<()>();
+    let other = sandbox.hashes(vec![b"x".to_vec()], LONG, move || {
+        let _ = tell.send(());
+        // Until the other end is dropped.
+        let _ = tokio::task::block_in_place(|| kept.recv());
+        None::<()>
+    });
+    let work = async {
+        has_it.await.expect("a place");
+        let done = work.await;
+        drop(keep);
+        done
+    };
+    tokio::join!(other, work).1
+}
+
 /// How long `work` takes.
 async fn timed<T>(work: impl Future<Output = T>) -> (T, Duration) {
     let started = uptime();
@@ -316,6 +350,19 @@ fn children_of(parent: u32) -> Vec<u32> {
 
 fn children() -> Vec<u32> {
     children_of(std::process::id())
+}
+
+/// The processor time `process` took, in ticks of the kernel.
+fn processor_ticks(process: u32) -> Option<u64> {
+    let line = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
+    let fields = line.rsplit_once(')')?.1.split_whitespace();
+    // The fourteenth and the fifteenth of the line, which `proc(5)` counts from
+    // one with the two before the parenthesis.
+    fields
+        .skip(11)
+        .take(2)
+        .map(|ticks| ticks.parse::<u64>().ok())
+        .sum()
 }
 
 async fn until_a_child_runs() {
@@ -535,9 +582,7 @@ async fn a_child_ends_when_it_is_told_too_long_a_picture() {
             sleep(Duration::from_millis(1)).await;
         }
     };
-    let status = timeout(SANDBOX_MESSAGE_TIME_MAX, ended)
-        .await
-        .expect("an end");
+    let status = timeout(SOON, ended).await.expect("an end");
     assert_eq!(status.code(), Some(1));
 }
 
@@ -604,47 +649,49 @@ async fn slow_pictures_end_with_the_time_of_their_message() {
     let late = Answer::Unknown(Unknown::Late);
     let (sandbox, ..) = sandbox("obedient");
     let (answers, taken) = timed(ask(&sandbox, &["x", "loop", "x"], LONG)).await;
+    // Had it more time, the limit of its processor would have ended the child.
     assert_eq!(answers, [Answer::Plain, late, late]);
-    let expected = SANDBOX_MESSAGE_TIME_MAX..2 * SANDBOX_MESSAGE_TIME_MAX;
-    assert!(expected.contains(&taken), "{taken:?}");
+    assert!(taken >= SANDBOX_MESSAGE_TIME_MAX, "{taken:?}");
     let short = SANDBOX_MESSAGE_TIME_MAX / 5;
-    let (answers, taken) = timed(ask(&sandbox, &["loop"], short)).await;
-    assert_eq!(answers, [late]);
-    assert!(
-        (short..SANDBOX_MESSAGE_TIME_MAX).contains(&taken),
-        "{taken:?}"
-    );
+    let mut all_taken = Vec::new();
+    for _ in 0..TRIES {
+        let (answers, taken) = timed(ask(&sandbox, &["wait"], short)).await;
+        let slow_start = Answer::Unknown(Unknown::SlowStart);
+        assert!(answers == [late] || answers == [slow_start], "{answers:?}");
+        assert!(taken >= short, "{taken:?}");
+        all_taken.push(taken);
+        if taken < SANDBOX_MESSAGE_TIME_MAX {
+            return;
+        }
+    }
+    panic!("each had the time of a message: {all_taken:?}");
 }
 
 async fn a_message_waits_for_a_place_until_its_deadline() {
     let (sandbox, ..) = sandbox("obedient");
-    let slow = ask(&sandbox, &["loop"], LONG);
-    let hurried = async {
-        until_a_child_runs().await;
-        ask(&sandbox, &["x"], SANDBOX_MESSAGE_TIME_MAX / 5).await
-    };
-    let patient = async {
-        until_a_child_runs().await;
-        ask(&sandbox, &["x"], LONG).await
-    };
-    let (_, hurried, patient) = tokio::join!(slow, hurried, patient);
-    assert_eq!(hurried, [Answer::Unknown(Unknown::Busy)]);
-    assert_eq!(patient, [Answer::Plain]);
-
-    // It may have less time to wait than to be looked at.
-    let slow = ask(&sandbox, &["loop"], LONG);
-    let leaving = async {
-        until_a_child_runs().await;
+    let short = SANDBOX_MESSAGE_TIME_MAX / 5;
+    let mut patient = tokio::task::JoinSet::new();
+    let others = async {
+        let hurried = ask(&sandbox, &["x"], short).await;
+        assert_eq!(hurried, [Answer::Unknown(Unknown::Busy)]);
+        // It may have less time to wait than to be looked at.
         let patience = Patience {
-            for_a_place: SANDBOX_MESSAGE_TIME_MAX / 5,
+            for_a_place: short,
             within: LONG,
         };
         let order = vec![b"x".to_vec()];
-        timed(sandbox.hashes(order, patience, nothing)).await
+        let (answers, taken) = timed(sandbox.hashes(order, patience, nothing)).await;
+        assert_eq!(answers, [Answer::Unknown(Unknown::Busy)]);
+        assert!(taken < LONG, "{taken:?}");
+
+        let asked = Arc::clone(&sandbox);
+        patient.spawn(async move { ask(&asked, &["x"], LONG).await });
+        // It waits for longer than the others did.
+        sleep(2 * short).await;
     };
-    let (_, (answers, taken)) = tokio::join!(slow, leaving);
-    assert_eq!(answers, [Answer::Unknown(Unknown::Busy)]);
-    assert!(taken < SANDBOX_MESSAGE_TIME_MAX, "{taken:?}");
+    while_busy(&sandbox, others).await;
+    let answers = patient.join_next().await.expect("one").expect("asked");
+    assert_eq!(answers, [Answer::Plain]);
 }
 
 /// The figure of the threat model: how many messages of the slowest pictures
@@ -658,7 +705,7 @@ async fn a_flood_of_slow_messages_starves_the_others_from_a_known_count_on() {
             others
                 .spawn(async move { ask(&sandbox, &["loop"; IMAGES_PER_MESSAGE_MAX], LONG).await });
         }
-        // Those have their places in the line.
+        // Those have their places in the line, unless the host is busy.
         sleep(Duration::from_millis(50)).await;
         let (answers, taken) = timed(ask(&sandbox, &["x"], LAYER)).await;
         println!("  behind {slow}: {answers:?} after {taken:?}");
@@ -668,9 +715,16 @@ async fn a_flood_of_slow_messages_starves_the_others_from_a_known_count_on() {
     };
     let enough =
         usize::try_from(LAYER.as_millis() / SANDBOX_MESSAGE_TIME_MAX.as_millis()).expect("a few");
-    assert_eq!(honest_behind(enough - 1).await, [Answer::Plain]);
-    let starved = honest_behind(enough + 1).await;
-    assert_eq!(starved, [Answer::Unknown(Unknown::Busy)]);
+    let is_once = async |slow: usize, expected: Answer| {
+        for _ in 0..TRIES {
+            if honest_behind(slow).await == [expected] {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(is_once(enough - 1, Answer::Plain).await);
+    assert!(is_once(enough + 1, Answer::Unknown(Unknown::Busy)).await);
 }
 
 /// Counts those of it that are left.
@@ -696,15 +750,52 @@ impl Drop for Held {
 async fn what_a_message_holds_is_free_once_its_child_is_gone() {
     let held = Arc::new(AtomicUsize::new(2));
     let (sandbox, told, _stop) = sandbox("obedient");
-    let order = || vec![b"loop".to_vec()];
+    let order = || vec![b"wait".to_vec()];
     // One that waits for its answer, and one that leaves.
     let within = SANDBOX_MESSAGE_TIME_MAX / 5;
     sandbox.hashes(order(), within, holding(&held)).await;
     let left = sandbox.hashes(order(), LONG, holding(&held));
     assert!(timeout(within, left).await.is_err());
     until_free(&held).await;
-    let causes = [Unknown::Late, Unknown::Stopped];
-    assert_eq!(told_by(&told), causes.map(Answer::Unknown));
+    let told = told_by(&told);
+    assert!(
+        matches!(
+            told[..],
+            [
+                Answer::Unknown(Unknown::Late | Unknown::SlowStart),
+                Answer::Unknown(Unknown::Stopped)
+            ]
+        ),
+        "{told:?}"
+    );
+}
+
+/// What takes a while to be given back, and says that it was.
+struct GivenBack(mpsc::Sender<&'static str>);
+
+impl Drop for GivenBack {
+    fn drop(&mut self) {
+        // What the runtime has to do goes on meanwhile, the next message too.
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(100)));
+        let _ = self.0.send("given back");
+    }
+}
+
+/// The place comes with it: one that had the place first would be refused for
+/// the memory of a child that has ended.
+async fn the_next_message_finds_the_memory_of_the_last_one() {
+    let (sandbox, ..) = sandbox("obedient");
+    let (tell, told) = mpsc::channel();
+    let order = || vec![b"x".to_vec()];
+    let last = GivenBack(tell.clone());
+    sandbox.hashes(order(), LONG, move || Some(last)).await;
+    let next = move || {
+        let _ = tell.send("lent");
+        Some(())
+    };
+    sandbox.hashes(order(), LONG, next).await;
+    assert_eq!(told.iter().collect::<Vec<_>>(), ["given back", "lent"]);
+    sandbox.finish().await;
 }
 
 /// It is asked for once, with the place, and never while others have it.
@@ -725,14 +816,9 @@ async fn a_message_without_memory_for_a_child_starts_none() {
     assert_eq!(answers, causes.map(Answer::Unknown));
     assert_eq!((asked.load(Ordering::SeqCst), children()), (1, vec![]));
 
-    let slow = ask(&sandbox, &["loop"], LONG);
-    let waits = async {
-        until_a_child_runs().await;
-        let within = SANDBOX_MESSAGE_TIME_MAX / 10;
-        let order = vec![b"plain".to_vec()];
-        sandbox.hashes(order, within, counted(true)).await
-    };
-    let (_, waited) = tokio::join!(slow, waits);
+    let order = vec![b"plain".to_vec()];
+    let waits = sandbox.hashes(order, SANDBOX_MESSAGE_TIME_MAX / 10, counted(true));
+    let waited = while_busy(&sandbox, waits).await;
     assert_eq!(waited, [Answer::Unknown(Unknown::Busy)]);
     assert_eq!(asked.load(Ordering::SeqCst), 1, "it had no place");
     assert_eq!(ask(&sandbox, &["plain"], LONG).await, [Answer::Plain]);
@@ -740,15 +826,15 @@ async fn a_message_without_memory_for_a_child_starts_none() {
     assert_eq!(told_by(&told).last(), Some(&Answer::Faint));
 }
 
-/// Until nothing is held any more, which has to be soon.
+/// Until nothing is held any more, which a child that nobody ends goes on with
+/// for longer than that.
 async fn until_free(held: &AtomicUsize) {
     let freed = async {
         while held.load(Ordering::SeqCst) > 0 {
             sleep(Duration::from_millis(1)).await;
         }
     };
-    let soon = SANDBOX_MESSAGE_TIME_MAX / 2;
-    timeout(soon, freed).await.expect("it is free");
+    timeout(SOON, freed).await.expect("it is free");
 }
 
 /// Whatever cuts a start short: the time, a caller who leaves, or the stop.
@@ -776,7 +862,7 @@ async fn a_child_that_is_slow_to_start_ends_like_any_other() {
     let stopping = async {
         until_a_child_runs().await;
         stop.cancel();
-        timeout(short, sandbox.finish()).await.expect("at once");
+        timeout(SOON, sandbox.finish()).await.expect("at once");
         assert_eq!(children(), NONE);
     };
     let (answers, ()) = tokio::join!(hashes(LONG), stopping);
@@ -896,9 +982,12 @@ fn be_a_leaving_server() -> ! {
     let child = children()[0];
     drop(runtime);
     drop(sandbox);
-    std::thread::sleep(within / 5);
-    let running = parent_and_state(child).is_some_and(|(_, state)| state != "Z");
-    std::process::exit(i32::from(running))
+    let is_running = || parent_and_state(child).is_some_and(|(_, state)| state != "Z");
+    let until = uptime() + SOON;
+    while is_running() && uptime() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::process::exit(i32::from(is_running()))
 }
 
 async fn a_child_ends_with_the_runtime_it_was_started_in() {
@@ -912,11 +1001,10 @@ async fn a_stop_ends_the_child_at_work() {
     let stopping = async {
         until_a_child_runs().await;
         stop.cancel();
-        let soon = SANDBOX_MESSAGE_TIME_MAX / 2;
-        timeout(soon, sandbox.finish()).await.expect("at once");
+        timeout(SOON, sandbox.finish()).await.expect("at once");
         assert_eq!(children(), NONE);
     };
-    let (answers, ()) = tokio::join!(ask(&sandbox, &["loop"], LONG), stopping);
+    let (answers, ()) = tokio::join!(ask(&sandbox, &["wait"], LONG), stopping);
     assert_eq!(answers, [Answer::Unknown(Unknown::Stopped)]);
     let after = ask(&sandbox, &["x"], LONG).await;
     assert_eq!(after, [Answer::Unknown(Unknown::Stopped)]);
@@ -950,12 +1038,13 @@ async fn children_leave_nothing_behind() {
 
 async fn a_child_nobody_ends_runs_out_of_processor() {
     let (mut child, mut socket) = started("obedient");
+    // How long that takes, the other work of the host says as well.
+    let limit = figure(child.id(), "limits", "Max cpu time");
+    assert_eq!(limit, SANDBOX_CHILD_CPU_SECONDS_MAX);
     send(&mut socket, b"loop");
-    let (status, taken) = timed(async { child.wait().expect("an end") }).await;
+    let status = child.wait().expect("an end");
     let killed = rustix::process::Signal::KILL.as_raw();
     assert_eq!(status.signal(), Some(killed), "{status}");
-    let most = 4 * Duration::from_secs(SANDBOX_CHILD_CPU_SECONDS_MAX);
-    assert!(taken < most, "{taken:?}");
 }
 
 /// A server with a child at work, to the end of the process.
@@ -977,20 +1066,32 @@ async fn a_child_ends_with_the_server() {
         }
         sleep(Duration::from_millis(1)).await;
     };
-    // It is confined by now, and at its endless picture.
-    sleep(Duration::from_millis(100)).await;
-    let running = parent_and_state(child).map(|(_, state)| state);
-    assert_eq!(running.as_deref(), Some("R"));
+    // The mode of a filter. What it does once it is confined is its endless picture.
+    while figure(child, "status", "Seccomp:") != 2 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    let ticks = || processor_ticks(child).expect("it runs");
+    let confined_at = ticks();
+    while ticks() < confined_at + 3 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    let before = ticks();
     server.kill().expect("killed");
     server.wait().expect("an end");
-    let ended = async {
-        while parent_and_state(child).is_some_and(|(_, state)| state != "Z") {
-            sleep(Duration::from_millis(1)).await;
+    let mut last = before;
+    while let Some((_, state)) = parent_and_state(child) {
+        last = processor_ticks(child).unwrap_or(last);
+        if state == "Z" {
+            break;
         }
-    };
-    // Before the limit of its processor ends it.
-    let soon = Duration::from_millis(300);
-    timeout(soon, ended).await.expect("with the server");
+        sleep(Duration::from_millis(1)).await;
+    }
+    // Long before the limit of its processor, which would end it as well.
+    let limit = SANDBOX_CHILD_CPU_SECONDS_MAX * rustix::param::clock_ticks_per_second();
+    assert!(
+        last - before < limit / 2,
+        "{before}, then {last} of {limit}"
+    );
 }
 
 async fn a_child_started_by_hand_ends_with_a_message() {

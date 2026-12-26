@@ -287,15 +287,17 @@ impl Sandbox {
 /// place among all the children.
 struct Message<L, H> {
     shared: Arc<Shared>,
-    place: Option<OwnedSemaphorePermit>,
-    /// Gives `lent` once the message has its place.
-    lend: Option<L>,
-    /// What stands for the memory of the child.
-    lent: Option<H>,
     /// The child, from its first moment on: whatever cuts its start short, it is
     /// here to be ended.
     running: Option<Running>,
     start: Start,
+    /// Gives `lent` once the message has its place.
+    lend: Option<L>,
+    /// What stands for the memory of the child.
+    lent: Option<H>,
+    /// Given up after `lent`, as the fields are dropped in this order: the next
+    /// message would find that memory still taken.
+    place: Option<OwnedSemaphorePermit>,
 }
 
 /// How a start of a child went: why it failed, or nothing when none was tried.
@@ -347,11 +349,11 @@ impl<H, L: FnOnce() -> Option<H>> Message<L, H> {
     const fn new(shared: Arc<Shared>, lend: L) -> Self {
         Self {
             shared,
-            place: None,
-            lend: Some(lend),
-            lent: None,
             running: None,
             start: None,
+            lend: Some(lend),
+            lent: None,
+            place: None,
         }
     }
 
