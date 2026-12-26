@@ -1,7 +1,7 @@
 //! What the commands print of the Shadow mode, and which source is refused.
 
-use tabellarius_admin::ShadowEnded;
-use tabellarius_spam::shadow::{Count, SampleCount};
+use tabellarius_admin::{ShadowEnded, Tunnel};
+use tabellarius_spam::shadow::{Count, Report, SampleCount, Waits, WithheldWeek};
 use tabellarius_types::peer::TrustedRelays;
 
 use super::*;
@@ -17,11 +17,11 @@ fn found() -> ShadowFound {
         name: name.to_owned(),
         count,
     };
-    ShadowFound {
+    let report = Report {
         first_at_unix_ms: Some(AT),
         last_at_unix_ms: Some(AT + DAY),
         is_lost: false,
-        labeled: 2,
+        weeks: Vec::new(),
         counts: vec![
             count(AT, "of-a-later-build", "x\u{1b}[31m", 1),
             count(AT, Counted::Verdict.name(), "junk", 3),
@@ -35,7 +35,199 @@ fn found() -> ShadowFound {
             label: None,
             count: 4,
         }],
+        withheld: Vec::new(),
+    };
+    ShadowFound {
+        labeled: 2,
+        ..report.into()
     }
+}
+
+fn week() -> WeekLabels {
+    WeekLabels {
+        week_unix_ms: AT,
+        inbox: 520,
+        inbox_in_sample: 520,
+        inbox_labeled: 52,
+        missed: 0,
+        undecided: 0,
+        missed_at_most: 28,
+        to_label: Some(370),
+        caught: 0,
+        caught_labeled: 0,
+        false_positives: 0,
+        known_false_positives: 0,
+        from_list: 0,
+        revised: 0,
+        not_drawn: 0,
+    }
+}
+
+#[test]
+fn a_week_says_what_is_known_and_what_may_be() {
+    let all = WeekLabels {
+        inbox_labeled: 520,
+        missed: 1,
+        missed_at_most: 1,
+        to_label: Some(0),
+        ..week()
+    };
+    let part = "52 of 520 are labelled, and none was spam. Up to 28 may have been missed \
+                (95 percent confidence).";
+    let more = |to_label, end: &str| (WeekLabels { to_label, ..week() }, format!("{part}{end}"));
+    for (week, expected) in [
+        (
+            all.clone(),
+            "All 520 messages that would have reached the Inbox are labelled. 1 was spam."
+                .to_owned(),
+        ),
+        (
+            WeekLabels { missed: 0, ..all },
+            "All 520 messages that would have reached the Inbox are labelled. None was spam."
+                .to_owned(),
+        ),
+        more(Some(370), " Label 370 more to show that it is one at most."),
+        more(Some(0), " That shows that it is one at most."),
+        more(
+            None,
+            " What the sample has is not enough to show that it is one at most.",
+        ),
+    ] {
+        assert_eq!(Missed(&week).to_string(), expected);
+    }
+}
+
+fn status(sample: ShadowSample, ended: Vec<ShadowEnded>) -> ShadowStatus {
+    ShadowStatus {
+        source: None,
+        sample,
+        problems: Vec::new(),
+        ended,
+    }
+}
+
+#[test]
+fn the_report_says_what_it_shows_and_what_it_does_not() {
+    let weeks = vec![WeekLabels {
+        undecided: 1,
+        caught: 15,
+        caught_labeled: 12,
+        false_positives: 2,
+        known_false_positives: 1,
+        from_list: 1,
+        revised: 3,
+        not_drawn: 4,
+        ..week()
+    }];
+    let mut running = ShadowFound { weeks, ..found() };
+    let count = |what: Counted, name: &str, count| Count {
+        week_unix_ms: AT,
+        what: what.name().to_owned(),
+        name: name.to_owned(),
+        count,
+    };
+    running.counts.extend([
+        count(Counted::Evaluated, "lists", 3),
+        count(Counted::NotEvaluated, "lists late", 1),
+        count(Counted::Evaluated, "links", 4),
+        count(Counted::Missed, "not-judged", 2),
+        count(Counted::Missed, "refused", 1),
+    ]);
+    let there = |found: &ShadowFound| {
+        let sample = ShadowSample::There {
+            ends_at_unix_ms: None,
+            found: Box::new(found.clone()),
+        };
+        Findings(&status(sample, Vec::new())).to_string()
+    };
+    let shown = there(&running);
+    for expected in [
+        "That the filter may be depended on: not shown yet\n",
+        "2 of 300 labels are there\n",
+        "No message came from a Known correspondent: no account knows anybody before mail and \
+         contacts are imported. That none was caught proves nothing.\n",
+        "The week of 2026-12-06: 4 copies, 4 in the sample\n",
+        "    3 more copies are in none of these numbers",
+        ": not judged 2, refused 1\n",
+        "    1 was opened and not labelled, and counted as spam.\n",
+        "12 of 15 that were caught are labelled. 2 were wanted, 1 of them",
+        "Nothing is said of 4 copies",
+        "counts as spam that may have been missed.\n",
+        "    The layer lists was not evaluated 1 of 4 times: late 1\n",
+        "This is about mail the live server let in. What it refused during SMTP is not here.\n",
+        "1 label was given from the list, by sender, subject and first words.\n",
+        "3 labels were changed after the filter's decision was seen.\n",
+    ] {
+        assert!(shown.contains(expected), "{expected}\n{shown}");
+    }
+    assert!(!shown.contains("The layer links"), "{shown}");
+    assert_eq!(shown.matches("SMTP is not here").count(), 1);
+    let mut open = running.clone();
+    open.weeks.clear();
+    for (waits, expected) in [
+        (Waits::UnderWay, "This week is not over"),
+        (Waits::Queue, "are in the queue without a label."),
+    ] {
+        open.withheld = vec![WithheldWeek {
+            week_unix_ms: AT,
+            waits,
+        }];
+        let shown = there(&open);
+        assert!(shown.contains("The week of 2026-12-06: 4 copies, 4 in the sample\n"));
+        assert!(shown.contains(expected), "{shown}");
+        assert!(!shown.contains("were caught are"));
+    }
+    let known = count(Counted::KnownCorrespondent, "inbox", 1);
+    running.counts.push(known);
+    assert!(!there(&running).contains("proves nothing"));
+}
+
+#[test]
+fn the_report_of_the_last_mode_that_ended_is_shown() {
+    let ended = |found| ShadowEnded {
+        ended_at_unix_ms: AT,
+        found,
+    };
+    let last = vec![ended(Some(found())), ended(None)];
+    for (status, expected) in [
+        (status(ShadowSample::None, last), "not shown yet"),
+        (status(ShadowSample::None, vec![ended(None)]), "cannot read"),
+        (
+            status(ShadowSample::None, Vec::new()),
+            "no Shadow mode ended",
+        ),
+        (
+            status(ShadowSample::Unreadable, Vec::new()),
+            "cannot be read",
+        ),
+    ] {
+        let shown = Findings(&status).to_string();
+        assert!(shown.contains(expected), "{shown}");
+    }
+}
+
+#[test]
+fn the_link_comes_with_the_way_to_it() {
+    let mut link = LabelingLinkMade {
+        url: "http://127.0.0.1:8725/shadow#token".to_owned().into(),
+        expires_at_unix_ms: AT,
+        tunnel: Some(Tunnel {
+            port: 8725,
+            mail_host: "mail.example.com".to_owned(),
+        }),
+        warnings: vec!["no certificate".to_owned()],
+    };
+    let shown = Link(&link).to_string();
+    let lines: Vec<_> = shown.lines().collect();
+    assert_eq!(lines[0], "warning: no certificate");
+    let tunnel = "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+                  -L 127.0.0.1:8725:127.0.0.1:8725 \
+                  <user>@mail.example.com";
+    assert_eq!(lines[2], tunnel);
+    assert!(lines[3].contains(&Utc(AT).to_string()));
+    assert_eq!(lines[4], "http://127.0.0.1:8725/shadow#token");
+    link.tunnel = None;
+    assert!(!Link(&link).to_string().contains("ssh"));
 }
 
 #[test]
@@ -44,7 +236,7 @@ fn the_status_says_how_the_mode_stands() {
         source: Some("192.0.2.25".parse().expect("an address")),
         sample: ShadowSample::There {
             ends_at_unix_ms: Some(AT + 90 * DAY),
-            found: found(),
+            found: Box::new(found()),
         },
         problems: vec!["no copy came\u{1b}".to_owned()],
         ended: vec![
@@ -81,8 +273,9 @@ fn the_status_says_how_the_mode_stands() {
     assert_eq!(counted[0], ["4", Counted::Message.name()]);
     assert_eq!(counted[1], ["8", Counted::Verdict.name(), "junk"]);
     assert_eq!(counted[2][..2], ["1", "of-a-later-build"]);
-    assert!(lines[9].contains("nothing is known"));
-    assert!(lines[11].contains("cannot read its report"));
+    assert!(lines[8].contains("admin shadow report"));
+    assert!(lines[10].contains("nothing is known"));
+    assert!(lines[12].contains("cannot read its report"));
     assert!(question(&status).contains("with 2 labels"));
 }
 
@@ -100,7 +293,7 @@ fn a_sample_that_is_empty_or_unreadable_says_so() {
         (
             ShadowSample::There {
                 ends_at_unix_ms: None,
-                found: empty,
+                found: Box::new(empty),
             },
             "there is a sample, and it is empty",
         ),

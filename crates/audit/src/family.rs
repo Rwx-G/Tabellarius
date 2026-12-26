@@ -262,7 +262,11 @@ impl RecordEntry {
             | Action::SpamRejectionLogRead
             | Action::SpamTextAdd
             | Action::SpamTextRemove
-            | Action::ShadowEnd => (None, None, false),
+            | Action::ShadowEnd
+            | Action::ShadowLabelingOpen => (None, None, false),
+            Action::ShadowSampleRead { messages } => {
+                (None, Some(format!("up to {messages} messages")), false)
+            }
             Action::AccountAppPasswordCreate { app_password } => {
                 (None, Some(app_password.to_string()), false)
             }

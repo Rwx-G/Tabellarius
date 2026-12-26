@@ -21,6 +21,7 @@ use tabellarius_types::limits::{
     CONTENT_PAGE_READ_MIN, CONTENT_PIECE_BYTES, CONTENT_WAIT, IMAGE_HEADER_MAX_BYTES,
     WEB_CONNECTION_LIFE, time_over_the_slowest_link,
 };
+use tabellarius_types::origin::WebOrigin;
 use tokio::time::timeout;
 
 use crate::disposition::attachment;
@@ -36,6 +37,9 @@ const RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
 
 const FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-dest");
 const RESOURCE_POLICY: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+/// What has a browser say to an origin that a page it frames came: a frame loads
+/// all the same when its host cannot be reached.
+const TIMING: HeaderName = HeaderName::from_static("timing-allow-origin");
 const SAME_ORIGIN: HeaderValue = HeaderValue::from_static("same-origin");
 
 /// The policy of what is no page: should a browser show it as one, it does
@@ -60,8 +64,12 @@ struct Inner {
     clock: Arc<dyn Clock>,
     site: Arc<dyn Site>,
     urls: ContentUrls,
-    /// That of a page, whose pictures and frame are of these hosts.
+    /// That of a page of an account, whose pictures and frame are of these hosts.
     page_policy: HeaderValue,
+    /// That of a page of the sample, whose frame is of the admin origin.
+    sample_policy: HeaderValue,
+    /// The admin origin, when there is one.
+    admin: Option<HeaderValue>,
     shares: Shares,
     /// The last message whose bytes were missed, and when.
     fault: Mutex<Option<(MessageId, Duration)>>,
@@ -136,22 +144,28 @@ pub fn protected(response: Response) -> Response {
 
 impl Content {
     /// The one of a server, for the names of `hosts`: the pages may be framed
-    /// by its web host, which is the mail host, and by nothing else.
+    /// by its web host, which is the mail host, and by nothing else. Those of the
+    /// sample of the Shadow mode may be by `admin` alone, and by nothing when it is
+    /// none.
     pub fn new(
         store: Arc<Store>,
         clock: Arc<dyn Clock>,
         hosts: &HostSet,
+        admin: Option<&WebOrigin>,
         site: Arc<dyn Site>,
     ) -> Self {
         // `'self'` would be the origin of the page, and a page in a sandbox has
         // none of its own: browsers do not agree on what it matches.
-        let policy = format!(
-            "default-src 'none'; img-src https://{}; style-src 'unsafe-inline'; \
-             base-uri 'none'; form-action 'none'; frame-ancestors https://{}; \
-             sandbox allow-popups allow-popups-to-escape-sandbox",
-            hosts.content_host(),
-            hosts.mail_host(),
-        );
+        let policy = |framed_by: &str| {
+            let policy = format!(
+                "default-src 'none'; img-src https://{}; style-src 'unsafe-inline'; \
+                 base-uri 'none'; form-action 'none'; frame-ancestors {framed_by}; \
+                 sandbox allow-popups allow-popups-to-escape-sandbox",
+                hosts.content_host(),
+            );
+            // The name of a host is letters, digits, hyphens and dots.
+            HeaderValue::try_from(policy).unwrap_or(FILE_POLICY)
+        };
         let urls = ContentUrls::new(
             Arc::clone(&store),
             Arc::clone(&clock),
@@ -162,8 +176,9 @@ impl Content {
             clock,
             site,
             urls,
-            // The name of a host is letters, digits, hyphens and dots.
-            page_policy: HeaderValue::try_from(policy).unwrap_or(FILE_POLICY),
+            page_policy: policy(&format!("https://{}", hosts.mail_host())),
+            sample_policy: policy(admin.map_or("'none'", WebOrigin::as_str)),
+            admin: admin.and_then(|admin| HeaderValue::try_from(admin.as_str()).ok()),
             shares: Shares::default(),
             fault: Mutex::new(None),
             full: Mutex::new(None),
@@ -453,7 +468,14 @@ impl Inner {
         let html = HeaderValue::from_static("text/html; charset=utf-8");
         headers.insert(header::CONTENT_TYPE, html);
         headers.insert(header::CONTENT_LENGTH, length.into());
-        headers.insert(header::CONTENT_SECURITY_POLICY, self.page_policy.clone());
+        let (policy, told) = match principal {
+            Principal::Account(_) => (&self.page_policy, None),
+            Principal::ShadowSample => (&self.sample_policy, self.admin.clone()),
+        };
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+        if let Some(admin) = told {
+            headers.insert(TIMING, admin);
+        }
         headers.insert(
             header::X_DNS_PREFETCH_CONTROL,
             HeaderValue::from_static("off"),

@@ -288,6 +288,14 @@ pub enum Action {
     /// somebody, or by the server at the end of its time. The entry does not say
     /// what was found, which the report keeps.
     ShadowEnd,
+    /// Somebody used the link that opens the labeling of the sample.
+    ShadowLabelingOpen,
+    /// Somebody is about to be shown messages of the sample. One entry covers
+    /// several, and does not tell which.
+    ShadowSampleRead {
+        /// How many at most.
+        messages: usize,
+    },
 }
 
 impl Action {
@@ -328,6 +336,8 @@ impl Action {
             Action::SpamTextAdd => "spam.text.add",
             Action::SpamTextRemove => "spam.text.remove",
             Action::ShadowEnd => "shadow.end",
+            Action::ShadowLabelingOpen => "shadow.labeling.open",
+            Action::ShadowSampleRead { .. } => "shadow.sample.read",
         }
     }
 }

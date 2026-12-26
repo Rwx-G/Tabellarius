@@ -34,3 +34,12 @@ Rows the supply-chain policy test checks against the tree built by
 | `unstated` | `data/good.bin` | https://example.org/good | 1 | a7273c9e9fc89d615c1d63fcb2b212707a2cc190ea47e8f7ce0723e1e1464532 | none |  |
 | `stated` | `data/good.bin` | https://example.org/good | 1 | a7273c9e9fc89d615c1d63fcb2b212707a2cc190ea47e8f7ce0723e1e1464532 | none | The source sets no licensing terms. |
 | `copyleft` | `data/good.bin` | https://example.org/good | 1 | a7273c9e9fc89d615c1d63fcb2b212707a2cc190ea47e8f7ce0723e1e1464532 | GPL-3.0-only |  |
+
+## Code in the pages
+
+| Package | Version | License |
+| --- | --- | --- |
+| `kept` | 1.0.0 | MIT |
+| `moved` | 1.0.0 | MIT |
+| `bare` | 1.0.0 | MIT |
+| `copyleft` | 1.0.0 | GPL-3.0-only |

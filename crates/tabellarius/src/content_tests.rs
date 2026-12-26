@@ -17,7 +17,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hyper::body::{Body as _, Bytes};
 use tabellarius_content::{
-    Awaited, Content, ContentUrl, Memory, Principal, SentWithin, Share, Site, shown_parts,
+    Awaited, Content, ContentUrl, Memory, SampleReader, SampleReads, SentWithin, Share, Site,
+    shown_parts,
 };
 use tabellarius_delivery::{
     CopiedRecipient, Delivery, IncomingMessage, Recipient, ReturnPath, ShadowCopy,
@@ -28,7 +29,7 @@ use tabellarius_spam::{
     Cause, Compute, Filter, Greylisting, Layers, Mail, ServerFindings, ServerLayer, ServerReport,
     ServerRound, Session, Thresholds, shadow,
 };
-use tabellarius_store::{DeliveredMessage, MailboxOp, MailboxRole, Store};
+use tabellarius_store::{DatabaseName, DeliveredMessage, MailboxOp, MailboxRole, Store};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
@@ -40,6 +41,7 @@ use tabellarius_types::limits::{
     HTML_SOURCE_MAX_BYTES, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SPAM_LAYER_TIME_MAX,
     WEB_CONNECTION_LIFE, time_over_the_slowest_link,
 };
+use tabellarius_types::origin::WebOrigin;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -57,6 +59,8 @@ use support::{Rng, add_account, change, domain, mailbox_of, start, system};
 
 const AT: i64 = 1_796_515_200_000;
 const HOST: &str = "content.mail.example.com";
+/// Of the page that frames those of the sample.
+const ADMIN_PORT: u16 = 8725;
 /// The longest wait of a test. It is no measure of speed.
 const PATIENCE: Duration = Duration::from_secs(120);
 
@@ -102,7 +106,15 @@ impl Stage {
             delivery: Arc::clone(&delivery),
         };
         let hosts = directory.hosts().borrow().clone();
-        let content = Content::new(Arc::clone(&store), clock.clone(), &hosts, Arc::new(site));
+        let admin = WebOrigin::loopback(ADMIN_PORT);
+        let site = Arc::new(site);
+        let content = Content::new(
+            Arc::clone(&store),
+            clock.clone(),
+            &hosts,
+            Some(&admin),
+            site,
+        );
         Self {
             root,
             clock,
@@ -134,7 +146,7 @@ impl Stage {
         let hosts = self.directory.hosts().borrow().clone();
         let store = Arc::clone(&self.store);
         let site = Arc::clone(&watched) as Arc<dyn Site>;
-        self.content = Content::new(store, self.clock.clone(), &hosts, site);
+        self.content = Content::new(store, self.clock.clone(), &hosts, None, site);
         watched
     }
 
@@ -1229,8 +1241,8 @@ async fn a_message_destroyed_while_it_is_opened_is_gone() {
 
 impl Stage {
     /// Has `text` judged as a copy of the Shadow mode, and gives the id it has in
-    /// the sample, with what the server put above it.
-    async fn sample(&self, text: &[u8]) -> (MessageId, Vec<u8>) {
+    /// the sample.
+    async fn sample(&self, text: &[u8]) -> MessageId {
         let origin = tabellarius_types::actor::Origin::System;
         let begun = self.store.begin_shadow(system(), origin, AT);
         begun.await.expect("begun");
@@ -1260,12 +1272,11 @@ impl Stage {
         };
         let judged = self.delivery.judge_copy(&self.store, copy).await;
         let judged = judged.expect("judged");
-        let above = judged.above.clone();
         let kept = shadow::keep(
             &self.store,
             shadow::Judged {
                 at_unix_ms: AT,
-                size: (above.len() + text.len()) as u64,
+                size: (judged.above.len() + text.len()) as u64,
                 server_version: "0.1.0",
                 sender: None,
                 client: None,
@@ -1281,7 +1292,19 @@ impl Stage {
             panic!("it is kept");
         };
         let id = NonZeroU64::new(id.cast_unsigned()).expect("not zero");
-        (MessageId::from_allocated(id), above)
+        MessageId::from_allocated(id)
+    }
+
+    /// The page of a message of the sample, for who labels it.
+    async fn page_of_sample(&self, id: MessageId) -> ContentUrl {
+        let host = DomainName::parse(HOST).expect("a name");
+        let reads = SampleReads::new(Arc::clone(&self.store), self.clock.clone(), host);
+        let reader = SampleReader {
+            actor: system(),
+            session: 1,
+        };
+        let id = i64::try_from(id.allocated().get()).expect("small");
+        reads.page(&reader, id).await.expect("signed")
     }
 
     async fn end_the_shadow_mode(&self) {
@@ -1292,22 +1315,39 @@ impl Stage {
     }
 }
 
-/// A message of the sample is shown as the mail of an account is, page, pictures
-/// and files, under the same headers. No account has it.
+/// A message of the sample is shown as the mail of an account is, its page and its
+/// pictures, but for who may frame it. No account has it.
 #[tokio::test]
 async fn a_message_of_the_sample_is_read_as_mail_is() {
     let stage = Stage::new("sampled").await;
     let letter = letter(b"pdf");
-    let (id, above) = stage.sample(&letter).await;
+    let id = stage.sample(&letter).await;
     let urls = stage.content.urls();
-    let sample = Principal::ShadowSample;
-    let page = urls.page(sample, id, CONTENT_URL_LIFE).expect("signed");
+    let page = stage.page_of_sample(id).await;
+    let reads = stage.store.read(DatabaseName::Global, |connection| {
+        connection.query_row(
+            "SELECT count(*) FROM audit_entries WHERE action = 'shadow.sample.read'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    });
+    assert_eq!(reads.await.expect("read"), 1, "nobody gets a page unseen");
     let mail = stage.deliver(&letter).await;
     let of_mail = stage.get(stage.page(&mail).as_str()).await;
     let shown = stage.get(page.as_str()).await;
     assert_eq!(shown.status(), StatusCode::OK);
     assert_protected(&shown);
-    assert_eq!(shown.headers(), of_mail.headers());
+    let mut headers = shown.headers().clone();
+    let policy = text(&headers, "content-security-policy").to_owned();
+    let mail_host = "frame-ancestors https://mail.example.com;";
+    let admin = format!("frame-ancestors http://127.0.0.1:{ADMIN_PORT};");
+    assert!(policy.contains(&admin), "{policy}");
+    let policy = policy.replace(&admin, mail_host).parse().expect("a value");
+    headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+    // The page that frames it learns that it came, which a refusal does not say.
+    let told = headers.remove("timing-allow-origin").expect("an origin");
+    assert_eq!(told, format!("http://127.0.0.1:{ADMIN_PORT}"));
+    assert_eq!(&headers, of_mail.headers());
     let shown = String::from_utf8(read(shown).await).expect("text");
     let picture = shown.split("src=\"").nth(1).expect("a picture");
     let picture = picture.split('"').next().expect("its URL");
@@ -1315,17 +1355,11 @@ async fn a_message_of_the_sample_is_read_as_mail_is() {
     assert_eq!(picture.status(), StatusCode::OK);
     assert_eq!(text(picture.headers(), "content-type"), "image/png");
 
-    let file = urls.download(sample, id, Some(PDF), CONTENT_URL_LIFE);
-    let file = stage.get(file.expect("signed").as_str()).await;
-    assert_eq!(read(file).await, b"pdf");
-    let whole = urls.download(sample, id, None, CONTENT_URL_LIFE);
-    let whole = stage.get(whole.expect("signed").as_str()).await;
-    assert_eq!(read(whole).await, [above, letter].concat());
-
     // An account and the sample do not have each other's messages.
-    let (other, _) = stage.sample(b"Subject: other\r\n\r\nThe text.\r\n").await;
+    let other = stage.sample(b"Subject: other\r\n\r\nThe text.\r\n").await;
     let missed = urls.page(stage.user, other, CONTENT_URL_LIFE);
     let missed = stage.get(missed.expect("signed").as_str()).await;
+    assert!(!missed.headers().contains_key("timing-allow-origin"));
     assert_refused(missed, StatusCode::NOT_FOUND).await;
 }
 
@@ -1335,18 +1369,14 @@ async fn a_message_of_the_sample_is_read_as_mail_is() {
 async fn the_end_of_the_shadow_mode_ends_what_shows_its_sample() {
     let (captured, _guard) = capture();
     let stage = Stage::new("unsampled").await;
-    let (long, _) = stage.sample(&long_text()).await;
+    let long = stage.sample(&long_text()).await;
     let mut short = b"Content-Type: text/plain\r\n\r\n".to_vec();
     short.resize(CONTENT_PAGE_IN_MEMORY_BYTES - 1_000, b'a');
-    let (short, _) = stage.sample(&short).await;
-    let urls = stage.content.urls();
-    let sample = Principal::ShadowSample;
+    let short = stage.sample(&short).await;
     let urls = [
-        urls.page(sample, long, CONTENT_URL_LIFE),
-        urls.download(sample, long, None, CONTENT_URL_LIFE),
-        urls.page(sample, short, CONTENT_URL_LIFE),
+        stage.page_of_sample(long).await,
+        stage.page_of_sample(short).await,
     ];
-    let urls = urls.map(|url| url.expect("signed"));
     let mut held = Vec::new();
     for url in &urls {
         let mut response = stage.get(url.as_str()).await;
@@ -1753,7 +1783,7 @@ async fn read_beside(flood: Flood, time: Duration) {
         stage.delivery = Arc::new(delivery);
         let hosts = stage.directory.hosts().borrow().clone();
         let (store, site) = (Arc::clone(&stage.store), Arc::new(stage.site()));
-        stage.content = Content::new(store, stage.clock.clone(), &hosts, site);
+        stage.content = Content::new(store, stage.clock.clone(), &hosts, None, site);
     }
     let sink = stage.other("sink").await;
     let stage = Arc::new(stage);

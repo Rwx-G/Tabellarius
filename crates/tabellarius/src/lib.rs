@@ -54,6 +54,7 @@ mod spam;
 mod spam_reports;
 mod supervisor;
 mod watchdog;
+mod web_pages;
 
 #[cfg(test)]
 mod content_tests;
@@ -342,6 +343,8 @@ fn show_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Failed> 
 fn administer_shadow(server: &AdminClient, command: &ShadowCommand) -> Result<(), Failed> {
     match command {
         ShadowCommand::Status => print(shadow_reports::Status(&server.shadow()?)),
+        ShadowCommand::Label => print(shadow_reports::Link(&server.labeling_link()?)),
+        ShadowCommand::Report => print(shadow_reports::Findings(&server.shadow_report()?)),
         ShadowCommand::End { yes, lost, reason } => {
             let not_ended = |problem: &dyn std::fmt::Display| Failed {
                 status: exit_status::FAILURE,

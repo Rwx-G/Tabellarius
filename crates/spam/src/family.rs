@@ -321,16 +321,25 @@ impl OpFamily for SpamFamily {
             database: DatabaseKind::Shadow,
             // `is_caught` is of a message that Junk or a refusal kept from somebody,
             // and `is_inboxed` of one that would have come to the Inbox of somebody:
-            // one can be both. `size` is that of the blob and the details. `id` is
-            // drawn too.
+            // one can be both. `is_known` is of one that is caught where its author is
+            // a Known correspondent. `size` is that of the blob and the details.
+            // `is_opened` is whether somebody was shown the message, and
+            // `label_from` whether its label was given with that or from a list.
+            // `is_told` is whether the decision of the filter was shown, and
+            // `is_revised` whether the label changed after that. `id` is drawn too.
             schema: "CREATE TABLE spam_shadow_messages (
                      id INTEGER PRIMARY KEY,
                      at INTEGER NOT NULL,
                      draw INTEGER NOT NULL,
                      is_caught INTEGER NOT NULL,
                      is_inboxed INTEGER NOT NULL,
+                     is_known INTEGER NOT NULL,
                      size INTEGER NOT NULL,
                      label TEXT,
+                     label_from TEXT,
+                     is_opened INTEGER NOT NULL DEFAULT 0,
+                     is_told INTEGER NOT NULL DEFAULT 0,
+                     is_revised INTEGER NOT NULL DEFAULT 0,
                      blob TEXT NOT NULL,
                      details BLOB NOT NULL
                  ) STRICT;

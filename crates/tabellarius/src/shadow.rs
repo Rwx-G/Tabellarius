@@ -352,7 +352,7 @@ impl Shadow {
         match ended.await {
             Ok(ended) => {
                 tracing::warn!(
-                    labeled = ended.report.labeled(),
+                    labeled = ended.report.progress().labeled,
                     "Shadow mode ended by itself: its sample is destroyed, with its labels, and its report is kept"
                 );
                 if let Some(error) = &ended.files_left {

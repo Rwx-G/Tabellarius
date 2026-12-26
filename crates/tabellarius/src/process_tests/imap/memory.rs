@@ -6,6 +6,7 @@ use tabellarius_types::limits::{
 };
 
 use super::super::inbound::{SENDER, bring};
+use super::super::labeling::ADDRESS_OF_ADMIN;
 use super::*;
 use crate::imap::tests::mail_store::fill;
 use crate::listeners::Protocol;
@@ -81,7 +82,10 @@ fn the_idle_reference_load_stays_within_the_memory_ceiling() {
     let site = Site::new();
     let mut listeners = String::new();
     let addresses = Protocol::ALL.map(|protocol| {
-        let address = free_address();
+        let address = match protocol.public_port() {
+            Some(_) => free_address(),
+            None => ADDRESS_OF_ADMIN.parse().expect("an address"),
+        };
         listeners += &listener(protocol.name(), address);
         (protocol.name(), address)
     });

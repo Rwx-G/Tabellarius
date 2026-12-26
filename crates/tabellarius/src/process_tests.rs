@@ -11,6 +11,7 @@ mod content;
 mod harness;
 mod imap;
 pub(crate) mod inbound;
+mod labeling;
 mod pruning;
 mod reputation;
 mod sandbox;
@@ -84,7 +85,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use self::harness::{
-    ADDRESS, FOREIGN_UID, PANIC_PAYLOAD, RELEASE_FILE, SERVICE_UID, Server, Site,
+    ADDRESS, ADDRESS_VARIABLE, FOREIGN_UID, PANIC_PAYLOAD, RELEASE_FILE, SERVICE_UID, Server, Site,
     assert_no_personal_data, now, wait_until,
 };
 use crate::admin_socket::{AdminSocket, Service};

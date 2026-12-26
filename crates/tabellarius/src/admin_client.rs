@@ -22,11 +22,12 @@ use tabellarius_admin::{
     CERTIFICATES_PATH, CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen, CertificateGroup,
     CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH, DnsRecordToPublish, DnssecState,
     DomainAddition, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState,
-    IssuedLink, KeyOutcome, Leading, Listed, MTA_STS_MODE_SEGMENT, MessageName, MtaStsModeChange,
-    MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT,
-    PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH,
-    REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal,
-    ReputationKeyChange, ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH,
+    IssuedLink, KeyOutcome, LABELING_LINK_PATH, LabelingLinkMade, LabelingLinkRequest, Leading,
+    Listed, MTA_STS_MODE_SEGMENT, MessageName, MtaStsModeChange, MtaStsModeSet, NameAddition,
+    NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued,
+    PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH,
+    REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal, ReputationKeyChange,
+    ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH,
     SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView,
     SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding, ShadowStatus,
     SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status, TARGETS_SEGMENT, UseView,
@@ -487,6 +488,17 @@ impl AdminClient {
     /// How the Shadow mode stands.
     pub(crate) fn shadow(&self) -> Result<ShadowStatus, ClientError> {
         self.call(Method::GET, SHADOW_PATH, Bytes::new())
+    }
+
+    /// How it stands, with what the labels show.
+    pub(crate) fn shadow_report(&self) -> Result<ShadowStatus, ClientError> {
+        self.call(Method::POST, SHADOW_REPORT_PATH, Bytes::new())
+    }
+
+    /// Makes a link that opens the sample of the Shadow mode in a browser.
+    pub(crate) fn labeling_link(&self) -> Result<LabelingLinkMade, ClientError> {
+        let request = LabelingLinkRequest {};
+        self.send(Method::POST, LABELING_LINK_PATH, &request)
     }
 
     /// Ends the Shadow mode for `reason`, though its sample cannot be read when

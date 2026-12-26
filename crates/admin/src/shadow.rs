@@ -14,11 +14,15 @@ use tabellarius_config::{SetError, Settings};
 use tabellarius_http::problem;
 use tabellarius_spam::Cause;
 use tabellarius_spam::shadow::{
-    self, Age, Count, Counted, Ended, Missed, MissedCopies, NotKept, Report, SampleCount,
+    self, Count, Counted, Ended, Missed, MissedCopies, NotKept, Proof, Report, WeekLabels,
+    WithheldWeek,
 };
 use tabellarius_store::{Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
-use tabellarius_types::limits::SHADOW_SILENCE_ALERT;
+use tabellarius_types::limits::{
+    SHADOW_PROOF_DAYS, SHADOW_PROOF_LABELS, SHADOW_PROOF_MISSED_PER_WEEK, SHADOW_PROOF_SPAM,
+    SHADOW_SILENCE_ALERT,
+};
 
 use crate::domains::{Body, acting};
 use crate::failure::{Refused, store_failure};
@@ -62,7 +66,7 @@ pub enum ShadowSample {
         /// the first copy, and the alert of the end has its time before.
         ends_at_unix_ms: Option<i64>,
         /// What it has.
-        found: ShadowFound,
+        found: Box<ShadowFound>,
     },
 }
 
@@ -78,10 +82,54 @@ pub struct ShadowFound {
     pub is_lost: bool,
     /// How many messages of the sample have a label.
     pub labeled: u64,
+    /// How many of these labels say spam.
+    pub labeled_spam: u64,
     /// What was counted, by week.
     pub counts: Vec<Count>,
-    /// What the sample has, or had, by week.
-    pub sample: Vec<SampleCount>,
+    /// How many messages the sample has, or had, by week.
+    pub sample: Vec<SampleWeek>,
+    /// What the labels show, by week.
+    pub weeks: Vec<WeekLabels>,
+    /// The weeks of which it says nothing that tells what the filter decided. A
+    /// [`ShadowStatus`] says it of none, unless it was asked for the report.
+    pub withheld: Vec<WithheldWeek>,
+    /// Whether they show that the filter may be depended on.
+    pub proof: Proof,
+    /// What they have to show for that.
+    pub needs: ProofNeeds,
+}
+
+/// What the sample has of a week.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleWeek {
+    /// When the week began (UTC Unix milliseconds).
+    pub week_unix_ms: i64,
+    /// The messages.
+    pub messages: u64,
+}
+
+/// What the labels have to show before a server depends on the filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofNeeds {
+    /// For how many days copies came.
+    pub days: i64,
+    /// How many labels there are.
+    pub labels: u64,
+    /// How many of them say spam.
+    pub spam: u64,
+    /// How much spam may be missed in a week.
+    pub missed_per_week: u64,
+}
+
+impl Default for ProofNeeds {
+    fn default() -> Self {
+        Self {
+            days: SHADOW_PROOF_DAYS,
+            labels: SHADOW_PROOF_LABELS,
+            spam: SHADOW_PROOF_SPAM,
+            missed_per_week: SHADOW_PROOF_MISSED_PER_WEEK,
+        }
+    }
 }
 
 /// A Shadow mode that ended.
@@ -116,13 +164,29 @@ pub struct ShadowEnd {
 
 impl From<Report> for ShadowFound {
     fn from(report: Report) -> Self {
+        let mut sample = BTreeMap::<i64, u64>::new();
+        for alike in &report.sample {
+            *sample.entry(alike.week_unix_ms).or_default() += alike.count;
+        }
+        let sample = sample
+            .into_iter()
+            .map(|(week_unix_ms, messages)| SampleWeek {
+                week_unix_ms,
+                messages,
+            });
+        let progress = report.progress();
         Self {
             first_at_unix_ms: report.first_at_unix_ms,
             last_at_unix_ms: report.last_at_unix_ms,
             is_lost: report.is_lost,
-            labeled: report.labeled(),
+            labeled: progress.labeled,
+            labeled_spam: progress.spam,
+            proof: report.proof(),
             counts: report.counts,
-            sample: report.sample,
+            sample: sample.collect(),
+            weeks: report.weeks,
+            withheld: report.withheld,
+            needs: ProofNeeds::default(),
         }
     }
 }
@@ -299,25 +363,36 @@ fn problems(
     problems
 }
 
-/// What the mode that is on found, and how old it is.
-async fn found(store: &Store) -> Result<(Report, Option<Age>), StoreError> {
-    Ok((shadow::report(store).await?, shadow::span(store).await?))
+pub(crate) async fn status(_: LocalPeer, State(admin): State<Arc<Admin>>) -> Response {
+    let report = async { Ok(shadow::report(&admin.store).await?.without_outcomes()) };
+    stands(&admin, report).await
 }
 
-pub(crate) async fn status(_: LocalPeer, State(admin): State<Arc<Admin>>) -> Response {
+/// The same with what the labels show, which counts as shown from then on.
+pub(crate) async fn report(_: LocalPeer, State(admin): State<Arc<Admin>>) -> Response {
+    let now = admin.clock.now_unix_ms();
+    stands(&admin, shadow::tell(&admin.store, now)).await
+}
+
+/// How the mode stands, by its `report`.
+async fn stands(
+    admin: &Admin,
+    report: impl Future<Output = Result<Report, StoreError>>,
+) -> Response {
     let ShadowSource { read, missed, .. } = &admin.shadow;
     let source = read();
     let now = admin.clock.now_unix_ms();
     // Those that cannot be written are told all the same.
     let _ = missed.write(&admin.store, now).await;
-    let (sample, problems) = match found(&admin.store).await {
+    let found = async { Ok((report.await?, shadow::span(&admin.store).await?)) };
+    let (sample, problems) = match found.await {
         Ok((report, age)) => {
             let problems = problems(source, missed, Some(&report), now);
             let aged_to = admin.store.prune_time_unix_ms().unwrap_or(now);
             let ends = age.map(|age| age.ends_at(aged_to));
             let sample = ShadowSample::There {
                 ends_at_unix_ms: ends,
-                found: report.into(),
+                found: Box::new(report.into()),
             };
             (sample, problems)
         }

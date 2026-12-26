@@ -47,6 +47,8 @@ volumes:
   certs: {}
   # The log of the peer MTA, for the tests of the mail.
   peer-log: {}
+  # The key that leads to the site of `run.sh labeling`, and that of its host.
+  labeling-keys: {}
   # The site of the server of `run.sh online`, made without a network.
   online-site: {}
 
@@ -357,6 +359,61 @@ services:
       - ../../crates/mime/tests/markup/attacks:/markup/attacks:ro
       - ../../crates/mime/tests/markup/mail:/markup/mail:ro
       - ./browser/probes:/markup/probes:ro
+      - ./browser/resolv.conf:/etc/resolv.conf:ro
+    networks:
+      - e2e
+
+  # What `run.sh labeling` opens: a server with a made sample of the Shadow mode,
+  # on a host with an OpenSSH server.
+  labeling-site:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      target: labeling
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["labeling"]
+    user: "0"
+    environment:
+      TABELLARIUS_E2E_ADDRESS: 10.253.53.83
+    volumes:
+      - labeling-keys:/keys
+    healthcheck:
+      # It listens once the server is ready.
+      test: ["CMD", "bash", "-c", "grep -q ':1F90 ' /proc/net/tcp"]
+      interval: 1s
+      timeout: 2s
+      retries: 120
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.83
+
+  # The browsers that label it, with the rights of those of `browser`.
+  labeler:
+    build: ./browser
+    init: true
+    profiles: ["labeling"]
+    user: "0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - NET_ADMIN
+      - NET_RAW
+      - SETGID
+      - SETPCAP
+      - SETUID
+    # Of the loopback alone: the network of the harness has none.
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+    # Chromium keeps its pages there, for which the default is too small.
+    shm_size: 1g
+    environment:
+      TABELLARIUS_E2E_ADDRESS: 10.253.53.83
+    command: ["sh", "/browser/start.sh", "label.mjs"]
+    volumes:
+      - labeling-keys:/keys:ro
       - ./browser/resolv.conf:/etc/resolv.conf:ro
     networks:
       - e2e

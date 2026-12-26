@@ -1,12 +1,13 @@
 """Checks the release binary, for the release tier of scripts/check.sh:
 
-    python3 scripts/check_release_binary.py <binary>
+    python3 scripts/check_release_binary.py <binary> <pages>
 
 The binary is under 80 MB (NFR-8), and each file of the `Embedded data` table
 of THIRD_PARTY.md has the digest of its row and is in it once, in a section the
 running server cannot write to: the file itself, or for a file the build makes a
-table of, the part of that table TABLES names. It reads the resolv.conf of its host, and not
-the one the binaries of the tests are built with.
+table of, the part of that table TABLES names. It reads the resolv.conf of its
+host, and not the one the binaries of the tests are built with. Its pages are
+those of <pages>, another build of the web interface: each file, byte for byte.
 """
 
 import hashlib
@@ -75,10 +76,20 @@ def confusable_characters(data):
 TABLES = {"crates/types/data/confusables.txt": confusable_characters}
 
 
-def problems(binary, data_sets, test_path):
+def built_pages(directory):
+    """The name and the bytes of each file of the pages in `directory`: the
+    shell, and what it loads, in each form that is sent."""
+    files = [directory / "index.html", *sorted((directory / "assets").iterdir())]
+    return [(file.name, file.read_bytes()) for file in files]
+
+
+def problems(binary, data_sets, test_path, pages):
     """What is wrong with `binary`, which must hold `data_sets`: the name,
-    the bytes and the recorded digest of each file. `test_path` is what only a
-    binary of the tests holds."""
+    the bytes and the recorded digest of each. `test_path` is what only a
+    binary of the tests holds, and `pages` the files it must have."""
+    for name, data in pages:
+        if data not in binary:
+            yield f"the binary has not the `{name}` of another build of the pages"
     if test_path.encode() in binary:
         yield f"the binary was built for the tests: it reads {test_path}"
     if len(binary) >= BINARY_LIMIT_BYTES:
@@ -97,22 +108,24 @@ def problems(binary, data_sets, test_path):
             yield f"`{name}` is not in a read-only section of the binary"
 
 
-def main(path):
+def main(path, directory):
     binary = pathlib.Path(path).read_bytes()
     print(f"{path} has {len(binary)} bytes")
     rows = embedded_data((ROOT / "THIRD_PARTY.md").read_text(encoding="utf-8"))
     data_sets = [(file, (ROOT / file).read_bytes(), digest) for file, digest in rows]
     test_path = test_resolv_conf(TEST_HARNESS.read_text(encoding="utf-8"))
-    found = list(problems(binary, data_sets, test_path))
+    pages = built_pages(pathlib.Path(directory))
+    found = list(problems(binary, data_sets, test_path, pages))
     for problem in found:
         print(f"FAIL: {problem}", file=sys.stderr)
     if not found:
         for file, digest in rows:
             print(f"it holds `{file}` once, read-only, from the file with SHA-256 {digest}")
+        print(f"it holds the {len(pages)} files of the pages")
     return 1 if found else 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 scripts/check_release_binary.py <binary>")
-    sys.exit(main(sys.argv[1]))
+    if len(sys.argv) != 3:
+        sys.exit("usage: python3 scripts/check_release_binary.py <binary> <pages>")
+    sys.exit(main(*sys.argv[1:]))

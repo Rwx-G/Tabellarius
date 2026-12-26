@@ -20,7 +20,9 @@ mod audit;
 mod certificates;
 mod domains;
 mod failure;
+mod labeling;
 mod page;
+mod pages;
 mod principal;
 mod reputation;
 mod settings;
@@ -72,6 +74,14 @@ pub use domains::{
     DomainVerification, DomainView, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
     Removal,
 };
+pub use labeling::{
+    After, CorrespondentView, DecidedView, DetailsView, DifferenceView, DifferencesView, FileView,
+    LABELING_PATH, LabelChange, LabelNow, Labeled, Labeling, LabelingLinkMade, LabelingLinkRequest,
+    Labels, MESSAGE_GONE, MODE_ENDED, MessageView, NOT_LABELED, NextView, PROBLEM_CODE,
+    ProgressView, Redemption, RowView, SampleId, SessionView, Tunnel, ViewAddress, WeekLeftView,
+    WeekView, WeeksView, WhichSampled, WhichWeek,
+};
+pub use pages::LABELING_PAGES;
 pub use principal::{LocalPeer, for_local_peer};
 pub use reputation::{
     KeyOutcome, KindView, ReputationKeyChange, ReputationKeyChanged, ReputationTest,
@@ -79,8 +89,8 @@ pub use reputation::{
 };
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use shadow::{
-    ShadowEnd, ShadowEnded, ShadowEnding, ShadowFound, ShadowSample, ShadowSource, ShadowStatus,
-    end_shadow,
+    ProofNeeds, SampleWeek, ShadowEnd, ShadowEnded, ShadowEnding, ShadowFound, ShadowSample,
+    ShadowSource, ShadowStatus, end_shadow,
 };
 pub use spam::{
     JudgedLayerView, MessageName, MessagePlace, MethodView, RejectionList, RejectionSearch,
@@ -176,6 +186,13 @@ pub const SPAM_TEXTS_PATH: &str = "/spam/texts";
 /// The path of the [`ShadowStatus`], under [`API_PREFIX`], which a
 /// [`ShadowEnding`] deletes.
 pub const SHADOW_PATH: &str = "/shadow";
+/// `POST` gives how the Shadow mode stands with what the labels show, a
+/// [`ShadowStatus`]. The sample keeps that it was shown.
+pub const SHADOW_REPORT_PATH: &str = "/shadow/report";
+
+/// Where a [`LabelingLinkRequest`] is posted, under [`API_PREFIX`], which gives a
+/// [`LabelingLinkMade`].
+pub const LABELING_LINK_PATH: &str = "/shadow/labeling-link";
 
 /// Where an [`Activation`] is posted, under [`API_PREFIX`]: the link says of
 /// which account it is.
@@ -231,6 +248,8 @@ pub struct Admin {
     pub setting_refusal: SettingRefusal,
     /// Where the copies of the Shadow mode come from.
     pub shadow: ShadowSource,
+    /// Where its sample is labeled.
+    pub labeling: Arc<Labeling>,
 }
 
 /// Judges the value of a setting, as [`Admin::setting_refusal`] says.
@@ -315,6 +334,8 @@ pub fn router(admin: Admin) -> Router {
             delete(spam::remove_text),
         )
         .route(SHADOW_PATH, get(shadow::status).delete(shadow::end))
+        .route(SHADOW_REPORT_PATH, post(shadow::report))
+        .route(LABELING_LINK_PATH, post(labeling::make_link))
         .route(ACTIVATION_PATH, post(activation::activate))
         .route(
             &format!("{REPUTATION_KEYS_PATH}/{{provider}}"),

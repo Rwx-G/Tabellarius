@@ -4,6 +4,7 @@ import hashlib
 import pathlib
 import struct
 import sys
+import tempfile
 import unittest
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent.parent
@@ -14,6 +15,7 @@ import check_release_binary as checked  # noqa: E402
 LOADED = checked.SECTION_LOADED
 WRITABLE = checked.SECTION_WRITABLE
 DATA = b"embedded" * 4
+PAGES = [("index.html", b"<!doctype html>"), ("index-1.js.br", b"\x1b\x07script")]
 DIGEST = hashlib.sha256(DATA).hexdigest()
 TEST_PATH = checked.test_resolv_conf(checked.TEST_HARNESS.read_text(encoding="utf-8"))
 
@@ -34,7 +36,9 @@ def elf(*sections):
 
 
 def problems(binary, digest=DIGEST):
-    return list(checked.problems(binary, [("list", DATA, digest)], TEST_PATH))
+    """Those of `binary` once pages are added to it."""
+    binary += b"".join(data for _, data in PAGES)
+    return list(checked.problems(binary, [("list", DATA, digest)], TEST_PATH, PAGES))
 
 
 class ReleaseBinary(unittest.TestCase):
@@ -63,6 +67,24 @@ class ReleaseBinary(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("built for the tests", found[0])
 
+    def test_a_binary_with_other_pages_or_none_is_refused(self):
+        data_sets = [("list", DATA, DIGEST)]
+        binary = elf((LOADED, DATA))
+        for altered, missing in ((b"", PAGES), (PAGES[0][1] + b"\x1b\x07other", PAGES[1:])):
+            found = list(checked.problems(binary + altered, data_sets, TEST_PATH, PAGES))
+            self.assertEqual(len(found), len(missing))
+            for problem, (name, _) in zip(found, missing):
+                self.assertIn(f"`{name}`", problem)
+
+    def test_the_pages_of_a_build_are_the_shell_and_all_it_loads(self):
+        with tempfile.TemporaryDirectory() as made:
+            directory = pathlib.Path(made)
+            (directory / "assets").mkdir()
+            for name in ("index.html", "licenses.md", "assets/a.js", "assets/a.js.br"):
+                (directory / name).write_text(name)
+            names = [name for name, _ in checked.built_pages(directory)]
+            self.assertEqual(names, ["index.html", "a.js", "a.js.br"])
+
     def test_another_digest_than_that_of_the_row_is_refused(self):
         found = problems(elf((LOADED, DATA)), "0" * 64)
         self.assertIn("digest", found[0])
@@ -74,12 +96,12 @@ class ReleaseBinary(unittest.TestCase):
         rows = [(name, data, hashlib.sha256(data).hexdigest())]
         table = struct.pack("<3I", 0x30, 0x42, 0x1D400)
         self.assertEqual(
-            list(checked.problems(elf((LOADED, table)), rows, TEST_PATH)), []
+            list(checked.problems(elf((LOADED, table)), rows, TEST_PATH, [])), []
         )
         for held, wrong in ((data, "0 times"), (table * 2, "2 times")):
-            [found] = checked.problems(elf((LOADED, held)), rows, TEST_PATH)
+            [found] = checked.problems(elf((LOADED, held)), rows, TEST_PATH, [])
             self.assertIn(wrong, found)
-        [found] = checked.problems(elf((LOADED | WRITABLE, table)), rows, TEST_PATH)
+        [found] = checked.problems(elf((LOADED | WRITABLE, table)), rows, TEST_PATH, [])
         self.assertIn("read-only section", found)
 
     def test_each_file_made_into_a_table_has_a_row_and_characters(self):
@@ -91,7 +113,7 @@ class ReleaseBinary(unittest.TestCase):
 
     def test_a_binary_of_80_megabytes_is_refused(self):
         empty = len(elf((LOADED, DATA), (0, b"")))
-        room = 80_000_000 - empty
+        room = 80_000_000 - empty - sum(len(data) for _, data in PAGES)
         largest = elf((LOADED, DATA), (0, bytes(room - 1)))
         self.assertEqual(problems(largest), [])
         over = elf((LOADED, DATA), (0, bytes(room)))

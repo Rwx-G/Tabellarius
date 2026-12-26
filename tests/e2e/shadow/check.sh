@@ -368,7 +368,7 @@ step status
 says "^Shadow mode is on, for the copies of $ADDRESS$"
 ! grep -q '^problem:' <<< "$SAID" || fail "a problem: $SAID"
 # Each copy was for people who have no account here.
-[ "$(counted 'verdict inbox')" -gt 0 ] || fail "no verdict"
+[ "$(counted verdict)" -gt 0 ] || fail "no verdict"
 send user02-alone "The text." "user02@$DOMAIN"
 within "$PATIENCE" has_mail user02 user02-alone || fail "the live server delivers no mail"
 step all
@@ -387,6 +387,8 @@ is_copied spam
 ! has_mail user01 spam || fail "the spam was delivered"
 ! has_mail user01 dropped || fail "the spam was delivered"
 ok "what amavis discards is copied once it is told, and still discarded"
+step status
+! grep -q -e 'inbox' -e 'junk' <<< "$SAID" || fail "the status tells a decision: $SAID"
 
 # What people send, to each other too, is not copied.
 PORT=587 SENDER="$RECIPIENT" send submitted "The text." "user02@$DOMAIN"

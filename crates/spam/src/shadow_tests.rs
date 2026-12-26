@@ -19,7 +19,10 @@ use super::keep::{Drawn, Room, write};
 use super::*;
 use crate::findings::{AccountFindings, AccountReport, ServerFindings, ServerReport};
 use crate::test_support::{AT, Site};
-use crate::{Cause, Decision, RefusalReason, Score, SpamFamily, Thresholds, VerdictRecord};
+use crate::{
+    AuthorProof, Cause, Decision, RefusalReason, Score, SpamFamily, Standing, Thresholds,
+    VerdictRecord,
+};
 
 const WEEK_MS: i64 = 7 * DAY_MS;
 const INBOX: Outcome = Outcome::Filed(Decision::Inbox);
@@ -31,7 +34,7 @@ fn actor() -> Actor {
     Actor::new(Principal::System)
 }
 
-async fn shadowed(name: &str) -> Site {
+pub(super) async fn shadowed(name: &str) -> Site {
     let site = Site::open(name).await;
     let begun = begin(site.store(), actor(), Origin::System, AT);
     begun.await.expect("begun");
@@ -108,10 +111,10 @@ async fn keep_one(site: &Site, at: i64, outcomes: &[Outcome]) -> i64 {
 }
 
 /// Reproducible draws.
-struct Draws(u64);
+pub(super) struct Draws(pub(super) u64);
 
 impl Draws {
-    fn next(&mut self) -> i64 {
+    pub(super) fn next(&mut self) -> i64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut mixed = self.0;
         mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -123,7 +126,7 @@ impl Draws {
 /// Offers one message for each of `messages`: when it came, whether it is
 /// caught, and its size. Their blobs are names alone. Returns how many blobs
 /// were released.
-async fn offer(store: &Store, messages: Vec<(i64, bool, i64)>, room: Room) -> usize {
+pub(super) async fn offer(store: &Store, messages: Vec<(i64, bool, i64)>, room: Room) -> usize {
     let written = store.write_shadow::<SpamFamily, _>(move |tx| {
         let mut draws = Draws(15);
         let mut released = 0;
@@ -133,6 +136,7 @@ async fn offer(store: &Store, messages: Vec<(i64, bool, i64)>, room: Room) -> us
                 draw: draws.next(),
                 is_caught,
                 is_inboxed: !is_caught,
+                is_known: false,
                 size,
                 blob: number.to_string(),
                 details: Vec::new(),
@@ -290,6 +294,7 @@ async fn no_number_above_one_that_left_comes_in() {
                 draw,
                 is_caught: false,
                 is_inboxed: true,
+                is_known: false,
                 size,
                 blob: draw.to_string(),
                 details: Vec::new(),
@@ -319,7 +324,7 @@ async fn a_labeled_message_never_leaves() {
     let kept = message(store, id).await.expect("read").expect("kept");
     assert_eq!(kept.sampled.label, Some(Label::Wanted));
     assert!(message(store, other).await.expect("read").is_none());
-    assert_eq!(report(store).await.expect("read").labeled(), 1);
+    assert_eq!(report(store).await.expect("read").progress().labeled, 1);
 
     assert!(!label(store, other, Some(Label::Spam)).await.expect("wrote"));
     assert!(label(store, id, None).await.expect("wrote"));
@@ -403,8 +408,13 @@ async fn all_that_is_found_is_counted_whatever_is_kept() {
     let store = site.store();
     let begun = store.begin_shadow(actor(), Origin::System, AT);
     begun.await.expect("begun");
-    keep_one(&site, AT, &[INBOX, JUNK]).await;
     let findings = findings();
+    let mut known = judged(&findings, AT, &[INBOX, JUNK]);
+    known.verdicts[1].record.standing = Some(Standing::Known(AuthorProof::Undetermined));
+    let kept = keep(store, known, Cursor::new(TEXT)).await;
+    let Kept::InTheSample(of_known) = kept.expect("counted") else {
+        panic!("there is room");
+    };
     let long = Judged {
         size: SHADOW_SAMPLE_MESSAGE_MAX_BYTES + 1,
         client: None,
@@ -430,9 +440,13 @@ async fn all_that_is_found_is_counted_whatever_is_kept() {
     let expected = [
         (("answer-withheld", "deferral"), 1),
         (("answer-withheld", "wait"), 1),
+        (("drawn", "inbox-and-caught"), 1),
         (("evaluated", "lists"), 3),
         (("evaluated", "words"), 4),
+        (("known-correspondent", "junk"), 1),
         (("message", ""), 3),
+        (("not-drawn", "caught"), 1),
+        (("not-drawn", "inbox"), 1),
         (("not-evaluated", "links late"), 3),
         (("missed", "not-counted"), 1),
         (("missed", "not-judged"), 2),
@@ -457,6 +471,19 @@ async fn all_that_is_found_is_counted_whatever_is_kept() {
     assert_eq!(report.count(Counted::Verdict), 4);
     let times = (report.first_at_unix_ms, report.last_at_unix_ms);
     assert_eq!(times, (Some(AT), Some(AT + 2)));
+
+    // What the account of somebody else gets of a correspondent is not caught.
+    let mut reached = judged(&findings, AT, &[INBOX, JUNK]);
+    reached.verdicts[0].record.standing = Some(Standing::Known(AuthorProof::Undetermined));
+    let kept = keep(store, reached, Cursor::new(TEXT)).await;
+    let Kept::InTheSample(reached) = kept.expect("counted") else {
+        panic!("there is room");
+    };
+    for (id, expected) in [(reached, 0), (of_known, 1)] {
+        assert!(label(store, id, Some(Label::Wanted)).await.expect("wrote"));
+        let week = &super::report(store).await.expect("read").weeks[0];
+        assert_eq!(week.known_false_positives, expected);
+    }
 }
 
 /// A message whose bytes cannot be read.
@@ -485,6 +512,8 @@ async fn a_message_that_leaves_takes_its_blob_away() {
     let next = judged(&findings, AT, &[INBOX]);
     let kept = keep(store, next, Unreadable).await.expect("counted");
     assert_eq!(kept, Kept::Not(NotKept::Full), "its text was not read");
+    let drawn = report(store).await.expect("read").count(Counted::Drawn);
+    assert_eq!(drawn, 2, "it is one of those the sample is drawn from");
 
     // The first one is over its share once the bytes are full.
     let heavy = store.write_shadow::<SpamFamily, _>(|tx| {
@@ -525,7 +554,8 @@ async fn the_end_keeps_a_report_that_names_nobody() {
         panic!("one report");
     };
     assert_eq!((*at, kept), (AT + 9, &running));
-    assert_eq!(kept.labeled(), 1);
+    assert_eq!(kept.progress().labeled, 1);
+    assert_eq!(kept.weeks[0].missed, 1);
     let written = SpamFamily::encode(&crate::SpamOp::KeepShadowReport(KeepReport::new(0, kept)));
     let written = written.expect("encoded");
     for private in ["example", "192.0.2.7", "private", "user0"] {

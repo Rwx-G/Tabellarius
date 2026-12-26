@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host|shadow
+#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|labeling|host|shadow
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -50,6 +50,14 @@
 #           `mime` as the Content origin serves it, then with the filter alone,
 #           with the headers alone, and with neither, where a script and a
 #           request have to be seen. Starts no other service.
+#   labeling
+#           Chromium, Firefox and WebKit label a made sample of the Shadow mode:
+#           they come by the ssh command and the link that
+#           `tabellarius admin shadow label` prints, label by the keyboard alone
+#           and take it back, and show the report that the command prints; nothing
+#           is asked of any other host. WebKit comes behind a proxy with a
+#           certificate too. The pictures of the views, light and dark, wide and
+#           narrow, are put in target/labeling. Starts no other service.
 #   host    docs/operations/interim-host.md, followed with the commands it
 #           gives on a host that runs systemd: the Master key, the checks of
 #           the host, which first do not pass, the service under its unit,
@@ -73,13 +81,13 @@
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host|shadow|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|labeling|host|shadow|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns | acme | mail | imap | browser | host | shadow) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme | mail | imap | browser | labeling | host | shadow) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -100,9 +108,9 @@ teardown() {
   status=$?
   trap - EXIT INT TERM
   if [ "$status" -ne 0 ]; then
-    compose logs --no-color --tail 50 >&2 || true
+    compose --profile browser --profile labeling logs --no-color --tail 50 >&2 || true
   fi
-  compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser down --volumes --remove-orphans --timeout 5 || true
+  compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser --profile labeling down --volumes --remove-orphans --timeout 5 || true
   exit "$status"
 }
 
@@ -113,7 +121,7 @@ trap teardown EXIT
 trap 'exit 130' INT TERM
 
 # A run killed before its trap ran leaves its project behind.
-compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser down --volumes --remove-orphans --timeout 5
+compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser --profile labeling down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
   compose build online offline
   compose run --rm offline sh /sut/quiet.sh
@@ -127,6 +135,23 @@ if [ "$COMMAND" = browser ]; then
   compose wait content-site
   compose logs --no-color content-site | grep -q 'test result: ok\. 1 passed' || {
     echo "FAIL: the site of the browsers failed or did not run" >&2
+    exit 1
+  }
+  exit 0
+fi
+if [ "$COMMAND" = labeling ]; then
+  compose --profile labeling build
+  compose up --detach --wait --wait-timeout 120 labeling-site
+  LABELER=$(compose run --detach labeler)
+  STATUS=$(docker wait "$LABELER")
+  docker logs "$LABELER"
+  mkdir -p "$ROOT/target/labeling"
+  docker cp "$LABELER:/tmp/pictures/." "$(cd "$ROOT/target/labeling" && (pwd -W 2>/dev/null || pwd))" ||
+    echo "no picture was taken" >&2
+  [ "$STATUS" = 0 ] || exit 1
+  compose wait labeling-site
+  compose logs --no-color labeling-site | grep -q 'test result: ok\. 1 passed' || {
+    echo "FAIL: the site of the labels failed or did not run" >&2
     exit 1
   }
   exit 0

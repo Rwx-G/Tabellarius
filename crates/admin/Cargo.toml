@@ -18,6 +18,7 @@ tabellarius-alert.workspace = true
 tabellarius-audit.workspace = true
 tabellarius-auth.workspace = true
 tabellarius-config.workspace = true
+tabellarius-content.workspace = true
 tabellarius-directory.workspace = true
 tabellarius-dnscheck.workspace = true
 tabellarius-http.workspace = true
@@ -31,5 +32,5 @@ zeroize.workspace = true
 # The test KEK, and the seams that stop a writer and change rows behind the
 # ops' back.
 tabellarius-store = { workspace = true, features = ["test-families"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 tower.workspace = true

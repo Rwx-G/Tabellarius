@@ -1,0 +1,20 @@
+# The packages of the web interface, and how others come into it: at one exact
+# version each, a day old at least, and none of them runs anything when it is
+# installed.
+packages:
+  - admin
+  - ui
+
+catalogMode: strict
+catalog:
+  "@sveltejs/vite-plugin-svelte": 7.3.3
+  svelte: 5.60.2
+  svelte-check: 4.7.9
+  typescript: 6.0.3
+  vite: 8.4.1
+
+ignoreScripts: true
+minimumReleaseAge: 1440
+minimumReleaseAgeStrict: true
+blockExoticSubdeps: true
+engineStrict: true

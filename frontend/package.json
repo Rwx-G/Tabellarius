@@ -1,0 +1,23 @@
+{
+  "name": "tabellarius-frontend",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": "Romain G.",
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": "26.15.1"
+  },
+  "scripts": {
+    "check": "svelte-check --workspace . --tsconfig ./tsconfig.json --fail-on-warnings",
+    "test": "node --test --test-timeout=60000 --test-force-exit \"ui/tests/*.test.ts\" \"admin/tests/*.test.ts\"",
+    "tokens": "node ui/scripts/write-tokens.js"
+  },
+  "dependencies": {
+    "svelte": "catalog:"
+  },
+  "devDependencies": {
+    "svelte-check": "catalog:",
+    "typescript": "catalog:"
+  }
+}

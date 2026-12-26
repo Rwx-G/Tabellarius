@@ -101,8 +101,16 @@ impl ShadowSlot {
 
 /// Tells the open sample from any other: one that ended and one that begins
 /// after it are not the same.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ShadowMark(Weak<Database>);
+
+#[cfg(feature = "test-families")]
+impl ShadowMark {
+    /// That of no sample, for a test that has none.
+    pub fn of_no_sample() -> Self {
+        Self(Weak::new())
+    }
+}
 
 impl PartialEq for ShadowMark {
     fn eq(&self, other: &Self) -> bool {

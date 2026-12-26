@@ -159,6 +159,9 @@ fn the_unit_agrees_with_the_server_about_its_files() {
     }
 }
 
+/// Where the documents and the command have a browser find it.
+const ADMIN_ADDRESS: &str = "127.0.0.1:8725";
+
 /// And the procedure has its Operator open the ports.
 #[test]
 fn the_example_serves_every_protocol_on_its_port_of_each_family() {
@@ -170,7 +173,10 @@ fn the_example_serves_every_protocol_on_its_port_of_each_family() {
         .collect();
     let mut served = Vec::new();
     for protocol in Protocol::ALL {
-        let (port, _) = protocol.public_port();
+        let Some((port, _)) = protocol.public_port() else {
+            served.push((protocol.name(), ADMIN_ADDRESS.parse().expect("an address")));
+            continue;
+        };
         assert!(PROCEDURE.contains(&format!("**Port {port}**")), "{port}");
         for any in [
             IpAddr::from(Ipv4Addr::UNSPECIFIED),

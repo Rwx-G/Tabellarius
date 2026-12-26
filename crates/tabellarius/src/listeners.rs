@@ -1,31 +1,37 @@
 //! The network listeners of the bootstrap file, opened before the server
 //! says it is ready. A listener whose protocol this build does not serve is
-//! refused alone and in the log; one that cannot be opened stops the start.
+//! refused alone and in the log; one that cannot be opened stops the start, but
+//! for `admin`: its port is one that any user of the host can take, and that must
+//! not keep the mail from coming.
 //!
 //! The web listeners, `https` and `http`, share their limits, and those of
 //! `smtp` have others: the connections open at once, and those of one address
-//! or network ([`Admission`]). A web connection past one of them is closed
-//! unanswered and counted, and each has a longest life. What becomes of a
-//! connection to `smtp` is in [`crate::inbound`], and to `imaps` and `imap` in
-//! [`crate::imap`].
+//! or network ([`Admission`]). The listener `admin` is one of the web too, with
+//! limits of its own, and is served on the loopback address of IPv4 alone. A web
+//! connection past one of them is closed unanswered and counted, and each has a
+//! longest life. What becomes of a connection to `smtp` is in
+//! [`crate::inbound`], and to `imaps` and `imap` in [`crate::imap`].
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
-use tabellarius_http::{AnswerTime, ConnectionLimits, SecureWeb, serve_long_answers};
+use tabellarius_http::{
+    AnswerTime, ConnectionLimits, GuardedRouter, SecureWeb, Served, serve_long_answers,
+};
 use tabellarius_tls::{Accepted, ServerTls, Serves};
 use tabellarius_types::limits::{
-    WEB_BODY_MAX_BYTES, WEB_CONNECTION_LIFE, WEB_CONNECTIONS_MAX, WEB_CONNECTIONS_PER_ADDRESS_MAX,
-    WEB_CONNECTIONS_PER_NETWORK_MAX, WEB_DRAIN_PATIENCE, WEB_HEADER_MAX_BYTES, WEB_HEADERS_MAX,
-    WEB_IDLE_TIMEOUT, WEB_REQUEST_TIMEOUT,
+    ADMIN_BODY_MAX_BYTES, ADMIN_WEB_CONNECTIONS_MAX, WEB_BODY_MAX_BYTES, WEB_CONNECTION_LIFE,
+    WEB_CONNECTIONS_MAX, WEB_CONNECTIONS_PER_ADDRESS_MAX, WEB_CONNECTIONS_PER_NETWORK_MAX,
+    WEB_DRAIN_PATIENCE, WEB_HEADER_MAX_BYTES, WEB_HEADERS_MAX, WEB_IDLE_TIMEOUT,
+    WEB_REQUEST_TIMEOUT,
 };
 use tabellarius_types::peer::{link, subscriber};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -45,6 +51,9 @@ use crate::pseudonyms::{Kind, Pseudonyms};
 /// descriptors for instance.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
+/// How long the listener `admin` waits before it tries again to take its port.
+const ADMIN_LISTEN_RETRY: Duration = Duration::from_secs(5);
+
 /// The connections the system keeps for a listener that has yet to accept
 /// them, and shortens to its own limit.
 const BACKLOG: i32 = 1024;
@@ -56,6 +65,19 @@ const LIMITS: ConnectionLimits = ConnectionLimits {
     header_timeout: WEB_IDLE_TIMEOUT,
     request_timeout: WEB_REQUEST_TIMEOUT,
     write_stall: WEB_IDLE_TIMEOUT,
+};
+
+/// Its bodies name a page of messages.
+const ADMIN_LIMITS: ConnectionLimits = ConnectionLimits {
+    body_bytes: ADMIN_BODY_MAX_BYTES,
+    ..LIMITS
+};
+
+/// Every connection comes from the host itself.
+const ADMIN_CAPS: Caps = Caps {
+    all: ADMIN_WEB_CONNECTIONS_MAX,
+    per_address: ADMIN_WEB_CONNECTIONS_MAX,
+    per_network: ADMIN_WEB_CONNECTIONS_MAX,
 };
 
 const WEB_CAPS: Caps = Caps {
@@ -88,13 +110,17 @@ pub(crate) enum ImapPort {
 pub(crate) enum Scheme {
     Https,
     Http,
+    /// What an Administrator opens in a browser, without TLS: the host itself, or
+    /// a tunnel to it, or a proxy on it.
+    Admin,
 }
 
 impl Protocol {
     /// Every one of them.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Web(Scheme::Https),
         Self::Web(Scheme::Http),
+        Self::Web(Scheme::Admin),
         Self::Smtp,
         Self::Imap(ImapPort::Tls),
         Self::Imap(ImapPort::StartTls),
@@ -105,6 +131,7 @@ impl Protocol {
         match self {
             Self::Web(Scheme::Https) => "https",
             Self::Web(Scheme::Http) => "http",
+            Self::Web(Scheme::Admin) => "admin",
             Self::Smtp => "smtp",
             Self::Imap(ImapPort::Tls) => "imaps",
             Self::Imap(ImapPort::StartTls) => "imap",
@@ -114,23 +141,28 @@ impl Protocol {
     /// The port whoever has to reach it from outside connects to, and what
     /// is lost when it is not reached there: a certification authority
     /// verifies its challenge on this port alone (RFC 8737, section 3, and
-    /// RFC 8555, section 8.3), and mail comes to port 25 alone.
-    pub(crate) const fn public_port(self) -> (u16, &'static str) {
+    /// RFC 8555, section 8.3), and mail comes to port 25 alone. None for one that
+    /// nobody reaches from outside.
+    pub(crate) const fn public_port(self) -> Option<(u16, &'static str)> {
         const CHALLENGE: &str = "a certification authority verifies the names of the server";
         const CLIENTS: &str = "the mail clients of the accounts read their mail";
-        match self {
+        Some(match self {
             Self::Web(Scheme::Https) => (443, CHALLENGE),
             Self::Web(Scheme::Http) => (80, CHALLENGE),
+            Self::Web(Scheme::Admin) => return None,
             Self::Smtp => (25, "the other mail servers bring their mail"),
             Self::Imap(ImapPort::Tls) => (993, CLIENTS),
             Self::Imap(ImapPort::StartTls) => (143, CLIENTS),
-        }
+        })
     }
 
-    /// Whether a listener on `address` is reached from outside without
-    /// something that forwards to it.
-    fn is_reached_on(self, address: &SocketAddr) -> bool {
-        address.port() == self.public_port().0 && !address.ip().to_canonical().is_loopback()
+    /// The port outside of which a listener on `address` is reached only behind
+    /// something that forwards to it, and what is lost then; none when it is
+    /// reached, or is not to be.
+    fn missed_on(self, address: &SocketAddr) -> Option<(u16, &'static str)> {
+        self.public_port().filter(|(port, _)| {
+            address.port() != *port || address.ip().to_canonical().is_loopback()
+        })
     }
 }
 
@@ -157,8 +189,17 @@ fn listen(address: SocketAddr) -> io::Result<TcpListener> {
 /// The listeners of a server, open.
 pub(crate) struct Listeners {
     open: Vec<(Protocol, TcpListener)>,
-    /// How many the build does not serve.
+    /// How many are not served.
     pub(crate) refused: usize,
+    /// The listener `admin`, if there is one.
+    pub(crate) admin: Option<AdminListener>,
+}
+
+/// The listener `admin`, open or not.
+pub(crate) struct AdminListener {
+    pub(crate) address: SocketAddr,
+    /// Whether it is open: until then, something else may have its port.
+    pub(crate) is_open: Arc<AtomicBool>,
 }
 
 impl Listeners {
@@ -167,6 +208,7 @@ impl Listeners {
         let mut opened = Self {
             open: Vec::new(),
             refused: 0,
+            admin: None,
         };
         for Listener { protocol, address } in listeners {
             let served = Protocol::ALL
@@ -181,11 +223,42 @@ impl Listeners {
                 opened.refused += 1;
                 continue;
             };
+            if served == Protocol::Web(Scheme::Admin) {
+                let why = if address.ip() != Ipv4Addr::LOCALHOST {
+                    Some("it is served without TLS, on 127.0.0.1 alone")
+                } else if opened.admin.is_some() {
+                    Some("there is one already, and its pages have one origin")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    tracing::error!(%protocol, %address, "listener refused: {why}");
+                    opened.refused += 1;
+                    continue;
+                }
+                let listened = listen(*address);
+                opened.admin = Some(AdminListener {
+                    address: *address,
+                    is_open: Arc::new(AtomicBool::new(listened.is_ok())),
+                });
+                match listened {
+                    Ok(listener) => opened.open.push((served, listener)),
+                    Err(error) => {
+                        tracing::error!(
+                            %protocol,
+                            %address,
+                            %error,
+                            "listener refused: it cannot be opened, and is tried again until it can"
+                        );
+                        opened.refused += 1;
+                    }
+                }
+                continue;
+            }
             let listener = listen(*address).map_err(|error| {
                 format!("cannot open the listener {protocol} on {address}: {error}")
             })?;
-            if !served.is_reached_on(address) {
-                let (port, what) = served.public_port();
+            if let Some((port, what)) = served.missed_on(address) {
                 tracing::warn!(
                     %protocol,
                     %address,
@@ -212,6 +285,12 @@ impl Listeners {
         stop: &CancellationToken,
     ) {
         let (web, smtp, imap) = (Arc::new(web), Arc::new(smtp), Arc::new(imap));
+        if let Some(admin) = self.admin
+            && !admin.is_open.load(Ordering::Acquire)
+        {
+            let stop = stop.child_token();
+            tasks.spawn(Arc::clone(&web).run_once_open(admin, stop));
+        }
         for (protocol, listener) in self.open {
             let stop = stop.child_token();
             match protocol {
@@ -303,10 +382,15 @@ pub(crate) struct Web {
     pub(crate) secure: SecureWeb,
     /// What `http` serves.
     pub(crate) plain: Router,
+    /// What `admin` serves, if there is one.
+    pub(crate) admin: Option<GuardedRouter>,
     pub(crate) tls: Arc<ServerTls>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) pseudonyms: Arc<Pseudonyms>,
+    /// That of `https` and `http`.
     pub(crate) admission: Admission,
+    /// That of `admin`.
+    pub(crate) admin_admission: Admission,
 }
 
 impl Web {
@@ -326,6 +410,22 @@ impl Web {
         end_within(&mut connections, WEB_DRAIN_PATIENCE).await;
     }
 
+    /// Serves `admin` until `stop`, from when its port can be taken.
+    async fn run_once_open(self: Arc<Self>, admin: AdminListener, stop: CancellationToken) {
+        let listener = loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = sleep(ADMIN_LISTEN_RETRY) => {}
+            }
+            if let Ok(listener) = listen(admin.address) {
+                break listener;
+            }
+        };
+        admin.is_open.store(true, Ordering::Release);
+        tracing::info!(address = %admin.address, "the listener admin is open now");
+        self.run(Scheme::Admin, listener, stop).await;
+    }
+
     /// Starts serving `stream`, whose peer is at `peer`, unless too many
     /// connections are open.
     fn admit(
@@ -336,7 +436,11 @@ impl Web {
         connections: &mut JoinSet<()>,
         stop: &CancellationToken,
     ) {
-        let Some(admitted) = self.admission.admit(peer.ip()) else {
+        let admission = match scheme {
+            Scheme::Https | Scheme::Http => &self.admission,
+            Scheme::Admin => &self.admin_admission,
+        };
+        let Some(admitted) = admission.admit(peer.ip()) else {
             self.metrics.refused_web_connections.inc();
             return;
         };
@@ -363,7 +467,12 @@ impl Web {
     ) {
         tracing::debug!("connection accepted");
         match scheme {
-            Scheme::Http => converse(stream, self.plain.clone(), goodbye, time).await,
+            Scheme::Http => converse(stream, self.plain.clone(), LIMITS, goodbye, time).await,
+            Scheme::Admin => {
+                if let Some(admin) = self.admin.clone() {
+                    converse(stream, admin, ADMIN_LIMITS, goodbye, time).await;
+                }
+            }
             Scheme::Https => {
                 let accepted = tokio::select! {
                     () = goodbye.cancelled() => return,
@@ -374,7 +483,7 @@ impl Web {
                         let secure = self
                             .secure
                             .after_handshake(stream.get_ref().1.server_name());
-                        converse(stream, secure, goodbye, time).await;
+                        converse(stream, secure, LIMITS, goodbye, time).await;
                     }
                     Ok(Accepted::Challenge) => {
                         tracing::info!("a TLS-ALPN-01 challenge was answered")
@@ -422,11 +531,16 @@ async fn for_a_life(
     }
 }
 
-async fn converse<S>(stream: S, router: Router, goodbye: CancellationToken, time: AnswerTime)
-where
+async fn converse<S>(
+    stream: S,
+    served: impl Into<Served>,
+    limits: ConnectionLimits,
+    goodbye: CancellationToken,
+    time: AnswerTime,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    match serve_long_answers(stream, router, LIMITS, goodbye, time).await {
+    match serve_long_answers(stream, served, limits, goodbye, time).await {
         Ok(()) => tracing::debug!("connection closed"),
         Err(error) => tracing::debug!(%error, "connection ended"),
     }
@@ -486,6 +600,11 @@ impl Admission {
     /// That of the web listeners.
     pub(crate) fn of_the_web() -> Self {
         Self::new(WEB_CAPS)
+    }
+
+    /// That of the listener `admin`.
+    pub(crate) fn of_the_admin() -> Self {
+        Self::new(ADMIN_CAPS)
     }
 
     /// A place for a connection from `peer`, if there is one.
@@ -565,10 +684,12 @@ mod tests {
         Web {
             secure: SecureWeb::new(watch::Sender::new(hosts).subscribe(), Arc::new(|_| None)),
             plain: Router::new(),
+            admin: None,
             tls: Arc::new(ServerTls::new(policy, Arc::clone(&clock), Arc::default())),
             metrics: Arc::new(Metrics::new()),
             pseudonyms: Arc::new(Pseudonyms::new(clock)),
             admission: Admission::of_the_web(),
+            admin_admission: Admission::of_the_admin(),
         }
     }
 
@@ -756,9 +877,11 @@ mod tests {
             (Protocol::Imap(ImapPort::Tls), "0.0.0.0:993", true),
             (Protocol::Imap(ImapPort::Tls), "0.0.0.0:143", false),
             (Protocol::Imap(ImapPort::StartTls), "[::]:143", true),
+            // Nobody is to reach it.
+            (Protocol::Web(Scheme::Admin), "127.0.0.1:8725", true),
         ] {
             let at: SocketAddr = at.parse().expect("an address");
-            assert_eq!(protocol.is_reached_on(&at), is_reached, "{at}");
+            assert_eq!(protocol.missed_on(&at).is_none(), is_reached, "{at}");
         }
     }
 
@@ -811,7 +934,7 @@ mod tests {
             let (mut client, server) = tokio::io::duplex(PIECE);
             let started = tokio::time::Instant::now();
             let (goodbye, time) = (CancellationToken::new(), AnswerTime::default());
-            let connection = converse(server, router, goodbye.clone(), time.clone());
+            let connection = converse(server, router, LIMITS, goodbye.clone(), time.clone());
             let served = tokio::spawn(async move {
                 for_a_life(connection, goodbye, &time).await;
                 started.elapsed()
@@ -860,6 +983,39 @@ mod tests {
             assert!(opened.serve(protocol));
             assert_eq!(opened.refused, 0);
         }
+    }
+
+    /// Whoever reaches it needs no password to be shown the page, and its cookie
+    /// would go over the network in the clear.
+    #[tokio::test]
+    async fn the_admin_listener_is_on_the_loopback_address_once() {
+        let admin = |address: &str| Listener {
+            protocol: "admin".to_owned(),
+            address: address.parse().expect("an address"),
+        };
+        let elsewhere = [
+            "0.0.0.0:0",
+            "[::1]:0",
+            "127.0.0.2:0",
+            "[::ffff:127.0.0.1]:0",
+        ];
+        let opened = Listeners::open(&elsewhere.map(admin)).expect("no failure");
+        assert_eq!(opened.refused, elsewhere.len());
+        assert!(opened.open.is_empty() && opened.admin.is_none());
+
+        let twice = ["127.0.0.1:0", "127.0.0.1:0"].map(admin);
+        let opened = Listeners::open(&twice).expect("no failure");
+        assert_eq!((opened.open.len(), opened.refused), (1, 1));
+        let admin_one = opened.admin.expect("one of them");
+        assert!(admin_one.is_open.load(Ordering::Acquire));
+
+        // Any user of the host can take the port: the rest is served all the same.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
+        let address = taken.local_addr().expect("an address").to_string();
+        let opened = Listeners::open(&[admin(&address)]).expect("no failure");
+        assert_eq!((opened.open.len(), opened.refused), (0, 1));
+        let closed = opened.admin.expect("it is tried again");
+        assert!(!closed.is_open.load(Ordering::Acquire));
     }
 
     #[test]

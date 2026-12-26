@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::Router;
 use rustix::fs::Mode;
 use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, published_through};
-use tabellarius_admin::{Admin, ShadowSource};
+use tabellarius_admin::{Admin, Labeling, ShadowSource, ViewAddress};
 use tabellarius_alert::Alerts;
 use tabellarius_auth::{Auth, BreachedPasswords};
 use tabellarius_config::{Ignored, Settings, SettingsRegistry};
@@ -49,6 +49,7 @@ use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
     RUNTIME_WORKER_THREADS_MAX,
 };
+use tabellarius_types::origin::WebOrigin;
 use tabellarius_types::{Clock, SystemClock};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinSet;
@@ -73,6 +74,7 @@ use crate::settings::{
 };
 use crate::shadow::{Shadow, Turns, Writing};
 use crate::spam::{self, RejectionLog};
+use crate::web_pages;
 use crate::{dns_status, exit_status, logging, maintenance, secrets, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
@@ -344,6 +346,14 @@ impl Server {
     ) -> Result<Running, String> {
         let listeners = Listeners::open(&self.bootstrap.listeners)?;
         let refused_listeners = listeners.refused;
+        let view = listeners.admin.as_ref().map(|admin| {
+            let behind = self.bootstrap.admin_origin.clone();
+            ViewAddress {
+                origin: behind.unwrap_or_else(|| WebOrigin::loopback(admin.address.port())),
+                is_open: Arc::clone(&admin.is_open),
+            }
+        });
+        let admin_origin = view.as_ref().map(|view| view.origin.clone());
         let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
             resolv_conf: self.resolv_conf.clone(),
             trust_anchor: TrustAnchor::root(),
@@ -415,11 +425,25 @@ impl Server {
             Arc::clone(store),
             Arc::clone(&self.clock),
             &directory.hosts().borrow().clone(),
+            admin_origin.as_ref(),
             Arc::new(ContentSite {
                 directory: Arc::clone(&directory),
                 delivery: Arc::clone(&delivery),
             }),
         );
+        let labeling = Labeling::new(
+            Arc::clone(store),
+            Arc::clone(&self.clock),
+            directory.hosts().borrow().content_host().clone(),
+            view,
+            web_pages::LABELING,
+        );
+        let labeling = Arc::new(labeling.map_err(|error| {
+            format!(
+                "cannot open the labeling of the sample: {}",
+                describe(&error)
+            )
+        })?);
         let web = Web {
             secure: SecureWeb::new(
                 directory.hosts(),
@@ -427,10 +451,12 @@ impl Server {
             )
             .with_content(content),
             plain: tabellarius_http::plain_web(issuance.http_challenges(), directory.hosts()),
+            admin: admin_origin.map(|origin| labeling.routes(origin).router(Arc::clone(&labeling))),
             tls,
             metrics: Arc::clone(&self.metrics),
             pseudonyms: Arc::clone(&self.pseudonyms),
             admission: Admission::of_the_web(),
+            admin_admission: Admission::of_the_admin(),
         };
         let drain_deadline = Arc::new(OnceLock::new());
         let decided = Arc::clone(&drain_deadline);
@@ -542,6 +568,7 @@ impl Server {
                 }),
                 missed: Arc::clone(&shadow.missed),
             },
+            labeling,
         });
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();

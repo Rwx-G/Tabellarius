@@ -74,10 +74,13 @@ updates:
     ignore:
       - dependency-name: "rust"
 
-  # The library of the browser test. The image beside it holds the browsers of
-  # one version of it: both move together, or the test finds no browser.
+  # The library of the browser test, whose image holds the browsers of one
+  # version of it: both move together, or the test finds no browser. And what the
+  # packages of the web interface bring with them.
   - package-ecosystem: npm
-    directory: "/tests/e2e/browser"
+    directories:
+      - "/frontend"
+      - "/tests/e2e/browser"
     schedule:
       interval: weekly
     cooldown:
@@ -85,8 +88,15 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      browser-test:
+      npm:
         patterns: ["*"]
+    # The catalog of frontend/ moves with the spine Stack table alone.
+    ignore:
+      - dependency-name: "@sveltejs/vite-plugin-svelte"
+      - dependency-name: "svelte"
+      - dependency-name: "svelte-check"
+      - dependency-name: "typescript"
+      - dependency-name: "vite"
 
   - package-ecosystem: docker-compose
     directory: "/tests/e2e"

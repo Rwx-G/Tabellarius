@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-Every fork, every copied file and every data set compiled into the binary has a row here (AD-24 of the architecture). Crates pulled from crates.io are not listed: `deny.toml` governs their licenses and sources, and `Cargo.lock` records their versions and checksums.
+Every fork, every copied file and every data set compiled into the binary has a row here (AD-24 of the architecture). Crates pulled from crates.io are not listed: `deny.toml` governs their licenses and sources, and `Cargo.lock` records their versions and checksums. The npm packages whose code is in the pages have a row in `Code in the pages`; for the others, which are tools, `scripts/check_npm_licenses.py` checks the licenses and `frontend/pnpm-lock.yaml` records the versions and checksums.
 
 The supply-chain policy test (`crates/tabellarius/tests/supply_chain.rs`) checks these tables against the tree, so a row and the files it describes change in the same commit.
 
@@ -47,3 +47,14 @@ Checked: the file exists, its SHA-256 is the recorded one, and its license is al
 | --- | --- | --- | --- | --- | --- | --- |
 | Breached password list | `crates/auth/data/breached-passwords.bin` | Have I Been Pwned, Pwned Passwords, SHA-1 range API (https://api.pwnedpasswords.com/range/) | downloaded from 2026-12-23 to 2026-12-23 | `424a7bda5fdad4a59ba8ac6eb1cb4e00e3ca437f1caf6f3d29ca397b2a41b587` | none | The source sets no licensing or attribution terms; it is credited anyway |
 | Characters that look alike | `crates/types/data/confusables.txt` | Unicode, Inc., UTS #39 (https://www.unicode.org/Public/18.0.0/security/confusables.txt) | 18.0.0 | `6ed3ee967c9dfdf6677d563c9985182fbc50a2efb7d6059cd57b2e2ce18f5b92` | Unicode-3.0 | The license is beside the file, in `LICENSE-UNICODE.txt` |
+
+## Code in the pages
+
+The scripts of the web interface have code of npm packages in them. The build says which, and writes their notices: `dist/pages-licenses.md` is that text, and goes wherever the binary goes.
+
+Checked: the packages with their versions and licenses are those of `dist/pages-licenses.md`, each with its notice; each license is allowed by `deny.toml`; and the pr tier compares the file with what a build writes.
+
+| Package | Version | License |
+| --- | --- | --- |
+| `clsx` | 2.1.1 | MIT |
+| `svelte` | 5.60.2 | MIT |

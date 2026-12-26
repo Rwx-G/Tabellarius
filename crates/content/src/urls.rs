@@ -8,7 +8,7 @@ use tabellarius_crypto::{KeyGeneration, MacKey};
 use tabellarius_store::{Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::MessageId;
+use tabellarius_types::id::{AccountId, MessageId};
 use tabellarius_types::limits::CONTENT_URL_LIFE;
 
 use crate::token::{Object, Principal, Purpose, SCOPE, write};
@@ -35,7 +35,8 @@ impl fmt::Debug for ContentUrl {
 /// Signs the URLs of the content of messages.
 ///
 /// Whoever calls it has checked that the reader may read the messages of the
-/// account. A URL that lives for `life` is cut to [`CONTENT_URL_LIFE`]. It is
+/// account. Those of the sample of the Shadow mode have their URLs from
+/// [`SampleReads`](crate::SampleReads) alone. A URL that lives for `life` is cut to [`CONTENT_URL_LIFE`]. It is
 /// not checked that there is such a message, or such a part.
 #[derive(Clone)]
 pub struct ContentUrls {
@@ -54,34 +55,43 @@ impl ContentUrls {
     /// alone.
     pub fn page(
         &self,
-        principal: impl Into<Principal>,
+        account: AccountId,
         message: MessageId,
         life: Duration,
     ) -> Result<ContentUrl, StoreError> {
-        self.sign(Purpose::Page, principal.into(), message, None, life)
+        self.sign(Purpose::Page, account.into(), message, None, life)
+    }
+
+    /// The body of `message` of the sample, as [`ContentUrls::page`] is.
+    pub(crate) fn page_of_sample(
+        &self,
+        message: MessageId,
+        life: Duration,
+    ) -> Result<ContentUrl, StoreError> {
+        self.sign(Purpose::Page, Principal::ShadowSample, message, None, life)
     }
 
     /// The picture at the place `part` among the parts of `message`.
     pub fn image(
         &self,
-        principal: impl Into<Principal>,
+        account: AccountId,
         message: MessageId,
         part: u32,
         life: Duration,
     ) -> Result<ContentUrl, StoreError> {
-        self.sign(Purpose::Image, principal.into(), message, Some(part), life)
+        self.sign(Purpose::Image, account.into(), message, Some(part), life)
     }
 
     /// The file at the place `part` among the parts of `message`, or all of
     /// the message.
     pub fn download(
         &self,
-        principal: impl Into<Principal>,
+        account: AccountId,
         message: MessageId,
         part: Option<u32>,
         life: Duration,
     ) -> Result<ContentUrl, StoreError> {
-        self.sign(Purpose::Download, principal.into(), message, part, life)
+        self.sign(Purpose::Download, account.into(), message, part, life)
     }
 
     fn sign(

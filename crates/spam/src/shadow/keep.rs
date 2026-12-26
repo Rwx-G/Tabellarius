@@ -14,6 +14,7 @@ use tabellarius_types::limits::{
     SHADOW_SAMPLE_MESSAGES,
 };
 
+use super::proof;
 use super::report::Counted;
 use super::week_of;
 use crate::decision::Decision;
@@ -21,6 +22,7 @@ use crate::family::{RejectionLogError, SpamFamily};
 use crate::findings::ServerFindings;
 use crate::record::{RecordError, VerdictRecord, in_format};
 use crate::refusal::RefusalReason;
+use crate::standing::Standing;
 
 /// What would have become of a message for some of its recipients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -90,6 +92,13 @@ pub struct Verdict {
     pub outcome: Outcome,
     /// Why.
     pub record: VerdictRecord,
+}
+
+impl Verdict {
+    /// Whether the author is a Known correspondent of the account, proven or not.
+    fn is_of_known(&self) -> bool {
+        matches!(self.record.standing, Some(Standing::Known(_)))
+    }
 }
 
 impl std::fmt::Debug for Verdict {
@@ -277,6 +286,9 @@ fn counts_of(judged: &Judged<'_>) -> Counts {
         let thresholds = verdict.record.thresholds;
         let thresholds = format!("{} {}", thresholds.junk, thresholds.refusal);
         count(Counted::Thresholds, &thresholds);
+        if verdict.is_of_known() {
+            count(Counted::KnownCorrespondent, verdict.outcome.name());
+        }
     }
     counts
 }
@@ -432,6 +444,8 @@ pub(super) struct Drawn {
     pub(super) draw: i64,
     pub(super) is_caught: bool,
     pub(super) is_inboxed: bool,
+    /// Whether it is caught where its author is a Known correspondent.
+    pub(super) is_known: bool,
     /// Its bytes and those of `details`.
     pub(super) size: i64,
     pub(super) blob: String,
@@ -465,14 +479,15 @@ fn place(
     let id = drawn.id;
     tx.execute(
         "INSERT INTO spam_shadow_messages
-             (id, at, draw, is_caught, is_inboxed, size, blob, details)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, at, draw, is_caught, is_inboxed, is_known, size, blob, details)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         (
             drawn.id,
             at_unix_ms,
             drawn.draw,
             drawn.is_caught,
             drawn.is_inboxed,
+            drawn.is_known,
             drawn.size,
             drawn.blob,
             drawn.details,
@@ -590,10 +605,12 @@ pub async fn keep(
     body: impl io::Read + Send + 'static,
 ) -> Result<Kept, StoreError> {
     let at_unix_ms = judged.at_unix_ms;
-    let counts = counts_of(&judged);
+    let mut counts = counts_of(&judged);
     let mut outcomes = judged.verdicts.iter().map(|verdict| verdict.outcome);
     let is_caught = outcomes.clone().any(Outcome::is_caught);
     let is_inboxed = outcomes.any(|outcome| !outcome.is_caught());
+    let mut verdicts = judged.verdicts.iter();
+    let is_known = verdicts.any(|verdict| verdict.outcome.is_caught() && verdict.is_of_known());
     let message = if judged.size > SHADOW_SAMPLE_MESSAGE_MAX_BYTES {
         Err(NotKept::TooLarge)
     } else {
@@ -620,6 +637,7 @@ pub async fn keep(
                     draw,
                     is_caught,
                     is_inboxed,
+                    is_known,
                     size: i64::try_from(blob.length + details.len() as u64).unwrap_or(i64::MAX),
                     blob: blob.id.to_string(),
                     details,
@@ -632,6 +650,12 @@ pub async fn keep(
         }
     };
     let written_blob = message.as_ref().ok().map(|drawn| drawn.blob.clone());
+    let drawn = match message {
+        Ok(_) | Err(NotKept::Full) => Counted::Drawn,
+        Err(NotKept::TooLarge | NotKept::NoRoom | NotKept::Failed) => Counted::NotDrawn,
+    };
+    let kind = proof::Kind::of(is_caught, is_inboxed);
+    counts.insert((drawn, kind.name().to_owned()), 1);
     let write = store.write_shadow::<SpamFamily, _>(move |tx| {
         write(tx, at_unix_ms, &counts, message, Room::SAMPLE)
     });

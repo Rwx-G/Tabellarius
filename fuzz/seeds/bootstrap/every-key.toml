@@ -2,6 +2,7 @@ data_directory = "/var/lib/tabellarius"
 host_name = "mail.example.com"
 log_level = "debug"
 master_key_credential = "tabellarius-master-key"
+admin_origin = "https://admin.example.com"
 
 [[listeners]]
 protocol = "smtp"

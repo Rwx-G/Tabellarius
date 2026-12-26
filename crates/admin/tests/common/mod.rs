@@ -9,7 +9,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
-use tabellarius_admin::{API_PREFIX, Admin, ShadowSource};
+use tabellarius_admin::{API_PREFIX, Admin, Labeling, ShadowSource};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_auth::{Auth, AuthFamily, BreachedPasswords};
@@ -118,6 +118,8 @@ pub async fn admin(
         limits,
         |_, _| (),
     );
+    let content_host = DomainName::parse("content.mail.example.com").expect("a name");
+    let labeling = Labeling::new(store.clone(), clock.clone(), content_host, None, None);
     Admin {
         store: Arc::clone(store),
         settings: Arc::new(settings),
@@ -137,6 +139,7 @@ pub async fn admin(
             read: Box::new(|| None),
             missed: Default::default(),
         },
+        labeling: Arc::new(labeling.expect("a key")),
     }
 }
 

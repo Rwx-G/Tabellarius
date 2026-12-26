@@ -17,19 +17,27 @@
 //! An error the crate answers itself is a problem document ([`problem`]).
 //!
 //! [`plain_web`] and [`SecureWeb`] are what the listeners of ports 80 and
-//! 443 serve.
+//! 443 serve. [`GuardedRoutes`] is what stands before whatever a browser does
+//! with a session, and [`Pages`] the pages it does it from.
 
 #![forbid(unsafe_code)]
 
 mod connection;
+mod guard;
 mod mta_sts;
+mod pages;
 mod problem;
 mod stall;
 mod web;
 
 pub use connection::{
-    AnswerTime, ConnectionError, ConnectionLimits, serve_connection, serve_long_answers,
+    AnswerTime, ConnectionError, ConnectionLimits, Served, serve_connection, serve_long_answers,
+};
+pub use guard::{
+    FindSession, GuardedRoute, GuardedRouter, GuardedRoutes, REQUEST_HEADER, REQUEST_HEADER_VALUE,
+    RouteClass,
 };
 pub use mta_sts::{MtaStsPolicies, MtaStsPolicy};
+pub use pages::{NONCE_PLACE, PageFile, Pages};
 pub use problem::{problem, problem_with};
 pub use web::{SecureWeb, plain_web};

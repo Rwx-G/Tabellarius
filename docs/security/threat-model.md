@@ -436,7 +436,7 @@ While `spam.shadow.source` names a live server, this one judges copies of its ma
 - **What is kept.** A sample of the mail of people who may have no account here, under a DEK of its own, in no backup, dump or replay. Its report has counts alone. No log, metric or alert has an address or a subject of it.
 - **What it leaves elsewhere.** Nothing. A copy for an address that has an account here is judged with what that account knows, the people and the words, as mail would be. No account learns from it, no author becomes known by it, no text or file of it is noted, and the greylist, the rejection log and the counts of the mail do not have it. A test sends one through every layer that is released, and compares every row of every table but those of the sample.
 - **When it is gone.** The end destroys the key in one batch with the report and the audit entry, then removes the files. The wrapped key stays in the operation log and in the backups until those go, where the Master key would open it: it opens nothing that is left, unless somebody kept a copy of the files of `shadow/`.
-- **Who reads it.** The Administrator, through the Content origin, whose URLs are bound to the sample and open nothing once it ended. Message ids are drawn at random, so a URL of an ended mode names no message of the next.
+- **Who reads it.** Whoever has the session of the next section, through the Content origin, whose URLs are bound to the sample and open nothing once it ended. A URL of the sample is given for a named reader alone, after the audit log has the reading. Message ids are drawn at random, so a URL of an ended mode names no message of the next.
 - **What leaves the host.** The questions that real mail has asked: the DNS of the sender and the reputation services. The sender can see from them that a second server read the message. Nobody is answered, and no server of a sender is connected to.
 - **When it ends by itself.** The clock is that of the store, which a jump moves little. One that is behind, as at a start before the time is set, makes no mode older. The mode does not end before its alert was raised for the whole of its time while the server ran. So a wrong clock does not destroy the labels.
 - **What the live server risks.** `docs/operations/shadow-mode.md` configures it. Each of its steps looks first for what it stands on, and stops without a change when that is missing. The harness runs each step twice, and each at every wrong moment: before the steps it needs, with one of them left out, and with the way back out of its order.
@@ -444,6 +444,23 @@ While `spam.shadow.source` names a live server, this one judges copies of its ma
   - *A bounce to a stranger.* Postfix sends none for an automatic copy, unless a filter behind the queue loses that on the way. The service by which mail comes back then says it again for each marked address. Nothing is copied before it does, and that is not undone while a copy is under way. For a filter run by a program (`pipe`), nothing is sure to, and the page stops there.
   - *A copy to another host.* Without the transport of the copies, a marked address would take the default route, a relay of somebody else perhaps. Nothing is copied before it leads to the transport, and that is not undone while a copy is under way.
   - *A full queue.* A copy is given up at the first failure. When this server hangs, each wait is short, and the page gives the number of messages a day up to which copies cannot hold live mail. The harness computes it from the options of the page.
+
+## Labeling the sample
+
+The listener `admin` serves one view, in which the sample is read and labeled (story 4.16). The attackers are the other users and programs of the host, the pages that the browser of the Administrator has open elsewhere, and the senders of the messages.
+
+- **Where it is.** On 127.0.0.1 alone, without TLS. A listener on any other address is refused, `::1` included. A request for another `Host` gets `421`, so a name of an attacker that leads to 127.0.0.1 reaches nothing.
+- **Who gets in.** Being on the host is no right: every route but the page, its files and the use of a link asks for the session. The link comes from the admin socket, which takes root and the service user. It has 256 bits, works once and for ten minutes, is held in memory as a MAC alone, and has its token after the `#`, which a browser sends to nobody. One session exists at a time. It opens this view and nothing else, and ends with the mode, with the process, and after some time without a change.
+- **Other pages.** The cookie is `__Host-`, `Secure`, `HttpOnly` and `SameSite=Strict`. Every request that is not a `GET` also needs a header that a form cannot send and the `Origin` of the view, whether it has a cookie or not. No `GET` changes anything, the length of the session included. A route cannot be added without saying who may ask it: the type that builds the router asks for it, and a test goes through all of them.
+- **The page.** Its policy runs only scripts with the nonce of that answer, frames the content host alone, lets nobody frame it and lets no text become HTML.
+- **What was read.** An entry of the audit log comes before the messages it is about, up to `SHADOW_READS_PER_ENTRY` of them. No entry, no message. Ids of messages are in the bodies of requests, never in an address.
+- **What the filter found** is refused until the message has a label, so that the label is not a copy of the decision.
+
+Not protected:
+
+- Root and the service user of the host, who can make a link, as they can read the store.
+- A cookie knows no port: whatever else listens on 127.0.0.1 of the computer of the browser gets it with a request for the same address. Hence a session that opens this view alone.
+- With `admin_origin`, the proxy in front sees everything and is trusted.
 
 ## Where the details live
 
@@ -459,6 +476,7 @@ While `spam.shadow.source` names a live server, this one judges copies of its ma
 - `crates/acme/src/lib.rs`: how certificates are asked for and what is kept.
 - `crates/store/src/lib.rs`: stale copies, restore epoch contract, blob collection, intents, maintenance and wall-clock handling.
 - `crates/audit/src/lib.rs`: what an entry covers, the chain and its end, pseudonyms.
+- `crates/http/src/guard.rs`, `crates/admin/src/labeling.rs`: who may ask what of the listener `admin`, with `crates/http/tests/guard.rs` and `crates/admin/tests/labeling.rs`.
 - `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-10, AD-15, AD-18, AD-27, AD-28, AD-29.
 - `SECURITY.md`: how to report a vulnerability.
 - `crates/smtp/tests/copies.rs`, `crates/delivery/tests/shadow.rs`, `crates/store/src/shadow_tests.rs` and `crates/tabellarius/src/inbound/tests/shadow.rs`: what holds of the copies of the Shadow mode.

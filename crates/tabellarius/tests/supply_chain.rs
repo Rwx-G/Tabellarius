@@ -1474,6 +1474,9 @@ const DATA_COLUMNS: &[&str] = &[
     "License",
     "Statement",
 ];
+const PAGES_COLUMNS: &[&str] = &["Package", "Version", "License"];
+/// The notices of the packages in the pages, as Vite writes them.
+const PAGES_NOTICES: &str = "dist/pages-licenses.md";
 /// Licenses a copied file may carry beside the deny.toml allow list, for
 /// documentation only (a Markdown file): third-party prose such as the
 /// Contributor Covenant, never code.
@@ -1781,6 +1784,51 @@ fn check_embedded_data(rows: &[Row], facts: &TreeFacts) -> Vec<String> {
     problems
 }
 
+/// The package, the version and the license of each notice of `text`, where a
+/// `## name - version (license)` line stands above its text.
+fn page_notices(text: &str) -> BTreeMap<String, (String, String)> {
+    let mut notices = BTreeMap::new();
+    for notice in text.split("\n## ").skip(1) {
+        let (title, body) = notice.split_once('\n').unwrap_or((notice, ""));
+        let Some((name, rest)) = title.split_once(" - ") else {
+            continue;
+        };
+        let Some((version, license)) = rest.split_once(" (") else {
+            continue;
+        };
+        if body.contains("Copyright") {
+            let license = license.trim_end_matches(')').to_owned();
+            notices.insert(name.to_owned(), (version.to_owned(), license));
+        }
+    }
+    notices
+}
+
+fn check_pages(rows: &[Row], facts: &TreeFacts) -> Vec<String> {
+    let mut problems = Vec::new();
+    let text = std::fs::read_to_string(facts.root.join(PAGES_NOTICES)).unwrap_or_default();
+    let mut notices = page_notices(&text);
+    for row in rows {
+        let name = cell(row, "Package");
+        let license = cell(row, "License");
+        let recorded = (cell(row, "Version").to_owned(), license.to_owned());
+        if notices.remove(name) != Some(recorded) {
+            problems.push(format!(
+                "package `{name}`: {PAGES_NOTICES} has no notice of that version and license"
+            ));
+        }
+        if !license_allowed(license, facts.allowed) {
+            problems.push(format!(
+                "package `{name}`: license `{license}` is not allowed by deny.toml"
+            ));
+        }
+    }
+    for name in notices.keys() {
+        problems.push(format!("package `{name}` has no {THIRD_PARTY} row"));
+    }
+    problems
+}
+
 fn check_third_party(text: &str, facts: &TreeFacts) -> Vec<String> {
     let mut problems = Vec::new();
     for (heading, columns, check) in [
@@ -1791,6 +1839,7 @@ fn check_third_party(text: &str, facts: &TreeFacts) -> Vec<String> {
         ),
         ("Copied code", COPY_COLUMNS, check_copies),
         ("Embedded data", DATA_COLUMNS, check_embedded_data),
+        ("Code in the pages", PAGES_COLUMNS, check_pages),
     ] {
         match section_table(text, heading, columns) {
             Ok(rows) => {
@@ -1911,6 +1960,14 @@ fn third_party_fixture_tree(name: &str) -> Scratch {
     write(
         &root.join("data/good.bin"),
         "tabellarius embedded data fixture\n",
+    );
+    write(
+        &root.join(PAGES_NOTICES),
+        "# Licenses\n\n## kept - 1.0.0 (MIT)\n\nCopyright Example\n\n\
+         ## moved - 2.0.0 (MIT)\n\nCopyright Example\n\n\
+         ## bare - 1.0.0 (MIT)\n\n\
+         ## copyleft - 1.0.0 (GPL-3.0-only)\n\nCopyright Example\n\n\
+         ## unlisted - 1.0.0 (MIT)\n\nCopyright Example\n",
     );
     root
 }
@@ -2106,6 +2163,20 @@ fn embedded_data_rows_that_disagree_with_the_tree_fail() {
             "{passing} passes: {problems:#?}"
         );
     }
+}
+
+#[test]
+fn packages_of_the_pages_that_disagree_with_their_notices_fail() {
+    let problems = fixture_problems("third-party-pages");
+    for expected in [
+        "package `moved`: dist/pages-licenses.md has no notice",
+        "package `bare`: dist/pages-licenses.md has no notice",
+        "package `copyleft`: license `GPL-3.0-only` is not allowed",
+        "package `unlisted` has no THIRD_PARTY.md row",
+    ] {
+        assert_names(&problems, expected);
+    }
+    assert!(!problems.iter().any(|problem| problem.contains("`kept`")));
 }
 
 #[test]
@@ -2506,8 +2577,10 @@ struct DependabotFacts {
     dockerfile_dirs: BTreeSet<String>,
     /// Directories holding a Compose file.
     compose_dirs: BTreeSet<String>,
-    /// Directories holding a lock file of npm.
+    /// Directories holding a lock file of npm or pnpm.
     npm_dirs: BTreeSet<String>,
+    /// The packages of the catalog of `frontend/`, which the spine pins.
+    npm_pins: BTreeSet<String>,
     /// Crates pinned with `=`: the exact-pins list and the `=`
     /// requirements of `[workspace.dependencies]`.
     exact_pins: BTreeSet<String>,
@@ -2530,6 +2603,7 @@ fn dependabot_facts() -> DependabotFacts {
         dockerfile_dirs: BTreeSet::new(),
         compose_dirs: BTreeSet::new(),
         npm_dirs: BTreeSet::new(),
+        npm_pins: frontend_catalog().into_keys().collect(),
         exact_pins: exact_pins().into_iter().collect(),
         toolchain_image: String::new(),
     };
@@ -2550,7 +2624,7 @@ fn dependabot_facts() -> DependabotFacts {
         if (file.ends_with("/Cargo.lock") || file == "Cargo.lock") && file != FUZZ_LOCK {
             facts.lock_dirs.insert(dependabot_dir(&file));
         }
-        if file.ends_with("/package-lock.json") {
+        if file.ends_with("/package-lock.json") || file.ends_with("/pnpm-lock.yaml") {
             facts.npm_dirs.insert(dependabot_dir(&file));
         }
         match pinned_kind(&file) {
@@ -2617,6 +2691,13 @@ fn check_dependabot(text: &str, facts: &DependabotFacts) -> Vec<String> {
         for name in cargo.ignored.difference(&facts.exact_pins) {
             problems.push(format!(
                 "{DEPENDABOT}: the cargo updates ignore `{name}`, which is not an exact pin"
+            ));
+        }
+    }
+    if let Some(npm) = block("npm") {
+        for name in facts.npm_pins.symmetric_difference(&npm.ignored) {
+            problems.push(format!(
+                "{DEPENDABOT}: the npm updates and the catalog of frontend/ disagree on `{name}`"
             ));
         }
     }
@@ -2689,6 +2770,12 @@ fn dependabot_drifting_from_the_tree_fails() {
         &check_dependabot(&without_npm, &facts),
         &format!("{DEPENDABOT} has no npm updates"),
     );
+    let svelte = "      - dependency-name: \"svelte\"\n";
+    let without_svelte = root_file(DEPENDABOT).replace(svelte, "");
+    assert_names(
+        &check_dependabot(&without_svelte, &facts),
+        "the npm updates and the catalog of frontend/ disagree on `svelte`",
+    );
     let without_rust = root_file(DEPENDABOT).replace(
         &format!("      - dependency-name: \"{}\"\n", facts.toolchain_image),
         "",
@@ -2700,6 +2787,55 @@ fn dependabot_drifting_from_the_tree_fails() {
             facts.toolchain_image
         ),
     );
+}
+
+/// The packages that `frontend/pnpm-workspace.yaml` names, with their versions.
+fn frontend_catalog() -> BTreeMap<String, String> {
+    let workspace = root_file("frontend/pnpm-workspace.yaml");
+    let unquoted = |text: &str| text.trim().trim_matches('"').to_owned();
+    workspace
+        .lines()
+        .skip_while(|line| *line != "catalog:")
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .map(|line| line.rsplit_once(": ").expect("a package and its version"))
+        .map(|(name, version)| (unquoted(name), unquoted(version)))
+        .collect()
+}
+
+/// The web interface is built with what the spine names, and each package comes
+/// from the catalog, so that no other version of one gets in beside it.
+#[test]
+fn the_frontend_is_built_with_the_versions_of_the_spine() {
+    let stack: BTreeMap<String, String> = spine_stack(&spine_text())
+        .into_iter()
+        .map(|(name, version)| {
+            let name = name.split(" (").next().unwrap_or(&name).to_owned();
+            (name, version)
+        })
+        .collect();
+    let catalog = frontend_catalog();
+    assert!(!catalog.is_empty());
+    for (name, version) in &catalog {
+        assert_eq!(stack.get(name), Some(version), "{name}");
+    }
+    let json =
+        |name: &str| -> serde_json::Value { serde_json::from_str(&root_file(name)).expect("JSON") };
+    let root = json("frontend/package.json");
+    let node = root_file("frontend/.nvmrc");
+    assert_eq!(stack["node"], node.trim());
+    assert_eq!(root["engines"]["node"], node.trim());
+    let pnpm = format!("pnpm@{}", stack["pnpm"]);
+    assert_eq!(root["packageManager"], pnpm.as_str());
+    let packages = ["frontend/admin/package.json", "frontend/ui/package.json"].map(json);
+    for package in packages.iter().chain([&root]) {
+        for kind in ["dependencies", "devDependencies"] {
+            for (name, version) in package[kind].as_object().into_iter().flatten() {
+                let is_ours = version == "workspace:*";
+                assert!(is_ours || version == "catalog:", "{name} {version}");
+            }
+        }
+    }
 }
 
 /// The browsers of the image are those of one version of the library, which

@@ -48,6 +48,9 @@ pub(super) const NO_RESOLV_CONF: &str = "/nonexistent/resolv.conf";
 /// way out.
 const PEER_VARIABLE: &str = "TABELLARIUS_E2E_PEER";
 
+/// Where a site for the browsers listens, set on that same network.
+pub(super) const ADDRESS_VARIABLE: &str = "TABELLARIUS_E2E_ADDRESS";
+
 /// By which glibc is told how many arenas to allocate from (`mallopt(3)`).
 pub(super) const ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
 
@@ -81,8 +84,10 @@ pub(super) fn server_binary() -> &'static Path {
     BINARY.get_or_init(|| {
         if let Some(binary) = std::env::var_os(BINARY_VARIABLE) {
             let binary = PathBuf::from(binary);
+            let harness = [PEER_VARIABLE, ADDRESS_VARIABLE];
+            let is_apart = harness.iter().any(|name| std::env::var_os(name).is_some());
             assert!(
-                std::env::var_os(PEER_VARIABLE).is_some() || asks_nobody(&binary),
+                is_apart || asks_nobody(&binary),
                 "{} asks the nameservers of this host: build it with {RESOLV_CONF_VARIABLE}={NO_RESOLV_CONF}",
                 binary.display()
             );

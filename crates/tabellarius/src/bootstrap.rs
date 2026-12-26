@@ -10,6 +10,10 @@
 //! # Optional: the systemd credential holding the Master key.
 //! master_key_credential = "tabellarius-master-key"
 //!
+//! # Optional: how a browser reaches the listener `admin` through a proxy of the
+//! # host that has a certificate. Without it, on 127.0.0.1 alone.
+//! admin_origin = "https://admin.example.com"
+//!
 //! # Optional, one table per listener.
 //! [[listeners]]
 //! protocol = "https"
@@ -37,6 +41,7 @@ use std::path::{Path, PathBuf};
 use tabellarius_crypto::CredentialName;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::limits::BOOTSTRAP_FILE_MAX_BYTES;
+use tabellarius_types::origin::WebOrigin;
 use toml::{Table, Value};
 
 /// Where the bootstrap file is unless `--config` says otherwise.
@@ -90,6 +95,9 @@ pub struct Bootstrap {
     pub log_level: LogLevel,
     /// The systemd credential holding the Master key.
     pub master_key_credential: CredentialName,
+    /// The origin of the pages of the listener `admin`, when a proxy with a
+    /// certificate is in front of it.
+    pub admin_origin: Option<WebOrigin>,
     /// The listeners, in the order of the file.
     pub listeners: Vec<Listener>,
 }
@@ -210,6 +218,11 @@ impl Bootstrap {
                     |value| CredentialName::new(value.as_str()?).ok(),
                 )?
                 .unwrap_or_default(),
+            admin_origin: keys.optional(
+                "admin_origin",
+                "`https://` and a host name, with a port when it is not 443 and nothing after",
+                |value| WebOrigin::parse(value.as_str()?).ok(),
+            )?,
             listeners: listeners(&mut keys)?,
         };
         keys.nothing_left()?;
@@ -380,6 +393,7 @@ mod tests {
                 hosts: hosts("mail.example.com"),
                 log_level: LogLevel::Info,
                 master_key_credential: CredentialName::new(CREDENTIAL_NAME).expect("a name"),
+                admin_origin: None,
                 listeners: Vec::new(),
             }
         );
@@ -389,11 +403,13 @@ mod tests {
     fn every_key_is_read() {
         for (name, level) in LogLevel::ALL {
             let text = format!(
-                "{MINIMAL}log_level = \"{name}\"\nmaster_key_credential = \"other\"\n{LISTENER}{LISTENER}"
+                "{MINIMAL}log_level = \"{name}\"\nmaster_key_credential = \"other\"\nadmin_origin = \"https://a.example.com\"\n{LISTENER}{LISTENER}"
             );
             let bootstrap = Bootstrap::parse(&text).expect("complete");
             assert_eq!(bootstrap.log_level, level);
             assert_eq!(bootstrap.master_key_credential.as_str(), "other");
+            let origin = bootstrap.admin_origin.expect("an origin");
+            assert_eq!(origin.as_str(), "https://a.example.com");
             let listener = Listener {
                 protocol: "smtp".to_owned(),
                 address: "[::]:25".parse().expect("an address"),

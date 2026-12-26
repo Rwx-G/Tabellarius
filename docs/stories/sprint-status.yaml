@@ -105,7 +105,7 @@ development_status:
   4-13-compute-the-spam-metric-per-account-and-week: backlog
   4-14-serve-message-content-from-the-cookieless-content-origin: done
   4-15-run-shadow-mode-on-live-traffic-from-a-trusted-relay: done
-  4-16-label-the-shadow-sample-in-a-minimal-admin-view: backlog
+  4-16-label-the-shadow-sample-in-a-minimal-admin-view: review
   epic-4-retrospective: optional
 
   epic-5: backlog

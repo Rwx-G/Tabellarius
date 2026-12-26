@@ -6,6 +6,7 @@
 # `host-files` is what docs/operations/interim-host.md copies to a host, and
 # `host` such a host: systemd, without those files, which `run.sh host` gives
 # it. `mail-reader` is what writes out the mail such a host holds. The target
+# `labeling` is the site whose sample the browsers label. The target
 # `imaptest` is the server beside the IMAP tester of Dovecot, and `shadow` the
 # server beside a Postfix and an amavis, whose mail is copied to it.
 ARG CI_IMAGE
@@ -63,6 +64,16 @@ ENV TABELLARIUS_SERVER_BINARY=/usr/local/bin/tabellarius
 # One at a time: each has port 25.
 CMD ["tabellarius-tests", "--ignored", "--nocapture", "--test-threads=1", \
     "process_tests::inbound::relayed::"]
+
+# The same on a host with an OpenSSH server, which leads to its loopback address.
+FROM mail AS labeling
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends openssh-server; \
+    rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*; \
+    useradd --create-home --shell /usr/sbin/nologin --password '*' reader
+COPY tests/e2e/sut/labeling.sh /usr/local/share/
+CMD ["sh", "/usr/local/share/labeling.sh"]
 
 FROM scratch AS host-files
 COPY --from=build /usr/local/bin/tabellarius /work/dist/ /

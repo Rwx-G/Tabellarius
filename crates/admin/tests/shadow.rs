@@ -192,7 +192,7 @@ async fn the_status_says_what_is_wrong() {
     let life = i64::try_from(SHADOW_LIFE.as_millis()).expect("days");
     assert_eq!(ends_at_unix_ms, Some(AT + life));
     assert_eq!(found.first_at_unix_ms, Some(AT));
-    assert_eq!(found.sample.iter().map(|one| one.count).sum::<u64>(), 1);
+    assert_eq!(found.sample.iter().map(|one| one.messages).sum::<u64>(), 1);
 
     api.reads(Some((LIVE, false)));
     assert!(api.problem().await.contains("Trusted relays"));

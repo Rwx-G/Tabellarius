@@ -21,6 +21,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+use crate::guard::{GuardedRouter, private};
 use crate::problem;
 use crate::stall::StallGuard;
 
@@ -102,30 +103,58 @@ pub enum ConnectionError {
     TooSlow,
 }
 
-/// Serves HTTP/1.1 requests of `stream` with `router` until the peer closes
+/// What answers the requests of a connection.
+#[derive(Clone, Debug)]
+pub struct Served {
+    router: Router,
+    /// Whether what is answered in the place of the router is as private as what
+    /// the router answers.
+    is_guarded: bool,
+}
+
+impl From<Router> for Served {
+    fn from(router: Router) -> Self {
+        Self {
+            router,
+            is_guarded: false,
+        }
+    }
+}
+
+impl From<GuardedRouter> for Served {
+    fn from(router: GuardedRouter) -> Self {
+        Self {
+            router: router.into_router(),
+            is_guarded: true,
+        }
+    }
+}
+
+/// Serves HTTP/1.1 requests of `stream` with `served` until the peer closes
 /// it, a limit is passed, or `goodbye` is cancelled: the request under way
 /// is then answered with `Connection: close`, and a connection between two
-/// requests is closed at once.
+/// requests is closed at once. A request that is not HTTP, or whose headers are
+/// over a limit, never gets to `served`: its answer is a status without a body.
 ///
 /// A handler that panics unwinds through this future: the caller runs each
 /// connection in a task of its own.
 pub async fn serve_connection<S>(
     stream: S,
-    router: Router,
+    served: impl Into<Served>,
     limits: ConnectionLimits,
     goodbye: CancellationToken,
 ) -> Result<(), ConnectionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    serve_long_answers(stream, router, limits, goodbye, AnswerTime::default()).await
+    serve_long_answers(stream, served, limits, goodbye, AnswerTime::default()).await
 }
 
 /// The same, for whoever gives the connection a longest life: `time` has when
 /// the answer under way is cut.
 pub async fn serve_long_answers<S>(
     stream: S,
-    router: Router,
+    served: impl Into<Served>,
     limits: ConnectionLimits,
     goodbye: CancellationToken,
     time: AnswerTime,
@@ -133,9 +162,10 @@ pub async fn serve_long_answers<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let served = served.into();
     let answers = time.clone();
     let service = service_fn(move |request: Request<Incoming>| {
-        let answer = answer(router.clone(), request.map(Body::new), limits);
+        let answer = answer(served.clone(), request.map(Body::new), limits);
         let time = answers.clone();
         async move {
             time.set(None);
@@ -168,22 +198,29 @@ where
     }
 }
 
-/// The response of `router` to `request`, whose body fails past its limit
+/// The response of `served` to `request`, whose body fails past its limit
 /// however the handler reads it.
-async fn answer(router: Router, mut request: Request, limits: ConnectionLimits) -> Response {
+async fn answer(served: Served, mut request: Request, limits: ConnectionLimits) -> Response {
     DefaultBodyLimit::max(limits.body_bytes).apply(&mut request);
     let request = request.with_limited_body();
     let is_safe = request.method().is_safe();
-    match tokio::time::timeout(limits.request_timeout, router.oneshot(request)).await {
+    match tokio::time::timeout(limits.request_timeout, served.router.oneshot(request)).await {
         Ok(Ok(response)) => response,
         // Not 408, which invites a client to repeat the request.
-        Err(_) => problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some(if is_safe {
-                "the request took too long"
+        Err(_) => {
+            let late = problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(if is_safe {
+                    "the request took too long"
+                } else {
+                    "the request took too long; whether it took effect is unknown"
+                }),
+            );
+            if served.is_guarded {
+                private(late)
             } else {
-                "the request took too long; whether it took effect is unknown"
-            }),
-        ),
+                late
+            }
+        }
     }
 }

@@ -16,16 +16,28 @@
 //! long, which never comes in, and one that is labeled, which never leaves.
 
 mod age;
+mod bound;
 mod keep;
+mod labeling;
 mod missed;
+mod proof;
 mod report;
 mod sample;
+mod told;
 
 pub use age::{Age, Now, begin, grow, span};
 pub use keep::{Judged, Kept, NotKept, Outcome, Verdict, WithheldAnswer, keep};
+pub use labeling::{
+    Differences, LeftOfWeek, Relabel, Unlabeled, WeekLeft, differences, label, label_all,
+    left_of_week, next_to_label, opened, progress, told, weeks_left,
+};
 pub use missed::{Missed, MissedCopies};
-pub use report::{Count, Counted, Ended, Report, SampleCount, end, report, reports};
-pub use sample::{Label, Sampled, SampledMessage, SampledVerdict, label, message, sample, text};
+pub use proof::{Condition, Kind, Progress, Proof, Shown, WeekLabels};
+pub use report::{
+    Count, Counted, Ended, Report, SampleCount, WithheldWeek, end, report, reports, tell,
+};
+pub use sample::{Label, Sampled, SampledMessage, SampledVerdict, message, sample, text};
+pub use told::Waits;
 
 pub(crate) use report::{KeepReport, keep_report};
 
@@ -50,3 +62,7 @@ fn week_of(at_unix_ms: i64) -> i64 {
 #[cfg(test)]
 #[path = "shadow_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "shadow/labeling_tests.rs"]
+mod labeling_tests;

@@ -104,8 +104,8 @@ pub(super) const ISSUING: &str = "issuing";
 
 /// The host names of the zones of the harness, which the browsers find at the
 /// address of this container.
-const WEB_HOST: &str = "mx.test";
-const CONTENT_HOST: &str = "content.mx.test";
+pub(super) const WEB_HOST: &str = "mx.test";
+pub(super) const CONTENT_HOST: &str = "content.mx.test";
 
 /// Adds to the admin API what signs a URL of a purpose, for an account, a
 /// message and a part.
@@ -153,6 +153,33 @@ fn message_of(html: &[u8]) -> Vec<u8> {
     [head.as_bytes(), html, rest.as_bytes()].concat()
 }
 
+/// Answers what the script of the browsers asks for on port 8080 of `address`, by
+/// the path without its slash, until it asks for `done`.
+pub(super) fn answer_until_done(address: &str, mut answer: impl FnMut(&str) -> String) {
+    let listener = std::net::TcpListener::bind((address, 8080)).expect("bound");
+    for stream in listener.incoming() {
+        let mut stream = stream.expect("accepted");
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().expect("cloned"));
+        reader.read_line(&mut line).expect("read");
+        let path = line.split(' ').nth(1).expect("a path").to_owned();
+        while line != "\r\n" {
+            line.clear();
+            reader.read_line(&mut line).expect("read");
+        }
+        let answer = answer(&path[1..]);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            answer.len()
+        );
+        stream.write_all(head.as_bytes()).expect("sent");
+        stream.write_all(answer.as_bytes()).expect("sent");
+        if path == "/done" {
+            break;
+        }
+    }
+}
+
 /// Not a test by itself: the site the browsers of `tests/e2e/browser` open,
 /// until they say that they are done. Its messages are the files of
 /// `TABELLARIUS_E2E_MARKUP`. Then the log of the server, at its most verbose,
@@ -161,7 +188,7 @@ fn message_of(html: &[u8]) -> Vec<u8> {
 #[ignore = "the browsers of tests/e2e/run.sh browser open it"]
 fn the_site_of_the_browsers() {
     let site = Site::new();
-    let address = std::env::var("TABELLARIUS_E2E_ADDRESS").expect("where to listen");
+    let address = std::env::var(ADDRESS_VARIABLE).expect("where to listen");
     let https = format!("{address}:443").parse().expect("an address");
     site.write_config(&format!(
         "data_directory = \"{}\"\nhost_name = \"{WEB_HOST}\"\nlog_level = \"trace\"\n{}",
@@ -210,41 +237,20 @@ fn the_site_of_the_browsers() {
     let mut server = start_child(&site, ISSUING, None);
     server.wait_ready();
 
-    let listener = std::net::TcpListener::bind((address.as_str(), 8080)).expect("bound");
     println!("{} messages to open", messages.len());
     let mut issued = Vec::new();
-    for stream in listener.incoming() {
-        let mut stream = stream.expect("accepted");
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().expect("cloned"));
-        reader.read_line(&mut line).expect("read");
-        let path = line.split(' ').nth(1).expect("a path").to_owned();
-        while line != "\r\n" {
-            line.clear();
-            reader.read_line(&mut line).expect("read");
+    answer_until_done(&address, |path| match path.split_once('/') {
+        Some((purpose, name)) => {
+            let message = messages[name].allocated();
+            let account = account.allocated();
+            let path = format!("/issue/{purpose}/{account}/{message}/{FILE_PART}");
+            let (status, url) = server.request("GET", &path).expect("answered");
+            assert_eq!(status, 200, "{url}");
+            issued.push(url.clone());
+            url
         }
-        let answer = match path[1..].split_once('/') {
-            Some((purpose, name)) => {
-                let message = messages[name].allocated();
-                let account = account.allocated();
-                let path = format!("/issue/{purpose}/{account}/{message}/{FILE_PART}");
-                let (status, url) = server.request("GET", &path).expect("answered");
-                assert_eq!(status, 200, "{url}");
-                issued.push(url.clone());
-                url
-            }
-            None => messages.keys().cloned().collect::<Vec<_>>().join("\n"),
-        };
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            answer.len()
-        );
-        stream.write_all(head.as_bytes()).expect("sent");
-        stream.write_all(answer.as_bytes()).expect("sent");
-        if path == "/done" {
-            break;
-        }
-    }
+        None => messages.keys().cloned().collect::<Vec<_>>().join("\n"),
+    });
     let log = server.stop();
     assert!(issued.len() > messages.len(), "nobody opened them");
     assert!(log.contains("TRACE") || log.contains("DEBUG"), "{log}");

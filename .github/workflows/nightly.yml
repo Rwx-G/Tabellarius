@@ -124,6 +124,20 @@ jobs:
       - name: tests/e2e/run.sh browser
         run: sh tests/e2e/run.sh browser
 
+  e2e-labeling:
+    name: Shadow mode sample labelled in three browsers
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh labeling
+        run: sh tests/e2e/run.sh labeling
+
   e2e-acme:
     name: Certificates from the ACME test CA
     if: github.repository == 'Rwx-G/Tabellarius'

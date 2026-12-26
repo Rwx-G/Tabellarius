@@ -48,3 +48,9 @@ address = "0.0.0.0:80"
 [[listeners]]
 protocol = "http"
 address = "[::]:80"
+
+# What an Administrator opens in a browser. It is served without TLS, so on this
+# address alone: `tabellarius admin shadow label` prints how to reach it.
+[[listeners]]
+protocol = "admin"
+address = "127.0.0.1:8725"

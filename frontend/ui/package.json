@@ -1,0 +1,15 @@
+{
+  "name": "@tabellarius/ui",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": "Romain G.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./catalog": "./src/catalog.ts",
+    "./styles.css": "./src/styles.css"
+  },
+  "dependencies": {
+    "svelte": "catalog:"
+  }
+}

@@ -639,6 +639,13 @@ pub(crate) enum ShadowCommand {
     /// Show whether copies are taken, what was counted of them, what is wrong, and
     /// the reports of the Shadow modes that ended.
     Status,
+    /// Print a link that opens the sample in a browser, where its messages are
+    /// labeled. It works once, for a few minutes, and ends the link and the
+    /// session before it.
+    Label,
+    /// Show what the labels say of the filter, week by week, and what they do not
+    /// say yet.
+    Report,
     /// Turn the mode off and destroy its sample with its labels: the setting
     /// `spam.shadow.source` is emptied and the report is kept. To stop the copies
     /// alone, empty the setting.

@@ -1022,6 +1022,11 @@ const _: () = assert!(
 /// many to count apart.
 pub const WEB_CONNECTIONS_PER_NETWORK_MAX: usize = 64;
 
+/// The connections of the admin listener served at once, all from the host itself;
+/// the next one is closed unanswered. They hold no memory on the reference load:
+/// one browser is behind them, now and then.
+pub const ADMIN_WEB_CONNECTIONS_MAX: usize = 32;
+
 /// How long one web connection may last, whatever it asks. It is then closed
 /// after the response under way, which has [`WEB_REQUEST_TIMEOUT`] to end.
 pub const WEB_CONNECTION_LIFE: Duration = Duration::from_secs(10 * 60);
@@ -3909,6 +3914,44 @@ const _: () = assert!(
 
 /// The messages of the sample of Shadow mode one page shows at most.
 pub const SHADOW_SAMPLE_PER_PAGE: usize = 100;
+
+/// One in how many of the messages the filter would leave in every Inbox are
+/// proposed one by one to be labeled, beside every one it catches.
+pub const SHADOW_QUEUE_REST_PART: i64 = 10;
+
+/// How many days of copies show whether the filter may be depended on (SM-3).
+pub const SHADOW_PROOF_DAYS: i64 = 14;
+
+/// How many labels do.
+pub const SHADOW_PROOF_LABELS: u64 = 300;
+
+/// How many of them have to be spam.
+pub const SHADOW_PROOF_SPAM: u64 = 50;
+
+const _: () = assert!(SHADOW_PROOF_SPAM < SHADOW_PROOF_LABELS);
+
+/// The spam that may reach an Inbox in one week.
+pub const SHADOW_PROOF_MISSED_PER_WEEK: u64 = 1;
+
+/// How long after the end of a week its copies may still be judged: as long as the
+/// session lasts at most that each came in.
+pub const SHADOW_WEEK_SETTLES: Duration = SMTP_SESSION_TIMEOUT;
+
+/// The messages of the sample one entry of the audit log covers. One entry for
+/// each would hide the rest of the log, and labeling alone needs
+/// [`SHADOW_PROOF_LABELS`].
+pub const SHADOW_READS_PER_ENTRY: usize = 50;
+
+/// How long the link works that opens the labeling of the sample.
+pub const LABELING_LINK_LIFE: Duration = Duration::from_secs(10 * 60);
+
+/// How long the session lasts it opens, once nothing is done.
+pub const LABELING_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long that session lasts, whatever is done.
+pub const LABELING_SESSION_LIFE: Duration = Duration::from_secs(8 * 60 * 60);
+
+const _: () = assert!(LABELING_IDLE_TIMEOUT.as_secs() < LABELING_SESSION_LIFE.as_secs());
 
 /// The copies of Shadow mode that are judged at once. The others wait: mail that
 /// is delivered comes first.

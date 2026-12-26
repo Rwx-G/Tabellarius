@@ -7,7 +7,6 @@ use tabellarius_store::{DatabaseName, MessageDetails, Store, StoreError};
 use tabellarius_types::limits::SHADOW_SAMPLE_PER_PAGE;
 
 use super::keep::{Details, Verdict};
-use crate::family::SpamFamily;
 use crate::record::RecordError;
 
 /// What an Administrator says of a message.
@@ -172,16 +171,4 @@ pub async fn text<W: io::Write + Send + 'static>(
         return Ok(None);
     };
     store.open_shadow_blob(blob, output).await.map(Some)
-}
-
-/// Labels the message `id`, or takes its label away, and says whether it is in
-/// the sample. One that has a label stays there.
-pub async fn label(store: &Store, id: i64, label: Option<Label>) -> Result<bool, StoreError> {
-    let write = store.write_shadow::<SpamFamily, _>(move |tx| {
-        Ok(tx.execute(
-            "UPDATE spam_shadow_messages SET label = ?2 WHERE id = ?1",
-            (id, label.map(Label::name)),
-        )?)
-    });
-    Ok(write.await? > 0)
 }

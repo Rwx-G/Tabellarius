@@ -7,8 +7,13 @@
 #   sh scripts/check.sh           the PR tier
 #   sh scripts/check.sh release   the PR tier, then the release build, whose
 #                                 binary is under 80 MB (NFR-8) and holds
-#                                 the embedded data read-only
-#   sh scripts/check.sh audit     cargo audit (the daily audit workflow)
+#                                 the pages, and the embedded data read-only;
+#                                 the pages built twice, equal byte for byte
+#                                 and to those of the binary,
+#                                 and their SBOM in target/sbom/
+#   sh scripts/check.sh audit     the known advisories, of crates and of the
+#                                 packages of frontend/ (the daily audit
+#                                 workflow)
 #   sh scripts/check.sh miri      the pure unit tests of vfs under Miri
 #                                 (the nightly workflow)
 #   sh scripts/check.sh kills     the forced-kill loops and the recovery
@@ -64,7 +69,8 @@
 # warnings denied, runs every test and cargo deny, all against the
 # committed Cargo.lock, does the same for the fuzz crate against
 # fuzz/Cargo.lock, which every tier derives from Cargo.lock (see
-# derive_fuzz_lock below), runs typos over the tree and a short smoke of
+# derive_fuzz_lock below), checks the types, the tests, the advisories and the
+# licenses of the pages of frontend/, runs typos over the tree and a short smoke of
 # every fuzz target, then lints the workflows with zizmor and actionlint. It
 # starts with the tests of the Python scripts, in a container without a
 # network: those of scripts/vendor_password_list.py must never reach the
@@ -216,7 +222,7 @@ fi
 # Prefixed to every container script: on exit, the outputs written into the
 # bind-mounted tree go back to TABELLARIUS_HOST_OWNER when it is set.
 GIVE_BACK='if [ -n "${TABELLARIUS_HOST_OWNER:-}" ]; then
-  trap '"'"'for output in fuzz/Cargo.lock fuzz/corpus fuzz/artifacts target/coverage; do
+  trap '"'"'for output in fuzz/Cargo.lock fuzz/corpus fuzz/artifacts target/coverage target/sbom; do
     if [ -e "$output" ]; then chown -R "$TABELLARIUS_HOST_OWNER" "$output"; fi
   done'"'"' EXIT
 fi
@@ -245,6 +251,16 @@ DERIVE_FUZZ_LOCK='derive_fuzz_lock() {
 TRUST_ADVISORY_DBS='for clone in /usr/local/cargo/advisory-dbs/*/; do
   if [ -d "$clone" ]; then git -C / config --global --add safe.directory "${clone%/}"; fi
 done
+'
+
+# Also prefixed to every container script: puts a copy of frontend/ in the new
+# directory $1, with the documents its tests read, and installs its packages
+# there: none is ever in the work tree.
+COPY_FRONTEND='copy_frontend() {
+  mkdir "$1"
+  tar -cf - --exclude=node_modules --exclude=dist frontend docs/prd/ux-designs | tar -xf - -C "$1"
+  CI=true pnpm --dir "$1/frontend" install --frozen-lockfile
+}
 '
 
 # Also prefixed to every container script: runs the test command after `--`
@@ -326,7 +342,7 @@ in_ci_image() {
     -e TABELLARIUS_DURABILITY_SEED_OVERRIDE \
     -e CI \
     "$@" \
-    -w /work "$IMAGE" sh -euc "$COPY_LARGE_DATA$GIVE_BACK$TRUST_ADVISORY_DBS$DERIVE_FUZZ_LOCK$RUN_TESTS_NAMED$script"
+    -w /work "$IMAGE" sh -euc "$COPY_LARGE_DATA$GIVE_BACK$TRUST_ADVISORY_DBS$DERIVE_FUZZ_LOCK$COPY_FRONTEND$RUN_TESTS_NAMED$script"
 }
 
 # Runs every fuzz target for $2 seconds (the setting $1) on the pinned
@@ -382,6 +398,17 @@ pr_tier() {
     cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml check
     typos
   '
+  in_ci_image '
+    copy_frontend /tmp/pages
+    pnpm --dir /tmp/pages/frontend run check
+    pnpm --dir /tmp/pages/frontend run test
+    pnpm --dir /tmp/pages/frontend audit
+    pnpm --dir /tmp/pages/frontend --recursive licenses list --json > /tmp/all.json
+    pnpm --dir /tmp/pages/frontend --recursive licenses list --json --prod > /tmp/shipped.json
+    python3 -B scripts/check_npm_licenses.py /tmp/all.json /tmp/shipped.json
+    pnpm --dir /tmp/pages/frontend --filter @tabellarius/admin run build
+    diff dist/pages-licenses.md /tmp/pages/frontend/admin/dist/licenses.md
+  '
   fuzz_targets PR_FUZZ_SECONDS "$PR_FUZZ_SECONDS"
   docker run --rm -v "$ROOT:/work:ro" -w /work "$ZIZMOR" --offline .github
   docker run --rm -v "$ROOT:/work:ro" -w /work "$ACTIONLINT"
@@ -407,14 +434,26 @@ case $TIER in
     # reached the build.
     in_ci_image '
       cargo build --workspace --release --locked
-      /target/release/tabellarius --version
-      python3 -B scripts/check_release_binary.py /target/release/tabellarius'
+      /target/release/tabellarius --version'
+    in_ci_image '
+      for copy in /tmp/pages /tmp/pages-again; do
+        copy_frontend "$copy"
+        pnpm --dir "$copy/frontend" --filter @tabellarius/admin run build
+      done
+      diff -r /tmp/pages/frontend/admin/dist /tmp/pages-again/frontend/admin/dist
+      echo "two builds of the pages are equal"
+      python3 -B scripts/check_release_binary.py /target/release/tabellarius /tmp/pages/frontend/admin/dist
+      mkdir -p target/sbom
+      pnpm --dir /tmp/pages/frontend sbom --prod --sbom-format cyclonedx > target/sbom/frontend.cdx.json
+      grep -q "\"purl\": \"pkg:npm/svelte@" target/sbom/frontend.cdx.json'
     ;;
   audit)
     in_ci_image '
       derive_fuzz_lock
       cargo audit --deny warnings
       cargo audit --deny warnings --file fuzz/Cargo.lock
+      copy_frontend /tmp/pages
+      pnpm --dir /tmp/pages/frontend audit
     '
     ;;
   miri)

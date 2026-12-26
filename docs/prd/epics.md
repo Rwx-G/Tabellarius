@@ -154,7 +154,7 @@ This document provides the complete epic and story breakdown for Tabellarius, de
 - **NFR-25: Audit log.** Administrator actions, setting changes, Administrator access to mail content and account security events (FR-21) are written to an append-only audit log viewable in the Admin console. It is tamper-evident through a hash chain with periodic signed checkpoints, so segments past retention can be pruned or pseudonymized without breaking verification. Each checkpoint is also sent to the webhook or external notification address (FR-90), outside the host; without either, the Admin console warns that checkpoints are not anchored off the host. Tamper evidence does not resist root on the host, and the documentation says so. `[ASSUMPTION: hash chain as in Lorica]`
 - **NFR-26: Metrics.** Queue sizes, delivery outcomes, spam verdicts, the Spam metric (`MVP-A+`), authentication failures, connection limits, resource use and internal failures are exported as Prometheus metrics.
 - **NFR-27: Accessibility.** The web interfaces meet WCAG 2.2 level AA: the Webmail from `MVP-B`, the Admin console, Account portal and setup page from `MVP-A+`. With the same timing, a setting holds the URL of an accessibility statement, for public-sector deployments under Directive (EU) 2016/2102; when it is set, the footer of every surface links to it.
-- **NFR-28: Browsers and screen sizes.** From their first release, the web interfaces support the current and previous major versions of Firefox, Chrome, Edge and Safari. The Account portal and the Webmail are designed for phones from 360 CSS pixels wide as well as for tablets and desktops; the setup page and the Admin console are designed for desktop and tablet. Every surface reflows to 320 CSS pixels wide without loss of function (WCAG 2.2 success criterion 1.4.10); in the Admin console, tables may scroll inside their own container. `[ASSUMPTION: browser set and 360-pixel phone design width]`
+- **NFR-28: Browsers and screen sizes.** From their first release, the web interfaces support the current and previous major versions of Firefox, Chrome, Edge and Safari. Over plain HTTP on the loopback address, where Safari takes a `Secure` cookie from version 27 alone, Safari 27 or later is supported, or an earlier one through the TLS origin of `admin_origin`. The Account portal and the Webmail are designed for phones from 360 CSS pixels wide as well as for tablets and desktops; the setup page and the Admin console are designed for desktop and tablet. Every surface reflows to 320 CSS pixels wide without loss of function (WCAG 2.2 success criterion 1.4.10); in the Admin console, tables may scroll inside their own container. `[ASSUMPTION: browser set and 360-pixel phone design width]`
 - **NFR-29: Languages.** The interfaces ship in English and French and are built for translation; the MVP-A surfaces may ship in English first and gain French in `MVP-A+`; the Webmail ships in both from `MVP-B`. The French interface addresses the reader with the formal "vous". `[ASSUMPTION: English and French]`
 - **NFR-30: Platform.** Linux on x86_64. `[ASSUMPTION: aarch64 added after MVP-B]`
 - **NFR-31: Licensing.** Apache-2.0; every dependency carries a permissive license accepted by the project's license policy; no feature requires a license key or a separate edition.
@@ -179,7 +179,7 @@ Requirements from `ARCHITECTURE-SPINE.md` (AD ids are stable and cited by storie
 - **Protocols and services:** one change counter per account (AD-6); mail data model (AD-7); one auth service with transport proof and acceptance matrix (AD-12); every outgoing message through `delivery`, outbound worker in `smtp` (AD-13); one fetcher and egress registry (AD-14); input containment (AD-15); HTTP origins, content service, host set, trusted proxies (AD-16); audit service (AD-18); sandbox with the `image` role from MVP-A (AD-19); spam learning from the op log (AD-20); one query language (AD-21); local delivery pipeline (AD-28); one DNS resolver (AD-29).
 - **Operations:** expand-then-contract migrations with `min_reader_version` (AD-22); settings registry and live handles, bootstrap TOML (AD-23); backups with a barrier manifest, restore epoch, tombstone re-application, destruction flow (AD-26); process lifecycle, data-directory lock, CLI over the Unix socket, drain, watchdog (AD-30); sessions, request guard, `/api/v1/admin` and `/api/v1/account` (AD-31); alerts and notifications (AD-32).
 - **Observability:** root spans with pseudonymized `peer` and `account`, health endpoints, one `prometheus-client` registry behind a token, per-component memory budget in `types::limits` (conventions).
-- **Frontend:** Svelte 5 + Vite + TypeScript pnpm workspace (`ui`, `admin`, `portal`, `webmail`) embedded with `rust-embed`, one EN/FR catalog shared with the Rust crates, npm supply-chain gates (AD-24, AD-25).
+- **Frontend:** Svelte 5 + Vite + TypeScript pnpm workspace (`ui`, `admin`, `portal`, `webmail`) embedded by `build.rs`, one EN/FR catalog shared with the Rust crates, npm supply-chain gates (AD-24, AD-25).
 - **Testing:** PR, nightly and release tiers; e2e Docker harness with pebble, peer MTAs and the local signed DNS zone, created in story 1.2; fuzz targets for every L1 crate and internet-facing parser; replay property test; Miri on `vfs` (conventions).
 - **Packaging:** hardened systemd unit from Lorica (`Type=notify`, `WatchdogSec=`, `LoadCredentialEncrypted`), landed with the interim host of story 2.14 and packaged unchanged; signed `.deb` with SBOM at MVP-A, `.rpm` and repositories at `MVP-A+` (FR-86, AD-30).
 - **Interim host:** from slice 1 the owner's host runs the binary under the final unit and credential layout, with the Master key created by a minimal `tabellarius keys init` and a Preflight run before start; the host carries over to the Cutover unchanged (story 2.14, spine Deployment and environments).
@@ -2914,7 +2914,7 @@ This view ships before the bmad-ux contract exists, on purpose: it states behavi
 
 **Given** no frontend code exists yet
 **When** this story lands
-**Then** it creates the `frontend/` pnpm workspace with the `ui` and `admin` packages (Svelte 5, Vite, TypeScript), `build.rs` with `SKIP_FRONTEND_BUILD`, embedding through `rust-embed`, the per-request CSP nonce, and the npm gates of AD-24 (frozen lockfile, `pnpm audit --prod`, license check, SBOM entries) [ASSUMPTION: no earlier story creates the workspace]
+**Then** it creates the `frontend/` pnpm workspace with the `ui` and `admin` packages (Svelte 5, Vite, TypeScript), `build.rs` with `SKIP_FRONTEND_BUILD`, embedding by `build.rs`, the per-request CSP nonce, and the npm gates of AD-24 (frozen lockfile, `pnpm audit --prod`, license check, SBOM entries) [ASSUMPTION: no earlier story creates the workspace]
 
 **Given** the Operator on the host
 **When** they run the CLI command that opens labeling
@@ -2930,7 +2930,9 @@ This view ships before the bmad-ux contract exists, on purpose: it states behavi
 **When** the Operator opens it
 **Then** it proposes every message that is caught (one of its verdicts is Junk or a refusal) plus a random share of the rest [ASSUMPTION: 10 percent], both in the order of the draw of the sample, shows each message's score, signals and decision, and renders the message in a sandboxed iframe from the Content origin bound to the Shadow sample principal
 **And** opening a sample message is recorded through `audit::record` before it is served [ASSUMPTION]: `content` gets a form that issues a URL for an actor and records it before it gives the URL out, the only form for the sample (from story 4.14)
-**And** the origin of the admin listener is added to the `frame-ancestors` of the pages of messages, and the iframe has `sandbox="allow-popups allow-popups-to-escape-sandbox"` and `referrerpolicy="no-referrer"` (from story 4.14)
+_Readings of story 4.16._ Score, signals and decision have a route of their own, which refuses until the message has a label: shown before, they are confirmed by a tired reader, and SM-3 measures agreement. Both kinds come in one mixed queue in the order of the draw, or the place in it would tell the decision. One audit entry covers up to 50 messages: 300 entries for one afternoon hide the rest of the log.
+
+**And** the origin of the admin listener is the one of the `frame-ancestors` of the pages of the sample, which the web host has no use for, and the iframe has `sandbox="allow-popups allow-popups-to-escape-sandbox"` and `referrerpolicy="no-referrer"` (from story 4.14)
 
 **Given** a proposed message
 **When** the Operator labels it spam or not spam
@@ -4746,7 +4748,7 @@ So that the Admin console and the Account portal ship inside the single binary w
 
 **Given** `cargo build` with `SKIP_FRONTEND_BUILD` unset and the `build.rs` of story 4.16
 **When** `build.rs` runs
-**Then** it builds every SPA, the new ones included, and `rust-embed` (`interpolate-folder-path`, `allow_missing`) embeds hashed, precompressed files into the binary
+**Then** it builds every SPA, the new ones included, and `build.rs` embeds hashed, precompressed files into the binary
 **And** with `SKIP_FRONTEND_BUILD` set, the Rust build succeeds on a machine without Node and the SPA routes answer `404` instead of failing at startup
 
 **Given** a request for a hashed asset and a request for an app shell
@@ -7980,7 +7982,7 @@ So that I can reach my mail in the browser under the same protections as the Acc
 
 **Given** the pnpm workspace under `frontend/`
 **When** the story lands
-**Then** a `webmail` package built on the shared `ui` package exists, and the `webmail` crate (L4, depending only on `http`) embeds its build through `rust-embed` with hashed, precompressed files served with `Cache-Control: immutable`, built by `build.rs` unless `SKIP_FRONTEND_BUILD` is set
+**Then** a `webmail` package built on the shared `ui` package exists, and the `webmail` crate (L4, depending only on `http`) embeds its build as `admin` does, with hashed, precompressed files served with `Cache-Control: immutable`, built by `build.rs` unless `SKIP_FRONTEND_BUILD` is set
 **And** `pnpm install --frozen-lockfile`, `pnpm audit --prod`, the license check and the CycloneDX SBOM cover the package, and any new runtime dependency is approved by the owner first (AD-24)
 
 **Given** a request for the Webmail on the Web host

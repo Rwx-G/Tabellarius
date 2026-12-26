@@ -1,0 +1,204 @@
+/* What every page has. Its values are those of tokens.css. */
+:root {
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: var(--font-body);
+  font-variant-numeric: tabular-nums;
+  text-size-adjust: none;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --color-line: var(--color-field-border);
+  }
+}
+
+body,
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+fieldset {
+  margin: 0;
+  padding: 0;
+}
+
+ul,
+ol {
+  list-style: none;
+}
+
+h1,
+h2,
+h3 {
+  color: var(--color-heading);
+  overflow-wrap: anywhere;
+}
+
+/* They take the focus from a script alone, which moves who reads there. */
+h1:focus,
+h2:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: var(--focus-ring-outline);
+  outline-offset: var(--focus-ring-offset);
+}
+
+a {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-decoration-thickness: var(--link-underline-thickness);
+  text-underline-offset: var(--link-underline-offset);
+}
+
+a:hover {
+  color: var(--color-accent-hover);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  box-sizing: border-box;
+  min-block-size: var(--space-target-touch);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--color-field-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: var(--font-label);
+  cursor: pointer;
+}
+
+.button:hover:enabled {
+  background: var(--color-surface-2);
+}
+
+.button.is-primary {
+  border-color: transparent;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.button.is-primary:hover:enabled {
+  background: var(--color-accent-hover);
+}
+
+.button.is-small {
+  min-block-size: var(--space-target-min);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-md);
+  font: var(--font-meta);
+}
+
+.button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.card {
+  box-sizing: border-box;
+  padding: var(--space-card-y) var(--space-card-x);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-2xl);
+  background: var(--color-surface);
+  box-shadow: var(--card-shadow);
+}
+
+.pill {
+  display: inline-block;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-full);
+  background: var(--color-unknown-soft);
+  color: var(--color-unknown-text);
+  font: var(--font-pill);
+  white-space: nowrap;
+}
+
+.pill.is-passing {
+  background: var(--color-passing-soft);
+  color: var(--color-passing-text);
+}
+
+.pill.is-warning {
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text);
+}
+
+.pill.is-failing {
+  background: var(--color-failing-soft);
+  color: var(--color-failing-text);
+}
+
+.pill.is-info {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-text);
+}
+
+.banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text);
+}
+
+.banner.is-failing {
+  background: var(--color-failing-soft);
+  color: var(--color-failing-text);
+}
+
+.muted {
+  color: var(--color-muted);
+  font: var(--font-body-sm);
+}
+
+code {
+  display: block;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--color-field);
+  color: var(--color-heading);
+  font: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+kbd {
+  padding: 0 var(--space-1);
+  border: 1px solid var(--color-field-border);
+  border-block-end-width: var(--keyboard-key-border-bottom-width);
+  border-radius: var(--radius-xs);
+  font: var(--font-keyboard-key);
+}
+
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+  .button.is-small {
+    min-block-size: var(--space-target-touch);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .button {
+    transition: background-color 0.12s;
+  }
+}

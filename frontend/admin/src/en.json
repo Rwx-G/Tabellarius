@@ -1,0 +1,263 @@
+{
+  "page.title": "{page} - Shadow sample - Tabellarius",
+  "page.skip": "Skip to the content",
+  "page.wordmark": "TABELLARIVS",
+  "page.sections": "Sections",
+  "page.loading": "One moment.",
+  "page.retry": "Try again",
+  "progress": "{labeled} of {labels_needed} labelled, {spam} of {spam_needed} spam",
+  "progress.labels": "Labels",
+  "progress.spam": "Spam",
+
+  "view.queue": "One by one",
+  "view.list": "From a list",
+  "view.differences": "Differences",
+  "view.report": "Report",
+
+  "door.command": "Run this on the mail host:",
+  "door.opening": "Opening the sample",
+  "door.refused": "This link does not work",
+  "door.refused.why": "This labelling link has expired or was already used. Create a new one from the command line.",
+  "door.signed_out": "The session is over",
+  "door.signed_out.why": "To go on, create a new link from the command line and open it in this browser. If that is another tab, come back here then and try again.",
+  "door.outside": "Open the sample?",
+  "door.outside.why": "Something else than this page led here: a bookmark, or perhaps a link in a message. Nothing is shown and nothing is counted until you open it.",
+  "door.outside.open": "Open it",
+  "door.no_link": "Open this page with a link",
+  "door.no_link.why": "The sample is opened by a link that works once. Create one from the command line.",
+  "door.no_cookie": "This browser did not keep the session",
+  "door.no_cookie.why": "It keeps no secure cookie for a page of this computer, so the sample cannot be opened here. The link is used up. Create a new one, and open it in Chrome or Edge 138 or later, in Firefox, or in Safari 27 or later.",
+  "door.unreachable": "The server did not answer",
+  "door.unreachable.why": "Check that the ssh command that came with the link still runs, then try again.",
+  "door.mode_ended": "Shadow mode ended",
+  "door.mode_ended.why": "Its sample is destroyed, with the labels. The report is kept, and this command shows it.",
+
+  "failure.unreachable": "The server did not answer. Check that the ssh command still runs, then try again.",
+  "failure.refused": "The server refused: {detail}",
+  "failure.refused.unknown": "The server refused, and did not say why.",
+
+  "saved.all": "Every label you gave is saved.",
+  "saved.ticks": {
+    "by": "count",
+    "one": "{count} message of the list has a tick and no label yet.",
+    "other": "{count} messages of the list have a tick and no label yet."
+  },
+  "saved.stays": "Leave this page open: it keeps that for when you are back.",
+  "unsaved.labels": "Not saved: {spam} spam and {wanted} wanted.",
+  "unsaved.labels.maybe": "Perhaps not saved: {spam} spam and {wanted} wanted.",
+  "unsaved.undo": "Not taken back: {spam} spam and {wanted} wanted.",
+  "unsaved.undo.maybe": "Perhaps not taken back: {spam} spam and {wanted} wanted.",
+  "unsaved.again": "Do it now",
+  "unsaved.forget": "Drop it",
+  "unsaved.looked": "Nothing was taken back yet: the label is still there, or there again. Do it once more to take it back.",
+
+  "slow": "The server is slow to answer. No key and no button works until it does.",
+  "slow.missed": "That was not taken: the server has not answered yet. Press it again once it has.",
+
+  "conflict.title": "Labelled in another window",
+  "conflict.why": "These have the label that another window gave them. Change it if you see it otherwise.",
+  "conflict.change": "{change}: {subject}",
+  "conflict.close": "Leave them so",
+
+  "session.idle.title": "Your session ends soon",
+  "session.idle.why": "Nothing was done for a while. The session ends in 2 minutes or less.",
+  "session.idle.stay": "Stay signed in",
+  "session.end.title": "Your session ends soon",
+  "session.end.why": "A session lasts 8 hours at most, and this one ends in 2 minutes or less. Create a new link to go on.",
+  "session.end.close": "Close",
+
+  "label.spam": "Spam",
+  "label.wanted": "Wanted",
+  "label.none": "Not labelled",
+  "label.group": "Label this message",
+  "label.undo": "Undo",
+  "label.skip": "Skip",
+  "label.to_spam": "Change to spam",
+  "label.to_wanted": "Change to wanted",
+
+  "done.spam": "Labelled spam.",
+  "done.wanted": "Labelled wanted.",
+  "done.skipped": "Skipped: it comes back at the end.",
+  "done.list": {
+    "by": "count",
+    "one": "{count} message labelled.",
+    "other": "{count} messages labelled."
+  },
+  "done.undone": "Taken back.",
+  "done.undone.list": {
+    "by": "count",
+    "one": "{count} label taken back.",
+    "other": "{count} labels taken back."
+  },
+  "done.gone": {
+    "by": "count",
+    "one": "{count} message left the sample meanwhile, and has no label.",
+    "other": "{count} messages left the sample meanwhile, and have no label."
+  },
+  "done.changed": "Another window labelled that message: {label}. That stays. Label it once more to change it.",
+  "done.changed.list": {
+    "by": "count",
+    "one": "{count} message got another label in another window, which stays. It is named at the top.",
+    "other": "{count} messages got another label in another window, which stays. They are named at the top."
+  },
+  "done.message_gone": "That message left the sample, whose room is limited. Here is the next one.",
+
+  "keys.switch": "Letter keys",
+  "keys.on": "On",
+  "keys.off": "Off",
+  "keys.spam": "S",
+  "keys.wanted": "W",
+  "keys.skip": "K",
+  "keys.undo": "Z",
+  "keys.inside": "The keyboard is in the message, so the letters label nothing.",
+  "keys.back": "Back to the labels",
+
+  "message.no_subject": "(no subject)",
+  "message.no_sender": "(no sender)",
+  "message.from": "From",
+  "message.sent_from": "Sent from",
+  "message.to": "To",
+  "message.received": "Received",
+  "message.files": "Files",
+  "message.file.unnamed": "unnamed ({type})",
+  "message.first_words": "First words",
+  "message.frame": "Message from {sender}",
+  "message.late": "Is the message not shown?",
+  "message.late.why": "It comes from the content host, not through the ssh command: this computer has to find the name of that host, reach its port 443 and trust its certificate. Until it does, label from the subject and the first words, or skip.",
+
+  "queue.done": "The queue is empty",
+  "queue.done.why": "Every message that was caught has a label, and so has the share of the others that the queue takes. The rest of each week is labelled from a list.",
+  "queue.empty": "Nothing to label yet",
+  "queue.empty.why": "No message for the queue has come: it takes every message that is caught, and a share of the others. Look again when more copies have come.",
+  "queue.done.list": "Label from a list",
+  "queue.done.report": "Read the report",
+
+  "list.why": "These would have reached the Inbox, and have no label yet. Tick the spam, then label them all with the button at the end.",
+  "list.week": "Week of",
+  "list.week.left": "{day}, {count} left",
+  "list.queue": "Messages of this week are still in the queue. Label them there first: the list would tell what the filter decided of them.",
+  "list.under_way": "This week is not over: copies still come for it. Its list comes soon after its end.",
+  "list.to_queue": "Go to the queue",
+  "list.all_done": "Every message of the lists has a label",
+  "list.all_done.why": "Nothing that would have reached the Inbox waits for one.",
+  "list.empty": "Nothing to label yet",
+  "list.empty.why": "The sample has no message. Look again when copies have come.",
+  "list.left": {
+    "by": "count",
+    "one": "{count} message with a tick is not in this list any more: it has a label now, or left the sample.",
+    "other": "{count} messages with a tick are not in this list any more: they have a label now, or left the sample."
+  },
+  "list.read": "Read",
+  "list.read.of": "Read the message: {subject}",
+  "list.close": "Close",
+  "list.messages": "Messages",
+  "list.label": "Label {spam} spam and {wanted} wanted",
+
+  "differences.why": "Here your label is not what the filter decided, in the weeks that are over and have nothing left in the queue. Change a label if you see it otherwise now: the report counts the changes.",
+  "differences.none": "You and the filter agree",
+  "differences.none.why": {
+    "by": "count",
+    "one": "{count} label is compared with what the filter decided, and does not differ.",
+    "other": "{count} labels are compared with what the filter decided, and none differs."
+  },
+  "differences.early": "Nothing to compare yet",
+  "differences.early.why": "Your labels are compared with what the filter decided once their week is over and the queue has nothing left of it.",
+  "differences.more": "Show more",
+  "differences.yours": "You: {label}",
+  "differences.filter": "Filter: {outcome}",
+  "differences.for": "For {recipients}",
+  "differences.score": "Score {score}. Junk from {junk}, refused from {refusal}.",
+  "differences.not_judged": "The filter did not judge it.",
+  "differences.unreadable": "This version cannot read why: {why}",
+  "differences.signals": "What the filter found",
+  "differences.signal": "Signal",
+  "differences.layer": "Layer",
+  "differences.points": "Points",
+  "differences.decisive": "decides alone",
+  "differences.signals.none": "No signal was found.",
+  "differences.signals.left_out": {
+    "by": "count",
+    "one": "{count} more signal is not listed.",
+    "other": "{count} more signals are not listed."
+  },
+  "differences.layers": "Layers in service: {layers}.",
+  "differences.layer.missing": "{layer} (not evaluated: {why})",
+  "differences.read": "Read the message",
+  "differences.hide": "Hide the message",
+  "outcome.inbox": "Inbox",
+  "outcome.junk": "Junk",
+  "outcome.refused": "refused",
+
+  "report.proof": "That the filter may be depended on: {shown}",
+  "report.shown": "shown",
+  "report.not_yet": "not shown yet",
+  "report.not_met": "not met",
+  "report.lost": "Nothing is known: the sample could not be read.",
+  "report.empty": "No copy came yet.",
+  "report.conditions": "What has to be shown",
+  "report.days": "copies came for {days} days",
+  "report.labels": "{labeled} of {labels} labels are there",
+  "report.spam": "{labeled} of {spam} labels say spam",
+  "report.missed": "at most {missed} spam message was missed in every week that is over",
+  "report.caught_labeled": "every message that was caught in these weeks is labelled",
+  "report.known_correspondents": "no message that was caught in them is from a Known correspondent and wanted",
+  "report.nobody_known": "No message came from a Known correspondent: no account knows anybody before mail and contacts are imported. That none was caught proves nothing.",
+  "report.week": {
+    "by": "copies",
+    "one": "The week of {day}: {copies} copy, {kept} in the sample",
+    "other": "The week of {day}: {copies} copies, {kept} in the sample"
+  },
+  "report.week.missing": {
+    "by": "count",
+    "one": "{count} more copy is in none of these numbers: {causes}",
+    "other": "{count} more copies are in none of these numbers: {causes}"
+  },
+  "report.week.under_way": "This week is not over: copies still come for it. Its numbers come soon after its end.",
+  "report.week.queue": "Messages of this week are in the queue without a label. The numbers of the week come once each has one: they would tell what the filter decided.",
+  "report.week.no_inbox": "None would have reached the Inbox.",
+  "report.week.all": {
+    "by": "inbox",
+    "=1": "The one message that would have reached the Inbox is labelled. {missed} spam.",
+    "other": "All {inbox} messages that would have reached the Inbox are labelled. {missed} spam."
+  },
+  "report.week.some": "{labeled} of {inbox} are labelled, and {missed} spam. Up to {most} may have been missed (95 percent confidence).",
+  "report.week.enough": "That shows that it is one at most.",
+  "report.week.more": "Label {more} more to show that it is one at most.",
+  "report.week.never": "What the sample has is not enough to show that it is one at most.",
+  "report.week.undecided": {
+    "by": "count",
+    "one": "{count} was opened and not labelled, and counted as spam.",
+    "other": "{count} were opened and not labelled, and counted as spam."
+  },
+  "report.week.none_caught": "None was caught.",
+  "report.week.caught": "{labeled} of {caught} that were caught are labelled. {wanted} wanted, {known} of them from a Known correspondent.",
+  "report.week.not_drawn": {
+    "by": "count",
+    "one": "Nothing is said of {count} copy, too large for the sample or not written to it: what would have reached the Inbox counts as spam that may have been missed.",
+    "other": "Nothing is said of {count} copies, too large for the sample or not written to it: what would have reached the Inbox counts as spam that may have been missed."
+  },
+  "report.week.layer": "The layer {layer} was not evaluated {missing} of {all} times: {causes}",
+  "report.were": {
+    "by": "count",
+    "=0": "none was",
+    "one": "{count} was",
+    "other": "{count} were"
+  },
+  "report.were.first": {
+    "by": "count",
+    "=0": "None was",
+    "one": "{count} was",
+    "other": "{count} were"
+  },
+  "report.about": "This is about mail the live server let in. What it refused during SMTP is not here.",
+  "report.from_list": {
+    "by": "count",
+    "one": "{count} label was given from the list, by sender, subject and first words.",
+    "other": "{count} labels were given from the list, by sender, subject and first words."
+  },
+  "report.revised": {
+    "by": "count",
+    "one": "{count} label was changed after the filter's decision was seen.",
+    "other": "{count} labels were changed after the filter's decision was seen."
+  }
+}

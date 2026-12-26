@@ -518,6 +518,38 @@ postfix reload )
 - **It worked** when `tabellarius admin shadow status` counts more messages as the day goes on. This server raises an alert when no copy came for a day.
 - **To undo it**, [`stop`](#stop), or run `tables` again to copy your own mail alone, nowhere.
 
+## 7. Label the sample, and read the report
+
+The counts say what the filter would do. Only labels say whether it is right. They are given in a browser, on a page that the server serves on its own loopback address, without TLS: nothing of it can be reached from outside.
+
+- **The listener.** The packaged bootstrap file has it, with the protocol `admin` on `127.0.0.1:8725`. A host whose file was written for an earlier version has none: copy that table into `/etc/tabellarius/tabellarius.toml` and restart the service. It is taken on 127.0.0.1 alone, once. On any other address the server refuses the listener, says so in its log, and serves the others. When something else has the port, the server says so in its log and serves the rest, gives no link, and tries again every few seconds.
+- **The link.** `tabellarius admin shadow label`, as root or as the service user, prints a link that works once, for ten minutes, and what would keep it from working. A new link ends the one before, and its session. Whoever has the link reads the sample: send it to nobody.
+- **From another computer.** The command prints the `ssh` line that brings the port there, and that ends when the port is taken. The port has to be the same on both sides, for the server answers only for the origin it knows. The text of the messages does not come through the tunnel: the browser fetches it from the [Content origin](content-origin.md), so that name needs its public DNS, port 443 and its certificate.
+- **Behind a proxy of the same host**, with a certificate: put `admin_origin = "https://admin.example.com"` at the top of the bootstrap file, above the listeners, and have the proxy pass the `Host` header as it came. The link then names that origin, and no tunnel is needed. The proxy decides who reaches the page. Whoever does still needs a link.
+- **The browser.** Firefox works, and Chrome and Edge from version 138, over the tunnel as on the host itself. Safari may keep no session of an address without TLS, and then the page says so: use `admin_origin`, or another browser.
+- **The session** ends after 15 minutes in which nothing is done, 8 hours at the most, when another link is used, when the server restarts, and when the mode ends. Each label is saved as it is given, and stays. What was not saved is named by the page, which offers it again. When a label may have been taken back already, it first looks what the server has, and asks once more. After two seconds without an answer the page says that the server is slow, and takes no key until it answers. When the session is over, leave that page open, open the new link in another tab of the same browser, go back to the page and try again. A page that is closed has lost it, and the browser asks before.
+- **Two windows** of one browser share the session. A label that was given in the one is not replaced from the other before it was seen there: the other names the message and the label it has, and offers to change it.
+- **A link that leads to the page** and is not the one of the command, such as a bookmark or a link in a message, shows a button first: nothing is asked of the server before it is pressed.
+- **What is recorded.** The audit log has who made the link that was used, and who read messages of the sample, with one entry for up to 50 messages shown. When an entry cannot be written, no message is shown.
+
+The page has four views:
+
+- **Queue**: one message after the other, every one that the filter caught and a tenth of the rest, mixed. `s` says spam, `w` wanted, `k` leaves it for later, and `z` takes the last one back; a switch turns the letters off. What the filter decided is not shown before the label, or the label would say no more than the filter does.
+- **List**: the rest of a week, a page at a time, once the week is over and the queue has nothing left of it. Check the spam, read what is not clear, and label the whole page at once. The list is not blind: all that is in it would have reached the Inbox, and whoever labels it knows that.
+- **Differences**: the messages on which you and the filter disagree, with what it found, of the weeks that are over and have nothing left in the queue. A label can change until the mode ends.
+- **Report**: what the command below prints.
+
+`tabellarius admin shadow report` prints what the labels show, week by week, and what they do not show yet. Without a sample it is about the last mode that ended. Read these of its sentences well:
+
+- A number of missed spam is what was found among the labelled messages. Unless every message of the week that would have reached the Inbox is labelled, the most there may be stands beside it, at 95 percent confidence. That holds however often the report is read, and whenever the labelling stops.
+- A week has no numbers until it is over and every message that the queue has of it is labelled: they would tell what the filter decided of the others. Weeks begin on a Monday, in UTC, and are over an hour after they end, once no copy of them can be on its way. `tabellarius admin shadow status` tells what came, and not what the filter decided of it. A label that is changed after its week was shown is counted as changed.
+- The missed spam of a week is counted from two kinds of labels. Those of the queue were given without knowing the decision. Those of the list were given by somebody who knew that the filter let the message through, and who may then see less spam than there is. The bound of 95 percent is for the luck of the draw alone, and not for that. So take the time for the list, and read each message that is not clear.
+- The metric `tabellarius_shadow_verdicts_total` counts what the filter decides as the copies come, and so does a graph of it. Whoever labels does not look at either before the labels of the week are given: next to the messages of the hour, they tell what the filter decided of them.
+- Label the last week before the mode ends. The report that is kept tells of all the labels there are then, and those not given are not given any more.
+- A copy that is too large for the sample, or that was not written to it, counts as spam that may have been missed if it would have reached the Inbox. A week with more of them than may be missed can show nothing.
+- It is *not shown yet* that the filter may be depended on while no account knows anybody, that is until mail and contacts are imported: that no Known correspondent was caught proves nothing then.
+- What the live server refused during SMTP is in none of these numbers.
+
 ## When this server does not answer
 
 A copy is worth nothing to the live server, so it is given up at the first failure: when this server is stopped, silent, or says to come back later. No bounce is written.
