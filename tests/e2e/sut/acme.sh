@@ -93,9 +93,17 @@ if [ "$PROTOCOL" = https ]; then
   done
   admin domain host-name add "$DOMAIN" "$CLIENT" > /dev/null
   served "$CLIENT" 90 || fail "the client host name got no certificate"
+  # A certificate is in use a moment before it is stored and shown as issued.
+  tries=0
+  until [ "$(certificates | grep -c "^    state         issued$")" = 2 ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 30 ] || {
+      certificates >&2
+      fail "the server and the domain do not have a certificate each"
+    }
+    sleep 1
+  done
   certificates
-  [ "$(certificates | grep -c "^    state         issued$")" = 2 ] \
-    || fail "the server and the domain do not have a certificate each"
   [ "$(fingerprint "$HOST_NAME")" = "$SERVED" ] || fail "the certificate of the server was replaced"
   SERVED_DOMAIN=$(fingerprint "mta-sts.$DOMAIN")
   [ "$(fingerprint "$CLIENT")" = "$SERVED_DOMAIN" ] || fail "the domain has two certificates"
