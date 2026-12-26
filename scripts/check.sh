@@ -263,6 +263,18 @@ RUN_TESTS_NAMED='run_tests_named() {
 }
 '
 
+# Also prefixed to every container script. The compiler reads a file it
+# includes whole, in one read, and Docker Desktop refuses that of the list of
+# breached passwords over the mount now and then, when its memory is in pieces
+# ("Cannot allocate memory"). The list is read here in small pieces into a
+# tmpfs that takes its place, with the date of the file, by which cargo knows
+# that it did not change.
+COPY_LARGE_DATA='for file in /large-data/*; do
+  dd if="$file" of="/work/crates/auth/data/${file##*/}" bs=64k status=none
+  touch -r "$file" "/work/crates/auth/data/${file##*/}"
+done
+'
+
 if [ -n "${TABELLARIUS_CACHE_DIR:-}" ]; then
   mkdir -p "$TABELLARIUS_CACHE_DIR/target" "$TABELLARIUS_CACHE_DIR/cargo-registry" \
     "$TABELLARIUS_CACHE_DIR/advisory-db"
@@ -303,13 +315,15 @@ in_ci_image() {
     ${INCREMENTAL:+-e CARGO_INCREMENTAL=$INCREMENTAL} \
     ${GIT_MOUNT:+-v "$GIT_MOUNT:/git:ro" -e "TABELLARIUS_GIT_DIR=$GIT_DIRECTORY"} \
     -e TABELLARIUS_HOST_OWNER="$HOST_OWNER" \
+    -v "$ROOT/crates/auth/data:/large-data:ro" \
+    --mount type=tmpfs,destination=/work/crates/auth/data \
     --mount "type=tmpfs,destination=/small-fs,tmpfs-size=$SMALL_FS_BYTES" \
     -e TABELLARIUS_SMALL_FS=/small-fs \
     -e TABELLARIUS_REQUIRE_SMALL_FS=1 \
     -e TABELLARIUS_DURABILITY_SEED_OVERRIDE \
     -e CI \
     "$@" \
-    -w /work "$IMAGE" sh -euc "$GIVE_BACK$TRUST_ADVISORY_DBS$DERIVE_FUZZ_LOCK$RUN_TESTS_NAMED$script"
+    -w /work "$IMAGE" sh -euc "$COPY_LARGE_DATA$GIVE_BACK$TRUST_ADVISORY_DBS$DERIVE_FUZZ_LOCK$RUN_TESTS_NAMED$script"
 }
 
 # Runs every fuzz target for $2 seconds (the setting $1) on the pinned
