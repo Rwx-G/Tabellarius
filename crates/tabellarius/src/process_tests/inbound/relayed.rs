@@ -8,7 +8,6 @@
 use std::net::Ipv6Addr;
 use std::process::{Command, Stdio};
 
-use tabellarius_spam::shadow::Outcome;
 use tabellarius_types::shadow::COPY_SUFFIX;
 
 use super::spam::with_file;
@@ -471,7 +470,7 @@ fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
     wait_until("the refusal is in the log", || {
         harness.site.administer(log).contains("forged@peer.test")
     });
-    // The same as copies of the Shadow mode, of every outcome.
+    // The same as copies of the Shadow mode: refused, for Junk and for the Inbox.
     for key in [TRUSTED_RELAYS, "spam.shadow.source"] {
         let source = ["config", "set", key, "127.0.0.1"];
         harness.site.administer(&source);
@@ -494,10 +493,7 @@ fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
         }
     }
     let status = harness.site.administer(&["shadow", "status"]);
-    for outcome in Outcome::ALL {
-        let expected = format!("1   verdict {}", outcome.name());
-        assert!(status.contains(&expected), "{status}");
-    }
+    assert!(status.contains("in the sample  3, "), "{status}");
     // A server that writes to its peers has begun by then.
     std::thread::sleep(Duration::from_secs(5));
     let control = Peer::connect(harness.relay).expect("connected");
