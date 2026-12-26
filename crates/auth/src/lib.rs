@@ -83,6 +83,7 @@ pub use tabellarius_tls::TlsProof;
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal as ActingPrincipal};
 use tabellarius_types::address::Address;
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER, SECURITY_EVENTS_RETENTION,
@@ -899,9 +900,7 @@ impl Auth {
             }));
             store.submit(DatabaseName::Global, batch).await?;
         }
-        let before = |age: Duration| {
-            now_unix_ms.saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX))
-        };
+        let before = |age: Duration| now_unix_ms.saturating_sub(milliseconds(age));
         for rows in [
             journal::delete(before(SECURITY_EVENTS_RETENTION)),
             self.pseudonyms

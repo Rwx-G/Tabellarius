@@ -20,6 +20,7 @@ use tabellarius_store::{ShadowBegun, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{
     SHADOW_JUDGED_AT_ONCE, SHADOW_SILENCE_ALERT, SHADOW_WATCH_INTERVAL, SHADOW_WRITE_FAILURES_MAX,
     SHADOW_WRITE_RETRY,
@@ -93,10 +94,6 @@ impl Writing {
 
 fn itself() -> Actor {
     Actor::new(Principal::System)
-}
-
-fn ms(time: Duration) -> i64 {
-    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
 }
 
 impl Shadow {
@@ -318,7 +315,7 @@ impl Shadow {
             .on_since
             .map(|on| last.map_or(on, |last| last.max(on)));
         match silent_since {
-            Some(since) if now.saturating_sub(since) >= ms(SHADOW_SILENCE_ALERT) => {
+            Some(since) if now.saturating_sub(since) >= milliseconds(SHADOW_SILENCE_ALERT) => {
                 alerts.raise(Alert::ShadowCopiesMissing {
                     last_at_unix_ms: last,
                 });

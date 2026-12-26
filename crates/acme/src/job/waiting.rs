@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     ACME_ORDER_CHECK_INTERVAL, ACME_RECORD_CHECK_INTERVAL, ACME_RECORD_CHECK_INTERVAL_MAX,
@@ -16,7 +17,6 @@ use super::{GroupMemory, Issuance, NameMemory, attempt_of};
 use crate::groups::GroupId;
 use crate::ops::{AcmeOp, AttemptOutcome, StoreAttempt, StoreOrder};
 use crate::order::{AttemptError, Open, Resumed};
-use crate::renewal::milliseconds;
 use crate::retry::{Backoff, ORDERS};
 use crate::settings::Settings;
 use crate::status::Attempt;

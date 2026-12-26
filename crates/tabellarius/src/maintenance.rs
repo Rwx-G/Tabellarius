@@ -15,6 +15,7 @@ use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{CHANGE_PRUNE_INTERVAL, INTENT_SWEEP_FAILURES_REPORTED};
+use tabellarius_types::utc::Utc;
 use tokio::time::sleep;
 
 use crate::logging::{Scrubber, describe};
@@ -269,7 +270,11 @@ fn problems(report: &MaintenanceReport) -> Vec<Message> {
     if let Some(anomaly) = &report.wall_clock_anomaly {
         problems.push(Message {
             subject: "wall clock".to_owned(),
-            text: format!("the wall clock jumped ahead: {anomaly:?}"),
+            text: format!(
+                "the wall clock jumped ahead: it reads {}, and the store does not follow it beyond {}. Set the clock right if it is wrong; if it is right, the store follows it by itself after a while",
+                Utc(anomaly.clock_unix_ms),
+                Utc(anomaly.allowed_unix_ms)
+            ),
         });
     }
     if report.freshness_records_failed > 0 {

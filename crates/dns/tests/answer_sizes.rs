@@ -2,24 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+#[path = "support/sockets.rs"]
+mod sockets;
+
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use tabellarius_dns::{Answer, Dns, Found, RecordType, Settings, TrustAnchor};
 use tabellarius_types::SystemClock;
-use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::limits::{DNS_ANSWER_MAX_BYTES, DNS_ANSWER_RECORDS_MAX};
 
-const NAMESERVER: (Ipv4Addr, u16) = (Ipv4Addr::new(127, 0, 53, 64), 53);
-
-struct NoAlerts;
-
-impl AlertSink for NoAlerts {
-    fn raise(&self, _: Alert) {}
-
-    fn clear(&self, _: &AlertKey) {}
-}
+const NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 64);
 
 /// The question of `query`, answered over TCP with as many texts as its first label
 /// says, each of as many strings as the second and as many bytes in each as the
@@ -52,39 +46,12 @@ fn answer(query: &[u8], is_tcp: bool) -> Vec<u8> {
     [answer, record.repeat(records)].concat()
 }
 
-fn serve() {
-    let socket = UdpSocket::bind(NAMESERVER).expect("bound");
-    std::thread::spawn(move || {
-        let mut query = [0; 4096];
-        while let Ok((length, peer)) = socket.recv_from(&mut query) {
-            let _ = socket.send_to(&answer(&query[..length], false), peer);
-        }
-    });
-    let listener = TcpListener::bind(NAMESERVER).expect("bound");
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            std::thread::spawn(move || {
-                let mut length = [0; 2];
-                while stream.read_exact(&mut length).is_ok() {
-                    let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
-                    if stream.read_exact(&mut query).is_err() {
-                        return;
-                    }
-                    let answer = answer(&query, true);
-                    let length = (answer.len() as u16).to_be_bytes();
-                    let _ = stream.write_all(&[&length, &answer[..]].concat());
-                }
-            });
-        }
-    });
-}
-
 #[tokio::test]
 async fn an_answer_that_is_too_long_is_none_and_costs_no_other() {
-    serve();
+    sockets::serve(NAMESERVER, |query, is_tcp| Some(answer(query, is_tcp)));
     let name = format!("tabellarius-answer-sizes-{}.conf", std::process::id());
     let resolv_conf = std::env::temp_dir().join(name);
-    std::fs::write(&resolv_conf, format!("nameserver {}\n", NAMESERVER.0)).expect("written");
+    std::fs::write(&resolv_conf, format!("nameserver {}\n", NAMESERVER)).expect("written");
     let dns = Arc::new(Dns::new(Settings {
         resolv_conf,
         trust_anchor: TrustAnchor::root(),

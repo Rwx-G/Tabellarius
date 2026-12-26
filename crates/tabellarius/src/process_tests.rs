@@ -7,6 +7,7 @@
 //! for it: the child runs the binary's own code with injected registries
 //! and routes.
 
+mod clock;
 mod content;
 mod harness;
 mod imap;
@@ -96,6 +97,7 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
 use crate::registry::{InvalidRegistry, Registries, families, handlers, lifecycle};
 use crate::settings::{Sections, ServerSettings};
+use crate::test_nameserver::{Nameserver, Reply};
 use crate::{exit_status, logging, settings};
 
 /// Tells [`child`] what to be.
@@ -991,70 +993,25 @@ fn redirects(address: SocketAddr, host: &str) -> bool {
     redirected
 }
 
-/// A nameserver that answers nothing but failures, and tells which names it
-/// was asked for.
-struct AskedNames(Arc<Mutex<Vec<String>>>);
-
-impl AskedNames {
-    /// The nameserver of the children of `site`, on `address`.
-    fn of(site: &Site, address: &str) -> Self {
-        let socket = std::net::UdpSocket::bind((address, 53)).expect("bound");
-        std::fs::write(
-            site.config().with_file_name("resolv.conf"),
-            format!("nameserver {address}\n"),
-        )
-        .expect("written");
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let names = Arc::clone(&asked);
-        // Ends with the process.
-        std::thread::spawn(move || {
-            let mut query = [0; 4096];
-            while let Ok((length, peer)) = socket.recv_from(&mut query) {
-                let query = &mut query[..length];
-                names
-                    .lock()
-                    .expect("held")
-                    .push(crate::test_nameserver::name_asked(query));
-                // A response, of the code SERVFAIL.
-                query[2] |= 0x80;
-                query[3] = query[3] & 0xf0 | 2;
-                let _ = socket.send_to(query, peer);
-            }
-        });
-        Self(asked)
-    }
-
-    fn holds(&self, name: &str) -> bool {
-        self.0
-            .lock()
-            .expect("held")
-            .iter()
-            .any(|asked| asked == name)
-    }
-
-    fn forget(&self) {
-        self.0.lock().expect("held").clear();
-    }
-}
-
 #[test]
 fn the_names_of_a_domain_are_followed_while_the_server_runs() {
     const CLIENT: &str = "imap.example.org";
     /// Its names are looked up after those of [`DOMAIN`].
     const LATER_DOMAIN: &str = "zone.example";
     let site = Site::new();
-    let nameserver = AskedNames::of(&site, "127.0.53.2");
+    let nameserver = Nameserver::on("127.0.53.2", |_| Reply::Failure);
+    nameserver.name_in(&site.config().with_file_name("resolv.conf"));
     let http = free_address();
     site.configure(&listener("http", http));
     let server = breakable_server(&site, None);
     site.administer(&["config", "set", "acme.contact", ADDRESS]);
     wait_until("the names of the server are looked up", || {
-        nameserver.holds(MAIL_HOST)
+        nameserver.was_asked(MAIL_HOST)
     });
     let derived = [format!("mta-sts.{DOMAIN}"), format!("autoconfig.{DOMAIN}")];
     for name in &derived {
         assert!(!redirects(http, name), "{name}");
-        assert!(!nameserver.holds(name), "{name}");
+        assert!(!nameserver.was_asked(name), "{name}");
     }
 
     // Port 80 is asked at once after each command, without a wait.
@@ -1062,7 +1019,7 @@ fn the_names_of_a_domain_are_followed_while_the_server_runs() {
     for name in &derived {
         assert!(redirects(http, name), "{name}");
         wait_until("the names of the domain are looked up", || {
-            nameserver.holds(name)
+            nameserver.was_asked(name)
         });
     }
     // The domain itself is no host of the server.
@@ -1071,7 +1028,7 @@ fn the_names_of_a_domain_are_followed_while_the_server_runs() {
     site.administer(&["domain", "host-name", "add", DOMAIN, CLIENT]);
     assert!(redirects(http, CLIENT));
     wait_until("the client host name is looked up", || {
-        nameserver.holds(CLIENT)
+        nameserver.was_asked(CLIENT)
     });
     let names = format!("autoconfig.{DOMAIN}, {CLIENT}, mta-sts.{DOMAIN}");
     assert_eq!(names_listed(&site, DOMAIN), Some(names));
@@ -1090,10 +1047,10 @@ fn the_names_of_a_domain_are_followed_while_the_server_runs() {
     nameserver.forget();
     site.administer(&["domain", "add", LATER_DOMAIN]);
     wait_until("the names of the next domain are looked up", || {
-        nameserver.holds(&format!("mta-sts.{LATER_DOMAIN}"))
+        nameserver.was_asked(&format!("mta-sts.{LATER_DOMAIN}"))
     });
     for name in derived.iter().map(String::as_str).chain([CLIENT]) {
-        assert!(!nameserver.holds(name), "{name}");
+        assert!(!nameserver.was_asked(name), "{name}");
     }
     server.stop();
 }

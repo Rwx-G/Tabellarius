@@ -2,19 +2,16 @@
 //! counting allocator would need `unsafe`, which every crate but `vfs`
 //! forbids (AD-15).
 
+#[path = "../../../types/tests/support/memory.rs"]
+#[expect(dead_code, reason = "what is private is not measured here")]
+mod process;
+
 use std::fs;
 
 /// The value of a line of `/proc/self/status`, in bytes.
 pub fn status(field: &str) -> usize {
-    let status = fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status.lines().find_map(|line| line.strip_prefix(field));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    1_024
-        * kib
-            .expect("a size")
-            .trim()
-            .parse::<usize>()
-            .expect("a number")
+    let size = process::size("self", field).expect("Linux");
+    usize::try_from(size).expect("a size")
 }
 
 /// What `work` gives, and the most memory the process held during it above

@@ -4,6 +4,7 @@
 //! rustls reads the dates only while it verifies a chain, so the few bytes
 //! that lead to them are walked here, after rustls read the certificate.
 
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::CERTIFICATE_CLOCK_TOLERANCE;
 
 const INTEGER: u8 = 0x02;
@@ -40,7 +41,7 @@ impl Validity {
     /// From when on the certificate is of use, UTC Unix milliseconds: the
     /// clock of its issuer may be ahead by [`CERTIFICATE_CLOCK_TOLERANCE`].
     pub fn begins_at_unix_ms(&self) -> i64 {
-        let tolerance = i64::try_from(CERTIFICATE_CLOCK_TOLERANCE.as_millis()).unwrap_or(0);
+        let tolerance = milliseconds(CERTIFICATE_CLOCK_TOLERANCE);
         self.not_before_unix_ms.saturating_sub(tolerance)
     }
 

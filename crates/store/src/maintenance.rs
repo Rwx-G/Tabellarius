@@ -304,10 +304,9 @@ impl Store {
     ///    [`WALL_CLOCK_FIRST_RAISE_MAX_JUMP`](tabellarius_types::limits::WALL_CLOCK_FIRST_RAISE_MAX_JUMP)
     ///    past the mark); a reading further ahead is not recorded and is
     ///    reported ([`MaintenanceReport::wall_clock_anomaly`]) until the
-    ///    clock comes back or has kept its time for
+    ///    clock comes back, has kept its time for
     ///    [`WALL_CLOCK_JUMP_HELD`](tabellarius_types::limits::WALL_CLOCK_JUMP_HELD),
-    ///    the process restarts or an operator resets the mark
-    ///    ([`Store::reset_wall_clock`]).
+    ///    or the process restarts.
     /// 2. The journal group commits that are due
     ///    ([`Store::commit_due_journals`]).
     /// 3. On every open database: op log retention ([`Store::retain_oplog`],

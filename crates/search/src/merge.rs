@@ -15,6 +15,7 @@
 //! is in the database, so a merge that a stop cuts goes on after it.
 
 use tabellarius_store::{DatabaseName, DerivedTx, Store, StoreError};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{
     SEARCH_MERGE_AFTER, SEARCH_MERGE_FRACTION, SEARCH_MERGE_STEP_PAGES,
 };
@@ -145,7 +146,7 @@ pub(crate) const MESSAGES_AT_MOST: &str = "
 /// Whether `waiting` deletions, the oldest one made at `since_unix_ms`, are to
 /// be merged at `now_unix_ms` in an account of so many `messages`.
 fn is_due(waiting: u64, since_unix_ms: i64, now_unix_ms: i64, messages: u64) -> bool {
-    let after = i64::try_from(SEARCH_MERGE_AFTER.as_millis()).unwrap_or(i64::MAX);
+    let after = milliseconds(SEARCH_MERGE_AFTER);
     waiting > 0
         && (now_unix_ms.saturating_sub(since_unix_ms) >= after
             || waiting.saturating_mul(SEARCH_MERGE_FRACTION) > messages)

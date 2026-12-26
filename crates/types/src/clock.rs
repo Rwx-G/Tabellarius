@@ -10,6 +10,30 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// An hour in milliseconds, the unit of every stored time.
+pub const HOUR_MS: i64 = 60 * 60 * 1_000;
+
+/// A day in milliseconds.
+pub const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// `duration` in the unit of stored times, or the longest there is.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use tabellarius_types::clock::{DAY_MS, milliseconds};
+///
+/// assert_eq!(milliseconds(Duration::from_secs(24 * 60 * 60)), DAY_MS);
+/// assert_eq!(milliseconds(Duration::MAX), i64::MAX);
+/// ```
+pub const fn milliseconds(duration: Duration) -> i64 {
+    let milliseconds = duration.as_millis();
+    if milliseconds > i64::MAX as u128 {
+        return i64::MAX;
+    }
+    milliseconds as i64
+}
+
 /// A source of the current time as UTC Unix milliseconds, the stored form
 /// of every timestamp, and of a monotonic reading: the wall clock can be
 /// set back, the monotonic reading never goes back, so durations (a
@@ -51,7 +75,7 @@ impl Clock for SystemClock {
         // Saturating: an i64 of milliseconds overflows only some 292 million
         // years away from the epoch, so only a corrupt clock gets there.
         match now.duration_since(UNIX_EPOCH) {
-            Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+            Ok(after) => milliseconds(after),
             Err(before) => i64::try_from(before.duration().as_millis()).map_or(i64::MIN, |ms| -ms),
         }
     }
@@ -107,7 +131,7 @@ impl ManualClock {
             .update(Ordering::Relaxed, Ordering::Relaxed, |now| {
                 now.saturating_add(nanos)
             });
-        self.advance(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
+        self.advance(milliseconds(duration));
     }
 }
 

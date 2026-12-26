@@ -11,6 +11,7 @@ use tabellarius_mime::Message;
 use tabellarius_pim::{AddressKey, Likeness, Resemblance, is_known, resembling};
 use tabellarius_search::{AuthorHistory, Wrote, author_history, kept_mail_of};
 use tabellarius_store::{Store, StoreError};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
@@ -367,7 +368,7 @@ impl Reads<'_> {
         else {
             return Ok(false);
         };
-        let after = SPAM_CORRESPONDENT_ESTABLISHED_AFTER.as_millis() as i64;
+        let after = milliseconds(SPAM_CORRESPONDENT_ESTABLISHED_AFTER);
         let established = since.saturating_add(after);
         if established > self.at_unix_ms {
             return Ok(false);

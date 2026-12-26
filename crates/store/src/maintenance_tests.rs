@@ -13,6 +13,7 @@ use std::time::Duration;
 use tabellarius_crypto::{BLOB_HEADER_LEN, BlobHeader, BlobId, KeyGeneration, KeyKind};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::clock::DAY_MS;
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::intent::IntentKind;
@@ -39,7 +40,7 @@ use crate::test_families::{
     QueueNotes,
 };
 use crate::test_support::runtime;
-use crate::wall_clock::WallClockAnomaly;
+use crate::wall_clock::{WallClockAnomaly, WallClockStanding};
 use crate::{
     Batch, DatabaseName, IntentStart, MaintenanceReport, NotRetirable, PausePoint,
     RetirementWaiting, Store, StoreError, tree,
@@ -2052,21 +2053,46 @@ fn an_operator_reset_records_the_clock_as_the_mark() {
     // A clock set back does not set back the time of the store.
     clock.set(AT_UNIX_MS - 60_000);
     assert_eq!(store.wall_time_unix_ms().expect("open"), AT_UNIX_MS);
-    // A jump the store refuses, while the clock is in fact right.
-    let right = AT_UNIX_MS + millis(Duration::from_secs(40 * 86_400));
-    clock.set(right);
-    assert!(maintain(&store).wall_clock_anomaly.is_some());
-    assert_eq!(fixture.run(store.reset_wall_clock()).expect("reset"), right);
-    let report = maintain(&store);
-    assert_eq!(report.wall_clock_anomaly, None);
-    assert_eq!(report.wall_clock_high_water_unix_ms, Some(right));
-    // A mark known wrong, set back on purpose: it follows, durably.
-    let corrected = AT_UNIX_MS + 60 * 60 * 1000;
+    let reset = |store: &Store| {
+        let standing = store.wall_clock_standing().expect("open");
+        assert_eq!(
+            fixture.run(store.reset_wall_clock()).expect("reset"),
+            standing
+        );
+        standing
+    };
+    // A clock that is too far ahead itself is not taken for right.
+    clock.set(AT_UNIX_MS + 40 * DAY_MS);
+    let anomaly = maintain(&store).wall_clock_anomaly.expect("too far");
+    assert_eq!(reset(&store), WallClockStanding::Ahead(anomaly));
+    let still = store.wall_clock_standing().expect("open");
+    assert_eq!(still, WallClockStanding::Ahead(anomaly));
+    // Nor is there anything to do for a mark that follows.
+    clock.set(AT_UNIX_MS);
+    clock.elapse(Duration::from_secs(60));
+    let clock_unix_ms = clock.now_unix_ms();
+    assert_eq!(reset(&store), WallClockStanding::Followed { clock_unix_ms });
+    assert_eq!(store.wall_time_unix_ms().expect("open"), clock_unix_ms);
+    clock.set(AT_UNIX_MS - 1);
+    assert_eq!(store.wall_time_unix_ms().expect("open"), AT_UNIX_MS);
+
+    // A mark that is ahead of the clock is set back to it, durably.
+    let corrected = AT_UNIX_MS - 2 * DAY_MS;
     clock.set(corrected);
-    assert_eq!(
-        fixture.run(store.reset_wall_clock()).expect("reset"),
-        corrected
-    );
+    let behind = WallClockStanding::Behind {
+        recorded_unix_ms: AT_UNIX_MS,
+        clock_unix_ms: corrected,
+    };
+    assert_eq!(reset(&store), behind);
+    assert_eq!(store.wall_time_unix_ms().expect("open"), corrected);
+    let followed = WallClockStanding::Followed {
+        clock_unix_ms: corrected,
+    };
+    assert_eq!(reset(&store), followed);
+    // The next raises are measured from it.
+    clock.set(corrected + DAY_MS);
+    assert!(maintain(&store).wall_clock_anomaly.is_some());
+    clock.set(corrected);
     assert_eq!(
         maintain(&store).wall_clock_high_water_unix_ms,
         Some(corrected)

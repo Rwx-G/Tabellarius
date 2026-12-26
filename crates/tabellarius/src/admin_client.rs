@@ -19,19 +19,20 @@ use tabellarius_admin::{
     Activated, Activation, AddressView, AlertList, AliasAddition, AliasChanged, AliasPage,
     AliasSummary, AliasTargetAddition, AliasView, AppPasswordAddition, AppPasswordCreated,
     AppPasswordList, AppPasswordRevoked, AppPasswordView, AuditVerification, CATCH_ALL_SEGMENT,
-    CERTIFICATES_PATH, CHANGES_SEGMENT, CatchAllChoice, CatchAllChosen, CertificateGroup,
-    CertificatePage, CheckOutcome, CheckSubject, DOMAINS_PATH, DnsRecordToPublish, DnssecState,
-    DomainAddition, DomainPage, DomainVerification, DomainView, HOST_NAMES_SEGMENT, IssuanceState,
-    IssuedLink, KeyOutcome, LABELING_LINK_PATH, LabelingLinkMade, LabelingLinkRequest, Leading,
-    Listed, MTA_STS_MODE_SEGMENT, MessageName, MtaStsModeChange, MtaStsModeSet, NameAddition,
-    NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued,
-    PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH,
-    REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal, ReputationKeyChange,
-    ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH,
-    SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView,
-    SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding, ShadowStatus,
-    SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status, TARGETS_SEGMENT, UseView,
-    VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
+    CERTIFICATES_PATH, CHANGES_SEGMENT, CLOCK_PATH, CatchAllChoice, CatchAllChosen,
+    CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, ClockReset, ClockStatus,
+    DOMAINS_PATH, DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification,
+    DomainView, HOST_NAMES_SEGMENT, IssuanceState, IssuedLink, KeyOutcome, LABELING_LINK_PATH,
+    LabelingLinkMade, LabelingLinkRequest, Leading, Listed, MTA_STS_MODE_SEGMENT, MessageName,
+    MtaStsModeChange, MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT,
+    POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen,
+    REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList,
+    RejectionSearch, Removal, ReputationKeyChange, ReputationKeyChanged, ReputationTest,
+    SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH,
+    SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView, SettingChange, SettingChanged, SettingView,
+    ShadowEnd, ShadowEnding, ShadowStatus, SpamTextAddition, SpamTextList, SpamTextView,
+    StandingView, Status, TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList,
+    VerdictQuery, WriterState,
 };
 use tabellarius_spam::TextHash;
 use tabellarius_types::address::Address;
@@ -515,6 +516,19 @@ impl AdminClient {
         self.send(Method::DELETE, SHADOW_PATH, &ending)
     }
 
+    /// How the clock of the host stands to the time the store recorded.
+    pub(crate) fn clock(&self) -> Result<ClockStatus, ClientError> {
+        self.call(Method::GET, CLOCK_PATH, Bytes::new())
+    }
+
+    /// Sets the time of the store back to the clock for `reason`.
+    pub(crate) fn reset_clock(&self, reason: Option<&str>) -> Result<ClockStatus, ClientError> {
+        let reset = ClockReset {
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, CLOCK_PATH, &reset)
+    }
+
     /// Makes `change` to the account at `address` for `reason`.
     pub(crate) fn change_account(
         &self,
@@ -782,6 +796,43 @@ impl fmt::Display for AlertReport<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+/// The time of the store beside the clock of the host, as the command prints
+/// them.
+pub(crate) struct ClockReport(pub(crate) ClockStatus);
+
+impl fmt::Display for ClockReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut times = |clock_unix_ms, recorded_unix_ms| {
+            writeln!(formatter, "clock of the host  {}", Utc(clock_unix_ms))?;
+            writeln!(formatter, "time of the store  {}", Utc(recorded_unix_ms))
+        };
+        match self.0 {
+            ClockStatus::Followed { clock_unix_ms } => writeln!(
+                formatter,
+                "the store follows the clock of the host: {}",
+                Utc(clock_unix_ms)
+            ),
+            ClockStatus::Behind {
+                recorded_unix_ms,
+                clock_unix_ms,
+            } => {
+                times(clock_unix_ms, recorded_unix_ms)?;
+                writeln!(formatter, "the store is ahead of the clock")
+            }
+            ClockStatus::Ahead {
+                recorded_unix_ms,
+                clock_unix_ms,
+            } => {
+                times(clock_unix_ms, recorded_unix_ms)?;
+                writeln!(
+                    formatter,
+                    "the clock is further ahead of the store than time can have passed"
+                )
+            }
+        }
     }
 }
 

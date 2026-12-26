@@ -32,6 +32,7 @@
 use std::net::IpAddr;
 
 use tabellarius_store::{DatabaseName, JournalRows, KeyedHasher, Store, StoreError};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     GREYLIST_ATTEMPT_RETENTION, GREYLIST_ATTEMPTS_MAX, GREYLIST_ATTEMPTS_PER_NETWORK_MAX,
@@ -67,11 +68,6 @@ fn part(name: &Name) -> ([u8; 1], [u8; 17]) {
     let mut last = [u8::MAX; 17];
     last[0] = name[0];
     ([name[0]], last)
-}
-
-const fn milliseconds(time: std::time::Duration) -> i64 {
-    // The limits are days.
-    time.as_millis() as i64
 }
 
 /// The dates that count at a moment, of the rows kept for some time.

@@ -13,6 +13,7 @@ use tabellarius_types::lifecycle::{
     DeletionHook, Lifecycle, LifecycleClass, LifecycleEvent, OpLogResidue, PersonalData,
     ResidueBound, Retention,
 };
+use tabellarius_types::utc::Utc;
 
 use crate::chain::{FORMAT, Fields, GENESIS, Mac, encode_end};
 use crate::end::{READ_END, StoredEnd, generation};
@@ -230,6 +231,7 @@ impl RecordEntry {
             Target::SpamRejectionLog => ("log", "spam_rejections".to_owned()),
             Target::SpamText(hash) => ("spam_text", hash),
             Target::ShadowSample => ("sample", "shadow".to_owned()),
+            Target::Clock => ("clock", "store".to_owned()),
         };
         let name = action.name().to_owned();
         let (old_value, new_value, weakens_security) = match action {
@@ -266,6 +268,13 @@ impl RecordEntry {
             | Action::ShadowLabelingOpen => (None, None, false),
             Action::ShadowSampleRead { messages } => {
                 (None, Some(format!("up to {messages} messages")), false)
+            }
+            Action::ClockReset {
+                recorded_unix_ms,
+                clock_unix_ms,
+            } => {
+                let [old, new] = [recorded_unix_ms, clock_unix_ms].map(|at| Utc(at).to_string());
+                (Some(old), Some(new), false)
             }
             Action::AccountAppPasswordCreate { app_password } => {
                 (None, Some(app_password.to_string()), false)

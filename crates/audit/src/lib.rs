@@ -296,6 +296,13 @@ pub enum Action {
         /// How many at most.
         messages: usize,
     },
+    /// The time the store had recorded was set back to the clock of the host.
+    ClockReset {
+        /// The time it had recorded, UTC Unix milliseconds.
+        recorded_unix_ms: i64,
+        /// What the clock read.
+        clock_unix_ms: i64,
+    },
 }
 
 impl Action {
@@ -338,6 +345,7 @@ impl Action {
             Action::ShadowEnd => "shadow.end",
             Action::ShadowLabelingOpen => "shadow.labeling.open",
             Action::ShadowSampleRead { .. } => "shadow.sample.read",
+            Action::ClockReset { .. } => "clock.reset",
         }
     }
 }
@@ -359,6 +367,8 @@ pub enum Target {
     SpamText(String),
     /// The sample of the Shadow mode.
     ShadowSample,
+    /// The time the store has recorded.
+    Clock,
 }
 
 /// The op recording that `action` was done to `target`, for a batch of

@@ -6,10 +6,13 @@
 mod client;
 mod grammar;
 mod mail_store;
+#[path = "../../types/tests/support/memory.rs"]
+mod memory;
 #[expect(dead_code, reason = "the tests of the answers use the rest")]
 mod support;
 
 use client::{Client, Site, user};
+use memory::{private_memory, size};
 use tabellarius_imap::wire;
 use tabellarius_store::{MessageDetails, MessagePart, MessageText, PartContent, PartSource};
 use tabellarius_types::limits::{
@@ -34,17 +37,9 @@ const OF_A_SESSION: u64 = 32 << 10;
 /// Enough for every reader to have the others wait for their places.
 const PIECE: usize = 2_000_000;
 
-/// A size of this process, in bytes, as the kernel names it.
-fn memory(name: &str) -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status.lines().find_map(|line| line.strip_prefix(name));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    1_024
-        * kib
-            .expect("a size")
-            .trim()
-            .parse::<u64>()
-            .expect("a number")
+/// The line `field` of what the system says of this process, in bytes.
+fn own(field: &str) -> u64 {
+    size("self", field).expect("Linux")
 }
 
 /// Sets the peak to what is held now.
@@ -300,11 +295,11 @@ fn measure_telling(name: &str, mail: &[u8], parts: Vec<MessagePart>) -> u64 {
     };
     let mut told = 0;
     // These are exact, unlike what the kernel says is resident.
-    let before = memory("VmSize:");
-    assert_eq!(memory("VmPeak:"), before, "{name}: more was held before");
+    let before = own("VmSize:");
+    assert_eq!(own("VmPeak:"), before, "{name}: more was held before");
     let write = 8 << 10;
     wire::describe(&text, mail, write, |write| told += write.len()).expect("in memory");
-    let peak = memory("VmPeak:") - before;
+    let peak = own("VmPeak:") - before;
     println!("{name} to tell: {peak} for {told}");
     // What a job takes but for the chunk of a blob, which is not read here.
     let most = IMAP_DESCRIPTION_BYTES + IMAP_BYTES_READ_BYTES - IMAP_READ_CHUNK_BYTES;
@@ -350,7 +345,7 @@ async fn measure() {
 
     // All at once, each as fast as it can.
     let clients = readers(&site, "INBOX").await;
-    let before = memory("VmRSS:");
+    let before = own("VmRSS:");
     forget_the_peak();
     let mut reading = JoinSet::new();
     for mut client in clients {
@@ -367,29 +362,29 @@ async fn measure() {
         });
     }
     let mut clients = reading.join_all().await;
-    let peak = memory("VmHWM:").saturating_sub(before);
+    let peak = own("VmHWM:").saturating_sub(before);
     println!("{READERS} at once: {peak}");
     let of_sessions = READERS as u64 * OF_A_SESSION;
     assert_at_most(peak, IMAP_READS_BYTES + of_sessions);
 
     // Then none reads on.
-    let before = memory("RssAnon:");
+    let before = private_memory();
     for client in &mut clients {
         stall(client, "FETCH 1 BODY.PEEK[]").await;
     }
     assert_answers(&site).await;
-    let held = memory("RssAnon:").saturating_sub(before);
+    let held = private_memory().saturating_sub(before);
     println!("{READERS} that wait in the largest message: {held}");
     assert_at_most(held, of_sessions);
     drop(clients);
 
     let mut clients = readers(&site, "Archive").await;
-    let before = memory("RssAnon:");
+    let before = private_memory();
     for client in &mut clients {
         stall(client, "FETCH 1:* FLAGS").await;
     }
     assert_answers(&site).await;
-    let held = memory("RssAnon:").saturating_sub(before);
+    let held = private_memory().saturating_sub(before);
     println!("{READERS} that wait in {messages} flags: {held}");
     assert_at_most(held, of_sessions);
     drop(clients);
@@ -402,12 +397,12 @@ async fn measure() {
         // session's.
         client.hear("SEARCH RETURN (COUNT) $").await;
     }
-    let before = memory("RssAnon:");
+    let before = private_memory();
     for client in &mut clients {
         stall(client, "SEARCH $").await;
     }
     assert_answers(&site).await;
-    let held = memory("RssAnon:").saturating_sub(before);
+    let held = private_memory().saturating_sub(before);
     println!("{READERS} that wait in {messages} numbers: {held}");
     assert_at_most(held, of_sessions);
     drop(clients);
@@ -420,13 +415,13 @@ async fn measure() {
     for order in ["SORT (SIZE)", "THREAD REFERENCES"] {
         let mut clients = readers(&site, "Archive").await;
         clients[0].hear(&format!("{order} UTF-8 ALL")).await;
-        let before = memory("RssAnon:");
+        let before = private_memory();
         stall(&mut clients[0], &format!("{order} UTF-8 ALL")).await;
         for client in &mut clients[1..] {
             client.send(&format!("{order} UTF-8 ALL")).await;
         }
         assert_answers(&site).await;
-        let held = memory("RssAnon:").saturating_sub(before);
+        let held = private_memory().saturating_sub(before);
         println!("{READERS} that wait in {messages} by {order}: {held}");
         assert_at_most(held, most);
         for client in &mut clients {
@@ -439,7 +434,7 @@ async fn measure() {
 
 /// Has every client say `commands` at once, and gives what that took at most.
 async fn at_once(clients: Vec<Client>, commands: &[String]) -> (Vec<Client>, u64) {
-    let before = memory("VmRSS:");
+    let before = own("VmRSS:");
     forget_the_peak();
     let mut saying = JoinSet::new();
     for (at, mut client) in clients.into_iter().enumerate() {
@@ -464,7 +459,7 @@ async fn at_once(clients: Vec<Client>, commands: &[String]) -> (Vec<Client>, u64
         });
     }
     let clients = saying.join_all().await;
-    (clients, memory("VmHWM:").saturating_sub(before))
+    (clients, own("VmHWM:").saturating_sub(before))
 }
 
 /// The changes that take the most: the largest copy, and every keyword of as
@@ -515,8 +510,8 @@ async fn uploads(site: &Site) {
     }
     let length = MESSAGE_SIZE_MAX_DEFAULT_BYTES;
     let line = [&[b'x'; 1_022][..], b"\r\n"].concat();
-    let before = memory("VmRSS:");
-    let code_before = memory("RssFile:");
+    let before = own("VmRSS:");
+    let code_before = own("RssFile:");
     forget_the_peak();
     for client in &mut clients {
         let sent = format!("t APPEND Sent {{{length}}}\r\n");
@@ -531,8 +526,8 @@ async fn uploads(site: &Site) {
         }
     }
     // The first messages of this process have it read code, which is no message's.
-    let of_code = memory("RssFile:").saturating_sub(code_before);
-    let held = memory("VmHWM:").saturating_sub(before + of_code);
+    let of_code = own("RssFile:").saturating_sub(code_before);
+    let held = own("VmHWM:").saturating_sub(before + of_code);
     println!("{IMAP_APPENDS_PER_ACCOUNT_MAX} that send {length}: {held}, and {of_code} of code");
     // The place of a long command, for the chunk of the file, after what the
     // spool holds of a message at first.

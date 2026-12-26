@@ -19,6 +19,7 @@ use tabellarius_spam::shadow::{
 };
 use tabellarius_store::{Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{
     SHADOW_PROOF_DAYS, SHADOW_PROOF_LABELS, SHADOW_PROOF_MISSED_PER_WEEK, SHADOW_PROOF_SPAM,
     SHADOW_SILENCE_ALERT,
@@ -217,10 +218,6 @@ pub async fn end_shadow(
     ending.await
 }
 
-fn ms(time: std::time::Duration) -> i64 {
-    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
-}
-
 /// Of how many evaluations of a layer one has to fail to be a problem: a service
 /// that is slow once is none.
 const FAILURES_TOLD_FROM: u64 = 10;
@@ -332,7 +329,7 @@ fn problems(
     }
     if let Some(last) = report.last_at_unix_ms
         && source.is_some()
-        && now.saturating_sub(last) >= ms(SHADOW_SILENCE_ALERT)
+        && now.saturating_sub(last) >= milliseconds(SHADOW_SILENCE_ALERT)
     {
         problems.push("no copy came for a while: look at the live server".to_owned());
     }

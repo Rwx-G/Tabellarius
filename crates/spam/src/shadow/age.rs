@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tabellarius_store::{DatabaseName, ShadowBegun, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{SHADOW_END_ALERT, SHADOW_LIFE};
 
 use crate::family::SpamFamily;
@@ -43,18 +44,18 @@ pub struct Age {
     pub alerted: Option<Duration>,
 }
 
-fn ms(time: Duration) -> i64 {
-    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
-}
-
 impl Age {
     fn life_is_over_at(&self) -> i64 {
-        self.first_at_unix_ms.saturating_add(ms(SHADOW_LIFE))
+        self.first_at_unix_ms
+            .saturating_add(milliseconds(SHADOW_LIFE))
     }
 
     /// Whether the alert of its end is due at `now`.
     pub fn ends_soon(&self, now_unix_ms: i64) -> bool {
-        now_unix_ms >= self.life_is_over_at().saturating_sub(ms(SHADOW_END_ALERT))
+        now_unix_ms
+            >= self
+                .life_is_over_at()
+                .saturating_sub(milliseconds(SHADOW_END_ALERT))
     }
 
     /// Whether it ends at `now`: [`SHADOW_LIFE`] is over, and the alert was raised
@@ -70,7 +71,7 @@ impl Age {
     pub fn ends_at(&self, now_unix_ms: i64) -> i64 {
         let left = SHADOW_END_ALERT.saturating_sub(self.alerted.unwrap_or_default());
         self.life_is_over_at()
-            .max(now_unix_ms.saturating_add(ms(left)))
+            .max(now_unix_ms.saturating_add(milliseconds(left)))
     }
 }
 
@@ -147,7 +148,7 @@ pub async fn grow(store: &Store, now: Now, elapsed: Duration) -> Result<Option<A
         let write = store.write_shadow::<SpamFamily, _>(move |tx| {
             Ok(tx.execute(
                 "UPDATE spam_shadow_state SET first_at = ?1, alerted_ms = ?2",
-                (grown.first_at_unix_ms, grown.alerted.map(ms)),
+                (grown.first_at_unix_ms, grown.alerted.map(milliseconds)),
             )?)
         });
         write.await?;

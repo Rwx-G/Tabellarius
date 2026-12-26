@@ -9,6 +9,7 @@
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId};
 use tabellarius_types::lifecycle::Lifecycle;
 use tabellarius_types::limits::{CHANGE_LOG_RETENTION, CHANGE_RECORDS_PER_PRUNE};
@@ -137,7 +138,7 @@ impl Store {
         if !self.is_account_stored(account).await? {
             return Ok(());
         }
-        let retention = i64::try_from(CHANGE_LOG_RETENTION.as_millis()).unwrap_or(i64::MAX);
+        let retention = milliseconds(CHANGE_LOG_RETENTION);
         let cutoff_unix_ms = now_unix_ms.saturating_sub(retention);
         let name = DatabaseName::Account(account);
         loop {

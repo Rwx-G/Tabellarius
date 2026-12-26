@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak};
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{Batch, DatabaseName, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{
     SPAM_SHOWN_TEXT_MAX_BYTES, SPAM_TEXT_DISTANCE_MAX, SPAM_TEXT_HASH_BYTES,
     SPAM_TEXT_HASHED_MIN_BYTES, SPAM_TEXT_RETENTION,
@@ -227,7 +228,7 @@ async fn nearest(store: &Store, hash: TextHash) -> Result<Option<(TextHash, u32)
 /// [`SPAM_TEXT_RETENTION`] before `now_unix_ms`. Without any, nothing is
 /// written.
 pub async fn prune_texts(store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
-    let retention = i64::try_from(SPAM_TEXT_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    let retention = milliseconds(SPAM_TEXT_RETENTION);
     let added_before_unix_ms = now_unix_ms.saturating_sub(retention);
     let is_due = store.read(DatabaseName::Global, move |connection| {
         let due = "SELECT EXISTS (SELECT 1 FROM spam_texts WHERE added_at < ?1)";

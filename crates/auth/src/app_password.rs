@@ -12,6 +12,7 @@ use tabellarius_crypto::{AppPasswordSecret, CredentialLabel, KeyGeneration, MAC_
 use tabellarius_directory::AccountState;
 use tabellarius_store::{Batch, DatabaseName, JournalRows, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal as ActingPrincipal};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, AllocatedId, AppPasswordId};
 use tabellarius_types::limits::{
     APP_PASSWORD_LABEL_MAX_CODE_POINTS, APP_PASSWORD_USE_WRITTEN_EVERY,
@@ -358,7 +359,7 @@ async fn scopes_of(
 
 /// Records the last use of `id`, unless one was written a moment ago.
 pub(crate) fn used(id: AppPasswordId, protocol: Protocol, at_unix_ms: i64) -> JournalRows {
-    let every = i64::try_from(APP_PASSWORD_USE_WRITTEN_EVERY.as_millis()).unwrap_or(i64::MAX);
+    let every = milliseconds(APP_PASSWORD_USE_WRITTEN_EVERY);
     JournalRows::new::<AuthFamily>(APP_PASSWORD_USES, move |tx| {
         // One from later was written while the clock was ahead, and would stay
         // until then.

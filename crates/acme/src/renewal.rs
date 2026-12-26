@@ -1,8 +1,7 @@
 //! When a certificate is renewed, from its own dates.
 
-use std::time::Duration;
-
 use tabellarius_tls::Validity;
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{ACME_DNS_RENEWAL_LEAD, CERTIFICATE_EXPIRY_ALERT};
 
 /// The moments in the renewal of a certificate, all in UTC Unix
@@ -73,10 +72,6 @@ impl Renewal {
 
 fn halfway(from: i64, to: i64) -> i64 {
     from.saturating_add(to.saturating_sub(from).max(0) / 2)
-}
-
-pub(crate) fn milliseconds(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

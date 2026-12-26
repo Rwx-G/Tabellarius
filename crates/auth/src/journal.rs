@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tabellarius_crypto::MacKey;
 use tabellarius_store::{DatabaseName, JournalRows, JournalTx, Store, StoreError};
+use tabellarius_types::clock::{DAY_MS, HOUR_MS, milliseconds};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     SIGN_IN_EVENTS_PER_PRUNE, SIGN_IN_FAILURE_COUNTS_BYTES, SIGN_IN_FAILURE_ROWS_PER_HOUR,
@@ -23,9 +24,6 @@ use tabellarius_types::peer;
 
 use crate::ops::{SIGN_INS, number};
 use crate::{AuthError, AuthFamily, Protocol, account_id};
-
-const HOUR_MS: i64 = 60 * 60 * 1000;
-const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// The bytes of a MAC a pseudonym shows: enough to tell the peers of a day
 /// apart.
@@ -230,7 +228,7 @@ pub(crate) async fn known_sources(
     store: &Store,
     now_unix_ms: i64,
 ) -> Result<Vec<(AccountId, IpAddr, i64)>, StoreError> {
-    let known_for = i64::try_from(SIGN_IN_KNOWN_SOURCE_FOR.as_millis()).unwrap_or(i64::MAX);
+    let known_for = milliseconds(SIGN_IN_KNOWN_SOURCE_FOR);
     let since = now_unix_ms.saturating_sub(known_for);
     store
         .read(DatabaseName::Global, move |connection| {

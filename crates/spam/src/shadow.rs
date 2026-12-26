@@ -25,6 +25,8 @@ mod report;
 mod sample;
 mod told;
 
+use tabellarius_types::clock::DAY_MS;
+
 pub use age::{Age, Now, begin, grow, span};
 pub use keep::{Judged, Kept, NotKept, Outcome, Verdict, WithheldAnswer, keep};
 pub use labeling::{
@@ -49,8 +51,6 @@ pub(crate) const MESSAGES: &str = "spam_shadow_messages";
 pub(crate) const STATE: &str = "spam_shadow_state";
 /// The table of the reports.
 pub(crate) const REPORTS: &str = "spam_shadow_reports";
-
-const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// When the week of `at_unix_ms` began: its Monday, at midnight UTC.
 fn week_of(at_unix_ms: i64) -> i64 {

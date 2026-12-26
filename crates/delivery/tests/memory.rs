@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use memory::private_memory;
 use tabellarius_delivery::{Delivery, Destination, Receipt, ReceivedMail, Reception};
 use tabellarius_queue::{Envelope, Notify, OriginalRecipient, Recipient, Target};
 use tabellarius_spam::Refusals;
@@ -25,21 +26,12 @@ use tabellarius_types::limits::{
 use tabellarius_types::peer::OriginalClient;
 use tokio::task::JoinSet;
 
+#[path = "../../types/tests/support/memory.rs"]
+mod memory;
 #[expect(dead_code, reason = "the other tests use the rest")]
 mod support;
 
 const TEXT: &[u8] = b"Subject: Hello\r\n\r\nAt noon\r\n";
-
-/// The private memory of this process, in bytes.
-fn private_memory() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    let kib = kib.expect("a size").trim().parse::<u64>();
-    1_024 * kib.expect("a number")
-}
 
 /// Holds every text that is being recorded until it opens, and counts the
 /// readers that came to it.

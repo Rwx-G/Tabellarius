@@ -754,9 +754,9 @@
 //! [`WALL_CLOCK_STEP_TOLERANCE`](tabellarius_types::limits::WALL_CLOCK_STEP_TOLERANCE),
 //! is not recorded and is reported as a [`WallClockAnomaly`], until the clock
 //! has kept its time for
-//! [`WALL_CLOCK_JUMP_HELD`](tabellarius_types::limits::WALL_CLOCK_JUMP_HELD);
-//! [`Store::reset_wall_clock`] records the clock as the mark when an
-//! operator knows it right. Intents are dated and their run window
+//! [`WALL_CLOCK_JUMP_HELD`](tabellarius_types::limits::WALL_CLOCK_JUMP_HELD).
+//! [`Store::reset_wall_clock`] sets back a mark that a clock left ahead of
+//! it. Intents are dated and their run window
 //! measured by the later of the clock and the mark. Op log retention reads
 //! positions, not times; blob collection needs its monotonic interval as
 //! well as its wall-clock grace, and sets back a mark dated in the future;
@@ -957,7 +957,7 @@ pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
 pub use transfer_messages::TransferMessages;
 pub use tx::{Denial, DerivedTx, JournalTx, Prepare, Statement, Tx, TxError};
 pub use verdicts::{JudgedMessage, WhichMessage};
-pub use wall_clock::WallClockAnomaly;
+pub use wall_clock::{WallClockAnomaly, WallClockStanding};
 pub use writer::{Batch, Committed, OpFailure, Step};
 
 #[cfg(any(test, feature = "test-families"))]

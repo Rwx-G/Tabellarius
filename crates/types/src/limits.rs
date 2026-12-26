@@ -2,8 +2,7 @@
 //! the pool, buffer and channel sizes it rests on (AD-1, AD-3). A crate
 //! sizes its caches, pools and channels only from these constants and
 //! exports its usage as a metric. The AD-15 hostile-input limits (sizes,
-//! depths and counts per request) arrive with the crates that enforce
-//! them.
+//! depths and counts per request) are here too.
 //!
 //! The initial values come from spike S4 (story 1.6,
 //! `spikes/s4-memory/VERDICT.md`): a skeleton of `tabellarius serve` on the
@@ -2372,9 +2371,9 @@ pub const WALL_CLOCK_RECORD_INTERVAL: Duration = Duration::from_secs(1);
 /// the steps of a time synchronisation and a host suspended for a while;
 /// a clock that jumps further ahead is not recorded but reported as an
 /// anomaly, and every time-based deletion keeps using the unraised mark
-/// until the clock comes back or has kept its time for
-/// [`WALL_CLOCK_JUMP_HELD`], the process restarts, or an operator resets the
-/// mark. A value chosen here, not measured.
+/// until the clock comes back, has kept its time for
+/// [`WALL_CLOCK_JUMP_HELD`], or the process restarts. A value chosen here, not
+/// measured.
 pub const WALL_CLOCK_STEP_TOLERANCE: Duration = Duration::from_secs(60 * 60);
 
 /// How long a clock that jumped ahead has to keep its new time, by the
@@ -3534,16 +3533,16 @@ pub const fn spam_text_memory_bytes(source: usize) -> usize {
 /// it measured: a few kilobytes are enough for [`HTML_NODES_MAX`] elements, since
 /// each paragraph opens again what was open. Style sheets take the most beyond
 /// that, until the limits on their rules end it.
-pub const SPAM_TEXT_FIRST_BYTES: usize = 4 * 1024;
+const SPAM_TEXT_FIRST_BYTES: usize = 4 * 1024;
 
 /// See [`spam_text_memory_bytes`].
-pub const SPAM_TEXT_MEMORY_PER_FIRST_BYTE: usize = 1792;
+const SPAM_TEXT_MEMORY_PER_FIRST_BYTE: usize = 1792;
 
 /// See [`spam_text_memory_bytes`].
-pub const SPAM_TEXT_MEMORY_PER_BYTE: usize = 160;
+const SPAM_TEXT_MEMORY_PER_BYTE: usize = 160;
 
 /// See [`spam_text_memory_bytes`].
-pub const SPAM_TEXT_MEMORY_MAX_BYTES: usize = 28 * 1024 * 1024;
+const SPAM_TEXT_MEMORY_MAX_BYTES: usize = 28 * 1024 * 1024;
 
 // Beside a small message whose page takes the most, all it holds itself counted,
 // any other small message has the memory to be read. A large one holds its own in

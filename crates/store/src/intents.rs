@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{
     INTENT_APPLIED_RETENTION, INTENT_ID_MAX_BYTES, INTENT_RETENTION, INTENT_ROWS_PER_TRANSACTION,
@@ -653,11 +654,6 @@ pub(crate) enum IntentStep {
     },
 }
 
-/// Milliseconds of `duration`, for comparing with stored times.
-fn millis(duration: std::time::Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
-
 fn row_limit() -> i64 {
     sql_limit(INTENT_ROWS_PER_TRANSACTION)
 }
@@ -697,7 +693,7 @@ fn prune_applied(transaction: &Transaction<'_>, now: i64, rows: usize) -> rusqli
              SELECT home, kind, id, ordinal FROM store_applied_intents
              WHERE recorded_at < ?1 ORDER BY recorded_at LIMIT ?2)",
         (
-            now.saturating_sub(millis(INTENT_APPLIED_RETENTION)),
+            now.saturating_sub(milliseconds(INTENT_APPLIED_RETENTION)),
             sql_limit(rows),
         ),
     )
@@ -716,7 +712,7 @@ fn prune_completed(
              WHERE completed_at IS NOT NULL AND completed_at < ?1
              ORDER BY completed_at LIMIT ?2)",
         (
-            now.saturating_sub(millis(INTENT_RETENTION)),
+            now.saturating_sub(milliseconds(INTENT_RETENTION)),
             sql_limit(rows),
         ),
     )
@@ -1272,7 +1268,7 @@ impl Store {
             failure,
         };
         let age = state.wall.now_unix_ms().saturating_sub(created_at);
-        if run.expires && age > millis(INTENT_RUN_WINDOW) {
+        if run.expires && age > milliseconds(INTENT_RUN_WINDOW) {
             return Err(failed(IntentFailure::Expired {
                 created_at_unix_ms: created_at,
             }));

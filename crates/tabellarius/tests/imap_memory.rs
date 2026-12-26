@@ -7,6 +7,8 @@
 mod certificate;
 #[path = "../../imap/tests/mail_store/mod.rs"]
 mod mail_store;
+#[path = "../../types/tests/support/memory.rs"]
+mod memory;
 
 use std::future::{pending, ready};
 use std::io;
@@ -18,6 +20,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use mail_store::{MailStore, account};
+use memory::private_memory;
 use tabellarius_delivery::Delivery;
 use tabellarius_imap::{
     Credential, Event, Server, SignIn, SignInFailure, SignedIn, SigningIn, Site, Visit, serve,
@@ -159,21 +162,6 @@ impl AsyncWrite for End {
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(context)
     }
-}
-
-/// The private memory of this process, in bytes.
-fn private_memory() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    1_024
-        * kib
-            .expect("a size")
-            .trim()
-            .parse::<u64>()
-            .expect("a number")
 }
 
 /// What the TLS session holds that is not read yet.

@@ -3,6 +3,7 @@
 use tabellarius_store::{Batch, DatabaseName, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::alert::{AlertKey, AlertKind};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_LISTED_MAX};
 
 use crate::{AlertFamily, AlertOp, PruneAlerts};
@@ -128,7 +129,7 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
 /// Deletes the alerts of `store` that cleared more than [`ALERT_RETENTION`]
 /// before `now_unix_ms`; nothing is committed when there is none.
 pub async fn prune(store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
-    let retention = i64::try_from(ALERT_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    let retention = milliseconds(ALERT_RETENTION);
     let cutoff = now_unix_ms.saturating_sub(retention);
     let due = store
         .read(DatabaseName::Global, move |connection| {

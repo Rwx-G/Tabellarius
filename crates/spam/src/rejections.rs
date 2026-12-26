@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tabellarius_store::{
     CodecError, DatabaseName, JournalRows, JournalTx, Store, StoreError, decode_payload,
 };
+use tabellarius_types::clock::{HOUR_MS, milliseconds};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, REJECTION_DETAILS_MAX_BYTES, REJECTION_LOG_RETENTION,
@@ -28,8 +29,6 @@ use crate::findings::{ServerFindings, Signal};
 use crate::record::{RecordError, fit, in_format};
 use crate::refusal::RefusalReason;
 use crate::score::Score;
-
-const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// The start of the hour `at` is in.
 const fn start_of_hour(at_unix_ms: i64) -> i64 {
@@ -190,7 +189,7 @@ fn has_room(
 /// with the next journal rows, the oldest first and [`REJECTIONS_PER_PRUNE`] of
 /// them. Nothing is written when there is none.
 pub async fn prune_rejections(store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
-    let retention = i64::try_from(REJECTION_LOG_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    let retention = milliseconds(REJECTION_LOG_RETENTION);
     let last = now_unix_ms.saturating_sub(retention);
     let is_due = store.read(DatabaseName::Global, move |connection| {
         let due = "SELECT EXISTS (SELECT 1 FROM spam_rejections WHERE at <= ?1)";

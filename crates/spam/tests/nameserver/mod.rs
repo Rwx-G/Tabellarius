@@ -1,15 +1,20 @@
 //! A nameserver whose owner means harm, over UDP and TCP, and the memory of the
 //! process that asks it.
 
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+#[path = "../../../types/tests/support/memory.rs"]
+mod memory;
+#[path = "../../../dns/tests/support/sockets.rs"]
+mod sockets;
+
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub use memory::private_memory;
 use tabellarius_dns::{Dns, Settings, TrustAnchor};
 use tabellarius_types::SystemClock;
-use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::limits::{DNS_ANSWER_RECORDS_MAX, DNS_UDP_ANSWER_MAX_BYTES};
 
 pub const TXT: u8 = 16;
@@ -81,50 +86,13 @@ fn answer(query: &[u8], zone: Zone, is_tcp: bool) -> Option<Vec<u8>> {
     Some(answer)
 }
 
-fn serve_stream(mut stream: TcpStream, zone: Zone) {
-    let mut length = [0; 2];
-    while stream.read_exact(&mut length).is_ok() {
-        let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
-        if stream.read_exact(&mut query).is_err() {
-            return;
-        }
-        if let Some(answer) = answer(&query, zone, true) {
-            let length = (answer.len() as u16).to_be_bytes();
-            let _ = stream.write_all(&[&length, &answer[..]].concat());
-        }
-    }
-}
-
-struct NoAlerts;
-
-impl AlertSink for NoAlerts {
-    fn raise(&self, _: Alert) {}
-
-    fn clear(&self, _: &AlertKey) {}
-}
-
 /// The resolver of the server, which asks a nameserver on `address` that says what
 /// `zone` does.
 pub async fn resolver(address: Ipv4Addr, zone: Zone) -> Arc<Dns> {
-    let address = SocketAddrV4::new(address, 53);
-    let socket = UdpSocket::bind(address).expect("bound");
-    std::thread::spawn(move || {
-        let mut query = [0; 4096];
-        while let Ok((length, peer)) = socket.recv_from(&mut query) {
-            if let Some(answer) = answer(&query[..length], zone, false) {
-                let _ = socket.send_to(&answer, peer);
-            }
-        }
-    });
-    let listener = TcpListener::bind(address).expect("bound");
-    std::thread::spawn(move || {
-        while let Ok((stream, _)) = listener.accept() {
-            std::thread::spawn(move || serve_stream(stream, zone));
-        }
-    });
+    sockets::serve(address, move |query, is_tcp| answer(query, zone, is_tcp));
     let name = format!("tabellarius-nameserver-{}.conf", std::process::id());
     let resolv_conf = std::env::temp_dir().join(name);
-    std::fs::write(&resolv_conf, format!("nameserver {}\n", address.ip())).expect("written");
+    std::fs::write(&resolv_conf, format!("nameserver {}\n", address)).expect("written");
     let dns = Dns::new(Settings {
         resolv_conf,
         trust_anchor: TrustAnchor::root(),
@@ -134,21 +102,6 @@ pub async fn resolver(address: Ipv4Addr, zone: Zone) -> Arc<Dns> {
     });
     dns.check().await;
     Arc::new(dns)
-}
-
-/// The private memory of this process, in bytes.
-pub fn private_memory() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    1_024
-        * kib
-            .expect("a size")
-            .trim()
-            .parse::<u64>()
-            .expect("a number")
 }
 
 /// The most private memory the process has within `time` of the start of `work`.

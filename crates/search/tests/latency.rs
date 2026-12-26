@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../types/tests/support/memory.rs"]
+mod memory;
 mod support;
 
 use std::collections::HashSet;
@@ -22,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use memory::private_memory;
 use support::{Site, Unbounded};
 use tabellarius_query::{AddressField, Day, Days, Flag, HeaderName, Number, NumberSet, Query, Uid};
 use tabellarius_search::{Known, SearchError, SearchMemory, SortBy, SortKey, tend};
@@ -319,18 +322,6 @@ async fn size(site: &Site) -> i64 {
         connection.query_row(size, [], |row| row.get(0))
     });
     read.await.expect("read")
-}
-
-/// The private memory of this process, in bytes.
-fn private_memory() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    kib.and_then(|kib| kib.parse::<u64>().ok())
-        .expect("a number")
-        * 1_024
 }
 
 /// What a search has a disk do, when the system holds nothing of the files.

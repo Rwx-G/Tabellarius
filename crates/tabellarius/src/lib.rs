@@ -76,15 +76,15 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use tabellarius_admin::{
-    AccountChange, AuditVerification, IssuedLink, MessageName, MessagePlace, RejectionSearch,
-    ShadowSample,
+    AccountChange, AuditVerification, ClockStatus, IssuedLink, MessageName, MessagePlace,
+    RejectionSearch, ShadowSample,
 };
 
 use crate::admin_client::{AdminClient, ClientError, OneLine};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
-    AuditCommand, CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand,
-    DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText,
+    AuditCommand, CertificatesCommand, ClockCommand, Command, CommandLine, ConfigCommand,
+    DnsCommand, DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText,
     ReputationCommand, ReputationKeyCommand, ShadowCommand, SpamCommand, SpamTextCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
@@ -245,6 +245,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Alias { command } => administer_aliases(&server, command),
         AdminCommand::Spam { command } => show_spam(&server, command),
         AdminCommand::Shadow { command } => administer_shadow(&server, command),
+        AdminCommand::Clock { command } => administer_clock(&server, command),
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
@@ -363,6 +364,34 @@ fn administer_shadow(server: &AdminClient, command: &ShadowCommand) -> Result<()
             }
             let ended = server.end_shadow(*lost, reason.text.as_deref())?;
             print(shadow_reports::Ended(&ended))
+        }
+    }
+}
+
+fn administer_clock(server: &AdminClient, command: &ClockCommand) -> Result<(), Failed> {
+    match command {
+        ClockCommand::Status => print(admin_client::ClockReport(server.clock()?)),
+        ClockCommand::Reset { yes, reason } => {
+            let not_reset = |problem: &dyn std::fmt::Display| Failed {
+                status: exit_status::FAILURE,
+                problem: format!("the time of the store was not set back: {problem}"),
+            };
+            let status = server.clock()?;
+            // Without anything to set back the server says so.
+            if !yes && matches!(status, ClockStatus::Behind { .. }) {
+                let mut interruptions =
+                    Interruptions::watch().map_err(|error| not_reset(&error))?;
+                let question = format!(
+                    "{}If the clock of the host is right, type `yes` to set the time of the store back to it",
+                    admin_client::ClockReport(status)
+                );
+                let answer = prompt::confirmed(&mut interruptions, question);
+                if !answer.map_err(|error| not_reset(&error))? {
+                    return Err(not_reset(&"nobody said yes"));
+                }
+            }
+            server.reset_clock(reason.text.as_deref())?;
+            print("the store follows the clock of the host again\n")
         }
     }
 }

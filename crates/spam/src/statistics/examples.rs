@@ -9,6 +9,7 @@ use tabellarius_store::{
     Batch, DatabaseName, DerivedBuild, DerivedTx, OpFailure, Prepare, Reached, Snapshot, Store,
     StoreError, Tx,
 };
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
     SPAM_EXAMPLES_OLD_AFTER, SPAM_EXAMPLES_PER_BATCH, SPAM_EXAMPLES_PER_LABEL_MAX,
@@ -637,7 +638,7 @@ fn turn(strength: i64, is_old: bool) -> i64 {
 /// latest [`SPAM_EXAMPLES_RECENT`] stay whatever told their label, but for what only
 /// the filter said.
 fn leaving(mut there: Vec<Place>, excess: usize, now: i64) -> Vec<MessageId> {
-    let old_after = i64::try_from(SPAM_EXAMPLES_OLD_AFTER.as_millis()).unwrap_or(i64::MAX);
+    let old_after = milliseconds(SPAM_EXAMPLES_OLD_AFTER);
     let old_before = now.saturating_sub(old_after);
     there.sort_unstable_by_key(|it| std::cmp::Reverse((it.learned_at, it.message)));
     let mut recent = 0;

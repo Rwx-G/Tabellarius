@@ -25,6 +25,7 @@ use tabellarius_crypto::{
     KeyKind, Keyring, MacKey, QueueBlobSealer, new_queue_blob_id, open_blob, open_queue_blob,
     reseal_blob,
 };
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId, QueueBlobId};
 use tabellarius_types::limits::{
@@ -1396,7 +1397,7 @@ fn collect(
             .retain(|relative, _| candidates.contains(relative));
         sightings.passes
     };
-    let grace_ms = i64::try_from(settings.grace.as_millis()).unwrap_or(i64::MAX);
+    let grace_ms = milliseconds(settings.grace);
     for step in work.chunks(settings.files_per_transaction.max(1)) {
         let now_unix_ms = clock.now_unix_ms();
         let now = clock.monotonic();

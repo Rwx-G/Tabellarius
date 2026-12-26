@@ -3,14 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../types/tests/support/memory.rs"]
+mod memory;
 #[expect(dead_code, reason = "the tests of the session use the rest")]
 mod scratch;
+#[path = "../../dns/tests/support/sockets.rs"]
+mod sockets;
 #[expect(dead_code, reason = "the tests of the session use the rest")]
 mod support;
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use memory::private_memory;
 use scratch::Scratch;
 use tabellarius_crypto::CHUNK_LEN;
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
@@ -31,7 +36,7 @@ use tabellarius_spam::{ClientCheck, ClientChecks, SenderCheck};
 use tabellarius_tls::verifier::{KEY_UPDATE, connect_to_go_on_with_handshakes};
 use tabellarius_tls::{Certificates, PolicyText, ServerTls};
 use tabellarius_types::SystemClock;
-use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
@@ -191,21 +196,6 @@ impl AsyncWrite for End {
     }
 }
 
-/// The private memory of this process, in bytes.
-fn private_memory() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    1_024
-        * kib
-            .expect("a size")
-            .trim()
-            .parse::<u64>()
-            .expect("a number")
-}
-
 /// Everything a peer can have a session hold: the longest envelope, and a
 /// message that just went to its file but for its last chunk.
 fn longest_session() -> Vec<u8> {
@@ -314,40 +304,27 @@ const NAMESERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 53, 61);
 /// anything else: every lookup about a client is then under way.
 fn answer_with_names_alone() {
     const PTR: u8 = 12;
-    let socket = UdpSocket::bind((NAMESERVER, 53)).expect("bound");
-    // Ends with the process.
-    std::thread::spawn(move || {
-        let mut buffer = [0; 4_096];
-        while let Ok((length, peer)) = socket.recv_from(&mut buffer) {
-            let query = &buffer[..length];
-            let name = query[12..].iter().position(|byte| *byte == 0);
-            let question = 12 + name.expect("a name") + 5;
-            if query[question - 4..question] != [0, PTR, 0, 1] {
-                continue;
-            }
-            let mut answer = query[..question].to_vec();
-            answer[2] |= 0x80;
-            answer[3] = 0x80;
-            answer[6..12].fill(0);
-            answer[7] = CLIENT_NAMES_MAX as u8;
-            for number in 0..CLIENT_NAMES_MAX as u8 {
-                answer.extend([0xc0, 12, 0, PTR, 0, 1, 0, 0, 0, 60, 0, 4 * 62 + 1]);
-                for _ in 0..4 {
-                    answer.push(61);
-                    answer.extend([b'a' + number; 61]);
-                }
-                answer.push(0);
-            }
-            let _ = socket.send_to(&answer, peer);
+    sockets::serve(NAMESERVER, |query, _| {
+        let name = query[12..].iter().position(|byte| *byte == 0);
+        let question = 12 + name.expect("a name") + 5;
+        if query[question - 4..question] != [0, PTR, 0, 1] {
+            return None;
         }
+        let mut answer = query[..question].to_vec();
+        answer[2] |= 0x80;
+        answer[3] = 0x80;
+        answer[6..12].fill(0);
+        answer[7] = CLIENT_NAMES_MAX as u8;
+        for number in 0..CLIENT_NAMES_MAX as u8 {
+            answer.extend([0xc0, 12, 0, PTR, 0, 1, 0, 0, 0, 60, 0, 4 * 62 + 1]);
+            for _ in 0..4 {
+                answer.push(61);
+                answer.extend([b'a' + number; 61]);
+            }
+            answer.push(0);
+        }
+        Some(answer)
     });
-}
-
-struct NoAlerts;
-
-impl AlertSink for NoAlerts {
-    fn raise(&self, _: Alert) {}
-    fn clear(&self, _: &AlertKey) {}
 }
 
 /// Has every service that needs a key in use.

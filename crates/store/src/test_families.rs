@@ -26,6 +26,7 @@ use tabellarius_crypto::{
     CREDENTIAL_NAME, CredentialError, CredentialLabel, CredentialName, KeyGeneration, MasterKeys,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::intent::IntentKind;
@@ -908,7 +909,7 @@ impl Zeta {
     /// The prune a caller builds at `now_unix_ms`: the cutoff is
     /// [`DELIVERY_HISTORY_RETENTION`] before it.
     pub fn prune_at(now_unix_ms: i64) -> ZetaOp {
-        let retention = i64::try_from(DELIVERY_HISTORY_RETENTION.as_millis()).unwrap_or(i64::MAX);
+        let retention = milliseconds(DELIVERY_HISTORY_RETENTION);
         ZetaOp::PruneDeliveries(PruneDeliveries {
             before_unix_ms: now_unix_ms.saturating_sub(retention),
         })

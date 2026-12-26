@@ -11,6 +11,7 @@ use tabellarius_query::{
     Day, Days, Flag, HeaderName, Key, Query, SearchedText, TextField, Uid, UidSet,
 };
 use tabellarius_store::{MessageDetails, Snapshot, StoreError};
+use tabellarius_types::clock::DAY_MS;
 
 use crate::terms::Term;
 
@@ -316,7 +317,6 @@ impl Evaluation<'_> {
 
     /// The days are those of UTC, on which the server dates what it receives.
     fn received(&self, days: Days) -> Result<Set, StoreError> {
-        const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
         let start = |day: Day| day.start_unix_seconds().saturating_mul(1_000);
         let (from, until) = match days {
             Days::Before(day) => (i64::MIN, start(day)),

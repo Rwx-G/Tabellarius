@@ -21,6 +21,7 @@ use tabellarius_spam::{
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
 use tabellarius_types::address_key::AddressKey;
+use tabellarius_types::clock::DAY_MS;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX, SPAM_SERVER_REFRESH_DELAY,
@@ -38,8 +39,8 @@ use crate::settings::SpamSettings;
 /// The layers of this server: who sent a message, found out with `senders`; which
 /// client brought it, on the lists of `services` or not; what its files are, some of
 /// which `services` know; whether its text is on the list in `store`; and what its
-/// pictures are, which `sandbox` looks at. The pictures give no points: what is known
-/// of them is for the layers to come. Then, once the author is proved or not, what the
+/// pictures are, which `sandbox` looks at. The pictures give no points: what an
+/// account learned is compared with them below. Then, once the author is proved or not, what the
 /// message says and where it leads, which `services` are asked about as well, while
 /// the greylist in `store` has a suspicious client come again. What honest mail has as
 /// well is bounded together. Each copy is then compared with what its account learned, in
@@ -133,7 +134,6 @@ pub(crate) async fn learn_together(
     is_wanted: impl Fn() -> bool,
     mut changes: watch::Receiver<u64>,
 ) {
-    const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
     let mut wanted = is_wanted();
     let mut wait = if wanted {
         SPAM_SERVER_REFRESH_DELAY

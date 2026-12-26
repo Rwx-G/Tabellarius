@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tabellarius_crypto::MacKey;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
-
-const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+use tabellarius_types::clock::DAY_MS;
 
 /// The bytes of the HMAC a pseudonym shows: enough to tell the peers of a
 /// day apart.

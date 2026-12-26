@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, AllocatedId, QueueBlobId};
 use tabellarius_types::limits::{
     INBOUND_BODY_WRITES_MAX, INBOUND_RECORD_RETENTION, INBOUND_RECORDS_PER_PAGE,
@@ -552,7 +553,7 @@ async fn expect_open(store: &Store, record: InboundId) -> Result<(), QueueError>
 /// and [`INBOUND_TARGETS_PER_COMMIT`] targets at most, or of one record that
 /// has more; nothing is committed when there is none.
 pub async fn prune(store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
-    let retention = i64::try_from(INBOUND_RECORD_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    let retention = milliseconds(INBOUND_RECORD_RETENTION);
     let cutoff = now_unix_ms.saturating_sub(retention);
     while let Some(next) = next_prune(store, cutoff).await? {
         let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, now_unix_ms);

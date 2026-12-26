@@ -17,6 +17,7 @@ use tabellarius_store::{Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::Clock;
 use tabellarius_types::alert::{AlertKey, AlertKind, AlertSink};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::limits::{
     ACME_NAME_LOSS_INTERVAL, ACME_NAME_RETRY_MAX, ACME_RETRY_MIN, CERTIFICATE_BACKDATED_MAX,
@@ -32,7 +33,7 @@ use crate::groups::{GroupId, groups};
 use crate::http01::HttpChallenges;
 use crate::ops::{AcmeOp, AttemptOutcome, StoreAttempt};
 use crate::order::{AttemptError, Challenge, Orders, Outcome, Refusals, Wanted};
-use crate::renewal::{Renewal, milliseconds};
+use crate::renewal::Renewal;
 use crate::retry::{Backoff, LOOKUPS, ORDERS};
 use crate::settings::{Settings, SettingsSource};
 use crate::status::{Attempt, Status};

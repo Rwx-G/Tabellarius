@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use tabellarius_crypto::{CryptoError, MacKey};
 use tabellarius_types::Clock;
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     SIGN_IN_ACCOUNT_BURST_DEFAULT, SIGN_IN_ACCOUNT_SUCCESSES_BURST,
@@ -124,10 +125,6 @@ type LimitsSource = Box<dyn Fn() -> Limits + Send + Sync>;
 /// before that clock began.
 type Millis = i64;
 
-fn millis(duration: Duration) -> Millis {
-    Millis::try_from(duration.as_millis()).unwrap_or(Millis::MAX)
-}
-
 /// The attempts of one key that count still. They are forgotten one after the
 /// other, the first one an interval after `since`.
 #[derive(Clone, Copy, Debug)]
@@ -140,7 +137,7 @@ impl Count {
     /// Forgets the attempts whose time is over at `now`. Those past the burst,
     /// when the limit was lowered, are no reason to wait longer.
     fn settle(&mut self, rate: Rate, now: Millis) {
-        let interval = millis(rate.interval).max(1);
+        let interval = milliseconds(rate.interval).max(1);
         let forgotten = now.saturating_sub(self.since).max(0) / interval;
         self.used = u32::try_from(forgotten)
             .map_or(0, |forgotten| self.used.saturating_sub(forgotten))
@@ -151,13 +148,15 @@ impl Count {
     /// The wait for one more attempt at `now`, when it is settled and full.
     fn wait(&self, rate: Rate, now: Millis) -> Option<Duration> {
         (self.used >= rate.burst).then(|| {
-            let next = self.since.saturating_add(millis(rate.interval).max(1));
+            let next = self
+                .since
+                .saturating_add(milliseconds(rate.interval).max(1));
             Duration::from_millis(u64::try_from(next.saturating_sub(now)).unwrap_or(0))
         })
     }
 
     fn forgotten_at(&self, rate: Rate) -> Millis {
-        let interval = millis(rate.interval).max(1);
+        let interval = milliseconds(rate.interval).max(1);
         self.since
             .saturating_add(interval.saturating_mul(self.used.into()))
     }
@@ -394,10 +393,9 @@ impl Limiter {
             return Err(limited);
         }
         if let Some((address, successes)) = who.account {
-            let is_known = tables
-                .known_sources
-                .get_mut(known)
-                .is_some_and(|last| now.saturating_sub(*last) < millis(limits.known_source_for));
+            let is_known = tables.known_sources.get_mut(known).is_some_and(|last| {
+                now.saturating_sub(*last) < milliseconds(limits.known_source_for)
+            });
             let waits = tables.accounts.wait(address, limits.account, now);
             if let Some(limited) = waits.filter(|_| !is_known).map(limited(LimitedBy::Account)) {
                 return Err(limited);
@@ -464,7 +462,7 @@ impl Limiter {
     /// before this process began.
     pub(crate) fn recall(&self, account: AccountId, network: IpAddr, ago: Duration) {
         let known = self.known_source(number(account), network);
-        let at = self.now().saturating_sub(millis(ago));
+        let at = self.now().saturating_sub(milliseconds(ago));
         self.lock().see(known, at);
     }
 
@@ -522,7 +520,7 @@ impl Limiter {
     }
 
     fn now(&self) -> Millis {
-        millis(self.clock.monotonic())
+        milliseconds(self.clock.monotonic())
     }
 
     fn lock(&self) -> MutexGuard<'_, Tables> {
@@ -532,7 +530,7 @@ impl Limiter {
 
 impl Tables {
     fn was_wrong(&mut self, WrongPassword(key): WrongPassword, now: Millis) -> bool {
-        let remembered_for = millis(SIGN_IN_WRONG_PASSWORD_REMEMBERED_FOR);
+        let remembered_for = milliseconds(SIGN_IN_WRONG_PASSWORD_REMEMBERED_FOR);
         let last = self.wrong_passwords.get_mut(key);
         let last = last.filter(|last| now.saturating_sub(**last) < remembered_for);
         last.map(|last| *last = now).is_some()

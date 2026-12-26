@@ -18,6 +18,7 @@ mod aliases;
 mod app_passwords;
 mod audit;
 mod certificates;
+mod clock;
 mod domains;
 mod failure;
 mod labeling;
@@ -69,6 +70,7 @@ pub use certificates::{
     CertificateGroup, CertificateInUse, CertificatePage, DnsRecordToPublish, IssuanceAttempt,
     IssuanceState, NameLeftOut,
 };
+pub use clock::{ClockReset, ClockStatus};
 pub use domains::{
     CheckOutcome, CheckSubject, DnssecState, DomainAddition, DomainCheck, DomainPage,
     DomainVerification, DomainView, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
@@ -193,6 +195,10 @@ pub const SHADOW_REPORT_PATH: &str = "/shadow/report";
 /// Where a [`LabelingLinkRequest`] is posted, under [`API_PREFIX`], which gives a
 /// [`LabelingLinkMade`].
 pub const LABELING_LINK_PATH: &str = "/shadow/labeling-link";
+
+/// The path of the [`ClockStatus`], under [`API_PREFIX`], where a
+/// [`ClockReset`] is posted.
+pub const CLOCK_PATH: &str = "/clock";
 
 /// Where an [`Activation`] is posted, under [`API_PREFIX`]: the link says of
 /// which account it is.
@@ -336,6 +342,7 @@ pub fn router(admin: Admin) -> Router {
         .route(SHADOW_PATH, get(shadow::status).delete(shadow::end))
         .route(SHADOW_REPORT_PATH, post(shadow::report))
         .route(LABELING_LINK_PATH, post(labeling::make_link))
+        .route(CLOCK_PATH, get(clock::status).post(clock::reset))
         .route(ACTIVATION_PATH, post(activation::activate))
         .route(
             &format!("{REPUTATION_KEYS_PATH}/{{provider}}"),

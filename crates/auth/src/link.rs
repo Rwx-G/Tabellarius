@@ -6,6 +6,7 @@ use std::fmt;
 use tabellarius_audit::{Action, AuditFamily, Target};
 use tabellarius_crypto::{CredentialLabel, KeyGeneration, MAC_TAG_LEN, RandomToken};
 use tabellarius_store::{Batch, Store, StoreError};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::ACTIVATION_LINK_LIFETIME;
@@ -84,7 +85,7 @@ pub(crate) fn draw(
     store: &Store,
     principal: PrincipalType,
 ) -> Result<(ActivationLink, LinkRecord), Unavailable> {
-    let lifetime = i64::try_from(ACTIVATION_LINK_LIFETIME.as_millis()).unwrap_or(i64::MAX);
+    let lifetime = milliseconds(ACTIVATION_LINK_LIFETIME);
     let issued_at_unix_ms = store.wall_time_unix_ms()?;
     let expires_at_unix_ms = issued_at_unix_ms.saturating_add(lifetime);
     let token = RandomToken::generate()?;

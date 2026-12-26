@@ -3,30 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../types/tests/support/memory.rs"]
+mod memory;
 #[expect(dead_code, reason = "the tests of the answers use the rest")]
 mod support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use memory::private_memory;
 use support::Nameserver;
 use tabellarius_dns::{Answer, RecordType, Validation};
 use tabellarius_types::limits::DNS_CACHE_BYTES;
-
-/// The private memory of this process, in bytes.
-fn private_memory() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("Linux");
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
-    1_024
-        * kib
-            .expect("a size")
-            .trim()
-            .parse::<u64>()
-            .expect("a number")
-}
 
 #[tokio::test]
 async fn the_caches_take_less_than_what_is_counted() {

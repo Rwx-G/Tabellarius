@@ -202,6 +202,11 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: ShadowCommand,
     },
+    /// The time the store has recorded, beside the clock of the host.
+    Clock {
+        #[command(subcommand)]
+        command: ClockCommand,
+    },
     /// The certificates of the server.
     Certificates {
         #[command(subcommand)]
@@ -656,6 +661,22 @@ pub(crate) enum ShadowCommand {
         /// Destroy a sample that cannot be read, whose report then says nothing.
         #[arg(long)]
         lost: bool,
+        #[command(flatten)]
+        reason: Reason,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ClockCommand {
+    /// Show whether the store follows the clock of the host.
+    Status,
+    /// Set the time of the store back to the clock of the host, after the clock
+    /// ran ahead and was set right. It is refused while the clock itself is too
+    /// far ahead. The change goes to the audit log.
+    Reset {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
         #[command(flatten)]
         reason: Reason,
     },

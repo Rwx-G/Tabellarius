@@ -17,6 +17,7 @@ use tabellarius_types::alert::AlertKey;
 use tabellarius_types::limits::{
     SHADOW_END_ALERT, SHADOW_JUDGED_AT_ONCE, SHADOW_LIFE, SHADOW_SILENCE_ALERT,
     SHADOW_WRITE_FAILURES_MAX, SHADOW_WRITE_RETRY, SPAM_TEXT_HASHED_MIN_BYTES,
+    WALL_CLOCK_JUMP_HELD,
 };
 
 use super::authenticated::SIGNED;
@@ -126,8 +127,26 @@ impl Stage {
 
     /// Has `time` pass, which the store keeps as its maintenance does.
     async fn later(&self, time: Duration) {
+        // The store takes no more time than passed since it last looked.
+        self.maintain().await;
         self.elapse(time);
-        self.store.reset_wall_clock().await.expect("kept");
+        self.maintain().await;
+    }
+
+    async fn maintain(&self) {
+        let report = self.store.maintain(&NoAlerts).await.expect("open");
+        assert_eq!(report.wall_clock_anomaly, None);
+    }
+
+    /// Has the store follow a clock that jumped ahead and keeps its new time.
+    async fn follow(&self) {
+        let is_behind = async || {
+            let report = self.store.maintain(&NoAlerts).await.expect("open");
+            report.wall_clock_anomaly.is_some()
+        };
+        while is_behind().await {
+            self.elapse(WALL_CLOCK_JUMP_HELD);
+        }
     }
 
     /// How many files of messages the sample has.
@@ -762,21 +781,25 @@ async fn no_clock_ends_the_mode_before_its_alert_had_its_time() {
             *clock.jumped.lock().expect("held") = ahead;
         }
     };
-    jump(4 * SHADOW_LIFE);
+    jump(SHADOW_LIFE);
     assert_eq!(is_there(&mut watch).await, (false, true));
     // Now it does.
-    stage.later(Duration::ZERO).await;
+    stage.follow().await;
     assert_eq!(is_there(&mut watch).await, (true, true));
     stage.later(SHADOW_END_ALERT - DAY).await;
     assert_eq!(is_there(&mut watch).await, (true, true));
-    // Set right, it takes the end away, and the time of the alert with it.
+    // Set right, with the store, it takes the end away, and the time of the
+    // alert with it.
     jump(Duration::ZERO);
-    stage.later(Duration::ZERO).await;
-    assert_eq!(is_there(&mut watch).await, (false, true));
-    jump(4 * SHADOW_LIFE);
-    stage.later(DAY).await;
     assert_eq!(is_there(&mut watch).await, (true, true));
-    stage.later(SHADOW_END_ALERT).await;
+    stage.store.reset_wall_clock().await.expect("set back");
+    assert_eq!(is_there(&mut watch).await, (false, true));
+    jump(SHADOW_LIFE);
+    stage.follow().await;
+    assert_eq!(is_there(&mut watch).await, (true, true));
+    stage.later(SHADOW_END_ALERT - DAY).await;
+    assert_eq!(is_there(&mut watch).await, (true, true));
+    stage.later(DAY).await;
     assert_eq!(is_there(&mut watch).await, (false, false));
     stage.close().await;
 }

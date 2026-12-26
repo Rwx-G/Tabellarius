@@ -28,6 +28,10 @@ mod lazyfs;
 
 use lazyfs::{DEFAULT_POWER_CUTS, LazyFs, POWER_CUTS};
 
+#[path = "../../../types/tests/support/memory.rs"]
+#[expect(dead_code, reason = "the memory measured here is that of a child")]
+mod memory;
+
 #[path = "inbound/arenas.rs"]
 mod arenas;
 #[path = "inbound/kept.rs"]
@@ -928,12 +932,7 @@ const BROUGHT_AGAIN_AT_MOST: f64 = 0.25;
 
 /// The anonymous resident memory of the process `pid` (`proc(5)`).
 pub(super) fn anonymous_memory(pid: u32) -> Option<u64> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line?.trim().strip_suffix(" kB")?;
-    Some(kib.parse::<u64>().ok()? * 1024)
+    memory::size(&pid.to_string(), "RssAnon:")
 }
 
 /// Connects to `to` from the address `from`, both of this host.

@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_types::actor::Origin;
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AllocatedId, MailboxId, MessageId, ThreadId};
 use tabellarius_types::limits::{MAIL_OP_MESSAGES_MAX, SUPERSEDED_DRAFT_WINDOW};
 
@@ -77,7 +78,7 @@ fn counts_as_trash(mailbox: &FoundMailbox, trash: &FoundMailbox) -> bool {
 /// Whether `save` is recent enough at `removed_at_unix_ms`, and came after the
 /// draft `uid`: UIDs only grow, and the save has one of its own.
 fn may_replace(save: &DraftSave, uid: u32, removed_at_unix_ms: i64) -> bool {
-    let window = i64::try_from(SUPERSEDED_DRAFT_WINDOW.as_millis()).unwrap_or(i64::MAX);
+    let window = milliseconds(SUPERSEDED_DRAFT_WINDOW);
     let elapsed = removed_at_unix_ms.saturating_sub(save.saved_at_unix_ms);
     uid < save.uid && (0..=window).contains(&elapsed)
 }
