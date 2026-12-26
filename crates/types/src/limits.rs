@@ -3143,12 +3143,13 @@ const _: () = assert!(
     0 < INBOUND_LARGE_ACCEPTED_AT_ONCE && INBOUND_LARGE_ACCEPTED_AT_ONCE < INBOUND_ACCEPTED_AT_ONCE
 );
 
-/// The memory one of the [`INBOUND_ACCEPTED_AT_ONCE`] takes: its accounts, the
-/// op of its record and the encoding of that op, which has the tag of a
-/// recipient for each account it leads to, and what SQLite holds of it. The
-/// largest there can be take most of it, as the test of `delivery` that is
-/// alone in its process measures: some 6.2 MB each. A message that waits
-/// for its turn has nothing of it yet.
+/// The memory reserved for each of the [`INBOUND_ACCEPTED_AT_ONCE`]: its
+/// accounts, the op of its record and the encoding of that op, which has the
+/// tag of a recipient for each account it leads to, and what SQLite holds of
+/// it. It is a share of what they take together, for the store commits one at
+/// a time and that one takes most of it. The largest there can be take some
+/// 20 MB together, as the test of `delivery` that is alone in its process
+/// measures. A message that waits for its turn has nothing of it yet.
 pub const INBOUND_RECORDING_BYTES: u64 = 13 * MIB / 2;
 
 /// [`INBOUND_RECORDING_BYTES`] of all the messages recorded at once. No line

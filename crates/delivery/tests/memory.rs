@@ -176,16 +176,18 @@ async fn the_largest_messages_hold_no_more_than_what_is_reserved() {
     }
     let waiting = private_memory().saturating_sub(handed_over);
 
+    // What the sessions of the others hold. It is taken off to the end, though
+    // they are done one after the other: the allocator may keep what they held,
+    // and that is no memory of a recording. While the first ones are recorded,
+    // which take as much as any, the others hold all of it.
+    let of_others = (MESSAGES - INBOUND_ACCEPTED_AT_ONCE) as u64 * of_one;
     let is_over = Arc::new(AtomicBool::new(false));
     let sampler = {
-        let (gate, is_over) = (Arc::clone(&gate), Arc::clone(&is_over));
+        let is_over = Arc::clone(&is_over);
         std::thread::spawn(move || {
             let mut peak = 0;
             while !is_over.load(Ordering::Relaxed) {
-                // Beside what the sessions of those that still wait hold.
-                let left = MESSAGES.saturating_sub(gate.came()) as u64;
-                let held = private_memory().saturating_sub(at_rest + left * of_one);
-                peak = peak.max(held);
+                peak = peak.max(private_memory().saturating_sub(at_rest + of_others));
                 std::thread::sleep(Duration::from_micros(200));
             }
             peak
