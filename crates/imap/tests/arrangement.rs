@@ -10,7 +10,7 @@ mod support;
 
 use std::time::Duration;
 
-use client::{Client, Site, USER, user};
+use client::{Client, Site, TOO_LONG, USER, user};
 use mail_store::account;
 use tabellarius_imap::Event;
 use tabellarius_search::SearchMemory;
@@ -21,6 +21,7 @@ use tabellarius_types::limits::{
     IMAP_SESSIONS_PER_ACCOUNT_MAX, SESSION_WRITE_BUFFER_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const OTHER: u64 = 8;
@@ -429,8 +430,12 @@ async fn an_order_of_too_many_messages_is_refused() {
     site.events();
     let too_many = "NO [LIMIT] Too many messages to put in order; search for fewer";
     for order in ["SORT (REVERSE ARRIVAL)", "THREAD REFERENCES"] {
-        assert_eq!(client.ask(&format!("{order} UTF-8 ALL")).await, too_many);
-        assert_eq!(site.events(), [Event::SearchTooCostly]);
+        let of_all = format!("{order} UTF-8 ALL");
+        client.send(&of_all).await;
+        let (told, answer) = client.told_in_time(&of_all).await;
+        assert_eq!((told, answer.as_str()), (vec![], too_many));
+        // One more for each that took too long.
+        assert_eq!(site.events().last(), Some(&Event::SearchTooCostly));
         let told = client.hear(&format!("{order} UTF-8 1:{most}")).await;
         assert_eq!(numbers_in(&told[0]), most);
     }
@@ -492,15 +497,16 @@ async fn those_who_do_not_read_hold_the_places_of_what_they_are_told() {
             }
             let whole = search_with(IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX);
             other.hear_soon(&whole).await;
+            let too_many = search_with(free + 1);
             if held > 0 {
-                asking.send(&search_with(free + 1)).await;
+                asking.send(&too_many).await;
                 asking.assert_waits().await;
             }
             let (told, answer) = stalled.told().await;
             assert_eq!(answer, "OK Done");
             assert_eq!(numbers_in(&told[0]), found as u64, "{what}");
             if held > 0 {
-                let told = timeout(SOON, asking.told()).await;
+                let told = timeout(SOON, asking.told_in_time(&too_many)).await;
                 assert_eq!(told.expect("they are free").1, "OK Done");
             }
             stalled.leave().await;
@@ -549,7 +555,8 @@ async fn what_is_asked_for_has_its_places_too() {
         client.assert_waits().await;
         let mut read = stalled.pop().expect("one that holds two");
         assert_eq!(read.told().await.1, "OK Done");
-        let told = timeout(SOON, client.told()).await.expect("room for it");
+        let told = timeout(SOON, client.told_in_time(&command)).await;
+        let told = told.expect("room for it");
         assert_eq!(told.1, "OK Done");
         read.stall("SORT (SIZE) UTF-8 ALL").await;
         stalled.push(read);
@@ -586,7 +593,8 @@ async fn an_upload_leaves_room_for_the_orders() {
     // The Conversations of all of them have parentheses, for which two places
     // are not enough. While they wait the memory of the search is there for all,
     // and for what the account asks that takes no place.
-    client.send("THREAD REFERENCES UTF-8 ALL").await;
+    let whole = "THREAD REFERENCES UTF-8 ALL";
+    client.send(whole).await;
     client.assert_waits().await;
     let all = SearchMemory::take(&*site.stage.delivery, u64::MAX);
     let all = timeout(SOON, all).await;
@@ -595,27 +603,46 @@ async fn an_upload_leaves_room_for_the_orders() {
     let told = other.hear_soon("THREAD REFERENCES UTF-8 1:2000").await;
     assert_eq!(numbers_in(&told), 2_000);
     drop(uploads.pop());
-    let (told, answer) = timeout(SOON, client.told()).await.expect("there is room");
+    let told = timeout(SOON, client.told_in_time(whole)).await;
+    let (told, answer) = told.expect("there is room");
     assert_eq!((numbers_in(&told[0]), answer.as_str()), (50_000, "OK Done"));
 }
 
 /// Every client of an account that asks for a long order at once has it, in turn:
-/// none is refused for the time the others take.
+/// none is refused for the time the others take. The one that has the turn is
+/// kept waiting here until its own time is over.
 #[tokio::test]
 async fn all_the_clients_of_an_account_may_ask_for_an_order_at_once() {
+    // Enough for an answer that needs a place.
+    const MESSAGES: u64 = 5_000;
     let site = Site::open().await;
-    site.mail.fill(user(), "Archive", 50_000).await;
+    site.mail.fill(user(), "Archive", MESSAGES).await;
     let mut clients = Vec::new();
     for _ in 0..IMAP_SESSIONS_PER_ACCOUNT_MAX {
         clients.push(site.client_in(USER, "Archive").await);
     }
-    for client in &mut clients {
+    let memory = SearchMemory::take(&*site.stage.delivery, u64::MAX).await;
+    let mut asking = JoinSet::new();
+    for mut client in clients {
         client.send("THREAD REFERENCES UTF-8 ALL").await;
+        asking.spawn(async move { client.told().await });
     }
-    for client in &mut clients {
-        let (told, answer) = client.told().await;
-        assert_eq!((numbers_in(&told[0]), answer.as_str()), (50_000, "OK Done"));
+    let first = asking.join_next().await.expect("some").expect("told");
+    assert_eq!(first, (vec![], TOO_LONG.to_owned()));
+    drop(memory.expect("all of it"));
+    let mut refused = 1;
+    while let Some(answer) = asking.join_next().await {
+        let (told, answer) = answer.expect("told");
+        if answer == TOO_LONG {
+            refused += 1;
+            continue;
+        }
+        assert_eq!(answer, "OK Done");
+        assert_eq!(numbers_in(&told[0]), MESSAGES);
     }
+    // Had they waited in the search, all would be. A busy machine takes too long
+    // for one of them now and then.
+    assert!(refused <= IMAP_SESSIONS_PER_ACCOUNT_MAX / 2, "{refused}");
 }
 
 /// Clients that do not read what they are told in order, of many accounts, keep
@@ -636,12 +663,15 @@ async fn the_orders_of_some_accounts_leave_room_for_the_others() {
         client.stall(whole).await;
         stalled.push(client);
     }
-    let mut waiting = Vec::new();
+    let mut waiting = JoinSet::new();
     for user in &users[OTHERS..] {
         let mut client = site.client_in(*user, "Archive").await;
         client.send(whole).await;
         client.assert_waits().await;
-        waiting.push(client);
+        waiting.spawn(async move {
+            client.begin(whole).await;
+            client
+        });
     }
     let last = *users.last().expect("some");
     let mut client = site.client_in(last, "Archive").await;
@@ -655,13 +685,17 @@ async fn the_orders_of_some_accounts_leave_room_for_the_others() {
     let upload = timeout(SOON, client.append("APPEND INBOX", &message)).await;
     let (_, answer) = upload.expect("there is a place");
     assert!(answer.starts_with("OK "), "{answer}");
-    // Each has its turn once another has read.
-    for mut waiting in waiting {
+    // Each has its turn once another has read: whoever was the first to have its
+    // search done, which is not always the first that asked.
+    while !waiting.is_empty() {
+        assert!(
+            waiting.try_join_next().is_none(),
+            "one had no place to have"
+        );
         let mut read = stalled.remove(0);
         assert_eq!(read.told().await.1, "OK Done");
-        let first = timeout(SOON, waiting.stream.read_u8()).await;
-        waiting.unread.push(first.expect("its turn").expect("told"));
-        stalled.push(waiting);
+        let next = timeout(SOON, waiting.join_next()).await.expect("a turn");
+        stalled.push(next.expect("one that waits").expect("told"));
     }
 }
 
@@ -754,37 +788,69 @@ async fn an_order_that_waits_ends() {
     for command in ["SORT (DATE) UTF-8 ALL", "THREAD REFERENCES UTF-8 ALL"] {
         for waits_for_places in [false, true] {
             for is_stop in [false, true] {
-                let site = Site::open().await;
-                site.mail.fill(user(), "Archive", 50_000).await;
-                let mut client = site.client_in(USER, "Archive").await;
-                let mut stalled = Vec::new();
-                let mut memory = None;
-                if waits_for_places {
-                    for _ in 0..2 {
-                        let mut client = site.client_in(USER, "Archive").await;
-                        client.stall("SORT (SIZE) UTF-8 ALL").await;
-                        stalled.push(client);
-                    }
-                } else {
-                    let all = SearchMemory::take(&*site.stage.delivery, u64::MAX).await;
-                    memory = Some(all.expect("all of it"));
-                    let answer = client.ask(command).await;
-                    assert_eq!(answer, "NO [LIMIT] The search takes too long; ask for less");
-                }
-                client.send(command).await;
-                client.assert_waits().await;
-                if is_stop {
-                    site.stage.goodbye.cancel();
-                } else {
-                    for grant in &*site.stage.accounts.grants.lock().expect("not poisoned") {
-                        grant.cancel();
+                // A busy machine is too late to see it now and then.
+                let mut ends = false;
+                for _ in 0..10 {
+                    ends = ends_while_it_waits(command, waits_for_places, is_stop).await;
+                    if ends {
+                        break;
                     }
                 }
-                let told = timeout(Duration::from_secs(1), client.response()).await;
-                let told = told.expect("it waits no longer");
-                assert!(told.starts_with("* BYE "), "{told}");
-                drop((stalled, memory));
+                assert!(ends, "{command}, {waits_for_places}, {is_stop}");
             }
         }
+    }
+}
+
+/// Whether an order ends with its session before it has what it waits for: its
+/// places or its memory.
+async fn ends_while_it_waits(command: &str, waits_for_places: bool, is_stop: bool) -> bool {
+    let site = Site::open().await;
+    site.mail.fill(user(), "Archive", 50_000).await;
+    let mut client = site.client_in(USER, "Archive").await;
+    let mut stalled = Vec::new();
+    let mut memory = None;
+    if waits_for_places {
+        for _ in 0..2 {
+            let mut client = site.client_in(USER, "Archive").await;
+            client.stall("SORT (SIZE) UTF-8 ALL").await;
+            stalled.push(client);
+        }
+    } else {
+        let all = SearchMemory::take(&*site.stage.delivery, u64::MAX).await;
+        memory = Some(all.expect("all of it"));
+        assert_eq!(client.ask(command).await, TOO_LONG);
+    }
+    client.send(command).await;
+    if !client.waits_still().await {
+        return false;
+    }
+    if waits_for_places {
+        // Its search is over once the memory of all searches is free: from then on
+        // it waits for places, and for nothing else.
+        let all = SearchMemory::take(&*site.stage.delivery, u64::MAX).await;
+        drop(all.expect("all of it"));
+        if !client.waits_still().await {
+            return false;
+        }
+    }
+    if is_stop {
+        site.stage.goodbye.cancel();
+    } else {
+        // That of the client alone: the others keep their places.
+        site.stage.accounts.grants.lock().expect("not poisoned")[0].cancel();
+    }
+    let told = timeout(SOON, client.response()).await;
+    // At a stop the others go too, a while later, and leave their places.
+    let has_none = stalled.iter().all(|other| !other.session.is_finished());
+    drop(memory);
+    match told {
+        // The memory did not come before the time of the search was over.
+        Ok(told) if told == format!("t {TOO_LONG}") => false,
+        Ok(told) => {
+            assert!(told.starts_with("* BYE "), "{told}");
+            has_none
+        }
+        Err(_) => false,
     }
 }

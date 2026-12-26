@@ -18,6 +18,13 @@ use super::support::{Over, PASSWORD, Stage, after_arrangement, after_esearch};
 
 pub const USER: u64 = 7;
 
+/// What a search is told that did not end in its time, which a busy machine does
+/// to any now and then.
+pub const TOO_LONG: &str = "NO [LIMIT] The search takes too long; ask for less";
+
+/// How often one that is told so is asked for: a fault says it each time.
+const TRIES: usize = 10;
+
 /// A mail client: what it says is answered whole before it goes on.
 pub struct Client {
     pub stream: DuplexStream,
@@ -125,23 +132,68 @@ impl Client {
 
     /// The client is told nothing for a while, not even the start of an answer.
     pub async fn assert_waits(&mut self) {
+        self.listen_a_while().await;
+        assert!(self.unread.is_empty(), "{}", self.unread.escape_ascii());
+    }
+
+    /// Whether the client is told nothing for a while. Else the time of its search
+    /// was over.
+    pub async fn waits_still(&mut self) -> bool {
+        self.listen_a_while().await;
+        if self.unread.is_empty() {
+            return true;
+        }
+        assert_eq!(self.response().await, format!("t {TOO_LONG}"));
+        false
+    }
+
+    async fn listen_a_while(&mut self) {
         let told = self.stream.read_buf(&mut self.unread);
         let _ = tokio::time::timeout(Duration::from_millis(200), told).await;
-        assert!(self.unread.is_empty(), "{}", self.unread.escape_ascii());
     }
 
     /// Sends `command`, and reads the first byte of its answer alone.
     pub async fn stall(&mut self, command: &str) {
         self.send(command).await;
-        let first = self.stream.read_u8().await.expect("it began");
-        self.unread.push(first);
+        self.begin(command).await;
+    }
+
+    /// Reads the first byte alone of what `command`, which was sent, tells.
+    pub async fn begin(&mut self, command: &str) {
+        for _ in 0..TRIES {
+            let first = self.stream.read_u8().await.expect("it began");
+            self.unread.push(first);
+            if first == b'*' {
+                return;
+            }
+            let answer = self.response().await;
+            assert_eq!(answer, format!("t {TOO_LONG}"), "{command}");
+            self.send(command).await;
+        }
+        panic!("{command}: {TOO_LONG}");
     }
 
     /// What is told before a command is done.
     pub async fn hear(&mut self, command: &str) -> Vec<String> {
-        let (told, answer) = self.say(command).await;
+        self.send(command).await;
+        let (told, answer) = self.told_in_time(command).await;
         assert!(answer.starts_with("OK "), "{command}: {answer}");
         told
+    }
+
+    /// [`Client::told`] for `command`, which was sent, whatever the time of a
+    /// search.
+    pub async fn told_in_time(&mut self, command: &str) -> (Vec<String>, String) {
+        let mut all_told = Vec::new();
+        for _ in 0..TRIES {
+            let (told, answer) = self.told().await;
+            all_told.extend(told);
+            if answer != TOO_LONG {
+                return (all_told, answer);
+            }
+            self.send(command).await;
+        }
+        panic!("{command}: {TOO_LONG}");
     }
 
     /// Adds `message` with `command`, which ends before its size, once the

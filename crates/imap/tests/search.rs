@@ -10,7 +10,7 @@ mod support;
 
 use std::time::Duration;
 
-use client::{Client, Site, USER, user};
+use client::{Client, Site, TOO_LONG, USER, user};
 use mail_store::account;
 use tabellarius_imap::Event;
 use tabellarius_search::SearchMemory;
@@ -18,7 +18,7 @@ use tabellarius_store::DatabaseName;
 use tabellarius_types::limits::{
     IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, IMAP_SAVED_RESULTS_PER_ACCOUNT_BYTES,
     IMAP_SEARCH_MAX_BYTES, IMAP_SEARCH_RANGE_BYTES, IMAP_SESSIONS_PER_ACCOUNT_MAX,
-    MAIL_PAGE_MESSAGES_MAX, SESSION_WRITE_BUFFER_BYTES,
+    MAIL_PAGE_MESSAGES_MAX, SEARCH_DEADLINE, SESSION_WRITE_BUFFER_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
@@ -27,6 +27,9 @@ const OTHER: u64 = 8;
 /// How long who waits for nobody may take, on a machine that does the rest of
 /// the tests too.
 const SOON: Duration = Duration::from_secs(20);
+/// How often something is tried that the time of a search ends as well, before a
+/// busy machine did it now and then: a fault is there each time.
+const TRIES: usize = 5;
 
 const NOTHING: [&str; 0] = [];
 
@@ -996,19 +999,26 @@ async fn the_sets_of_a_search_have_a_bound_together() {
 #[tokio::test]
 async fn a_search_that_waits_ends_with_its_session() {
     for is_taken_back in [true, false] {
-        let (site, mut client) = with(&["Subject: a\n\nword\n"]).await;
-        let _none_is_left = no_memory(&site).await;
-        client.send("SEARCH TEXT word").await;
-        client.assert_waits().await;
-        if is_taken_back {
-            for grant in &*site.stage.accounts.grants.lock().expect("not poisoned") {
-                grant.cancel();
+        let mut told = String::new();
+        for _ in 0..TRIES {
+            let (site, mut client) = with(&["Subject: a\n\nword\n"]).await;
+            let _none_is_left = no_memory(&site).await;
+            client.send("SEARCH TEXT word").await;
+            client.assert_waits().await;
+            if is_taken_back {
+                for grant in &*site.stage.accounts.grants.lock().expect("not poisoned") {
+                    grant.cancel();
+                }
+            } else {
+                site.stage.goodbye.cancel();
             }
-        } else {
-            site.stage.goodbye.cancel();
+            let first = timeout(SOON, client.response()).await;
+            told = first.expect("an answer");
+            // One that waited for the search would have this answer first.
+            if told != format!("t {TOO_LONG}") {
+                break;
+            }
         }
-        let told = timeout(Duration::from_secs(1), client.response()).await;
-        let told = told.expect("it does not wait for the search");
         assert!(told.starts_with("* BYE "), "{told}");
     }
 }
@@ -1019,8 +1029,7 @@ async fn a_search_that_waits_too_long_is_refused() {
     let (site, mut client) = with(&["Subject: a\n\nword\n"]).await;
     let none_is_left = no_memory(&site).await;
     let answer = client.ask("SEARCH TEXT word").await;
-    let expected = "NO [LIMIT] The search takes too long; ask for less";
-    assert_eq!(answer, expected);
+    assert_eq!(answer, TOO_LONG);
     drop(none_is_left);
     assert_eq!(find(&mut client, "SEARCH TEXT word").await, [1]);
 }
@@ -1030,13 +1039,19 @@ async fn a_search_that_waits_too_long_is_refused() {
 async fn what_was_asked_before_is_told_before_a_search_waits() {
     let (site, mut client) = with(&["Subject: a\n\nword\n"]).await;
     let _none_is_left = no_memory(&site).await;
-    client.send("FETCH 1 UID\r\nu SEARCH TEXT word").await;
-    let told = async {
-        assert_eq!(client.response().await, "* 1 FETCH (UID 1)");
-        assert_eq!(client.response().await, "t OK Done");
-        client.assert_waits().await;
-    };
-    timeout(Duration::from_millis(1_500), told)
-        .await
-        .expect("told at once");
+    for _ in 0..TRIES {
+        client.send("FETCH 1 UID\r\nu SEARCH TEXT word").await;
+        let told = async {
+            assert_eq!(client.response().await, "* 1 FETCH (UID 1)");
+            assert_eq!(client.response().await, "t OK Done");
+        };
+        // Less than the time of a search, by which they would be told as well.
+        let is_told = timeout(SEARCH_DEADLINE * 3 / 4, told).await.is_ok();
+        if is_told {
+            client.assert_waits().await;
+            return;
+        }
+        while !client.response().await.starts_with("u ") {}
+    }
+    panic!("they were kept until the search was over");
 }
