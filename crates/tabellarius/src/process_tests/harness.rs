@@ -157,12 +157,22 @@ impl Drop for Site {
 impl Site {
     /// Data, runtime and credential directories and a valid bootstrap file.
     pub(super) fn new() -> Self {
+        Self::under(&std::env::temp_dir())
+    }
+
+    /// The same in memory, for a test of how soon a server ends or answers: what
+    /// a sync of the disk takes is not up to the server.
+    pub(super) fn in_memory() -> Self {
+        Self::under(Path::new("/dev/shm"))
+    }
+
+    fn under(parent: &Path) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         assert!(
             rustix::process::geteuid().is_root(),
             "the process tests start servers as another user, so they run as root, as in the CI image"
         );
-        let root = std::env::temp_dir().join(format!(
+        let root = parent.join(format!(
             "tabellarius-process-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

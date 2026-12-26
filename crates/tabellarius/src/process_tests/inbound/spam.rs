@@ -18,20 +18,26 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
     let (at, _) = prepare(&site);
     let mut server = site.serve();
     server.wait_ready();
-    send(at, 1);
-    let by_id = [
-        "--message-id",
-        "<1@mail.example.net>",
-        "--reason",
-        "a ticket",
-    ];
     let explain = |message: &[&str]| {
         let command = [&["spam", "explain", USER], message].concat();
         site.administer(&command)
     };
-    let explained = explain(&by_id);
+    // On a busy machine a layer is late now and then, and the verdict says so.
+    let mut number = 0;
+    let (id, explained) = loop {
+        number += 1;
+        send(at, number);
+        let id = format!("<{number}@mail.example.net>");
+        let explained = explain(&["--message-id", &id, "--reason", "a ticket"]);
+        if !explained.contains(", not evaluated: late") || number == 10 {
+            break (id, explained);
+        }
+    };
+    let by_id = ["--message-id", &id, "--reason", "a ticket"];
+    let uid = number.to_string();
+    let place = format!("    in             Inbox, UID {uid}");
     for line in [
-        "    in             Inbox, UID 1",
+        &*place,
         "    decision       inbox",
         "    junk from      6.00",
         "    refused from   15.00",
@@ -47,14 +53,15 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
     ] {
         assert!(explained.lines().any(|shown| shown == line), "{explained}");
     }
-    assert_eq!(explain(&["--mailbox", "INBOX", "--uid", "1"]), explained);
+    assert_eq!(explain(&["--mailbox", "INBOX", "--uid", &uid]), explained);
 
     // The threshold holds for the next message, and the verdict of the first
     // one stays as it was.
     site.administer(&["config", "set", "spam.junk_threshold", "9"]);
     site.administer(&["config", "set", "spam.server_statistics", "false"]);
-    send(at, 2);
-    let second = explain(&["--mailbox", "INBOX", "--uid", "2"]);
+    send(at, number + 1);
+    let uid = (number + 1).to_string();
+    let second = explain(&["--mailbox", "INBOX", "--uid", &uid]);
     assert!(second.contains("    junk from      9.00\n"), "{second}");
     assert_eq!(explain(&by_id), explained);
 

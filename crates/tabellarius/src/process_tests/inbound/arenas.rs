@@ -296,11 +296,14 @@ fn what_the_cap_of_the_arenas_saves_under_a_burst() {
             for arenas in order {
                 let site = Site::new();
                 let command = serve_on(&site, processors, arenas);
+                let memory = bring_the_burst(&site, command, Clients::Peers);
+                memory.assert_carried();
                 let BurstMemory {
                     before,
                     peak,
                     after,
-                } = bring_the_burst(&site, command, Clients::Peers);
+                    ..
+                } = memory;
                 println!("{processors} {arenas:?} {round} {before} {peak} {after}");
             }
         }

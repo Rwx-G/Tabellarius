@@ -432,8 +432,8 @@ fn a_judgement_that_hangs_at_a_stop_is_given_up_within_the_drain_deadline() {
 /// Stops a server while `reading` of a message hangs. The last line of its log
 /// has `ends_with`.
 fn assert_a_hung_reading_is_given_up(reading: &str, ends_with: &str) {
-    assert_a_cut_drain_ends_in_time(|| {
-        let site = Site::new();
+    assert_a_drain_ends_in_time(|| {
+        let site = Site::in_memory();
         let (at, accounts) = prepare(&site);
         let server = breakable_server(&site, None);
         let mut peer = Peer::connect(at).expect("connected");
@@ -1074,8 +1074,7 @@ pub(super) fn with_peak_memory<T>(pid: u32, load: impl FnOnce() -> T) -> (T, u64
 #[ignore = "takes minutes, on a release build: sh scripts/check.sh burst"]
 fn a_burst_of_mail_stays_within_the_memory_ceiling() {
     let site = Site::new();
-    let peak = bring_the_burst(&site, site.serve_command(), Clients::Peers).peak;
-    assert!(peak < PEAK_MEMORY_CEILING_BYTES, "{peak} bytes");
+    bring_the_burst(&site, site.serve_command(), Clients::Peers).assert_within_the_ceiling();
 }
 
 /// The same when nobody answers the questions about the clients and the senders,
@@ -1091,12 +1090,12 @@ fn a_burst_that_waits_for_a_silent_nameserver_stays_within_the_memory_ceiling() 
     std::fs::create_dir_all(directory).expect("created");
     std::fs::write(resolv_conf, format!("nameserver {SILENT}\n")).expect("written");
     let site = Site::new();
-    let peak = bring_the_burst(&site, site.serve_command(), Clients::BehindRelays).peak;
+    let memory = bring_the_burst(&site, site.serve_command(), Clients::BehindRelays);
     std::fs::remove_dir_all(directory).expect("removed");
     nameserver.set_nonblocking(true).expect("set");
     let asked = nameserver.recv(&mut [0; 512]);
     assert!(asked.is_ok(), "the server asked nobody: {asked:?}");
-    assert!(peak < PEAK_MEMORY_CEILING_BYTES, "{peak} bytes");
+    memory.assert_within_the_ceiling();
 }
 
 /// The anonymous memory of a server, in bytes.
@@ -1104,10 +1103,85 @@ struct BurstMemory {
     before: u64,
     peak: u64,
     after: u64,
+    /// Why the burst was not carried, if it was not: the memory is then not that
+    /// of the burst, and may be too much all the same.
+    not_carried: Vec<String>,
+    disk: Disk,
 }
 
-/// Brings the burst to the server `command` starts on `site`, and fails when
-/// it was not carried: the memory is then not that of the burst.
+impl BurstMemory {
+    /// Too much memory is a fault of the server whatever the machine did, and is
+    /// told as one. A burst that was not carried says no more than that it was not.
+    #[track_caller]
+    fn assert_within_the_ceiling(&self) {
+        let Self { peak, disk, .. } = self;
+        assert!(
+            *peak < PEAK_MEMORY_CEILING_BYTES,
+            "too much memory: {peak} bytes"
+        );
+        self.assert_carried();
+        println!("the memory stayed under the ceiling, and {disk}");
+    }
+
+    #[track_caller]
+    fn assert_carried(&self) {
+        let Self { peak, disk, .. } = self;
+        let why = self.not_carried.join(", ");
+        assert!(
+            why.is_empty(),
+            "the burst was not carried, with {peak} bytes at most: {why}; {disk}, to compare with \
+             a run that was carried"
+        );
+    }
+}
+
+/// How long the disk took for one small write and its sync, beside the burst.
+struct Disk {
+    median: Duration,
+    longest: Duration,
+}
+
+impl std::fmt::Display for Disk {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { median, longest } = self;
+        write!(
+            formatter,
+            "one synced write to the same disk took {median:?}, and {longest:?} at most"
+        )
+    }
+}
+
+/// Runs `load`, and gives what it gives with what the disk of `directory` did
+/// meanwhile.
+fn with_the_disk<T>(directory: &Path, load: impl FnOnce() -> T) -> (T, Disk) {
+    let path = directory.join("disk-probe");
+    let (over, is_over) = std::sync::mpsc::channel::<()>();
+    let watching = std::thread::spawn(move || {
+        let mut file = std::fs::File::create(path).expect("created");
+        let mut times = Vec::new();
+        loop {
+            let begun = now();
+            std::io::Write::write_all(&mut file, &[0; 4096]).expect("written");
+            file.sync_data().expect("synced");
+            times.push(now() - begun);
+            let pause = is_over.recv_timeout(Duration::from_millis(100));
+            if pause != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+        times.sort_unstable();
+        Disk {
+            median: times[times.len() / 2],
+            longest: times[times.len() - 1],
+        }
+    });
+    let given = load();
+    drop(over);
+    (given, watching.join().expect("watched"))
+}
+
+/// Brings the burst to the server `command` starts on `site`, and says when it
+/// was not carried.
 fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemory {
     let at = free_address();
     site.configure(&listener("smtp", at));
@@ -1163,43 +1237,63 @@ fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemo
                 message.expect("a message");
             }
         });
-        taken.await.expect("the burst is taken");
-        (offered_in, brought_again.load(Ordering::Relaxed))
+        let is_taken = taken.await.is_ok();
+        let not_taken = messages.len();
+        messages.shutdown().await;
+        let not_taken = (!is_taken)
+            .then(|| format!("{not_taken} of {count} messages were not taken within {within:?}"));
+        (offered_in, brought_again.load(Ordering::Relaxed), not_taken)
     };
     let load = || {
-        let (offered_in, brought_again) = runtime.block_on(burst);
+        let (offered_in, brought_again, not_taken) = runtime.block_on(burst);
         let taken_in = now() - begun;
-        let recorded = wait_for_the_copies(&server);
-        (offered_in, taken_in, brought_again, recorded, now() - begun)
+        let (recorded, not_copied) = match wait_for_the_copies(&server) {
+            Ok(recorded) => (recorded, None),
+            Err((recorded, why)) => (recorded, Some(why)),
+        };
+        let not_carried: Vec<_> = not_taken.into_iter().chain(not_copied).collect();
+        let copied_in = now() - begun;
+        (
+            offered_in,
+            taken_in,
+            brought_again,
+            recorded,
+            copied_in,
+            not_carried,
+        )
     };
-    let ((offered_in, taken_in, brought_again, recorded, copied_in), peak) =
-        with_peak_memory(pid, load);
+    let ((load, peak), disk) = with_the_disk(site.root(), || with_peak_memory(pid, load));
+    let (offered_in, taken_in, brought_again, recorded, copied_in, mut not_carried) = load;
     let after = anonymous_memory(pid).expect("it runs");
     println!(
         "burst: {count} messages offered in {offered_in:?} and taken in {taken_in:?}, \
          {brought_again} brought again; {recorded} of them for {BURST_TEAM} accounts, which had \
          their copies after {copied_in:?}; anonymous memory {before} bytes before, {peak} at \
-         most, {after} after, for a ceiling of {PEAK_MEMORY_CEILING_BYTES}"
+         most, {after} after, for a ceiling of {PEAK_MEMORY_CEILING_BYTES}; {disk}"
     );
     let log = server.stop();
-    let stored = log.matches("message stored").count() as u64;
-    assert!(stored >= count, "{stored} stored");
-    assert!(recorded >= count / TO_SEVERAL_EVERY, "{recorded} recorded");
+    if not_carried.is_empty() {
+        let stored = log.matches("message stored").count() as u64;
+        assert!(stored >= count, "{stored} stored");
+        assert!(recorded >= count / TO_SEVERAL_EVERY, "{recorded} recorded");
+    }
     let most = count as f64 * BROUGHT_AGAIN_AT_MOST;
-    assert!(
-        clients == Clients::BehindRelays || (brought_again as f64) < most,
-        "{brought_again} brought again"
-    );
+    if clients == Clients::Peers && brought_again as f64 >= most {
+        not_carried.push(format!("{brought_again} messages were brought again"));
+    }
     BurstMemory {
         before,
         peak,
         after,
+        not_carried,
+        disk,
     }
 }
 
 /// Waits until `server` made the copies of every message it recorded, and says
-/// how many it did. They may come after the burst, but one after the other.
-fn wait_for_the_copies(server: &Server) -> u64 {
+/// how many it did. They may come after the burst, but one after the other: else
+/// it says why it waits no longer.
+fn wait_for_the_copies(server: &Server) -> Result<u64, (u64, String)> {
     let ended = |how: &str| {
         let line = format!("inbound record {how}");
         server.log().matches(&line).count()
@@ -1211,14 +1305,14 @@ fn wait_for_the_copies(server: &Server) -> u64 {
         if done > before {
             since = now();
         }
-        assert!(
-            now() - since < harness::PATIENCE,
-            "{done} of {} records are done and no other one comes: {}",
-            ended("accepted"),
-            server.log()
-        );
+        if now() - since >= harness::PATIENCE {
+            let accepted = ended("accepted");
+            println!("{}", server.log());
+            let why = format!("{done} of {accepted} records were done and no other one came");
+            return Err((done as u64, why));
+        }
     }
-    done as u64
+    Ok(done as u64)
 }
 
 #[test]

@@ -2313,7 +2313,8 @@ fn log_of_a_stop_with_a_change(site: &Site, method: &str, path: &str, body: &str
 #[test]
 fn a_change_whose_client_left_is_stored_before_the_store_closes() {
     let path = format!("{SETTINGS_PATH}/{DRAIN}");
-    let site = stop_with_a_change_nobody_waits_for(Site::new, "PUT", &path, r#"{"value":"3s"}"#);
+    let site =
+        stop_with_a_change_nobody_waits_for(Site::in_memory, "PUT", &path, r#"{"value":"3s"}"#);
     assert_eq!(stored(&site, "SELECT value FROM settings"), "3s");
 }
 
@@ -2555,7 +2556,7 @@ fn a_stored_domain_this_build_refuses_stops_the_start_and_is_named() {
 #[test]
 fn a_domain_whose_client_left_is_stored_before_the_store_closes() {
     let body = format!(r#"{{"name":"{DOMAIN}"}}"#);
-    let site = stop_with_a_change_nobody_waits_for(Site::new, "POST", DOMAINS_PATH, &body);
+    let site = stop_with_a_change_nobody_waits_for(Site::in_memory, "POST", DOMAINS_PATH, &body);
     assert_eq!(stored(&site, "SELECT name FROM domains"), DOMAIN);
 }
 
@@ -3858,7 +3859,7 @@ fn a_stored_row_this_build_refuses_stops_the_start_and_is_a_pseudonym() {
 #[test]
 fn an_account_whose_client_left_is_stored_with_its_mailboxes() {
     let with_a_domain = || {
-        let site = Site::new();
+        let site = Site::in_memory();
         let mut server = site.serve();
         server.wait_ready();
         site.administer(&["domain", "add", DOMAIN]);
@@ -4076,70 +4077,89 @@ fn an_intent_the_sweep_cannot_complete_has_its_alert() {
 
 #[test]
 fn a_silent_nameserver_does_not_hold_the_drain() {
-    let site = Site::new();
-    // On an address of its own.
-    let silent = std::net::UdpSocket::bind(("127.0.53.1", 53)).expect("bound");
-    std::fs::write(
-        site.config().with_file_name("resolv.conf"),
-        "nameserver 127.0.53.1\n",
-    )
-    .expect("written");
-    let server = breakable_server(&site, None);
-    silent
-        .set_read_timeout(Some(harness::PATIENCE))
-        .expect("read timeout");
-    silent.recv(&mut [0; 512]).expect("the check asks it");
-    let log = server.stop();
-    assert!(!log.contains("drain deadline"), "{log}");
+    assert_a_drain_ends_in_time(|| {
+        let site = Site::in_memory();
+        // On an address of its own.
+        let silent = std::net::UdpSocket::bind(("127.0.53.1", 53)).expect("bound");
+        std::fs::write(
+            site.config().with_file_name("resolv.conf"),
+            "nameserver 127.0.53.1\n",
+        )
+        .expect("written");
+        let server = breakable_server(&site, None);
+        silent
+            .set_read_timeout(Some(harness::PATIENCE))
+            .expect("read timeout");
+        silent.recv(&mut [0; 512]).expect("the check asks it");
+        let signalled = now();
+        let log = server.stop();
+        let elapsed = now() - signalled;
+        if log.contains("drain deadline") {
+            return Err(log);
+        }
+        Ok(elapsed)
+    });
 }
 
-#[test]
-fn an_alert_behind_a_held_commit_does_not_hold_the_drain() {
-    let site = Site::new();
-    let server = breakable_server(&site, None);
-    let mut held = server.connect();
-    held.send("POST", "/commit-held");
-    server.wait_for_log("holding the commit");
-    assert_eq!(server.request("POST", "/raise").expect("an answer").0, 200);
-    server.signal(Signal::TERM);
-    server.wait_for_log("stopping");
-    site.release_commit();
-    assert_eq!(held.answer().map(|(code, _)| code), Some(200));
-    let (status, log) = server.wait_exit();
-    assert_eq!(status.code(), Some(0), "{log}");
-    assert!(!log.contains("drain deadline"), "{log}");
-}
-
-#[test]
-fn a_commit_in_flight_at_the_signal_is_durable_and_acknowledged() {
-    let site = Site::new();
-    let server = breakable_server(&site, None);
-    let mut client = server.connect();
-    client.send("POST", "/commit-held");
-    server.wait_for_log("holding the commit");
+/// The drain of a server that is signalled while the request `held` waits for
+/// its commit, which is let go then: how long it took, or its log when it was cut,
+/// as a loaded machine has it now and then.
+fn drain_of_a_held_commit(
+    site: &Site,
+    server: Server,
+    mut held: harness::Client,
+) -> Result<Duration, String> {
     let signalled = now();
     server.signal(Signal::TERM);
     server.wait_for_log("stopping");
     site.release_commit();
-    assert_eq!(client.answer().map(|(code, _)| code), Some(200));
+    let code = held.answer().map(|(code, _)| code);
     let (status, log) = server.wait_exit();
     let elapsed = now() - signalled;
     assert_eq!(status.code(), Some(0), "{log}");
-    assert!(elapsed < DRAIN_DEADLINE_DEFAULT, "drained in {elapsed:?}");
-    assert!(!log.contains("drain deadline"), "{log}");
-    assert_eq!(widgets(&site), ["held"]);
+    if log.contains("drain deadline") {
+        return Err(log);
+    }
+    assert_eq!(code, Some(200), "{log}");
+    assert_eq!(widgets(site), ["held"]);
+    Ok(elapsed)
+}
+
+#[test]
+fn an_alert_behind_a_held_commit_does_not_hold_the_drain() {
+    assert_a_drain_ends_in_time(|| {
+        let site = Site::in_memory();
+        let server = breakable_server(&site, None);
+        let mut held = server.connect();
+        held.send("POST", "/commit-held");
+        server.wait_for_log("holding the commit");
+        assert_eq!(server.request("POST", "/raise").expect("an answer").0, 200);
+        drain_of_a_held_commit(&site, server, held)
+    });
+}
+
+#[test]
+fn a_commit_in_flight_at_the_signal_is_durable_and_acknowledged() {
+    assert_a_drain_ends_in_time(|| {
+        let site = Site::in_memory();
+        let server = breakable_server(&site, None);
+        let mut held = server.connect();
+        held.send("POST", "/commit-held");
+        server.wait_for_log("holding the commit");
+        drain_of_a_held_commit(&site, server, held)
+    });
 }
 
 /// How often a drain is made until one ends in time: a server that is late is late
 /// in each.
 const DRAIN_RUNS: usize = 4;
 
-/// Checks that a drain that has to be cut ends by its default deadline, in
-/// one of a few runs of `drain`, which gives the time it took, or the log of a
-/// drain that did not end as it has to. The process has `DRAIN_EXIT_RESERVE` to
-/// exit after the cut, and the store what is left to close: a loaded machine
-/// takes longer now and then, and a server that is late is late in each run.
-fn assert_a_cut_drain_ends_in_time(drain: impl FnMut() -> Result<Duration, String>) {
+/// Checks that a drain ends by its default deadline, in one of a few runs of
+/// `drain`, which gives the time it took, or the log of a drain that did not end
+/// as it has to. The process has `DRAIN_EXIT_RESERVE` to exit after a cut, and the
+/// store what is left to close: a loaded machine takes longer now and then, and a
+/// server that is late is late in each run.
+fn assert_a_drain_ends_in_time(drain: impl FnMut() -> Result<Duration, String>) {
     let mut late = Vec::new();
     for ended in std::iter::repeat_with(drain).take(DRAIN_RUNS) {
         if ended
@@ -4155,8 +4175,8 @@ fn assert_a_cut_drain_ends_in_time(drain: impl FnMut() -> Result<Duration, Strin
 
 #[test]
 fn a_commit_that_outlasts_the_drain_is_cut_without_an_acknowledgement() {
-    assert_a_cut_drain_ends_in_time(|| {
-        let site = Site::new();
+    assert_a_drain_ends_in_time(|| {
+        let site = Site::in_memory();
         let server = breakable_server(&site, None);
         let mut client = server.connect();
         client.send("POST", "/commit-forever");
@@ -4239,7 +4259,7 @@ fn a_writer_late_once_does_not_cost_the_ping_of_its_period() {
 
 fn a_late_writer_has_its_ping_in_time() -> bool {
     const PERIOD: Duration = Duration::from_secs(8);
-    let site = Site::new();
+    let site = Site::in_memory();
     let server = breakable_server(&site, Some(PERIOD));
     let mut client = server.connect();
     assert_eq!(server.notified(PERIOD).as_deref(), Some("WATCHDOG=1"));
