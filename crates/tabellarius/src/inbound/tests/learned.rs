@@ -1,8 +1,6 @@
 //! What an account learned of its mail, over real sockets: from a message that
 //! comes in to the verdict on the next one like it.
 
-use std::net::Ipv4Addr;
-
 use tabellarius_spam::content::Content;
 use tabellarius_spam::statistics::{
     AccountStatistics, Example, Label, Said, Source, Tokens, sign_with, train,
@@ -59,7 +57,7 @@ fn of_the_layer(verdict: &VerdictRecord) -> Option<&Signal> {
 /// The links are among what the verdict keeps: nobody asks for them again.
 #[tokio::test]
 async fn a_message_like_those_the_account_learned_from_has_points() {
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 75)).await;
+    let (stage, _) = Stage::that_asks().await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     let mut peer = Peer::greeted(listening.at).await;
     let mut verdicts = Vec::new();

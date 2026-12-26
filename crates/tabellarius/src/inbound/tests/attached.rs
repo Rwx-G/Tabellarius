@@ -26,7 +26,7 @@ fn with_file(name: &str, content: &str) -> String {
 /// stored; one like it is taken.
 #[tokio::test]
 async fn a_program_is_refused_with_what_it_is_whatever_its_name() {
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 74)).await;
+    let (stage, _) = Stage::that_asks().await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     let sender = "ann@stranger.example";
     let user = ["user01@example.org"];
@@ -349,7 +349,7 @@ fn letters_of_malware() -> Vec<Letter> {
 /// sends them.
 #[tokio::test]
 async fn no_ordinary_message_is_in_junk_for_its_files_alone() {
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 77)).await;
+    let (stage, _) = Stage::that_asks().await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     let (mut inbox, mut junk) = (1, 1);
     let ordinary = ordinary_letters().into_iter().map(|letter| {
@@ -410,7 +410,7 @@ async fn no_ordinary_message_is_in_junk_for_its_files_alone() {
 /// both, for the address that has what others are refused.
 #[tokio::test]
 async fn what_a_file_and_a_page_have_against_them_is_in_one_record() {
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 76)).await;
+    let (stage, _) = Stage::that_asks().await;
     let domain = user().domain().clone();
     let directory = &stage.directory;
     let set = directory.set_postmaster(&stage.store, system(), 0, domain, user());

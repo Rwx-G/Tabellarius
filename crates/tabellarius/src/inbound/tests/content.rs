@@ -53,7 +53,7 @@ fn names(verdict: &VerdictRecord) -> Vec<&str> {
 
 #[tokio::test]
 async fn an_advertisement_in_a_picture_is_in_junk_and_the_record_says_why() {
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 75)).await;
+    let (stage, _) = Stage::that_asks().await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     let mut peer = Peer::greeted(listening.at).await;
     let to = ["user01@example.org"];
@@ -86,7 +86,7 @@ async fn honest_mail_nothing_proves_stays_in_the_inbox() {
         .filter(|mail| !mail.contains("Content-Type: image/"))
         .collect();
     assert!(mails.len() > 20);
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 78)).await;
+    let (stage, _) = Stage::that_asks().await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     for mail in &mails {
         let from = mail.lines().find(|line| line.starts_with("From: "));

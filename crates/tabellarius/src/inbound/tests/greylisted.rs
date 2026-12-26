@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_sandbox::{Program, Role, Sandbox};
-use tabellarius_spam::{Greylist, ServerRound};
+use tabellarius_spam::{Connection, Greylist, ServerRound};
 use tabellarius_store::JOURNAL_COMMIT_INTERVAL;
 use tabellarius_types::limits::{
     GREYLIST_ATTEMPTS_MAX, GREYLIST_WAIT, SPAM_STANDING_SENDER_WAIT_MAX,
@@ -27,8 +27,12 @@ const NOBODY_TOLD: &str = "451 4.3.0 ";
 const USERS: [&str; 2] = ["user01@example.org", "user02@example.org"];
 
 /// What the DNS says: `example.net` sends from both addresses, and a list has
-/// `listed.example`.
+/// `listed.example`. The names of the clients take a while, as they do on a busy
+/// machine, so that whoever does not wait for them is seen.
 fn zones(name: &str) -> Reply {
+    if name.ends_with(".in-addr.arpa") {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     match name {
         "7.2.0.192.in-addr.arpa" => Reply::Host("mail.example.net"),
         "mail.example.net" => Reply::Addresses(vec![SERVER]),
@@ -114,11 +118,13 @@ impl Internet {
     }
 
     /// One whose first layer says what a message tells it of its author, with the
-    /// greylist and the Known correspondents.
+    /// greylist and the Known correspondents. The greylist waits for no name: the
+    /// layer of the round before does.
     async fn told(&self) -> Stage {
+        let clients = Connection::new(Arc::clone(&self.services));
         let stage = Stage::with_filter(|store| {
             protecting(store)
-                .then_server(ServerRound::new().with(Told))
+                .then_server(ServerRound::new().with(Told).with(clients))
                 .then_server(ServerRound::new().with(Greylist::new(store)))
         });
         let senders = SenderChecks::new(Arc::clone(&self.dns) as _, Arc::new(SystemClock));

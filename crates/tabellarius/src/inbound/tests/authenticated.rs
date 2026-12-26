@@ -2,6 +2,7 @@
 //! service, on the messages it is there for.
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::AtomicU8;
 
 use tabellarius_mime::authentication_results;
 use tabellarius_sandbox::{Program, Role, Sandbox};
@@ -40,16 +41,18 @@ fn published(name: &str) -> Option<String> {
 impl Stage {
     /// A server that asks the nameserver of [`published`], at `address`, and
     /// what that one is asked.
-    pub(super) async fn that_asks(address: Ipv4Addr) -> (Self, Arc<Mutex<Vec<String>>>) {
-        Self::that_asks_and(address, |released| released).await
+    pub(super) async fn that_asks() -> (Self, Arc<Mutex<Vec<String>>>) {
+        Self::that_asks_and(|released| released).await
     }
 
     /// The same, whose filter has what `more` makes of the layers that are
     /// released.
     pub(super) async fn that_asks_and(
-        address: Ipv4Addr,
         more: impl FnOnce(Layers) -> Layers,
     ) -> (Self, Arc<Mutex<Vec<String>>>) {
+        // Port 53 of an address no other test has: they run at the same time.
+        static NEXT: AtomicU8 = AtomicU8::new(1);
+        let address = Ipv4Addr::new(127, 0, 54, NEXT.fetch_add(1, Ordering::Relaxed));
         let directory = std::env::temp_dir().join(format!(
             "tabellarius-asks-{}-{}",
             std::process::id(),
@@ -129,7 +132,7 @@ fn found(text: &str) -> Vec<(String, String)> {
 /// verifies the stored message finds it whole.
 #[tokio::test]
 async fn the_results_are_stored_and_the_message_still_verifies() {
-    let (stage, _) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 71)).await;
+    let (stage, _) = Stage::that_asks().await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     let mut peer = Peer::greeted(listening.at).await;
     let expected = [
@@ -165,7 +168,7 @@ async fn the_results_are_stored_and_the_message_still_verifies() {
 
 #[tokio::test]
 async fn the_policy_of_the_author_is_followed() {
-    let (stage, asked) = Stage::that_asks(Ipv4Addr::new(127, 0, 53, 72)).await;
+    let (stage, asked) = Stage::that_asks().await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
     let mut peer = Peer::greeted(listening.at).await;
     // Whoever has no recipient to name learns nothing of the DNS.
@@ -227,7 +230,7 @@ impl ServerLayer for Suspects {
 #[tokio::test]
 async fn a_known_author_is_kept_out_of_junk_by_a_real_proof_alone() {
     let suspects = |released: Layers| released.then_server(ServerRound::new().with(Suspects));
-    let (stage, _) = Stage::that_asks_and(Ipv4Addr::new(127, 0, 53, 73), suspects).await;
+    let (stage, _) = Stage::that_asks_and(suspects).await;
     stage.writes_to("ann@friend.example").await;
     stage.writes_to("ann@example.net").await;
     let listening = Listening::start(stage.smtp(PATIENCE)).await;
