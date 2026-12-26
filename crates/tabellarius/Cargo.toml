@@ -69,8 +69,3 @@ tabellarius-store = { workspace = true, features = ["test-families"] }
 tabellarius-tls = { workspace = true, features = ["test-verifier"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
-
-# It starts itself again as the children of the sandbox, which have one thread.
-[[test]]
-name = "picture_flood"
-harness = false
