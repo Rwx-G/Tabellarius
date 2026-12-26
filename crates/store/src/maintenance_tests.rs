@@ -78,6 +78,20 @@ fn clean(report: MaintenanceReport) -> MaintenanceReport {
     report
 }
 
+/// The report of the first call of `maintain` that closes an account. A call works
+/// in it, and leaves it open for the next one when a job is on its way out still.
+/// The clock stands, so an account whose use that work counts as never closes.
+fn closing(maintain: impl Fn() -> MaintenanceReport) -> MaintenanceReport {
+    for _ in 0..100 {
+        let report = maintain();
+        if !report.accounts_closed.is_empty() {
+            return report;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("no account closes");
+}
+
 fn add_note(fixture: &Fixture, store: &Store, text: &str) {
     let mut note = batch();
     note.push::<Beta>(BetaOp::AddNote(Note {
@@ -737,7 +751,7 @@ fn the_maintenance_call_closes_idle_accounts_and_never_keeps_one_open() {
     assert_eq!(store.open_accounts().expect("open"), [id]);
     store.wait_released(id);
     fixture.clock.elapse(crate::ACCOUNT_IDLE_CLOSE);
-    let report = clean(maintain(&fixture, &store, never_rotating()));
+    let report = closing(|| clean(maintain(&fixture, &store, never_rotating())));
     assert_eq!(report.accounts_closed, [id]);
     assert_eq!(store.open_accounts().expect("open"), []);
     fixture.close(store);
@@ -1772,7 +1786,7 @@ fn reading_an_account_watermark_does_not_keep_the_account_open() {
     maintain();
     assert_eq!(store.open_accounts().expect("open"), [account]);
     clock.elapse(crate::ACCOUNT_IDLE_CLOSE);
-    assert_eq!(maintain().accounts_closed, [account]);
+    assert_eq!(closing(maintain).accounts_closed, [account]);
     assert_eq!(store.open_accounts().expect("open"), []);
     fixture.close(store);
 }
@@ -1810,7 +1824,7 @@ fn an_account_an_intent_retry_opens_closes_once_idle() {
 
     store.wait_released(first);
     clock.elapse(crate::ACCOUNT_IDLE_CLOSE);
-    let report = maintain();
+    let report = closing(maintain);
     assert_eq!(report.intents.failed.len(), 1);
     assert_eq!(report.accounts_closed, [first], "the retry is no use");
     // The next retry opens it again, and it stays open until idle.
@@ -1819,7 +1833,7 @@ fn an_account_an_intent_retry_opens_closes_once_idle() {
     assert_eq!(store.open_accounts().expect("open"), [first]);
     store.wait_released(first);
     clock.elapse(crate::ACCOUNT_IDLE_CLOSE);
-    assert_eq!(maintain().accounts_closed, [first]);
+    assert_eq!(closing(maintain).accounts_closed, [first]);
     assert_eq!(account_notes(&fixture, &store, 1), 1);
     fixture.close(store);
 }
