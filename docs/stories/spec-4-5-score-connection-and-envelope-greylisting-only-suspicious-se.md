@@ -48,7 +48,7 @@ context:
 - **Key of an attempt:** client, sender, recipient. The client is its network (`source_network`), or, when its name is confirmed and not dynamic, that name without its first label, if two or more are left. A message notes 8 recipients at most. A new attempt never restarts the wait.
 - **Patient.** A client whose message is stored after a wait is not asked to wait again for 30 days after its last message. It is known by its address (`link`), or by the same name as above.
 - **Table `spam_greylist`** (journal, `global.db`, owner `spam`): a key of 16 bytes, a key of the network, times. Keys are HMACs under a `MacLabel` of their own: no address is in it, and nothing searches it by one. After a rotation of the server DEK a sender may wait once more.
-- **Bounds.** 50,000 attempts and 50,000 patient clients, each kind with its own room, in 256 equal parts by the first byte of the key: a write counts one part, and a flood does not have each count the table. An attempt is kept 2 days. A network (/24, or /48 for IPv6) has 100 attempts. Past that share, or when its part is full, a new message is not deferred, and a metric counts it: an attempt that waits never makes room for another. The patient client of a part seen longest ago leaves first. The daily prune works in slices.
+- **Bounds.** 50,000 attempts and 50,000 patient clients, each kind with its own room, in 256 equal parts by the first byte of the key: a write counts one part, and a flood does not have each count the table. An attempt is kept 2 days. A network (/24, or /48 for IPv6) has 100 attempts. Past that share, once the oldest of them is 4 minutes old, or when its part is full, a new message is not deferred, and a metric counts it: an attempt that waits never makes room for another. The patient client of a part seen longest ago leaves first. The daily prune works in slices.
 - **Judging changes nothing.** The layer only reads the table. Whoever answers the sender writes: attempts with a deferral, patience with a stored message.
 - A table that cannot be read defers nobody.
 - Every limit is in `types::limits`. No address, name or domain in a log, a metric or a `Debug` form.
@@ -87,7 +87,7 @@ Three tests: an honest small server with an unconfirmed default name, no SPF, DK
 | Retry from another network, confirmed name | not aligned, listed | taken: same name above the host | N/A |
 | DNS of this host dead | any | no point, no deferral, no refusal | layers say it |
 | Client whose reverse zone is silent | author not aligned | `451` | N/A |
-| Room of the table, or share of the network, is full | new suspicious sender | judged, not deferred | counted |
+| Room of the table, or share of the network with an attempt of 4 minutes, is full | new suspicious sender | judged, not deferred | counted |
 | Shadow source (4.15) | suspicious, new | points; a fact says it would have waited | N/A |
 
 </frozen-after-approval>
@@ -98,6 +98,14 @@ After an independent review of 2026-12-25:
 
 - **Attempts of a network.** The approved text let the oldest attempt of a network go past its share. That one is the closest to being taken: a queue of 101 messages tried again in the same order never got one through, and a neighbour that sends 13 messages for 8 recipients between two tries starved an honest sender for ever. Now nothing that waits is forgotten for another one, and a new message past the share does not wait. A network that fills its share is judged by the other layers alone, for 2 days at most after its last attempt.
 - **Checks of one client.** They ended with the transaction, so a session of 49 messages made as many rounds of lookups. They now serve the session, for an hour at most.
+
+After a second one, the same day:
+
+- **The clock of the prune.** The prune went by the mark of the store, and the rows by the clock. After a clock that jumped by more than an hour, as that of a host that was suspended does, the mark stayed behind until a restart, and each new attempt was deleted as one from the future: its sender waited for ever. Rows are old by the earlier of both now, and ahead by the later. Every other table is pruned by the earlier too: after a mark that ran ahead, alerts, inbound records, refusals and changes went before their time. The mark follows a clock that kept its new time for an hour, by a day each hour: nothing old was deleted before the restart. The daily pass over the accounts goes by the monotonic clock.
+- **The share lets nobody through at once.** A thousand messages of one address had nine hundred taken without a wait. Past the share a message is taken only once the oldest attempt of the network could be: an honest queue still goes through at its second try.
+- **What had no answer** is asked again at the next message of the session, the rest is not. A silence about the entry no list may hold is remembered for a second, not ten: it freed a listed client for the whole session.
+- **Turns.** The clients of one network have 4 of the 32 turns for names, and IPv4 and IPv6 share the 32 of each list, which had 32 each.
+- **An alert that came and went** 360 times an hour, for a list that passes its test and then holds what none may hold. When that comes again within the hour, the list is out of use until its next regular test.
 
 ## Code Map
 
@@ -140,11 +148,11 @@ After an independent review of 2026-12-25:
 
 **Full table.** Forgetting attempts under a flood would defer honest mail for ever. Taking it costs the weakest layer while the flood lasts, and up to 2 days after.
 
-**A clock that was ahead** leaves dates later than now. A row counts only when it is not more than 4 minutes ahead, the time messages judged together may differ by, and the prune takes the others.
+**A clock that was ahead** leaves dates later than now. A row counts only when it is not more than 4 minutes ahead, the time messages judged together may differ by. The prune takes the others, when they are ahead of the mark of the store too.
 
-**A list that lists everything** is found every hour by its test, and a refusal is for good. So an address is refused only when the list says at the same time, 10 s at most before, that it does not hold the entry no list may hold (RFC 5782). One that holds it is out of use at once, with its alert.
+**A list that lists everything** is found every hour by its test, and a refusal is for good. So an address is refused only when the list says at the same time, 10 s at most before (1 s for a silence), that it does not hold the entry no list may hold (RFC 5782). One that holds it is out of use at once, with its alert.
 
-**Many clients at once.** 32 clients are asked about at once in each list, and one that finds no turn waits for it as long as its session lasts: an answer that is late for `RCPT` is there at the end of `DATA`. The names of a client have turns of their own.
+**Many clients at once.** 32 clients are asked about at once in each list, and one that finds no turn waits for it as long as its session lasts: an answer that is late for `RCPT` is there at the end of `DATA`. The names of a client have turns of their own, 4 at most for one network, whose reverse zone may be silent on purpose.
 
 **Memory.** The lookups about one client hold some 200 KB while they are under way, which the reserve of a session has no room for. The turns bound them: `CLIENT_CHECKS_BYTES` has 7 MiB for all, taken from `INBOUND_RECORDINGS_BYTES` (6 MiB), which kept more than its test measures, and from the share of caches that do not exist yet. One that waits for its turns is counted in the session.
 

@@ -439,6 +439,33 @@ async fn a_client_is_asked_about_once_in_a_session() {
     assert_eq!(asked, ["198.51.100.7", "198.51.100.8", "198.51.100.7"]);
 }
 
+/// An answer that was lost is asked for again at the next message, and refuses the
+/// client from then on.
+#[tokio::test(start_paused = true)]
+async fn what_had_no_answer_is_asked_again_at_the_next_message() {
+    let scratch = Scratch::open("listed-lost").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let asked = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&asked);
+    stage.check_clients_with(move || {
+        let mut asked = count.lock().unwrap();
+        *asked += 1;
+        match *asked {
+            1 | 2 => ClientCheck::without_answer(list()),
+            _ => ClientCheck::scripted(list(), true, SOON, true),
+        }
+    });
+    let one = format!("MAIL FROM:<sender@example.net>\r\n{FIRST}{SECOND}{MESSAGE}");
+    let sent = format!("EHLO a\r\n{one}{one}{one}RSET\r\n{one}");
+    let heard = stage.say(&sent).await;
+    let taken = heard.lines.iter().filter(|line| line.starts_with(TAKEN));
+    assert_eq!((taken.count(), heard.delivered.len()), (4, 2));
+    let listed = heard.lines.iter().filter(|line| line.starts_with(LISTED));
+    assert_eq!(listed.count(), 4);
+    // Once for each message, and no more once there is an answer.
+    assert_eq!(*asked.lock().unwrap(), 3);
+}
+
 /// A session goes on for as long as messages come: what is known of its client does
 /// not.
 #[tokio::test(start_paused = true)]

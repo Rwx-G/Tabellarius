@@ -10,6 +10,7 @@ use tabellarius_auth::Auth;
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
+use tabellarius_types::Clock;
 use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::intent::IntentKind;
@@ -31,6 +32,7 @@ pub(crate) async fn run(
     auth: Arc<Auth>,
     account_after: impl Fn(Option<AccountId>) -> Option<AccountId>,
     scrubber: Scrubber,
+    clock: Arc<dyn Clock>,
     interval: Duration,
 ) {
     let mut failures = Repeats::default();
@@ -54,7 +56,11 @@ pub(crate) async fn run(
             let reason = describe(&error);
             problems.push(format!("the open intents cannot be read: {reason}").into());
         }
-        if let Some(now) = report.wall_clock_high_water_unix_ms {
+        // With the mark it raised. By the mark alone, a clock that was set back
+        // would have the rows it dates deleted before their time.
+        if report.wall_clock_high_water_unix_ms.is_some()
+            && let Ok(now) = store.prune_time_unix_ms()
+        {
             for (what, pruned) in [
                 ("alerts", tabellarius_alert::prune(&store, now).await),
                 (
@@ -67,7 +73,7 @@ pub(crate) async fn run(
                 ),
                 (
                     "rows of the greylist",
-                    tabellarius_spam::prune_greylist(&store, now).await,
+                    tabellarius_spam::prune_greylist(&store).await,
                 ),
                 (
                     "Activation links and sign-ins",
@@ -79,7 +85,7 @@ pub(crate) async fn run(
                     problems.push(format!("the old {what} cannot be pruned: {reason}").into());
                 }
             }
-            if let Some(account) = daily.next(now, &account_after)
+            if let Some(account) = daily.next(clock.monotonic(), &account_after)
                 && let Err(error) = store.prune_changes(account, now).await
             {
                 daily.failed(account);
@@ -104,7 +110,8 @@ pub(crate) async fn run(
 /// all at once would open them all at once.
 #[derive(Default)]
 struct DailyPass {
-    begun_unix_ms: Option<i64>,
+    /// By the monotonic clock: the other one can stand still or go back.
+    begun: Option<Duration>,
     is_under_way: bool,
     last: Option<AccountId>,
     /// Those that failed, for the end of the pass.
@@ -114,23 +121,20 @@ struct DailyPass {
 }
 
 impl DailyPass {
-    /// The account whose turn it is at `now_unix_ms`, a time that never goes
-    /// back. A start of the server begins a pass: nothing tells when the last
-    /// one was, and one that finds nothing old writes nothing.
+    /// The account whose turn it is `now`, by the monotonic clock. A start of the
+    /// server begins a pass: nothing tells when the last one was, and one that
+    /// finds nothing old writes nothing.
     fn next(
         &mut self,
-        now_unix_ms: i64,
+        now: Duration,
         account_after: impl Fn(Option<AccountId>) -> Option<AccountId>,
     ) -> Option<AccountId> {
         if !self.is_under_way {
-            let interval = i64::try_from(CHANGE_PRUNE_INTERVAL.as_millis()).unwrap_or(i64::MAX);
-            let next_unix_ms = self
-                .begun_unix_ms
-                .map(|begun| begun.saturating_add(interval));
-            if next_unix_ms.is_some_and(|next| now_unix_ms < next) {
+            let next = self.begun.map(|begun| begun + CHANGE_PRUNE_INTERVAL);
+            if next.is_some_and(|next| now < next) {
                 return None;
             }
-            self.begun_unix_ms = Some(now_unix_ms);
+            self.begun = Some(now);
             self.last = None;
             self.failed.clear();
             self.is_second_turn = false;
@@ -364,13 +368,13 @@ mod tests {
         MailboxFamily, MailboxName, MailboxOp, MailboxRole, MaintenanceFailure, MaintenanceStep,
         Registry, SequenceFamily, WallClockAnomaly,
     };
+    use tabellarius_types::ManualClock;
     use tabellarius_types::actor::{Actor, Origin, Principal};
     use tabellarius_types::id::AllocatedId;
     use tabellarius_types::limits::{
         ALERT_RETENTION, ALERTS_OPEN_MAX, CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION,
     };
     use tabellarius_types::peer::OriginalClient;
-    use tabellarius_types::{Clock, ManualClock};
 
     use super::*;
     use crate::bootstrap::LogLevel;
@@ -785,6 +789,7 @@ mod tests {
                 auth_of_nobody(),
                 |_| None,
                 scrubber(),
+                Arc::clone(&site.clock) as _,
                 Duration::from_millis(1),
             )
             .await;
@@ -815,20 +820,58 @@ mod tests {
         }
     }
 
+    /// The mark of the store is a month and more ahead of a clock that was set
+    /// right: what the clock dates has its time all the same.
+    #[tokio::test]
+    async fn a_clock_that_was_set_right_has_nothing_deleted_before_its_time() {
+        let site = Site::open("set-right").await;
+        let alerts = site.alerts().await;
+        let retention = i64::try_from(INBOUND_RECORD_RETENTION.as_millis()).expect("small");
+        let right = 2 * retention;
+        site.clock.set(right + 2 * retention);
+        site.store.maintain(&*alerts).await.expect("ran");
+        site.clock.set(right);
+        let old = site.closed_record(right - retention - 1).await;
+        let recent = site.closed_record(right).await;
+        let rounds = run(
+            Arc::clone(&site.store),
+            alerts,
+            auth_of_nobody(),
+            |_| None,
+            scrubber(),
+            Arc::clone(&site.clock) as _,
+            Duration::from_millis(1),
+        );
+        let is_there = async |record| {
+            let found = tabellarius_queue::record(&site.store, record).await;
+            found.expect("read").is_some()
+        };
+        let pruned = async {
+            while is_there(old).await {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(is_there(recent).await, "its time has not passed");
+        };
+        tokio::select! {
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, pruned) => done.expect("in time"),
+        }
+    }
+
     fn account(number: u64) -> AccountId {
         AccountId::from_allocated(std::num::NonZeroU64::new(number).expect("not zero"))
     }
 
     #[test]
     fn a_pass_takes_one_account_at_a_time_and_begins_once_a_day() {
-        let day = i64::try_from(CHANGE_PRUNE_INTERVAL.as_millis()).expect("small");
+        let day = u64::try_from(CHANGE_PRUNE_INTERVAL.as_millis()).expect("small");
         let mut pass = DailyPass::default();
         let mut next = |now, accounts: &[u64]| {
             let after = |last: Option<AccountId>| {
                 let mut accounts = accounts.iter().map(|&number| account(number));
                 accounts.find(|&account| last.is_none_or(|last| account > last))
             };
-            pass.next(now, after)
+            pass.next(Duration::from_millis(now), after)
         };
         assert_eq!(next(5, &[1, 3]), Some(account(1)));
         // One created meanwhile, and one that went.
@@ -845,13 +888,13 @@ mod tests {
 
     #[test]
     fn an_account_that_fails_has_one_more_turn_at_the_end_of_the_pass() {
-        let day = i64::try_from(CHANGE_PRUNE_INTERVAL.as_millis()).expect("small");
+        let day = CHANGE_PRUNE_INTERVAL;
         let mut pass = DailyPass::default();
         let after = |last: Option<AccountId>| {
             let mut accounts = (1..=3).map(account);
             accounts.find(|&account| last.is_none_or(|last| account > last))
         };
-        for begun in [0, day] {
+        for begun in [Duration::ZERO, day] {
             let mut turns = Vec::new();
             while let Some(turn) = pass.next(begun, after) {
                 turns.push(turn);
@@ -862,7 +905,10 @@ mod tests {
             }
             turns[3..].sort();
             assert_eq!(turns, [1, 2, 3, 1, 3].map(account));
-            assert_eq!(pass.next(begun + day - 1, after), None);
+            assert_eq!(
+                pass.next(begun + day - Duration::from_millis(1), after),
+                None
+            );
         }
     }
 
@@ -928,6 +974,7 @@ mod tests {
                 Some(_) => (!is_mended.get()).then_some(account(2)),
             },
             scrubber(),
+            Arc::clone(&site.clock) as _,
             Duration::from_millis(1),
         );
         let pruned = async {
@@ -967,6 +1014,7 @@ mod tests {
             auth_of_nobody(),
             |_| None,
             scrubber(),
+            Arc::clone(&site.clock) as _,
             Duration::from_millis(1),
         );
         let logged = async {

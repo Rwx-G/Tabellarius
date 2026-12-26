@@ -109,8 +109,11 @@ impl Site for InboundSite {
         self.clients.can_judge(peer)
     }
 
-    fn check_client(&self, peer: &Peer) -> Option<ClientCheck> {
-        self.clients.begin(peer)
+    fn check_client(&self, peer: &Peer, earlier: Option<&ClientCheck>) -> Option<ClientCheck> {
+        match earlier {
+            Some(earlier) => self.clients.begin_again(peer, earlier),
+            None => self.clients.begin(peer),
+        }
     }
 
     /// The row is written in a task of its own, which a stop waits for.

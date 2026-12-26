@@ -69,6 +69,10 @@ impl Site {
         self.start().await;
     }
 
+    pub(crate) fn clock(&self) -> &ManualClock {
+        &self.clock
+    }
+
     pub(crate) fn store(&self) -> &Arc<Store> {
         self.store.as_ref().expect("open")
     }

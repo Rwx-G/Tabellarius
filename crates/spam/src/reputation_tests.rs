@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tabellarius_types::ManualClock;
@@ -161,11 +162,19 @@ impl Drop for Over<'_> {
 
 /// The alerts that are open, with their texts.
 #[derive(Default)]
-struct Alerts(Mutex<Vec<(AlertKey, String)>>);
+struct Alerts {
+    open: Mutex<Vec<(AlertKey, String)>>,
+    raised: AtomicUsize,
+}
 
 impl Alerts {
     fn open(&self) -> Vec<(AlertKey, String)> {
-        self.0.lock().expect("held").clone()
+        self.open.lock().expect("held").clone()
+    }
+
+    /// How many were raised since the last call.
+    fn raised(&self) -> usize {
+        self.raised.swap(0, Ordering::Relaxed)
     }
 
     fn of(&self, name: &str, asked: Asked) -> Option<String> {
@@ -178,12 +187,14 @@ impl Alerts {
 impl AlertSink for Alerts {
     fn raise(&self, alert: Alert) {
         self.clear(&alert.key());
-        let mut open = self.0.lock().expect("held");
+        self.raised.fetch_add(1, Ordering::Relaxed);
+        let mut open = self.open.lock().expect("held");
         open.push((alert.key(), alert.to_string()));
     }
 
     fn clear(&self, key: &AlertKey) {
-        self.0.lock().expect("held").retain(|(open, _)| open != key);
+        let mut open = self.open.lock().expect("held");
+        open.retain(|(open, _)| open != key);
     }
 }
 
@@ -568,12 +579,64 @@ async fn a_service_that_does_not_say_what_it_may_not_have_refuses_nobody() {
     let asked = stage.asker.asked_clean.lock().expect("held").len();
     assert_eq!(asked, 1);
     assert_eq!(stage.kind(ZEN, Asked::Ipv4), KindState::InUse);
-    assert_eq!(stage.alerts.open(), []);
+    assert_eq!((stage.alerts.open(), stage.alerts.raised()), (vec![], 0));
 
+    // One lost packet is soon forgotten.
     stage.says_of_clean(ZEN, Some(TestResult::Passed));
-    sleep(REPUTATION_CLEAN_REMEMBERED).await;
+    assert_eq!(stage.of_zen(PEER).await, Opinion::Unavailable);
+    sleep(REPUTATION_CLEAN_SILENCE_REMEMBERED).await;
     let high = Opinion::Listed(Confidence::High);
     assert_eq!(stage.of_zen(PEER).await, high);
+}
+
+/// A service that passes each test and then has what none may have, as one of
+/// several servers of it may: its alert stays, and does not come and go.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_fails_again_after_its_test_is_out_of_use_until_the_next() {
+    let stage = Stage::started().await;
+    stage.says(ZEN, listed());
+    stage.says_of_clean(ZEN, Some(TestResult::ListsEverything));
+    stage.alerts.raised();
+    for hour in 0..5 {
+        for _ in 0..REPUTATION_TEST_INTERVAL.as_secs() {
+            assert_ne!(stage.of_zen(PEER).await, Opinion::Listed(Confidence::High));
+            sleep(Duration::from_secs(1)).await;
+        }
+        let raised = stage.alerts.raised();
+        assert!((1..=2).contains(&raised), "{raised} in the hour {hour}");
+        assert!(stage.alerts.of(ZEN, Asked::Ipv4).is_some());
+    }
+    // It is back with a test after it is right.
+    stage.says_of_clean(ZEN, Some(TestResult::Passed));
+    sleep(REPUTATION_TEST_INTERVAL).await;
+    let high = Opinion::Listed(Confidence::High);
+    assert_eq!(stage.of_zen(PEER).await, high);
+    assert_eq!(stage.alerts.open(), []);
+    // One fault long after another is tested at once.
+    stage.says_of_clean(ZEN, Some(TestResult::ListsEverything));
+    sleep(REPUTATION_TEST_INTERVAL).await;
+    assert_eq!(stage.of_zen(PEER).await, Opinion::Unavailable);
+    stage.says_of_clean(ZEN, Some(TestResult::Passed));
+    sleep(REPUTATION_CLEAN_REMEMBERED).await;
+    assert_eq!(stage.of_zen(PEER).await, high);
+}
+
+/// As many clients of both kinds of addresses are asked about at once as of one.
+#[tokio::test(start_paused = true)]
+async fn both_kinds_of_addresses_share_the_turns() {
+    let stage = Stage::started().await;
+    stage.says(ZEN, Says::Never);
+    let mut asking = JoinSet::new();
+    let ipv6: IpAddr = "2001:db8::1".parse().expect("an address");
+    for address in [PEER, ipv6] {
+        for _ in 0..CLIENT_CHECKS_AT_ONCE {
+            let reputation = Arc::clone(&stage.reputation);
+            asking.spawn(async move { address_of(&reputation, address).await });
+        }
+    }
+    settle().await;
+    let (now, _) = stage.asker.at_once.lock().expect("held")[ZEN];
+    assert_eq!(now, CLIENT_CHECKS_AT_ONCE);
 }
 
 #[tokio::test(start_paused = true)]

@@ -3309,17 +3309,28 @@ const _: () = assert!(
 /// passes. An initial value.
 pub const REPUTATION_CLEAN_REMEMBERED: Duration = Duration::from_secs(10);
 
+/// The same when it gave no answer: long enough for all who waited for that one
+/// question, and no longer, for one lost packet has a listed client taken.
+pub const REPUTATION_CLEAN_SILENCE_REMEMBERED: Duration = Duration::from_secs(1);
+
 const _: () =
     assert!(REPUTATION_CLEAN_REMEMBERED.as_secs() * 10 < REPUTATION_TEST_RETRY_INTERVAL.as_secs());
 
-/// The clients asked about at once, in each reputation service and in the DNS for
-/// their names: a slow list takes no turn of another. A session has one, and one
+/// The clients asked about at once, of IPv4 and IPv6 together, in each reputation
+/// service and in the DNS for their names: a slow list takes no turn of another. A session has one, and one
 /// that finds no turn waits for it as long as the session lasts. An initial value:
 /// the sessions of [`SMTP_CONNECTIONS_MAX`] that come at once have their answers in
 /// eight times what the service takes for one.
 pub const CLIENT_CHECKS_AT_ONCE: usize = 32;
 
 const _: () = assert!(CLIENT_CHECKS_AT_ONCE * 8 == SMTP_CONNECTIONS_MAX);
+
+/// How many of [`CLIENT_CHECKS_AT_ONCE`] the clients of one network may have for
+/// their names, an IPv4 one of 24 bits or an IPv6 one of 48: whoever has the
+/// network has its reverse zone, and can have it stay silent. An initial value.
+pub const CLIENT_NAMES_PER_NETWORK: usize = 4;
+
+const _: () = assert!(CLIENT_NAMES_PER_NETWORK * 8 <= CLIENT_CHECKS_AT_ONCE);
 
 /// The memory the lookups about one client may hold while all of them are under
 /// way: one in each service about its address, and those of its names.
@@ -3429,8 +3440,9 @@ pub const GREYLIST_ATTEMPTS_SPARE: u32 = 5_000;
 
 /// The attempts of [`GREYLIST_ATTEMPTS_MAX`] the clients of one network may
 /// have, an IPv4 one of 24 bits or an IPv6 one of 48. Past it a sender of the
-/// network does not have to wait: those that wait are never forgotten for it. As
-/// many again are written of the messages that were judged at the same time.
+/// network does not have to wait, once the oldest of them is [`GREYLIST_WAIT`] old:
+/// those that wait are never forgotten for it. As many again are written of the
+/// messages that come before.
 pub const GREYLIST_ATTEMPTS_PER_NETWORK_MAX: u32 = 100;
 
 /// The clients that came back that are remembered at once, in equal parts. Past

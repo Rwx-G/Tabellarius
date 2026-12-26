@@ -535,6 +535,7 @@ impl Server {
                     move |last| account_after(&directory, last)
                 },
                 self.scrubber.clone(),
+                Arc::clone(&self.clock),
                 MAINTENANCE_INTERVAL,
             ),
         ));

@@ -16,6 +16,12 @@
 //! for it: an attempt that is forgotten has an honest sender wait for ever, and
 //! what is let through is judged by every other layer.
 //!
+//! The share lets nobody through before the first attempt in it is
+//! [`GREYLIST_WAIT`] old. Until then the next sender has to come back too, written
+//! or not: a program that brings a thousand messages at once and never comes back
+//! has none of them taken, and an honest queue of any size goes through at its
+//! second try.
+//!
 //! # A clock that was wrong
 //!
 //! A row dated later than now was written by a clock that was ahead. It counts for
@@ -160,7 +166,7 @@ fn name_of(hasher: &KeyedHasher, parts: &[&[u8]]) -> Name {
 
 /// The network whose clients have one share of the attempts: what one of them
 /// can have to itself, and for an IPv4 one its neighbours.
-fn network(address: IpAddr) -> IpAddr {
+pub(crate) fn network(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         address @ IpAddr::V4(_) => source_network(address),
         address @ IpAddr::V6(_) => subscriber(address),
@@ -230,14 +236,18 @@ impl Attempt {
                 return Ok(Patience::HasToWait);
             }
             let Dates { expired, latest } = of_attempts;
-            let of_network: u32 = connection.query_row(
-                "SELECT count(*) FROM spam_greylist
+            let (of_network, oldest): (u32, Option<i64>) = connection.query_row(
+                "SELECT count(*), min(at) FROM spam_greylist
                  WHERE network = ?1 AND at > ?2 AND at <= ?3",
                 (attempt.network, expired, latest),
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if of_network >= GREYLIST_ATTEMPTS_PER_NETWORK_MAX {
-                return Ok(Patience::NoRoom);
+                // Who fills it at once has to come back as those before it do.
+                return Ok(match oldest {
+                    Some(oldest) if oldest <= waited => Patience::NoRoom,
+                    _ => Patience::HasToWait,
+                });
             }
             // One of them is enough to know it by when it comes back.
             let mut count = connection.prepare(
@@ -344,13 +354,20 @@ impl Attempt {
     }
 }
 
-/// Deletes what is past its time at `now_unix_ms`, or dated by a clock that was
-/// ahead, with the next journal rows: the oldest first and
-/// [`GREYLIST_ROWS_PER_PRUNE`] of each kind at most. Nothing is
-/// written when there is none.
-pub async fn prune_greylist(store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
-    let attempts = Dates::at(now_unix_ms, GREYLIST_ATTEMPT_RETENTION);
-    let clients = Dates::at(now_unix_ms, GREYLIST_CLIENT_RETENTION);
+/// Deletes what is past its time, or dated by a clock that was ahead, with the
+/// next journal rows: the oldest first and [`GREYLIST_ROWS_PER_PRUNE`] of each
+/// kind at most. Nothing is written when there is none.
+///
+/// The rows are dated by the clock, and the mark of the store stays behind it for
+/// a while after a jump, or ahead of it. So a row is old by the earlier of both,
+/// and ahead by the later: by the mark alone, each new attempt would be ahead and
+/// its sender would wait for ever.
+pub async fn prune_greylist(store: &Store) -> Result<(), StoreError> {
+    let old_at = store.prune_time_unix_ms()?;
+    let wall_time = store.wall_time_unix_ms()?;
+    let latest = wall_time.saturating_add(milliseconds(GREYLIST_WAIT));
+    let attempts = Dates::at(old_at, GREYLIST_ATTEMPT_RETENTION);
+    let clients = Dates::at(old_at, GREYLIST_CLIENT_RETENTION);
     let is_due = store.read(DatabaseName::Global, move |connection| {
         let due = "SELECT EXISTS (
                        SELECT 1 FROM spam_greylist WHERE network IS NOT NULL AND at <= ?1)
@@ -360,7 +377,7 @@ pub async fn prune_greylist(store: &Store, now_unix_ms: i64) -> Result<(), Store
                        SELECT 1 FROM spam_greylist WHERE network IS NOT NULL AND at > ?3)
                    OR EXISTS (
                        SELECT 1 FROM spam_greylist WHERE network IS NULL AND at > ?3)";
-        let dates = [attempts.expired, clients.expired, attempts.latest];
+        let dates = [attempts.expired, clients.expired, latest];
         connection.query_row(due, dates, |row| row.get(0))
     });
     if !is_due.await? {
@@ -372,14 +389,14 @@ pub async fn prune_greylist(store: &Store, now_unix_ms: i64) -> Result<(), Store
                  SELECT name FROM spam_greylist
                  WHERE network IS NOT NULL AND (at <= ?1 OR at > ?2)
                  ORDER BY at LIMIT ?3)",
-            (attempts.expired, attempts.latest, GREYLIST_ROWS_PER_PRUNE),
+            (attempts.expired, latest, GREYLIST_ROWS_PER_PRUNE),
         )?;
         tx.execute(
             "DELETE FROM spam_greylist WHERE name IN (
                  SELECT name FROM spam_greylist
                  WHERE network IS NULL AND (at <= ?1 OR at > ?2)
                  ORDER BY at LIMIT ?3)",
-            (clients.expired, clients.latest, GREYLIST_ROWS_PER_PRUNE),
+            (clients.expired, latest, GREYLIST_ROWS_PER_PRUNE),
         )?;
         Ok(())
     });

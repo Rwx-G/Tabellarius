@@ -98,8 +98,9 @@ pub trait Site: Send + Sync {
 
     /// Asks the lists and the reverse zone about the client of `peer`. It is
     /// asked once for a client of a session, at the first recipient that leads
-    /// to an account. `None` when there is nothing to ask.
-    fn check_client(&self, peer: &Peer) -> Option<ClientCheck>;
+    /// to an account, and again for what `earlier`, its check so far, had no
+    /// answer to. `None` when there is nothing to ask.
+    fn check_client(&self, peer: &Peer, earlier: Option<&ClientCheck>) -> Option<ClientCheck>;
 
     /// Has a row written of the recipients a client was refused for a list. It is
     /// told once for a transaction that has any, when it ends.

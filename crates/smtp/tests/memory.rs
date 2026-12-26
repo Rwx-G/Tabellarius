@@ -10,7 +10,7 @@ mod support;
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -93,7 +93,7 @@ impl Site for Anybody {
         false
     }
 
-    fn check_client(&self, _: &Peer) -> Option<ClientCheck> {
+    fn check_client(&self, _: &Peer, _: Option<&ClientCheck>) -> Option<ClientCheck> {
         None
     }
 
@@ -427,8 +427,16 @@ async fn measure_client_checks(scratch: &Scratch) -> [u64; 2] {
     const WARM_UP: usize = 8;
     let checks = silent_checks(scratch).await;
     let begin = |number: usize| {
-        let address = Ipv4Addr::from_bits(0xc000_0200 + number as u32);
-        let check = checks.begin(&Peer::direct(IpAddr::V4(address)));
+        // Each of a network of its own. Those of IPv4 have every list, and leave
+        // no turn to those of IPv6 after them.
+        let network = number as u32;
+        let address = match number < CLIENT_CHECKS_AT_ONCE {
+            true => IpAddr::V4(Ipv4Addr::from_bits(0xc000_0202 + (network << 8))),
+            false => IpAddr::V6(Ipv6Addr::from_bits(
+                (0x2001_0db8 << 96) + (u128::from(network) << 80) + 1,
+            )),
+        };
+        let check = checks.begin(&Peer::direct(address));
         check.expect("something to ask")
     };
     let mut open = Vec::with_capacity(SMTP_CONNECTIONS_MAX);

@@ -67,9 +67,9 @@ use tabellarius_types::egress::reputation::{
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     CLIENT_CHECKS_AT_ONCE, REPUTATION_ASKED_PER_MESSAGE_MAX, REPUTATION_CLEAN_REMEMBERED,
-    REPUTATION_LATE_ANSWERS_MAX, REPUTATION_LOOKUP_TIME_MAX, REPUTATION_LOOKUPS_AT_ONCE,
-    REPUTATION_LOOKUPS_PER_MESSAGE, REPUTATION_TEST_INTERVAL, REPUTATION_TEST_RETRY_INTERVAL,
-    REPUTATION_TURN_WAIT_MAX, SMTP_LISTING_WAIT_MAX,
+    REPUTATION_CLEAN_SILENCE_REMEMBERED, REPUTATION_LATE_ANSWERS_MAX, REPUTATION_LOOKUP_TIME_MAX,
+    REPUTATION_LOOKUPS_AT_ONCE, REPUTATION_LOOKUPS_PER_MESSAGE, REPUTATION_TEST_INTERVAL,
+    REPUTATION_TEST_RETRY_INTERVAL, REPUTATION_TURN_WAIT_MAX, SMTP_LISTING_WAIT_MAX,
 };
 use tabellarius_types::reach::is_public;
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -319,6 +319,23 @@ impl Opinion {
         }
     }
 
+    /// Whether the service may well say something else of the same thing soon: it
+    /// is there and had no answer, or is out of use until a test passes.
+    pub(crate) const fn is_passing(&self) -> bool {
+        match self {
+            Opinion::Unavailable => true,
+            Opinion::NotAsked(why) => match why {
+                NotAsked::NotTested | NotAsked::TestFailed | NotAsked::NoTurn => true,
+                NotAsked::Off
+                | NotAsked::WithoutKey
+                | NotAsked::NotPublic
+                | NotAsked::Hosted
+                | NotAsked::NotAName => false,
+            },
+            Opinion::Listed(_) | Opinion::Noted | Opinion::NotListed => false,
+        }
+    }
+
     /// The one that stands for `self` and `other`, two answers about one domain:
     /// what is known to be bad first, and what is known to be clean last.
     fn or(self, other: Self) -> Self {
@@ -414,12 +431,12 @@ pub struct Reputation {
 /// One service.
 struct Slot {
     service: &'static Service,
-    /// The turns of each kind of thing it is asked about.
-    turns: Vec<(Asked, Semaphore)>,
-    /// When it was last asked about what it may not have, for each of `turns`, and
-    /// whether it said that it has not. Held while it is asked: the others wait for
-    /// that answer.
-    clean: Vec<Mutex<Option<(Instant, bool)>>>,
+    /// The turns of each kind of thing it is asked about. The two kinds of
+    /// addresses have the same ones.
+    turns: Vec<(Asked, Arc<Semaphore>)>,
+    /// What it said of what it may not have, for each of `turns`. Held while it is
+    /// asked: the others wait for that answer.
+    clean: Vec<Mutex<Clean>>,
     /// Its lookups under way: an alert about it is cleared after them.
     under_way: watch::Sender<usize>,
     /// The questions about a client, in a row, it did not answer while a
@@ -428,6 +445,15 @@ struct Slot {
     held: watch::Sender<Held>,
     /// The tests an Operator asked for so far.
     requests: watch::Sender<u64>,
+}
+
+/// What a service said of what it may not have.
+#[derive(Default)]
+struct Clean {
+    /// Whether it said that it has not, and until when that stands.
+    last: Option<(Instant, bool)>,
+    /// When it last had it.
+    failed: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -453,12 +479,15 @@ impl Tested {
 
 impl Slot {
     fn new(service: &'static Service) -> Self {
+        let of_addresses = Arc::new(Semaphore::new(CLIENT_CHECKS_AT_ONCE));
         let turns = service.asked.iter().map(|(asked, _)| {
-            let at_once = match asked {
-                Asked::Ipv4 | Asked::Ipv6 => CLIENT_CHECKS_AT_ONCE,
-                Asked::Domain | Asked::File(_) => REPUTATION_LOOKUPS_AT_ONCE,
+            let turns = match asked {
+                Asked::Ipv4 | Asked::Ipv6 => Arc::clone(&of_addresses),
+                Asked::Domain | Asked::File(_) => {
+                    Arc::new(Semaphore::new(REPUTATION_LOOKUPS_AT_ONCE))
+                }
             };
-            (*asked, Semaphore::new(at_once))
+            (*asked, turns)
         });
         Self {
             service,
@@ -696,17 +725,21 @@ impl Reputation {
         slots.map(|slot| slot.service).collect()
     }
 
-    /// Asks each service about `address`, the one of a client, and gives `heard`
-    /// each answer as it comes. A lookup waits for its turn until the caller stops
+    /// Asks each service but those of `answered` about `address`, the one of a
+    /// client, and gives `heard` each answer as it comes. A lookup waits for its turn until the caller stops
     /// waiting: who sends the message is known once it is there, if not before.
     pub(crate) async fn ask_about_client(
         self: &Arc<Self>,
         address: IpAddr,
+        answered: &[&'static Service],
         mut heard: impl FnMut(Answer),
     ) {
         let mut lookups = self.no_lookups(None);
         let refused = (!self.may_ask_about(address)).then_some(NotAsked::NotPublic);
-        let planned = self.plan(&mut lookups, &Thing::Address(address), refused);
+        let mut planned = self.plan(&mut lookups, &Thing::Address(address), refused);
+        planned.retain(|planned| !answered.contains(&planned.service));
+        let is_open = |slot: usize| !answered.contains(&self.slots[slot].service);
+        lookups.things.retain(|(slot, ..)| is_open(*slot));
         // Each of them has the one lookup of its place.
         let services: Vec<_> = planned.iter().map(|planned| planned.service).collect();
         let tell = |place: usize, opinion: &Opinion| {
@@ -934,9 +967,9 @@ impl Reputation {
     /// Whether the service of `slot`, asked with `key`, says that it does not have
     /// what no service may have. One that has it is out of use from here on.
     async fn is_clean(&self, slot: &Slot, kind: usize, key: Option<&dyn Key>) -> bool {
-        let mut last = slot.clean[kind].lock().await;
-        if let Some((at, is_clean)) = *last
-            && now() - at < REPUTATION_CLEAN_REMEMBERED
+        let mut clean = slot.clean[kind].lock().await;
+        if let Some((until, is_clean)) = clean.last
+            && now() < until
         {
             return is_clean;
         }
@@ -947,23 +980,34 @@ impl Reputation {
         let result = timeout(REPUTATION_LOOKUP_TIME_MAX, tested).await;
         let result = result.ok().flatten().unwrap_or(TestResult::NoAnswer);
         let is_clean = result == TestResult::Passed;
-        *last = Some((now(), is_clean));
+        let now = now();
         // A silence is for the tests to judge.
-        if !is_clean && result != TestResult::NoAnswer {
-            self.put_out_of_use(slot, asked, &result, key);
+        let is_silent = result == TestResult::NoAnswer;
+        let remembered = match is_silent {
+            true => REPUTATION_CLEAN_SILENCE_REMEMBERED,
+            false => REPUTATION_CLEAN_REMEMBERED,
+        };
+        clean.last = Some((now + remembered, is_clean));
+        if !is_clean && !is_silent {
+            let before = clean.failed.replace(now);
+            // One that passed its test and fails again soon would do so each time.
+            let is_again = before.is_some_and(|before| now - before < REPUTATION_TEST_INTERVAL);
+            self.put_out_of_use(slot, asked, &result, key, !is_again);
         }
         is_clean
     }
 
     /// Has the service of `slot` as if its test about `asked` with `key` had just
-    /// given `result`, and has that test made. The lookup that found it is under
-    /// way, so an alert that is cleared after those is cleared after this.
+    /// given `result`, and has that test made at once when it `is_to_test`, or when
+    /// its turn comes. The lookup that found it is under way, so an alert that is
+    /// cleared after those is cleared after this.
     fn put_out_of_use(
         &self,
         slot: &Slot,
         asked: Asked,
         result: &TestResult,
         key: Option<&dyn Key>,
+        is_to_test: bool,
     ) {
         let service = slot.service;
         let reason = result.told(service.keyed_zone.is_some() && key.is_some());
@@ -982,7 +1026,9 @@ impl Reputation {
             asked,
             reason,
         });
-        slot.requests.send_modify(|requests| *requests += 1);
+        if is_to_test {
+            slot.requests.send_modify(|requests| *requests += 1);
+        }
     }
 
     /// Each service as it stands, in the order of the catalog.

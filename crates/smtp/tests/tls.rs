@@ -31,6 +31,7 @@ use tabellarius_types::limits::{
     SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
     TLS_FAULT_LOG_INTERVAL, TLS_HANDSHAKE_TIMEOUT,
 };
+use tabellarius_types::peer::Peer;
 use tabellarius_types::utc::Rfc5322;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::net::{TcpListener, TcpSocket};
@@ -107,6 +108,28 @@ async fn a_peer_that_talked_early_did_so_after_the_handshake_too() {
     let whole = format!("{READY}DATA\r\na\r\n.\r\n");
     let heard = say_over_tls(&stage, HELLO, &whole).await;
     assert_eq!(heard.codes().last().map(|code| &**code), Some(STORED));
+}
+
+/// The address of the peer is the same: what the lists said of it stands, and no
+/// peer has them asked twice with a handshake.
+#[tokio::test]
+async fn the_check_of_a_client_stands_after_the_handshake() {
+    let scratch = Scratch::open("tls-check").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let list = Service::named("spamhaus-zen").expect("in the catalog");
+    let whole = format!("{READY}DATA\r\na\r\n.\r\n");
+    let codes = async |has_it| {
+        stage.check_clients_with(move || ClientCheck::scripted(list, true, Duration::ZERO, has_it));
+        let heard = say_over_tls(&stage, &format!("{READY}RSET\r\n"), &whole).await;
+        let looked_up = std::mem::take(&mut *stage.site.looked_up.lock().unwrap());
+        assert_eq!(looked_up, [Peer::direct(PEER)]);
+        heard.codes()
+    };
+    assert_eq!(codes(false).await.last().map(|code| &**code), Some(STORED));
+    // A list that has the client refuses it in both.
+    let listed = codes(true).await;
+    assert!(listed.iter().any(|code| code == "550 5.7.1"), "{listed:?}");
+    assert!(!listed.iter().any(|code| code == STORED), "{listed:?}");
 }
 
 #[tokio::test]

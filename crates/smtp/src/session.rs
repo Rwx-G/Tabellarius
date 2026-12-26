@@ -156,7 +156,8 @@ fn client_of(peer: &Peer) -> Option<Client> {
 
 /// What the site was asked about a client, at the first recipient that leads to an
 /// account. It serves every message of that client in the session: a peer that
-/// sends many costs the lists and the DNS what one message does.
+/// sends many costs the lists and the DNS what one message does. What had no
+/// answer is asked again for the next message.
 struct AskedAbout {
     client: Option<Client>,
     at: Instant,
@@ -171,6 +172,13 @@ impl AskedAbout {
     /// messages come has it asked again.
     fn is_of(&self, client: Option<Client>) -> bool {
         self.client == client && now() - self.at < SMTP_SESSION_TIMEOUT
+    }
+
+    /// Whether some of it had no answer: one that was lost would have a listed
+    /// client taken for as long as its session lasts.
+    fn is_to_ask_again(&self) -> bool {
+        let check = self.check.as_ref();
+        check.is_some_and(ClientCheck::is_to_begin_again)
     }
 }
 
@@ -680,17 +688,20 @@ impl Session {
         };
         let client = client_of(&transaction.peer);
         // What was asked for the recipient before stays as it is.
-        let is_first =
-            transaction.recipients.is_empty() && transaction.refused_for_a_list.is_none();
-        let asked_about = self.asked_about.as_ref();
-        if is_first && !asked_about.is_some_and(|asked| asked.is_of(client)) {
-            // The one before ends first.
-            self.asked_about = None;
-            self.asked_about = Some(AskedAbout {
-                client,
-                at: now(),
-                check: self.server.site.check_client(&transaction.peer),
-                has_waited: false,
+        if transaction.recipients.is_empty() {
+            // One that is not kept ends before the next begins.
+            let kept = self.asked_about.take().filter(|asked| asked.is_of(client));
+            self.asked_about = Some(match kept {
+                Some(asked) if !asked.is_to_ask_again() => asked,
+                kept => AskedAbout {
+                    client,
+                    at: kept.as_ref().map_or_else(now, |asked| asked.at),
+                    check: self.server.site.check_client(
+                        &transaction.peer,
+                        kept.as_ref().and_then(|asked| asked.check.as_ref()),
+                    ),
+                    has_waited: false,
+                },
             });
         }
         self.consider(Named {

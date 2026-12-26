@@ -254,7 +254,7 @@ impl Site for FakeSite {
         self.client_checks.lock().unwrap().is_some()
     }
 
-    fn check_client(&self, peer: &Peer) -> Option<ClientCheck> {
+    fn check_client(&self, peer: &Peer, _: Option<&ClientCheck>) -> Option<ClientCheck> {
         let checks = self.client_checks.lock().unwrap();
         let check = checks.as_ref()?;
         self.looked_up.lock().unwrap().push(peer.clone());

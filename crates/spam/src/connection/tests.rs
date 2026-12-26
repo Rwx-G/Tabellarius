@@ -12,10 +12,10 @@ use tabellarius_types::ManualClock;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::egress::reputation::{Asked, InstallType, Switch};
 use tabellarius_types::limits::{
-    CLIENT_CHECKS_AT_ONCE, CLIENT_NAMES_BEFORE_WAIT, CLIENT_NAMES_MAX, CLIENT_NAMES_TIME_MAX,
-    REPUTATION_CLEAN_REMEMBERED, REPUTATION_LATE_ANSWERS_MAX, REPUTATION_LOOKUP_TIME_MAX,
-    REPUTATION_TEST_INTERVAL, REPUTATION_TURN_WAIT_MAX, SMTP_CONNECTIONS_MAX,
-    SMTP_LISTING_WAIT_MAX,
+    CLIENT_CHECKS_AT_ONCE, CLIENT_NAMES_BEFORE_WAIT, CLIENT_NAMES_MAX, CLIENT_NAMES_PER_NETWORK,
+    CLIENT_NAMES_TIME_MAX, REPUTATION_CLEAN_REMEMBERED, REPUTATION_CLEAN_SILENCE_REMEMBERED,
+    REPUTATION_LATE_ANSWERS_MAX, REPUTATION_LOOKUP_TIME_MAX, REPUTATION_TEST_INTERVAL,
+    REPUTATION_TURN_WAIT_MAX, SMTP_CONNECTIONS_MAX, SMTP_LISTING_WAIT_MAX,
 };
 use tabellarius_types::peer::{OriginalClient, Peer, TrustedRelays};
 use tokio::sync::watch;
@@ -77,6 +77,8 @@ pub(crate) struct World {
 pub(crate) enum Zone {
     Names(Vec<&'static str>),
     Addresses(Vec<&'static str>),
+    /// They come after this time.
+    Slow(Duration, Vec<&'static str>),
     Failure,
     Silence,
 }
@@ -175,7 +177,11 @@ impl Ask for World {
 impl Resolver for World {
     fn resolve<'x>(&'x self, name: &'x str, record_type: RecordType) -> ResolverFuture<'x> {
         Box::pin(async move {
-            let zone = self.names.lock().expect("held").get(name).cloned();
+            let mut zone = self.names.lock().expect("held").get(name).cloned();
+            if let Some(Zone::Slow(time, addresses)) = zone {
+                sleep(time).await;
+                zone = Some(Zone::Addresses(addresses));
+            }
             let records: Vec<_> = match (zone, record_type) {
                 (Some(Zone::Failure), _) => return Found::Unavailable("a fault".to_owned()),
                 (Some(Zone::Silence), _) => std::future::pending().await,
@@ -396,13 +402,76 @@ async fn a_name_that_leads_back_is_not_lost_for_a_silent_one() {
     }
 }
 
+/// The one that stands for a client is the first of those that lead back in time,
+/// in whatever order they do.
+#[tokio::test(start_paused = true)]
+async fn the_first_name_that_leads_back_stands_whichever_answers_first() {
+    let stage = Stage::new(InstallType::Personal).await;
+    let names = ["a.example.com", "b.example.com", "mail.example.net"];
+    stage.world.client_is(&names);
+    for (name, time) in names.into_iter().zip([3, 1, 2]) {
+        let slow = Zone::Slow(SOON * time, vec![CLIENT]);
+        stage.world.at(name, slow);
+    }
+    assert_eq!(stage.name().await, confirmed(names[0], false));
+    // The time of the first one is over: the best of the others stands.
+    let late = Zone::Slow(CLIENT_NAMES_BEFORE_WAIT * 2, vec![CLIENT]);
+    stage.world.at(names[0], late);
+    assert_eq!(stage.name().await, confirmed(names[1], false));
+}
+
+impl Stage {
+    /// Begins `count` checks of clients whose reverse zones are silent, `each` of
+    /// one network.
+    fn silent(&self, count: usize, each: usize) -> Vec<ClientCheck> {
+        let begin = |number: usize| {
+            let (network, host) = (number / each, number % each);
+            let zone = format!("{host}.{network}.0.203.in-addr.arpa");
+            self.world.at(&zone, Zone::Silence);
+            let address = address(&format!("203.0.{network}.{host}"));
+            self.checks.begin(&Peer::direct(address)).expect("one")
+        };
+        (0..count).map(begin).collect()
+    }
+}
+
+/// A network whose zone is silent has the others wait for nothing, and its turns go
+/// on.
+#[tokio::test(start_paused = true)]
+async fn a_few_silent_networks_do_not_take_every_turn() {
+    let stage = Stage::new(InstallType::Personal).await;
+    stage.world.client_is(&["mail.example.net"]);
+    let leads_back = Zone::Addresses(vec![CLIENT]);
+    stage.world.at("mail.example.net", leads_back);
+    let silent = stage.silent(100, 25);
+    sleep(SOON).await;
+    let began = now();
+    for _ in 0..20 {
+        assert_eq!(stage.name().await, confirmed("mail.example.net", false));
+        assert_eq!(now(), began);
+    }
+    // Each of them has its turn all the same.
+    let rounds = 25_u32.div_ceil(u32::try_from(CLIENT_NAMES_PER_NETWORK).expect("few"));
+    let last = silent.last().expect("one");
+    let found = last.name(began + CLIENT_NAMES_TIME_MAX * rounds).await;
+    assert_eq!(found, ReverseName::Unavailable);
+    let time = now() - began + SOON;
+    assert_eq!(time, CLIENT_NAMES_TIME_MAX * rounds);
+    // Nothing is left of a network without a client.
+    assert_eq!(stage.checks.networks_present(), 0);
+    let some = stage.silent(8, 2);
+    sleep(SOON).await;
+    assert_eq!(stage.checks.networks_present(), 4);
+    drop(some);
+    sleep(SOON).await;
+    assert_eq!(stage.checks.networks_present(), 0);
+}
+
 /// The names of a crowd are looked at in turns, and each client has its own.
 #[tokio::test(start_paused = true)]
 async fn the_names_of_many_clients_are_looked_at_in_turns() {
     let stage = Stage::new(InstallType::Personal).await;
-    let zone = "7.100.51.198.in-addr.arpa";
-    stage.world.at(zone, Zone::Silence);
-    let silent: Vec<_> = (0..CLIENT_CHECKS_AT_ONCE).map(|_| stage.check()).collect();
+    let silent = stage.silent(CLIENT_CHECKS_AT_ONCE, CLIENT_NAMES_PER_NETWORK);
     sleep(SOON).await;
     let last = stage.check();
     stage.world.client_is(&["mail.example.net"]);
@@ -615,6 +684,114 @@ async fn a_list_that_begins_to_list_everything_refuses_nobody() {
     stage.world.closed.lock().expect("held").clear();
     sleep(REPUTATION_TEST_INTERVAL).await;
     assert_eq!(stage.recipient().await, (SOON, Some(ZEN)));
+}
+
+/// What a check has no answer to is asked again, and nothing else is.
+#[tokio::test(start_paused = true)]
+async fn what_had_no_answer_is_asked_again() {
+    let stage = Stage::new(InstallType::Personal).await;
+    let peer = Peer::direct(address(CLIENT));
+    let zone = "7.100.51.198.in-addr.arpa";
+    stage
+        .world
+        .list(ZEN, REPUTATION_LOOKUP_TIME_MAX * 2, Some(code_of(ZEN)));
+    stage.world.at(zone, Zone::Failure);
+    let first = stage.check();
+    sleep(SOON * 2).await;
+    // The list may still answer, whatever became of the name.
+    assert_eq!(first.name(now()).await, ReverseName::Unavailable);
+    assert!(!first.is_to_begin_again(), "it is under way");
+    first.answers(now() + CONNECTION_TIME_MAX).await;
+    assert!(first.is_to_begin_again());
+    assert_eq!(first.listed_by(), None);
+
+    stage.world.lists(ZEN);
+    stage.world.asked();
+    let second = stage.checks.begin_again(&peer, &first).expect("one");
+    assert!(second.is_worth_waiting_for());
+    second.answers(now() + CONNECTION_TIME_MAX).await;
+    let asked: Vec<_> = stage
+        .world
+        .asked()
+        .into_iter()
+        .map(|(list, _)| list)
+        .collect();
+    assert_eq!(asked, [ZEN]);
+    assert_eq!(second.listed_by().map(Service::name), Some(ZEN));
+    // Each list has one answer, those of before and the new one.
+    let services = async |check: &ClientCheck| {
+        let answers = check.answers(now()).await;
+        let mut names: Vec<_> = answers.iter().map(|answer| answer.service.name()).collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(services(&second).await, services(&first).await);
+    assert!(
+        services(&second).await.len() > 1,
+        "the others answered before"
+    );
+    // Who is refused is, whatever else is not known.
+    assert_eq!(second.name(now()).await, ReverseName::Unavailable);
+    assert!(!second.is_to_begin_again());
+
+    // One of the others, whose answer is not taken for that of the first list.
+    stage.world.list(ZEN, SOON, None);
+    let time = REPUTATION_LOOKUP_TIME_MAX * 2;
+    stage.world.list(PSBL, time, None);
+    let first = stage.check();
+    first.answers(now() + CONNECTION_TIME_MAX).await;
+    stage.world.lists(PSBL);
+    let second = stage.checks.begin_again(&peer, &first).expect("one");
+    let answers = second.answers(now() + CONNECTION_TIME_MAX).await;
+    let against = answers
+        .iter()
+        .filter(|answer| answer.opinion.against().is_some());
+    let against: Vec<_> = against.map(|answer| answer.service.name()).collect();
+    assert_eq!(against, [PSBL]);
+
+    // The name alone.
+    stage.world.list(PSBL, SOON, None);
+    let first = stage.check();
+    first.answers(now() + CONNECTION_TIME_MAX).await;
+    assert!(first.is_to_begin_again());
+    stage.world.client_is(&["mail.example.net"]);
+    let leads_back = Zone::Addresses(vec![CLIENT]);
+    stage.world.at("mail.example.net", leads_back);
+    stage.world.asked();
+    let second = stage.checks.begin_again(&peer, &first).expect("one");
+    assert!(!second.is_worth_waiting_for(), "the list has answered");
+    let named = confirmed("mail.example.net", false);
+    assert_eq!(second.name(now() + SOON).await, named);
+    second.answers(now() + SOON).await;
+    assert_eq!(
+        (stage.world.asked(), services(&second).await),
+        (vec![], services(&first).await)
+    );
+    assert!(!second.is_to_begin_again());
+    // A name that is known stands.
+    stage.world.at(zone, Zone::Silence);
+    let third = stage.checks.begin_again(&peer, &second).expect("one");
+    assert_eq!(third.name(now()).await, named);
+}
+
+/// One lost question about the clean entry frees a listed client of one message, and
+/// not of its session.
+#[tokio::test(start_paused = true)]
+async fn a_lost_question_does_not_free_a_listed_client() {
+    let stage = Stage::new(InstallType::Personal).await;
+    let peer = Peer::direct(address(CLIENT));
+    stage.world.lists(ZEN);
+    *stage.world.clean_after.lock().expect("held") = REPUTATION_LOOKUP_TIME_MAX * 2;
+    let first = stage.check();
+    first.answers(now() + CONNECTION_TIME_MAX).await;
+    assert_eq!(first.listed_by(), None);
+    *stage.world.clean_after.lock().expect("held") = SOON;
+    sleep(REPUTATION_CLEAN_SILENCE_REMEMBERED).await;
+    assert!(first.is_to_begin_again());
+    let second = stage.checks.begin_again(&peer, &first).expect("one");
+    let waited = timeout(SMTP_LISTING_WAIT_MAX, second.wait_for_lists()).await;
+    waited.expect("in time");
+    assert_eq!(second.refused_by().map(Service::name), Some(ZEN));
 }
 
 #[tokio::test(start_paused = true)]

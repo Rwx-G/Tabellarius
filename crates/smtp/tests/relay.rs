@@ -9,11 +9,14 @@ mod scratch;
 mod support;
 
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scratch::Scratch;
 use support::{Heard, PEER, RELAY, Stage, timed};
-use tabellarius_smtp::Event;
+use tabellarius_smtp::{Event, Outcome};
+use tabellarius_spam::ClientCheck;
+use tabellarius_types::egress::reputation::Service;
 use tabellarius_types::limits::{
     SMTP_COMMAND_TIMEOUT, SMTP_EXCESS_BYTES_MAX, SMTP_GUESSES_MAX, SMTP_IDLE_COMMANDS_MAX,
     SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
@@ -142,6 +145,38 @@ async fn xclient_starts_the_session_afresh_for_another_client() {
 }
 
 /// The lines Postfix writes before each message.
+/// What is known of one client is said of no other one that a relay names, and
+/// stands for that client.
+#[tokio::test]
+async fn each_client_of_xclient_has_a_check_of_its_own() {
+    let scratch = Scratch::open("relay-checks").await;
+    let stage = Stage::new(scratch.store.spool().clone());
+    let list = Service::named("spamhaus-zen").expect("in the catalog");
+    stage.check_clients_with(|| ClientCheck::scripted(list, false, Duration::ZERO, false));
+    let checks: Arc<Mutex<Vec<Option<ClientCheck>>>> = Arc::default();
+    let told = Arc::clone(&checks);
+    stage.answer_with(move |message| {
+        let check = message.session.client_check.clone();
+        told.lock().unwrap().push(check);
+        Outcome::Stored
+    });
+    let of = |address: &str| format!("XCLIENT ADDR={address}\r\n{HELLO}{MESSAGE}{MESSAGE}");
+    let (first, second) = (of(CLIENT), of("198.51.100.8"));
+    let heard = relay_says(&stage, &format!("{HELLO}{first}{second}{second}{first}")).await;
+    assert_eq!(heard.delivered.len(), 8);
+    let asked = std::mem::take(&mut *stage.site.looked_up.lock().unwrap());
+    let asked = asked.iter().map(|peer| match peer.sending_client() {
+        SendingClient::Relayed { address, .. } => address.to_string(),
+        _ => panic!("{peer:?}"),
+    });
+    let asked: Vec<_> = asked.collect();
+    assert_eq!(asked, [CLIENT, "198.51.100.8", CLIENT]);
+    let checks = checks.lock().unwrap();
+    let is_same = |one: usize, other: usize| checks[one].is_some() && checks[one] == checks[other];
+    assert!(is_same(0, 1) && is_same(2, 3) && is_same(2, 5) && is_same(6, 7));
+    assert!(!is_same(0, 2) && !is_same(2, 6) && !is_same(0, 6));
+}
+
 #[tokio::test]
 async fn xforward_commands_add_up_for_the_message_that_follows() {
     let scratch = Scratch::open("xforward").await;

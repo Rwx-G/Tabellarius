@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use tabellarius_types::Clock;
+use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::limits::JOURNAL_PENDING_ROWS_MAX;
 
 use super::*;
@@ -38,6 +40,21 @@ async fn patience(site: &Site, attempt: &Attempt, now: i64) -> Patience {
 async fn wait(site: &Site, attempt: &Attempt, now: i64) {
     let noted = attempt.note_wait(site.store(), now);
     noted.await.expect("journaled");
+    site.commit().await;
+}
+
+struct NoAlerts;
+
+impl AlertSink for NoAlerts {
+    fn raise(&self, _: Alert) {}
+    fn clear(&self, _: &AlertKey) {}
+}
+
+/// One round of the maintenance of the server.
+async fn maintain(site: &Site) {
+    let report = site.store().maintain(&NoAlerts).await.expect("ran");
+    assert!(report.wall_clock_high_water_unix_ms.is_some());
+    prune_greylist(site.store()).await.expect("pruned");
     site.commit().await;
 }
 
@@ -234,7 +251,10 @@ async fn a_network_past_its_share_forgets_nothing_and_has_nobody_new_wait() {
     flood(&site, share - 2, share, AT).await;
     assert_eq!(patience(&site, &next, AT).await, Patience::HasToWait);
     flood(&site, share - 1, share, AT).await;
-    assert_eq!(patience(&site, &next, AT).await, Patience::NoRoom);
+    // Nobody passes before the first of them could.
+    let first = AT - 1 + WAIT;
+    assert_eq!(patience(&site, &next, first - 1).await, Patience::HasToWait);
+    assert_eq!(patience(&site, &next, first).await, Patience::NoRoom);
     // Those that are written past it are of messages judged before.
     flood(&site, 5 * share, 5 * share, AT + 1).await;
     assert_eq!(rows(&site).await, (WRITTEN_PER_NETWORK, 0));
@@ -261,7 +281,7 @@ async fn a_network_past_its_share_forgets_nothing_and_has_nobody_new_wait() {
         noted.expect("journaled");
     }
     site.commit().await;
-    let found = patience(&site, &of_subscriber(share), after).await;
+    let found = patience(&site, &of_subscriber(share), after + WAIT).await;
     assert_eq!(found, Patience::NoRoom);
 }
 
@@ -307,9 +327,83 @@ async fn a_queue_larger_than_the_share_goes_through() {
         let site = Site::open(&format!("greylist-queue-{count}-{batch}")).await;
         let taken = queue_of(&site, count, batch).await;
         println!("a queue of {count}, written by {batch}: taken at each try {taken:?}");
-        assert!(taken[0] <= count.saturating_sub(share), "{taken:?}");
+        assert_eq!(taken[0], 0);
         assert!(taken[1..].iter().all(|taken| *taken == count), "{taken:?}");
     }
+}
+
+/// A program that never comes back has none of its messages taken, however many it
+/// brings at once.
+#[tokio::test]
+async fn a_flood_that_never_comes_back_has_nothing_taken() {
+    for each in [1, GREYLIST_RECIPIENTS_MAX] {
+        let site = Site::open(&format!("greylist-flood-{each}")).await;
+        for number in 0..1_000 {
+            let to: Vec<_> = (0..each)
+                .map(|user| format!("user{number}-{user}@example.org"))
+                .collect();
+            let to: Vec<_> = to.iter().map(String::as_str).collect();
+            let sender = format!("s{number}@spam.example");
+            let one = attempt(&site, &client("203.0.113.9"), Some(&sender), &to);
+            let at = AT + i64::from(number);
+            let found = patience(&site, &one, at).await;
+            assert_eq!(found, Patience::HasToWait, "{number}");
+            one.note_wait(site.store(), at).await.expect("journaled");
+            if number % 25 == 24 {
+                site.commit().await;
+            }
+        }
+    }
+}
+
+/// The maintenance deletes no attempt that may still count, whatever the clock did:
+/// the mark of the store, which it prunes by, is then not the clock that dates them.
+#[tokio::test]
+async fn a_sender_waits_once_whatever_the_clock_did() {
+    const HOUR: i64 = 3_600_000;
+    let mut waited = Vec::new();
+    for (what, ahead_at_first, step) in [
+        ("no step", 0, 0),
+        ("a host suspended for 30 minutes", 0, HOUR / 2),
+        ("a host suspended for 2 hours", 0, 2 * HOUR),
+        ("a host suspended for 3 days", 0, 72 * HOUR),
+        ("a host suspended for 40 days", 0, 40 * 24 * HOUR),
+        (
+            "first started 3 days ahead, then set right",
+            72 * HOUR,
+            -72 * HOUR,
+        ),
+        ("set back by an hour and a half", 0, -HOUR * 3 / 2),
+    ] {
+        let site = Site::open("greylist-mark").await;
+        let clock = site.clock();
+        clock.set(AT + ahead_at_first);
+        maintain(&site).await;
+        clock.set(clock.now_unix_ms() + step);
+        let honest = attempt(&site, &client("198.51.100.7"), SENDER, &[USER]);
+        let (mut waits, mut taken) = (0, 0);
+        // A try every 30 minutes for two days.
+        for _ in 0..96 {
+            let at = clock.now_unix_ms();
+            match patience(&site, &honest, at).await {
+                Patience::HasToWait => {
+                    waits += 1;
+                    wait(&site, &honest, at).await;
+                }
+                _ => {
+                    taken += 1;
+                    take(&site, &honest, at).await;
+                }
+            }
+            for _ in 0..3 {
+                clock.elapse(Duration::from_secs(600));
+                maintain(&site).await;
+            }
+        }
+        println!("{what}: deferred {waits} times of 96, taken {taken}");
+        waited.push((what, waits));
+    }
+    assert!(waited.iter().all(|(_, waits)| *waits == 1), "{waited:?}");
 }
 
 /// A neighbour that fills the share of the network between two tries.
@@ -366,8 +460,7 @@ async fn a_clock_that_was_ahead_has_nobody_wait_until_its_date() {
         let back = attempt(&site, &client("192.0.2.200"), None, &["user02@example.org"]);
         take(&site, &back, ahead).await;
         if is_pruned {
-            prune_greylist(site.store(), AT).await.expect("pruned");
-            site.commit().await;
+            maintain(&site).await;
             assert_eq!(rows(&site).await, (0, 0));
         }
         assert_eq!(patience(&site, &one, AT).await, Patience::HasToWait);
@@ -443,6 +536,8 @@ async fn a_full_table_forgets_nobody_and_has_nobody_new_wait() {
     assert_eq!(patience(&site, &back, AT + WAIT).await, Patience::Known);
 
     // There is room again once they are past their time, before they are pruned.
+    maintain(&site).await;
+    site.clock().elapse(GREYLIST_ATTEMPT_RETENTION);
     let after = AT + milliseconds(GREYLIST_ATTEMPT_RETENTION);
     assert_eq!(patience(&site, &late, after).await, Patience::HasToWait);
     wait(&site, &late, after).await;
@@ -452,18 +547,15 @@ async fn a_full_table_forgets_nobody_and_has_nobody_new_wait() {
     let mut slices = 0;
     while rows(&site).await.0 > 1 {
         let before = rows(&site).await.0;
-        let pruned = prune_greylist(site.store(), after).await;
-        pruned.expect("pruned");
-        site.commit().await;
+        maintain(&site).await;
         let left = rows(&site).await.0;
         assert!(left < before && before - left <= GREYLIST_ROWS_PER_PRUNE);
         slices += 1;
     }
     assert!(slices > 1);
     assert_eq!(rows(&site).await, (1, 1));
-    let kept = AT + milliseconds(GREYLIST_CLIENT_RETENTION);
-    prune_greylist(site.store(), kept).await.expect("pruned");
-    site.commit().await;
+    site.clock().elapse(GREYLIST_CLIENT_RETENTION);
+    maintain(&site).await;
     assert_eq!(rows(&site).await, (0, 0));
 }
 

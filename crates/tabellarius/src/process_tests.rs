@@ -4433,6 +4433,7 @@ fn the_maintenance_job_closes_an_idle_account_database() {
             crate::maintenance::auth_of_nobody(),
             |_| None,
             scrubber(),
+            Arc::clone(&clock) as _,
             Duration::from_millis(5),
         ));
         timeout(harness::PATIENCE, async {
@@ -4474,6 +4475,7 @@ fn the_maintenance_job_deletes_the_old_rows_of_the_rejection_log() {
             crate::maintenance::auth_of_nobody(),
             |_| None,
             scrubber(),
+            Arc::clone(&clock) as _,
             Duration::from_millis(5),
         ));
         let left = timeout(harness::PATIENCE, async {

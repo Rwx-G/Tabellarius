@@ -1,17 +1,18 @@
 //! What is asked about a client before its message is there: the lists about its
 //! address, and its reverse names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mail_auth_tab::dns::{Answer as Found, Record, RecordType, Resolver};
 use tabellarius_dns::reversed;
 use tabellarius_types::egress::reputation::Service;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
-    CLIENT_CHECKS_AT_ONCE, CLIENT_NAMES_BEFORE_WAIT, CLIENT_NAMES_MAX, CLIENT_NAMES_TIME_MAX,
+    CLIENT_CHECKS_AT_ONCE, CLIENT_NAMES_BEFORE_WAIT, CLIENT_NAMES_MAX, CLIENT_NAMES_PER_NETWORK,
+    CLIENT_NAMES_TIME_MAX,
 };
 use tabellarius_types::peer::{Peer, SendingClient};
 use tokio::sync::{Semaphore, watch};
@@ -20,7 +21,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::dynamic::is_dynamic;
 use crate::compute::now;
-use crate::greylist::Client;
+use crate::greylist::{Client, network};
 use crate::reputation::{Answer, Confidence, Reputation};
 
 /// Starts the checks of clients.
@@ -28,8 +29,69 @@ use crate::reputation::{Answer, Confidence, Reputation};
 pub struct ClientChecks {
     reputation: Arc<Reputation>,
     resolver: Arc<dyn Resolver>,
-    /// The clients whose names are looked at, at once.
-    turns: Arc<Semaphore>,
+    turns: Arc<NameTurns>,
+}
+
+/// The turns of the clients whose names are looked at. Those of one network have a
+/// few of them at most: its zone can have each last as long as it may.
+struct NameTurns {
+    of_all: Semaphore,
+    /// Those of each network that has clients here, with how many it has.
+    of_networks: Mutex<BTreeMap<IpAddr, (usize, Arc<Semaphore>)>>,
+}
+
+impl NameTurns {
+    fn new() -> Self {
+        Self {
+            of_all: Semaphore::new(CLIENT_CHECKS_AT_ONCE),
+            of_networks: Mutex::default(),
+        }
+    }
+
+    fn of_networks(&self) -> MutexGuard<'_, BTreeMap<IpAddr, (usize, Arc<Semaphore>)>> {
+        // Nothing panics while it is held.
+        self.of_networks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Does `work` for the client at `address` once it has its turn.
+    async fn in_turn<T>(&self, address: IpAddr, work: impl Future<Output = T>) -> T {
+        let (_present, of_network) = Present::enter(self, network(address));
+        // They fail when they are closed, which nobody does. That of the network
+        // first: who waits for it takes none of the others.
+        let _turns = (of_network.acquire().await, self.of_all.acquire().await);
+        work.await
+    }
+}
+
+/// A client whose name is looked at, or waits for its turn.
+struct Present<'a> {
+    turns: &'a NameTurns,
+    network: IpAddr,
+}
+
+impl<'a> Present<'a> {
+    fn enter(turns: &'a NameTurns, network: IpAddr) -> (Self, Arc<Semaphore>) {
+        let mut networks = turns.of_networks();
+        let (count, of_network) = networks
+            .entry(network)
+            .or_insert_with(|| (0, Arc::new(Semaphore::new(CLIENT_NAMES_PER_NETWORK))));
+        *count += 1;
+        (Self { turns, network }, Arc::clone(of_network))
+    }
+}
+
+impl Drop for Present<'_> {
+    fn drop(&mut self) {
+        let mut networks = self.turns.of_networks();
+        if let Some((count, _)) = networks.get_mut(&self.network) {
+            *count -= 1;
+            if *count == 0 {
+                networks.remove(&self.network);
+            }
+        }
+    }
 }
 
 /// What the reverse zone of a client says of it.
@@ -50,7 +112,7 @@ pub(crate) enum ReverseName {
 }
 
 /// What the lists said so far.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Heard {
     /// Those that refuse clients and are worth a wait, until they answered.
     awaited: Vec<&'static Service>,
@@ -69,7 +131,7 @@ struct UnderWay {
     is_relayed: bool,
     heard: watch::Receiver<Heard>,
     name: watch::Receiver<Option<ReverseName>>,
-    tasks: [AbortHandle; 2],
+    tasks: Vec<AbortHandle>,
 }
 
 impl Drop for UnderWay {
@@ -104,7 +166,7 @@ impl ClientChecks {
         Self {
             reputation,
             resolver,
-            turns: Arc::new(Semaphore::new(CLIENT_CHECKS_AT_ONCE)),
+            turns: Arc::new(NameTurns::new()),
         }
     }
 
@@ -128,11 +190,31 @@ impl ClientChecks {
     /// Asks about the client of `peer`, in tasks of its own. None when there is
     /// nothing to ask.
     pub fn begin(&self, peer: &Peer) -> Option<ClientCheck> {
+        self.begin_with(peer, Heard::default(), None)
+    }
+
+    /// As [`ClientChecks::begin`], for what `earlier`, a check of the same client,
+    /// found nobody to say. The rest stands as it is.
+    pub fn begin_again(&self, peer: &Peer, earlier: &ClientCheck) -> Option<ClientCheck> {
+        let mut heard = earlier.0.heard.borrow().clone();
+        heard.answers.retain(|answer| !answer.opinion.is_passing());
+        let name = earlier.0.name.borrow().clone();
+        let name = name.filter(|name| *name != ReverseName::Unavailable);
+        self.begin_with(peer, heard, name)
+    }
+
+    /// Asks what is neither in `heard` nor in `name`.
+    fn begin_with(
+        &self,
+        peer: &Peer,
+        mut heard: Heard,
+        name: Option<ReverseName>,
+    ) -> Option<ClientCheck> {
         let (address, is_relayed) = self.judged(peer)?;
-        let (tell, heard) = watch::channel(Heard {
-            awaited: self.reputation.worth_waiting_for(address),
-            ..Heard::default()
-        });
+        let answered: Vec<_> = heard.answers.iter().map(|answer| answer.service).collect();
+        heard.awaited = self.reputation.worth_waiting_for(address);
+        heard.awaited.retain(|service| !answered.contains(service));
+        let (tell, heard) = watch::channel(heard);
         let reputation = Arc::clone(&self.reputation);
         let asked = tokio::spawn(async move {
             let told = |answer: Answer| {
@@ -144,24 +226,39 @@ impl ClientChecks {
                     heard.answers.push(answer);
                 });
             };
-            reputation.ask_about_client(address, told).await;
+            let asked = reputation.ask_about_client(address, &answered, told);
+            asked.await;
         });
-        let (tell, name) = watch::channel(None);
-        let resolver = Arc::clone(&self.resolver);
-        let turns = Arc::clone(&self.turns);
-        let named = tokio::spawn(async move {
-            // It fails when they are closed, which nobody does.
-            let _turn = turns.acquire().await;
-            let until = now() + CLIENT_NAMES_TIME_MAX;
-            tell.send_replace(Some(reverse_name(resolver, address, until).await));
-        });
+        let mut tasks = vec![asked.abort_handle()];
+        let is_named = name.is_some();
+        let (tell, name) = watch::channel(name);
+        if !is_named {
+            let resolver = Arc::clone(&self.resolver);
+            let turns = Arc::clone(&self.turns);
+            let named = tokio::spawn(async move {
+                let look = async {
+                    let until = now() + CLIENT_NAMES_TIME_MAX;
+                    reverse_name(resolver, address, until).await
+                };
+                tell.send_replace(Some(turns.in_turn(address, look).await));
+            });
+            tasks.push(named.abort_handle());
+        }
         Some(ClientCheck(Arc::new(UnderWay {
             address,
             is_relayed,
             heard,
             name,
-            tasks: [asked.abort_handle(), named.abort_handle()],
+            tasks,
         })))
+    }
+}
+
+#[cfg(test)]
+impl ClientChecks {
+    /// The networks with a client whose name is looked at, or waits for its turn.
+    pub(super) fn networks_present(&self) -> usize {
+        self.turns.of_networks().len()
     }
 }
 
@@ -193,7 +290,26 @@ impl ClientCheck {
             is_relayed: false,
             heard,
             name,
-            tasks: [asked.abort_handle(), asked.abort_handle()],
+            tasks: vec![asked.abort_handle()],
+        }))
+    }
+
+    /// Of a client about which `list` had nothing to say.
+    pub fn without_answer(list: &'static Service) -> Self {
+        let (_, heard) = watch::channel(Heard {
+            answers: vec![Answer {
+                service: list,
+                opinion: crate::reputation::Opinion::Unavailable,
+            }],
+            ..Heard::default()
+        });
+        let (_, name) = watch::channel(None);
+        Self(Arc::new(UnderWay {
+            address: IpAddr::from([192, 0, 2, 1]),
+            is_relayed: false,
+            heard,
+            name,
+            tasks: Vec::new(),
         }))
     }
 }
@@ -227,6 +343,17 @@ impl ClientCheck {
         let is_over = |heard: &Heard| heard.refuses.is_some() || heard.awaited.is_empty();
         // It fails when all the answers are there.
         let _ = heard.wait_for(is_over).await;
+    }
+
+    /// Whether it is over, refuses nobody, and something of the client is not known
+    /// for a reason that may have passed ([`ClientChecks::begin_again`]).
+    pub fn is_to_begin_again(&self) -> bool {
+        let is_over = |is_closed: Result<bool, _>| is_closed.is_err();
+        let is_over = is_over(self.0.heard.has_changed()) && is_over(self.0.name.has_changed());
+        let heard = self.0.heard.borrow();
+        let is_unnamed = *self.0.name.borrow() == Some(ReverseName::Unavailable);
+        let is_unheard = |answer: &Answer| answer.opinion.is_passing();
+        is_over && heard.refuses.is_none() && (is_unnamed || heard.answers.iter().any(is_unheard))
     }
 
     /// Whether a Trusted relay told who the client is.
