@@ -276,7 +276,8 @@ fn no_second_message_is_smuggled_in_directly_or_through_another_server() {
 }
 
 /// What the other server sent to this one and was answered since its log was
-/// `from` long, once it said goodbye: `>` and `<` begin the lines.
+/// `from` long, once it said goodbye and heard what became of its message: `>` and
+/// `<` begin the lines.
 fn dialogue_since(from: usize) -> Vec<String> {
     let path = std::env::var(PEER_LOG).expect("the log of the mail server");
     let mut dialogue = Vec::new();
@@ -295,7 +296,10 @@ fn dialogue_since(from: usize) -> Vec<String> {
         dialogue.iter().any(|line| line == "> QUIT")
     });
     dialogue
+        // It may say goodbye before the reply to the message has come.
+        let mut after_the_message = dialogue.iter().skip_while(|line| *line != "> .");
 }
+            && after_the_message.any(|line| line.starts_with("< "))
 
 fn length_of_the_log() -> usize {
     let path = std::env::var(PEER_LOG).expect("the log of the mail server");
