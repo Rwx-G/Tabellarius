@@ -129,7 +129,7 @@ async fn a_goodbye_closes_an_idle_connection_at_once() {
     connection.ended().await.expect("a clean end");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_goodbye_lets_the_request_under_way_finish() {
     let mut connection = Connection::open(LIMITS);
     connection
@@ -197,7 +197,7 @@ async fn a_peer_that_never_finishes_its_headers_is_closed() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_idle_connection_is_closed_after_the_header_timeout() {
     let mut connection = Connection::open(ConnectionLimits {
         header_timeout: SHORT,
@@ -208,7 +208,7 @@ async fn an_idle_connection_is_closed_after_the_header_timeout() {
     assert!(received.ends_with("hello"), "{received}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_request_past_its_time_is_answered_with_a_problem() {
     let limits = ConnectionLimits {
         request_timeout: SHORT / 4,
