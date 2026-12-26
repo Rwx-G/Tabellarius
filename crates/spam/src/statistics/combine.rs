@@ -129,10 +129,30 @@ const _: () = assert!(
         < Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths()
 );
 
-/// The most points for spam that is known this well, from 0 to 1.
-fn most_known(share: f64) -> Score {
-    let more = Score::hundredths(MOST.in_hundredths() - MOST_OF_FEW.in_hundredths());
-    MOST_OF_FEW + part_of(more, share)
+/// How much weight an account gives to what it learned, by how much that is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Weights {
+    /// Up to so many examples of a label it has few.
+    pub enough: u32,
+    /// From so many of each on, what they say has all its weight.
+    pub sure: u32,
+    /// The most points for spam that few examples give.
+    pub few: Score,
+}
+
+impl Weights {
+    /// Those of the server. The others are for who measures what they are worth.
+    pub const IN_USE: Self = Self {
+        enough: SPAM_EXAMPLES_ENOUGH,
+        sure: SPAM_EXAMPLES_SURE,
+        few: MOST_OF_FEW,
+    };
+
+    /// The most points for spam that is known this well, from 0 to 1.
+    fn most_known(&self, share: f64) -> Score {
+        let more = Score::hundredths(MOST.in_hundredths() - self.few.in_hundredths());
+        self.few + part_of(more, share)
+    }
 }
 
 /// How far `value` is on the way from `none` to `all`, from 0 to 1.
@@ -325,22 +345,113 @@ impl Known<'_> {
         Some(f64::midpoint(1.0, spam - wanted))
     }
 
-    /// The points for spam. The more examples of spam have the words it is told by,
-    /// the more there are: one alone may have been a mistake, or the copy of a letter
-    /// the account wants. None for a message that is not like spam by all of them, as
-    /// `probability` says.
-    fn against(&self, probability: f64) -> Score {
+    /// The points for spam by the words that one example of spam has at least, two, and
+    /// so on: the more have them, the more they are worth. One alone may have been a
+    /// mistake, or the copy of a letter the account wants. None for a message that is not
+    /// like spam by all of them, as `probability` says.
+    fn against(&self, probability: f64) -> Vec<(u32, Score)> {
         let points = |probability: f64| POINTS.iter().find(|(from, _)| probability >= *from);
         if points(probability).is_none() {
-            return Score::ZERO;
+            return Vec::new();
         }
         let of = |several: u32| {
             let (_, points) = points(self.probability(several)?)?;
-            let share = way(several.into(), (1.0, SPAM_EXAMPLES_SEVERAL.into()));
-            Some((*points).min(most_known(share)))
+            Some((several, *points))
         };
-        let points = (1..=SPAM_EXAMPLES_SEVERAL).filter_map(of);
-        points.max().unwrap_or(Score::ZERO)
+        (1..=SPAM_EXAMPLES_SEVERAL).filter_map(of).collect()
+    }
+}
+
+/// What the examples say of a message, before it is weighed.
+///
+/// `Debug` shows no word of it.
+#[derive(Clone, Default)]
+pub struct Compared {
+    /// None when too little of the message is known.
+    probability: Option<f64>,
+    says: Says,
+    words: Vec<String>,
+}
+
+/// Which way the examples point.
+#[derive(Clone)]
+enum Says {
+    /// The points a message has for being like wanted mail, once enough is known.
+    Wanted {
+        points: Score,
+        least: u32,
+    },
+    Spam(Against),
+}
+
+impl Default for Says {
+    fn default() -> Self {
+        Self::Wanted {
+            points: Score::ZERO,
+            least: 0,
+        }
+    }
+}
+
+/// What speaks against a message, and how well it is known.
+#[derive(Clone)]
+struct Against {
+    /// See [`Known::against`].
+    points: Vec<(u32, Score)>,
+    /// How many examples there are of the label that has fewer.
+    least: u32,
+    has_others: bool,
+    /// How much of what its words are in spam they are in wanted mail.
+    familiar: f64,
+    /// How much of what the account knows of an author it wants is spam.
+    of_the_author: f64,
+}
+
+impl fmt::Debug for Compared {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Compared")
+            .field("probability", &self.probability)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Against {
+    fn weighed(&self, weights: &Weights) -> Score {
+        let points = self.points.iter().map(|(several, points)| {
+            let share = way(f64::from(*several), (1.0, f64::from(SPAM_EXAMPLES_SEVERAL)));
+            (*points).min(weights.most_known(share))
+        });
+        let points = points.max().unwrap_or(Score::ZERO);
+        let enough = (weights.enough.into(), weights.sure.into());
+        let known = way(self.least.into(), enough).min(way(self.familiar, FAMILIAR));
+        let trust = trust(share_of(self.least, weights), self.has_others);
+        let points = part_of(points, trust).min(weights.most_known(known));
+        part_of(points, self.of_the_author)
+    }
+}
+
+/// How much of the examples an account needs there are, from 0 to 1.
+fn share_of(least: u32, weights: &Weights) -> f64 {
+    f64::from(least.min(weights.enough)) / f64::from(weights.enough)
+}
+
+impl Compared {
+    /// What it comes to with these `weights`.
+    pub fn weighed(self, weights: &Weights) -> Judgement {
+        Judgement {
+            points: self.points(weights),
+            probability: self.probability,
+            words: self.words,
+        }
+    }
+
+    /// The points of the message with these `weights`.
+    pub fn points(&self, weights: &Weights) -> Score {
+        match &self.says {
+            Says::Wanted { points, least } => part_of(*points, share_of(*least, weights)),
+            Says::Spam(against) => against.weighed(weights),
+        }
     }
 }
 
@@ -361,10 +472,15 @@ impl Known<'_> {
 /// assert_eq!((judgement.points, judgement.probability), (Score::ZERO, None));
 /// ```
 pub fn judge(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Judgement {
+    compare(tokens, learned, others).weighed(&Weights::IN_USE)
+}
+
+/// What [`judge`] weighs: the same for any [`Weights`].
+pub fn compare(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Compared {
     let spam = Label::new(learned.examples.spam, others.spam.as_ref());
     let wanted = Label::new(learned.examples.wanted, others.wanted.as_ref());
     if spam.all() == 0.0 || wanted.all() == 0.0 {
-        return Judgement::default();
+        return Compared::default();
     }
     let own_spam_rate = |own: Counts| rate(own.spam, learned.examples.spam);
     let own_wanted_rate = |own: Counts| rate(own.wanted, learned.examples.wanted);
@@ -421,34 +537,32 @@ pub fn judge(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Judgeme
         wanteds: wanted.all(),
     };
     let Some(probability) = message.probability(1) else {
-        return Judgement::default();
+        return Compared::default();
     };
 
     let least = learned.examples.spam.min(learned.examples.wanted);
-    let share = f64::from(least.min(SPAM_EXAMPLES_ENOUGH)) / f64::from(SPAM_EXAMPLES_ENOUGH);
-    // How much of what the account knows of a proved author is spam.
     let is_author_wanted = tokens.is_author_proved && author.wanted > 0;
     let (spam_rate, wanted_rate) = (own_spam_rate(author), own_wanted_rate(author));
     let below = POINTS_OF_WANTED.iter().find(|(to, _)| probability <= *to);
-    let points = match below {
-        Some((_, points)) if is_author_wanted && spam_rate < wanted_rate => part_of(*points, share),
-        Some(_) => Score::ZERO,
-        None => {
-            let has_others = others.spam.is_some() && others.wanted.is_some();
-            let enough = (SPAM_EXAMPLES_ENOUGH.into(), SPAM_EXAMPLES_SURE.into());
-            let familiar = if in_spam > 0.0 {
-                in_both / in_spam
-            } else {
-                1.0
-            };
-            let known = way(least.into(), enough).min(way(familiar, FAMILIAR));
-            let points = part_of(message.against(probability), trust(share, has_others));
-            let points = points.min(most_known(known));
-            match is_author_wanted {
-                true => part_of(points, spam_rate / (spam_rate + wanted_rate)),
-                false => points,
-            }
-        }
+    let says = match below {
+        Some((_, points)) if is_author_wanted && spam_rate < wanted_rate => Says::Wanted {
+            points: *points,
+            least,
+        },
+        Some(_) => Says::default(),
+        None => Says::Spam(Against {
+            points: message.against(probability),
+            least,
+            has_others: others.spam.is_some() && others.wanted.is_some(),
+            familiar: match in_spam > 0.0 {
+                true => in_both / in_spam,
+                false => 1.0,
+            },
+            of_the_author: match is_author_wanted {
+                true => spam_rate / (spam_rate + wanted_rate),
+                false => 1.0,
+            },
+        }),
     };
     let is_like_spam = probability >= UNKNOWN;
     let words = message.telling.iter();
@@ -457,9 +571,9 @@ pub fn judge(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Judgeme
         .filter_map(|it| it.words)
         .take(SPAM_WORDS_NAMED_MAX)
         .map(str::to_owned);
-    Judgement {
-        points,
+    Compared {
         probability: Some(probability),
+        says,
         words: words.collect(),
     }
 }

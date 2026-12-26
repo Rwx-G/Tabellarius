@@ -21,6 +21,7 @@ mod header;
 mod lookups;
 mod sender;
 mod signed;
+mod stand_in;
 #[cfg(test)]
 mod tests;
 mod weigh;
@@ -47,6 +48,7 @@ use tokio::time::{Instant, timeout_at};
 pub use forwarders::TrustedForwarders;
 pub use header::Authentication;
 pub use sender::{SenderCheck, SenderChecks};
+pub use stand_in::SaidByAnother;
 
 use crate::author::author;
 use crate::compute::{Compute, now};
@@ -74,6 +76,23 @@ enum Outcome {
 }
 
 impl Outcome {
+    const ALL: [Self; 7] = [
+        Self::None,
+        Self::Pass,
+        Self::Fail,
+        Self::SoftFail,
+        Self::Neutral,
+        Self::TempError,
+        Self::PermError,
+    ];
+
+    /// The one a server wrote as `word`. One that is not known says nothing.
+    fn from_word(word: &str) -> Self {
+        let mut all = Self::ALL.into_iter();
+        all.find(|outcome| outcome.word() == word)
+            .unwrap_or(Self::None)
+    }
+
     const fn word(self) -> &'static str {
         match self {
             Self::None => "none",

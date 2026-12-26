@@ -1,21 +1,30 @@
 #!/bin/sh
-# Measures the content layer of the spam filter on your own mail: what share of
-# your spam and of your honest mail it files in Junk, and for which signs.
+# Measures the spam filter on your own mail: how much of your spam it finds, how
+# much of your wanted mail it takes for spam, and for which signs.
 #
-#   sh scripts/score-mail.sh [--learn] SPAM_DIR HAM_DIR
+#   sh scripts/score-mail.sh --learn SPAM WANTED
 #
-# Each directory is a Maildir or a tree of files with one message each. They
-# are mounted read only in a container without a network, and only shares are
-# printed: never a text, a subject, an address, a domain, or the name or the
-# place of a file, not in an error either. A file that cannot be judged is
-# counted, by why. Keep the mail outside of the repository.
+# Each is a file of many messages (mbox), a Maildir, or a tree of files with one
+# message each. To export them:
+#   Thunderbird: compact the folder, then take its file without an ending under
+#     ImapMail/ or Mail/ of the profile (Help, Troubleshooting Information);
+#   Dovecot: ~/Maildir/.Junk is the spam and ~/Maildir/cur the wanted mail.
 #
-# With --learn, the statistics learn from the older two thirds of the mail, by the
-# dates of the messages, and judge the rest: with a few examples and with many,
-# and with words taken together within two distances.
+# An account learns from the first messages of each kind by their dates, a few and
+# then more, and the filter judges the later ones with every layer that needs no
+# network. It prints how many are in Junk or refused, for each number of examples
+# and for other settings of the statistics, and what the numbers do not say. Of more
+# than 50,000 messages it takes that many by a draw.
 #
-# No reputation service is asked, who sent a message is not checked and, without
-# --learn, no word is learned, so the scores of spam are lower than those of a server.
+# Without --learn it measures the content layer alone: no word is learned and nobody
+# is asked who sent a message. --learn --window WORDS takes words together within
+# another distance.
+#
+# The mail is mounted read only in a container without a network, which writes to its
+# memory alone, and only counts and shares are printed: never a text, a subject, an
+# address, a domain, or the name or the place of a file, not in an error either. A
+# message that cannot be judged is counted, by why. Keep the mail outside of the
+# repository.
 #
 # The first run builds the program in the CI image, with the network and
 # without the mail. TABELLARIUS_TARGET_VOLUME names the volume of the build
@@ -30,18 +39,35 @@ LEARN=
 if [ "${1:-}" = --learn ]; then
   LEARN=--learn
   shift
+  if [ "${1:-}" = --window ]; then
+    case "${2:-}" in
+    [1-9] | 10) LEARN="--learn --window $2" ;;
+    *)
+      echo "the window has 1 to 10 words" >&2
+      exit 2
+      ;;
+    esac
+    shift 2
+  fi
 fi
 if [ $# -ne 2 ]; then
-  echo "usage: sh scripts/score-mail.sh [--learn] SPAM_DIR HAM_DIR" >&2
+  echo "usage: sh scripts/score-mail.sh [--learn [--window WORDS]] SPAM WANTED" >&2
   exit 2
 fi
 
-# The place of the directory $1 as Docker takes it; $2 says which one it is.
+# The place of the file or directory $1 as Docker takes it; $2 says which one it is.
 place_of() {
-  if ! (cd "$1" 2>/dev/null && (pwd -W 2>/dev/null || pwd)); then
-    echo "the $2 directory cannot be opened" >&2
+  directory=$1
+  file=
+  if [ -f "$1" ]; then
+    directory=$(dirname "$1")
+    file=/$(basename "$1")
+  fi
+  if ! directory=$(cd "$directory" 2>/dev/null && (pwd -W 2>/dev/null || pwd)); then
+    echo "the $2 folder or file cannot be opened" >&2
     exit 1
   fi
+  printf '%s\n' "$directory$file"
 }
 SPAM=$(place_of "$1" first)
 HAM=$(place_of "$2" second)
@@ -84,16 +110,18 @@ stop() {
 RUNNING=
 trap '[ -z "$RUNNING" ] || stop; exit 130' HUP INT TERM
 
-# What Docker says of a mount that fails has its path in it.
+# What Docker says of a mount that fails has its path in it. No more swap than memory
+# is no swap: what the program holds of the mail reaches no disk.
 docker run --rm --init --name "$NAME" --platform linux/amd64 --network none --read-only \
   --log-driver none --cap-drop ALL --security-opt no-new-privileges \
-  --cap-add DAC_READ_SEARCH \
+  --cap-add DAC_READ_SEARCH --ulimit=core=0 --pids-limit=256 \
+  --memory=4g --memory-swap=4g --tmpfs=/tmp:rw,nosuid,nodev,noexec,size=1g \
   --mount "type=bind,\"source=$SPAM\",target=/mail/spam,readonly" \
   --mount "type=bind,\"source=$HAM\",target=/mail/ham,readonly" \
   -v "$TARGET:/target:ro" "$IMAGE" \
   /target/release/examples/score_mail $LEARN /mail/spam /mail/ham 2>/dev/null &
 RUNNING=$!
 if ! wait "$RUNNING"; then
-  echo "the mail could not be measured: a directory has no message that can be read, or Docker cannot mount it" >&2
+  echo "the mail could not be measured: a folder has no message that can be read, Docker cannot mount it, or 4 GiB of memory are not enough" >&2
   exit 1
 fi

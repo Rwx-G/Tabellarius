@@ -105,7 +105,8 @@ mod test_support;
 mod texts;
 
 pub use authentication::{
-    Authentication, SenderAuthentication, SenderCheck, SenderChecks, TrustedForwarders,
+    Authentication, SaidByAnother, SenderAuthentication, SenderCheck, SenderChecks,
+    TrustedForwarders,
 };
 pub use author::{AlignedBy, Author, AuthorProof, author};
 pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};

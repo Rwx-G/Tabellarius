@@ -20,7 +20,7 @@ mod layer;
 pub(crate) mod server;
 mod tokens;
 
-pub use combine::{Counts, Judgement, Learned, Supplement, judge};
+pub use combine::{Compared, Counts, Judgement, Learned, Supplement, Weights, compare, judge};
 pub use examples::{
     Example, Label, Source, Training, TrainingError, build_counts, is_outdated, learned, train,
     untrain,

@@ -145,7 +145,7 @@ fn after(bytes: &[u8], what: &[u8]) -> Option<usize> {
 
 /// The header of the message of `bytes`; none when it is too long to be
 /// checked.
-fn header_of(bytes: &[u8]) -> Option<&[u8]> {
+pub(super) fn header_of(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.starts_with(b"\r\n") {
         return Some(&[]);
     }
@@ -164,7 +164,7 @@ fn values<'h>(header: &'h [u8], name: &str) -> impl Iterator<Item = &'h [u8]> {
 }
 
 /// The domains `From` names in `header`, every one of its fields read.
-fn authors_of(header: &[u8], budget: &Budget) -> Result<Authors, Stopped> {
+pub(super) fn authors_of(header: &[u8], budget: &Budget) -> Result<Authors, Stopped> {
     let mut domains: Vec<DomainName> = Vec::new();
     let (mut is_unreadable, mut are_many) = (false, false);
     let mut from_fields = 0;
@@ -212,7 +212,7 @@ fn authors_of(header: &[u8], budget: &Budget) -> Result<Authors, Stopped> {
 
 /// The name between the angle brackets of the one `List-Id` of `header`
 /// (RFC 2919), in lower case; none when it could be read as another.
-fn list_of(header: &[u8]) -> Option<String> {
+pub(super) fn list_of(header: &[u8]) -> Option<String> {
     let mut ids = values(header, "List-Id");
     let (Some(value), None) = (ids.next(), ids.next()) else {
         return None;

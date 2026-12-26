@@ -115,7 +115,7 @@ context:
 
 **The first day.** No statistics are shipped: they would be old, in English, made of the mail of others, and public, so a list of good words for spammers. The other layers do the work, and this one starts with the import (6.5).
 
-**Measures.** The synthetic corpus holds directions, not quality: train on some of a kind, judge the others. `score-mail.sh --learn` sorts the owner's export by date, trains on the older two thirds, judges the rest, with 25 to 1,000 examples of each label and windows of 3 and 5. It prints shares alone, with and without this layer. The constants are fixed on that; if the owner has not run it, they stay initial and the report says so. Points below zero need authentication, which it does not have.
+**Measures.** The synthetic corpus holds directions, not quality: train on some of a kind, judge the others. `score-mail.sh --learn` sorts the owner's export by date, trains on the first 0 to 400 messages of each label and judges the later ones with every layer that needs no network. It prints counts and shares alone, for the constants in use and for others. The constants are fixed on that; if the owner has not run it, they stay initial and the report says so. Points below zero need authentication, which it does not have.
 
 **Criteria read otherwise than written:**
 - *"Effective on day one"* is a promise of the whole filter with the import, not of this layer.

@@ -1,56 +1,91 @@
-//! What the content layer of the filter gives to the mail of two directories,
-//! one of spam and one of honest mail, as shares. It is for an owner who
-//! measures it on an export of their own mail, which `scripts/score-mail.sh`
-//! does in a container without a network. With `--learn` it measures the
-//! statistics as well: they learn from the older two thirds of the mail and judge
-//! the rest.
+//! What the filter gives to the mail of two folders, one of spam and one of honest
+//! mail, as shares. It is for an owner who measures it on an export of their own mail,
+//! which `scripts/score-mail.sh` does in a container without a network.
+//!
+//! By itself it measures the content layer alone. With `--learn` an account learns from
+//! the first messages, and all the layers that need no network judge the later ones
+//! ([`learning`]).
 //!
 //! Nothing of a message is written, nor its name or its place, whatever fails:
 //! a failure is counted. A test here holds that on a planted mailbox.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+#[path = "score_mail/learning.rs"]
+mod learning;
+#[path = "score_mail/mailbox.rs"]
+mod mailbox;
+
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs;
-use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::panic::{self, UnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
-use tabellarius_spam::content::Content;
-use tabellarius_spam::statistics::{
-    Counts, Judgement, Learned, Said, Supplement, Tokens, judge as compare,
-};
+use tabellarius_sandbox::{Role, run};
 use tabellarius_spam::{AuthorProof, MessageContent, Score, ServerFindings};
 use tabellarius_types::limits::{
-    SPAM_EXAMPLES_ENOUGH, SPAM_EXAMPLES_PER_LABEL_MAX, SPAM_JUNK_THRESHOLD_DEFAULT,
-    SPAM_REFUSAL_THRESHOLD_DEFAULT, SPAM_TOKEN_WINDOW,
+    SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_REFUSAL_THRESHOLD_DEFAULT, SPAM_TOKEN_WINDOW,
 };
 
-/// No message this server takes is larger by far.
-const FILE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+use learning::{How, learn};
+use mailbox::{Failures, Place, fails, places, read};
 
 /// The points at which a new step begins, in hundredths.
 const STEPS: [i32; 6] = [1, 200, 400, 600, 800, 1_000];
 
 const _: () = assert!(STEPS[3] == Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths());
 
+const USAGE: &str = "usage: score_mail [--learn [--window WORDS]] SPAM HONEST_MAIL";
+
+/// What is asked for.
+struct Asked {
+    /// How to learn, if at all.
+    learns: Option<How>,
+    /// Where the spam and the honest mail are.
+    roots: [OsString; 2],
+}
+
+fn asked(given: Vec<OsString>) -> Option<Asked> {
+    let mut left = given.into_iter().peekable();
+    let mut learns = None;
+    if left.next_if(|it| it == "--learn").is_some() {
+        let window = match left.next_if(|it| it == "--window") {
+            None => SPAM_TOKEN_WINDOW,
+            Some(_) => left.next()?.to_str()?.parse().ok()?,
+        };
+        if !(1..=10).contains(&window) {
+            return None;
+        }
+        learns = Some(How {
+            window,
+            judging_time: learning::JUDGING_TIME_MAX,
+            before: |_| {},
+        });
+    }
+    let roots = [left.next()?, left.next()?];
+    let is_all = left.next().is_none();
+    is_all.then_some(Asked { learns, roots })
+}
+
 fn main() -> ExitCode {
+    let given: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Before there is another thread.
+    if given.first().is_some_and(|first| first == learning::CHILD) {
+        run(Role::Image);
+    }
     // The text of a panic may quote what was being read.
     panic::set_hook(Box::new(|_| {}));
-    let given: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let learns = given.first().is_some_and(|first| first == "--learn");
-    let [spam, ham] = &given[usize::from(learns)..] else {
-        eprintln!("two directories are needed: one of spam, one of honest mail");
+    let Some(Asked { learns, roots }) = asked(given) else {
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let directories = [spam.as_ref(), ham.as_ref()];
-    if learns {
-        return learn(directories, tokens, &mut io::stdout());
+    let roots = roots.each_ref().map(Path::new);
+    match learns {
+        Some(how) => learn(roots, &learning::scratch(), how, &mut io::stdout()),
+        None => measure(roots, judge, &mut io::stdout()),
     }
-    measure(directories, judge, &mut io::stdout())
 }
 
 fn judge(bytes: &[u8]) -> ServerFindings {
@@ -63,8 +98,7 @@ fn judge(bytes: &[u8]) -> ServerFindings {
 struct Side {
     scores: Vec<Score>,
     signals: BTreeMap<String, usize>,
-    /// The files no score comes from, by why.
-    failures: BTreeMap<&'static str, usize>,
+    failures: Failures,
 }
 
 /// Writes the shares of the mail in `directories`, spam and honest, by what
@@ -76,8 +110,8 @@ fn measure(
 ) -> ExitCode {
     let sides = directories.map(|directory| {
         let mut side = Side::default();
-        for file in files(directory, &mut side) {
-            side.add(&file, judge);
+        for place in places(directory, &mut side.failures) {
+            side.add(&place, judge);
         }
         side
     });
@@ -93,75 +127,14 @@ fn measure(
     }
 }
 
-/// Whether `file` is one that a program keeps beside the mail: the index of
-/// Thunderbird, or what the Finder of a Mac writes in each folder.
-fn is_of_a_program(file: &Path) -> bool {
-    file.extension().is_some_and(|it| it == "msf") || file.ends_with(".DS_Store")
-}
-
-/// The files of `directory` and those below it, but for those of programs. Of a
-/// Maildir only the messages: the other files are those of its server.
-fn files(directory: &Path, side: &mut Side) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut left = vec![directory.to_owned()];
-    while let Some(directory) = left.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            side.fails("a directory that cannot be read");
-            continue;
-        };
-        let is_maildir = ["cur", "new"]
-            .iter()
-            .all(|name| directory.join(name).is_dir());
-        for entry in entries {
-            let kind = entry.and_then(|entry| Ok((entry.file_type()?, entry.path())));
-            match kind {
-                Err(_) => side.fails("a file that cannot be read"),
-                Ok((kind, path)) if kind.is_dir() => {
-                    if !(is_maildir && path.ends_with("tmp")) {
-                        left.push(path);
-                    }
-                }
-                Ok((kind, path)) if kind.is_file() && !is_maildir => {
-                    if !is_of_a_program(&path) {
-                        found.push(path);
-                    }
-                }
-                // A link may lead out of what the owner chose.
-                Ok(_) => {}
-            }
-        }
-    }
-    found
-}
-
-/// The bytes of `file`, or why there are none.
-fn read(file: &Path) -> Result<Vec<u8>, &'static str> {
-    let unreadable = |_| "a file that cannot be read";
-    let mut bytes = Vec::new();
-    let file = fs::File::open(file).map_err(unreadable)?;
-    let mut start = file.take(FILE_MAX_BYTES + 1);
-    start.read_to_end(&mut bytes).map_err(unreadable)?;
-    match bytes.len() as u64 {
-        0 => Err("an empty file"),
-        length if length > FILE_MAX_BYTES => Err("a file too long for a message"),
-        // It would pass for one message.
-        _ if bytes.starts_with(b"From ") => Err("a file of many messages (mbox)"),
-        _ => Ok(bytes),
-    }
-}
-
 impl Side {
-    fn fails(&mut self, why: &'static str) {
-        *self.failures.entry(why).or_default() += 1;
-    }
-
-    fn add(&mut self, file: &Path, judge: impl Fn(&[u8]) -> ServerFindings + UnwindSafe) {
-        let bytes = match read(file) {
+    fn add(&mut self, place: &Place, judge: impl Fn(&[u8]) -> ServerFindings + UnwindSafe) {
+        let bytes = match read(place) {
             Ok(bytes) => bytes,
-            Err(why) => return self.fails(why),
+            Err(why) => return fails(&mut self.failures, why),
         };
         let Ok(findings) = panic::catch_unwind(move || judge(&bytes)) else {
-            return self.fails("a message whose reading failed");
+            return fails(&mut self.failures, "a message whose reading failed");
         };
         self.scores.push(findings.score());
         // What a cap takes away is no sign of the message.
@@ -177,207 +150,6 @@ impl Side {
             self.scores.iter().filter(|score| is_so(**score)).count(),
             self.scores.len(),
         )
-    }
-}
-
-/// The windows that are compared: the one in use, and a wider one.
-const WINDOWS: [usize; 2] = [SPAM_TOKEN_WINDOW, 5];
-
-/// How many examples of each label the statistics learn from.
-const EXAMPLES: [usize; 5] = [
-    25,
-    50,
-    100,
-    SPAM_EXAMPLES_ENOUGH as usize,
-    SPAM_EXAMPLES_PER_LABEL_MAX,
-];
-
-/// What a message is known by, with a window, and the points it has without.
-type ReadTokens = fn(&[u8], usize, &RandomState) -> (Tokens, Score);
-
-/// The key is of this run alone, and nothing made with it is written.
-fn tokens(bytes: &[u8], window: usize, key: &RandomState) -> (Tokens, Score) {
-    let message = tabellarius_mime::read(bytes);
-    let proof = AuthorProof::Undetermined;
-    let found = MessageContent::found_offline(&message, bytes, proof);
-    let said = Said {
-        message: &message,
-        bytes,
-        content: &Content::of(&message, bytes),
-        facts: found.facts(),
-        proof,
-    };
-    let sign = |data: &[u8]| {
-        let mut signed = [0; 32];
-        signed[..8].copy_from_slice(&key.hash_one(data).to_le_bytes());
-        signed
-    };
-    let tokens = Tokens::within(&said, window, &sign, &mut || true);
-    (tokens.unwrap_or_default(), found.score())
-}
-
-/// The mail of a directory, the oldest first by the date each message gives.
-fn by_date(directory: &Path, side: &mut Side) -> Vec<PathBuf> {
-    let mut dated = Vec::new();
-    for file in files(directory, side) {
-        let bytes = match read(&file) {
-            Ok(bytes) => bytes,
-            Err(why) => {
-                side.fails(why);
-                continue;
-            }
-        };
-        let date = panic::catch_unwind(move || tabellarius_mime::read(&bytes).date);
-        match date {
-            Ok(date) => dated.push((date.map(|date| date.timestamp), file)),
-            Err(_) => side.fails("a message whose reading failed"),
-        }
-    }
-    dated.sort();
-    dated.into_iter().map(|(_, file)| file).collect()
-}
-
-fn read_tokens(
-    file: &Path,
-    window: usize,
-    key: &RandomState,
-    how: ReadTokens,
-) -> Option<(Tokens, Score)> {
-    let bytes = read(file).ok()?;
-    panic::catch_unwind(move || how(&bytes, window, key)).ok()
-}
-
-/// What the statistics know after so many examples.
-#[derive(Default)]
-struct Memory {
-    examples: Counts,
-    tokens: HashMap<u64, Counts>,
-}
-
-impl Memory {
-    fn learned(&self, tokens: &Tokens) -> Learned {
-        let counts = tokens
-            .numbers()
-            .map(|token| self.tokens.get(&token).copied());
-        Learned {
-            examples: self.examples,
-            tokens: counts.map(Option::unwrap_or_default).collect(),
-            pictures: Counts::default(),
-        }
-    }
-}
-
-fn add_one(counts: &mut Counts, is_spam: bool) {
-    match is_spam {
-        true => counts.spam += 1,
-        false => counts.wanted += 1,
-    }
-}
-
-/// What the statistics say of the later messages of one directory.
-#[derive(Default)]
-struct Told {
-    messages: usize,
-    /// Those with points for spam.
-    points: usize,
-    /// Those with the most there are.
-    most: usize,
-    /// Those in Junk without the statistics, and with them.
-    junk: [usize; 2],
-}
-
-/// Writes the shares of the later third of the mail in `directories`, spam and
-/// honest, that the statistics tell from the examples before it.
-fn learn(directories: [&Path; 2], how: ReadTokens, out: &mut impl Write) -> ExitCode {
-    let key = RandomState::new();
-    let mail = directories.map(|directory| {
-        let mut side = Side::default();
-        let mail = by_date(directory, &mut side);
-        (mail, side.failures.values().sum::<usize>())
-    });
-    if mail.iter().any(|(mail, _)| mail.len() < 3) {
-        eprintln!("one of the directories has too few messages that could be read");
-        return ExitCode::FAILURE;
-    }
-    let split = |mail: &[PathBuf]| mail.len() - mail.len() / 3;
-    let mut write = || {
-        writeln!(
-            out,
-            "Learned from the older two thirds of your mail, the latest of them first, and\n\
-             judged the rest. Pictures are not compared, and nobody checked who sent a\n\
-             message, so the statistics take no points away.\n"
-        )?;
-        for (name, (mail, failed)) in ["spam", "honest"].iter().zip(&mail) {
-            let judged = mail.len() - split(mail);
-            writeln!(
-                out,
-                "{name}: {judged} judged of {}, {failed} not read",
-                mail.len()
-            )?;
-        }
-        for window in WINDOWS {
-            writeln!(out, "\nWords taken together within {window}:")?;
-            writeln!(
-                out,
-                "{:<24}{:>10}{:>10}{:>16}{:>12}",
-                "examples of each", "points", "the most", "Junk without", "Junk with"
-            )?;
-            let mut known: Vec<Memory> = EXAMPLES.iter().map(|_| Memory::default()).collect();
-            for (place, (mail, _)) in mail.iter().enumerate() {
-                let older = mail[..split(mail)].iter().rev();
-                let learned = older.filter_map(|file| read_tokens(file, window, &key, how));
-                let most = SPAM_EXAMPLES_PER_LABEL_MAX;
-                for (count, (tokens, _)) in learned.take(most).enumerate() {
-                    let having = EXAMPLES.iter().zip(&mut known);
-                    for (_, memory) in having.filter(|(examples, _)| count < **examples) {
-                        add_one(&mut memory.examples, place == 0);
-                        for token in tokens.numbers() {
-                            add_one(memory.tokens.entry(token).or_default(), place == 0);
-                        }
-                    }
-                }
-            }
-            for (name, (mail, _)) in ["spam", "honest"].iter().zip(&mail) {
-                let mut told: Vec<Told> = known.iter().map(|_| Told::default()).collect();
-                let later = mail[split(mail)..].iter();
-                for (tokens, score) in later.filter_map(|file| read_tokens(file, window, &key, how))
-                {
-                    for (memory, told) in known.iter().zip(&mut told) {
-                        let learned = memory.learned(&tokens);
-                        let points = compare(&tokens, &learned, &Supplement::default()).points;
-                        let junk = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
-                        told.messages += 1;
-                        told.points += usize::from(points > Score::ZERO);
-                        told.most += usize::from(points >= Judgement::MOST_POINTS);
-                        told.junk[0] += usize::from(score >= junk);
-                        told.junk[1] += usize::from(score + points >= junk);
-                    }
-                }
-                for ((memory, told), wanted) in known.iter().zip(&told).zip(EXAMPLES) {
-                    let least = memory.examples.spam.min(memory.examples.wanted);
-                    // The same again, for want of older mail.
-                    if (least as usize) < wanted {
-                        writeln!(out, "{name}, {wanted}: not enough older mail")?;
-                        continue;
-                    }
-                    let share = |count| percent(count, told.messages);
-                    writeln!(
-                        out,
-                        "{:<24}{:>10}{:>10}{:>16}{:>12}",
-                        format!("{name}, {wanted}"),
-                        share(told.points),
-                        share(told.most),
-                        share(told.junk[0]),
-                        share(told.junk[1])
-                    )?;
-                }
-            }
-        }
-        io::Result::Ok(())
-    };
-    match write() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
     }
 }
 
@@ -444,6 +216,8 @@ fn write(sides: &[Side; 2], out: &mut impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
     use super::*;
@@ -461,11 +235,14 @@ mod tests {
         judge(bytes)
     }
 
-    fn tokens_or_fail(bytes: &[u8], window: usize, key: &RandomState) -> (Tokens, Score) {
-        let text = String::from_utf8_lossy(bytes);
-        assert!(!text.contains("fails-here"), "{text}");
-        tokens(bytes, window, key)
-    }
+    const HOW: How = How {
+        window: SPAM_TOKEN_WINDOW,
+        judging_time: learning::JUDGING_TIME_MAX,
+        before: |bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("fails-here"), "{text}");
+        },
+    };
 
     /// Not a test of its own: the process whose output the test below reads.
     #[test]
@@ -485,17 +262,15 @@ mod tests {
             judge,
             &mut io::stdout(),
         );
-        let _ = learn(
-            [&root.join("spam"), &root.join("ham")],
-            tokens,
-            &mut io::stdout(),
-        );
-        let learned = [&root.join("learn/spam"), &root.join("learn/ham")];
-        let _ = learn(
-            learned.map(PathBuf::as_path),
-            tokens_or_fail,
-            &mut io::stdout(),
-        );
+        for folders in [
+            ["spam", "ham"],
+            ["nowhere", "ham"],
+            ["learn/spam", "learn/ham.mbox"],
+        ] {
+            let roots = folders.map(|folder| root.join(folder));
+            let roots = roots.each_ref().map(PathBuf::as_path);
+            let _ = learn(roots, &root, HOW, &mut io::stdout());
+        }
     }
 
     #[test]
@@ -537,24 +312,48 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&spam, ham.join(name("9"))).expect("linked");
 
-        // Three days of each kind, with the older ones to learn from.
-        for (side, text) in [
-            ("spam", "cheap watches today"),
-            ("ham", "lunch at the station"),
-        ] {
-            let directory = root.join("learn").join(side);
-            fs::create_dir_all(&directory).expect("created");
-            for number in 0..90 {
-                let day = 1 + number / 30;
-                let mail = format!(
-                    "From: {MARK} <{MARK}@{side}.example>\nSubject: {MARK} {text}\n\
-                     Date: {day} Dec 2026 10:00:00 +0000\n\n{MARK} {text} and {text} for you\n"
-                );
-                fs::write(directory.join(name(&number.to_string())), mail).expect("written");
-            }
-            let mail = format!("Date: 3 Dec 2026 11:00:00 +0000\n\n{MARK} fails-here\n");
-            fs::write(directory.join(name("last")), mail).expect("written");
+        // What an account learns from: a tree of spam, and an mbox of wanted mail.
+        let texts = [
+            "cheap watches today, and this is what you have been waiting for",
+            "lunch at the station, and this is what we have to talk about",
+        ];
+        let [spam_text, ham_text] = texts;
+        // With what the server of the owner wrote, and a claim of the sender below.
+        let of_day = |number: usize, of: &str, text: &str| {
+            let (day, minute) = (1 + number / 50, number % 50);
+            format!(
+                "Received: from {MARK}.example by {MARK}.test; {day} Nov 2026 10:{minute}:00 +0000\n\
+                 Authentication-Results: mx.{MARK}.test; spf=softfail smtp.mailfrom={MARK}@{of}.example\n\
+                 Authentication-Results: {MARK}.example; dmarc=pass header.from={of}.example\n\
+                 Message-ID: <{number}{MARK}@{of}.example>\n\
+                 From: {MARK} <{MARK}{number}@{of}{number}.example>\nSubject: {text}\n\n\
+                 {MARK} {text} for you, {of} number {number}.\n"
+            )
+        };
+        let learned = root.join("learn/spam");
+        fs::create_dir_all(&learned).expect("created");
+        for number in 0..160 {
+            let mail = of_day(number, "spam", spam_text);
+            fs::write(learned.join(name(&number.to_string())), mail).expect("written");
         }
+        fs::write(learned.join(name("copy")), of_day(3, "spam", spam_text)).expect("written");
+        let fails = of_day(159, "other", "fails-here");
+        fs::write(learned.join(name("fails")), fails).expect("written");
+        let mut mbox = String::new();
+        for number in 0..160 {
+            // Some of the wanted mail has what the spam says.
+            let text = if number % 40 == 39 {
+                spam_text
+            } else {
+                ham_text
+            };
+            let gone = if number == 7 { "0009" } else { "0001" };
+            mbox += &format!(
+                "From - {MARK} 2026\nX-Mozilla-Status: {gone}\n{}\n",
+                of_day(number, "ham", text)
+            );
+        }
+        fs::write(root.join("learn/ham.mbox"), mbox).expect("written");
 
         let program = std::env::current_exe().expect("this program");
         let child = Command::new(program)
@@ -585,16 +384,29 @@ mod tests {
         row("messages", &["2", "2"]);
         row("not judged: a message whose reading failed", &["1", "0"]);
         row("not judged: an empty file", &["1", "0"]);
-        row("not judged: a file of many messages (mbox)", &["0", "1"]);
+        row("not judged: a file that is no message", &["0", "1"]);
         assert!(written.contains("with link-to-an-address"), "{written}");
-        assert!(written.contains("too few messages"), "{written}");
-        row("spam: ", &["30", "judged", "of", "91,", "0", "not", "read"]);
-        row("spam, 50", &["100.0 %", "0.0 %", "0.0 %", "0.0 %"]);
-        row("honest, 50", &["0.0 %", "0.0 %", "0.0 %", "0.0 %"]);
-        assert!(
-            written.contains("spam, 100: not enough older mail"),
-            "{written}"
+        // The first run that learns has two messages of each kind at most.
+        let written = &written[written.rfind("Reading 322").expect("the last run")..];
+        let row = |name: &str| {
+            let mut lines = written.lines().filter(|line| line.starts_with(name));
+            let line = lines
+                .next()
+                .unwrap_or_else(|| panic!("no {name}: {written}"));
+            let cells = line[name.len()..].split_whitespace();
+            cells.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(row("messages"), "162 160");
+        assert_eq!(row("left out: a copy of an earlier one"), "1 0");
+        assert_eq!(row("left out: a message whose reading failed"), "1 0");
+        assert_eq!(
+            row("left out: deleted, and still in the file of Thunderbird"),
+            "0 1"
         );
+        assert_eq!(row("different messages with a date"), "160 159");
+        assert_eq!(row("the later ones"), "60 59");
+        assert_eq!(row("judged "), "60 59");
+        assert!(written.contains("320 of 320 messages"), "{written}");
         assert!(
             written.contains("has no message that could be read"),
             "{written}"
