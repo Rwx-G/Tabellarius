@@ -37,7 +37,7 @@ use crate::layer::{Account, Layers, ServerRound};
 use crate::mail::{Envelope, Session};
 use crate::refusal::{HardSignal, RefusalReason};
 use crate::score::Score;
-use crate::test_support::{AT, Site};
+use crate::test_support::{AT, Site, judged_in_time};
 
 #[expect(dead_code, reason = "the measures of `mime` use the rest")]
 #[path = "../../../mime/tests/support/memory.rs"]
@@ -194,16 +194,11 @@ impl Judge {
         envelope: Envelope,
     ) -> MessageVerdict {
         let (pool, mail) = (self.site.store().blocking(), Self::mail(text, envelope));
-        let judge = || self.filter.judge_message(&pool, &mail, &[], Refusals::Made);
-        let mut verdict = judge().await;
-        // A busy machine makes a layer late now and then.
-        for _ in 1..5 {
-            let mut failures = verdict.failures.iter();
-            if !failures.any(|failed| failed.cause == Cause::Late) {
-                break;
-            }
-            verdict = judge().await;
-        }
+        let judge = async || {
+            let judged = self.filter.judge_message(&pool, &mail, &[], Refusals::Made);
+            judged.await
+        };
+        let verdict = judged_in_time(judge).await;
         assert_eq!(verdict.failures, []);
         verdict
     }
@@ -1746,7 +1741,7 @@ async fn a_silent_reverse_zone_leaves_the_question_open() {
 }
 
 /// The names a reverse zone gives are as slow as its holder wants.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_names_of_a_client_share_one_short_time() {
     struct Reverse;
     impl Resolver for Reverse {

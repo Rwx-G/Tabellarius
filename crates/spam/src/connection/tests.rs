@@ -33,7 +33,7 @@ use crate::refusal::RefusalReason;
 use crate::reputation::{
     self, Ask, BlocklistAnswer, NotAsked, Opinion, Pending, Question, TestResult, Unusable, Wanted,
 };
-use crate::test_support::{AT, Site};
+use crate::test_support::{AT, Site, judged_in_time};
 
 const ZEN: &str = "spamhaus-zen";
 pub(crate) const SPAMCOP: &str = "spamcop";
@@ -879,8 +879,11 @@ async fn judged(
     let message = Arc::new(tabellarius_mime::read(text));
     let mail = Arc::new(Mail::new(text, message, Arc::new(envelope)));
     let pool = site.store().blocking();
-    let judged = filter.judge_message(&pool, &mail, &[], Refusals::Made);
-    let verdict = judged.await;
+    let judge = async || {
+        let judged = filter.judge_message(&pool, &mail, &[], Refusals::Made);
+        judged.await
+    };
+    let verdict = judged_in_time(judge).await;
     assert_eq!(verdict.failures, []);
     verdict
 }

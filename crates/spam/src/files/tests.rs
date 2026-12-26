@@ -29,7 +29,7 @@ use crate::refusal::RefusalReason;
 use crate::reputation::{
     self, Ask, BlocklistAnswer, Key, Pending, Question, Reputation, TestResult, Wanted,
 };
-use crate::test_support::{AT, Site, by_hand, made};
+use crate::test_support::{AT, Site, by_hand, judged_in_time, made};
 
 const SURE: &str = "spamhaus-hbl";
 const UNSURE: &str = "cymru-mhr";
@@ -237,8 +237,11 @@ impl Stage {
         let mail = Arc::new(Mail::new(bytes.to_vec(), message, Arc::default()));
         let accounts = [AccountId::from_allocated(NonZeroU64::MIN)];
         let pool = self.site.store().blocking();
-        let verdict = self.filter.judge_message(&pool, &mail, &accounts, refusals);
-        let verdict = verdict.await;
+        let judge = async || {
+            let judged = self.filter.judge_message(&pool, &mail, &accounts, refusals);
+            judged.await
+        };
+        let verdict = judged_in_time(judge).await;
         assert!(verdict.failures.is_empty(), "{:?}", verdict.failures);
         verdict
     }

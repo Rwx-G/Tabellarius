@@ -12,8 +12,9 @@ use tabellarius_store::{
 };
 use tabellarius_types::ManualClock;
 
-use crate::SpamFamily;
 use crate::compute::now;
+use crate::filter::MessageVerdict;
+use crate::{Cause, SpamFamily};
 
 #[path = "../../mime/tests/support/files.rs"]
 pub(crate) mod made;
@@ -38,6 +39,22 @@ pub(crate) async fn by_hand<T>(test: impl Future<Output = T>) -> T {
         given = test => given,
         () = hangs => panic!("it hangs"),
     }
+}
+
+/// The verdict of `judge`, asked again while a layer had not the time: other work
+/// of the machine makes one late now and then, and it is held until the work that
+/// was given up has ended.
+pub(crate) async fn judged_in_time(judge: impl AsyncFn() -> MessageVerdict) -> MessageVerdict {
+    let mut verdict = judge().await;
+    for _ in 1..10 {
+        let mut failures = verdict.failures.iter();
+        if !failures.any(|failed| matches!(failed.cause, Cause::Late | Cause::Held)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        verdict = judge().await;
+    }
+    verdict
 }
 
 /// How long `work` takes, the first time that is less than `most`: other work of

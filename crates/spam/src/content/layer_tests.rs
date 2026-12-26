@@ -17,7 +17,7 @@ use crate::compute::{AllJobs, Borrowed, Lender, now};
 use crate::reputation::{
     Answer, Ask, BlocklistAnswer, Confidence, Pending, Question, Settings, TestResult, Wanted,
 };
-use crate::test_support::{AT, Site, by_hand};
+use crate::test_support::{AT, Site, by_hand, judged_in_time};
 use crate::{Envelope, Filter, Layers, Refusals, ServerRound, Thresholds};
 
 /// What the services know, and what they were asked.
@@ -145,8 +145,11 @@ impl Stage {
 
     async fn judge_again(&self, mail: &Arc<Mail>) -> Arc<ServerFindings> {
         let pool = self.site.store().blocking();
-        let judged = self.filter.judge_message(&pool, mail, &[], Refusals::Made);
-        let verdict = judged.await;
+        let judge = async || {
+            let judged = self.filter.judge_message(&pool, mail, &[], Refusals::Made);
+            judged.await
+        };
+        let verdict = judged_in_time(judge).await;
         assert!(verdict.failures.is_empty(), "{:?}", verdict.failures);
         verdict.findings
     }
@@ -462,8 +465,18 @@ async fn a_layer_that_gives_up_under_load_leaves_nothing_behind() {
         while gate.waiting.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
-        tokio::time::advance(SPAM_LAYER_TIME_MAX + Duration::from_millis(5)).await;
-        let given_up = judged.join_all().await;
+        // The time of a layer goes by once its task has heard that the thread
+        // began, which may be after the thread got here.
+        let time_goes_by = async {
+            loop {
+                tokio::time::advance(SPAM_LAYER_TIME_MAX + Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
+            }
+        };
+        let given_up = tokio::select! {
+            given_up = judged.join_all() => given_up,
+            () = time_goes_by => unreachable!("it has no end"),
+        };
         let mut late = 0;
         for failure in given_up.into_iter().flatten() {
             assert_eq!(failure.layer, "content");

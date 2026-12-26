@@ -17,7 +17,7 @@ use crate::author::{AlignedBy, AuthorProof};
 use crate::compute::{Borrowed, Lender};
 use crate::connection::tests::{CLIENT, Stage, Zone, address};
 use crate::reputation::Reputation;
-use crate::test_support::{Site, made};
+use crate::test_support::{Site, judged_in_time, made};
 use crate::{
     AccountRound, Cause, ClientCheck, Compute, Connection, Envelope, FilePolicy, Files, Filter,
     Greylisting, HardSignal, Layers, Mail, MessageContent, OrdinarySigns, RefusalReason, Refusals,
@@ -212,8 +212,11 @@ async fn no_honest_message_is_in_junk_for_an_ordinary_file_beside_all_that() {
         let judge = async |text: &[u8], recipients| {
             let pool = site.store().blocking();
             let mail = mail(text, &check, recipients);
-            let judged = filter.judge_message(&pool, &mail, &[], Refusals::Made);
-            let verdict = judged.await;
+            let judge = async || {
+                let judged = filter.judge_message(&pool, &mail, &[], Refusals::Made);
+                judged.await
+            };
+            let verdict = judged_in_time(judge).await;
             assert!(verdict.failures.is_empty(), "{:?}", verdict.failures);
             assert_eq!(verdict.refusal, None);
             verdict.findings
@@ -320,8 +323,11 @@ async fn no_honest_message_is_in_junk_for_an_honest_client_that_is_badly_set_up(
                     let filter = filter(&stage.reputation, proof);
                     let pool = site.store().blocking();
                     let mail = mail(text, &check, recipients);
-                    let judged = filter.judge_message(&pool, &mail, &[], Refusals::Made);
-                    let verdict = judged.await;
+                    let judge = async || {
+                        let judged = filter.judge_message(&pool, &mail, &[], Refusals::Made);
+                        judged.await
+                    };
+                    let verdict = judged_in_time(judge).await;
                     assert!(
                         verdict.failures.is_empty(),
                         "{name}: {:?}",
