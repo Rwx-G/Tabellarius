@@ -379,7 +379,7 @@ impl Store {
         check_advances(&self.state()?.registry, target, &batch.watermarks)?;
         for advance in &mut batch.watermarks {
             let (last, floor) = self
-                .read(advance.source, |connection| {
+                .read_aside(advance.source, |connection| {
                     Ok((
                         high_water_of(connection)?,
                         read_truncation_floor(connection)?,
@@ -416,7 +416,7 @@ impl Store {
     ) -> Result<Option<Seq>, StoreError> {
         registered_pair(&self.state()?.registry, consumer, source, target)?;
         let consumer = consumer.to_owned();
-        self.read(target, move |connection| {
+        self.read_aside(target, move |connection| {
             read_watermark(connection, &consumer, source)
         })
         .await
@@ -437,6 +437,21 @@ impl Store {
         target: DatabaseName,
         limit: usize,
     ) -> Result<Vec<LoggedOp>, StoreError> {
+        self.consumer_page(consumer, source, target, limit, usize::MAX)
+            .await
+    }
+
+    /// The same, but it ends with the entry whose payload brings theirs to `bytes`
+    /// or more: a page of a log whose ops are of any length takes that and one op
+    /// at most.
+    pub async fn consumer_page(
+        &self,
+        consumer: &str,
+        source: DatabaseName,
+        target: DatabaseName,
+        limit: usize,
+        bytes: usize,
+    ) -> Result<Vec<LoggedOp>, StoreError> {
         if limit == 0 {
             return Err(StoreError::ZeroEntriesAsked {
                 consumer: consumer.to_owned(),
@@ -445,21 +460,28 @@ impl Store {
         let watermark = self.watermark(consumer, source, target).await?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let entries = self
-            .read(source, move |connection| {
+            .read_aside(source, move |connection| {
                 if let Some(floor) =
                     behind_truncation(watermark, read_truncation_floor(connection)?)
                 {
                     return Ok(Err(floor));
                 }
                 let after = watermark.map(sql_position).transpose()?;
-                connection
-                    .prepare(&format!(
-                        "SELECT {OPLOG_COLUMNS} FROM oplog
-                         WHERE ?1 IS NULL OR seq > ?1 ORDER BY seq LIMIT ?2"
-                    ))?
-                    .query_map((after, limit), logged_op)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map(Ok)
+                let mut select = connection.prepare(&format!(
+                    "SELECT {OPLOG_COLUMNS} FROM oplog
+                     WHERE ?1 IS NULL OR seq > ?1 ORDER BY seq LIMIT ?2"
+                ))?;
+                let mut entries = Vec::new();
+                let mut taken = 0_usize;
+                for entry in select.query_map((after, limit), logged_op)? {
+                    let entry = entry?;
+                    taken = taken.saturating_add(entry.payload.len());
+                    entries.push(entry);
+                    if taken >= bytes {
+                        break;
+                    }
+                }
+                Ok(Ok(entries))
             })
             .await?;
         entries.map_err(|floor| StoreError::HistoryTruncated {

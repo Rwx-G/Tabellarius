@@ -94,6 +94,14 @@ fn report(judgement: &Judgement, detail: &str, left: Score) -> AccountReport {
 }
 
 impl AccountStatistics {
+    /// The points `findings` lost for words like those of wanted mail.
+    pub(crate) fn taken_off_for_words(findings: &AccountFindings) -> Score {
+        let signals = findings.found.signals.iter();
+        let own = signals.filter(|signal| signal.layer == Self::NAME);
+        let points: Score = own.map(|signal| signal.score).sum();
+        Score::hundredths(-points.in_hundredths().min(0))
+    }
+
     /// The points `findings` have for words that count in the bound of ordinary signs.
     pub(crate) fn of_words_that_do_not_decide(findings: &AccountFindings) -> Score {
         let signals = findings.found.signals.iter();
@@ -187,7 +195,7 @@ fn is_open(store: &Weak<Store>) -> bool {
 /// Signs with the key of `store`, which it holds for one hash at a time: at a stop,
 /// work that goes on would keep the store from closing. Once the store is closed
 /// what it gives is worth nothing, and [`is_open`] says so.
-fn signing(store: &Weak<Store>) -> impl Fn(&[u8]) -> [u8; 32] + '_ {
+pub(crate) fn signing(store: &Weak<Store>) -> impl Fn(&[u8]) -> [u8; 32] + '_ {
     |data| {
         let store = store.upgrade();
         store.map_or([0; 32], |store| store.lookup_key().sign(data))

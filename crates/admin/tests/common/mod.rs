@@ -16,10 +16,11 @@ use tabellarius_auth::{Auth, AuthFamily, BreachedPasswords};
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
-use tabellarius_spam::SpamFamily;
+use tabellarius_spam::learning::{Learner, Reading};
 use tabellarius_spam::reputation::{
     self, Ask, BlocklistAnswer, Pending, Question, Reputation, TestResult, Wanted,
 };
+use tabellarius_spam::{Lender, SpamFamily};
 use tabellarius_store::test_families::{Alpha, Beta, GlobalNotes, test_master_keys};
 use tabellarius_store::{
     IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily, Store,
@@ -140,6 +141,28 @@ pub async fn admin(
             missed: Default::default(),
         },
         labeling: Arc::new(labeling.expect("a key")),
+        forget_learning: {
+            let learner = Arc::new(Learner::new(Arc::clone(store), Unread, || 1, |_, _| ()));
+            Box::new(move |account, what, actor| {
+                let learner = Arc::clone(&learner);
+                Box::pin(async move { learner.forget(account, what, &actor).await })
+            })
+        },
+    }
+}
+
+/// No message is read to be learned.
+struct Unread;
+
+impl Reading for Unread {
+    type Turn = ();
+
+    async fn turn(&self, _: usize) -> Option<()> {
+        None
+    }
+
+    fn lender(&self) -> Arc<dyn Lender> {
+        unreachable!("no message has its turn")
     }
 }
 

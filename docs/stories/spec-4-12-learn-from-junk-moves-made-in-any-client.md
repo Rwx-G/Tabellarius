@@ -2,7 +2,7 @@
 title: 'Story 4.12: Learn from Junk moves made in any client'
 type: 'feature'
 created: '2026-12-25'
-status: 'ready-for-dev'
+status: 'in-review'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -76,8 +76,8 @@ Only ops with `origin = User` count, whatever the client.
 - **Before any purge.** The server purges no Junk today. One that comes later takes a message only once the pass has gone past its day: the date the pass has reached is the limit, not the clock. A pass that fails holds the purge back.
 
 **Votes:**
-- **Table `spam_votes`,** op-logged, `global.db`: account, message, kind (address, domain, text), key, label, date. A key is 16 bytes of an HMAC under a label of its own. 2,000 messages for an account, 20 for one sender, 180 days.
-- **Only a proved author** gets a vote on address or domain. A forged message must not cost the one it names.
+- **Table `spam_votes`,** op-logged, `global.db`: account, message, kind (address, domain, text), key, label, date. A key is 16 bytes of an HMAC under a label of its own; that of a text has its fuzzy hash before them. 2,000 messages for an account, 20 for one sender, 180 days.
+- **Only a proved author** gets a vote on address or domain. A forged message must not cost the one it names. A text needs no proof: a vote on it is none on its author.
 - **No vote on a domain where anybody can have an address:** `content::is_mail_of_anybody` (4.11), the one list of them.
 - **Who agrees.** An account speaks against a sender when more of its messages are spam than wanted; for it, when one at least is wanted and not fewer. Kept mail votes for.
 - **Account layer `votes`.** Account layers never refuse, whatever they find (FR-27). The highest line counts alone:
@@ -87,12 +87,17 @@ Only ops with `origin = User` count, whatever the client.
 | Own: 2 messages of this address, none wanted since | 6: Junk |
 | Own: 1 message of this address | 3 |
 | Own: 3 messages of 2 addresses of this domain, none wanted | 3 |
+| Others: the text is on the list by their votes (below) | 3 |
 | Others: enough accounts, and more than twice those for it, on the address | 2 |
 | The same on the domain | 1 |
 
+- **What others said is an ordinary sign** (corrected 2026-12-26). People junk newsletters that others read. So the three lines of the others count within the 4.49 points that all ordinary signs share with learned words (`MOST_OF_ALL` in `crates/spam/src/ordinary.rs`, 4.8 and 4.11), not beside them. They have what the client, the files, the content and the words left, so `votes` runs in a round after `statistics`. With a missing proof of the author that is 5.99 points at most, below Junk. When not every signal of the layers before is known, nothing is left. Both layers give all their points, then say in `ordinary-capped` what is taken off.
+- **Words that may decide** (20 known pairs, 4.11) are named `known-learned-spam`. They are outside of the bound and take nothing of it from the votes.
+- **For 4.10:** its doubts are of the same bound, whether the author is proved or not. One that a server layer finds counts in `OrdinarySigns::points`, one that an account layer finds in `ordinary::left`.
+- **No ordinary signs:** what the account itself moved to Junk, which has all its points; refused or listed files; what blocklists say; a deceit; a text the Operator listed; words that may decide. A message with one of those can reach Junk with the votes of others on top.
 - *Enough* is 1 other account on a Personal install, 2 on an Organization (setting of 4.4). Votes for a sender never take points away.
 
-**Texts of spam (4.8):** a vote *text* has the hash of the verdict, and the keyed domain of the author. The learner lists a hash when texts near it are spam in 2 messages at least, from 2 author domains, in *enough* accounts, and wanted in none. It takes the hash off as soon as that is no longer so. Rows of Users have a mark, 1,024 places of the list, and never touch those of the Operator.
+**Texts of spam (4.8):** a vote *text* has the hash of the verdict, and the keyed domain of the author, as registered: names below one domain are one. The learner lists a hash when texts near it are spam in 2 messages at least, from 2 author domains, in *enough* accounts, and wanted in none. It takes the hash off as soon as that is no longer so, or when nobody called it spam for 90 days. Rows of Users have a mark, 1,024 places beside those of the Operator, and never touch these. The layer `votes` reads them, so they neither refuse a message nor make spam obvious. The list is counted from the votes, never from what it was: a turn counts for the texts near which it changed a vote, and all are counted at the start and once a day, so a kill in between loses nothing. One that the Operator takes off stays off, with the texts near it, for as long as it would have been on.
 
 **Undoing harm:** `tabellarius admin spam forget ACCOUNT`, audited, asks first: every example and vote of the account goes, and what came or was done before is not learned again. `--obvious` forgets the examples of that source alone. The address books stay.
 
@@ -133,14 +138,14 @@ Only ops with `origin = User` count, whatever the client.
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- limits, consumer id, names clients give to Junk
-- [ ] `crates/store` -- the new fate; the view of an op; the set of accounts with a User op; pages of the log by bytes; a verdict by id
-- [ ] `crates/spam/src/learning/` -- `word` (pure), `learner`, `kept`, `obvious` (its rule pure), `votes`, layer `votes`; ops of votes, their prune, the days looked at
-- [ ] `crates/spam/src/texts.rs` -- rows of Users
-- [ ] `crates/pim` -- `RestoreAddress`
-- [ ] `crates/admin`, `crates/audit`, `crates/tabellarius` -- the learner in service, `spam forget`, metrics (learned by label and source, gone before, over the bound, keyword changes)
-- [ ] golden fixtures, `registered-ids.txt`, replay generator, lifecycle entries with their residue, kill loop between the stores
-- [ ] `docs/operations/spam-learning.md` -- what teaches the filter, what does not, client filters that move mail on their own, how to undo; threat model; spine AD-4; the criteria of the epics as read below; PRD NFR-23; `docs/testing.md`; `CHANGELOG.md`
+- [x] `crates/types` -- limits, consumer id, names clients give to Junk
+- [x] `crates/store` -- the new fate; the view of an op; the set of accounts with a User op; pages of the log by bytes; a verdict by id
+- [x] `crates/spam/src/learning/` -- `word` (pure), `learner`, `kept`, `obvious` (its rule pure), `votes`, layer `votes`; ops of votes, their prune, the days looked at
+- [x] `crates/spam/src/texts.rs`, `learning/voted.rs` -- rows of Users
+- [x] `crates/pim` -- `RestoreAddress`
+- [x] `crates/admin`, `crates/audit`, `crates/tabellarius` -- the learner in service, `spam forget`, metrics (learned by label and source, gone before, over the bound, keyword changes)
+- [x] golden fixtures, `registered-ids.txt`, replay generator, lifecycle entries with their residue, kill loop between the stores
+- [x] `docs/operations/spam-learning.md` -- what teaches the filter, what does not, client filters that move mail on their own, how to undo; threat model; spine AD-4; the criteria of the epics as read below; PRD NFR-23; `docs/testing.md`; `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given random sequences of every op, two sessions and any split into turns, when they are learned with kills and replays, then examples, votes and status equal those of a model that reads the whole log at once, with the same `now`
@@ -149,7 +154,7 @@ Only ops with `origin = User` count, whatever the client.
 - Given a kill between the commits of the two stores, then only the missing half runs (nightly)
 - Given 10,000 messages moved to Junk during the throughput tier, then deliveries keep the rate of NFR-4, and the learner ends within the time the test records
 - Given the votes of one account alone, on an Organization, then no other account gets a point against anyone, and no text is listed
-- Given every vote and example an attacker's account can write, then no message to another account is refused, and none reaches Junk by them alone
+- Given every vote and example an attacker's account can write, then no message to another account is refused, and none reaches Junk by them alone, nor beside ordinary signs and a missing proof: a newsletter with 4 points of such signs that one other User of a `personal` server junked stays in the Inbox
 - Given any verdict, when the points of `statistics` and `votes` in it change, then whether it is obvious does not
 - Given each condition of obvious spam, when it alone fails, then the message is not learned
 - Given both labels full of words of the User, when obvious mail comes, then none of those words leaves; when kept mail comes, then only those older than 395 days leave, or the oldest beyond the latest 200 of the label
@@ -169,7 +174,7 @@ Only ops with `origin = User` count, whatever the client.
 - *An answer sent by a client on its own* may set `\Answered`: the bound for each author holds it.
 - *A forwarder nobody reads:* no `\Seen`, nothing.
 - *Harmless mail for weeks:* 10 examples. Points below zero need the proved domain of that author (4.11), so they serve no other sender.
-- *A stolen client* can teach anything to its own account. Others get 2 points from it at most, and `spam forget` cleans up.
+- *A stolen client* can teach anything to its own account. Others get 3 points from it at most, within the bound of ordinary signs, and `spam forget` cleans up.
 
 **Clients.** RFC 6851 defines MOVE as COPY, `\Deleted` and EXPUNGE done at once, so each form is taken for itself, not by the name of the client. The undo of Thunderbird was read in its source: it takes `\Deleted` off the original and puts it on the copy, or copies back when the original is gone. How Outlook, Apple Mail and K-9 move is not verified here; the table covers every order of those commands. A client filter that moves mail to Junk on its own cannot be told from a hand: the guide says to turn it off.
 
@@ -186,7 +191,7 @@ Only ops with `origin = User` count, whatever the client.
 
 **30 days.** Some clients empty Junk on their own, perhaps sooner: what they destroy is not learned, and nothing else is lost.
 
-**Privacy.** `global.db` says, for 180 days, that an account judged a hashed sender. Whoever holds the server key can test a guess. The log of an account names the client until it is truncated.
+**Privacy.** `global.db` says, for 180 days, that an account judged a hashed sender, and a text by its fuzzy hash. Whoever holds the server key can test a guess on the sender, and whoever reads the table and has the text can tell who got it. The log of an account names the client until it is truncated.
 
 **Criteria read otherwise than written:**
 - *Wanted once it has left Junk:* at the COPY out. Clients that only mark leave it in Junk for days.
@@ -196,6 +201,17 @@ Only ops with `origin = User` count, whatever the client.
 - *Reputation is server-wide:* it is given to each copy, so that it never refuses.
 - *Every training event records the client; keyword changes are recorded:* by the log, which has both.
 - *An alert for a learner behind:* exists since 1.14; this story tests it.
+
+**What the review changed (2026-12-26).** Where these lines and the frozen part differ, these hold.
+- *The op says enough:* each op of a move carries where the message is to be seen after it, in Junk and where mail is kept (`Whereabouts`), with the kinds of the Mailboxes as they were at that place of the log. So the same log gives the same words after a rename, and to both databases. This replaces the one more `Fate`. Six ops have a second version of their payload; the first says no move, so what was moved before the update teaches nothing.
+- *Words* (`word.rs`): a message that is to be seen where mail is kept and not in Junk is not spam since; one that is in Junk alone is not wanted. Marks that are taken off undo and redo a move, in every order. Each op after which a message is newly to be seen where mail is kept says so, even when Junk has it no longer. An undo takes back what was learned; where nothing was, it teaches only a User who is against the filter by it. So the undo of a move past the bound of a day teaches nothing. The price: whoever had moved a message against the filter and back, then undoes and redoes the second move, has nothing learned of it. Out of Trash, what the User or the filter called spam is wanted. A Mailbox with a name of Junk teaches nothing, and what goes there is wanted no longer.
+- *A move has the last word for good:* a kept message and a vote for it bear the date the message was received, not that of the pass, and none of an author the User junked since is taken. In the votes a move counts before anything kept, and leaves last.
+- *One move is an ordinary sign.* Until there are two against an author, the one shares the bound of the other ordinary signs, whatever the words say, and so do those against other addresses of the domain. With all its points beside a locked file, or beside a client and words that say nothing, one slip sent honest mail to Junk: 165 of the 350 messages of the test, and all 350 with the file. The line "own votes" of the table above and "no ordinary signs" hold for two moves.
+- *Two moves are enough* whatever the words say: what the statistics took off for words in favour is given back by `own-votes-over-words`. One gives back nothing, since it may be a mistake.
+- *The clock:* the earlier of the clock and the mark of the store is the time for what is deleted and for the days of the pass, so a clock that was ahead stops nothing. A word has the date of its entry in the log, or one day after the mark when the clock was further ahead than that. So a clock that is behind loses no word. Which votes stay goes by the order of the log and by no date. A pass goes back 400 days at most.
+- *A closed account* keeps its votes, which are silent until it is open again (`SilenceVotes`).
+- *Forwarded mail:* the bound of ordinary signs counts the points of a proof that failed and that no policy judges. All of them together end at 5.99 points. Words that may decide stay outside. What it costs, measured on 2026-12-26 with the spam of the corpus as such mail, from five clients that no list names: 25 of 140 are in Junk, and 116 would be without it. The others have nothing that an honest letter could not have. What tells them apart is a list, a deceit, enough words of the spam the account knows, or two moves.
+- *Turns:* a page ends with the op that reaches `SPAM_LEARNER_PAGE_MESSAGES` messages, and the others have their turn.
 
 ## Verification
 

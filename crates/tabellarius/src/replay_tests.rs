@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::json;
 use tabellarius_acme::{
     AcmeFamily, AcmeOp, AttemptOutcome, DnsRecord, RemoveAccount, RemoveAttempt, RemoveCertificate,
     RemoveKeptCertificate, RemoveOrder, StoreAccount, StoreAttempt, StoreCertificate, StoreOrder,
@@ -329,6 +330,11 @@ impl Run<'_> {
             "PruneSpamTexts" => SpamOp::PruneSpamTexts(PruneSpamTexts {
                 added_before_unix_ms: at(self),
             }),
+            "ListVotedTexts" => {
+                let mut few = || vec![self.generator.below(5); SPAM_TEXT_HASH_BYTES];
+                let of = json!({ "listed": [[few(), AT], [few(), AT + 1]], "removed": [few()] });
+                SpamOp::ListVotedTexts(serde_json::from_value(of).expect("texts"))
+            }
             _ => panic!("no generator for {name} of spam: add one here with the variant"),
         };
         vec![SpamOp::AddSpamText(added), op]
@@ -1039,7 +1045,8 @@ impl Run<'_> {
 
     /// Has the first account write to some of six people, then moves mail of
     /// one of them to Junk when the variant is `DemoteAddress`: from the
-    /// position of that op, or of an earlier one.
+    /// position of that op, or of an earlier one. Then out of it again for
+    /// `RestoreAddress`.
     async fn submit_pim(&mut self, name: &str) {
         let home = DatabaseName::Account(account(HOME));
         let person = |run: &mut Self| format!("user{:02}@example.net", run.generator.below(6));
@@ -1059,11 +1066,14 @@ impl Run<'_> {
         }
         match name {
             "RecordRecipients" => {}
-            "DemoteAddress" => {
+            "DemoteAddress" | "RestoreAddress" => {
                 let address = AddressKey::of(&person(self)).expect("a key");
                 let moved = positions[usize::from(self.generator.below(2) == 0)];
                 self.commit(home, |_, batch| {
-                    batch.push::<PimFamily>(PimOp::demote(address, moved));
+                    batch.push::<PimFamily>(PimOp::demote(address.clone(), moved));
+                    if name == "RestoreAddress" {
+                        batch.push::<PimFamily>(PimOp::restore(address, moved));
+                    }
                 })
                 .await;
             }
@@ -1076,9 +1086,7 @@ impl Run<'_> {
     /// for one it did, or none any more.
     async fn submit_example(&mut self, name: &str) {
         let (home, store) = (account(HOME), Arc::clone(&self.store));
-        let picked = MessageId::from_allocated(
-            NonZeroU64::new(1 + self.generator.below(9)).expect("not zero"),
-        );
+        let picked = MessageId::from_allocated(self.picked());
         let example = |run: &mut Self, label| {
             let words = (0..run.generator.below(9)).map(|_| run.generator.below(20));
             let words: String = words.map(|word| format!("word{word:b} ")).collect();
@@ -1121,6 +1129,82 @@ impl Run<'_> {
             }
             _ => panic!("no generator for {name} of spam: add one here with the variant"),
         }
+    }
+
+    /// Has one of two accounts say something of a sender, then makes an op of the
+    /// variant `name`.
+    async fn submit_votes(&mut self, name: &str) {
+        let voter = account(HOME + self.generator.below(2));
+        let votes: Vec<_> = (0..=self.generator.below(4))
+            .map(|_| {
+                let sender = self.generator.below(3);
+                let label = [Label::Spam, Label::Wanted][usize::from(self.generator.below(2) == 0)];
+                let address = [sender; 16];
+                let hash = vec![sender; SPAM_TEXT_HASH_BYTES];
+                let domain = (sender > 0).then_some([7_u8; 16]);
+                json!({
+                    "message": MessageId::from_allocated(self.picked()),
+                    "label": label,
+                    "at_unix_ms": AT - i64::try_from(self.generator.below(9)).expect("small"),
+                    "sender": (sender < 2).then(|| json!({ "address": address, "domain": domain })),
+                    "text": (sender > 0).then(|| json!({ "hash": hash, "author": address })),
+                    // What was only kept is wanted.
+                    "by_move": label == Label::Spam || self.generator.below(3) > 0,
+                    "seq": self.generator.below(9),
+                })
+            })
+            .collect();
+        let taken_back = [self.picked(), self.picked()].map(MessageId::from_allocated);
+        let is_silent = self.generator.below(2) == 0;
+        let said = json!({ "account": voter, "votes": votes, "taken_back": taken_back });
+        let before = AT - i64::try_from(self.generator.below(9)).expect("small");
+        self.commit(GLOBAL, |_, batch| {
+            let said = serde_json::from_value(said).expect("votes");
+            batch.push::<SpamFamily>(SpamOp::RecordVotes(said));
+            let after = match name {
+                "RecordVotes" => return,
+                "ForgetVotes" => {
+                    let of = serde_json::from_value(json!({ "account": voter }));
+                    SpamOp::ForgetVotes(of.expect("an account"))
+                }
+                "SilenceVotes" => {
+                    let silence = json!({ "account": voter, "is_silent": is_silent });
+                    let silence = serde_json::from_value(silence);
+                    SpamOp::SilenceVotes(silence.expect("an account"))
+                }
+                "PruneVotes" => {
+                    let old = serde_json::from_value(json!({ "before": before }));
+                    SpamOp::PruneVotes(old.expect("a moment"))
+                }
+                _ => panic!("no generator for {name} of spam: add one here with the variant"),
+            };
+            batch.push::<SpamFamily>(after);
+        })
+        .await;
+    }
+
+    /// One of nine messages.
+    fn picked(&mut self) -> NonZeroU64 {
+        NonZeroU64::new(1 + self.generator.below(9)).expect("not zero")
+    }
+
+    /// Has the learner note in the first account how far it went.
+    async fn submit_progress(&mut self, name: &str) {
+        let day = self.generator.below(30_000);
+        let at = AT - i64::try_from(day).expect("small");
+        self.commit(DatabaseName::Account(account(HOME)), |_, batch| {
+            batch.push::<SpamFamily>(match name {
+                "RecordPass" => {
+                    let pass = serde_json::from_value(json!({ "day": day }));
+                    SpamOp::RecordPass(pass.expect("a day"))
+                }
+                _ => {
+                    let over = serde_json::from_value(json!({ "at_unix_ms": at, "seq": null }));
+                    SpamOp::StartOver(over.expect("a moment"))
+                }
+            });
+        })
+        .await;
     }
 
     async fn write_training(&mut self, training: Training) {
@@ -1304,6 +1388,10 @@ impl Run<'_> {
             ("spam", name @ ("RecordExample" | "RelabelExamples" | "ForgetExamples")) => {
                 self.submit_example(name).await;
             }
+            ("spam", "RecordVotes" | "ForgetVotes" | "PruneVotes" | "SilenceVotes") => {
+                self.submit_votes(name).await;
+            }
+            ("spam", "RecordPass" | "StartOver") => self.submit_progress(name).await,
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);

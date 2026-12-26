@@ -297,6 +297,31 @@ fn an_advance_past_the_sources_last_position_and_a_read_of_nothing_are_refused()
     fixture.close(store);
 }
 
+/// A page ends with the entry that fills it, so there is always one to go on with.
+#[test]
+fn a_page_of_the_log_is_bounded_by_its_bytes_and_goes_on() {
+    let fixture = Fixture::new("page");
+    let store = fixture.open("store", &oplog_registry());
+    fixture.create_account(&store);
+    keep_notes(&fixture, &store, &["one", "two", "three", "four"]);
+    let page = |entries, bytes| {
+        let page = store.consumer_page(NOTE_COPIER.id, account_database(), QUEUE, entries, bytes);
+        fixture.run(page).expect("read")
+    };
+    let all = page(usize::MAX, usize::MAX);
+    let of = |count: usize| {
+        all[..count]
+            .iter()
+            .map(|it| it.payload.len())
+            .sum::<usize>()
+    };
+    assert_eq!(page(usize::MAX, 0), all[..1]);
+    assert_eq!(page(usize::MAX, of(2)), all[..2]);
+    assert_eq!(page(usize::MAX, of(2) + 1), all[..3]);
+    assert_eq!(page(1, of(2)), all[..1]);
+    fixture.close(store);
+}
+
 /// The reason [`GLOBAL_FEEDER`]'s batches carry, by which it knows the
 /// entries it produced.
 const FEEDER_REASON: &str = "global-feeder";

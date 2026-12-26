@@ -487,15 +487,26 @@ fn words_that_may_not_decide_share_the_bound_of_the_ordinary_signs() {
         ..Judgement::default()
     };
     let junk = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
+    // Forwarded mail has more points for its proof, and leaves less to the others.
+    for proof in (150..=300).map(Score::hundredths) {
+        let ordinary = ordinary::most(proof);
+        let beside = judged(MOST, false).beside(ordinary, proof);
+        assert!(ordinary + proof + beside < junk);
+        assert_eq!(judged(MOST, true).beside(ordinary, proof), MOST);
+    }
+    let doubt = SenderAuthentication::IN_DOUBT;
     for ordinary in (0..=ordinary::MOST.in_hundredths()).map(Score::hundredths) {
-        let beside = judged(MOST, false).beside(ordinary);
+        let beside = judged(MOST, false).beside(ordinary, doubt);
         assert!(beside >= MOST_OF_FEW);
-        assert!(ordinary + SenderAuthentication::IN_DOUBT + beside < junk);
-        assert_eq!(judged(MOST, true).beside(ordinary), MOST);
+        assert!(ordinary + doubt + beside < junk);
+        assert_eq!(judged(MOST, true).beside(ordinary, doubt), MOST);
         // What few examples say has its place whatever there is, and what speaks for a
         // message is never held back.
-        assert_eq!(judged(MOST_OF_FEW, false).beside(ordinary), MOST_OF_FEW);
+        assert_eq!(
+            judged(MOST_OF_FEW, false).beside(ordinary, doubt),
+            MOST_OF_FEW
+        );
         let wanted = Score::points(-3);
-        assert_eq!(judged(wanted, false).beside(ordinary), wanted);
+        assert_eq!(judged(wanted, false).beside(ordinary, doubt), wanted);
     }
 }

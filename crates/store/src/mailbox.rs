@@ -507,6 +507,14 @@ const fn variant(number: u16, name: &'static str) -> Variant {
     }
 }
 
+/// An op that may move messages, whose version 2 says where they are since.
+const fn moves(number: u16, name: &'static str) -> Variant {
+    Variant {
+        version: 2,
+        ..variant(number, name)
+    }
+}
+
 /// The store's mailbox family.
 pub struct MailboxFamily;
 
@@ -519,14 +527,14 @@ impl OpFamily for MailboxFamily {
             version: 2,
             ..variant(2, "DeliverMessage")
         },
-        variant(3, "AppendMessage"),
-        variant(4, "ChangeFlags"),
-        variant(5, "CopyMessages"),
-        variant(6, "MoveMessages"),
-        variant(7, "RemoveMessages"),
+        moves(3, "AppendMessage"),
+        moves(4, "ChangeFlags"),
+        moves(5, "CopyMessages"),
+        moves(6, "MoveMessages"),
+        moves(7, "RemoveMessages"),
         variant(8, "CreateMailbox"),
         variant(9, "RenameMailbox"),
-        variant(10, "DeleteMailbox"),
+        moves(10, "DeleteMailbox"),
         variant(11, "SubscribeMailbox"),
         // The floor of a Mailbox takes less room than the records it stands
         // for, and a disk that is nearly full needs them gone.
@@ -593,14 +601,20 @@ impl OpFamily for MailboxFamily {
             (1, 1) => decode_payload(payload).map(MailboxOp::CreateRoleMailboxes),
             (2, 1) => DeliverMessage::decode_v1(payload).map(MailboxOp::DeliverMessage),
             (2, 2) => decode_payload(payload).map(MailboxOp::DeliverMessage),
-            (3, 1) => decode_payload(payload).map(MailboxOp::AppendMessage),
-            (4, 1) => decode_payload(payload).map(MailboxOp::ChangeFlags),
-            (5, 1) => decode_payload(payload).map(MailboxOp::CopyMessages),
-            (6, 1) => decode_payload(payload).map(MailboxOp::MoveMessages),
-            (7, 1) => decode_payload(payload).map(MailboxOp::RemoveMessages),
+            (3, 1) => AppendMessage::decode_v1(payload).map(MailboxOp::AppendMessage),
+            (3, 2) => decode_payload(payload).map(MailboxOp::AppendMessage),
+            (4, 1) => ChangeFlags::decode_v1(payload).map(MailboxOp::ChangeFlags),
+            (4, 2) => decode_payload(payload).map(MailboxOp::ChangeFlags),
+            (5, 1) => TransferMessages::decode_v1(payload).map(MailboxOp::CopyMessages),
+            (5, 2) => decode_payload(payload).map(MailboxOp::CopyMessages),
+            (6, 1) => TransferMessages::decode_v1(payload).map(MailboxOp::MoveMessages),
+            (6, 2) => decode_payload(payload).map(MailboxOp::MoveMessages),
+            (7, 1) => RemoveMessages::decode_v1(payload).map(MailboxOp::RemoveMessages),
+            (7, 2) => decode_payload(payload).map(MailboxOp::RemoveMessages),
             (8, 1) => decode_payload(payload).map(MailboxOp::CreateMailbox),
             (9, 1) => decode_payload(payload).map(MailboxOp::RenameMailbox),
-            (10, 1) => decode_payload(payload).map(MailboxOp::DeleteMailbox),
+            (10, 1) => DeleteMailbox::decode_v1(payload).map(MailboxOp::DeleteMailbox),
+            (10, 2) => decode_payload(payload).map(MailboxOp::DeleteMailbox),
             (11, 1) => decode_payload(payload).map(MailboxOp::SubscribeMailbox),
             (12, 1) => decode_payload(payload).map(MailboxOp::PruneChanges),
             _ => Err(CodecError::UnknownVariant { variant, version }),

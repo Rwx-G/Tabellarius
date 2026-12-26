@@ -13,6 +13,7 @@ pub mod family;
 pub mod host;
 pub mod id;
 pub mod intent;
+pub mod junk;
 pub mod lifecycle;
 pub mod limits;
 pub mod lookalike;

@@ -23,16 +23,16 @@ use tabellarius_admin::{
     CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, ClockReset, ClockStatus,
     DOMAINS_PATH, DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification,
     DomainView, HOST_NAMES_SEGMENT, IssuanceState, IssuedLink, KeyOutcome, LABELING_LINK_PATH,
-    LabelingLinkMade, LabelingLinkRequest, Leading, Listed, MTA_STS_MODE_SEGMENT, MessageName,
-    MtaStsModeChange, MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT,
-    POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen,
-    REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList,
-    RejectionSearch, Removal, ReputationKeyChange, ReputationKeyChanged, ReputationTest,
-    SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH,
-    SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView, SettingChange, SettingChanged, SettingView,
-    ShadowEnd, ShadowEnding, ShadowStatus, SpamTextAddition, SpamTextList, SpamTextView,
-    StandingView, Status, TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList,
-    VerdictQuery, WriterState,
+    LabelingLinkMade, LabelingLinkRequest, Leading, LearningForgotten, LearningRemoval, Listed,
+    MTA_STS_MODE_SEGMENT, MessageName, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
+    PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued,
+    PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH,
+    REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal, ReputationKeyChange,
+    ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH,
+    SPAM_LEARNING_SEGMENT, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT,
+    STATUS_PATH, ServiceView, SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding,
+    ShadowStatus, SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status,
+    TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
 };
 use tabellarius_spam::TextHash;
 use tabellarius_types::address::Address;
@@ -442,6 +442,22 @@ impl AdminClient {
         };
         let path = format!("{}/{SPAM_VERDICTS_SEGMENT}", account_path(address));
         self.send(Method::POST, &path, &query)
+    }
+
+    /// Has the account at `address` forget what the spam filter learned there, or only
+    /// what it learned from obvious spam, for `reason`.
+    pub(crate) fn forget_spam_learning(
+        &self,
+        address: &str,
+        only_obvious: bool,
+        reason: Option<&str>,
+    ) -> Result<LearningForgotten, ClientError> {
+        let removal = LearningRemoval {
+            only_obvious,
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{SPAM_LEARNING_SEGMENT}", account_path(address));
+        self.send(Method::DELETE, &path, &removal)
     }
 
     /// The refusals of the spam filter that `search` finds: the first page

@@ -27,6 +27,7 @@ use tabellarius_pim::PimFamily;
 use tabellarius_queue::QueueFamily;
 use tabellarius_search::SearchFamily;
 use tabellarius_spam::SpamFamily;
+use tabellarius_spam::learning::SPAM_LEARNER;
 use tabellarius_store::{
     IntentRegistry, IntentRegistryBuilder, IntentRegistryError, KeyringFamily, LifecycleError,
     LifecycleRegistry, LogStream, MailboxFamily, Registry, RegistryBuilder, RegistryError,
@@ -83,7 +84,7 @@ impl Registries {
     }
 }
 
-/// Adds every op family of this build to `builder`.
+/// Adds every op family and durable consumer of this build to `builder`.
 pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
     builder
         .family::<KeyringFamily>()
@@ -99,6 +100,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<AuthFamily>()
         .family::<SpamFamily>()
         .family::<PimFamily>()
+        .consumer(SPAM_LEARNER)
 }
 
 /// Every op family of this build.

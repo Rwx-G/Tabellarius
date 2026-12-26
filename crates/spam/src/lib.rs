@@ -75,6 +75,11 @@
 //! ([`relationship::ServedNames`]). What a reader is to be told of it is a [`Warning`]
 //! among the facts of the verdict.
 //!
+//! # What teaches it
+//!
+//! [`learning`] has the [`learning::Learner`], which reads what Users do with their
+//! mail, and the layer of the votes on senders.
+//!
 //! # Judging changes nothing
 //!
 //! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
@@ -102,6 +107,7 @@ mod findings;
 mod greylist;
 mod greylisting;
 mod layer;
+pub mod learning;
 mod mail;
 mod ordinary;
 mod pictures;
@@ -155,4 +161,6 @@ pub use rejections::{
 pub use relationship::Relationship;
 pub use score::Score;
 pub use standing::{KnownCorrespondents, Standing};
-pub use texts::{InvalidTextHash, ListedText, TextHash, Texts, listed_texts, prune_texts};
+pub use texts::{
+    InvalidTextHash, ListedBy, ListedText, TextHash, Texts, listed_texts, prune_texts,
+};

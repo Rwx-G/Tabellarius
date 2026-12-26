@@ -26,6 +26,14 @@ pub(super) const MOST_IN_DOUBT: Score =
 
 const DMARC_FAIL: Score = Score::hundredths(150);
 
+/// The most points there are: a message whose author domain has a policy that failed is
+/// not one that nothing says anything of.
+pub(super) const MOST_POINTS: Score =
+    Score::hundredths(SPF_FAIL.in_hundredths() + DMARC_FAIL.in_hundredths());
+const _: () = assert!(
+    SPF_FAIL.in_hundredths() + UNAUTHENTICATED.in_hundredths() <= MOST_POINTS.in_hundredths()
+);
+
 /// Everything that was found out about who sent a message.
 #[derive(Clone, Debug)]
 pub(super) struct Evidence {

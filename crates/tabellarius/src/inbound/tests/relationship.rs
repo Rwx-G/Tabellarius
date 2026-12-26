@@ -307,7 +307,7 @@ async fn who_imitates_a_user_is_in_junk_and_nothing_says_whom() {
     // It is in the Inbox: whoever reads the next one was warned.
     let second = stage.takes(listening.at, marie, elsewhere, &text).await;
     assert_eq!(second.facts.warnings(), []);
-    assert_eq!(second.score_without("relationship"), second.score);
+    assert_eq!(second.score_without(&["relationship"]), second.score);
 
     for (from, trusted) in [
         ("Paul Bernard <paul@examp1e.org>", "example.org"),

@@ -9,6 +9,7 @@ use tabellarius_delivery::{Delivery, Judgements, Refused};
 use tabellarius_directory::{AccountState, Directory};
 use tabellarius_sandbox::Sandbox;
 use tabellarius_smtp::RefusedRecipients;
+use tabellarius_spam::learning::Votes;
 use tabellarius_spam::relationship::ServedNames;
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_spam::statistics::{AccountStatistics, forget_the_others, refresh_the_others};
@@ -28,7 +29,7 @@ use tabellarius_types::limits::{
     SPAM_SERVER_REFRESH_INTERVAL,
 };
 use tabellarius_types::peer::source_network;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{sleep, timeout};
 
 use crate::logging::describe;
@@ -44,13 +45,15 @@ use crate::settings::SpamSettings;
 /// message says and where it leads, which `services` are asked about as well, while
 /// the greylist in `store` has a suspicious client come again. What honest mail has as
 /// well is bounded together. Each copy is then compared with what its account learned, in
-/// `store`, and its author with those the account hears from and with the names in
-/// `directory`. The mail of those an account knows is protected by its books there.
+/// `store`; its author with those the account hears from and with the names in
+/// `directory`, and then with what the accounts said of them, when `voters_min` others
+/// agree. The mail of those an account knows is protected by its books there.
 pub(crate) fn server_layers(
     senders: SenderChecks,
     services: Arc<Reputation>,
     sandbox: Arc<Sandbox>,
     settings: &SpamSettings,
+    voters_min: impl Fn() -> usize + Send + Sync + 'static,
     store: &Arc<Store>,
     directory: &Arc<Directory>,
 ) -> Layers {
@@ -67,12 +70,14 @@ pub(crate) fn server_layers(
         .with(Greylist::new(store));
     let learned = AccountStatistics::new(store, settings.server_statistics());
     let relationship = Relationship::new(store, names_of(directory));
+    let votes = Votes::new(store, voters_min);
     Layers::none()
         .then_server(first)
         .then_server(second)
         .then_account(AccountRound::new().with(learned))
-        // It has what the learned words left of the bound.
+        // Each has what the ones before left of the bound.
         .then_account(AccountRound::new().with(relationship))
+        .then_account(AccountRound::new().with(votes))
         .protected_by(KnownCorrespondents::new(store))
 }
 
@@ -115,24 +120,32 @@ pub(crate) fn delivery(
     Ok(Delivery::with_filter(clock, filter, Arc::new(judgements)))
 }
 
-/// The accounts the others learn from: not those that are closed, which nobody uses
-/// and whose mail is to go.
-pub(crate) fn teachers(directory: &Directory) -> Vec<AccountId> {
+/// The accounts there are, each with whether it is open: one that is closed nobody
+/// uses, and its mail is to go.
+pub(crate) fn accounts(directory: &Directory) -> Vec<(AccountId, bool)> {
     let snapshot = directory.snapshot();
     let accounts = snapshot.accounts().iter();
-    let open = accounts.filter(|(_, account)| account.state() != AccountState::Closed);
-    open.map(|(&id, _)| id).collect()
+    let accounts = accounts.map(|(&id, account)| (id, account.state() != AccountState::Closed));
+    accounts.collect()
+}
+
+/// The accounts the others learn from: those that are open.
+pub(crate) fn teachers(directory: &Directory) -> Vec<AccountId> {
+    let accounts = accounts(directory).into_iter();
+    let open = accounts.filter(|(_, is_open)| *is_open);
+    open.map(|(id, _)| id).collect()
 }
 
 /// Makes what the accounts learned together again, once a day and when
-/// `is_wanted` begins to say so, which `changes` tells of; empties it when that
-/// says no. It never ends.
+/// `is_wanted` begins to say so, which `changes` tells of, and when an account
+/// `forgot` what it learned; empties it when `is_wanted` says no. It never ends.
 pub(crate) async fn learn_together(
     store: Arc<Store>,
     clock: Arc<dyn Clock>,
     accounts: impl Fn() -> Vec<AccountId>,
     is_wanted: impl Fn() -> bool,
     mut changes: watch::Receiver<u64>,
+    forgot: Arc<Notify>,
 ) {
     let mut wanted = is_wanted();
     let mut wait = if wanted {
@@ -152,6 +165,7 @@ pub(crate) async fn learn_together(
         };
         tokio::select! {
             () = changed => {}
+            () = forgot.notified() => {}
             () = sleep(wait) => {}
         }
         wanted = is_wanted();
@@ -298,7 +312,7 @@ mod tests {
     use tabellarius_spam::AuthorProof;
     use tabellarius_spam::content::Content;
     use tabellarius_spam::statistics::{
-        Example, Label, Said, Source, Tokens, is_outdated, sign_with, train,
+        Example, Label, Said, Source, Tokens, Training, is_outdated, sign_with, train, untrain,
     };
     use tabellarius_store::test_families::create_test_account;
     use tabellarius_store::{Batch, DatabaseName};
@@ -332,8 +346,20 @@ mod tests {
             Example::new(id, Label::Spam, Source::User, 0, &tokens)
         });
         let training = train(store, account, examples.collect(), 0).await;
+        write(store, account, training.expect("planned")).await;
+    }
+
+    /// Takes all of that back.
+    async fn unlearn(store: &Store, account: AccountId) {
+        let examples = 1..=u64::from(SPAM_SERVER_EXAMPLES_MIN);
+        let examples = examples.map(|id| MessageId::from_allocated(number(id)));
+        let training = untrain(store, account, examples.collect()).await;
+        write(store, account, training.expect("planned")).await;
+    }
+
+    async fn write(store: &Store, account: AccountId, training: Training) {
         let mut batch = Batch::new(Actor::new(Principal::System), Origin::User, 0);
-        training.expect("planned").add_to(&mut batch);
+        training.add_to(&mut batch);
         let committed = store.submit(DatabaseName::Account(account), batch).await;
         assert!(!committed.as_ref().is_err_and(is_outdated));
         committed.expect("committed");
@@ -348,7 +374,8 @@ mod tests {
     }
 
     /// Given enough accounts that learned, then what they learned together is there
-    /// once the server has started, gone when the setting says so, and back with it.
+    /// once the server has started, gone when the setting says so, back with it, and
+    /// gone again as soon as one of them forgets.
     #[tokio::test]
     async fn what_is_learned_together_follows_the_setting() {
         let site = Site::open("together").await;
@@ -363,6 +390,7 @@ mod tests {
         let is_wanted = Arc::new(AtomicBool::new(true));
         let wanted = Arc::clone(&is_wanted);
         let asked = AtomicUsize::new(0);
+        let forgot = Arc::new(Notify::new());
         let learning = learn_together(
             Arc::clone(&site.store),
             Arc::clone(&site.clock) as _,
@@ -372,6 +400,7 @@ mod tests {
             },
             move || wanted.load(Ordering::Relaxed),
             changes,
+            Arc::clone(&forgot),
         );
         let set = |to| {
             is_wanted.store(to, Ordering::Relaxed);
@@ -392,7 +421,13 @@ mod tests {
             }
             let before = asked.load(Ordering::Relaxed);
             set(true);
-            while asked.load(Ordering::Relaxed) == before {
+            while asked.load(Ordering::Relaxed) == before || !is_there(&site.store).await {
+                sleep(Duration::from_millis(1)).await;
+            }
+            unlearn(&site.store, accounts[0]).await;
+            assert!(is_there(&site.store).await);
+            forgot.notify_one();
+            while is_there(&site.store).await {
                 sleep(Duration::from_millis(1)).await;
             }
         };

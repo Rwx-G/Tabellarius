@@ -14,8 +14,10 @@
 //!   for again.
 //! - [`PimOp::demote`]: a message is moved to Junk. Its author keeps the entry
 //!   and loses the status, until the User writes to it again.
+//! - [`PimOp::restore`]: a message is taken out of Junk. Its author has the status
+//!   again, when a book has the address.
 //!
-//! The learner that demotes runs after the fact. So neither op sets the status:
+//! The learner that demotes and restores runs after the fact. So no op sets the status:
 //! an entry keeps the position in the op log of the last act of each kind, and
 //! the later act counts, whichever op comes last.
 //!
@@ -36,7 +38,9 @@
 mod family;
 mod index;
 
-pub use family::{DemoteAddress, PimError, PimFamily, PimOp, Recipient, RecordRecipients};
+pub use family::{
+    DemoteAddress, PimError, PimFamily, PimOp, Recipient, RecordRecipients, RestoreAddress,
+};
 pub use index::{Likeness, Resemblance, Resembling, carry, resembling};
 
 pub use tabellarius_types::address_key::AddressKey;
@@ -56,10 +60,32 @@ pub async fn is_known(
     account: AccountId,
     address: AddressKey,
 ) -> Result<bool, StoreError> {
-    let known = store.read(DatabaseName::Account(account), move |connection| {
-        connection.query_row(IS_KNOWN, [address.as_str()], |row| row.get(0))
+    ask(store, account, address, IS_KNOWN).await
+}
+
+const HAS: &str = "SELECT EXISTS (SELECT 1 FROM contact_addresses WHERE key = ?1)";
+
+/// Whether a book of `account` has `address`, known or not: no other can lose the
+/// status of its holder, or have it back.
+pub async fn has(
+    store: &Store,
+    account: AccountId,
+    address: AddressKey,
+) -> Result<bool, StoreError> {
+    ask(store, account, address, HAS).await
+}
+
+/// Asking is no use of the account.
+async fn ask(
+    store: &Store,
+    account: AccountId,
+    address: AddressKey,
+    question: &'static str,
+) -> Result<bool, StoreError> {
+    let answer = store.read_aside(DatabaseName::Account(account), move |connection| {
+        connection.query_row(question, [address.as_str()], |row| row.get(0))
     });
-    known.await
+    answer.await
 }
 
 #[cfg(test)]

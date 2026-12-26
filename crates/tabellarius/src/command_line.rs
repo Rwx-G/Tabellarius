@@ -190,8 +190,8 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: AliasCommand,
     },
-    /// Show why the spam filter did what it did, and change the texts it knows
-    /// again.
+    /// Show why the spam filter did what it did, change the texts it knows again, or
+    /// have it forget.
     Spam {
         #[command(subcommand)]
         command: SpamCommand,
@@ -581,7 +581,8 @@ pub(crate) enum AliasCommand {
     Delete(OfAlias),
 }
 
-/// Both show who wrote to whom, so each goes to the audit log first.
+/// Each goes to the audit log first: two show who wrote to whom, and the other changes
+/// what is spam to an account.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SpamCommand {
     /// Show why a message of an account is in the Inbox or in Junk: its score,
@@ -615,6 +616,19 @@ pub(crate) enum SpamCommand {
     Texts {
         #[command(subcommand)]
         command: SpamTextCommand,
+    },
+    /// Have an account forget what the filter learned from its mail, and what its User
+    /// said of senders. What came or was moved until now is not learned again. Its
+    /// address books stay.
+    Forget {
+        #[command(flatten)]
+        account: OfAccount,
+        /// Forget only the spam that was so obvious that nobody had to move it.
+        #[arg(long)]
+        obvious: bool,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -946,6 +960,25 @@ mod tests {
         let days = SPAM_TEXT_RETENTION.as_secs() / (24 * 60 * 60);
         let help = help.expect_err("the help").to_string();
         assert!(help.contains(&format!("its {days} days")), "{help}");
+    }
+
+    #[test]
+    fn an_account_forgets_all_or_only_the_obvious() {
+        let forget = |chosen: &[&str]| {
+            let start = ["admin", "spam", "forget", "user01@example.org"];
+            let Ok(Command::Admin(options)) = parse(&[&start, chosen].concat()) else {
+                panic!("not admin");
+            };
+            match options.command {
+                AdminCommand::Spam {
+                    command: SpamCommand::Forget { obvious, yes, .. },
+                } => (obvious, yes),
+                _ => panic!("nothing is forgotten"),
+            }
+        };
+        assert_eq!(forget(&[]), (false, false));
+        assert_eq!(forget(&["--obvious", "--yes"]), (true, true));
+        assert!(parse(&["admin", "spam", "forget"]).is_err());
     }
 
     #[test]

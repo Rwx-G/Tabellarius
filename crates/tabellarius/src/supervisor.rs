@@ -37,6 +37,7 @@ use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::Verifier;
 use tabellarius_http::SecureWeb;
 use tabellarius_sandbox::{Program, Role, Sandbox};
+use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_spam::{ClientChecks, SenderChecks};
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
@@ -46,13 +47,14 @@ use tabellarius_types::egress;
 use tabellarius_types::host::HostSet;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
-    RUNTIME_WORKER_THREADS_MAX,
+    DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_HOLDER_WAIT, DRAIN_STORE_RESERVE,
+    MAINTENANCE_INTERVAL, RUNTIME_WORKER_THREADS_MAX,
 };
 use tabellarius_types::{Clock, SystemClock};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -411,6 +413,7 @@ impl Server {
             judged_by,
             pictures,
             &self.spam,
+            self.reputation.voters_min(),
             store,
             &directory,
         );
@@ -418,6 +421,13 @@ impl Server {
             spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
                 .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;
         let delivery = Arc::new(delivery);
+        let forgot = Arc::new(Notify::new());
+        let learner = Arc::new(Learner::new(
+            Arc::clone(store),
+            Arc::clone(&delivery),
+            self.reputation.voters_min(),
+            self.metrics.spam_learning(),
+        ));
         let content = Content::new(
             Arc::clone(store),
             Arc::clone(&self.clock),
@@ -567,6 +577,18 @@ impl Server {
                 missed: Arc::clone(&shadow.missed),
             },
             labeling,
+            forget_learning: {
+                let (learner, forgot) = (Arc::clone(&learner), Arc::clone(&forgot));
+                Box::new(move |account, what, actor| {
+                    let (learner, forgot) = (Arc::clone(&learner), Arc::clone(&forgot));
+                    Box::pin(async move {
+                        let done = learner.forget(account, what, &actor).await;
+                        // Some of it is gone even when not all is.
+                        forgot.notify_one();
+                        done
+                    })
+                })
+            },
         });
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();
@@ -630,6 +652,7 @@ impl Server {
                 move || spam::teachers(&users),
                 wanted,
                 settings.changes(),
+                forgot,
             ),
         ));
         background.spawn(job("shadow", stop.child_token(), {
@@ -638,6 +661,10 @@ impl Server {
                 shadow.announce().await;
                 shadow.watch(alerts).await;
             }
+        }));
+        let users = Arc::clone(&directory);
+        background.spawn(job("spam-learner", stop.child_token(), async move {
+            learner.run(|| spam::accounts(&users)).await;
         }));
         background.spawn(job("acme", stop.child_token(), issuance.run()));
         background.spawn(job(
@@ -748,7 +775,7 @@ impl Server {
                 }
             }
             self.pseudonyms.forget_store();
-            match Arc::into_inner(store) {
+            match last_holder(store).await {
                 Some(store) => store.close().await,
                 None => Err(StoreError::Closed),
             }
@@ -861,6 +888,23 @@ async fn job(name: &'static str, stop: CancellationToken, work: impl Future<Outp
     }
 }
 
+/// What `shared` holds, once nobody else does. None when somebody still does after
+/// [`DRAIN_HOLDER_WAIT`]. Work on a blocking thread goes on after its caller was
+/// dropped, and holds the store for a moment now and then.
+async fn last_holder<T>(mut shared: Arc<T>) -> Option<T> {
+    const LOOK_AGAIN: Duration = Duration::from_millis(1);
+    let alone = async {
+        loop {
+            match Arc::try_unwrap(shared) {
+                Ok(alone) => break alone,
+                Err(still) => shared = still,
+            }
+            sleep(LOOK_AGAIN).await;
+        }
+    };
+    timeout(DRAIN_HOLDER_WAIT, alone).await.ok()
+}
+
 /// Tells the service manager `state`, when one listens.
 fn notify(state: sd_notify::NotifyState<'_>) {
     if let Err(error) = sd_notify::notify(std::slice::from_ref(&state)) {
@@ -880,5 +924,21 @@ mod tests {
                 .contains("service user")
         );
         assert_eq!(service_user(990), Ok(990));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_store_is_waited_for_a_moment_and_no_longer() {
+        let shared = Arc::new(1);
+        let held = Arc::clone(&shared);
+        let lets_go = async move {
+            sleep(DRAIN_HOLDER_WAIT / 2).await;
+            drop(held);
+        };
+        let ((), alone) = tokio::join!(lets_go, last_holder(shared));
+        assert_eq!(alone, Some(1));
+
+        let shared = Arc::new(2);
+        let _held = Arc::clone(&shared);
+        assert_eq!(last_holder(shared).await, None);
     }
 }

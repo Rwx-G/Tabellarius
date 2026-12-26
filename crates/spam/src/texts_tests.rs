@@ -128,6 +128,28 @@ fn the_distance_tells_the_messages_of_one_template_from_all_others() {
     assert!(nearest_other > SPAM_TEXT_DISTANCE_MAX, "{nearest_other}");
 }
 
+/// The quick answer is never more than the distance, or a text would be missed.
+#[test]
+fn what_is_told_apart_quickly_is_apart() {
+    let texts = (0..60).map(|text| hash(&Newsletter::of(text / 3, 12).to(text)));
+    let hashes: Vec<_> = texts.collect();
+    let (mut near, mut quick) = (0, 0);
+    for one in &hashes {
+        for other in &hashes {
+            let distance = one.distance(*other);
+            assert!(one.distance_at_least(*other) <= distance);
+            assert_eq!(one.is_near(*other), distance <= SPAM_TEXT_DISTANCE_MAX);
+            near += usize::from(one.is_near(*other));
+            quick += usize::from(one.distance_at_least(*other) > SPAM_TEXT_DISTANCE_MAX);
+        }
+    }
+    let all = hashes.len() * hashes.len();
+    assert!(
+        near > hashes.len() && quick > all * 9 / 10,
+        "{near}, {quick} of {all}"
+    );
+}
+
 #[test]
 fn a_hash_is_read_as_it_is_written_and_nothing_else_is() {
     let hash = hash(&Newsletter::of(1, 20).to(1));
@@ -248,9 +270,13 @@ async fn a_text_is_known_as_far_as_the_distance_goes() {
         panic!("no hash is {distance} away");
     };
     let far = SPAM_TEXT_DISTANCE_MAX;
-    let found = nearest(site.store(), at(far)).await.expect("read");
+    let found = nearest(site.store(), at(far), ListedBy::Operator)
+        .await
+        .expect("read");
     assert_eq!(found, Some((listed, far)));
-    let found = nearest(site.store(), at(far + 1)).await.expect("read");
+    let found = nearest(site.store(), at(far + 1), ListedBy::Operator)
+        .await
+        .expect("read");
     assert_eq!(found, None);
 }
 
@@ -344,7 +370,9 @@ async fn a_full_list_is_read_in_time() {
 
     let near = numbered(4_000);
     let taken = once_within(SPAM_LAYER_TIME_MAX / 10, async || {
-        let found = nearest(stage.site.store(), near).await.expect("read");
+        let found = nearest(stage.site.store(), near, ListedBy::Operator)
+            .await
+            .expect("read");
         assert_eq!(found, Some((near, 0)));
     });
     println!("a list of {} is read in {:?}", texts.len(), taken.await);

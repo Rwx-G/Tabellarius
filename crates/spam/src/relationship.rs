@@ -31,6 +31,7 @@ use crate::layer::{Account, AccountLayer};
 use crate::mail::Mail;
 use crate::ordinary;
 use crate::record::VerdictRecord;
+use crate::score::Score;
 use crate::standing::Standing;
 
 pub use served::ServedNames;
@@ -71,6 +72,13 @@ impl Relationship {
             store: Arc::downgrade(store),
             served: Arc::new(served),
         }
+    }
+
+    /// The points `findings` have for doubts about the author, which count in the bound of
+    /// ordinary signs.
+    pub(crate) fn of_doubts(findings: &AccountFindings) -> Score {
+        let signals = findings.found.signals.iter();
+        signs::of_doubts(signals.filter(|signal| signal.layer == Self::NAME))
     }
 }
 

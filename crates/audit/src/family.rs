@@ -276,6 +276,14 @@ impl RecordEntry {
                 let [old, new] = [recorded_unix_ms, clock_unix_ms].map(|at| Utc(at).to_string());
                 (Some(old), Some(new), false)
             }
+            Action::SpamLearningForget { only_obvious } => {
+                let what = if only_obvious {
+                    "obvious"
+                } else {
+                    "everything"
+                };
+                (Some(what.to_owned()), None, false)
+            }
             Action::AccountAppPasswordCreate { app_password } => {
                 (None, Some(app_password.to_string()), false)
             }

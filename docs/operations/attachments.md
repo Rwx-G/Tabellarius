@@ -97,7 +97,8 @@ Spam often says the same to thousands of people, with another name, amount or li
 
 - `tabellarius admin spam texts add HASH --reason "..."` puts a text on the list of the server. A message that says nearly the same gets 3 points for `listed-text`. It is a weak sign: it never refuses a message, nor sends one to Junk alone.
 - `tabellarius admin spam texts list` shows the list, and `tabellarius admin spam texts remove HASH` takes a text off it.
-- The list keeps the 4096 latest texts, each for 90 days after it was last added. Every change is in the audit log.
+- Of yours, the list keeps the 4096 latest texts, each for 90 days after it was last added. Every change you make is in the audit log.
+- What the Users move to Junk puts texts on the list as well, marked `by Users`: at most 1024 beside yours, which they never change. They count less, in the layer `votes`: see [What teaches the spam filter](spam-learning.md). One that you take off stays off.
 - The text of a common notice, or of a list many here read, is better left off: every message like it gets the points.
 
 ## What it misses

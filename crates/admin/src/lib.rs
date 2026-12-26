@@ -31,6 +31,7 @@ mod shadow;
 mod spam;
 mod status;
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,10 +43,13 @@ use tabellarius_config::Settings;
 use tabellarius_directory::Directory;
 use tabellarius_dnscheck::Verifier;
 use tabellarius_http::problem;
+use tabellarius_spam::learning::{Forget, LearningError};
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
+use tabellarius_types::actor::Actor;
 use tabellarius_types::egress::reputation::{Provider, Service, Standing};
+use tabellarius_types::id::AccountId;
 
 pub use accounts::{
     AccountAddition, AccountChange, AccountChangeRequest, AccountChanged, AccountCreated,
@@ -95,9 +99,9 @@ pub use shadow::{
     ShadowSource, ShadowStatus, end_shadow,
 };
 pub use spam::{
-    JudgedLayerView, MessageName, MessagePlace, MethodView, RejectionList, RejectionSearch,
-    RejectionView, RejectionWhat, SignalView, SpamTextAddition, SpamTextList, SpamTextView,
-    Verdict, VerdictList, VerdictQuery, VerdictView, WithheldRefusal,
+    JudgedLayerView, LearningForgotten, LearningRemoval, MessageName, MessagePlace, MethodView,
+    RejectionList, RejectionSearch, RejectionView, RejectionWhat, SignalView, SpamTextAddition,
+    SpamTextList, SpamTextView, Verdict, VerdictList, VerdictQuery, VerdictView, WithheldRefusal,
 };
 pub use status::{DatabaseStatus, Status, WriterState};
 
@@ -175,6 +179,10 @@ pub const APP_PASSWORDS_SEGMENT: &str = "app-passwords";
 /// a [`VerdictList`]. What it looks for is in the body, not in a path that a
 /// log may have.
 pub const SPAM_VERDICTS_SEGMENT: &str = "spam-verdicts";
+
+/// The segment below an account with what the spam filter learned there, which a
+/// [`LearningRemoval`] deletes.
+pub const SPAM_LEARNING_SEGMENT: &str = "spam-learning";
 
 /// Where a [`RejectionSearch`] is posted, under [`API_PREFIX`], which gives a
 /// [`RejectionList`].
@@ -256,7 +264,16 @@ pub struct Admin {
     pub shadow: ShadowSource,
     /// Where its sample is labeled.
     pub labeling: Arc<Labeling>,
+    /// Has an account forget what the spam filter learned there, on the word of
+    /// somebody, and gives the count of the examples.
+    pub forget_learning: ForgetLearning,
 }
+
+/// Forgets, as [`Admin::forget_learning`] says.
+pub type ForgetLearning =
+    Box<dyn Fn(AccountId, Forget, Actor) -> BoxFuture<Result<u64, LearningError>> + Send + Sync>;
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Judges the value of a setting, as [`Admin::setting_refusal`] says.
 pub type SettingRefusal = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
@@ -332,6 +349,10 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{account}/{SPAM_VERDICTS_SEGMENT}"),
             post(spam::verdicts),
+        )
+        .route(
+            &format!("{account}/{SPAM_LEARNING_SEGMENT}"),
+            delete(spam::forget),
         )
         .route(SPAM_REJECTIONS_PATH, post(spam::rejections))
         .route(SPAM_TEXTS_PATH, get(spam::texts).post(spam::add_text))

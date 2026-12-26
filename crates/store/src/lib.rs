@@ -836,6 +836,7 @@ mod mailbox_name;
 mod maintenance;
 mod message;
 mod message_reads;
+mod moves;
 mod ops;
 mod owned_flows;
 mod pool;
@@ -872,6 +873,7 @@ mod tree;
 mod tx;
 mod verdicts;
 mod wall_clock;
+mod whereabouts;
 mod writer;
 
 #[cfg(any(test, feature = "test-families"))]
@@ -937,6 +939,7 @@ pub use message::{
     PartContent, PartSource, Partial, SentDate,
 };
 pub use message_reads::{MessageBytes, MessageRow, MessageRows, MessageText};
+pub use moves::{MessageMove, Move};
 pub use ops::{
     BlobKind, BlobReference, CodecError, DatabaseKind, DerivedForm, DerivedTable, JournalTable,
     KeyedHashColumns, OpFamily, OpKind, Rebuild, Seq, StorageEffect, Table, Variant,
@@ -956,8 +959,9 @@ pub use snapshot::{Snapshot, SnapshotStatement};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
 pub use transfer_messages::TransferMessages;
 pub use tx::{Denial, DerivedTx, JournalTx, Prepare, Statement, Tx, TxError};
-pub use verdicts::{JudgedMessage, WhichMessage};
+pub use verdicts::{JudgedCopy, JudgedMessage, Place, Received, WhichMessage};
 pub use wall_clock::{WallClockAnomaly, WallClockStanding};
+pub use whereabouts::{PlaceKind, Presence, Whereabouts};
 pub use writer::{Batch, Committed, OpFailure, Step};
 
 #[cfg(any(test, feature = "test-families"))]
@@ -1580,6 +1584,16 @@ impl Store {
         self.submit_counted(name, batch, true).await
     }
 
+    /// [`Store::submit`] for the work of the server itself, as
+    /// [`Store::read_aside`] is for its reads.
+    pub async fn submit_aside(
+        &self,
+        name: DatabaseName,
+        batch: Batch,
+    ) -> Result<Committed, StoreError> {
+        self.submit_counted(name, batch, false).await
+    }
+
     /// [`Store::submit`], counting as a use of an account database only
     /// when `counts_as_use`: the maintenance call's intent retries open a
     /// closed target account, which still closes once idle.
@@ -1944,6 +1958,8 @@ mod mail_views_tests;
 mod maintenance_tests;
 #[cfg(test)]
 mod message_reads_tests;
+#[cfg(test)]
+mod moves_tests;
 #[cfg(test)]
 mod oplog_test_support;
 #[cfg(test)]

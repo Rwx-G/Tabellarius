@@ -67,6 +67,10 @@ impl FoundMailbox {
             .ok_or(MailboxError::NoMailboxes)
     }
 
+    pub(crate) fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+
     pub(crate) fn has_a_role(&self) -> bool {
         self.role.is_some()
     }

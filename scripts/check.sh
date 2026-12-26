@@ -95,8 +95,11 @@
 #
 # The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) of
 # mixed writes, as many of account creations, of deliveries, of inbound
-# messages, of their fan-out, of an account that learns and of the server
-# while it receives mail on port 25, and times the recovery of an account of
+# messages, of their fan-out, of an account that learns, of the learner that
+# reads what its User moves and of the server
+# while it receives mail on port 25, stops a learner anywhere in the
+# random commands of TABELLARIUS_LEARNER_SEEDS clients (400 unless set), and
+# times the recovery of an account of
 # TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB unless set); the powerloss tier runs
 # TABELLARIUS_POWER_CUTS power cuts (5 unless set) of mixed writes, and as
 # many of the server while it receives mail, in a privileged container of the
@@ -165,6 +168,10 @@ LATENCY_CPUS=2
 LATENCY_DATA=2g
 LEARNING_KILLS_TEST='cargo test -p tabellarius-spam --test durability --locked -- --ignored --nocapture --exact'
 LEARNING_KILLS=what_an_account_learned_survives_forced_kills
+MOVES_KILLS_TEST='cargo test -p tabellarius-spam --test learner_durability --locked -- --ignored --nocapture --exact'
+MOVES_KILLS=what_was_moved_is_learned_whatever_kills_there_are
+MOVES_TEST='cargo test -p tabellarius-spam --test learning --locked -- --nocapture --exact'
+MOVES_SAID=what_is_learned_is_what_was_said_however_it_is_read
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
@@ -417,6 +424,8 @@ pr_tier() {
   docker run --rm -v "$ROOT:/work:ro" -w /work "$ACTIONLINT"
 }
 
+LEARNER_SEEDS=${TABELLARIUS_LEARNER_SEEDS:-400}
+
 case $TIER in
   pr|release|audit|miri|kills|powerloss|fuzz|startup|cost|corpus|throughput|latency|burst|sign-ins|memory|cov) ;;
   *)
@@ -478,6 +487,9 @@ case $TIER in
       run_tests_named $DELIVERY_KILLS -- $DELIVERY_KILLS_TEST $DELIVERY_KILLS
       run_tests_named $FAN_OUT_KILLS -- $FAN_OUT_KILLS_TEST $FAN_OUT_KILLS
       run_tests_named $LEARNING_KILLS -- $LEARNING_KILLS_TEST $LEARNING_KILLS
+      run_tests_named $MOVES_KILLS -- $MOVES_KILLS_TEST $MOVES_KILLS
+      export TABELLARIUS_LEARNER_SEEDS=$LEARNER_SEEDS
+      run_tests_named $MOVES_SAID -- $MOVES_TEST $MOVES_SAID
       run_tests_named $MAIL_KILLS -- $MAIL_TEST::$MAIL_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES

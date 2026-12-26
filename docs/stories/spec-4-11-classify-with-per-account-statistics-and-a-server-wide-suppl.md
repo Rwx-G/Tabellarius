@@ -165,7 +165,7 @@ An independent review found that points came from other things than what a messa
 - **Measured on that collection** with `score-mail.sh --learn`, 400 of each label by date, 3,452 honest messages and 1,219 of spam later, as if each sender had all the ordinary doubts: any learned words 39 honest and 896 spam in Junk, 10 known pairs 11 and 559, 20 known pairs 8 and 377, never 7 and 241. Seven honest and 241 spam are there without any example. As the messages are, without a client: 2 and 241, 2 and 229, 1 and 218, 1 and 210.
 - **The price** is spam: of what learned words found beside ordinary doubts, a fifth is left. The setting with 10 pairs keeps half for four honest messages more. The owner chooses with their own mail.
 - **What is left.** A sender who puts the very text of an honest message in one of twenty messages of their spam brings it to Junk beside enough doubts: up to 39 of the 140, against 101 before.
-- **A layer that comes later** and gives points for what honest mail does as well has to count in `OrdinarySigns::points`, or its points come on top of the bound.
+- **A layer that comes later** and gives points for what honest mail does as well has to count in `OrdinarySigns::points`, or its points come on top of the bound. One of the accounts counts in `ordinary::left` (4.12).
 
 ## Verification
 

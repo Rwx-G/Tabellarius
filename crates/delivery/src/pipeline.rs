@@ -10,8 +10,8 @@ use tabellarius_queue::InboundId;
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
 use tabellarius_search::{IndexedText, ReadingTurns, SearchMemory, carry};
 use tabellarius_spam::{
-    Account, Decision, Envelope, Filter, LayerFailure, Mail, RefusalReason, Refusals,
-    ServerFindings, Standing,
+    Account, Decision, Envelope, Filter, LayerFailure, Lender, Mail, RefusalReason, Refusals,
+    ServerFindings, Standing, learning,
 };
 use tabellarius_store::{
     AppendedMessage, Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp,
@@ -911,6 +911,19 @@ impl ReadingTurns for Delivery {
             _memory: memory,
             _place: place,
         })
+    }
+}
+
+/// Those the spam filter learns from, too.
+impl learning::Reading for Delivery {
+    type Turn = ReadingTurn;
+
+    fn turn(&self, size: usize) -> impl Future<Output = Option<ReadingTurn>> + Send {
+        ReadingTurns::turn(self, size)
+    }
+
+    fn lender(&self) -> Arc<dyn Lender> {
+        self.turns.lender()
     }
 }
 

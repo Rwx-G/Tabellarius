@@ -1,8 +1,8 @@
 //! The `spam` family. In `global.db`: the rejection log and the greylist, which no
-//! op writes, the list of texts and the reports of Shadow mode, which ops alone do,
-//! and what the accounts learned together. In each `account.db`: the examples of the
-//! account, with the counts of their tokens. In a database of its own: the sample of
-//! Shadow mode.
+//! op writes, the list of texts, the reports of Shadow mode and what the accounts say of
+//! senders, which ops alone do, and what the accounts learned together. In each
+//! `account.db`: the examples of the account, with the counts of their tokens, and how
+//! far the learner went. In a database of its own: the sample of Shadow mode.
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
@@ -17,15 +17,20 @@ use tabellarius_types::lifecycle::{
 };
 use tabellarius_types::limits::{
     GREYLIST_CLIENT_RETENTION, REJECTION_LOG_RETENTION, SPAM_SERVER_REFRESH_INTERVAL,
-    SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX,
+    SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX, SPAM_VOTES_RETENTION,
 };
 
+use crate::learning::state::{self, LEARNING, RecordPass, StartOver};
+use crate::learning::voted::{self, ListVotedTexts};
+use crate::learning::votes::{
+    self, ForgetVotes, PruneVotes, RecordVotes, SILENT, SilenceVotes, VOTES,
+};
 use crate::shadow::{self, KeepReport};
 use crate::statistics::examples::{
     self, EXAMPLES, ForgetExamples, RecordExample, RelabelExamples, TOKENS,
 };
 use crate::statistics::server::{self, SERVER_LABELS, SERVER_TOKENS};
-use crate::texts::TextHash;
+use crate::texts::{ListedBy, REFUSED, TextHash};
 
 /// The table of the rejection log.
 pub(crate) const REJECTIONS: &str = "spam_rejections";
@@ -64,6 +69,13 @@ mod number {
     pub(super) const RELABEL_EXAMPLES: u16 = 5;
     pub(super) const FORGET_EXAMPLES: u16 = 6;
     pub(super) const KEEP_SHADOW_REPORT: u16 = 7;
+    pub(super) const RECORD_VOTES: u16 = 8;
+    pub(super) const FORGET_VOTES: u16 = 9;
+    pub(super) const PRUNE_VOTES: u16 = 10;
+    pub(super) const RECORD_PASS: u16 = 11;
+    pub(super) const START_OVER: u16 = 12;
+    pub(super) const LIST_VOTED_TEXTS: u16 = 13;
+    pub(super) const SILENCE_VOTES: u16 = 17;
 }
 
 const fn of_examples(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
@@ -77,12 +89,31 @@ const fn of_examples(number: u16, name: &'static str, storage: StorageEffect) ->
     }
 }
 
-/// Puts a text on the list, or dates it anew when it is there.
+/// Of the votes of the accounts, or of how far the learner went in one: nothing is
+/// derived of these.
+const fn of_the_learner(
+    number: u16,
+    name: &'static str,
+    database: DatabaseKind,
+    storage: StorageEffect,
+) -> Variant {
+    Variant {
+        number,
+        name,
+        version: 1,
+        database,
+        storage,
+        derived: &[],
+    }
+}
+
+/// Puts a text on the list for the Operator, or dates it anew when it is there. One the
+/// Users have there becomes one of the Operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddSpamText {
     hash: TextHash,
     at_unix_ms: i64,
-    /// The texts the list keeps, the latest. The op has it: a build with
+    /// The texts of the Operator the list keeps, the latest. The op has it: a build with
     /// another limit replays it as it was.
     most: u32,
 }
@@ -99,7 +130,8 @@ impl AddSpamText {
     }
 }
 
-/// Takes a text off the list, if it is there.
+/// Takes a text off the list, if it is there. One of the Users is kept as one that is
+/// not to be listed, or their next move would put it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveSpamText {
     /// Its hash.
@@ -130,6 +162,20 @@ pub enum SpamOp {
     ForgetExamples(ForgetExamples),
     /// Shadow mode ended.
     KeepShadowReport(KeepReport),
+    /// An account says what it thinks of senders.
+    RecordVotes(RecordVotes),
+    /// All that an account said of senders goes.
+    ForgetVotes(ForgetVotes),
+    /// So does what was said long ago.
+    PruneVotes(PruneVotes),
+    /// The learner went through a day of an account.
+    RecordPass(RecordPass),
+    /// An account learns nothing of what was before.
+    StartOver(StartOver),
+    /// The texts the accounts have on the list by their votes change.
+    ListVotedTexts(ListVotedTexts),
+    /// The votes of an account count for nobody else, or do again.
+    SilenceVotes(SilenceVotes),
 }
 
 /// A table of the sample of Shadow mode.
@@ -196,11 +242,60 @@ impl OpFamily for SpamFamily {
             "KeepShadowReport",
             StorageEffect::Grows,
         ),
+        of_the_learner(
+            number::RECORD_VOTES,
+            "RecordVotes",
+            DatabaseKind::Global,
+            StorageEffect::Grows,
+        ),
+        of_the_learner(
+            number::FORGET_VOTES,
+            "ForgetVotes",
+            DatabaseKind::Global,
+            StorageEffect::DoesNotGrow,
+        ),
+        of_the_learner(
+            number::PRUNE_VOTES,
+            "PruneVotes",
+            DatabaseKind::Global,
+            StorageEffect::DoesNotGrow,
+        ),
+        of_the_learner(
+            number::RECORD_PASS,
+            "RecordPass",
+            DatabaseKind::Account,
+            StorageEffect::Grows,
+        ),
+        of_the_learner(
+            number::START_OVER,
+            "StartOver",
+            DatabaseKind::Account,
+            StorageEffect::Grows,
+        ),
+        of_the_learner(
+            number::LIST_VOTED_TEXTS,
+            "ListVotedTexts",
+            DatabaseKind::Global,
+            StorageEffect::Grows,
+        ),
+        of_the_learner(
+            number::SILENCE_VOTES,
+            "SilenceVotes",
+            DatabaseKind::Global,
+            StorageEffect::Grows,
+        ),
     ];
     // An example outlives its message, whose id nothing else ever has.
     // `recorded_seq` is the position of the op that recorded it or gave it its
     // label. `tokens` has five bytes for each, sorted, and `pictures` the hashes,
     // one after the other.
+    //
+    // A vote on the domain of a sender is beside the one on the address, of the same
+    // message, and so is the one on its text: the fuzzy hash, then a keyed hash of the
+    // domain it says it is from. `by_move` is zero for mail that was only kept, and
+    // `said_seq` the position in the log of the account of the last word on the message.
+    // `spam_votes_key` has all that a copy asks of a sender, and the learner of the
+    // texts.
     const TABLES: &'static [Table] = &[
         Table {
             name: EXAMPLES,
@@ -226,7 +321,9 @@ impl OpFamily for SpamFamily {
             database: DatabaseKind::Global,
             schema: "CREATE TABLE spam_texts (
                      hash BLOB PRIMARY KEY NOT NULL,
-                     added_at INTEGER NOT NULL
+                     added_at INTEGER NOT NULL,
+                     listed_by TEXT NOT NULL
+                         CHECK (listed_by IN ('operator', 'users', 'nobody'))
                  ) STRICT, WITHOUT ROWID;",
             keyed_hash: None,
         },
@@ -240,11 +337,52 @@ impl OpFamily for SpamFamily {
                      ) STRICT;",
             keyed_hash: None,
         },
+        Table {
+            name: LEARNING,
+            database: DatabaseKind::Account,
+            schema: "CREATE TABLE spam_learning (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     day INTEGER,
+                     since_seq INTEGER NOT NULL,
+                     since INTEGER NOT NULL
+                 ) STRICT;",
+            keyed_hash: None,
+        },
+        Table {
+            name: VOTES,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE spam_votes (
+                     account_id INTEGER NOT NULL,
+                     message_id INTEGER NOT NULL,
+                     kind TEXT NOT NULL CHECK (kind IN ('address', 'domain', 'text')),
+                     key BLOB NOT NULL,
+                     label TEXT NOT NULL CHECK (label IN ('spam', 'wanted')),
+                     voted_at INTEGER NOT NULL,
+                     by_move INTEGER NOT NULL CHECK (by_move OR label = 'wanted'),
+                     said_seq INTEGER NOT NULL,
+                     PRIMARY KEY (account_id, message_id, kind)
+                 ) STRICT, WITHOUT ROWID;
+                 CREATE INDEX spam_votes_key
+                     ON spam_votes (kind, key, account_id, voted_at, message_id, label,
+                                    by_move, said_seq);
+                 CREATE INDEX spam_votes_account
+                     ON spam_votes (account_id, by_move, said_seq, message_id);
+                 CREATE INDEX spam_votes_at ON spam_votes (voted_at);",
+            keyed_hash: None,
+        },
+        Table {
+            name: SILENT,
+            database: DatabaseKind::Global,
+            schema: "CREATE TABLE spam_silent_voters (
+                     account_id INTEGER PRIMARY KEY
+                 ) STRICT;",
+            keyed_hash: None,
+        },
     ];
     // In how many examples of spam and of wanted mail each token is, and in how many
-    // of that spam nobody but the filter judged; it has no row for none. `global.db` has
-    // in what share of the examples of the accounts each token is, and the labels enough
-    // of them have learned.
+    // of that spam nobody but the filter judged; it has no row for none. `global.db`
+    // has in what share of the examples of the accounts each token is, and the labels
+    // enough of them have learned.
     const DERIVED: &'static [DerivedTable<RejectionLogError>] = &[
         DerivedTable {
             name: TOKENS,
@@ -423,7 +561,7 @@ impl OpFamily for SpamFamily {
                 deletion: &[DeletionHook::RetentionPrune, DeletionHook::OwningOp],
             },
             residue: Some(OpLogResidue {
-                what: "the ops that added a text to the list and took it off, with its fuzzy hash",
+                what: "the ops that added texts to the list and took them off, with their fuzzy hashes",
                 bounded_by: &ResidueBound::REQUIRED,
             }),
         },
@@ -443,6 +581,48 @@ impl OpFamily for SpamFamily {
             class: LifecycleClass::Derived,
             lifecycle: OF_EXAMPLES,
             residue: None,
+        },
+        TableLifecycle {
+            table: LEARNING,
+            database: DatabaseKind::Account,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle::NO_PERSONAL_DATA,
+            residue: None,
+        },
+        TableLifecycle {
+            table: VOTES,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle {
+                // Which account judged which sender, by keyed hashes, and which
+                // text, by its fuzzy hash.
+                personal_data: PersonalData::Identity,
+                retention: Retention::Fixed(SPAM_VOTES_RETENTION),
+                deletion: &[
+                    DeletionHook::OwningOp,
+                    DeletionHook::RetentionPrune,
+                    DeletionHook::AccountDestruction,
+                ],
+            },
+            residue: Some(OpLogResidue {
+                what: "the ops that recorded which senders and texts an account judged, with the keyed hashes of the senders and the fuzzy ones of the texts",
+                bounded_by: &ResidueBound::REQUIRED,
+            }),
+        },
+        // The accounts that are closed and have votes.
+        TableLifecycle {
+            table: SILENT,
+            database: DatabaseKind::Global,
+            class: LifecycleClass::OpLogged,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Identity,
+                retention: Retention::WhileAccountExists,
+                deletion: &[DeletionHook::OwningOp, DeletionHook::AccountDestruction],
+            },
+            residue: Some(OpLogResidue {
+                what: "the ops that said which accounts were closed while they had votes",
+                bounded_by: &ResidueBound::REQUIRED,
+            }),
         },
         of_the_server(SERVER_TOKENS, PersonalData::Content),
         of_the_server(SERVER_LABELS, PersonalData::None),
@@ -471,6 +651,13 @@ impl OpFamily for SpamFamily {
             SpamOp::RelabelExamples(_) => number::RELABEL_EXAMPLES,
             SpamOp::ForgetExamples(_) => number::FORGET_EXAMPLES,
             SpamOp::KeepShadowReport(_) => number::KEEP_SHADOW_REPORT,
+            SpamOp::RecordVotes(_) => number::RECORD_VOTES,
+            SpamOp::ForgetVotes(_) => number::FORGET_VOTES,
+            SpamOp::PruneVotes(_) => number::PRUNE_VOTES,
+            SpamOp::RecordPass(_) => number::RECORD_PASS,
+            SpamOp::StartOver(_) => number::START_OVER,
+            SpamOp::ListVotedTexts(_) => number::LIST_VOTED_TEXTS,
+            SpamOp::SilenceVotes(_) => number::SILENCE_VOTES,
         }
     }
 
@@ -483,6 +670,13 @@ impl OpFamily for SpamFamily {
             SpamOp::RelabelExamples(payload) => encode_payload(payload),
             SpamOp::ForgetExamples(payload) => encode_payload(payload),
             SpamOp::KeepShadowReport(payload) => encode_payload(payload),
+            SpamOp::RecordVotes(payload) => encode_payload(payload),
+            SpamOp::ForgetVotes(payload) => encode_payload(payload),
+            SpamOp::PruneVotes(payload) => encode_payload(payload),
+            SpamOp::RecordPass(payload) => encode_payload(payload),
+            SpamOp::StartOver(payload) => encode_payload(payload),
+            SpamOp::ListVotedTexts(payload) => encode_payload(payload),
+            SpamOp::SilenceVotes(payload) => encode_payload(payload),
         }
     }
 
@@ -497,12 +691,22 @@ impl OpFamily for SpamFamily {
             (number::KEEP_SHADOW_REPORT, 1) => {
                 decode_payload(payload).map(SpamOp::KeepShadowReport)
             }
+            (number::RECORD_VOTES, 1) => decode_payload(payload).map(SpamOp::RecordVotes),
+            (number::FORGET_VOTES, 1) => decode_payload(payload).map(SpamOp::ForgetVotes),
+            (number::PRUNE_VOTES, 1) => decode_payload(payload).map(SpamOp::PruneVotes),
+            (number::RECORD_PASS, 1) => decode_payload(payload).map(SpamOp::RecordPass),
+            (number::START_OVER, 1) => decode_payload(payload).map(SpamOp::StartOver),
+            (number::LIST_VOTED_TEXTS, 1) => decode_payload(payload).map(SpamOp::ListVotedTexts),
+            (number::SILENCE_VOTES, 1) => decode_payload(payload).map(SpamOp::SilenceVotes),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
 
     fn prepare(op: SpamOp, prepare: &mut Prepare<'_>) -> Result<SpamOp, RejectionLogError> {
-        examples::prepare(op, prepare)
+        match op {
+            SpamOp::StartOver(op) => Ok(SpamOp::StartOver(op.prepare(prepare))),
+            op => examples::prepare(op, prepare),
+        }
     }
 
     fn apply(op: &SpamOp, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
@@ -513,19 +717,27 @@ impl OpFamily for SpamFamily {
                 most,
             }) => {
                 tx.execute(
-                    "INSERT INTO spam_texts (hash, added_at) VALUES (?1, ?2)
-                     ON CONFLICT (hash) DO UPDATE SET added_at = excluded.added_at",
-                    (hash.as_bytes(), at_unix_ms),
+                    "INSERT INTO spam_texts (hash, added_at, listed_by) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (hash) DO UPDATE
+                         SET added_at = excluded.added_at, listed_by = excluded.listed_by",
+                    (hash.as_bytes(), at_unix_ms, ListedBy::Operator.as_str()),
                 )?;
                 tx.execute(
-                    "DELETE FROM spam_texts WHERE hash != ?1 AND hash NOT IN (
-                         SELECT hash FROM spam_texts WHERE hash != ?1
+                    "DELETE FROM spam_texts WHERE listed_by = ?3 AND hash != ?1 AND hash NOT IN (
+                         SELECT hash FROM spam_texts WHERE listed_by = ?3 AND hash != ?1
                          ORDER BY added_at DESC, hash LIMIT max(?2 - 1, 0))",
-                    (hash.as_bytes(), most),
+                    (hash.as_bytes(), most, ListedBy::Operator.as_str()),
                 )?
             }
             SpamOp::RemoveSpamText(RemoveSpamText { hash }) => {
-                tx.execute("DELETE FROM spam_texts WHERE hash = ?1", [hash.as_bytes()])?
+                tx.execute(
+                    "DELETE FROM spam_texts WHERE hash = ?1 AND listed_by = ?2",
+                    (hash.as_bytes(), ListedBy::Operator.as_str()),
+                )?;
+                tx.execute(
+                    "UPDATE spam_texts SET listed_by = ?2 WHERE hash = ?1",
+                    (hash.as_bytes(), REFUSED),
+                )?
             }
             SpamOp::PruneSpamTexts(PruneSpamTexts {
                 added_before_unix_ms,
@@ -534,9 +746,16 @@ impl OpFamily for SpamFamily {
                 [added_before_unix_ms],
             )?,
             SpamOp::KeepShadowReport(payload) => return shadow::keep_report(payload, tx),
-            SpamOp::RecordExample(_) | SpamOp::RelabelExamples(_) | SpamOp::ForgetExamples(_) => {
-                return examples::apply(op, tx);
-            }
+            SpamOp::RecordExample(op) => return op.apply(tx),
+            SpamOp::RelabelExamples(op) => return op.apply(tx),
+            SpamOp::ForgetExamples(op) => return op.apply(tx),
+            SpamOp::RecordVotes(op) => return Ok(op.apply(tx)?),
+            SpamOp::ForgetVotes(op) => return Ok(op.apply(tx)?),
+            SpamOp::PruneVotes(op) => return Ok(op.apply(tx)?),
+            SpamOp::RecordPass(op) => return Ok(op.apply(tx)?),
+            SpamOp::StartOver(op) => return op.apply(tx),
+            SpamOp::ListVotedTexts(op) => return Ok(op.apply(tx)?),
+            SpamOp::SilenceVotes(op) => return Ok(op.apply(tx)?),
         };
         Ok(())
     }
@@ -559,11 +778,11 @@ impl OpFamily for SpamFamily {
         });
         let of_examples = examples::golden_samples();
         let report = SpamOp::KeepShadowReport(KeepReport::golden_sample());
-        texts
-            .chain([prune])
-            .chain(of_examples)
-            .chain([report])
-            .collect()
+        let of_votes = votes::golden_samples();
+        let of_the_learner = state::golden_samples();
+        let samples = texts.chain([prune]).chain(of_examples).chain([report]);
+        let samples = samples.chain(of_votes).chain(of_the_learner);
+        samples.chain(voted::golden_sample()).collect()
     }
 }
 

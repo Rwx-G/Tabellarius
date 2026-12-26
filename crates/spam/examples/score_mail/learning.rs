@@ -28,7 +28,7 @@ use tabellarius_spam::statistics::{
 use tabellarius_spam::{
     Borrowed, Envelope, FilePolicy, Files, Filter, Layers, Lender, Mail, MessageContent,
     OrdinarySigns, Pictures, Refusals, SaidByAnother, Score, SenderAuthentication, ServerFindings,
-    ServerLayer, ServerRound, SpamFamily, Texts, Thresholds,
+    ServerRound, SpamFamily, Texts, Thresholds,
 };
 use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{
@@ -472,20 +472,18 @@ struct Tally {
 
 /// The points the server layers would have for a message with these `findings`, had it
 /// all the ordinary signs that count, and were nobody proved to have sent it when nobody
-/// is.
-fn score_if_doubtful(findings: &ServerFindings) -> Score {
-    let doubt = match findings.author_proof().is_aligned() {
-        true => 0,
-        false => {
-            let signals = findings.signals().iter();
-            let of_the_sender = signals.filter(|signal| signal.layer == SaidByAnother::NAME);
-            let has: Score = of_the_sender.map(|signal| signal.score).sum();
-            (SenderAuthentication::IN_DOUBT.in_hundredths() - has.in_hundredths()).max(0)
-        }
+/// is; then those of these signs and of the proof.
+fn score_if_doubtful(findings: &ServerFindings) -> [Score; 3] {
+    let has = SenderAuthentication::points(findings);
+    let proof = match findings.author_proof().is_aligned() {
+        true => has,
+        false => has.max(SenderAuthentication::IN_DOUBT),
     };
-    let ordinary = OrdinarySigns::points(findings).in_hundredths();
-    let more = OrdinarySigns::MOST.in_hundredths() - ordinary + doubt;
-    findings.score() + Score::hundredths(more)
+    let ordinary = OrdinarySigns::most(proof);
+    let [has, before, proof_after, after] =
+        [has, OrdinarySigns::points(findings), proof, ordinary].map(Score::in_hundredths);
+    let more = after - before + proof_after - has;
+    [findings.score() + Score::hundredths(more), ordinary, proof]
 }
 
 impl Tally {
@@ -510,24 +508,28 @@ impl Tally {
         let signals = findings.signals();
         let is_for_junk = signals.iter().any(|signal| signal.is_decisive);
         let junk = Thresholds::default().junk;
-        let ordinary = OrdinarySigns::points(findings);
+        let as_it_is = [
+            findings.score(),
+            OrdinarySigns::points(findings),
+            SenderAuthentication::points(findings),
+        ];
+        let [_, ordinary, proof] = as_it_is;
         for (place, judgements) in of_sizes.iter().enumerate() {
-            let is_in_junk = |before: Score, ordinary, judgement: &Judgement| {
+            let is_in_junk = |[before, ordinary, proof]: [Score; 3], judgement: &Judgement| {
                 judged.refused_for.is_none()
-                    && (is_for_junk || before + judgement.beside(ordinary) >= junk)
+                    && (is_for_junk || before + judgement.beside(ordinary, proof) >= junk)
             };
             for (at, judgement) in judgements.iter().enumerate() {
-                let is_there = is_in_junk(findings.score(), ordinary, judgement);
+                let is_there = is_in_junk(as_it_is, judgement);
                 self.junk[place][at] += usize::from(is_there);
-                let doubtful = score_if_doubtful(findings);
-                let is_there = is_in_junk(doubtful, OrdinarySigns::MOST, judgement);
+                let is_there = is_in_junk(score_if_doubtful(findings), judgement);
                 self.junk_if_doubtful[place][at] += usize::from(is_there);
             }
             let judgement = &judgements[in_use()];
-            if judged.refused_for.is_none() && !is_in_junk(findings.score(), ordinary, judgement) {
+            if judged.refused_for.is_none() && !is_in_junk(as_it_is, judgement) {
                 continue;
             }
-            let has_learned = judgement.beside(ordinary) > Score::ZERO;
+            let has_learned = judgement.beside(ordinary, proof) > Score::ZERO;
             let signs = signals
                 .iter()
                 .filter(|signal| signal.is_decisive || signal.score > Score::ZERO)
@@ -1194,7 +1196,8 @@ mod tests {
             let all = verdict.record.score.in_hundredths();
             let of_layer = Score::hundredths(all - judged.findings.score().in_hundredths());
             let ordinary = OrdinarySigns::points(&judged.findings);
-            assert_eq!(judgements[in_use()].beside(ordinary), of_layer);
+            let proof = SenderAuthentication::points(&judged.findings);
+            assert_eq!(judgements[in_use()].beside(ordinary, proof), of_layer);
             let mut tally = Tally::new(1);
             tally.add(&judged, &[judgements]);
             let is_in_junk = verdict.decision == Decision::Junk;

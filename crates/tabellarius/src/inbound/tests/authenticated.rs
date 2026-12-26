@@ -70,7 +70,8 @@ impl Stage {
         let dns = Arc::new(dns);
         let senders = SenderChecks::new(dns.clone(), Arc::new(SystemClock));
         let reputation = Arc::new(services(dns, watch::channel(0).1));
-        let spam = crate::settings::assemble().expect("settings").spam;
+        let settings = crate::settings::assemble().expect("settings");
+        let (spam, voters_min) = (settings.spam, settings.reputation.voters_min());
         // Its messages have no picture, so it starts no child.
         let stop = CancellationToken::new();
         let sandbox = Sandbox::new(Program::this_one(Role::Image), stop, |_| {});
@@ -81,6 +82,7 @@ impl Stage {
                 reputation,
                 Arc::new(sandbox),
                 &spam,
+                voters_min,
                 store,
                 directory,
             ))

@@ -99,7 +99,11 @@ pub(crate) fn confirmed(
         return Err(PromptError::NoTerminal);
     }
     let answer = interruptions.unless(move || asked(&question, "answer"))??;
-    Ok(answer.trim() == "yes")
+    Ok(is_yes(&answer))
+}
+
+fn is_yes(answer: &str) -> bool {
+    answer.trim() == "yes"
 }
 
 /// What is typed after `prompt`.
@@ -286,5 +290,19 @@ mod tests {
         let (_, end) = lines(b"\xff\n");
         assert!(matches!(end, PromptError::NotText(_)), "{end}");
         assert!(!end.to_string().contains("ff"), "{end}");
+    }
+
+    #[test]
+    fn only_yes_is_yes() {
+        for (answer, expected) in [
+            ("yes", true),
+            (" yes ", true),
+            ("y", false),
+            ("", false),
+            ("no", false),
+            ("yes, but", false),
+        ] {
+            assert_eq!(is_yes(answer), expected, "{answer:?}");
+        }
     }
 }

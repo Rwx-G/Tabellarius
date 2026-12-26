@@ -87,15 +87,16 @@ impl Judgement {
     }
 
     /// The points of a message whose ordinary signs have so many already
-    /// ([`OrdinarySigns::points`](crate::OrdinarySigns::points)).
+    /// ([`OrdinarySigns::points`](crate::OrdinarySigns::points)), and a missing or failed
+    /// proof of its author so many ([`SenderAuthentication::points`]).
     ///
-    /// Those of words that may not decide take what these leave of one bound. With a
-    /// missing proof of the author as well, they do not reach Junk.
-    pub fn beside(&self, ordinary: Score) -> Score {
+    /// Those of words that may not decide take what these leave of one bound: all
+    /// together do not reach Junk.
+    pub fn beside(&self, ordinary: Score, of_the_proof: Score) -> Score {
         if self.decides() {
             return self.points;
         }
-        self.points.min(ordinary::beside(ordinary))
+        self.points.min(ordinary::beside(ordinary, of_the_proof))
     }
 }
 
@@ -141,8 +142,8 @@ const _: () = assert!(
 /// The most while what is known may be an accident: the account has less than
 /// [`SPAM_EXAMPLES_ENOUGH`] of a label, one example alone has the words, or it
 /// wants no mail that has the common words of this one. These points decide
-/// nothing: with all the ordinary signs honest mail may have and a missing proof of
-/// its author, they do not file a message in Junk.
+/// nothing: with all the ordinary signs honest mail may have and a proof of its author
+/// that is missing or failed, they do not file a message in Junk.
 const MOST_OF_FEW: Score = Score::hundredths(49);
 const _: () = assert!(
     MOST_OF_FEW.in_hundredths() + ordinary::MOST.in_hundredths()

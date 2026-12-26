@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
+use tabellarius_spam::learning::Votes;
 use tabellarius_spam::shadow::{self, Counted, Missed, Report};
 use tabellarius_spam::statistics::{AccountStatistics, Label};
 use tabellarius_spam::{
@@ -16,14 +17,16 @@ use tabellarius_types::actor::Origin;
 use tabellarius_types::alert::AlertKey;
 use tabellarius_types::limits::{
     SHADOW_END_ALERT, SHADOW_JUDGED_AT_ONCE, SHADOW_LIFE, SHADOW_SILENCE_ALERT,
-    SHADOW_WRITE_FAILURES_MAX, SHADOW_WRITE_RETRY, SPAM_TEXT_HASHED_MIN_BYTES,
-    WALL_CLOCK_JUMP_HELD,
+    SHADOW_WRITE_FAILURES_MAX, SHADOW_WRITE_RETRY, SPAM_LEFT_AFTER_DAYS,
+    SPAM_TEXT_HASHED_MIN_BYTES, WALL_CLOCK_JUMP_HELD,
 };
 
 use super::authenticated::SIGNED;
 use super::greylisted::{FROM_ELSEWHERE, Internet, NAMELESS, assert_starts, session_of};
 use super::judged::{Told, text, told};
+use super::moved::{market, of_the_votes};
 use super::*;
+use crate::imap::tests::Stage as Client;
 use crate::settings::ShadowSettings;
 use crate::shadow::Watch;
 
@@ -153,6 +156,16 @@ impl Stage {
     fn files(&self) -> usize {
         let blobs = self.root.join("data").join("shadow").join("blobs");
         std::fs::read_dir(blobs).map_or(0, Iterator::count)
+    }
+
+    /// What the metrics count of the mail and of what was learned from it.
+    fn counts_of_mail(&self) -> Vec<String> {
+        let metrics = self.metrics.exposed();
+        let lines = metrics.lines().filter(|line| {
+            let is_of = |name| line.starts_with(name);
+            is_of("tabellarius_spam_") || is_of("tabellarius_greylist")
+        });
+        lines.map(str::to_owned).collect()
     }
 
     async fn missed(&self, what: Missed) -> u64 {
@@ -460,19 +473,14 @@ async fn a_copy_through_every_layer_leaves_no_trace() {
     };
     // The first one has the sample made, with its key.
     copy().await;
-    let of_the_mail = || {
-        let metrics = stage.metrics.exposed();
-        let lines = metrics.lines().filter(|line| {
-            let is_of = |name| line.starts_with(name);
-            is_of("tabellarius_spam_") || is_of("tabellarius_greylist")
-        });
-        lines.map(str::to_owned).collect::<Vec<_>>()
-    };
-    let (rows, metrics) = (stage.rows().await, of_the_mail());
+    stage.learn_as_each_day().await;
+    let (rows, metrics) = (stage.rows().await, stage.counts_of_mail());
     assert!(!metrics.is_empty(), "the mail is counted");
     copy().await;
     assert_eq!(changed(&rows, &stage.rows().await), BTreeSet::new());
-    assert_eq!(of_the_mail(), metrics);
+    stage.learn_as_each_day().await;
+    assert_eq!(changed(&rows, &stage.rows().await), BTreeSet::new());
+    assert_eq!(stage.counts_of_mail(), metrics);
 
     let sample = shadow::sample(&stage.store, true, false, None).await;
     for sampled in sample.expect("read") {
@@ -509,11 +517,13 @@ async fn a_copy_through_every_layer_leaves_no_trace() {
         of_it.map(|count| count.count).sum::<u64>()
     };
     let no_account = Cause::NoAccount.name();
-    for layer in [
+    let of_accounts = [
         AccountStatistics::NAME,
         Relationship::NAME,
+        Votes::NAME,
         KnownCorrespondents::NAME,
-    ] {
+    ];
+    for layer in of_accounts {
         let without = named(Counted::NotEvaluated, &format!("{layer} {no_account}"));
         assert_eq!(without, of_copies, "{layer}");
     }
@@ -562,6 +572,103 @@ async fn a_copy_makes_nobody_somebody_who_wrote() {
         assert_eq!(judged.facts, mail.facts);
     }
     drop(smtp);
+    stage.close().await;
+}
+
+/// What the Users said by moving their mail is said of a copy as well, and the copy
+/// says nothing: neither to the learner that reads on, nor to the one that goes through
+/// the mail nobody moved when all of it is old enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_judged_by_what_was_learned_and_teaches_nothing() {
+    let internet = Internet::at("127.0.53.95").await;
+    let stage = internet.stage().await;
+    stage.shadows().await;
+    let smtp = stage.smtp(PATIENCE);
+    let users = ["user01@example.org", "user02@example.org"].map(str::to_owned);
+    let mail = async |to: &str, text: &str| {
+        let to = [to.to_owned()];
+        let reply = stage.relay(&smtp, Some(NAMELESS), &to, text).await;
+        assert_starts(&reply, "250 2.0.0 Message ");
+    };
+    for (sender, name) in [("a@friend.example", "Alice"), ("b@other.example", "Bob")] {
+        mail(&users[0], &market(sender, name)).await;
+    }
+    let server = Client::of(
+        (Arc::clone(&stage.store), Arc::clone(&stage.directory)),
+        stage.account,
+    );
+    let server = server.await;
+    let mut client = server.client().await;
+    client.done("LOGIN user01 right").await;
+    client.done("SELECT INBOX").await;
+    client.done("UID MOVE 1:* Junk").await;
+    stage.learn_as_each_day().await;
+    let third = market("c@third.example", "Charlotte");
+    mail(&users[1], &third).await;
+    let of_the_mail = stage.verdict_for(stage.other, "Inbox", 1).await;
+    let of_the_mail = of_the_mail.expect("it is in the Inbox");
+    let said = of_the_votes(&of_the_mail).map(|(name, _)| name);
+    assert_eq!(said, Some("votes-on-text"));
+
+    // What is learned of the mail itself is learned before.
+    let old = u64::try_from(SPAM_LEFT_AFTER_DAYS + 1).expect("days");
+    let copies = users.map(|user| copy_for(&user));
+    let copy = async || {
+        let reply = stage.relay(&smtp, Some(NAMELESS), &copies, &third).await;
+        assert_starts(&reply, "250 2.0.0 Copy ");
+    };
+    copy().await;
+    for sampled in shadow::sample(&stage.store, true, false, None)
+        .await
+        .expect("read")
+    {
+        let copy = shadow::message(&stage.store, sampled.id).await;
+        let copy = copy.expect("read").expect("there").verdict;
+        let verdicts = copy.expect("of this build").verdicts;
+        let of_the_other = verdicts.iter().find(|verdict| {
+            verdict.record.signals == of_the_mail.signals
+                && verdict.record.layers == of_the_mail.layers
+        });
+        assert!(of_the_other.is_some(), "a copy is judged as the mail is");
+    }
+    stage.later(DAY * u32::try_from(old).expect("days")).await;
+    stage.learn_as_each_day().await;
+    let (rows, metrics) = (stage.rows().await, stage.counts_of_mail());
+    let learned = metrics
+        .iter()
+        .any(|line| line.starts_with("tabellarius_spam_learned_total{") && !line.ends_with(" 0"));
+    assert!(learned, "the mail teaches: {metrics:?}");
+    for table in ["spam_examples", "spam_votes", "spam_texts", "spam_learning"] {
+        let mut of_it = rows.iter().filter(|((_, name), _)| name == table);
+        assert!(of_it.any(|(_, rows)| !rows.is_empty()), "{table} is empty");
+    }
+    copy().await;
+    stage.learn_as_each_day().await;
+    assert_eq!(changed(&rows, &stage.rows().await), BTreeSet::new());
+    // Once a copy would be old enough, the learner says how far it went, and no more.
+    stage.later(DAY * u32::try_from(old).expect("days")).await;
+    stage.learn_as_each_day().await;
+    // The maintenance of the store has its own work after such a time.
+    let of_the_learner_and_the_time = [
+        "oplog",
+        "spam_learning",
+        "sqlite_sequence",
+        "store_applied_intents",
+        "store_consumer_watermarks",
+        "store_freshness",
+        "store_intents",
+        "store_page_keys",
+        "store_wall_clock",
+    ];
+    let changed = changed(&rows, &stage.rows().await);
+    let others: Vec<_> = changed
+        .iter()
+        .filter(|table| !of_the_learner_and_the_time.contains(&table.as_str()))
+        .collect();
+    assert!(others.is_empty(), "{others:?}");
+    assert_eq!(stage.counts_of_mail(), metrics);
+    drop((smtp, client));
+    server.stop().await;
     stage.close().await;
 }
 

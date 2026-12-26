@@ -7,11 +7,14 @@
 //! pipeline is slower than that, messages pile up, and the test fails.
 //!
 //! Its spam filter has the layers that say who sent a message, which client brought
-//! it and what it says, the greylist and the one that compares it with what its
-//! account learned, which is as much as an account keeps, as a server has, and one of
-//! the test, which reads every byte of a message on a thread of the store.
+//! it and what it says, the greylist, the one that compares it with what its account
+//! learned, which is as much as an account keeps, and the one that reads what the
+//! accounts said of its sender, as a server has, and one of the test, which reads every
+//! byte of a message on a thread of the store.
 //! No two messages come from one domain, so that every one has lookups to wait for,
 //! at a nameserver near by. The client has no name, so the greylist is read for each.
+//! While the mail comes at the required rate, a User moves thousands of messages to
+//! Junk, and the server learns from them.
 //!
 //! A second test has the nameserver and the lists answer nobody: what waits for
 //! them must not have the messages pile up either.
@@ -22,14 +25,15 @@ use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tabellarius_delivery::{
-    Delivered, DeliveryError, Destination, Receipt, ReceiveError, ReceivedMail, Reception,
+    Delivered, Delivery, DeliveryError, Destination, Receipt, ReceiveError, ReceivedMail, Reception,
 };
 use tabellarius_directory::Directory;
 use tabellarius_dns::{BlocklistAnswer, Question, TestResult};
+use tabellarius_spam::learning::{Counted, Learner, Votes};
 use tabellarius_spam::reputation::{Ask, Pending, Reputation, Settings, Wanted};
 use tabellarius_spam::statistics::{AccountStatistics, Label};
 use tabellarius_spam::{
@@ -38,12 +42,19 @@ use tabellarius_spam::{
     SenderAuthentication, SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound,
     Session, TrustedForwarders, VerdictRecord,
 };
-use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, MailboxName, Store, WhichMessage};
+use tabellarius_store::{
+    Batch, DatabaseName, JOURNAL_COMMIT_INTERVAL, MailboxFamily, MailboxName, MailboxOp,
+    MailboxRole, Store, WhichMessage,
+};
+use tabellarius_types::actor::Origin;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Standing, Switch};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
-use tabellarius_types::limits::{GLIBC_MALLOC_ARENAS, GREYLIST_WAIT, SPAM_EXAMPLES_PER_LABEL_MAX};
+use tabellarius_types::limits::{
+    GLIBC_MALLOC_ARENAS, GREYLIST_WAIT, MAIL_OP_MESSAGES_MAX, SPAM_EXAMPLES_PER_LABEL_MAX,
+    SPAM_MOVED_EXAMPLES_PER_DAY,
+};
 use tabellarius_types::peer::{OriginalClient, Peer};
 use tabellarius_types::{Clock, SystemClock};
 
@@ -59,7 +70,7 @@ mod texts;
 
 use filter::judged_by;
 use mix::{REQUIRED_PER_SECOND, SIZES};
-use support::{Rng, add_account, envelope, start};
+use support::{Rng, add_account, envelope, start, system};
 use texts::resolver_of;
 
 const MEDIAN: usize = 75_000;
@@ -68,6 +79,15 @@ const FLAT_OUT_MESSAGES: usize = 600;
 /// Those a client of the flat out run waits for at once, more than are read
 /// at once.
 const FLAT_OUT_AT_ONCE: usize = 16;
+/// The number before that of the first message the accounts learned from.
+const FIRST_LEARNED: usize = 1_000_000;
+/// The messages a User moves at once, and the first of their numbers.
+const MOVED: usize = 10_000;
+const FIRST_MOVED: usize = 2_000_000;
+/// Those of them that come at once.
+const MOVED_AT_ONCE: usize = 64;
+/// How long the server may take to learn from them, beside the deliveries.
+const LEARNED_WITHIN: Duration = Duration::from_secs(5 * 60);
 /// The accounts of the reference load.
 const ACCOUNTS: usize = tabellarius_types::limits::REFERENCE_ACCOUNTS as usize;
 
@@ -200,6 +220,7 @@ struct Site {
     store: Arc<Store>,
     directory: Arc<Directory>,
     reception: Reception,
+    delivery: Arc<Delivery>,
     senders: SenderChecks,
     clients: ClientChecks,
     lists: Arc<Lists>,
@@ -223,10 +244,10 @@ impl Site {
             let (now, name) = (SystemClock.now_unix_ms(), format!("user{number:02}"));
             accounts.push(add_account(&store, &directory, now, &name).await);
         }
-        // Of messages that never come.
+        // Of messages that never come, but for one at the end.
         let examples = (1..=2 * SPAM_EXAMPLES_PER_LABEL_MAX).map(|number| {
             let label = Label::ALL[number % 2];
-            let text = received(1_000_000 + number);
+            let text = received(FIRST_LEARNED + number);
             learned::example(&store, number as u64, label, &text)
         });
         let examples: Vec<_> = examples.collect();
@@ -255,13 +276,15 @@ impl Site {
         let layers = Layers::none()
             .then_server(round)
             .then_server(second)
-            .then_account(AccountRound::new().with(learned));
-        let delivery = judged_by(clock.clone(), layers);
+            .then_account(AccountRound::new().with(learned))
+            .then_account(AccountRound::new().with(Votes::new(&store, || 1)));
+        let delivery = Arc::new(judged_by(clock.clone(), layers));
         let directory = Arc::new(directory);
         Self {
             root,
             store,
-            reception: Reception::new(clock, Arc::new(delivery), Arc::clone(&directory)),
+            reception: Reception::new(clock, Arc::clone(&delivery), Arc::clone(&directory)),
+            delivery,
             directory,
             senders,
             clients: ClientChecks::new(services, dns),
@@ -272,17 +295,36 @@ impl Site {
 
     /// Has message `number` come and be stored.
     async fn deliver(&self, number: usize) -> Delivered {
+        self.deliver_to(self.account_of(number), number, received(number))
+            .await
+    }
+
+    async fn deliver_to(&self, account: AccountId, number: usize, received: Vec<u8>) -> Delivered {
         let now = SystemClock.now_unix_ms();
-        match self.bring(number, now, &Greylisting::default()).await {
+        let greylisting = Greylisting::default();
+        match self
+            .bring(account, number, received, now, &greylisting)
+            .await
+        {
             Ok(Receipt::Delivered(delivered)) => delivered,
             other => panic!("{other:?}"),
         }
     }
 
+    /// The account message `number` of the mix is for.
+    fn account_of(&self, number: usize) -> AccountId {
+        self.accounts[number % self.accounts.len()]
+    }
+
     /// Has message `number` come, stored or deferred. Says whether it was stored.
     async fn is_taken(&self, number: usize) -> bool {
         let now = SystemClock.now_unix_ms();
-        match self.bring(number, now, &Greylisting::default()).await {
+        let (account, received) = (self.account_of(number), received(number));
+        let greylisting = Greylisting::default();
+        match self
+            .bring(account, number, received, now, &greylisting)
+            .await
+        {
             Ok(Receipt::Delivered(_)) => true,
             Err(ReceiveError::NotDelivered(DeliveryError::Deferred)) => false,
             other => panic!("{other:?}"),
@@ -299,7 +341,9 @@ impl Site {
             (now, Patience::Known),
         ] {
             let greylisting = Greylisting::default();
-            let receipt = self.bring(0, at, &greylisting).await;
+            let receipt = self
+                .bring(self.accounts[0], 0, received(0), at, &greylisting)
+                .await;
             assert_eq!(greylisting.patience(), Some(patience), "{receipt:?}");
             let noted = match receipt.is_ok() {
                 true => greylisting.note_stored(&self.store).await,
@@ -312,14 +356,15 @@ impl Site {
         }
     }
 
-    /// Has message `number` come at the time `at`.
+    /// Has `received`, the text of message `number`, come for `account` at the time `at`.
     async fn bring(
         &self,
+        account: AccountId,
         number: usize,
+        received: Vec<u8>,
         at: i64,
         greylisting: &Greylisting,
     ) -> Result<Receipt, ReceiveError> {
-        let received = received(number);
         let sender = format!("ann@{}", domain(number));
         let client = OriginalClient {
             address: Some(IpAddr::V6(CLIENT)),
@@ -335,7 +380,7 @@ impl Site {
                 ..envelope(received.len())
             },
             destinations: vec![Destination {
-                accounts: vec![self.accounts[number % self.accounts.len()]],
+                accounts: vec![account],
                 tag: None,
             }],
             received_at_unix_ms: at,
@@ -355,6 +400,65 @@ impl Site {
     }
 }
 
+/// Has the first account receive the messages that will be moved, each short and of a
+/// sender of its own, and gives their UIDs.
+async fn receive_the_moved(site: &Arc<Site>) -> Vec<u32> {
+    let mut deliveries = tokio::task::JoinSet::new();
+    let mut uids = Vec::new();
+    for number in FIRST_MOVED..FIRST_MOVED + MOVED {
+        if deliveries.len() == MOVED_AT_ONCE {
+            let uid = deliveries.join_next().await.expect("a delivery");
+            uids.push(uid.expect("delivered"));
+        }
+        let site = Arc::clone(site);
+        deliveries.spawn(async move {
+            let text = received_of(number, 0);
+            let delivered = site.deliver_to(site.accounts[0], number, text).await;
+            delivered.place.uid
+        });
+    }
+    uids.extend(deliveries.join_all().await);
+    uids
+}
+
+/// Moves `uids` of the first account to Junk, and learns until nothing is left to
+/// learn. Gives how long that took.
+async fn move_and_learn(site: &Site, uids: Vec<u32>) -> Duration {
+    let account = site.accounts[0];
+    let of = async |role| {
+        let mailboxes = site.store.mailboxes(account).await.expect("read");
+        let mut mailboxes = mailboxes.iter();
+        let found = mailboxes.find(|mailbox| mailbox.role == Some(role));
+        found.expect("it is there").id
+    };
+    let (inbox, junk) = (of(MailboxRole::Inbox).await, of(MailboxRole::Junk).await);
+    let begun = SystemClock.monotonic();
+    for uids in uids.chunks(MAIL_OP_MESSAGES_MAX) {
+        let now = SystemClock.now_unix_ms();
+        let mut batch = Batch::new(system(), Origin::User, now);
+        batch.push::<MailboxFamily>(MailboxOp::move_messages(inbox, junk, uids.to_vec()));
+        let moved = site.store.submit(DatabaseName::Account(account), batch);
+        moved.await.expect("moved");
+    }
+    let (store, delivery) = (Arc::clone(&site.store), Arc::clone(&site.delivery));
+    let learned = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&learned);
+    let learner = Learner::new(
+        store,
+        delivery,
+        || 1,
+        move |what, count| {
+            if matches!(what, Counted::Learned(..)) {
+                counted.fetch_add(count, Ordering::Relaxed);
+            }
+        },
+    );
+    while learner.step(account, false).await.expect("learned") {}
+    let learned = learned.load(Ordering::Relaxed);
+    assert_eq!(learned, SPAM_MOVED_EXAMPLES_PER_DAY as u64);
+    SystemClock.monotonic() - begun
+}
+
 /// The domain message `number` comes from.
 fn domain(number: usize) -> String {
     format!("d{number}.example.net")
@@ -366,9 +470,13 @@ const LINKS: usize = 4;
 /// Message `number` of the mix: a page with links to domains of its own, and a file
 /// in base64 when it is long enough to have one.
 fn received(number: usize) -> Vec<u8> {
+    received_of(number, SIZES[number % SIZES.len()])
+}
+
+/// The same of `size` bytes, or as few as its text and its links take.
+fn received_of(number: usize, size: usize) -> Vec<u8> {
     const TEXT: usize = 2_600;
     let mut rng = Rng(number as u64);
-    let size = SIZES[number % SIZES.len()];
     let domain = domain(number);
     let mut message = format!(
         "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d={domain}; s=s;\r\n\
@@ -524,7 +632,11 @@ fn the_pipeline_sustains_the_required_rate() {
         site.wait_once().await;
         let rate = flat_out(&site).await;
         println!("flat out: {rate:.1} messages/s of a median of {MEDIAN} bytes");
-        let (backlogs, stored) = backlogs(&site).await;
+        let uids = receive_the_moved(&site).await;
+        let (sent, learning) = tokio::join!(backlogs(&site), move_and_learn(&site, uids));
+        println!("{MOVED} messages moved to Junk meanwhile are learned in {learning:?}");
+        assert!(learning < LEARNED_WITHIN, "it learns too slowly");
+        let (backlogs, stored) = sent;
         assert_steady(&backlogs);
         assert_eq!(stored, backlogs.len(), "deferred");
         assert!(
@@ -544,8 +656,12 @@ fn the_pipeline_sustains_the_required_rate() {
         let asked = site.lists.asked_about_domains.load(Ordering::Relaxed);
         println!("the lists were asked {asked} times about domains, {all} without a second name");
         assert!(asked >= all / 10 * 9, "{asked} of {all}");
-        // The layer was not left out for its time.
-        let last = site.deliver(0).await;
+        // The layer was not left out for its time. The message is one the account
+        // learned from, and still has: nobody moved anything there.
+        let number = FIRST_LEARNED + 1;
+        let last = site
+            .deliver_to(site.accounts[1], number, received(number))
+            .await;
         let stored = site.store.message(last.account, last.place.id).await;
         let blob = stored.expect("read").expect("a message").blob;
         let bytes = site.store.open_account_blob(last.account, blob, Vec::new());

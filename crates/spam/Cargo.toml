@@ -37,6 +37,8 @@ tlsh2.workspace = true
 # layer runs in a task of its own. `sync`: the work of the layers on the blocking
 # pool is bounded. `time`: the budgets.
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+# The learner says which account it could not read.
+tracing.workspace = true
 
 [dev-dependencies]
 # The keys the tests sign with, as the DNS has them.

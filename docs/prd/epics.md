@@ -2735,12 +2735,12 @@ So that the next similar message is filed correctly without any setting.
 
 **Given** the `spam` learner
 **When** an account's op log moves past its watermark
-**Then** the learner reads the new ops behind its watermark (AD-11), trains with `statistics::train` and `untrain`, planning again when `is_outdated` says so (from story 4.11; `train` is given the time, by which old examples leave before later ones of a weaker source), keeps one watermark per store it writes (`account.db` for training state, `global.db` for reputation votes), advances each in the same transaction as its effects there, and its effects are idempotent on the source `(store, seq)`
+**Then** the learner reads the new ops behind its watermark (AD-11), trains with `statistics::train` and `untrain`, planning again when `is_outdated` says so (from story 4.11; `train` is given the time, by which old examples leave before later ones of a weaker source), keeps one watermark per store it writes (`account.db` for training state, `global.db` for reputation votes), advances each in the transaction of the last of its effects there, since one op may name a thousand messages and a batch learns from fifty, and doing the ones before it again changes nothing
 **And** a forced-kill test between the two stores' commits replays only the missing half (nightly, NFR-11)
 
 **Given** one pure classification function
 **When** it is tested against IMAP MOVE, COPY then EXPUNGE, STORE `\Deleted` then EXPUNGE, and the op sequences a JMAP `mailboxIds` patch will produce
-**Then** a Junk-role membership added by an op with `origin = User` trains as spam; a Junk-role membership removed by a User action trains as not spam only when the message then has a membership in a Mailbox whose role is neither Trash nor Junk; removal into Trash, destruction and system moves never train
+**Then** a Junk-role membership added by an op with `origin = User` trains as spam; a message copied or moved out of Junk to a Mailbox that is neither Trash, nor below it, nor Junk, nor one with a name clients give to Junk, trains as not spam, at once; so does one that comes back out of Trash after it was called spam; one that only leaves Junk, by an EXPUNGE or the mark `\Deleted`, while it is elsewhere takes back the spam training and trains nothing: nobody said it was wanted; removal into Trash, destruction and system moves never train
 
 **Given** a message already trained as spam
 **When** the User moves it back out of Junk to the Inbox
@@ -2773,12 +2773,13 @@ So that the next similar message is filed correctly without any setting.
 
 **Given** a training event
 **When** it is applied
-**Then** sender reputation (address, domain, client network) gets a per-account vote row in `global.db` (op-logged, `spam`); on an Organization install a sender's server-wide reputation changes only when at least 2 accounts agree, on a Personal install one account suffices
+**Then** sender reputation (address, domain) gets a per-account vote row in `global.db` (op-logged, `spam`), by a keyed hash and only when authentication proves the author; there is none on the client network, where a sender would pay for its neighbours; on an Organization install a sender's server-wide reputation changes only when at least 2 accounts agree, on a Personal install one account suffices
 **And** votes are pruned after 180 days by an op with an absolute cutoff (NFR-23), and deleting an account removes its votes through the registered deletion hook
 
 **Given** a message with a fuzzy hash of its text in its verdict
 **When** a User moves it to Junk, and later back out
-**Then** the hash joins the local list of texts, under the same rule as reputation (two accounts on an Organization install, one on a Personal install), and leaves it with the move back: without this only the Operator fills the list (from story 4.8)
+**Then** the hash joins the local list of texts, under the same rule as reputation (two accounts on an Organization install, one on a Personal install) and once two messages of two domains have it, and leaves it with the move back: without this only the Operator fills the list (from story 4.8)
+**And** what other accounts said of a sender or a text counts within the one bound that all signs of honest mail share with learned words and doubts about the author, so it never takes a message to Junk by adding to them
 **And** an entry the Operator added stays whatever Users move (from story 4.8)
 
 **Given** a User who moves mail from a Known correspondent address to Junk

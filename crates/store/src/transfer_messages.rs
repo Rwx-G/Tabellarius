@@ -14,8 +14,11 @@ use crate::mail_change::{
     Additions, Change, Changes, Departures, FoundMailbox, distinct, id_at, number,
 };
 use crate::mailbox::MailboxError;
+use crate::moves::{MessageMove, Move, is_a_move};
+use crate::ops::{CodecError, decode_payload};
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
+use crate::whereabouts::{Kinds, PlaceKind, Presence, Whereabouts};
 
 /// Whether the messages stay where they are too.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +46,26 @@ struct Prepared {
     from: MailboxId,
     to: MailboxId,
     items: Vec<Item>,
+    /// What the two Mailboxes are.
+    kinds: (PlaceKind, PlaceKind),
+}
+
+/// The first version of [`Prepared`], which did not say where the messages are since.
+#[derive(Deserialize)]
+struct PreparedV1 {
+    modseq: u64,
+    changed_at_unix_ms: i64,
+    from: MailboxId,
+    to: MailboxId,
+    items: Vec<ItemV1>,
+}
+
+#[derive(Deserialize)]
+struct ItemV1 {
+    message: MessageId,
+    from_uid: u32,
+    uid: u32,
+    arrival: Arrival,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +74,8 @@ struct Item {
     from_uid: u32,
     uid: u32,
     arrival: Arrival,
+    /// Where it is since, when that is a move.
+    moved: Option<Whereabouts>,
 }
 
 /// How a message is in the Mailbox it goes to.
@@ -77,6 +102,45 @@ impl TransferMessages {
         items.map(|item| (item.from_uid, item.uid))
     }
 
+    /// The op of a payload of version 1.
+    pub(crate) fn decode_v1(payload: &[u8]) -> Result<Self, CodecError> {
+        let old: PreparedV1 = decode_payload(payload)?;
+        let items = old.items.into_iter().map(|item| Item {
+            message: item.message,
+            from_uid: item.from_uid,
+            uid: item.uid,
+            arrival: item.arrival,
+            moved: None,
+        });
+        Ok(Self(Stage::Prepared(Prepared {
+            modseq: old.modseq,
+            changed_at_unix_ms: old.changed_at_unix_ms,
+            from: old.from,
+            to: old.to,
+            items: items.collect(),
+            kinds: (PlaceKind::Kept, PlaceKind::Kept),
+        })))
+    }
+
+    /// The moves of the messages.
+    pub(crate) fn moved(&self) -> impl Iterator<Item = MessageMove> + '_ {
+        let prepared = self.0.prepared().ok().into_iter();
+        prepared.flat_map(|prepared| {
+            let (from, to) = prepared.kinds;
+            let what = Move::Put {
+                from: Some(from),
+                to,
+            };
+            prepared.items.iter().filter_map(move |item| {
+                Some(MessageMove {
+                    message: item.message,
+                    what,
+                    whereabouts: item.moved?,
+                })
+            })
+        })
+    }
+
     pub(crate) fn prepare(
         self,
         transfer: Transfer,
@@ -84,8 +148,16 @@ impl TransferMessages {
     ) -> Result<Self, MailboxError> {
         let Asked { from, to, uids } = self.0.asked()?;
         let uids = distinct(uids)?;
-        FoundMailbox::find(prepare, from)?;
+        let source_mailbox = FoundMailbox::find(prepare, from)?;
         let target = FoundMailbox::find(prepare, to)?;
+        let mut places = Kinds::find(prepare)?;
+        let kinds = (places.of(&source_mailbox), places.of(&target));
+        // A move takes the message away from the first, and a copy that finds the
+        // message in the second takes its mark away there.
+        let changed = match transfer {
+            Transfer::Copy => &[to][..],
+            Transfer::Move => &[from, to],
+        };
         let is_same = from == to;
         let mut source = prepare.statement(SOURCE)?;
         let mut existing = prepare.statement(UID_IN)?;
@@ -109,6 +181,15 @@ impl TransferMessages {
         let items = found
             .into_iter()
             .map(|(message, from_uid, there, deleted)| {
+                let mut whereabouts = places.whereabouts(message, changed)?;
+                whereabouts.add(kinds.1, deleted && there.is_none());
+                // One that is to be seen where it comes from was before.
+                let was_kept = match deleted {
+                    true => places.whereabouts(message, &[])?.kept,
+                    false => Presence::Seen,
+                };
+                let is_a_move = is_a_move(&[kinds.0, kinds.1], was_kept, whereabouts);
+                let moved = is_a_move.then_some(whereabouts);
                 let (uid, arrival) = match there {
                     Some(uid) => (uid, Arrival::Existing),
                     None => {
@@ -121,6 +202,7 @@ impl TransferMessages {
                     from_uid,
                     uid,
                     arrival,
+                    moved,
                 })
             })
             .collect::<Result<_, MailboxError>>()?;
@@ -130,6 +212,7 @@ impl TransferMessages {
             from,
             to,
             items,
+            kinds,
         })))
     }
 
@@ -176,12 +259,17 @@ impl TransferMessages {
             from_uid: 1,
             uid: 4,
             arrival: Arrival::Added { deleted: true },
+            moved: Some(Whereabouts {
+                junk: Presence::Marked,
+                kept: Presence::Seen,
+            }),
         };
         let existing = Item {
             message: MessageId::from_allocated(first.saturating_add(1)),
             from_uid: 2,
             uid: 3,
             arrival: Arrival::Existing,
+            moved: None,
         };
         Self(Stage::Prepared(Prepared {
             modseq: match transfer {
@@ -192,6 +280,7 @@ impl TransferMessages {
             from: MailboxId::from_allocated(first),
             to: MailboxId::from_allocated(first.saturating_add(3)),
             items: vec![added, existing],
+            kinds: (PlaceKind::Kept, PlaceKind::Junk),
         }))
     }
 }

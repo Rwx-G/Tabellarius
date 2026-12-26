@@ -3,13 +3,31 @@
 use std::fmt;
 
 use tabellarius_admin::{
-    MethodView, RejectionList, RejectionView, RejectionWhat, SignalView, SpamTextList, Verdict,
-    VerdictList, VerdictView,
+    LearningForgotten, MethodView, RejectionList, RejectionView, RejectionWhat, SignalView,
+    SpamTextList, Verdict, VerdictList, VerdictView,
 };
 use tabellarius_spam::Score;
 use tabellarius_types::utc::Utc;
 
-use crate::admin_client::OneLine;
+use crate::admin_client::{Mailbox, OneLine};
+
+/// What an account forgot.
+pub(crate) struct Forgotten<'a>(pub(crate) &'a LearningForgotten);
+
+impl fmt::Display for Forgotten<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let LearningForgotten { address, messages } = self.0;
+        let address = Mailbox(address);
+        writeln!(
+            formatter,
+            "{address} forgot what it learned from {messages} messages.\n\
+             What the accounts learned together is made again without it. The address \
+             books and the counts of the metrics stay.\n\
+             The log of the changes still has the keyed hashes of the words, until it is cut \
+             after the next backup that was verified, and each backup until it is deleted."
+        )
+    }
+}
 
 /// The messages found, a block for each.
 pub(crate) struct Verdicts<'a>(pub(crate) &'a VerdictList);
@@ -225,7 +243,8 @@ impl fmt::Display for Texts<'_> {
         }
         self.0.texts.iter().try_for_each(|text| {
             let added = Utc(text.added_at_unix_ms);
-            writeln!(formatter, "{}  added {added}", OneLine(&text.hash))
+            let by = if text.is_by_users { " by Users" } else { "" };
+            writeln!(formatter, "{}  added {added}{by}", OneLine(&text.hash))
         })
     }
 }
@@ -487,8 +506,17 @@ mod tests {
         let text = SpamTextView {
             hash: "T12D".to_owned(),
             added_at_unix_ms: 0,
+            is_by_users: false,
         };
-        assert_eq!(list(vec![text]), "T12D  added 1970-01-01 00:00:00 UTC\n");
+        let of_users = SpamTextView {
+            is_by_users: true,
+            ..text.clone()
+        };
+        assert_eq!(
+            list(vec![text, of_users]),
+            "T12D  added 1970-01-01 00:00:00 UTC\n\
+             T12D  added 1970-01-01 00:00:00 UTC by Users\n"
+        );
     }
 
     #[test]
@@ -535,5 +563,22 @@ mod tests {
         };
         let shown = Rejections(&nothing).to_string();
         assert_eq!(shown, "no refusal by the spam filter is in the log\n");
+    }
+
+    #[test]
+    fn what_an_account_forgot_is_counted() {
+        let address = tabellarius_admin::AddressView {
+            address: "user01@example.org".to_owned(),
+            unicode: None,
+        };
+        let messages = 7;
+        let shown = Forgotten(&LearningForgotten { address, messages }).to_string();
+        let first = shown.lines().next();
+        let expected = "user01@example.org forgot what it learned from 7 messages.";
+        assert_eq!(first, Some(expected));
+        // What stays, and for how long.
+        for stays in ["address books", "log", "backup"] {
+            assert!(shown.contains(stays), "{shown}");
+        }
     }
 }

@@ -24,7 +24,7 @@ use tabellarius_types::limits::{
     SIGN_IN_BURST_MIN, SIGN_IN_INTERVAL_DEFAULT, SIGN_IN_INTERVAL_MAX, SIGN_IN_INTERVAL_MIN,
     SIGN_IN_KNOWN_SOURCE_FOR, SIGN_IN_SOURCE_BURST_DEFAULT, SMTP_MESSAGE_SIZE_MAX_BYTES,
     SMTP_MESSAGE_SIZE_MIN_BYTES, SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_REFUSAL_THRESHOLD_DEFAULT,
-    SPAM_THRESHOLD_MAX,
+    SPAM_THRESHOLD_MAX, SPAM_VOTERS_MIN_ORGANIZATION, SPAM_VOTERS_MIN_PERSONAL,
 };
 use tabellarius_types::peer::TrustedRelays;
 
@@ -795,6 +795,18 @@ impl ReputationSettings {
     /// The keys, for what keeps them out of a text.
     pub(crate) fn keys(&self) -> Vec<SecretHandle> {
         self.keys.iter().map(|(_, key)| key.clone()).collect()
+    }
+
+    /// How many other accounts must agree on a sender before what they said counts for
+    /// an account, and how many on a text before it is on the list, read each time: the people of an Organization share more
+    /// senders than those of a Personal server.
+    pub(crate) fn voters_min(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let install_type = self.install_type.clone();
+        move || match install_type.get().parse() {
+            Ok(InstallType::Personal) => SPAM_VOTERS_MIN_PERSONAL,
+            // The registry takes no other text. The more careful one stands for it.
+            Ok(InstallType::Organization) | Err(_) => SPAM_VOTERS_MIN_ORGANIZATION,
+        }
     }
 
     /// The services a key of `provider` is for, each with whether it is to be

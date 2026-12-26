@@ -15,6 +15,7 @@ use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
 use tabellarius_sandbox::Answer;
 use tabellarius_smtp::{Event, Guesses};
+use tabellarius_spam::learning;
 use tabellarius_spam::reputation::Counted;
 use tabellarius_spam::shadow::{Kept, Outcome};
 use tabellarius_spam::{Decision, LayerFailure, Patience, PictureWithoutHash};
@@ -221,6 +222,12 @@ pub(crate) struct Metrics {
     spam_layer_failures: Family<[(&'static str, &'static str); 2], Counter>,
     /// What the greylist said of the messages of suspicious clients.
     greylist: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The messages the spam filter learned, never whose.
+    spam_learned: Family<[(&'static str, &'static str); 2], Counter>,
+    /// Those that were moved and that it did not learn, by cause.
+    spam_not_learned: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The keywords about spam that clients set, by what they say.
+    spam_keywords: Family<[(&'static str, &'static str); 1], Counter>,
     /// What came of the lookups in the reputation services, by service, never
     /// what they were about.
     reputation_answers: Family<[(&'static str, &'static str); 2], Counter>,
@@ -337,6 +344,24 @@ impl Metrics {
             "Messages of suspicious clients stored or put off, by what the greylist knew of them",
             greylist.clone(),
         );
+        let spam_learned = Family::default();
+        registry.register(
+            "spam_learned",
+            "Messages the spam filter learned, by what they are and by what said so",
+            spam_learned.clone(),
+        );
+        let spam_not_learned = Family::default();
+        registry.register(
+            "spam_not_learned",
+            "Messages moved into or out of Junk that the spam filter did not learn",
+            spam_not_learned.clone(),
+        );
+        let spam_keywords = Family::default();
+        registry.register(
+            "spam_keywords",
+            "Changes by mail clients of the keywords that say what is spam, which teach nothing",
+            spam_keywords.clone(),
+        );
         let reputation_answers = Family::default();
         registry.register(
             "reputation_answers",
@@ -376,6 +401,9 @@ impl Metrics {
             spam_verdicts,
             spam_layer_failures,
             greylist,
+            spam_learned,
+            spam_not_learned,
+            spam_keywords,
             reputation_answers,
             shadow_copies,
             shadow_verdicts,
@@ -470,6 +498,30 @@ impl Metrics {
             .inc();
     }
 
+    /// Counts what the learner of the spam filter does.
+    pub(crate) fn spam_learning(&self) -> impl Fn(learning::Counted, u64) + Send + Sync + 'static {
+        let learned = self.spam_learned.clone();
+        let (not_learned, keywords) = (self.spam_not_learned.clone(), self.spam_keywords.clone());
+        move |what, count| {
+            let because = |cause| {
+                let of_the_cause = not_learned.get_or_create(&[("cause", cause)]);
+                of_the_cause.inc_by(count);
+            };
+            match what {
+                learning::Counted::Learned(label, source) => {
+                    let labels = [("label", label.as_str()), ("source", source.as_str())];
+                    learned.get_or_create(&labels).inc_by(count);
+                }
+                learning::Counted::GoneBefore => because("gone_before"),
+                learning::Counted::OverTheBound => because("over_the_bound"),
+                learning::Counted::Keyword(label) => {
+                    let label = ("label", label.as_str());
+                    keywords.get_or_create(&[label]).inc_by(count);
+                }
+            }
+        }
+    }
+
     /// Counts a lookup in a reputation service by what came of it.
     pub(crate) fn reputation_answers(
         &self,
@@ -519,6 +571,7 @@ mod tests {
     use tabellarius_sandbox::Unknown;
 
     use super::*;
+    use tabellarius_spam::statistics::{Label, Source};
 
     #[test]
     fn the_metrics_are_exposed_by_the_registry() {
@@ -546,6 +599,15 @@ mod tests {
         }
         let (layer, cause) = ("some-layer", tabellarius_spam::Cause::Late);
         metrics.count_layer_failure(LayerFailure { layer, cause });
+        let learning = metrics.spam_learning();
+        for (what, count) in [
+            (learning::Counted::Learned(Label::Spam, Source::User), 2),
+            (learning::Counted::GoneBefore, 3),
+            (learning::Counted::OverTheBound, 4),
+            (learning::Counted::Keyword(Label::Wanted), 5),
+        ] {
+            learning(what, count);
+        }
         let text = metrics.exposed();
         assert!(
             text.contains("tabellarius_process_internal_failures_total 1"),
@@ -568,6 +630,10 @@ mod tests {
             "tabellarius_spam_verdicts_total{decision=\"junk\"} 1",
             "tabellarius_spam_verdicts_total{decision=\"refused\"} 2",
             "tabellarius_spam_layer_failures_total{layer=\"some-layer\",cause=\"late\"} 1",
+            "tabellarius_spam_learned_total{label=\"spam\",source=\"user\"} 2",
+            "tabellarius_spam_not_learned_total{cause=\"gone_before\"} 3",
+            "tabellarius_spam_not_learned_total{cause=\"over_the_bound\"} 4",
+            "tabellarius_spam_keywords_total{label=\"wanted\"} 5",
         ] {
             assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
         }

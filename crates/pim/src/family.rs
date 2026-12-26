@@ -129,6 +129,16 @@ pub struct DemoteAddress {
     moved_seq: u64,
 }
 
+/// Gives the status of Known correspondent back to an address, whose message a User
+/// took out of Junk. One that no book has stays unknown: whose mail is wanted is not
+/// yet somebody the User wrote to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreAddress {
+    address: AddressKey,
+    /// The position of the op that moved the message.
+    moved_seq: u64,
+}
+
 /// The ops of [`PimFamily`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PimOp {
@@ -136,6 +146,8 @@ pub enum PimOp {
     RecordRecipients(RecordRecipients),
     /// Variant 2.
     DemoteAddress(DemoteAddress),
+    /// Variant 3.
+    RestoreAddress(RestoreAddress),
 }
 
 impl PimOp {
@@ -182,12 +194,21 @@ impl PimOp {
             moved_seq: moved.get(),
         })
     }
+
+    /// The op that gives the status back to `address`, for the move out of Junk that
+    /// was logged at `moved`. As for [`PimOp::demote`], a later act counts more.
+    pub fn restore(address: AddressKey, moved: Seq) -> Self {
+        Self::RestoreAddress(RestoreAddress {
+            address,
+            moved_seq: moved.get(),
+        })
+    }
 }
 
 /// The family that owns the address books of an account.
 pub struct PimFamily;
 
-/// Both make rows longer at least: a position takes the more bytes the higher
+/// Each makes rows longer at least: a position takes the more bytes the higher
 /// it is.
 const fn variant(number: u16, name: &'static str, derived: &'static [&'static str]) -> Variant {
     Variant {
@@ -239,6 +260,7 @@ impl OpFamily for PimFamily {
     const VARIANTS: &'static [Variant] = &[
         variant(1, "RecordRecipients", &[CONTACT_INDEX]),
         variant(2, "DemoteAddress", &[]),
+        variant(3, "RestoreAddress", &[]),
     ];
     const TABLES: &'static [Table] = &[
         // `role` says what the server does with a book, and is null for one
@@ -313,7 +335,7 @@ impl OpFamily for PimFamily {
         ),
         lifecycle(
             CONTACT_ADDRESSES,
-            "the ops that recorded whom a destroyed account wrote to and whose mail it moved to Junk, with the addresses",
+            "the ops that recorded whom a destroyed account wrote to and whose mail it moved to Junk or out of it, with the addresses",
         ),
         TableLifecycle {
             table: CONTACT_INDEX,
@@ -335,6 +357,7 @@ impl OpFamily for PimFamily {
         match op {
             PimOp::RecordRecipients(_) => 1,
             PimOp::DemoteAddress(_) => 2,
+            PimOp::RestoreAddress(_) => 3,
         }
     }
 
@@ -342,6 +365,7 @@ impl OpFamily for PimFamily {
         match op {
             PimOp::RecordRecipients(payload) => encode_payload(payload),
             PimOp::DemoteAddress(payload) => encode_payload(payload),
+            PimOp::RestoreAddress(payload) => encode_payload(payload),
         }
     }
 
@@ -349,6 +373,7 @@ impl OpFamily for PimFamily {
         match (variant, version) {
             (1, 1) => decode_payload(payload).map(PimOp::RecordRecipients),
             (2, 1) => decode_payload(payload).map(PimOp::DemoteAddress),
+            (3, 1) => decode_payload(payload).map(PimOp::RestoreAddress),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -362,7 +387,7 @@ impl OpFamily for PimFamily {
                     ..record
                 }))
             }
-            PimOp::DemoteAddress(_) => Ok(op),
+            PimOp::DemoteAddress(_) | PimOp::RestoreAddress(_) => Ok(op),
         }
     }
 
@@ -371,6 +396,11 @@ impl OpFamily for PimFamily {
             PimOp::RecordRecipients(record) => add(record, tx),
             PimOp::DemoteAddress(demoted) => {
                 tx.execute(DEMOTE, (demoted.address.as_str(), demoted.moved_seq as i64))?;
+                Ok(())
+            }
+            PimOp::RestoreAddress(restored) => {
+                let restored = (restored.address.as_str(), restored.moved_seq as i64);
+                tx.execute(RESTORE, restored)?;
                 Ok(())
             }
         }
@@ -401,12 +431,21 @@ impl OpFamily for PimFamily {
                 moved_seq: 9,
             })
         }));
+        samples.extend(AddressKey::of("user01@example.org").map(|address| {
+            PimOp::RestoreAddress(RestoreAddress {
+                address,
+                moved_seq: 300,
+            })
+        }));
         samples
     }
 }
 
 pub(crate) const DEMOTE: &str =
     "UPDATE contact_addresses SET junked_seq = ?2 WHERE key = ?1 AND junked_seq < ?2";
+
+pub(crate) const RESTORE: &str =
+    "UPDATE contact_addresses SET vouched_seq = ?2 WHERE key = ?1 AND vouched_seq < ?2";
 
 /// The contacts of a book, those vouched for longest ago first.
 pub(crate) const OLDEST_IN_BOOK: &str = "SELECT contacts.id

@@ -1,7 +1,7 @@
 //! The signs of who writes, and the points of each.
 
 use crate::facts::{Alike, Facts, Warning};
-use crate::findings::AccountReport;
+use crate::findings::{AccountReport, Signal};
 use crate::ordinary;
 use crate::score::Score;
 
@@ -109,6 +109,13 @@ const ALL: &[&Sign] = &[
     KNOWN_DOMAIN_LOOKS_LIKE_ANOTHER,
     IMITATION,
 ];
+
+/// The points of `signals`, all those of the layer, that count within the bound of the
+/// ordinary signs.
+pub(super) fn of_doubts<'s>(signals: impl Iterator<Item = &'s Signal>) -> Score {
+    let is_counted = |signal: &&Signal| signal.name != IMITATION.name;
+    signals.filter(is_counted).map(|signal| signal.score).sum()
+}
 
 /// The signal that takes away what is beyond the heaviest sign, for they all say that
 /// somebody is not who a reader takes them for.
@@ -238,7 +245,10 @@ mod tests {
             let mut before = Score::ZERO;
             for taken in (0..=most).step_by(50).chain([most]).map(Score::hundredths) {
                 let left = Score::hundredths(most - taken.in_hundredths());
-                let together = taken + found(&signs, left).score();
+                let findings = found(&signs, left);
+                let counted = of_doubts(findings.signals().iter());
+                assert!(counted <= left, "{signs:?}: {counted}");
+                let together = taken + findings.score();
                 assert!(together >= before, "{signs:?}");
                 before = together;
                 if !is_imitation {

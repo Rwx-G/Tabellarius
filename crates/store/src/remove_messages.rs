@@ -22,9 +22,12 @@ use crate::mail_change::{
 use crate::mailbox::{MailboxError, MailboxRole};
 use crate::mailbox_name::{bounds_below, is_below};
 use crate::message::MessageDetails;
+use crate::moves::{MessageMove, Move, is_a_move};
+use crate::ops::{CodecError, decode_payload};
 use crate::prune_changes::FORGET_FLOORS;
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
+use crate::whereabouts::{Kinds, PlaceKind, Presence, Whereabouts};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Prepared {
@@ -36,6 +39,46 @@ struct Prepared {
     items: Vec<Item>,
     /// Whether the latest save of a draft has served: it replaces no other.
     spends_draft_save: bool,
+    /// What the Mailbox was.
+    kind: PlaceKind,
+}
+
+/// The first version of [`Prepared`], which did not say where the messages are since.
+#[derive(Deserialize)]
+struct PreparedV1 {
+    modseq: u64,
+    changed_at_unix_ms: i64,
+    mailbox: MailboxId,
+    trash: MailboxId,
+    items: Vec<ItemV1>,
+    spends_draft_save: bool,
+}
+
+#[derive(Deserialize)]
+struct ItemV1 {
+    uid: u32,
+    message: MessageId,
+    fate: Fate,
+}
+
+impl From<PreparedV1> for Prepared {
+    fn from(old: PreparedV1) -> Self {
+        let items = old.items.into_iter().map(|item| Item {
+            uid: item.uid,
+            message: item.message,
+            fate: item.fate,
+            moved: None,
+        });
+        Self {
+            modseq: old.modseq,
+            changed_at_unix_ms: old.changed_at_unix_ms,
+            mailbox: old.mailbox,
+            trash: old.trash,
+            items: items.collect(),
+            spends_draft_save: old.spends_draft_save,
+            kind: PlaceKind::Kept,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +86,8 @@ struct Item {
     uid: u32,
     message: MessageId,
     fate: Fate,
+    /// Where it is since, when that is a move.
+    moved: Option<Whereabouts>,
 }
 
 /// What becomes of a message that leaves a Mailbox.
@@ -167,6 +212,8 @@ impl Prepared {
     ) -> Result<Self, MailboxError> {
         let trash = FoundMailbox::of_role(prepare, MailboxRole::Trash)?;
         let destroys = prepare.origin() == Origin::Import || counts_as_trash(mailbox, &trash);
+        let mut kinds = Kinds::find(prepare)?;
+        let kind = kinds.of(mailbox);
         let mut leaving = prepare.statement(LEAVING)?;
         let asked = uids.len();
         let mut items = Vec::with_capacity(asked);
@@ -187,6 +234,12 @@ impl Prepared {
             if is_draft {
                 drafts.push(RemovedDraft { uid, message });
             }
+            let whereabouts = match is_elsewhere {
+                true => kinds.whereabouts(message, &[mailbox.id])?,
+                false => Whereabouts::default(),
+            };
+            // What is taken away shows it nowhere anew.
+            let moved = is_a_move(&[kind], whereabouts.kept, whereabouts).then_some(whereabouts);
             let fate = if is_elsewhere {
                 Fate::Unlinked
             } else if destroys {
@@ -194,7 +247,12 @@ impl Prepared {
             } else {
                 Fate::Trashed { uid: 0 }
             };
-            items.push(Item { uid, message, fate });
+            items.push(Item {
+                uid,
+                message,
+                fate,
+                moved,
+            });
         }
         let spends_draft_save = !destroys && mailbox.is(MailboxRole::Drafts) && !drafts.is_empty();
         if spends_draft_save && let Some(message) = superseded(prepare, mailbox.id, &drafts, asked)?
@@ -219,6 +277,17 @@ impl Prepared {
             trash: trash.id,
             items,
             spends_draft_save,
+            kind,
+        })
+    }
+
+    fn moved(&self) -> impl Iterator<Item = MessageMove> + '_ {
+        self.items.iter().filter_map(|item| {
+            Some(MessageMove {
+                message: item.message,
+                what: Move::Left(self.kind),
+                whereabouts: item.moved?,
+            })
         })
     }
 
@@ -253,6 +322,10 @@ impl Prepared {
             uid: place,
             message: MessageId::from_allocated(first.saturating_add(u64::from(place))),
             fate,
+            moved: (fate == Fate::Unlinked).then_some(Whereabouts {
+                junk: Presence::Absent,
+                kept: Presence::Seen,
+            }),
         });
         Self {
             modseq,
@@ -261,6 +334,7 @@ impl Prepared {
             trash: MailboxId::from_allocated(first.saturating_add(4)),
             items: items.collect(),
             spends_draft_save: true,
+            kind: PlaceKind::Junk,
         }
     }
 }
@@ -373,6 +447,18 @@ impl RemoveMessages {
         destroyed(self.0.prepared().ok())
     }
 
+    /// The op of a payload of version 1.
+    pub(crate) fn decode_v1(payload: &[u8]) -> Result<Self, CodecError> {
+        let old: PreparedV1 = decode_payload(payload)?;
+        Ok(Self(Stage::Prepared(old.into())))
+    }
+
+    /// The moves of the messages that left.
+    pub(crate) fn moved(&self) -> impl Iterator<Item = MessageMove> + '_ {
+        let prepared = self.0.prepared().ok().into_iter();
+        prepared.flat_map(Prepared::moved)
+    }
+
     pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), MailboxError> {
         self.0.prepared()?.apply(tx)?.write(tx)
     }
@@ -416,6 +502,18 @@ impl DeleteMailbox {
         )?;
         let prepared = Prepared::find(prepare, &mailbox, distinct(uids)?, false)?;
         Ok(Self(Stage::Prepared(prepared)))
+    }
+
+    /// The op of a payload of version 1.
+    pub(crate) fn decode_v1(payload: &[u8]) -> Result<Self, CodecError> {
+        let old: PreparedV1 = decode_payload(payload)?;
+        Ok(Self(Stage::Prepared(old.into())))
+    }
+
+    /// The moves of the messages that left, as [`RemoveMessages::moved`].
+    pub(crate) fn moved(&self) -> impl Iterator<Item = MessageMove> + '_ {
+        let prepared = self.0.prepared().ok().into_iter();
+        prepared.flat_map(Prepared::moved)
     }
 
     /// The messages the op destroys, as [`RemoveMessages::destroyed`].

@@ -6,11 +6,11 @@
 //! concern them. A subscriber holds no database, so an idle account closes
 //! under it, and the first commit after it opened again is told all the same.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use tabellarius_types::id::AccountId;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::Store;
 use crate::database::lock;
@@ -20,6 +20,10 @@ use crate::error::StoreError;
 #[derive(Default)]
 pub(crate) struct AccountEvents {
     channels: Mutex<BTreeMap<AccountId, watch::Sender<u64>>>,
+    /// Those whose User moved a message since [`Store::moved_accounts`] was last
+    /// answered.
+    moved: Mutex<BTreeSet<AccountId>>,
+    has_moved: Notify,
 }
 
 impl AccountEvents {
@@ -34,6 +38,12 @@ impl AccountEvents {
                 is_new
             });
         }
+    }
+
+    /// Notes that the User of `account` moved a message.
+    pub(crate) fn note_move(&self, account: AccountId) {
+        lock(&self.moved).insert(account);
+        self.has_moved.notify_one();
     }
 
     fn subscribe(self: &Arc<Self>, account: AccountId) -> AccountSubscription {
@@ -107,5 +117,24 @@ impl Store {
     /// either read or told.
     pub fn subscribe(&self, account: AccountId) -> Result<AccountSubscription, StoreError> {
         Ok(self.state()?.events.subscribe(account))
+    }
+
+    /// Waits until Users moved messages, and gives their accounts: those of a
+    /// commit since the last answer with an op of [`Origin::User`] that
+    /// [`MailboxOp::moves`] has something of. It is for one caller, who loses
+    /// nothing when it stops waiting. What was committed before the store was
+    /// opened is not told.
+    ///
+    /// [`Origin::User`]: tabellarius_types::actor::Origin::User
+    /// [`MailboxOp::moves`]: crate::MailboxOp::moves
+    pub async fn moved_accounts(&self) -> Result<BTreeSet<AccountId>, StoreError> {
+        loop {
+            let events = Arc::clone(&self.state()?.events);
+            let moved = std::mem::take(&mut *lock(&events.moved));
+            if !moved.is_empty() {
+                return Ok(moved);
+            }
+            events.has_moved.notified().await;
+        }
     }
 }

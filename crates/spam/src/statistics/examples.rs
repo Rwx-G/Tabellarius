@@ -27,7 +27,7 @@ pub(crate) const EXAMPLES: &str = "spam_examples";
 pub(crate) const TOKENS: &str = "spam_tokens";
 
 /// What an example is one of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Label {
     /// Spam.
     Spam,
@@ -39,15 +39,15 @@ impl Label {
     /// Both.
     pub const ALL: [Self; 2] = [Self::Spam, Self::Wanted];
 
-    /// As the table has it.
-    pub(super) const fn as_str(self) -> &'static str {
+    /// Its name in the table and in the metrics.
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Spam => "spam",
             Self::Wanted => "wanted",
         }
     }
 
-    pub(super) fn stored(text: &str) -> Self {
+    pub(crate) fn stored(text: &str) -> Self {
         match text {
             "spam" => Self::Spam,
             // The schema has no third one.
@@ -59,7 +59,7 @@ impl Label {
 /// What told the label of an example. That of a stronger one is never changed by a
 /// weaker one. When there is no room for all, the weaker also leaves first, but age
 /// counts as well: see [`train`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Source {
     /// The User moved the message to Junk or out of it.
     User,
@@ -70,16 +70,33 @@ pub enum Source {
     /// Spam the filter was sure of, and nobody took out of Junk. It is no example
     /// of wanted mail, and what it teaches stays with its account.
     Obvious,
+    /// The User read the message and left it where it was, which is a way to keep it.
+    Read,
 }
 
 impl Source {
-    const fn as_str(self) -> &'static str {
+    /// Its name in the table and in the metrics.
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Kept => "kept",
             Self::Import => "import",
             Self::Obvious => "obvious",
+            Self::Read => "read",
         }
+    }
+
+    /// Each of them.
+    pub const ALL: [Self; 5] = [
+        Self::User,
+        Self::Kept,
+        Self::Import,
+        Self::Obvious,
+        Self::Read,
+    ];
+
+    fn stored(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.as_str() == text)
     }
 
     /// How much its word is worth, beside that of the others: what the User did
@@ -87,7 +104,7 @@ impl Source {
     const fn strength(self) -> i64 {
         match self {
             Self::Obvious => 1,
-            Self::Kept => 2,
+            Self::Kept | Self::Read => 2,
             Self::Import => 3,
             Self::User => 4,
         }
@@ -153,6 +170,14 @@ fn unpacked(tokens: &[u8]) -> impl Iterator<Item = i64> {
     tokens
         .iter()
         .map(|&[a, b, c, d, e]| i64::from_be_bytes([0, 0, 0, a, b, c, d, e]))
+}
+
+impl RecordExample {
+    /// The message, when the User kept it, and when that was (UTC Unix milliseconds).
+    pub(crate) fn kept(&self) -> Option<(MessageId, i64)> {
+        let is_kept = matches!(self.source, Source::Kept | Source::Read);
+        is_kept.then_some((self.message, self.learned_at))
+    }
 }
 
 /// Adds an example. The message must have none, and the account room for it.
@@ -262,8 +287,8 @@ fn found(known: Known, prepare: &Prepare<'_>) -> Result<Word, RejectionLogError>
     Ok(Word { label, strength })
 }
 
-/// Refuses an op that was made for another state than there is, and gives the
-/// others their position.
+/// Refuses an op on examples that was made for another state than there is, and gives
+/// the others their position.
 pub(crate) fn prepare(op: SpamOp, prepare: &Prepare<'_>) -> Result<SpamOp, RejectionLogError> {
     let seq = Some(prepare.seq().get());
     let refused = Err(RejectionLogError::Outdated);
@@ -306,69 +331,67 @@ pub(crate) fn prepare(op: SpamOp, prepare: &Prepare<'_>) -> Result<SpamOp, Rejec
             }
             Ok(SpamOp::ForgetExamples(forget))
         }
-        of_no_example @ (SpamOp::AddSpamText(_)
-        | SpamOp::RemoveSpamText(_)
-        | SpamOp::PruneSpamTexts(_)
-        | SpamOp::KeepShadowReport(_)) => Ok(of_no_example),
+        others => Ok(others),
     }
 }
 
-pub(crate) fn apply(op: &SpamOp, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
-    match op {
-        SpamOp::RecordExample(record) => {
-            let seq = record.seq.ok_or(RejectionLogError::NotPrepared)?;
-            let pictures = Some(&record.pictures).filter(|hashes| !hashes.is_empty());
+impl RecordExample {
+    pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
+        let seq = self.seq.ok_or(RejectionLogError::NotPrepared)?;
+        let pictures = Some(&self.pictures).filter(|hashes| !hashes.is_empty());
+        tx.execute(
+            "INSERT INTO spam_examples
+                 (message_id, label, source, strength, learned_at, recorded_seq, tokens,
+                  pictures)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (
+                stored(self.message),
+                self.label.as_str(),
+                self.source.as_str(),
+                self.source.strength(),
+                self.learned_at,
+                seq.cast_signed(),
+                &self.tokens,
+                pictures,
+            ),
+        )?;
+        Ok(())
+    }
+}
+
+impl RelabelExamples {
+    pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
+        let seq = self.seq.ok_or(RejectionLogError::NotPrepared)?;
+        for relabeled in &self.examples {
             tx.execute(
-                "INSERT INTO spam_examples
-                     (message_id, label, source, strength, learned_at, recorded_seq, tokens,
-                      pictures)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "UPDATE spam_examples
+                 SET label = ?2, source = ?3, strength = ?4, learned_at = ?5,
+                     recorded_seq = ?6
+                 WHERE message_id = ?1",
                 (
-                    stored(record.message),
-                    record.label.as_str(),
-                    record.source.as_str(),
-                    record.source.strength(),
-                    record.learned_at,
+                    stored(relabeled.example.message),
+                    relabeled.label.as_str(),
+                    relabeled.source.as_str(),
+                    relabeled.source.strength(),
+                    relabeled.learned_at,
                     seq.cast_signed(),
-                    &record.tokens,
-                    pictures,
                 ),
             )?;
         }
-        SpamOp::RelabelExamples(relabel) => {
-            let seq = relabel.seq.ok_or(RejectionLogError::NotPrepared)?;
-            for relabeled in &relabel.examples {
-                tx.execute(
-                    "UPDATE spam_examples
-                     SET label = ?2, source = ?3, strength = ?4, learned_at = ?5,
-                         recorded_seq = ?6
-                     WHERE message_id = ?1",
-                    (
-                        stored(relabeled.example.message),
-                        relabeled.label.as_str(),
-                        relabeled.source.as_str(),
-                        relabeled.source.strength(),
-                        relabeled.learned_at,
-                        seq.cast_signed(),
-                    ),
-                )?;
-            }
-        }
-        SpamOp::ForgetExamples(forget) => {
-            for known in &forget.examples {
-                tx.execute(
-                    "DELETE FROM spam_examples WHERE message_id = ?1",
-                    [stored(known.message)],
-                )?;
-            }
-        }
-        // Neither the list of texts nor a report has an example.
-        SpamOp::AddSpamText(_)
-        | SpamOp::RemoveSpamText(_)
-        | SpamOp::PruneSpamTexts(_)
-        | SpamOp::KeepShadowReport(_) => {}
+        Ok(())
     }
-    Ok(())
+}
+
+impl ForgetExamples {
+    pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), RejectionLogError> {
+        for known in &self.examples {
+            tx.execute(
+                "DELETE FROM spam_examples WHERE message_id = ?1",
+                [stored(known.message)],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn golden_samples() -> Vec<SpamOp> {
@@ -549,6 +572,20 @@ impl Training {
         self.ops.is_empty()
     }
 
+    /// The messages that become examples or change their label, by what they are
+    /// examples of and what said so.
+    pub fn learned(&self) -> impl Iterator<Item = (Label, Source)> + '_ {
+        self.ops.iter().flat_map(|op| {
+            let (recorded, relabeled) = match op {
+                SpamOp::RecordExample(record) => (Some((record.label, record.source)), &[][..]),
+                SpamOp::RelabelExamples(relabel) => (None, &*relabel.examples),
+                _ => (None, &[][..]),
+            };
+            let relabeled = relabeled.iter().map(|it| (it.label, it.source));
+            recorded.into_iter().chain(relabeled)
+        })
+    }
+
     /// Adds it to `batch`, for the database of the account it was asked for. A
     /// batch has one at most.
     pub fn add_to(self, batch: &mut Batch) {
@@ -657,10 +694,22 @@ fn leaving(mut there: Vec<Place>, excess: usize, now: i64) -> Vec<MessageId> {
 /// What `examples` change at `now`, given what there is.
 fn plan(
     snapshot: &Snapshot<'_>,
-    examples: BTreeMap<MessageId, Example>,
+    mut examples: BTreeMap<MessageId, Example>,
+    leaving_first: &BTreeSet<MessageId>,
     now: i64,
 ) -> Result<Training, StoreError> {
     let mut reader = Reader::new(snapshot)?;
+    let mut changes = Changes::default();
+    let mut forget = Vec::new();
+    let mut taken = BTreeMap::new();
+    for &message in leaving_first {
+        examples.remove(&message);
+        if let Some(kept) = reader.read(message)? {
+            changes.add(&kept.tokens, kept.word, -1);
+            forget.push(kept.known);
+            taken.insert(message, kept.word.label);
+        }
+    }
     // With what the message is now, when it is an example.
     let mut coming = BTreeMap::new();
     for (message, example) in examples {
@@ -692,6 +741,7 @@ fn plan(
                 there = usize::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
                 Ok(())
             })?;
+        let replaced = replaced + taken.values().filter(|&&of| of == label).count();
         let excess = (there + after.len()).saturating_sub(replaced + SPAM_EXAMPLES_PER_LABEL_MAX);
         if excess == 0 {
             continue;
@@ -702,7 +752,7 @@ fn plan(
                 let message = u64::try_from(row.get::<_, i64>(2)?).ok();
                 if let Some(message) = message.and_then(std::num::NonZeroU64::new) {
                     let message = MessageId::from_allocated(message);
-                    if !coming.contains_key(&message) {
+                    if !coming.contains_key(&message) && !taken.contains_key(&message) {
                         after.push(Place {
                             strength: row.get(0)?,
                             learned_at: row.get(1)?,
@@ -715,8 +765,6 @@ fn plan(
         forgotten.extend(leaving(after, excess, now));
     }
 
-    let mut changes = Changes::default();
-    let mut forget = Vec::new();
     for message in forgotten {
         let kept = match coming.remove(&message) {
             Some((_, kept)) => kept,
@@ -765,6 +813,92 @@ fn plan(
     }
     ops.append(&mut recorded);
     Ok(Training { ops, changes })
+}
+
+/// An example without what it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub(crate) label: Label,
+    /// None for one a later build knows.
+    pub(crate) source: Option<Source>,
+    pub(crate) learned_at: i64,
+}
+
+/// The examples of `account`, which are few. Asking is no use of the account.
+pub(crate) async fn heads(
+    store: &Store,
+    account: AccountId,
+) -> Result<BTreeMap<MessageId, Head>, StoreError> {
+    let read = store.read_aside(DatabaseName::Account(account), |connection| {
+        let mut heads = connection
+            .prepare("SELECT message_id, label, source, learned_at FROM spam_examples")?;
+        let heads = heads.query_map((), |row| {
+            let message = u64::try_from(row.get::<_, i64>(0)?).ok();
+            let message = message.and_then(std::num::NonZeroU64::new);
+            let head = Head {
+                label: Label::stored(&row.get::<_, String>(1)?),
+                source: Source::stored(&row.get::<_, String>(2)?),
+                learned_at: row.get(3)?,
+            };
+            Ok(message.map(|message| (MessageId::from_allocated(message), head)))
+        })?;
+        heads.filter_map(Result::transpose).collect()
+    });
+    read.await
+}
+
+pub(crate) const JUNKED: &str = "SELECT tokens, learned_at FROM spam_examples
+     WHERE label = 'spam' AND strength = ?1 AND learned_at >= ?2";
+
+/// When the User of `account` last junked a message of each of `authors`, which are
+/// tokens of addresses: those they junked since `since`.
+pub(crate) async fn last_junked(
+    store: &Store,
+    account: AccountId,
+    authors: BTreeSet<u64>,
+    since: i64,
+) -> Result<BTreeMap<u64, i64>, StoreError> {
+    let read = store.read_aside(DatabaseName::Account(account), move |connection| {
+        let mut select = connection.prepare(JUNKED)?;
+        let mut rows = select.query((Source::User.strength(), since))?;
+        let mut last = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let at: i64 = row.get(1)?;
+            for token in unpacked(row.get_ref(0)?.as_blob()?).map(i64::cast_unsigned) {
+                if authors.contains(&token) {
+                    let last = last.entry(token).or_insert(at);
+                    *last = at.max(*last);
+                }
+            }
+        }
+        Ok(last)
+    });
+    read.await
+}
+
+/// In how many examples each of `tokens` is; zero while the counts wait for their
+/// builder ([`build_counts`]).
+pub(crate) async fn counts_of(
+    store: &Store,
+    account: AccountId,
+    tokens: Vec<u64>,
+) -> Result<Vec<Counts>, StoreError> {
+    let read = store.read_aside(DatabaseName::Account(account), move |connection| {
+        let mut select = connection.prepare(COUNTS)?;
+        let mut counts = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let mut rows = select.query([token.cast_signed()])?;
+            counts.push(match rows.next()? {
+                Some(row) => Counts {
+                    spam: row.get(0)?,
+                    wanted: row.get(1)?,
+                },
+                None => Counts::default(),
+            });
+        }
+        Ok(counts)
+    });
+    read.await
 }
 
 pub(crate) const PLACES: &str = "SELECT strength, learned_at, message_id FROM spam_examples
@@ -817,6 +951,19 @@ pub async fn train(
     examples: Vec<Example>,
     now: i64,
 ) -> Result<Training, TrainingError> {
+    revise(store, account, examples, BTreeSet::new(), now).await
+}
+
+/// The same, and what it takes to forget the examples of `forgotten` first: a batch has
+/// one [`Training`] at most. Of these there may be more, whose tokens nobody has to
+/// make.
+pub(crate) async fn revise(
+    store: &Store,
+    account: AccountId,
+    examples: Vec<Example>,
+    forgotten: BTreeSet<MessageId>,
+    now: i64,
+) -> Result<Training, TrainingError> {
     check(examples.len())?;
     build_counts(store, account).await?;
     let mut last: BTreeMap<MessageId, Example> = BTreeMap::new();
@@ -830,7 +977,7 @@ pub async fn train(
         }
     }
     let name = DatabaseName::Account(account);
-    let planned = store.read_snapshot(name, move |snapshot| plan(snapshot, last, now));
+    let planned = store.read_snapshot(name, move |snapshot| plan(snapshot, last, &forgotten, now));
     Ok(planned.await?)
 }
 
@@ -843,25 +990,8 @@ pub async fn untrain(
     messages: Vec<MessageId>,
 ) -> Result<Training, TrainingError> {
     check(messages.len())?;
-    build_counts(store, account).await?;
-    let messages: BTreeSet<_> = messages.into_iter().collect();
-    let planned = store.read_snapshot(DatabaseName::Account(account), move |snapshot| {
-        let mut reader = Reader::new(snapshot)?;
-        let mut changes = Changes::default();
-        let mut examples = Vec::new();
-        for message in messages {
-            if let Some(kept) = reader.read(message)? {
-                changes.add(&kept.tokens, kept.word, -1);
-                examples.push(kept.known);
-            }
-        }
-        if examples.is_empty() {
-            return Ok(Training::default());
-        }
-        let ops = vec![SpamOp::ForgetExamples(ForgetExamples { examples })];
-        Ok(Training { ops, changes })
-    });
-    Ok(planned.await?)
+    let forgotten = messages.into_iter().collect();
+    revise(store, account, Vec::new(), forgotten, 0).await
 }
 
 pub(crate) const TOTALS: &str = "SELECT label, count(*) FROM spam_examples GROUP BY label";

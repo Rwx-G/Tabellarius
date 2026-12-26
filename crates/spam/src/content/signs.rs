@@ -67,7 +67,7 @@ const ADVERTISING_CAPPED: &str = "advertising-capped";
 /// the author.
 ///
 /// The points an honest client has for how it is set up count in it, and those of
-/// ordinary files ([`Found::shares_with`]): a small server without a name writes such
+/// ordinary files ([`Found::has_left`]): a small server without a name writes such
 /// messages too, and people attach a page or a locked archive to them.
 pub(super) const CAP_WITHOUT_DECEIT: Score = ordinary::MOST;
 
@@ -252,11 +252,10 @@ impl Found {
         self.shape_cap = CAP_WITHOUT_LINK;
     }
 
-    /// Has the signs of honest mail share their cap with those of the first round,
-    /// which took so many points of it.
-    pub(super) fn shares_with(&mut self, taken: Score) {
-        let left = CAP_WITHOUT_DECEIT.in_hundredths() - taken.in_hundredths();
-        self.cap_without_deceit = Score::hundredths(left.max(0));
+    /// Has the signs of honest mail share their cap with those of the first round, which
+    /// left so many points of it.
+    pub(super) fn has_left(&mut self, left: Score) {
+        self.cap_without_deceit = left.min(CAP_WITHOUT_DECEIT);
     }
 
     /// Has a listing give only what it has beyond `counted`, the points another layer
@@ -443,7 +442,7 @@ mod tests {
             let mut before = Score::ZERO;
             for taken in (0..=most).step_by(50).map(Score::hundredths) {
                 let mut found = of(&all[..count], true);
-                found.shares_with(taken);
+                found.has_left(Score::hundredths(most - taken.in_hundredths()));
                 let together = taken + score(found);
                 assert!(together <= CAP_WITHOUT_DECEIT && together >= before);
                 assert!(together + SenderAuthentication::IN_DOUBT < JUNK);
@@ -452,7 +451,7 @@ mod tests {
         }
         // A deceit is no matter of how a client is set up.
         let mut found = of(&[TO_DATA], true);
-        found.shares_with(CAP_WITHOUT_DECEIT);
+        found.has_left(Score::ZERO);
         assert_eq!(score(found), TO_DATA.points);
     }
 

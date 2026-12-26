@@ -2,7 +2,8 @@
 //! texts it knows again.
 //!
 //! The first two show who wrote to whom, so the audit log has an entry before anything
-//! is shown: without it, nothing is.
+//! is shown: without it, nothing is. Nor is anything forgotten of what the filter
+//! learned in an account.
 
 use std::sync::Arc;
 
@@ -14,9 +15,11 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tabellarius_audit::{Action, AuditFamily, NotRecorded, Target};
 use tabellarius_http::problem;
+use tabellarius_spam::learning::{Forget, LearningError};
 use tabellarius_spam::{
-    AddSpamText, ListedText, Logged, LoggedRejection, RecordError, RefusalReason, RejectionQuery,
-    RemoveSpamText, Signal, SpamFamily, SpamOp, TextHash, VerdictRecord, listed_texts,
+    AddSpamText, ListedBy, ListedText, Logged, LoggedRejection, RecordError, RefusalReason,
+    RejectionQuery, RemoveSpamText, Signal, SpamFamily, SpamOp, TextHash, VerdictRecord,
+    listed_texts,
 };
 use tabellarius_store::{Batch, DatabaseName, JudgedMessage, MailboxName, WhichMessage};
 use tabellarius_types::actor::{Actor, Origin};
@@ -38,6 +41,28 @@ pub struct VerdictQuery {
     /// Why it is asked, for the audit log.
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// The body that has an account forget what the spam filter learned there. The answer
+/// is a [`LearningForgotten`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningRemoval {
+    /// Whether only what it learned from obvious spam goes, which nobody moved.
+    #[serde(default)]
+    pub only_obvious: bool,
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// What an account forgot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningForgotten {
+    /// The primary address of the account.
+    pub address: AddressView,
+    /// How many messages the filter no longer knows.
+    pub messages: u64,
 }
 
 /// How a message is named.
@@ -403,6 +428,8 @@ pub struct SpamTextView {
     pub hash: String,
     /// When it was last added (UTC Unix milliseconds).
     pub added_at_unix_ms: i64,
+    /// Whether the Users have it there, by what they moved to Junk.
+    pub is_by_users: bool,
 }
 
 impl From<ListedText> for SpamTextView {
@@ -410,6 +437,7 @@ impl From<ListedText> for SpamTextView {
         Self {
             hash: text.hash.to_string(),
             added_at_unix_ms: text.added_at_unix_ms,
+            is_by_users: text.by == ListedBy::Users,
         }
     }
 }
@@ -417,8 +445,10 @@ impl From<ListedText> for SpamTextView {
 /// The texts the spam filter knows again, the latest first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpamTextList {
-    /// The texts:
-    /// [`SPAM_TEXTS_MAX`](tabellarius_types::limits::SPAM_TEXTS_MAX) at most.
+    /// The texts: [`SPAM_TEXTS_MAX`](tabellarius_types::limits::SPAM_TEXTS_MAX) of the
+    /// Operator at most, and
+    /// [`SPAM_VOTED_TEXTS_MAX`](tabellarius_types::limits::SPAM_VOTED_TEXTS_MAX) of the
+    /// Users.
     pub texts: Vec<SpamTextView>,
 }
 
@@ -451,16 +481,23 @@ async fn record(
     action: Action,
     target: Target,
 ) -> Result<(), Box<Response>> {
+    let refused = "the audit log did not record the reading, so nothing is shown";
+    record_or(admin, actor, action, target, refused).await
+}
+
+/// Records what `actor` is about to do, or gives the answer that says `refused`.
+async fn record_or(
+    admin: &Admin,
+    actor: Actor,
+    action: Action,
+    target: Target,
+    refused: &'static str,
+) -> Result<(), Box<Response>> {
     let now = admin.clock.now_unix_ms();
     let origin = Origin::Administrator;
     let recorded =
         tabellarius_audit::record(&admin.store, actor, origin, now, action, target).await;
-    recorded.map_err(|NotRecorded(error)| {
-        Box::new(store_failure(
-            &error,
-            "the audit log did not record the reading, so nothing is shown",
-        ))
-    })
+    recorded.map_err(|NotRecorded(error)| Box::new(store_failure(&error, refused)))
 }
 
 /// What is shown of the messages `found`, which are one more than that when there
@@ -501,6 +538,50 @@ pub(crate) async fn verdicts(
         ),
         Ok(found) => Json(listed((&address).into(), found)).into_response(),
         Err(error) => store_failure(&error, "the verdicts cannot be read"),
+    })
+}
+
+pub(crate) async fn forget(
+    peer: LocalPeer,
+    State(admin): State<Arc<Admin>>,
+    PathAccount(address): PathAccount,
+    headers: HeaderMap,
+    Body(LearningRemoval {
+        only_obvious,
+        reason,
+    }): Body<LearningRemoval>,
+) -> Result<Response, Refused> {
+    let actor = acting(peer, &headers, reason)?;
+    let account = match account_at(&admin, &address) {
+        Ok(account) => account,
+        Err(none) => return Ok(*none),
+    };
+    let action = Action::SpamLearningForget { only_obvious };
+    let target = Target::Account(account);
+    let refused = "the audit log did not record the request, so nothing is forgotten";
+    if let Err(kept) = record_or(&admin, actor.clone(), action, target, refused).await {
+        return Ok(*kept);
+    }
+    let what = match only_obvious {
+        true => Forget::Obvious,
+        false => Forget::Everything,
+    };
+    Ok(match (admin.forget_learning)(account, what, actor).await {
+        Ok(messages) => Json(LearningForgotten {
+            address: (&address).into(),
+            messages,
+        })
+        .into_response(),
+        Err(LearningError::Store(error)) => {
+            store_failure(&error, "not everything is forgotten: ask again")
+        }
+        Err(error) => {
+            tracing::error!("an account did not forget all it was to: {error}");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("not everything is forgotten: ask again"),
+            )
+        }
     })
 }
 
@@ -594,6 +675,7 @@ pub(crate) async fn add_text(
     let text = ListedText {
         hash,
         added_at_unix_ms: admin.clock.now_unix_ms(),
+        by: ListedBy::Operator,
     };
     let op = SpamOp::AddSpamText(AddSpamText::new(hash, text.added_at_unix_ms));
     Ok(change_text(&admin, actor, (op, Action::SpamTextAdd), text).await)

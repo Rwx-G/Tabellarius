@@ -149,6 +149,20 @@ impl SenderAuthentication {
     /// The same when its domain says besides that it probably sends from elsewhere.
     pub const IN_DOUBT: Score = weigh::MOST_IN_DOUBT;
 
+    /// The most points of a message whose proofs failed and that no policy decides about:
+    /// SPF and DMARC deny it.
+    pub const MOST_POINTS: Score = weigh::MOST_POINTS;
+
+    /// The points `findings` have for a proof of the author that is missing or failed:
+    /// all that this layer gives, since what a policy decides has no points. Honest mail
+    /// that is forwarded has them as well.
+    pub fn points(findings: &ServerFindings) -> Score {
+        let signals = findings.signals().iter();
+        let own = signals.filter(|signal| signal.layer == Self::NAME);
+        let points: Score = own.map(|signal| signal.score).sum();
+        points.max(Score::ZERO)
+    }
+
     /// The layer that looks up with `checks`, and believes the forwarders
     /// `forwarders` gives, asked again for each message.
     pub fn new(

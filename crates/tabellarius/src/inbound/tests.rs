@@ -48,6 +48,7 @@ mod greylisted;
 mod judged;
 mod learned;
 mod listed;
+mod moved;
 mod relationship;
 mod shadow;
 

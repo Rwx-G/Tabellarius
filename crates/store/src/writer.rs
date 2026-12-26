@@ -28,6 +28,7 @@ use crate::database::{
 use crate::error::StoreError;
 use crate::freshness;
 use crate::intents::{IntentStep, record_step};
+use crate::moves::moves_a_message;
 use crate::ops::{BoxError, CodecError, OpFamily, Seq, Variant, encode_payload};
 use crate::pool::{OnPool, PoolHandle};
 use crate::registry::{DerivedEntry, OPLOG_TABLE, Registry, quoted};
@@ -626,6 +627,7 @@ fn run(on_pool: &OnPool, state: &OpenState, database: &Database, submission: Sub
         }
     }
     let records = freshness::due_in_commit(state, database);
+    let is_of_a_user = batch.origin == Origin::User;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         commit(on_pool, state, database, batch, &records)
     }));
@@ -645,10 +647,13 @@ fn run(on_pool: &OnPool, state: &OpenState, database: &Database, submission: Sub
     ) {
         database.queue.op_failures.fetch_add(1, Ordering::Relaxed);
     }
-    if result.is_ok() {
+    if let Ok(committed) = &result {
         if let DatabaseName::Account(account) = database.name() {
             let head = database.freshness.progress().head;
             state.events.publish(account, head);
+            if is_of_a_user && moves_a_message(committed) {
+                state.events.note_move(account);
+            }
         }
         freshness::committed(database, &records);
         // Counted, and reported by the next maintenance call.

@@ -32,6 +32,9 @@ use crate::layer::ServerLayer;
 use crate::mail::Mail;
 use crate::score::Score;
 
+/// The signal of a text the Operator listed.
+const LISTED: &str = "listed-text";
+
 /// What a text on the list gets.
 pub(crate) const KNOWN_TEXT: Score = Score::points(3);
 
@@ -88,6 +91,26 @@ impl TextHash {
             // Every value of the type is one: this keeps the two apart.
             _ => u32::MAX,
         }
+    }
+
+    /// Whether `other` is near enough to be the hash of the same text.
+    pub(crate) fn is_near(self, other: Self) -> bool {
+        self.distance_at_least(other) <= SPAM_TEXT_DISTANCE_MAX
+            && self.distance(other) <= SPAM_TEXT_DISTANCE_MAX
+    }
+
+    /// No more than [`TextHash::distance`], in a hundredth of the time: past the bytes
+    /// about the whole text, each pair of bits that differs adds one at least.
+    fn distance_at_least(self, other: Self) -> u32 {
+        const ABOUT_THE_WHOLE: usize = 3;
+        const ONE_OF_EACH_PAIR: u64 = 0x5555_5555_5555_5555;
+        let (one, _) = self.0[ABOUT_THE_WHOLE..].as_chunks::<8>();
+        let (other, _) = other.0[ABOUT_THE_WHOLE..].as_chunks::<8>();
+        let differ = one.iter().zip(other).map(|(one, other)| {
+            let bits = u64::from_le_bytes(*one) ^ u64::from_le_bytes(*other);
+            ((bits | bits >> 1) & ONE_OF_EACH_PAIR).count_ones()
+        });
+        differ.sum()
     }
 
     fn comparable(self) -> Option<TlshDefault> {
@@ -176,6 +199,29 @@ impl From<TextHash> for Vec<u8> {
     }
 }
 
+/// Who has a text on the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListedBy {
+    /// The Operator, who alone takes it off.
+    Operator,
+    /// The Users, by what they moved to Junk: it leaves with what they move back.
+    Users,
+}
+
+impl ListedBy {
+    /// Its name in the table.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Users => "users",
+        }
+    }
+}
+
+/// What the table has for one of the Users the Operator took off: it stays off, for as
+/// long as it would have been on.
+pub(crate) const REFUSED: &str = "nobody";
+
 /// A text on the list of the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListedText {
@@ -183,20 +229,30 @@ pub struct ListedText {
     pub hash: TextHash,
     /// When it was last added, UTC Unix milliseconds.
     pub added_at_unix_ms: i64,
+    /// By whom.
+    pub by: ListedBy,
 }
 
 /// The list of texts of `store`, the latest first:
-/// [`SPAM_TEXTS_MAX`](tabellarius_types::limits::SPAM_TEXTS_MAX) at most.
+/// [`SPAM_TEXTS_MAX`](tabellarius_types::limits::SPAM_TEXTS_MAX) of the Operator at
+/// most, and [`SPAM_VOTED_TEXTS_MAX`](tabellarius_types::limits::SPAM_VOTED_TEXTS_MAX)
+/// of the Users.
 pub async fn listed_texts(store: &Store) -> Result<Vec<ListedText>, StoreError> {
     let texts = store.read(DatabaseName::Global, |connection| {
-        let mut select = connection
-            .prepare("SELECT hash, added_at FROM spam_texts ORDER BY added_at DESC, hash")?;
-        let mut rows = select.query(())?;
+        let mut select = connection.prepare(
+            "SELECT hash, added_at, listed_by = ?1 FROM spam_texts WHERE listed_by <> ?2
+             ORDER BY added_at DESC, hash",
+        )?;
+        let mut rows = select.query([ListedBy::Users.as_str(), REFUSED])?;
         let mut texts = Vec::new();
         while let Some(row) = rows.next()? {
             texts.push(ListedText {
                 hash: TextHash(row.get(0)?),
                 added_at_unix_ms: row.get(1)?,
+                by: match row.get(2)? {
+                    true => ListedBy::Users,
+                    false => ListedBy::Operator,
+                },
             });
         }
         Ok(texts)
@@ -204,18 +260,24 @@ pub async fn listed_texts(store: &Store) -> Result<Vec<ListedText>, StoreError> 
     texts.await
 }
 
-/// The text of the list of `store` that is the nearest to `hash`, and how far it
-/// is, if it is near enough to be the same.
-async fn nearest(store: &Store, hash: TextHash) -> Result<Option<(TextHash, u32)>, StoreError> {
+/// The text the list of `store` has `by` them that is the nearest to `hash`, and how
+/// far it is, if it is near enough to be the same.
+pub(crate) async fn nearest(
+    store: &Store,
+    hash: TextHash,
+    by: ListedBy,
+) -> Result<Option<(TextHash, u32)>, StoreError> {
     let nearest = store.read(DatabaseName::Global, move |connection| {
-        let mut select = connection.prepare("SELECT hash FROM spam_texts")?;
-        let mut rows = select.query(())?;
+        let mut select = connection.prepare("SELECT hash FROM spam_texts WHERE listed_by = ?1")?;
+        let mut rows = select.query([by.as_str()])?;
         let mut nearest = None;
         while let Some(row) = rows.next()? {
             let listed = TextHash(row.get(0)?);
+            if !hash.is_near(listed) {
+                continue;
+            }
             let distance = hash.distance(listed);
-            let least = nearest.map_or(SPAM_TEXT_DISTANCE_MAX, |(_, least)| least);
-            if distance < least || (nearest.is_none() && distance == least) {
+            if nearest.is_none_or(|(_, least)| distance < least) {
                 nearest = Some((listed, distance));
             }
         }
@@ -245,8 +307,9 @@ pub async fn prune_texts(store: &Store, now_unix_ms: i64) -> Result<(), StoreErr
     Ok(())
 }
 
-/// The server layer that knows the texts of the list again. It tells the hash
-/// of each text as a fact ([`Facts::text_hash`]), on the list or not.
+/// The server layer that knows the texts the Operator has on the list again. It tells
+/// the hash of each text as a fact ([`Facts::text_hash`]), on the list or not.
+/// [`Votes`](crate::learning::Votes) has those of the Users.
 ///
 /// It does not keep the store open: the filter it is in outlives the store at a
 /// stop.
@@ -256,6 +319,12 @@ impl Texts {
     /// The one that reads the list in `store`.
     pub fn new(store: &Arc<Store>) -> Self {
         Self(Arc::downgrade(store))
+    }
+
+    /// Whether the layer knew the text of a message again.
+    pub(crate) fn has_known(findings: &ServerFindings) -> bool {
+        let mut signals = findings.signals().iter();
+        signals.any(|signal| signal.layer == Self::NAME && signal.name == LISTED)
     }
 }
 
@@ -278,11 +347,11 @@ impl ServerLayer for Texts {
         };
         let report = ServerReport::new().tell(Facts::new().of_text(hash));
         let store = self.0.upgrade().ok_or(Cause::Unavailable)?;
-        let nearest = nearest(&store, hash).await;
+        let nearest = nearest(&store, hash, ListedBy::Operator).await;
         Ok(match nearest.map_err(|_| Cause::Unavailable)? {
             Some((listed, distance)) => {
                 let detail = format!("{distance} from {listed}");
-                report.signal("listed-text", KNOWN_TEXT, Some(&detail))
+                report.signal(LISTED, KNOWN_TEXT, Some(&detail))
             }
             None => report,
         })

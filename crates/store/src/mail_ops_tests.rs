@@ -1059,6 +1059,7 @@ fn no_message_costs_a_scan() {
             crate::transfer_messages::SOURCE,
             crate::transfer_messages::UID_IN,
             crate::remove_messages::LEAVING,
+            crate::whereabouts::PLACES,
             crate::remove_messages::DELETE_EMPTY_THREAD,
             crate::remove_messages::CHILD,
             crate::mailbox_change::BELOW,
@@ -1084,6 +1085,13 @@ fn no_message_costs_a_scan() {
                 assert!(is_bounded, "{sql}: {step}");
             }
         }
+        // It goes from Mailbox to Mailbox, and reads the days asked for in each.
+        let sql = crate::verdicts::JUDGED_BETWEEN;
+        let plan = site.rows(format!("EXPLAIN QUERY PLAN {sql}")).await;
+        let by_date = "SEARCH memberships USING COVERING INDEX memberships_by_date \
+                       (mailbox_id=? AND received_at>?";
+        let is_by_date = |step: &Vec<String>| step[3].starts_with(by_date);
+        assert!(plan.iter().any(is_by_date), "{plan:?}");
     });
 }
 

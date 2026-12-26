@@ -210,10 +210,11 @@ impl VerdictRecord {
         }
     }
 
-    /// The score without the points of `layer`: what the others say alone, for
-    /// whoever would teach that layer by it.
-    pub fn score_without(&self, layer: &str) -> Score {
-        let others = self.layers.iter().filter(|judged| judged.name != layer);
+    /// The score without the points of `layers`: what the others say alone, for
+    /// whoever would teach those layers by it.
+    pub fn score_without(&self, layers: &[&str]) -> Score {
+        let is_other = |judged: &&JudgedLayer| !layers.contains(&judged.name.as_str());
+        let others = self.layers.iter().filter(is_other);
         others.map(|judged| judged.score).sum()
     }
 
@@ -464,14 +465,18 @@ mod tests {
 
     /// Each layer has its own points, also those of the signals nobody kept.
     #[test]
-    fn the_score_can_be_told_without_one_of_the_layers() {
+    fn the_score_can_be_told_without_some_of_the_layers() {
         let verdict = verdict();
         let read = VerdictRecord::from_bytes(&verdict.to_bytes().expect("encoded"));
         let read = read.expect("read");
         assert_eq!(read.score, Score::hundredths(325));
-        assert_eq!(read.score_without("words"), Score::hundredths(450));
-        assert_eq!(read.score_without("senders"), Score::hundredths(-125));
-        assert_eq!(read.score_without("nobody"), read.score);
+        assert_eq!(read.score_without(&["words"]), Score::hundredths(450));
+        assert_eq!(read.score_without(&["senders"]), Score::hundredths(-125));
+        assert_eq!(read.score_without(&["nobody"]), read.score);
+        assert_eq!(
+            read.score_without(&["words", "senders"]),
+            read.score_without(&["words"]) + Score::hundredths(-450)
+        );
         let long = longest(0);
         let layers = long.found.layers.iter().map(|layer| layer.score);
         assert_eq!(layers.sum::<Score>(), long.score());

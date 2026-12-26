@@ -97,7 +97,7 @@ impl ServerLayer for MessageContent {
             facts,
             ..
         } = weighed.await?;
-        found.shares_with(ordinary::taken(earlier));
+        found.has_left(ordinary::left_by_the_first_round(earlier));
         if !names.is_empty() {
             let subjects = Subjects {
                 domains: &names,

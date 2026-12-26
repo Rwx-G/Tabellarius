@@ -90,5 +90,13 @@
 12 spam 5 RelabelExamples grows
 12 spam 6 ForgetExamples does-not-grow
 12 spam 7 KeepShadowReport grows
+12 spam 8 RecordVotes grows
+12 spam 9 ForgetVotes does-not-grow
+12 spam 10 PruneVotes does-not-grow
+12 spam 11 RecordPass grows
+12 spam 12 StartOver grows
+12 spam 13 ListVotedTexts grows
+12 spam 17 SilenceVotes grows
 13 pim 1 RecordRecipients grows
 13 pim 2 DemoteAddress grows
+13 pim 3 RestoreAddress grows

@@ -12,9 +12,7 @@ use crate::database::DatabaseName;
 use crate::error::StoreError;
 use crate::keyword::Keyword;
 use crate::mail_change::{id_at, number};
-use crate::mail_reads::{
-    ChangePosition, MAILBOX, Mailbox, PAGE, VanishedUid, mailbox, membership_columns, vanished,
-};
+use crate::mail_reads::{ChangePosition, PAGE, VanishedUid, membership_columns, vanished};
 
 /// A message in a Mailbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,17 +56,6 @@ fn membership(row: &Row<'_>) -> rusqlite::Result<Membership> {
 }
 
 impl Store {
-    /// Every Mailbox of `account`, in the order of their names.
-    pub async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>, StoreError> {
-        self.read(DatabaseName::Account(account), |connection| {
-            connection
-                .prepare(&format!("{MAILBOX} ORDER BY name"))?
-                .query_map([], mailbox)?
-                .collect()
-        })
-        .await
-    }
-
     /// The messages of a Mailbox whose UIDs are in `uids`, in their order: a
     /// page of them. The caller goes on from the UID after the last one until
     /// it gets none.

@@ -14,8 +14,11 @@ use crate::mail_change::{Changes, FoundMailbox, note_draft_save, number};
 use crate::mailbox::{MailboxError, MailboxRole};
 use crate::message::AddressGroup;
 use crate::message::{MessageFields, MessageMetadata};
+use crate::moves::{MessageMove, Move};
+use crate::ops::{CodecError, decode_payload};
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
+use crate::whereabouts::{Kinds, PlaceKind, Whereabouts};
 
 /// A message to append, whose blob is stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,11 +52,59 @@ struct Prepared {
     deleted: bool,
     /// Whether a client saves a draft in the Drafts Mailbox with it.
     saves_draft: bool,
+    /// What the Mailbox is: none in a payload of version 1.
+    kind: Option<PlaceKind>,
+}
+
+/// The first version of [`Prepared`], which did not say what the Mailbox is.
+#[derive(Deserialize)]
+struct PreparedV1 {
+    place: DeliveredMessage,
+    new_thread: bool,
+    blob: String,
+    size: u64,
+    received_at_unix_ms: i64,
+    changed_at_unix_ms: i64,
+    metadata: MessageMetadata,
+    keywords: BTreeSet<Keyword>,
+    deleted: bool,
+    saves_draft: bool,
 }
 
 impl AppendMessage {
     pub(crate) fn asked(message: AppendedMessage) -> Self {
         Self(Stage::Asked(Box::new(message)))
+    }
+
+    /// The op of a payload of version 1.
+    pub(crate) fn decode_v1(payload: &[u8]) -> Result<Self, CodecError> {
+        let old: PreparedV1 = decode_payload(payload)?;
+        Ok(Self(Stage::Prepared(Box::new(Prepared {
+            place: old.place,
+            new_thread: old.new_thread,
+            blob: old.blob,
+            size: old.size,
+            received_at_unix_ms: old.received_at_unix_ms,
+            changed_at_unix_ms: old.changed_at_unix_ms,
+            metadata: old.metadata,
+            keywords: old.keywords,
+            deleted: old.deleted,
+            saves_draft: old.saves_draft,
+            kind: None,
+        }))))
+    }
+
+    /// The move of the message, unless it was put where mail is kept.
+    pub(crate) fn moved(&self) -> Option<MessageMove> {
+        let prepared = self.0.prepared().ok()?;
+        let to = prepared.kind.filter(|kind| *kind != PlaceKind::Kept)?;
+        let mut whereabouts = Whereabouts::default();
+        whereabouts.add(to, prepared.deleted);
+        Some(MessageMove {
+            message: prepared.place.id,
+            what: Move::Put { from: None, to },
+            whereabouts,
+        })
     }
 
     /// Where the message was put, once the op is prepared.
@@ -84,6 +135,7 @@ impl AppendMessage {
         let saves_draft = mailbox.is(MailboxRole::Drafts)
             && keywords.contains(&Keyword::DRAFT)
             && prepare.origin() != Origin::Import;
+        let kind = Some(Kinds::find(prepare)?.of(&mailbox));
         Ok(Self(Stage::Prepared(Box::new(Prepared {
             place,
             new_thread,
@@ -95,6 +147,7 @@ impl AppendMessage {
             keywords,
             deleted,
             saves_draft,
+            kind,
         }))))
     }
 
@@ -148,6 +201,7 @@ impl AppendMessage {
             keywords: BTreeSet::from([Keyword::DRAFT, Keyword::SEEN]),
             deleted: false,
             saves_draft: true,
+            kind: Some(PlaceKind::Kept),
         })))
     }
 }

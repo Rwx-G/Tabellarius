@@ -29,9 +29,9 @@ use crate::{
 
 const JUNK: Score = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
 
-/// Says what authentication does of an author with this proof, and has the most points
-/// of one that is only in doubt when nothing proves them.
-struct Proves(AuthorProof);
+/// Says what authentication does of an author with this proof, and has so many points for
+/// one that is missing or failed.
+struct Proves(AuthorProof, Score);
 
 impl ServerLayer for Proves {
     const NAME: &'static str = "authentication";
@@ -43,11 +43,9 @@ impl ServerLayer for Proves {
         _: &Compute,
     ) -> Result<ServerReport, Cause> {
         let report = ServerReport::new().author_proof(self.0);
-        Ok(match self.0 {
-            AuthorProof::NotAligned => {
-                report.signal("in-doubt", SenderAuthentication::IN_DOUBT, None)
-            }
-            _ => report,
+        Ok(match self.1 {
+            Score::ZERO => report,
+            points => report.signal("in-doubt", points, None),
         })
     }
 }
@@ -62,17 +60,42 @@ pub(crate) fn filter_of(
     proof: AuthorProof,
     of_the_account: AccountRound,
 ) -> Filter {
-    let first = ServerRound::new()
-        .with(Proves(proof))
+    filter_with(ServerRound::new(), reputation, proof, of_the_account)
+}
+
+/// The same with these layers in the first round as well.
+pub(crate) fn filter_with(
+    others: ServerRound,
+    reputation: &Arc<Reputation>,
+    proof: AuthorProof,
+    of_the_account: AccountRound,
+) -> Filter {
+    let points = match proof {
+        AuthorProof::NotAligned => SenderAuthentication::IN_DOUBT,
+        _ => Score::ZERO,
+    };
+    filter_beside(others, reputation, (proof, points), [of_the_account])
+}
+
+/// The same with so many points for the proof of the author, and these rounds for each
+/// account.
+pub(crate) fn filter_beside(
+    others: ServerRound,
+    reputation: &Arc<Reputation>,
+    (proof, points): (AuthorProof, Score),
+    of_the_account: impl IntoIterator<Item = AccountRound>,
+) -> Filter {
+    let first = others
+        .with(Proves(proof, points))
         .with(Connection::new(Arc::clone(reputation)))
         .with(Files::new(FilePolicy::default, Arc::clone(reputation)));
     let second = ServerRound::new()
         .with(OrdinarySigns)
         .with(MessageContent::new(Arc::clone(reputation)));
-    let layers = Layers::none()
-        .then_server(first)
-        .then_server(second)
-        .then_account(of_the_account);
+    let layers = Layers::none().then_server(first).then_server(second);
+    let layers = of_the_account
+        .into_iter()
+        .fold(layers, |layers, round| layers.then_account(round));
     let filter = Filter::new(layers, Thresholds::default).expect("a filter");
     filter.borrowing_from(Arc::new(Lends))
 }

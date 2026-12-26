@@ -1000,6 +1000,11 @@ pub const DRAIN_ANSWER_RESERVE: Duration = Duration::from_millis(100);
 /// cut.
 pub const DRAIN_EXIT_RESERVE: Duration = Duration::from_millis(100);
 
+/// How long the drain waits for the work of a thread nobody waits for any more to
+/// let go of the store. It holds the store for one hash at a time, so what holds it
+/// longer is a fault.
+pub const DRAIN_HOLDER_WAIT: Duration = Duration::from_millis(200);
+
 /// The connections the web listeners, `https` and `http` together, serve at
 /// once; the next one is closed unanswered. They hold no memory on the
 /// reference load, whose sessions are other ones. An initial value, not
@@ -3715,6 +3720,104 @@ pub const SPAM_SERVER_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 *
 /// again has other things to do.
 pub const SPAM_SERVER_REFRESH_DELAY: Duration = Duration::from_secs(10 * 60);
 
+/// What the learner of the spam filter reads of the log of an account at once: so
+/// many bytes, and [`SPAM_LEARNER_PAGE_ENTRIES`] ops. The other accounts have their
+/// turn in between.
+pub const SPAM_LEARNER_PAGE_BYTES: usize = MIB as usize;
+
+/// See [`SPAM_LEARNER_PAGE_BYTES`].
+pub const SPAM_LEARNER_PAGE_ENTRIES: usize = 1_000;
+
+/// So many messages end a page too, with the op that brings them: an op may move many.
+pub const SPAM_LEARNER_PAGE_MESSAGES: usize = 1_000;
+
+/// How long nobody moves a message in an account before the learner reads what was
+/// moved: whoever moves one by mistake has the time to take it back.
+pub const SPAM_LEARNER_QUIET: Duration = Duration::from_secs(5);
+
+/// How long it waits at most, when messages are moved without a pause.
+pub const SPAM_LEARNER_WAIT_MAX: Duration = Duration::from_secs(60);
+
+/// How long after a start the learner first goes through every account, and how long
+/// it leaves one it could not read.
+pub const SPAM_LEARNER_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// How long the learner waits for memory the deliveries need, before it asks again,
+/// and how often it asks before it leaves the account for later.
+pub const SPAM_LEARNER_MEMORY_WAIT: Duration = Duration::from_millis(500);
+
+/// See [`SPAM_LEARNER_MEMORY_WAIT`].
+pub const SPAM_LEARNER_MEMORY_TRIES: usize = 120;
+
+/// The messages of one label moved in one day that an account learns from, the
+/// latest ones: half of what it keeps, so that one mistake never replaces all of it.
+pub const SPAM_MOVED_EXAMPLES_PER_DAY: usize = 500;
+
+const _: () = assert!(2 * SPAM_MOVED_EXAMPLES_PER_DAY <= SPAM_EXAMPLES_PER_LABEL_MAX);
+
+/// The days after which a message that was answered, flagged or filed is wanted.
+pub const SPAM_KEPT_AFTER_DAYS: i64 = 7;
+
+/// The days after which one that was read and kept is, and after which spam the
+/// filter was sure of and nobody took out of Junk is.
+pub const SPAM_LEFT_AFTER_DAYS: i64 = 30;
+
+/// How many days more the first pass over an account goes back.
+pub const SPAM_FIRST_PASS_DAYS: i64 = 30;
+
+/// How many days a later one goes back at most: a server may have been off for months,
+/// or its clock years behind.
+pub const SPAM_PASS_DAYS_MAX: i64 = 400;
+
+/// The messages the User kept that an account learns from each day, and as many of
+/// the spam the filter was sure of.
+pub const SPAM_ALONE_EXAMPLES_PER_DAY: usize = 20;
+
+const _: () = assert!(2 * SPAM_ALONE_EXAMPLES_PER_DAY <= SPAM_EXAMPLES_PER_BATCH);
+
+/// The examples of each of these two kinds that an account keeps.
+pub const SPAM_ALONE_EXAMPLES_MAX: usize = SPAM_EXAMPLES_SURE as usize;
+
+/// Those among them of mail that was read and nothing else.
+pub const SPAM_READ_EXAMPLES_MAX: usize = SPAM_ALONE_EXAMPLES_MAX / 2;
+
+/// The examples of a label with one author past which no other comes from what
+/// nobody said: one that writes often would be all an account learns.
+pub const SPAM_SAME_AUTHOR_EXAMPLES_MAX: u32 = 10;
+
+/// The same for the domain of the author of mail the User kept.
+pub const SPAM_SAME_DOMAIN_EXAMPLES_MAX: u32 = 40;
+
+/// How long after they last moved a message to Junk or out of it what a User reads
+/// and leaves where it is is wanted. Whoever never sorts says nothing by reading.
+pub const SPAM_SORTED_WITHIN: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+
+/// The points of the other layers from which spam is learned though nobody said it
+/// is.
+pub const SPAM_OBVIOUS_POINTS_MIN: i32 = 10;
+
+const _: () = assert!(SPAM_JUNK_THRESHOLD_DEFAULT < SPAM_OBVIOUS_POINTS_MIN);
+
+/// The messages of an account that say what it thinks of their senders.
+pub const SPAM_VOTES_PER_ACCOUNT_MAX: usize = 2_000;
+
+/// Those of one address among them.
+pub const SPAM_VOTES_PER_SENDER_MAX: usize = 20;
+
+/// How long they do.
+pub const SPAM_VOTES_RETENTION: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+
+/// The votes one op records or takes back.
+pub const SPAM_VOTES_PER_OP: usize = 500;
+
+/// The other accounts that must be against a sender before the copy of one is told,
+/// on a server of a person and on that of an organization: one of those has others
+/// that nobody there chose.
+pub const SPAM_VOTERS_MIN_PERSONAL: usize = 1;
+
+/// See [`SPAM_VOTERS_MIN_PERSONAL`].
+pub const SPAM_VOTERS_MIN_ORGANIZATION: usize = 2;
+
 /// The signals kept of one spam layer for one message. The points of the
 /// others count all the same.
 pub const SPAM_SIGNALS_PER_LAYER_MAX: usize = 32;
@@ -3791,8 +3894,21 @@ pub const SPAM_TEXT_HASHED_MIN_BYTES: usize = 512;
 /// for the same one. Set by the newsletters `spam` has in its tests.
 pub const SPAM_TEXT_DISTANCE_MAX: u32 = 30;
 
-/// The texts the local list has at most. One more takes the place of the oldest.
+/// The texts the Operator has on the local list at most. One more takes the place of
+/// the oldest.
 pub const SPAM_TEXTS_MAX: u32 = 4096;
+
+/// Those the accounts have on it by their votes, beside them: the latest. Whether as
+/// many of the latest texts they called spam are to be on it is asked each time.
+pub const SPAM_VOTED_TEXTS_MAX: usize = 1024;
+
+/// The messages near a text the accounts must have called spam before it is on the
+/// list.
+pub const SPAM_VOTED_TEXT_MESSAGES_MIN: usize = 2;
+
+/// The domains their authors must be of: the newsletter of one sender is no text that
+/// comes from everywhere.
+pub const SPAM_VOTED_TEXT_DOMAINS_MIN: usize = 2;
 
 /// How long a text is on the list after it was last added.
 pub const SPAM_TEXT_RETENTION: Duration = Duration::from_secs(90 * DAY_SECONDS);
@@ -4208,7 +4324,8 @@ pub const fn memory_budget_total() -> u64 {
 
 const _: () = assert!(
     DRAIN_STORE_RESERVE.as_millis() < DRAIN_DEADLINE_MIN.as_millis()
-        && DRAIN_EXIT_RESERVE.as_millis() < DRAIN_STORE_RESERVE.as_millis()
+        && DRAIN_EXIT_RESERVE.as_millis() + DRAIN_HOLDER_WAIT.as_millis()
+            < DRAIN_STORE_RESERVE.as_millis()
         && WEB_DRAIN_PATIENCE.as_millis() + DRAIN_STORE_RESERVE.as_millis()
             < DRAIN_DEADLINE_MIN.as_millis()
         && !DRAIN_ANSWER_RESERVE.is_zero()

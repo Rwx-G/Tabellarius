@@ -16,6 +16,7 @@ A map of `docs/`. The planning documents are final; user and operator documentat
 | [`operations/content-origin.md`](operations/content-origin.md) | For the Operator: the host that serves the content of messages, giving it a domain of its own, and what a proxy in front must not log |
 | [`operations/reputation-services.md`](operations/reputation-services.md) | For the Operator: the reputation services the server knows, their terms, what each learns, their keys, and what to do when one does not answer the host; for maintainers, how to check an entry again |
 | [`operations/shadow-mode.md`](operations/shadow-mode.md) | For the Operator: having a live Postfix send copies of its mail to be judged here, how to tell which filter it has, reading what was found, and the way back |
+| [`operations/spam-learning.md`](operations/spam-learning.md) | For the Operator and the Users: what teaches the spam filter and what does not, what the accounts tell each other, and how to have one forget |
 | [`testing.md`](testing.md) | For contributors: the CI tiers and what each runs, seeds, the durability loop, golden fixtures, Miri, fuzzing and coverage |
 | [`assets/`](assets/) | The logo |
 

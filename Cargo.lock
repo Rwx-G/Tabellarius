@@ -2628,6 +2628,7 @@ dependencies = [
  "tlsh2",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

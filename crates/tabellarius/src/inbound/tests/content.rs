@@ -36,11 +36,22 @@ impl Stage {
 
     /// The record of the message with this UID in `mailbox`, if there is one.
     pub(super) async fn verdict_of(&self, mailbox: &str, uid: u32) -> Option<VerdictRecord> {
+        self.verdict_for(self.account, mailbox, uid).await
+    }
+
+    /// The record of the message with this UID in `mailbox` of `account`, if there is
+    /// one.
+    pub(super) async fn verdict_for(
+        &self,
+        account: AccountId,
+        mailbox: &str,
+        uid: u32,
+    ) -> Option<VerdictRecord> {
         let which = WhichMessage::Place {
             mailbox: MailboxName::parse(mailbox).expect("a name"),
             uid,
         };
-        let found = self.store.judged_messages(self.account, which).await;
+        let found = self.store.judged_messages(account, which).await;
         let verdict = found.expect("read").pop()?.verdict;
         let verdict = verdict.expect("it was judged");
         Some(VerdictRecord::from_bytes(&verdict).expect("of this build"))

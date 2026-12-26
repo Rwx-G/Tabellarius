@@ -9,7 +9,7 @@ use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, MAILBOX_NAME_MAX_BYTES, REJECTION_DETAILS_MAX_BYTES,
     REJECTIONS_PER_PAGE, SPAM_LAYER_NAME_MAX_BYTES, SPAM_LAYERS_MAX, SPAM_RECORD_MAX_BYTES,
     SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX, SPAM_TEXT_HASH_BYTES, SPAM_TEXTS_MAX,
-    SPAM_TOKENS_MAX_BYTES, VERDICTS_SHOWN_MAX,
+    SPAM_TOKENS_MAX_BYTES, SPAM_VOTED_TEXTS_MAX, VERDICTS_SHOWN_MAX,
 };
 
 use super::*;
@@ -111,9 +111,10 @@ fn the_largest_answers_are_within_what_a_command_reads() {
     let text = SpamTextView {
         hash: "A".repeat(2 + 2 * SPAM_TEXT_HASH_BYTES),
         added_at_unix_ms: i64::MIN,
+        is_by_users: false,
     };
     assert_fits(&SpamTextList {
-        texts: vec![text; SPAM_TEXTS_MAX as usize],
+        texts: vec![text; SPAM_TEXTS_MAX as usize + SPAM_VOTED_TEXTS_MAX],
     });
     for signals in signals(REJECTION_DETAILS_MAX_BYTES) {
         let row = RejectionView {

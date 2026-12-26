@@ -10,8 +10,11 @@ use tabellarius_types::id::{AllocatedId, MailboxId, MessageId};
 use crate::keyword::{Keyword, fit_one_message};
 use crate::mail_change::{Change, Changes, FoundMailbox, distinct, id_at, number};
 use crate::mailbox::MailboxError;
+use crate::moves::{MessageMove, Move, is_a_move};
+use crate::ops::{CodecError, decode_payload};
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
+use crate::whereabouts::{Kinds, PlaceKind, Presence, Whereabouts};
 
 /// What becomes of the flags a [`FlagChange`] names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +79,8 @@ struct Prepared {
     messages: Vec<KeywordChange>,
     mailbox: MailboxId,
     marks: Vec<Mark>,
+    /// What the Mailbox is.
+    kind: PlaceKind,
     /// The messages the condition kept as they are, for the caller alone: a
     /// replay has nothing to do with them.
     #[serde(skip)]
@@ -83,6 +88,23 @@ struct Prepared {
     /// It is no part of the change either.
     #[serde(skip)]
     outcome: FlagOutcome,
+}
+
+/// The first version of [`Prepared`], which did not say where the marks leave a
+/// message.
+#[derive(Deserialize)]
+struct PreparedV1 {
+    modseq: u64,
+    changed_at_unix_ms: i64,
+    messages: Vec<KeywordChange>,
+    mailbox: MailboxId,
+    marks: Vec<MarkV1>,
+}
+
+#[derive(Deserialize)]
+struct MarkV1 {
+    uid: u32,
+    deleted: bool,
 }
 
 /// What a [`ChangeFlags`] found.
@@ -109,6 +131,9 @@ struct KeywordChange {
 struct Mark {
     uid: u32,
     deleted: bool,
+    /// The message and where it is since, when that is a move: the UID names none once
+    /// the message is gone.
+    moved: Option<(MessageId, Whereabouts)>,
 }
 
 impl ChangeFlags {
@@ -126,6 +151,56 @@ impl ChangeFlags {
             asked.unchanged_since = Some(modseq);
         }
         self
+    }
+
+    /// The op of a payload of version 1.
+    pub(crate) fn decode_v1(payload: &[u8]) -> Result<Self, CodecError> {
+        let old: PreparedV1 = decode_payload(payload)?;
+        Ok(Self(Stage::Prepared(Prepared {
+            modseq: old.modseq,
+            changed_at_unix_ms: old.changed_at_unix_ms,
+            messages: old.messages,
+            mailbox: old.mailbox,
+            marks: old
+                .marks
+                .into_iter()
+                .map(|MarkV1 { uid, deleted }| Mark {
+                    uid,
+                    deleted,
+                    moved: None,
+                })
+                .collect(),
+            kind: PlaceKind::Kept,
+            modified: Vec::new(),
+            outcome: FlagOutcome::default(),
+        })))
+    }
+
+    /// The moves the marks are.
+    pub(crate) fn moved(&self) -> impl Iterator<Item = MessageMove> + '_ {
+        let prepared = self.0.prepared().ok().into_iter();
+        prepared.flat_map(|prepared| {
+            prepared.marks.iter().filter_map(|mark| {
+                let (message, whereabouts) = mark.moved?;
+                let what = match mark.deleted {
+                    true => Move::Left(prepared.kind),
+                    false => Move::Back(prepared.kind),
+                };
+                Some(MessageMove {
+                    message,
+                    what,
+                    whereabouts,
+                })
+            })
+        })
+    }
+
+    /// The keywords the messages got, once for each message, when the op is
+    /// prepared.
+    pub fn added(&self) -> impl Iterator<Item = &Keyword> + '_ {
+        let messages = self.0.prepared().map(|prepared| &*prepared.messages);
+        let messages = messages.unwrap_or_default().iter();
+        messages.flat_map(|message| &message.added)
     }
 
     /// The UIDs of the messages that changed after the MODSEQ of the
@@ -151,8 +226,11 @@ impl ChangeFlags {
             unchanged_since,
         } = self.0.asked()?;
         let uids = distinct(uids)?;
+        let found = FoundMailbox::find(prepare, mailbox)?;
+        let mut kinds = Kinds::find(prepare)?;
+        let kind = kinds.of(&found);
         let mut outcome = FlagOutcome {
-            follows: FoundMailbox::find(prepare, mailbox)?.highest_modseq,
+            follows: found.highest_modseq,
             passed_over: 0,
         };
         let mut membership = prepare.statement(MEMBERSHIP)?;
@@ -173,7 +251,17 @@ impl ChangeFlags {
             }
             let deleted = change.deleted_after(was_deleted);
             if deleted != was_deleted {
-                marks.push(Mark { uid, deleted });
+                let elsewhere = kinds.whereabouts(id, &[mailbox])?;
+                let (mut before, mut whereabouts) = (elsewhere, elsewhere);
+                before.add(kind, was_deleted);
+                whereabouts.add(kind, deleted);
+                let is_a_move = is_a_move(&[kind], before.kept, whereabouts);
+                let moved = is_a_move.then_some((id, whereabouts));
+                marks.push(Mark {
+                    uid,
+                    deleted,
+                    moved,
+                });
             }
             let before = keywords.query_rows([number(id)], |row| row.get::<_, String>(0))?;
             let before = before.into_iter().map(Keyword::from_stored).collect();
@@ -193,6 +281,7 @@ impl ChangeFlags {
             messages,
             mailbox,
             marks,
+            kind,
             modified,
             outcome,
         })))
@@ -224,7 +313,7 @@ impl ChangeFlags {
         let mut mark = tx.statement(
             "UPDATE memberships SET deleted = ?3, modseq = ?4 WHERE mailbox_id = ?1 AND uid = ?2",
         )?;
-        for &Mark { uid, deleted } in &prepared.marks {
+        for &Mark { uid, deleted, .. } in &prepared.marks {
             let mailbox = number(prepared.mailbox);
             mark.execute((mailbox, uid, deleted, changes.modseq()))?;
             let message = membership.query_optional((mailbox, uid), |row| id_at(row, 0))?;
@@ -247,10 +336,25 @@ impl ChangeFlags {
                 removed: vec![Keyword::DRAFT],
             }],
             mailbox: MailboxId::from_allocated(first),
-            marks: vec![Mark {
-                uid: 2,
-                deleted: true,
-            }],
+            marks: vec![
+                Mark {
+                    uid: 2,
+                    deleted: true,
+                    moved: Some((
+                        MessageId::from_allocated(first.saturating_add(3)),
+                        Whereabouts {
+                            junk: Presence::Marked,
+                            kept: Presence::Seen,
+                        },
+                    )),
+                },
+                Mark {
+                    uid: 300,
+                    deleted: false,
+                    moved: None,
+                },
+            ],
+            kind: PlaceKind::Junk,
             modified: Vec::new(),
             outcome: FlagOutcome::default(),
         }))

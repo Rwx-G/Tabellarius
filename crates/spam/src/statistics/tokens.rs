@@ -209,7 +209,7 @@ impl Tokens {
 
     /// The memory it takes to make those of `message`, whose texts say `content`, for
     /// as long as they are made.
-    pub(super) fn memory_to_make(message: &Message, content: &Content) -> usize {
+    pub(crate) fn memory_to_make(message: &Message, content: &Content) -> usize {
         // A character may stand for several words, and each word is there alone and
         // in pairs. A table that grows is there twice.
         let text = message.subject.len() + content.text.len();
@@ -240,6 +240,59 @@ impl Tokens {
     pub fn pictures(&self) -> &[ImageHash] {
         &self.pictures
     }
+}
+
+/// The tokens an author is known by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AuthorTokens {
+    /// That of the address.
+    pub(crate) address: u64,
+    /// That of its domain, and none where anybody can have an address.
+    pub(crate) domain: Option<u64>,
+}
+
+impl AuthorTokens {
+    /// Those a message written by `address` at `domain` has, as [`Tokens::of`] makes
+    /// them.
+    pub(crate) fn of(address: &str, domain: &str, proof: AuthorProof, sign: Sign<'_>) -> Self {
+        let mut data = LABEL.to_vec();
+        let whose = whose(proof);
+        let domain = (!is_mail_of_anybody(domain)).then_some(domain);
+        Self {
+            address: hash(
+                sign,
+                &mut data,
+                Kind::AuthorAddress,
+                &[whose, plain(address).as_bytes()],
+            ),
+            domain: domain.map(|domain| {
+                let texts = [whose, domain.as_bytes()];
+                hash(sign, &mut data, Kind::AuthorDomain, &texts)
+            }),
+        }
+    }
+}
+
+/// What tells the tokens of an author who is known to be forged from those of who is
+/// not: that is somebody else. One nobody could check is not told apart, or nothing
+/// learned of imported mail would say anything of the mail that comes.
+fn whose(proof: AuthorProof) -> &'static [u8] {
+    match proof {
+        AuthorProof::NotAligned => b"forged\0",
+        AuthorProof::Undetermined | AuthorProof::Aligned(_) => b"",
+    }
+}
+
+/// The token of `texts`, made in `data`, which begins with [`LABEL`].
+fn hash(sign: Sign<'_>, data: &mut Vec<u8>, kind: Kind, texts: &[&[u8]]) -> u64 {
+    data.truncate(LABEL.len());
+    data.extend(kind.code());
+    for text in texts {
+        data.extend_from_slice(text);
+    }
+    let mut number = [0; 8];
+    number[8 - TOKEN_BYTES..].copy_from_slice(&sign(data)[..TOKEN_BYTES]);
+    u64::from_be_bytes(number)
 }
 
 /// The characters of `text` without what shows nothing. Those that are written in
@@ -277,14 +330,7 @@ struct Making<'k> {
 
 impl Making<'_> {
     fn hash(&mut self, kind: Kind, texts: &[&[u8]]) -> u64 {
-        self.data.truncate(LABEL.len());
-        self.data.extend(kind.code());
-        for text in texts {
-            self.data.extend_from_slice(text);
-        }
-        let mut number = [0; 8];
-        number[8 - TOKEN_BYTES..].copy_from_slice(&(self.sign)(&self.data)[..TOKEN_BYTES]);
-        u64::from_be_bytes(number)
+        hash(self.sign, &mut self.data, kind, texts)
     }
 
     fn add(&mut self, kind: Kind, text: &str) {
@@ -308,13 +354,7 @@ impl Making<'_> {
         let message = said.message;
         let mut own_domain = None;
         if let Some(author) = author(message) {
-            // Who is known to be forged is somebody else. One nobody could check
-            // is not told apart, or nothing learned of imported mail would say
-            // anything of the mail that comes.
-            let whose: &[u8] = match said.proof {
-                AuthorProof::NotAligned => b"forged\0",
-                AuthorProof::Undetermined | AuthorProof::Aligned(_) => b"",
-            };
+            let whose = whose(said.proof);
             let domain = author.domain.as_str();
             self.add_of(
                 Kind::AuthorAddress,

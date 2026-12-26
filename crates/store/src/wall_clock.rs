@@ -324,6 +324,12 @@ impl Store {
         Ok(wall.clock.now_unix_ms().min(wall.high_water()))
     }
 
+    /// The high-water mark (UTC Unix milliseconds): the last time the store took for true
+    /// and wrote down, or the least number there is before the first.
+    pub fn recorded_time_unix_ms(&self) -> Result<i64, StoreError> {
+        Ok(self.state()?.wall.high_water())
+    }
+
     /// How the clock stands to the wall-clock high-water mark of the store.
     pub fn wall_clock_standing(&self) -> Result<WallClockStanding, StoreError> {
         let wall = &self.state()?.wall;

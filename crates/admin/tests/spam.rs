@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use axum::Router;
@@ -12,13 +13,17 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::{Scratch, admin, call, open_store, uri};
 use serde_json::{Value, json};
 use tabellarius_admin::{
-    ACCOUNTS_PATH, DOMAINS_PATH, RejectionList, RejectionWhat, SPAM_REJECTIONS_PATH,
-    SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, SpamTextList, SpamTextView, for_local_peer, router,
+    ACCOUNTS_PATH, DOMAINS_PATH, LearningForgotten, RejectionList, RejectionWhat,
+    SPAM_LEARNING_SEGMENT, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT,
+    SpamTextList, SpamTextView, for_local_peer, router,
 };
 use tabellarius_config::SettingsBuilder;
+use tabellarius_spam::statistics::{Example, Label, Source, Tokens, train};
 use tabellarius_spam::{RefusalReason, Rejection, ServerFindings, log_rejection};
-use tabellarius_store::{DatabaseName, JOURNAL_COMMIT_INTERVAL, Store};
+use tabellarius_store::{Batch, DatabaseName, JOURNAL_COMMIT_INTERVAL, Store};
 use tabellarius_types::ManualClock;
+use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::REJECTIONS_READ_PER_PAGE;
 
 const AT: i64 = 1_796_515_200_000;
@@ -71,6 +76,56 @@ impl Api {
     async fn explain(&self, body: &Value) -> (StatusCode, String) {
         let path = format!("{ACCOUNTS_PATH}/user01%40example.org/{SPAM_VERDICTS_SEGMENT}");
         self.post(&path, body).await
+    }
+
+    async fn forget(&self, address: &str, body: &Value) -> (StatusCode, String) {
+        let path = format!("{ACCOUNTS_PATH}/{address}/{SPAM_LEARNING_SEGMENT}");
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri(uri(&path))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("valid");
+        let (status, _, body) = call(self.peer.clone(), request).await;
+        (status, String::from_utf8(body).expect("text"))
+    }
+
+    /// Has the one account learn from a message its User moved and from an obvious
+    /// one, and say something of a sender.
+    async fn learned(&self) -> AccountId {
+        let account = AccountId::from_allocated(NonZeroU64::MIN);
+        let examples = [(1, Source::User), (2, Source::Obvious)].map(|(id, source)| {
+            let id = MessageId::from_allocated(NonZeroU64::new(id).expect("not zero"));
+            Example::new(id, Label::Spam, source, AT, &Tokens::default())
+        });
+        let training = train(&self.store, account, examples.to_vec(), AT).await;
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
+        training.expect("planned").add_to(&mut batch);
+        let learned = self.store.submit(DatabaseName::Account(account), batch);
+        learned.await.expect("committed");
+        let vote = self.store.tamper(
+            DatabaseName::Global,
+            "INSERT INTO spam_votes
+                 (account_id, message_id, kind, key, label, voted_at, by_move, said_seq)
+             VALUES (1, 1, 'address', zeroblob(16), 'spam', 1796515200000, 1, 1)",
+        );
+        vote.await.expect("written");
+        account
+    }
+
+    /// The examples and the votes of `account`.
+    async fn counted(&self, account: AccountId) -> (i64, i64) {
+        let count = async |name, sql: &'static str| {
+            let count = self
+                .store
+                .read(name, move |of| of.query_row(sql, [], |row| row.get(0)));
+            count.await.expect("read")
+        };
+        let examples = "SELECT count(*) FROM spam_examples";
+        (
+            count(DatabaseName::Account(account), examples).await,
+            count(DatabaseName::Global, "SELECT count(*) FROM spam_votes").await,
+        )
     }
 
     /// Logs a refusal from `sender` to `recipient`.
@@ -201,6 +256,56 @@ async fn nothing_is_shown_that_the_audit_log_did_not_record() {
     assert_eq!(api.readings().await, []);
 }
 
+/// Given examples and votes of an account, when it is to forget the obvious ones or
+/// all of them, then these go, and the audit log says which.
+#[tokio::test]
+async fn an_account_forgets_what_the_filter_learned() {
+    let api = Api::new("forget").await;
+    let account = api.learned().await;
+    assert_eq!(api.counted(account).await, (2, 1));
+    for (asked, forgotten, left) in [
+        (
+            json!({ "only_obvious": true, "reason": "a ticket" }),
+            1,
+            (1, 1),
+        ),
+        (json!({}), 1, (0, 0)),
+        (json!({}), 0, (0, 0)),
+    ] {
+        let (status, text) = api.forget("user01%40example.org", &asked).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let done: LearningForgotten = serde_json::from_str(&text).expect("an answer");
+        assert_eq!(done.messages, forgotten);
+        assert_eq!(done.address.address, "user01@example.org");
+        assert_eq!(api.counted(account).await, left);
+    }
+    let read = |reason: Option<&str>| {
+        let (action, target) = ("spam.learning.forget", "account");
+        (
+            action.to_owned(),
+            target.to_owned(),
+            reason.map(str::to_owned),
+        )
+    };
+    let expected = [read(Some("a ticket")), read(None), read(None)];
+    assert_eq!(api.readings().await, expected);
+
+    let (status, _) = api.forget("nobody%40example.org", &json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(api.readings().await.len(), expected.len());
+}
+
+#[tokio::test]
+async fn nothing_is_forgotten_that_the_audit_log_did_not_record() {
+    let api = Api::new("forget-not-audited").await;
+    let account = api.learned().await;
+    api.alter_the_audit_log().await;
+    let (status, text) = api.forget("user01%40example.org", &json!({})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+    assert!(text.contains("nothing is forgotten"), "{text}");
+    assert_eq!(api.counted(account).await, (2, 1));
+}
+
 /// A search that finds nothing for long is one reading, told when it begins and
 /// when it ends. One that finds something is told each time.
 #[tokio::test]
@@ -262,6 +367,7 @@ async fn a_text_is_listed_and_taken_off_with_an_entry_in_the_audit_log() {
     let view = SpamTextView {
         hash: hash.clone(),
         added_at_unix_ms: AT,
+        is_by_users: false,
     };
     assert_eq!(
         serde_json::from_str::<SpamTextView>(&text).ok(),

@@ -30,10 +30,11 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// What is waited for when nothing should come.
 const A_WHILE: Duration = Duration::from_millis(200);
 
-/// Whoever says their password is `right` has the account 7. The user `slow`
+/// Whoever says their password is `right` has `account`. The user `slow`
 /// has it once they are let in, and `stuck` never has an answer.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Accounts {
+    account: AccountId,
     asked: Arc<Notify>,
     let_in: Arc<Notify>,
 }
@@ -47,9 +48,8 @@ impl SignIn for Accounts {
                 "stuck" => pending().await,
                 _ => {}
             }
-            let account = AccountId::from_allocated(NonZeroU64::new(7).expect("not zero"));
             let signed_in = SignedIn {
-                account,
+                account: self.account,
                 until: Box::pin(pending()),
             };
             (*credential.password == "right")
@@ -60,7 +60,7 @@ impl SignIn for Accounts {
 }
 
 /// The two listeners of a server.
-struct Stage {
+pub(crate) struct Stage {
     accounts: Accounts,
     metrics: Arc<Metrics>,
     anchors: TrustAnchors,
@@ -77,6 +77,22 @@ impl Stage {
 
     /// `clock` is that of the handshakes and of what is logged of them.
     async fn with(patience: Duration, clock: Arc<dyn Clock>, has_certificate: bool) -> Self {
+        let account = AccountId::from_allocated(NonZeroU64::new(7).expect("not zero"));
+        Self::over(empty_store(), account, patience, clock, has_certificate).await
+    }
+
+    /// The listeners of a server that has this mail, where everybody has `account`.
+    pub(crate) async fn of(mail: mail_store::Kept, account: AccountId) -> Self {
+        Self::over(mail, account, PATIENCE, Arc::new(SystemClock), true).await
+    }
+
+    async fn over(
+        (store, directory): mail_store::Kept,
+        account: AccountId,
+        patience: Duration,
+        clock: Arc<dyn Clock>,
+        has_certificate: bool,
+    ) -> Self {
         let mail_host = DomainName::parse(MAIL_HOST).expect("a name");
         let certificates = Arc::new(Certificates::default());
         let (issued, pem) = certificate::issue(&mail_host);
@@ -93,9 +109,12 @@ impl Stage {
 
         let hosts = Arc::new(HostSet::new(mail_host).expect("short"));
         let metrics = Arc::new(Metrics::new());
-        let accounts = Accounts::default();
+        let accounts = Accounts {
+            account,
+            asked: Arc::default(),
+            let_in: Arc::default(),
+        };
         let asked = accounts.clone();
-        let (store, directory) = empty_store();
         let imap = Arc::new(Imap::new(
             Mail {
                 store,
@@ -165,7 +184,7 @@ impl Stage {
     }
 
     /// A client over TLS on port 993, once it was greeted.
-    async fn client(&self) -> Client<ClientStream<TcpStream>> {
+    pub(crate) async fn client(&self) -> Client<ClientStream<TcpStream>> {
         self.client_of(ImapPort::Tls).await
     }
 
@@ -193,6 +212,12 @@ impl Stage {
         }
     }
 
+    /// Stops the listeners, which let the store go.
+    pub(crate) async fn stop(mut self) {
+        self.stop.cancel();
+        self.ended().await;
+    }
+
     /// Waits until the listeners have ended.
     async fn ended(&mut self) {
         for serving in self.serving.drain(..) {
@@ -201,7 +226,7 @@ impl Stage {
     }
 }
 
-struct Client<S>(BufReader<S>);
+pub(crate) struct Client<S>(BufReader<S>);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     async fn send(&mut self, text: &str) {
@@ -221,6 +246,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     async fn say(&mut self, text: &str) -> String {
         self.send(text).await;
         self.line().await
+    }
+
+    /// Has the server do `command`, and gives all it answers.
+    pub(crate) async fn done(&mut self, command: &str) -> String {
+        self.send(&format!("t {command}\r\n")).await;
+        let mut answer = String::new();
+        loop {
+            let line = self.line().await;
+            answer += &line;
+            if line.starts_with("t ") {
+                assert!(line.starts_with("t OK "), "{command}: {answer}");
+                return answer;
+            }
+            assert!(!line.is_empty(), "{command}: {answer}");
+        }
+    }
+
+    /// Appends the message `text` to `mailbox`.
+    pub(crate) async fn append(&mut self, mailbox: &str, text: &str) {
+        let command = format!("APPEND {mailbox} (\\Seen) {{{}+}}\r\n{text}", text.len());
+        self.done(&command).await;
     }
 }
 

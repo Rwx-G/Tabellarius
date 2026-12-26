@@ -28,5 +28,7 @@ pub use examples::{
     untrain,
 };
 pub use layer::AccountStatistics;
+pub(crate) use layer::signing;
 pub use server::{forget_the_others, refresh_the_others};
+pub(crate) use tokens::AuthorTokens;
 pub use tokens::{Said, Sign, Tokens, sign_with};

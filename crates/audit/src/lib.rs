@@ -303,6 +303,11 @@ pub enum Action {
         /// What the clock read.
         clock_unix_ms: i64,
     },
+    /// What the spam filter learned in an account was to be forgotten.
+    SpamLearningForget {
+        /// Whether only what it learned from obvious spam was.
+        only_obvious: bool,
+    },
 }
 
 impl Action {
@@ -346,6 +351,7 @@ impl Action {
             Action::ShadowLabelingOpen => "shadow.labeling.open",
             Action::ShadowSampleRead { .. } => "shadow.sample.read",
             Action::ClockReset { .. } => "clock.reset",
+            Action::SpamLearningForget { .. } => "spam.learning.forget",
         }
     }
 }

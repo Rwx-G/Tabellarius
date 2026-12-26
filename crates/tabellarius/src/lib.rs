@@ -243,7 +243,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Domain { command } => administer_domains(&server, command),
         AdminCommand::Account { command } => administer_accounts(&server, command),
         AdminCommand::Alias { command } => administer_aliases(&server, command),
-        AdminCommand::Spam { command } => show_spam(&server, command),
+        AdminCommand::Spam { command } => administer_spam(&server, command),
         AdminCommand::Shadow { command } => administer_shadow(&server, command),
         AdminCommand::Clock { command } => administer_clock(&server, command),
         AdminCommand::Certificates {
@@ -290,7 +290,7 @@ fn administer_reputation_keys(
     }
 }
 
-fn show_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Failed> {
+fn administer_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Failed> {
     match command {
         SpamCommand::Explain {
             account,
@@ -338,6 +338,35 @@ fn show_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Failed> 
             }
             SpamTextCommand::List => print(spam_reports::Texts(&server.spam_texts()?)),
         },
+        SpamCommand::Forget {
+            account,
+            obvious,
+            yes,
+        } => {
+            let address = &account.address;
+            if !yes {
+                let what = match obvious {
+                    true => "the obvious spam it learned from",
+                    false => "all the spam filter learned from its mail",
+                };
+                let not_done = |problem: &dyn std::fmt::Display| Failed {
+                    status: exit_status::FAILURE,
+                    problem: format!("nothing is forgotten: {problem}"),
+                };
+                let question = format!(
+                    "This has {} forget {what}, and nothing brings it back. Type `yes` to go on",
+                    OneLine(address)
+                );
+                let mut interruptions = Interruptions::watch().map_err(|error| not_done(&error))?;
+                let answer = prompt::confirmed(&mut interruptions, question);
+                if !answer.map_err(|error| not_done(&error))? {
+                    return Err(not_done(&"nobody said yes"));
+                }
+            }
+            let reason = account.reason.text.as_deref();
+            let done = server.forget_spam_learning(address, *obvious, reason)?;
+            print(spam_reports::Forgotten(&done))
+        }
     }
 }
 

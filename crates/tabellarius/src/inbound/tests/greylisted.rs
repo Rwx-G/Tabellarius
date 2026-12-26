@@ -127,7 +127,13 @@ impl Internet {
         let stage = Stage::with_directory(|store, directory| {
             let sandbox = Arc::new(sandbox);
             let layers = crate::spam::server_layers(
-                of_layers, services, sandbox, &settings, store, directory,
+                of_layers,
+                services,
+                sandbox,
+                &settings,
+                || 1,
+                store,
+                directory,
             );
             names.extend(layers.names());
             layers

@@ -187,6 +187,7 @@ async fn the_counts_are_always_the_sum_of_the_examples() {
                 let source = match (random.below(8), label) {
                     (0..=3, _) => Source::User,
                     (4, _) => Source::Import,
+                    (5, Label::Wanted) => Source::Read,
                     (_, Label::Wanted) => Source::Kept,
                     (_, Label::Spam) => Source::Obvious,
                 };
@@ -290,10 +291,18 @@ async fn the_counts_are_always_the_sum_of_the_examples() {
     assert!(has_evicted && has_upgraded);
 }
 
+/// A message that was only read is worth one that was kept.
+fn worth(source: Source) -> Source {
+    match source {
+        Source::Read => Source::Kept,
+        other => other,
+    }
+}
+
 /// The first is worth the least.
 fn rank(source: Source) -> usize {
     let order = [Source::Obvious, Source::Kept, Source::Import, Source::User];
-    let place = order.iter().position(|it| *it == source);
+    let place = order.iter().position(|it| *it == worth(source));
     place.expect("each is there")
 }
 
@@ -315,7 +324,7 @@ fn turn(example: &Example) -> usize {
         later(Import),
         later(User),
     ];
-    let this = (example.source, example.learned_at < OLD);
+    let this = (worth(example.source), example.learned_at < OLD);
     let place = order.iter().position(|it| *it == this);
     place.expect("each is there")
 }
@@ -777,19 +786,21 @@ async fn no_statement_reads_every_example() {
     let site = site("plans").await;
     let read = site.store().read(NAME(), |of| {
         let mut plans = Vec::new();
-        for sql in [TOTALS, COUNTS, PICTURES, COUNT, PLACES, OBVIOUS] {
+        for sql in [TOTALS, COUNTS, PICTURES, COUNT, PLACES, OBVIOUS, JUNKED] {
             let given = sql.replace("?1", "1").replace("?2", "2");
             let mut explained = of.prepare(&format!("EXPLAIN QUERY PLAN {given}"))?;
             let mut rows = explained.query(())?;
             while let Some(row) = rows.next()? {
-                plans.push(row.get::<_, String>(3)?);
+                plans.push((sql, row.get::<_, String>(3)?));
             }
         }
         Ok(plans)
     });
-    for plan in read.await.expect("read") {
+    for (sql, plan) in read.await.expect("read") {
         let is_by_index = plan.contains("COVERING INDEX") || plan.contains("PRIMARY KEY");
-        assert!(is_by_index, "{plan}");
+        // Its rows have what the index does not, and are those of one source and some days.
+        let is_of_some_days = sql == JUNKED && plan.contains("strength=? AND learned_at>?");
+        assert!(is_by_index || is_of_some_days, "{plan}");
     }
 }
 

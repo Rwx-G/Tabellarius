@@ -36,6 +36,14 @@ pub struct KeywordError;
 impl Keyword {
     /// The message was read.
     pub const SEEN: Keyword = Keyword(std::borrow::Cow::Borrowed("$seen"));
+    /// The message was answered.
+    pub const ANSWERED: Keyword = Keyword(std::borrow::Cow::Borrowed("$answered"));
+    /// The message was marked to be found again.
+    pub const FLAGGED: Keyword = Keyword(std::borrow::Cow::Borrowed("$flagged"));
+    /// Somebody took the message for spam.
+    pub const JUNK: Keyword = Keyword(std::borrow::Cow::Borrowed("$junk"));
+    /// Somebody said that it is none.
+    pub const NOT_JUNK: Keyword = Keyword(std::borrow::Cow::Borrowed("$notjunk"));
     /// The message is being written.
     pub const DRAFT: Keyword = Keyword(std::borrow::Cow::Borrowed("$draft"));
 

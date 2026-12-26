@@ -17,7 +17,7 @@ use tabellarius_types::limits::{PIM_COLLECTED_MAX, PIM_NAME_MAX_BYTES, PIM_RECIP
 use tabellarius_types::lookalike::NameKey;
 
 use super::*;
-use crate::family::{CONTACT_IN_BOOK, COUNT_OF_BOOK, DEMOTE, OLDEST_IN_BOOK};
+use crate::family::{CONTACT_IN_BOOK, COUNT_OF_BOOK, DEMOTE, OLDEST_IN_BOOK, RESTORE};
 use crate::index::{CONTACT_INDEX, HAS_DOMAIN, LOOKS_LIKE_DOMAIN, NAMESAKES, OF_NAMESAKE, rebuild};
 
 const AT: i64 = 1_796_515_200_000;
@@ -106,6 +106,10 @@ impl Site {
 
     async fn demote(&self, address: &str, moved: Seq) {
         self.commit(vec![PimOp::demote(key(address), moved)]).await;
+    }
+
+    async fn restore(&self, address: &str, moved: Seq) {
+        self.commit(vec![PimOp::restore(key(address), moved)]).await;
     }
 
     async fn knows(&self, address: &str) -> bool {
@@ -265,6 +269,23 @@ impl Generator {
     }
 }
 
+/// The mail of whom the User never wrote to is wanted, which vouches for nobody.
+#[tokio::test]
+async fn a_move_out_of_junk_gives_the_status_back_and_to_nobody_new() {
+    let site = Site::open("back").await;
+    site.record(&[(ALICE, None)]).await;
+    let moved = site.record(&[(ALICE, None)]).await;
+    let back = site.record(&[(BOB, None)]).await;
+    site.demote(ALICE, moved).await;
+    assert!(!site.knows(ALICE).await);
+    site.restore(ALICE, back).await;
+    site.demote(ALICE, moved).await;
+    assert!(site.knows(ALICE).await);
+    site.restore("carol@example.org", back).await;
+    assert!(!site.knows("carol@example.org").await);
+    assert_eq!(site.rows().await.len(), 2);
+}
+
 /// The last thing a User did decides, however late and in whatever order the
 /// demotions are applied.
 #[tokio::test]
@@ -273,39 +294,48 @@ async fn the_last_act_of_the_user_decides_in_whatever_order_the_ops_come() {
     let mut generator = Generator(seed);
     let site = Site::open("model").await;
     let people: Vec<_> = (0..6).map(|n| format!("user{n:02}@example.org")).collect();
-    // Whether the last act for each was to write, and the moves whose op is
-    // yet to come.
-    let mut wrote_last = BTreeMap::new();
+    // Whether the last act for each was to write or to take mail out of Junk, for
+    // those that are in the book, and the moves whose op is yet to come.
+    let mut is_known: BTreeMap<_, bool> = BTreeMap::new();
     let mut learned_late = Vec::new();
     for _ in 0..400 {
         let who = &people[generator.below(people.len())];
-        match generator.below(3) {
+        match generator.below(4) {
             0 => {
                 let other = &people[generator.below(people.len())];
                 site.record(&[(who, None), (other, None)]).await;
-                wrote_last.extend([(who, true), (other, true)]);
+                is_known.extend([(who, true), (other, true)]);
             }
             1 => {
                 // Any op has a position a move could have.
                 let moved = site.record(&[(BOB, None)]).await;
-                wrote_last.insert(who, false);
-                learned_late.push((who, moved));
+                let is_junk = generator.below(2) == 0;
+                if let Some(known) = is_known.get_mut(who) {
+                    *known = !is_junk;
+                }
+                learned_late.push((who, moved, is_junk));
             }
             _ if !learned_late.is_empty() => {
                 let next = generator.below(learned_late.len());
-                let (of, moved) = learned_late.swap_remove(next);
-                site.demote(of, moved).await;
+                let (of, moved, is_junk) = learned_late.swap_remove(next);
+                match is_junk {
+                    true => site.demote(of, moved).await,
+                    false => site.restore(of, moved).await,
+                }
             }
             _ => {}
         }
         if generator.below(20) == 0 {
             while !learned_late.is_empty() {
                 let next = generator.below(learned_late.len());
-                let (of, moved) = learned_late.swap_remove(next);
-                site.demote(of, moved).await;
+                let (of, moved, is_junk) = learned_late.swap_remove(next);
+                match is_junk {
+                    true => site.demote(of, moved).await,
+                    false => site.restore(of, moved).await,
+                }
             }
             for person in &people {
-                let expected = wrote_last.get(person).copied().unwrap_or(false);
+                let expected = is_known.get(person).copied().unwrap_or(false);
                 assert_eq!(site.knows(person).await, expected, "{person}, seed {seed}");
             }
         }
@@ -325,6 +355,7 @@ async fn an_address_is_found_among_50_000_by_the_index_alone() {
         (IS_KNOWN, OF_THE_ADDRESSES),
         (CONTACT_IN_BOOK, OF_THE_ADDRESSES),
         (DEMOTE, OF_THE_ADDRESSES),
+        (RESTORE, OF_THE_ADDRESSES),
         (OLDEST_IN_BOOK, OF_THE_BOOK),
         (COUNT_OF_BOOK, OF_THE_BOOK),
         (NAMESAKES, OF_THE_INDEX),
