@@ -128,6 +128,10 @@ The journal says why it ends.
 
 Shortly after each start it also says `the pictures of messages are looked at in a confined process`. An error that `the sandbox does not start` in its place gives the reason: most often a unit older than the binary. When it says that a child was not ready in time, the host or its disk was too slow for several seconds, and the next picture is tried again. The server receives and serves mail all the same, but knows nothing of the pictures in it.
 
+### A clock that was wrong
+
+The server records the latest time it saw, and does not follow a clock that jumps ahead: the log says so, and for each hour it keeps its new time the store follows it by a day. A clock that was ahead for that long, or when the server started, leaves a later time in the store after it was set right, and until the clock gets there again, nothing is deleted for its age. `tabellarius admin clock status` shows both. Once the clock is right, `tabellarius admin clock reset --reason "the host started with a wrong date"` sets the store back to it. The command asks first, and the change goes to the audit log. It is refused while the clock itself is further ahead than time can have passed. What the server dated meanwhile, a deletion or a sign-in for instance, keeps its date. Work between two databases that a crash cut while the clock was ahead may be done once more for as long: do not set the clock ahead again.
+
 ### Accounts and their passwords
 
 `tabellarius admin account create user01@example.com` creates an account and shows an Activation link, which works once, for the time the command states. It is shown this once and kept nowhere: send it to the holder of the account over a channel you trust, since whoever has it chooses the password. No command shows or sets the password of someone else.
@@ -173,7 +177,7 @@ Each message is found by its text as soon as it is in an account: the subject, t
 
 ### Spam
 
-Each message that comes in gets a score from the layers of the spam filter. In this version, `authentication` checks who sent the message, by SPF, DKIM, DMARC and ARC. `connection` looks at the server that brings it, at the lists its address and the domains of the sender are on, and at the number of recipients. `files` goes by the files attached to it, and `texts` knows the texts of spam you listed again. `greylist` has a doubtful server come back once. `pictures` looks at the pictures of the message for the layers to come, and gives no points. `ordinary` gives none either: it takes away what the server and the files of a message have together beyond 4 points for signs that honest mail has too. Each later version that adds one says so in the change log.
+Each message that comes in gets a score from the layers of the spam filter. In this version, `authentication` checks who sent the message, by SPF, DKIM, DMARC and ARC. `connection` looks at the server that brings it, at the lists its address and the domains of the sender are on, and at the number of recipients. `files` goes by the files attached to it, `content` by what it says and where its links lead, and `texts` knows the texts of spam you listed again. `greylist` has a doubtful server come back once. `statistics` compares it with what the account learned, and `relationship` its author with those the account hears from. `known-correspondents` protects the mail of whom an account wrote to. `pictures` gives no points itself: it makes the fingerprints of the pictures, which `statistics` compares with those the account learned. `ordinary` gives none either: it takes away what the server and the files of a message have together beyond 4 points for signs that honest mail has too. Each later version that adds one says so in the change log.
 
 - **What the score does.** From `spam.junk_threshold` on, 6 points unless set, a message goes to Junk. From `spam.refusal_threshold` on, 15 points unless set, the server refuses it at its end, and nothing of it is stored. Some findings decide alone, whatever the score. `tabellarius admin config set` changes both thresholds, for the next message.
 - **A forged sender.** The domain of the author says in the DNS what to do with mail that is not its own. Where it says `reject`, the message is refused; where it says `quarantine`, it goes to Junk. So does a message whose author is open to doubt: an address in `From` that nobody can read, more than one `From`, or a header too long to be read. The rest of what the checks find is worth a few points, never enough for Junk by itself. When the DNS does not say what the domain asks for, nor any domain above it, nothing is held against the message.
@@ -194,8 +198,24 @@ Each message that comes in gets a score from the layers of the spam filter. In t
 - **Why a message is where it is.** `tabellarius admin spam explain user01@example.org --message-id "<1@mail.example.net>"` shows its score, the thresholds there were, who sent it as the checks found it, and what each layer found or why it was not evaluated. The signal of `statistics` has how much the message is like spam, from 0 to 1, how many examples of the account that comes from, and words of the message that weighed most. The line `author` says whether the account knew the author then, and what proved it: `not-known`, `no-author` when the message names nobody an account could know, `known-undetermined`, `known-not-aligned`, or `known-aligned-` with `spf`, `dkim` or `spf-dkim`. `--mailbox Junk --uid 12` names a message by its place.
 - **What was refused.** `tabellarius admin spam rejections` lists the refusals of the last 30 days, the latest first and one page at a time; `--since`, `--until`, `--sender-domain`, `--recipient` and `--reason` choose among them. Times are in UTC. A client is shown by a pseudonym. Past some refusals in an hour, for a network of clients or for all of them, the others are counted by reason and not detailed. That count is of a whole hour: `--since` a moment within the hour shows it too.
 - **Both commands show who writes to whom**, so each is in the audit log before it shows anything. When that fails, it shows nothing.
-- **Pictures** that could not be looked at change nothing in this version, and are no failure of the layer. `tabellarius_sandbox_pictures_total` counts all of them by what is known of each: many under `busy`, `late` or `no_memory` say that more slow pictures come in than the server looks at.
+- **Pictures** that could not be looked at give no points, and are no failure of the layer: `explain` says how many there were, and why. `tabellarius_sandbox_pictures_total` counts all of them by what is known of each: many under `busy`, `late` or `no_memory` say that more slow pictures come in than the server looks at.
 - **When a layer fails**, the others decide. The metrics count it (`tabellarius_spam_layer_failures_total`), and `explain` names the layer. An account that is too busy to say whether it knows an author SPF or DKIM proves has the mail its score would send to Junk tried again: for five minutes when the message is recorded, from the first time the account was too busy for it, and otherwise for two hours, during which the server of the sender is answered `451`. Then the message goes to Junk, and `explain` says so on the line of `known-correspondents`. The cause `lost` is for a message whose results could not be kept, or read again, before its copies were made: the copies are filed by the rest, and every `Authentication-Results` goes from them, since nobody knows any more which ones are forged.
+
+What a message goes without when `explain` shows a layer as not evaluated:
+
+| Layer | Not evaluated |
+| --- | --- |
+| `authentication` | Nobody knows whether the sender is who the message says: the DMARC policy of the domain is not applied, and the author is not proved. When the layer was late, the server of the sender is asked to come again instead. |
+| `connection` | The server that brought it and the lists it is on give no points. |
+| `files` | No file is refused and none gives points. When the layer was late, the server of the sender is asked to come again instead, unless an account knows the proved author. |
+| `texts` | It may have a text you listed as spam. |
+| `pictures` | Its pictures have no fingerprint, so `statistics` knows none of them again. |
+| `ordinary` | The signs that honest mail has too keep all their points: look here first when wanted mail is in Junk. |
+| `content` | Neither what it says nor where its links lead gives points: spam that lives by its links may be in the Inbox. |
+| `greylist` | A doubtful server did not have to come back. |
+| `statistics` | What the account learned gives no points and takes none away. |
+| `relationship` | An author who looks like somebody the User knows gives no points and no warning. |
+| `known-correspondents` | Nobody knows whether the account knows the author, so nothing keeps the message out of Junk. |
 
 ### Mail that comes through another server
 

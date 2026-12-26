@@ -634,11 +634,11 @@ async fn a_verdict_goes_with_its_message() {
     )
     .await;
     let trashed = site.store.memberships(account, trash, 1..=u32::MAX).await;
-    if let [trashed] = &trashed.expect("read")[..] {
-        assert_eq!(count().await, 1, "it is only in the Trash");
-        let op = MailboxOp::remove_messages(trash, vec![trashed.uid]);
-        change(&site.store, account, AT, op).await;
-    }
+    let trashed = trashed.expect("read");
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(count().await, 1, "it is only in the Trash");
+    let op = MailboxOp::remove_messages(trash, vec![trashed[0].uid]);
+    change(&site.store, account, AT, op).await;
     assert_eq!(count().await, 0);
 }
 

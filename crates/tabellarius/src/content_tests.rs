@@ -17,8 +17,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hyper::body::{Body as _, Bytes};
 use tabellarius_content::{
-    Awaited, Content, ContentUrl, Memory, SampleReader, SampleReads, SentWithin, Share, Site,
-    shown_parts,
+    Awaited, Content, ContentUrl, ContentUrls, Memory, SampleReader, SampleReads, SentWithin,
+    Share, Site, shown_parts,
 };
 use tabellarius_delivery::{
     CopiedRecipient, Delivery, IncomingMessage, Recipient, ReturnPath, ShadowCopy,
@@ -210,20 +210,26 @@ impl Stage {
         self.deliver_to(self.user, message).await
     }
 
+    /// What signs the URLs that the content answers.
+    fn urls(&self) -> ContentUrls {
+        let host = self.directory.hosts().borrow().content_host().clone();
+        ContentUrls::new(Arc::clone(&self.store), self.clock.clone(), host)
+    }
+
     fn page(&self, message: &DeliveredMessage) -> ContentUrl {
-        let urls = self.content.urls();
+        let urls = self.urls();
         let url = urls.page(self.user, message.id, CONTENT_URL_LIFE);
         url.expect("signed")
     }
 
     fn image(&self, message: &DeliveredMessage, part: u32) -> ContentUrl {
-        let urls = self.content.urls();
+        let urls = self.urls();
         let url = urls.image(self.user, message.id, part, CONTENT_URL_LIFE);
         url.expect("signed")
     }
 
     fn download(&self, message: &DeliveredMessage, part: Option<u32>) -> ContentUrl {
-        let urls = self.content.urls();
+        let urls = self.urls();
         let url = urls.download(self.user, message.id, part, CONTENT_URL_LIFE);
         url.expect("signed")
     }
@@ -627,7 +633,7 @@ async fn what_no_url_names_is_refused_without_a_word() {
     assert_eq!(stage.get(page).await.status(), StatusCode::OK);
     stage.clock.elapse(Duration::from_millis(1));
     assert_refused(stage.get(page).await, StatusCode::FORBIDDEN).await;
-    let urls = stage.content.urls();
+    let urls = stage.urls();
     let long = urls.page(stage.user, message.id, 2 * CONTENT_URL_LIFE);
     let long = long.expect("signed");
     assert_eq!(stage.get(long.as_str()).await.status(), StatusCode::OK);
@@ -936,7 +942,7 @@ async fn a_url_outlives_a_new_key_and_not_the_end_of_its_own() {
 async fn a_few_accounts_take_no_more_than_their_share() {
     let stage = Stage::new("shares").await;
     let message = stage.deliver(&letter(b"pdf")).await;
-    let urls = stage.content.urls();
+    let urls = stage.urls();
     let mut held = Vec::new();
     for number in 0..3 {
         let greedy = stage.other(&format!("greedy{number}")).await;
@@ -989,7 +995,7 @@ fn long_text() -> Vec<u8> {
 async fn mail_comes_in_beside_what_nobody_reads() {
     let stage = Stage::new("slow").await;
     let message = stage.deliver(&long_text()).await;
-    let urls = stage.content.urls();
+    let urls = stage.urls();
     let mut held = Vec::new();
     for number in 0..4 {
         let slow = stage.other(&format!("slow{number}")).await;
@@ -1107,7 +1113,7 @@ async fn a_page_is_made_when_its_turn_comes() {
     let mut answers = Vec::new();
     for (asked, account) in accounts.iter().enumerate() {
         let message = stage.deliver_to(*account, &letter(b"pdf")).await;
-        let url = stage.content.urls();
+        let url = stage.urls();
         let url = url.page(*account, message.id, CONTENT_URL_LIFE);
         let path = url.expect("signed").as_str().to_owned();
         let path = path.rsplit('/').next().expect("a token").to_owned();
@@ -1322,7 +1328,7 @@ async fn a_message_of_the_sample_is_read_as_mail_is() {
     let stage = Stage::new("sampled").await;
     let letter = letter(b"pdf");
     let id = stage.sample(&letter).await;
-    let urls = stage.content.urls();
+    let urls = stage.urls();
     let page = stage.page_of_sample(id).await;
     let reads = stage.store.read(DatabaseName::Global, |connection| {
         connection.query_row(

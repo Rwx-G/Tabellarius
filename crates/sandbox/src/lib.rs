@@ -31,7 +31,7 @@ mod picture;
 
 pub use child::{Role, run, run_with};
 pub use frame::REPLY_BYTES;
-pub use hash::{Band, HASH_VERSION, ImageHash};
+pub use hash::{HASH_VERSION, ImageHash};
 pub use parent::{Answer, Patience, Program, Sandbox, Unknown};
 pub use picture::Seen;
 

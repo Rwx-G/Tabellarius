@@ -88,6 +88,10 @@ pub struct VerdictView {
 /// What the filter said of a message. Scores are in hundredths of a point.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "few are made at once: one for each message that is shown"
+)]
 pub enum Verdict {
     /// It judged it.
     Judged {
@@ -114,6 +118,14 @@ pub enum Verdict {
         /// What its reader is to be told of its author, by the names of the
         /// [`Warning`](tabellarius_spam::Warning)s.
         warnings: Vec<String>,
+        /// Its pictures of which no fingerprint was made, by why: the names of
+        /// [`PictureWithoutHash`](tabellarius_spam::PictureWithoutHash), and how many.
+        pictures_without_hash: Vec<(String, u32)>,
+        /// Why it may have more pictures than were found, by the names of
+        /// [`NotLookedAt`](tabellarius_spam::NotLookedAt).
+        not_looked_at: Vec<String>,
+        /// How much of what the layers told of it there was no room for.
+        facts_left_out: u32,
         /// The layers in service then.
         layers: Vec<JudgedLayerView>,
         /// What they found, those that tell the most first.
@@ -289,7 +301,10 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             result: found.result,
             properties: found.properties,
         });
-        let warnings = record.facts.warnings().iter();
+        let facts = &record.facts;
+        let warnings = facts.warnings().iter();
+        let pictures = facts.kinds_without_hash().iter();
+        let causes = facts.causes_not_looked_at().iter();
         Self::Judged {
             score: record.score.in_hundredths(),
             junk_threshold: record.thresholds.junk.in_hundredths(),
@@ -304,6 +319,11 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             protected: record.is_protected,
             author: record.standing.map(|standing| standing.code().to_owned()),
             warnings: warnings.map(|warning| warning.code().to_owned()).collect(),
+            pictures_without_hash: pictures
+                .map(|(kind, count)| (kind.code().to_owned(), *count))
+                .collect(),
+            not_looked_at: causes.map(|cause| cause.code().to_owned()).collect(),
+            facts_left_out: facts.left_out(),
             layers: layers.collect(),
             signals: views(record.signals),
             signals_left_out: record.signals_left_out,

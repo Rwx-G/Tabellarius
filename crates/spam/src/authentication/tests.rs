@@ -1499,6 +1499,7 @@ async fn the_signatures_that_cover_too_much_are_undetermined() {
     let two = heavy(&text, 2, bytes);
     let (fate, verdict) = judge.fate(&two, None).await;
     let dkim = said(&verdict, "dkim");
+    assert_eq!(dkim.len(), 3);
     assert!(dkim.iter().all(|said| said.starts_with("pass")), "{dkim:?}");
     assert_eq!(fate, Fate::Filed(Decision::Inbox));
     let three = heavy(&text, 3, bytes);

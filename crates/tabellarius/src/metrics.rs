@@ -13,11 +13,11 @@ use prometheus_client::registry::Registry;
 use tabellarius_auth::{LimitedBy, Protocol};
 use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
-use tabellarius_sandbox::{Answer, Unknown};
+use tabellarius_sandbox::Answer;
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_spam::reputation::Counted;
 use tabellarius_spam::shadow::{Kept, Outcome};
-use tabellarius_spam::{Decision, LayerFailure, Patience};
+use tabellarius_spam::{Decision, LayerFailure, Patience, PictureWithoutHash};
 use tabellarius_store::Spool;
 use tabellarius_types::egress::reputation::Service;
 
@@ -74,26 +74,12 @@ const fn imap_event_name(event: ImapEvent) -> &'static str {
 
 /// The name of `answer`, what is known of a picture or why nothing is, in the
 /// metrics.
-const fn picture_name(answer: Answer) -> &'static str {
-    let cause = match answer {
-        Answer::Hash(_) => return "hash",
-        Answer::Plain => return "plain",
-        Answer::Faint => return "faint",
-        Answer::Unknown(cause) => cause,
-    };
-    match cause {
-        Unknown::Undecodable => "undecodable",
-        Unknown::NotRead => "not_read",
-        Unknown::TooLarge => "too_large",
-        Unknown::TooMany => "too_many",
-        Unknown::Busy => "busy",
-        Unknown::NoMemory => "no_memory",
-        Unknown::Late => "late",
-        Unknown::SlowStart => "slow_start",
-        Unknown::Died => "died",
-        Unknown::Garbled => "garbled",
-        Unknown::Unavailable => "unavailable",
-        Unknown::Stopped => "stopped",
+fn picture_name(answer: Answer) -> &'static str {
+    match answer {
+        Answer::Hash(_) => "hash",
+        Answer::Plain => PictureWithoutHash::Plain.code(),
+        Answer::Faint => PictureWithoutHash::Faint.code(),
+        Answer::Unknown(cause) => PictureWithoutHash::from(cause).code(),
     }
 }
 
@@ -530,6 +516,8 @@ impl Metrics {
 
 #[cfg(test)]
 mod tests {
+    use tabellarius_sandbox::Unknown;
+
     use super::*;
 
     #[test]

@@ -26,7 +26,7 @@ const LOOK_BYTES: usize = KEPT * KEPT / 8;
 /// The bytes of a hash.
 pub(crate) const HASH_BYTES: usize = 2 * LOOK_BYTES;
 
-/// The version of the hash, in each of its [`Band`]s. It moves with anything
+/// The version of the hash, in front of each that is kept. It moves with anything
 /// that gives a picture another hash: those that were kept then match nothing
 /// any more, and nothing wrongly.
 pub const HASH_VERSION: u8 = 1;
@@ -43,9 +43,6 @@ const CONTRAST_MIN: i64 = 32;
 /// How many times weaker the frequencies a symmetry leaves at zero have to be
 /// than the others for the picture to pass for symmetric.
 const SYMMETRY_MIN: i64 = 8;
-
-/// The bits of a [`Band`].
-const BAND_BITS: usize = 16;
 
 /// The luma of a picture over [`GRID`] by [`GRID`] cells, with 256 to a level.
 pub(crate) type Grid = [[i64; GRID]; GRID];
@@ -280,41 +277,6 @@ impl ImageHash {
     /// Whether the two are likely of copies of one picture.
     pub fn is_copy_of(self, other: Self) -> bool {
         self.distance(other) <= COPY_BITS_MAX
-    }
-
-    /// The pieces of the hash, each once, for whoever has to find copies by
-    /// equality.
-    pub fn bands(self) -> Vec<Band> {
-        let mut bands = Vec::new();
-        for look in [self.whole, self.within] {
-            let (pieces, _) = look.as_chunks::<{ BAND_BITS / 8 }>();
-            for (index, piece) in (0..).zip(pieces) {
-                let place = u32::from(HASH_VERSION) << 8 | index;
-                let band = Band(place << BAND_BITS | u32::from(u16::from_le_bytes(*piece)));
-                if !bands.contains(&band) {
-                    bands.push(band);
-                }
-            }
-        }
-        bands
-    }
-}
-
-/// One piece of an [`ImageHash`] with its place in it and the version of the
-/// hash: two that are equal say the same of two pictures.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Band(u32);
-
-impl std::fmt::Debug for Band {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Band(..)")
-    }
-}
-
-impl Band {
-    /// The number that stands for the band.
-    pub const fn get(self) -> u32 {
-        self.0
     }
 }
 

@@ -3,11 +3,12 @@
 //! socket at the addresses of these clients, and a resolver does not ask the DNS for
 //! the names of the loopback: `run.sh mail` has clients of real networks.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_sandbox::{Program, Role, Sandbox};
-use tabellarius_spam::{Connection, Greylist, ServerRound};
+use tabellarius_spam::{Connection, Greylist, KnownCorrespondents, Protection, ServerRound};
 use tabellarius_store::JOURNAL_COMMIT_INTERVAL;
 use tabellarius_types::limits::{
     GREYLIST_ATTEMPTS_MAX, GREYLIST_WAIT, SPAM_STANDING_SENDER_WAIT_MAX,
@@ -109,6 +110,12 @@ impl Internet {
 
     /// The server that is released, there.
     pub(super) async fn stage(&self) -> Stage {
+        self.stage_and_names().await.0
+    }
+
+    /// The same, and the names of its layers.
+    async fn stage_and_names(&self) -> (Stage, Vec<&'static str>) {
+        let mut names = Vec::new();
         let senders = SenderChecks::new(Arc::clone(&self.dns) as _, Arc::new(SystemClock));
         let (services, of_layers) = (Arc::clone(&self.services), senders.clone());
         let sandbox = Sandbox::new(
@@ -117,11 +124,16 @@ impl Internet {
             |_| (),
         );
         let settings = crate::settings::assemble().expect("settings").spam;
-        let stage = Stage::with_directory(move |store, directory| {
+        let stage = Stage::with_directory(|store, directory| {
             let sandbox = Arc::new(sandbox);
-            crate::spam::server_layers(of_layers, services, sandbox, &settings, store, directory)
+            let layers = crate::spam::server_layers(
+                of_layers, services, sandbox, &settings, store, directory,
+            );
+            names.extend(layers.names());
+            layers
         });
-        self.around(stage.await, senders)
+        let stage = self.around(stage.await, senders);
+        (stage, names)
     }
 
     /// One whose first layer says what a message tells it of its author, with the
@@ -425,4 +437,24 @@ async fn nobody_waits_once_the_table_is_full_and_it_is_counted() {
     stage.assert_greylist(&[("no_room", 1)]);
     drop(smtp);
     stage.close().await;
+}
+
+/// The guide of the Operator says of each layer that `explain` may show what it does,
+/// and what a message goes without it.
+#[tokio::test]
+async fn the_guide_names_every_layer() {
+    const GUIDE: &str = include_str!("../../../../../docs/operations/interim-host.md");
+    let (_stage, names) = Internet::at("127.0.53.65").await.stage_and_names().await;
+    assert!(!names.is_empty());
+    let (_, section) = GUIDE.split_once("\n### Spam\n\n").expect("a section");
+    let (section, _) = section.split_once("\n### ").expect("another section");
+    let (first, _) = section.split_once('\n').expect("a paragraph");
+    let names = names.into_iter().chain([KnownCorrespondents::NAME]);
+    let names: BTreeSet<_> = names.collect();
+    for name in &names {
+        assert!(first.contains(&format!("`{name}`")), "{name}");
+    }
+    let rows = section.lines().filter_map(|line| line.strip_prefix("| `"));
+    let rows = rows.filter_map(|row| Some(row.split_once('`')?.0));
+    assert_eq!(rows.collect::<BTreeSet<_>>(), names);
 }

@@ -1,10 +1,12 @@
-use tabellarius_spam::{Score, Warning};
+use tabellarius_spam::{
+    AuthorProof, Decision, Facts, NotLookedAt, PictureWithoutHash, Score, Thresholds, Warning,
+};
 use tabellarius_types::limits::{
     ADMIN_REPLY_MAX_BYTES, AUTHENTICATION_PROPERTIES_MAX, AUTHENTICATION_RESULTS_MAX,
     INBOUND_ADDRESS_MAX_BYTES, MAILBOX_NAME_MAX_BYTES, REJECTION_DETAILS_MAX_BYTES,
     REJECTIONS_PER_PAGE, SPAM_LAYER_NAME_MAX_BYTES, SPAM_LAYERS_MAX, SPAM_RECORD_MAX_BYTES,
     SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNALS_PER_LAYER_MAX, SPAM_TEXT_HASH_BYTES, SPAM_TEXTS_MAX,
-    VERDICTS_SHOWN_MAX,
+    SPAM_TOKENS_MAX_BYTES, VERDICTS_SHOWN_MAX,
 };
 
 use super::*;
@@ -77,6 +79,15 @@ fn the_largest_answers_are_within_what_a_command_reads() {
                 protected: false,
                 author: Some("a".repeat(SPAM_LAYER_NAME_MAX_BYTES)),
                 warnings: Warning::ALL.iter().map(|it| it.code().to_owned()).collect(),
+                pictures_without_hash: PictureWithoutHash::ALL
+                    .iter()
+                    .map(|kind| (kind.code().to_owned(), u32::MAX))
+                    .collect(),
+                not_looked_at: NotLookedAt::ALL
+                    .iter()
+                    .map(|cause| cause.code().to_owned())
+                    .collect(),
+                facts_left_out: u32::MAX,
                 // The protection is named beside them when it could not tell.
                 layers: vec![layer; SPAM_LAYERS_MAX + 1],
                 signals,
@@ -140,6 +151,42 @@ fn a_record_of_a_later_version_says_so() {
         panic!("{verdict:?}");
     };
     assert!(why.contains("a later version"), "{why}");
+}
+
+#[test]
+fn what_was_not_looked_at_is_told() {
+    let facts = Facts::new()
+        .pictures_without_hash(PictureWithoutHash::TooMany, 2)
+        .not_looked_at(NotLookedAt::LaterFrames)
+        .token(&"t".repeat(SPAM_TOKENS_MAX_BYTES));
+    let record = VerdictRecord {
+        score: Score::ZERO,
+        thresholds: Thresholds::default(),
+        decision: Decision::Inbox,
+        withheld: None,
+        is_protected: false,
+        layers: Vec::new(),
+        signals: Vec::new(),
+        signals_left_out: 0,
+        withheld_deferral: false,
+        authentication: Vec::new(),
+        standing: None,
+        facts,
+        author_proof: AuthorProof::Undetermined,
+    };
+    let verdict = Verdict::from(Ok(record));
+    let Verdict::Judged {
+        pictures_without_hash,
+        not_looked_at,
+        facts_left_out,
+        ..
+    } = verdict
+    else {
+        panic!("{verdict:?}");
+    };
+    assert_eq!(pictures_without_hash, [("too_many".to_owned(), 2)]);
+    assert_eq!(not_looked_at, ["later_frames"]);
+    assert_eq!(facts_left_out, 1);
 }
 
 #[test]

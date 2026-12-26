@@ -188,7 +188,7 @@ impl fmt::Debug for Picture {
     }
 }
 
-/// Cuts `text` to `most` bytes, and gives back what it held beyond.
+/// Cuts `text` to `most` bytes, and says whether it held more.
 fn cut(text: &mut String, most: usize) -> bool {
     let is_cut = text.len() > most;
     text.truncate(text.floor_char_boundary(most));

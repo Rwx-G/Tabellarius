@@ -27,12 +27,10 @@
 #   sh scripts/check.sh startup   the start of the release binary on the
 #                                 reference data set, against the limit of
 #                                 NFR-7 (the nightly workflow)
-#   sh scripts/check.sh cost      the time and the memory the largest
-#                                 messages take to be read and to be checked
-#                                 for who sent them, the worst pages to be
-#                                 cleaned and the worst files to be examined,
-#                                 against their bounds
-#                                 (the nightly workflow)
+#   sh scripts/check.sh cost      the time and the memory the worst messages
+#                                 take in each step that looks at them, up to
+#                                 what the spam filter makes of them, against
+#                                 the bounds of each (the nightly workflow)
 #   sh scripts/check.sh corpus    the points of the content layer on the
 #                                 messages of crates/spam/tests/corpus, with
 #                                 the shares in Junk, and those with all the
@@ -50,9 +48,10 @@
 #                                 Mailbox of as many (the nightly workflow)
 #   sh scripts/check.sh burst     the memory of the release binary under a
 #                                 burst of mail on port 25, against the
-#                                 ceiling of NFR-2, and whether messages are
-#                                 read beside mail that keeps coming (the
-#                                 nightly workflow)
+#                                 ceiling of NFR-2, also when no nameserver
+#                                 answers, and whether messages are read
+#                                 beside mail that keeps coming (the nightly
+#                                 workflow)
 #   sh scripts/check.sh sign-ins  what a flood of guesses leaves of the
 #                                 release binary on two cores, against NFR-2
 #                                 and NFR-3, and whether the time of a
@@ -265,7 +264,7 @@ COPY_FRONTEND='copy_frontend() {
 
 # Also prefixed to every container script: runs the test command after `--`
 # and fails unless each name before it matched a test that ran, since cargo
-# test passes when a filter matches none.
+# test passes when a filter matches none, or one that is ignored.
 RUN_TESTS_NAMED='run_tests_named() {
   names=""
   while [ "$1" != -- ]; do names="$names $1"; shift; done
@@ -276,6 +275,10 @@ RUN_TESTS_NAMED='run_tests_named() {
   for name in $names; do
     if ! grep -q "^test [^ ]*$name" /tmp/tests.log; then
       echo "no test matches the name $name" >&2
+      return 1
+    fi
+    if grep -q "^test [^ ]*$name.* \.\.\. ignored" /tmp/tests.log; then
+      echo "a test that matches the name $name was ignored" >&2
       return 1
     fi
   done

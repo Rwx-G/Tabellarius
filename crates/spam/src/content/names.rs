@@ -158,12 +158,6 @@ pub(super) fn are_related(one: &str, other: &str) -> bool {
     registered(one) == registered(other)
 }
 
-/// The address `host` is, when it is no name.
-pub(super) fn address_of(host: &str) -> Option<IpAddr> {
-    let inside = host.strip_prefix('[').and_then(|it| it.strip_suffix(']'));
-    inside.unwrap_or(host).parse().ok()
-}
-
 /// Whether `address` is of the network of its reader, such as that of a printer
 /// that sends its reports.
 pub(super) fn is_near(address: IpAddr) -> bool {
@@ -274,6 +268,8 @@ pub(super) fn shown_in(text: &str) -> Option<Address> {
 
 #[cfg(test)]
 mod tests {
+    use tabellarius_types::registered::address_of;
+
     use super::*;
 
     #[test]

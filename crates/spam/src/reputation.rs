@@ -30,8 +30,9 @@
 //!
 //! # What a caller need not know
 //!
-//! A layer gives all it wants to know of one message to [`Reputation::ask`],
-//! which asks everything at the same time and ends within the time of a layer.
+//! A layer gives all it wants to know of one message to [`Reputation::ask`], or to
+//! [`Reputation::ask_until`] when it has less time than a layer has. Everything is
+//! asked at the same time, and is over within that time.
 //! It leaves out what no service is to learn: an address that is not public,
 //! and the domains of this server. It writes each domain as each service holds
 //! it, and asks once about what comes several times.

@@ -128,7 +128,7 @@ fn before<'n>(name: &'n str, ending: &str) -> Option<&'n str> {
 /// assert_eq!(registered("shop.example.co.uk"), "example.co.uk");
 /// ```
 pub fn registered(host: &str) -> &str {
-    if is_address(host) {
+    if address_of(host).is_some() {
         return host;
     }
     let last_label = |name: &str| name.rfind('.').map_or(0, |at| at + 1);
@@ -155,7 +155,7 @@ pub fn registered(host: &str) -> &str {
 /// assert_eq!(before_the_ending("example.org.github.io"), "example.org");
 /// ```
 pub fn before_the_ending(host: &str) -> &str {
-    if is_address(host) {
+    if address_of(host).is_some() {
         return "";
     }
     let ending = registered(host).split_once('.');
@@ -164,10 +164,10 @@ pub fn before_the_ending(host: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// Whether `host` is an address and no name.
-fn is_address(host: &str) -> bool {
+/// The address `host` is, in brackets or not, when it is no name.
+pub fn address_of(host: &str) -> Option<IpAddr> {
     let inside = host.strip_prefix('[').and_then(|it| it.strip_suffix(']'));
-    inside.unwrap_or(host).parse::<IpAddr>().is_ok()
+    inside.unwrap_or(host).parse().ok()
 }
 
 #[cfg(test)]

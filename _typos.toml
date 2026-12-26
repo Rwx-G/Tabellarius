@@ -63,8 +63,6 @@ extend-ignore-re = [
     # The `pn` (pane) class of a UX mockup's stylesheet.
     "\\.pn\\b",
     "class=\"pn\"",
-    # The domain of a French mail provider.
-    "\\bnumericable\\.fr\\b",
     # The end of "expression", whose x is written as an escape of CSS.
     "e\\\\\\\\78 pression",
     # The host of the pages of a design service.

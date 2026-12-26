@@ -44,6 +44,9 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
         protected,
         author,
         warnings,
+        pictures,
+        not_looked_at,
+        facts_left_out,
         layers,
         signals,
         left_out,
@@ -60,6 +63,9 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             protected,
             author,
             warnings,
+            pictures_without_hash,
+            not_looked_at,
+            facts_left_out,
             layers,
             signals,
             signals_left_out,
@@ -75,6 +81,9 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             *protected,
             author,
             warnings,
+            pictures_without_hash,
+            not_looked_at,
+            *facts_left_out,
             layers,
             signals,
             *signals_left_out,
@@ -123,6 +132,26 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
     }
     for warning in warnings {
         writeln!(formatter, "    warning        {}", OneLine(warning))?;
+    }
+    for (kind, count) in pictures {
+        let kind = OneLine(kind);
+        writeln!(
+            formatter,
+            "    pictures       {count} without a fingerprint: {kind}"
+        )?;
+    }
+    for cause in not_looked_at {
+        let cause = OneLine(cause);
+        writeln!(
+            formatter,
+            "    pictures       not all were looked for: {cause}"
+        )?;
+    }
+    if facts_left_out > 0 {
+        writeln!(
+            formatter,
+            "    facts          {facts_left_out} left out, for want of room"
+        )?;
     }
     if layers.is_empty() {
         writeln!(formatter, "    layers         none was in service")?;
@@ -305,6 +334,9 @@ mod tests {
             protected: false,
             author: Some("not-known".to_owned()),
             warnings: Vec::new(),
+            pictures_without_hash: Vec::new(),
+            not_looked_at: Vec::new(),
+            facts_left_out: 0,
             layers,
             signals,
             signals_left_out: 0,
@@ -347,6 +379,9 @@ mod tests {
             protected,
             author,
             warnings,
+            pictures_without_hash,
+            not_looked_at,
+            facts_left_out,
             signals_left_out,
             authentication,
             text_hash,
@@ -362,6 +397,9 @@ mod tests {
             *withheld_deferral = true;
             *text_hash = Some("T12D".to_owned());
             warnings.push("mixed-scripts".to_owned());
+            pictures_without_hash.push(("too_many".to_owned(), 2));
+            not_looked_at.push("later_frames".to_owned());
+            *facts_left_out = 5;
             let property = |name: &str, value: &str| (name.to_owned(), value.to_owned());
             authentication.push(MethodView {
                 method: "dkim".to_owned(),
@@ -380,6 +418,9 @@ mod tests {
             "    not deferred   though it could be",
             "    author         known or not: the account could not say",
             "    warning        mixed-scripts",
+            "    pictures       2 without a fingerprint: too_many",
+            "    pictures       not all were looked for: later_frames",
+            "    facts          5 left out, for want of room",
             "    layer          links",
             "    layer          reputation, not evaluated: late",
             "    signal       7.50  links: shortened (a\\u{1b}[2Jb)",

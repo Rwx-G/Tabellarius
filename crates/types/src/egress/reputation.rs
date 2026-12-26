@@ -466,10 +466,7 @@ impl Service {
     pub fn refuses_addresses(&self) -> bool {
         let holds_addresses =
             |(asked, _): &(Asked, SelfTest)| matches!(asked, Asked::Ipv4 | Asked::Ipv6);
-        let is_high = |class| class == Class::High;
-        self.asked.iter().any(holds_addresses)
-            && (self.codes.listings.iter().any(|code| is_high(code.class))
-                || self.codes.bits.iter().any(|bit| is_high(bit.class)))
+        self.asked.iter().any(holds_addresses) && self.codes.highest() == Some(Class::High)
     }
 
     /// What its terms allow `install_type`.

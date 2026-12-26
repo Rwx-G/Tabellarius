@@ -200,12 +200,8 @@ async fn it_learns_and_its_mail_is_judged_by_that() {
     let first = judged(6, spam).await;
     assert!(!is_waiting().await);
     assert_eq!(first.signals, []);
-    assert!(
-        first
-            .layers
-            .iter()
-            .all(|layer| layer.not_evaluated.is_none())
-    );
+    let causes = first.layers.iter().map(|layer| &layer.not_evaluated);
+    assert_eq!(causes.collect::<Vec<_>>(), [&None]);
 
     // The first message was there before the table.
     let examples = [(1, Label::Wanted, wanted), (6, Label::Spam, spam)];

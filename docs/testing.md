@@ -16,11 +16,11 @@ Author: Romain G.
 | powerloss | `sh scripts/check.sh powerloss` | `release.yml`, with 100 power cuts | the power cuts through LazyFS, of mixed writes and of the server while it receives mail (below) |
 | fuzz | `sh scripts/check.sh fuzz` | `nightly.yml`, 600 seconds a target | every fuzz target for `TABELLARIUS_FUZZ_SECONDS` seconds each (below) |
 | startup | `sh scripts/check.sh startup` | `nightly.yml` | the start of the release binary against the limit of NFR-7 (Process tests, below) |
-| cost | `sh scripts/check.sh cost` | `nightly.yml` | the time and the memory the largest messages take to be read, and the worst pages to be cleaned, the worst files to be examined, against their bounds, and what the spam filter reads of the texts of a message (Message reading tests, File and archive tests, Message HTML tests and Spam filter tests, below) |
+| cost | `sh scripts/check.sh cost` | `nightly.yml` | the time and the memory the worst messages take in each step that looks at them, up to what the spam filter makes of them, against the bounds of each (Message reading tests, File and archive tests, Message HTML tests and Spam filter tests, below) |
 | corpus | `sh scripts/check.sh corpus` | `nightly.yml` | the points the content layer of the spam filter gives to the messages of `crates/spam/tests/corpus`, with the shares in Junk, and those with all the layers by what an account learned; and how many messages of `crates/spam/tests/relationship_corpus` are in Junk, flagged and missed; the pr tier runs the same tests without their output (Spam filter tests, below) |
 | throughput | `sh scripts/check.sh throughput` | `nightly.yml` | the deliveries two cores sustain, against the rate of NFR-4 (Delivery tests, below) |
 | latency | `sh scripts/check.sh latency` | `nightly.yml` | what a search takes in an account of 50,000 messages, against the limits of NFR-6, and a sort and the Conversations of all of them (Search tests, below); and what a client that comes back to a Mailbox of as many waits for what it missed (`crates/imap/tests/latency.rs`) |
-| burst | `sh scripts/check.sh burst` | `nightly.yml` | the memory of the release binary under a burst of mail on port 25, against the ceiling of NFR-2, and whether the burst was carried (Tests of port 25, below) |
+| burst | `sh scripts/check.sh burst` | `nightly.yml` | the memory of the release binary under a burst of mail on port 25, against the ceiling of NFR-2, and whether the burst was carried, also when no nameserver answers; and whether messages are read beside it (Tests of port 25, below) |
 | sign-ins | `sh scripts/check.sh sign-ins` | `nightly.yml` | a flood of guesses at passwords against the release binary on two cores, and whether the time of a refusal tells which addresses have an account (Tests of the sign-ins, below) |
 | memory | `sh scripts/check.sh memory` | `nightly.yml` | the memory of the release binary while the reference load does nothing, against the ceiling of NFR-1 (Memory of the idle server, below) |
 | cov | `sh scripts/check.sh cov` | `nightly.yml` | line coverage of the workspace tests with `cargo llvm-cov`, reported without a threshold (below) |
@@ -92,7 +92,7 @@ Randomized tests print their seed when they fail and take it back from an enviro
   TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed> sh scripts/check.sh kills
   ```
 
-  The loops of account creations (`crates/directory/tests/durability.rs`), of deliveries (`crates/delivery/tests/durability.rs`), of inbound messages (`crates/queue/tests/durability.rs`), of their fan-out (`crates/delivery/tests/fan_out_durability.rs`) and of received mail (`crates/tabellarius/src/process_tests/inbound.rs`) print their own seeds in the same way and take them back from the same variable. The seed fixes when each kill lands, not what the child was doing then.
+  Every other loop of the tier prints its own seeds in the same way and takes them back from the same variable. The seed fixes when each kill lands, not what the child was doing then.
 
 ## Durability loop
 
@@ -156,20 +156,20 @@ On a development machine in December 2026 no kind of address took a microsecond 
 
 A progressive JPEG and an animated WebP of 4 megapixels do not fit in `SANDBOX_CHILD_ANON_BYTES` and are `unknown`. A child is confined and ready 1.0 ms after its start at the median, 1.7 ms at the 99th percentile.
 
-**What the hash finds** is measured by `crates/sandbox/src/hash_tests.rs` on pictures it makes: textures, gradients, shapes and pages of text. Its tests print the figures with `--nocapture`. In December 2026, of 2.27 million pairs of different pictures 1 passed for copies, and 3,167 shared a band. Of the copies at least 98 in 100 were known again when they were encoded again, scaled, or given noise, another brightness or a changed line. Most of the gradients, and one texture in six, have too little detail and are `faint`. Of 19,900 pairs of pages of one template with other texts, 53 passed for copies and 5,095 shared a band.
+**What the hash finds** is measured by `crates/sandbox/src/hash_tests.rs` on pictures it makes: textures, gradients, shapes and pages of text. Its tests print the figures with `--nocapture`. In December 2026, of 2.27 million pairs of different pictures 1 passed for copies. Of the copies at least 98 in 100 were known again when they were encoded again, scaled, or given noise, another brightness or a changed line. Most of the gradients, and one texture in six, have too little detail and are `faint`. Of 19,900 pairs of pages of one template with other texts, 53 passed for copies.
 
 What a sender does on purpose, of 141 pictures (`CHANGES`):
 
-| | Known again | A band in common |
-| --- | --- | --- |
-| JPEG 50 | 100% | 100% |
-| Border of 2% or 5% | 100% | 100% |
-| Border of 5%, then JPEG 50 | 90% | 90% |
-| Strip of 5% on the left, of 10% below | 99% | 99% |
-| 3% cut off on the left | 100% | 92% |
-| Beside its mirror image | 93% | 93% |
-| A picture with its mirror image or its half turn, JPEG 50, against the same | 91 to 96% | 91 to 96% |
-| Beside itself, inverted | 0% | 2% at most |
+| | Known again |
+| --- | --- |
+| JPEG 50 | 100% |
+| Border of 2% or 5% | 100% |
+| Border of 5%, then JPEG 50 | 90% |
+| Strip of 5% on the left, of 10% below | 99% |
+| 3% cut off on the left | 100% |
+| Beside its mirror image | 93% |
+| A picture with its mirror image or its half turn, JPEG 50, against the same | 91 to 96% |
+| Beside itself, inverted | 0% |
 
 A hash has two looks at a picture, whole and within its borders, since a noise or a changed pixel in a border changes what is within. Before that, 6% of the pictures with a border of 5% were known, and a picture beside its mirror image had no hash at all.
 
@@ -345,7 +345,7 @@ Set by hand or by the workflows:
 | `TABELLARIUS_RECOVERY_BYTES` | `the_recovery_time` | Blob bytes of the account whose recovery is timed; 32 MiB when unset, 5,000,000,000 in the nightly job |
 | `TABELLARIUS_POWER_CUTS` | the power-loss tests | Number of power cuts of each; 5 when unset, 100 in the release job |
 | `TABELLARIUS_FUZZ_SECONDS` | fuzz tier | Seconds of fuzzing per target, a whole number above zero (anything else fails the tier); 600 when unset |
-| `TABELLARIUS_TARGET_VOLUME` | `scripts/check.sh` | Docker volume of the build output, `tabellarius-target` when unset, so that two work trees are checked at once |
+| `TABELLARIUS_TARGET_VOLUME` | `scripts/check.sh`, `scripts/score-mail.sh` | Docker volume of the build output, `tabellarius-target` when unset, so that two work trees are checked at once |
 | `TABELLARIUS_CACHE_DIR` | `scripts/check.sh` | Absolute host directory whose `target`, `cargo-registry` and `advisory-db` replace the Docker volumes; set by the workflows |
 | `TABELLARIUS_WRITE_FIXTURES` | `crates/spam/src/authentication/tests.rs` | Rewrite the signed messages of `crates/spam/tests/fixtures`, then rewrite the seeds that hold them |
 | `TABELLARIUS_WRITE_SEEDS` | `fuzz/tests/seeds.rs` | `derived` or `all`: rewrite the fuzz seeds instead of only checking them (Fuzzing, below) |

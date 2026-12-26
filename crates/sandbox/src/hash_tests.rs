@@ -284,10 +284,6 @@ fn for_each<T: Send>(count: u64, work: impl Fn(u64) -> T + Sync) -> Vec<T> {
     })
 }
 
-fn share_a_band(one: ImageHash, two: ImageHash) -> bool {
-    one.bands().iter().any(|band| two.bands().contains(band))
-}
-
 /// Given as many different pictures, at most one pair in 100,000 passes for
 /// copies.
 #[test]
@@ -304,7 +300,7 @@ fn different_pictures_are_not_taken_for_copies() {
     println!("plain textures, gradients, shapes and texts: {plain:?}");
     let hashes: Vec<ImageHash> = hashed.into_iter().filter_map(|(_, hash)| hash).collect();
     assert!(hashes.len() as u64 >= PICTURES, "{}", hashes.len());
-    let (mut pairs, mut taken, mut banded, mut nearest) = (0_u64, 0_u64, 0_u64, u32::MAX);
+    let (mut pairs, mut taken, mut nearest) = (0_u64, 0_u64, u32::MAX);
     let mut near = [0_u64; HASH_BYTES * 4 + 1];
     for (index, one) in hashes.iter().enumerate() {
         for two in &hashes[..index] {
@@ -313,12 +309,11 @@ fn different_pictures_are_not_taken_for_copies() {
             nearest = nearest.min(distance);
             pairs += 1;
             taken += u64::from(one.is_copy_of(*two));
-            banded += u64::from(share_a_band(*one, *two));
         }
     }
     let first: Vec<_> = near.iter().take(100).collect();
     println!(
-        "{pairs} pairs: {taken} within {COPY_BITS_MAX} bits, the nearest {nearest}; {banded} with a band in common\n{first:?}"
+        "{pairs} pairs: {taken} within {COPY_BITS_MAX} bits, the nearest {nearest}\n{first:?}"
     );
     assert!(taken * 100_000 <= pairs, "{taken} of {pairs} pairs");
 }
@@ -338,14 +333,13 @@ fn copies_of_a_picture_are_known_again() {
             .map(|(how, copy)| {
                 let copy = hash(&copy);
                 let distance = copy.map_or(u32::MAX, |copy| first.distance(copy));
-                let banded = copy.is_some_and(|copy| share_a_band(first, copy));
-                (number % 4, how, distance, banded)
+                (number % 4, how, distance)
             })
             .collect()
     });
     let made: Vec<_> = made.into_iter().flatten().collect();
     assert!(made.len() as u64 > PICTURES * 4, "too few are not plain");
-    let mut kinds: Vec<&str> = made.iter().map(|&(_, how, ..)| how).collect();
+    let mut kinds: Vec<&str> = made.iter().map(|&(_, how, _)| how).collect();
     kinds.sort_unstable();
     kinds.dedup();
     for how in kinds {
@@ -356,9 +350,8 @@ fn copies_of_a_picture_are_known_again() {
             .iter()
             .filter(|copy| copy.2 <= COPY_BITS_MAX)
             .count();
-        let banded = distances.iter().filter(|copy| copy.3).count();
         println!(
-            "{how}: {known} of {count} known, {banded} by a band; median {}, 95 in 100 {}, farthest {}",
+            "{how}: {known} of {count} known; median {}, 95 in 100 {}, farthest {}",
             distances[count / 2].2,
             distances[count * 95 / 100].2,
             distances[count - 1].2
@@ -385,9 +378,8 @@ fn golden() -> RgbaImage {
     })
 }
 
-/// The hash of one picture as the first version has it, and what its bands
-/// start with. Another one here means that a store of them matches nothing any
-/// more: the version has to move with it.
+/// The hash of one picture as the first version has it. Another one here means
+/// that a store of them matches nothing any more: the version has to move with it.
 #[test]
 fn a_picture_keeps_its_hash() {
     let mut file = Cursor::new(Vec::new());
@@ -404,8 +396,6 @@ fn a_picture_keeps_its_hash() {
         text,
         "0380fbc7dc3bb3c78003f3c3ac91d78077c0aef81c7e0c45f382dc55d1aba837639e88f71463a39f03ff88b7d503f701fe001cf8c30fe30710ff00fe23dc5548"
     );
-    let first = hash.bands()[0].get();
-    assert_eq!(format!("{first:08x}"), "01008003");
 }
 
 /// Of a pattern that gets weaker, the hash is there down to a known strength.
@@ -619,21 +609,13 @@ fn decoded(file: &[u8]) -> RgbImage {
 type Change = fn(&RgbImage) -> RgbImage;
 
 /// What a sender may do to a picture so that it is not known again: what was
-/// done, to which picture it is compared, how many in 100 have to be known, and
-/// how many to share a band.
-const CHANGES: [(&str, Change, Change, usize, usize); 13] = [
-    (
-        "JPEG 50",
-        |p| decoded(&jpeg(p, 50)),
-        RgbImage::clone,
-        95,
-        95,
-    ),
+/// done, to which picture it is compared, and how many in 100 have to be known.
+const CHANGES: [(&str, Change, Change, usize); 13] = [
+    ("JPEG 50", |p| decoded(&jpeg(p, 50)), RgbImage::clone, 95),
     (
         "a border of 2 %",
         |p| framed(p, sides(p, 50)),
         RgbImage::clone,
-        95,
         95,
     ),
     (
@@ -641,13 +623,11 @@ const CHANGES: [(&str, Change, Change, usize, usize); 13] = [
         |p| framed(p, sides(p, 20)),
         RgbImage::clone,
         95,
-        95,
     ),
     (
         "a border of 5 %, JPEG 50",
         |p| decoded(&jpeg(&framed(p, sides(p, 20)), 50)),
         RgbImage::clone,
-        80,
         80,
     ),
     (
@@ -655,13 +635,11 @@ const CHANGES: [(&str, Change, Change, usize, usize); 13] = [
         |p| framed(p, [p.width() / 20, 0, 0, 0]),
         RgbImage::clone,
         95,
-        95,
     ),
     (
         "a strip of 10 % below",
         |p| framed(p, [0, 0, 0, p.height() / 10]),
         RgbImage::clone,
-        95,
         95,
     ),
     (
@@ -669,13 +647,11 @@ const CHANGES: [(&str, Change, Change, usize, usize); 13] = [
         |p| cut(p, 3),
         RgbImage::clone,
         95,
-        85,
     ),
     (
         "beside its mirror image",
         |p| beside(p, &flip_horizontal(p)),
         RgbImage::clone,
-        85,
         85,
     ),
     (
@@ -683,13 +659,11 @@ const CHANGES: [(&str, Change, Change, usize, usize); 13] = [
         |p| decoded(&jpeg(&mirrored(p), 50)),
         mirrored,
         85,
-        85,
     ),
     (
         "above its mirror image, JPEG 50",
         |p| decoded(&jpeg(&reflected(p), 50)),
         reflected,
-        85,
         85,
     ),
     (
@@ -697,11 +671,10 @@ const CHANGES: [(&str, Change, Change, usize, usize); 13] = [
         |p| decoded(&jpeg(&turned(p), 50)),
         turned,
         85,
-        85,
     ),
     // Nothing is claimed of these two.
-    ("beside itself", |p| beside(p, p), RgbImage::clone, 0, 0),
-    ("inverted", inverted, RgbImage::clone, 0, 0),
+    ("beside itself", |p| beside(p, p), RgbImage::clone, 0),
+    ("inverted", inverted, RgbImage::clone, 0),
 ];
 
 fn sides(picture: &RgbImage, part: u32) -> [u32; 4] {
@@ -750,15 +723,10 @@ fn what_hides_a_picture_from_its_hash_is_known() {
         }
         CHANGES
             .iter()
-            .map(|(_, change, to, ..)| {
+            .map(|(_, change, to, _)| {
                 let changed = hash(&png(&change(&picture)));
                 let (one, two) = hash(&png(&to(&picture))).zip(changed)?;
-                let common = two
-                    .bands()
-                    .iter()
-                    .filter(|band| one.bands().contains(band))
-                    .count();
-                Some((one.is_copy_of(two), common))
+                Some(one.is_copy_of(two))
             })
             .collect()
     });
@@ -768,28 +736,23 @@ fn what_hides_a_picture_from_its_hash_is_known() {
         .collect();
     let count = found.len();
     assert!(count > 100, "too few are looked at");
-    for (index, (how, _, _, known_min, banded_min)) in CHANGES.iter().enumerate() {
+    for (index, (how, _, _, known_min)) in CHANGES.iter().enumerate() {
         let of_this: Vec<_> = found.iter().filter_map(|found| found[index]).collect();
-        let known = of_this.iter().filter(|(known, _)| *known).count();
-        let banded = of_this.iter().filter(|(_, common)| *common > 0).count();
+        let known = of_this.iter().filter(|known| **known).count();
         let without = count - of_this.len();
-        println!("{how}: {known} of {count} known, {banded} by a band; {without} without a hash");
+        println!("{how}: {known} of {count} known; {without} without a hash");
         assert!(
             known * 100 >= count * known_min,
             "{how}: {known} of {count}"
-        );
-        assert!(
-            banded * 100 >= count * banded_min,
-            "{how}: {banded} of {count}"
         );
         assert!(without * 100 <= count * 2, "{how}: {without} of {count}");
     }
 }
 
-/// Pages of one template with another text are different pictures, and look the
-/// same: what a layer may not rest on.
+/// Pages of one template with another text are different pictures, and some pass
+/// for copies: what a layer may not rest on.
 #[test]
-fn pages_of_one_template_share_bands() {
+fn few_pages_of_one_template_are_taken_for_copies() {
     let page = |number| {
         let mut random = Random(number);
         let mut page = RgbImage::from_fn(600, 400, |x, y| {
@@ -810,44 +773,17 @@ fn pages_of_one_template_share_bands() {
     let hashes: Vec<_> = (0..200)
         .map(|number| hash(&png(&page(number))).expect("a hash"))
         .collect();
-    let (mut pairs, mut taken, mut banded) = (0, 0, 0);
+    let (mut pairs, mut taken) = (0, 0);
     for (index, one) in hashes.iter().enumerate() {
         for two in &hashes[..index] {
             pairs += 1;
             taken += u32::from(one.is_copy_of(*two));
-            banded += u32::from(share_a_band(*one, *two));
         }
     }
-    println!(
-        "one template: {pairs} pairs, {taken} taken for copies, {banded} with a band in common"
-    );
+    println!("one template: {pairs} pairs, {taken} taken for copies");
     assert!(taken * 100 <= pairs, "{taken} of {pairs}");
-    // Should they stop to, the threat model says too much.
-    assert!(banded * 10 > pairs, "{banded} of {pairs}");
-}
-
-/// Each bit of a look is in one band, and two bands with the same bits in
-/// another place are two.
-#[test]
-fn every_bit_is_in_a_band_that_says_its_place() {
-    let hash = |look: [u8; HASH_BYTES / 2]| {
-        ImageHash::from_bytes([look, look].as_flattened().try_into().expect("two looks"))
-    };
-    let blank = hash([0; HASH_BYTES / 2]).bands();
-    let mut places: Vec<_> = blank.iter().map(|band| band.get()).collect();
-    places.sort_unstable();
-    places.dedup();
-    assert_eq!(places.len(), blank.len());
-    for bit in 0..HASH_BYTES / 2 * 8 {
-        let mut look = [0; HASH_BYTES / 2];
-        look[bit / 8] = 1 << (bit % 8);
-        let bands = hash(look).bands();
-        let kept = bands.iter().filter(|band| blank.contains(band)).count();
-        assert_eq!((bands.len(), kept), (blank.len(), blank.len() - 1), "{bit}");
-    }
-    // Of a picture with a border, those of both looks.
-    let bordered = ImageHash::from_bytes(std::array::from_fn(|at| u8::try_from(at).expect("few")));
-    assert_eq!(bordered.bands().len(), 2 * blank.len());
+    // Should none be, the threat model says too much.
+    assert!(taken > 0);
 }
 
 /// The memory a decoder may take is what the file leaves of that of the child:

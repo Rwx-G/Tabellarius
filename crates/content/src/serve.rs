@@ -185,11 +185,6 @@ impl Content {
         }))
     }
 
-    /// What signs the URLs that this answers.
-    pub fn urls(&self) -> &ContentUrls {
-        &self.0.urls
-    }
-
     /// The answer to `request`, whose host is the content host. It has the
     /// headers of [`protected`].
     pub async fn answer(&self, request: Request) -> Response {

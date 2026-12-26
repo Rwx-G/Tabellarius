@@ -799,7 +799,7 @@ impl Protection for Proven {
         _: AccountId,
         found: &ServerFindings,
     ) -> Result<Standing, Cause> {
-        Ok(if found.facts().has_token("proven") {
+        Ok(if found.facts().tokens() == ["proven"] {
             Standing::Known(ALIGNED)
         } else {
             Standing::NotKnown
@@ -842,7 +842,7 @@ impl AccountLayer for Follows {
         _: &Compute,
     ) -> Result<AccountReport, Cause> {
         let report = AccountReport::new();
-        Ok(if earlier.facts().has_token("example.net") {
+        Ok(if earlier.facts().tokens() == ["example.net"] {
             report.file_to_junk("followed", None)
         } else {
             report

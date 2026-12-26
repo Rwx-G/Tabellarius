@@ -849,12 +849,16 @@ fn the_facts_have_no_word_of_the_message() {
         "text-medium",
         "page-alone",
     ] {
-        assert!(mail.facts.has_token(wanted), "{wanted}: {tokens:?}");
+        assert!(
+            tokens.iter().any(|token| token == wanted),
+            "{wanted}: {tokens:?}"
+        );
     }
     assert_eq!(mail.facts.left_out(), 0);
-    assert!(!mail.facts.has_token("has-unsubscribe"));
+    assert!(!tokens.contains(&"has-unsubscribe".to_owned()));
     let left = page(told()).header("List-Unsubscribe: <mailto:a@shop.example>");
-    assert!(left.weighed().facts.has_token("has-unsubscribe"));
+    let left = left.weighed().facts;
+    assert!(left.tokens().contains(&"has-unsubscribe".to_owned()));
 }
 
 #[test]

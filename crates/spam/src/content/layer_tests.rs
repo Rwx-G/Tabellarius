@@ -236,7 +236,8 @@ async fn the_worst_domain_counts_once_and_the_services_are_named() {
         named(&findings),
         [("link-listed-by-several", 650, Some(detail))]
     );
-    assert!(findings.facts().has_token("link-listed-by-several"));
+    let tokens = findings.facts().tokens();
+    assert!(tokens.iter().any(|token| token == "link-listed-by-several"));
     assert_eq!(
         findings.facts().link_domains(),
         ["one.example", "two.example"]

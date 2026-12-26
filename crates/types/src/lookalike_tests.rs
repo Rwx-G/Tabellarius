@@ -403,8 +403,9 @@ fn a_skeleton_is_its_own() {
 fn no_debug_form_shows_a_name() {
     let shown = format!(
         "{:?} {:?}",
-        NameKey::of("Marie Martin"),
+        NameKey::of("Marie Martin").expect("a name"),
         DomainKey::of(&domain("example.org"))
     );
+    let shown = shown.to_lowercase();
     assert!(!shown.contains("mar") && !shown.contains("example"));
 }

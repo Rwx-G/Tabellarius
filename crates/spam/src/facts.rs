@@ -166,6 +166,43 @@ impl From<Unknown> for PictureWithoutHash {
     }
 }
 
+impl PictureWithoutHash {
+    /// Its name, in the commands and in the metric of the pictures.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Plain => "plain",
+            Self::Faint => "faint",
+            Self::Undecodable => "undecodable",
+            Self::TooLarge => "too_large",
+            Self::TooMany => "too_many",
+            Self::Died => "died",
+            Self::Garbled => "garbled",
+            Self::Late => "late",
+            Self::Busy => "busy",
+            Self::NoMemory => "no_memory",
+            Self::SlowStart => "slow_start",
+            Self::Unavailable => "unavailable",
+            Self::Stopped => "stopped",
+            Self::NotRead => "not_read",
+        }
+    }
+}
+
+impl NotLookedAt {
+    /// Its name in the commands.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Limits => "limits",
+            Self::NoMemory => "no_memory",
+            Self::Encoded => "encoded",
+            Self::Winmail => "winmail",
+            Self::MessageAsFile => "message_as_file",
+            Self::LaterFrames => "later_frames",
+        }
+    }
+}
+
 /// Two domains a reader takes for each other, as they were registered.
 ///
 /// `known` is that of somebody the account knows, or a Hosted domain. It is for the reader
@@ -367,7 +404,8 @@ impl Facts {
         &self.warnings
     }
 
-    /// The two domains its reader may take for each other, for a warning to name both.
+    /// The two domains its reader may take for each other, for a warning to name both:
+    /// the Webmail shows them, and nothing else may.
     pub fn looks_alike(&self) -> Option<&Alike> {
         self.alike.as_ref()
     }
@@ -380,11 +418,6 @@ impl Facts {
     /// The words of the layers for what it has.
     pub fn tokens(&self) -> &[String] {
         &self.tokens
-    }
-
-    /// Whether a layer said `token` of it.
-    pub fn has_token(&self, token: &str) -> bool {
-        self.tokens.iter().any(|known| known == token)
     }
 
     /// The fuzzy hash of the text it shows; none for a short one.
@@ -521,7 +554,7 @@ mod tests {
         let facts = facts.picture_hash(&[0; SPAM_PICTURE_HASH_MAX_BYTES + 1]);
         assert_eq!((facts.picture_hashes().len(), facts.left_out()), (0, 2));
         let facts = facts.token("small").and(most(9));
-        assert!(facts.has_token("small") && !facts.has_token("other"));
+        assert!(facts.tokens().iter().any(|token| token == "small"));
         let (hashes, left_out) = (facts.picture_hashes().len(), most(9).left_out());
         assert_eq!(hashes, SPAM_PICTURE_HASHES_MAX);
         assert!(facts.left_out() > left_out + 2, "the token took a place");

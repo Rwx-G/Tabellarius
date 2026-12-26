@@ -671,13 +671,9 @@ async fn a_picture_that_hangs_its_decoder_does_not_keep_the_sender_waiting() {
             assert_eq!(verdict.score, Score::points(7));
             // The layer ended by itself, and was not cut at the end of its time. How
             // long the answer took says less: the disk has a part in it.
-            assert!(
-                verdict
-                    .layers
-                    .iter()
-                    .all(|layer| layer.not_evaluated.is_none()),
-                "{took:?}: {verdict:?}"
-            );
+            let causes = verdict.layers.iter().map(|layer| &layer.not_evaluated);
+            let causes: Vec<_> = causes.collect();
+            assert_eq!(causes, [&None, &None], "{took:?}: {verdict:?}");
             assert_eq!(verdict.signals.len(), 1, "a picture is no signal");
         }
         listening.stop().await;
