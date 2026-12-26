@@ -8,20 +8,22 @@
 mod memory;
 #[path = "support/pages.rs"]
 mod pages;
+#[path = "support/processor.rs"]
+mod processor;
 
 use std::env;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use memory::peak_of;
 use pages::{SHAPES, Shape};
+use processor::processor_time;
 use tabellarius_mime::{Html, MessageUrl, RewriteUrl};
 use tabellarius_types::limits::{
     HTML_MEMORY_MAX_BYTES, HTML_SOURCE_MAX_BYTES, html_memory_max_bytes,
 };
 
-/// The most each of the three steps may take, on a machine that does nothing
-/// else.
+/// The most each of the three steps may take of a processor.
 const TIME: Duration = Duration::from_secs(1);
 
 /// How much more time a byte may take to be read and cleaned in the largest
@@ -33,7 +35,8 @@ const GROWTH: f64 = 2.0;
 const TOO_SHORT: Duration = Duration::from_millis(20);
 
 /// How many times each page is measured. The shortest time counts: what else
-/// the machine does only adds to it.
+/// the machine does only adds to it, to the time of a processor too, since the
+/// caches and the cores are shared.
 const RUNS: usize = 3;
 
 /// Answers with a signed address of the host of the images, as the image proxy
@@ -67,19 +70,17 @@ fn cost_of(page: &str) -> Cost {
     best
 }
 
-#[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
 fn cost_once(page: &str) -> Cost {
     let (mut cost, memory) = peak_of(|| {
-        let start = Instant::now();
+        let start = processor_time();
         let html = Html::read(page);
-        let read = start.elapsed();
-        let start = Instant::now();
+        let read = processor_time();
         let clean = html.clean(&mut Signed);
-        let cleaned = start.elapsed();
-        let start = Instant::now();
+        let cleaned = processor_time();
         let texts = html.texts();
+        let styled = processor_time();
         Cost {
-            times: [read, cleaned, start.elapsed()],
+            times: [read - start, cleaned - read, styled - cleaned],
             memory: 0,
             is_cut: clean.is_cut || texts.is_cut,
             written: clean.html.len(),

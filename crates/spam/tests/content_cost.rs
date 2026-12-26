@@ -8,20 +8,23 @@
 mod memory;
 #[path = "../../mime/tests/support/pages.rs"]
 mod pages;
+#[path = "../../mime/tests/support/processor.rs"]
+mod processor;
 
 use std::env;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use memory::peak_of;
 use pages::{SHAPES, filled, numbered};
+use processor::processor_time;
 use tabellarius_spam::content::Content;
 use tabellarius_types::limits::{
     SPAM_CONTENT_MAX_BYTES, SPAM_TEXT_PASSED_MAX_BYTES, SPAM_TEXT_SOURCE_MAX_BYTES,
     SPAM_TEXT_SOURCE_MIN_BYTES, spam_text_memory_bytes,
 };
 
-/// The most it may take, on a machine that does nothing else.
+/// The most it may take of a processor.
 const TIME: Duration = Duration::from_secs(1);
 
 /// How many times each message is measured: the shortest time counts, and the
@@ -173,7 +176,6 @@ fn messages() -> impl Iterator<Item = (&'static str, Mail)> {
 }
 
 /// Reads the message, prints its line of the table and checks its cost.
-#[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
 fn measure(name: &str, mail: &Mail, size: usize) {
     let mut time = Duration::ZERO;
     let (mut most, mut kept) = (0, 0);
@@ -181,9 +183,9 @@ fn measure(name: &str, mail: &Mail, size: usize) {
         let message = tabellarius_mime::read(&bytes);
         let mut shortest = Duration::MAX;
         for _ in 0..RUNS {
-            let start = Instant::now();
+            let start = processor_time();
             let (content, peak) = peak_of(|| Content::of(&message, &bytes));
-            shortest = shortest.min(start.elapsed());
+            shortest = shortest.min(processor_time() - start);
             most = most.max(peak);
             kept = kept.max(content.memory());
         }

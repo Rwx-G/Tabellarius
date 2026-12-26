@@ -7,6 +7,8 @@
 mod choice;
 #[path = "support/hostile.rs"]
 mod hostile;
+#[path = "support/processor.rs"]
+mod processor;
 #[path = "support/properties.rs"]
 mod properties;
 #[path = "support/shapes.rs"]
@@ -14,11 +16,12 @@ mod shapes;
 
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use choice::{Choice, replaced};
 use hostile::{TEXTS, list};
 use mail_parser::{Charset, HeaderForm};
+use processor::processor_time;
 use properties::{UNDECODED, check};
 use tabellarius_mime::{
     Bodies, BodyError, Content, Disposition, Header, Limit, Mailbox, Message, Part, Source,
@@ -1770,11 +1773,9 @@ fn a_header_with_openings_never_closed_is_read_in_one_pass() {
             };
             let value = piece.repeat((length - 100) / piece.len());
             let mail = format!("{name}: x; {start}{value}{end}\n\ntext");
-            #[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
-            let start = Instant::now();
+            let start = processor_time();
             check(mail.as_bytes());
-            #[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
-            let time = start.elapsed();
+            let time = processor_time() - start;
             assert!(time < TIME, "{name}, {piece:?}: {time:?}");
         }
     }
