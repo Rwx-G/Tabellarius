@@ -38,7 +38,8 @@ pub struct JudgedMessage {
 
 impl Store {
     /// The messages of `account` that `which` names, the latest first and
-    /// [`VERDICTS_SHOWN_MAX`] of them at most, each with its verdict.
+    /// [`VERDICTS_SHOWN_MAX`] of them at most, each with its verdict. One more
+    /// than that says that there are others.
     pub async fn judged_messages(
         &self,
         account: AccountId,
@@ -59,7 +60,7 @@ impl Store {
                 WhichMessage::Identifier(identifier) => {
                     let sql =
                         format!("{FOUND} WHERE header_message_id = ?1 ORDER BY id DESC LIMIT ?2");
-                    let most = i64::try_from(VERDICTS_SHOWN_MAX).unwrap_or(i64::MAX);
+                    let most = i64::try_from(VERDICTS_SHOWN_MAX + 1).unwrap_or(i64::MAX);
                     let mut select = connection.prepare(&sql)?;
                     let rows = select.query_map((identifier, most), read)?;
                     rows.collect::<Result<_, _>>()?

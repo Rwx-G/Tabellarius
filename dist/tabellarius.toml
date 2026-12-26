@@ -50,7 +50,9 @@ protocol = "http"
 address = "[::]:80"
 
 # What an Administrator opens in a browser. It is served without TLS, so on this
-# address alone: `tabellarius admin shadow label` prints how to reach it.
+# address alone: `tabellarius admin shadow label` prints how to reach it. Only the
+# service can bind a port below 1024; docs/operations/shadow-mode.md says what one
+# above lets the other users of the host do.
 [[listeners]]
 protocol = "admin"
-address = "127.0.0.1:8725"
+address = "127.0.0.1:325"

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import type { Label, LabelChange } from "../src/api.ts";
 import type { Gesture } from "../src/gestures.ts";
+import { areLettersOn, keepLetters } from "../src/keys.ts";
 
 const { Desk, SLOW_MS } = await import("../src/desk.svelte.ts");
 
@@ -56,6 +57,7 @@ class Server {
 
 let server: Server;
 let replaced: string[];
+let stored: Map<string, string>;
 let desk: InstanceType<typeof Desk>;
 const page = globalThis as Record<string, unknown>;
 
@@ -69,6 +71,11 @@ beforeEach(async () => {
       replaced.push(`${hash} after ${server.asked.length}`);
       (page.location as { hash: string }).hash = hash;
     },
+  };
+  stored = new Map();
+  page.localStorage = {
+    getItem: (name: string) => stored.get(name) ?? null,
+    setItem: (name: string, value: string) => stored.set(name, value),
   };
   desk = new Desk();
   await desk.start();
@@ -108,6 +115,20 @@ test("the token of a link leaves the address before it is sent", async () => {
   assert.deepEqual(replaced, ["#/queue after 0"]);
   assert.deepEqual(server.asked, ["/shadow/session", "/shadow/session"]);
   assert.equal(desk.door, "none");
+});
+
+test("the letters stay off when a link has the browser forget", async () => {
+  for (const isOn of [true, false]) {
+    keepLetters(localStorage, isOn);
+    page.location = { hash: "#a-token" };
+    page.fetch = (path: string, init?: RequestInit) => {
+      if (init?.method === "POST") stored.clear();
+      return server.answer(path, init);
+    };
+    await desk.start(true);
+    assert.equal(desk.door, "none");
+    assert.equal(areLettersOn(localStorage), isOn);
+  }
 });
 
 test("what something else opened asks nothing before a gesture", async () => {

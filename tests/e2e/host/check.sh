@@ -347,7 +347,7 @@ CREDENTIALS=$(tr '\0' '\n' < "/proc/$PID/environ" | sed -n 's/^CREDENTIALS_DIREC
 [ "$CREDENTIALS" = "/run/credentials/$SERVICE" ] || fail "no credential directory"
 grep -q "$KEK" "$CREDENTIALS/tabellarius-master-key" || fail "systemd did not open the credential"
 [ -s "$DATA/server.keys" ] || fail "no keys under the Master key"
-PORTS=$(sed -n 's/^address = "0\.0\.0\.0:\([0-9]*\)"$/\1/p' /etc/tabellarius/tabellarius.toml)
+PORTS=$(sed -n 's/^address = "\(0\.0\.0\.0\|127\.0\.0\.1\):\([0-9]*\)"$/\2/p' /etc/tabellarius/tabellarius.toml)
 [ "$PORTS" ] || fail "no port in the bootstrap file"
 for PORT in $PORTS; do
   run ss -Hltne "sport = :$PORT"

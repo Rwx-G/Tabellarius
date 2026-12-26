@@ -1,6 +1,9 @@
+use std::num::NonZeroU64;
+
 use tabellarius_spam::{
     AuthorProof, Decision, Facts, NotLookedAt, PictureWithoutHash, Score, Thresholds, Warning,
 };
+use tabellarius_types::id::{AllocatedId, MessageId};
 use tabellarius_types::limits::{
     ADMIN_REPLY_MAX_BYTES, AUTHENTICATION_PROPERTIES_MAX, AUTHENTICATION_RESULTS_MAX,
     INBOUND_ADDRESS_MAX_BYTES, MAILBOX_NAME_MAX_BYTES, REJECTION_DETAILS_MAX_BYTES,
@@ -102,6 +105,7 @@ fn the_largest_answers_are_within_what_a_command_reads() {
                 unicode: None,
             },
             messages: vec![message; VERDICTS_SHOWN_MAX],
+            are_others: false,
         });
     }
     let text = SpamTextView {
@@ -131,6 +135,30 @@ fn the_largest_answers_are_within_what_a_command_reads() {
             next: Some(format!("{}.{}", i64::MIN, i64::MIN)),
         });
     }
+}
+
+/// Whoever sends a message can send others with its identifier after it.
+#[test]
+fn a_message_that_others_cover_is_told_of() {
+    let shown = |count: usize| {
+        let message = |at| JudgedMessage {
+            id: MessageId::from_allocated(NonZeroU64::MIN),
+            received_at_unix_ms: at as i64,
+            places: Vec::new(),
+            verdict: None,
+        };
+        let address = AddressView {
+            address: "user01@example.org".to_owned(),
+            unicode: None,
+        };
+        let list = listed(address, (0..count).rev().map(message).collect());
+        let latest = list.messages.first().expect("one").received_at_unix_ms;
+        assert_eq!(latest, count as i64 - 1);
+        (list.messages.len(), list.are_others)
+    };
+    assert_eq!(shown(1), (1, false));
+    assert_eq!(shown(VERDICTS_SHOWN_MAX), (VERDICTS_SHOWN_MAX, false));
+    assert_eq!(shown(VERDICTS_SHOWN_MAX + 1), (VERDICTS_SHOWN_MAX, true));
 }
 
 #[test]

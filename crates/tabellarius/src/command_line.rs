@@ -591,7 +591,7 @@ pub(crate) enum SpamCommand {
         #[command(flatten)]
         account: OfAccount,
         /// The Message-ID of the message. If several have it, the latest are
-        /// shown.
+        /// shown, and whether there are others.
         #[arg(long, value_name = "ID", value_parser = NonEmptyStringValueParser::new())]
         message_id: Option<String>,
         /// The Mailbox the message is in, with `--uid`.

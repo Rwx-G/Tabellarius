@@ -4,7 +4,8 @@
 //! change needs two things that a page of somebody else cannot have a browser
 //! send: the header [`REQUEST_HEADER`], and an `Origin` that is that of the
 //! server. They are asked for before the cookie is looked at, and of every
-//! change, with a cookie or without.
+//! change, with a cookie or without. A server that has several origins takes a
+//! change from the one that its `Host` names, and not from another of them.
 //!
 //! A route is added with its [`RouteClass`] or not at all, and
 //! [`GuardedRoutes::routes`] lists them for the test that asks each of them for
@@ -63,17 +64,17 @@ pub type FindSession =
 
 /// A router that takes no route without its class.
 pub struct GuardedRoutes<S> {
-    origin: WebOrigin,
+    origins: Vec<WebOrigin>,
     find: FindSession,
     router: Router<S>,
     routes: Vec<GuardedRoute>,
 }
 
 impl<S: Clone + Send + Sync + 'static> GuardedRoutes<S> {
-    /// No route yet, for the pages of `origin`.
-    pub fn new(origin: WebOrigin, find: FindSession) -> Self {
+    /// No route yet, for the pages of `origins`.
+    pub fn new(origins: Vec<WebOrigin>, find: FindSession) -> Self {
         Self {
-            origin,
+            origins,
             find,
             router: Router::new(),
             routes: Vec::new(),
@@ -136,7 +137,7 @@ impl<S: Clone + Send + Sync + 'static> GuardedRoutes<S> {
             .router
             .fallback(async || problem(StatusCode::NOT_FOUND, None))
             .method_not_allowed_fallback(async || problem(StatusCode::METHOD_NOT_ALLOWED, None))
-            .layer(from_fn_with_state(Arc::new(self.origin), guard))
+            .layer(from_fn_with_state(self.origins.into(), guard))
             .layer(map_response(async |response: Response| private(response)))
             .with_state(state);
         GuardedRouter(router)
@@ -175,7 +176,7 @@ fn only<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a [u8]> {
     values.next().is_none().then(|| value.as_bytes())
 }
 
-async fn guard(State(origin): State<Arc<WebOrigin>>, request: Request, next: Next) -> Response {
+async fn guard(State(origins): State<Arc<[WebOrigin]>>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     // A name that leads here is not ours for that (DNS rebinding), and a proxy may
     // read two of them for another one than we do.
@@ -186,9 +187,10 @@ async fn guard(State(origin): State<Arc<WebOrigin>>, request: Request, next: Nex
     let Some(host) = host else {
         return problem(StatusCode::BAD_REQUEST, None);
     };
-    if host != origin.authority().as_bytes() {
+    let named = |origin: &&WebOrigin| origin.authority().as_bytes() == host;
+    let Some(origin) = origins.iter().find(named) else {
         return problem(StatusCode::MISDIRECTED_REQUEST, None);
-    }
+    };
     if !request.method().is_safe() {
         let is_asked = only(headers, &REQUEST_HEADER) == Some(REQUEST_HEADER_VALUE.as_bytes());
         let is_ours = only(headers, &header::ORIGIN) == Some(origin.as_str().as_bytes());

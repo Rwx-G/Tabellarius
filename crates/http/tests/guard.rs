@@ -22,6 +22,9 @@ use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:8725";
 const OURS: &str = "http://127.0.0.1:8725";
+/// The other origin of the server.
+const OTHER_HOST: &str = "127.0.0.1:325";
+const OTHER: &str = "http://127.0.0.1:325";
 
 /// How often a handler ran.
 type Runs = Arc<AtomicUsize>;
@@ -48,7 +51,8 @@ fn routes() -> GuardedRoutes<Runs> {
         extensions.insert(Found("somebody"));
         Ok(())
     };
-    GuardedRoutes::new(WebOrigin::loopback(8725), Arc::new(find))
+    let origins = [8725, 325].map(WebOrigin::loopback).to_vec();
+    GuardedRoutes::new(origins, Arc::new(find))
         .get("/page", RouteClass::Public, anybody)
         .post("/open", RouteClass::PreSession, anybody)
         .get("/both", RouteClass::Session, somebody)
@@ -92,13 +96,15 @@ const ASKED: (&str, &str) = ("tabellarius-request", "1");
 async fn a_change_needs_the_header_and_the_origin_with_a_cookie_or_without() {
     assert_eq!(ASKED.0, REQUEST_HEADER.as_str());
     let site = site();
-    let wrong: [&[(&str, &str)]; 9] = [
+    let wrong: [&[(&str, &str)]; 10] = [
         &[],
         &[ASKED],
         &[FROM_US],
         &[ASKED, ("origin", "null")],
         &[ASKED, ("origin", "http://127.0.0.1:8726")],
         &[ASKED, ("origin", "https://127.0.0.1:8725")],
+        // Whoever has the one port may not have the other.
+        &[ASKED, ("origin", OTHER)],
         &[ASKED, FROM_US, FROM_US],
         &[ASKED, ASKED, FROM_US],
         &[("tabellarius-request", "0"), FROM_US],
@@ -124,6 +130,13 @@ async fn a_change_needs_the_header_and_the_origin_with_a_cookie_or_without() {
     assert_eq!(done.await.status(), StatusCode::OK);
     let done = site.ask(&Method::POST, "/open", &[AT_US, ASKED, FROM_US]);
     assert_eq!(done.await.status(), StatusCode::OK);
+    let there = [("host", OTHER_HOST), ASKED];
+    let from = async |origin| {
+        let headers = [&there[..], &[("origin", origin)]].concat();
+        site.ask(&Method::POST, "/open", &headers).await.status()
+    };
+    assert_eq!(from(OTHER).await, StatusCode::OK);
+    assert_eq!(from(OURS).await, StatusCode::FORBIDDEN);
 }
 
 /// The guard stands before what does not exist too, whatever the method.
@@ -245,12 +258,13 @@ async fn what_the_connection_answers_is_private_or_empty() {
         ),
         ("NONSENSE\r\n\r\n".to_owned(), 400, false),
     ] {
-        let router = GuardedRoutes::<()>::new(WebOrigin::loopback(8725), Arc::new(|_, _| Ok(())))
-            .get("/slow", RouteClass::Public, async || {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            })
-            .post("/reads", RouteClass::PreSession, async |body: String| body)
-            .router(());
+        let router =
+            GuardedRoutes::<()>::new(vec![WebOrigin::loopback(8725)], Arc::new(|_, _| Ok(())))
+                .get("/slow", RouteClass::Public, async || {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                })
+                .post("/reads", RouteClass::PreSession, async |body: String| body)
+                .router(());
         let (mut client, server) = duplex(64 * 1024);
         let served = tokio::spawn(serve_connection(server, router, limits, Default::default()));
         client.write_all(request.as_bytes()).await.expect("sent");

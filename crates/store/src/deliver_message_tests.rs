@@ -437,7 +437,7 @@ fn a_verdict_files_its_message_and_is_kept_as_it_is() {
             deliver(MailboxRole::Inbox, None).await.expect("delivered");
         }
         let found = site.store().judged_messages(account(), named).await;
-        assert_eq!(found.expect("read").len(), VERDICTS_SHOWN_MAX);
+        assert_eq!(found.expect("read").len(), VERDICTS_SHOWN_MAX + 1);
         let none = WhichMessage::Identifier("two@example.org".to_owned());
         let found = site.store().judged_messages(account(), none).await;
         assert!(found.expect("read").is_empty());

@@ -49,7 +49,6 @@ use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_STORE_RESERVE, MAINTENANCE_INTERVAL,
     RUNTIME_WORKER_THREADS_MAX,
 };
-use tabellarius_types::origin::WebOrigin;
 use tabellarius_types::{Clock, SystemClock};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinSet;
@@ -346,14 +345,12 @@ impl Server {
     ) -> Result<Running, String> {
         let listeners = Listeners::open(&self.bootstrap.listeners)?;
         let refused_listeners = listeners.refused;
-        let view = listeners.admin.as_ref().map(|admin| {
-            let behind = self.bootstrap.admin_origin.clone();
-            ViewAddress {
-                origin: behind.unwrap_or_else(|| WebOrigin::loopback(admin.address.port())),
-                is_open: Arc::clone(&admin.is_open),
-            }
+        let view = listeners.admin.as_ref().map(|admin| ViewAddress {
+            port: admin.address.port(),
+            behind: self.bootstrap.admin_origin.clone(),
+            is_open: Arc::clone(&admin.is_open),
         });
-        let admin_origin = view.as_ref().map(|view| view.origin.clone());
+        let admin_origins = view.as_ref().map(ViewAddress::origins);
         let dns = Arc::new(Dns::new(tabellarius_dns::Settings {
             resolv_conf: self.resolv_conf.clone(),
             trust_anchor: TrustAnchor::root(),
@@ -425,7 +422,7 @@ impl Server {
             Arc::clone(store),
             Arc::clone(&self.clock),
             &directory.hosts().borrow().clone(),
-            admin_origin.as_ref(),
+            admin_origins.as_deref().unwrap_or_default(),
             Arc::new(ContentSite {
                 directory: Arc::clone(&directory),
                 delivery: Arc::clone(&delivery),
@@ -451,7 +448,8 @@ impl Server {
             )
             .with_content(content),
             plain: tabellarius_http::plain_web(issuance.http_challenges(), directory.hosts()),
-            admin: admin_origin.map(|origin| labeling.routes(origin).router(Arc::clone(&labeling))),
+            admin: admin_origins
+                .map(|origins| labeling.routes(origins).router(Arc::clone(&labeling))),
             tls,
             metrics: Arc::clone(&self.metrics),
             pseudonyms: Arc::clone(&self.pseudonyms),

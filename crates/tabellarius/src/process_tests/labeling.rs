@@ -13,8 +13,8 @@ use super::*;
 mod sample;
 
 /// That of the packaged file. No test that runs beside these listens on it.
-pub(super) const ADDRESS_OF_ADMIN: &str = "127.0.0.1:8725";
-const ORIGIN: &str = "http://127.0.0.1:8725";
+pub(super) const ADDRESS_OF_ADMIN: &str = "127.0.0.1:325";
+const ORIGIN: &str = "http://127.0.0.1:325";
 /// The name of the view behind a proxy, for the browsers.
 const ADMIN_HOST: &str = "admin.mx.test";
 
@@ -126,7 +126,7 @@ fn a_label_outlives_the_process_and_its_session_does_not() {
     let printed = site.administer(&["shadow", "label"]);
     let tunnel = format!(
         "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-         -L 127.0.0.1:8725:127.0.0.1:8725 <user>@{MAIL_HOST}"
+         -L 127.0.0.1:8725:127.0.0.1:325 <user>@{MAIL_HOST}"
     );
     assert!(printed.contains(&tunnel), "{printed}");
     // There is no certificate here.
@@ -171,6 +171,9 @@ fn somebody_else_has_the_port_of_the_view() {
     assert!(is_taken, "the server does not take it");
     let printed = site.administer(&["shadow", "label"]);
     assert!(printed.contains(&format!("http://{address}/shadow#")));
+    // Whoever had it may have left something in a browser.
+    let warning = format!("any user of this host can take port {}", address.port());
+    assert!(printed.contains(&warning), "{printed}");
     server.stop();
 }
 

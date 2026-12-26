@@ -19,7 +19,15 @@ impl fmt::Display for Verdicts<'_> {
         let messages = &self.0.messages;
         messages
             .iter()
-            .try_for_each(|message| write_verdict(formatter, message))
+            .try_for_each(|message| write_verdict(formatter, message))?;
+        if self.0.are_others {
+            writeln!(
+                formatter,
+                "earlier messages have this Message-ID too, which a sender can repeat to cover \
+                 one: name the one you mean by its place, with --mailbox and --uid"
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -306,6 +314,10 @@ mod tests {
     }
 
     fn shown(verdict: Verdict) -> String {
+        listed(verdict, false)
+    }
+
+    fn listed(verdict: Verdict, are_others: bool) -> String {
         let message = VerdictView {
             received_at_unix_ms: 0,
             places: vec![MessagePlace {
@@ -319,8 +331,12 @@ mod tests {
             address: "user01@example.org".to_owned(),
             unicode: None,
         };
-        let messages = vec![message];
-        Verdicts(&VerdictList { address, messages }).to_string()
+        let list = VerdictList {
+            address,
+            messages: vec![message],
+            are_others,
+        };
+        Verdicts(&list).to_string()
     }
 
     fn judged(layers: Vec<JudgedLayerView>, signals: Vec<SignalView>) -> Verdict {
@@ -448,6 +464,12 @@ mod tests {
             "though it could be: score-too-high (an account protects it, or could not say)\n";
         assert!(shown.contains(line), "{shown}");
         assert!(!shown.contains("deferred"), "{shown}");
+    }
+
+    #[test]
+    fn the_messages_left_out_are_told_of() {
+        let said = |are_others| listed(Verdict::NotJudged, are_others).contains("--uid");
+        assert!(said(true) && !said(false));
     }
 
     #[test]

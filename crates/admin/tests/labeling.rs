@@ -19,11 +19,12 @@ use tabellarius_admin::{
     DetailsView, DifferencesView, LABELING_LINK_PATH, LABELING_PATH, LabelNow, Labeled, Labeling,
     LabelingLinkMade, MESSAGE_GONE, MODE_ENDED, MessageView, NOT_LABELED, NextView, PROBLEM_CODE,
     SHADOW_PATH, SHADOW_REPORT_PATH, SampleId, SessionView, ShadowFound, Tunnel, ViewAddress,
-    WeekView, WeeksView, for_local_peer, router,
+    WeekView, WeeksView, any_user_can_take, for_local_peer, router,
 };
 use tabellarius_config::SettingsBuilder;
 use tabellarius_http::{
-    ConnectionLimits, GuardedRouter, PageFile, Pages, RouteClass, serve_connection,
+    ConnectionLimits, GuardedRouter, PageFile, Pages, REQUEST_HEADER, REQUEST_HEADER_VALUE,
+    RouteClass, serve_connection,
 };
 use tabellarius_spam::shadow::{
     self, Judged, Kept, Label, Outcome, Relabel, Report, SampledMessage, Verdict, Waits, keep,
@@ -51,7 +52,9 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const WEEK: i64 = AT - 6 * DAY_MS;
 /// From [`AT`] to a time when its week is over.
 const TO_THE_NEXT_WEEK: Duration = Duration::from_secs(8 * 24 * 60 * 60);
-const PORT: u16 = 8725;
+const PORT: u16 = 325;
+/// That of a browser on another computer.
+const TUNNEL_PORT: u16 = 8725;
 const CONTENT_HOST: &str = "content.mail.example.com";
 const TEXT: &[u8] = b"Subject: a private matter\r\n\r\nBetween us.\r\n";
 const INBOX: Outcome = Outcome::Filed(Decision::Inbox);
@@ -88,28 +91,35 @@ fn system() -> Actor {
 
 impl Site {
     async fn new(name: &str) -> Self {
-        Self::with(name, Some(origin()), Some(&PAGES)).await
+        Self::with(name, Some((PORT, None)), Some(&PAGES)).await
     }
 
-    async fn with(name: &str, origin: Option<WebOrigin>, pages: Option<&'static Pages>) -> Self {
+    /// A site whose listener has a port, behind the proxy of an origin or not.
+    async fn with(
+        name: &str,
+        listener: Option<(u16, Option<WebOrigin>)>,
+        pages: Option<&'static Pages>,
+    ) -> Self {
         let scratch = Scratch::new(name);
         let clock = Arc::new(ManualClock::new(AT));
         let store = open_store(&scratch, Arc::clone(&clock)).await;
         let mut admin = admin(SettingsBuilder::default(), &store, Arc::clone(&clock)).await;
         let host = DomainName::parse(CONTENT_HOST).expect("a name");
         let is_open = Arc::new(AtomicBool::new(true));
-        let address = origin.map(|origin| ViewAddress {
-            origin,
+        let address = listener.map(|(port, behind)| ViewAddress {
+            port,
+            behind,
             is_open: Arc::clone(&is_open),
         });
+        let origins = address
+            .as_ref()
+            .map_or_else(|| vec![origin()], ViewAddress::origins);
         let labeling = Labeling::new(store.clone(), clock.clone(), host, address, pages);
         let labeling = Arc::new(labeling.expect("a key"));
         admin.labeling = Arc::clone(&labeling);
         Self {
             socket: for_local_peer(router(admin), 1000),
-            view: labeling
-                .routes(self::origin())
-                .router(Arc::clone(&labeling)),
+            view: labeling.routes(origins).router(Arc::clone(&labeling)),
             labeling,
             is_open,
             store,
@@ -353,7 +363,7 @@ fn code(text: &str) -> String {
 async fn no_route_answers_whom_it_is_not_for() {
     let site = Site::begun("routes").await;
     let cookie = site.open().await;
-    let routes = site.labeling.routes(origin());
+    let routes = site.labeling.routes(vec![origin()]);
     let classes = routes.routes().iter().map(|route| route.class);
     let with_a_session = classes.filter(|class| *class == RouteClass::Session);
     assert!(with_a_session.count() > 5);
@@ -396,19 +406,23 @@ async fn the_command_says_what_would_fail() {
     assert!(text.contains("no sample"), "{text}");
     site.begin().await;
     let link = site.link().await;
+    let there = |port| format!("http://127.0.0.1:{port}{LABELING_PATH}#{}", token(&link));
     let tunnel = Tunnel {
         port: PORT,
+        local_port: TUNNEL_PORT,
         mail_host: "mail.example.com".to_owned(),
+        url: there(TUNNEL_PORT).into(),
     };
     assert_eq!(link.tunnel, Some(tunnel));
+    assert_eq!(link.url, there(PORT).into());
     assert_eq!(link.warnings.len(), 1, "{:?}", link.warnings);
     assert!(link.warnings[0].contains(CONTENT_HOST), "no certificate");
 
-    for (name, origin, pages, said) in [
+    for (name, listener, pages, said) in [
         ("no-listener", None, Some(&PAGES), "127.0.0.1"),
-        ("no-pages", Some(origin()), None, "no pages"),
+        ("no-pages", Some((PORT, None)), None, "no pages"),
     ] {
-        let site = Site::with(name, origin, pages).await;
+        let site = Site::with(name, listener, pages).await;
         site.begin().await;
         let (status, text) = site.ask_link().await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -420,12 +434,55 @@ async fn the_command_says_what_would_fail() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(text.contains("is not open"), "{text}");
     let behind = WebOrigin::parse("https://admin.example.org").expect("an origin");
-    let site = Site::with("behind", Some(behind), Some(&PAGES)).await;
+    let site = Site::with("behind", Some((PORT, Some(behind))), Some(&PAGES)).await;
     site.begin().await;
     let link = site.link().await;
     assert_eq!(link.tunnel, None);
     let url = link.url.expose();
     assert!(url.starts_with("https://admin.example.org/shadow#"));
+}
+
+/// Such a port is still served, and has the same number on both sides.
+#[tokio::test]
+async fn a_port_that_any_user_can_take_is_said() {
+    let first = 1024;
+    assert!(!any_user_can_take(first - 1) && any_user_can_take(first));
+    let site = Site::with("high-port", Some((first, None)), Some(&PAGES)).await;
+    site.begin().await;
+    let link = site.link().await;
+    let said = &link.warnings[1];
+    assert!(
+        said.contains("port 1024 while the server is down"),
+        "{said}"
+    );
+    let tunnel = link.tunnel.expect("a tunnel");
+    assert_eq!((tunnel.port, tunnel.local_port), (first, first));
+    assert_eq!(tunnel.url, link.url);
+}
+
+/// A browser names the port of its own computer, and is answered as one of the host.
+#[tokio::test]
+async fn the_view_is_opened_through_the_tunnel() {
+    let site = Site::begun("tunnel").await;
+    let link = site.link().await;
+    let there = format!("127.0.0.1:{TUNNEL_PORT}");
+    let ask = async |host: &str| {
+        let request = Request::post("/shadow/session")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, format!("http://{there}"))
+            .header(REQUEST_HEADER, REQUEST_HEADER_VALUE)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "token": token(&link) }).to_string()))
+            .expect("valid");
+        let response = site.view.clone().oneshot(request).await.expect("answered");
+        response.status()
+    };
+    // A page that somebody serves on that port of the host is not of this server.
+    assert_eq!(
+        ask(&format!("127.0.0.1:{PORT}")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(ask(&there).await, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -452,6 +509,8 @@ async fn a_link_opens_the_view_once() {
     let (pair, attributes) = cookie.split_once("; ").expect("attributes");
     assert!(pair.starts_with("__Host-"));
     assert_eq!(attributes, "Secure; HttpOnly; SameSite=Strict; Path=/");
+    // Never the cookies, or this one would go.
+    assert_eq!(headers["clear-site-data"], "\"cache\", \"storage\"");
     let opened = site.audited("shadow.labeling.open").await;
     let who = ("1000".to_owned(), "a browser".to_owned(), None);
     assert_eq!(opened, [who]);
@@ -1063,7 +1122,7 @@ async fn the_pages_are_there_for_anybody_and_name_the_content_host() {
     assert_eq!(ask("/assets/a.js").await.2, "plain");
     assert_eq!(ask("/assets/b.js").await.0, StatusCode::NOT_FOUND);
 
-    let without = Site::with("no-pages-at-all", Some(origin()), None).await;
+    let without = Site::with("no-pages-at-all", Some((PORT, None)), None).await;
     for path in [LABELING_PATH, "/assets/a.js"] {
         let asked = without.ask(&Method::GET, path, None, &Value::Null).await;
         assert_eq!(asked.0, StatusCode::NOT_FOUND);

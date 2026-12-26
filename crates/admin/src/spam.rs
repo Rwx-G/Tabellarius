@@ -20,7 +20,7 @@ use tabellarius_spam::{
 };
 use tabellarius_store::{Batch, DatabaseName, JudgedMessage, MailboxName, WhichMessage};
 use tabellarius_types::actor::{Actor, Origin};
-use tabellarius_types::limits::VERDICT_PLACES_SHOWN_MAX;
+use tabellarius_types::limits::{VERDICT_PLACES_SHOWN_MAX, VERDICTS_SHOWN_MAX};
 
 use crate::accounts::{AddressView, PathAccount};
 use crate::app_passwords::account_at;
@@ -70,6 +70,10 @@ pub struct VerdictList {
     /// [`VERDICTS_SHOWN_MAX`](tabellarius_types::limits::VERDICTS_SHOWN_MAX) at
     /// most.
     pub messages: Vec<VerdictView>,
+    /// Whether earlier ones have the same `Message-ID`, and are found by their
+    /// place alone. Whoever writes a message chooses it, and can send others to
+    /// cover one.
+    pub are_others: bool,
 }
 
 /// A message and why it is where it is.
@@ -459,6 +463,20 @@ async fn record(
     })
 }
 
+/// What is shown of the messages `found`, which are one more than that when there
+/// are others.
+fn listed(address: AddressView, found: Vec<JudgedMessage>) -> VerdictList {
+    VerdictList {
+        address,
+        are_others: found.len() > VERDICTS_SHOWN_MAX,
+        messages: found
+            .into_iter()
+            .take(VERDICTS_SHOWN_MAX)
+            .map(VerdictView::from)
+            .collect(),
+    }
+}
+
 pub(crate) async fn verdicts(
     peer: LocalPeer,
     State(admin): State<Arc<Admin>>,
@@ -481,11 +499,7 @@ pub(crate) async fn verdicts(
             StatusCode::NOT_FOUND,
             Some("the account has no such message: it was refused, deleted, or never received"),
         ),
-        Ok(found) => Json(VerdictList {
-            address: (&address).into(),
-            messages: found.into_iter().map(VerdictView::from).collect(),
-        })
-        .into_response(),
+        Ok(found) => Json(listed((&address).into(), found)).into_response(),
         Err(error) => store_failure(&error, "the verdicts cannot be read"),
     })
 }

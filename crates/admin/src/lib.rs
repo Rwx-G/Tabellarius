@@ -81,7 +81,7 @@ pub use labeling::{
     LABELING_PATH, LabelChange, LabelNow, Labeled, Labeling, LabelingLinkMade, LabelingLinkRequest,
     Labels, MESSAGE_GONE, MODE_ENDED, MessageView, NOT_LABELED, NextView, PROBLEM_CODE,
     ProgressView, Redemption, RowView, SampleId, SessionView, Tunnel, ViewAddress, WeekLeftView,
-    WeekView, WeeksView, WhichSampled, WhichWeek,
+    WeekView, WeeksView, WhichSampled, WhichWeek, any_user_can_take,
 };
 pub use pages::LABELING_PAGES;
 pub use principal::{LocalPeer, for_local_peer};

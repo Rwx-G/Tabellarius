@@ -61,15 +61,6 @@ impl WebOrigin {
         })
     }
 
-    /// The port of an origin made by [`WebOrigin::loopback`].
-    pub fn loopback_port(&self) -> Option<u16> {
-        let port = self.0.strip_prefix("http://")?.strip_prefix(LOOPBACK)?;
-        match port.strip_prefix(':') {
-            Some(port) => port.parse().ok(),
-            None => Some(80),
-        }
-    }
-
     /// The origin, without a final slash.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -122,10 +113,5 @@ mod tests {
         assert_eq!(own.as_str(), "http://127.0.0.1:8725");
         assert_eq!(own.authority(), "127.0.0.1:8725");
         assert_eq!(WebOrigin::loopback(80).authority(), "127.0.0.1");
-        for port in [80, 8725] {
-            assert_eq!(WebOrigin::loopback(port).loopback_port(), Some(port));
-        }
-        let behind = WebOrigin::parse("https://a.example:8725").expect("an origin");
-        assert_eq!(behind.loopback_port(), None);
     }
 }

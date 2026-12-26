@@ -35,11 +35,15 @@ const expected = [
 const ours = { [WEB_HOST]: SITE, [CONTENT_HOST]: SITE, [ADMIN_HOST]: "127.0.0.1" };
 const asked = await startTheWorld(ours, new Map(), expected);
 
-/** Runs the ssh command of `printed`, as whoever reads it would. */
+/**
+ * Runs the ssh command of `printed`, as whoever reads it would. No port of the
+ * computer of the browser is one that takes root to bind.
+ */
 async function openTheTunnel(printed) {
-  const command = /^ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127\.0\.0\.1:(\d+):127\.0\.0\.1:\d+ <user>@mx\.test$/m.exec(printed);
+  const command = /^ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127\.0\.0\.1:(\d+):127\.0\.0\.1:(\d+) <user>@mx\.test$/m.exec(printed);
   assert(command, `no command: ${printed}`);
-  const [line, port] = command;
+  const [line, port, there] = command;
+  assert(Number(there) < 1024 && Number(port) >= 1024, line);
   const [, ...words] = line.replace("<user>", "reader").split(" ");
   const tunnel = spawn("ssh", words, { stdio: "inherit" });
   const deadline = Date.now() + 20_000;

@@ -59,8 +59,8 @@ use support::{Rng, add_account, change, domain, mailbox_of, start, system};
 
 const AT: i64 = 1_796_515_200_000;
 const HOST: &str = "content.mail.example.com";
-/// Of the page that frames those of the sample.
-const ADMIN_PORT: u16 = 8725;
+/// Of the pages that frame those of the sample.
+const ADMIN_PORTS: [u16; 2] = [325, 8725];
 /// The longest wait of a test. It is no measure of speed.
 const PATIENCE: Duration = Duration::from_secs(120);
 
@@ -106,15 +106,9 @@ impl Stage {
             delivery: Arc::clone(&delivery),
         };
         let hosts = directory.hosts().borrow().clone();
-        let admin = WebOrigin::loopback(ADMIN_PORT);
+        let admin = ADMIN_PORTS.map(WebOrigin::loopback);
         let site = Arc::new(site);
-        let content = Content::new(
-            Arc::clone(&store),
-            clock.clone(),
-            &hosts,
-            Some(&admin),
-            site,
-        );
+        let content = Content::new(Arc::clone(&store), clock.clone(), &hosts, &admin, site);
         Self {
             root,
             clock,
@@ -146,7 +140,7 @@ impl Stage {
         let hosts = self.directory.hosts().borrow().clone();
         let store = Arc::clone(&self.store);
         let site = Arc::clone(&watched) as Arc<dyn Site>;
-        self.content = Content::new(store, self.clock.clone(), &hosts, None, site);
+        self.content = Content::new(store, self.clock.clone(), &hosts, &[], site);
         watched
     }
 
@@ -1346,13 +1340,14 @@ async fn a_message_of_the_sample_is_read_as_mail_is() {
     let mut headers = shown.headers().clone();
     let policy = text(&headers, "content-security-policy").to_owned();
     let mail_host = "frame-ancestors https://mail.example.com;";
-    let admin = format!("frame-ancestors http://127.0.0.1:{ADMIN_PORT};");
+    let [one, other] = ADMIN_PORTS.map(|port| format!("http://127.0.0.1:{port}"));
+    let admin = format!("frame-ancestors {one} {other};");
     assert!(policy.contains(&admin), "{policy}");
     let policy = policy.replace(&admin, mail_host).parse().expect("a value");
     headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     // The page that frames it learns that it came, which a refusal does not say.
     let told = headers.remove("timing-allow-origin").expect("an origin");
-    assert_eq!(told, format!("http://127.0.0.1:{ADMIN_PORT}"));
+    assert_eq!(told, format!("{one}, {other}"));
     assert_eq!(&headers, of_mail.headers());
     let shown = String::from_utf8(read(shown).await).expect("text");
     let picture = shown.split("src=\"").nth(1).expect("a picture");
@@ -1789,7 +1784,7 @@ async fn read_beside(flood: Flood, time: Duration) {
         stage.delivery = Arc::new(delivery);
         let hosts = stage.directory.hosts().borrow().clone();
         let (store, site) = (Arc::clone(&stage.store), Arc::new(stage.site()));
-        stage.content = Content::new(store, stage.clock.clone(), &hosts, None, site);
+        stage.content = Content::new(store, stage.clock.clone(), &hosts, &[], site);
     }
     let sink = stage.other("sink").await;
     let stage = Arc::new(stage);

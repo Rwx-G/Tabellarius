@@ -133,7 +133,7 @@ impl Display for Link<'_> {
             writeln!(formatter, "warning: {}", OneLine(warning))?;
         }
         if let Some(tunnel) = &self.0.tunnel {
-            let port = tunnel.port;
+            let (here, port) = (tunnel.local_port, tunnel.port);
             let host = OneLine(&tunnel.mail_host);
             writeln!(
                 formatter,
@@ -141,7 +141,7 @@ impl Display for Link<'_> {
             )?;
             writeln!(
                 formatter,
-                "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:{port}:127.0.0.1:{port} \
+                "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:{here}:127.0.0.1:{port} \
                  <user>@{host}"
             )?;
         }
@@ -149,6 +149,17 @@ impl Display for Link<'_> {
         writeln!(
             formatter,
             "Link to label the sample, shown this once, which works once until {until}:"
+        )?;
+        let tunnel = self.0.tunnel.as_ref();
+        let Some(tunnel) = tunnel.filter(|tunnel| tunnel.url != self.0.url) else {
+            return writeln!(formatter, "{}", self.0.url.expose());
+        };
+        writeln!(formatter, "{}", tunnel.url.expose())?;
+        writeln!(
+            formatter,
+            "Never open that one in a browser of this host, where anybody may have port {}. \
+             There it is:",
+            tunnel.local_port
         )?;
         writeln!(formatter, "{}", self.0.url.expose())
     }

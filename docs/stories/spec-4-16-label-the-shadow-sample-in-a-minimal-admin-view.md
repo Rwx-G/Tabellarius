@@ -32,8 +32,8 @@ context:
 - First limits: 200 KiB plain in all, 60 KiB of script in brotli.
 
 *Listener and link*
-- Protocol `admin`, `127.0.0.1:8725` in the packaged bootstrap file. Any address but loopback is refused until 11.4. Its origin is `http://127.0.0.1:<port>`, or the key `admin_origin` behind a TLS proxy on the host. Another `Host` gets 421.
-- `tabellarius admin shadow label` prints the link, when it ends, and `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:8725:127.0.0.1:8725 <user>@<mail host>`. It first says what would fail: no sample, listener, pages, or certificate for the content host.
+- Protocol `admin`, `127.0.0.1:325` in the packaged bootstrap file: below 1024, so that no other user of the host can have the origin while the server is down. One above is served with a warning. Any address but loopback is refused until 11.4. Its origin is `http://127.0.0.1:<port>`, or the key `admin_origin` behind a TLS proxy on the host. With a port below 1024 it also answers as `http://127.0.0.1:8725`, the end of the tunnel on the computer of the Administrator. Another `Host` gets 421.
+- `tabellarius admin shadow label` prints the link, when it ends, and `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:8725:127.0.0.1:325 <user>@<mail host>`, with the link for each side. It first says what would fail: no sample, listener, pages, or certificate for the content host.
 - The link is `<origin>/shadow#<token>`: 256 bits, 10 minutes, one use; a new one ends the one before. The page takes it out of the address bar, then posts it. No `GET` uses it up, no log has it.
 - When the cookie does not come back, the page says that this browser keeps none here, and names those that do.
 

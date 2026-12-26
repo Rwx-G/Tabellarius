@@ -209,11 +209,13 @@ fn the_report_of_the_last_mode_that_ended_is_shown() {
 #[test]
 fn the_link_comes_with_the_way_to_it() {
     let mut link = LabelingLinkMade {
-        url: "http://127.0.0.1:8725/shadow#token".to_owned().into(),
+        url: "http://127.0.0.1:325/shadow#token".to_owned().into(),
         expires_at_unix_ms: AT,
         tunnel: Some(Tunnel {
-            port: 8725,
+            port: 325,
+            local_port: 8725,
             mail_host: "mail.example.com".to_owned(),
+            url: "http://127.0.0.1:8725/shadow#token".to_owned().into(),
         }),
         warnings: vec!["no certificate".to_owned()],
     };
@@ -221,13 +223,25 @@ fn the_link_comes_with_the_way_to_it() {
     let lines: Vec<_> = shown.lines().collect();
     assert_eq!(lines[0], "warning: no certificate");
     let tunnel = "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-                  -L 127.0.0.1:8725:127.0.0.1:8725 \
+                  -L 127.0.0.1:8725:127.0.0.1:325 \
                   <user>@mail.example.com";
     assert_eq!(lines[2], tunnel);
     assert!(lines[3].contains(&Utc(AT).to_string()));
     assert_eq!(lines[4], "http://127.0.0.1:8725/shadow#token");
+    assert!(lines[5].contains("8725") && lines[5].contains("this host"));
+    assert_eq!(lines[6], "http://127.0.0.1:325/shadow#token");
+    assert_eq!(lines.len(), 7);
+
+    // With one port on both sides there is one link, and behind a proxy no tunnel.
+    let tunnel = link.tunnel.as_mut().expect("a tunnel");
+    link.url = tunnel.url.clone();
+    tunnel.port = tunnel.local_port;
+    let shown = Link(&link).to_string();
+    assert!(shown.contains("-L 127.0.0.1:8725:127.0.0.1:8725 "));
+    assert_eq!(shown.matches("#token").count(), 1, "{shown}");
     link.tunnel = None;
-    assert!(!Link(&link).to_string().contains("ssh"));
+    let shown = Link(&link).to_string();
+    assert!(!shown.contains("ssh") && shown.contains("#token"));
 }
 
 #[test]

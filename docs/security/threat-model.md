@@ -450,8 +450,9 @@ While `spam.shadow.source` names a live server, this one judges copies of its ma
 The listener `admin` serves one view, in which the sample is read and labeled (story 4.16). The attackers are the other users and programs of the host, the pages that the browser of the Administrator has open elsewhere, and the senders of the messages.
 
 - **Where it is.** On 127.0.0.1 alone, without TLS. A listener on any other address is refused, `::1` included. A request for another `Host` gets `421`, so a name of an attacker that leads to 127.0.0.1 reaches nothing.
+- **Its port.** Whoever has the port while the server is down can leave a service worker in a browser that comes then, which later answers the link in the place of the server. So the packaged port is 325, which an ordinary user cannot bind. A port above 1023 is served with a warning in the log and beside each link. The answer that opens a session has the browser forget what the origin kept (`Clear-Site-Data`). That is a second line only: it comes after the page, and WebKit keeps the worker.
 - **Who gets in.** Being on the host is no right: every route but the page, its files and the use of a link asks for the session. The link comes from the admin socket, which takes root and the service user. It has 256 bits, works once and for ten minutes, is held in memory as a MAC alone, and has its token after the `#`, which a browser sends to nobody. One session exists at a time. It opens this view and nothing else, and ends with the mode, with the process, and after some time without a change.
-- **Other pages.** The cookie is `__Host-`, `Secure`, `HttpOnly` and `SameSite=Strict`. Every request that is not a `GET` also needs a header that a form cannot send and the `Origin` of the view, whether it has a cookie or not. No `GET` changes anything, the length of the session included. A route cannot be added without saying who may ask it: the type that builds the router asks for it, and a test goes through all of them.
+- **Other pages.** The cookie is `__Host-`, `Secure`, `HttpOnly` and `SameSite=Strict`. Every request that is not a `GET` also needs a header that a form cannot send and the `Origin` that its `Host` names, whether it has a cookie or not. No `GET` changes anything, the length of the session included. A route cannot be added without saying who may ask it: the type that builds the router asks for it, and a test goes through all of them.
 - **The page.** Its policy runs only scripts with the nonce of that answer, frames the content host alone, lets nobody frame it and lets no text become HTML.
 - **What was read.** An entry of the audit log comes before the messages it is about, up to `SHADOW_READS_PER_ENTRY` of them. No entry, no message. Ids of messages are in the bodies of requests, never in an address.
 - **What the filter found** is refused until the message has a label, so that the label is not a copy of the decision.
@@ -461,6 +462,8 @@ Not protected:
 - Root and the service user of the host, who can make a link, as they can read the store.
 - A cookie knows no port: whatever else listens on 127.0.0.1 of the computer of the browser gets it with a request for the same address. Hence a session that opens this view alone.
 - With `admin_origin`, the proxy in front sees everything and is trusted.
+- The port 8725 on the computer from which an Administrator comes by `ssh`: its other users can take it while `ssh` does not run, and do there what is said above of the port. So can those of the host with a listener above 1023, or where `net.ipv4.ip_unprivileged_port_start` is 325 or less. `docs/operations/shadow-mode.md` says what to do about it.
+- The place of the Administrator in the view. Any program of the host can hold all the `ADMIN_WEB_CONNECTIONS_MAX` connections of the listener, for they all come from one address, and the view is then not reached. Mail, the admin socket and the labels that were given are not touched.
 
 ## Where the details live
 

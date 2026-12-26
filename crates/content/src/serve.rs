@@ -66,9 +66,9 @@ struct Inner {
     urls: ContentUrls,
     /// That of a page of an account, whose pictures and frame are of these hosts.
     page_policy: HeaderValue,
-    /// That of a page of the sample, whose frame is of the admin origin.
+    /// That of a page of the sample, whose frame is of an admin origin.
     sample_policy: HeaderValue,
-    /// The admin origin, when there is one.
+    /// The admin origins, when there are any.
     admin: Option<HeaderValue>,
     shares: Shares,
     /// The last message whose bytes were missed, and when.
@@ -145,13 +145,13 @@ pub fn protected(response: Response) -> Response {
 impl Content {
     /// The one of a server, for the names of `hosts`: the pages may be framed
     /// by its web host, which is the mail host, and by nothing else. Those of the
-    /// sample of the Shadow mode may be by `admin` alone, and by nothing when it is
-    /// none.
+    /// sample of the Shadow mode may be by the origins `admin` alone, and by nothing
+    /// when there are none.
     pub fn new(
         store: Arc<Store>,
         clock: Arc<dyn Clock>,
         hosts: &HostSet,
-        admin: Option<&WebOrigin>,
+        admin: &[WebOrigin],
         site: Arc<dyn Site>,
     ) -> Self {
         // `'self'` would be the origin of the page, and a page in a sandbox has
@@ -166,6 +166,13 @@ impl Content {
             // The name of a host is letters, digits, hyphens and dots.
             HeaderValue::try_from(policy).unwrap_or(FILE_POLICY)
         };
+        let admin: Vec<_> = admin.iter().map(WebOrigin::as_str).collect();
+        let framed_by = if admin.is_empty() {
+            "'none'".to_owned()
+        } else {
+            admin.join(" ")
+        };
+        let told = HeaderValue::try_from(admin.join(", ")).ok();
         let urls = ContentUrls::new(
             Arc::clone(&store),
             Arc::clone(&clock),
@@ -177,8 +184,8 @@ impl Content {
             site,
             urls,
             page_policy: policy(&format!("https://{}", hosts.mail_host())),
-            sample_policy: policy(admin.map_or("'none'", WebOrigin::as_str)),
-            admin: admin.and_then(|admin| HeaderValue::try_from(admin.as_str()).ok()),
+            sample_policy: policy(&framed_by),
+            admin: told.filter(|_| !admin.is_empty()),
             shares: Shares::default(),
             fault: Mutex::new(None),
             full: Mutex::new(None),

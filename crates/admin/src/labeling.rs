@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
-use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tabellarius_audit::{Action, NotRecorded, Target};
@@ -50,6 +50,8 @@ const COMMAND: &str = "tabellarius admin shadow label";
 /// of this one.
 const COOKIE_NAME: &str = "__Host-tabellarius-labeling";
 
+const CLEAR_SITE_DATA: HeaderName = HeaderName::from_static("clear-site-data");
+
 /// The member of a problem that says which one it is, where the view does something
 /// about it.
 pub const PROBLEM_CODE: &str = "code";
@@ -60,14 +62,56 @@ pub const MESSAGE_GONE: &str = "message_gone";
 /// The [`PROBLEM_CODE`] of a decision that is asked for before the label.
 pub const NOT_LABELED: &str = "not_labeled";
 
+/// The port that `ssh` has on the computer of an Administrator, where nobody binds
+/// one below 1024 without being its root.
+const TUNNEL_PORT: u16 = 8725;
+
+/// Whether any user of the host can listen on `port`, as Linux has it by default.
+/// Whoever did while the server was down may have left a service worker in the
+/// browser that came then, and it would answer the next link in the place of the
+/// server: an origin of loopback is one that a browser takes them from.
+pub const fn any_user_can_take(port: u16) -> bool {
+    port >= 1024
+}
+
 /// Where a browser finds the view.
 #[derive(Clone, Debug)]
 pub struct ViewAddress {
-    /// The origin of its pages.
-    pub origin: WebOrigin,
+    /// The port of its listener, on 127.0.0.1.
+    pub port: u16,
+    /// The origin of its pages when they are behind a proxy, and the only one then.
+    pub behind: Option<WebOrigin>,
     /// Whether its listener is open. While it is not, something else may have its
     /// port, and would be sent the token of a link.
     pub is_open: Arc<AtomicBool>,
+}
+
+impl ViewAddress {
+    /// The origin of its pages, for a browser that reaches the listener itself or
+    /// the proxy.
+    fn origin(&self) -> WebOrigin {
+        let own = || WebOrigin::loopback(self.port);
+        self.behind.clone().unwrap_or_else(own)
+    }
+
+    /// The port that leads to the listener from another computer, by `ssh`. No
+    /// proxy needs one.
+    fn tunnel_port(&self) -> Option<u16> {
+        let port = if any_user_can_take(self.port) {
+            self.port
+        } else {
+            TUNNEL_PORT
+        };
+        self.behind.is_none().then_some(port)
+    }
+
+    /// Every origin that a browser may have the pages from.
+    pub fn origins(&self) -> Vec<WebOrigin> {
+        let mut origins = vec![self.origin()];
+        let tunnel = self.tunnel_port().filter(|port| *port != self.port);
+        origins.extend(tunnel.map(WebOrigin::loopback));
+        origins
+    }
 }
 
 /// The labeling of the sample: the session, and what is shown in it.
@@ -103,15 +147,15 @@ impl Labeling {
         })
     }
 
-    /// The routes of the view, for the listener of `origin`.
-    pub fn routes(self: &Arc<Self>, origin: WebOrigin) -> GuardedRoutes<Arc<Self>> {
+    /// The routes of the view, for a listener that is reached as `origins`.
+    pub fn routes(self: &Arc<Self>, origins: Vec<WebOrigin>) -> GuardedRoutes<Arc<Self>> {
         use RouteClass::{PreSession, Public, Session};
         let labeling = Arc::clone(self);
         let find = move |headers: &HeaderMap, extensions: &mut Extensions| {
             extensions.insert(labeling.session(headers)?);
             Ok(())
         };
-        GuardedRoutes::new(origin, Arc::new(find))
+        GuardedRoutes::new(origins, Arc::new(find))
             .get(LABELING_PATH, Public, shell)
             .get("/assets/{name}", Public, asset)
             .post("/shadow/session", PreSession, open)
@@ -288,7 +332,8 @@ fn acting(session: &LabelingSession, headers: &HeaderMap) -> Result<Actor, Respo
 /// The link that opens the view. No other answer ever holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelingLinkMade {
-    /// The link, which works once.
+    /// The link, which works once: for a browser of the host itself when there is
+    /// a [`Tunnel`].
     pub url: SecretText,
     /// When it stops working (UTC Unix milliseconds).
     pub expires_at_unix_ms: i64,
@@ -299,13 +344,18 @@ pub struct LabelingLinkMade {
     pub warnings: Vec<String>,
 }
 
-/// A forwarded port.
+/// A forwarded port. The two may differ, and the origin of the pages has the one
+/// of the browser.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tunnel {
-    /// The port, here and there.
+    /// The port of the listener, on the server.
     pub port: u16,
+    /// The port on the computer of the browser.
+    pub local_port: u16,
     /// The name of the server.
     pub mail_host: String,
+    /// The link for a browser that comes through it.
+    pub url: SecretText,
 }
 
 /// The body that asks for a [`LabelingLinkMade`].
@@ -322,13 +372,13 @@ pub(crate) async fn make_link(
 ) -> Response {
     let labeling = &admin.labeling;
     let refused = |detail: &str| problem(StatusCode::CONFLICT, Some(detail));
-    let Some(ViewAddress { origin, is_open }) = &labeling.address else {
+    let Some(address) = &labeling.address else {
         return refused(
             "no listener serves the view: add one with the protocol `admin` to the bootstrap \
              file, on 127.0.0.1, and restart the server",
         );
     };
-    if !is_open.load(Ordering::Acquire) {
+    if !address.is_open.load(Ordering::Acquire) {
         return refused(
             "the listener of the view is not open, which the log of the server explains: \
              something else may have its port. The server tries again by itself",
@@ -373,13 +423,24 @@ pub(crate) async fn make_link(
              show none of it"
         ));
     }
+    if any_user_can_take(address.port) {
+        warnings.push(format!(
+            "any user of this host can take port {} while the server is down, and leave in a \
+             browser that comes then what reads the messages later: have the listener `admin` \
+             on a port below 1024, such as the 325 of the packaged file",
+            address.port
+        ));
+    }
     let snapshot = admin.directory.snapshot();
+    let at = |origin: WebOrigin| format!("{origin}{LABELING_PATH}#{}", link.token()).into();
     Json(LabelingLinkMade {
-        url: format!("{origin}{LABELING_PATH}#{}", link.token()).into(),
+        url: at(address.origin()),
         expires_at_unix_ms: link.expires_at_unix_ms,
-        tunnel: origin.loopback_port().map(|port| Tunnel {
-            port,
+        tunnel: address.tunnel_port().map(|local_port| Tunnel {
+            port: address.port,
+            local_port,
             mail_host: snapshot.hosts().mail_host().to_string(),
+            url: at(WebOrigin::loopback(local_port)),
         }),
         warnings,
     })
@@ -471,7 +532,11 @@ async fn open(
         return problem(StatusCode::INTERNAL_SERVER_ERROR, None);
     };
     cookie.set_sensitive(true);
-    (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
+    // What another server left there while it had the port goes, in the browsers
+    // that do as asked. A second line only: a service worker may hide this.
+    let nothing_kept = HeaderValue::from_static("\"cache\", \"storage\"");
+    let headers = [(SET_COOKIE, cookie), (CLEAR_SITE_DATA, nothing_kept)];
+    (StatusCode::NO_CONTENT, headers).into_response()
 }
 
 /// How long the session lasts, for the view to say so in time.

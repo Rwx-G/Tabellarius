@@ -1,8 +1,8 @@
 //! The network listeners of the bootstrap file, opened before the server
 //! says it is ready. A listener whose protocol this build does not serve is
 //! refused alone and in the log; one that cannot be opened stops the start, but
-//! for `admin`: its port is one that any user of the host can take, and that must
-//! not keep the mail from coming.
+//! for `admin`: its port may be one that any user of the host can take, and that
+//! must not keep the mail from coming.
 //!
 //! The web listeners, `https` and `http`, share their limits, and those of
 //! `smtp` have others: the connections open at once, and those of one address
@@ -23,6 +23,7 @@ use std::time::Duration;
 use axum::Router;
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
+use tabellarius_admin::any_user_can_take;
 use tabellarius_http::{
     AnswerTime, ConnectionLimits, GuardedRouter, SecureWeb, Served, serve_long_answers,
 };
@@ -235,6 +236,13 @@ impl Listeners {
                     tracing::error!(%protocol, %address, "listener refused: {why}");
                     opened.refused += 1;
                     continue;
+                }
+                if any_user_can_take(address.port()) {
+                    tracing::warn!(
+                        %protocol,
+                        %address,
+                        "any user of the host can take this port while the server is down, and leave in a browser that comes then what reads the messages later: use one below 1024"
+                    );
                 }
                 let listened = listen(*address);
                 opened.admin = Some(AdminListener {
@@ -878,7 +886,7 @@ mod tests {
             (Protocol::Imap(ImapPort::Tls), "0.0.0.0:143", false),
             (Protocol::Imap(ImapPort::StartTls), "[::]:143", true),
             // Nobody is to reach it.
-            (Protocol::Web(Scheme::Admin), "127.0.0.1:8725", true),
+            (Protocol::Web(Scheme::Admin), "127.0.0.1:325", true),
         ] {
             let at: SocketAddr = at.parse().expect("an address");
             assert_eq!(protocol.missed_on(&at).is_none(), is_reached, "{at}");

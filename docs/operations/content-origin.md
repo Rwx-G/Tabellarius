@@ -37,7 +37,7 @@ A URL of this host opens what it names for whoever has it, for ten minutes at th
 
 - **Do not log the path** of the requests to this host in a proxy, a load balancer or a monitoring tool. In nginx, `access_log off;` in the `server` block of the name. Mind the error log too, which repeats the request.
 - **Do not cache** the answers. They say `Cache-Control: no-store`.
-- **Leave the headers as they are.** `Content-Security-Policy`, `Referrer-Policy`, `X-Content-Type-Options`, `Cross-Origin-Resource-Policy` and `Strict-Transport-Security` protect the reader. The first one names the web host as the only page that may frame a message, and for a message of the sample of the [Shadow mode](shadow-mode.md) the origin of the listener `admin` alone.
+- **Leave the headers as they are.** `Content-Security-Policy`, `Referrer-Policy`, `X-Content-Type-Options`, `Cross-Origin-Resource-Policy` and `Strict-Transport-Security` protect the reader. The first one names the web host as the only page that may frame a message, and for a message of the sample of the [Shadow mode](shadow-mode.md) the origins of the listener `admin` alone.
 - **Pass the name of the handshake** (SNI) and the `Host` header as they came. The server answers a request for the name of its handshake alone.
 - **Let a download take its time.** The server allows for a slow link, and a proxy with a shorter limit cuts large files. It ends an answer that is read more slowly than 500 kbit/s when its time is over: at least 30 seconds for a page, and 10 minutes for a file.
 

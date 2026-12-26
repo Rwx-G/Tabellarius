@@ -10,6 +10,7 @@ import {
   type Progress,
 } from "./api.ts";
 import { type Change, type Gesture, Gestures, given, takenBack } from "./gestures.ts";
+import { areLettersOn, keepLetters } from "./keys.ts";
 import { type Conflict, type Unsaved, without } from "./saved.ts";
 import { SessionClock, type Standing } from "./session.ts";
 import { labelName, t } from "./text.ts";
@@ -128,8 +129,11 @@ export class Desk {
   }
 
   async #redeem(token: string): Promise<void> {
+    const areLetters = areLettersOn(localStorage);
     try {
       await this.api.redeem(token);
+      // The answer has the browser forget all that this origin kept.
+      if (!areLetters) keepLetters(localStorage, areLetters);
     } catch (error) {
       const failure = error instanceof ApiError ? error.failure : "refused";
       this.door = failure === "unreachable" ? "unreachable" : "refused";

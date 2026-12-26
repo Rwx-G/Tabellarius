@@ -160,7 +160,7 @@ fn the_unit_agrees_with_the_server_about_its_files() {
 }
 
 /// Where the documents and the command have a browser find it.
-const ADMIN_ADDRESS: &str = "127.0.0.1:8725";
+const ADMIN_ADDRESS: &str = "127.0.0.1:325";
 
 /// And the procedure has its Operator open the ports.
 #[test]
