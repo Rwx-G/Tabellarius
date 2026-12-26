@@ -1652,6 +1652,16 @@ fn content_url_seeds() -> BTreeMap<String, Vec<u8>> {
         ("name-header", b"a\"\r\nX: y; filename=b.exe".to_vec()),
         ("name-turned", "photo\u{202e}gpj.exe".as_bytes().to_vec()),
         ("name-long", "\u{e9}.".repeat(200).into_bytes()),
+        // Found by the fuzzer: once its end is cut, a device is left.
+        (
+            "name-device-cut",
+            [
+                "LPT\u{b2}".as_bytes(),
+                &[0xff; 91],
+                b"\xf3\0a\"\xf4\xba\xba\xfez\xba\xc2\x17\"\n\0",
+            ]
+            .concat(),
+        ),
     ]);
     for (at, purpose) in Purpose::ALL.into_iter().enumerate() {
         let object = Object {
