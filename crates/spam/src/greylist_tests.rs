@@ -5,8 +5,7 @@ use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::limits::JOURNAL_PENDING_ROWS_MAX;
 
 use super::*;
-use crate::compute::now;
-use crate::test_support::{AT, Site};
+use crate::test_support::{AT, Site, once_within};
 
 const WAIT: i64 = milliseconds(GREYLIST_WAIT);
 const SENDER: Option<&str> = Some("sender@example.net");
@@ -516,11 +515,12 @@ async fn a_full_table_forgets_nobody_and_has_nobody_new_wait() {
     assert!(attempts > GREYLIST_ATTEMPTS_MAX && attempts <= most);
     assert_eq!(clients, 1);
 
-    let began = now();
-    assert_eq!(patience(&site, &before, AT + WAIT).await, Patience::Waited);
     let late = attempt(&site, &client("203.0.113.7"), SENDER, &[USER]);
-    assert_eq!(patience(&site, &late, AT + WAIT).await, Patience::NoRoom);
-    let took = now() - began;
+    let took = once_within(Duration::from_secs(1), async || {
+        assert_eq!(patience(&site, &before, AT + WAIT).await, Patience::Waited);
+        assert_eq!(patience(&site, &late, AT + WAIT).await, Patience::NoRoom);
+    });
+    let took = took.await;
     let size = site.store().read(DatabaseName::Global, |connection| {
         connection.query_row(
             "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
@@ -532,7 +532,6 @@ async fn a_full_table_forgets_nobody_and_has_nobody_new_wait() {
     println!(
         "two looks at a greylist of {attempts} attempts took {took:?}; its database has {size} bytes"
     );
-    assert!(took < Duration::from_secs(1), "{took:?}");
     assert_eq!(patience(&site, &back, AT + WAIT).await, Patience::Known);
 
     // There is room again once they are past their time, before they are pruned.

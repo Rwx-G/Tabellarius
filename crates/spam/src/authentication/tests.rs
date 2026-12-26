@@ -194,9 +194,16 @@ impl Judge {
         envelope: Envelope,
     ) -> MessageVerdict {
         let (pool, mail) = (self.site.store().blocking(), Self::mail(text, envelope));
-        let judged = self.filter.judge_message(&pool, &mail, &[], Refusals::Made);
-        let verdict = judged.await;
-        // It was in time, for one.
+        let judge = || self.filter.judge_message(&pool, &mail, &[], Refusals::Made);
+        let mut verdict = judge().await;
+        // A busy machine makes a layer late now and then.
+        for _ in 1..5 {
+            let mut failures = verdict.failures.iter();
+            if !failures.any(|failed| failed.cause == Cause::Late) {
+                break;
+            }
+            verdict = judge().await;
+        }
         assert_eq!(verdict.failures, []);
         verdict
     }

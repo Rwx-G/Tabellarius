@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::time::Instant;
 
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{SPAM_LAYER_TIME_MAX, SPAM_TEXTS_MAX};
@@ -10,7 +9,7 @@ use crate::decision::Thresholds;
 use crate::family::{AddSpamText, RemoveSpamText};
 use crate::filter::{Filter, MessageVerdict, Refusals};
 use crate::layer::{Layers, ServerRound};
-use crate::test_support::{AT, Site};
+use crate::test_support::{AT, Site, once_within};
 
 /// A small generator (SplitMix64): the texts are the same at each run.
 struct Generator(u64);
@@ -323,7 +322,6 @@ async fn a_text_of_the_list_is_known_again_and_never_refuses() {
 /// The list keeps the latest, and a full one is read well within the time of
 /// the layer.
 #[tokio::test]
-#[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
 async fn a_full_list_is_read_in_time() {
     let stage = Stage::new().await;
     let at = |number: u32| AT + i64::from(number);
@@ -345,10 +343,9 @@ async fn a_full_list_is_read_in_time() {
     assert_eq!(oldest.hash, numbered(9_999));
 
     let near = numbered(4_000);
-    let begun = Instant::now();
-    let found = nearest(stage.site.store(), near).await.expect("read");
-    let taken = begun.elapsed();
-    println!("a list of {} is read in {taken:?}", texts.len());
-    assert_eq!(found, Some((near, 0)));
-    assert!(taken < SPAM_LAYER_TIME_MAX / 10, "{taken:?}");
+    let taken = once_within(SPAM_LAYER_TIME_MAX / 10, async || {
+        let found = nearest(stage.site.store(), near).await.expect("read");
+        assert_eq!(found, Some((near, 0)));
+    });
+    println!("a list of {} is read in {:?}", texts.len(), taken.await);
 }

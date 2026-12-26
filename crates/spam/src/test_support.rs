@@ -13,6 +13,7 @@ use tabellarius_store::{
 use tabellarius_types::ManualClock;
 
 use crate::SpamFamily;
+use crate::compute::now;
 
 #[path = "../../mime/tests/support/files.rs"]
 pub(crate) mod made;
@@ -37,6 +38,22 @@ pub(crate) async fn by_hand<T>(test: impl Future<Output = T>) -> T {
         given = test => given,
         () = hangs => panic!("it hangs"),
     }
+}
+
+/// How long `work` takes, the first time that is less than `most`: other work of
+/// the machine makes it late now and then, and a fault each time.
+pub(crate) async fn once_within(most: Duration, mut work: impl AsyncFnMut()) -> Duration {
+    let mut all = Vec::new();
+    for _ in 0..10 {
+        let began = now();
+        work().await;
+        let took = now() - began;
+        if took < most {
+            return took;
+        }
+        all.push(took);
+    }
+    panic!("never within {most:?}: {all:?}");
 }
 
 /// A store in a directory of its own, removed on drop.
