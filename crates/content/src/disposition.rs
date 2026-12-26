@@ -35,6 +35,14 @@ fn is_device(name: &str) -> bool {
     DEVICES.contains(&stem.as_str()) || NUMBERED_DEVICES.iter().any(is_numbered)
 }
 
+/// `name`, or another when a system reads it for a device.
+fn no_device(mut name: String) -> String {
+    if is_device(&name) {
+        name.insert(0, '_');
+    }
+    name
+}
+
 /// The `Content-Disposition` of a file whose sender calls it `name`: always an
 /// attachment, never a page. A name nothing is left of gives none.
 pub fn attachment(name: Option<&str>) -> String {
@@ -85,10 +93,7 @@ pub fn clean_name(name: &str) -> Option<String> {
         }
         name.push(character);
     }
-    let mut name = name.trim_start_matches(['.', ' ']).to_owned();
-    if is_device(&name) {
-        name.insert(0, '_');
-    }
+    let name = no_device(name.trim_start_matches(['.', ' ']).to_owned());
     let name = name.as_str();
     let extension = name
         .rfind('.')
@@ -103,7 +108,9 @@ pub fn clean_name(name: &str) -> Option<String> {
         let kept = &stem[..kept];
         if extension.is_empty() {
             // The cut makes no extension out of what is none.
-            saved_name(&kept.replace(['.', '\u{ff0e}'], "_")).into_owned()
+            let cut = saved_name(&kept.replace(['.', '\u{ff0e}'], "_")).into_owned();
+            // One is left when all that followed it is dropped at the end.
+            no_device(cut)
         } else {
             // It may leave a space or a dot before the extension.
             format!("{}{extension}", kept.trim_end_matches(['.', ' ']))
@@ -128,6 +135,7 @@ mod tests {
         let cut = format!("{}.pdf", "\u{e9}".repeat(125));
         let no_program = format!("{}.exe{}", "a".repeat(251), "b".repeat(40));
         let no_program_cut = format!("{}_exe", "a".repeat(251));
+        let device_cut = format!("LPT\u{b2}{}ab", "\u{fffd}".repeat(90));
         for (name, expected) in [
             ("report.pdf", Some("report.pdf")),
             ("a\"\r\nX: y", Some("a_X_ y")),
@@ -158,6 +166,8 @@ mod tests {
             (&long, Some(&cut)),
             // The cut has no program of what is none.
             (&no_program, Some(&no_program_cut)),
+            // Nor a device: what turns the line is dropped at the end.
+            (&device_cut, Some("_LPT\u{b2}")),
             ("notes.txt;", Some("notes.txt")),
             ("setup.js::$DATA", Some("setup.js")),
             // What the reader of the header leaves for what turns the line.
@@ -168,6 +178,7 @@ mod tests {
         ] {
             let clean = clean_name(name);
             assert_eq!(clean.as_deref(), expected, "{name:?}");
+            assert_eq!(clean.as_deref().and_then(clean_name), clean, "{name:?}");
             strict::check(&attachment(Some(name)), clean.as_deref());
         }
         assert_eq!(attachment(None), "attachment");
