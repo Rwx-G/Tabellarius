@@ -406,8 +406,14 @@ async fn change_books(store: &Store, account: AccountId, id: MessageId, record: 
     let submit = async |ops: Vec<PimOp>| -> Seq {
         let actor = Actor::new(Principal::Account(account));
         let mut batch = Batch::new(actor, Origin::User, SystemClock.now_unix_ms());
+        let records = ops
+            .iter()
+            .any(|op| matches!(op, PimOp::RecordRecipients(_)));
         for op in ops {
             batch.push::<PimFamily>(op);
+        }
+        if records {
+            tabellarius_pim::carry(&mut batch);
         }
         let committed = store.submit(DatabaseName::Account(account), batch).await;
         committed.expect("committed").seq(0).expect("an op")

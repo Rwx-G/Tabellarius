@@ -35,8 +35,8 @@ use crate::mail::Mail;
 pub use layer::MessageContent;
 pub use links::{Address, Link, Picture, PictureFile, Place, Target};
 pub use names::is_mail_of_anybody;
-pub(crate) use names::registered;
 pub use redirects::Unwrapped;
+pub(crate) use tabellarius_types::registered::registered;
 
 /// What the texts of a message say and where they lead.
 #[derive(Default)]

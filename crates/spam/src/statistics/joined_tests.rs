@@ -1,5 +1,6 @@
 //! The mail of `tests/corpus` through all the layers that give points, for accounts
-//! that learned from other mail than what they are asked about.
+//! that wrote to a few hundred people, whose names the authors of the honest mail bear,
+//! and learned from other mail than what they are asked about.
 //!
 //! The words of the corpus are dealt again to as many examples as an account has: no
 //! message is judged by an account that learned from it, unless a test says so. The
@@ -19,11 +20,17 @@ use tabellarius_types::limits::{
 
 use crate::content::Content;
 use crate::content::joined_tests::{
-    corpus, filter_of, honest_clients, mail, ordinary_files, with_files,
+    corpus, filter_of, honest_clients, mail, messages, ordinary_files, with_files,
 };
+use crate::findings::{AccountFindings, ServerReport};
+use crate::ordinary;
+use crate::relationship::tests::{judge as who_writes, site as site_of_the_reader, writes_to};
 use crate::statistics::tokens::tests::{ALIGNED, sign, tokens_signed};
+use crate::test_support::AT;
 use crate::test_support::Site;
-use crate::{AccountRound, AuthorProof, Facts, OrdinarySigns, Refusals, Score, ServerFindings};
+use crate::{
+    AccountLayer, AccountRound, AuthorProof, Facts, Mail, Refusals, Score, ServerFindings, Warning,
+};
 
 use super::*;
 
@@ -82,20 +89,65 @@ struct Sample {
 }
 
 fn samples(side: &str) -> Vec<Sample> {
-    let of = |(name, bytes): (String, Vec<u8>)| {
-        let header = |field| header_texts(&bytes, field).pop().unwrap_or_default();
-        let content = Content::of(&tabellarius_mime::read(&bytes), &bytes);
-        let words = content.text.split_whitespace().map(str::to_owned);
-        Sample {
-            name,
-            author: header("From"),
-            subject: header("Subject"),
-            words: words.collect(),
-            is_proved: header("X-Corpus-Proof") == "aligned",
-            bytes,
-        }
+    corpus(side).into_iter().map(sample).collect()
+}
+
+fn sample((name, bytes): (String, Vec<u8>)) -> Sample {
+    let header = |field| header_texts(&bytes, field).pop().unwrap_or_default();
+    let content = Content::of(&tabellarius_mime::read(&bytes), &bytes);
+    let words = content.text.split_whitespace().map(str::to_owned);
+    Sample {
+        name,
+        author: header("From"),
+        subject: header("Subject"),
+        words: words.collect(),
+        is_proved: header("X-Corpus-Proof").trim() == "aligned",
+        bytes,
+    }
+}
+
+/// The honest mail of the corpus, each message by somebody who bears the name of a
+/// contact of the account, and what looks like an impersonation and is none.
+fn honest_samples() -> Vec<Sample> {
+    let of_a_namesake = |(number, (name, bytes)): (usize, (String, Vec<u8>))| {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let from = text.lines().find(|line| line.starts_with("From: "));
+        let from = from.expect("an author");
+        let address = from.rsplit_once('<').map(|(_, address)| address);
+        let contact = contact(number * 7 % CONTACTS);
+        let shown = match address {
+            Some(address) => format!("From: {contact} <{address}"),
+            None => from.to_owned(),
+        };
+        (name, bytes_with(&bytes, from, &shown))
     };
-    corpus(side).into_iter().map(of).collect()
+    let namesakes = corpus("ham").into_iter().enumerate().map(of_a_namesake);
+    let twins = messages("relationship_corpus/honest");
+    namesakes.chain(twins).map(sample).collect()
+}
+
+/// `bytes` with `new` in the place of the first `old`, whatever else they hold.
+fn bytes_with(bytes: &[u8], old: &str, new: &str) -> Vec<u8> {
+    let mut places = bytes.windows(old.len());
+    let at = places.position(|window| window == old.as_bytes());
+    let at = at.expect("it is there");
+    [&bytes[..at], new.as_bytes(), &bytes[at + old.len()..]].concat()
+}
+
+/// The people each account wrote to.
+const CONTACTS: usize = 300;
+
+/// The name of one of them, which no other has.
+fn contact(number: usize) -> String {
+    const FIRST: [&str; 20] = [
+        "Alice", "Bruno", "Claire", "David", "Elena", "Farid", "Greta", "Hugo", "Irene", "Jonas",
+        "Karim", "Laura", "Marco", "Nadia", "Oscar", "Paula", "Quentin", "Rosa", "Simon", "Tara",
+    ];
+    const LAST: [&str; 15] = [
+        "Almeida", "Becker", "Costa", "Dubois", "Eriksen", "Fischer", "Garnier", "Haddad",
+        "Ivanov", "Jansen", "Keller", "Lopez", "Moretti", "Novak", "Olsen",
+    ];
+    format!("{} {}", FIRST[number % 20], LAST[number / 20 % 15])
 }
 
 /// `length` words of one of `samples`, from any place on, and its author and subject.
@@ -213,6 +265,21 @@ struct Come {
     client: &'static str,
     name: (String, bool),
     findings: Arc<ServerFindings>,
+    /// The points for who writes it, when nothing else has any.
+    doubts: Score,
+}
+
+/// The points of the doubts about the author of `mail`, of which the server found
+/// `found`, when nothing else has any. The account wrote to a [`contact`] of that name.
+async fn doubts(site: &Site, mail: &Arc<Mail>, found: &ServerFindings) -> (Score, bool) {
+    let report = ServerReport::new().author_proof(found.author_proof());
+    let alone = ServerFindings::of_one_layer("proof", report.tell(found.facts().clone()));
+    let record = who_writes(site, Arc::clone(mail), alone).await;
+    let is_of_a_namesake = record
+        .facts
+        .warnings()
+        .contains(&Warning::NameOfSomebodyKnown);
+    (record.score, is_of_a_namesake)
 }
 
 /// Each of `samples` as it comes from each honest client, proved if the corpus says so,
@@ -222,10 +289,16 @@ async fn come(
     samples: &[Sample],
     has_files: bool,
 ) -> (Vec<Come>, Vec<(usize, (String, bool), Tokens)>) {
-    let site = Site::open("joined-statistics").await;
+    let site = site_of_the_reader("joined-statistics").await;
+    let contacts = (0..CONTACTS).map(|number| {
+        let address = format!("contact{number}@house{}.example", number % 90);
+        (contact(number), address)
+    });
+    writes_to(&site, &contacts.collect::<Vec<_>>(), AT).await;
     let pool = site.store().blocking();
     let (_, all_files) = ordinary_files().pop().expect("the files");
     let (mut all, mut asked) = (Vec::new(), BTreeMap::new());
+    let mut known: BTreeMap<_, (Score, bool)> = BTreeMap::new();
     for (client, stage, check) in honest_clients().await {
         for (place, sample) in samples.iter().enumerate() {
             for (is_proved, with) in [(true, false), (false, false), (false, true)] {
@@ -250,14 +323,29 @@ async fn come(
                     let tokens = tokens_signed(&text, findings.facts(), proof, &sign);
                     (place, name.clone(), tokens)
                 });
+                let doubts = match known.get(&name) {
+                    Some((points, _)) => *points,
+                    None => {
+                        let found = doubts(&site, &mail, &findings).await;
+                        known.insert(name.clone(), found);
+                        found.0
+                    }
+                };
                 all.push(Come {
                     client,
                     name,
                     findings,
+                    doubts,
                 });
             }
         }
     }
+    let namesakes = known
+        .values()
+        .filter(|(_, is_of_a_namesake)| *is_of_a_namesake);
+    let namesakes = namesakes.count();
+    println!("{namesakes} of {} have the name of a contact", known.len());
+    assert!(!has_files || namesakes > known.len() / 2);
     (all, asked.into_values().collect())
 }
 
@@ -284,27 +372,35 @@ impl fmt::Display for InJunk {
     }
 }
 
-/// Those of `all` that are in Junk with these `weights` and what the accounts `said`.
-fn in_junk(all: &[Come], said: &Said, weights: &Weights) -> InJunk {
-    let mut found = InJunk::default();
+/// Those of `all` that are in Junk with these `weights` and what the accounts `said`, and
+/// those that would be if nobody looked at who writes.
+fn in_junk(all: &[Come], said: &Said, weights: &Weights) -> [InJunk; 2] {
+    let mut found = [InJunk::default(), InJunk::default()];
     for come in all {
-        let ordinary = OrdinarySigns::points(&come.findings);
-        let of_client = found.0.entry((come.client, come.name.1)).or_default();
-        for (count, compared) in of_client.iter_mut().zip(&said[&come.name]) {
-            let learned = compared.weighed(weights).beside(ordinary);
-            *count += usize::from(come.findings.score() + learned >= JUNK);
+        for (at, compared) in said[&come.name].iter().enumerate() {
+            let mut account = AccountFindings::default();
+            let judgement = compared.weighed(weights);
+            let report = |left| AccountStatistics::report_of(&judgement, left);
+            let report = report(ordinary::left(&come.findings, &account));
+            account.add(AccountStatistics::NAME, Ok(report));
+            let doubts = come.doubts.min(ordinary::left(&come.findings, &account));
+            let score = come.findings.score() + account.score();
+            for (found, doubts) in found.iter_mut().zip([doubts, Score::ZERO]) {
+                let of_client = found.0.entry((come.client, come.name.1)).or_default();
+                of_client[at] += usize::from(score + doubts >= JUNK);
+            }
         }
     }
     found
 }
 
-/// Beside all that honest mail may have against it, what an account learned brings no
-/// message to Junk, however much that is, nor when its spam has the words of ordinary
+/// Beside all that honest mail may have against it, doubts about its author among them,
+/// what an account learned brings no message to Junk, however much that is, nor when its spam has the words of ordinary
 /// business. When a sender has the very text of an honest message in much of their spam,
 /// no account can tell the two apart by their words: then fewer than a third are.
 #[tokio::test]
 async fn no_honest_message_is_in_junk_for_what_an_account_learned() {
-    let (honest, spam) = (samples("ham"), samples("spam"));
+    let (honest, spam) = (honest_samples(), samples("spam"));
     let (all, asked) = come(&honest, true).await;
     let (all_spam, asked_spam) = come(&spam, false).await;
     println!(
@@ -318,9 +414,12 @@ async fn no_honest_message_is_in_junk_for_what_an_account_learned() {
         let of_honest = said((&honest, &spam), shared, &asked);
         let of_spam = said((&honest, &spam), shared, &asked_spam);
         for (name, weights) in Weights::CHOICES {
-            let found = in_junk(&all, &of_honest, &weights);
-            let spam = in_junk(&all_spam, &of_spam, &weights);
-            println!("{shared:?}, {name}: honest {found}, spam {spam}");
+            let [found, without] = in_junk(&all, &of_honest, &weights);
+            let [spam, spam_without] = in_junk(&all_spam, &of_spam, &weights);
+            println!(
+                "{shared:?}, {name}: honest {found}, spam {spam}; if nobody looked at who \
+                 writes: honest {without}, spam {spam_without}"
+            );
             // Without an example, nothing of it is there.
             assert_eq!(found.most()[0], 0);
             assert!(spam.most().iter().all(|count| *count >= spam.most()[0]));
@@ -346,10 +445,10 @@ async fn no_honest_message_is_in_junk_for_what_an_account_learned() {
 /// spam of the kind, or from nothing.
 #[tokio::test]
 async fn an_account_with_enough_examples_finds_more_spam() {
-    let (honest, spam) = (samples("ham"), samples("spam"));
+    let (honest, spam) = (honest_samples(), samples("spam"));
     let (all, asked) = come(&spam, false).await;
     let said = said((&honest, &spam), Shared::Nothing, &asked);
-    let found = in_junk(&all, &said, &Weights::IN_USE);
+    let [found, _] = in_junk(&all, &said, &Weights::IN_USE);
     for ((client, may_be_proved), counts) in &found.0 {
         println!(
             "{client}, may be proved: {may_be_proved}: with {SIZES:?} examples of each label \

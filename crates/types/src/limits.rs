@@ -2901,6 +2901,15 @@ pub const SEARCH_MERGE_STEP_PAGES: i64 = 64;
 /// chosen by story 3.9.
 pub const SEARCH_REBUILD_STEP_MESSAGES: usize = 32;
 
+/// The messages whose authors are written in one step, from their rows alone. An
+/// initial value.
+pub const SEARCH_AUTHORS_STEP_MESSAGES: usize = 200;
+
+/// The messages of an author that are looked at to tell whether one is outside of Junk,
+/// and those of a domain. Whoever writes in the name of somebody needs as many in Junk at
+/// once to hide what that one wrote. An initial value.
+pub const SEARCH_AUTHOR_MESSAGES_READ_MAX: usize = 5_000;
+
 /// The text past which a step of a rebuild takes no other message, so that
 /// the batches of the account wait for a short time only. A capacity chosen by
 /// story 3.9.
@@ -3739,6 +3748,25 @@ pub const SPAM_PICTURE_KINDS_MAX: usize = 16;
 /// each other of.
 pub const SPAM_NOT_LOOKED_AT_MAX: usize = 8;
 
+/// The warnings the spam layers have for the reader of a message.
+pub const SPAM_WARNINGS_MAX: usize = 16;
+
+/// The registered domains of the links of a message that are compared with those the
+/// account and the server trust.
+pub const SPAM_LINK_DOMAINS_COMPARED_MAX: usize = 32;
+
+/// The names that stand whole in these domains and are compared as well, for all of them
+/// together.
+pub const SPAM_LINK_NAMES_COMPARED_MAX: usize = 4 * SPAM_LINK_DOMAINS_COMPARED_MAX;
+
+/// The authors of a message with several that are compared with those the account knows.
+pub const SPAM_AUTHORS_COMPARED_MAX: usize = 8;
+
+/// How long somebody is known before a name and a domain that look like theirs are an
+/// imitation. Before that nobody can tell who imitates whom: the User may have answered the
+/// wrong one. An initial value.
+pub const SPAM_CORRESPONDENT_ESTABLISHED_AFTER: Duration = Duration::from_secs(90 * DAY_SECONDS);
+
 /// The domains of links the spam layers tell each other of one message,
 /// together, in bytes of a record.
 pub const SPAM_LINK_DOMAINS_MAX_BYTES: usize = 2 * 1024;
@@ -3775,8 +3803,11 @@ pub const SPAM_FACTS_MAX_BYTES: usize = SPAM_PICTURE_HASHES_MAX * (SPAM_PICTURE_
     + SPAM_NOT_LOOKED_AT_MAX
     // Whether there is one, and its length.
     + 1 + 1 + SPAM_TEXT_HASH_BYTES
+    + SPAM_WARNINGS_MAX
+    // Whether two domains look alike, and each with its length.
+    + 1 + 2 * (2 + DOMAIN_NAME_MAX_BYTES)
     // The lengths of the lists, and how many were left out.
-    + 5 * 2
+    + 6 * 2
     + 5;
 
 /// How many times its bytes in a record a text among the facts takes in memory:
@@ -3925,6 +3956,24 @@ pub const PIM_ADDRESS_MAX_BYTES: usize = INBOUND_ADDRESS_MAX_BYTES;
 
 /// The longest name of a contact, in bytes. A longer one is cut.
 pub const PIM_NAME_MAX_BYTES: usize = 256;
+
+/// The contacts of one name looked at to tell whether a message that bears it comes
+/// from a domain that looks like theirs.
+pub const PIM_NAMESAKES_READ_MAX: usize = 20;
+
+/// The longest name of the DNS, in bytes and without its final dot (RFC 1035).
+pub const DOMAIN_NAME_MAX_BYTES: usize = 253;
+
+/// The characters a label of a domain has at least before one more or one less makes
+/// another look like it: short names have honest neighbors. An initial value.
+pub const LOOKALIKE_LABEL_MIN_CHARACTERS: usize = 7;
+
+/// The labels of a domain, from its start, in which the whole name of another one is
+/// looked for.
+pub const LOOKALIKE_LABELS_READ_MAX: usize = 8;
+
+/// The addresses read in the name beside another one.
+pub const LOOKALIKE_ADDRESSES_READ_MAX: usize = 4;
 
 /// How long an inbound record left open waits before it is tried again; each
 /// time after that it waits twice as long, up to [`FAN_OUT_RETRY_MAX`].

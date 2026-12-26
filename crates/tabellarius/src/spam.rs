@@ -2,23 +2,25 @@
 //! from the settings, what is counted of it, and the row of each refusal.
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tabellarius_delivery::{Delivery, Judgements, Refused};
 use tabellarius_directory::{AccountState, Directory};
 use tabellarius_sandbox::Sandbox;
 use tabellarius_smtp::RefusedRecipients;
+use tabellarius_spam::relationship::ServedNames;
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_spam::statistics::{AccountStatistics, forget_the_others, refresh_the_others};
 use tabellarius_spam::{
     AccountRound, Connection, Decision, Files, Filter, Greylist, Greylisting, HardSignal,
     InvalidLayers, KnownCorrespondents, LayerFailure, Layers, MessageContent, OrdinarySigns,
-    Pictures, RefusalReason, Rejection, SenderAuthentication, SenderChecks, ServerFindings,
-    ServerLayer, ServerReport, ServerRound, Texts, log_rejection,
+    Pictures, RefusalReason, Rejection, Relationship, SenderAuthentication, SenderChecks,
+    ServerFindings, ServerLayer, ServerReport, ServerRound, Texts, log_rejection,
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX, SPAM_SERVER_REFRESH_DELAY,
@@ -40,14 +42,16 @@ use crate::settings::SpamSettings;
 /// of them is for the layers to come. Then, once the author is proved or not, what the
 /// message says and where it leads, which `services` are asked about as well, while
 /// the greylist in `store` has a suspicious client come again. What honest mail has as
-/// well is bounded together. Each copy is then compared with what its account learned,
-/// in `store`. The mail of those an account knows is protected by its books there.
+/// well is bounded together. Each copy is then compared with what its account learned, in
+/// `store`, and its author with those the account hears from and with the names in
+/// `directory`. The mail of those an account knows is protected by its books there.
 pub(crate) fn server_layers(
     senders: SenderChecks,
     services: Arc<Reputation>,
     sandbox: Arc<Sandbox>,
     settings: &SpamSettings,
     store: &Arc<Store>,
+    directory: &Arc<Directory>,
 ) -> Layers {
     let authentication = SenderAuthentication::new(senders, settings.trusted_forwarders());
     let first = ServerRound::new()
@@ -61,11 +65,41 @@ pub(crate) fn server_layers(
         .with(MessageContent::new(services))
         .with(Greylist::new(store));
     let learned = AccountStatistics::new(store, settings.server_statistics());
+    let relationship = Relationship::new(store, names_of(directory));
     Layers::none()
         .then_server(first)
         .then_server(second)
         .then_account(AccountRound::new().with(learned))
+        // It has what the learned words left of the bound.
+        .then_account(AccountRound::new().with(relationship))
         .protected_by(KnownCorrespondents::new(store))
+}
+
+/// The names an author is compared with, those of `directory` as it is. They are made
+/// once for each state of it.
+fn names_of(directory: &Arc<Directory>) -> impl Fn() -> Arc<ServedNames> + Send + Sync + use<> {
+    let directory = Arc::downgrade(directory);
+    let made = Mutex::new((Weak::new(), Arc::default()));
+    move || {
+        let Some(directory) = directory.upgrade() else {
+            // The server stops: the delivery that asks is given up.
+            return Arc::default();
+        };
+        let snapshot = directory.snapshot();
+        let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
+        if !std::ptr::eq(made.0.as_ptr(), Arc::as_ptr(&snapshot)) {
+            let domains = snapshot.domains().keys().cloned();
+            let accounts = snapshot.accounts().iter();
+            let accounts = accounts.filter_map(|(&id, account)| {
+                let address = AddressKey::of(&account.address.to_string())?;
+                Some((id, address))
+            });
+            let names = ServedNames::new(domains, accounts);
+            // While it is held, no other state has its address.
+            *made = (Arc::downgrade(&snapshot), Arc::new(names));
+        }
+        Arc::clone(&made.1)
+    }
 }
 
 /// The deliveries judged by `layers`, at the thresholds of `settings`.

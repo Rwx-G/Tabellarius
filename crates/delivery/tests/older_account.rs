@@ -299,6 +299,7 @@ async fn it_knows_nobody_until_the_user_writes_to_somebody() {
     for op in PimOp::record(Correspondent::new("friend@example.net", None)) {
         batch.push::<PimFamily>(op);
     }
+    tabellarius_pim::carry(&mut batch);
     let committed = store.submit(DatabaseName::Account(account), batch).await;
     committed.expect("committed");
     assert!(knows().await);

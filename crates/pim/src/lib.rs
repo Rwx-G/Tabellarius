@@ -19,17 +19,27 @@
 //! an entry keeps the position in the op log of the last act of each kind, and
 //! the later act counts, whichever op comes last.
 //!
+//! # Who looks like somebody
+//!
+//! [`resembling`] tells whether a name or a domain is one a reader may take for that
+//! of a Known correspondent. It reads a derived table with what the names and the
+//! domains of the contacts are compared by
+//! ([`lookalike`](tabellarius_types::lookalike)), so a batch with a [`PimOp::record`]
+//! has to [`carry`] its rows.
+//!
 //! # What is never shown
 //!
 //! No error and no `Debug` form holds an address or a name.
 
 #![forbid(unsafe_code)]
 
-mod address;
 mod family;
+mod index;
 
-pub use address::AddressKey;
 pub use family::{DemoteAddress, PimError, PimFamily, PimOp, Recipient, RecordRecipients};
+pub use index::{Likeness, Resemblance, Resembling, carry, resembling};
+
+pub use tabellarius_types::address_key::AddressKey;
 
 use tabellarius_store::{DatabaseName, Store, StoreError};
 use tabellarius_types::id::AccountId;

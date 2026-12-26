@@ -138,6 +138,7 @@ mod tests {
         for op in PimOp::record(Recipient::new(address, None)) {
             batch.push::<PimFamily>(op);
         }
+        tabellarius_pim::carry(&mut batch);
         let database = DatabaseName::Account(account);
         let committed = site.store().submit(database, batch).await;
         committed.expect("committed");

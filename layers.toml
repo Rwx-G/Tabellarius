@@ -119,7 +119,7 @@ may_depend_on = ["store", "dav-proto"]
 
 [crates.spam]
 layer = 2
-may_depend_on = ["pim", "sandbox", "dns", "fetch", "alert", "store", "mime"]
+may_depend_on = ["pim", "search", "sandbox", "dns", "fetch", "alert", "store", "mime"]
 
 [crates.search]
 layer = 2

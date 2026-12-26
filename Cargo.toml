@@ -47,6 +47,9 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"
 # 2026-12-23), and of the words the spam filter learns, at the version `idna`
 # brings.
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+# The scripts of characters, on the same version of Unicode, for the domains that
+# look like others: `idna` has it in the graph already.
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # Internationalized domain names (owner decision 2026-12-22), at the version
 # hickory-resolver brings.
 idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data"] }

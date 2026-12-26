@@ -1047,12 +1047,13 @@ impl Run<'_> {
         for _ in 0..2 {
             let mut batch = Batch::new(self.actor(), Origin::User, AT);
             let written_to = (0..=self.generator.below(3)).filter_map(|_| {
-                let name = (self.generator.below(3) == 0).then_some("User");
+                let name = (self.generator.below(3) == 0).then_some("User One");
                 Correspondent::new(&person(self), name)
             });
             for op in PimOp::record(written_to.collect::<Vec<_>>()) {
                 batch.push::<PimFamily>(op);
             }
+            tabellarius_pim::carry(&mut batch);
             let committed = self.store.submit(home, batch).await.expect("committed");
             positions.push(committed.seq(0).expect("an op"));
         }

@@ -10,12 +10,15 @@ use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{Batch, KeyringFamily, OpFamily, Registry, Seq, SequenceFamily};
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AllocatedId;
 use tabellarius_types::lifecycle::DeletionHook;
 use tabellarius_types::limits::{PIM_COLLECTED_MAX, PIM_NAME_MAX_BYTES, PIM_RECIPIENTS_PER_OP};
+use tabellarius_types::lookalike::NameKey;
 
 use super::*;
 use crate::family::{CONTACT_IN_BOOK, COUNT_OF_BOOK, DEMOTE, OLDEST_IN_BOOK};
+use crate::index::{CONTACT_INDEX, HAS_DOMAIN, LOOKS_LIKE_DOMAIN, NAMESAKES, OF_NAMESAKE, rebuild};
 
 const AT: i64 = 1_796_515_200_000;
 const ALICE: &str = "alice@example.org";
@@ -79,8 +82,14 @@ impl Site {
     async fn commit(&self, ops: Vec<PimOp>) -> Seq {
         let mut batch = Batch::new(Actor::new(Principal::Account(account(1))), Origin::User, AT);
         let count = ops.len();
+        let records = ops
+            .iter()
+            .any(|op| matches!(op, PimOp::RecordRecipients(_)));
         for op in ops {
             batch.push::<PimFamily>(op);
+        }
+        if records {
+            carry(&mut batch);
         }
         let committed = self
             .store()
@@ -125,6 +134,30 @@ impl Site {
                        FROM contacts WHERE book_id = 50);"
         ))
         .await;
+    }
+
+    /// What a message under `name` from each of `domains` looks like.
+    async fn resembling(&self, name: &str, domains: &[&str]) -> Resembling {
+        let domains = domains.iter();
+        let domains = domains.map(|name| DomainName::parse_typed(name).expect("a name"));
+        let found = resembling(
+            self.store(),
+            account(1),
+            NameKey::of(name),
+            domains.collect(),
+        );
+        found.await.expect("read")
+    }
+
+    async fn index(&self) -> Vec<(i64, String, String, i64)> {
+        let read = self.store().read(DatabaseName::Account(account(1)), |of| {
+            let mut statement = of.prepare("SELECT * FROM contact_index")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        });
+        read.await.expect("read")
     }
 
     async fn count_of(&self, book: &str) -> usize {
@@ -283,6 +316,7 @@ async fn the_last_act_of_the_user_decides_in_whatever_order_the_ops_come() {
 async fn an_address_is_found_among_50_000_by_the_index_alone() {
     const OF_THE_ADDRESSES: &str = "SEARCH contact_addresses USING PRIMARY KEY (key=?";
     const OF_THE_BOOK: &str = "SEARCH contacts USING COVERING INDEX contacts_book (book_id=?)";
+    const OF_THE_INDEX: &str = "SEARCH contact_index USING PRIMARY KEY (kind=? AND key=?";
     let site = Site::open("many").await;
     site.add_a_book(50_000).await;
     assert!(site.knows("user49999@example.org").await);
@@ -293,6 +327,13 @@ async fn an_address_is_found_among_50_000_by_the_index_alone() {
         (DEMOTE, OF_THE_ADDRESSES),
         (OLDEST_IN_BOOK, OF_THE_BOOK),
         (COUNT_OF_BOOK, OF_THE_BOOK),
+        (NAMESAKES, OF_THE_INDEX),
+        (HAS_DOMAIN, OF_THE_INDEX),
+        (LOOKS_LIKE_DOMAIN, OF_THE_INDEX),
+        (
+            OF_NAMESAKE,
+            "SEARCH contact_index USING COVERING INDEX contact_index_contact",
+        ),
     ] {
         let given = sql
             .replace("?1", "'user00001@example.org'")
@@ -374,6 +415,133 @@ async fn a_full_book_keeps_whom_the_user_wrote_to_last() {
     site.demote(&person(1), site.record(&[(BOB, None)]).await)
         .await;
     assert!(!site.knows(&person(1)).await);
+}
+
+fn alike(domain: &str, namesake_since: Option<i64>) -> Resemblance {
+    Resemblance::Alike(Likeness {
+        domain: domain.to_owned(),
+        namesake_since,
+    })
+}
+
+#[tokio::test]
+async fn who_looks_like_a_known_correspondent_is_told() {
+    let site = Site::open("alike").await;
+    let supplier = "marie@example.org";
+    site.record(&[
+        (supplier, Some("Marie Martin")),
+        ("bob@mail.example.net", Some("Bob Brown")),
+        ("help@example.com", Some("Support")),
+    ])
+    .await;
+    let domains = [
+        "example.org",
+        "mail.example.org",
+        "examp1e.org",
+        "exarnple.net",
+        "other.example",
+    ];
+    let found = site.resembling("MARTIN Marie", &domains).await;
+    assert!(found.name);
+    let expected = [
+        Resemblance::Same,
+        Resemblance::Same,
+        alike("example.org", Some(AT)),
+        alike("example.net", None),
+        Resemblance::None,
+    ];
+    assert_eq!(found.domains, expected);
+    let shown = format!("{found:?}");
+    assert!(!shown.contains("example"), "{shown}");
+    // Of two of a name, the one that is known for longer.
+    site.run(
+        "INSERT INTO contacts VALUES (90, 1, 'Marie Martin', 7, 1);
+         INSERT INTO contact_addresses VALUES ('m@ex\u{e6}mple.example', 90, 'm', 1, 0);
+         INSERT INTO contact_index SELECT kind, key, value, 90 FROM contact_index
+             WHERE contact_id = 1;",
+    )
+    .await;
+    let found = site.resembling("MARTIN Marie", &["examp1e.org"]).await;
+    assert_eq!(found.domains, [alike("example.org", Some(7))]);
+    site.run(
+        "DELETE FROM contact_index WHERE contact_id = 90;
+         DELETE FROM contact_addresses WHERE contact_id = 90;
+         DELETE FROM contacts WHERE id = 90;",
+    )
+    .await;
+    assert!(!site.resembling("Mary Martin", &[]).await.name);
+    assert!(!site.resembling("Support", &[]).await.name);
+
+    // The name it had first is the one the book keeps.
+    site.record(&[
+        (supplier, Some("Mary Martin")),
+        ("help@example.com", Some("Hal Orr")),
+    ])
+    .await;
+    assert!(!site.resembling("Mary Martin", &[]).await.name);
+    assert!(!site.resembling("Hal Orr", &[]).await.name);
+
+    let moved = site.record(&[(BOB, None)]).await;
+    site.demote(supplier, moved).await;
+    let found = site.resembling("Marie Martin", &["examp1e.org"]).await;
+    assert_eq!(
+        (found.name, &found.domains[..]),
+        (false, &[Resemblance::None][..])
+    );
+    let other = resembling(
+        site.store(),
+        account(2),
+        NameKey::of("Bob Brown"),
+        Vec::new(),
+    );
+    assert!(!other.await.expect("read").name);
+}
+
+/// What the batches carry is what the builder writes of the same books, those who left
+/// included.
+#[tokio::test]
+async fn the_index_follows_the_books() {
+    let site = Site::open("index").await;
+    let person = |n: usize| (format!("person{n:05}@d{:03}.example", n % 400), n);
+    let people = |of: std::ops::Range<usize>| {
+        let people = of.map(person).filter_map(|(address, n)| {
+            let name = format!("Person N{n}");
+            Recipient::new(&address, (n % 3 > 0).then_some(&name))
+        });
+        PimOp::record(people)
+    };
+    site.commit(people(0..PIM_COLLECTED_MAX)).await;
+    site.commit(people(5..9)).await;
+    site.commit(people(PIM_COLLECTED_MAX..PIM_COLLECTED_MAX + 50))
+        .await;
+    let last = person(PIM_COLLECTED_MAX + 49).0;
+    let named = "Another Name";
+    site.record(&[
+        (&last, Some(named)),
+        ("person00006@d006.example", Some(named)),
+    ])
+    .await;
+    let carried = site.index().await;
+    let count = |kind| carried.iter().filter(|row| row.0 == kind).count();
+    assert_eq!(count(1), PIM_COLLECTED_MAX);
+    let of = DatabaseName::Account(account(1));
+    let built = site
+        .store()
+        .tend_derived::<PimFamily, _>(of, CONTACT_INDEX, |tx| {
+            tx.execute("DELETE FROM contact_index", [])?;
+            rebuild(tx)
+        });
+    built.await.expect("built");
+    assert!(site.index().await == carried);
+    // Other keys make it again.
+    let built = site.store().read(of, |of| {
+        let version = "SELECT builder_version FROM store_derived_builders WHERE derived_table = ?1";
+        of.query_row(version, [CONTACT_INDEX], |row| row.get::<_, u32>(0))
+    });
+    assert_eq!(
+        built.await.expect("read"),
+        tabellarius_types::lookalike::KEYS_VERSION
+    );
 }
 
 #[tokio::test]

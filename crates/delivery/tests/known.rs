@@ -87,6 +87,7 @@ async fn writes_to(store: &Store, account: AccountId, recipient: &str) {
         batch.push::<PimFamily>(op);
     }
     assert!(!batch.is_empty());
+    tabellarius_pim::carry(&mut batch);
     let committed = store.submit(DatabaseName::Account(account), batch).await;
     committed.expect("committed");
 }

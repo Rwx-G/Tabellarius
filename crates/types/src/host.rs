@@ -10,8 +10,10 @@ use std::fmt;
 
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 
-/// The longest name of the DNS in characters, without its final dot.
-const NAME_MAX_LEN: usize = 253;
+use crate::limits::DOMAIN_NAME_MAX_BYTES;
+
+/// Without its final dot.
+const NAME_MAX_LEN: usize = DOMAIN_NAME_MAX_BYTES;
 const LABEL_MAX_LEN: usize = 63;
 
 /// The most characters a person may type for a name, which bounds the work

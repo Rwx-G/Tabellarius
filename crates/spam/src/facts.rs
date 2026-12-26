@@ -10,8 +10,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use tabellarius_sandbox::Unknown;
 use tabellarius_types::limits::{
-    SPAM_LINK_DOMAINS_MAX_BYTES, SPAM_NOT_LOOKED_AT_MAX, SPAM_PICTURE_HASH_MAX_BYTES,
-    SPAM_PICTURE_HASHES_MAX, SPAM_PICTURE_KINDS_MAX, SPAM_TOKENS_MAX_BYTES,
+    DOMAIN_NAME_MAX_BYTES, SPAM_LINK_DOMAINS_MAX_BYTES, SPAM_NOT_LOOKED_AT_MAX,
+    SPAM_PICTURE_HASH_MAX_BYTES, SPAM_PICTURE_HASHES_MAX, SPAM_PICTURE_KINDS_MAX,
+    SPAM_TOKENS_MAX_BYTES, SPAM_WARNINGS_MAX,
 };
 
 use crate::texts::TextHash;
@@ -93,6 +94,56 @@ listed! {
     }
 }
 
+listed! {
+    /// What the reader of a message is to be told of its author, whatever its score. Which
+    /// domain is taken for which is in [`Facts::looks_alike`].
+    Warning {
+        /// The account has no mail of the address, but for some in Junk.
+        FirstFromTheAddress,
+        /// Nor has it any of its domain.
+        FirstFromTheDomain,
+        /// The name is that of somebody the account wrote to or of another User of its
+        /// Hosted domain, and the address is not.
+        NameOfSomebodyKnown,
+        /// The name is that of the reader.
+        NameOfTheReader,
+        /// The name shows the address of somebody else, whom the account knows or who is
+        /// of a Hosted domain, or one that looks like such an address.
+        AddressInTheName,
+        /// The domain looks like a Hosted domain, or like that of somebody the account
+        /// wrote to.
+        DomainLooksLikeAnother,
+        /// The whole of such a domain stands in the domain, before its own part.
+        DomainBeginsWithAnother,
+        /// The domain is one letter or some accents away from a Hosted domain.
+        DomainNearlyAnother,
+        /// A link leads to a domain that looks like such a domain, or in which the whole of
+        /// one stands.
+        LinkLooksLikeAnother,
+        /// The domain, or that of a link, mixes letters that no language writes together.
+        MixedScripts,
+    }
+}
+
+impl Warning {
+    /// Its name in the commands, and that of its signal, which never changes.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::FirstFromTheAddress => "first-from-the-address",
+            Self::FirstFromTheDomain => "first-from-the-domain",
+            Self::NameOfSomebodyKnown => "name-of-somebody-known",
+            Self::NameOfTheReader => "name-of-the-reader",
+            Self::AddressInTheName => "address-in-the-name",
+            Self::DomainLooksLikeAnother => "domain-looks-like-another",
+            Self::DomainBeginsWithAnother => "domain-begins-with-another",
+            Self::DomainNearlyAnother => "domain-nearly-another",
+            Self::LinkLooksLikeAnother => "link-looks-like-another",
+            Self::MixedScripts => "mixed-scripts",
+        }
+    }
+}
+
+const _: () = assert!(Warning::ALL.len() <= SPAM_WARNINGS_MAX);
 const _: () = assert!(PictureWithoutHash::ALL.len() <= SPAM_PICTURE_KINDS_MAX);
 const _: () = assert!(NotLookedAt::ALL.len() <= SPAM_NOT_LOOKED_AT_MAX);
 
@@ -112,6 +163,26 @@ impl From<Unknown> for PictureWithoutHash {
             Unknown::Unavailable => Self::Unavailable,
             Unknown::Stopped => Self::Stopped,
         }
+    }
+}
+
+/// Two domains a reader takes for each other, as they were registered.
+///
+/// `known` is that of somebody the account knows, or a Hosted domain. It is for the reader
+/// alone: whoever looks after the server does not learn whom an account writes to, so no
+/// `Debug` form and no command shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alike {
+    /// The domain in the message.
+    pub shown: String,
+    /// The one it is taken for.
+    pub known: String,
+}
+
+/// Without the domains.
+impl fmt::Debug for Alike {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Alike").finish_non_exhaustive()
     }
 }
 
@@ -144,6 +215,8 @@ pub struct Facts {
     pictures_without_hash: Vec<(PictureWithoutHash, u32)>,
     not_looked_at: Vec<NotLookedAt>,
     text_hash: Option<TextHash>,
+    warnings: Vec<Warning>,
+    alike: Option<Alike>,
 }
 
 impl Facts {
@@ -189,6 +262,28 @@ impl Facts {
         self
     }
 
+    /// The same, with something its reader is to be told.
+    #[must_use]
+    pub fn warning(mut self, warning: Warning) -> Self {
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+        self
+    }
+
+    /// The same, with two domains its reader takes for each other. The first pair is kept.
+    /// One that is no domain, for its length, is left out.
+    #[must_use]
+    pub fn alike(mut self, alike: Alike) -> Self {
+        let fits = |domain: &str| domain.len() <= DOMAIN_NAME_MAX_BYTES;
+        if fits(&alike.shown) && fits(&alike.known) {
+            self.alike.get_or_insert(alike);
+        } else {
+            self.left_out = self.left_out.saturating_add(1);
+        }
+        self
+    }
+
     /// The same, with the `domain` a link leads to, in the form the DNS has.
     #[must_use]
     pub fn link_domain(mut self, domain: &str) -> Self {
@@ -224,6 +319,7 @@ impl Facts {
         let facts = Self {
             left_out,
             text_hash: self.text_hash.or(others.text_hash),
+            alike: self.alike.or(others.alike),
             ..self
         };
         let facts = others
@@ -238,6 +334,8 @@ impl Facts {
             });
         let causes = others.not_looked_at.iter();
         let facts = causes.fold(facts, |facts, &cause| facts.not_looked_at(cause));
+        let warnings = others.warnings.iter();
+        let facts = warnings.fold(facts, |facts, &warning| facts.warning(warning));
         let facts = others
             .link_domains
             .iter()
@@ -262,6 +360,16 @@ impl Facts {
     /// what the layers know.
     pub fn causes_not_looked_at(&self) -> &[NotLookedAt] {
         &self.not_looked_at
+    }
+
+    /// What its reader is to be told.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    /// The two domains its reader may take for each other, for a warning to name both.
+    pub fn looks_alike(&self) -> Option<&Alike> {
+        self.alike.as_ref()
     }
 
     /// The domains its links lead to.
@@ -297,8 +405,13 @@ impl Facts {
             self.picture_hashes.capacity() + self.link_domains.capacity() + self.tokens.capacity();
         let kinds = self.pictures_without_hash.capacity() * size_of::<(PictureWithoutHash, u32)>();
         let causes = self.not_looked_at.capacity() * size_of::<NotLookedAt>();
+        let warnings = self.warnings.capacity() * size_of::<Warning>();
+        let alike = self.alike.iter();
+        let alike = alike.map(|alike| alike.shown.len() + alike.known.len());
         kinds
+            + alike.sum::<usize>()
             + causes
+            + warnings
             + count * size_of::<String>()
             + hashes.sum::<usize>()
             + texts.map(String::len).sum::<usize>()
@@ -326,9 +439,11 @@ impl fmt::Debug for Facts {
             .field("picture_hashes", &self.picture_hashes.len())
             .field("pictures_without_hash", &self.pictures_without_hash)
             .field("not_looked_at", &self.not_looked_at)
+            .field("warnings", &self.warnings)
             .field("link_domains", &self.link_domains.len())
             .field("tokens", &self.tokens.len())
             .field("has_text_hash", &self.text_hash.is_some())
+            .field("alike", &self.alike)
             .field("left_out", &self.left_out)
             .finish()
     }
@@ -336,6 +451,8 @@ impl fmt::Debug for Facts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use tabellarius_store::encode_payload;
     use tabellarius_types::limits::{
         SPAM_FACTS_MAX_BYTES, SPAM_FINDINGS_BYTES, SPAM_TEXT_HASH_BYTES,
@@ -359,7 +476,17 @@ mod tests {
         for &cause in NotLookedAt::ALL {
             facts = facts.not_looked_at(cause);
         }
-        facts.of_text(text_hash('F'))
+        let facts = facts.of_text(text_hash('F'));
+        let warnings = Warning::ALL.iter();
+        let facts = warnings.fold(facts, |facts, &warning| facts.warning(warning));
+        let domain = |letter: &str| letter.repeat(DOMAIN_NAME_MAX_BYTES);
+        let alike = |shown: &str| Alike {
+            shown: domain(shown),
+            known: domain("k"),
+        };
+        let facts = facts.alike(alike("s")).alike(alike("t"));
+        assert_eq!(facts.looks_alike(), Some(&alike("s")));
+        facts
     }
 
     fn text_hash(digit: char) -> TextHash {
@@ -424,6 +551,16 @@ mod tests {
         assert_eq!(facts.and(others).causes_not_looked_at(), [limits, encoded]);
     }
 
+    #[test]
+    fn a_warning_is_told_once_and_has_a_name_of_its_own() {
+        let (name, link) = (Warning::NameOfTheReader, Warning::LinkLooksLikeAnother);
+        let facts = Facts::new().warning(name).warning(name);
+        let facts = facts.and(Facts::new().warning(link).warning(name));
+        assert_eq!(facts.warnings(), [name, link]);
+        let codes: BTreeSet<_> = Warning::ALL.iter().map(|it| it.code()).collect();
+        assert_eq!(codes.len(), Warning::ALL.len());
+    }
+
     /// Each list takes its room, that of the short values too.
     #[test]
     fn the_memory_of_every_fact_is_counted() {
@@ -436,6 +573,7 @@ mod tests {
         let causes = NotLookedAt::ALL.iter();
         let causes = causes.fold(Facts::new(), |facts, &cause| facts.not_looked_at(cause));
         assert!(causes.memory() >= NotLookedAt::ALL.len());
+        assert!(Facts::new().warning(Warning::MixedScripts).memory() > 0);
         assert!(most(1).memory() <= SPAM_FINDINGS_BYTES);
         assert_eq!(Facts::new().memory(), 0);
     }

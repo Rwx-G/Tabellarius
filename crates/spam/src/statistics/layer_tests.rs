@@ -160,7 +160,7 @@ async fn an_account_is_told_what_its_mail_is_like() {
         stage.teach(1, label, (first, 400), text).await;
     }
     let (name, points, detail) = stage.said(1, spam).await.expect("a signal");
-    assert_eq!(name, "like-learned-spam");
+    assert_eq!(name, "known-learned-spam");
     assert_eq!(points, Judgement::MOST_POINTS);
     let start = "1.00 like spam; learned from 400 spam and 400 wanted; words: ";
     let words = detail.strip_prefix(start).expect(&detail);

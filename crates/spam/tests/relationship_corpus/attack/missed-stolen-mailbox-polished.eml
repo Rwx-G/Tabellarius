@@ -1,0 +1,17 @@
+X-Corpus-About: Known miss: it is her address, and it is proved.
+X-Corpus-Proof: aligned
+X-Corpus-Warnings: 
+X-Corpus-Decision: inbox
+From: Ann Smith <ann@supplier.example>
+To: marie.martin@example.org
+Subject: Invoice 2026-118
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello Marie,
+
+A short note before the end of the year: we moved to another bank in December, and invoice 2026-118 is the first one to be paid to the new account. I will send you the details as soon as you tell me who takes care of it on your side.
+
+Kind regards,
+Ann

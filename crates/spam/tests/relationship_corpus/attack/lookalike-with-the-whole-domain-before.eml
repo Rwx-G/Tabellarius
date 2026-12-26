@@ -1,0 +1,16 @@
+X-Corpus-About: What a phone shows of the address is the trusted domain.
+X-Corpus-Proof: aligned
+X-Corpus-Warnings: domain-begins-with-another, first-from-the-address, first-from-the-domain
+X-Corpus-Decision: inbox
+From: Support <help@example.org.accounts.example>
+To: marie.martin@example.org
+Subject: Your mailbox
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello Marie,
+
+The report is ready. I left two questions in it for you, on the figures of October. We can talk about them tomorrow.
+
+Kind regards

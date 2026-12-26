@@ -31,7 +31,9 @@
 #   sh scripts/check.sh corpus    the points of the content layer on the
 #                                 messages of crates/spam/tests/corpus, with
 #                                 the shares in Junk, and those with all the
-#                                 layers, by what an account learned (the
+#                                 layers, by what an account learned, and
+#                                 what is told of who writes those of
+#                                 crates/spam/tests/relationship_corpus (the
 #                                 nightly workflow; the PR tier runs the
 #                                 tests without them)
 #   sh scripts/check.sh throughput
@@ -139,6 +141,7 @@ FAN_OUT_KILLS=fanned_out_mail_survives_forced_kills
 STARTUP_DATA_BYTES=8589934592
 CORPUS_TEST=each_message_has_the_signals_it_is_there_for
 JOINED_TESTS="no_honest_message_is_in_junk_for_what_an_account_learned an_account_with_enough_examples_finds_more_spam"
+WHO_WRITES_TEST=each_message_has_the_warnings_it_is_there_for
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
 THROUGHPUT_WITHOUT_DNS=a_silent_nameserver_does_not_have_the_mail_pile_up
 # NFR-4 states its rate for this many cores.
@@ -499,7 +502,10 @@ case $TIER in
           --nocapture --exact $CORPUS_TEST
       run_tests_named $JOINED_TESTS -- \
         cargo test -p tabellarius-spam --lib --locked -- \
-          --nocapture statistics::joined_tests"
+          --nocapture statistics::joined_tests
+      run_tests_named $WHO_WRITES_TEST -- \
+        cargo test -p tabellarius-spam --lib --locked -- \
+          --nocapture --exact relationship::tests::corpus::$WHO_WRITES_TEST"
     ;;
   throughput)
     in_ci_image "cargo build -p tabellarius-delivery --release --tests --locked"

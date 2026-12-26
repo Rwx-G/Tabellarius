@@ -114,7 +114,7 @@ impl OutgoingMail<'_> {
     /// The ops that make its recipients Known correspondents of the User, for
     /// the batch of the account that commits the submission: none unless
     /// [`adds_correspondents`] says so. Each has the name `To` or `Cc` gives
-    /// it.
+    /// it. That batch [carries](tabellarius_pim::carry) the rows of their index.
     pub fn correspondents(&self) -> Vec<PimOp> {
         if !adds_correspondents(self.origin, self.is_automatic()) {
             return Vec::new();

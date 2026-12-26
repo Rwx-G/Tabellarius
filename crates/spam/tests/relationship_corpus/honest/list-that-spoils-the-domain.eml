@@ -1,0 +1,16 @@
+X-Corpus-About: A list writes the address of an author so that nobody can answer it.
+X-Corpus-Proof: not-aligned
+X-Corpus-Warnings: name-of-somebody-known, domain-begins-with-another
+X-Corpus-Decision: inbox
+From: Ann Smith <ann@supplier.example.invalid>
+To: marie.martin@example.org
+Subject: Re: Release
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello Marie,
+
+I tried the new version on two machines and both work. The notes should say which port it wants.
+
+Kind regards

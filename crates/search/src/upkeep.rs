@@ -16,6 +16,7 @@ use tabellarius_types::limits::{
 };
 use tokio::time::sleep;
 
+use crate::authors;
 use crate::family::{IndexError, SearchFamily, WORDS};
 use crate::merge::{self, Counted, Merge};
 use crate::text::{IndexedText, row_id};
@@ -83,7 +84,7 @@ pub async fn run<R: ReadingTurns>(
 
 /// Looks after `accounts` once, and gives those whose index is still not
 /// built, or `None` once the store is closed.
-async fn round<R: ReadingTurns>(
+pub(crate) async fn round<R: ReadingTurns>(
     store: &Store,
     clock: &dyn Clock,
     turns: &R,
@@ -103,7 +104,8 @@ async fn round<R: ReadingTurns>(
             Err(StoreError::UnknownAccount { .. }) => {}
             Err(error) => {
                 tracing::error!(%account, "the index of the mail is not looked after: {error}");
-                if !matches!(build_of(store, account).await, Ok(DerivedBuild::Done)) {
+                let has_words = matches!(build_of(store, account).await, Ok(DerivedBuild::Done));
+                if !has_words || !matches!(authors::is_built(store, account).await, Ok(true)) {
                     unbuilt.push(account);
                 }
             }
@@ -152,6 +154,11 @@ pub async fn tend<R: ReadingTurns>(
         turns,
         account,
     };
+    // It takes a small part of the time of the words, and reads no message.
+    let known = authors::build(store, clock, account).await;
+    if let Err(error @ (StoreError::Closed | StoreError::UnknownAccount { .. })) = known {
+        return Err(error);
+    }
     let built = reader.build(clock).await;
     if let Err(StoreError::Closed | StoreError::UnknownAccount { .. }) = built {
         return built;
@@ -159,6 +166,7 @@ pub async fn tend<R: ReadingTurns>(
     // The words of destroyed messages have their time to leave, whatever the
     // build waits for.
     let merge_steps = merge(store, clock, account).await;
+    known?;
     Ok(Tended {
         merge_steps: merge_steps?,
         ..built?
@@ -196,18 +204,18 @@ pub(crate) async fn build_of(
 }
 
 /// The time a step took, for which the next one waits.
-struct Pause {
+pub(crate) struct Pause {
     begun: Duration,
 }
 
 impl Pause {
-    fn from_now(clock: &dyn Clock) -> Self {
+    pub(crate) fn from_now(clock: &dyn Clock) -> Self {
         Self {
             begun: clock.monotonic(),
         }
     }
 
-    async fn wait(self, clock: &dyn Clock) {
+    pub(crate) async fn wait(self, clock: &dyn Clock) {
         /// So that a writer that waits is awake before the next step.
         const AT_LEAST: Duration = Duration::from_millis(1);
         sleep(clock.monotonic().saturating_sub(self.begun).max(AT_LEAST)).await;

@@ -46,3 +46,4 @@ Checked: the file exists, its SHA-256 is the recorded one, and its license is al
 | Data set | File | Source | Version | SHA-256 | License | Statement |
 | --- | --- | --- | --- | --- | --- | --- |
 | Breached password list | `crates/auth/data/breached-passwords.bin` | Have I Been Pwned, Pwned Passwords, SHA-1 range API (https://api.pwnedpasswords.com/range/) | downloaded from 2026-12-23 to 2026-12-23 | `424a7bda5fdad4a59ba8ac6eb1cb4e00e3ca437f1caf6f3d29ca397b2a41b587` | none | The source sets no licensing or attribution terms; it is credited anyway |
+| Characters that look alike | `crates/types/data/confusables.txt` | Unicode, Inc., UTS #39 (https://www.unicode.org/Public/18.0.0/security/confusables.txt) | 18.0.0 | `6ed3ee967c9dfdf6677d563c9985182fbc50a2efb7d6059cd57b2e2ce18f5b92` | Unicode-3.0 | The license is beside the file, in `LICENSE-UNICODE.txt` |

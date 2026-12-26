@@ -41,7 +41,7 @@ use crate::error::StoreError;
 use crate::lifecycle::TableLifecycle;
 use crate::mail_change::{Additions, Change, Changes, FoundMailbox, change_usage, id_at, number};
 use crate::mailbox::{MailboxError, MailboxRole};
-use crate::message::{MessageDetails, MessageFields, MessageMetadata};
+use crate::message::{AddressGroup, MessageDetails, MessageFields, MessageMetadata};
 use crate::ops::{BlobKind, BlobReference, CodecError, DatabaseKind, Table, decode_payload};
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
@@ -311,6 +311,12 @@ impl DeliverMessage {
     /// Where the message was put, once the op is prepared.
     pub fn place(&self) -> Option<DeliveredMessage> {
         self.0.prepared().ok().map(|prepared| prepared.place)
+    }
+
+    /// Its `From`, once the op is prepared.
+    pub fn from(&self) -> &[AddressGroup] {
+        let prepared = self.0.prepared().ok();
+        prepared.map_or(&[], |prepared| &prepared.metadata.fields().details.from)
     }
 
     pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {

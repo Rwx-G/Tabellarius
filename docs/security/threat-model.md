@@ -315,7 +315,29 @@ Not protected:
 - **A name in a quote.** A link in a message that is quoted has few points when it shows one name and leads elsewhere: whoever forwards a newsletter did not write it. A forger may dress a message as a forwarded one, with a header its reader sees below some text of the forger's own: an element or a class alone makes no quote, and what is hidden in one has the points it has anywhere. The name of the author who is not proved keeps all of its points there.
 - **A name that stands alone** and has an ending that files and products have too, such as `bank.net` or `bank.info`, is not taken for a site: `ASP.NET` and `main.go` are written so. With `www.`, a scheme or a path it is; but with an ending of two letters that is that of files, such as `bank.ai/login`, a path is not enough.
 - **A page whose room a picture takes**: a file of a picture written in the page, longer than what is read. The text behind it is not read, and it costs the points of the limit alone, for a mail program writes such pages too.
-- **Names that look alike**, for story 4.10.
+
+## Who a message seems to come from
+
+The attacker has a domain of their own and a proof for it, and writes under the name of somebody the reader trusts. The layer `relationship` (`crates/spam/src/relationship.rs`) compares the author with those who wrote before, with the books of the account and with the Hosted domains and Users of the server.
+
+- **The reader is told, and the message is seldom moved.** Two people have one name, and a colleague writes from a private address. All the layer finds but the imitation is an ordinary sign: it counts within the one bound that everything honest mail may have shares, learned words with it (`crates/spam/src/ordinary.rs`), and never reaches Junk with a missing proof of the author.
+- **An imitation is.** The name of somebody from a domain that looks like that of the same person goes to Junk alone, when three things hold: the one it looks like is of the server, or a contact known for `SPAM_CORRESPONDENT_ESTABLISHED_AFTER`; the account keeps no mail of the other domain from before that; and the User never took mail of it out of Junk. Without them nobody can tell which of the two imitates the other, for the User may have answered the wrong one: the warning names both domains, and the message is in the Inbox.
+- **An imitation is silenced by the User alone,** who answers it or takes it out of Junk. A harmless message that comes first changes nothing, and neither does emptying Junk: what is in Trash speaks for nobody.
+- **Every author a message names is looked at,** and the worst counts. A name is read as it is shown: from right to left where it says so, without characters nobody sees, in brackets, with a title.
+- **An address is not taken at its word.** Whoever nothing proves never counts as somebody who wrote before. For somebody the account knows, the proof is a matter of the authentication, and this layer is silent.
+- **Letters of other scripts** are compared by what they look like, with the table of Unicode (UTS #39) of the version `idna` has; a test holds that they are the same.
+- **Nothing says whom it is about.** No signal names the contact or the User, or says which of the two it is: an Administrator who runs `explain` does not learn the books of an account. The two domains a reader may take for each other are in the record of the message, in the database of the account, for the Webmail to show. In Shadow mode the record of a copy is in the sample, which goes with it; the commands that read the sample do not show the two either. That an account exists in another Hosted domain is not told either.
+- **What it costs** is bounded: `SEARCH_AUTHOR_MESSAGES_READ_MAX` messages looked at for the address and as many for the domain, `PIM_NAMESAKES_READ_MAX` contacts of one name, `SPAM_AUTHORS_COMPARED_MAX` authors, `SPAM_LINK_DOMAINS_COMPARED_MAX` domains of links and `SPAM_LINK_NAMES_COMPARED_MAX` names in them.
+
+Not protected:
+
+- **A stolen mailbox.** The address is right and so is the proof.
+- **A longer name or another ending** (`supplier-invoices.example`, `example.com` for `example.org`) is mostly honest. It is not flagged.
+- **One letter away from the domain of a contact.** Hosted domains alone are compared so.
+- **Who writes something harmless first** under the name of somebody, from a domain that looks like nobody's, is flagged that time and not the next, once the account keeps the message.
+- **Who imitates somebody the User knows for a short time,** or was in the account before that, is flagged and stays in the Inbox.
+- **A User whose address does not say their name** (`user01`, `mmartin`) is not found by it until Identities have names (story 17.8).
+- **An account of an older build**, until its messages were read once in the background: mixed scripts are the one sign, and the verdict says so.
 
 ## What accounts learn of their mail
 

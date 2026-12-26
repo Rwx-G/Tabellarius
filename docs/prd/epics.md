@@ -7746,6 +7746,7 @@ So that sending works from the Webmail and third-party clients with the same rul
 **Given** a User with a primary address, an Alias delivering to them, an Administrator-granted address and enabled Masked aliases
 **When** the client calls `Identity/get`
 **Then** each of these Send-as addresses is listed with `name`, `replyTo`, `bcc`, `textSignature`, `htmlSignature` and `mayDelete`, and the primary address has `mayDelete: false`
+**And** the display names of the Identities are among the names of the Users that story 4.10 compares an author with, beside the local part it goes by until then
 **And** plus-addresses appear only as Identities the User created `[ASSUMPTION: plus-addresses are not enumerable]`
 
 **Given** `Identity/set`
@@ -8069,10 +8070,11 @@ So that I can read hostile mail without risk and spot impersonation.
 **When** the browser end-to-end suite opens each in the Webmail in the PR tier
 **Then** no script runs and no request leaves for an external host
 
-**Given** a message whose stored signals mark a first contact from the address or domain
+**Given** a message whose stored warnings (`Facts::warnings` of the verdict, story 4.10) mark a first contact from the address or domain
 **When** it is shown
 **Then** a first-contact banner appears
 **And** a message whose display name matches a Known correspondent or a local User while the address is external or on a lookalike domain shows a warning
+**And** the warnings shown are those stored with the verdict: the Webmail computes none (story 4.10)
 
 **Given** a message with attachments
 **When** it is shown

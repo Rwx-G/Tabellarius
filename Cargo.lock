@@ -2618,6 +2618,7 @@ dependencies = [
  "tabellarius-mime",
  "tabellarius-pim",
  "tabellarius-sandbox",
+ "tabellarius-search",
  "tabellarius-store",
  "tabellarius-types",
  "thiserror",
@@ -2661,6 +2662,8 @@ dependencies = [
 name = "tabellarius-types"
 version = "0.1.0"
 dependencies = [
+ "icu_normalizer",
+ "icu_properties",
  "idna",
  "serde",
  "thiserror",

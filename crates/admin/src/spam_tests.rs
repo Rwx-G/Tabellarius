@@ -1,4 +1,4 @@
-use tabellarius_spam::Score;
+use tabellarius_spam::{Score, Warning};
 use tabellarius_types::limits::{
     ADMIN_REPLY_MAX_BYTES, AUTHENTICATION_PROPERTIES_MAX, AUTHENTICATION_RESULTS_MAX,
     INBOUND_ADDRESS_MAX_BYTES, MAILBOX_NAME_MAX_BYTES, REJECTION_DETAILS_MAX_BYTES,
@@ -76,6 +76,7 @@ fn the_largest_answers_are_within_what_a_command_reads() {
                 withheld_deferral: false,
                 protected: false,
                 author: Some("a".repeat(SPAM_LAYER_NAME_MAX_BYTES)),
+                warnings: Warning::ALL.iter().map(|it| it.code().to_owned()).collect(),
                 // The protection is named beside them when it could not tell.
                 layers: vec![layer; SPAM_LAYERS_MAX + 1],
                 signals,

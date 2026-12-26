@@ -11,7 +11,7 @@ use crate::compute::{Compute, Stopped};
 use crate::findings::{AccountFindings, AccountReport, Cause, ServerFindings};
 use crate::layer::{Account, AccountLayer};
 use crate::mail::Mail;
-use crate::ordinary::OrdinarySigns;
+use crate::ordinary;
 use crate::score::Score;
 
 use super::combine::{Counts, Judgement, Supplement, judge};
@@ -64,6 +64,8 @@ impl Kept {
 /// signal. Otherwise there is one, which says how much the message is like spam,
 /// how many examples of the account that comes from, and which of its words tell the
 /// most. A word is named only when what the account itself learned of it says the same.
+/// Another takes away the points beyond the bound of the ordinary signs, unless enough
+/// pairs of the words are known from spam: then the first is named after that.
 ///
 /// The tokens of a message are made once for all its copies. This does not keep the
 /// store open.
@@ -73,7 +75,42 @@ pub struct AccountStatistics {
     kept: Kept,
 }
 
+/// The signal of a message like spam, by words that may bring it to Junk beside signs of
+/// honest mail, and by words that may not.
+const KNOWN: &str = "known-learned-spam";
+const LIKE: &str = "like-learned-spam";
+
+/// The report of `judgement`, whose points have what is `left` of the bound of ordinary
+/// signs when they may not decide.
+fn report(judgement: &Judgement, detail: &str, left: Score) -> AccountReport {
+    let points = judgement.points;
+    let (name, left) = match judgement.decides() {
+        _ if points < Score::ZERO => ("like-learned-wanted", left),
+        _ if points == Score::ZERO => ("compared-with-learned", left),
+        true => (KNOWN, points),
+        false => (LIKE, left),
+    };
+    ordinary::within(AccountReport::new(), left, (name, points), Some(detail))
+}
+
 impl AccountStatistics {
+    /// The points `findings` have for words that count in the bound of ordinary signs.
+    pub(crate) fn of_words_that_do_not_decide(findings: &AccountFindings) -> Score {
+        let signals = findings.found.signals.iter();
+        let own = signals.filter(|signal| signal.layer == Self::NAME);
+        if own.clone().any(|signal| signal.name == KNOWN) {
+            return Score::ZERO;
+        }
+        let points: Score = own.map(|signal| signal.score).sum();
+        points.max(Score::ZERO)
+    }
+
+    /// What it reports of `judgement`, when so much of the bound is `left`.
+    #[cfg(test)]
+    pub(crate) fn report_of(judgement: &Judgement, left: Score) -> AccountReport {
+        report(judgement, "", left)
+    }
+
     /// The layer over the accounts of `store`. It uses what the other accounts
     /// learned while `reads_the_others` says so, asked for each copy.
     pub fn new(
@@ -182,7 +219,7 @@ impl AccountLayer for AccountStatistics {
         mail: &Arc<Mail>,
         account: &Account,
         of_the_server: &ServerFindings,
-        _: &AccountFindings,
+        earlier: &AccountFindings,
         compute: &Compute,
     ) -> Result<AccountReport, Cause> {
         let open = || self.store.upgrade().ok_or(Cause::Unavailable);
@@ -223,14 +260,9 @@ impl AccountLayer for AccountStatistics {
         let Some(probability) = judgement.probability else {
             return Ok(AccountReport::new());
         };
-        let points = judgement.beside(OrdinarySigns::points(of_the_server));
-        let name = match points {
-            points if points > Score::ZERO => "like-learned-spam",
-            points if points < Score::ZERO => "like-learned-wanted",
-            _ => "compared-with-learned",
-        };
         let detail = detail(&judgement, probability, examples);
-        Ok(AccountReport::new().signal(name, points, Some(&detail)))
+        let left = ordinary::left(of_the_server, earlier);
+        Ok(report(&judgement, &detail, left))
     }
 }
 

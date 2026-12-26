@@ -43,6 +43,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
         deferral,
         protected,
         author,
+        warnings,
         layers,
         signals,
         left_out,
@@ -58,6 +59,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             withheld_deferral,
             protected,
             author,
+            warnings,
             layers,
             signals,
             signals_left_out,
@@ -72,6 +74,7 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             *withheld_deferral,
             *protected,
             author,
+            warnings,
             layers,
             signals,
             *signals_left_out,
@@ -117,6 +120,9 @@ fn write_verdict(formatter: &mut fmt::Formatter<'_>, message: &VerdictView) -> f
             formatter,
             "    author         known or not: the account could not say"
         )?,
+    }
+    for warning in warnings {
+        writeln!(formatter, "    warning        {}", OneLine(warning))?;
     }
     if layers.is_empty() {
         writeln!(formatter, "    layers         none was in service")?;
@@ -298,6 +304,7 @@ mod tests {
             withheld_deferral: false,
             protected: false,
             author: Some("not-known".to_owned()),
+            warnings: Vec::new(),
             layers,
             signals,
             signals_left_out: 0,
@@ -339,6 +346,7 @@ mod tests {
             withheld_deferral,
             protected,
             author,
+            warnings,
             signals_left_out,
             authentication,
             text_hash,
@@ -353,6 +361,7 @@ mod tests {
             (*protected, *author, *signals_left_out) = (true, None, 3);
             *withheld_deferral = true;
             *text_hash = Some("T12D".to_owned());
+            warnings.push("mixed-scripts".to_owned());
             let property = |name: &str, value: &str| (name.to_owned(), value.to_owned());
             authentication.push(MethodView {
                 method: "dkim".to_owned(),
@@ -370,6 +379,7 @@ mod tests {
             "    protected      its score alone does not send it to Junk",
             "    not deferred   though it could be",
             "    author         known or not: the account could not say",
+            "    warning        mixed-scripts",
             "    layer          links",
             "    layer          reputation, not evaluated: late",
             "    signal       7.50  links: shortened (a\\u{1b}[2Jb)",

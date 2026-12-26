@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tabellarius_pim::PimFamily;
+use tabellarius_search::SearchFamily;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
-    DatabaseName, JOURNAL_COMMIT_INTERVAL, KeyringFamily, Registry, SequenceFamily, Store,
+    DatabaseName, JOURNAL_COMMIT_INTERVAL, KeyringFamily, MailboxFamily, Registry, SequenceFamily,
+    Store,
 };
 use tabellarius_types::ManualClock;
 
@@ -110,6 +112,8 @@ impl Site {
             .family::<SequenceFamily>()
             .family::<SpamFamily>()
             .family::<PimFamily>()
+            .family::<MailboxFamily>()
+            .family::<SearchFamily>()
             .build()
             .expect("registry");
         let keys = test_master_keys(&self.root.join("credentials")).expect("KEK");

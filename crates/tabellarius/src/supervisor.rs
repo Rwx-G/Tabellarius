@@ -399,7 +399,14 @@ impl Server {
         let senders = SenderChecks::new(Arc::clone(&dns) as Arc<_>, Arc::clone(&self.clock));
         let pictures = Arc::clone(&sandbox);
         let judged_by = Arc::clone(&services);
-        let layers = spam::server_layers(senders.clone(), judged_by, pictures, &self.spam, store);
+        let layers = spam::server_layers(
+            senders.clone(),
+            judged_by,
+            pictures,
+            &self.spam,
+            store,
+            &directory,
+        );
         let delivery =
             spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
                 .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;

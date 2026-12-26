@@ -45,3 +45,6 @@ fuzz/fixtures/** binary
 # The list of breached passwords and its fixture are arrays of integers.
 crates/auth/data/*.bin binary
 tests/fixtures/password-list/*.bin binary
+
+# The data of Unicode, whose digest is in THIRD_PARTY.md.
+crates/types/data/** -text

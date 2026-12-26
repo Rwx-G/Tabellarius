@@ -111,6 +111,9 @@ pub enum Verdict {
         /// [`Standing`](tabellarius_spam::Standing); none when nobody could
         /// tell.
         author: Option<String>,
+        /// What its reader is to be told of its author, by the names of the
+        /// [`Warning`](tabellarius_spam::Warning)s.
+        warnings: Vec<String>,
         /// The layers in service then.
         layers: Vec<JudgedLayerView>,
         /// What they found, those that tell the most first.
@@ -286,6 +289,7 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             result: found.result,
             properties: found.properties,
         });
+        let warnings = record.facts.warnings().iter();
         Self::Judged {
             score: record.score.in_hundredths(),
             junk_threshold: record.thresholds.junk.in_hundredths(),
@@ -299,6 +303,7 @@ impl From<Result<VerdictRecord, RecordError>> for Verdict {
             withheld_deferral: record.withheld_deferral,
             protected: record.is_protected,
             author: record.standing.map(|standing| standing.code().to_owned()),
+            warnings: warnings.map(|warning| warning.code().to_owned()).collect(),
             layers: layers.collect(),
             signals: views(record.signals),
             signals_left_out: record.signals_left_out,

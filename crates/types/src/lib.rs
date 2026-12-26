@@ -5,6 +5,7 @@
 
 pub mod actor;
 pub mod address;
+pub mod address_key;
 pub mod alert;
 pub mod clock;
 pub mod egress;
@@ -14,8 +15,10 @@ pub mod id;
 pub mod intent;
 pub mod lifecycle;
 pub mod limits;
+pub mod lookalike;
 pub mod peer;
 pub mod reach;
+pub mod registered;
 pub mod shadow;
 pub mod text;
 pub mod utc;

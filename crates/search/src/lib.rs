@@ -21,6 +21,12 @@
 //! [`SEARCH_BODY_MAX_BYTES`] of its text and [`SEARCH_FIELD_MAX_BYTES`] of each
 //! header are.
 //!
+//! # Who wrote
+//!
+//! Beside it is a derived table of the author of each message, which the same batches
+//! carry and the same upkeep builds. [`author_history`] reads in it whether somebody
+//! wrote to the account before.
+//!
 //! # A search
 //!
 //! [`Search::find`] gives the UIDs a [`Query`](tabellarius_query::Query) finds
@@ -63,6 +69,7 @@
 #[cfg(test)]
 extern crate self as tabellarius_search;
 
+mod authors;
 mod carry;
 mod case;
 mod classes;
@@ -81,6 +88,7 @@ mod upkeep;
 #[path = "../tests/support/mod.rs"]
 mod support;
 
+pub use authors::{AuthorHistory, KeptMail, Wrote, author_history, kept_mail_of};
 pub use carry::carry;
 pub use family::{IndexError, SearchFamily, is_carrier};
 pub use search::{FoundMessage, Held, Known, Search, SearchError, SearchMemory, Sorted};

@@ -20,6 +20,8 @@ extend-exclude = [
     "fuzz/seeds/",
     "fuzz/fixtures/",
     "crates/delivery/tests/fixtures/account-before-usage/data/",
+    # The data of Unicode, as it is published.
+    "crates/types/data/",
     # Arrays of integers: the list of breached passwords and its fixture.
     "crates/auth/data/*.bin",
     "tests/fixtures/password-list/*.bin",
@@ -77,6 +79,8 @@ extend-ignore-re = [
 ]
 
 [default.extend-words]
+# "Resources" in French, in the names of parts of a house.
+ressources = "ressources"
 # The tag of a DMARC record for its failure reports, and a test vector of
 # RFC 4648.
 fo = "fo"
@@ -102,3 +106,11 @@ wll = "wll"
 shs = "shs"
 # The first bytes of the end of a virtual disk (VHD).
 conectix = "conectix"
+# "example" with two letters swapped and with one too many: domains that are to be
+# taken for example.org.
+exmaple = "exmaple"
+examplee = "examplee"
+# Customers in Spanish, in a table of what mailboxes of many people are called.
+clientes = "clientes"
+# A provider of mailboxes in France.
+numericable = "numericable"

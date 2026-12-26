@@ -1,0 +1,17 @@
+X-Corpus-About: A link to a domain that looks like that of the server. The reader is warned.
+X-Corpus-Proof: aligned
+X-Corpus-Warnings: link-looks-like-another, first-from-the-address, first-from-the-domain
+X-Corpus-Decision: inbox
+From: Service <service@accounts.example>
+To: marie.martin@example.org
+Subject: Your mailbox
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello,
+
+The server that holds your mailbox is replaced this weekend. To keep your folders as they are, sign in once before Friday on the new address:
+https://mail.examp1e.org/welcome
+
+The computer team

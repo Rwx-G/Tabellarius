@@ -8,7 +8,8 @@ use tabellarius_spam::shadow::{self, Counted, Missed, Report};
 use tabellarius_spam::statistics::{AccountStatistics, Label};
 use tabellarius_spam::{
     AccountLayer, AddSpamText, Cause, Files, KnownCorrespondents, OrdinarySigns, Protection,
-    ServerLayer, ServerRound, SpamFamily, SpamOp, Standing, Texts, VerdictRecord,
+    Relationship, ServerLayer, ServerRound, SpamFamily, SpamOp, Standing, Texts, VerdictRecord,
+    Warning,
 };
 use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, MailboxName, WhichMessage};
 use tabellarius_types::actor::Origin;
@@ -18,6 +19,7 @@ use tabellarius_types::limits::{
     SHADOW_WRITE_FAILURES_MAX, SHADOW_WRITE_RETRY, SPAM_TEXT_HASHED_MIN_BYTES,
 };
 
+use super::authenticated::SIGNED;
 use super::greylisted::{FROM_ELSEWHERE, Internet, NAMELESS, assert_starts, session_of};
 use super::judged::{Told, text, told};
 use super::*;
@@ -488,7 +490,11 @@ async fn a_copy_through_every_layer_leaves_no_trace() {
         of_it.map(|count| count.count).sum::<u64>()
     };
     let no_account = Cause::NoAccount.name();
-    for layer in [AccountStatistics::NAME, KnownCorrespondents::NAME] {
+    for layer in [
+        AccountStatistics::NAME,
+        Relationship::NAME,
+        KnownCorrespondents::NAME,
+    ] {
         let without = named(Counted::NotEvaluated, &format!("{layer} {no_account}"));
         assert_eq!(without, of_copies, "{layer}");
     }
@@ -496,6 +502,46 @@ async fn a_copy_through_every_layer_leaves_no_trace() {
         named(Counted::Evaluated, AccountStatistics::NAME),
         of_copies
     );
+    drop(smtp);
+    stage.close().await;
+}
+
+/// Whoever is in copies alone never wrote to the account, whatever their number: the
+/// first message of theirs that is no copy says that it is the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_makes_nobody_somebody_who_wrote() {
+    let (stage, _) = Stage::that_asks().await;
+    stage.shadows().await;
+    stage.writes_to("ann@supplier.example").await;
+    let smtp = stage.smtp(PATIENCE);
+    let copies = [copy_for("user01@example.org")];
+    let rows = async || {
+        let reply = stage.relay(&smtp, Some(NAMELESS), &copies, SIGNED).await;
+        assert_starts(&reply, "250 2.0.0 Copy ");
+        stage.rows().await
+    };
+    let first = rows().await;
+    for table in ["message_authors", "contact_index"] {
+        let of = (DatabaseName::Account(stage.account), table.to_owned());
+        assert!(first.contains_key(&of), "{table}");
+    }
+    assert_eq!(changed(&first, &rows().await), BTreeSet::new());
+
+    let to = ["user01@example.org".to_owned()];
+    let reply = stage.relay(&smtp, Some(NAMELESS), &to, SIGNED).await;
+    assert_starts(&reply, "250 2.0.0 Message ");
+    let mail = stage.verdict_at("Inbox", 1).await;
+    let told = mail.facts.warnings();
+    assert!(told.contains(&Warning::FirstFromTheAddress), "{told:?}");
+    let sample = shadow::sample(&stage.store, false, true, None).await;
+    let sample = sample.expect("read");
+    assert_eq!(sample.len(), 2);
+    for sampled in sample {
+        let copy = shadow::message(&stage.store, sampled.id).await;
+        let copy = copy.expect("read").expect("there").verdict;
+        let judged = &copy.expect("of this build").verdicts[0].record;
+        assert_eq!(judged.facts, mail.facts);
+    }
     drop(smtp);
     stage.close().await;
 }

@@ -388,7 +388,7 @@ mod tests {
 
     use super::*;
     use crate::author::AlignedBy;
-    use crate::facts::{NotLookedAt, PictureWithoutHash};
+    use crate::facts::{Alike, NotLookedAt, PictureWithoutHash, Warning};
     use crate::findings::{AccountReport, Cause, ServerReport};
     use crate::mail::Session;
     use crate::refusal::HardSignal;
@@ -434,6 +434,10 @@ mod tests {
         server.found.left_out = 3;
         let mut account = AccountFindings::default();
         let report = AccountReport::new().signal("learned", Score::hundredths(-125), None);
+        let report = report.tell(Facts::new().warning(Warning::NameOfTheReader).alike(Alike {
+            shown: "examp1e.org".to_owned(),
+            known: "example.org".to_owned(),
+        }));
         account.add("words", Ok(report));
         account.standing = Some(Standing::Known(server.author_proof()));
         (server, account)

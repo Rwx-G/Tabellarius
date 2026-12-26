@@ -68,6 +68,13 @@
 //! [`shadow`] counts the copies of the mail of another server, and keeps a sample
 //! of them to be labeled.
 //!
+//! # Who writes
+//!
+//! [`Relationship`] compares the author of a message with those who wrote before, with
+//! the books of the account and with the names of the server
+//! ([`relationship::ServedNames`]). What a reader is to be told of it is a [`Warning`]
+//! among the facts of the verdict.
+//!
 //! # Judging changes nothing
 //!
 //! [`Filter::judge_message`] and [`Filter::judge_account`] only answer.
@@ -101,6 +108,7 @@ mod pictures;
 mod record;
 mod refusal;
 mod rejections;
+pub mod relationship;
 pub mod reputation;
 mod score;
 pub mod shadow;
@@ -119,7 +127,7 @@ pub use compute::{Borrowed, Budget, Compute, Lender, Stopped};
 pub use connection::{ClientCheck, ClientChecks, Connection};
 pub use content::MessageContent;
 pub use decision::{Decision, Thresholds};
-pub use facts::{Facts, NotLookedAt, PictureWithoutHash};
+pub use facts::{Alike, Facts, NotLookedAt, PictureWithoutHash, Warning};
 pub use family::{
     AddSpamText, PruneSpamTexts, RejectionLogError, RemoveSpamText, SpamFamily, SpamOp,
 };
@@ -144,6 +152,7 @@ pub use rejections::{
     InvalidPosition, Logged, LoggedRejection, Position, Rejection, RejectionDetails, RejectionPage,
     RejectionQuery, log_rejection, prune_rejections, rejections,
 };
+pub use relationship::Relationship;
 pub use score::Score;
 pub use standing::{KnownCorrespondents, Standing};
 pub use texts::{InvalidTextHash, ListedText, TextHash, Texts, listed_texts, prune_texts};

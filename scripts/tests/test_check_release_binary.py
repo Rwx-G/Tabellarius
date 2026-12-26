@@ -67,6 +67,28 @@ class ReleaseBinary(unittest.TestCase):
         found = problems(elf((LOADED, DATA)), "0" * 64)
         self.assertIn("digest", found[0])
 
+    def test_a_file_the_build_makes_a_table_of_is_looked_for_as_that_table(self):
+        [name] = checked.TABLES
+        data = "\ufeff0042 ;\t0043 ;\tMA\n# 0044 ;\n1D400 ;\t0041 ;\tMA\n0030 ;\t004F ;\tMA\n"
+        data = data.encode()
+        rows = [(name, data, hashlib.sha256(data).hexdigest())]
+        table = struct.pack("<3I", 0x30, 0x42, 0x1D400)
+        self.assertEqual(
+            list(checked.problems(elf((LOADED, table)), rows, TEST_PATH)), []
+        )
+        for held, wrong in ((data, "0 times"), (table * 2, "2 times")):
+            [found] = checked.problems(elf((LOADED, held)), rows, TEST_PATH)
+            self.assertIn(wrong, found)
+        [found] = checked.problems(elf((LOADED | WRITABLE, table)), rows, TEST_PATH)
+        self.assertIn("read-only section", found)
+
+    def test_each_file_made_into_a_table_has_a_row_and_characters(self):
+        text = (SCRIPTS.parent / "THIRD_PARTY.md").read_text(encoding="utf-8")
+        files = [file for file, _ in checked.embedded_data(text)]
+        for file, table in checked.TABLES.items():
+            self.assertIn(file, files)
+            self.assertTrue(table((SCRIPTS.parent / file).read_bytes()))
+
     def test_a_binary_of_80_megabytes_is_refused(self):
         empty = len(elf((LOADED, DATA), (0, b"")))
         room = 80_000_000 - empty

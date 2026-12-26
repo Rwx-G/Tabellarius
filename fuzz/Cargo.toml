@@ -399,3 +399,10 @@ path = "fuzz_targets/spam_tokens.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "lookalike"
+path = "fuzz_targets/lookalike.rs"
+test = false
+doc = false
+bench = false

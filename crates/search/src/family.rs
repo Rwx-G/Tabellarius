@@ -12,6 +12,8 @@ use tabellarius_types::lifecycle::{
 };
 use tabellarius_types::limits::SEARCH_INDEX_GATHERED_BYTES;
 
+use crate::authors::{AUTHORS, AUTHORS_SCHEMA};
+
 /// The words of each column, the body included.
 pub(crate) const WORDS: &str = "search_words";
 /// Each run of three characters of each column but the body.
@@ -33,6 +35,9 @@ pub enum IndexError {
     /// message.
     #[error("the texts of a batch are not those of the messages it adds")]
     TextsAndMessagesDiffer,
+    /// The row of a message cannot be read.
+    #[error(transparent)]
+    Codec(#[from] CodecError),
     /// The list of the segments FTS5 keeps does not read as the version this
     /// build is written for has it.
     #[error("the list of the segments of an index cannot be read")]
@@ -127,6 +132,18 @@ const fn registered(table: &'static str, personal_data: PersonalData) -> TableLi
     }
 }
 
+const DERIVED_WORDS: DerivedTable<IndexError> = DerivedTable {
+    name: WORDS,
+    companions: &[PARTS, UPKEEP, MERGED_SEGMENTS, UNREAD],
+    database: DatabaseKind::Account,
+    form: DerivedForm::FullText,
+    schema: SCHEMA,
+    builder: "message-text",
+    builder_version: 2,
+    rebuild: Rebuild::InSteps,
+    carried_by: &CARRIERS,
+};
+
 /// The full-text index of an account. It has no op: a batch that adds or
 /// destroys a message carries the rows ([`carry`](crate::carry)).
 pub struct SearchFamily;
@@ -135,23 +152,38 @@ impl OpFamily for SearchFamily {
     const ID: FamilyId = FamilyId::SEARCH;
     const VARIANTS: &'static [Variant] = &[];
     const TABLES: &'static [Table] = &[];
-    const DERIVED: &'static [DerivedTable<IndexError>] = &[DerivedTable {
-        name: WORDS,
-        companions: &[PARTS, UPKEEP, MERGED_SEGMENTS, UNREAD],
-        database: DatabaseKind::Account,
-        form: DerivedForm::FullText,
-        schema: SCHEMA,
-        builder: "message-text",
-        builder_version: 2,
-        rebuild: Rebuild::InSteps,
-        carried_by: &CARRIERS,
-    }];
+    const DERIVED: &'static [DerivedTable<IndexError>] = &[
+        DERIVED_WORDS,
+        DerivedTable {
+            name: AUTHORS,
+            companions: &[],
+            database: DatabaseKind::Account,
+            form: DerivedForm::Rows,
+            schema: AUTHORS_SCHEMA,
+            builder: "message-authors",
+            // The rows have the registered domains.
+            builder_version: tabellarius_types::registered::VERSION,
+            rebuild: Rebuild::InSteps,
+            carried_by: &CARRIERS,
+        },
+    ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         registered(WORDS, PersonalData::Content),
         registered(PARTS, PersonalData::Content),
         registered(UPKEEP, PersonalData::None),
         registered(MERGED_SEGMENTS, PersonalData::None),
         registered(UNREAD, PersonalData::None),
+        TableLifecycle {
+            table: AUTHORS,
+            database: DatabaseKind::Account,
+            class: LifecycleClass::Derived,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Identity,
+                retention: Retention::WhileAccountExists,
+                deletion: &[DeletionHook::OwningOp, DeletionHook::AccountDestruction],
+            },
+            residue: None,
+        },
     ];
 
     type Op = Infallible;

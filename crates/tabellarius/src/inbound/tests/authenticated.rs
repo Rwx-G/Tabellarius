@@ -18,7 +18,7 @@ use super::*;
 mod texts;
 
 /// Signed by `example.net` with [`KEY`], with a forged header above.
-const SIGNED: &str = include_str!("../../../../spam/tests/fixtures/signed.eml");
+pub(super) const SIGNED: &str = include_str!("../../../../spam/tests/fixtures/signed.eml");
 const KEY: &str = include_str!("../../../../spam/tests/fixtures/signed.key");
 
 /// What the DNS says of the domains here. One refuses what it did not send, one
@@ -74,7 +74,7 @@ impl Stage {
         // Its messages have no picture, so it starts no child.
         let stop = CancellationToken::new();
         let sandbox = Sandbox::new(Program::this_one(Role::Image), stop, |_| {});
-        let layers = |store: &Arc<Store>| {
+        let layers = |store: &Arc<Store>, directory: &Arc<Directory>| {
             let asks = senders.clone();
             more(crate::spam::server_layers(
                 asks,
@@ -82,9 +82,10 @@ impl Stage {
                 Arc::new(sandbox),
                 &spam,
                 store,
+                directory,
             ))
         };
-        let mut stage = Self::with_filter(layers).await;
+        let mut stage = Self::with_directory(layers).await;
         stage.senders = senders;
         (stage, asked)
     }

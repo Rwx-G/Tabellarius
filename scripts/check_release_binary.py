@@ -3,8 +3,9 @@
     python3 scripts/check_release_binary.py <binary>
 
 The binary is under 80 MB (NFR-8), and each file of the `Embedded data` table
-of THIRD_PARTY.md is in it once, with the digest of its row, in a section the
-running server cannot write to. It reads the resolv.conf of its host, and not
+of THIRD_PARTY.md has the digest of its row and is in it once, in a section the
+running server cannot write to: the file itself, or for a file the build makes a
+table of, the part of that table TABLES names. It reads the resolv.conf of its host, and not
 the one the binaries of the tests are built with.
 """
 
@@ -20,6 +21,9 @@ BINARY_LIMIT_BYTES = 80_000_000
 # Where the path of the resolv.conf of the tests is said.
 TEST_HARNESS = ROOT / "crates/tabellarius/src/process_tests/harness.rs"
 TEST_RESOLV_CONF = re.compile(r'const NO_RESOLV_CONF: &str = "([^"]+)";')
+
+# A row of confusables.txt: a character, then what it looks like.
+CONFUSABLE = re.compile(r"^\ufeff?([0-9A-F]+) ;", re.MULTILINE)
 
 SECTION_TYPE_NO_BITS = 8
 SECTION_WRITABLE = 1
@@ -59,9 +63,21 @@ def test_resolv_conf(harness):
     return path
 
 
+def confusable_characters(data):
+    """The characters `SOURCES` of crates/types/build.rs has, as the binary
+    holds them: sorted, four bytes each."""
+    rows = CONFUSABLE.findall(data.decode("utf-8"))
+    codes = sorted(int(code, 16) for code in rows)
+    return struct.pack(f"<{len(codes)}I", *codes)
+
+
+# The files the build makes a table of, and how the binary holds that table.
+TABLES = {"crates/types/data/confusables.txt": confusable_characters}
+
+
 def problems(binary, data_sets, test_path):
     """What is wrong with `binary`, which must hold `data_sets`: the name,
-    the bytes and the recorded digest of each. `test_path` is what only a
+    the bytes and the recorded digest of each file. `test_path` is what only a
     binary of the tests holds."""
     if test_path.encode() in binary:
         yield f"the binary was built for the tests: it reads {test_path}"
@@ -69,13 +85,14 @@ def problems(binary, data_sets, test_path):
         yield f"the binary has {len(binary)} bytes, not under {BINARY_LIMIT_BYTES}"
     sections = list(read_only_sections(binary))
     for name, data, digest in data_sets:
-        found = [match.start() for match in re.finditer(re.escape(data), binary)]
+        if hashlib.sha256(data).hexdigest() != digest:
+            yield f"`{name}` does not have the digest of its row"
+        held = TABLES[name](data) if name in TABLES else data
+        found = [match.start() for match in re.finditer(re.escape(held), binary)]
         if len(found) != 1:
             yield f"`{name}` is in the binary {len(found)} times, not once"
             continue
-        start, end = found[0], found[0] + len(data)
-        if hashlib.sha256(binary[start:end]).hexdigest() != digest:
-            yield f"`{name}` is not in the binary with the digest of its row"
+        start, end = found[0], found[0] + len(held)
         if not any(first <= start and end <= last for first, last in sections):
             yield f"`{name}` is not in a read-only section of the binary"
 
@@ -91,7 +108,7 @@ def main(path):
         print(f"FAIL: {problem}", file=sys.stderr)
     if not found:
         for file, digest in rows:
-            print(f"it holds `{file}` once, read-only, with SHA-256 {digest}")
+            print(f"it holds `{file}` once, read-only, from the file with SHA-256 {digest}")
     return 1 if found else 0
 
 

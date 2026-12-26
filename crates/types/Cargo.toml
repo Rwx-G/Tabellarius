@@ -9,7 +9,14 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+# The table of the characters that look alike, made from `data/confusables.txt`.
+build = "build.rs"
+
 [dependencies]
+# The forms of a text without its accents, and what each character is, for the names
+# and the domains that look like others.
+icu_normalizer.workspace = true
+icu_properties.workspace = true
 # The A-label form of an internationalized domain name.
 idna.workspace = true
 # Ids and actors are fields of op payloads and envelopes, which `store`

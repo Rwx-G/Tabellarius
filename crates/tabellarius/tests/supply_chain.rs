@@ -115,6 +115,8 @@ struct Package {
     dependencies: Vec<Dependency>,
     #[serde(default)]
     rust_version: Option<String>,
+    #[serde(default)]
+    manifest_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3286,4 +3288,23 @@ fn a_signal_ends_the_container_that_measures_the_mail() {
         let mount = format!("type=bind,\"source={source}\",target=/mail/spam,readonly");
         assert!(asked.contains(&&*mount), "{asked:?}");
     }
+}
+
+/// Which letters look alike and which script each is of come from the same version of
+/// Unicode: else a letter the table does not have would count as one that is safe.
+#[test]
+fn the_table_of_what_looks_alike_is_of_the_unicode_of_the_workspace() {
+    let metadata = real_metadata();
+    let mut data = metadata.packages.iter();
+    let data = data.find(|package| package.name == "icu_properties_data");
+    let manifest = data.and_then(|package| package.manifest_path.as_deref());
+    let source = manifest.expect("in the graph").with_file_name("src/lib.rs");
+    let source = std::fs::read_to_string(source).expect("the crate is there");
+    let [major, minor, update] = tabellarius_types::lookalike::UNICODE_VERSION;
+    let version = format!("{major}.{minor}.{update}");
+    let stated = format!("Unicode version {version}");
+    assert!(
+        source.contains(&stated),
+        "icu_properties_data is not of {version}"
+    );
 }

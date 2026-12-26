@@ -78,7 +78,7 @@ flowchart TB
 | `directory` | L2 | `audit`, `store` |
 | `filters` | L2 | `directory`, `audit`, `store`, `sieve` |
 | `pim` | L2 | `store`, `dav-proto` |
-| `spam` | L2 | `pim`, `sandbox`, `dns`, `fetch`, `alert`, `store`, `mime`, `mail-auth-tab` |
+| `spam` | L2 | `pim`, `search`, `sandbox`, `dns`, `fetch`, `alert`, `store`, `mime`, `mail-auth-tab` |
 | `search` | L2 | `store`, `query`, `mime` |
 | `content` | L2 | `spam`, `audit`, `fetch`, `store`, `crypto`, `mime` |
 | `notify` | L2 | `delivery`, `fetch`, `alert`, `store` |
@@ -155,10 +155,12 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `account.db` | mailboxes, messages, memberships, threads, keywords, quota counters, changelog, vanished records, blob references, uploads | `store` | op-logged |
 | `account.db` | op log, consumer watermarks, schema version | `store` | bookkeeping |
 | `account.db` | full-text index | `search` | derived |
+| `account.db` | the author of each message, by registered domain and address (`message_authors`): whether somebody wrote before (story 4.10) | `search` | derived |
 | `account.db` | how many examples of each label have a token (`spam_tokens`) | `spam` | derived |
 | `account.db` | the verdict of each message, as bytes only `spam` reads (`verdicts`) | `store` | op-logged |
 | `account.db` | the messages an account learned from, with their label, hashed tokens and hashes of pictures (`spam_examples`): so many of each label, and longer than the message | `spam` | op-logged |
 | `account.db` | address books, contacts and the addresses they are found by (`address_books`, `contacts`, `contact_addresses`); Collected recipients is a book with a role | `pim` | op-logged |
+| `account.db` | what the names and the domains of the contacts look like (`contact_index`), made again with each version of Unicode | `pim` | derived |
 | `account.db` | calendars | `pim` | op-logged |
 | `account.db` | Sieve scripts, vacation, User Forwarding, redirect confirmations | `filters` | op-logged |
 | `account.db` | JMAP Identities (id, address, display name, reply-to, signatures; plus-address Identities included) | `directory` | op-logged |
@@ -475,6 +477,7 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | hickory-resolver (`default-features = false`; `dnssec-aws-lc-rs`, `tokio`) | 0.26.4 |
 | once_cell (`std`, in the graph of hickory-resolver, which links only with that feature on) | 1.21.4 |
 | icu_normalizer (`default-features = false`, `compiled_data`; in the graph of idna already, owner decision of 2026-12-23) | 2.4 |
+| icu_properties (named by `types` for the scripts of a letter, `default-features = false`, `compiled_data`; in the graph of idna already) | 2.4 |
 | idna (named by `types` and `mime`, `default-features = false`; `alloc`, `compiled_data`; in the graph of hickory-resolver already) | 1.1.0 |
 | rusqlite (bundled, FTS5) | 0.43.0 |
 | libsqlite3-sys (SQLite 3.54.1) | 0.40.0 |

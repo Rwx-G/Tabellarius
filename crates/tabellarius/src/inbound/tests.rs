@@ -48,6 +48,7 @@ mod greylisted;
 mod judged;
 mod learned;
 mod listed;
+mod relationship;
 mod shadow;
 
 #[path = "../../../smtp/tests/support/certificate.rs"]
@@ -274,6 +275,7 @@ impl Stage {
         for op in sent.correspondents() {
             batch.push::<PimFamily>(op);
         }
+        tabellarius_pim::carry(&mut batch);
         let of_the_user = DatabaseName::Account(self.account);
         let committed = self.store.submit(of_the_user, batch).await;
         committed.expect("committed");
@@ -291,6 +293,11 @@ impl Stage {
     }
 
     async fn with_filter(layers: impl FnOnce(&Arc<Store>) -> Layers) -> Self {
+        Self::with_directory(|store, _| layers(store)).await
+    }
+
+    /// The same, for layers that go by the directory too.
+    async fn with_directory(layers: impl FnOnce(&Arc<Store>, &Arc<Directory>) -> Layers) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("tabellarius-inbound-{}-{number}", std::process::id());
@@ -343,7 +350,8 @@ impl Stage {
         } = settings;
         let settings = Settings::load(registry, &store).await.expect("loaded").0;
         let settings = Arc::new(settings);
-        let delivery = crate::spam::delivery(clock.clone(), layers(&store), &spam, &metrics);
+        let delivery =
+            crate::spam::delivery(clock.clone(), layers(&store, &directory), &spam, &metrics);
         let delivery = Arc::new(delivery.expect("a filter"));
         let shadow = Arc::new(Shadow {
             store: Arc::clone(&store),

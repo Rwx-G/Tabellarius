@@ -1,12 +1,13 @@
-//! How two addresses are compared.
+//! How two addresses of messages are compared.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tabellarius_types::address::unquoted;
-use tabellarius_types::host::DomainName;
-use tabellarius_types::limits::PIM_ADDRESS_MAX_BYTES;
-use tabellarius_types::text::is_one_line;
+
+use crate::address::unquoted;
+use crate::host::DomainName;
+use crate::limits::PIM_ADDRESS_MAX_BYTES;
+use crate::text::is_one_line;
 
 /// What an address is found by: two that have the same key are one.
 ///
@@ -28,7 +29,7 @@ impl AddressKey {
     /// ([`PIM_ADDRESS_MAX_BYTES`]).
     ///
     /// ```
-    /// use tabellarius_pim::AddressKey;
+    /// use tabellarius_types::address_key::AddressKey;
     ///
     /// let key = AddressKey::of("Alice@EXAMPLE.org").expect("a key");
     /// assert_eq!(Some(&key), AddressKey::of("alice@example.org").as_ref());
@@ -48,8 +49,21 @@ impl AddressKey {
         Some(Self(format!("{local_part}@{domain}")))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    /// The text of it, for a table of addresses.
+    pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The domain, in the form the DNS has it.
+    pub fn domain(&self) -> &str {
+        self.0.rsplit_once('@').map_or("", |(_, domain)| domain)
+    }
+
+    /// What is before the domain.
+    pub fn local_part(&self) -> &str {
+        self.0
+            .rsplit_once('@')
+            .map_or("", |(local_part, _)| local_part)
     }
 }
 
@@ -79,6 +93,8 @@ mod tests {
             ("\"a@b\"@example.org", "a@b@example.org"),
         ] {
             assert_eq!(key(address), expected);
+            let key = AddressKey::of(address).expect("a key");
+            assert_eq!(format!("{}@{}", key.local_part(), key.domain()), expected);
         }
     }
 

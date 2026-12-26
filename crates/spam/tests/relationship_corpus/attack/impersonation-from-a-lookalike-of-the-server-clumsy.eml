@@ -1,0 +1,14 @@
+X-Corpus-About: The name of a User and a domain that looks like that of the server.
+X-Corpus-Proof: aligned
+X-Corpus-Warnings: name-of-somebody-known, domain-looks-like-another, first-from-the-address, first-from-the-domain
+X-Corpus-Decision: junk
+From: Paul Bernard <paul.bernard@exarnple.org>
+To: marie.martin@example.org
+Subject: Quick question
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello,
+
+Are you at office? I need urgent task done today. Go buy 5 gift card of 200 and send me code by mail. I am in meeting, no phone call. Is very important, be fast.

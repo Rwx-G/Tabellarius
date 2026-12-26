@@ -6,18 +6,20 @@ use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
-    CodecError, DatabaseKind, OpFamily, Prepare, Seq, StorageEffect, Table, TableLifecycle, Tx,
-    TxError, Variant, decode_payload, encode_payload,
+    CodecError, DatabaseKind, DerivedForm, DerivedTable, OpFamily, Prepare, Rebuild, Seq,
+    StorageEffect, Table, TableLifecycle, Tx, TxError, Variant, decode_payload, encode_payload,
 };
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AddressBookId, AllocatedId, ContactId};
 use tabellarius_types::lifecycle::{
     DeletionHook, Lifecycle, LifecycleClass, OpLogResidue, PersonalData, ResidueBound, Retention,
 };
 use tabellarius_types::limits::{PIM_COLLECTED_MAX, PIM_NAME_MAX_BYTES, PIM_RECIPIENTS_PER_OP};
+use tabellarius_types::lookalike::KEYS_VERSION;
 use tabellarius_types::text::one_line;
 
-use crate::address::AddressKey;
+use crate::index::{self, CONTACT_INDEX};
 
 const ADDRESS_BOOKS: &str = "address_books";
 const CONTACTS: &str = "contacts";
@@ -42,9 +44,9 @@ pub enum PimError {
 /// `Debug` shows nothing of it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipient {
-    key: AddressKey,
+    pub(crate) key: AddressKey,
     address: String,
-    name: Option<String>,
+    pub(crate) name: Option<String>,
 }
 
 impl Recipient {
@@ -88,6 +90,8 @@ struct Placed {
     /// The contact of each recipient, in their order: the one it has in the
     /// book, or a new one.
     contacts: Vec<ContactId>,
+    /// The contacts that leave the book for them.
+    leaving: Vec<ContactId>,
 }
 
 /// Adds the recipients of a message to the Collected recipients of its author,
@@ -98,6 +102,22 @@ pub struct RecordRecipients {
     /// Each address once.
     recipients: Vec<Recipient>,
     placed: Option<Placed>,
+}
+
+impl RecordRecipients {
+    /// Each recipient with its contact, once the op is prepared.
+    pub(crate) fn recorded(&self) -> impl Iterator<Item = (i64, &Recipient)> {
+        let contacts = self.placed.iter().flat_map(|placed| &placed.contacts);
+        contacts
+            .map(|&contact| stored(contact))
+            .zip(&self.recipients)
+    }
+
+    /// The contacts that leave the book, once the op is prepared.
+    pub(crate) fn leaving(&self) -> impl Iterator<Item = i64> {
+        let leaving = self.placed.iter().flat_map(|placed| &placed.leaving);
+        leaving.map(|&contact| stored(contact))
+    }
 }
 
 /// Takes the status of Known correspondent from an address whose message a
@@ -169,14 +189,14 @@ pub struct PimFamily;
 
 /// Both make rows longer at least: a position takes the more bytes the higher
 /// it is.
-const fn variant(number: u16, name: &'static str) -> Variant {
+const fn variant(number: u16, name: &'static str, derived: &'static [&'static str]) -> Variant {
     Variant {
         number,
         name,
         version: 1,
         database: DatabaseKind::Account,
         storage: StorageEffect::Grows,
-        derived: &[],
+        derived,
     }
 }
 
@@ -216,8 +236,10 @@ fn stored(id: impl AllocatedId) -> i64 {
 
 impl OpFamily for PimFamily {
     const ID: FamilyId = FamilyId::PIM;
-    const VARIANTS: &'static [Variant] =
-        &[variant(1, "RecordRecipients"), variant(2, "DemoteAddress")];
+    const VARIANTS: &'static [Variant] = &[
+        variant(1, "RecordRecipients", &[CONTACT_INDEX]),
+        variant(2, "DemoteAddress", &[]),
+    ];
     const TABLES: &'static [Table] = &[
         // `role` says what the server does with a book, and is null for one
         // the User made.
@@ -259,6 +281,27 @@ impl OpFamily for PimFamily {
                  ON contact_addresses (contact_id, vouched_seq);",
         ),
     ];
+    // What the names (`kind` 0) and the domains (`kind` 1) of the contacts are
+    // compared by. `value` is the domain itself. A name that is not compared has an
+    // empty key.
+    const DERIVED: &'static [DerivedTable<PimError>] = &[DerivedTable {
+        name: CONTACT_INDEX,
+        companions: &[],
+        database: DatabaseKind::Account,
+        form: DerivedForm::Rows,
+        schema: "CREATE TABLE contact_index (
+                     kind INTEGER NOT NULL CHECK (kind IN (0, 1)),
+                     key TEXT NOT NULL,
+                     value TEXT NOT NULL,
+                     contact_id INTEGER NOT NULL,
+                     PRIMARY KEY (kind, key, value, contact_id)
+                 ) STRICT, WITHOUT ROWID;
+                 CREATE INDEX contact_index_contact ON contact_index (contact_id, kind);",
+        builder: "contact-index",
+        builder_version: KEYS_VERSION,
+        rebuild: Rebuild::AtOnce(index::rebuild),
+        carried_by: &[],
+    }];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         lifecycle(
             ADDRESS_BOOKS,
@@ -272,6 +315,17 @@ impl OpFamily for PimFamily {
             CONTACT_ADDRESSES,
             "the ops that recorded whom a destroyed account wrote to and whose mail it moved to Junk, with the addresses",
         ),
+        TableLifecycle {
+            table: CONTACT_INDEX,
+            database: DatabaseKind::Account,
+            class: LifecycleClass::Derived,
+            lifecycle: Lifecycle {
+                personal_data: PersonalData::Identity,
+                retention: Retention::WhileAccountExists,
+                deletion: &[DeletionHook::OwningOp, DeletionHook::AccountDestruction],
+            },
+            residue: None,
+        },
     ];
 
     type Op = PimOp;
@@ -338,6 +392,7 @@ impl OpFamily for PimFamily {
                 at_unix_ms: 1_796_515_200_000,
                 book: AddressBookId::from_allocated(first),
                 contacts: [first, second].map(ContactId::from_allocated).to_vec(),
+                leaving: vec![ContactId::from_allocated(second.saturating_add(1))],
             }),
         })];
         samples.extend(AddressKey::of("user01@example.org").map(|address| {
@@ -390,6 +445,8 @@ fn place(recipients: &[Recipient], prepare: &mut Prepare<'_>) -> Result<Placed, 
             found.push(id(contacts.query_optional(of, |row| row.get(0))?));
         }
     }
+    let added = found.iter().filter(|contact| contact.is_none()).count();
+    let leaving = leaving(book, &found, added, prepare)?;
     let contacts = found.into_iter().map(|contact| match contact {
         Some(contact) => Ok(ContactId::from_allocated(contact)),
         None => prepare.allocate(CONTACTS),
@@ -400,7 +457,34 @@ fn place(recipients: &[Recipient], prepare: &mut Prepare<'_>) -> Result<Placed, 
         at_unix_ms: prepare.at_unix_ms(),
         book,
         contacts,
+        leaving,
     })
+}
+
+/// The contacts of the Collected recipients past [`PIM_COLLECTED_MAX`] once `added`
+/// are there: those the User has not written to for the longest time, and none of
+/// `written_to`. What the User adds is in books of its own, which nothing leaves by
+/// itself.
+fn leaving(
+    book: AddressBookId,
+    written_to: &[Option<NonZeroU64>],
+    added: usize,
+    prepare: &Prepare<'_>,
+) -> Result<Vec<ContactId>, PimError> {
+    let book = stored(book);
+    let count: Option<i64> = prepare.query_optional(COUNT_OF_BOOK, [book], |row| row.get(0))?;
+    let count = usize::try_from(count.unwrap_or(0)).unwrap_or(0);
+    let excess = (count + added).saturating_sub(PIM_COLLECTED_MAX);
+    if excess == 0 {
+        return Ok(Vec::new());
+    }
+    let most = (excess + written_to.len()) as i64;
+    let oldest: Vec<i64> = prepare.query_rows(OLDEST_IN_BOOK, (book, most), |row| row.get(0))?;
+    let oldest = oldest.into_iter().filter_map(|contact| {
+        let contact = NonZeroU64::new(u64::try_from(contact).ok()?)?;
+        (!written_to.contains(&Some(contact))).then(|| ContactId::from_allocated(contact))
+    });
+    Ok(oldest.take(excess).collect())
 }
 
 /// Adds what the book lacks and vouches for the rest. A name fills an empty
@@ -434,25 +518,11 @@ fn add(record: &RecordRecipients, tx: &Tx<'_>) -> Result<(), PimError> {
         contacts.execute((contact, book, &recipient.name, placed.at_unix_ms, seq))?;
         addresses.execute((recipient.key.as_str(), contact, &recipient.address, seq))?;
     }
-    keep_the_latest(book, tx)
-}
-
-/// Has the contacts of the Collected recipients past [`PIM_COLLECTED_MAX`]
-/// leave, those the User has not written to for the longest time. What the User
-/// adds is in books of its own, which nothing leaves by itself.
-fn keep_the_latest(book: i64, tx: &Tx<'_>) -> Result<(), PimError> {
-    let count: Option<i64> = tx.query_optional(COUNT_OF_BOOK, [book], |row| row.get(0))?;
-    let excess = count.unwrap_or(0) - PIM_COLLECTED_MAX as i64;
-    if excess <= 0 {
-        return Ok(());
-    }
-    let oldest: Vec<i64> = tx.query_rows(OLDEST_IN_BOOK, (book, excess), |row| row.get(0))?;
-    for contact in oldest {
-        tx.execute(
-            "DELETE FROM contact_addresses WHERE contact_id = ?1",
-            [contact],
-        )?;
-        tx.execute("DELETE FROM contacts WHERE id = ?1", [contact])?;
+    let mut addresses = tx.statement("DELETE FROM contact_addresses WHERE contact_id = ?1")?;
+    let mut contacts = tx.statement("DELETE FROM contacts WHERE id = ?1")?;
+    for contact in record.leaving() {
+        addresses.execute([contact])?;
+        contacts.execute([contact])?;
     }
     Ok(())
 }

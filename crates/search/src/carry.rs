@@ -2,21 +2,22 @@
 
 use std::sync::Arc;
 
-use tabellarius_store::{Batch, Committed, DerivedTx, MailboxFamily, MailboxOp};
+use tabellarius_store::{AddressGroup, Batch, Committed, DerivedTx, MailboxFamily, MailboxOp};
 use tabellarius_types::id::MessageId;
 
+use crate::authors::{self, AUTHORS};
 use crate::family::{IndexError, SearchFamily, WORDS};
 use crate::merge;
 use crate::text::{IndexedText, row_id};
 
 /// Has `batch`, made at `at_unix_ms`, carry the rows of the index for its ops
-/// on messages: those of each message it adds, whose `texts` are in the order
+/// on messages, and who wrote them: those of each message it adds, whose `texts` are in the order
 /// of these ops, and the deletion of those of each message it destroys. A
 /// batch for the Mailboxes of an account that lacks them is refused when it
 /// can add or destroy a message, whether it does or not.
 ///
 /// ```
-/// use tabellarius_store::{Batch, MailboxFamily, MailboxOp};
+/// use tabellarius_store::{AddressGroup, Batch, MailboxFamily, MailboxOp};
 /// # use tabellarius_types::actor::{Actor, Origin, Principal};
 /// # use tabellarius_types::id::{AllocatedId, MailboxId};
 /// # use std::num::NonZeroU64;
@@ -30,6 +31,17 @@ use crate::text::{IndexedText, row_id};
 pub fn carry(batch: &mut Batch, at_unix_ms: i64, texts: Vec<Arc<IndexedText>>) {
     batch.derive::<SearchFamily>(WORDS, move |committed, tx| {
         write(committed, tx, at_unix_ms, texts)
+    });
+    batch.derive::<SearchFamily>(AUTHORS, |committed, tx| {
+        let ops = (0..committed.len()).filter_map(|index| committed.op::<MailboxFamily>(index));
+        for op in ops {
+            let change = Change::of(op);
+            if let Some(message) = change.added {
+                authors::add(tx, message, from_of(op))?;
+            }
+            authors::delete(tx, &change.destroyed)?;
+        }
+        Ok(())
     });
 }
 
@@ -61,6 +73,15 @@ impl Change {
             },
             _ => Self::default(),
         }
+    }
+}
+
+/// The `From` of the message `op` adds.
+fn from_of(op: &MailboxOp) -> &[AddressGroup] {
+    match op {
+        MailboxOp::DeliverMessage(op) => op.from(),
+        MailboxOp::AppendMessage(op) => op.from(),
+        _ => &[],
     }
 }
 

@@ -80,17 +80,22 @@ impl Judgement {
     /// The most points for spam there are.
     pub const MOST_POINTS: Score = MOST;
 
+    /// Whether the points stand beside the bound of ordinary signs. What few examples
+    /// say never does, though all their pairs are known.
+    pub(crate) fn decides(&self) -> bool {
+        self.may_decide && self.points > MOST_OF_FEW
+    }
+
     /// The points of a message whose ordinary signs have so many already
     /// ([`OrdinarySigns::points`](crate::OrdinarySigns::points)).
     ///
     /// Those of words that may not decide take what these leave of one bound. With a
     /// missing proof of the author as well, they do not reach Junk.
     pub fn beside(&self, ordinary: Score) -> Score {
-        if self.may_decide {
+        if self.decides() {
             return self.points;
         }
-        let left = MOST_WITH_ORDINARY_SIGNS.in_hundredths() - ordinary.in_hundredths();
-        self.points.min(Score::hundredths(left.max(0)))
+        self.points.min(ordinary::beside(ordinary))
     }
 }
 
@@ -140,15 +145,10 @@ const _: () = assert!(
 /// its author, they do not file a message in Junk.
 const MOST_OF_FEW: Score = Score::hundredths(49);
 const _: () = assert!(
-    MOST_OF_FEW.in_hundredths()
-        + ordinary::MOST.in_hundredths()
-        + SenderAuthentication::IN_DOUBT.in_hundredths()
-        < Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths()
+    MOST_OF_FEW.in_hundredths() + ordinary::MOST.in_hundredths()
+        <= ordinary::MOST_OF_ALL.in_hundredths(),
+    "the ordinary signs of the server leave no place to what few examples say"
 );
-
-/// The most points of words that may not decide and of the ordinary signs together.
-const MOST_WITH_ORDINARY_SIGNS: Score =
-    Score::hundredths(ordinary::MOST.in_hundredths() + MOST_OF_FEW.in_hundredths());
 
 /// When what an account learned may bring a message to Junk beside signs that honest
 /// mail has as well.

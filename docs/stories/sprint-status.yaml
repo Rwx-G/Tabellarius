@@ -99,7 +99,7 @@ development_status:
   4-7-score-message-content-links-hidden-text-image-heavy-and-bulk: done
   4-8-enforce-the-dangerous-attachment-policy-and-hash-lists: done
   4-9-run-image-perceptual-hashing-in-the-sandbox: done
-  4-10-flag-first-contacts-display-name-impersonation-and-lookalike: backlog
+  4-10-flag-first-contacts-display-name-impersonation-and-lookalike: done
   4-11-classify-with-per-account-statistics-and-a-server-wide-suppl: done
   4-12-learn-from-junk-moves-made-in-any-client: backlog
   4-13-compute-the-spam-metric-per-account-and-week: backlog

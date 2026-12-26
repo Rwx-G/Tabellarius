@@ -74,6 +74,7 @@ use tabellarius_types::limits::{
     IMAP_BAD_COMMANDS_MAX, IMAP_COMMAND_MAX_BYTES, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
     MIME_PARTS_MAX, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
 };
+use tabellarius_types::lookalike::{DomainKey, NameKey, ShownDomain, addresses_in, names_before};
 
 const WRITE_SEEDS: &str = "TABELLARIUS_WRITE_SEEDS";
 const WRITE_DERIVED: &str = "derived";
@@ -749,6 +750,67 @@ fn seal_seeds() -> BTreeMap<String, Vec<u8>> {
         }
     }
     wanted
+}
+
+/// A name beside an address with a domain and one it may be taken for, each of
+/// which does what it is there for.
+fn lookalike_seeds() -> BTreeMap<String, Vec<u8>> {
+    let domain = |name| DomainName::parse_typed(name).expect("a name");
+    let trusted = domain("example.org");
+    let name = NameKey::of("Marie Martin").expect("a key");
+    let mut seeds = Vec::new();
+    for (seed, shown) in [
+        ("order", "MARTIN, M\u{e1}rie (Sales)"),
+        ("cyrillic", "\u{41c}\u{430}r\u{456}\u{435} M\u{430}rtin"),
+        ("hidden", "Mar\u{200b}ie Martin"),
+        ("reversed", "\u{202e}nitraM eiraM"),
+        ("brackets", "(Dr. Marie Martin)"),
+    ] {
+        assert_eq!(NameKey::of(shown).as_ref(), Some(&name), "{seed}");
+        seeds.push((seed, format!("{shown}\nexample.org")));
+    }
+    for (seed, one) in [
+        ("letters", "exarnple.org"),
+        ("digit", "mail.examp1e.org"),
+        ("script", "ex\u{430}mple.org"),
+    ] {
+        assert_eq!(
+            DomainKey::of(&domain(one)),
+            DomainKey::of(&trusted),
+            "{seed}"
+        );
+        seeds.push((seed, format!("Bob\n{one}\nexample.org")));
+    }
+    for (seed, one) in [("swap", "exmaple.org"), ("accent", "ex\u{e1}mple.org")] {
+        let shown = [&domain(one), &trusted].map(ShownDomain::of);
+        assert!(shown[0].is_close_to(&shown[1]), "{seed}");
+        seeds.push((seed, format!("Bob\n{one}\nexample.org")));
+    }
+    let ligature = ["\u{153}uvre.example", "oeuvre.example"].map(domain);
+    assert_ne!(DomainKey::of(&ligature[0]), DomainKey::of(&ligature[1]));
+    seeds.push((
+        "ligature",
+        "Bob\n\u{153}uvre.example\noeuvre.example".to_owned(),
+    ));
+    let addresses = "a@example.org b\u{ff20}example.net";
+    assert_eq!(addresses_in(addresses).count(), 2);
+    seeds.push(("addresses", format!("{addresses}\nexample.org")));
+    let long = "example.org.shop.example";
+    assert_eq!(names_before(&domain(long)).next(), Some(trusted));
+    seeds.push((
+        "before",
+        format!("Ann (ann@example.org)\n{long}\nexample.org"),
+    ));
+    // One name whose last labels are not the first of the domain.
+    let middle = "one.two.three.example.org";
+    let found = names_before(&domain(middle)).last();
+    assert_eq!(found, Some(domain("three.example")));
+    seeds.push(("middle", format!("Ann\n{middle}\nexample.org")));
+    named(
+        seeds
+            .iter()
+            .map(|(seed, text)| (*seed, text.clone().into_bytes())),
+    )
 }
 
 /// Names in each form a person types, and one refused by each step that
@@ -1838,6 +1900,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("message_content", &content_seeds());
     derived_seeds("links", &link_seeds());
     derived_seeds("spam_tokens", &content_seeds());
+    derived_seeds("lookalike", &lookalike_seeds());
     derived_seeds("css", &css_seeds());
     derived_seeds("picture_header", &picture_header_seeds());
     derived_seeds("content_url", &content_url_seeds());

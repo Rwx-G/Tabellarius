@@ -1,0 +1,16 @@
+X-Corpus-About: The house of a contact writes from its other domain.
+X-Corpus-Proof: not-aligned
+X-Corpus-Warnings: name-of-somebody-known
+X-Corpus-Decision: inbox
+From: Ann Smith <ann@supplier-group.example>
+To: marie.martin@example.org
+Subject: Your order
+Date: Fri, 18 Dec 2026 09:12:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello Marie,
+
+We send our invoices from this address since the first of the month. The one of November is on its way.
+
+Kind regards

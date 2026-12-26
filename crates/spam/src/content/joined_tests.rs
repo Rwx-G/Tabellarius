@@ -10,14 +10,16 @@ use base64::engine::general_purpose::STANDARD;
 use tabellarius_mime::header_texts;
 use tabellarius_types::egress::reputation::InstallType;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::limits::SPAM_JUNK_THRESHOLD_DEFAULT;
+use tabellarius_types::limits::{
+    SPAM_CORRESPONDENT_ESTABLISHED_AFTER, SPAM_JUNK_THRESHOLD_DEFAULT,
+};
 use tabellarius_types::peer::Peer;
 
 use crate::author::{AlignedBy, AuthorProof};
 use crate::compute::{Borrowed, Lender};
 use crate::connection::tests::{CLIENT, Stage, Zone, address};
 use crate::reputation::Reputation;
-use crate::test_support::{Site, judged_in_time, made};
+use crate::test_support::{AT, Site, judged_in_time, made};
 use crate::{
     AccountRound, Cause, ClientCheck, Compute, Connection, Envelope, FilePolicy, Files, Filter,
     Greylisting, HardSignal, Layers, Mail, MessageContent, OrdinarySigns, RefusalReason, Refusals,
@@ -84,7 +86,8 @@ impl Lender for Lends {
     }
 }
 
-/// `text` from the client of `check`, for so many recipients.
+/// `text` from the client of `check`, for so many recipients, long after the accounts of
+/// the tests wrote to whom they know.
 pub(crate) fn mail(text: &[u8], check: &ClientCheck, recipients: usize) -> Arc<Mail> {
     let envelope = Envelope {
         recipients: vec!["user01@example.org".to_owned(); recipients],
@@ -96,6 +99,7 @@ pub(crate) fn mail(text: &[u8], check: &ClientCheck, recipients: usize) -> Arc<M
             talked_early: false,
             greylisting: Greylisting::default(),
         }),
+        received_at_unix_ms: AT + 2 * SPAM_CORRESPONDENT_ESTABLISHED_AFTER.as_millis() as i64,
         ..Envelope::default()
     };
     let message = Arc::new(tabellarius_mime::read(text));
@@ -104,8 +108,14 @@ pub(crate) fn mail(text: &[u8], check: &ClientCheck, recipients: usize) -> Arc<M
 
 /// The messages of one side of the corpus, `ham` or `spam`.
 pub(crate) fn corpus(side: &str) -> BTreeMap<String, Vec<u8>> {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
-    let directory = directory.join(side);
+    messages(&format!("corpus/{side}"))
+}
+
+/// The messages of a `directory` of `tests`.
+pub(crate) fn messages(directory: &str) -> BTreeMap<String, Vec<u8>> {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(directory);
     let files = std::fs::read_dir(directory).expect("the corpus");
     let files = files.map(|file| file.expect("read").path());
     let named = files.map(|file| {

@@ -7,8 +7,9 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::REPUTATION_ASKED_PER_MESSAGE_MAX;
 
 use super::headers::Sending;
-use super::names::{address_of, are_related, is_near, registered, shown_in};
+use super::names::{address_of, are_related, is_near, shown_in};
 use super::redirects::{Unwrapped, is_a_shortener};
+use super::registered;
 use super::signs::{self, Found, Sign};
 use super::{Address, Content, Link, Picture, PictureFile, Place, Target};
 use crate::author::{AuthorProof, author};

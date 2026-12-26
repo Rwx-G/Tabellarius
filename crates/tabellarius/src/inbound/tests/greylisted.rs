@@ -117,9 +117,9 @@ impl Internet {
             |_| (),
         );
         let settings = crate::settings::assemble().expect("settings").spam;
-        let stage = Stage::with_filter(move |store| {
+        let stage = Stage::with_directory(move |store, directory| {
             let sandbox = Arc::new(sandbox);
-            crate::spam::server_layers(of_layers, services, sandbox, &settings, store)
+            crate::spam::server_layers(of_layers, services, sandbox, &settings, store, directory)
         });
         self.around(stage.await, senders)
     }
