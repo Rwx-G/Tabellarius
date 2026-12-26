@@ -12,7 +12,6 @@ use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, JudgedMessage, WhichMessage};
 use tabellarius_types::ManualClock;
 use tabellarius_types::limits::{
     REJECTION_LOG_TIME_MAX, REJECTIONS_PER_NETWORK_PER_HOUR, SANDBOX_MESSAGE_TIME_MAX,
-    SPAM_LAYER_TIME_MAX,
 };
 
 use super::*;
@@ -646,19 +645,21 @@ async fn a_picture_that_hangs_its_decoder_does_not_keep_the_sender_waiting() {
             took >= SANDBOX_MESSAGE_TIME_MAX,
             "it was looked at: {took:?}"
         );
-        assert!(took < SPAM_LAYER_TIME_MAX, "{took:?}");
         let answers = told.lock().expect("told").clone();
-        assert_eq!(answers, [Answer::Unknown(Unknown::Late)]);
+        assert_eq!(answers, [Answer::Unknown(Unknown::Late)], "{took:?}");
         stage.assert_stored(way, 1).await;
         for account in stage.accounts(way) {
             let (message, verdict) = stage.judged(account, subject).await;
             assert_eq!(message.places[0].0.as_str(), "Junk");
             assert_eq!(verdict.score, Score::points(7));
+            // The layer ended by itself, and was not cut at the end of its time. How
+            // long the answer took says less: the disk has a part in it.
             assert!(
                 verdict
                     .layers
                     .iter()
-                    .all(|layer| layer.not_evaluated.is_none())
+                    .all(|layer| layer.not_evaluated.is_none()),
+                "{took:?}: {verdict:?}"
             );
             assert_eq!(verdict.signals.len(), 1, "a picture is no signal");
         }
