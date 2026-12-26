@@ -138,7 +138,7 @@ FAN_OUT_KILLS=fanned_out_mail_survives_forced_kills
 # The room for the data set of the startup tier.
 STARTUP_DATA_BYTES=8589934592
 CORPUS_TEST=each_message_has_the_signals_it_is_there_for
-JOINED_TESTS="no_honest_message_is_in_junk_for_what_few_examples_say an_account_with_enough_examples_finds_more_spam"
+JOINED_TESTS="no_honest_message_is_in_junk_for_what_an_account_learned an_account_with_enough_examples_finds_more_spam"
 THROUGHPUT_TEST=the_pipeline_sustains_the_required_rate
 THROUGHPUT_WITHOUT_DNS=a_silent_nameserver_does_not_have_the_mail_pile_up
 # NFR-4 states its rate for this many cores.

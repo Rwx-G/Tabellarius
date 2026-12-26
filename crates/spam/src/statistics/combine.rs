@@ -71,11 +71,27 @@ pub struct Judgement {
     /// The words that weighed most in that direction, of those that are like that by
     /// what the account itself learned.
     pub words: Vec<String>,
+    /// Whether the points may bring the message to Junk beside signs that honest mail
+    /// has as well.
+    pub may_decide: bool,
 }
 
 impl Judgement {
     /// The most points for spam there are.
     pub const MOST_POINTS: Score = MOST;
+
+    /// The points of a message whose ordinary signs have so many already
+    /// ([`OrdinarySigns::points`](crate::OrdinarySigns::points)).
+    ///
+    /// Those of words that may not decide take what these leave of one bound. With a
+    /// missing proof of the author as well, they do not reach Junk.
+    pub fn beside(&self, ordinary: Score) -> Score {
+        if self.may_decide {
+            return self.points;
+        }
+        let left = MOST_WITH_ORDINARY_SIGNS.in_hundredths() - ordinary.in_hundredths();
+        self.points.min(Score::hundredths(left.max(0)))
+    }
 }
 
 impl fmt::Debug for Judgement {
@@ -84,6 +100,7 @@ impl fmt::Debug for Judgement {
             .debug_struct("Judgement")
             .field("points", &self.points)
             .field("probability", &self.probability)
+            .field("may_decide", &self.may_decide)
             .finish_non_exhaustive()
     }
 }
@@ -129,6 +146,73 @@ const _: () = assert!(
         < Score::points(SPAM_JUNK_THRESHOLD_DEFAULT).in_hundredths()
 );
 
+/// The most points of words that may not decide and of the ordinary signs together.
+const MOST_WITH_ORDINARY_SIGNS: Score =
+    Score::hundredths(ordinary::MOST.in_hundredths() + MOST_OF_FEW.in_hundredths());
+
+/// When what an account learned may bring a message to Junk beside signs that honest
+/// mail has as well.
+///
+/// Many words that are in spam and not in the wanted mail of an account say little:
+/// a first newsletter has them too, for the account never had one. Two words that stand
+/// together are rarer, and few honest messages have many such pairs of its spam. A pair
+/// is known when several examples of spam and one of a hundred have it, and wanted mail
+/// has it twenty times less. That a sender adds a text to their spam makes the pairs of
+/// that text known, and those of no other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decides {
+    /// Whatever they are.
+    Always,
+    /// When so many pairs of the message are known, and so many of each hundred.
+    WithKnownPairs {
+        /// How many at least.
+        count: u32,
+        /// How many of a hundred at least.
+        of_a_hundred: u32,
+    },
+    /// Not at all.
+    Never,
+}
+
+impl Decides {
+    fn holds(self, pairs: Pairs) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::WithKnownPairs {
+                count,
+                of_a_hundred,
+            } => pairs.known >= count && pairs.known * 100 >= pairs.all * of_a_hundred,
+        }
+    }
+}
+
+/// How much more common in spam than in wanted mail a known pair is.
+const KNOWN_PAIR_RATIO: f64 = 20.0;
+
+/// The share of the examples of spam that have a known pair.
+const KNOWN_PAIR_RATE: f64 = 0.01;
+
+/// The pairs of words of a message, and how many of them are known from spam.
+#[derive(Clone, Copy, Default)]
+struct Pairs {
+    known: u32,
+    all: u32,
+}
+
+impl Pairs {
+    /// Adds one that this account has in `own` of its `examples`: what other accounts
+    /// learned decides nothing here.
+    fn add(&mut self, own: Counts, examples: Counts) {
+        let spam = rate(own.spam, examples.spam);
+        let is_known = own.spam >= SPAM_EXAMPLES_SEVERAL
+            && spam >= KNOWN_PAIR_RATE
+            && spam >= KNOWN_PAIR_RATIO * rate(own.wanted, examples.wanted);
+        self.all += 1;
+        self.known += u32::from(is_known);
+    }
+}
+
 /// How much weight an account gives to what it learned, by how much that is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Weights {
@@ -138,6 +222,8 @@ pub struct Weights {
     pub sure: u32,
     /// The most points for spam that few examples give.
     pub few: Score,
+    /// When they may bring a message to Junk beside ordinary signs.
+    pub decides: Decides,
 }
 
 impl Weights {
@@ -146,7 +232,42 @@ impl Weights {
         enough: SPAM_EXAMPLES_ENOUGH,
         sure: SPAM_EXAMPLES_SURE,
         few: MOST_OF_FEW,
+        decides: Decides::WithKnownPairs {
+            count: 20,
+            of_a_hundred: 6,
+        },
     };
+
+    /// What there is to choose from, with a few words that say when learned words bring a
+    /// message to Junk beside signs honest mail has as well. One of them is in use. For
+    /// who measures them on their own mail.
+    pub const CHOICES: [(&'static str, Self); 5] = [
+        ("any learned words", Self::that_decide(Decides::Always)),
+        (
+            "10 known pairs of words",
+            Self::that_decide(Decides::WithKnownPairs {
+                count: 10,
+                of_a_hundred: 4,
+            }),
+        ),
+        ("20 known pairs of words", Self::IN_USE),
+        (
+            "20 known pairs, from 50 examples on",
+            Self {
+                enough: 50,
+                sure: 100,
+                ..Self::IN_USE
+            },
+        ),
+        ("learned words never", Self::that_decide(Decides::Never)),
+    ];
+
+    const fn that_decide(decides: Decides) -> Self {
+        Self {
+            decides,
+            ..Self::IN_USE
+        }
+    }
 
     /// The most points for spam that is known this well, from 0 to 1.
     fn most_known(&self, share: f64) -> Score {
@@ -405,6 +526,7 @@ struct Against {
     familiar: f64,
     /// How much of what the account knows of an author it wants is spam.
     of_the_author: f64,
+    pairs: Pairs,
 }
 
 impl fmt::Debug for Compared {
@@ -438,19 +560,19 @@ fn share_of(least: u32, weights: &Weights) -> f64 {
 
 impl Compared {
     /// What it comes to with these `weights`.
-    pub fn weighed(self, weights: &Weights) -> Judgement {
+    pub fn weighed(&self, weights: &Weights) -> Judgement {
+        let (points, may_decide) = match &self.says {
+            Says::Wanted { points, least } => (part_of(*points, share_of(*least, weights)), false),
+            Says::Spam(against) => (
+                against.weighed(weights),
+                weights.decides.holds(against.pairs),
+            ),
+        };
         Judgement {
-            points: self.points(weights),
+            points,
             probability: self.probability,
-            words: self.words,
-        }
-    }
-
-    /// The points of the message with these `weights`.
-    pub fn points(&self, weights: &Weights) -> Score {
-        match &self.says {
-            Says::Wanted { points, least } => part_of(*points, share_of(*least, weights)),
-            Says::Spam(against) => against.weighed(weights),
+            words: self.words.clone(),
+            may_decide,
         }
     }
 }
@@ -458,7 +580,9 @@ impl Compared {
 /// Judges the message `tokens` are of by what its account `learned` and, as far as
 /// that is too little, by what the others did.
 ///
-/// It adds less points than Junk takes, and less than half of one until the account has
+/// It adds less points than Junk takes; beside ordinary signs they reach it when the
+/// message has enough of what is known from spam ([`Judgement::beside`]). It adds less
+/// than half of one until the account has
 /// [`SPAM_EXAMPLES_ENOUGH`] examples of each label, several of the spam have the words
 /// that tell, and the account wants mail in the language of the message. It takes some
 /// away only when its author is proved and the account has wanted mail of theirs:
@@ -486,6 +610,7 @@ pub fn compare(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Compa
     let own_wanted_rate = |own: Counts| rate(own.wanted, learned.examples.wanted);
     // How common the words are in spam, and how much of that they are in wanted mail.
     let (mut in_spam, mut in_both) = (0.0, 0.0);
+    let mut pairs = Pairs::default();
     // How the account knows the author.
     let mut author = Counts::default();
     let mut telling = Vec::with_capacity(tokens.seen.len() + 1);
@@ -497,6 +622,9 @@ pub fn compare(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Compa
             let rates = (in_these.0 / spam.all(), in_these.1 / wanted.all());
             in_spam += rates.0;
             in_both += rates.0.min(rates.1);
+        }
+        if seen.kind == Kind::Pair {
+            pairs.add(*own, learned.examples);
         }
         if seen.kind == tokens.author {
             author = *own;
@@ -562,6 +690,7 @@ pub fn compare(tokens: &Tokens, learned: &Learned, others: &Supplement) -> Compa
                 true => spam_rate / (spam_rate + wanted_rate),
                 false => 1.0,
             },
+            pairs,
         }),
     };
     let is_like_spam = probability >= UNKNOWN;

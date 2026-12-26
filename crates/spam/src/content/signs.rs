@@ -2,7 +2,7 @@
 
 use tabellarius_types::limits::SPAM_JUNK_THRESHOLD_DEFAULT;
 
-use crate::findings::ServerReport;
+use crate::findings::{ServerReport, Signal};
 use crate::ordinary;
 use crate::score::Score;
 
@@ -191,6 +191,19 @@ const _: () = {
         at += 1;
     }
 };
+
+/// The points `signals`, those of a content, have for signs of honest mail: none beside
+/// one of [`DECEITS`], and not those of the lists.
+pub(super) fn of_honest_mail<'s>(signals: impl Iterator<Item = &'s Signal> + Clone) -> Score {
+    let is_deceit = |signal: &Signal| DECEITS.iter().any(|sign| signal.name == sign.name);
+    if signals.clone().any(is_deceit) {
+        return Score::ZERO;
+    }
+    let of_the_lists = [LISTED.name, LISTED_BY_SEVERAL.name, Group::Listed.cap().1];
+    let others = signals.filter(|signal| !of_the_lists.contains(&&*signal.name));
+    let points: Score = others.map(|signal| signal.score).sum();
+    points.max(Score::ZERO)
+}
 
 /// The signs of one message.
 pub(super) struct Found {
@@ -441,6 +454,31 @@ mod tests {
         let mut found = of(&[TO_DATA], true);
         found.shares_with(CAP_WITHOUT_DECEIT);
         assert_eq!(score(found), TO_DATA.points);
+    }
+
+    /// What the content says of itself is what its signals are read as: all its points
+    /// but those of the lists, unless it deceives.
+    #[test]
+    fn the_signs_of_honest_mail_are_told_from_the_others() {
+        for at in 0..2_000 {
+            let (signs, is_linked) = some(at);
+            let findings = ServerFindings::of_one_layer("content", of(&signs, is_linked).report());
+            let of_honest_mail = of_honest_mail(findings.signals().iter());
+            let is_free = |sign: &&&Sign| sign.group != Group::Listed;
+            let without_lists: Vec<_> = signs.iter().filter(is_free).copied().collect();
+            let expected = match signs.iter().any(|sign| DECEITS.contains(sign)) {
+                true => Score::ZERO,
+                false => score(of(&without_lists, is_linked)),
+            };
+            // The bound of the whole content may take some more.
+            let capped = findings.signals().iter().find(|it| it.name == CAPPED);
+            let beyond = capped.map_or(Score::ZERO, |signal| signal.score);
+            assert_eq!(
+                of_honest_mail,
+                (expected + beyond).max(Score::ZERO),
+                "{signs:?}"
+            );
+        }
     }
 
     #[test]

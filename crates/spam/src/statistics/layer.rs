@@ -11,6 +11,7 @@ use crate::compute::{Compute, Stopped};
 use crate::findings::{AccountFindings, AccountReport, Cause, ServerFindings};
 use crate::layer::{Account, AccountLayer};
 use crate::mail::Mail;
+use crate::ordinary::OrdinarySigns;
 use crate::score::Score;
 
 use super::combine::{Counts, Judgement, Supplement, judge};
@@ -222,13 +223,14 @@ impl AccountLayer for AccountStatistics {
         let Some(probability) = judgement.probability else {
             return Ok(AccountReport::new());
         };
-        let name = match judgement.points {
+        let points = judgement.beside(OrdinarySigns::points(of_the_server));
+        let name = match points {
             points if points > Score::ZERO => "like-learned-spam",
             points if points < Score::ZERO => "like-learned-wanted",
             _ => "compared-with-learned",
         };
         let detail = detail(&judgement, probability, examples);
-        Ok(AccountReport::new().signal(name, judgement.points, Some(&detail)))
+        Ok(AccountReport::new().signal(name, points, Some(&detail)))
     }
 }
 

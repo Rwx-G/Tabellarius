@@ -13,7 +13,7 @@
 # An account learns from the first messages of each kind by their dates, a few and
 # then more, and the filter judges the later ones with every layer that needs no
 # network. It prints how many are in Junk or refused, for each number of examples
-# and for other settings of the statistics, and what the numbers do not say. Of more
+# and for five settings to choose from, and what the numbers do not say. Of more
 # than 50,000 messages it takes that many by a draw.
 #
 # Without --learn it measures the content layer alone: no word is learned and nobody

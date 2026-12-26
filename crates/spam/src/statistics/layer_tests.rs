@@ -95,6 +95,16 @@ impl Stage {
     async fn judged(&self, id: u64, mail: &Arc<Mail>, proof: AuthorProof) -> AccountVerdict {
         let mut found = ServerFindings::default();
         found.add("a", Ok(ServerReport::new().author_proof(proof)));
+        self.judged_beside(found, id, mail).await
+    }
+
+    /// The same beside what the server layers `found`.
+    async fn judged_beside(
+        &self,
+        found: ServerFindings,
+        id: u64,
+        mail: &Arc<Mail>,
+    ) -> AccountVerdict {
         let found = Arc::new(found);
         let account = Account {
             id: account_of(id),
@@ -166,6 +176,42 @@ async fn an_account_is_told_what_its_mail_is_like() {
     assert_eq!(judged.record.score, Score::points(-3));
     // What one learned is nothing to the other.
     assert_eq!(stage.said(2, SPAM).await, None);
+}
+
+/// Beside the signs of an honest client that is badly set up, words of spam have all
+/// their points only when enough of what stands together is known.
+#[tokio::test]
+async fn learned_words_share_the_bound_of_the_ordinary_signs() {
+    let stage = Stage::new("shares", 1).await;
+    let common = "and this is what you have been to see for all of it";
+    let spam = format!("{SPAM} {common} before the shops close on sunday evening");
+    for (label, first, text) in [
+        (Label::Spam, 1, &spam),
+        (Label::Wanted, 1_000, &format!("{WANTED} {common}")),
+    ] {
+        stage.teach(1, label, (first, 400), text).await;
+    }
+    // The same words in another order, so that no two stand together as they did.
+    let (header, words) = spam.rsplit_once("\n\n").expect("a text");
+    let mut words: Vec<_> = words.split_whitespace().collect();
+    words.sort_unstable_by_key(|word| std::cmp::Reverse(word.chars().rev().collect::<String>()));
+    let mixed = format!("{header}\n\n{}", words.join(" "));
+    let ordinary = Score::points(4);
+    for (text, is_held_back) in [(&spam, false), (&mixed, true)] {
+        let mut found = ServerFindings::default();
+        let client = ServerReport::new().signal("no-reverse-name", ordinary, None);
+        found.add("connection", Ok(client));
+        let judged = stage.judged_beside(found, 1, &mail(text)).await;
+        assert_eq!(judged.failures, []);
+        let (_, alone, _) = stage.said(1, text).await.expect("a signal");
+        assert!(alone > Score::points(2), "{alone}");
+        let beside = if is_held_back {
+            Score::hundredths(49)
+        } else {
+            alone
+        };
+        assert_eq!(judged.record.score, ordinary + beside, "{text}");
+    }
 }
 
 /// Each copy of the fan-out reads the message again, with a `Mail` of its own.

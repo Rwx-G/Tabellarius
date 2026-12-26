@@ -155,7 +155,17 @@ An independent review found that points came from other things than what a messa
 ## Notes of the joined layers
 
 - **Few examples and the ordinary signs.** Stories 4.5, 4.7 and 4.8 bound together what honest mail may have against it at 4 points, 5.5 with an author in doubt. With the 0.95 points this layer gave for few examples that came to 6.45: with 199 examples of each label, 1 to 9 of the 70 honest messages were in Junk from an honest client that is badly set up, and up to 60 when the spam of the account had their words. So few examples give 0.49 at most, which an assertion of the build holds to the bound, and `statistics/joined_tests.rs` finds none in Junk. What it costs: nothing up to 200 examples of each label is found by this layer that the others do not find.
-- **Many examples** may bring an honest message to Junk that has points already, as the matrix has it. The same test prints how many.
+- **Many examples** brought honest messages to Junk that had points already: with 400 of each label up to 13 of 140 (70 messages, each without files and with them), and 101 when the spam had their texts. The next notes say what stops it.
+
+## Notes of the known pairs
+
+- **Which messages, and why.** Those of the corpus with the words of any letter to customers (`dear customer`, `will`, `can`, `keep`): the few texts of its spam have them four times as often as the few of its honest mail, each alone says little, and 120 of them are taken for as many witnesses. A second kind had `bank` and `click`. They came to 1.5 to 4.9 points, beside up to 5.5 of the client, the layout and the missing proof.
+- **How much of that is the corpus.** The words of an account that learned 400 come from some 50 honest and 20 spam texts here, so `customer` or `will` tells them apart as it does not in real mail. On a public collection of real mail (SpamAssassin, 2002 to 2005), an account that had 400 of each label gave more than half a point to 2 of 100 honest messages of kinds it knew. But of the newsletters of an account that never learned from one it did to 3 of 4, and to 1 of 5 nearly all the points. So the risk is real, and it is the first message of a kind.
+- **The rule.** Learned words and ordinary signs share one bound, 4.49 points, which with an author in doubt stops below Junk. The points of the words come on top only when at least 20 pairs of words of the message, and 6 of each hundred, are known: in 6 examples of spam and in 1 of 100, and 20 times less common in wanted mail. A pair is rarer than a word, a share of the message is more than a few phrases in a long one, and one of a hundred examples is more than a text that spam carries once. What the other accounts learned makes no pair known.
+- **Measured on that collection** with `score-mail.sh --learn`, 400 of each label by date, 3,452 honest messages and 1,219 of spam later, as if each sender had all the ordinary doubts: any learned words 39 honest and 896 spam in Junk, 10 known pairs 11 and 559, 20 known pairs 8 and 377, never 7 and 241. Seven honest and 241 spam are there without any example. As the messages are, without a client: 2 and 241, 2 and 229, 1 and 218, 1 and 210.
+- **The price** is spam: of what learned words found beside ordinary doubts, a fifth is left. The setting with 10 pairs keeps half for four honest messages more. The owner chooses with their own mail.
+- **What is left.** A sender who puts the very text of an honest message in one of twenty messages of their spam brings it to Junk beside enough doubts: up to 39 of the 140, against 101 before.
+- **A layer that comes later** and gives points for what honest mail does as well has to count in `OrdinarySigns::points`, or its points come on top of the bound.
 
 ## Verification
 

@@ -414,3 +414,88 @@ fn a_rare_word_of_the_others_says_as_much_for_spam_as_against_it() {
     assert!(spam > 0.8, "{spam}");
     assert!((spam + wanted - 1.0).abs() < 1e-9, "{spam} and {wanted}");
 }
+
+/// A message whose first `known` pairs of `all` are in so many examples, beside words
+/// that say it is spam.
+fn with_pairs(known: usize, all: usize, of_known: Counts) -> Judgement {
+    let sure = SPAM_EXAMPLES_SURE;
+    let kinds = [&TEXT[..], &vec![Kind::Pair; all]].concat();
+    let mut learned = of_text(counts(sure, sure), counts(120, 2));
+    learned.tokens.extend(vec![of_known; known]);
+    learned.tokens.extend(vec![Counts::default(); all - known]);
+    alone(&tokens(&kinds, false), &learned)
+}
+
+/// Each condition of a known pair by itself, on both sides of its bound.
+#[test]
+fn only_known_pairs_let_learned_words_decide() {
+    let Decides::WithKnownPairs {
+        count,
+        of_a_hundred,
+    } = Weights::IN_USE.decides
+    else {
+        panic!("the server decides otherwise");
+    };
+    let (count, part) = (count as usize, of_a_hundred as usize);
+    let most = count * 100 / part;
+    let known = counts(120, 0);
+    assert!(with_pairs(count, most, known).may_decide);
+    assert!(!with_pairs(count - 1, count, known).may_decide);
+    assert!(!with_pairs(count, most + 1, known).may_decide);
+    // In enough examples of spam, and hardly in wanted mail.
+    let with = |spam, wanted| with_pairs(most, most, counts(spam, wanted)).may_decide;
+    assert!(with(SPAM_EXAMPLES_SEVERAL, 0) && !with(SPAM_EXAMPLES_SEVERAL - 1, 0));
+    assert!(with(120, 6) && !with(120, 7));
+    // Words that stand alone are none, however many.
+    let words = of_text(counts(400, 400), counts(120, 2));
+    let judged = alone(&tokens(&TEXT, false), &words);
+    assert_eq!((judged.points, judged.may_decide), (MOST, false));
+}
+
+/// A sender who writes honest texts into their spam makes the pairs of each known only
+/// as far as they send that one often: of many examples it takes one in a hundred.
+#[test]
+fn a_text_in_few_of_many_spam_messages_makes_no_pair_known() {
+    let examples = counts(1_000, 1_000);
+    let is_known = |spam| {
+        let mut pairs = Pairs::default();
+        pairs.add(counts(spam, 0), examples);
+        pairs.known == 1
+    };
+    assert!(!is_known(9) && is_known(10));
+}
+
+#[test]
+fn what_the_others_learned_decides_nothing() {
+    let kinds = [Kind::Pair; 100];
+    let others = Supplement {
+        spam: Some(vec![0.9; 100]),
+        wanted: Some(vec![0.0; 100]),
+    };
+    let own = learned(0, 0, vec![Counts::default(); 100]);
+    let judged = judge(&tokens(&kinds, false), &own, &others);
+    assert!(judged.points > Score::ZERO && !judged.may_decide);
+}
+
+/// Whatever they are, words that may not decide leave a message with all the ordinary
+/// signs there can be, and a missing proof of its author, out of Junk.
+#[test]
+fn words_that_may_not_decide_share_the_bound_of_the_ordinary_signs() {
+    let judged = |points, may_decide| Judgement {
+        points,
+        may_decide,
+        ..Judgement::default()
+    };
+    let junk = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
+    for ordinary in (0..=ordinary::MOST.in_hundredths()).map(Score::hundredths) {
+        let beside = judged(MOST, false).beside(ordinary);
+        assert!(beside >= MOST_OF_FEW);
+        assert!(ordinary + SenderAuthentication::IN_DOUBT + beside < junk);
+        assert_eq!(judged(MOST, true).beside(ordinary), MOST);
+        // What few examples say has its place whatever there is, and what speaks for a
+        // message is never held back.
+        assert_eq!(judged(MOST_OF_FEW, false).beside(ordinary), MOST_OF_FEW);
+        let wanted = Score::points(-3);
+        assert_eq!(judged(wanted, false).beside(ordinary), wanted);
+    }
+}

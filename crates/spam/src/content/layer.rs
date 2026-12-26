@@ -18,6 +18,7 @@ use crate::layer::ServerLayer;
 use crate::mail::Mail;
 use crate::ordinary;
 use crate::reputation::{About, NotAsked, Opinion, Reputation, Subjects};
+use crate::score::Score;
 
 /// What of its time the layer keeps to tell what it has, whatever the services
 /// do.
@@ -62,6 +63,14 @@ impl MessageContent {
         let report = weighed.map(|weighed| weighed.found.report().tell(weighed.facts));
         // Nothing stopped it.
         ServerFindings::of_one_layer(Self::NAME, report.unwrap_or_default())
+    }
+}
+
+impl MessageContent {
+    /// The points `findings` have for what the content of honest mail has as well.
+    pub(crate) fn of_honest_mail(findings: &ServerFindings) -> Score {
+        let signals = findings.signals().iter();
+        signs::of_honest_mail(signals.filter(|signal| signal.layer == Self::NAME))
     }
 }
 

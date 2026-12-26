@@ -22,12 +22,13 @@ use tabellarius_sandbox::{Answer, Program, Sandbox, Unknown};
 use tabellarius_spam::content::Content;
 use tabellarius_spam::reputation::{Ask, Pending, Reputation, Settings, Wanted};
 use tabellarius_spam::statistics::{
-    Example, Label, Said, Source, Supplement, Tokens, Weights, compare, learned, sign_with, train,
+    Example, Judgement, Label, Said, Source, Supplement, Tokens, Weights, compare, learned,
+    sign_with, train,
 };
 use tabellarius_spam::{
     Borrowed, Envelope, FilePolicy, Files, Filter, Layers, Lender, Mail, MessageContent,
-    OrdinarySigns, Pictures, Refusals, SaidByAnother, Score, ServerFindings, ServerRound,
-    SpamFamily, Texts, Thresholds,
+    OrdinarySigns, Pictures, Refusals, SaidByAnother, Score, SenderAuthentication, ServerFindings,
+    ServerLayer, ServerRound, SpamFamily, Texts, Thresholds,
 };
 use tabellarius_store::test_families::{create_test_account, test_master_keys};
 use tabellarius_store::{
@@ -74,20 +75,13 @@ const LABELS: [&str; 2] = ["spam", "wanted"];
 const SPAM: usize = 0;
 const WANTED: usize = 1;
 
-/// The settings that are compared: up to how many examples an account has few, and the
-/// points few give. The server has [`Weights::IN_USE`], which is one of them.
-fn settings() -> Vec<Weights> {
-    let in_use = Weights::IN_USE;
-    let few = [in_use.few, Score::hundredths(95), Score::hundredths(150)];
-    let enough = [20, 50, 100, in_use.enough];
-    let settings = enough.into_iter().flat_map(|enough| {
-        few.map(|few| Weights {
-            enough,
-            sure: enough * (in_use.sure / in_use.enough),
-            few,
-        })
-    });
-    settings.collect()
+/// The settings that are compared, of which the server has [`Weights::IN_USE`].
+const SETTINGS: [(&str, Weights); Weights::CHOICES.len()] = Weights::CHOICES;
+
+/// The place of the one the server has.
+fn in_use() -> usize {
+    let place = SETTINGS.iter().position(|(_, it)| *it == Weights::IN_USE);
+    place.unwrap_or_default()
 }
 
 /// A draw that is the same in every run.
@@ -437,19 +431,17 @@ impl Site {
         Ok(())
     }
 
-    /// The points each of `settings` gives the message of `tokens`, for the account at
+    /// What each of [`SETTINGS`] says of the message of `tokens`, for the account at
     /// `place`.
-    async fn points(
+    async fn judgements(
         &self,
         place: usize,
         tokens: &Tokens,
-        settings: &[Weights],
-    ) -> Result<Vec<Score>, StoreError> {
+    ) -> Result<[Judgement; SETTINGS.len()], StoreError> {
         let known = learned(&self.store, account(place), tokens).await?;
         // No count waits for a builder: the accounts are new.
         let compared = compare(tokens, &known.unwrap_or_default(), &Supplement::default());
-        let points = settings.iter().map(|weights| compared.points(weights));
-        Ok(points.collect())
+        Ok(SETTINGS.map(|(_, weights)| compared.weighed(&weights)))
     }
 }
 
@@ -462,55 +454,86 @@ fn number(place: usize) -> NonZeroU64 {
     NonZeroU64::MIN.saturating_add(place as u64)
 }
 
+/// How many messages are in Junk, for each number of examples and each of [`SETTINGS`].
+type InJunk = Vec<[usize; SETTINGS.len()]>;
+
 /// What became of the messages of one label, for each number of examples.
 struct Tally {
     judged: usize,
     not_whole: usize,
     refused: usize,
-    /// For each number of examples, those in Junk with each of the settings.
-    junk: Vec<Vec<usize>>,
+    junk: InJunk,
+    /// The same if each came from a server with as many doubts as honest ones have.
+    junk_if_doubtful: InJunk,
     /// Of those in Junk or refused with the settings of the server, how many have each
     /// sign.
     signs: BTreeMap<String, Vec<usize>>,
 }
 
+/// The points the server layers would have for a message with these `findings`, had it
+/// all the ordinary signs that count, and were nobody proved to have sent it when nobody
+/// is.
+fn score_if_doubtful(findings: &ServerFindings) -> Score {
+    let doubt = match findings.author_proof().is_aligned() {
+        true => 0,
+        false => {
+            let signals = findings.signals().iter();
+            let of_the_sender = signals.filter(|signal| signal.layer == SaidByAnother::NAME);
+            let has: Score = of_the_sender.map(|signal| signal.score).sum();
+            (SenderAuthentication::IN_DOUBT.in_hundredths() - has.in_hundredths()).max(0)
+        }
+    };
+    let ordinary = OrdinarySigns::points(findings).in_hundredths();
+    let more = OrdinarySigns::MOST.in_hundredths() - ordinary + doubt;
+    findings.score() + Score::hundredths(more)
+}
+
 impl Tally {
-    fn new(sizes: usize, settings: usize) -> Self {
+    fn new(sizes: usize) -> Self {
         Self {
             judged: 0,
             not_whole: 0,
             refused: 0,
-            junk: vec![vec![0; settings]; sizes],
+            junk: vec![Default::default(); sizes],
+            junk_if_doubtful: vec![Default::default(); sizes],
             signs: BTreeMap::new(),
         }
     }
 
-    /// Adds a message with the points each number of examples gives it with each of
-    /// the settings, of which the server has the one at `in_use`.
-    fn add(&mut self, judged: &Judged, points: &[Vec<Score>], in_use: usize) {
+    /// Adds a message with what each number of examples says of it with each of
+    /// [`SETTINGS`].
+    fn add(&mut self, judged: &Judged, of_sizes: &[[Judgement; SETTINGS.len()]]) {
         self.judged += 1;
         self.not_whole += usize::from(!judged.is_whole);
         self.refused += usize::from(judged.refused_for.is_some());
-        let signals = judged.findings.signals();
+        let findings = &judged.findings;
+        let signals = findings.signals();
         let is_for_junk = signals.iter().any(|signal| signal.is_decisive);
         let junk = Thresholds::default().junk;
-        for (place, points) in points.iter().enumerate() {
-            let is_in_junk = |points: Score| {
+        let ordinary = OrdinarySigns::points(findings);
+        for (place, judgements) in of_sizes.iter().enumerate() {
+            let is_in_junk = |before: Score, ordinary, judgement: &Judgement| {
                 judged.refused_for.is_none()
-                    && (is_for_junk || judged.findings.score() + points >= junk)
+                    && (is_for_junk || before + judgement.beside(ordinary) >= junk)
             };
-            for (count, points) in self.junk[place].iter_mut().zip(points) {
-                *count += usize::from(is_in_junk(*points));
+            for (at, judgement) in judgements.iter().enumerate() {
+                let is_there = is_in_junk(findings.score(), ordinary, judgement);
+                self.junk[place][at] += usize::from(is_there);
+                let doubtful = score_if_doubtful(findings);
+                let is_there = is_in_junk(doubtful, OrdinarySigns::MOST, judgement);
+                self.junk_if_doubtful[place][at] += usize::from(is_there);
             }
-            if judged.refused_for.is_none() && !is_in_junk(points[in_use]) {
+            let judgement = &judgements[in_use()];
+            if judged.refused_for.is_none() && !is_in_junk(findings.score(), ordinary, judgement) {
                 continue;
             }
+            let has_learned = judgement.beside(ordinary) > Score::ZERO;
             let signs = signals
                 .iter()
                 .filter(|signal| signal.is_decisive || signal.score > Score::ZERO)
                 .map(|signal| signal.name.as_str())
                 .chain(judged.refused_for)
-                .chain((points[in_use] > Score::ZERO).then_some("like-learned-spam"));
+                .chain(has_learned.then_some("like-learned-spam"));
             // Several signs of a name are one.
             for sign in signs.collect::<HashSet<_>>() {
                 let counts = self.signs.entry(sign.to_owned()).or_default();
@@ -578,7 +601,6 @@ struct Outcome {
     sizes: Vec<usize>,
     /// The messages after those that were learned from.
     later: [usize; 2],
-    settings: Vec<Weights>,
     tallies: [Tally; 2],
     pictures: Arc<PicturesSeen>,
     judging_time: Duration,
@@ -747,20 +769,17 @@ async fn measure(
         }
     }
 
-    let settings = settings();
-    let in_use = settings.iter().position(|it| *it == Weights::IN_USE);
-    let in_use = in_use.ok_or("the settings of the server are not among those compared")?;
-    let tally = || Tally::new(sizes.len(), settings.len());
+    let tally = || Tally::new(sizes.len());
     let mut tallies = [tally(), tally()];
     let count = |label| later.iter().filter(|it| it.label == label).count();
     let of_later = [count(SPAM), count(WANTED)];
     draw.shuffle(&mut later);
     let weigh = async |at: usize, judged: Judged| {
-        let mut points = Vec::with_capacity(sizes.len());
+        let mut of_sizes = Vec::with_capacity(sizes.len());
         for place in 0..sizes.len() {
-            points.push(site.points(place, &judged.tokens, &settings).await?);
+            of_sizes.push(site.judgements(place, &judged.tokens).await?);
         }
-        tallies[later[at].label].add(&judged, &points, in_use);
+        tallies[later[at].label].add(&judged, &of_sizes);
         Ok(())
     };
     let until = SystemClock.monotonic() + how.judging_time;
@@ -775,7 +794,6 @@ async fn measure(
         read,
         sizes,
         later: of_later,
-        settings,
         tallies,
         pictures: Arc::clone(&site.pictures),
         judging_time: how.judging_time,
@@ -784,11 +802,6 @@ async fn measure(
 
 fn write(outcome: &Outcome, out: &mut impl Write) -> io::Result<()> {
     write_mailbox(outcome, out)?;
-    let in_use = outcome
-        .settings
-        .iter()
-        .position(|it| *it == Weights::IN_USE);
-    let in_use = in_use.unwrap_or_default();
     let [spam, wanted] = &outcome.tallies;
     writeln!(
         out,
@@ -804,7 +817,7 @@ fn write(outcome: &Outcome, out: &mut impl Write) -> io::Result<()> {
     )?;
     for (place, size) in outcome.sizes.iter().enumerate() {
         let of = |tally: &Tally| {
-            let junk = told(tally.junk[place][in_use], tally.judged);
+            let junk = told(tally.junk[place][in_use()], tally.judged);
             (junk, told(tally.refused, tally.judged))
         };
         let ((spam_junk, spam_refused), (wanted_junk, wanted_refused)) = (of(spam), of(wanted));
@@ -836,24 +849,32 @@ fn write(outcome: &Outcome, out: &mut impl Write) -> io::Result<()> {
         row(out, name, &mut counts.iter().map(ToString::to_string))?;
     }
 
-    for (tally, name) in [(spam, "SPAM"), (wanted, "WANTED MAIL")] {
-        writeln!(
-            out,
-            "\n{name} IN JUNK WITH OTHER SETTINGS, of {} messages. Up to so many examples of a\n\
-             kind an account has few, which give so many points at most; from twice as many\n\
-             on they give up to {}. The server has the settings with a star.\n",
-            tally.judged,
-            tabellarius_spam::statistics::Judgement::MOST_POINTS,
-        )?;
+    writeln!(
+        out,
+        "\nTHE CHOICE: when what an account learned may bring a message to Junk that has no more\n\
+         against it than honest mail may have. A known pair is two words that stand together\n\
+         in several messages of your spam and hardly ever in your wanted mail. The server\n\
+         has the settings with a star. For each: messages in Junk."
+    )?;
+    let doubtful = "if every sender had all the doubts an honest server may raise";
+    for (title, tally, in_junk) in [
+        ("SPAM", spam, &spam.junk),
+        ("WANTED MAIL", wanted, &wanted.junk),
+        (&format!("SPAM, {doubtful}"), spam, &spam.junk_if_doubtful),
+        (
+            &format!("WANTED MAIL, {doubtful}"),
+            wanted,
+            &wanted.junk_if_doubtful,
+        ),
+    ] {
+        writeln!(out, "\n{title} (of {})\n", tally.judged)?;
         row(out, "learned", &mut sizes())?;
-        for (at, weights) in outcome.settings.iter().enumerate() {
-            let star = if at == in_use { " *" } else { "" };
-            let name = format!("few up to {}, {} points{star}", weights.enough, weights.few);
-            let cell = |counts: &Vec<usize>| {
-                let count = counts[at];
-                format!("{count} {}", percent(count, tally.judged))
+        for (at, (name, _)) in SETTINGS.iter().enumerate() {
+            let star = if at == in_use() { " *" } else { "" };
+            let cell = |counts: &[usize; SETTINGS.len()]| {
+                format!("{} {}", counts[at], percent(counts[at], tally.judged))
             };
-            row(out, &name, &mut tally.junk.iter().map(cell))?;
+            row(out, &format!("{name}{star}"), &mut in_junk.iter().map(cell))?;
         }
     }
     write_doubts(outcome, out)
@@ -943,6 +964,8 @@ fn write_doubts(outcome: &Outcome, out: &mut impl Write) -> io::Result<()> {
          \x20 domains, the host that brought a message, the greylist, people you wrote to, and\n\
          \x20 what other accounts learned. A server has them: both shares will differ.\n\
          - An account here learns nothing after the first messages. A real one goes on.\n\
+         - An honest server that is badly set up raises doubts this cannot see, for it does\n\
+         \x20 not know which server brought a message. The last two tables are the worst case.\n\
          - The settings are compared on the same messages: a small difference between two\n\
          \x20 of them is chance."
     )?;
@@ -1109,10 +1132,11 @@ mod tests {
 
     #[test]
     fn the_settings_of_the_server_are_compared_once() {
-        let settings = settings();
-        let in_use = settings.iter().filter(|it| **it == Weights::IN_USE);
-        assert_eq!(in_use.count(), 1);
-        assert!(settings.iter().all(|it| it.enough < it.sure));
+        let of_the_server = SETTINGS.iter().filter(|(_, it)| *it == Weights::IN_USE);
+        assert_eq!(of_the_server.count(), 1);
+        assert_eq!(SETTINGS[in_use()].1, Weights::IN_USE);
+        let names: HashSet<_> = SETTINGS.iter().map(|(name, _)| name).collect();
+        assert_eq!(names.len(), SETTINGS.len());
     }
 
     /// What is measured is what the layer of the server gives, and what the filter
@@ -1130,7 +1154,10 @@ mod tests {
                  And this is what you have to see for all of it: {text}, number {number}.\r\n"
             )
         };
-        let texts = ["cheap watches today only", "lunch at the station on friday"];
+        let texts = [
+            "cheap watches today only while the last shops near the harbour have some",
+            "lunch at the station on friday",
+        ];
         let size = Weights::IN_USE.sure as usize;
         let place = EXAMPLES
             .iter()
@@ -1153,7 +1180,7 @@ mod tests {
         for text in texts {
             let bytes = mail(text, 9_999).into_bytes();
             let judged = site.judge(bytes.clone()).await;
-            let points = site.points(place, &judged.tokens, &[Weights::IN_USE]).await;
+            let judgements = site.judgements(place, &judged.tokens).await.expect("read");
             let message = Arc::new(tabellarius_mime::read(&bytes));
             let mail = Arc::new(Mail::new(bytes, message, Arc::new(Envelope::default())));
             let account = Account {
@@ -1166,11 +1193,12 @@ mod tests {
             assert_eq!(verdict.failures, []);
             let all = verdict.record.score.in_hundredths();
             let of_layer = Score::hundredths(all - judged.findings.score().in_hundredths());
-            assert_eq!(points.expect("read"), [of_layer]);
-            let mut tally = Tally::new(1, 1);
-            tally.add(&judged, &[vec![of_layer]], 0);
+            let ordinary = OrdinarySigns::points(&judged.findings);
+            assert_eq!(judgements[in_use()].beside(ordinary), of_layer);
+            let mut tally = Tally::new(1);
+            tally.add(&judged, &[judgements]);
             let is_in_junk = verdict.decision == Decision::Junk;
-            assert_eq!(tally.junk, [[usize::from(is_in_junk)]]);
+            assert_eq!(tally.junk[0][in_use()], usize::from(is_in_junk));
             assert_eq!(tally.signs.contains_key("like-learned-spam"), is_in_junk);
             found.push((of_layer, is_in_junk));
         }

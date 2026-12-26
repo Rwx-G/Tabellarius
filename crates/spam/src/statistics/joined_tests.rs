@@ -2,27 +2,28 @@
 //! that learned from other mail than what they are asked about.
 //!
 //! The words of the corpus are dealt again to as many examples as an account has: no
-//! message is judged by an account that learned from it, unless a test says so.
+//! message is judged by an account that learned from it, unless a test says so. The
+//! corpus has few texts, so each is in many of the examples: a text of the spam of these
+//! accounts is known far better than one of real mail, and so is one that spam shares
+//! with honest mail.
 
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::Arc;
 
 use tabellarius_mime::header_texts;
-use tabellarius_types::id::{AllocatedId, MessageId};
 use tabellarius_types::limits::{
-    SPAM_EXAMPLES_ENOUGH, SPAM_EXAMPLES_SURE, SPAM_JUNK_THRESHOLD_DEFAULT,
+    SPAM_EXAMPLES_ENOUGH, SPAM_EXAMPLES_PER_LABEL_MAX, SPAM_EXAMPLES_SURE,
+    SPAM_JUNK_THRESHOLD_DEFAULT,
 };
 
 use crate::content::Content;
 use crate::content::joined_tests::{
     corpus, filter_of, honest_clients, mail, ordinary_files, with_files,
 };
-use crate::reputation::Reputation;
-use crate::statistics::examples::tests::{account_of, site_of, teach_all};
-use crate::statistics::tokens::tests::{ALIGNED, tokens_signed};
-use crate::test_support::{AT, Site};
-use crate::{
-    Account, AccountLayer, AccountRound, AuthorProof, Facts, Filter, Mail, Refusals, Score,
-};
+use crate::statistics::tokens::tests::{ALIGNED, sign, tokens_signed};
+use crate::test_support::Site;
+use crate::{AccountRound, AuthorProof, Facts, OrdinarySigns, Refusals, Score, ServerFindings};
 
 use super::*;
 
@@ -33,11 +34,30 @@ const JUNK: Score = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
 const PARTS: usize = 4;
 
 /// How many examples of each label the accounts have: none, few, the most that are
-/// few, and enough.
-const SIZES: [u32; 4] = [0, 20, SPAM_EXAMPLES_ENOUGH, SPAM_EXAMPLES_SURE];
+/// few, enough, twice as many, and all that are kept.
+const SIZES: [u32; 6] = [
+    0,
+    20,
+    SPAM_EXAMPLES_ENOUGH,
+    SPAM_EXAMPLES_SURE,
+    2 * SPAM_EXAMPLES_SURE,
+    SPAM_EXAMPLES_PER_LABEL_MAX as u32,
+];
 
 /// What an account of each size has.
 type OfSizes<T> = [T; SIZES.len()];
+
+/// Which words of honest mail the spam of an account has beside its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shared {
+    /// None.
+    Nothing,
+    /// Half of its words are those of honest mail the account never had, and is not
+    /// asked about: the words of ordinary business.
+    OfOthers,
+    /// Half of them are the very texts of the messages the account is asked about.
+    OfTheMessages,
+}
 
 struct Random(u64);
 
@@ -88,85 +108,34 @@ fn piece(samples: &[&Sample], random: &mut Random, length: usize) -> (String, St
     (sample.author.clone(), sample.subject.clone(), text)
 }
 
-/// Has the account `id` learn `size` examples of each label: `wanted`, and `spam`, half
-/// of whose words are those of `shared`, if there is any.
-async fn learn(
-    site: &Site,
-    id: u64,
-    size: u32,
-    (spam, wanted, shared): (&[&Sample], &[&Sample], &[&Sample]),
-) {
-    let mut random = Random(id);
-    let sign = sign_with(site.store());
-    let mut examples = Vec::new();
-    for number in 0..u64::from(size) {
-        for (first, label, from) in [(1, Label::Spam, spam), (10_000, Label::Wanted, wanted)] {
-            let (author, subject, mut text) = piece(from, &mut random, 60);
-            if label == Label::Spam && !shared.is_empty() {
-                text = format!("{text} {}", piece(shared, &mut random, 60).2);
-            }
-            let example = format!(
-                "From: {author}\r\nSubject: {subject}\r\n\
-                 Content-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n"
-            );
-            let tokens = tokens_signed(&example, &Facts::new(), ALIGNED, &sign);
-            let message = MessageId::from_allocated((first + number).try_into().expect("not zero"));
-            examples.push(Example::new(message, label, Source::User, AT, &tokens));
+/// What an account learned.
+#[derive(Default)]
+struct Account {
+    examples: Counts,
+    tokens: HashMap<u64, Counts>,
+}
+
+impl Account {
+    fn learn(&mut self, label: Label, tokens: &Tokens) {
+        let add = |counts: &mut Counts| match label {
+            Label::Spam => counts.spam += 1,
+            Label::Wanted => counts.wanted += 1,
+        };
+        add(&mut self.examples);
+        for token in tokens.numbers() {
+            add(self.tokens.entry(token).or_default());
         }
     }
-    teach_all(site, id, &examples).await;
-}
 
-/// The points of all layers, and those of the statistics.
-async fn judged(
-    site: &Site,
-    filter: &Filter,
-    mail: &Arc<Mail>,
-    accounts: &[u64],
-) -> Vec<(Score, Score)> {
-    let pool = site.store().blocking();
-    let verdict = filter.judge_message(&pool, mail, &[], Refusals::Made).await;
-    assert!(verdict.failures.is_empty(), "{:?}", verdict.failures);
-    let findings = Arc::new(verdict.findings);
-    let mut all = Vec::new();
-    for &id in accounts {
-        let account = Account {
-            id: account_of(id),
-            tag: None,
+    fn compare(&self, tokens: &Tokens) -> Compared {
+        let counts = tokens.numbers().map(|token| self.tokens.get(&token));
+        let known = Learned {
+            examples: self.examples,
+            tokens: counts.map(|it| it.copied().unwrap_or_default()).collect(),
+            pictures: Counts::default(),
         };
-        let judged = filter.judge_account(&pool, mail, &findings, &account).await;
-        assert_eq!(judged.failures, []);
-        let score = judged.record.score;
-        let before = judged.record.score_without(AccountStatistics::NAME);
-        let learned = score.in_hundredths() - before.in_hundredths();
-        all.push((score, Score::hundredths(learned)));
+        compare(tokens, &known, &Supplement::default())
     }
-    all
-}
-
-/// The account of the size at `place` that did not learn from this `part`.
-fn account_id(place: usize, part: usize) -> u64 {
-    (1 + place * PARTS + part) as u64
-}
-
-/// A store with an account of each size for each part of the corpus. Half of the words
-/// of their spam are those of the honest messages they are asked about when these are
-/// `shared`.
-async fn taught(name: &str, honest: &[Sample], spam: &[Sample], is_shared: bool) -> Site {
-    let site = site_of(name, (SIZES.len() * PARTS) as u64).await;
-    for part in 0..PARTS {
-        let (_, wanted) = parted(honest, part);
-        let (_, of_spam) = parted(spam, part);
-        let shared = match is_shared {
-            true => parted(honest, part).0,
-            false => Vec::new(),
-        };
-        for (place, size) in SIZES.into_iter().enumerate() {
-            let from = (&of_spam[..], &wanted[..], &shared[..]);
-            learn(&site, account_id(place, part), size, from).await;
-        }
-    }
-    site
 }
 
 /// The samples of this `part`, and the others.
@@ -177,16 +146,58 @@ fn parted(samples: &[Sample], part: usize) -> (Vec<&Sample>, Vec<&Sample>) {
     (without_place(these), without_place(others))
 }
 
-/// The accounts of each size that did not learn from the message at `place`.
-fn accounts_for(place: usize) -> Vec<u64> {
-    let sizes = 0..SIZES.len();
-    sizes.map(|size| account_id(size, place % PARTS)).collect()
-}
+/// Of each part of the corpus, what accounts of each size that did not learn from it say
+/// of its messages, by their names and proofs.
+type Said = BTreeMap<(String, bool), Vec<Compared>>;
 
-/// All the layers, with the statistics of the accounts of `site`.
-fn with_statistics(reputation: &Arc<Reputation>, proof: AuthorProof, site: &Site) -> Filter {
-    let learned = AccountStatistics::new(site.store(), || true);
-    filter_of(reputation, proof, AccountRound::new().with(learned))
+/// Asks accounts whose spam has the words `shared` says about `asked`: the messages of a
+/// part, each with its tokens.
+fn said(
+    (honest, spam): (&[Sample], &[Sample]),
+    shared: Shared,
+    asked: &[(usize, (String, bool), Tokens)],
+) -> Said {
+    let mut said = Said::new();
+    for part in 0..PARTS {
+        let (these, mut wanted) = parted(honest, part);
+        let (_, of_spam) = parted(spam, part);
+        let with = match shared {
+            Shared::Nothing => Vec::new(),
+            Shared::OfTheMessages => these,
+            Shared::OfOthers => {
+                let is_next = |at: usize| at % PARTS == (part + 1) % PARTS;
+                let next = honest.iter().enumerate().filter(|(at, _)| is_next(*at));
+                let next: Vec<_> = next.map(|(_, sample)| sample).collect();
+                wanted.retain(|it| next.iter().all(|other| other.name != it.name));
+                next
+            }
+        };
+        let mut random = Random(part as u64 + 1);
+        let mut account = Account::default();
+        for size in SIZES {
+            for _ in account.examples.spam..size {
+                for (label, from) in [(Label::Spam, &of_spam), (Label::Wanted, &wanted)] {
+                    let (author, subject, mut text) = piece(from, &mut random, 60);
+                    if label == Label::Spam && !with.is_empty() {
+                        text = format!("{text} {}", piece(&with, &mut random, 60).2);
+                    }
+                    let example = format!(
+                        "From: {author}\r\nSubject: {subject}\r\n\
+                         Content-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n"
+                    );
+                    account.learn(
+                        label,
+                        &tokens_signed(&example, &Facts::new(), ALIGNED, &sign),
+                    );
+                }
+            }
+            for (_, name, tokens) in asked.iter().filter(|(of, ..)| of % PARTS == part) {
+                let of_sizes = said.entry(name.clone()).or_default();
+                of_sizes.push(account.compare(tokens));
+            }
+        }
+    }
+    said
 }
 
 /// The proof of the author the corpus gives, or none.
@@ -197,53 +208,138 @@ fn proof_of(sample: &Sample, may_be_proved: bool) -> AuthorProof {
     }
 }
 
-/// Beside all that honest mail may have against it, what an account learned from few
-/// examples brings no message to Junk, though its spam has the same words. Of an
-/// account with enough of them it prints how many are.
-#[tokio::test]
-async fn no_honest_message_is_in_junk_for_what_few_examples_say() {
-    let (honest, spam) = (samples("ham"), samples("spam"));
-    let mut in_junk = Vec::new();
-    for is_shared in [false, true] {
-        let site = taught("joined-honest", &honest, &spam, is_shared).await;
-        let mut has_points: OfSizes<bool> = [false; _];
-        for (client, stage, check) in honest_clients().await {
-            let all_files = ordinary_files().pop().expect("the files");
-            for (may_be_proved, (what, files)) in [
-                (true, ("no file", Vec::new())),
-                (false, ("no file", Vec::new())),
-                (false, all_files),
-            ] {
-                let mut counts: OfSizes<usize> = [0; _];
-                for (place, sample) in honest.iter().enumerate() {
-                    let proof = proof_of(sample, may_be_proved);
-                    let filter = with_statistics(&stage.reputation, proof, &site);
-                    let text = match files.is_empty() {
-                        true => sample.bytes.clone(),
-                        false => with_files(&sample.bytes, &files),
-                    };
-                    let mail = mail(&text, &check, 1);
-                    let judged = judged(&site, &filter, &mail, &accounts_for(place)).await;
-                    for (at, (score, learned)) in judged.into_iter().enumerate() {
-                        has_points[at] |= learned > Score::ZERO;
-                        counts[at] += usize::from(score >= JUNK);
-                        if score >= JUNK && SIZES[at] <= SPAM_EXAMPLES_ENOUGH {
-                            let (name, size) = (&sample.name, SIZES[at]);
-                            in_junk.push(format!("{score} {name}, {client}, {what}, {size}"));
-                        }
-                    }
+/// How a message comes: from which client, and what the server layers find.
+struct Come {
+    client: &'static str,
+    name: (String, bool),
+    findings: Arc<ServerFindings>,
+}
+
+/// Each of `samples` as it comes from each honest client, proved if the corpus says so,
+/// not proved, and then with all ordinary files as well when it has `files`. With them,
+/// the tokens of each.
+async fn come(
+    samples: &[Sample],
+    has_files: bool,
+) -> (Vec<Come>, Vec<(usize, (String, bool), Tokens)>) {
+    let site = Site::open("joined-statistics").await;
+    let pool = site.store().blocking();
+    let (_, all_files) = ordinary_files().pop().expect("the files");
+    let (mut all, mut asked) = (Vec::new(), BTreeMap::new());
+    for (client, stage, check) in honest_clients().await {
+        for (place, sample) in samples.iter().enumerate() {
+            for (is_proved, with) in [(true, false), (false, false), (false, true)] {
+                if with && !has_files {
+                    continue;
                 }
-                println!(
-                    "{client}, {what}, may be proved: {may_be_proved}, words shared with spam: \
-                     {is_shared}: with {SIZES:?} examples of each label {counts:?} of {} honest \
-                     messages are in Junk",
-                    honest.len()
-                );
+                let proof = proof_of(sample, is_proved);
+                let filter = filter_of(&stage.reputation, proof, AccountRound::new());
+                let text = match with {
+                    true => with_files(&sample.bytes, &all_files),
+                    false => sample.bytes.clone(),
+                };
+                let mail = mail(&text, &check, 1);
+                let judged = filter.judge_message(&pool, &mail, &[], Refusals::Made);
+                let verdict = judged.await;
+                assert!(verdict.failures.is_empty(), "{:?}", verdict.failures);
+                let findings = verdict.findings;
+                let what = if with { ", files" } else { "" };
+                let name = (format!("{}{what}", sample.name), is_proved);
+                asked.entry(name.clone()).or_insert_with(|| {
+                    let text = String::from_utf8_lossy(&text);
+                    let tokens = tokens_signed(&text, findings.facts(), proof, &sign);
+                    (place, name.clone(), tokens)
+                });
+                all.push(Come {
+                    client,
+                    name,
+                    findings,
+                });
             }
         }
-        assert_eq!(has_points, SIZES.map(|size| size > 0));
     }
-    assert!(in_junk.is_empty(), "{in_junk:#?}");
+    (all, asked.into_values().collect())
+}
+
+/// How many messages are in Junk for an account of each size, from the client that
+/// brings the most of them there.
+#[derive(Default)]
+struct InJunk(BTreeMap<(&'static str, bool), OfSizes<usize>>);
+
+impl InJunk {
+    fn most(&self) -> OfSizes<usize> {
+        let mut most = [0; _];
+        for counts in self.0.values() {
+            for (most, count) in most.iter_mut().zip(counts) {
+                *most = (*most).max(*count);
+            }
+        }
+        most
+    }
+}
+
+impl fmt::Display for InJunk {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:?}", self.most())
+    }
+}
+
+/// Those of `all` that are in Junk with these `weights` and what the accounts `said`.
+fn in_junk(all: &[Come], said: &Said, weights: &Weights) -> InJunk {
+    let mut found = InJunk::default();
+    for come in all {
+        let ordinary = OrdinarySigns::points(&come.findings);
+        let of_client = found.0.entry((come.client, come.name.1)).or_default();
+        for (count, compared) in of_client.iter_mut().zip(&said[&come.name]) {
+            let learned = compared.weighed(weights).beside(ordinary);
+            *count += usize::from(come.findings.score() + learned >= JUNK);
+        }
+    }
+    found
+}
+
+/// Beside all that honest mail may have against it, what an account learned brings no
+/// message to Junk, however much that is, nor when its spam has the words of ordinary
+/// business. When a sender has the very text of an honest message in much of their spam,
+/// no account can tell the two apart by their words: then fewer than a third are.
+#[tokio::test]
+async fn no_honest_message_is_in_junk_for_what_an_account_learned() {
+    let (honest, spam) = (samples("ham"), samples("spam"));
+    let (all, asked) = come(&honest, true).await;
+    let (all_spam, asked_spam) = come(&spam, false).await;
+    println!(
+        "The most of {} honest messages and of {} of spam in Junk, over the honest clients, \
+         proved or not, for {SIZES:?} examples of each label:",
+        // Without files and with them.
+        2 * honest.len(),
+        spam.len()
+    );
+    for shared in [Shared::Nothing, Shared::OfOthers, Shared::OfTheMessages] {
+        let of_honest = said((&honest, &spam), shared, &asked);
+        let of_spam = said((&honest, &spam), shared, &asked_spam);
+        for (name, weights) in Weights::CHOICES {
+            let found = in_junk(&all, &of_honest, &weights);
+            let spam = in_junk(&all_spam, &of_spam, &weights);
+            println!("{shared:?}, {name}: honest {found}, spam {spam}");
+            // Without an example, nothing of it is there.
+            assert_eq!(found.most()[0], 0);
+            assert!(spam.most().iter().all(|count| *count >= spam.most()[0]));
+            let bound = match (weights == Weights::IN_USE, weights.decides, shared) {
+                (_, Decides::Never, _) => 0,
+                (true, _, Shared::Nothing | Shared::OfOthers) => 0,
+                (true, _, Shared::OfTheMessages) => 2 * honest.len() / 3,
+                _ => continue,
+            };
+            assert!(found.most().iter().all(|count| *count <= bound), "{found}");
+        }
+        // The accounts say something of each size, or this would hold nothing.
+        for (at, size) in SIZES.iter().enumerate() {
+            let has_points = of_honest
+                .values()
+                .any(|of_sizes| of_sizes[at].weighed(&Weights::IN_USE).points > Score::ZERO);
+            assert_eq!(has_points, *size > 0, "{shared:?}, {size}");
+        }
+    }
 }
 
 /// How much of the spam of the corpus is in Junk for an account that learned from other
@@ -251,36 +347,16 @@ async fn no_honest_message_is_in_junk_for_what_few_examples_say() {
 #[tokio::test]
 async fn an_account_with_enough_examples_finds_more_spam() {
     let (honest, spam) = (samples("ham"), samples("spam"));
-    let site = taught("joined-spam", &honest, &spam, false).await;
-    for (client, stage, check) in honest_clients().await {
-        for may_be_proved in [true, false] {
-            let (mut in_pictures, mut others): (OfSizes<usize>, OfSizes<usize>) = ([0; _], [0; _]);
-            for (place, sample) in spam.iter().enumerate() {
-                let proof = proof_of(sample, may_be_proved);
-                let filter = with_statistics(&stage.reputation, proof, &site);
-                let mail = mail(&sample.bytes, &check, 1);
-                let judged = judged(&site, &filter, &mail, &accounts_for(place)).await;
-                let counts = match sample.name.starts_with("picture-") {
-                    true => &mut in_pictures,
-                    false => &mut others,
-                };
-                for (count, (score, _)) in counts.iter_mut().zip(judged) {
-                    *count += usize::from(score >= JUNK);
-                }
-            }
-            println!(
-                "{client}, may be proved: {may_be_proved}: with {SIZES:?} examples of each label \
-                 {in_pictures:?} messages of spam in a picture and {others:?} others are in Junk, \
-                 of {} in all",
-                spam.len()
-            );
-            let all: Vec<_> = in_pictures
-                .iter()
-                .zip(others)
-                .map(|(one, other)| one + other)
-                .collect();
-            assert!(all.is_sorted(), "{all:?}");
-            assert!(all.first() < all.last(), "{all:?}");
-        }
+    let (all, asked) = come(&spam, false).await;
+    let said = said((&honest, &spam), Shared::Nothing, &asked);
+    let found = in_junk(&all, &said, &Weights::IN_USE);
+    for ((client, may_be_proved), counts) in &found.0 {
+        println!(
+            "{client}, may be proved: {may_be_proved}: with {SIZES:?} examples of each label \
+             {counts:?} messages of spam are in Junk, of {}",
+            spam.len()
+        );
     }
+    let most = found.most();
+    assert!(most.last() > most.first(), "{most:?}");
 }

@@ -18,6 +18,7 @@ use tabellarius_types::limits::SPAM_JUNK_THRESHOLD_DEFAULT;
 use crate::authentication::SenderAuthentication;
 use crate::compute::Compute;
 use crate::connection::Connection;
+use crate::content::MessageContent;
 use crate::files::Files;
 use crate::findings::{Cause, ServerFindings, ServerReport};
 use crate::layer::ServerLayer;
@@ -60,6 +61,18 @@ pub(crate) fn taken(findings: &ServerFindings) -> Score {
 /// The layer that bounds what the client and the files of a message have together for
 /// signs of honest mail. It goes in the round after theirs.
 pub struct OrdinarySigns;
+
+impl OrdinarySigns {
+    /// The most points of them all.
+    pub const MOST: Score = MOST;
+
+    /// The points they have in the `findings` of all the server layers. Beside a deceit
+    /// what the content has is no matter of honest mail.
+    pub fn points(findings: &ServerFindings) -> Score {
+        let all = taken(findings) + MessageContent::of_honest_mail(findings);
+        all.min(MOST)
+    }
+}
 
 impl ServerLayer for OrdinarySigns {
     const NAME: &'static str = "ordinary";
