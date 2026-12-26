@@ -523,7 +523,9 @@ impl Drop for Temporary<'_> {
         lock(self.in_flight).remove(&self.path);
         if !self.published {
             // Best effort: a temporary file left behind is collected after
-            // the grace.
+            // the grace. Emptied first: a child process that starts has the
+            // file open for a moment, and would keep its room on a full disk.
+            let _ = self.file.set_len(0);
             let _ = fs::remove_file(&self.path);
         }
     }

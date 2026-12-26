@@ -1628,6 +1628,47 @@ fn a_blob_is_damaged_when_it_is_not_what_was_sealed_and_only_then() {
     }
 }
 
+/// A plaintext that opens the file it is written to, then fails.
+struct OpensItsFile {
+    directory: PathBuf,
+    before: io::Take<io::Repeat>,
+    opened: mpsc::Sender<fs::File>,
+}
+
+impl Read for OpensItsFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.before.read(buffer)?;
+        if read > 0 {
+            return Ok(read);
+        }
+        for name in temporary_files(&self.directory) {
+            let file = fs::File::open(self.directory.join(name))?;
+            assert!(file.metadata()?.len() > 0, "nothing is written yet");
+            self.opened.send(file).expect("the test waits");
+        }
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+}
+
+/// Another process may have the file open: one that starts has every file of
+/// the server until it runs its own program.
+#[test]
+fn a_blob_write_that_fails_gives_its_room_back_at_once() {
+    let fixture = Fixture::new("room-back");
+    fixture.queue_blob(b"makes the directory");
+    let (opened, held) = mpsc::channel();
+    let plaintext = OpensItsFile {
+        directory: fixture.queue_root(),
+        before: io::repeat(0x5a).take(1024 * 1024),
+        opened,
+    };
+    let written = fixture.run(fixture.store().write_queue_blob(plaintext));
+    written.expect_err("the plaintext failed");
+    let held: Vec<_> = held.iter().collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].metadata().expect("read").blocks(), 0);
+}
+
 /// A plaintext longer than the space the filler leaves.
 fn large_plaintext() -> impl Read + Send + 'static {
     io::repeat(0x5a).take(8 * 1024 * 1024)
