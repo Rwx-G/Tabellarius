@@ -82,7 +82,7 @@ async fn until_recorded(store: &Store, reason: &str) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), recorded)
+    tokio::time::timeout(PATIENCE, recorded)
         .await
         .expect("recorded");
 }
@@ -316,7 +316,7 @@ async fn rows_that_cannot_be_used_are_deleted_and_their_generation_retires() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), retired)
+        tokio::time::timeout(PATIENCE, retired)
             .await
             .unwrap_or_else(|_| panic!("{change}: the generation does not retire"));
         server.stop().await;
@@ -365,7 +365,7 @@ async fn until_stored(store: &Store) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), waiting)
+    tokio::time::timeout(PATIENCE, waiting)
         .await
         .expect("stored");
 }

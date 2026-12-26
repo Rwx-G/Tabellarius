@@ -463,32 +463,35 @@ impl Site {
     }
 }
 
-/// Waits until `condition` holds.
-async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
-    let waiting = async {
-        loop {
-            if let Some(found) = condition() {
-                return found;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+/// How long what has to come may take. The clock of the server is by hand, so
+/// nothing of it is late or early by this: it ends a test that would wait for
+/// ever, and has to outlast a disk that syncs nothing for a while.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// What `condition` finds, once it does.
+async fn found<T>(mut condition: impl FnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(found) = condition() {
+            return found;
         }
-    };
-    tokio::time::timeout(Duration::from_secs(30), waiting)
-        .await
-        .expect("it comes to hold")
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until `condition` holds.
+async fn until<T>(condition: impl FnMut() -> Option<T>) -> T {
+    let waiting = tokio::time::timeout(PATIENCE, found(condition));
+    waiting.await.expect("it comes to hold")
 }
 
 impl Server {
     /// The group `group` once `condition` holds for it.
     async fn once(&self, group: &str, condition: impl Fn(&GroupStatus) -> bool) -> GroupStatus {
-        let waiting = until(|| self.group(group).filter(&condition));
-        tokio::select! {
-            biased;
-            found = waiting => found,
-            () = tokio::time::sleep(Duration::from_secs(20)) => {
-                panic!("it does not come to hold: {:#?}", self.status.groups())
-            }
-        }
+        let waiting = found(|| self.group(group).filter(&condition));
+        let status = tokio::time::timeout(PATIENCE, waiting).await;
+        status.unwrap_or_else(|_| {
+            panic!("it does not come to hold: {:#?}", self.status.groups());
+        })
     }
 
     fn group(&self, group: &str) -> Option<GroupStatus> {
@@ -979,7 +982,7 @@ async fn keys_are_sealed_again_so_a_generation_can_retire() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), sealed)
+    tokio::time::timeout(PATIENCE, sealed)
         .await
         .expect("the account and the certificate");
     store.retire_server_dek(first).await.expect("retired");

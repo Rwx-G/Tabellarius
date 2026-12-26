@@ -246,7 +246,7 @@ async fn a_name_that_changes_group_is_served_until_the_other_has_it() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), gone)
+    tokio::time::timeout(PATIENCE, gone)
         .await
         .expect("the certificate of no name is deleted");
     server.stop().await;

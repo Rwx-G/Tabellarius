@@ -222,7 +222,7 @@ async fn a_certificate_kept_for_a_name_is_sealed_again_too() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), retired)
+    tokio::time::timeout(PATIENCE, retired)
         .await
         .expect("nothing is sealed under it any more");
     drop(store);
