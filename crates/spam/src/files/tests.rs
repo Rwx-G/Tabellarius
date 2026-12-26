@@ -13,7 +13,7 @@ use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     ARCHIVE_ENTRIES_MAX, DELIVERIES_READ_AT_ONCE, MESSAGE_SIZE_MAX_DEFAULT_BYTES, MIME_PARTS_MAX,
     REPUTATION_ASKED_PER_MESSAGE_MAX, SMTP_RECIPIENTS_MAX, SPAM_EVALUATION_TIME_MAX,
-    SPAM_TEXT_HASHED_MIN_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX,
+    SPAM_TEXT_HASHED_MIN_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX, STORE_BLOCKING_THREADS,
 };
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -1169,19 +1169,38 @@ fn the_most_dangerous_files_come_first() {
 #[tokio::test]
 async fn a_message_whose_files_are_not_read_in_time_is_to_come_again() {
     let stage = Stage::new().await;
-    // Enough to be read for far longer than the clock takes to pass.
-    let bytes = attached("a.pdf", &[b"%PDF-1.7 ", &vec![b'x'; 16 << 20][..]].concat());
+    let bytes = attached("a.pdf", b"%PDF-1.7");
     let message = Arc::new(tabellarius_mime::read(&bytes));
     let mail = Arc::new(Mail::new(bytes, message, Arc::default()));
     let accounts = [AccountId::from_allocated(NonZeroU64::MIN)];
     let pool = stage.site.store().blocking();
-    // The time goes by as soon as nothing but the threads has work.
+    // Every thread has other work until the verdict is there.
+    let (frees, freed) = std::sync::mpsc::channel::<()>();
+    let freed = Arc::new(Mutex::new(freed));
+    let mut others = tokio::task::JoinSet::new();
+    let (begins, mut begun) = tokio::sync::mpsc::unbounded_channel();
+    for _ in 0..STORE_BLOCKING_THREADS {
+        let (pool, freed, begins) = (pool.clone(), Arc::clone(&freed), begins.clone());
+        others.spawn(async move {
+            let work = move || {
+                begins.send(()).expect("the test waits");
+                freed.lock().expect("held").recv()
+            };
+            pool.run(work).await
+        });
+    }
+    for _ in 0..STORE_BLOCKING_THREADS {
+        begun.recv().await.expect("a thread");
+    }
+    // The time goes by as soon as nothing has work but these.
     tokio::time::pause();
     let verdict = stage
         .filter
         .judge_message(&pool, &mail, &accounts, Refusals::Made)
         .await;
     tokio::time::resume();
+    drop(frees);
+    others.join_all().await;
     let failures: Vec<_> = verdict.failures.iter().map(|failed| failed.cause).collect();
     assert_eq!(failures, [Cause::Late]);
     assert!(verdict.is_deferred && verdict.refusal.is_none());
