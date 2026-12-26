@@ -19,6 +19,8 @@ DONE=$(mktemp)
 OUTPUT=$(mktemp)
 # How long mail may take from one end to the other, in seconds.
 PATIENCE=60
+# For what goes on, however slowly.
+MOST_PATIENCE=300
 # What the live server sent to other hosts.
 ELSEWHERE=/tmp/elsewhere
 
@@ -48,9 +50,18 @@ setpriv --reuid=10001 --regid=10001 --clear-groups sh -euc '. /sut/serve.sh; . /
 . /sut/client.sh
 fail() {
   echo "FAIL: $1" >&2
-  cat "$OUTPUT" >&2
-  tail -n 80 "$MAIL_LOG" >&2
-  tail -n 40 "$SITE/log" >&2
+  {
+    cat "$OUTPUT"
+    echo "--- the log of Postfix"
+    tail -n 200 "$MAIL_LOG"
+    echo "--- the queue of Postfix, with why each message waits"
+    postqueue -p | tail -n 200
+    echo "--- the log of the server"
+    tail -n 40 "$SITE/log"
+    echo "--- what the host has programs wait for"
+    grep . /proc/pressure/io /proc/pressure/cpu /proc/pressure/memory
+    echo "FAIL: $1"
+  } >&2 || true
   exit 1
 }
 
@@ -137,6 +148,27 @@ has_counted() { [ "$(counted message)" = "$1" ]; }
 inbox() { cat "/var/mail/$1" 2> /dev/null || true; }
 has_mail() { inbox "$1" | grep -q "^Subject: $2\$"; }
 queue_is_empty() { postqueue -p | grep -q '^Mail queue is empty'; }
+# The lines of the queue: a message has one more for each recipient it still has.
+queued() { postqueue -p | wc -l; }
+missing() { echo $(($2 - $(inbox user01 | grep -c "^Subject: $1\$"))); }
+
+# Waits until $2 succeeds, as long as the number that the rest prints gets smaller
+# within $1 seconds: how fast a host does it all is not what is tested.
+while_less() {
+  local seconds=$1 until=$2 least="" left since=$SECONDS begun=$SECONDS
+  shift 2
+  until "$until"; do
+    left=$("$@")
+    if [ -z "$least" ] || [ "$left" -lt "$least" ]; then
+      least=$left
+      since=$SECONDS
+    fi
+    [ $((SECONDS - since)) -lt "$seconds" ] || return 1
+    [ $((SECONDS - begun)) -lt "$MOST_PATIENCE" ] || return 1
+    sleep 0.2
+  done
+}
+drained() { while_less "$PATIENCE" queue_is_empty queued; }
 
 # Sends a message with the subject $1 and the body $2 to the recipients that
 # follow, from elsewhere.
@@ -161,7 +193,7 @@ copied() {
 is_copied() {
   COPIES=$((COPIES + 1))
   # First, for another copy may come after this one.
-  within "$PATIENCE" queue_is_empty || fail "the queue keeps something of $1"
+  drained || fail "the queue keeps something of $1"
   within "$PATIENCE" has_counted "$COPIES" || fail "$1 is not the copy $COPIES"
 }
 
@@ -170,7 +202,7 @@ is_copied() {
 given_up() {
   send "$1" "The text." "$RECIPIENT" || fail "$1 was refused"
   within "$PATIENCE" has_mail user01 "$1" || fail "user01 has no $1"
-  within "$PATIENCE" queue_is_empty || fail "the queue keeps the copy of $1"
+  drained || fail "the queue keeps the copy of $1"
   within 5 grep -q "postfix/shadow/smtp.*status=bounced" "$MAIL_LOG" \
     || fail "no copy of $1 was tried"
   cat "$MAIL_LOG" >> "$MAIL_LOG.all"
@@ -248,7 +280,10 @@ cat /tmp/hangs.pem >> /etc/ssl/certs/ca-certificates.crt
 for user in user01 user02 archive; do
   useradd --create-home "$user"
 done
+# One delivery at a time to a mailbox: of two, one may find it locked at each try on a
+# slow disk, and is put off for minutes.
 postconf -e \
+  local_destination_concurrency_limit=1 \
   myhostname=live.test \
   "mydestination=$DOMAIN" \
   inet_interfaces=127.0.0.1 \
@@ -379,7 +414,7 @@ copied first
 again amavis-undo
 within "$PATIENCE" bash -c 'exec 3<> /dev/tcp/127.0.0.1/10024' 2> /dev/null || fail "amavis is gone"
 send dropped "$GTUBE" "$RECIPIENT" || fail "the spam was refused"
-within "$PATIENCE" queue_is_empty || fail "the queue keeps the spam"
+drained || fail "the queue keeps the spam"
 copied second
 again amavis
 send spam "$GTUBE" "$RECIPIENT" || fail "the spam was refused"
@@ -413,7 +448,7 @@ is_copied still
 step stop
 send stopped "The text." "$RECIPIENT"
 within "$PATIENCE" has_mail user01 stopped || fail "the live server delivers no mail"
-within "$PATIENCE" queue_is_empty || fail "the queue is not empty"
+drained || fail "the queue is not empty"
 has_counted "$COPIES" || fail "a copy came after the stop"
 
 is_as_before() {
@@ -513,7 +548,7 @@ is_safe() {
   : > "$MAIL_LOG"
   send "case-$CASES" "The text." "$RECIPIENT" || fail "mail is refused: $1"
   within "$PATIENCE" has_mail user01 "case-$CASES" || fail "mail is lost: $1"
-  within "$PATIENCE" queue_is_empty || fail "mail stays in the queue: $1"
+  drained || fail "mail stays in the queue: $1"
   ! grep 'non-delivery notification' "$MAIL_LOG" || fail "a bounce: $1"
   [ ! -s "$ELSEWHERE" ] || fail "mail went elsewhere: $1: $(cat "$ELSEWHERE")"
 }
@@ -689,8 +724,35 @@ ok "what a milter rejects never comes here, and the rest is copied"
 step status
 ! grep -q '^problem:' <<< "$SAID" || fail "a problem: $SAID"
 
-# Every copy hangs, at each stage: live mail goes on, and no copy waits for long.
-arrived() { [ "$(inbox user01 | grep -c "^Subject: $1\$")" = "$2" ]; }
+# Every copy hangs, at each stage: live mail goes on, and no copy waits for long. The
+# times are those that Postfix measured of each copy, and not of the whole, which the
+# disk of the host makes longer.
+all_arrived() { [ "$(missing "flood-$stage" "$FLOOD")" = 0 ]; }
+# In seconds, from the connection to the end, of the copy that took longest; how long one
+# waited for a connection; and how many were under way at once.
+times_of_copies() {
+  awk '/postfix\/shadow\/smtp.*status=bounced/ {
+      split($3, clock, ":")
+      match($0, /delays=[0-9.\/]*/)
+      split(substr($0, RSTART + 7, RLENGTH - 7), part, "/")
+      if (part[2] > waited) waited = part[2]
+      took = part[3] + part[4]
+      ended[++n] = clock[1] * 3600 + clock[2] * 60 + clock[3]
+      # A day may begin.
+      if (ended[n] < ended[1] - 43200) ended[n] += 86400
+      began[n] = ended[n] - took
+      if (took > longest) longest = took
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        at_once = 0
+        # The log has whole seconds: the next one may seem to begin before the end.
+        for (j = 1; j <= n; j++) if (began[j] <= began[i] && began[i] + 1 < ended[j]) at_once++
+        if (at_once > most) most = at_once
+      }
+      print int(longest), int(waited), most + 0
+    }' "$MAIL_LOG"
+}
 stop_server
 for stage in connection ehlo starttls handshake ehlo-again xforward mail rcpt data end drip body trickle; do
   hang "$stage"
@@ -703,17 +765,22 @@ for stage in connection ehlo starttls handshake ehlo-again xforward mail rcpt da
   fi
   TIMES=$FLOOD send "flood-$stage" "$TEXT" "$RECIPIENT"
   SENT=$SECONDS
-  within 20 arrived "flood-$stage" "$FLOOD" || fail "live mail waits, at the stage $stage"
+  # A pause as long as the longest wait of a copy would be one for a copy.
+  while_less 20 all_arrived missing "flood-$stage" "$FLOOD" \
+    || fail "live mail waits, at the stage $stage"
   LIVE=$((SECONDS - SENT))
-  WAIT=$(waits helo)
-  [ "$stage" != end ] || WAIT=$(waits data_done)
-  # As many at once as there are connections, and what the rest takes.
-  within $((WAIT * FLOOD / AT_ONCE + 15)) queue_is_empty || fail "copies wait, at the stage $stage"
+  drained || fail "copies wait, at the stage $stage"
   GIVEN_UP=$(grep -c 'postfix/shadow/smtp.*status=bounced' "$MAIL_LOG")
   [ "$GIVEN_UP" = "$FLOOD" ] || fail "$GIVEN_UP copies of $FLOOD were given up at the stage $stage"
+  read -r TOOK WAITED TOGETHER <<< "$(times_of_copies)"
+  [ "$TOOK" -le "$LONGEST" ] || fail "a copy took $TOOK s, and the page says $LONGEST, at the stage $stage"
+  # One at a time, or one a second, they would hold up those that come after them. A slow
+  # host may bring them one by one, and then none waits.
+  [ "$WAITED" -le 2 ] || [ "$TOGETHER" -gt $((AT_ONCE / 2)) ] \
+    || fail "a copy waited $WAITED s with $TOGETHER at once, at the stage $stage"
   let_go
   no_bounce > /dev/null
-  echo "    $stage: $FLOOD messages delivered in $LIVE s, their copies given up in $((SECONDS - SENT)) s"
+  echo "    $stage: $FLOOD messages delivered in $LIVE s, their copies given up in $((SECONDS - SENT)) s, $TOGETHER at once, none after more than $TOOK s"
 done
 ok "a server that hangs holds no live mail"
 start_server
