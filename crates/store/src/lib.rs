@@ -742,13 +742,16 @@
 //! ever used a time later than one recorded durably. A raise past the time
 //! the monotonic clock saw pass since the last one, by more than
 //! [`WALL_CLOCK_STEP_TOLERANCE`](tabellarius_types::limits::WALL_CLOCK_STEP_TOLERANCE),
-//! is not recorded and is reported as a [`WallClockAnomaly`];
+//! is not recorded and is reported as a [`WallClockAnomaly`], until the clock
+//! has kept its time for
+//! [`WALL_CLOCK_JUMP_HELD`](tabellarius_types::limits::WALL_CLOCK_JUMP_HELD);
 //! [`Store::reset_wall_clock`] records the clock as the mark when an
 //! operator knows it right. Intents are dated and their run window
 //! measured by the later of the clock and the mark. Op log retention reads
 //! positions, not times; blob collection needs its monotonic interval as
 //! well as its wall-clock grace, and sets back a mark dated in the future;
-//! journal retention cutoffs are the owning family's.
+//! journal retention cutoffs are the owning family's, by
+//! [`Store::prune_time_unix_ms`].
 //!
 //! # Blocking work
 //!

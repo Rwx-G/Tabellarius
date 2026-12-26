@@ -18,7 +18,7 @@ use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{
     INTENT_APPLIED_RETENTION, INTENT_RETENTION, INTENT_RUN_WINDOW, RETIREMENT_RETRY_INTERVAL,
-    WALL_CLOCK_STEP_TOLERANCE,
+    WALL_CLOCK_JUMP_FOLLOWED, WALL_CLOCK_JUMP_HELD, WALL_CLOCK_STEP_TOLERANCE,
 };
 use tabellarius_types::{Clock, ManualClock};
 
@@ -1916,6 +1916,95 @@ fn a_clock_jump_beyond_the_time_passed_is_not_recorded_and_is_reported() {
     assert_eq!(report.wall_clock_high_water_unix_ms, Some(back));
     assert_eq!(report.intents.failed.len(), 1);
     assert_eq!(account_notes(&fixture, &store, 1), 1);
+    fixture.close(store);
+}
+
+/// The time to delete by after each jump of the clock, with a round of maintenance
+/// every ten minutes.
+#[test]
+fn the_mark_follows_a_clock_that_keeps_its_new_time() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    let day = 24 * HOUR;
+    let fixture = oplog_test_support::Fixture::new("maintain-clock-held");
+    let clock = Arc::new(ManualClock::new(AT_UNIX_MS));
+    let (store, _) = open_flow_store(&fixture, &clock, AT_UNIX_MS);
+    let maintain = || {
+        let report = fixture.run(store.maintain_with(&NoAlerts, never_rotating()));
+        clean(report.expect("open"))
+    };
+    // How far the time to delete by is behind the clock after a round.
+    let behind = |report: &MaintenanceReport| {
+        let left = clock.now_unix_ms() - store.prune_time_unix_ms().expect("open");
+        assert!(left == 0 || report.wall_clock_anomaly.is_some());
+        left
+    };
+    let step = Duration::from_secs(600);
+    let steps = u32::try_from(WALL_CLOCK_JUMP_HELD.as_secs() / step.as_secs()).expect("few");
+    let suspend = |time: Duration| clock.set(clock.now_unix_ms() + millis(time));
+    assert_eq!(behind(&maintain()), 0);
+
+    // It stands until the hour is over, then has all of it.
+    suspend(day);
+    for round in 0..steps {
+        let expected = millis(day + step * round);
+        assert_eq!(behind(&maintain()), expected, "{round}");
+        clock.elapse(step);
+    }
+    assert_eq!(behind(&maintain()), 0);
+
+    // A second jump begins the hour again.
+    suspend(2 * HOUR);
+    maintain();
+    clock.elapse(WALL_CLOCK_JUMP_HELD - step);
+    suspend(2 * HOUR);
+    assert!(behind(&maintain()) > 0);
+    clock.elapse(step);
+    assert!(behind(&maintain()) > 0);
+    clock.elapse(WALL_CLOCK_JUMP_HELD - step);
+    assert_eq!(behind(&maintain()), 0);
+
+    // One that was wrong for less than that leaves nothing behind.
+    for _ in 0..3 {
+        suspend(day);
+        assert!(behind(&maintain()) >= millis(day));
+        clock.elapse(WALL_CLOCK_JUMP_HELD - step);
+        clock.set(clock.now_unix_ms() - millis(day));
+        assert_eq!(behind(&maintain()), 0);
+        clock.elapse(step);
+    }
+
+    // Nor does one that went back behind the mark in between.
+    maintain();
+    suspend(day);
+    assert!(behind(&maintain()) >= millis(day));
+    clock.elapse(WALL_CLOCK_JUMP_HELD - step);
+    clock.set(clock.now_unix_ms() - 2 * millis(day));
+    maintain();
+    clock.elapse(step);
+    suspend(2 * day);
+    assert!(behind(&maintain()) >= millis(day));
+    clock.set(clock.now_unix_ms() - millis(day));
+    assert_eq!(behind(&maintain()), 0);
+
+    // It goes a day at once, and all the way.
+    maintain();
+    suspend(3 * WALL_CLOCK_JUMP_FOLLOWED + day / 2);
+    let mut left = behind(&maintain());
+    for _ in 0..3 {
+        clock.elapse(WALL_CLOCK_JUMP_HELD);
+        let now = behind(&maintain());
+        let followed = left + millis(WALL_CLOCK_JUMP_HELD) - now;
+        assert_eq!(followed, millis(WALL_CLOCK_JUMP_FOLLOWED));
+        left = now;
+    }
+    clock.elapse(WALL_CLOCK_JUMP_HELD);
+    assert_eq!(behind(&maintain()), 0);
+
+    // A clock that is set back dates rows before the mark: they go by it.
+    let back = clock.now_unix_ms() - millis(day);
+    clock.set(back);
+    maintain();
+    assert_eq!(store.prune_time_unix_ms().expect("open"), back);
     fixture.close(store);
 }
 

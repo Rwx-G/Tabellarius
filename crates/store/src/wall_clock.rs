@@ -13,8 +13,16 @@
 //! [`WALL_CLOCK_STEP_TOLERANCE`]; the first raise of a process by
 //! [`WALL_CLOCK_FIRST_RAISE_MAX_JUMP`] past the recorded mark. A clock
 //! that jumps further is not recorded ([`WallClockAnomaly`]), so one bad
-//! reading cannot age every row at once; an operator who knows the clock
-//! is right resets the mark to it ([`Store::reset_wall_clock`]).
+//! reading cannot age every row at once. Once it kept its new time for
+//! [`WALL_CLOCK_JUMP_HELD`] by the monotonic clock it is no bad reading, and
+//! the mark follows it by [`WALL_CLOCK_JUMP_FOLLOWED`], then by as much after
+//! as long again: a host that was suspended does not keep what is old for ever.
+//! An operator who knows that the clock is right resets the mark to it at once
+//! ([`Store::reset_wall_clock`]).
+//!
+//! The mark can be behind the clock, or ahead of one that was set back. What
+//! is deleted for its age goes by the earlier of both
+//! ([`Store::prune_time_unix_ms`]), whichever of them dated it.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,7 +30,10 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
 use tabellarius_types::Clock;
-use tabellarius_types::limits::{WALL_CLOCK_FIRST_RAISE_MAX_JUMP, WALL_CLOCK_STEP_TOLERANCE};
+use tabellarius_types::limits::{
+    WALL_CLOCK_FIRST_RAISE_MAX_JUMP, WALL_CLOCK_JUMP_FOLLOWED, WALL_CLOCK_JUMP_HELD,
+    WALL_CLOCK_STEP_TOLERANCE,
+};
 
 use crate::Store;
 use crate::database::{Database, lock};
@@ -56,7 +67,7 @@ pub(crate) fn read_high_water(connection: &Connection) -> rusqlite::Result<Optio
 /// the recorded mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WallClockAnomaly {
-    /// The mark `global.db` records, unchanged.
+    /// The mark `global.db` records.
     pub recorded_unix_ms: i64,
     /// What the clock read.
     pub clock_unix_ms: i64,
@@ -72,12 +83,42 @@ pub(crate) struct Raised {
     pub(crate) anomaly: Option<WallClockAnomaly>,
 }
 
-/// The wall and monotonic readings of the last raise this process
-/// recorded.
+/// The wall and monotonic readings of one moment.
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
     wall_unix_ms: i64,
     monotonic: Duration,
+}
+
+impl Anchor {
+    /// What the wall clock reads at `monotonic` when nobody set it since.
+    fn wall_at(self, monotonic: Duration) -> i64 {
+        self.wall_unix_ms
+            .saturating_add(millis(monotonic.saturating_sub(self.monotonic)))
+    }
+}
+
+#[derive(Default)]
+struct Anchors {
+    /// The last raise this process recorded.
+    raised: Option<Anchor>,
+    /// The first reading of a clock that jumped and kept its new time since.
+    jumped: Option<Anchor>,
+}
+
+impl Anchors {
+    /// Whether the clock that reads `now`, too far ahead to be recorded, has
+    /// done so for [`WALL_CLOCK_JUMP_HELD`]. The time then starts again.
+    fn has_held(&mut self, now: Anchor) -> bool {
+        let same = self.jumped.filter(|first| {
+            let step = now.wall_unix_ms.abs_diff(first.wall_at(now.monotonic));
+            u128::from(step) <= WALL_CLOCK_STEP_TOLERANCE.as_millis()
+        });
+        let first = same.unwrap_or(now);
+        let has_held = now.monotonic.saturating_sub(first.monotonic) >= WALL_CLOCK_JUMP_HELD;
+        self.jumped = Some(if has_held { now } else { first });
+        has_held
+    }
 }
 
 /// The injected clock with the recorded high-water mark.
@@ -86,7 +127,7 @@ pub(crate) struct WallClock {
     /// The mark as `global.db` records it, durably.
     high_water: AtomicI64,
     /// Held across each raise and reset, so they record one at a time.
-    anchor: Mutex<Option<Anchor>>,
+    anchors: Mutex<Anchors>,
 }
 
 /// Milliseconds of `duration`, saturating.
@@ -100,7 +141,7 @@ impl WallClock {
         Self {
             clock,
             high_water: AtomicI64::new(recorded.unwrap_or(i64::MIN)),
-            anchor: Mutex::new(None),
+            anchors: Mutex::default(),
         }
     }
 
@@ -126,39 +167,57 @@ impl WallClock {
         global: &Database,
         lag: Duration,
     ) -> Result<Raised, StoreError> {
-        let mut anchor = lock(&self.anchor);
+        let mut anchors = lock(&self.anchors);
         let now = self.clock.now_unix_ms();
         let monotonic = self.clock.monotonic();
         let mark = self.high_water();
-        let unraised = |anomaly| Raised { mark, anomaly };
         if now <= mark.saturating_add(millis(lag)) {
-            return Ok(unraised(None));
+            anchors.jumped = None;
+            return Ok(Raised {
+                mark,
+                anomaly: None,
+            });
         }
-        let allowed = match *anchor {
+        let allowed = match anchors.raised {
             Some(previous) => previous
-                .wall_unix_ms
-                .saturating_add(millis(monotonic.saturating_sub(previous.monotonic)))
+                .wall_at(monotonic)
                 .saturating_add(millis(WALL_CLOCK_STEP_TOLERANCE)),
             // A store that never recorded a mark has nothing to jump from.
             None if mark == i64::MIN => i64::MAX,
             None => mark.saturating_add(millis(WALL_CLOCK_FIRST_RAISE_MAX_JUMP)),
         };
-        if now > allowed {
-            return Ok(unraised(Some(WallClockAnomaly {
-                recorded_unix_ms: mark,
-                clock_unix_ms: now,
-                allowed_unix_ms: allowed,
-            })));
-        }
-        let recorded = record(on_pool, global, now, false)?;
-        self.high_water.store(recorded, Ordering::Release);
-        *anchor = Some(Anchor {
+        let anomaly = |mark| WallClockAnomaly {
+            recorded_unix_ms: mark,
+            clock_unix_ms: now,
+            allowed_unix_ms: allowed,
+        };
+        let read = Anchor {
             wall_unix_ms: now,
             monotonic,
+        };
+        let raised_to = if now <= allowed {
+            now
+        } else if anchors.has_held(read) {
+            now.min(mark.saturating_add(millis(WALL_CLOCK_JUMP_FOLLOWED)))
+        } else {
+            return Ok(Raised {
+                mark,
+                anomaly: Some(anomaly(mark)),
+            });
+        };
+        let recorded = record(on_pool, global, raised_to, false)?;
+        self.high_water.store(recorded, Ordering::Release);
+        anchors.raised = Some(Anchor {
+            wall_unix_ms: raised_to,
+            monotonic,
         });
+        let is_behind = raised_to < now;
+        if !is_behind {
+            anchors.jumped = None;
+        }
         Ok(Raised {
             mark: recorded,
-            anomaly: None,
+            anomaly: is_behind.then(|| anomaly(recorded)),
         })
     }
 
@@ -166,15 +225,18 @@ impl WallClock {
     /// or later than the recorded one, and measures the next raises from
     /// it; returns it.
     fn reset(&self, on_pool: &OnPool, global: &Database) -> Result<i64, StoreError> {
-        let mut anchor = lock(&self.anchor);
+        let mut anchors = lock(&self.anchors);
         let now = self.clock.now_unix_ms();
         let monotonic = self.clock.monotonic();
         let recorded = record(on_pool, global, now, true)?;
         self.high_water.store(recorded, Ordering::Release);
-        *anchor = Some(Anchor {
-            wall_unix_ms: now,
-            monotonic,
-        });
+        *anchors = Anchors {
+            raised: Some(Anchor {
+                wall_unix_ms: now,
+                monotonic,
+            }),
+            jumped: None,
+        };
         Ok(recorded)
     }
 }
@@ -204,6 +266,16 @@ fn record(on_pool: &OnPool, global: &Database, now: i64, replace: bool) -> Resul
 }
 
 impl Store {
+    /// The time to delete old rows by (UTC Unix milliseconds): the earlier of
+    /// the clock and the high-water mark of the store. A clock that ran ahead
+    /// for a moment ages nothing by it, nor does a mark that a clock left
+    /// ahead of it. A row that lies past it is not dated wrong for that: see
+    /// [`Store::wall_time_unix_ms`], the later of both.
+    pub fn prune_time_unix_ms(&self) -> Result<i64, StoreError> {
+        let wall = &self.state()?.wall;
+        Ok(wall.clock.now_unix_ms().min(wall.high_water()))
+    }
+
     /// Records the clock's current time in `global.db` as the store's
     /// wall-clock high-water mark, whether earlier or later than the mark
     /// recorded, and measures the next raises from it; returns it. For an

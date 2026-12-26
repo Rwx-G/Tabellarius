@@ -2367,14 +2367,27 @@ pub const WALL_CLOCK_RECORD_INTERVAL: Duration = Duration::from_secs(1);
 /// the steps of a time synchronisation and a host suspended for a while;
 /// a clock that jumps further ahead is not recorded but reported as an
 /// anomaly, and every time-based deletion keeps using the unraised mark
-/// until the clock comes back, the process restarts, or an operator
-/// resets the mark. A value chosen here, not measured.
+/// until the clock comes back or has kept its time for
+/// [`WALL_CLOCK_JUMP_HELD`], the process restarts, or an operator resets the
+/// mark. A value chosen here, not measured.
 pub const WALL_CLOCK_STEP_TOLERANCE: Duration = Duration::from_secs(60 * 60);
+
+/// How long a clock that jumped ahead has to keep its new time, by the
+/// monotonic clock, before the mark follows it by [`WALL_CLOCK_JUMP_FOLLOWED`],
+/// and again before it follows by more. Longer than a time service leaves a
+/// clock wrong between two looks, 34 minutes at most, and less than a host that
+/// is suspended every night is awake.
+pub const WALL_CLOCK_JUMP_HELD: Duration = Duration::from_secs(60 * 60);
+
+/// How far the mark follows such a clock each time. When the clock was wrong
+/// after all, the time of the store stands still for no longer than this for
+/// each hour it was; when it was right, deletions are late by some hours.
+pub const WALL_CLOCK_JUMP_FOLLOWED: Duration = Duration::from_secs(DAY_SECONDS);
 
 /// How far ahead of the recorded high-water mark the wall clock may read
 /// at the first raise of a process (story 1.19), which has no earlier
-/// raise to measure the elapsed monotonic time from: a server stopped for
-/// longer comes back with its mark refused until an operator resets it.
+/// raise to measure the elapsed monotonic time from: the mark of a server
+/// stopped for longer follows step by step ([`WALL_CLOCK_JUMP_HELD`]).
 /// Generous on purpose, since a stop of days is an ordinary event, and
 /// well under [`INTENT_APPLIED_RETENTION`], so a first raise alone never
 /// takes the mark past the retention of a record written just before the
