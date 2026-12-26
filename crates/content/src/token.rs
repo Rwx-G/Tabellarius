@@ -40,6 +40,12 @@ pub enum Principal {
     ShadowSample,
 }
 
+impl From<AccountId> for Principal {
+    fn from(account: AccountId) -> Self {
+        Self::Account(account)
+    }
+}
+
 /// What an object is served as. A URL for one is refused for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {

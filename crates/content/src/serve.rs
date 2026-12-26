@@ -8,11 +8,13 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use tabellarius_crypto::BlobId;
 use tabellarius_mime::{Decoding, GifFrames, PictureHeader, PictureType};
-use tabellarius_store::{MessageDetails, PartContent, Store, StoreError, StoredMessage};
+use tabellarius_spam::shadow;
+use tabellarius_store::{MessageDetails, PartContent, ShadowMark, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::host::HostSet;
-use tabellarius_types::id::{AccountId, MessageId};
+use tabellarius_types::id::{AllocatedId, MessageId};
 use tabellarius_types::limits::{
     CONTENT_ANSWER_TIMEOUT, CONTENT_FAULT_LOG_INTERVAL, CONTENT_FILE_BYTES,
     CONTENT_FILE_START_BYTES, CONTENT_IMAGE_PIXELS_MAX, CONTENT_PAGE_IN_MEMORY_BYTES,
@@ -24,7 +26,7 @@ use tokio::time::timeout;
 use crate::disposition::attachment;
 use crate::files::{AnswerMemory, FileBody, Reader, Source, Watch};
 use crate::page::{self, Subject};
-use crate::reads::{Blob, decoding};
+use crate::reads::{Blob, decoding, look_at};
 use crate::shares::{Share, Shares, Site};
 use crate::token::{self, Object, Principal, Purpose, SCOPE};
 use crate::urls::ContentUrls;
@@ -195,20 +197,42 @@ impl Content {
     }
 }
 
-/// Watches the sending of a message of an account.
+/// A message that is served.
+struct Shown {
+    blob: BlobId,
+    size: u64,
+    details: MessageDetails,
+    /// The sample it is in, for one of the Shadow mode.
+    sample: Option<ShadowMark>,
+}
+
+/// Watches the sending of a message.
 struct Sending {
     inner: Arc<Inner>,
-    account: AccountId,
+    principal: Principal,
     message: MessageId,
+    /// [`Shown::sample`].
+    sample: Option<ShadowMark>,
+}
+
+impl Sending {
+    /// Whether the message was in a sample that was destroyed since, though
+    /// another one may be there. A page is sent from what was made of it, so
+    /// nothing but this tells.
+    fn is_destroyed(&self) -> bool {
+        self.sample.is_some() && self.inner.store.shadow_mark() != self.sample
+    }
 }
 
 impl Watch for Sending {
     fn may_go_on(&self) -> bool {
-        self.inner.site.may_read(self.account)
+        self.inner.may_read(self.principal) && !self.is_destroyed()
     }
 
     fn failed(&self, error: &StoreError) {
-        self.inner.failed(self.message, error);
+        if !self.is_destroyed() {
+            self.inner.failed(self.message, error);
+        }
     }
 }
 
@@ -225,12 +249,7 @@ impl Inner {
         };
         let opened = token::open(token, self.clock.now_unix_ms(), is_signed);
         let (object, expires_at) = opened.ok_or(Refusal::Forbidden)?;
-        let account = match object.principal {
-            Principal::Account(account) => account,
-            // Nothing signs one: whoever keeps the sample serves it here.
-            Principal::ShadowSample => return Err(Refusal::Gone),
-        };
-        if !self.site.may_read(account) {
+        if !self.may_read(object.principal) {
             return Err(Refusal::Forbidden);
         }
         match object.purpose {
@@ -244,7 +263,7 @@ impl Inner {
                 if !is_framed {
                     return Err(Refusal::Forbidden);
                 }
-                self.page(account, &object, expires_at).await
+                self.page(&object, expires_at).await
             }
             Purpose::Image => {
                 // A window would show it under the name of the server too.
@@ -254,26 +273,66 @@ impl Inner {
                 if !is_shown {
                     return Err(Refusal::Forbidden);
                 }
-                self.file(account, &object).await
+                self.file(&object).await
             }
-            Purpose::Download => self.file(account, &object).await,
+            Purpose::Download => self.file(&object).await,
         }
     }
 
-    async fn message(
-        &self,
-        account: AccountId,
-        message: MessageId,
-    ) -> Result<StoredMessage, Refusal> {
-        let found = self.store.message(account, message).await;
+    /// Whether the messages of `principal` may be read now. Those of the sample
+    /// may as long as it is there: its URLs are signed for an Administrator.
+    fn may_read(&self, principal: Principal) -> bool {
+        match principal {
+            Principal::Account(account) => self.site.may_read(account),
+            Principal::ShadowSample => true,
+        }
+    }
+
+    async fn message(&self, principal: Principal, message: MessageId) -> Result<Shown, Refusal> {
+        let found = match principal {
+            Principal::Account(account) => {
+                let found = self.store.message(account, message).await;
+                found.map(|found| {
+                    found.map(|found| Shown {
+                        blob: found.blob,
+                        size: found.size,
+                        details: found.fields.details,
+                        sample: None,
+                    })
+                })
+            }
+            Principal::ShadowSample => self.sampled(message).await,
+        };
         let found = found
             .map_err(|error| self.failed(message, &error))?
             .ok_or(Refusal::Gone)?;
         // It may have waited for its turn since that was asked.
-        if !self.site.may_read(account) {
+        if !self.may_read(principal) {
             return Err(Refusal::Forbidden);
         }
         Ok(found)
+    }
+
+    /// The message of the sample of the Shadow mode, if it is there. One whose
+    /// details this build cannot read counts as gone.
+    async fn sampled(&self, message: MessageId) -> Result<Option<Shown>, StoreError> {
+        let Ok(id) = i64::try_from(message.allocated().get()) else {
+            return Ok(None);
+        };
+        let found = match shadow::message(&self.store, id).await {
+            Ok(found) => found,
+            Err(StoreError::NoShadowSample) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(found.and_then(|found| {
+            let known = found.verdict.ok()?;
+            Some(Shown {
+                blob: found.blob.parse().ok()?,
+                size: known.length,
+                details: known.said,
+                sample: Some(self.store.shadow_mark()?),
+            })
+        }))
     }
 
     /// The refusal for `error`, which the reading of `message` met.
@@ -309,30 +368,32 @@ impl Inner {
 
     /// The refusal for `error`, which the bytes of `message` met: it may have
     /// been destroyed since its row was read.
-    async fn missed(&self, account: AccountId, message: MessageId, error: &StoreError) -> Refusal {
-        if error.is_blob_lost() {
-            let found = self.store.message(account, message).await;
-            if matches!(found, Ok(None)) {
-                return Refusal::Gone;
-            }
+    async fn missed(
+        &self,
+        principal: Principal,
+        message: MessageId,
+        error: &StoreError,
+    ) -> Refusal {
+        if matches!(error, StoreError::NoShadowSample) {
+            return Refusal::Gone;
+        }
+        if error.is_blob_lost()
+            && let Err(refusal) = self.message(principal, message).await
+        {
+            return refusal;
         }
         self.failed(message, error)
     }
 
-    async fn page(
-        self: &Arc<Self>,
-        account: AccountId,
-        object: &Object,
-        expires_at: i64,
-    ) -> Result<Response, Refusal> {
+    async fn page(self: &Arc<Self>, object: &Object, expires_at: i64) -> Result<Response, Refusal> {
         let principal = object.principal;
         // What the reader holds comes first, and what makes the page last: that
         // one never waits for a reader.
         let places = timeout(CONTENT_WAIT, async {
             let memory = self.places(principal).await.ok_or(Refusal::Busy)?;
             let page = self.shares.page(principal).await.ok_or(Refusal::Busy)?;
-            let message = self.message(account, object.message).await?;
-            let needed = page::memory_of(&message.fields.details);
+            let message = self.message(principal, object.message).await?;
+            let needed = page::memory_of(&message.details);
             drop(message);
             memory.is_started();
             let making = self.site.memory(Share::Making, needed).await;
@@ -340,16 +401,16 @@ impl Inner {
         });
         let (memory, making) = places.await.unwrap_or(Err(Refusal::Busy))?;
         // It may be gone by now.
-        let message = self.message(account, object.message).await?;
+        let message = self.message(principal, object.message).await?;
         let signer = self.urls.signer();
         let signer = signer.map_err(|error| self.failed(object.message, &error))?;
         let id = object.message;
-        let details: MessageDetails = message.fields.details;
-        let made = self.store.look_at_blob(
-            account,
-            message.blob,
-            message.size,
-            std::future::ready(making),
+        let details = message.details;
+        let made = look_at(
+            &self.store,
+            principal,
+            (message.blob, message.size),
+            making,
             move |bytes, making| {
                 let subject = Subject {
                     principal,
@@ -363,7 +424,7 @@ impl Inner {
         );
         let (page, making) = match made.await {
             Ok(made) => made,
-            Err(error) => return Err(self.missed(account, id, &error).await),
+            Err(error) => return Err(self.missed(principal, id, &error).await),
         };
         let length = page.len();
         let page = if length <= CONTENT_PAGE_IN_MEMORY_BYTES {
@@ -381,8 +442,9 @@ impl Inner {
         };
         let watch = Sending {
             inner: Arc::clone(self),
-            account,
+            principal,
             message: id,
+            sample: message.sample,
         };
         let body = FileBody::of_a_page(page, length as u64, watch);
 
@@ -411,35 +473,31 @@ impl Inner {
         Some(Arc::new(AnswerMemory::new(memory, sent, answer)))
     }
 
-    async fn file(
-        self: &Arc<Self>,
-        account: AccountId,
-        object: &Object,
-    ) -> Result<Response, Refusal> {
-        let memory = timeout(CONTENT_WAIT, self.places(object.principal));
+    async fn file(self: &Arc<Self>, object: &Object) -> Result<Response, Refusal> {
+        let (principal, id) = (object.principal, object.message);
+        let memory = timeout(CONTENT_WAIT, self.places(principal));
         let memory = memory.await.ok().flatten().ok_or(Refusal::Busy)?;
-        let id = object.message;
-        let message = self.message(account, id).await?;
+        let message = self.message(principal, id).await?;
         let is_image = object.purpose == Purpose::Image;
         let named = File::of(&message, object.part).ok_or(Refusal::Gone)?;
         let mut reader = Reader {
             store: Arc::clone(&self.store),
-            account,
+            principal,
             blob: message.blob,
             size: message.size,
             decoding: named.decoding,
             memory,
         };
-        drop(message);
+        let sample = message.sample;
         let first = match reader.read(CONTENT_PIECE_BYTES).await {
             Ok(first) => first,
-            Err(error) => return Err(self.missed(account, id, &error).await),
+            Err(error) => return Err(self.missed(principal, id, &error).await),
         };
         let picture = if is_image {
             let picture = self.picture(&first, &reader).await;
             match picture {
                 Ok(picture) => Some(picture.ok_or(Refusal::NoPicture)?),
-                Err(error) => return Err(self.missed(account, id, &error).await),
+                Err(error) => return Err(self.missed(principal, id, &error).await),
             }
         } else {
             None
@@ -448,8 +506,9 @@ impl Inner {
         let is_gif = picture.is_some_and(|picture| picture.kind == PictureType::Gif);
         let watch = Sending {
             inner: Arc::clone(self),
-            account,
+            principal,
             message: id,
+            sample,
         };
         let body = FileBody::of_a_part(first, reader, named.length, is_gif, watch);
         let mut response = Response::new(Body::new(body));
@@ -527,7 +586,7 @@ struct File {
 impl File {
     /// The part of `message` at the place `part`, or all of it. `None` when
     /// there is no such part, or when it is several others.
-    fn of(message: &StoredMessage, part: Option<u32>) -> Option<Self> {
+    fn of(message: &Shown, part: Option<u32>) -> Option<Self> {
         /// A message has no name of its own.
         const MESSAGE: &str = "message.eml";
         let Some(place) = part else {
@@ -538,7 +597,7 @@ impl File {
                 name: Some(MESSAGE.to_owned()),
             });
         };
-        let part = message.fields.details.parts.get(place as usize)?;
+        let part = message.details.parts.get(place as usize)?;
         if part.content == PartContent::Multipart {
             return None;
         }

@@ -170,7 +170,8 @@ impl Reception {
         S: Fn() -> R + Send + 'static,
         R: Read + Send + 'static,
     {
-        let (return_path, received) = trace_of(&mail.envelope)?;
+        let (return_path, received) =
+            trace_of(mail.envelope.sender.as_deref(), &mail.envelope.received)?;
         let trace = trace_of_mail(&return_path, &[received]);
         if lead_to_several(&mail.destinations) {
             return self.record(store, trace, mail).await.map(Receipt::Recorded);

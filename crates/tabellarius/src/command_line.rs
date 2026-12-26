@@ -196,6 +196,12 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: SpamCommand,
     },
+    /// Judge the mail of another server without delivering it. The setting
+    /// `spam.shadow.source` turns this on.
+    Shadow {
+        #[command(subcommand)]
+        command: ShadowCommand,
+    },
     /// The certificates of the server.
     Certificates {
         #[command(subcommand)]
@@ -626,6 +632,26 @@ pub(crate) struct OfText {
     pub(crate) hash: TextHash,
     #[command(flatten)]
     pub(crate) reason: Reason,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ShadowCommand {
+    /// Show whether copies are taken, what was counted of them, what is wrong, and
+    /// the reports of the Shadow modes that ended.
+    Status,
+    /// Turn the mode off and destroy its sample with its labels: the setting
+    /// `spam.shadow.source` is emptied and the report is kept. To stop the copies
+    /// alone, empty the setting.
+    End {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+        /// Destroy a sample that cannot be read, whose report then says nothing.
+        #[arg(long)]
+        lost: bool,
+        #[command(flatten)]
+        reason: Reason,
+    },
 }
 
 /// Those that agree to every option are listed.

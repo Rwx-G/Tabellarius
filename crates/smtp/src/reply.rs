@@ -93,6 +93,12 @@ impl Reply {
         fixed(555, 5, 4, "A parameter this server does not offer");
 
     pub(crate) const NO_RELAY: Self = fixed(550, 7, 1, "No mail is relayed here");
+    pub(crate) const NO_COPY: Self = fixed(
+        550,
+        7,
+        1,
+        "No copy for the Shadow mode is taken from here now",
+    );
     pub(crate) const NO_SUCH_RECIPIENT: Self = fixed(550, 1, 1, "No such address here");
     pub(crate) const RECIPIENT_CLOSED: Self =
         fixed(550, 2, 1, "This mailbox does not take mail any more");
@@ -175,6 +181,15 @@ impl Reply {
             code: 250,
             enhanced: Some((0, 0)),
             text: format!("Message {id} stored").into(),
+        }
+    }
+
+    /// The copy `id` was judged.
+    pub(crate) fn judged(id: &str) -> Self {
+        Self {
+            code: 250,
+            enhanced: Some((0, 0)),
+            text: format!("Copy {id} judged, and not delivered").into(),
         }
     }
 

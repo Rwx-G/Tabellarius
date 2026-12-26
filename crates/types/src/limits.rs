@@ -3879,6 +3879,33 @@ const _: () = assert!(
 /// The messages of the sample of Shadow mode one page shows at most.
 pub const SHADOW_SAMPLE_PER_PAGE: usize = 100;
 
+/// The copies of Shadow mode that are judged at once. The others wait: mail that
+/// is delivered comes first.
+pub const SHADOW_JUDGED_AT_ONCE: usize = 2;
+
+/// The copies in a row that cannot be written to the sample of Shadow mode before
+/// the next ones are not tried.
+pub const SHADOW_WRITE_FAILURES_MAX: u32 = 3;
+
+/// How long none is tried then.
+pub const SHADOW_WRITE_RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// How long Shadow mode lasts from its first copy on. It ends by itself then,
+/// unless [`SHADOW_END_ALERT`] was raised for less than its time: its sample is the
+/// mail of people who did not ask for it.
+pub const SHADOW_LIFE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+/// How long before that an alert says so.
+pub const SHADOW_END_ALERT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+const _: () = assert!(SHADOW_END_ALERT.as_secs() < SHADOW_LIFE.as_secs());
+
+/// How long no copy may come while Shadow mode is on, before an alert says so.
+pub const SHADOW_SILENCE_ALERT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How often the state of Shadow mode is looked at.
+pub const SHADOW_WATCH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
 /// The recipients of a message one op adds to an address book at most. A
 /// message with more takes several.
 pub const PIM_RECIPIENTS_PER_OP: usize = SMTP_RECIPIENTS_MAX;

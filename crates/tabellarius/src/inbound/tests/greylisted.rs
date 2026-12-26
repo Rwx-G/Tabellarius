@@ -19,7 +19,7 @@ use crate::test_nameserver::{Nameserver, Reply};
 
 /// A client whose name leads back, and one that has none.
 const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
-const NAMELESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 8);
+pub(super) const NAMELESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 8);
 /// The first reply of the greylist, and that for an account that cannot tell whom
 /// it knows.
 const COME_BACK: &str = "451 4.7.1 ";
@@ -50,7 +50,8 @@ fn zones(name: &str) -> Reply {
 }
 
 /// The DNS of a server, and the services it asks.
-struct Internet {
+pub(super) struct Internet {
+    nameserver: Nameserver,
     dns: Arc<Dns>,
     services: Arc<Reputation>,
     running: JoinHandle<()>,
@@ -69,8 +70,13 @@ impl Drop for Internet {
 }
 
 impl Internet {
+    /// The names it was asked for so far, once each.
+    pub(super) fn asked(&self) -> std::collections::BTreeSet<String> {
+        self.nameserver.asked().into_iter().collect()
+    }
+
     /// Asked at `nameserver`, an address of the loopback.
-    async fn at(nameserver: &'static str) -> Self {
+    pub(super) async fn at(nameserver: &'static str) -> Self {
         let server = Nameserver::on(nameserver, zones);
         let file = format!("tabellarius-greylisted-{nameserver}-{}", std::process::id());
         let resolv_conf = std::env::temp_dir().join(file);
@@ -91,6 +97,7 @@ impl Internet {
         let running = tokio::spawn(Arc::clone(&services).run());
         services.test(None).await.expect("known");
         Self {
+            nameserver: server,
             dns,
             services,
             running,
@@ -101,7 +108,7 @@ impl Internet {
     }
 
     /// The server that is released, there.
-    async fn stage(&self) -> Stage {
+    pub(super) async fn stage(&self) -> Stage {
         let senders = SenderChecks::new(Arc::clone(&self.dns) as _, Arc::new(SystemClock));
         let (services, of_layers) = (Arc::clone(&self.services), senders.clone());
         let sandbox = Sandbox::new(
@@ -120,7 +127,7 @@ impl Internet {
     /// One whose first layer says what a message tells it of its author, with the
     /// greylist and the Known correspondents. The greylist waits for no name: the
     /// layer of the round before does.
-    async fn told(&self) -> Stage {
+    pub(super) async fn told(&self) -> Stage {
         let clients = Connection::new(Arc::clone(&self.services));
         let stage = Stage::with_filter(|store| {
             protecting(store)
@@ -141,7 +148,7 @@ impl Internet {
 
 impl Stage {
     /// Writes what the greylist is to remember.
-    async fn remember(&self) {
+    pub(super) async fn remember(&self) {
         sleep(JOURNAL_COMMIT_INTERVAL).await;
         self.store.commit_due_journals().await.expect("committed");
     }
@@ -154,7 +161,7 @@ impl Stage {
     }
 
     /// The greylist as the metrics show it.
-    fn assert_greylist(&self, expected: &[(&str, u32)]) {
+    pub(super) fn assert_greylist(&self, expected: &[(&str, u32)]) {
         let metrics = self.metrics.exposed();
         let shown = metrics.lines();
         let mut shown: Vec<_> = shown
@@ -171,7 +178,10 @@ impl Stage {
 }
 
 /// A session of `client` with the server, once it is greeted.
-async fn session_of(smtp: &Smtp, client: tabellarius_types::peer::Peer) -> (Peer, JoinHandle<()>) {
+pub(super) async fn session_of(
+    smtp: &Smtp,
+    client: tabellarius_types::peer::Peer,
+) -> (Peer, JoinHandle<()>) {
     let (stream, served) = tokio::io::duplex(1 << 12);
     let (goodbye, cut) = (CancellationToken::new(), CancellationToken::new());
     let server = Arc::clone(&smtp.server);
@@ -193,12 +203,13 @@ async fn send(smtp: &Smtp, client: Ipv4Addr, recipients: &[&str], text: &str) ->
 }
 
 #[track_caller]
-fn assert_starts(reply: &str, expected: &str) {
+pub(super) fn assert_starts(reply: &str, expected: &str) {
     assert!(reply.starts_with(expected), "{expected}: {reply}");
 }
 
 const FROM_THERE: &str = "From: codes@example.net\r\nSubject: Your code\r\n\r\n123456\r\n";
-const FROM_ELSEWHERE: &str = "From: a@example.com\r\nSubject: Hello\r\n\r\nThe text.\r\n";
+pub(super) const FROM_ELSEWHERE: &str =
+    "From: a@example.com\r\nSubject: Hello\r\n\r\nThe text.\r\n";
 
 /// Nobody can wait minutes for the code of a sign-up. The name of the client leads
 /// back, and its domain says that it sends from there.

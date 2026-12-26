@@ -364,6 +364,12 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
             expired: false,
             since_unix_ms: START_UNIX_MS,
         }),
+        AlertKind::ShadowCopies => Some(Alert::ShadowCopiesMissing {
+            last_at_unix_ms: Some(START_UNIX_MS),
+        }),
+        AlertKind::ShadowEnd => Some(Alert::ShadowEndsSoon {
+            at_unix_ms: START_UNIX_MS,
+        }),
     };
     let raised: Vec<Alert> = AlertKind::ALL.into_iter().filter_map(alert_of).collect();
     let site = Site::new();

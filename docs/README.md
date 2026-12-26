@@ -14,6 +14,7 @@ A map of `docs/`. The planning documents are final; user and operator documentat
 | [`operations/interim-host.md`](operations/interim-host.md) | For the Operator: installing the server on a host by hand, with its Master key, its checks and its systemd unit, and replacing its binary, until the setup page and the package exist |
 | [`operations/attachments.md`](operations/attachments.md) | For the Operator: which files are refused and which count against a message, the two settings, whose digests go to a service and how to stop it, the list of texts of spam, and what all of this misses |
 | [`operations/reputation-services.md`](operations/reputation-services.md) | For the Operator: the reputation services the server knows, their terms, what each learns, their keys, and what to do when one does not answer the host; for maintainers, how to check an entry again |
+| [`operations/shadow-mode.md`](operations/shadow-mode.md) | For the Operator: having a live Postfix send copies of its mail to be judged here, how to tell which filter it has, reading what was found, and the way back |
 | [`testing.md`](testing.md) | For contributors: the CI tiers and what each runs, seeds, the durability loop, golden fixtures, Miri, fuzzing and coverage |
 | [`assets/`](assets/) | The logo |
 

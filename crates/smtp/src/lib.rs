@@ -73,6 +73,17 @@
 //! client; the limits, the logs and the `Received` header go by the relay. It
 //! has no other right than to be believed about its client.
 //!
+//! # Copies for the Shadow mode
+//!
+//! A recipient whose domain has the
+//! [mark](tabellarius_types::shadow::COPY_SUFFIX) of a copy is taken from a peer
+//! [`Site::takes_copies`] names, whatever the address leads to, and refused from
+//! any other. No wait, no list and no count of guesses is about it. A
+//! transaction is of copies or of mail: a recipient of the other kind is asked
+//! for again (`452`). A copy goes to [`Deliver::judge`] as a [`ShadowCopy`],
+//! which [`Deliver::deliver`] does not take. It is answered `250` once it was
+//! judged, whatever was found.
+//!
 //! # Bytes
 //!
 //! Only CRLF ends a line. A bare CR or LF, in a command or in a message, gets
@@ -139,6 +150,7 @@ mod support;
 pub use connection::{TURNED_AWAY, serve};
 pub use guesses::Guesses;
 pub use server::{
-    Deliver, Envelope, Event, Message, Notify, OpenSessions, OriginalRecipient, Outcome, Recipient,
-    RefusedRecipients, Returned, Server, Site, postmaster_domain, resolve,
+    CopiedRecipient, CopyOutcome, Deliver, Envelope, Event, Message, Notify, OpenSessions,
+    OriginalRecipient, Outcome, Recipient, RefusedRecipients, Returned, Server, ShadowCopy, Site,
+    postmaster_domain, resolve,
 };

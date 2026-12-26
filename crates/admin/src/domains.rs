@@ -557,6 +557,7 @@ pub(crate) fn refusal(reason: &Refusal) -> Response {
         | Refusal::LastTarget { .. }
         | Refusal::TooManyTargets => StatusCode::CONFLICT,
         Refusal::NoDerivedName { .. }
+        | Refusal::MarkOfCopies { .. }
         | Refusal::OutsideDomain { .. }
         | Refusal::ReservedAddress { .. }
         | Refusal::OwnAddress { .. }

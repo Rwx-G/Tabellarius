@@ -17,6 +17,7 @@ use tabellarius_directory::{AccountState, Recipients, Resolution};
 use tabellarius_spam::{
     ClientCheck, Greylisting, HardSignal, RefusalReason, Refusals, Session as Judged,
 };
+use tabellarius_store::Spooled;
 use tabellarius_tls::Negotiated;
 use tabellarius_types::egress::reputation::Service;
 use tabellarius_types::id::{AccountId, QueueBlobId};
@@ -26,14 +27,15 @@ use tabellarius_types::limits::{
     SMTP_SESSION_TIMEOUT,
 };
 use tabellarius_types::peer::{OriginalClient, Peer, SendingClient};
+use tabellarius_types::shadow::unmarked;
 use tokio::time::{Instant, sleep};
 
 use crate::extension::capabilities;
 use crate::incoming::{Incoming, Progress};
 use crate::reply::Reply;
 use crate::server::{
-    Envelope, Event, Message, Notify, OriginalRecipient, Outcome, Recipient, RefusedRecipients,
-    Returned, Server, Site,
+    CopiedRecipient, CopyOutcome, Envelope, Event, Message, Notify, OriginalRecipient, Outcome,
+    Recipient, RefusedRecipients, Returned, Server, ShadowCopy, Site,
 };
 use crate::trace::{self, Transport};
 
@@ -123,6 +125,8 @@ struct Transaction {
     id: Option<String>,
     max_size: usize,
     recipients: Vec<Recipient>,
+    /// The recipients of a copy: a transaction has those or the others.
+    copied: Vec<CopiedRecipient>,
     /// Set by the first recipient taken.
     refusals: Option<Refusals>,
     /// Set with it: the check of the sender is under way from then on.
@@ -210,6 +214,10 @@ enum End<'end> {
         account: Option<AccountId>,
         size: usize,
     },
+    /// A copy was, and nothing of it is delivered.
+    Judged {
+        size: usize,
+    },
     Refused(&'end Reply),
     GivenUp,
     Failed,
@@ -240,6 +248,8 @@ pub(crate) struct Session {
     /// Whether the delivery has the message: what becomes of it is not known
     /// here if the session is dropped then.
     is_with_the_delivery: bool,
+    /// Whether the last message that was to be received is a copy.
+    is_copy: bool,
     /// The commands since the last message that brought nothing.
     idle_commands: usize,
     /// The recipients refused for good in the session; for a Trusted relay,
@@ -270,6 +280,7 @@ impl Session {
             make_id: tabellarius_crypto::new_queue_blob_id,
             message_id: None,
             is_with_the_delivery: false,
+            is_copy: false,
             idle_commands: 0,
             refused_recipients: 0,
             unwanted_left: UNWANTED_BYTES_MAX,
@@ -593,6 +604,7 @@ impl Session {
             id: env_id,
             max_size,
             recipients: Vec::new(),
+            copied: Vec::new(),
             refusals: None,
             judged: None,
             waiting: None,
@@ -628,7 +640,7 @@ impl Session {
             self.note_refused_recipient();
             return Turn::Reply(Reply::PARAMETER_NOT_OFFERED);
         }
-        if transaction.recipients.len() >= SMTP_RECIPIENTS_MAX {
+        if transaction.recipients.len() + transaction.copied.len() >= SMTP_RECIPIENTS_MAX {
             return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
         }
         if !address.is_ascii() && !transaction.needs_utf8 {
@@ -639,6 +651,13 @@ impl Session {
             Some((local_part, domain)) => (local_part, Some(domain)),
             None => (address.as_str(), None),
         };
+        if let Some(domain) = domain.and_then(unmarked) {
+            let address = format!("{local_part}@{domain}");
+            return self.rcpt_of_a_copy(address);
+        }
+        if !transaction.copied.is_empty() {
+            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
+        }
         // Every answer named: one the directory learns to give has to be
         // thought about here.
         let resolution = self.server.site.resolve(local_part, domain);
@@ -686,28 +705,85 @@ impl Session {
                 address: original.address,
             }),
         };
-        let client = client_of(&transaction.peer);
         // What was asked for the recipient before stays as it is.
         if transaction.recipients.is_empty() {
-            // One that is not kept ends before the next begins.
-            let kept = self.asked_about.take().filter(|asked| asked.is_of(client));
-            self.asked_about = Some(match kept {
-                Some(asked) if !asked.is_to_ask_again() => asked,
-                kept => AskedAbout {
-                    client,
-                    at: kept.as_ref().map_or_else(now, |asked| asked.at),
-                    check: self.server.site.check_client(
-                        &transaction.peer,
-                        kept.as_ref().and_then(|asked| asked.check.as_ref()),
-                    ),
-                    has_waited: false,
-                },
-            });
+            self.ask_about_the_client();
         }
         self.consider(Named {
             recipient,
             refusals,
         })
+    }
+
+    /// Takes the recipient `address` of a copy, whose mark is taken off already,
+    /// whatever it leads to. Nobody waits for the lists.
+    fn rcpt_of_a_copy(&mut self, address: String) -> Turn {
+        if !self.server.site.takes_copies(&self.peer) {
+            self.server.site.count(Event::CopyRefused);
+            return self.refuse_recipient(Reply::NO_COPY);
+        }
+        let (is_mail, is_first) = match &self.transaction {
+            Some(transaction) => (
+                !transaction.recipients.is_empty(),
+                transaction.copied.is_empty(),
+            ),
+            None => return Turn::Reply(Reply::OUT_OF_ORDER),
+        };
+        if is_mail {
+            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
+        }
+        let (local_part, domain) = match address.rsplit_once('@') {
+            Some((local_part, domain)) => (local_part, Some(domain)),
+            None => (address.as_str(), None),
+        };
+        let resolution = self.server.site.resolve(local_part, domain);
+        let is_exempt = resolution.exempt_from_content_refusal();
+        let (accounts, tag) = match resolution {
+            Resolution::NotLocal | Resolution::Unknown | Resolution::NoPostmaster => {
+                (Vec::new(), None)
+            }
+            Resolution::Found(found) => {
+                let accounts = found.accounts.iter();
+                let taking = accounts.filter(|account| takes_mail(account.state));
+                (taking.map(|account| account.id).collect(), found.tag)
+            }
+        };
+        if is_first {
+            self.ask_about_the_client();
+        }
+        self.start_judging();
+        if let Some(transaction) = &mut self.transaction {
+            transaction.copied.push(CopiedRecipient {
+                address,
+                tag,
+                accounts,
+                is_exempt,
+            });
+        }
+        Turn::Reply(Reply::RECIPIENT_TAKEN)
+    }
+
+    /// Has the site look up the client of the transaction, unless it was asked
+    /// about it already and had its answers.
+    fn ask_about_the_client(&mut self) {
+        let Some(transaction) = &self.transaction else {
+            return;
+        };
+        let client = client_of(&transaction.peer);
+        // One that is not kept ends before the next begins.
+        let kept = self.asked_about.take().filter(|asked| asked.is_of(client));
+        self.asked_about = Some(match kept {
+            Some(asked) if !asked.is_to_ask_again() => asked,
+            kept => AskedAbout {
+                client,
+                at: kept.as_ref().map_or_else(now, |asked| asked.at),
+                check: self.server.site.check_client(
+                    &transaction.peer,
+                    kept.as_ref().and_then(|asked| asked.check.as_ref()),
+                ),
+                has_waited: false,
+            },
+        });
     }
 
     /// Goes on with the recipient that waited for the lists.
@@ -754,10 +830,21 @@ impl Session {
     }
 
     fn take_recipient(&mut self, recipient: Recipient, refusals: Refusals) -> Turn {
+        self.start_judging();
         let Some(transaction) = &mut self.transaction else {
             return Turn::Reply(Reply::OUT_OF_ORDER);
         };
         transaction.refusals = Some(refusals);
+        transaction.recipients.push(recipient);
+        Turn::Reply(Reply::RECIPIENT_TAKEN)
+    }
+
+    /// Notes what the spam filter is told of the session, at the first recipient
+    /// taken, and has the check of the sender begin.
+    fn start_judging(&mut self) {
+        let Some(transaction) = &mut self.transaction else {
+            return;
+        };
         if transaction.judged.is_none() {
             let hello = self.introduction.as_ref();
             let hello = hello.map_or("", |introduction| introduction.name.as_str());
@@ -777,8 +864,6 @@ impl Session {
                 mail_host,
             });
         }
-        transaction.recipients.push(recipient);
-        Turn::Reply(Reply::RECIPIENT_TAKEN)
     }
 
     /// Refuses the recipient `address`, for the client is on the list of
@@ -840,7 +925,9 @@ impl Session {
     fn cannot_receive(&self) -> Option<Reply> {
         match &self.transaction {
             None => Some(Reply::OUT_OF_ORDER),
-            Some(transaction) if !transaction.recipients.is_empty() => None,
+            Some(Transaction {
+                recipients, copied, ..
+            }) if !(recipients.is_empty() && copied.is_empty()) => None,
             Some(transaction) if transaction.is_recipient_deferred => Some(Reply::NO_RECIPIENT_NOW),
             Some(transaction) if transaction.is_recipient_refused => Some(Reply::NO_RECIPIENT_LEFT),
             Some(_) => Some(Reply::OUT_OF_ORDER),
@@ -904,6 +991,7 @@ impl Session {
         let Some(transaction) = &mut self.transaction else {
             return Err(Reply::OUT_OF_ORDER);
         };
+        self.is_copy = !transaction.copied.is_empty();
         let id = (self.make_id)().map_err(|error| {
             tracing::error!(%error, "no id could be made for a message");
             Reply::NOT_NOW
@@ -970,7 +1058,8 @@ impl Session {
             returned,
             id: envelope_id,
             recipients,
-            refusals: Some(refusals),
+            copied,
+            refusals,
             judged: Some(session),
             incoming: Some(incoming),
             ..
@@ -995,6 +1084,33 @@ impl Session {
             (true, false) => Transport::Esmtp,
             (false, false) => Transport::Smtp,
         };
+        let received = trace::received(
+            hello,
+            peer.address(),
+            self.server.site.mail_host().as_str(),
+            transport,
+            self.tls.as_ref(),
+            &id,
+            received_at_unix_ms,
+        );
+        if !copied.is_empty() {
+            let copy = ShadowCopy {
+                id,
+                received_at_unix_ms,
+                received,
+                peer,
+                hello: hello.to_owned(),
+                sender,
+                smtputf8: needs_utf8,
+                recipients: copied,
+                session,
+                text,
+            };
+            return self.judge(copy).await;
+        }
+        let Some(refusals) = refusals else {
+            return Turn::ReplyNow(Reply::OUT_OF_ORDER);
+        };
         let envelope = Envelope {
             peer,
             hello: hello.to_owned(),
@@ -1010,15 +1126,7 @@ impl Session {
         let message = Message {
             id: id.clone(),
             received_at_unix_ms,
-            received: trace::received(
-                hello,
-                envelope.peer.address(),
-                self.server.site.mail_host().as_str(),
-                transport,
-                self.tls.as_ref(),
-                &id,
-                received_at_unix_ms,
-            ),
+            received,
             envelope,
             session,
             text: text.clone(),
@@ -1033,14 +1141,7 @@ impl Session {
         // on changes nothing for the message.
         let turn = match outcome {
             Outcome::Stored => {
-                self.idle_commands = 0;
-                self.unwanted_left = UNWANTED_BYTES_MAX;
-                // Strangers named them, in as many messages. A relay that
-                // keeps its session would lose it to them, with the mail of
-                // everybody.
-                if self.peer.is_trusted_relay() {
-                    self.refused_recipients = 0;
-                }
+                self.brought_a_message();
                 self.server.site.count(Event::MessageStored);
                 self.log_end(&End::Stored { account, size });
                 Turn::Stored(Reply::stored(&id))
@@ -1059,10 +1160,38 @@ impl Session {
             Outcome::Deferred => self.refuse_now(Reply::DEFERRED),
             Outcome::Temporary => self.refuse_now(Reply::NOT_NOW),
         };
-        if let Err(error) = text.discard().await {
-            tracing::warn!(id, %error, "the file of a message stays until the next start");
-        }
+        discard(&id, text).await;
         turn
+    }
+
+    /// Has a copy judged, and gives the answer, which says nothing of what was
+    /// found.
+    async fn judge(&mut self, copy: ShadowCopy) -> Turn {
+        let (id, text) = (copy.id.clone(), copy.text.clone());
+        self.is_with_the_delivery = true;
+        let outcome = self.server.delivery.judge(copy).await;
+        self.is_with_the_delivery = false;
+        let turn = match outcome {
+            CopyOutcome::Judged => {
+                self.brought_a_message();
+                self.log_end(&End::Judged { size: text.size() });
+                Turn::Stored(Reply::judged(&id))
+            }
+            CopyOutcome::NotJudged => self.refuse_now(Reply::NOT_NOW),
+        };
+        discard(&id, text).await;
+        turn
+    }
+
+    /// What limits the peer until it brings a message starts again.
+    fn brought_a_message(&mut self) {
+        self.idle_commands = 0;
+        self.unwanted_left = UNWANTED_BYTES_MAX;
+        // Strangers named them, in as many messages. A relay that keeps its
+        // session would lose it to them, with the mail of everybody.
+        if self.peer.is_trusted_relay() {
+            self.refused_recipients = 0;
+        }
     }
 
     fn refuse_now(&mut self, reply: Reply) -> Turn {
@@ -1076,7 +1205,9 @@ impl Session {
         if matches!(self.place, Place::Chunk { .. }) {
             self.refused_chunks = Some(reply.clone());
         }
-        self.server.site.count(if reply.code < 500 {
+        self.server.site.count(if self.is_copy {
+            Event::CopyNotJudged
+        } else if reply.code < 500 {
             Event::MessageDeferred
         } else {
             Event::MessageRefused
@@ -1118,6 +1249,7 @@ impl Session {
             End::Stored { size, .. } => {
                 tracing::info!(id, peer, account, size, "message stored");
             }
+            End::Judged { size } => tracing::info!(id, peer, size, "copy judged"),
             End::Refused(Reply { code, text, .. }) => {
                 tracing::info!(id, peer, code, reason = %text, "message refused");
             }
@@ -1133,6 +1265,13 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         contain(|| self.give_up());
+    }
+}
+
+/// Lets go of the `text` of the message `id`.
+async fn discard(id: &str, text: Spooled) {
+    if let Err(error) = text.discard().await {
+        tracing::warn!(id, %error, "the file of a message stays until the next start");
     }
 }
 

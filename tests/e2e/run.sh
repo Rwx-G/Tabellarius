@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host
+#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host|shadow
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -55,6 +55,15 @@
 #           the host, which first do not pass, the service under its unit,
 #           mail on port 25, a new version that has to keep it whole, and
 #           the way back.
+#   shadow  docs/operations/shadow-mode.md, followed with the commands it gives on
+#           a live server that has Postfix, with amavis behind its queue, with a
+#           filter there that knows no delivery notices, then with a milter: its
+#           mail is delivered as before and a copy of it is judged, also of what
+#           amavis discards; its queue keeps no copy and nobody gets a bounce when
+#           the server under test is stopped, silent or says to come back; live
+#           mail goes on while it hangs, at each stage of a session; the page stops
+#           where it does not fit; no step costs mail that is forgotten, or run at
+#           a wrong moment; and the way back leaves it as it was.
 #   online  the server, with a route out and the nameserver of that IP
 #           address, authenticates the root zone, the only one it asks
 #           about, from its built-in root keys, and `tabellarius preflight`
@@ -64,13 +73,13 @@
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|host|shadow|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns | acme | mail | imap | browser | host) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme | mail | imap | browser | host | shadow) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -93,7 +102,7 @@ teardown() {
   if [ "$status" -ne 0 ]; then
     compose logs --no-color --tail 50 >&2 || true
   fi
-  compose --profile runner --profile mail --profile imaptest --profile browser down --volumes --remove-orphans --timeout 5 || true
+  compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser down --volumes --remove-orphans --timeout 5 || true
   exit "$status"
 }
 
@@ -104,7 +113,7 @@ trap teardown EXIT
 trap 'exit 130' INT TERM
 
 # A run killed before its trap ran leaves its project behind.
-compose --profile runner --profile mail --profile imaptest --profile browser down --volumes --remove-orphans --timeout 5
+compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
   compose build online offline
   compose run --rm offline sh /sut/quiet.sh
@@ -176,5 +185,9 @@ case $COMMAND in
     (cd "$ROOT" && sh -euc "$BUILD")
     compose up --detach --wait --wait-timeout 120 host
     compose exec -T host bash /host/check.sh
+    ;;
+  shadow)
+    compose build shadow
+    compose run --rm shadow
     ;;
 esac

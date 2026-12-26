@@ -8,7 +8,7 @@ use tabellarius_crypto::{KeyGeneration, MacKey};
 use tabellarius_store::{Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::{AccountId, MessageId};
+use tabellarius_types::id::MessageId;
 use tabellarius_types::limits::CONTENT_URL_LIFE;
 
 use crate::token::{Object, Principal, Purpose, SCOPE, write};
@@ -54,40 +54,40 @@ impl ContentUrls {
     /// alone.
     pub fn page(
         &self,
-        account: AccountId,
+        principal: impl Into<Principal>,
         message: MessageId,
         life: Duration,
     ) -> Result<ContentUrl, StoreError> {
-        self.sign(Purpose::Page, account, message, None, life)
+        self.sign(Purpose::Page, principal.into(), message, None, life)
     }
 
     /// The picture at the place `part` among the parts of `message`.
     pub fn image(
         &self,
-        account: AccountId,
+        principal: impl Into<Principal>,
         message: MessageId,
         part: u32,
         life: Duration,
     ) -> Result<ContentUrl, StoreError> {
-        self.sign(Purpose::Image, account, message, Some(part), life)
+        self.sign(Purpose::Image, principal.into(), message, Some(part), life)
     }
 
     /// The file at the place `part` among the parts of `message`, or all of
     /// the message.
     pub fn download(
         &self,
-        account: AccountId,
+        principal: impl Into<Principal>,
         message: MessageId,
         part: Option<u32>,
         life: Duration,
     ) -> Result<ContentUrl, StoreError> {
-        self.sign(Purpose::Download, account, message, part, life)
+        self.sign(Purpose::Download, principal.into(), message, part, life)
     }
 
     fn sign(
         &self,
         purpose: Purpose,
-        account: AccountId,
+        principal: Principal,
         message: MessageId,
         part: Option<u32>,
         life: Duration,
@@ -96,7 +96,7 @@ impl ContentUrls {
         let life = i64::try_from(life).unwrap_or(0);
         let object = Object {
             purpose,
-            principal: Principal::Account(account),
+            principal,
             message,
             part,
         };

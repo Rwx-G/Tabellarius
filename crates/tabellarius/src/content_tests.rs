@@ -1,7 +1,8 @@
 //! What the Content origin answers, on a store that has mail.
 
 use std::future::poll_fn;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -13,22 +14,24 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::response::Response;
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use hyper::body::{Body as _, Bytes};
 use tabellarius_content::{
-    Awaited, Content, ContentUrl, Memory, SentWithin, Share, Site, shown_parts,
+    Awaited, Content, ContentUrl, Memory, Principal, SentWithin, Share, Site, shown_parts,
 };
-use tabellarius_delivery::{Delivery, IncomingMessage, Recipient, ReturnPath};
+use tabellarius_delivery::{
+    CopiedRecipient, Delivery, IncomingMessage, Recipient, ReturnPath, ShadowCopy,
+};
 use tabellarius_directory::{AccountChange, Directory};
 use tabellarius_http::{ConnectionError, ConnectionLimits, SecureWeb, serve_connection};
 use tabellarius_spam::{
-    Cause, Compute, Filter, Layers, Mail, ServerFindings, ServerLayer, ServerReport, ServerRound,
-    Thresholds,
+    Cause, Compute, Filter, Greylisting, Layers, Mail, ServerFindings, ServerLayer, ServerReport,
+    ServerRound, Session, Thresholds, shadow,
 };
 use tabellarius_store::{DeliveredMessage, MailboxOp, MailboxRole, Store};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::id::AccountId;
+use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
     CONTENT_ANSWERS_PER_PRINCIPAL_MAX, CONTENT_FAULT_LOG_INTERVAL, CONTENT_FILE_BYTES,
     CONTENT_FILE_START_BYTES, CONTENT_IMAGE_PIXELS_MAX, CONTENT_PAGE_BYTES,
@@ -1224,26 +1227,144 @@ async fn a_message_destroyed_while_it_is_opened_is_gone() {
     assert!(!captured.text().contains("ERROR"), "{}", captured.text());
 }
 
-/// A sample of the Shadow mode is of no account: there is none yet.
+impl Stage {
+    /// Has `text` judged as a copy of the Shadow mode, and gives the id it has in
+    /// the sample, with what the server put above it.
+    async fn sample(&self, text: &[u8]) -> (MessageId, Vec<u8>) {
+        let origin = tabellarius_types::actor::Origin::System;
+        let begun = self.store.begin_shadow(system(), origin, AT);
+        begun.await.expect("begun");
+        let bytes = text.to_vec();
+        let copy = ShadowCopy {
+            client: OriginalClient::default(),
+            sender: Some("sender@example.net".to_owned()),
+            smtputf8: false,
+            recipients: vec![CopiedRecipient {
+                address: "user01@example.org".to_owned(),
+                tag: None,
+                accounts: vec![self.user],
+                is_exempt: false,
+            }],
+            received: ["from a", "by b", "today"].map(str::to_owned).into(),
+            received_at_unix_ms: AT,
+            size: bytes.len() as u64,
+            text: move || Cursor::new(bytes),
+            session: Session {
+                mail_host: DomainName::parse("mail.example.com").expect("a name"),
+                tls_version: None,
+                sender_check: None,
+                client_check: None,
+                talked_early: false,
+                greylisting: Greylisting::default(),
+            },
+        };
+        let judged = self.delivery.judge_copy(&self.store, copy).await;
+        let judged = judged.expect("judged");
+        let above = judged.above.clone();
+        let kept = shadow::keep(
+            &self.store,
+            shadow::Judged {
+                at_unix_ms: AT,
+                size: (above.len() + text.len()) as u64,
+                server_version: "0.1.0",
+                sender: None,
+                client: None,
+                findings: &judged.findings,
+                refusal: judged.refusal,
+                withheld: judged.withheld,
+                verdicts: judged.verdicts,
+                said: &judged.said,
+            },
+            Read::chain(Cursor::new(judged.above), Cursor::new(text.to_vec())),
+        );
+        let shadow::Kept::InTheSample(id) = kept.await.expect("counted") else {
+            panic!("it is kept");
+        };
+        let id = NonZeroU64::new(id.cast_unsigned()).expect("not zero");
+        (MessageId::from_allocated(id), above)
+    }
+
+    async fn end_the_shadow_mode(&self) {
+        let origin = tabellarius_types::actor::Origin::System;
+        let batch = tabellarius_store::Batch::new(system(), origin, AT);
+        let ended = shadow::end(&self.store, batch, AT, false).await;
+        assert!(ended.expect("ended").files_left.is_none());
+    }
+}
+
+/// A message of the sample is shown as the mail of an account is, page, pictures
+/// and files, under the same headers. No account has it.
 #[tokio::test]
-async fn a_sample_of_the_shadow_mode_is_not_found() {
-    let stage = Stage::new("shadow").await;
-    let message = stage.deliver(&letter(b"pdf")).await;
-    let url = stage.download(&message, None);
-    let (start, token) = url.as_str().rsplit_once('/').expect("a token");
-    let mut token = URL_SAFE_NO_PAD.decode(token).expect("base64");
-    // The kind of principal and its id, after the format, the generation of
-    // the key and the purpose. The tag is at the end.
-    token[5..14].copy_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let signed = token.len() - 32;
-    let generation = stage.store.newest_server_dek_generation().expect("one");
-    let key = stage.store.url_key(generation, b"content").expect("a key");
-    let tag = key.sign(&token[..signed]);
-    let unsigned = format!("{start}/{}", URL_SAFE_NO_PAD.encode(&token));
-    assert_refused(stage.get(&unsigned).await, StatusCode::FORBIDDEN).await;
-    token[signed..].copy_from_slice(&tag);
-    let sample = format!("{start}/{}", URL_SAFE_NO_PAD.encode(&token));
-    assert_refused(stage.get(&sample).await, StatusCode::NOT_FOUND).await;
+async fn a_message_of_the_sample_is_read_as_mail_is() {
+    let stage = Stage::new("sampled").await;
+    let letter = letter(b"pdf");
+    let (id, above) = stage.sample(&letter).await;
+    let urls = stage.content.urls();
+    let sample = Principal::ShadowSample;
+    let page = urls.page(sample, id, CONTENT_URL_LIFE).expect("signed");
+    let mail = stage.deliver(&letter).await;
+    let of_mail = stage.get(stage.page(&mail).as_str()).await;
+    let shown = stage.get(page.as_str()).await;
+    assert_eq!(shown.status(), StatusCode::OK);
+    assert_protected(&shown);
+    assert_eq!(shown.headers(), of_mail.headers());
+    let shown = String::from_utf8(read(shown).await).expect("text");
+    let picture = shown.split("src=\"").nth(1).expect("a picture");
+    let picture = picture.split('"').next().expect("its URL");
+    let picture = stage.ask(Method::GET, picture, Some("image")).await;
+    assert_eq!(picture.status(), StatusCode::OK);
+    assert_eq!(text(picture.headers(), "content-type"), "image/png");
+
+    let file = urls.download(sample, id, Some(PDF), CONTENT_URL_LIFE);
+    let file = stage.get(file.expect("signed").as_str()).await;
+    assert_eq!(read(file).await, b"pdf");
+    let whole = urls.download(sample, id, None, CONTENT_URL_LIFE);
+    let whole = stage.get(whole.expect("signed").as_str()).await;
+    assert_eq!(read(whole).await, [above, letter].concat());
+
+    // An account and the sample do not have each other's messages.
+    let (other, _) = stage.sample(b"Subject: other\r\n\r\nThe text.\r\n").await;
+    let missed = urls.page(stage.user, other, CONTENT_URL_LIFE);
+    let missed = stage.get(missed.expect("signed").as_str()).await;
+    assert_refused(missed, StatusCode::NOT_FOUND).await;
+}
+
+/// The end of the mode is the end of all that shows its sample, what is under way
+/// included, and no fault of the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_the_shadow_mode_ends_what_shows_its_sample() {
+    let (captured, _guard) = capture();
+    let stage = Stage::new("unsampled").await;
+    let (long, _) = stage.sample(&long_text()).await;
+    let mut short = b"Content-Type: text/plain\r\n\r\n".to_vec();
+    short.resize(CONTENT_PAGE_IN_MEMORY_BYTES - 1_000, b'a');
+    let (short, _) = stage.sample(&short).await;
+    let urls = stage.content.urls();
+    let sample = Principal::ShadowSample;
+    let urls = [
+        urls.page(sample, long, CONTENT_URL_LIFE),
+        urls.download(sample, long, None, CONTENT_URL_LIFE),
+        urls.page(sample, short, CONTENT_URL_LIFE),
+    ];
+    let urls = urls.map(|url| url.expect("signed"));
+    let mut held = Vec::new();
+    for url in &urls {
+        let mut response = stage.get(url.as_str()).await;
+        next(&mut response).await.expect("more").expect("read");
+        held.push(response);
+    }
+    stage.end_the_shadow_mode().await;
+    for url in &urls {
+        let gone = stage.get(url.as_str()).await;
+        assert_refused(gone, StatusCode::NOT_FOUND).await;
+    }
+    // Another mode does not have them go on.
+    stage.sample(b"Subject: new\r\n\r\nThe text.\r\n").await;
+    for mut response in held {
+        assert!(matches!(next(&mut response).await, Some(Err(_))));
+        assert!(next(&mut response).await.is_none());
+    }
+    assert!(!captured.text().contains("ERROR"), "{}", captured.text());
 }
 
 /// A connection serves the content for the content host alone, and refuses

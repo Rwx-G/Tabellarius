@@ -63,6 +63,18 @@ async fn judged(
     says: Says,
     at: i64,
 ) -> (MessageVerdict, Greylisting) {
+    judged_as(site, stage, session, says, at, Greylisting::default()).await
+}
+
+/// The same with the `greylisting` of the session.
+async fn judged_as(
+    site: &Site,
+    stage: &Stage,
+    session: Session,
+    says: Says,
+    at: i64,
+    greylisting: Greylisting,
+) -> (MessageVerdict, Greylisting) {
     let first = ServerRound::new()
         .with(says)
         .with(Connection::new(Arc::clone(&stage.reputation)));
@@ -70,7 +82,6 @@ async fn judged(
         .then_server(first)
         .then_server(ServerRound::new().with(Greylist::new(site.store())));
     let filter = Filter::new(layers, Thresholds::default).expect("a filter");
-    let greylisting = Greylisting::default();
     let envelope = Envelope {
         sender: Some("sender@example.net".to_owned()),
         recipients: vec!["user01@example.org".to_owned()],
@@ -271,4 +282,41 @@ async fn a_well_run_sender_with_a_second_silent_name_is_taken() {
     stage.world.at("old.example.com", Zone::Silence);
     stage.world.lists(SPAMCOP);
     assert!(!has_to_wait(&site, &stage, direct(), ALIGNED).await);
+}
+
+/// The live server brings a copy, and its client is judged as if it had come here.
+/// Nobody is asked to come back, and the points are those of the mail.
+#[tokio::test]
+async fn a_copy_tells_who_would_have_waited_and_has_nobody_wait() {
+    let site = Site::open("of-a-copy").await;
+    let stage = Stage::new(InstallType::Personal).await;
+    let relays = TrustedRelays::parse("192.0.2.25").expect("a list");
+    let relayed = || {
+        let mut peer = relays.peer(address("192.0.2.25"));
+        peer.speak_for(OriginalClient {
+            address: Some(address(CLIENT)),
+            helo: None,
+        });
+        Session {
+            peer,
+            talked_early: false,
+        }
+    };
+    let says = || Says(AuthorProof::Undetermined, ServerReport::new());
+    let (copy, told) = judged_as(
+        &site,
+        &stage,
+        relayed(),
+        says(),
+        AT,
+        Greylisting::of_a_copy(),
+    )
+    .await;
+    assert_eq!(told.patience(), Some(Patience::HasToWait));
+    assert!(!copy.is_deferred && !copy.findings.withheld_deferral());
+    // As mail it would neither wait, for its relay would, nor have other points.
+    let (mail, told) = judged(&site, &stage, relayed(), says(), AT).await;
+    assert_eq!(told.patience(), None);
+    assert_eq!(copy.findings.score(), mail.findings.score());
+    assert_eq!(copy.findings.signals(), mail.findings.signals());
 }

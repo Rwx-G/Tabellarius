@@ -23,7 +23,8 @@ use tabellarius_crypto::CHUNK_LEN;
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
 use tabellarius_dns::{BlocklistAnswer, Dns, Question, TestResult, TrustAnchor};
 use tabellarius_smtp::{
-    Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Server, Site, serve,
+    CopyOutcome, Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients,
+    Server, ShadowCopy, Site, serve,
 };
 use tabellarius_spam::reputation::{self, Ask, Pending, Reputation, Wanted};
 use tabellarius_spam::{ClientCheck, ClientChecks, SenderCheck};
@@ -101,6 +102,10 @@ impl Site for Anybody {
         panic!("no list has anybody")
     }
 
+    fn takes_copies(&self, _: &Peer) -> bool {
+        false
+    }
+
     fn peer_pseudonym(&self, _: IpAddr) -> String {
         String::new()
     }
@@ -118,6 +123,10 @@ struct Nowhere;
 
 impl Deliver for Nowhere {
     fn deliver(&self, _: Message) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>> {
+        Box::pin(async { panic!("no message ends") })
+    }
+
+    fn judge(&self, _: ShadowCopy) -> Pin<Box<dyn Future<Output = CopyOutcome> + Send + '_>> {
         Box::pin(async { panic!("no message ends") })
     }
 }

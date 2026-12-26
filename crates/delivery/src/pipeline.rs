@@ -29,8 +29,8 @@ use tokio::sync::Semaphore;
 
 use crate::append::{AppendError, AppendTarget, AppendedBytes};
 use crate::content::{
-    AmendedBytes, AmendedReader, Amendment, Assembled, Assembly, IncomingMessage, StoredBytes,
-    stored_size,
+    AmendedBytes, AmendedReader, Amendment, Assembled, Assembly, Body, IncomingMessage,
+    StoredBytes, stored_size,
 };
 use crate::fan_out::FanOut;
 use crate::holds::{Hand, Hold, Thing};
@@ -173,7 +173,7 @@ pub(crate) struct Received {
 }
 
 /// A message once it was parsed: what the spam filter judges.
-struct ParsedMessage {
+pub(crate) struct ParsedMessage {
     mail: Arc<Mail>,
     bytes: StoredBytes,
     message: Arc<mime::Message>,
@@ -217,6 +217,20 @@ impl ParsedMessage {
             has_fields,
             _judged: judged,
         }
+    }
+
+    /// What the spam filter is given of it.
+    pub(crate) fn mail(&self) -> &Arc<Mail> {
+        &self.mail
+    }
+
+    /// What the server put above the message, and what the whole says of itself,
+    /// once it was judged and is not to be stored in an account.
+    pub(crate) fn told(self) -> (Vec<u8>, MessageMetadata) {
+        drop(self.mail);
+        let above = self.bytes.as_ref()[..self.received_from].to_vec();
+        let message = Arc::unwrap_or_clone(self.message);
+        (above, metadata::metadata(message))
     }
 
     /// The same, made into what is stored of it once its header is amended.
@@ -499,15 +513,30 @@ impl Delivery {
         size: usize,
         message: impl FnOnce() -> (IncomingMessage, Vec<AccountId>),
     ) -> Result<Arc<ServerFindings>, DeliveryError> {
+        let read = self.read_to_judge(store, size, || {
+            let (message, accounts) = message();
+            (message.body, message.envelope, (accounts, message.refusals))
+        });
+        let (message, (accounts, refusals)) = read.await?;
+        self.judged(store, &message, &accounts, refusals).await
+    }
+
+    /// The spam filter.
+    pub(crate) fn filter(&self) -> &Filter {
+        &self.filter
+    }
+
+    /// The message of `size` bytes that `message` gives once it has its turn, read
+    /// to be judged and not to be stored, with what comes with it.
+    pub(crate) async fn read_to_judge<T>(
+        &self,
+        store: &Store,
+        size: usize,
+        message: impl FnOnce() -> (Body, Envelope, T),
+    ) -> Result<(ParsedMessage, T), DeliveryError> {
         let turn = self.turns.next_judged(size).await;
         let (memory, place) = turn.ok_or(StoreError::Closed)?;
-        let (message, accounts) = message();
-        let IncomingMessage {
-            envelope,
-            refusals,
-            body,
-            ..
-        } = message;
+        let (body, envelope, beside) = message();
         let message = store
             .run_blocking(move || {
                 let assembled = body.read()?;
@@ -518,7 +547,7 @@ impl Delivery {
             })
             .await?
             .map_err(unreadable)?;
-        self.judged(store, &message, &accounts, refusals).await
+        Ok((message, beside))
     }
 
     /// Asks the server layers about `message`.

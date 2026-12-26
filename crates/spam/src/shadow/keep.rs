@@ -6,7 +6,8 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
-    CodecError, DatabaseName, JournalTx, Store, StoreError, TxError, decode_payload,
+    CodecError, DatabaseName, JournalTx, MessageDetails, MessageMetadata, Store, StoreError,
+    TxError, decode_payload,
 };
 use tabellarius_types::limits::{
     SHADOW_SAMPLE_BYTES, SHADOW_SAMPLE_CAUGHT_MESSAGES, SHADOW_SAMPLE_MESSAGE_MAX_BYTES,
@@ -123,6 +124,9 @@ pub struct Judged<'a> {
     pub withheld: Vec<WithheldAnswer>,
     /// The verdicts, one for each account and one for no account.
     pub verdicts: Vec<Verdict>,
+    /// What the message says of itself, by which it is shown: its parts are
+    /// those of the bytes that are kept.
+    pub said: &'a MessageMetadata,
 }
 
 /// Why the message of a copy that is counted is not in the sample.
@@ -168,6 +172,10 @@ struct DetailsV1 {
     sender: Option<String>,
     client: Option<IpAddr>,
     verdicts: Vec<VerdictV1>,
+    /// The bytes of the message.
+    length: u64,
+    /// [`MessageDetails::to_stored`].
+    said: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -185,6 +193,8 @@ pub(super) struct Details {
     pub(super) sender: Option<String>,
     pub(super) client: Option<IpAddr>,
     pub(super) verdicts: Vec<Verdict>,
+    pub(super) length: u64,
+    pub(super) said: MessageDetails,
 }
 
 impl Details {
@@ -200,6 +210,8 @@ impl Details {
             sender: judged.sender.map(str::to_owned),
             client: judged.client,
             verdicts: verdicts.collect::<Result<_, CodecError>>()?,
+            length: judged.size,
+            said: judged.said.fields().details.to_stored()?,
         };
         in_format(DETAILS_V1, &details)
     }
@@ -222,6 +234,8 @@ impl Details {
             sender: details.sender,
             client: details.client,
             verdicts: verdicts.collect::<Result<_, RecordError>>()?,
+            length: details.length,
+            said: MessageDetails::from_stored(&details.said)?,
         })
     }
 }
@@ -319,21 +333,30 @@ struct Kind {
 /// The row of what is known of the sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct State {
-    first_at: i64,
-    last_at: i64,
     /// The rest, then those that are caught.
     kinds: [Kind; 2],
 }
 
 impl State {
-    fn read(tx: &JournalTx<'_>, at_unix_ms: i64) -> Result<Self, TxError> {
+    const EMPTY: Self = Self {
+        kinds: [Kind {
+            taken: Taken {
+                messages: 0,
+                bytes: 0,
+            },
+            limit: i64::MAX,
+        }; 2],
+    };
+
+    /// None when there is no row, which the mode began with: a backup was restored.
+    fn read(tx: &JournalTx<'_>) -> Result<Option<Self>, TxError> {
         let read = tx.query_optional(
-            "SELECT first_at, last_at, rest_messages, rest_bytes, rest_limit,
+            "SELECT rest_messages, rest_bytes, rest_limit,
                     caught_messages, caught_bytes, caught_limit
              FROM spam_shadow_state",
             [],
             |row| {
-                let mut columns = [0; 8];
+                let mut columns = [0; 6];
                 for (index, column) in columns.iter_mut().enumerate() {
                     *column = row.get(index)?;
                 }
@@ -344,42 +367,35 @@ impl State {
             taken: Taken { messages, bytes },
             limit,
         };
-        let nothing = kind(0, 0, i64::MAX);
-        Ok(match read {
-            Some(
-                [
-                    first_at,
-                    last_at,
-                    messages,
-                    bytes,
-                    limit,
-                    c_messages,
-                    c_bytes,
-                    c_limit,
-                ],
-            ) => Self {
-                first_at,
-                last_at,
+        Ok(read.map(
+            |[messages, bytes, limit, c_messages, c_bytes, c_limit]| Self {
                 kinds: [
                     kind(messages, bytes, limit),
                     kind(c_messages, c_bytes, c_limit),
                 ],
             },
-            None => Self {
-                first_at: at_unix_ms,
-                last_at: at_unix_ms,
-                kinds: [nothing; 2],
-            },
-        })
+        ))
     }
 
-    fn write(&self, tx: &JournalTx<'_>) -> Result<(), TxError> {
+    /// Writes it with the time of the copy that changed it. When the mode began
+    /// stays as it is.
+    fn write(&self, tx: &JournalTx<'_>, at_unix_ms: i64) -> Result<(), TxError> {
         let [rest, caught] = self.kinds;
         tx.execute(
-            "INSERT OR REPLACE INTO spam_shadow_state VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO spam_shadow_state
+                 (id, first_at, last_at, rest_messages, rest_bytes, rest_limit,
+                  caught_messages, caught_bytes, caught_limit)
+             VALUES (1, ?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET
+                 last_at = excluded.last_at,
+                 rest_messages = excluded.rest_messages,
+                 rest_bytes = excluded.rest_bytes,
+                 rest_limit = excluded.rest_limit,
+                 caught_messages = excluded.caught_messages,
+                 caught_bytes = excluded.caught_bytes,
+                 caught_limit = excluded.caught_limit",
             (
-                self.first_at,
-                self.last_at,
+                at_unix_ms,
                 rest.taken.messages,
                 rest.taken.bytes,
                 rest.limit,
@@ -411,6 +427,8 @@ impl State {
 
 /// A message that may come into the sample.
 pub(super) struct Drawn {
+    /// Drawn, so that what names a message of one mode names none of the next.
+    pub(super) id: i64,
     pub(super) draw: i64,
     pub(super) is_caught: bool,
     pub(super) is_inboxed: bool,
@@ -444,11 +462,13 @@ fn place(
         placed.released.push(drawn.blob);
         return Ok(placed);
     }
-    let id = tx.query_optional(
+    let id = drawn.id;
+    tx.execute(
         "INSERT INTO spam_shadow_messages
-             (at, draw, is_caught, is_inboxed, size, blob, details)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
+             (id, at, draw, is_caught, is_inboxed, size, blob, details)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         (
+            drawn.id,
             at_unix_ms,
             drawn.draw,
             drawn.is_caught,
@@ -457,11 +477,8 @@ fn place(
             drawn.blob,
             drawn.details,
         ),
-        |row| row.get::<_, i64>(0),
     )?;
-    if let Some(id) = id {
-        placed.kept = Kept::InTheSample(id);
-    }
+    placed.kept = Kept::InTheSample(id);
     kind.taken.messages += 1;
     kind.taken.bytes += drawn.size;
     while let Some(over) = state.over(room) {
@@ -490,7 +507,7 @@ fn place(
             kind.taken.bytes -= size;
             kind.limit = kind.limit.min(draw);
             placed.released.push(blob);
-            if Some(leaves) == id {
+            if leaves == id {
                 placed.kept = Kept::Not(NotKept::Full);
             }
             left = true;
@@ -503,6 +520,22 @@ fn place(
     Ok(placed)
 }
 
+/// Adds `count` to that of `what` in `week`.
+pub(super) fn add(
+    tx: &JournalTx<'_>,
+    week: i64,
+    what: Counted,
+    name: &str,
+    count: i64,
+) -> Result<(), TxError> {
+    tx.execute(
+        "INSERT INTO spam_shadow_counts (week, what, name, count) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (week, what, name) DO UPDATE SET count = count + excluded.count",
+        (week, what.name(), name, count),
+    )?;
+    Ok(())
+}
+
 /// Writes the counts of a copy, and its message when there is one to write.
 pub(super) fn write(
     tx: &JournalTx<'_>,
@@ -511,9 +544,14 @@ pub(super) fn write(
     message: Result<Drawn, NotKept>,
     room: Room,
 ) -> Result<Placed, RejectionLogError> {
-    let mut state = State::read(tx, at_unix_ms)?;
-    state.first_at = state.first_at.min(at_unix_ms);
-    state.last_at = state.last_at.max(at_unix_ms);
+    let week = week_of(at_unix_ms);
+    let mut state = match State::read(tx)? {
+        Some(state) => state,
+        None => {
+            add(tx, week, Counted::Restored, "", 1)?;
+            State::EMPTY
+        }
+    };
     let placed = match message {
         Ok(drawn) => place(tx, &mut state, at_unix_ms, drawn, room)?,
         Err(why) => Placed {
@@ -521,26 +559,18 @@ pub(super) fn write(
             released: Vec::new(),
         },
     };
-    state.write(tx)?;
-    let week = week_of(at_unix_ms);
-    let add = |what: Counted, name: &str, count: i64| {
-        tx.execute(
-            "INSERT INTO spam_shadow_counts (week, what, name, count) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (week, what, name) DO UPDATE SET count = count + excluded.count",
-            (week, what.name(), name, count),
-        )
-    };
+    state.write(tx, at_unix_ms)?;
     for ((what, name), count) in counts {
-        add(*what, name, *count)?;
+        add(tx, week, *what, name, *count)?;
     }
     if let Kept::Not(why) = placed.kept {
-        add(Counted::NotKept, why.name(), 1)?;
+        add(tx, week, Counted::NotKept, why.name(), 1)?;
     }
     Ok(placed)
 }
 
 /// Why a message whose blob was not written is not in the sample.
-fn not_written(error: &StoreError) -> NotKept {
+pub(super) fn not_written(error: &StoreError) -> NotKept {
     if error.is_disk_full() {
         NotKept::NoRoom
     } else {
@@ -568,6 +598,8 @@ pub async fn keep(
         Err(NotKept::TooLarge)
     } else {
         let draw = Store::shadow_draw()?;
+        // Above zero, and a number JavaScript holds.
+        let id = (Store::shadow_draw()? >> 11) + 1;
         // One that has no chance is not written. The transaction looks again.
         let is_out = store.read(DatabaseName::Shadow, move |connection| {
             connection.query_row(
@@ -581,7 +613,10 @@ pub async fn keep(
             Err(NotKept::Full)
         } else if let Ok(details) = Details::to_bytes(&judged) {
             match store.write_shadow_blob(body).await {
+                // It is not the message that was judged.
+                Ok(blob) if blob.length != judged.size => Err(NotKept::Failed),
                 Ok(blob) => Ok(Drawn {
+                    id,
                     draw,
                     is_caught,
                     is_inboxed,
@@ -596,15 +631,20 @@ pub async fn keep(
             Err(NotKept::Failed)
         }
     };
+    let written_blob = message.as_ref().ok().map(|drawn| drawn.blob.clone());
     let write = store.write_shadow::<SpamFamily, _>(move |tx| {
         write(tx, at_unix_ms, &counts, message, Room::SAMPLE)
     });
-    let placed = write.await?;
-    for blob in placed.released {
+    let (released, kept) = match write.await {
+        Ok(placed) => (placed.released, Ok(placed.kept)),
+        // No row names it, unless the commit is unknown: that is looked at first.
+        Err(error) => (written_blob.into_iter().collect(), Err(error)),
+    };
+    for blob in released {
         if let Ok(blob) = blob.parse() {
             // One that stays is collected later.
             let _ = store.delete_shadow_blob(blob).await;
         }
     }
-    Ok(placed.kept)
+    kept
 }

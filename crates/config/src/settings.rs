@@ -322,6 +322,53 @@ impl Settings {
             .await
     }
 
+    /// Runs `work`, whose settings nobody changes meanwhile: what it reads of
+    /// them is true until it ends. A change waits for it, so it is to be short.
+    pub async fn while_none_changes<T>(&self, work: impl Future<Output = T>) -> T {
+        let _turn = self.state.turn.lock().await;
+        work.await
+    }
+
+    /// Stores the default of the setting `key` with what somebody else commits:
+    /// `commit` is given the batch that has the change and its audit entry, or
+    /// neither when the default is stored already, adds what it has to, and
+    /// commits it to `global.db`. The value is in use once it succeeded, and
+    /// before what it gave is dropped or returned.
+    ///
+    /// It goes to its end as [`Settings::set`] does.
+    pub async fn reset_within<T, C>(
+        &self,
+        actor: Actor,
+        origin: Origin,
+        at_unix_ms: i64,
+        key: &str,
+        commit: impl FnOnce(Batch) -> C + Send + 'static,
+    ) -> Result<T, SetError>
+    where
+        T: Send + 'static,
+        C: Future<Output = Result<T, StoreError>> + Send,
+    {
+        let Some((&key, slot)) = self.state.registry.slots.get_key_value(key) else {
+            return Err(SetError::UnknownKey {
+                key: key.to_owned(),
+            });
+        };
+        let (state, new) = (Arc::clone(&self.state), slot.default());
+        self.to_its_end(async move {
+            let _turn = state.turn.lock().await;
+            let mut batch = Batch::new(actor, origin, at_unix_ms);
+            let change = state.planned(key, &new)?;
+            if let Planned::Change { ops, .. } = change {
+                ops.push_to(&mut batch);
+                let committed = commit(batch).await.map_err(SetError::Store)?;
+                state.publish(key, new);
+                return Ok(committed);
+            }
+            commit(batch).await.map_err(SetError::Store)
+        })
+        .await
+    }
+
     /// Stores `secret` for the secret `key`, in the place of the one before,
     /// as [`Settings::set`] does for a value; returns whether there was one.
     /// Its audit entry and every error leave the secret out.
@@ -514,6 +561,32 @@ impl State {
         new: Value,
     ) -> Result<Outcome, SetError> {
         let _turn = self.turn.lock().await;
+        let (old, ops) = match self.planned(key, &new)? {
+            Planned::Nothing { at_next_start } => {
+                return Ok(Outcome::Unchanged {
+                    value: new,
+                    at_next_start,
+                });
+            }
+            Planned::Change { old, ops } => (old, ops),
+        };
+        let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
+        ops.push_to(&mut batch);
+        store
+            .submit(DatabaseName::Global, batch)
+            .await
+            .map_err(SetError::Store)?;
+        let at_next_start = self.publish(key, new.clone());
+        Ok(Outcome::Changed {
+            old,
+            new,
+            at_next_start,
+        })
+    }
+
+    /// What a change of the setting `key` to `new` takes. The caller holds the
+    /// turn.
+    fn planned(&self, key: &'static str, new: &Value) -> Result<Planned, SetError> {
         let Some(slot) = self.registry.slots.get(key) else {
             return Err(SetError::UnknownKey {
                 key: key.to_owned(),
@@ -523,10 +596,9 @@ impl State {
             let stored = lock(&self.stored);
             let row = stored.get(key);
             let old = row.and_then(|row| row.value.clone());
-            if old.as_ref() == Some(&new) {
-                return Ok(Outcome::Unchanged {
-                    at_next_start: slot.current() != new,
-                    value: new,
+            if old.as_ref() == Some(new) {
+                return Ok(Planned::Nothing {
+                    at_next_start: slot.current() != *new,
                 });
             }
             let overwritten = row.map(|row| {
@@ -535,22 +607,27 @@ impl State {
             });
             (old.unwrap_or_else(|| slot.default()), overwritten)
         };
-
-        let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
-        batch.push::<SettingsFamily>(SettingsOp::StoreSetting(StoreSetting::new(key, &new)));
-        batch.push::<AuditFamily>(tabellarius_audit::entry(
+        let entry = tabellarius_audit::entry(
             Action::SettingChange {
                 old: overwritten,
                 new: (!slot.personal()).then(|| new.to_string()),
                 weakens_security: slot.weakens_security(),
             },
             Target::Setting(key.to_owned()),
-        ));
-        store
-            .submit(DatabaseName::Global, batch)
-            .await
-            .map_err(SetError::Store)?;
+        );
+        let ops = Box::new(ChangeOps {
+            setting: SettingsOp::StoreSetting(StoreSetting::new(key, new)),
+            entry,
+        });
+        Ok(Planned::Change { old, ops })
+    }
 
+    /// Has the value `new` of the setting `key`, which was committed, in use, or
+    /// says that it waits for the next start. The caller holds the turn.
+    fn publish(&self, key: &'static str, new: Value) -> bool {
+        let Some(slot) = self.registry.slots.get(key) else {
+            return false;
+        };
         let mut stored = lock(&self.stored);
         if !slot.needs_restart() {
             slot.publish(&new);
@@ -566,15 +643,38 @@ impl State {
             key,
             Stored {
                 text: new.to_string(),
-                value: Some(new.clone()),
+                value: Some(new),
                 source,
             },
         );
-        Ok(Outcome::Changed {
-            old,
-            new,
-            at_next_start,
-        })
+        at_next_start
+    }
+}
+
+/// What a change takes.
+enum Planned {
+    /// The value is stored already.
+    Nothing {
+        /// Whether it waits for the next start.
+        at_next_start: bool,
+    },
+    Change {
+        /// The value stored before, or the default.
+        old: Value,
+        ops: Box<ChangeOps>,
+    },
+}
+
+/// The ops of a change, which commit together.
+struct ChangeOps {
+    setting: SettingsOp,
+    entry: AuditOp,
+}
+
+impl ChangeOps {
+    fn push_to(self, batch: &mut Batch) {
+        batch.push::<SettingsFamily>(self.setting);
+        batch.push::<AuditFamily>(self.entry);
     }
 }
 

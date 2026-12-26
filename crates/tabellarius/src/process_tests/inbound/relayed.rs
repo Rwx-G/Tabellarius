@@ -8,6 +8,9 @@
 use std::net::Ipv6Addr;
 use std::process::{Command, Stdio};
 
+use tabellarius_spam::shadow::Outcome;
+use tabellarius_types::shadow::COPY_SUFFIX;
+
 use super::spam::with_file;
 use super::*;
 
@@ -293,13 +296,13 @@ fn dialogue_since(from: usize) -> Vec<String> {
                 matches!(direction, "> " | "< ").then(|| format!("{direction}{text}"))
             })
             .collect();
-        dialogue.iter().any(|line| line == "> QUIT")
-    });
-    dialogue
         // It may say goodbye before the reply to the message has come.
         let mut after_the_message = dialogue.iter().skip_while(|line| *line != "> .");
-}
+        dialogue.iter().any(|line| line == "> QUIT")
             && after_the_message.any(|line| line.starts_with("< "))
+    });
+    dialogue
+}
 
 fn length_of_the_log() -> usize {
     let path = std::env::var(PEER_LOG).expect("the log of the mail server");
@@ -468,6 +471,33 @@ fn nobody_is_written_to_about_a_message_with_a_forged_sender() {
     wait_until("the refusal is in the log", || {
         harness.site.administer(log).contains("forged@peer.test")
     });
+    // The same as copies of the Shadow mode, of every outcome.
+    for key in [TRUSTED_RELAYS, "spam.shadow.source"] {
+        let source = ["config", "set", key, "127.0.0.1"];
+        harness.site.administer(&source);
+    }
+    let mut live = Peer::connect(own).expect("connected");
+    let copy = format!("RCPT TO:<{RECIPIENT}{COPY_SUFFIX}> NOTIFY=SUCCESS,FAILURE\r\n");
+    for domain in ["refuses.test", "sets-aside.test", "example.invalid"] {
+        for (said, code) in [
+            (
+                "XFORWARD ADDR=192.0.2.9 HELO=client.example.net\r\n",
+                "250 ",
+            ),
+            (FORGED, "250 "),
+            (&*copy, "250 "),
+            ("DATA\r\n", "354 "),
+            (&on_the_wire(&of(4, domain)), "250 "),
+        ] {
+            let reply = live.say(said).expect("told");
+            assert!(reply.starts_with(code), "{said}: {reply}");
+        }
+    }
+    let status = harness.site.administer(&["shadow", "status"]);
+    for outcome in Outcome::ALL {
+        let expected = format!("1   verdict {}", outcome.name());
+        assert!(status.contains(&expected), "{status}");
+    }
     // A server that writes to its peers has begun by then.
     std::thread::sleep(Duration::from_secs(5));
     let control = Peer::connect(harness.relay).expect("connected");

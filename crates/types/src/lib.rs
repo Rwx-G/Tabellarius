@@ -16,6 +16,7 @@ pub mod lifecycle;
 pub mod limits;
 pub mod peer;
 pub mod reach;
+pub mod shadow;
 pub mod text;
 pub mod utc;
 

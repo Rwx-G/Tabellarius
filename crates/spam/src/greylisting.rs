@@ -37,7 +37,11 @@ use crate::reputation::Confidence;
 /// layer writes nothing. Empty until the message is judged, and when its client
 /// is not one that may have to wait.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Greylisting(Arc<OnceLock<Told>>);
+pub struct Greylisting {
+    told: Arc<OnceLock<Told>>,
+    /// Whether the message is a copy, for the Shadow mode.
+    is_of_a_copy: bool,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Told {
@@ -47,15 +51,25 @@ struct Told {
 }
 
 impl Greylisting {
+    /// That of a copy the Shadow mode judges: it is told whether the client would
+    /// have to come back, had it brought the message here itself, and nobody is
+    /// asked to. The layer finds what it finds of any message of a Trusted relay.
+    pub fn of_a_copy() -> Self {
+        Self {
+            is_of_a_copy: true,
+            ..Self::default()
+        }
+    }
+
     /// What is known of the patience of the client.
     pub fn patience(&self) -> Option<Patience> {
-        self.0.get().map(|told| told.patience)
+        self.told.get().map(|told| told.patience)
     }
 
     /// Has it remembered, with the next journal rows, that the message has to
     /// come again. For one its sender was told so of.
     pub async fn note_deferred(&self, store: &Store) -> Result<(), StoreError> {
-        match self.0.get() {
+        match self.told.get() {
             Some(told) if told.patience == Patience::HasToWait => {
                 told.attempt.note_wait(store, told.at_unix_ms).await
             }
@@ -66,7 +80,7 @@ impl Greylisting {
     /// Has it remembered, with the next journal rows, that the client is a
     /// patient one, if it is. For a message that was stored.
     pub async fn note_stored(&self, store: &Store) -> Result<(), StoreError> {
-        match self.0.get() {
+        match self.told.get() {
             Some(told) if matches!(told.patience, Patience::Waited | Patience::Known) => {
                 told.attempt.note_taken(store, told.at_unix_ms).await
             }
@@ -117,7 +131,7 @@ async fn attempt(
     let Some(check) = session.client_check.as_ref() else {
         return Ok(None);
     };
-    if check.is_relayed() {
+    if check.is_relayed() && !session.greylisting.is_of_a_copy {
         return Ok(None);
     }
     // The round before waited for both as long as they are worth.
@@ -164,14 +178,16 @@ impl ServerLayer for Greylist {
         };
         let patience = reading.await.map_err(|_| Cause::Unavailable)?;
         // A message is judged once.
-        let _ = session.greylisting.0.set(Told {
+        let _ = session.greylisting.told.set(Told {
             attempt,
             patience,
             at_unix_ms,
         });
         Ok(match patience {
-            Patience::HasToWait => report.defer("has-to-come-back", None),
-            Patience::Known | Patience::Waited | Patience::NoRoom => report,
+            Patience::HasToWait if !session.greylisting.is_of_a_copy => {
+                report.defer("has-to-come-back", None)
+            }
+            Patience::HasToWait | Patience::Known | Patience::Waited | Patience::NoRoom => report,
         })
     }
 }

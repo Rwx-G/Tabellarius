@@ -490,7 +490,8 @@ enum StoredDetails<T> {
 }
 
 impl MessageDetails {
-    pub(crate) fn to_stored(&self) -> Result<Vec<u8>, CodecError> {
+    /// What [`MessageDetails::from_stored`] reads.
+    pub fn to_stored(&self) -> Result<Vec<u8>, CodecError> {
         encode_payload(&StoredDetails::V1(self))
     }
 

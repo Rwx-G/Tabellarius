@@ -41,9 +41,10 @@ use tabellarius_delivery::{
 };
 use tabellarius_directory::{Directory, Resolution};
 use tabellarius_smtp::{
-    Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Returned, Server,
-    Site, TURNED_AWAY, serve,
+    CopyOutcome, Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients,
+    Returned, Server, ShadowCopy, Site, TURNED_AWAY, serve,
 };
+use tabellarius_spam::shadow::Missed;
 use tabellarius_spam::{ClientCheck, ClientChecks, SenderCheck, SenderChecks};
 use tabellarius_store::{SpoolReader, Store};
 use tabellarius_tls::ServerTls;
@@ -66,6 +67,7 @@ use crate::logging::describe;
 use crate::metrics::{Inbound, Metrics};
 use crate::pseudonyms::{Kind, Pseudonyms};
 use crate::settings::SmtpInboundSettings;
+use crate::shadow::Shadow;
 use crate::spam::{RejectionLog, note_patience};
 
 const CAPS: Caps = Caps {
@@ -118,6 +120,17 @@ impl Site for InboundSite {
         }
     }
 
+    fn takes_copies(&self, peer: &Peer) -> bool {
+        let shadow = &self.deliveries.shadow;
+        let is_taken = peer.is_trusted_relay() && shadow.source.is_source(peer.address());
+        if !is_taken && peer.is_trusted_relay() {
+            shadow.missed.refused_from(peer.address());
+        } else if !is_taken {
+            shadow.missed.count(Missed::RefusedToStranger);
+        }
+        is_taken
+    }
+
     /// The row is written in a task of its own, which a stop waits for.
     fn note_refused(&self, refused: RefusedRecipients) {
         let under_way = UnderWay::begin(&self.deliveries.under_way);
@@ -135,6 +148,9 @@ impl Site for InboundSite {
     }
 
     fn count(&self, event: Event) {
+        if event == Event::CopyNotJudged {
+            self.deliveries.shadow.missed.count(Missed::NotJudged);
+        }
         self.metrics.count_smtp(event);
     }
 }
@@ -144,7 +160,9 @@ pub(crate) struct Deliveries {
     store: Arc<Store>,
     reception: Arc<Reception>,
     rejections: RejectionLog,
-    /// How many are under way, and rows of recipients refused.
+    shadow: Arc<Shadow>,
+    /// How many are under way, copies that are judged, and rows of recipients
+    /// refused.
     under_way: Arc<watch::Sender<usize>>,
     /// Cancelled when the server does not wait any longer: a delivery that has
     /// not asked whether it may store its message is then given up, one to come
@@ -225,6 +243,11 @@ async fn deliver(
     *fate.outcome.get_or_init(|| outcome)
 }
 
+/// Judges `copy`. The arguments are dropped as those of [`deliver`] are.
+async fn judge(_under_way: UnderWay, deliveries: Arc<Deliveries>, copy: ShadowCopy) -> CopyOutcome {
+    deliveries.judge(copy).await
+}
+
 /// Has the row of `refused` written. The arguments are dropped as those of
 /// [`deliver`] are.
 async fn note_recipients(
@@ -241,11 +264,13 @@ impl Deliveries {
         store: Arc<Store>,
         reception: Arc<Reception>,
         rejections: RejectionLog,
+        shadow: Arc<Shadow>,
     ) -> Self {
         Self {
             store,
             reception,
             rejections,
+            shadow,
             under_way: Arc::new(watch::Sender::new(0)),
             giving_up: CancellationToken::new(),
         }
@@ -296,6 +321,26 @@ impl Deliveries {
             None => {
                 tracing::warn!(id, "a message waited too long to be stored and is given up");
                 Outcome::Temporary
+            }
+        }
+    }
+
+    /// Has `copy` judged, or gives it up once it is too late: nothing is counted
+    /// of it then.
+    async fn judge(&self, copy: ShadowCopy) -> CopyOutcome {
+        let id = copy.id.clone();
+        let gate = Arc::new(DeliveryGate::default());
+        let (message, of_the_text) = (copy.text.clone(), Arc::clone(&gate));
+        let text = move || GatedText {
+            text: message.reader(),
+            gate: Arc::clone(&of_the_text),
+        };
+        let judging = self.shadow.judge(copy, text, || gate.store());
+        match self.in_time(&gate, judging).await {
+            Some(outcome) => outcome,
+            None => {
+                tracing::warn!(id, "a copy waited too long to be judged and is given up");
+                CopyOutcome::NotJudged
             }
         }
     }
@@ -518,6 +563,21 @@ impl Deliver for Delivering {
                     // too, and that one alone.
                     Ok(panic) => resume_unwind(panic),
                     Err(_) => Outcome::Temporary,
+                },
+            }
+        })
+    }
+
+    fn judge(&self, copy: ShadowCopy) -> Pin<Box<dyn Future<Output = CopyOutcome> + Send + '_>> {
+        let under_way = UnderWay::begin(&self.deliveries.under_way);
+        let judging = judge(under_way, Arc::clone(&self.deliveries), copy);
+        let task = tokio::spawn(judging.in_current_span());
+        Box::pin(async move {
+            match task.await {
+                Ok(outcome) => outcome,
+                Err(ended) => match ended.try_into_panic() {
+                    Ok(panic) => resume_unwind(panic),
+                    Err(_) => CopyOutcome::NotJudged,
                 },
             }
         })

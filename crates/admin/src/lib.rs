@@ -24,6 +24,7 @@ mod page;
 mod principal;
 mod reputation;
 mod settings;
+mod shadow;
 mod spam;
 mod status;
 
@@ -77,6 +78,10 @@ pub use reputation::{
     ServiceStanding, ServiceView, StandingView, UseView,
 };
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
+pub use shadow::{
+    ShadowEnd, ShadowEnded, ShadowEnding, ShadowFound, ShadowSample, ShadowSource, ShadowStatus,
+    end_shadow,
+};
 pub use spam::{
     JudgedLayerView, MessageName, MessagePlace, MethodView, RejectionList, RejectionSearch,
     RejectionView, RejectionWhat, SignalView, SpamTextAddition, SpamTextList, SpamTextView,
@@ -168,6 +173,10 @@ pub const SPAM_REJECTIONS_PATH: &str = "/spam/rejections";
 /// a [`Removal`] deletes.
 pub const SPAM_TEXTS_PATH: &str = "/spam/texts";
 
+/// The path of the [`ShadowStatus`], under [`API_PREFIX`], which a
+/// [`ShadowEnding`] deletes.
+pub const SHADOW_PATH: &str = "/shadow";
+
 /// Where an [`Activation`] is posted, under [`API_PREFIX`]: the link says of
 /// which account it is.
 pub const ACTIVATION_PATH: &str = "/activation";
@@ -220,6 +229,8 @@ pub struct Admin {
     /// Says why a setting cannot have a value now, by its key, when what else
     /// the server holds is against it.
     pub setting_refusal: SettingRefusal,
+    /// Where the copies of the Shadow mode come from.
+    pub shadow: ShadowSource,
 }
 
 /// Judges the value of a setting, as [`Admin::setting_refusal`] says.
@@ -303,6 +314,7 @@ pub fn router(admin: Admin) -> Router {
             &format!("{SPAM_TEXTS_PATH}/{{hash}}"),
             delete(spam::remove_text),
         )
+        .route(SHADOW_PATH, get(shadow::status).delete(shadow::end))
         .route(ACTIVATION_PATH, post(activation::activate))
         .route(
             &format!("{REPUTATION_KEYS_PATH}/{{provider}}"),

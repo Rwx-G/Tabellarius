@@ -2,7 +2,7 @@
 title: 'Story 4.15: Run Shadow mode on live traffic from a Trusted relay'
 type: 'feature'
 created: '2026-12-25'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 context:
@@ -76,15 +76,15 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- limits of the sample (done); mark, two alerts
+- [x] `crates/types` -- limits of the sample; mark, two alerts
 - [x] `crates/store` -- the Shadow database and blobs, open while their key lives; `DestroyShadowDek`; removal of the tree, at the end and at a start
-- [ ] `crates/spam` -- verdict without an account; done: sample, draw, counts, report and its op; for 4.16: the sample by kind in the order of the draw, a message with its verdicts, `label`, the running report
-- [ ] `crates/smtp`, `crates/delivery` -- marked recipients, `ShadowCopy`, `judge`
-- [ ] `crates/content` -- the sample as a source of messages
-- [ ] `crates/admin`, `crates/audit`, `crates/tabellarius` -- setting, `status`, `end`, alerts, metrics of their own, 90 days
+- [x] `crates/spam` -- verdict without an account; sample, draw, counts, report and its op; for 4.16: the sample by kind in the order of the draw, a message with its verdicts, `label`, the running report
+- [x] `crates/smtp`, `crates/delivery` -- marked recipients, `ShadowCopy`, `judge`
+- [x] `crates/content` -- the sample as a source of messages
+- [x] `crates/admin`, `crates/audit`, `crates/tabellarius` -- setting, `status`, `end`, alerts, metrics of their own, 90 days
 - [x] golden fixtures, replay generator, kill loop of the end
-- [ ] `docs/operations/shadow-mode.md`, whose Postfix commands the e2e harness runs as they stand
-- [ ] spine AD-9, AD-28; PRD FR-35; done: spine AD-4, epics 4.15, 4.16; threat model; `docs/testing.md`; `CHANGELOG.md`
+- [x] `docs/operations/shadow-mode.md`, whose Postfix commands the e2e harness runs as they stand
+- [x] spine AD-9, AD-28; PRD FR-35; spine AD-4, epics 4.15, 4.16; threat model; `docs/testing.md`; `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given one message for each outcome of the filter, when each is judged as a copy, then every op-logged, derived and journal table of the other databases, found through the registry, is as before, but for the keyring at the first copy
@@ -106,13 +106,24 @@ context:
 - So the copies that come while this server restarts are lost: a gap in a sample, no lost mail.
 - A broken map has the live server defer its own mail. The document tests each with `postmap -q` first, and gives the way back.
 
+**After the review.** What replaces the above where they differ:
+- *The transport* has 20 processes, every wait set, and up to 100 recipients for each copy. The page gives a volume a day, 20 connections for a day over the sum of the longest waits. It is under `qmgr_message_active_limit`, so even a day of copies at once holds no live mail.
+- *Bounces.* A filter behind the queue may lose `NOTIFY=NEVER`. A check cannot know what a filter does with it, so the service by which mail comes back sets it again: `smtpd_command_filter` for marked recipients, with DSN offered there. A `bounce_service_name` of the transport's own does not work (Postfix refuses the name, and the copy stays). With `pipe`, the mail comes back through `sendmail`, where nothing can be set for certain: the page stops.
+- *The first copies* are of one address and lead nowhere, so that a bounce is seen by the Operator and nobody else.
+- *Every step* can be run again, and has its own way back. Each looks first for what it stands on: `check` writes these questions to one file, `/etc/postfix/shadow.sh`, which Postfix does not read and the others run.
+- *The end by itself* waits until the alert was raised for its 14 days while the server ran, by the clock of the store. Two times of the store decide: the earliest begins the alert, the latest takes it back and dates the mode. So a clock that is behind for a moment shortens nothing.
+- *A refused copy* of somebody who is no Trusted relay is counted apart and is no problem: anybody can name a marked address.
+- *An account that knows something* is asked for a copy as for mail, and learns nothing of it. The sample is no Mailbox: what learns from Mailboxes (4.12) or counts authors by the messages of an account (4.10) does not meet it. The test that compares every row takes its tables from the store, so it holds for theirs too.
+- *A beginning that is cut* leaves a mark beside the sample, and is made whole at the next start or copy. A restored server has no such mark, and is told apart by that.
+- *Ids* of messages are drawn, so that a URL opens nothing of a later mode.
+
 **What never comes here.** What the live server refuses during SMTP: a milter that rejects (rspamd) has the message before the queue, where the copy is made. The page says what the sample lacks then.
 
-**Two recipes.** A Modoboa has amavis behind the queue when its installer is old, and rspamd as a milter when it is new. The one of the owner is not known yet.
-- Behind the queue: a `content_filter` takes the copies too, and may discard spam; `no_address_mappings` on port 25 has no copy made there. The copy has to be taken before the filter drops anything, and pass beside it.
+**Two recipes.** A Modoboa has amavis behind the queue when its installer is old, and rspamd as a milter when it is new. An Operator finds out which one runs with the check below.
+- Behind the queue: a `content_filter` takes a message whole, for all of its recipients, and Postfix has no way for the copy to pass beside it. So amavis is told that marked addresses want everything, and the page says what is missing until then. `no_address_mappings` on port 25 has no copy made there: the page does not fit such a server, and says so.
 - Milter: the copy is made of what it lets through.
-- Each is tested against a real Postfix with a stand-in: a filter that drops marked spam and gives the rest back on another port, a milter that rejects.
-- The page starts with a check of `postconf` lines alone, which writes nothing and says which recipe is theirs.
+- Each is tested against a real Postfix: with the real amavis and SpamAssassin, since the step is a configuration of amavis and a stand-in would prove nothing of it, and with a milter of the harness that rejects.
+- The page starts with a check of `postconf` lines alone, which changes nothing of Postfix and says which recipe is theirs.
 
 **Not measured yet.** Before the import (epic 6) no account has contacts, statistics or older mail, and every author is a first contact. Status and report say so.
 
@@ -130,4 +141,4 @@ context:
 **Commands:**
 - `sh scripts/check.sh pr` -- expected: exit 0
 - `sh scripts/check.sh kills`, `throughput`, `memory` -- expected: exit 0
-- `sh tests/e2e/run.sh mail` -- expected: exit 0
+- `sh tests/e2e/run.sh mail`, `smoke`, `shadow` -- expected: exit 0

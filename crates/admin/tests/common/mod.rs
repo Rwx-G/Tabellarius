@@ -9,7 +9,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
-use tabellarius_admin::{API_PREFIX, Admin};
+use tabellarius_admin::{API_PREFIX, Admin, ShadowSource};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_auth::{Auth, AuthFamily, BreachedPasswords};
@@ -132,6 +132,11 @@ pub async fn admin(
         reputation_services: Box::new(|_| Vec::new()),
         reputation: reputation(),
         setting_refusal: Box::new(|_, _| None),
+        shadow: ShadowSource {
+            key: "test.shadow",
+            read: Box::new(|| None),
+            missed: Default::default(),
+        },
     }
 }
 

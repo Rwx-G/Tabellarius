@@ -3,7 +3,7 @@
 use std::io;
 use std::net::IpAddr;
 
-use tabellarius_store::{DatabaseName, Store, StoreError};
+use tabellarius_store::{DatabaseName, MessageDetails, Store, StoreError};
 use tabellarius_types::limits::SHADOW_SAMPLE_PER_PAGE;
 
 use super::keep::{Details, Verdict};
@@ -77,6 +77,10 @@ pub struct SampledVerdict {
     pub client: Option<IpAddr>,
     /// Its verdicts.
     pub verdicts: Vec<Verdict>,
+    /// The bytes of the message, those the server puts above it included.
+    pub length: u64,
+    /// What it says of itself.
+    pub said: MessageDetails,
 }
 
 /// Reads a [`Sampled`] of the first columns of a row.
@@ -148,6 +152,8 @@ pub async fn message(store: &Store, id: i64) -> Result<Option<SampledMessage>, S
             sender: details.sender,
             client: details.client,
             verdicts: details.verdicts,
+            length: details.length,
+            said: details.said,
         }),
     }))
 }

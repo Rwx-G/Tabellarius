@@ -12,7 +12,7 @@ use tabellarius_store::{
     DatabaseName, KeyringFamily, PausePoint, Registry, SequenceFamily, Store, StoreError,
 };
 use tabellarius_types::ManualClock;
-use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::limits::SETTING_TEXT_MAX_BYTES;
 
 use crate::{
@@ -779,5 +779,68 @@ async fn a_change_whose_caller_left_is_still_put_in_use() {
     settings.finish().await;
     assert_eq!(handles.wait.get(), Duration::from_secs(3));
     assert_eq!(audited(&store).await, [entry(WAIT.key, None, "3s", false)]);
+    stop(store, settings).await;
+}
+
+/// Resets `key` with a batch that has nothing else, and says how many ops it had.
+async fn reset(settings: &Settings, store: &Arc<Store>, key: &str) -> Result<usize, SetError> {
+    let store = Arc::clone(store);
+    let resetting =
+        settings.reset_within(peer(), Origin::Administrator, AT, key, async move |batch| {
+            let length = batch.len();
+            if length > 0 {
+                store.submit(GLOBAL, batch).await?;
+            }
+            Ok(length)
+        });
+    resetting.await
+}
+
+/// The default goes in with what somebody else commits, or neither does.
+#[tokio::test]
+async fn a_setting_is_reset_with_what_somebody_else_commits() {
+    let site = Site::new("reset");
+    let (store, settings, handles) = site.start().await;
+    set(&settings, &store, WAIT.key, "3s").await.expect("set");
+    let set_to = entry(WAIT.key, None, "3s", false);
+
+    let failed = settings.reset_within(peer(), Origin::Administrator, AT, WAIT.key, async |_| {
+        Err::<(), _>(StoreError::Closed)
+    });
+    let failed = failed.await.expect_err("refused");
+    assert!(matches!(failed, SetError::Store(StoreError::Closed)));
+    assert_eq!(handles.wait.get(), Duration::from_secs(3));
+    assert_eq!(audited(&store).await, std::slice::from_ref(&set_to));
+
+    // Two ops the first time, and none once the default is stored.
+    let unknown = reset(&settings, &store, "test.nothing").await;
+    assert!(matches!(unknown, Err(SetError::UnknownKey { .. })));
+    assert_eq!(reset(&settings, &store, WAIT.key).await.expect("reset"), 2);
+    assert_eq!(handles.wait.get(), WAIT.default);
+    let back = entry(WAIT.key, Some("3s"), "1500ms", false);
+    assert_eq!(audited(&store).await, [set_to, back]);
+    assert_eq!(
+        reset(&settings, &store, WAIT.key).await.expect("nothing"),
+        0
+    );
+    assert_eq!(audited(&store).await.len(), 2);
+    stop(store, settings).await;
+}
+
+#[tokio::test]
+async fn no_change_goes_in_while_somebody_reads() {
+    let site = Site::new("turn");
+    let (store, settings, handles) = site.start().await;
+    {
+        let mut change = std::pin::pin!(set(&settings, &store, WAIT.key, "3s"));
+        let read = settings.while_none_changes(async {
+            let early = tokio::time::timeout(Duration::from_millis(50), change.as_mut()).await;
+            assert!(early.is_err(), "it has to wait");
+            handles.wait.get()
+        });
+        assert_eq!(read.await, WAIT.default);
+        change.await.expect("set");
+    }
+    assert_eq!(handles.wait.get(), Duration::from_secs(3));
     stop(store, settings).await;
 }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 
+use tabellarius_config::Settings;
 use tabellarius_delivery::{FanOut, OutgoingMail, OutgoingOrigin};
 use tabellarius_directory::AccountChange;
 use tabellarius_pim::PimFamily;
@@ -37,6 +38,8 @@ use tokio::time::timeout;
 use super::*;
 use crate::logging::tests::Captured;
 use crate::registry::Registries;
+use crate::settings::Sections;
+use crate::shadow::{Turns, Writing};
 
 mod attached;
 mod authenticated;
@@ -45,6 +48,7 @@ mod greylisted;
 mod judged;
 mod learned;
 mod listed;
+mod shadow;
 
 #[path = "../../../smtp/tests/support/certificate.rs"]
 pub(crate) mod certificate;
@@ -144,6 +148,8 @@ async fn until(what: &str, mut is_so: impl FnMut() -> bool) {
 struct FragileClock {
     is_broken: AtomicBool,
     ahead: Mutex<Duration>,
+    /// How far the wall clock alone is ahead.
+    jumped: Mutex<Duration>,
 }
 
 impl FragileClock {
@@ -155,7 +161,8 @@ impl FragileClock {
 impl Clock for FragileClock {
     fn now_unix_ms(&self) -> i64 {
         assert!(!self.is_broken.load(Ordering::Relaxed), "a broken clock");
-        let ahead = self.ahead.lock().expect("held").as_millis();
+        let ahead = *self.ahead.lock().expect("held") + *self.jumped.lock().expect("held");
+        let ahead = ahead.as_millis();
         SystemClock.now_unix_ms() + i64::try_from(ahead).expect("days")
     }
 
@@ -174,6 +181,8 @@ struct Stage {
     clock: Arc<FragileClock>,
     /// That of the sessions, which does not fail with the other.
     of_sessions: Arc<FragileClock>,
+    /// That of the store.
+    of_store: Arc<FragileClock>,
     metrics: Arc<Metrics>,
     certificates: Arc<Certificates>,
     account: AccountId,
@@ -181,6 +190,9 @@ struct Stage {
     other: AccountId,
     senders: SenderChecks,
     clients: ClientChecks,
+    settings: Arc<Settings>,
+    inbound: SmtpInboundSettings,
+    shadow: Arc<Shadow>,
 }
 
 impl Drop for Stage {
@@ -284,16 +296,21 @@ impl Stage {
         let name = format!("tabellarius-inbound-{}-{number}", std::process::id());
         let root = std::env::temp_dir().join(name);
         std::fs::create_dir_all(root.join("data")).expect("created");
-        let Registries { ops, intents, .. } = match Registries::assemble() {
+        let Registries {
+            ops,
+            intents,
+            settings,
+        } = match Registries::assemble() {
             Ok(registries) => registries,
             Err(error) => panic!("{error}"),
         };
+        let of_store = Arc::new(FragileClock::default());
         let store = Store::open_with_intents(
             root.join("data"),
             test_master_keys(&root.join("credentials")).expect("the test KEK"),
             Arc::new(ops),
             Arc::new(intents),
-            Arc::new(SystemClock),
+            of_store.clone(),
         );
         let store = Arc::new(store.await.expect("opened"));
         let mail_host = DomainName::parse(MAIL_HOST).expect("a name");
@@ -318,13 +335,28 @@ impl Stage {
         let clock = Arc::new(FragileClock::default());
         let directory = Arc::new(directory);
         let metrics = Arc::new(Metrics::new());
-        let spam = crate::settings::assemble().expect("settings").spam;
+        let Sections {
+            registry,
+            smtp_inbound: inbound,
+            spam,
+            ..
+        } = settings;
+        let settings = Settings::load(registry, &store).await.expect("loaded").0;
+        let settings = Arc::new(settings);
         let delivery = crate::spam::delivery(clock.clone(), layers(&store), &spam, &metrics);
-        let reception = Reception::new(
-            clock.clone(),
-            Arc::new(delivery.expect("a filter")),
-            Arc::clone(&directory),
-        );
+        let delivery = Arc::new(delivery.expect("a filter"));
+        let shadow = Arc::new(Shadow {
+            store: Arc::clone(&store),
+            delivery: Arc::clone(&delivery),
+            settings: Arc::clone(&settings),
+            source: spam.shadow(&inbound),
+            clock: clock.clone(),
+            metrics: Arc::clone(&metrics),
+            turns: Turns::default(),
+            missed: Arc::default(),
+            writing: Writing::default(),
+        });
+        let reception = Reception::new(clock.clone(), delivery, Arc::clone(&directory));
         Self {
             root,
             store,
@@ -332,6 +364,7 @@ impl Stage {
             reception: Arc::new(reception),
             clock,
             of_sessions: Arc::default(),
+            of_store,
             metrics,
             certificates: Arc::default(),
             account: accounts[0],
@@ -344,6 +377,9 @@ impl Stage {
                 )),
                 Arc::new(no_dns()),
             ),
+            settings,
+            inbound,
+            shadow,
         }
     }
 
@@ -353,7 +389,7 @@ impl Stage {
             metrics: Arc::clone(&self.metrics),
         };
         let (store, reception) = (Arc::clone(&self.store), Arc::clone(&self.reception));
-        Deliveries::new(store, reception, rejections)
+        Deliveries::new(store, reception, rejections, Arc::clone(&self.shadow))
     }
 
     fn pseudonyms(&self) -> Arc<Pseudonyms> {
@@ -363,10 +399,9 @@ impl Stage {
     }
 
     fn site(&self) -> InboundSite {
-        let sections = crate::settings::assemble().expect("settings");
         InboundSite {
             directory: Arc::clone(&self.directory),
-            settings: sections.smtp_inbound,
+            settings: self.inbound.clone(),
             pseudonyms: Arc::new(Pseudonyms::new(Arc::new(SystemClock))),
             metrics: Arc::clone(&self.metrics),
             senders: self.senders.clone(),
@@ -514,10 +549,11 @@ impl Stage {
         }
     }
 
-    /// Has `time` pass, for the sessions and the deliveries.
+    /// Has `time` pass, for the sessions, the deliveries and the store.
     fn elapse(&self, time: Duration) {
         self.clock.elapse(time);
         self.of_sessions.elapse(time);
+        self.of_store.elapse(time);
     }
 
     /// Waits until a job of the store is held at `point`.
@@ -1604,6 +1640,7 @@ async fn a_message_half_read_when_it_is_too_late_is_never_stored() {
     for way in WAYS {
         let stage = Stage::new().await;
         let deliveries = stage.deliveries();
+        let holders = Arc::strong_count(&stage.store);
         let (gate, text, mut reading, release) = held_text();
         let message = stage.message(stage.accounts(way), TEXT.as_bytes()).await;
         let mail = read_by(received(message, &gate), text);
@@ -1628,7 +1665,7 @@ async fn a_message_half_read_when_it_is_too_late_is_never_stored() {
         }
         drop(release);
         until("the delivery lets go of what it held", || {
-            stage.reception.memory_in_use() == 0 && Arc::strong_count(&stage.store) == 2
+            stage.reception.memory_in_use() == 0 && Arc::strong_count(&stage.store) == holders
         })
         .await;
         stage.assert_stored(way, 0).await;

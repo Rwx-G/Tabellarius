@@ -864,7 +864,7 @@ async fn write_to_the_sample(
             .await?;
         acks.record(match begun {
             ShadowBegun::Now => "b new",
-            ShadowBegun::Before => "b old",
+            ShadowBegun::Before | ShadowBegun::Cut => "b old",
         });
         life.shadow = true;
     }

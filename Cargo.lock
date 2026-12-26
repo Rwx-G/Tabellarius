@@ -2400,6 +2400,7 @@ dependencies = [
  "hyper",
  "tabellarius-crypto",
  "tabellarius-mime",
+ "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-types",
  "tokio",

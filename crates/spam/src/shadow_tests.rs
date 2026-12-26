@@ -3,12 +3,16 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::LazyLock;
+use std::time::Duration;
 
-use tabellarius_store::{Batch, DatabaseName, OpFamily, Store, StoreError};
+use tabellarius_store::{
+    Batch, DatabaseName, MessageFields, MessageMetadata, OpFamily, Store, StoreError,
+};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::limits::{
-    SHADOW_SAMPLE_BYTES, SHADOW_SAMPLE_CAUGHT_MESSAGES, SHADOW_SAMPLE_MESSAGE_MAX_BYTES,
-    SHADOW_SAMPLE_MESSAGES, SHADOW_SAMPLE_PER_PAGE,
+    SHADOW_END_ALERT, SHADOW_LIFE, SHADOW_SAMPLE_BYTES, SHADOW_SAMPLE_CAUGHT_MESSAGES,
+    SHADOW_SAMPLE_MESSAGE_MAX_BYTES, SHADOW_SAMPLE_MESSAGES, SHADOW_SAMPLE_PER_PAGE,
 };
 
 use super::keep::{Drawn, Room, write};
@@ -19,6 +23,7 @@ use crate::{Cause, Decision, RefusalReason, Score, SpamFamily, Thresholds, Verdi
 
 const WEEK_MS: i64 = 7 * DAY_MS;
 const INBOX: Outcome = Outcome::Filed(Decision::Inbox);
+const DAY: Duration = Duration::from_millis(DAY_MS.unsigned_abs());
 const JUNK: Outcome = Outcome::Filed(Decision::Junk);
 const TEXT: &[u8] = b"Subject: a private matter\r\n\r\nBetween us.\r\n";
 
@@ -28,7 +33,7 @@ fn actor() -> Actor {
 
 async fn shadowed(name: &str) -> Site {
     let site = Site::open(name).await;
-    let begun = site.store().begin_shadow(actor(), Origin::System, AT);
+    let begun = begin(site.store(), actor(), Origin::System, AT);
     begun.await.expect("begun");
     site
 }
@@ -60,6 +65,16 @@ fn verdict(findings: &ServerFindings, recipient: &str, outcome: Outcome) -> Verd
     }
 }
 
+/// What [`TEXT`] says of itself.
+fn said() -> &'static MessageMetadata {
+    static SAID: LazyLock<MessageMetadata> = LazyLock::new(|| {
+        let mut fields = MessageFields::default();
+        fields.details.subject = "a private matter".to_owned();
+        MessageMetadata::fit(fields)
+    });
+    &SAID
+}
+
 fn judged<'a>(findings: &'a ServerFindings, at: i64, outcomes: &[Outcome]) -> Judged<'a> {
     let verdicts = outcomes.iter().enumerate().map(|(index, outcome)| {
         let recipient = format!("user{index:02}@example.org");
@@ -75,6 +90,7 @@ fn judged<'a>(findings: &'a ServerFindings, at: i64, outcomes: &[Outcome]) -> Ju
         refusal: None,
         withheld: Vec::new(),
         verdicts: verdicts.collect(),
+        said: said(),
     }
 }
 
@@ -113,6 +129,7 @@ async fn offer(store: &Store, messages: Vec<(i64, bool, i64)>, room: Room) -> us
         let mut released = 0;
         for (number, (at, is_caught, size)) in messages.into_iter().enumerate() {
             let drawn = Drawn {
+                id: Store::shadow_draw().expect("drawn"),
                 draw: draws.next(),
                 is_caught,
                 is_inboxed: !is_caught,
@@ -269,6 +286,7 @@ async fn no_number_above_one_that_left_comes_in() {
         let mut kept = Vec::new();
         for (draw, size) in [(10, 60), (50, 60), (70, 10), (50, 10), (20, 10)] {
             let drawn = Drawn {
+                id: draw + size,
                 draw,
                 is_caught: false,
                 is_inboxed: true,
@@ -333,6 +351,8 @@ async fn a_message_is_read_with_its_verdicts() {
     assert_eq!(inboxed.outcome, INBOX);
     assert_eq!(inboxed.record.signals[0].name, "listed");
     assert!(!format!("{refused:?}").contains("example.org"));
+    assert_eq!(verdict.length, TEXT.len() as u64);
+    assert_eq!(verdict.said, said().fields().details);
     let (length, read) = text(store, id, Vec::new())
         .await
         .expect("read")
@@ -378,8 +398,11 @@ fn counted(report: &Report) -> BTreeMap<(&str, &str), u64> {
 
 #[tokio::test]
 async fn all_that_is_found_is_counted_whatever_is_kept() {
-    let site = shadowed("counts").await;
+    // As after a restore, which has the key of the sample alone.
+    let site = Site::open("counts").await;
     let store = site.store();
+    let begun = store.begin_shadow(actor(), Origin::System, AT);
+    begun.await.expect("begun");
     keep_one(&site, AT, &[INBOX, JUNK]).await;
     let findings = findings();
     let long = Judged {
@@ -395,6 +418,14 @@ async fn all_that_is_found_is_counted_whatever_is_kept() {
     let kept = keep(store, unreadable, Unreadable).await.expect("counted");
     assert_eq!(kept, Kept::Not(NotKept::Failed));
 
+    let missed = MissedCopies::default();
+    missed.count(Missed::NotJudged);
+    for one in Missed::ALL {
+        missed.count(one);
+    }
+    missed.write(store, AT).await.expect("written");
+    assert!(Missed::ALL.iter().all(|one| missed.unwritten(*one) == 0));
+
     let report = report(store).await.expect("read");
     let expected = [
         (("answer-withheld", "deferral"), 1),
@@ -403,9 +434,14 @@ async fn all_that_is_found_is_counted_whatever_is_kept() {
         (("evaluated", "words"), 4),
         (("message", ""), 3),
         (("not-evaluated", "links late"), 3),
+        (("missed", "not-counted"), 1),
+        (("missed", "not-judged"), 2),
+        (("missed", "refused"), 1),
+        (("missed", "refused-to-stranger"), 1),
         (("not-kept", "failed"), 1),
         (("not-kept", "too-large"), 1),
         (("refusal-withheld", "score-too-high"), 1),
+        (("restored", ""), 1),
         (("server-version", "0.1.0"), 3),
         (("thresholds", "6.00 15.00"), 4),
         (("verdict", "inbox"), 2),
@@ -518,4 +554,172 @@ async fn labels_are_not_lost_for_a_read_that_fails() {
     assert_eq!(ended.report, lost);
     let reports = reports(store).await.expect("read");
     assert_eq!(reports[0].1.as_ref().expect("understood"), &lost);
+}
+
+/// A sample restored empty has no time of a first copy, and one whose mode is off
+/// none either.
+#[tokio::test]
+async fn the_span_is_that_of_the_copies() {
+    let site = Site::open("span").await;
+    assert!(matches!(
+        span(site.store()).await,
+        Err(StoreError::NoShadowSample)
+    ));
+    let begun = site.store().begin_shadow(actor(), Origin::System, AT);
+    begun.await.expect("begun");
+    let store = site.store();
+    assert_eq!(span(store).await.expect("read"), None);
+    assert_eq!(grow(store, both(AT), DAY).await.expect("read"), None);
+    let of = |first_at_unix_ms, last_at_unix_ms| Age {
+        first_at_unix_ms,
+        last_at_unix_ms,
+        alerted: None,
+    };
+    for (at, expected) in [
+        (AT + 5, of(AT + 5, AT + 5)),
+        (AT + 9, of(AT + 5, AT + 9)),
+        // A clock that is behind, and one that was.
+        (AT, of(AT + 5, AT)),
+        (AT + 11, of(AT + 5, AT + 11)),
+    ] {
+        keep_one(&site, at, &[INBOX]).await;
+        assert_eq!(span(store).await.expect("read"), Some(expected));
+    }
+}
+
+/// The parts a message says are places in its bytes, so bytes of another length
+/// are not kept.
+#[tokio::test]
+async fn a_text_of_another_length_is_counted_and_not_kept() {
+    let site = shadowed("length").await;
+    let findings = findings();
+    let copy = Judged {
+        size: TEXT.len() as u64 + 1,
+        ..judged(&findings, AT, &[INBOX])
+    };
+    let kept = keep(site.store(), copy, Cursor::new(TEXT)).await;
+    assert!(matches!(kept.expect("counted"), Kept::Not(NotKept::Failed)));
+    let report = report(site.store()).await.expect("read");
+    assert_eq!(report.count(Counted::Message), 1);
+    assert_eq!(report.count(Counted::NotKept), 1);
+    assert!(report.sample.is_empty());
+}
+
+/// Two clocks that say the same.
+fn both(at: i64) -> Now {
+    Now {
+        earliest: at,
+        latest: at,
+    }
+}
+
+/// The end comes after the life of the mode, and after its alert had its time.
+#[tokio::test]
+async fn the_mode_ends_once_its_alert_had_its_time() {
+    let mut site = shadowed("age").await;
+    let at = |days: Duration| AT + i64::try_from(days.as_millis()).expect("days");
+    let aged_by = async |store: &Store, now, elapsed| {
+        let age = grow(store, now, elapsed).await.expect("written");
+        let age = age.expect("a mode");
+        assert_eq!(span(store).await.expect("read"), Some(age));
+        age
+    };
+    let aged = async |store: &Store, at, elapsed| aged_by(store, both(at), elapsed).await;
+    let soon = at(SHADOW_LIFE - SHADOW_END_ALERT);
+    let age = aged(site.store(), soon - 1, DAY).await;
+    assert!(!age.ends_soon(soon - 1) && age.alerted.is_none());
+    assert_eq!(age.ends_at(soon - 1), at(SHADOW_LIFE));
+    // However long nobody looked.
+    let age = aged(site.store(), soon, 9 * SHADOW_LIFE).await;
+    assert_eq!(age.alerted, Some(Duration::ZERO));
+    assert_eq!(age.ends_at(soon), at(SHADOW_LIFE));
+
+    let late = at(3 * SHADOW_LIFE);
+    let age = aged(site.store(), late, SHADOW_END_ALERT - DAY).await;
+    assert!(age.ends_soon(late) && !age.is_over(late));
+    assert_eq!(age.ends_at(late), late + DAY_MS);
+    site.start_again().await;
+    let age = aged(site.store(), late, DAY).await;
+    assert!(age.is_over(late) && !age.is_over(at(SHADOW_LIFE) - 1));
+
+    // A clock that is behind for a moment takes nothing, neither of the life nor of
+    // the alert.
+    let behind = Now {
+        earliest: AT - 9 * DAY_MS,
+        latest: late,
+    };
+    let of_before = aged_by(site.store(), behind, Duration::ZERO).await;
+    assert_eq!(of_before, age);
+    assert!(!of_before.is_over(behind.earliest));
+
+    // One that was wrong and is set right.
+    let age = aged(site.store(), AT, DAY).await;
+    assert_eq!(age.alerted, None);
+    // It dated the mode, too.
+    let age = aged(site.store(), AT - DAY_MS, DAY).await;
+    assert_eq!(age.first_at_unix_ms, AT - DAY_MS);
+    // A store that never recorded a time has that of the clock alone.
+    let fresh = Now {
+        earliest: i64::MIN,
+        latest: AT,
+    };
+    let age = aged_by(site.store(), fresh, DAY).await;
+    assert_eq!((age.first_at_unix_ms, age.alerted), (AT - DAY_MS, None));
+}
+
+/// What names a message of one mode names none of the next.
+#[tokio::test]
+async fn the_ids_of_two_modes_are_not_the_same() {
+    let site = shadowed("ids").await;
+    let mut ids = std::collections::BTreeSet::new();
+    let modes = 4;
+    for at in (AT..).take(modes) {
+        let begun = begin(site.store(), actor(), Origin::System, AT);
+        begun.await.expect("begun");
+        ids.insert(keep_one(&site, AT, &[INBOX]).await);
+        let ended = end(site.store(), batch(at), at, false).await;
+        ended.expect("ended");
+    }
+    assert_eq!(ids.len(), modes);
+    // A number of JavaScript holds each.
+    assert!(ids.iter().all(|id| (1..=1 << 53).contains(id)));
+}
+
+/// A message whose blob is written and whose row is not leaves nothing, and those
+/// that are missed wait.
+#[tokio::test]
+async fn a_message_that_cannot_be_counted_leaves_no_file() {
+    let site = shadowed("no-row").await;
+    let store = site.store();
+    let broken = "ALTER TABLE spam_shadow_counts RENAME TO elsewhere";
+    store
+        .tamper(DatabaseName::Shadow, broken)
+        .await
+        .expect("altered");
+    let findings = findings();
+    let kept = keep(store, judged(&findings, AT, &[INBOX]), Cursor::new(TEXT)).await;
+    assert!(kept.is_err(), "{kept:?}");
+    let blobs = site.data().join("shadow").join("blobs");
+    assert_eq!(std::fs::read_dir(blobs).expect("listed").count(), 0);
+    let missed = MissedCopies::default();
+    missed.count(Missed::NotCounted);
+    assert!(missed.write(store, AT).await.is_err());
+    assert_eq!(missed.unwritten(Missed::NotCounted), 1);
+}
+
+/// A disk that is full has the message not kept for want of room, and counted.
+#[test]
+fn a_full_disk_is_told_from_other_failures() {
+    let full = |kind: std::io::ErrorKind| StoreError::Io {
+        action: "write",
+        path: "a-file".into(),
+        source: kind.into(),
+    };
+    use std::io::ErrorKind;
+    let not_kept = super::keep::not_written;
+    assert_eq!(not_kept(&full(ErrorKind::StorageFull)), NotKept::NoRoom);
+    assert_eq!(
+        not_kept(&full(ErrorKind::PermissionDenied)),
+        NotKept::Failed
+    );
 }

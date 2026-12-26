@@ -106,6 +106,11 @@ pub trait Site: Send + Sync {
     /// told once for a transaction that has any, when it ends.
     fn note_refused(&self, refused: RefusedRecipients);
 
+    /// Whether `peer` may bring copies for the Shadow mode now. It is asked for
+    /// each recipient with the [mark](tabellarius_types::shadow::COPY_SUFFIX) of
+    /// a copy.
+    fn takes_copies(&self, peer: &Peer) -> bool;
+
     /// The name of a peer in the logs.
     fn peer_pseudonym(&self, peer: IpAddr) -> String;
 
@@ -218,6 +223,12 @@ events! {
     /// `XCLIENT` or `XFORWARD` was refused to a peer that is no Trusted
     /// relay.
     RelayCommandRefused,
+    /// A recipient with the mark of a copy was refused: its peer may bring none,
+    /// or none now. It counts as [`Event::RecipientRefused`] too.
+    CopyRefused,
+    /// A copy was not judged, for its message was refused or nobody could judge
+    /// it. It counts as no other message does.
+    CopyNotJudged,
 }
 
 /// Takes the messages received whole.
@@ -248,6 +259,22 @@ pub trait Deliver: Send + Sync {
     /// stored. Each of them has its copy or will have it, whatever stops the
     /// server, unless it is closed before.
     fn deliver(&self, message: Message) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>>;
+
+    /// Has `copy` judged and counted for the Shadow mode. Nothing of it is
+    /// delivered, and what [`Deliver::deliver`] says of the time, the memory and
+    /// a session that is dropped holds here too. The implementation counts what
+    /// it judged.
+    fn judge(&self, copy: ShadowCopy) -> Pin<Box<dyn Future<Output = CopyOutcome> + Send + '_>>;
+}
+
+/// What became of a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyOutcome {
+    /// It was judged, and nobody has to send it again: a copy is worth nothing
+    /// to its sender.
+    Judged,
+    /// It was not judged.
+    NotJudged,
 }
 
 /// What became of a message.
@@ -318,6 +345,80 @@ pub struct Message {
     pub session: Session,
     /// The message as it came.
     pub text: Spooled,
+}
+
+/// A copy of a message another server delivers, for the Shadow mode. It is no
+/// [`Message`], and nothing makes one of it:
+///
+/// ```compile_fail,E0308
+/// # use tabellarius_smtp::{Deliver, ShadowCopy};
+/// async fn hand_over(delivery: &dyn Deliver, copy: ShadowCopy) {
+///     delivery.deliver(copy).await;
+/// }
+/// ```
+///
+/// ```
+/// # use tabellarius_smtp::{Deliver, ShadowCopy};
+/// async fn hand_over(delivery: &dyn Deliver, copy: ShadowCopy) {
+///     delivery.judge(copy).await;
+/// }
+/// ```
+pub struct ShadowCopy {
+    /// As for a [`Message`].
+    pub id: String,
+    /// As for a [`Message`].
+    pub received_at_unix_ms: i64,
+    /// As for a [`Message`].
+    pub received: [String; 3],
+    /// The live server, speaking for the client it had the message from.
+    pub peer: Peer,
+    /// The name the live server gave itself.
+    pub hello: String,
+    /// The sender, as [`Envelope::sender`].
+    pub sender: Option<String>,
+    /// Whether the peer said `SMTPUTF8`.
+    pub smtputf8: bool,
+    /// The recipients, at least one, in the order they were named.
+    pub recipients: Vec<CopiedRecipient>,
+    /// What the spam filter is told of the session.
+    pub session: Session,
+    /// The message as it came.
+    pub text: Spooled,
+}
+
+/// A recipient of a copy.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CopiedRecipient {
+    /// The address, as the peer wrote it but for the mark of the copy.
+    pub address: String,
+    /// The tag of a plus-address.
+    pub tag: Option<String>,
+    /// The accounts it leads to that take mail: none for an address this server
+    /// does not have.
+    pub accounts: Vec<AccountId>,
+    /// Whether mail to it is taken whatever it holds.
+    pub is_exempt: bool,
+}
+
+/// Shows nothing of what the peer said.
+impl fmt::Debug for ShadowCopy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ShadowCopy")
+            .field("size", &self.text.size())
+            .field("recipients", &self.recipients)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for CopiedRecipient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CopiedRecipient")
+            .field("accounts", &self.accounts.len())
+            .field("is_exempt", &self.is_exempt)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the commands before a message said of it: plain values, each no

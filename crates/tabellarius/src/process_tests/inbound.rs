@@ -34,6 +34,8 @@ mod arenas;
 mod kept;
 #[path = "inbound/relayed.rs"]
 mod relayed;
+#[path = "inbound/shadow.rs"]
+mod shadow;
 #[path = "inbound/spam.rs"]
 mod spam;
 

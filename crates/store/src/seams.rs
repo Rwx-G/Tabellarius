@@ -50,6 +50,8 @@ pub enum PausePoint {
     AccountWriterCommit,
     /// The end of Shadow mode, its key destroyed, before it removes a file.
     ShadowKeyDestroyed,
+    /// A write to the Shadow database, before it begins the transaction.
+    ShadowWrite,
 }
 
 /// A part of the disk that can be made not to answer.

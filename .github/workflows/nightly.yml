@@ -94,6 +94,20 @@ jobs:
       - name: tests/e2e/run.sh host
         run: sh tests/e2e/run.sh host
 
+  e2e-shadow:
+    name: The procedure of the Shadow mode beside a live Postfix
+    if: github.repository == 'Rwx-G/Tabellarius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh shadow
+        run: sh tests/e2e/run.sh shadow
+
   e2e-browser:
     name: Hostile messages in three browsers
     if: github.repository == 'Rwx-G/Tabellarius'

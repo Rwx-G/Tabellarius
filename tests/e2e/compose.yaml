@@ -234,6 +234,31 @@ services:
       e2e:
         ipv4_address: 10.253.53.80
 
+  # A live server, with Postfix, whose mail is copied to the server under test
+  # beside it. Postfix starts as root.
+  shadow:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      target: shadow
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    hostname: live.test
+    init: true
+    profiles: ["shadow"]
+    user: "0"
+    command: ["bash", "/shadow/check.sh"]
+    volumes:
+      - ./sut:/sut:ro
+      - ./shadow:/shadow:ro
+      - ./host/step.sh:/host/step.sh:ro
+      - ../../docs/operations/shadow-mode.md:/procedure/shadow-mode.md:ro
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - certs:/certs:ro
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.80
+
   # The tests that have the peer MTA relay mail to the server under test, at the
   # address of the mail exchanger of `letters.test`, where the server gets a
   # certificate too. They start the server as another user, so they run as

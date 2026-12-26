@@ -31,6 +31,7 @@ use crate::blobs::{self, WhenStored, WrittenBlob, blob_error};
 use crate::database::{Database, DatabaseName, lock};
 use crate::error::StoreError;
 use crate::keyring::{self, DestroyShadowDek, KeyringFamily, KeyringOp};
+use crate::message_reads::MessageBytes;
 use crate::ops::{BlobKind, DatabaseKind, OpFamily};
 use crate::pool::OnPool;
 use crate::tree::{self, FileAccess};
@@ -44,6 +45,10 @@ use crate::{OpenState, Store, now};
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// How long it sleeps between two looks.
 const RELEASE_POLL: Duration = Duration::from_millis(5);
+
+/// The file that is there from before the key of a mode to [`Store::shadow_began`].
+/// No backup has it, so a sample that is empty without it was restored.
+const BEGINNING: &str = "beginning";
 
 /// The open sample.
 #[derive(Clone)]
@@ -94,11 +99,26 @@ impl ShadowSlot {
     }
 }
 
+/// Tells the open sample from any other: one that ended and one that begins
+/// after it are not the same.
+#[derive(Clone)]
+pub struct ShadowMark(Weak<Database>);
+
+impl PartialEq for ShadowMark {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 /// What [`Store::begin_shadow`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadowBegun {
     /// The mode begins: there is a key, and an empty sample.
+    /// [`Store::shadow_began`] is to be called once the sample has what it begins
+    /// with.
     Now,
+    /// It had begun, and what followed was cut before [`Store::shadow_began`].
+    Cut,
     /// It had begun.
     Before,
 }
@@ -138,6 +158,12 @@ pub(crate) fn sweep(
         return Ok(());
     }
     remove_files(on_pool, data_directory)
+}
+
+/// Whether what a mode begins with may be missing.
+fn is_cut(_on_pool: &OnPool, data_directory: &Path) -> Result<bool, StoreError> {
+    let path = data_directory.join(tree::SHADOW).join(BEGINNING);
+    path.try_exists().map_err(StoreError::io("inspect", &path))
 }
 
 /// Empties the directory of the sample.
@@ -314,6 +340,37 @@ impl Store {
         Ok(copies.is_some_and(|copies| !copies.is_empty()))
     }
 
+    /// The sample that is open now, if one is: what reads it opens it, and the
+    /// end of the mode takes it away. It reads nothing, for whoever sends what
+    /// the sample had to ask before each piece.
+    pub fn shadow_mark(&self) -> Option<ShadowMark> {
+        let open = self.state().ok()?.shadow.get()?;
+        Some(ShadowMark(Arc::downgrade(&open.database)))
+    }
+
+    /// What `look` makes of the bytes of the blob `id` of the sample, which has
+    /// `size` of them, as [`Store::look_at_blob`] does of one of an account.
+    pub async fn look_at_shadow_blob<P: Send + 'static, T: Send + 'static>(
+        &self,
+        id: BlobId,
+        size: u64,
+        place: P,
+        look: impl FnOnce(&mut MessageBytes<'_>, P) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let (in_use, open) = self.use_shadow().await?;
+        let state = Arc::clone(self.state()?);
+        self.pool
+            .run(move |on_pool| {
+                let _in_use = in_use;
+                let path = state.data_directory.join(tree::SHADOW_BLOBS);
+                let path = path.join(id.to_string());
+                let blob = (id, size);
+                let mut bytes = MessageBytes::new(on_pool, open.keyring, path, state.user, blob);
+                look(&mut bytes, place)
+            })
+            .await
+    }
+
     /// Begins Shadow mode, unless it has: records the key of its sample, and
     /// makes the sample. [`Store::read`] of [`DatabaseName::Shadow`] reads it
     /// from then on; before, it is [`StoreError::NoShadowSample`].
@@ -326,18 +383,54 @@ impl Store {
         let state = Arc::clone(self.state()?);
         let _alone = Arc::clone(&state.shadow.uses).write_owned().await;
         if self.has_shadow_sample().await? {
-            return Ok(ShadowBegun::Before);
+            return Ok(if self.is_shadow_cut().await? {
+                ShadowBegun::Cut
+            } else {
+                ShadowBegun::Before
+            });
         }
         // What an end could not remove.
         self.pool
             .run(move |on_pool| {
                 state.shadow.wait_released(on_pool)?;
-                remove_files(on_pool, &state.data_directory)
+                remove_files(on_pool, &state.data_directory)?;
+                let directory = state.data_directory.join(tree::SHADOW);
+                tree::ensure_directory(on_pool, &directory, state.user)?;
+                let path = directory.join(BEGINNING);
+                tree::open_private_file(on_pool, &path, state.user, FileAccess::CreateOrOpen)?;
+                tree::sync_directory(on_pool, &directory)
             })
             .await?;
         self.add_shadow_dek(actor, origin, at_unix_ms).await?;
         self.open_shadow().await?;
         Ok(ShadowBegun::Now)
+    }
+
+    /// Whether a mode began, and was cut before [`Store::shadow_began`]:
+    /// [`Store::begin_shadow`] answers [`ShadowBegun::Cut`] then.
+    pub async fn is_shadow_cut(&self) -> Result<bool, StoreError> {
+        let state = Arc::clone(self.state()?);
+        self.pool
+            .run(move |on_pool| is_cut(on_pool, &state.data_directory))
+            .await
+    }
+
+    /// Notes that the sample has what a mode begins with, committed.
+    pub async fn shadow_began(&self) -> Result<(), StoreError> {
+        let state = Arc::clone(self.state()?);
+        let _in_use = Arc::clone(&state.shadow.uses).read_owned().await;
+        self.pool
+            .run(move |on_pool| {
+                let directory = state.data_directory.join(tree::SHADOW);
+                let path = directory.join(BEGINNING);
+                match fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        Err(StoreError::io("delete", &path)(error))
+                    }
+                    _ => tree::sync_directory(on_pool, &directory),
+                }
+            })
+            .await
     }
 
     /// Runs `write` in one transaction of the sample, on the journal tables of
@@ -356,8 +449,12 @@ impl Store {
                 .map(|table| table.name)
                 .collect(),
         );
+        #[cfg(any(test, feature = "test-families"))]
+        let state = Arc::clone(self.state()?);
         self.pool
             .run(move |on_pool| {
+                #[cfg(any(test, feature = "test-families"))]
+                state.seams.pause_here(crate::PausePoint::ShadowWrite);
                 let written = write_rows::<F, T>(on_pool, &open.database, tables, write);
                 drop(open);
                 drop(in_use);

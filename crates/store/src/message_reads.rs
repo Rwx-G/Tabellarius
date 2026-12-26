@@ -83,6 +83,28 @@ pub struct MessageBytes<'a> {
     reader: Option<BlobReader<std::fs::File>>,
 }
 
+impl<'a> MessageBytes<'a> {
+    /// Those of the blob `id` of `size` bytes in the file at `path`, sealed under
+    /// `keyring`.
+    pub(crate) fn new(
+        on_pool: &'a OnPool,
+        keyring: Arc<Keyring>,
+        path: PathBuf,
+        user: u32,
+        (id, size): (BlobId, u64),
+    ) -> Self {
+        Self {
+            on_pool,
+            keyring,
+            path,
+            user,
+            id,
+            size,
+            reader: None,
+        }
+    }
+}
+
 impl MessageBytes<'_> {
     /// How many there are.
     pub fn size(&self) -> u64 {
@@ -205,15 +227,8 @@ impl Store {
         self.pool
             .run(move |on_pool| {
                 let root = account_blob_root(&state.data_directory, account);
-                let mut bytes = MessageBytes {
-                    on_pool,
-                    keyring,
-                    path: root.join(account_blob_relative(&id)),
-                    user: state.user,
-                    id,
-                    size,
-                    reader: None,
-                };
+                let path = root.join(account_blob_relative(&id));
+                let mut bytes = MessageBytes::new(on_pool, keyring, path, state.user, (id, size));
                 look(&mut bytes, place)
             })
             .await

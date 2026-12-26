@@ -171,6 +171,15 @@ impl IncomingMessage {
 }
 
 impl Body {
+    /// The `size` bytes that `received` gives, below `trace`.
+    pub(crate) fn new(trace: String, size: usize, received: impl Read + Send + 'static) -> Self {
+        Self {
+            trace,
+            size,
+            received: Box::new(received),
+        }
+    }
+
     /// The bytes to store. Fails when there are not as many as announced:
     /// the memory was counted for that number.
     pub(crate) fn read(self) -> io::Result<Assembled> {

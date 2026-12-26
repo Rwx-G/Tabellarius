@@ -2,8 +2,9 @@
 //! is kept to be labeled, and the report that stays when it ends.
 //!
 //! All but the reports is in the sample of the store, under its own key
-//! ([`Store::begin_shadow`](tabellarius_store::Store::begin_shadow)), and goes with it. A copy that is judged is given
-//! to [`keep`]: it is counted, whatever becomes of its message.
+//! ([`begin`]), and goes with it. A copy that is judged is given to [`keep`]: it is
+//! counted, whatever becomes of its message. Those that are not are counted by
+//! [`MissedCopies`].
 //!
 //! # A fair draw
 //!
@@ -14,11 +15,15 @@
 //! uses the room the other leaves. Two messages are not drawn: one that is too
 //! long, which never comes in, and one that is labeled, which never leaves.
 
+mod age;
 mod keep;
+mod missed;
 mod report;
 mod sample;
 
+pub use age::{Age, Now, begin, grow, span};
 pub use keep::{Judged, Kept, NotKept, Outcome, Verdict, WithheldAnswer, keep};
+pub use missed::{Missed, MissedCopies};
 pub use report::{Count, Counted, Ended, Report, SampleCount, end, report, reports};
 pub use sample::{Label, Sampled, SampledMessage, SampledVerdict, label, message, sample, text};
 

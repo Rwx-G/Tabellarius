@@ -16,6 +16,7 @@ use tabellarius_imap::Event as ImapEvent;
 use tabellarius_sandbox::{Answer, Unknown};
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_spam::reputation::Counted;
+use tabellarius_spam::shadow::{Kept, Outcome};
 use tabellarius_spam::{Decision, LayerFailure, Patience};
 use tabellarius_store::Spool;
 use tabellarius_types::egress::reputation::Service;
@@ -40,6 +41,8 @@ const fn event_name(event: Event) -> &'static str {
         Event::BytesBeforeTls => "bytes_before_tls",
         Event::HandshakeFailed => "handshake_failed",
         Event::RelayCommandRefused => "relay_command_refused",
+        Event::CopyRefused => "copy_refused",
+        Event::CopyNotJudged => "copy_not_judged",
     }
 }
 
@@ -235,6 +238,11 @@ pub(crate) struct Metrics {
     /// What came of the lookups in the reputation services, by service, never
     /// what they were about.
     reputation_answers: Family<[(&'static str, &'static str); 2], Counter>,
+    /// The copies the Shadow mode judged, by what became of their message: they
+    /// are in none of the metrics of the mail that is delivered.
+    shadow_copies: Family<[(&'static str, &'static str); 1], Counter>,
+    /// What would have become of them, by verdict.
+    shadow_verdicts: Family<[(&'static str, &'static str); 1], Counter>,
     inbound_usage: InboundUsage,
 }
 
@@ -349,6 +357,18 @@ impl Metrics {
             "Lookups in the reputation services, by what came of them",
             reputation_answers.clone(),
         );
+        let shadow_copies = Family::default();
+        registry.register(
+            "shadow_copies",
+            "Copies of the mail of another server that were judged, by what became of them",
+            shadow_copies.clone(),
+        );
+        let shadow_verdicts = Family::default();
+        registry.register(
+            "shadow_verdicts",
+            "What would have become of these copies, for each account they are for",
+            shadow_verdicts.clone(),
+        );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
         Self {
@@ -371,6 +391,8 @@ impl Metrics {
             spam_layer_failures,
             greylist,
             reputation_answers,
+            shadow_copies,
+            shadow_verdicts,
             inbound_usage,
         }
     }
@@ -441,6 +463,24 @@ impl Metrics {
     pub(crate) fn count_patience(&self, patience: Patience) {
         self.greylist
             .get_or_create(&[("client", patience_name(patience))])
+            .inc();
+    }
+
+    /// Counts a copy the Shadow mode judged: `kept` says where its message is,
+    /// none when it could not even be counted in the sample.
+    pub(crate) fn count_copy(&self, kept: Option<Kept>) {
+        let kept = match kept {
+            Some(Kept::InTheSample(_)) => "in-the-sample",
+            Some(Kept::Not(why)) => why.name(),
+            None => "not-counted",
+        };
+        self.shadow_copies.get_or_create(&[("message", kept)]).inc();
+    }
+
+    /// Counts what would have become of a copy for some of its recipients.
+    pub(crate) fn count_shadow_verdict(&self, outcome: Outcome) {
+        self.shadow_verdicts
+            .get_or_create(&[("outcome", outcome.name())])
             .inc();
     }
 

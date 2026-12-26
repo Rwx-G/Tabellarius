@@ -54,6 +54,8 @@ causes! {
     /// It was, but what it found was not kept until the copy was made, or this
     /// build cannot read it.
     Lost = "lost",
+    /// It is one of an account, and the recipients lead to none here.
+    NoAccount = "no-account",
 }
 
 /// Something a layer found in a message.

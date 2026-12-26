@@ -39,6 +39,12 @@ const PAUSE: Duration = Duration::from_secs(30);
 
 impl Fixture {
     fn begin(&self, store: &Store) -> ShadowBegun {
+        let begun = self.begin_and_be_cut(store);
+        self.runtime.block_on(store.shadow_began()).expect("noted");
+        begun
+    }
+
+    fn begin_and_be_cut(&self, store: &Store) -> ShadowBegun {
         self.runtime
             .block_on(store.begin_shadow(actor(), Origin::System, AT_UNIX_MS))
             .expect("begun")
@@ -299,6 +305,29 @@ fn a_damaged_sample_ends_and_stops_nothing_else() {
     fixture.close(store);
 }
 
+/// One that is killed before the sample has what it begins with is told from one
+/// that is restored.
+#[test]
+fn a_beginning_that_is_cut_is_known_until_it_is_whole() {
+    let fixture = Fixture::new("shadow-cut");
+    let store = fixture.open();
+    assert_eq!(fixture.begin_and_be_cut(&store), ShadowBegun::Now);
+    fixture.close(store);
+    for _ in 0..2 {
+        let store = fixture.open();
+        assert_eq!(fixture.begin_and_be_cut(&store), ShadowBegun::Cut);
+        fixture.close(store);
+    }
+    // Killed before the sample was made, with its key there already.
+    fs::remove_file(fixture.data().join("shadow/sample.db")).expect("not made yet");
+    let store = fixture.open();
+    assert_eq!(fixture.begin(&store), ShadowBegun::Cut);
+    assert_eq!(fixture.begin(&store), ShadowBegun::Before);
+    fixture.end(&store).expect("ended");
+    assert_eq!(fixture.files(), BTreeSet::new());
+    fixture.close(store);
+}
+
 /// A backup has the key and not the sample: a restored server begins with none.
 #[test]
 fn a_directory_restored_without_its_sample_has_an_empty_one() {
@@ -500,4 +529,31 @@ fn an_end_answers_once_the_files_are_removed() {
 
 fn fixture_files(store: &Store) -> usize {
     files_in(store.data_directory().join("shadow")).len()
+}
+
+/// Whoever sends a message of the sample knows by the mark that the mode ended,
+/// though another one began since.
+#[test]
+fn a_mark_is_of_one_mode() {
+    let fixture = Fixture::new("shadow-mark");
+    let store = fixture.open();
+    assert!(store.shadow_mark().is_none());
+    fixture.begin(&store);
+    let id = fixture.keep_message(&store);
+    let mark = store.shadow_mark();
+    assert!(mark.is_some() && mark == store.shadow_mark());
+    let look = |id| {
+        let size = TEXT.len() as u64;
+        let read = store.look_at_shadow_blob(id, size, (), |bytes, ()| Ok(bytes.at(0)?.to_vec()));
+        fixture.runtime.block_on(read)
+    };
+    assert_eq!(look(id).expect("read"), TEXT);
+
+    fixture.end(&store).expect("ended");
+    assert!(store.shadow_mark().is_none());
+    assert!(is_missing(look(id)));
+    fixture.begin(&store);
+    fixture.keep_message(&store);
+    assert!(store.shadow_mark().is_some() && store.shadow_mark() != mark);
+    fixture.close(store);
 }

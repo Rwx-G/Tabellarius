@@ -29,6 +29,8 @@ pub(crate) enum PromptError {
     TooLong(&'static str),
     #[error("the {0} is not text in UTF-8")]
     NotText(&'static str),
+    #[error("nobody can be asked, for the input is no terminal: add `--yes`")]
+    NoTerminal,
     #[error("the two passwords are not the same")]
     NotTheSame,
     #[error("interrupted")]
@@ -85,6 +87,19 @@ pub(crate) fn secret(
     let answer = interruptions.unless(move || asked(prompt, what))?;
     silent.end()?;
     answer
+}
+
+/// Whether somebody answers `question` with `yes`. A terminal alone is asked: what
+/// a script gives as input is no answer.
+pub(crate) fn confirmed(
+    interruptions: &mut Interruptions,
+    question: String,
+) -> Result<bool, PromptError> {
+    if !isatty(io::stdin()) {
+        return Err(PromptError::NoTerminal);
+    }
+    let answer = interruptions.unless(move || asked(&question, "answer"))??;
+    Ok(answer.trim() == "yes")
 }
 
 /// What is typed after `prompt`.

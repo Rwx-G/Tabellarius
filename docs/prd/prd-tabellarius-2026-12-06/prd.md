@@ -467,9 +467,9 @@ The system computes the Spam metric per Mailbox account and ISO week and shows i
 
 The Operator can run Shadow mode: the system receives a copy of live inbound traffic from a Trusted relay, with the original envelope recipients, classifies it and delivers nothing.
 
-- The copy must keep the original envelope; the documentation gives the Postfix configuration that does (a milter or content-filter copy, not `always_bcc`, which replaces the envelope recipients).
+- The copy must keep the original envelope; the documentation gives the Postfix configuration that does (an automatic copy for each recipient, whose address is marked, not `always_bcc`, which replaces the envelope recipients). The mark, and not the relay, makes a message a copy, so that real mail from the same relay is delivered.
 - The original client address, HELO name and envelope are recovered from the Trusted relay's headers or connection data; for each layer, the report gives the share of messages for which it could not be evaluated.
-- The system keeps an encrypted sample of the classified messages (every message of the period, `[ASSUMPTION: up to 5,000 messages]`), viewable in the Admin console through FR-67. The Admin console proposes messages to label (every message scored as spam plus a random share of the rest) and the Operator labels at least the SM-3 minimum. The sample is deleted when Shadow mode ends.
+- The system keeps an encrypted sample of the classified messages (every message of the period up to `[ASSUMPTION: 5,000 messages]`, and beyond that a uniform draw of those it would keep out of the Inbox and one of the rest, while every message is counted), viewable in the Admin console through FR-67. The Admin console proposes messages to label (every message scored as spam plus a random share of the rest) and the Operator labels at least the SM-3 minimum. The sample is destroyed when Shadow mode ends, by a command of its own or 90 days after the first copy, once an alert has said so for 14 days; to stop the copies does not destroy it.
 - The report gives missed spam per week, false positives, and Known correspondent false positives on the labeled sample (SM-3).
 
 #### FR-36: Reputation services and their terms `MVP-A`

@@ -951,7 +951,7 @@ pub use resync_reads::{AbsentUids, Departed};
 pub use retention::Retained;
 pub use secret::{SealedSecret, Secret};
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
-pub use shadow::{EndingShadow, ShadowBegun, ShadowEnded};
+pub use shadow::{EndingShadow, ShadowBegun, ShadowEnded, ShadowMark};
 pub use snapshot::{Snapshot, SnapshotStatement};
 pub use spool::{Spool, SpoolReader, SpoolWriter, Spooled};
 pub use transfer_messages::TransferMessages;

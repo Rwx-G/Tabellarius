@@ -3,6 +3,7 @@
 //! the change that adds it, with a struct of the handles of its section;
 //! the settings of the server process itself are declared below.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -440,6 +441,72 @@ const SPAM_SERVER_STATISTICS: Setting<bool> = Setting {
     personal: false,
 };
 
+const SPAM_SHADOW_SOURCE: Setting<String> = Setting {
+    key: "spam.shadow.source",
+    reason: "the address of the live server that sends a copy of its mail to be judged and not delivered, which has to be one of `smtp.inbound.trusted_relays`; while it is set, a sample of the mail of everybody there is kept on this server; emptied, no copy is taken and the sample stays until `tabellarius admin shadow end`",
+    default: "",
+    bounds: TextBounds::rule(allows_shadow_source, describe_shadow_source),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+fn allows_shadow_source(text: &str) -> bool {
+    text.is_empty() || text.parse::<IpAddr>().is_ok()
+}
+
+fn describe_shadow_source() -> String {
+    "one IP address, or nothing".to_owned()
+}
+
+/// Why the setting `key` cannot be `value` while `relays` are the Trusted relays.
+pub(crate) fn shadow_source_refusal(
+    key: &str,
+    value: &str,
+    relays: &TrustedRelays,
+) -> Option<String> {
+    if key != SPAM_SHADOW_SOURCE.key {
+        return None;
+    }
+    let source = value.parse().ok()?;
+    let listed = SMTP_INBOUND_TRUSTED_RELAYS.key;
+    (!relays.peer(source).is_trusted_relay())
+        .then(|| format!("it is not in the setting {listed}, so add it there first"))
+}
+
+/// Which server the Shadow mode takes copies of, read each time.
+#[derive(Clone)]
+pub(crate) struct ShadowSettings {
+    source: Handle<String>,
+    inbound: SmtpInboundSettings,
+}
+
+impl ShadowSettings {
+    /// The key of the setting that turns the mode on.
+    pub(crate) const KEY: &'static str = SPAM_SHADOW_SOURCE.key;
+
+    /// The address that is set. While there is one, the mode is on.
+    pub(crate) fn source(&self) -> Option<IpAddr> {
+        // The registry takes no other text.
+        self.source.get().parse().ok()
+    }
+
+    /// Whether `peer` may bring copies: it is the source, and a Trusted relay
+    /// still.
+    pub(crate) fn is_source(&self, peer: IpAddr) -> bool {
+        let source = self.source();
+        source.is_some_and(|source| source.to_canonical() == peer.to_canonical())
+            && self.is_trusted(peer)
+    }
+
+    /// Whether `address` is one of the Trusted relays now.
+    pub(crate) fn is_trusted(&self, address: IpAddr) -> bool {
+        let relays = self.inbound.trusted_relays();
+        relays.peer(address).is_trusted_relay()
+    }
+}
+
 /// The `spam` section: what the filter does with a score and with some files,
 /// whom it believes and whom it learns from.
 #[derive(Clone)]
@@ -450,6 +517,7 @@ pub(crate) struct SpamSettings {
     programs: Handle<String>,
     macros: Handle<String>,
     server_statistics: Handle<bool>,
+    shadow_source: Handle<String>,
 }
 
 impl SpamSettings {
@@ -461,6 +529,7 @@ impl SpamSettings {
             programs: settings.register(SPAM_PROGRAMS),
             macros: settings.register(SPAM_MACROS),
             server_statistics: settings.register(SPAM_SERVER_STATISTICS),
+            shadow_source: settings.register(SPAM_SHADOW_SOURCE),
         }
     }
 
@@ -473,6 +542,15 @@ impl SpamSettings {
         move || FilePolicy {
             programs: rule(&programs),
             macros: rule(&macros),
+        }
+    }
+
+    /// The settings of the Shadow mode, whose source is one of the relays of
+    /// `inbound`.
+    pub(crate) fn shadow(&self, inbound: &SmtpInboundSettings) -> ShadowSettings {
+        ShadowSettings {
+            source: self.shadow_source.clone(),
+            inbound: inbound.clone(),
         }
     }
 

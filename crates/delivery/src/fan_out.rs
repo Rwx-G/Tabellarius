@@ -73,12 +73,15 @@ pub(crate) fn intent_id(record: InboundId) -> Result<IntentId, IntentIdError> {
 
 /// The trace headers of the message with `envelope`, the same for every
 /// account it leads to.
-pub(crate) fn trace_of(envelope: &Envelope) -> Result<(ReturnPath, TraceHeader), TraceError> {
-    let return_path = match &envelope.sender {
+pub(crate) fn trace_of(
+    sender: Option<&str>,
+    received: &[String],
+) -> Result<(ReturnPath, TraceHeader), TraceError> {
+    let return_path = match sender {
         None => ReturnPath::null(),
         Some(address) => ReturnPath::to(address)?,
     };
-    let lines: Vec<&str> = envelope.received.iter().map(String::as_str).collect();
+    let lines: Vec<&str> = received.iter().map(String::as_str).collect();
     Ok((return_path, TraceHeader::new("Received", &lines)?))
 }
 
@@ -381,7 +384,8 @@ impl FanOuts {
             // the record open.
             return Err(flow.left_for().unwrap_or(Cause::Queue).into());
         }
-        let trace = match trace_of(&found.envelope) {
+        let envelope = &found.envelope;
+        let trace = match trace_of(envelope.sender.as_deref(), &envelope.received) {
             Ok((path, received)) => trace_of_mail(&path, &[received]),
             Err(_) => {
                 self.left_out(flow, Cause::RecordDamaged.into());

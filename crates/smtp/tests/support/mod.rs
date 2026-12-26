@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
 use tabellarius_smtp::{
-    Deliver, Envelope, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Server,
-    Site, serve,
+    CopiedRecipient, CopyOutcome, Deliver, Envelope, Event, Guesses, Message, OpenSessions,
+    Outcome, RefusedRecipients, Server, ShadowCopy, Site, serve,
 };
 use tabellarius_spam::{ClientCheck, SenderCheck};
 use tabellarius_store::Spool;
@@ -27,6 +27,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::SMTP_GUESSES_MAX;
 use tabellarius_types::peer::{OriginalClient, Peer, TrustedRelays};
+use tabellarius_types::shadow::unmarked;
 use tabellarius_types::{Clock, ManualClock};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -119,6 +120,15 @@ pub const DIALOGUES: &[(&str, &str)] = &[
          DATA\r\ncaf\u{e9}\r\n.\r\n",
     ),
     (
+        "copies",
+        "EHLO a\r\nXFORWARD ADDR=198.51.100.7 HELO=client.example\r\nMAIL FROM:<a@example.net>\r\n\
+         RCPT TO:<user01@example.org.shadow.invalid>\r\n\
+         RCPT TO:<nobody@elsewhere.example.Shadow.Invalid>\r\nRCPT TO:<user01@example.org>\r\n\
+         DATA\r\nSubject: a\r\n\r\nb\r\n.\r\nMAIL FROM:<>\r\nRCPT TO:<user01@example.org>\r\n\
+         RCPT TO:<user01@example.org.shadow.invalid>\r\nRCPT TO:<user01@shadow.invalid>\r\n\
+         BDAT 3 LAST\r\na\r\nQUIT\r\n",
+    ),
+    (
         "parameters",
         "EHLO a\r\nMAIL FROM:<> BODY=BINARYMIME\r\nMAIL FROM:<> SIZE=1001\r\nMAIL FROM:<> X=1\r\n\
          MAIL FROM:<> REQUIRETLS\r\nMAIL FROM:<> SIZE=1000\r\nMAIL FROM:<a\r\n\
@@ -164,6 +174,8 @@ pub struct FakeSite {
     pub looked_up: Mutex<Vec<Peer>>,
     /// What it was told to write of the recipients refused for a list.
     pub refused: Mutex<Vec<RefusedRecipients>>,
+    /// Who may bring copies: the relay, unless told otherwise.
+    pub copies_from: Mutex<Option<IpAddr>>,
     /// Has every call panic, once `true`.
     pub is_broken: AtomicBool,
 }
@@ -195,6 +207,7 @@ impl FakeSite {
             client_checks: Mutex::new(None),
             looked_up: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
+            copies_from: Mutex::new(Some(RELAY)),
             is_broken: AtomicBool::new(false),
         }
     }
@@ -265,6 +278,11 @@ impl Site for FakeSite {
         self.refused.lock().unwrap().push(refused);
     }
 
+    fn takes_copies(&self, peer: &Peer) -> bool {
+        self.check();
+        peer.is_trusted_relay() && *self.copies_from.lock().unwrap() == Some(peer.address())
+    }
+
     /// Tells whom it was asked about.
     fn peer_pseudonym(&self, peer: IpAddr) -> String {
         self.check();
@@ -298,6 +316,17 @@ pub struct Delivered {
     pub text: Vec<u8>,
 }
 
+/// A copy as it was judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copied {
+    pub id: String,
+    pub received: [String; 3],
+    pub peer: Peer,
+    pub sender: Option<String>,
+    pub recipients: Vec<CopiedRecipient>,
+    pub text: Vec<u8>,
+}
+
 type Answer = Arc<dyn Fn(&Message) -> Outcome + Send + Sync>;
 
 /// A delivery that keeps in memory what it is told to store.
@@ -309,6 +338,9 @@ pub struct FakeDelivery {
     pub gate: Mutex<Option<CancellationToken>>,
     /// How many deliveries came to the gate.
     pub waiting: AtomicUsize,
+    pub judged: Mutex<Vec<Copied>>,
+    /// What becomes of a copy.
+    pub copy_outcome: Mutex<CopyOutcome>,
 }
 
 impl Deliver for FakeDelivery {
@@ -340,6 +372,27 @@ impl Deliver for FakeDelivery {
             Outcome::Stored
         })
     }
+
+    fn judge(&self, copy: ShadowCopy) -> Pin<Box<dyn Future<Output = CopyOutcome> + Send + '_>> {
+        Box::pin(async move {
+            let outcome = *self.copy_outcome.lock().unwrap();
+            let mut text = Vec::new();
+            if outcome == CopyOutcome::NotJudged
+                || copy.text.reader().read_to_end(&mut text).is_err()
+            {
+                return CopyOutcome::NotJudged;
+            }
+            self.judged.lock().unwrap().push(Copied {
+                id: copy.id,
+                received: copy.received,
+                peer: copy.peer,
+                sender: copy.sender,
+                recipients: copy.recipients,
+                text,
+            });
+            outcome
+        })
+    }
 }
 
 /// What a peer heard of a session, and what the session left.
@@ -349,6 +402,8 @@ pub struct Heard {
     pub lines: Vec<String>,
     /// The messages stored, with ids masked.
     pub delivered: Vec<Delivered>,
+    /// The copies judged, with ids masked.
+    pub judged: Vec<Copied>,
     /// What was counted.
     pub events: Vec<Event>,
 }
@@ -395,6 +450,8 @@ impl Stage {
             answer: Mutex::new(Arc::new(|_| Outcome::Stored)),
             gate: Mutex::new(None),
             waiting: AtomicUsize::new(0),
+            judged: Mutex::new(Vec::new()),
+            copy_outcome: Mutex::new(CopyOutcome::Judged),
         });
         let clock = Arc::new(ManualClock::new(NOW_UNIX_MS));
         let certificates = Arc::new(Certificates::default());
@@ -492,9 +549,17 @@ impl Stage {
             }
             message.id = SOME_ID.to_owned();
         }
+        let mut judged = std::mem::take(&mut *self.delivery.judged.lock().unwrap());
+        for copy in &mut judged {
+            for line in lines.iter_mut().chain(&mut copy.received) {
+                *line = line.replace(&copy.id, SOME_ID);
+            }
+            copy.id = SOME_ID.to_owned();
+        }
         Heard {
             lines,
             delivered,
+            judged,
             events: std::mem::take(&mut *self.site.events.lock().unwrap()),
         }
     }
@@ -537,7 +602,15 @@ impl Stage {
             assert!(is_reply, "{line}");
         }
         let acknowledged = heard.lines.iter().filter(|line| line.contains(SOME_ID));
-        assert_eq!(acknowledged.count(), heard.delivered.len(), "{shown}");
+        let taken = heard.delivered.len() + heard.judged.len();
+        assert_eq!(acknowledged.count(), taken, "{shown}");
+        if peer != RELAY {
+            assert_eq!(heard.judged, [], "{shown}");
+        }
+        for recipient in heard.judged.iter().flat_map(|copy| &copy.recipients) {
+            let (_, domain) = recipient.address.rsplit_once('@').expect("a domain");
+            assert!(!domain.is_empty(), "{shown}");
+        }
         for message in &heard.delivered {
             // Whatever a relay says, and nothing anybody else does.
             let sender = &message.envelope.peer;
@@ -565,6 +638,7 @@ impl Stage {
                 let taking = taking.filter(|account| account.state != AccountState::Closed);
                 let taking: Vec<_> = taking.map(|account| account.id).collect();
                 assert!(!taking.is_empty(), "{shown}");
+                assert_eq!(unmarked(domain), None, "a copy is delivered: {shown}");
                 assert_eq!(recipient.accounts, taking, "{shown}");
             }
         }

@@ -321,9 +321,10 @@ impl OpFamily for SpamFamily {
             database: DatabaseKind::Shadow,
             // `is_caught` is of a message that Junk or a refusal kept from somebody,
             // and `is_inboxed` of one that would have come to the Inbox of somebody:
-            // one can be both. `size` is that of the blob and the details.
+            // one can be both. `size` is that of the blob and the details. `id` is
+            // drawn too.
             schema: "CREATE TABLE spam_shadow_messages (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     id INTEGER PRIMARY KEY,
                      at INTEGER NOT NULL,
                      draw INTEGER NOT NULL,
                      is_caught INTEGER NOT NULL,
@@ -355,11 +356,13 @@ impl OpFamily for SpamFamily {
             name: shadow::STATE,
             database: DatabaseKind::Shadow,
             // What each kind of message takes, and the lowest number of those that
-            // left: none comes in from there on.
+            // left: none comes in from there on. `alerted_ms` is for how long the
+            // alert of the end was raised.
             schema: "CREATE TABLE spam_shadow_state (
                      id INTEGER PRIMARY KEY CHECK (id = 1),
                      first_at INTEGER NOT NULL,
                      last_at INTEGER NOT NULL,
+                     alerted_ms INTEGER,
                      rest_messages INTEGER NOT NULL,
                      rest_bytes INTEGER NOT NULL,
                      rest_limit INTEGER NOT NULL,

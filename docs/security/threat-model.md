@@ -406,6 +406,23 @@ Not protected: what is inside compressed or encrypted content, a file of an arch
 
 A fuzzy hash is easy to escape: a paragraph of random words does it. It is one weak sign, and never decides alone.
 
+## Copies of the Shadow mode
+
+While `spam.shadow.source` names a live server, this one judges copies of its mail and delivers none (story 4.15). A test holds each of these, in the crates named at the end of this page and in `sh tests/e2e/run.sh shadow`.
+
+- **Who may bring a copy.** The one address of the setting, while it is a Trusted relay too. From anybody else, and once the mode is off, a marked address is refused before anything is looked up, so it tells nobody which addresses exist. Both settings are marked in the audit log as weakening security. Whoever can send from the address of the live server can fill the sample, and has no more than that: a copy cannot reach a Mailbox. No Hosted domain can end as marked addresses do.
+- **What is kept.** A sample of the mail of people who may have no account here, under a DEK of its own, in no backup, dump or replay. Its report has counts alone. No log, metric or alert has an address or a subject of it.
+- **What it leaves elsewhere.** Nothing. A copy for an address that has an account here is judged with what that account knows, the people and the words, as mail would be. No account learns from it, no author becomes known by it, no text or file of it is noted, and the greylist, the rejection log and the counts of the mail do not have it. A test sends one through every layer that is released, and compares every row of every table but those of the sample.
+- **When it is gone.** The end destroys the key in one batch with the report and the audit entry, then removes the files. The wrapped key stays in the operation log and in the backups until those go, where the Master key would open it: it opens nothing that is left, unless somebody kept a copy of the files of `shadow/`.
+- **Who reads it.** The Administrator, through the Content origin, whose URLs are bound to the sample and open nothing once it ended. Message ids are drawn at random, so a URL of an ended mode names no message of the next.
+- **What leaves the host.** The questions that real mail has asked: the DNS of the sender and the reputation services. The sender can see from them that a second server read the message. Nobody is answered, and no server of a sender is connected to.
+- **When it ends by itself.** The clock is that of the store, which a jump moves little. One that is behind, as at a start before the time is set, makes no mode older. The mode does not end before its alert was raised for the whole of its time while the server ran. So a wrong clock does not destroy the labels.
+- **What the live server risks.** `docs/operations/shadow-mode.md` configures it. Each of its steps looks first for what it stands on, and stops without a change when that is missing. The harness runs each step twice, and each at every wrong moment: before the steps it needs, with one of them left out, and with the way back out of its order.
+  - *Its own mail put off.* A broken table does that. Each is asked before it is put in its place, and none is moved away while the configuration names it.
+  - *A bounce to a stranger.* Postfix sends none for an automatic copy, unless a filter behind the queue loses that on the way. The service by which mail comes back then says it again for each marked address. Nothing is copied before it does, and that is not undone while a copy is under way. For a filter run by a program (`pipe`), nothing is sure to, and the page stops there.
+  - *A copy to another host.* Without the transport of the copies, a marked address would take the default route, a relay of somebody else perhaps. Nothing is copied before it leads to the transport, and that is not undone while a copy is under way.
+  - *A full queue.* A copy is given up at the first failure. When this server hangs, each wait is short, and the page gives the number of messages a day up to which copies cannot hold live mail. The harness computes it from the options of the page.
+
 ## Where the details live
 
 - `crates/crypto/src/lib.rs`: key hierarchy, sealing format, what zeroization covers, what blob ids reveal.
@@ -422,3 +439,4 @@ A fuzzy hash is easy to escape: a paragraph of random words does it. It is one w
 - `crates/audit/src/lib.rs`: what an entry covers, the chain and its end, pseudonyms.
 - `docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md`: AD-5, AD-8, AD-9, AD-10, AD-15, AD-18, AD-27, AD-28, AD-29.
 - `SECURITY.md`: how to report a vulnerability.
+- `crates/smtp/tests/copies.rs`, `crates/delivery/tests/shadow.rs`, `crates/store/src/shadow_tests.rs` and `crates/tabellarius/src/inbound/tests/shadow.rs`: what holds of the copies of the Shadow mode.

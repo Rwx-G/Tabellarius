@@ -18,6 +18,7 @@ use tabellarius_types::limits::{
     ACCOUNT_QUOTA_MAX_BYTES, ALIAS_TARGETS_MAX, CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX,
     SEND_AS_GRANTS_MAX,
 };
+use tabellarius_types::shadow::{COPY_SUFFIX, unmarked};
 
 use crate::accounts::{self, AccountState};
 use crate::aliases;
@@ -131,6 +132,12 @@ pub enum Refusal {
         domain: DomainName,
         /// The rule the derived name breaks.
         rule: InvalidDomainName,
+    },
+    /// The domain ends as the addresses of copies do.
+    #[error("{domain} ends in {COPY_SUFFIX}, the mark of the copies of Shadow mode")]
+    MarkOfCopies {
+        /// It.
+        domain: DomainName,
     },
     /// A name the server derives from the domain is one of its own.
     #[error("{host_name}, which the server needs for {domain}, is a name of the server itself")]
@@ -516,6 +523,9 @@ fn create_domain(
 ) -> Result<CreateDomain, DirectoryError> {
     if hosted(prepare, &name)?.is_some() {
         return Err(Refusal::AlreadyHosted { domain: name }.into());
+    }
+    if unmarked(name.as_str()).is_some() {
+        return Err(Refusal::MarkOfCopies { domain: name }.into());
     }
     let derived = HostSet::derived(&name).map_err(|rule| Refusal::NoDerivedName {
         domain: name.clone(),

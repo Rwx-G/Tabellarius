@@ -84,12 +84,12 @@ impl<const MILLIS: u64> ServerLayer for Silent<MILLIS> {
 
 const ALIGNED: AuthorProof = AuthorProof::Aligned(AlignedBy::SpfAndDkim);
 
-fn told() -> Layers {
+pub(super) fn told() -> Layers {
     Layers::none().then_server(ServerRound::new().with(Told))
 }
 
 /// Its Message-ID tells it from those with another subject.
-fn text(subject: &str) -> String {
+pub(super) fn text(subject: &str) -> String {
     format!(
         "Message-ID: <{}>\r\nSubject: {subject}\r\n\r\nThe text.\r\n",
         message_id(subject)

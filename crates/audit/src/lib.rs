@@ -284,6 +284,10 @@ pub enum Action {
     SpamTextAdd,
     /// A text was taken off this list.
     SpamTextRemove,
+    /// The Shadow mode was ended, and its sample destroyed with the labels: by
+    /// somebody, or by the server at the end of its time. The entry does not say
+    /// what was found, which the report keeps.
+    ShadowEnd,
 }
 
 impl Action {
@@ -323,6 +327,7 @@ impl Action {
             Action::SpamRejectionLogRead => "spam.rejection_log.read",
             Action::SpamTextAdd => "spam.text.add",
             Action::SpamTextRemove => "spam.text.remove",
+            Action::ShadowEnd => "shadow.end",
         }
     }
 }
@@ -342,6 +347,8 @@ pub enum Target {
     SpamRejectionLog,
     /// A text of the list of the spam filter, by its fuzzy hash.
     SpamText(String),
+    /// The sample of the Shadow mode.
+    ShadowSample,
 }
 
 /// The op recording that `action` was done to `target`, for a batch of

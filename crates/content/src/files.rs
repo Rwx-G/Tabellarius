@@ -10,13 +10,13 @@ use hyper::body::{Body, Bytes, Frame, SizeHint};
 use tabellarius_crypto::BlobId;
 use tabellarius_mime::{Decoding, GifFrames};
 use tabellarius_store::{SpoolReader, Store, StoreError};
-use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     CONTENT_FILE_BYTES, CONTENT_IMAGE_PIXELS_MAX, CONTENT_PIECE_BYTES,
 };
 
-use crate::reads::Blob;
+use crate::reads::{Blob, look_at};
 use crate::shares::{Memory, Place, Sent};
+use crate::token::Principal;
 
 /// The memory of an answer and its places.
 pub(crate) struct AnswerMemory {
@@ -45,7 +45,7 @@ impl AnswerMemory {
 #[derive(Clone)]
 pub(crate) struct Reader {
     pub(crate) store: Arc<Store>,
-    pub(crate) account: AccountId,
+    pub(crate) principal: Principal,
     pub(crate) blob: BlobId,
     /// The bytes of the blob.
     pub(crate) size: u64,
@@ -60,11 +60,11 @@ impl Reader {
     pub(crate) async fn read(&mut self, most: usize) -> Result<Vec<u8>, StoreError> {
         let mut decoding = self.decoding;
         let memory = Arc::clone(&self.memory);
-        let looked = self.store.look_at_blob(
-            self.account,
-            self.blob,
-            self.size,
-            std::future::ready(memory),
+        let looked = look_at(
+            &self.store,
+            self.principal,
+            (self.blob, self.size),
+            memory,
             move |bytes, _memory| {
                 let mut piece = Vec::with_capacity(most);
                 let mut blob = Blob(bytes);
@@ -114,7 +114,7 @@ type Reading = Pin<Box<dyn Future<Output = Result<(Source, Vec<u8>), StoreError>
 
 /// What is asked while an answer is sent, before each piece.
 pub(crate) trait Watch: Send {
-    /// Whether the messages of the account may still be read.
+    /// Whether the messages of the principal may still be read.
     fn may_go_on(&self) -> bool;
 
     /// Told why a piece could not be read.

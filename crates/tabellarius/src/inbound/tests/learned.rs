@@ -22,7 +22,13 @@ const WANTED: &str = "From: Friend <a@friend.example>\r\nSubject: Lunch\r\n\r\n\
 impl Stage {
     /// Has the account learn from the message `text`, of which its verdict kept what
     /// nobody could find out again, as often as makes it sure.
-    async fn learn(&self, text: &str, verdict: &VerdictRecord, label: Label, first: u64) {
+    pub(super) async fn learn(
+        &self,
+        text: &str,
+        verdict: &VerdictRecord,
+        label: Label,
+        first: u64,
+    ) {
         let message = tabellarius_mime::read(text.as_bytes());
         let said = Said {
             message: &message,

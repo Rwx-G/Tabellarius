@@ -6,7 +6,8 @@
 # `host-files` is what docs/operations/interim-host.md copies to a host, and
 # `host` such a host: systemd, without those files, which `run.sh host` gives
 # it. `mail-reader` is what writes out the mail such a host holds. The target
-# `imaptest` is the server beside the IMAP tester of Dovecot.
+# `imaptest` is the server beside the IMAP tester of Dovecot, and `shadow` the
+# server beside a Postfix and an amavis, whose mail is copied to it.
 ARG CI_IMAGE
 
 # The cache of builds is the same for every copy of the repository on a
@@ -87,6 +88,18 @@ STOPSIGNAL SIGRTMIN+3
 # it can write, and mounts that propagate, by which a service gets its
 # credentials.
 CMD ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && mount --make-rshared / && exec /lib/systemd/systemd"]
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS shadow
+RUN set -eu; \
+    echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections; \
+    echo "postfix postfix/mailname string live.test" | debconf-set-selections; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        amavisd-new ca-certificates curl openssl postfix python3 spamassassin; \
+    rm -rf /var/lib/apt/lists/*; \
+    useradd --system --uid 10001 tabellarius
+COPY --from=build /usr/local/bin/tabellarius /usr/local/bin/tabellarius
+ENV MALLOC_ARENA_MAX=2
 
 # imaptest links the libraries of Dovecot, which are built first. Nobody signs
 # what is fetched: the archive of Dovecot is the one whose SHA-256 was written

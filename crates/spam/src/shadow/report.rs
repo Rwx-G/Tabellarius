@@ -60,6 +60,12 @@ counted! {
     /// Those that failed: the layer, a space, the name of the
     /// [cause](crate::Cause).
     NotEvaluated = "not-evaluated",
+    /// The copies that are not among those judged, by the name of the
+    /// [cause](super::Missed).
+    Missed = "missed",
+    /// The times a copy found the sample gone though the mode was on: the server
+    /// was restored from a backup, which does not have it.
+    Restored = "restored",
 }
 
 /// One count of one week.

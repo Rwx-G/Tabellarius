@@ -48,6 +48,8 @@ mod pseudonyms;
 mod registry;
 mod secrets;
 mod settings;
+mod shadow;
+mod shadow_reports;
 mod spam;
 mod spam_reports;
 mod supervisor;
@@ -74,6 +76,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use tabellarius_admin::{
     AccountChange, AuditVerification, IssuedLink, MessageName, MessagePlace, RejectionSearch,
+    ShadowSample,
 };
 
 use crate::admin_client::{AdminClient, ClientError, OneLine};
@@ -81,7 +84,7 @@ use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, CertificatesCommand, Command, CommandLine, ConfigCommand, DnsCommand,
     DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText,
-    ReputationCommand, ReputationKeyCommand, SpamCommand, SpamTextCommand,
+    ReputationCommand, ReputationKeyCommand, ShadowCommand, SpamCommand, SpamTextCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -240,6 +243,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Account { command } => administer_accounts(&server, command),
         AdminCommand::Alias { command } => administer_aliases(&server, command),
         AdminCommand::Spam { command } => show_spam(&server, command),
+        AdminCommand::Shadow { command } => administer_shadow(&server, command),
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
@@ -332,6 +336,31 @@ fn show_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Failed> 
             }
             SpamTextCommand::List => print(spam_reports::Texts(&server.spam_texts()?)),
         },
+    }
+}
+
+fn administer_shadow(server: &AdminClient, command: &ShadowCommand) -> Result<(), Failed> {
+    match command {
+        ShadowCommand::Status => print(shadow_reports::Status(&server.shadow()?)),
+        ShadowCommand::End { yes, lost, reason } => {
+            let not_ended = |problem: &dyn std::fmt::Display| Failed {
+                status: exit_status::FAILURE,
+                problem: format!("Shadow mode was not ended: {problem}"),
+            };
+            let status = server.shadow()?;
+            // Without a sample the server says so.
+            if !yes && status.sample != ShadowSample::None {
+                let mut interruptions =
+                    Interruptions::watch().map_err(|error| not_ended(&error))?;
+                let question = shadow_reports::question(&status);
+                let answer = prompt::confirmed(&mut interruptions, question);
+                if !answer.map_err(|error| not_ended(&error))? {
+                    return Err(not_ended(&"nobody said yes"));
+                }
+            }
+            let ended = server.end_shadow(*lost, reason.text.as_deref())?;
+            print(shadow_reports::Ended(&ended))
+        }
     }
 }
 

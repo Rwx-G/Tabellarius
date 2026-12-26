@@ -26,10 +26,11 @@ use tabellarius_admin::{
     MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT,
     PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH,
     REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal,
-    ReputationKeyChange, ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SPAM_REJECTIONS_PATH,
-    SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView, SettingChange,
-    SettingChanged, SettingView, SpamTextAddition, SpamTextList, SpamTextView, StandingView,
-    Status, TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
+    ReputationKeyChange, ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH,
+    SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView,
+    SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding, ShadowStatus,
+    SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status, TARGETS_SEGMENT, UseView,
+    VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
 };
 use tabellarius_spam::TextHash;
 use tabellarius_types::address::Address;
@@ -481,6 +482,25 @@ impl AdminClient {
         reason: Option<&str>,
     ) -> Result<SpamTextView, ClientError> {
         self.remove(&format!("{SPAM_TEXTS_PATH}/{hash}"), reason)
+    }
+
+    /// How the Shadow mode stands.
+    pub(crate) fn shadow(&self) -> Result<ShadowStatus, ClientError> {
+        self.call(Method::GET, SHADOW_PATH, Bytes::new())
+    }
+
+    /// Ends the Shadow mode for `reason`, though its sample cannot be read when
+    /// `may_be_lost`.
+    pub(crate) fn end_shadow(
+        &self,
+        may_be_lost: bool,
+        reason: Option<&str>,
+    ) -> Result<ShadowEnd, ClientError> {
+        let ending = ShadowEnding {
+            may_be_lost,
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::DELETE, SHADOW_PATH, &ending)
     }
 
     /// Makes `change` to the account at `address` for `reason`.

@@ -82,6 +82,11 @@
 //!   that waits for longer than
 //!   [`INBOUND_WAIT_ALERT`](tabellarius_types::limits::INBOUND_WAIT_ALERT).
 //!
+//! # Copies of mail another server delivers
+//!
+//! [`Delivery::judge_copy`] says what would become of a [`ShadowCopy`], for the
+//! Shadow mode. It writes nothing, and nothing here makes a delivery of one.
+//!
 //! Each error may be logged: none holds an address, a subject, a file name
 //! or other text of a message. Those of the store may name an account, a
 //! blob, an op or a file of the data directory, by the ids the server gave
@@ -107,6 +112,7 @@ mod outgoing;
 mod pipeline;
 mod read_again;
 mod reception;
+mod shadow;
 mod silences;
 mod steps;
 mod tasks;
@@ -124,5 +130,6 @@ pub use pipeline::{
 };
 pub use read_again::read_message;
 pub use reception::{Destination, Receipt, ReceiveError, ReceivedMail, Reception};
+pub use shadow::{CopiedRecipient, JudgedCopy, ShadowCopy};
 pub use steps::{Origin, Step};
 pub use trace::{ReturnPath, TraceError, TraceHeader};

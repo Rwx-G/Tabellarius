@@ -443,6 +443,23 @@ async fn a_domain_whose_derived_names_cannot_exist_is_refused() {
     stop(store, directory).await;
 }
 
+/// Its mail would be taken for copies.
+#[tokio::test]
+async fn a_domain_that_ends_as_the_copies_do_is_refused() {
+    let site = Site::new("mark");
+    let (store, directory) = site.start().await;
+    let marked = format!("org{}", tabellarius_types::shadow::COPY_SUFFIX);
+    let refused = refusal(add(&directory, &store, &marked).await);
+    let expected = Refusal::MarkOfCopies {
+        domain: name(&marked),
+    };
+    assert_eq!(refused, expected);
+    add(&directory, &store, "shadow.example")
+        .await
+        .expect("added");
+    stop(store, directory).await;
+}
+
 #[tokio::test]
 async fn an_address_leads_where_its_domain_and_local_part_say() {
     let site = Site::new("resolve");

@@ -118,7 +118,9 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
         | AlertKind::BlocklistCode
         | AlertKind::ReputationTest
         | AlertKind::CertificateExpiry
-        | AlertKind::DnsRecord => true,
+        | AlertKind::DnsRecord
+        | AlertKind::ShadowCopies
+        | AlertKind::ShadowEnd => true,
     };
     Ok(checked.then_some(key))
 }

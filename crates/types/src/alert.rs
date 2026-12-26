@@ -154,6 +154,16 @@ pub enum Alert {
         /// others.
         since_unix_ms: i64,
     },
+    /// The Shadow mode is on and no copy comes.
+    ShadowCopiesMissing {
+        /// When the last one came, UTC Unix milliseconds; none when none did.
+        last_at_unix_ms: Option<i64>,
+    },
+    /// The Shadow mode ends soon by itself, with its sample.
+    ShadowEndsSoon {
+        /// When, UTC Unix milliseconds.
+        at_unix_ms: i64,
+    },
 }
 
 /// The names of a certificate an alert gives one by one: the text of an
@@ -191,6 +201,8 @@ impl Alert {
                 since_unix_ms,
                 ..
             } => AlertKey::dns_record(group, *since_unix_ms),
+            Alert::ShadowCopiesMissing { .. } => AlertKey::shadow_copies(),
+            Alert::ShadowEndsSoon { .. } => AlertKey::shadow_end(),
         }
     }
 
@@ -211,7 +223,9 @@ impl Alert {
             | Alert::InboundRecordsUnread { .. }
             | Alert::InboundRecordsFull
             | Alert::DnsValidationUnavailable { .. }
-            | Alert::UnusableBlocklistCode { .. } => false,
+            | Alert::UnusableBlocklistCode { .. }
+            | Alert::ShadowCopiesMissing { .. }
+            | Alert::ShadowEndsSoon { .. } => false,
         }
     }
 }
@@ -329,6 +343,21 @@ impl fmt::Display for Alert {
                     records.join("; ")
                 )
             }
+            Alert::ShadowCopiesMissing { last_at_unix_ms } => {
+                formatter.write_str("Shadow mode is on and ")?;
+                match last_at_unix_ms {
+                    None => formatter.write_str("no copy came yet")?,
+                    Some(at) => write!(formatter, "no copy came since {}", Utc(*at))?,
+                }
+                formatter.write_str(
+                    ": look at the configuration of the live server, or empty the setting `spam.shadow.source`",
+                )
+            }
+            Alert::ShadowEndsSoon { at_unix_ms } => write!(
+                formatter,
+                "Shadow mode ends on {} and its sample is destroyed then, with its labels: label what is left before, or end it now with `tabellarius admin shadow end`",
+                Utc(*at_unix_ms)
+            ),
         }
     }
 }
@@ -365,11 +394,15 @@ pub enum AlertKind {
     CertificateExpiry,
     /// [`Alert::DnsRecordAwaited`].
     DnsRecord,
+    /// [`Alert::ShadowCopiesMissing`].
+    ShadowCopies,
+    /// [`Alert::ShadowEndsSoon`].
+    ShadowEnd,
 }
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 12] = [
+    pub const ALL: [AlertKind; 14] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -382,6 +415,8 @@ impl AlertKind {
         AlertKind::ReputationTest,
         AlertKind::CertificateExpiry,
         AlertKind::DnsRecord,
+        AlertKind::ShadowCopies,
+        AlertKind::ShadowEnd,
     ];
 
     /// The stored name, never changed once an alert may carry it.
@@ -399,6 +434,8 @@ impl AlertKind {
             AlertKind::ReputationTest => "reputation-test",
             AlertKind::CertificateExpiry => "certificate-expiry",
             AlertKind::DnsRecord => "dns-record",
+            AlertKind::ShadowCopies => "shadow-copies",
+            AlertKind::ShadowEnd => "shadow-end",
         }
     }
 
@@ -520,6 +557,16 @@ impl AlertKey {
             AlertKind::DnsRecord,
             format!("{group} since {}", Utc(since_unix_ms)),
         )
+    }
+
+    /// The copies of the Shadow mode.
+    pub fn shadow_copies() -> Self {
+        Self::new(AlertKind::ShadowCopies, "")
+    }
+
+    /// The end of the Shadow mode.
+    pub fn shadow_end() -> Self {
+        Self::new(AlertKind::ShadowEnd, "")
     }
 
     /// The kind of condition.

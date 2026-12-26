@@ -417,6 +417,41 @@ impl Filter {
         }
     }
 
+    /// Where a copy for recipients that lead to no account would go, by what the
+    /// server layers found: those of the accounts, and what protects the mail of
+    /// one, count as not evaluated ([`Cause::NoAccount`]).
+    pub fn judge_without_account(&self, of_the_server: &ServerFindings) -> AccountVerdict {
+        let mut findings = AccountFindings::default();
+        let of_the_accounts = self.rounds.account.iter().flatten();
+        let protection = self.rounds.protection.iter();
+        let names = of_the_accounts
+            .map(|layer| layer.name)
+            .chain(protection.map(|protection| protection.name));
+        let failures = names.map(|layer| {
+            let cause = Cause::NoAccount;
+            findings.untold(layer, cause);
+            LayerFailure { layer, cause }
+        });
+        let failures = failures.collect();
+        let thresholds = (self.thresholds)();
+        let filed = filing(
+            of_the_server.withheld(),
+            of_the_server.found.files_to_junk,
+            of_the_server.score(),
+            thresholds.junk,
+        );
+        let decision = match filed {
+            Filing::Inbox => Decision::Inbox,
+            Filing::Junk | Filing::JunkUnlessProtected => Decision::Junk,
+        };
+        AccountVerdict {
+            decision,
+            record: VerdictRecord::of(of_the_server, &findings, thresholds, decision, false),
+            is_unsure: false,
+            failures,
+        }
+    }
+
     /// Whether the author of `mail` may be somebody one of `accounts` knows.
     async fn is_perhaps_known(
         &self,

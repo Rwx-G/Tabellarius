@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::Router;
 use rustix::fs::Mode;
 use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, published_through};
-use tabellarius_admin::Admin;
+use tabellarius_admin::{Admin, ShadowSource};
 use tabellarius_alert::Alerts;
 use tabellarius_auth::{Auth, BreachedPasswords};
 use tabellarius_config::{Ignored, Settings, SettingsRegistry};
@@ -68,8 +68,10 @@ use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
 use crate::settings::{
     AcmeSettings, AuthLimitsSettings, ContentSettings, MtaStsSettings, ReputationSettings,
-    Sections, ServerSettings, SmtpInboundSettings, SpamSettings, TlsSettings, content_host_refusal,
+    Sections, ServerSettings, ShadowSettings, SmtpInboundSettings, SpamSettings, TlsSettings,
+    content_host_refusal, shadow_source_refusal,
 };
+use crate::shadow::{Shadow, Turns, Writing};
 use crate::spam::{self, RejectionLog};
 use crate::{dns_status, exit_status, logging, maintenance, secrets, watchdog};
 
@@ -433,6 +435,17 @@ impl Server {
             Arc::clone(&delivery),
             Arc::clone(&directory),
         ));
+        let shadow = Arc::new(Shadow {
+            store: Arc::clone(store),
+            delivery: Arc::clone(&delivery),
+            settings: Arc::clone(&settings),
+            source: self.spam.shadow(&self.smtp_inbound),
+            clock: Arc::clone(&self.clock),
+            metrics: Arc::clone(&self.metrics),
+            turns: Turns::default(),
+            missed: Arc::default(),
+            writing: Writing::default(),
+        });
         let smtp = Smtp::new(
             InboundSite {
                 directory: Arc::clone(&directory),
@@ -448,6 +461,7 @@ impl Server {
                         pseudonyms: Arc::clone(&self.pseudonyms),
                         metrics: Arc::clone(&self.metrics),
                     },
+                    Arc::clone(&shadow),
                 )),
             },
             smtp_tls,
@@ -495,6 +509,7 @@ impl Server {
         let metrics = Arc::clone(&self.metrics);
         let reputation = self.reputation.clone();
         let names = directory.hosts();
+        let (relays, copies) = (self.smtp_inbound.clone(), shadow.source.clone());
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
             settings: Arc::clone(&settings),
@@ -510,7 +525,16 @@ impl Server {
             reputation: Arc::clone(&services),
             setting_refusal: Box::new(move |key, value| {
                 content_host_refusal(key, value, &names.borrow())
+                    .or_else(|| shadow_source_refusal(key, value, &relays.trusted_relays()))
             }),
+            shadow: ShadowSource {
+                key: ShadowSettings::KEY,
+                read: Box::new(move || {
+                    let source = copies.source()?;
+                    Some((source, copies.is_trusted(source)))
+                }),
+                missed: Arc::clone(&shadow.missed),
+            },
         });
         let api = dns_status::add_to(api, Arc::clone(&dns));
         let mut background = JoinSet::new();
@@ -576,6 +600,13 @@ impl Server {
                 settings.changes(),
             ),
         ));
+        background.spawn(job("shadow", stop.child_token(), {
+            let alerts = Arc::clone(alerts) as Arc<dyn AlertSink>;
+            async move {
+                shadow.announce().await;
+                shadow.watch(alerts).await;
+            }
+        }));
         background.spawn(job("acme", stop.child_token(), issuance.run()));
         background.spawn(job(
             "secrets",
