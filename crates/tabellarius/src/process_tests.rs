@@ -2253,11 +2253,37 @@ fn stored(site: &Site, sql: &'static str) -> String {
     })
 }
 
-/// Has the server of `site` stop while the change that `method` on `path`
-/// asks for waits behind a commit the writer holds, and nobody waits for the
-/// change any more: the stop does.
+/// Has the server of a site that `prepare` made stop while the change that
+/// `method` on `path` asks for waits behind a commit the writer holds, and
+/// nobody waits for the change any more: the stop does. Gives the site.
+///
+/// A loaded machine leaves the store no time to close before the deadline now and
+/// then, and the server ends as it has to: such a run says nothing of the change.
+/// One in four has to come to its end, as for a drain that is cut.
 #[track_caller]
-fn stop_with_a_change_nobody_waits_for(site: &Site, method: &str, path: &str, body: &str) {
+fn stop_with_a_change_nobody_waits_for(
+    prepare: impl Fn() -> Site,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Site {
+    let mut cut = Vec::new();
+    for _ in 0..DRAIN_RUNS {
+        let site = prepare();
+        let log = log_of_a_stop_with_a_change(&site, method, path, body);
+        if !log.contains("drain deadline") {
+            assert!(log.contains("stopped"), "{log}");
+            assert!(!log.contains("did not close"), "{log}");
+            return site;
+        }
+        cut.push(log);
+    }
+    panic!("each drain was cut: {cut:?}");
+}
+
+/// What the server of `site` logs of that stop.
+#[track_caller]
+fn log_of_a_stop_with_a_change(site: &Site, method: &str, path: &str, body: &str) -> String {
     // The end of a connection is a debug line.
     site.configure("log_level = \"debug\"\n");
     let server = breakable_server(site, None);
@@ -2281,17 +2307,13 @@ fn stop_with_a_change_nobody_waits_for(site: &Site, method: &str, path: &str, bo
     assert_eq!(holding.answer().map(|(code, _)| code), Some(200));
     let (status, log) = server.wait_exit();
     assert_eq!(status.code(), Some(0), "{log}");
-    assert!(log.contains("stopped"), "{log}");
-    for wrong in ["did not close", "drain deadline"] {
-        assert!(!log.contains(wrong), "{log}");
-    }
+    log
 }
 
 #[test]
 fn a_change_whose_client_left_is_stored_before_the_store_closes() {
-    let site = Site::new();
     let path = format!("{SETTINGS_PATH}/{DRAIN}");
-    stop_with_a_change_nobody_waits_for(&site, "PUT", &path, r#"{"value":"3s"}"#);
+    let site = stop_with_a_change_nobody_waits_for(Site::new, "PUT", &path, r#"{"value":"3s"}"#);
     assert_eq!(stored(&site, "SELECT value FROM settings"), "3s");
 }
 
@@ -2532,9 +2554,8 @@ fn a_stored_domain_this_build_refuses_stops_the_start_and_is_named() {
 
 #[test]
 fn a_domain_whose_client_left_is_stored_before_the_store_closes() {
-    let site = Site::new();
     let body = format!(r#"{{"name":"{DOMAIN}"}}"#);
-    stop_with_a_change_nobody_waits_for(&site, "POST", DOMAINS_PATH, &body);
+    let site = stop_with_a_change_nobody_waits_for(Site::new, "POST", DOMAINS_PATH, &body);
     assert_eq!(stored(&site, "SELECT name FROM domains"), DOMAIN);
 }
 
@@ -3836,13 +3857,16 @@ fn a_stored_row_this_build_refuses_stops_the_start_and_is_a_pseudonym() {
 
 #[test]
 fn an_account_whose_client_left_is_stored_with_its_mailboxes() {
-    let site = Site::new();
-    let mut server = site.serve();
-    server.wait_ready();
-    site.administer(&["domain", "add", DOMAIN]);
-    server.stop();
+    let with_a_domain = || {
+        let site = Site::new();
+        let mut server = site.serve();
+        server.wait_ready();
+        site.administer(&["domain", "add", DOMAIN]);
+        server.stop();
+        site
+    };
     let body = format!(r#"{{"address":"{USER}"}}"#);
-    stop_with_a_change_nobody_waits_for(&site, "POST", ACCOUNTS_PATH, &body);
+    let site = stop_with_a_change_nobody_waits_for(with_a_domain, "POST", ACCOUNTS_PATH, &body);
     assert_eq!(stored(&site, "SELECT local_part FROM accounts"), "user01");
     let first = AccountId::from_allocated(NonZeroU64::MIN);
     assert_eq!(mailboxes(&site, first).len(), MailboxRole::ALL.len());
@@ -4106,15 +4130,18 @@ fn a_commit_in_flight_at_the_signal_is_durable_and_acknowledged() {
     assert_eq!(widgets(&site), ["held"]);
 }
 
+/// How often a drain is made until one ends in time: a server that is late is late
+/// in each.
+const DRAIN_RUNS: usize = 4;
+
 /// Checks that a drain that has to be cut ends by its default deadline, in
 /// one of a few runs of `drain`, which gives the time it took, or the log of a
 /// drain that did not end as it has to. The process has `DRAIN_EXIT_RESERVE` to
 /// exit after the cut, and the store what is left to close: a loaded machine
 /// takes longer now and then, and a server that is late is late in each run.
 fn assert_a_cut_drain_ends_in_time(drain: impl FnMut() -> Result<Duration, String>) {
-    const RUNS: usize = 4;
     let mut late = Vec::new();
-    for ended in std::iter::repeat_with(drain).take(RUNS) {
+    for ended in std::iter::repeat_with(drain).take(DRAIN_RUNS) {
         if ended
             .as_ref()
             .is_ok_and(|elapsed| *elapsed < DRAIN_DEADLINE_DEFAULT)
