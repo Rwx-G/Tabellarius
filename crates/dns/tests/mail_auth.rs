@@ -136,8 +136,9 @@ async fn spf_is_evaluated_through_the_resolver() {
     }
 }
 
-#[tokio::test]
-async fn an_evaluation_outlives_the_resolver_it_started_with() {
+/// A nameserver, and a resolver that was asked about `secure.test`, with the
+/// most its caches held.
+async fn asked_once() -> (Nameserver, Arc<Dns>, Arc<AtomicU64>) {
     let server = Nameserver::start().await;
     let highest = Arc::new(AtomicU64::new(0));
     let (dns, _, _) = server.resolver_reporting(Box::new({
@@ -147,23 +148,48 @@ async fn an_evaluation_outlives_the_resolver_it_started_with() {
         }
     }));
     assert_eq!(dns.check().await, Validation::Available);
-    let dns = Arc::new(dns);
-    let first = server.times_asked("secure.test.", DnsRecordType::A);
     dns.lookup("secure.test", DnsRecordType::A).await;
+    (server, Arc::new(dns), highest)
+}
 
-    let held = server.hold("mx.mail.test.", DnsRecordType::A);
-    let evaluation = tokio::spawn(spf(Arc::clone(&dns), "192.0.2.25", "a@mail.test"));
-    held.asked().await;
-    for number in 0..DNS_CACHED_QUESTIONS_MAX {
+/// Asks about names from the one at `number` on until a resolver with empty caches
+/// took over, which asks about `secure.test` again; says how many that took.
+async fn fill_from(number: usize, server: &Nameserver, dns: &Dns) -> usize {
+    let times = || server.times_asked("secure.test.", DnsRecordType::A);
+    let before = times();
+    for asked in 0..=DNS_CACHED_QUESTIONS_MAX {
+        dns.lookup("secure.test", DnsRecordType::A).await;
+        if times() > before {
+            return asked;
+        }
+        let name = format!("n{}.test", number + asked);
+        dns.lookup(&name, DnsRecordType::A).await;
+    }
+    panic!("no resolver took over");
+}
+
+#[tokio::test]
+async fn an_evaluation_outlives_the_resolver_it_started_with() {
+    // Few enough that the held question has its answer in time on a machine that
+    // does other things too, and more than the evaluation asks.
+    const LEFT: usize = 16;
+    let (server, dns, _) = asked_once().await;
+    let enough = fill_from(0, &server, &dns).await;
+
+    let (server, dns, highest) = asked_once().await;
+    let times = || server.times_asked("secure.test.", DnsRecordType::A);
+    let before = times();
+    for number in 0..enough - LEFT {
         dns.lookup(&format!("n{number}.test"), DnsRecordType::A)
             .await;
     }
     dns.lookup("secure.test", DnsRecordType::A).await;
-    assert_eq!(
-        server.times_asked("secure.test.", DnsRecordType::A),
-        first + 2,
-        "a resolver with empty caches took over"
-    );
+    assert_eq!(times(), before, "the first resolver has room left");
+
+    let held = server.hold("mx.mail.test.", DnsRecordType::A);
+    let evaluation = tokio::spawn(spf(Arc::clone(&dns), "192.0.2.25", "a@mail.test"));
+    held.asked().await;
+    fill_from(enough - LEFT, &server, &dns).await;
     held.release();
     assert_eq!(evaluation.await.expect("ended"), SpfResult::Pass);
     let highest = highest.load(Ordering::Relaxed);
