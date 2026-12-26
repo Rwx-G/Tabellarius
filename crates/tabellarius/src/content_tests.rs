@@ -1695,8 +1695,10 @@ async fn a_full_disk_is_no_damage() {
     for url in [stage.page(&short), stage.download(&long, None)] {
         assert_eq!(stage.get(url.as_str()).await.status(), StatusCode::OK);
     }
-    drop(file);
-    std::fs::remove_file(&filler).expect("space back");
+    // Emptied, not only removed: a process that another test starts has the
+    // file open for a moment.
+    file.set_len(0).expect("space back");
+    std::fs::remove_file(&filler).expect("removed");
     let response = stage.get(stage.page(&long).as_str()).await;
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
