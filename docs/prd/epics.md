@@ -3617,6 +3617,10 @@ So that I can rehearse the Cutover until the import is clean.
 **When** the dry run completes
 **Then** its report is reviewed by the owner, which meets the "dry-run import completes" half of the week-16 checkpoint (PRD §12)
 
+**Given** accounts whose filter the bootstrap of Story 6.5 trained
+**When** the import is clean
+**Then** Shadow mode runs again on live traffic, with a new sample and a new report, since a filter that has learned judges otherwise than the one of epic 4 (decided by the owner, 2026-12-27)
+
 ## Epic 7: Install a healthy host
 
 An Operator installs the server through a guided setup, from the command line or a first-run page, with a host Preflight that blocks a broken host; gets the Master key as a systemd encrypted credential and proves the Recovery bundle works; publishes generated DNS records shown as a diff against what each Hosted domain already publishes; verifies them and the setup test message; and can run the web interfaces behind a reverse proxy. Daily DNS drift re-checks and their notifications are `MVP-A+` (FR-5, FR-90) and land in epic 15.
@@ -6133,6 +6137,34 @@ So that I learn about certificate, queue, backup, blocklist, disk and clock prob
 **And** `notify` keeps its watermark in `global.db` and makes its deliveries into local Mailbox accounts idempotent through intents (AD-27) targeting their account databases, since the op registry refuses a consumer that reads a server database and writes account databases; otherwise that registry rule is revisited in this story (from story 1.14)
 **And** `notify`, the first consumer added to a server whose op log verified backups may already have truncated, starts from a snapshot (bootstrap) or from an explicit operator decision to start at the truncation floor, never part way, and every later consumer starts the same way (from story 1.14)
 
+### Story 13.9: Read untrusted pages and files in a process that can be killed
+
+As an Operator,
+I want the HTML, the style sheets and the attachments of a message read outside of the server process, under a deadline that holds,
+So that a message made to hang or exhaust a parser costs that one reading, and never a thread or the memory of the server I put into service.
+
+**Covers:** NFR-17, FR-67
+
+_Why it is here._ Until this story, pages and files are read on threads of the server, under limits the parsers check themselves. A thread cannot be ended from outside, so a parser that stops checking keeps it. Pictures already are read in the sandbox role. The owner asked for this before the Cutover (2026-12-27, from epic 4).
+
+**Acceptance Criteria:**
+
+**Given** the HTML, a style sheet or an attachment of a message
+**When** the server parses it, for a verdict or for a page it serves
+**Then** the parsing runs in the sandbox role, as that of pictures does, and the server process only takes its bounded result
+
+**Given** a reading that passes its deadline or its memory
+**When** the limit is reached
+**Then** the process is killed, its memory is back, and the server goes on; mail is still delivered, with that reading recorded as not done, and a page is refused with a message rather than served uncleaned
+
+**Given** a parser made to loop, to allocate without end and to abort, in a test build
+**When** the PR tier sends each one a message
+**Then** the message is delivered, the next one is judged by every layer, and no thread or process is left
+
+**Given** the throughput, latency, memory and cost tiers
+**When** they run with the reading outside of the server
+**Then** the limits they hold today still pass, and the cost of the change is recorded in `docs/testing.md`
+
 ## Epic 14: Run the Cutover
 
 The owner moves their real domain from Modoboa within a bounded window: a Cutover checklist computed from the server's own evidence says when the gate holds (Preflight, imports, certificates, Shadow mode SM-3, restore drill SM-2, relay switch, DNS), the sequence never delivers a message on both servers, and a rollback path stays open until the post-Cutover spam measurement (SM-4) completes.
@@ -6173,6 +6205,7 @@ So that I switch the MX records only when every gate condition holds, without tr
 **Given** the item "Shadow mode target met over at least two weeks"
 **When** it is evaluated from the Shadow mode report (FR-35)
 **Then** it passes only when the report covers at least 14 days, the labeled sample holds at least 300 messages including at least 50 spam, missed spam is at most one per week, and no Known correspondent mail is classified as spam (SM-3)
+**And** the report is of a Shadow mode run that began after the import bootstrap of Story 6.5 (from story 6.6)
 
 **Given** the item "dry-run import clean"
 **When** it is evaluated

@@ -62,7 +62,7 @@ The planning documents are complete; the user and operator documentation is writ
 | [PRD](docs/prd/prd-tabellarius-2026-12-06/prd.md) | Every functional and non-functional requirement, the release gates, success metrics, risks and open questions |
 | [Architecture](docs/prd/architecture/architecture-tabellarius-2026-12-06/ARCHITECTURE-SPINE.md) | The architecture decisions that keep separately built parts consistent: layers, data ownership, encryption, sessions, the stack, and the spike results that amended them |
 | [UX design](docs/prd/ux-designs/ux-tabellarius-2026-12-06/DESIGN.md), [UX behavior](docs/prd/ux-designs/ux-tabellarius-2026-12-06/EXPERIENCE.md) | The visual identity and the behavior of the setup page, Admin console, Account portal and Webmail, with key-screen mockups |
-| [Epics and stories](docs/prd/epics.md) | 18 epics and 205 stories in five delivery slices, with acceptance criteria |
+| [Epics and stories](docs/prd/epics.md) | 18 epics and 206 stories in five delivery slices, with acceptance criteria |
 | [Sprint status](docs/stories/sprint-status.yaml) | The state of every story |
 | [Testing](docs/testing.md) | The CI tiers, seeds, golden fixtures, Miri, fuzzing and coverage, for contributors |
 | [CHANGELOG](CHANGELOG.md) | Release history |
