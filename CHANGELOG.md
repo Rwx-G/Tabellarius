@@ -100,4 +100,5 @@ Author: Romain G.
 - After a clock that jumped ahead by more than an hour, as when a virtual machine was suspended, the server goes on deleting what is past its time (old sign-ins, alerts, refusals, records of changes) once the clock kept its new time for an hour, a day of it each hour, and no longer only after a restart. After a clock that ran ahead and was set right, nothing is deleted before its time.
 - A sign-in the server cannot judge is an error in the log once an hour, not each time.
 - `tabellarius admin alerts list` no longer says that an older alert is not shown when a new one is stored while it reads them.
+- A mail client that changes flags over IMAP (`STORE`) while another one removes the same message is told that it is gone, `NO [EXPUNGEISSUED]`. It could be answered `OK` without the flags it asked for, when the message left just after the change.
 - The maintenance no longer fails, nor makes a session fail, when every read connection of a database is in use: it waits for its turn, and it lists the blobs before it takes a connection.

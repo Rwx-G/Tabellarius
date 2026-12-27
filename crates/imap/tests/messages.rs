@@ -14,11 +14,11 @@ use std::time::Duration;
 use client::{Client, Site, USER, user};
 use mail_store::{MailStore, account};
 use support::Stage;
-use tabellarius_store::{DatabaseName, MailboxKey, PausePoint, Store};
+use tabellarius_store::{DatabaseName, MailboxKey, MailboxOp, PausePoint, Store};
 use tabellarius_types::actor::Origin;
 use tabellarius_types::limits::{
     IMAP_COPY_MESSAGES_MAX, IMAP_LONG_COMMANDS_PER_ACCOUNT_MAX, MAIL_OP_MESSAGES_MAX,
-    MESSAGE_KEYWORDS_MAX,
+    MESSAGE_KEYWORDS_MAX, STORE_READ_POOL_CONNECTIONS,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -222,6 +222,85 @@ async fn messages_that_another_client_removed_are_told_when_the_numbers_may_chan
     assert_eq!(answer, GONE);
     client.hear("NOOP").await;
     assert_eq!(state(&site, "Archive").await, "");
+}
+
+/// What the client is told after its `command`, when the second message leaves
+/// INBOX once the flags are changed and before they are read for the answer.
+async fn told_when_the_second_leaves_before_the_answer(command: &str) -> (Vec<String>, String) {
+    let (site, mut client, _) = with_two(2).await;
+    let store = &site.mail.store;
+    let inbox = site.mail.mailbox(user(), "INBOX").await;
+    let archive = site.mail.mailbox(user(), "Archive").await;
+    let point = PausePoint::AccountWriterCommit;
+    store.arm_pause(point).expect("open");
+    client.send(command).await;
+    until_a_commit_waits(store).await;
+
+    // Nobody reads until each of these ends: the answer waits for the removal.
+    let (mut held, mut releases) = (Vec::new(), Vec::new());
+    for _ in 0..STORE_READ_POOL_CONNECTIONS {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (is_held, holds) = tokio::sync::oneshot::channel();
+        let store = Arc::clone(store);
+        held.push(tokio::spawn(async move {
+            let read = store.read(DatabaseName::Account(user()), move |_| {
+                is_held.send(()).expect("the test waits");
+                // Until the other end is dropped.
+                let _ = released.recv();
+                Ok(())
+            });
+            read.await.expect("read");
+        }));
+        holds.await.expect("held");
+        releases.push(release);
+    }
+    store.release_pause(point).expect("open");
+    let leaves = MailboxOp::move_messages(inbox, archive, vec![2]);
+    site.mail.act(user(), [leaves]).await;
+    drop(releases);
+    for held in held {
+        held.await.expect("no panic");
+    }
+
+    let heard = client.told().await;
+    // It was changed before it left.
+    assert_eq!(state(&site, "Archive").await, "1 $seen", "{command}");
+    heard
+}
+
+/// Without the flags of a message its client asked for, an `OK` would have it
+/// wait for them: the answer is the one for a message that left before
+/// (RFC 2180, section 4.2).
+#[tokio::test]
+async fn a_message_that_leaves_before_its_flags_are_told_is_not_passed_over_in_silence() {
+    let first = "* 1 FETCH (UID 1 FLAGS (\\Seen))";
+    for (command, expected, answer) in [
+        ("STORE 1:2 +FLAGS (\\Seen)", &[first][..], GONE),
+        ("STORE 2 +FLAGS (\\Seen)", &[], GONE),
+        // The client is told that it left, and a UID that names no message is
+        // no error (RFC 3501, section 6.4.8).
+        (
+            "UID STORE 1:2 +FLAGS (\\Seen)",
+            &[first, "* 2 EXPUNGE"],
+            "OK Done",
+        ),
+        // Whoever wants silence waits for no flags.
+        ("STORE 1:2 +FLAGS.SILENT (\\Seen)", &[], "OK Done"),
+        ("STORE 2 +FLAGS.SILENT (\\Seen)", &[], "OK Done"),
+    ] {
+        let (told, answered) = told_when_the_second_leaves_before_the_answer(command).await;
+        assert_eq!(told, expected, "{command}");
+        assert_eq!(answered, answer, "{command}");
+    }
+    // The MODSEQs a condition asks for are waited for as the flags are. The
+    // first one of a session has it told the one of the Mailbox too.
+    let conditional = "STORE 1:2 (UNCHANGEDSINCE 1000) +FLAGS (\\Seen)";
+    let (told, answer) = told_when_the_second_leaves_before_the_answer(conditional).await;
+    let given: Vec<_> = told.iter().filter(|line| line.contains("FETCH")).collect();
+    assert_eq!(given.len(), 1, "{told:?}");
+    let expected = "* 1 FETCH (UID 1 FLAGS (\\Seen) MODSEQ (";
+    assert!(given[0].starts_with(expected), "{told:?}");
+    assert_eq!(answer, GONE);
 }
 
 #[tokio::test]

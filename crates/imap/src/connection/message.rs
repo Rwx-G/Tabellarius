@@ -178,7 +178,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                     view.owed = uids;
                 }
             }
-            self.tell_own_change(account, mailbox, silent, &kept)
+            // One that left since the change is as one that left before it: an
+            // `OK` would have the client wait for its flags.
+            has_gone |= self
+                .tell_own_change(account, mailbox, silent, &kept)
                 .await?;
         }
         let answer = |rest: &mut dyn Iterator<Item = (u32, u32)>| -> Answer {
@@ -225,14 +228,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
 
     /// Tells what changed after a slice of a `STORE`, then the flags of the
     /// messages that had them already. The client of a `silent` one is told
-    /// the MODSEQs alone, but for the messages the condition `kept`.
+    /// the MODSEQs alone, but for the messages the condition `kept`. Says
+    /// whether some of the messages left before their flags were read.
     async fn tell_own_change(
         &mut self,
         account: AccountId,
         mailbox: MailboxId,
         silent: bool,
         kept: &[u32],
-    ) -> Result<(), Halt> {
+    ) -> Result<bool, Halt> {
         let refreshed = self.refresh_or_warn(Removals::Withheld).await;
         let mut owed = match &mut self.visit.session.selected {
             Selected::Open(view) => {
@@ -242,12 +246,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             Selected::Nothing | Selected::Gone => Vec::new(),
         };
         refreshed?;
+        let mut has_gone = false;
         while !owed.is_empty() {
             let read = self
                 .server
                 .store
                 .message_rows(account, mailbox, owed.clone());
             let read = read.await?;
+            has_gone |= read.rows.len() < read.looked_at;
             owed.drain(..read.looked_at.clamp(1, owed.len()));
             if let Selected::Open(view) = &mut self.visit.session.selected
                 && view.learn_keywords(read.rows.iter().map(|row| &row.flags))
@@ -258,7 +264,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
             let is_aware = self.visit.session.awareness > Awareness::None;
             for row in &read.rows {
                 let Selected::Open(view) = &mut self.visit.session.selected else {
-                    return Ok(());
+                    return Ok(has_gone);
                 };
                 let flags = &row.flags;
                 let knows_flags = silent
@@ -278,7 +284,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                 self.send_full().await?;
             }
         }
-        Ok(())
+        Ok(has_gone)
     }
 
     pub(super) async fn transfer(
