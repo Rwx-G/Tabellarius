@@ -11,10 +11,22 @@ CONF=/dns/knot.conf
 rm -f /anchors/test.ds /anchors/test.ds.tmp /anchors/test.dnskey
 cp /dns/*.zone /storage/
 
+has_keys() {
+  keymgr -c "$CONF" "$1" ds > /anchors/test.ds.tmp 2>/dev/null && [ -s /anchors/test.ds.tmp ]
+}
+
 (
-  until keymgr -c "$CONF" test. ds > /anchors/test.ds.tmp 2>/dev/null \
-      && [ -s /anchors/test.ds.tmp ]; do
+  TRIES=0
+  # The one published is the last one asked for.
+  until has_keys bogus.test. && has_keys test.; do
     sleep 0.2
+    TRIES=$((TRIES + 1))
+    # Once on a hosted runner, Knot gave up a zone as it started ("failed to
+    # initialize signing context"), and never tries again by itself.
+    if [ $((TRIES % 10)) -eq 0 ]; then
+      echo "a zone has no key yet: it is loaded again" >&2
+      knotc -c "$CONF" zone-reload bogus.test. test. >&2 || true
+    fi
   done
   # keymgr leaves out the TTL and the class, which hickory-resolver needs.
   keymgr -c "$CONF" test. dnskey | sed 's/ DNSKEY / 300 IN DNSKEY /' > /anchors/test.dnskey
