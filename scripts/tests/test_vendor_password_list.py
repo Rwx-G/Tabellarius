@@ -719,9 +719,10 @@ class Download(TestCase):
                 stub = self.serve(made_up_corpus(80))
                 stub.faults[0] = [status(code, Retry_After="1")]
                 self.assert_complete(stub, self.run_script(stub))
-                # The requests already under way end; the others wait.
+                # The requests already under way end, one of them maybe well into
+                # the second; the others wait.
                 gaps = [after - before for before, after in zip(stub.times, stub.times[1:])]
-                self.assertGreater(max(gaps), 0.8)
+                self.assertGreater(max(gaps), 0.5)
                 self.assertEqual(len(stub.asked), 81)
 
     def test_the_delay_doubles_between_refusals(self):
