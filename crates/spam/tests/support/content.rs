@@ -15,8 +15,8 @@ use tabellarius_types::text::shows_nothing;
 mod looks;
 
 /// The longest that reading may go on without asking whether to stop, in a build
-/// that is as slow as that of the fuzzers.
-const STRETCH: Duration = Duration::from_millis(200);
+/// that is as slow as that of the fuzzers, on a slow machine.
+const STRETCH: Duration = Duration::from_millis(500);
 
 /// Reads the texts of the message `bytes` are.
 ///

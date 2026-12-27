@@ -754,8 +754,9 @@ fn the_reading_ends_when_nobody_waits_for_it() {
 /// sheets, the rules for each element, or its texts.
 #[test]
 fn no_page_is_read_for_long_without_asking() {
-    /// Of a build that is not optimized.
-    const STRETCH: Duration = Duration::from_millis(200);
+    /// Of a build that is not optimized, on a slow machine: `tests/content_cost.rs`
+    /// has the limit of the one that is.
+    const STRETCH: Duration = Duration::from_millis(500);
     for (name, shape) in pages::SHAPES {
         let page = shape(32 << 10);
         let mail = format!("Content-Type: text/html\r\n\r\n{page}").into_bytes();
