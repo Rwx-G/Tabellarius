@@ -288,6 +288,45 @@ async fn only_the_user_teaches() {
     }
 }
 
+/// Those who may give a command for the User.
+const COMMANDS_BY: [Option<Principal>; 3] = [
+    None,
+    Some(Principal::System),
+    Some(Principal::LocalPeer { uid: 0 }),
+];
+
+/// Given a move of the User, then it is a vote on the sender and on the text, whoever gives
+/// the command for them, and so is what takes it back.
+#[tokio::test]
+async fn a_move_is_a_vote_whoever_gives_the_command() {
+    for by in COMMANDS_BY {
+        let site = Site::open("commands", 1).await;
+        *site.commands_by.lock().expect("a principal") = by;
+        let judged = Judged::inbox().text(text_of(0));
+        let message = one(&site, USER(), &judged).await;
+        site.move_to(USER(), message, "inbox", "junk").await;
+        assert_eq!(label(&site, message).await, is("spam"), "{by:?}");
+        let kinds = async || {
+            let votes = site.votes().await.into_iter();
+            votes.map(|vote| (vote.2, vote.3)).collect::<BTreeSet<_>>()
+        };
+        let of = |label: &str| {
+            let kinds = ["address", "domain", "text"].into_iter();
+            kinds
+                .map(|kind| (kind.to_owned(), label.to_owned()))
+                .collect()
+        };
+        assert_eq!(kinds().await, of("spam"), "{by:?}");
+        site.move_to(USER(), message, "junk", "inbox").await;
+        site.learn().await;
+        assert_eq!(kinds().await, of("wanted"), "{by:?}");
+        // A folder for spam of the client: it is no longer wanted.
+        site.move_to(USER(), message, "inbox", "Spam").await;
+        site.learn().await;
+        assert!(site.votes().await.is_empty(), "{by:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_keyword_is_counted_and_teaches_nothing() {
     let site = Site::open("keywords", 1).await;
@@ -515,6 +554,10 @@ async fn random_commands(seed: u64) -> usize {
             _ if place.is_deleted && places.len() > 1 => Command::Expunge(from),
             _ => continue,
         };
+        let by = rng.one_of(&COMMANDS_BY);
+        for site in [&at_once, &site] {
+            *site.commands_by.lock().expect("a principal") = by;
+        }
         command.run(&at_once, message.id).await;
         command.run(&site, message.id).await;
         times.insert((id(message.id), site.now()));
@@ -615,6 +658,204 @@ async fn random_commands(seed: u64) -> usize {
     site.check_counts(user).await;
     assert!(!labels.is_empty());
     undone
+}
+
+/// Random moves of many messages, more than an account learns of in a day, beside mail that
+/// is kept and spam that is left, through the days: each turn succeeds, and what is learned
+/// and voted is what was said last, by a move or by none.
+///
+/// The kills tier has one for twenty of `TABELLARIUS_LEARNER_SEEDS`.
+#[test]
+fn moves_past_a_day_beside_what_nobody_moved_say_what_they_are() {
+    const EACH: u64 = 20;
+    let seeds = std::env::var("TABELLARIUS_LEARNER_SEEDS");
+    let seeds: u64 = seeds.map_or(40, |seeds| seeds.parse().expect("a number of seeds"));
+    let seen = std::sync::Mutex::new(Mixed::default());
+    let next = AtomicU64::new(1);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed > seeds.div_ceil(EACH) {
+                        break;
+                    }
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build();
+                    let of_it = runtime.expect("a runtime").block_on(random_moves(seed));
+                    let mut seen = seen.lock().expect("seen");
+                    seen.over |= of_it.over;
+                    seen.kept |= of_it.kept;
+                    seen.obvious |= of_it.obvious;
+                }
+            });
+        }
+    });
+    let seen = seen.into_inner().expect("seen");
+    assert!(seen.over && seen.kept && seen.obvious, "{seen:?}");
+}
+
+/// What a run of [`random_moves`] came to.
+#[derive(Debug, Default)]
+struct Mixed {
+    over: bool,
+    kept: bool,
+    obvious: bool,
+}
+
+async fn random_moves(seed: u64) -> Mixed {
+    let _of = Named(seed);
+    let mut rng = Rng(seed);
+    let mut site = Site::open("model-many", 1).await;
+    let user = USER();
+    // One message in ten is never moved.
+    let mut movable = BTreeSet::new();
+    for number in 0..SPAM_MOVED_EXAMPLES_PER_DAY + 120 {
+        let judged = match number % 3 {
+            0 => Judged::junk(12),
+            _ => Judged::inbox(),
+        };
+        let judged = judged.text(text_of(number % 2));
+        let from = format!("a@host{number}.example");
+        let message = site
+            .deliver(user, &from, &format!("offer number{number}"), Some(&judged))
+            .await;
+        // Of those in the Inbox.
+        if number % 6 == 1 {
+            site.keywords(user, message, "inbox", &[Keyword::ANSWERED])
+                .await;
+        }
+        if number % 10 != 0 {
+            movable.insert(message);
+        }
+    }
+    // What the last move of each message said.
+    let mut said: BTreeMap<u64, &str> = BTreeMap::new();
+    let mut seen = Mixed::default();
+    // The User clears their Inbox on one of the first days.
+    let clears = rng.below(3);
+    for turn in 0..8 {
+        let is_clearing = turn == clears;
+        let moves = if is_clearing { 2 } else { rng.below(4) };
+        for number in 0..moves {
+            *site.commands_by.lock().expect("a principal") = rng.one_of(&COMMANDS_BY);
+            let is_from_junk = match is_clearing {
+                true => number == 0,
+                false => rng.below(3) == 0,
+            };
+            let (from, to, says) = match is_from_junk {
+                true => ("junk", "inbox", "wanted"),
+                false => ("inbox", "junk", "spam"),
+            };
+            let (from, to) = (site.mailbox(user, from).await, site.mailbox(user, to).await);
+            let (mut there, mut after) = (Vec::new(), 0);
+            loop {
+                let uids = after + 1..=u32::MAX;
+                let page = site.store().memberships(user, from, uids).await;
+                let page = page.expect("read");
+                let Some(last) = page.last() else { break };
+                after = last.uid;
+                there.extend(page);
+            }
+            there.retain(|member| movable.contains(&member.message));
+            if there.is_empty() {
+                continue;
+            }
+            // All of them once in a while.
+            let count = match rng.below(4) {
+                _ if is_clearing => there.len(),
+                0 => there.len(),
+                _ => 1 + usize::try_from(rng.below(there.len() as u64)).expect("small"),
+            };
+            let moved = &there[there.len() - count..];
+            said.extend(moved.iter().map(|member| (id(member.message), says)));
+            let uids: Vec<_> = moved.iter().map(|member| member.uid).collect();
+            for uids in uids.chunks(MAIL_OP_MESSAGES_MAX) {
+                let op = MailboxOp::move_messages(from, to, uids.to_vec());
+                site.act(user, op).await;
+            }
+            match rng.below(3) {
+                _ if is_clearing => site.learn().await,
+                0 => {
+                    let learner = site.learner();
+                    learner.step(user, false).await.expect("learned");
+                }
+                1 => {
+                    let learner = site.learner();
+                    let within = Duration::from_micros(rng.below(200_000));
+                    let stopped = tokio::time::timeout(within, learner.step(user, false)).await;
+                    if let Ok(learned) = stopped {
+                        learned.expect("learned");
+                    }
+                    drop(learner);
+                    site.start_again().await;
+                }
+                _ => {}
+            }
+        }
+        site.learn_from(user, true).await.expect("learned");
+        site.let_pass(1 + i64::try_from(rng.below(12)).expect("small"))
+            .await;
+        site.learn_from(user, true).await.expect("learned");
+
+        let mut of_a_day: BTreeMap<(String, i64), usize> = BTreeMap::new();
+        let examples = site.examples(user).await;
+        for (message, (label, source, at)) in &examples {
+            let told = format!("{message} is {label} by {source}");
+            match said.get(message) {
+                Some(said) if source == "user" => {
+                    assert_eq!(label, said, "{told}");
+                    *of_a_day
+                        .entry((label.clone(), at.div_euclid(DAY)))
+                        .or_default() += 1;
+                }
+                // Learned before it was moved, and past the day then.
+                Some(said) => assert_eq!(label, said, "{told}"),
+                None => {
+                    let expected = if source == "obvious" {
+                        "spam"
+                    } else {
+                        "wanted"
+                    };
+                    assert!(source != "user" && label == expected, "{told}");
+                    seen.kept |= source == "kept";
+                    seen.obvious |= source == "obvious";
+                }
+            }
+        }
+        let most = of_a_day.values().max().copied().unwrap_or(0);
+        assert!(most <= SPAM_MOVED_EXAMPLES_PER_DAY, "{of_a_day:?}");
+        for (message, kind, label, by_move) in votes_with_moves(&site).await {
+            let told = format!("{kind} by {message}: {label}, by a move: {by_move}");
+            match said.get(&message) {
+                Some(said) => assert!(by_move && label == *said, "{told}"),
+                None => assert!(!by_move && label == "wanted" && kind != "text", "{told}"),
+            }
+        }
+        site.check_counts(user).await;
+    }
+    seen.over = site.count(Counted::OverTheBound) > 0;
+    seen
+}
+
+/// The votes there are: message, kind, label and whether a move says it.
+async fn votes_with_moves(site: &Site) -> Vec<(u64, String, String, bool)> {
+    let read = site.store().read(DatabaseName::Global, |of| {
+        let mut rows = of.prepare("SELECT message_id, kind, label, by_move FROM spam_votes")?;
+        let rows = rows.query_map([], |row| {
+            let message: i64 = row.get(0)?;
+            Ok((
+                message.cast_unsigned(),
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })?;
+        rows.collect()
+    });
+    read.await.expect("read")
 }
 
 /// An undo of more than a day has room for takes back what was learned, and teaches
@@ -1635,6 +1876,54 @@ async fn a_clock_that_is_behind_loses_no_move() {
     }
 }
 
+/// Given a move of more messages than a turn reads, then the latest are learned as if it
+/// were read at once: nothing is written for messages that leave with the next turn, and the
+/// day has room for what the User moves then. Those they deleted since take no place.
+#[tokio::test]
+async fn a_mass_of_moves_is_learned_once() {
+    let site = Site::open("mass", 1).await;
+    let user = USER();
+    let (inbox, junk) = (
+        site.mailbox(user, "inbox").await,
+        site.mailbox(user, "junk").await,
+    );
+    let (all, deleted) = (2 * SPAM_LEARNER_PAGE_MESSAGES + 300, 200);
+    let mut sent = Vec::new();
+    for number in 0..all {
+        let (from, words) = (format!("a@host{number}.example"), format!("offer {number}"));
+        let judged = Judged::inbox();
+        sent.push(site.deliver(user, &from, &words, Some(&judged)).await);
+    }
+    move_all(&site, inbox, junk, 1..=u32::try_from(all).expect("small")).await;
+    let there = all - deleted;
+    let gone = there + 1..=all;
+    let gone: Vec<_> = gone.map(|uid| u32::try_from(uid).expect("small")).collect();
+    let mark = FlagChange {
+        action: FlagAction::Add,
+        keywords: [].into_iter().collect(),
+        deleted: true,
+    };
+    let trash = site.mailbox(user, "trash").await;
+    site.act(user, MailboxOp::move_messages(junk, trash, gone))
+        .await;
+    let gone: Vec<_> = (1..=u32::try_from(deleted).expect("small")).collect();
+    site.act(user, MailboxOp::change_flags(trash, gone.clone(), mark))
+        .await;
+    site.act(user, MailboxOp::expunge(trash, gone)).await;
+    site.learn().await;
+
+    let learned: Vec<u64> = site.examples(user).await.into_keys().collect();
+    let latest = &sent[there - SPAM_MOVED_EXAMPLES_PER_DAY..there];
+    let latest: Vec<u64> = latest.iter().map(|&message| id(message)).collect();
+    assert_eq!(learned, latest);
+    let written = site.count(Counted::Learned(Label::Spam, Source::User));
+    assert_eq!(written, SPAM_MOVED_EXAMPLES_PER_DAY as u64);
+    let over = site.count(Counted::OverTheBound);
+    assert_eq!(over, (there - SPAM_MOVED_EXAMPLES_PER_DAY) as u64);
+    site.move_to(user, sent[0], "junk", "inbox").await;
+    assert_eq!(label(&site, sent[0]).await, is("wanted"));
+}
+
 /// Whoever moves thousands of messages leaves a turn to the others in between, and a
 /// client that moves few at a time as well.
 #[tokio::test]
@@ -1883,7 +2172,8 @@ async fn what_came_with_the_last_message_waits_for_the_next_start() {
     site.memory.ends.store(true, Ordering::Relaxed);
 }
 
-/// Whoever moves more at once than is written in a day keeps the examples of a day.
+/// Whoever moves more, one mass after the other, than is written in a day keeps the examples
+/// of a day.
 #[tokio::test]
 async fn moves_that_are_not_learned_push_nothing_out() {
     let site = Site::open("mass", 1).await;
@@ -1899,12 +2189,12 @@ async fn moves_that_are_not_learned_push_nothing_out() {
             .await;
     }
     let all: Vec<_> = (1..=u32::try_from(count).expect("small")).collect();
+    let learner = site.learner();
     for ids in all.chunks(MAIL_OP_MESSAGES_MAX.min(SPAM_LEARNER_PAGE_MESSAGES)) {
         site.act(user, MailboxOp::move_messages(inbox, junk, ids.to_vec()))
             .await;
+        while learner.step(user, false).await.expect("learned") {}
     }
-    let learner = site.learner();
-    while learner.step(user, false).await.expect("learned") {}
     assert_eq!(site.labels(user).await.len(), SPAM_MOVED_EXAMPLES_PER_DAY);
     let learned = site.count(Counted::Learned(Label::Spam, Source::User));
     assert_eq!(learned, SPAM_LEARNED_ANEW_PER_DAY_MAX as u64);

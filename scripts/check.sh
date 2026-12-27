@@ -175,6 +175,7 @@ MOVES_KILLS_TEST='cargo test -p tabellarius-spam --test learner_durability --loc
 MOVES_KILLS=what_was_moved_is_learned_whatever_kills_there_are
 MOVES_TEST='cargo test -p tabellarius-spam --test learning --locked -- --nocapture --exact'
 MOVES_SAID=what_is_learned_is_what_was_said_however_it_is_read
+MOVES_PAST_A_DAY=moves_past_a_day_beside_what_nobody_moved_say_what_they_are
 QUEUE_KILLS_TEST='cargo test -p tabellarius-queue --test durability --locked -- --ignored --nocapture --exact'
 QUEUE_KILLS=inbound_records_survive_forced_kills
 STARTUP_TEST=the_server_accepts_in_time_on_the_reference_data_set
@@ -494,7 +495,7 @@ case $TIER in
       run_tests_named $LEARNING_KILLS -- $LEARNING_KILLS_TEST $LEARNING_KILLS
       run_tests_named $MOVES_KILLS -- $MOVES_KILLS_TEST $MOVES_KILLS
       export TABELLARIUS_LEARNER_SEEDS=$LEARNER_SEEDS
-      run_tests_named $MOVES_SAID -- $MOVES_TEST $MOVES_SAID
+      run_tests_named $MOVES_SAID $MOVES_PAST_A_DAY -- $MOVES_TEST $MOVES_SAID $MOVES_PAST_A_DAY
       run_tests_named $MAIL_KILLS -- $MAIL_TEST::$MAIL_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES

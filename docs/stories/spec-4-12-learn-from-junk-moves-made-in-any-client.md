@@ -218,7 +218,8 @@ Only ops with `origin = User` count, whatever the client.
   - The list of texts is counted when votes changed, for a tenth of the time at most, and no longer after each account.
   - The examples written for an account in a day are 2,000 at most.
   - A message that cannot be read in 20 s teaches nothing and is not read again, and the learner goes on. When no thread is left, what is moved waits for the next start. Two such messages in one page of an account would take both threads after each start, so that page is given up. An account that cannot be read for a day has an alert.
-- *Turns:* a page ends with the op that reaches `SPAM_LEARNER_PAGE_MESSAGES` messages, and the others have their turn.
+- *Turns:* a page ends with the op that reaches `SPAM_LEARNER_PAGE_MESSAGES` messages, and the others have their turn. What was read of the log past the page says how many of the day's examples come after it, so a move of 10,000 has the latest 500 written, once.
+- *A move is one whoever gives the command:* that a message was only kept is told by the word and not by the actor.
 
 ## Verification
 

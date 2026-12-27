@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use tabellarius_pim::{AddressKey, PimFamily, PimOp};
 use tabellarius_store::{
-    Batch, ChangeFlags, CodecError, DatabaseName, Keyword, MailboxFamily, MailboxOp, Seq, Store,
-    StoreError,
+    Batch, ChangeFlags, CodecError, DatabaseName, Keyword, LoggedOp, MailboxFamily, MailboxOp, Seq,
+    Store, StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::clock::{DAY_MS, milliseconds};
@@ -268,6 +268,16 @@ struct Page {
     last: Seq,
     is_full: bool,
     keywords: BTreeMap<Label, u64>,
+    /// What was read of the log past the page, for the account alone.
+    ahead: Vec<Ahead>,
+}
+
+/// A message the User moves again, or for the first time, after a page.
+struct Ahead {
+    message: MessageId,
+    label: Label,
+    /// The day it is moved, counted from the Unix epoch.
+    day: i64,
 }
 
 impl<R: Reading> Learner<R> {
@@ -466,11 +476,12 @@ impl<R: Reading> Learner<R> {
             last,
             is_full: is_full(&entries),
             keywords: BTreeMap::new(),
+            ahead: Vec::new(),
         };
         let system = system();
         // An op names as many messages as it likes, the same ones as the last.
         let mut decisions = BTreeMap::new();
-        for entry in &entries {
+        for (place, entry) in entries.iter().enumerate() {
             self.go_on()?;
             if entry.seq.get() <= progress.since_seq {
                 continue;
@@ -518,10 +529,99 @@ impl<R: Reading> Learner<R> {
             if page.words.len() >= SPAM_LEARNER_PAGE_MESSAGES {
                 page.last = entry.seq;
                 page.is_full = true;
+                if let DatabaseName::Account(_) = target {
+                    let after = entries.get(place + 1..).unwrap_or_default();
+                    page.ahead = self.ahead(after, now)?;
+                }
                 break;
             }
         }
         Ok(Some(page))
+    }
+
+    /// The messages the User calls spam or wanted in `entries`, which come after a page,
+    /// with the day they do: the latest first.
+    fn ahead(&self, entries: &[LoggedOp], now: Now) -> Result<Vec<Ahead>, LearningError> {
+        let (mut ahead, mut seen) = (Vec::new(), BTreeSet::new());
+        for entry in entries.iter().rev() {
+            self.go_on()?;
+            if entry.origin != Origin::User {
+                continue;
+            }
+            let Some(op) = entry.decode::<MailboxFamily>() else {
+                continue;
+            };
+            let day = entry.at_unix_ms.min(now.latest).div_euclid(DAY_MS);
+            for moved in op?.moves().into_iter().rev() {
+                let message = moved.message;
+                let Some(word) = word(&moved) else {
+                    continue;
+                };
+                // What was said of it before this is of no matter.
+                if !seen.insert(message) {
+                    continue;
+                }
+                let label = match word {
+                    Word::Spam => Label::Spam,
+                    Word::Wanted => Label::Wanted,
+                    _ => continue,
+                };
+                ahead.push(Ahead {
+                    message,
+                    label,
+                    day,
+                });
+            }
+        }
+        Ok(ahead)
+    }
+
+    /// The places the messages of `page.ahead` will take, by label and day, and how many
+    /// of the examples written `anew` they need.
+    async fn places_ahead(
+        &self,
+        account: AccountId,
+        page: &Page,
+        heads: &BTreeMap<MessageId, Head>,
+        anew: usize,
+    ) -> Result<(BTreeMap<(Label, i64), usize>, usize), LearningError> {
+        let mut places: BTreeMap<(Label, i64), usize> = BTreeMap::new();
+        let mut written = 0;
+        for some in page.ahead.chunks(READ_AT_ONCE) {
+            self.go_on()?;
+            let has_place = |ahead: &&Ahead| {
+                let taken = places.get(&(ahead.label, ahead.day));
+                taken.is_none_or(|taken| *taken < SPAM_MOVED_EXAMPLES_PER_DAY)
+            };
+            let some: Vec<_> = some.iter().filter(has_place).collect();
+            if some.is_empty() {
+                continue;
+            }
+            let there = some.iter().map(|ahead| ahead.message).collect();
+            let there = self.those_there(account, there).await?;
+            for ahead in some {
+                let head = heads.get(&ahead.message);
+                // One that is in the page has its place there, and one that is learned
+                // has the place it has.
+                let is_learned = head.is_some_and(|head| {
+                    head.label == ahead.label && head.source == Some(Source::User)
+                });
+                let is_new = !is_learned && !page.words.has(ahead.message);
+                let taken = places.entry((ahead.label, ahead.day)).or_default();
+                let is_full = *taken == SPAM_MOVED_EXAMPLES_PER_DAY;
+                if is_full || !is_new || !there.contains(&ahead.message) {
+                    continue;
+                }
+                if head.is_none() {
+                    if written == anew || self.unreadable.meets(account, ahead.message) {
+                        continue;
+                    }
+                    written += 1;
+                }
+                *taken += 1;
+            }
+        }
+        Ok((places, written))
     }
 
     /// Where the filter had put `message`, if it judged it and it is still there.
@@ -561,7 +661,7 @@ impl<R: Reading> Learner<R> {
                 ));
             }
         }
-        let sorted = self.sort_out(account, &page.words, &left, &heads).await?;
+        let sorted = self.sort_out(account, &page, &left, &heads).await?;
         let of_all = [sorted.lessons, sorted.said_once];
         for (by, teach) in of_all.into_iter().flatten() {
             for teach in teach.chunks(SPAM_EXAMPLES_PER_BATCH) {
@@ -611,14 +711,19 @@ impl<R: Reading> Learner<R> {
     async fn sort_out(
         &self,
         account: AccountId,
-        words: &Words,
+        page: &Page,
         left: &[Left],
         heads: &BTreeMap<MessageId, Head>,
     ) -> Result<Sorted, LearningError> {
-        let there = self.still_there(account, left).await?;
+        let there = left.iter().map(|left| left.message).collect();
+        let there = self.those_there(account, there).await?;
         let mut sorted = Sorted::default();
         let (mut gone, mut over) = (0, 0);
         let mut anew = self.anew.left(account, self.now()?.latest);
+        // Or each page of a move of thousands would have its own learned, and those of
+        // the page before leave.
+        let (ahead, written_ahead) = self.places_ahead(account, page, heads, anew).await?;
+        anew -= written_ahead;
         // The examples the User gives of a day, and those they gave.
         type Given<'l> = (i64, MessageId, Option<&'l Left>);
         let mut of_a_day: BTreeMap<(Label, i64), Vec<Given<'_>>> = BTreeMap::new();
@@ -647,13 +752,14 @@ impl<R: Reading> Learner<R> {
         for (&message, head) in heads {
             let day = (head.label, head.learned_at.div_euclid(DAY_MS));
             if head.source == Some(Source::User)
-                && !words.has(message)
+                && !page.words.has(message)
                 && let Some(day) = of_a_day.get_mut(&day)
             {
                 day.push((head.learned_at, message, None));
             }
         }
-        for ((label, _), mut given) in of_a_day {
+        for ((label, day), mut given) in of_a_day {
+            let ahead = ahead.get(&(label, day)).copied().unwrap_or(0);
             given.sort_unstable_by_key(|(at, message, _)| std::cmp::Reverse((*at, *message)));
             let mut places = 0;
             for (at_unix_ms, message, left) in given {
@@ -664,6 +770,14 @@ impl<R: Reading> Learner<R> {
                     // One that is not written takes no place, or those of before would
                     // leave for nothing.
                     over += u64::from(left.is_some());
+                    continue;
+                }
+                // What is learned leaves when what comes after is, and not before.
+                if !is_learned && places + ahead >= SPAM_MOVED_EXAMPLES_PER_DAY {
+                    over += u64::from(left.is_some());
+                    if head.is_some_and(|head| head.label != label) {
+                        sorted.add(left, message, Teach::Forget);
+                    }
                     continue;
                 }
                 places += 1;
@@ -684,8 +798,7 @@ impl<R: Reading> Learner<R> {
                     }
                 } else {
                     over += u64::from(left.is_some());
-                    let leaves = head.is_some_and(|head| is_learned || head.label != label);
-                    leaves.then_some(Teach::Forget)
+                    Some(Teach::Forget)
                 };
                 if let Some(what) = what {
                     sorted.add(left, message, what);
@@ -698,13 +811,13 @@ impl<R: Reading> Learner<R> {
         Ok(sorted)
     }
 
-    async fn still_there(
+    /// Those of `messages` that are still there.
+    async fn those_there(
         &self,
         account: AccountId,
-        left: &[Left],
+        messages: Vec<MessageId>,
     ) -> Result<BTreeSet<MessageId>, LearningError> {
         let mut there = BTreeSet::new();
-        let messages: Vec<_> = left.iter().map(|left| left.message).collect();
         for messages in messages.chunks(READ_AT_ONCE * 10) {
             there.extend(self.store.still_there(account, messages.to_vec()).await?);
         }

@@ -200,6 +200,8 @@ pub struct Site {
     pub counts: Counts,
     /// How many accounts must agree on a text.
     pub voters: Arc<AtomicUsize>,
+    /// Who gives the commands, when that is not the account.
+    pub commands_by: Mutex<Option<Principal>>,
     store: Option<Arc<Store>>,
 }
 
@@ -253,6 +255,7 @@ impl Site {
             memory: Memory::default(),
             counts: Counts::default(),
             voters: Arc::new(AtomicUsize::new(SPAM_VOTERS_MIN_PERSONAL)),
+            commands_by: Mutex::default(),
             store: None,
         };
         site.start().await;
@@ -344,7 +347,8 @@ impl Site {
     }
 
     pub async fn act_as(&self, account: AccountId, origin: Origin, op: MailboxOp) -> MailboxOp {
-        let actor = Actor::new(Principal::Account(account)).with_client(CLIENT);
+        let by = *self.commands_by.lock().expect("a principal");
+        let actor = Actor::new(by.unwrap_or(Principal::Account(account))).with_client(CLIENT);
         let mut batch = Batch::new(actor, origin, self.now());
         batch.push::<MailboxFamily>(op);
         let committed = self

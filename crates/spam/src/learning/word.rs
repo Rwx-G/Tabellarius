@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use tabellarius_store::{MessageMove, Move, PlaceKind, Presence, Seq};
-use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::actor::Actor;
 use tabellarius_types::id::MessageId;
 
 use crate::decision::Decision;
@@ -129,6 +129,8 @@ struct Place {
     at_unix_ms: i64,
     by: usize,
     seq: Seq,
+    /// Whether it is the server that found the message kept, and no move.
+    is_kept: bool,
 }
 
 /// What is left of what was said of a message that had one of the labels of [`BEFORE`].
@@ -147,6 +149,8 @@ impl Says {
         let label = word.label(self.label);
         let said = match self.place {
             _ if label != self.label => Some(place),
+            // The User says what the server only found.
+            Some(said) if word.is_whole() && said.is_kept => Some(place),
             Some(said) if word.is_whole() => Some(Place {
                 seq: place.seq,
                 ..said
@@ -170,7 +174,8 @@ pub(crate) struct Left {
     pub(crate) by: usize,
     /// The position of the last op that changed the label or said it again.
     pub(crate) seq: Seq,
-    /// Whether nobody said it: the server found that the message was kept.
+    /// Whether nobody said it: the server found that the message was kept. The word tells
+    /// it and not the actor, for a move is one whoever gives the command.
     pub(crate) is_kept: bool,
     /// Whether the page would say something else of the message if it were read again
     /// after this was written.
@@ -198,6 +203,7 @@ impl Words {
             at_unix_ms,
             by: self.number_of(actor),
             seq,
+            is_kept: word == Word::Kept,
         };
         let nothing = BEFORE.map(|label| Says { label, place: None });
         let last = self.last.entry(message).or_insert(nothing);
@@ -229,8 +235,8 @@ impl Words {
                 at_unix_ms,
                 by,
                 seq,
+                is_kept,
             } = says.place?;
-            let actor = self.actors.get(by);
             let again = last.get(of(says.label)?)?;
             Some(Left {
                 message,
@@ -238,7 +244,7 @@ impl Words {
                 at_unix_ms,
                 by,
                 seq,
-                is_kept: actor.is_some_and(|by| by.principal == Principal::System),
+                is_kept,
                 is_said_once: again.label != says.label,
             })
         })
@@ -259,6 +265,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use tabellarius_store::Whereabouts;
+    use tabellarius_types::actor::Principal;
     use tabellarius_types::id::AllocatedId;
 
     use super::*;
@@ -431,7 +438,8 @@ mod tests {
     }
 
     /// However a log is cut, what is left of all its parts, one after the other, is
-    /// what is left of it whole: the label, and the position of what said it last.
+    /// what is left of it whole: the label, the position of what said it last, and whether
+    /// that was a move.
     #[tokio::test]
     async fn a_log_in_parts_says_what_it_says_whole() {
         let user = Actor::new(Principal::LocalPeer { uid: 1 });
@@ -445,14 +453,17 @@ mod tests {
             let words = (0..4).map(|digit| WORDS[number / count.pow(digit) % count]);
             let words: Vec<_> = words.zip(positions.iter().copied()).collect();
             for before in BEFORE {
-                // The label since, and the last position, when something was said.
-                let after = |(label, seq), part: &[(Word, Seq)]| {
+                // The label since, and the last position and whether the message was only
+                // kept, when something was said.
+                let after = |(label, last), part: &[(Word, Seq)]| {
                     let mut page = Words::default();
                     for (word, seq) in part {
                         page.add(message(1), *word, (*seq, 1, &user));
                     }
                     let left = page.left(|_| label).next();
-                    left.map_or((label, seq), |left| (left.label, Some(left.seq)))
+                    left.map_or((label, last), |left| {
+                        (left.label, Some((left.seq, left.is_kept)))
+                    })
                 };
                 let one_by_one = words.chunks(1).fold((before, None), after);
                 for cut in 0..=words.len() {
@@ -500,6 +511,16 @@ mod tests {
         let taken_back = of(third, None, (5, 50), 0, false);
         assert_eq!(left(Some(Label::Spam)), [spam, taken_back]);
         assert_eq!(left(Some(Label::Wanted)), [spam]);
+
+        // A move is one though the server gives the command, and says what was only found.
+        let mut words = Words::default();
+        words.add(one, Word::Spam, (seq(1), 10, &system));
+        words.add(other, Word::Kept, (seq(2), 20, &system));
+        words.add(other, Word::Wanted, (seq(3), 30, &user));
+        let left: Vec<_> = words.left(|_| None).collect();
+        let spam = of(one, Some(Label::Spam), (1, 10), 0, false);
+        let wanted = of(other, Some(Label::Wanted), (3, 30), 1, false);
+        assert_eq!(left, [spam, wanted]);
 
         // A mark that is taken off undoes a word, and would do it again.
         let mut words = Words::default();
