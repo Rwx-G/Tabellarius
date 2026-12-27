@@ -51,7 +51,8 @@
 #                                 ceiling of NFR-2, also when no nameserver
 #                                 answers, whether the costliest mail of
 #                                 one address keeps that of others waiting,
-#                                 and whether messages are read
+#                                 what a server does whose filter has no
+#                                 thread left, and whether messages are read
 #                                 beside mail that keeps coming (the nightly
 #                                 workflow)
 #   sh scripts/check.sh sign-ins  what a flood of guesses leaves of the
@@ -536,7 +537,7 @@ case $TIER in
           echo "the test $test failed or did not run" >&2
           exit 1
         fi
-      done'
+      done' -e TABELLARIUS_CROSSED_SECONDS
     for test in $SENDER_COST $HEADER_COST $HASH_COST $FLOOD_COST; do
       in_ci_image "
         run_tests_named $test -- \

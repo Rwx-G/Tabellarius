@@ -1,7 +1,7 @@
 //! Shadow mode in a real store.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{Cursor, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -10,21 +10,22 @@ use tabellarius_store::{
     Batch, DatabaseName, MessageFields, MessageMetadata, OpFamily, Store, StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::{DAY_MS, WEEK_MS};
 use tabellarius_types::limits::{
     SHADOW_END_ALERT, SHADOW_LIFE, SHADOW_SAMPLE_BYTES, SHADOW_SAMPLE_CAUGHT_MESSAGES,
-    SHADOW_SAMPLE_MESSAGE_MAX_BYTES, SHADOW_SAMPLE_MESSAGES, SHADOW_SAMPLE_PER_PAGE,
+    SHADOW_SAMPLE_MESSAGE_MAX_BYTES, SHADOW_SAMPLE_MESSAGES,
 };
 
 use super::keep::{Drawn, Room, write};
 use super::*;
 use crate::findings::{AccountFindings, AccountReport, ServerFindings, ServerReport};
+use crate::test_support::draws::Rng;
 use crate::test_support::{AT, Site};
 use crate::{
     AuthorProof, Cause, Decision, RefusalReason, Score, SpamFamily, Standing, Thresholds,
     VerdictRecord,
 };
 
-const WEEK_MS: i64 = 7 * DAY_MS;
 const INBOX: Outcome = Outcome::Filed(Decision::Inbox);
 const DAY: Duration = Duration::from_millis(DAY_MS.unsigned_abs());
 const JUNK: Outcome = Outcome::Filed(Decision::Junk);
@@ -39,6 +40,26 @@ pub(super) async fn shadowed(name: &str) -> Site {
     let begun = begin(site.store(), actor(), Origin::System, AT);
     begun.await.expect("begun");
     site
+}
+
+/// Labels the message `id`, whatever label it has, and says whether it is there.
+pub(super) async fn label(
+    store: &Store,
+    id: i64,
+    label: Option<Label>,
+) -> Result<bool, StoreError> {
+    let found = message(store, id).await?;
+    let before = found.and_then(|found| found.sampled.label);
+    let not = label_all(store, vec![Relabel { id, before, label }]).await?;
+    Ok(not == Unlabeled::default())
+}
+
+/// The bytes of the blob `id` of [`TEXT`].
+async fn text(store: &Store, id: &str) -> Result<Vec<u8>, StoreError> {
+    let id = id.parse().expect("an id");
+    let size = TEXT.len() as u64;
+    let read = store.look_at_shadow_blob(id, size, (), |bytes, ()| Ok(bytes.at(0)?.to_vec()));
+    read.await
 }
 
 fn batch(at: i64) -> Batch {
@@ -110,30 +131,17 @@ async fn keep_one(site: &Site, at: i64, outcomes: &[Outcome]) -> i64 {
     }
 }
 
-/// Reproducible draws.
-pub(super) struct Draws(pub(super) u64);
-
-impl Draws {
-    pub(super) fn next(&mut self) -> i64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((mixed ^ (mixed >> 31)) >> 1).cast_signed()
-    }
-}
-
 /// Offers one message for each of `messages`: when it came, whether it is
 /// caught, and its size. Their blobs are names alone. Returns how many blobs
 /// were released.
 pub(super) async fn offer(store: &Store, messages: Vec<(i64, bool, i64)>, room: Room) -> usize {
     let written = store.write_shadow::<SpamFamily, _>(move |tx| {
-        let mut draws = Draws(15);
+        let mut draws = Rng(15);
         let mut released = 0;
         for (number, (at, is_caught, size)) in messages.into_iter().enumerate() {
             let drawn = Drawn {
                 id: Store::shadow_draw().expect("drawn"),
-                draw: draws.next(),
+                draw: (draws.next() >> 1).cast_signed(),
                 is_caught,
                 is_inboxed: !is_caught,
                 is_known: false,
@@ -255,11 +263,11 @@ async fn the_bytes_are_bounded_as_the_messages_are() {
         bytes: 10_000,
         caught_messages: 300,
     };
-    let mut lengths = Draws(3);
+    let mut lengths = Rng(3);
     let mut messages = Vec::new();
     for _ in 0..2_000 {
-        messages.push((AT, true, 1 + lengths.next() % 100));
-        messages.push((AT, false, 1 + lengths.next() % 100));
+        messages.push((AT, true, 1 + lengths.below(100).cast_signed()));
+        messages.push((AT, false, 1 + lengths.below(100).cast_signed()));
     }
     offer(site.store(), messages, room).await;
     let (taken, counted) = sizes(site.store()).await;
@@ -358,40 +366,8 @@ async fn a_message_is_read_with_its_verdicts() {
     assert!(!format!("{refused:?}").contains("example.org"));
     assert_eq!(verdict.length, TEXT.len() as u64);
     assert_eq!(verdict.said, said().fields().details);
-    let (length, read) = text(store, id, Vec::new())
-        .await
-        .expect("read")
-        .expect("kept");
-    assert_eq!((length, &read[..]), (TEXT.len() as u64, TEXT));
-    assert!(
-        text(store, id + 1, Vec::new())
-            .await
-            .expect("read")
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn the_sample_is_listed_in_the_order_of_the_draw() {
-    let site = shadowed("listed").await;
-    let store = site.store();
-    let many = SHADOW_SAMPLE_PER_PAGE + 20;
-    offer(store, vec![(AT, false, 1); many], Room::SAMPLE).await;
-    offer(store, vec![(AT, true, 1); 3], Room::SAMPLE).await;
-    let first = sample(store, false, true, None).await.expect("read");
-    assert_eq!(first.len(), SHADOW_SAMPLE_PER_PAGE);
-    let last = first.last().map(|last| last.draw);
-    let second = sample(store, false, true, last).await.expect("read");
-    assert_eq!(second.len(), 20);
-    let draws: Vec<i64> = first.iter().chain(&second).map(|one| one.draw).collect();
-    assert!(draws.is_sorted() && !first.iter().any(|one| one.is_caught));
-    label(store, first[0].id, Some(Label::Wanted))
-        .await
-        .expect("labeled");
-    let unlabeled = sample(store, false, true, None).await.expect("read");
-    assert_eq!(unlabeled[0].id, first[1].id);
-    let all = sample(store, false, false, None).await.expect("read");
-    assert_eq!(all[0].label, Some(Label::Wanted));
+    assert_eq!(text(store, &found.blob).await.expect("read"), TEXT);
+    assert!(message(store, id + 1).await.expect("read").is_none());
 }
 
 fn counted(report: &Report) -> BTreeMap<(&str, &str), u64> {
@@ -425,7 +401,9 @@ async fn all_that_is_found_is_counted_whatever_is_kept() {
     let kept = keep(store, long, std::io::empty()).await.expect("counted");
     assert_eq!(kept, Kept::Not(NotKept::TooLarge));
     let unreadable = judged(&findings, AT + 2, &[INBOX]);
-    let kept = keep(store, unreadable, Unreadable).await.expect("counted");
+    let kept = keep(store, unreadable, Unreadable(ErrorKind::Other))
+        .await
+        .expect("counted");
     assert_eq!(kept, Kept::Not(NotKept::Failed));
 
     let missed = MissedCopies::default();
@@ -486,12 +464,12 @@ async fn all_that_is_found_is_counted_whatever_is_kept() {
     }
 }
 
-/// A message whose bytes cannot be read.
-struct Unreadable;
+/// A message whose bytes cannot be read, for this reason.
+struct Unreadable(ErrorKind);
 
 impl std::io::Read for Unreadable {
     fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other("not today"))
+        Err(self.0.into())
     }
 }
 
@@ -502,7 +480,7 @@ async fn a_message_that_leaves_takes_its_blob_away() {
     let store = site.store();
     let first = keep_one(&site, AT, &[INBOX]).await;
     let blob = message(store, first).await.expect("read").expect("kept");
-    let blob = blob.blob.parse().expect("an id");
+    assert_eq!(text(store, &blob.blob).await.expect("read"), TEXT);
     // No number is below: the next message is out, and the first one was the last.
     let full = store.write_shadow::<SpamFamily, _>(|tx| {
         Ok(tx.execute("UPDATE spam_shadow_state SET rest_limit = 0", ())?)
@@ -510,7 +488,9 @@ async fn a_message_that_leaves_takes_its_blob_away() {
     full.await.expect("written");
     let findings = findings();
     let next = judged(&findings, AT, &[INBOX]);
-    let kept = keep(store, next, Unreadable).await.expect("counted");
+    let kept = keep(store, next, Unreadable(ErrorKind::Other))
+        .await
+        .expect("counted");
     assert_eq!(kept, Kept::Not(NotKept::Full), "its text was not read");
     let drawn = report(store).await.expect("read").count(Counted::Drawn);
     assert_eq!(drawn, 2, "it is one of those the sample is drawn from");
@@ -525,8 +505,11 @@ async fn a_message_that_leaves_takes_its_blob_away() {
     heavy.await.expect("written");
     keep_one(&site, AT, &[JUNK]).await;
     assert!(message(store, first).await.expect("read").is_none());
-    let gone = store.open_shadow_blob(blob, Vec::new()).await;
-    assert!(gone.is_err(), "its blob is still there");
+    let gone = text(store, &blob.blob)
+        .await
+        .expect_err("its blob is still there");
+    let gone = format!("{gone:?}");
+    assert!(gone.contains("NotFound"), "{gone}");
 }
 
 #[tokio::test]
@@ -738,14 +721,24 @@ async fn a_message_that_cannot_be_counted_leaves_no_file() {
 }
 
 /// A disk that is full has the message not kept for want of room, and counted.
-#[test]
-fn a_full_disk_is_told_from_other_failures() {
-    let full = |kind: std::io::ErrorKind| StoreError::Io {
+#[tokio::test]
+async fn a_full_disk_is_told_from_other_failures() {
+    let site = shadowed("full-disk").await;
+    let findings = findings();
+    for (kind, why) in [
+        (ErrorKind::StorageFull, NotKept::NoRoom),
+        (ErrorKind::PermissionDenied, NotKept::Failed),
+    ] {
+        let copy = judged(&findings, AT, &[INBOX]);
+        let kept = keep(site.store(), copy, Unreadable(kind)).await;
+        assert_eq!(kept.expect("counted"), Kept::Not(why));
+    }
+
+    let full = |kind: ErrorKind| StoreError::Io {
         action: "write",
         path: "a-file".into(),
         source: kind.into(),
     };
-    use std::io::ErrorKind;
     let not_kept = super::keep::not_written;
     assert_eq!(not_kept(&full(ErrorKind::StorageFull)), NotKept::NoRoom);
     assert_eq!(

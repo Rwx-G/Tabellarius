@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import type { Label, LabelChange } from "../src/api.ts";
 import type { Gesture } from "../src/gestures.ts";
+import { ACTIVITY_MS, WARN_MS } from "../src/session.ts";
 import { areLettersOn, keepLetters } from "../src/keys.ts";
 
 const { Desk, SLOW_MS } = await import("../src/desk.svelte.ts");
@@ -19,6 +20,8 @@ class Server {
   loses = 0;
   /** What its next answer waits for. */
   held: Promise<void> | undefined;
+  /** How long the session has, in minutes. */
+  left = { idle: 15, all: 480 };
 
   async answer(path: string, init?: RequestInit): Promise<Response> {
     this.asked.push(path);
@@ -33,7 +36,11 @@ class Server {
       return new Response(null, { status: 204 });
     }
     if (path.endsWith("session") || path.endsWith("activity")) {
-      return Response.json({ idle_left_ms: 15 * minutes, left_ms: 480 * minutes });
+      const { idle, all } = this.left;
+      return Response.json({ idle_left_ms: idle * minutes, left_ms: all * minutes });
+    }
+    if (path === "/shadow/next") {
+      return Response.json({ message: null, progress: { labeled: 9 } });
     }
     assert.equal(path, "/shadow/labels");
     const { labels } = JSON.parse(String(init?.body)) as { labels: LabelChange[] };
@@ -431,4 +438,158 @@ test("the end of the mode is told as such, when it is looked at and after a relo
   const loaded = new Desk();
   await loaded.start();
   assert.equal(loaded.door, "mode_ended");
+});
+
+/** Until what was asked has its answer. */
+const answered = () => new Promise((done) => setImmediate(done));
+
+test("the end of the session is said before it comes, and what keeps the session", async (context) => {
+  // The clock of the desk that was opened before is no mock.
+  server.refuses = { status: 401 };
+  await desk.look();
+  server.refuses = undefined;
+  const { timers } = context.mock;
+  timers.enable({ apis: ["Date", "setTimeout"] });
+  const minutes = (count: number) => count * 60_000;
+  desk = new Desk();
+  await desk.start();
+  const pass = async (time: number) => {
+    server.asked = [];
+    timers.tick(time);
+    await answered();
+    return server.asked;
+  };
+  assert.deepEqual(await pass(minutes(15) - WARN_MS - 1), []);
+  server.left.idle = WARN_MS / minutes(1);
+  assert.deepEqual(await pass(1), ["/shadow/session"]);
+  assert.equal(desk.standing, "idle_ends");
+  // A key is no answer to what the page asks then.
+  server.asked = [];
+  await desk.isActive();
+  assert.deepEqual(server.asked, []);
+  server.left.idle = 15;
+  await desk.stay();
+  assert.deepEqual([server.asked, desk.standing], [["/shadow/activity"], "on"]);
+
+  // Somebody who is there keeps it, and the server is not told at each key.
+  server.asked = [];
+  for (let key = 0; key < 3; key += 1) await desk.isActive();
+  assert.deepEqual(server.asked, ["/shadow/activity"]);
+  await pass(ACTIVITY_MS);
+  await desk.isActive();
+  assert.deepEqual(server.asked, ["/shadow/activity"]);
+
+  // Without an answer it is asked again, a little later.
+  server.refuses = "no answer";
+  server.asked = [];
+  await desk.stay();
+  assert.deepEqual(server.asked, ["/shadow/activity", "/shadow/session"]);
+  assert.deepEqual([desk.door, desk.standing], ["none", "on"]);
+  server.refuses = undefined;
+  assert.deepEqual(await pass(minutes(1)), ["/shadow/session"]);
+
+  // The end that nothing puts off is said once in a session.
+  server.left = { idle: 15, all: WARN_MS / minutes(1) };
+  await desk.look();
+  assert.equal(desk.standing, "ends");
+  desk.warned();
+  assert.equal(desk.standing, "on");
+  await desk.look();
+  assert.equal(desk.standing, "on");
+  server.refuses = { status: 401 };
+  await desk.look();
+  server.refuses = undefined;
+  await desk.retry();
+  assert.equal(desk.standing, "ends", "it is another session");
+  server.refuses = { status: 401 };
+  await desk.look();
+  assert.deepEqual([desk.door, desk.standing], ["signed_out", "on"]);
+});
+
+test("how far the labelling is comes with each answer", async () => {
+  await desk.count();
+  assert.equal(desk.progress?.labeled, 9);
+  await desk.does(gesture(["1", "2"]), says);
+  assert.equal(desk.progress?.labeled, 2);
+});
+
+test("whoever takes a gesture back sees what it was about", async () => {
+  const back: (string | null)[] = [];
+  desk.undone = ({ message }) => void back.push(message);
+  await desk.does(inQueue("1"), says);
+  await desk.does(gesture(["2"]), says);
+  await desk.does(inQueue("3"), says);
+  desk.view = "queue";
+  page.location = { hash: "#/queue" };
+  await desk.undo();
+  assert.deepEqual([back, desk.current, location.hash], [["3"], "3", "#/queue"]);
+  // The view of the next one is another: the address opens it.
+  await desk.undo();
+  assert.deepEqual([back, desk.week, location.hash], [["3"], 7, "#/list"]);
+  desk.view = "list";
+  await desk.undo();
+  assert.deepEqual([back, desk.current, location.hash], [["3"], "1", "#/queue"]);
+});
+
+test("nothing is left of a mode that ended", async () => {
+  server.labels.set("2", "wanted");
+  await desk.does(gesture(["1", "2"]), says);
+  assert.deepEqual([desk.conflicts.length, desk.canUndo], [1, true]);
+  [desk.current, desk.week] = ["1", 7];
+  server.refuses = { status: 404, code: "mode_ended" };
+  await desk.look();
+  const left = [desk.current, desk.week, desk.progress, desk.conflicts.length, desk.canUndo];
+  assert.deepEqual(left, [null, null, undefined, 0, false]);
+  assert.equal(await desk.undo(), false);
+});
+
+test("a link that does not open says why", async () => {
+  for (const [refuses, door] of [
+    [{ status: 401 }, "refused"],
+    ["no answer", "unreachable"],
+  ] as const) {
+    server.refuses = refuses;
+    page.location = { hash: "#a-token" };
+    await desk.start();
+    assert.equal(desk.door, door);
+  }
+  // It was good, and the browser kept no cookie.
+  server.refuses = undefined;
+  page.location = { hash: "#a-token" };
+  page.fetch = (path: string, init?: RequestInit) => {
+    if (init?.method !== "POST") server.refuses = { status: 401 };
+    return server.answer(path, init);
+  };
+  await desk.start();
+  assert.equal(desk.door, "no_cookie");
+});
+
+test("the view hears of the label that overrules another window", async () => {
+  server.labels.set("1", "wanted");
+  await desk.does(gesture(["1"]), says);
+  const heard: string[] = [];
+  desk.redone = (messages) => void heard.push(...messages);
+  const [met] = desk.conflicts;
+  assert(met);
+  await desk.overrules(met);
+  assert.deepEqual([heard, server.labels.get("1")], [["1"], "spam"]);
+});
+
+test("a message that is gone is told by the view, and is no trouble", async () => {
+  server.refuses = { status: 404, code: "message_gone" };
+  const outcome = await desk.run(() => desk.api.message("1"));
+  assert.deepEqual([outcome, desk.trouble], [{ failure: "message_gone" }, ""]);
+});
+
+test("a tick changes no gesture of the queue, and none that is taken back", async () => {
+  await desk.does(gesture(["1"]), says);
+  server.refuses = { status: 500 };
+  await desk.undo();
+  await desk.does(inQueue("2"), says);
+  const { unsaved } = desk;
+  // Twice: it would be another label by then.
+  for (const message of ["1", "2", "1", "2"]) {
+    desk.tick(message, 7);
+    assert.deepEqual(desk.unsaved, unsaved);
+  }
 });

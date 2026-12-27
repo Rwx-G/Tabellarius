@@ -50,6 +50,13 @@ impl Fixture {
             .expect("begun")
     }
 
+    /// What the blob `id` of [`TEXT`] has.
+    fn look(&self, store: &Store, id: BlobId) -> Result<Vec<u8>, StoreError> {
+        let size = TEXT.len() as u64;
+        let read = store.look_at_shadow_blob(id, size, (), |bytes, ()| Ok(bytes.at(0)?.to_vec()));
+        self.runtime.block_on(read)
+    }
+
     fn keep_message(&self, store: &Store) -> BlobId {
         self.runtime.block_on(async {
             let written = store.write_shadow_blob(Cursor::new(TEXT)).await;
@@ -154,10 +161,7 @@ fn the_sample_is_there_from_its_beginning_to_its_end_and_under_its_own_key() {
     let id = fixture.keep_message(&store);
     let twice = fixture.keep_message(&store);
     assert_ne!(id, twice, "two files, either of which can go");
-    let opened = fixture
-        .runtime
-        .block_on(store.open_shadow_blob(id, Vec::new()));
-    assert_eq!(opened.expect("opened").1, TEXT);
+    assert_eq!(fixture.look(&store, id).expect("opened"), TEXT);
 
     let blob = fixture.data().join("shadow/blobs").join(id.to_string());
     let sealed = fs::read(&blob).expect("read");
@@ -179,8 +183,7 @@ fn the_sample_is_there_from_its_beginning_to_its_end_and_under_its_own_key() {
     let keys = "SELECT count(*) FROM keyring_keys WHERE owner = 'shadow'";
     assert_eq!(fixture.count(&store, GLOBAL, keys), 0);
     assert!(is_missing(fixture.runtime.block_on(add_row(&store, None))));
-    let read = store.open_shadow_blob(id, Vec::new());
-    assert!(is_missing(fixture.runtime.block_on(read)));
+    assert!(is_missing(fixture.look(&store, id)));
 
     assert_eq!(fixture.begin(&store), ShadowBegun::Now);
     assert_eq!(fixture.rows(&store), 0, "another mode, another sample");
@@ -542,11 +545,7 @@ fn a_mark_is_of_one_mode() {
     let id = fixture.keep_message(&store);
     let mark = store.shadow_mark();
     assert!(mark.is_some() && mark == store.shadow_mark());
-    let look = |id| {
-        let size = TEXT.len() as u64;
-        let read = store.look_at_shadow_blob(id, size, (), |bytes, ()| Ok(bytes.at(0)?.to_vec()));
-        fixture.runtime.block_on(read)
-    };
+    let look = |id| fixture.look(&store, id);
     assert_eq!(look(id).expect("read"), TEXT);
 
     fixture.end(&store).expect("ended");

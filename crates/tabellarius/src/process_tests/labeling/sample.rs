@@ -3,13 +3,13 @@
 use tabellarius_delivery::{CopiedRecipient, ShadowCopy};
 use tabellarius_spam::shadow::{Judged, Outcome, Verdict};
 use tabellarius_spam::{Cause, Greylisting, JudgedLayer, Session, Signal};
+use tabellarius_types::clock::DAY_MS;
 
 use super::*;
 
 /// How many messages there are, and over how many days they came.
 const MESSAGES: i64 = 360;
 const DAYS: i64 = 20;
-const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// A name, an address, a subject and the first words of a kind of message.
 struct Kind {

@@ -1191,8 +1191,8 @@ impl Run<'_> {
     /// Has the first account count mail and mistakes, then makes an op of the variant
     /// `name`.
     async fn submit_metric(&mut self, name: &str) {
-        const WEEK: i64 = 7 * 24 * 60 * 60 * 1_000;
-        let mut at = || AT - i64::try_from(self.generator.below(4)).expect("small") * WEEK;
+        use tabellarius_types::clock::WEEK_MS;
+        let mut at = || AT - i64::try_from(self.generator.below(4)).expect("small") * WEEK_MS;
         let (week, since, received, before) = (at(), at(), at(), at());
         let last_word = (self.generator.below(3) > 0).then_some(since);
         let mistake = ["MissedSpam", "FalsePositive", "KnownFalsePositive"];

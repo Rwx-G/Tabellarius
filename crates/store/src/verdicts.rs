@@ -13,8 +13,9 @@ use crate::error::StoreError;
 use crate::mail_change::{id_at, number};
 use crate::mail_reads::{MAILBOX, Mailbox, mailbox};
 use crate::mailbox::MailboxRole;
-use crate::mailbox_name::{MailboxName, is_below};
+use crate::mailbox_name::MailboxName;
 use crate::message::MessageDetails;
+use crate::whereabouts::{Kinds, PLACES, PlaceKind};
 
 /// How a message whose verdict is looked for is named.
 #[derive(Clone, PartialEq, Eq)]
@@ -118,19 +119,15 @@ fn copy_of(connection: &Connection, id: MessageId) -> rusqlite::Result<Option<Ju
         .prepare("SELECT name FROM mailboxes WHERE role = ?1")?
         .query_row([MailboxRole::Trash.as_str()], |row| row.get(0))
         .optional()?;
-    let mut places = connection.prepare(
-        "SELECT mailbox_id, role, name, deleted
-         FROM memberships CROSS JOIN mailboxes ON id = mailbox_id WHERE message_id = ?1",
-    )?;
+    let mut places = connection.prepare(PLACES)?;
     let places = places.query_map([number(id)], |row| {
         let role: Option<String> = row.get(1)?;
-        let role = role.as_deref().and_then(role_of);
         let name: String = row.get(2)?;
-        let is_below_trash = trash.as_deref().is_some_and(|trash| is_below(&name, trash));
+        let kind_beside = |trash: &str| Kinds::kind(trash, &name, role.as_deref());
         Ok(Place {
             mailbox: id_at(row, 0)?,
-            role,
-            is_trash: role == Some(MailboxRole::Trash) || is_below_trash,
+            role: role.as_deref().and_then(role_of),
+            is_trash: trash.as_deref().map(kind_beside) == Some(PlaceKind::Trash),
             name: MailboxName::from_stored(name),
             is_deleted: row.get(3)?,
         })

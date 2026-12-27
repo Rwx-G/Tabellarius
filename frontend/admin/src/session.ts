@@ -1,7 +1,8 @@
 import type { SessionView } from "./api.ts";
 
 /** How long before an end of the session the page warns. */
-export const WARN_MS = 120_000;
+export const WARN_MINUTES = 2;
+export const WARN_MS = WARN_MINUTES * 60_000;
 /** The server is told at most this often that somebody is there. */
 export const ACTIVITY_MS = 60_000;
 

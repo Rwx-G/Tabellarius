@@ -1,15 +1,15 @@
 //! The messages that are kept, and their labels.
 
-use std::io;
 use std::net::IpAddr;
 
 use tabellarius_store::{DatabaseName, MessageDetails, Store, StoreError};
-use tabellarius_types::limits::SHADOW_SAMPLE_PER_PAGE;
 
 use super::keep::{Details, Verdict};
 use crate::record::RecordError;
 
-/// What an Administrator says of a message.
+/// What an Administrator says of a message. That of an example of an account is another
+/// type ([`crate::statistics::Label`]): each is stored in a format of its own, which the
+/// other may not change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Label {
     /// It belongs in Junk.
@@ -37,7 +37,7 @@ impl Label {
     }
 }
 
-/// A message of the sample, in a list.
+/// What the sample has of a message beside its text and its verdicts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sampled {
     /// Its id in the sample, which no other message has after it.
@@ -82,51 +82,6 @@ pub struct SampledVerdict {
     pub said: MessageDetails,
 }
 
-/// Reads a [`Sampled`] of the first columns of a row.
-macro_rules! sampled {
-    ($row:expr) => {
-        Sampled {
-            id: $row.get(0)?,
-            draw: $row.get(1)?,
-            at_unix_ms: $row.get(2)?,
-            is_caught: $row.get(3)?,
-            is_inboxed: $row.get(4)?,
-            label: $row
-                .get::<_, Option<String>>(5)?
-                .and_then(|label| Label::from_name(&label)),
-        }
-    };
-}
-
-/// The messages that are caught, or the rest, in the order of the draw: those
-/// after the number `after`, [`SHADOW_SAMPLE_PER_PAGE`] at most. Only those
-/// nobody labeled when `unlabeled`.
-///
-/// However many of them are labeled in this order, they are an even draw of
-/// their kind.
-pub async fn sample(
-    store: &Store,
-    is_caught: bool,
-    unlabeled: bool,
-    after: Option<i64>,
-) -> Result<Vec<Sampled>, StoreError> {
-    let read = store.read(DatabaseName::Shadow, move |connection| {
-        let mut select = connection.prepare(
-            "SELECT id, draw, at, is_caught, is_inboxed, label FROM spam_shadow_messages
-             WHERE is_caught = ?1 AND draw > ?2 AND (label IS NULL OR NOT ?3)
-             ORDER BY draw LIMIT ?4",
-        )?;
-        let most = SHADOW_SAMPLE_PER_PAGE as i64;
-        let mut rows = select.query((is_caught, after.unwrap_or(-1), unlabeled, most))?;
-        let mut found = Vec::new();
-        while let Some(row) = rows.next()? {
-            found.push(sampled!(row));
-        }
-        Ok(found)
-    });
-    read.await
-}
-
 /// The message `id`, if it is in the sample.
 pub async fn message(store: &Store, id: i64) -> Result<Option<SampledMessage>, StoreError> {
     let read = store.read(DatabaseName::Shadow, move |connection| {
@@ -139,7 +94,16 @@ pub async fn message(store: &Store, id: i64) -> Result<Option<SampledMessage>, S
             return Ok(None);
         };
         Ok(Some((
-            sampled!(row),
+            Sampled {
+                id: row.get(0)?,
+                draw: row.get(1)?,
+                at_unix_ms: row.get(2)?,
+                is_caught: row.get(3)?,
+                is_inboxed: row.get(4)?,
+                label: row
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|label| Label::from_name(&label)),
+            },
             row.get::<_, String>(6)?,
             row.get::<_, Vec<u8>>(7)?,
         )))
@@ -155,20 +119,4 @@ pub async fn message(store: &Store, id: i64) -> Result<Option<SampledMessage>, S
             said: details.said,
         }),
     }))
-}
-
-/// Writes the text of the message `id` to `output`, and gives its length: none
-/// when it is not in the sample.
-pub async fn text<W: io::Write + Send + 'static>(
-    store: &Store,
-    id: i64,
-    output: W,
-) -> Result<Option<(u64, W)>, StoreError> {
-    let Some(message) = message(store, id).await? else {
-        return Ok(None);
-    };
-    let Ok(blob) = message.blob.parse() else {
-        return Ok(None);
-    };
-    store.open_shadow_blob(blob, output).await.map(Some)
 }

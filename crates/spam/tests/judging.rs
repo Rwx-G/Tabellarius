@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "support/draws.rs"]
+mod draws;
 #[path = "support/tokens.rs"]
 mod support;
 
@@ -13,6 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use draws::Rng;
 use support::tokens_of;
 use tabellarius_spam::content::Content;
 use tabellarius_spam::statistics::{Counts, Judgement, Learned, Supplement, Tokens, judge};
@@ -24,18 +27,6 @@ const JUNK: Score = Score::points(SPAM_JUNK_THRESHOLD_DEFAULT);
 
 /// The kinds of examples a label has, so that few of them are of one topic.
 const TOPICS: u64 = 10;
-
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        (self.0 >> 33) % bound
-    }
-}
 
 /// Two languages that share no word.
 #[derive(Clone, Copy)]
@@ -68,7 +59,7 @@ impl Language {
     /// `length` words: more than half are the common ones of the language, the
     /// commonest most, a quarter are rarer, some are of the `topic`, and one in
     /// twenty is in no other message.
-    fn text(self, random: &mut Random, topic: u64, length: u64) -> String {
+    fn text(self, random: &mut Rng, topic: u64, length: u64) -> String {
         let words = (0..length).map(|_| {
             let number = match random.below(100) {
                 0..55 => 150_f64.powf(random.below(1_000) as f64 / 1_000.0) as u64,
@@ -147,7 +138,7 @@ impl Account {
 
     /// One that has examples of `spam` in the language `of_spam`, and wants mail in
     /// the first one, of other topics.
-    fn that_learned(random: &mut Random, (spam, wanted): (u64, u64), of_spam: Language) -> Self {
+    fn that_learned(random: &mut Rng, (spam, wanted): (u64, u64), of_spam: Language) -> Self {
         let mut account = Self::default();
         for number in 0..spam {
             let topic = TOPICS + number % TOPICS;
@@ -174,7 +165,7 @@ impl Account {
 #[test]
 fn the_sizes_of_the_labels_alone_say_nothing() {
     const MESSAGES: u32 = 300;
-    let mut random = Random(77);
+    let mut random = Rng(77);
     let mut deal = || {
         let (topic, length) = (random.below(TOPICS), 40 + random.below(80));
         let subject = Language::One.text(&mut random, topic, 4);
@@ -218,7 +209,7 @@ fn the_sizes_of_the_labels_alone_say_nothing() {
 /// nearly all the points, and mail from strangers has none.
 #[test]
 fn what_is_like_much_spam_is_told_from_the_mail_of_strangers() {
-    let mut random = Random(4_242);
+    let mut random = Rng(4_242);
     for sizes in [(400, 400), (1_000, 400), (400, 1_000), (1_000, 1_000)] {
         let account = Account::that_learned(&mut random, sizes, Language::One);
         let mut found = [0, 0];
@@ -244,7 +235,7 @@ fn what_is_like_much_spam_is_told_from_the_mail_of_strangers() {
 /// what it filed.
 #[test]
 fn one_example_alone_decides_nothing() {
-    let mut random = Random(31);
+    let mut random = Rng(31);
     let foot = Language::One.text(&mut random, 90, 40);
     let mut issue = |author: &str| {
         let text = Language::One.text(&mut random, 91, 60);
@@ -253,7 +244,7 @@ fn one_example_alone_decides_nothing() {
     let shop = "News <news@shop.example>";
     let sizes = (400, 400);
     let known = |filed: u32, wanted: u32, issue: &mut dyn FnMut(&str) -> String| {
-        let mut account = Account::that_learned(&mut Random(9), sizes, Language::One);
+        let mut account = Account::that_learned(&mut Rng(9), sizes, Language::One);
         (0..filed).for_each(|_| account.spam.learn(&tokens(&issue(shop), ALIGNED)));
         (0..wanted).for_each(|_| account.wanted.learn(&tokens(&issue(shop), ALIGNED)));
         account.points(&issue(shop))
@@ -279,7 +270,7 @@ fn one_example_alone_decides_nothing() {
     // Forged many times, the notice of a bank is still that of the bank, for one
     // message of it that was wanted.
     let bank = "Bank <info@bank.example>";
-    let mut account = Account::that_learned(&mut Random(9), sizes, Language::One);
+    let mut account = Account::that_learned(&mut Rng(9), sizes, Language::One);
     for _ in 0..2 * SPAM_EXAMPLES_SEVERAL {
         let forged = tokens(&issue(bank), AuthorProof::NotAligned);
         account.spam.learn(&forged);
@@ -293,7 +284,7 @@ fn one_example_alone_decides_nothing() {
 /// that, whoever wrote it.
 #[test]
 fn a_language_is_no_evidence() {
-    let mut random = Random(8);
+    let mut random = Rng(8);
     for size in [400, 1_000] {
         let mut account = Account::that_learned(&mut random, (size, size), Language::Other);
         for of_a_hundred in [0, 2, 10, 20] {
@@ -334,7 +325,7 @@ fn no_honest_message_is_in_junk_by_what_a_large_account_learned() {
         let content = Content::of(&message, bytes);
         words.extend(content.text.split_whitespace().map(str::to_owned));
     }
-    let mut random = Random(5);
+    let mut random = Rng(5);
     for size in [400, 1_000] {
         let mut account = Account::that_learned(&mut random, (0, size), Language::One);
         for number in 0..size {
@@ -386,7 +377,7 @@ fn no_honest_message_is_in_junk_by_what_a_large_account_learned() {
 /// What one sender at a shared domain wrote does not speak for the next one there.
 #[test]
 fn a_stranger_where_anybody_has_an_address_is_not_vouched_for() {
-    let mut random = Random(3);
+    let mut random = Rng(3);
     let mut account = Account::that_learned(&mut random, (400, 400), Language::One);
     let mut wanted = Vec::new();
     for domain in ["gmail.com", "company.example"] {

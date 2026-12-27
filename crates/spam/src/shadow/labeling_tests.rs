@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use tabellarius_store::{DatabaseName, Store};
+use tabellarius_types::clock::WEEK_MS;
 use tabellarius_types::limits::{
     SHADOW_QUEUE_REST_PART, SHADOW_SAMPLE_PER_PAGE, SHADOW_WEEK_SETTLES,
 };
@@ -10,12 +11,11 @@ use tabellarius_types::limits::{
 use super::keep::{Drawn, Room, write};
 use super::labeling::differences_marked;
 use super::report::tell_marked;
-use super::tests::{Draws, shadowed};
+use super::tests::{label, shadowed};
 use super::*;
 use crate::SpamFamily;
 use crate::test_support::AT;
-
-const WEEK_MS: i64 = 7 * DAY_MS;
+use crate::test_support::draws::Rng;
 
 /// When every week of these tests is over.
 const LATER: i64 = AT + 10 * WEEK_MS;
@@ -74,7 +74,7 @@ async fn queue(store: &Store) -> Vec<i64> {
 #[tokio::test]
 async fn the_queue_mixes_the_kinds_evenly() {
     let site = shadowed("queue").await;
-    let mut draws = Draws(4);
+    let mut draws = Rng(4);
     let messages: Vec<_> = (0..1_000)
         .map(|number| {
             let kind = if number % 4 == 0 {
@@ -82,7 +82,7 @@ async fn the_queue_mixes_the_kinds_evenly() {
             } else {
                 Kind::Inbox
             };
-            (AT, draws.next(), kind)
+            (AT, (draws.next() >> 1).cast_signed(), kind)
         })
         .collect();
     let caught: BTreeSet<i64> = (0..1_000)

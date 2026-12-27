@@ -7,6 +7,8 @@
 //! server learns meanwhile, an op at a time or many. After each kill the parent has
 //! the learner go on to the end, and checks that the examples, the votes, the texts on
 //! the list and the figures of the filter are those of where each message was put last.
+//! It counts the kills between the two commits and asks for none: `learning.rs` has that
+//! case for certain (`only_the_half_that_is_missing_is_done_again`).
 
 #![forbid(unsafe_code)]
 

@@ -164,6 +164,14 @@ const PAGE: &[&str] = &[
     "\0",
 ];
 
+/// How many features the longer half has: each has a number below it.
+pub const FEATURES: usize = if SHEET.len() > PAGE.len() {
+    SHEET.len()
+} else {
+    PAGE.len()
+};
+const _: () = assert!(FEATURES <= 256, "a byte names each");
+
 /// The shares of a page its sheet may have: so many out of the last.
 const SHARES: usize = 8;
 

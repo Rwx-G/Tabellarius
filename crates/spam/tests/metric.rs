@@ -9,7 +9,7 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
-use support::{AT, DAY, Judged, Rng, Site, account, id};
+use support::{AT, DAY, Judged, Rng, Site, account, id, one};
 use tabellarius_spam::learning::{Counted, Forget};
 use tabellarius_spam::metric::{Figures, Mistake, Mistakes, WeekFigures, figures, mistakes};
 use tabellarius_spam::statistics::{Label, Source};
@@ -26,7 +26,7 @@ use tabellarius_types::limits::{
 use tabellarius_types::week::Week;
 
 const USER: fn() -> AccountId = || account(1);
-const WEEK: i64 = 7 * DAY;
+const WEEK: i64 = tabellarius_types::clock::WEEK_MS;
 
 /// Every week there may be.
 fn ever() -> RangeInclusive<Week> {
@@ -62,12 +62,6 @@ fn wrong(missed_spam: u64, false_positives: u64, known_false_positives: u64) -> 
 /// It is `at` now, by a clock that is right.
 async fn to(site: &Site, at: i64) {
     site.elapse(at - site.now()).await;
-}
-
-async fn one(site: &Site, judged: &Judged) -> MessageId {
-    let from = "sender@example.net";
-    site.deliver(USER(), from, "cheap watches", Some(judged))
-        .await
 }
 
 fn known() -> Judged {
@@ -181,14 +175,14 @@ async fn a_mistake_outlives_its_message() {
         site.mark(user, message, "trash", true).await;
         site.expunge(user, message, "trash").await;
     };
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     site.learn().await;
     destroy(message, "junk").await;
     site.learn().await;
     assert_eq!(total(&site).await, (1, 0, wrong(1, 0, 0)));
 
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     site.learn().await;
     assert_eq!(total(&site).await.2, wrong(2, 0, 0));
@@ -197,7 +191,7 @@ async fn a_mistake_outlives_its_message() {
     site.learn().await;
     assert_eq!(total(&site).await.2, wrong(1, 0, 0));
 
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     destroy(message, "junk").await;
     site.learn().await;
@@ -205,8 +199,8 @@ async fn a_mistake_outlives_its_message() {
 
     // The same when it came long before, and when it was in Junk and somebody wants it.
     let before = [
-        one(&site, &Judged::inbox()).await,
-        one(&site, &known()).await,
+        one(&site, USER(), &Judged::inbox()).await,
+        one(&site, USER(), &known()).await,
     ];
     site.learn().await;
     site.move_to(user, before[0], "inbox", "junk").await;
@@ -255,7 +249,7 @@ async fn only_a_user_corrects_the_filter() {
         if origin == Origin::User {
             continue;
         }
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         site.learn().await;
         let uid = site.uid(user, site.mailbox(user, "inbox").await, message);
         let uid = uid.await;
@@ -276,14 +270,14 @@ async fn the_last_move_is_the_latest_one() {
     let site = Site::open("last", 1).await;
     let user = USER();
     let last = async || of(&site, user).await.last_word_at_unix_ms;
-    let in_junk = one(&site, &Judged::junk(7)).await;
+    let in_junk = one(&site, USER(), &Judged::junk(7)).await;
     site.mark(user, in_junk, "junk", true).await;
     site.mark(user, in_junk, "junk", false).await;
     site.learn().await;
     assert_eq!(last().await, None);
 
     for _ in 0..4 {
-        one(&site, &Judged::inbox()).await;
+        one(&site, USER(), &Judged::inbox()).await;
     }
     let at = site.now();
     for (uid, ago) in [(1, 50), (2, 20), (3, 30)] {
@@ -309,7 +303,7 @@ async fn a_mistake_is_of_when_the_user_said_so() {
         found.messages[0].said_at_unix_ms
     };
     let begun = site.now();
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     to(&site, begun + 1).await;
     site.move_to(user, message, "inbox", "junk").await;
     site.learn().await;
@@ -344,7 +338,7 @@ async fn a_clock_that_was_ahead_dates_nothing_after_today() {
     let user = USER();
     let right = site.now();
     site.clock.set(right + 3_650 * DAY);
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     let latest = right + DAY;
     let missing = of(&site, user).await.not_counted_from_unix_ms;
@@ -373,7 +367,7 @@ async fn a_page_that_ends_early_loses_nothing() {
     const MESSAGES: u32 = SPAM_LEARNER_PAGE_MESSAGES as u32 + 200;
     let deliver = async |count: u32| {
         for _ in 0..count {
-            one(&site, &Judged::inbox()).await;
+            one(&site, USER(), &Judged::inbox()).await;
         }
     };
     deliver(MESSAGES).await;
@@ -412,9 +406,9 @@ async fn a_mistake_is_of_the_week_the_message_came_in() {
     // AT is a Sunday.
     let monday = AT + DAY;
     to(&site, monday - 1).await;
-    let sunday = one(&site, &Judged::inbox()).await;
+    let sunday = one(&site, USER(), &Judged::inbox()).await;
     to(&site, monday).await;
-    let second = one(&site, &Judged::junk(7)).await;
+    let second = one(&site, USER(), &Judged::junk(7)).await;
     site.move_to(user, sunday, "inbox", "junk").await;
     site.learn().await;
     to(&site, monday + 3 * WEEK).await;
@@ -455,7 +449,7 @@ async fn the_figures_say_from_when_on_something_is_missing() {
     assert_eq!(of(&site, user).await.since_unix_ms, None);
     let begun = site.now();
     to(&site, begun + 1).await;
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     to(&site, begun + 2).await;
     site.move_to(user, message, "inbox", "junk").await;
     assert_eq!(missing().await, Some(begun + 1));
@@ -467,7 +461,7 @@ async fn the_figures_say_from_when_on_something_is_missing() {
     to(&site, begun + 4).await;
     // Nor does the reading of much mail, however much.
     let inbox = site.mailbox(user, "inbox").await;
-    let read = one(&site, &Judged::inbox()).await;
+    let read = one(&site, USER(), &Judged::inbox()).await;
     let uid = site.uid(user, inbox, read).await;
     site.learn().await;
     for number in 0..300 {
@@ -502,7 +496,7 @@ async fn what_is_junked_at_once_is_told_apart() {
     ] {
         at += DAY;
         to(&site, at).await;
-        let message = one(&site, &judged).await;
+        let message = one(&site, USER(), &judged).await;
         to(&site, at + after).await;
         let (from, to) = match judged.decision {
             Decision::Inbox => ("inbox", "junk"),
@@ -523,7 +517,7 @@ async fn a_mass_move_counts_each_message() {
     let user = USER();
     let count = SPAM_MISTAKES_PER_OP.max(SPAM_MOVED_EXAMPLES_PER_DAY) + 3;
     for _ in 0..count {
-        one(&site, &Judged::inbox()).await;
+        one(&site, USER(), &Judged::inbox()).await;
     }
     let (inbox, junk) = (
         site.mailbox(user, "inbox").await,
@@ -552,7 +546,7 @@ async fn a_mass_move_counts_each_message() {
 async fn nobody_else_has_the_mistake_and_obvious_spam_is_none() {
     let site = Site::open("apart", 2).await;
     let (user, other) = (USER(), account(2));
-    let sent = one(&site, &Judged::inbox()).await;
+    let sent = one(&site, USER(), &Judged::inbox()).await;
     let theirs = Judged::inbox();
     let theirs = site.deliver(other, "sender@example.net", "cheap watches", Some(&theirs));
     let theirs = theirs.await;
@@ -565,7 +559,7 @@ async fn nobody_else_has_the_mistake_and_obvious_spam_is_none() {
     assert_eq!(of_the_other[0].inbox, 1);
     site.move_to(other, theirs, "inbox", "junk").await;
 
-    let obvious = one(&site, &Judged::junk(12)).await;
+    let obvious = one(&site, USER(), &Judged::junk(12)).await;
     to(&site, AT + (SPAM_LEFT_AFTER_DAYS + 1) * DAY).await;
     site.learn_from(user, true).await.expect("learned");
     let learned = Counted::Learned(Label::Spam, Source::Obvious);
@@ -586,7 +580,7 @@ async fn to_forget_what_was_learned_changes_no_figure() {
     let user = USER();
     let mut messages = Vec::new();
     for _ in 0..3 {
-        messages.push(one(&site, &Judged::inbox()).await);
+        messages.push(one(&site, USER(), &Judged::inbox()).await);
     }
     site.move_to(user, messages[0], "inbox", "junk").await;
     site.learn().await;
@@ -617,10 +611,10 @@ async fn ops_of_the_metric(site: &Site) -> usize {
 async fn old_figures_go_and_quiet_days_write_nothing() {
     let site = Site::open("old", 1).await;
     let (user, begun) = (USER(), site.now());
-    let old = one(&site, &Judged::inbox()).await;
+    let old = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, old, "inbox", "junk").await;
     to(&site, AT + 2 * WEEK).await;
-    let recent = one(&site, &Judged::inbox()).await;
+    let recent = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, recent, "inbox", "junk").await;
     let daily = async || site.learn_from(user, true).await.expect("learned");
     daily().await;

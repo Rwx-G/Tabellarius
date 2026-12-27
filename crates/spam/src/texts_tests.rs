@@ -9,24 +9,8 @@ use crate::decision::Thresholds;
 use crate::family::{AddSpamText, RemoveSpamText};
 use crate::filter::{Filter, MessageVerdict, Refusals};
 use crate::layer::{Layers, ServerRound};
+use crate::test_support::draws::Rng;
 use crate::test_support::{AT, Site, once_within};
-
-/// A small generator (SplitMix64): the texts are the same at each run.
-struct Generator(u64);
-
-impl Generator {
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        usize::try_from((mixed ^ (mixed >> 31)) % bound as u64).expect("small")
-    }
-
-    fn one_of<'a>(&mut self, words: &[&'a str]) -> &'a str {
-        words[self.below(words.len())]
-    }
-}
 
 const WORDS: &[&str] = &[
     "garden", "lamp", "winter", "offer", "today", "every", "small", "house", "bring", "light",
@@ -47,8 +31,8 @@ struct Newsletter(Vec<String>);
 
 impl Newsletter {
     fn of(template: u64, sentences: usize) -> Self {
-        let mut random = Generator(template);
-        let word = |random: &mut Generator| {
+        let mut random = Rng(template);
+        let word = |random: &mut Rng| {
             let syllables = (0..2 + random.below(3)).map(|_| random.one_of(SYLLABLES));
             syllables.collect::<String>()
         };
@@ -56,7 +40,7 @@ impl Newsletter {
         let mut sentence = || {
             let words = (0..8 + random.below(8)).map(|place| match place % 2 {
                 0 => random.one_of(WORDS),
-                _ => subject[random.below(subject.len())].as_str(),
+                _ => subject[random.place(subject.len())].as_str(),
             });
             format!("{}. ", words.collect::<Vec<_>>().join(" "))
         };
@@ -66,7 +50,7 @@ impl Newsletter {
     /// The one that goes to one person: the name, the amounts and the links are
     /// theirs.
     fn to(&self, person: u64) -> String {
-        let mut random = Generator(person ^ 0xfeed);
+        let mut random = Rng(person ^ 0xfeed);
         let name = random.one_of(&["Alice", "Bob", "Charlotte", "Dan", "Eve-Marie"]);
         let mut text = format!("Dear {name},\n");
         for (place, sentence) in self.0.iter().enumerate() {

@@ -2,12 +2,12 @@
 
 use tabellarius_admin::{ShadowEnded, Tunnel};
 use tabellarius_spam::shadow::{Count, Report, SampleCount, Waits, WithheldWeek};
+use tabellarius_types::clock::{DAY_MS, WEEK_MS};
 use tabellarius_types::peer::TrustedRelays;
 
 use super::*;
 use crate::settings::{ShadowSettings, shadow_source_refusal};
 
-const DAY: i64 = 24 * 60 * 60 * 1000;
 const AT: i64 = 1_796_515_200_000;
 
 fn found() -> ShadowFound {
@@ -19,14 +19,14 @@ fn found() -> ShadowFound {
     };
     let report = Report {
         first_at_unix_ms: Some(AT),
-        last_at_unix_ms: Some(AT + DAY),
+        last_at_unix_ms: Some(AT + DAY_MS),
         is_lost: false,
         weeks: Vec::new(),
         counts: vec![
             count(AT, "of-a-later-build", "x\u{1b}[31m", 1),
             count(AT, Counted::Verdict.name(), "junk", 3),
             count(AT, Counted::Message.name(), "", 4),
-            count(AT + 7 * DAY, Counted::Verdict.name(), "junk", 5),
+            count(AT + WEEK_MS, Counted::Verdict.name(), "junk", 5),
         ],
         sample: vec![SampleCount {
             week_unix_ms: AT,
@@ -86,11 +86,11 @@ fn a_week_says_what_is_known_and_what_may_be() {
             "All 520 messages that would have reached the Inbox are labelled. None was spam."
                 .to_owned(),
         ),
-        more(Some(370), " Label 370 more to show that it is one at most."),
-        more(Some(0), " That shows that it is one at most."),
+        more(Some(370), " Label 370 more to show that it is 1 at most."),
+        more(Some(0), " That shows that it is 1 at most."),
         more(
             None,
-            " What the sample has is not enough to show that it is one at most.",
+            " What the sample has is not enough to show that it is 1 at most.",
         ),
     ] {
         assert_eq!(Missed(&week).to_string(), expected);
@@ -249,20 +249,20 @@ fn the_status_says_how_the_mode_stands() {
     let status = ShadowStatus {
         source: Some("192.0.2.25".parse().expect("an address")),
         sample: ShadowSample::There {
-            ends_at_unix_ms: Some(AT + 90 * DAY),
+            ends_at_unix_ms: Some(AT + 90 * DAY_MS),
             found: Box::new(found()),
         },
         problems: vec!["no copy came\u{1b}".to_owned()],
         ended: vec![
             ShadowEnded {
-                ended_at_unix_ms: AT - DAY,
+                ended_at_unix_ms: AT - DAY_MS,
                 found: Some(ShadowFound {
                     is_lost: true,
                     ..found()
                 }),
             },
             ShadowEnded {
-                ended_at_unix_ms: AT - 2 * DAY,
+                ended_at_unix_ms: AT - 2 * DAY_MS,
                 found: None,
             },
         ],
@@ -275,7 +275,7 @@ fn the_status_says_how_the_mode_stands() {
     assert!(lines.iter().all(|line| line.trim_end() == *line));
     let destroyed = format!(
         "there is a sample, destroyed on {} with its labels",
-        Utc(AT + 90 * DAY)
+        Utc(AT + 90 * DAY_MS)
     );
     assert_eq!(lines[2], destroyed);
     assert_eq!(lines[4], "    in the sample  4, of which 2 labeled");

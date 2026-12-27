@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use tabellarius_crypto::{BlobId, BlobSealer, Keyring, MacKey, open_blob, random_number};
+use tabellarius_crypto::{BlobId, BlobSealer, Keyring, MacKey, random_number};
 use tabellarius_types::actor::{Actor, Origin};
 use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
@@ -493,29 +493,6 @@ impl Store {
                 drop(open);
                 drop(in_use);
                 written
-            })
-            .await
-    }
-
-    /// Opens the blob `id` of the sample into `output`, as
-    /// [`Store::open_account_blob`] does one of an account.
-    pub async fn open_shadow_blob<W: io::Write + Send + 'static>(
-        &self,
-        id: BlobId,
-        output: W,
-    ) -> Result<(u64, W), StoreError> {
-        let (in_use, open) = self.use_shadow().await?;
-        let state = Arc::clone(self.state()?);
-        self.pool
-            .run(move |on_pool| {
-                let _in_use = in_use;
-                let root = state.data_directory.join(tree::SHADOW_BLOBS);
-                let path = root.join(id.to_string());
-                let file = tree::open_private_file(on_pool, &path, state.user, FileAccess::Read)?;
-                let mut output = output;
-                let length =
-                    open_blob(&open.keyring, &id, file, &mut output).map_err(blob_error(&path))?;
-                Ok((length, output))
             })
             .await
     }

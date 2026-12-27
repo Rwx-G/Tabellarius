@@ -1,6 +1,7 @@
 //! What the labels of a week show of it.
 
 use super::*;
+use crate::test_support::draws::Rng;
 
 const WEEK: i64 = 1_796_601_600_000;
 const NO_LIMIT: [i64; 2] = [i64::MAX; 2];
@@ -186,29 +187,12 @@ fn how_the_labels_were_given_is_counted() {
     assert_eq!((week.missed, week.not_drawn), (0, 2));
 }
 
-/// Reproducible draws.
-struct Draws(u64);
-
-impl Draws {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        mixed ^ (mixed >> 31)
-    }
-
-    fn below(&mut self, end: u64) -> u64 {
-        self.next() % end
-    }
-}
-
 /// Whoever does what the report says, until it says that it is shown. Two of the
 /// messages are spam, so the claim is false.
 #[test]
 fn who_labels_until_it_is_shown_is_right_as_often() {
     const WEEKS: u32 = 400;
-    let mut draws = Draws(99);
+    let mut draws = Rng(99);
     let mut wrong = 0;
     for _ in 0..WEEKS {
         let (one, mut two) = (draws.below(200), draws.below(199));
@@ -236,14 +220,14 @@ fn who_labels_until_it_is_shown_is_right_as_often() {
 #[test]
 fn the_missed_spam_is_above_the_bound_one_week_in_twenty_at_most() {
     const WEEKS: u32 = 10_000;
-    let mut draws = Draws(416);
+    let mut draws = Rng(416);
     let mut too_low = 0;
     let mut loose = 0;
     for _ in 0..WEEKS {
         let all = 20 + draws.below(400);
         let spam = draws.below(12);
         let both = draws.below(20);
-        let up_to = i64::MAX / 20 * (1 + draws.below(19)).cast_signed();
+        let up_to = i64::MAX / 20 * (1 + draws.below(19).cast_signed());
         let mut truly_missed = 0;
         let rows: Vec<Row> = (0..all)
             .map(|number| {

@@ -466,14 +466,14 @@ impl Display for Missed<'_> {
         let allowed = SHADOW_PROOF_MISSED_PER_WEEK;
         match to_label {
             _ if missed > allowed => Ok(()),
-            Some(0) => write!(formatter, " That shows that it is one at most."),
+            Some(0) => write!(formatter, " That shows that it is {allowed} at most."),
             Some(more) => write!(
                 formatter,
-                " Label {more} more to show that it is one at most."
+                " Label {more} more to show that it is {allowed} at most."
             ),
             None => write!(
                 formatter,
-                " What the sample has is not enough to show that it is one at most."
+                " What the sample has is not enough to show that it is {allowed} at most."
             ),
         }
     }

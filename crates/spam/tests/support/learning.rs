@@ -6,6 +6,9 @@
     reason = "each test binary includes this module and uses part of it"
 )]
 
+#[path = "draws.rs"]
+mod draws;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -13,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use draws::Rng;
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient};
 use tabellarius_spam::learning::{Counted, Learner, LearningError, Reading, SPAM_LEARNER};
 use tabellarius_spam::metric::SPAM_METRIC;
@@ -35,7 +39,7 @@ use tabellarius_types::peer::OriginalClient;
 
 /// 2026-12-06T00:00:00Z.
 pub const AT: i64 = 1_796_515_200_000;
-pub const DAY: i64 = 24 * 60 * 60 * 1_000;
+pub const DAY: i64 = tabellarius_types::clock::DAY_MS;
 
 /// The client every User has here, which no table may name.
 pub const CLIENT: &str = "imap; secret-client/1.0";
@@ -563,19 +567,9 @@ pub fn id(message: MessageId) -> u64 {
     message.allocated().get()
 }
 
-/// A splitmix64 generator: the tests need draws they can repeat.
-pub struct Rng(pub u64);
-
-impl Rng {
-    pub fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (mixed ^ (mixed >> 31)) % bound
-    }
-
-    pub fn one_of<T: Copy>(&mut self, all: &[T]) -> T {
-        all[usize::try_from(self.below(all.len() as u64)).expect("small")]
-    }
+/// A message of nobody in particular for `user`.
+pub async fn one(site: &Site, user: AccountId, judged: &Judged) -> MessageId {
+    let from = "sender@example.net";
+    site.deliver(user, from, "cheap watches today", Some(judged))
+        .await
 }

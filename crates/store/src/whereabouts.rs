@@ -83,7 +83,8 @@ impl<'p> Kinds<'p> {
         })
     }
 
-    fn kind(trash: &str, name: &str, role: Option<&str>) -> PlaceKind {
+    /// What a Mailbox is by its name and its role, `trash` being the name of Trash.
+    pub(crate) fn kind(trash: &str, name: &str, role: Option<&str>) -> PlaceKind {
         match role {
             Some(role) if role == MailboxRole::Junk.as_str() => PlaceKind::Junk,
             Some(role) if role == MailboxRole::Trash.as_str() => PlaceKind::Trash,

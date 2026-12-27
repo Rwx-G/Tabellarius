@@ -13,6 +13,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "support/draws.rs"]
+mod draws;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -24,6 +27,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use draws::Rng;
 use tabellarius_pim::PimFamily;
 use tabellarius_spam::content::Content;
 use tabellarius_spam::statistics::{
@@ -80,20 +84,6 @@ const WITNESS: Consumer = Consumer {
     id: "test-witness",
     ..LEARNER
 };
-
-/// A splitmix64 generator: the test needs reproducible draws, not
-/// cryptographic ones.
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (mixed ^ (mixed >> 31)) % bound
-    }
-}
 
 /// The files of one data directory and its side channel, removed on drop.
 struct Site(PathBuf);

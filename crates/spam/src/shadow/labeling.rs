@@ -7,12 +7,13 @@
 use std::collections::BTreeMap;
 
 use tabellarius_store::{DatabaseName, JournalTx, Store, StoreError, TxError};
+use tabellarius_types::clock::{DAY_MS, WEEK_MS};
 use tabellarius_types::limits::{SHADOW_QUEUE_REST_PART, SHADOW_SAMPLE_PER_PAGE};
 
 use super::proof::Progress;
-use super::sample::{Label, message};
-use super::told::{Untold, WEEK_MS, Waits, mark, over_before, waits};
-use super::{DAY_MS, week_of};
+use super::sample::Label;
+use super::told::{Untold, Waits, mark, over_before, waits};
+use super::week_of;
 use crate::family::SpamFamily;
 
 /// How the label of a message was given, by whether the message was opened.
@@ -403,15 +404,4 @@ pub async fn label_all(store: &Store, labels: Vec<Relabel>) -> Result<Unlabeled,
         Ok(not)
     });
     write.await
-}
-
-/// Labels the message `id`, or takes its label away, whatever label it has. Says
-/// whether it is in the sample.
-pub async fn label(store: &Store, id: i64, label: Option<Label>) -> Result<bool, StoreError> {
-    let Some(found) = message(store, id).await? else {
-        return Ok(false);
-    };
-    let before = found.sampled.label;
-    let not = label_all(store, vec![Relabel { id, before, label }]).await?;
-    Ok(not == Unlabeled::default())
 }

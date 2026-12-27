@@ -3,9 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::clock::DAY_MS;
 use crate::utc::civil;
-
-const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// A week of ISO 8601 in UTC. It begins on a Monday, and is one of the year most of
 /// its days are in.

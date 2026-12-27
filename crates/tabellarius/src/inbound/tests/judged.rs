@@ -404,7 +404,7 @@ async fn a_message_that_is_deferred_is_to_come_again_and_is_no_refusal() {
 /// written: a network has one share of them, and a client one name.
 #[tokio::test]
 async fn midnight_gives_a_network_no_second_share_of_an_hour() {
-    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    use tabellarius_types::clock::DAY_MS;
     let stage = Stage::judged_by(told()).await;
     let midnight = (SystemClock.now_unix_ms() / DAY_MS) * DAY_MS;
     let share = REJECTIONS_PER_NETWORK_PER_HOUR;

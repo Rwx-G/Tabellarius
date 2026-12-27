@@ -32,15 +32,15 @@ use tabellarius_types::clock::DAY_MS;
 pub use age::{Age, Now, begin, grow, span};
 pub use keep::{Judged, Kept, NotKept, Outcome, Verdict, WithheldAnswer, keep};
 pub use labeling::{
-    Differences, LeftOfWeek, Relabel, Unlabeled, WeekLeft, differences, label, label_all,
-    left_of_week, next_to_label, opened, progress, told, weeks_left,
+    Differences, LeftOfWeek, Relabel, Unlabeled, WeekLeft, differences, label_all, left_of_week,
+    next_to_label, opened, progress, told, weeks_left,
 };
 pub use missed::{Missed, MissedCopies};
 pub use proof::{Condition, Kind, Progress, Proof, Shown, WeekLabels};
 pub use report::{
     Count, Counted, Ended, Report, SampleCount, WithheldWeek, end, report, reports, tell,
 };
-pub use sample::{Label, Sampled, SampledMessage, SampledVerdict, message, sample, text};
+pub use sample::{Label, Sampled, SampledMessage, SampledVerdict, message};
 pub use told::Waits;
 
 pub(crate) use report::{KeepReport, keep_report};

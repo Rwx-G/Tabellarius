@@ -2505,40 +2505,205 @@ fn tracked_files_have_a_portable_name_and_no_em_dash_emoji_or_carriage_return() 
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// The names of environment variables of the project in `text`.
-fn variables(text: &str) -> BTreeSet<String> {
+/// The names of environment variables of the project in `text`, each with where it
+/// begins.
+fn variables(text: &str) -> Vec<(usize, &str)> {
+    const PREFIX: &str = "TABELLARIUS_";
     let is_in_name = |character: char| {
         character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
     };
-    let words = text.split(|character: char| !is_in_name(character));
-    words
-        .filter(|word| {
-            word.strip_prefix("TABELLARIUS_")
-                .is_some_and(|name| !name.is_empty())
-        })
-        .map(str::to_owned)
+    let names = text.match_indices(PREFIX).filter_map(|(at, _)| {
+        let end = text[at..].find(|character: char| !is_in_name(character));
+        let name = &text[at..end.map_or(text.len(), |end| at + end)];
+        let is_whole = !text[..at].ends_with(is_in_name);
+        (is_whole && name != PREFIX).then_some((at, name))
+    });
+    names.collect()
+}
+
+fn names_of(text: &str) -> BTreeSet<&str> {
+    variables(text).into_iter().map(|(_, name)| name).collect()
+}
+
+/// The variables that `text`, a file with the extension `extension`, reads: not
+/// those it sets for a process it starts, or names in a comment.
+fn variables_read<'t>(extension: Option<&str>, text: &'t str) -> BTreeSet<&'t str> {
+    let is_read = |at: usize| {
+        let before = &text[..at];
+        match extension {
+            Some("rs") => before.ends_with('"') && !before.ends_with(".env(\""),
+            Some("js" | "mjs" | "ts") => before.ends_with("env."),
+            _ => before.ends_with('$') || before.ends_with("${"),
+        }
+    };
+    let found = variables(text).into_iter();
+    found
+        .filter(|(at, _)| is_read(*at))
+        .map(|(_, name)| name)
         .collect()
 }
 
-/// `docs/testing.md` has every variable the tree reads or sets, and no other.
+/// The tiers of `scripts/check.sh`, each with the variables that it names itself or
+/// by one of the constants above it; and those that every container gets.
+fn variables_of_tiers(script: &str) -> (BTreeMap<&str, BTreeSet<&str>>, BTreeSet<&str>) {
+    let constants = script.lines().filter_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        let is_name = !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte == b'_');
+        is_name.then(|| (format!("${name}"), names_of(value)))
+    });
+    let constants: Vec<_> = constants.filter(|(_, names)| !names.is_empty()).collect();
+    let (_, arms) = script.rsplit_once("\ncase $TIER in\n").expect("the tiers");
+    let mut tiers = BTreeMap::new();
+    for arm in arms.split("\n    ;;\n") {
+        let Some((tier, body)) = arm.trim_start().split_once(")\n") else {
+            continue;
+        };
+        let mut names = names_of(body);
+        for (_, more) in constants.iter().filter(|(name, _)| body.contains(name)) {
+            names.extend(more);
+        }
+        tiers.insert(tier, names);
+    }
+    let (_, container) = script
+        .split_once("\nin_ci_image() {\n")
+        .expect("a function");
+    let (container, _) = container.split_once("\n}\n").expect("its end");
+    (tiers, names_of(container))
+}
+
+/// What `section`, which has a table of the variables and a list of those that nobody
+/// sets by hand, says that is not so: the tree reads the variables `read`, and `script`
+/// gives them to the containers of its tiers.
+fn problems_of_variables(section: &str, read: &BTreeSet<&str>, script: &str) -> Vec<String> {
+    let (tiers, every) = variables_of_tiers(script);
+    let mut problems = Vec::new();
+    let mut documented = BTreeSet::new();
+    for row in section.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<&str> = row.trim_matches('|').split(" | ").collect();
+        let [variables, _, of, _] = cells[..] else {
+            problems.push(format!("no four cells: {row}"));
+            continue;
+        };
+        let of: BTreeSet<&str> = of.split(", ").filter(|tier| *tier != "-").collect();
+        for name in names_of(variables) {
+            documented.insert(name);
+            let mut given: BTreeSet<&str> = tiers
+                .iter()
+                .filter(|(_, names)| names.contains(name))
+                .map(|(tier, _)| *tier)
+                .collect();
+            if every.contains(name) {
+                given = BTreeSet::from(["every"]);
+            }
+            if of != given {
+                problems.push(format!("{name}: said to be of {of:?}, given to {given:?}"));
+            }
+        }
+    }
+    let lists = section.lines().filter(|line| line.starts_with("Set by `"));
+    documented.extend(lists.flat_map(names_of));
+    for name in documented.difference(read) {
+        problems.push(format!("{name}: nobody reads it"));
+    }
+    for name in read.difference(&documented) {
+        problems.push(format!("{name}: it is read, and not documented"));
+    }
+    problems
+}
+
+/// The section of `docs/testing.md` about the variables has every one the tree reads,
+/// and no other, each with the tiers it is given to.
 #[test]
 fn every_variable_of_the_tests_is_documented() {
     let root = workspace_root();
     let Some(files) = real_files(&root) else {
         return;
     };
+    let files = files
+        .into_iter()
+        .filter(|(file, is_byte_exact)| !is_byte_exact && !file.starts_with("docs"));
+    // One that is gone from the work tree, or is no text, reads none.
+    let texts: Vec<_> = files
+        .filter_map(|(file, _)| Some((std::fs::read_to_string(root.join(&file)).ok()?, file)))
+        .collect();
     let mut used = BTreeSet::new();
-    for (file, is_byte_exact) in files {
-        if is_byte_exact || file.starts_with("docs") {
-            continue;
-        }
-        // One that is gone from the work tree, or is no text, names none.
-        if let Ok(text) = std::fs::read_to_string(root.join(file)) {
-            used.extend(variables(&text));
-        }
+    for (text, file) in &texts {
+        let extension = file.extension().and_then(|extension| extension.to_str());
+        // The test below makes names up.
+        let own = text
+            .split("\nfn a_variable_is_read_documented_and_given")
+            .next();
+        used.extend(variables_read(extension, own.expect("a first part")));
     }
-    let testing = std::fs::read_to_string(root.join("docs/testing.md")).expect("read");
-    assert_eq!(variables(&testing), used, "docs/testing.md, then the tree");
+    let testing = read(&root.join("docs/testing.md"));
+    let (_, section) = testing
+        .split_once("\n## Environment variables\n")
+        .expect("the section");
+    let section = section.split("\n## ").next().expect("a text");
+    let problems = problems_of_variables(section, &used, &read(&root.join("scripts/check.sh")));
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn a_variable_is_read_documented_and_given_or_it_is_told() {
+    const SCRIPT: &str = "SEEDS=${TABELLARIUS_SEEDS:-4}\nBUILD='env TABELLARIUS_AT=1 cargo'\n\
+        in_ci_image() {\n  docker run -e TABELLARIUS_SMALL \\\n}\n\
+        case $TIER in\n  pr|kills) ;;\nesac\n\
+        case $TIER in\n  pr)\n    pr_tier\n    ;;\n\
+        \x20 kills)\n    in_ci_image '$BUILD' -e TABELLARIUS_KILLS\n    ;;\nesac\n";
+    let page = |kills: &str, small: &str, at: &str, more: &str| {
+        format!(
+            "| Variable | Read by | Tiers | Effect |\n| --- | --- | --- | --- |\n\
+             | `TABELLARIUS_KILLS` | a loop | {kills} | As `TABELLARIUS_ELSEWHERE` |\n\
+             | `TABELLARIUS_SMALL` | a test | {small} | Its room |\n\
+             | `TABELLARIUS_AT` | the build | {at} | Where |\n{more}\n\
+             Set by `a test`: `TABELLARIUS_CHILD`.\n\nSee `TABELLARIUS_NAMED`.\n"
+        )
+    };
+    let known = BTreeSet::from([
+        "TABELLARIUS_AT",
+        "TABELLARIUS_CHILD",
+        "TABELLARIUS_KILLS",
+        "TABELLARIUS_SMALL",
+    ]);
+    let right = page("kills", "every", "kills", "");
+    assert_eq!(problems_of_variables(&right, &known, SCRIPT), [""; 0]);
+
+    // Named in passing, in a row or below, it is not documented.
+    for name in ["TABELLARIUS_ELSEWHERE", "TABELLARIUS_NAMED"] {
+        let mut more = known.clone();
+        more.insert(name);
+        let told = problems_of_variables(&right, &more, SCRIPT);
+        assert_eq!(told, [format!("{name}: it is read, and not documented")]);
+    }
+    let row = "| `TABELLARIUS_OLD` | nothing | - | None |";
+    let told = problems_of_variables(&page("kills", "every", "kills", row), &known, SCRIPT);
+    assert_eq!(told, ["TABELLARIUS_OLD: nobody reads it"]);
+    for wrong in [
+        page("cost", "every", "kills", ""),
+        page("-", "every", "kills", ""),
+        page("kills, pr", "every", "kills", ""),
+        page("kills", "-", "kills", ""),
+        page("kills", "every", "-", ""),
+    ] {
+        let told = problems_of_variables(&wrong, &known, SCRIPT);
+        assert!(
+            matches!(&told[..], [one] if one.contains("given to")),
+            "{told:?}"
+        );
+    }
+
+    let rust = "// TABELLARIUS_A\nvar(\"TABELLARIUS_B\"); .env(\"TABELLARIUS_C\", 1)";
+    assert_eq!(variables_read(Some("rs"), rust), ["TABELLARIUS_B"].into());
+    let shell =
+        "# TABELLARIUS_A\nTABELLARIUS_B=1 -e TABELLARIUS_C ${TABELLARIUS_D:-} $TABELLARIUS_E";
+    let expected = BTreeSet::from(["TABELLARIUS_D", "TABELLARIUS_E"]);
+    assert_eq!(variables_read(Some("sh"), shell), expected);
+    let script = "process.env.TABELLARIUS_A, TABELLARIUS_B, MY_TABELLARIUS_C";
+    assert_eq!(variables_read(Some("ts"), script), ["TABELLARIUS_A"].into());
 }
 
 #[test]

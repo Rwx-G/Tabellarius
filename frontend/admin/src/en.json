@@ -60,10 +60,10 @@
   "conflict.close": "Leave them so",
 
   "session.idle.title": "Your session ends soon",
-  "session.idle.why": "Nothing was done for a while. The session ends in 2 minutes or less.",
+  "session.idle.why": "Nothing was done for a while. The session ends in {minutes} minutes or less.",
   "session.idle.stay": "Stay signed in",
   "session.end.title": "Your session ends soon",
-  "session.end.why": "A session lasts 8 hours at most, and this one ends in 2 minutes or less. Create a new link to go on.",
+  "session.end.why": "This session has lasted as long as one may, and ends in {minutes} minutes or less. Create a new link to go on.",
   "session.end.close": "Close",
 
   "label.spam": "Spam",
@@ -221,9 +221,9 @@
     "other": "All {inbox} messages that would have reached the Inbox are labelled. {missed} spam."
   },
   "report.week.some": "{labeled} of {inbox} are labelled, and {missed} spam. Up to {most} may have been missed (95 percent confidence).",
-  "report.week.enough": "That shows that it is one at most.",
-  "report.week.more": "Label {more} more to show that it is one at most.",
-  "report.week.never": "What the sample has is not enough to show that it is one at most.",
+  "report.week.enough": "That shows that it is {allowed} at most.",
+  "report.week.more": "Label {more} more to show that it is {allowed} at most.",
+  "report.week.never": "What the sample has is not enough to show that it is {allowed} at most.",
   "report.week.undecided": {
     "by": "count",
     "one": "{count} was opened and not labelled, and counted as spam.",

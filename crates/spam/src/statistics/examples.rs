@@ -26,7 +26,8 @@ pub(crate) const EXAMPLES: &str = "spam_examples";
 /// The derived table of the counts of their tokens.
 pub(crate) const TOKENS: &str = "spam_tokens";
 
-/// What an example is one of.
+/// What an example is one of. That of the sample of Shadow mode is another type
+/// ([`crate::shadow::Label`]), with a format of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Label {
     /// Spam.

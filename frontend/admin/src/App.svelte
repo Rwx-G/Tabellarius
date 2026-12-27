@@ -6,6 +6,7 @@
   import Door from "./Door.svelte";
   import mark from "./mark.svg";
   import { endOf, offerOf } from "./saved.ts";
+  import { WARN_MINUTES } from "./session.ts";
   import { type Key, t } from "./text.ts";
   import Differences from "./views/Differences.svelte";
   import List from "./views/List.svelte";
@@ -134,7 +135,7 @@
 
   {#if desk.standing === "idle_ends"}
     <Dialog title={t("session.idle.title")} onclose={() => desk.stay()}>
-      <p>{t("session.idle.why")}</p>
+      <p>{t("session.idle.why", { minutes: WARN_MINUTES })}</p>
       {#each end as sentence (sentence)}<p>{sentence}</p>{/each}
       {#snippet actions(close)}
         <button type="button" class="button is-primary" onclick={close}>
@@ -144,7 +145,7 @@
     </Dialog>
   {:else if desk.standing === "ends"}
     <Dialog title={t("session.end.title")} onclose={() => desk.warned()}>
-      <p>{t("session.end.why")}</p>
+      <p>{t("session.end.why", { minutes: WARN_MINUTES })}</p>
       {#each end as sentence (sentence)}<p>{sentence}</p>{/each}
       {#snippet actions(close)}
         <button type="button" class="button is-primary" onclick={close}>

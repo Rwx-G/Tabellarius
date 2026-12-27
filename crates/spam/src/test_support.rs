@@ -23,6 +23,8 @@ use crate::layer::{Layers, ServerLayer, ServerRound};
 use crate::mail::Mail;
 use crate::{Cause, Compute, ServerFindings, ServerReport, SpamFamily};
 
+#[path = "../tests/support/draws.rs"]
+pub(crate) mod draws;
 #[path = "../../mime/tests/support/files.rs"]
 pub(crate) mod made;
 

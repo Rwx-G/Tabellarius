@@ -19,6 +19,7 @@ use tabellarius_admin::{
 use tabellarius_config::SettingsBuilder;
 use tabellarius_store::{ACCOUNT_IDLE_CLOSE, DatabaseName, Store};
 use tabellarius_types::ManualClock;
+use tabellarius_types::clock::{DAY_MS, WEEK_MS};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
     SPAM_METRIC_ACCOUNTS_PER_PAGE, SPAM_METRIC_WEEKS, SPAM_METRIC_WEEKS_MAX,
@@ -26,10 +27,8 @@ use tabellarius_types::limits::{
 
 /// 2026-12-06T00:00:00Z, a Sunday.
 const AT: i64 = 1_796_515_200_000;
-const DAY: i64 = 24 * 60 * 60 * 1_000;
-const WEEK: i64 = 7 * DAY;
 /// The Monday before it.
-const MONDAY: i64 = AT - 6 * DAY;
+const MONDAY: i64 = AT - 6 * DAY_MS;
 
 struct Api {
     peer: Router,
@@ -87,7 +86,9 @@ impl Api {
     async fn counted(&self) {
         let rows = [
             format!("INSERT INTO spam_weeks (week, inbox, junk) VALUES ({MONDAY}, 118, 12)"),
-            format!("INSERT INTO spam_weeks (week, inbox, junk) VALUES ({MONDAY} - {WEEK}, 9, 0)"),
+            format!(
+                "INSERT INTO spam_weeks (week, inbox, junk) VALUES ({MONDAY} - {WEEK_MS}, 9, 0)"
+            ),
             format!("INSERT INTO spam_metric (id, since, last_word_at) VALUES (1, 5, {AT})"),
             format!(
                 "INSERT INTO spam_mistakes (message_id, mistake, received_at, said_at)
@@ -124,7 +125,7 @@ async fn the_figures_are_those_of_the_weeks_that_are_asked_for() {
     let api = Api::new("metric", 2).await;
     api.counted().await;
     let page = api.metric(&json!({})).await;
-    let earlier = i64::from(SPAM_METRIC_WEEKS - 1) * WEEK;
+    let earlier = i64::from(SPAM_METRIC_WEEKS - 1) * WEEK_MS;
     let weeks = WeekSpan {
         first_unix_ms: MONDAY - earlier,
         last_unix_ms: MONDAY,
@@ -145,7 +146,7 @@ async fn the_figures_are_those_of_the_weeks_that_are_asked_for() {
     };
     let before = MetricWeek {
         missed_spam: 1,
-        ..week(MONDAY - WEEK, 9, 0)
+        ..week(MONDAY - WEEK_MS, 9, 0)
     };
     let last = MetricWeek {
         false_positives: 1,
@@ -174,14 +175,14 @@ async fn the_figures_are_those_of_the_weeks_that_are_asked_for() {
     assert_eq!(of.figures.as_ref().expect("read").weeks, [last]);
     assert_eq!(api.readings().await, [], "it is of no message");
 
-    let too_many = i64::from(SPAM_METRIC_WEEKS_MAX) * WEEK;
+    let too_many = i64::from(SPAM_METRIC_WEEKS_MAX) * WEEK_MS;
     for (query, status) in [
         (
             json!({ "account": "nobody@example.org" }),
             StatusCode::NOT_FOUND,
         ),
         (
-            json!({ "from_unix_ms": AT + WEEK }),
+            json!({ "from_unix_ms": AT + WEEK_MS }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (

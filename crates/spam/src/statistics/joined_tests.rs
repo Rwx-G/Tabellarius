@@ -28,6 +28,7 @@ use crate::relationship::tests::{judge as who_writes, site as site_of_the_reader
 use crate::statistics::tokens::tests::{ALIGNED, sign, tokens_signed};
 use crate::test_support::AT;
 use crate::test_support::Site;
+use crate::test_support::draws::Rng;
 use crate::{
     AccountLayer, AccountRound, AuthorProof, Facts, Mail, Refusals, Score, ServerFindings, Warning,
 };
@@ -64,18 +65,6 @@ enum Shared {
     OfOthers,
     /// Half of them are the very texts of the messages the account is asked about.
     OfTheMessages,
-}
-
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        ((self.0 >> 33) % bound as u64) as usize
-    }
 }
 
 /// A message of the corpus.
@@ -151,10 +140,10 @@ fn contact(number: usize) -> String {
 }
 
 /// `length` words of one of `samples`, from any place on, and its author and subject.
-fn piece(samples: &[&Sample], random: &mut Random, length: usize) -> (String, String, String) {
+fn piece(samples: &[&Sample], random: &mut Rng, length: usize) -> (String, String, String) {
     let with_words: Vec<_> = samples.iter().filter(|it| !it.words.is_empty()).collect();
-    let sample = with_words[random.below(with_words.len())];
-    let start = random.below(sample.words.len());
+    let sample = with_words[random.place(with_words.len())];
+    let start = random.place(sample.words.len());
     let words = sample.words.iter().cycle().skip(start).take(length);
     let text = words.cloned().collect::<Vec<_>>().join(" ");
     (sample.author.clone(), sample.subject.clone(), text)
@@ -224,7 +213,7 @@ fn said(
                 next
             }
         };
-        let mut random = Random(part as u64 + 1);
+        let mut random = Rng(part as u64 + 1);
         let mut account = Account::default();
         for size in SIZES {
             for _ in account.examples.spam..size {

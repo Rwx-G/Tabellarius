@@ -541,7 +541,7 @@ async fn an_imitation_is_silenced_by_the_user_alone() {
 /// the other: both are told, and none is in Junk.
 #[tokio::test]
 async fn who_is_known_for_a_short_time_is_no_measure_of_anybody() {
-    const DAY: i64 = 24 * 60 * 60 * 1_000;
+    use tabellarius_types::clock::DAY_MS;
     let established = AT + SPAM_CORRESPONDENT_ESTABLISHED_AFTER.as_millis() as i64;
     let zoe = "Zoe Blanc <zoe@client.example>";
     let answered = ("Zoe Blanc".to_owned(), "zoe@c1ient.example".to_owned());
@@ -550,13 +550,23 @@ async fn who_is_known_for_a_short_time_is_no_measure_of_anybody() {
         known: "c1ient.example".to_owned(),
     };
     for (name, has_written, at, expected) in [
-        ("recent", None, AT + DAY, false),
+        ("recent", None, AT + DAY_MS, false),
         ("the-day-before", None, established - 1, false),
         // She wrote before: she has a history of her own.
-        ("wrote-before", Some(AT - DAY), established + DAY, false),
-        ("wrote-soon-after", Some(AT + DAY), established + DAY, false),
+        (
+            "wrote-before",
+            Some(AT - DAY_MS),
+            established + DAY_MS,
+            false,
+        ),
+        (
+            "wrote-soon-after",
+            Some(AT + DAY_MS),
+            established + DAY_MS,
+            false,
+        ),
         // Nothing says so any more.
-        ("wrote-late", Some(established), established + DAY, true),
+        ("wrote-late", Some(established), established + DAY_MS, true),
         ("never-wrote", None, established, true),
     ] {
         let site = site_with_mail(name).await;

@@ -14,6 +14,7 @@ use tabellarius_crypto::{MAC_TAG_LEN, MacKey, RandomToken};
 use tabellarius_store::ShadowMark;
 use tabellarius_types::Clock;
 use tabellarius_types::actor::Principal;
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{LABELING_IDLE_TIMEOUT, LABELING_LINK_LIFE, LABELING_SESSION_LIFE};
 
 use crate::hashing::Unavailable;
@@ -151,7 +152,7 @@ impl Labelings {
             sample,
             made_at: self.clock.monotonic(),
         });
-        let life = i64::try_from(LABELING_LINK_LIFE.as_millis()).unwrap_or(i64::MAX);
+        let life = milliseconds(LABELING_LINK_LIFE);
         Ok(LabelingLink {
             token,
             expires_at_unix_ms: self.clock.now_unix_ms().saturating_add(life),

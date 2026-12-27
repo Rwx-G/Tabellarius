@@ -8,20 +8,18 @@
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{Store, StoreError};
+use tabellarius_types::clock::{DAY_MS, WEEK_MS, milliseconds};
 use tabellarius_types::limits::SHADOW_WEEK_SETTLES;
 
 use super::labeling::Queue;
-use super::{DAY_MS, week_of};
+use super::week_of;
 use crate::family::SpamFamily;
-
-pub(super) const WEEK_MS: i64 = 7 * DAY_MS;
 
 /// The first moment that is of no week that is over at `now_unix_ms`. A copy is
 /// counted in the week it came in, though its verdict comes later: a week is over
 /// once no verdict can be under way.
 pub(super) fn over_before(now_unix_ms: i64) -> i64 {
-    let settles = i64::try_from(SHADOW_WEEK_SETTLES.as_millis()).unwrap_or(i64::MAX);
-    week_of(now_unix_ms.saturating_sub(settles))
+    week_of(now_unix_ms.saturating_sub(milliseconds(SHADOW_WEEK_SETTLES)))
 }
 
 /// Why nothing is told of a week yet.

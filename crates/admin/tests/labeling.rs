@@ -37,6 +37,7 @@ use tabellarius_store::{
     AddressGroup, Batch, Correspondent, DatabaseName, MessageFields, MessageMetadata, Store,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::DAY_MS;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     LABELING_IDLE_TIMEOUT, LABELING_LINK_LIFE, SHADOW_READS_PER_ENTRY, SHADOW_SAMPLE_PER_PAGE,
@@ -47,7 +48,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tower::ServiceExt;
 
 const AT: i64 = 1_796_515_200_000;
-const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// The Monday before.
 const WEEK: i64 = AT - 6 * DAY_MS;
 /// From [`AT`] to a time when its week is over.
@@ -158,6 +158,17 @@ impl Site {
         let draw = "UPDATE spam_shadow_messages SET draw = id";
         let altered = self.store.tamper(DatabaseName::Shadow, draw);
         altered.await.expect("altered");
+    }
+
+    /// Has the message `id`, which has no label, labeled as wanted.
+    async fn wanted(&self, id: i64) {
+        let labels = vec![Relabel {
+            id,
+            before: None,
+            label: Some(Label::Wanted),
+        }];
+        let not = shadow::label_all(&self.store, labels).await;
+        assert_eq!(not.expect("wrote"), shadow::Unlabeled::default());
     }
 
     /// Keeps a message from `sender`, with a verdict for each of `outcomes`.
@@ -698,8 +709,7 @@ async fn no_answer_tells_what_was_decided_of_a_message_without_a_label() {
         for (number, outcome) in [(1, INBOX), (2, JUNK)] {
             let id = site.keep("a@example.net", &[outcome, outcome]).await;
             let id = site.renumber(id, number).await;
-            let label = shadow::label(&site.store, id, Some(Label::Wanted));
-            assert!(label.await.expect("wrote"));
+            site.wanted(id).await;
         }
         // It is for two people in each of the samples.
         let both = [outcomes[0], *outcomes.last().expect("one")];
@@ -921,8 +931,7 @@ async fn nothing_is_shown_that_the_audit_log_does_not_have() {
     ] {
         // A list has what would have reached the Inbox, once the queue is empty.
         if path == "/shadow/week" {
-            let wanted = shadow::label(&site.store, id, Some(Label::Wanted));
-            assert!(wanted.await.expect("wrote"));
+            site.wanted(id).await;
         }
         let (status, text) = site.post(&cookie, path, &body).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
@@ -1017,9 +1026,7 @@ async fn the_view_goes_from_message_to_message() {
     let both = BTreeSet::from([first.0, second.0]);
     assert_eq!(both, BTreeSet::from([caught, other]));
     for id in [caught, other] {
-        shadow::label(&site.store, id, Some(Label::Wanted))
-            .await
-            .expect("wrote");
+        site.wanted(id).await;
     }
     let end: NextView = site.done(&cookie, "/shadow/next", &after).await;
     assert_eq!((end.message, end.progress.labeled), (None, 2));
@@ -1072,6 +1079,21 @@ async fn where_the_filter_was_wrong_is_shown_with_its_reasons() {
     });
     let _: Labeled = site.done(&cookie, "/shadow/labels", &label).await;
     assert_eq!(site.report().await.weeks[0].revised, 1);
+}
+
+/// The view knows the codes and the header by the names they have here.
+#[test]
+fn the_view_types_the_codes_and_the_header_as_the_server_does() {
+    const VIEW: &str = include_str!("../../../frontend/admin/src/api.ts");
+    for code in [MODE_ENDED, MESSAGE_GONE] {
+        assert!(VIEW.contains(&format!("code === \"{code}\"")), "{code}");
+    }
+    let value = REQUEST_HEADER_VALUE;
+    let value = value.to_str().expect("a text");
+    let header = format!("\"{REQUEST_HEADER}\": \"{value}\"");
+    let sent = VIEW.to_ascii_lowercase();
+    assert!(sent.contains(&header), "{header}");
+    assert!(VIEW.contains(&format!("{PROBLEM_CODE}?: string")));
 }
 
 /// Whoever asks learns why, a page that is loaded again too, until they stop: another

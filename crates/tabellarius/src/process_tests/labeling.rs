@@ -46,7 +46,7 @@ fn site_with_a_message(address: SocketAddr) -> (Site, i64) {
         let store = open_store(&site, test_registries(), Arc::new(SystemClock)).await;
         let actor = Actor::new(Principal::System);
         // The report tells of a week once it is over.
-        let at_unix_ms = clock.now_unix_ms() - 14 * 24 * 60 * 60 * 1_000;
+        let at_unix_ms = clock.now_unix_ms() - 14 * tabellarius_types::clock::DAY_MS;
         let begun = shadow::begin(&store, actor, Origin::System, at_unix_ms);
         begun.await.expect("begun");
         let text = b"Subject: s\r\n\r\nA message.\r\n";

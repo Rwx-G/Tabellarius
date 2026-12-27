@@ -11,6 +11,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The pages in which several features meet.
+#[expect(dead_code, reason = "their number is all that is asked for")]
+#[path = "../../crates/spam/tests/support/crossed.rs"]
+mod crossed;
 /// The hostile messages the tests of `mime` read.
 #[path = "../../crates/mime/tests/support/files.rs"]
 mod mime_files;
@@ -130,7 +134,8 @@ fn write_seeds(target: &str, wanted: &BTreeMap<String, Vec<u8>>) {
 /// Pages of every feature, some of each in one: of each half, three written often and
 /// one a few times.
 fn crossed_seeds() -> BTreeMap<String, Vec<u8>> {
-    named((0..80_u8).step_by(4).map(|first| {
+    let features = u8::try_from(crossed::FEATURES).expect("a byte names each");
+    named((0..features).step_by(4).map(|first| {
         let runs = (first..first + 4).zip([10, 3, 10, 6]);
         // The first bit says that it is of the sheet.
         let halves = runs.flat_map(|(feature, times)| [feature, 0x80 | times, feature, times]);

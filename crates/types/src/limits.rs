@@ -1238,7 +1238,7 @@ pub const ACME_ORDER_STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long the certificate of an order that was requested, and did not come
 /// in time, is asked for again before another one is ordered.
-pub const ACME_FINALIZED_ORDER_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+pub const ACME_FINALIZED_ORDER_KEPT: Duration = Duration::from_secs(DAY_SECONDS);
 
 /// How long an attempt at a certificate may make requests, whatever the
 /// certification authority answers: no request begins later. The groups that
@@ -3741,7 +3741,7 @@ pub const SPAM_EXAMPLES_RECENT: usize = SPAM_EXAMPLES_ENOUGH as usize;
 
 /// How long an example is worth more than a later one of a weaker source. It is a year
 /// and a month, so that mail that comes once a year finds that of the last time.
-pub const SPAM_EXAMPLES_OLD_AFTER: Duration = Duration::from_secs(395 * 24 * 60 * 60);
+pub const SPAM_EXAMPLES_OLD_AFTER: Duration = Duration::from_secs(395 * DAY_SECONDS);
 
 const _: () = assert!(
     SPAM_EXAMPLES_RECENT < SPAM_EXAMPLES_PER_LABEL_MAX / 2
@@ -3774,7 +3774,7 @@ pub const SPAM_SERVER_TOKENS_MAX: usize = 500_000;
 pub const SPAM_SERVER_PARTS: usize = 256;
 
 /// How often the statistics of the server are made again.
-pub const SPAM_SERVER_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const SPAM_SERVER_REFRESH_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
 
 /// How long after a start they are first made again: a server that starts again and
 /// again has other things to do.
@@ -3850,7 +3850,7 @@ pub const SPAM_SAME_DOMAIN_EXAMPLES_MAX: u32 = 40;
 
 /// How long after they last moved a message to Junk or out of it what a User reads
 /// and leaves where it is is wanted. Whoever never sorts says nothing by reading.
-pub const SPAM_SORTED_WITHIN: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+pub const SPAM_SORTED_WITHIN: Duration = Duration::from_secs(180 * DAY_SECONDS);
 
 /// The points of the other layers from which spam is learned though nobody said it
 /// is.
@@ -3865,7 +3865,7 @@ pub const SPAM_VOTES_PER_ACCOUNT_MAX: usize = 2_000;
 pub const SPAM_VOTES_PER_SENDER_MAX: usize = 20;
 
 /// How long they do.
-pub const SPAM_VOTES_RETENTION: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+pub const SPAM_VOTES_RETENTION: Duration = Duration::from_secs(180 * DAY_SECONDS);
 
 /// The votes one op records or takes back.
 pub const SPAM_VOTES_PER_OP: usize = 500;
@@ -3873,14 +3873,14 @@ pub const SPAM_VOTES_PER_OP: usize = 500;
 /// How long an account has the mistakes of the filter, from the end of the week the
 /// message came in: a year and a month, so that a season is seen beside the same one
 /// before (NFR-23).
-pub const SPAM_METRIC_RETENTION: Duration = Duration::from_secs(400 * 24 * 60 * 60);
+pub const SPAM_METRIC_RETENTION: Duration = Duration::from_secs(400 * DAY_SECONDS);
 
 /// The mistakes one op records or takes back.
 pub const SPAM_MISTAKES_PER_OP: usize = 500;
 
 /// The weeks one question about the mistakes is for: as many as there can be.
 pub const SPAM_METRIC_WEEKS_MAX: u32 =
-    (SPAM_METRIC_RETENTION.as_secs() / (7 * 24 * 60 * 60)) as u32 + 2;
+    (SPAM_METRIC_RETENTION.as_secs() / (7 * DAY_SECONDS)) as u32 + 2;
 
 /// Those the answer has when nobody says which, the one under way among them.
 pub const SPAM_METRIC_WEEKS: u32 = 8;
@@ -4173,15 +4173,15 @@ pub const SHADOW_WRITE_RETRY: Duration = Duration::from_secs(10 * 60);
 /// How long Shadow mode lasts from its first copy on. It ends by itself then,
 /// unless [`SHADOW_END_ALERT`] was raised for less than its time: its sample is the
 /// mail of people who did not ask for it.
-pub const SHADOW_LIFE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+pub const SHADOW_LIFE: Duration = Duration::from_secs(90 * DAY_SECONDS);
 
 /// How long before that an alert says so.
-pub const SHADOW_END_ALERT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+pub const SHADOW_END_ALERT: Duration = Duration::from_secs(14 * DAY_SECONDS);
 
 const _: () = assert!(SHADOW_END_ALERT.as_secs() < SHADOW_LIFE.as_secs());
 
 /// How long no copy may come while Shadow mode is on, before an alert says so.
-pub const SHADOW_SILENCE_ALERT: Duration = Duration::from_secs(24 * 60 * 60);
+pub const SHADOW_SILENCE_ALERT: Duration = Duration::from_secs(DAY_SECONDS);
 
 /// How often the state of Shadow mode is looked at.
 pub const SHADOW_WATCH_INTERVAL: Duration = Duration::from_secs(10 * 60);

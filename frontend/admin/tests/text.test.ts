@@ -87,15 +87,15 @@ test("a week says what is known, and what may be", () => {
   const first = (more: Partial<Week>) => sentences(more)?.[0];
   assert.equal(
     first({}),
-    "52 of 520 are labelled, and none was spam. Up to 28 may have been missed (95 percent confidence). Label 370 more to show that it is one at most.",
+    "52 of 520 are labelled, and none was spam. Up to 28 may have been missed (95 percent confidence). Label 370 more to show that it is 1 at most.",
   );
   const all = { inbox_labeled: 520, missed: 1, missed_at_most: 1 };
   assert.equal(
     first(all),
     "All 520 messages that would have reached the Inbox are labelled. 1 was spam.",
   );
-  assert.match(first({ to_label: 0 }) ?? "", /That shows that it is one at most\.$/);
-  assert.match(first({ to_label: null }) ?? "", /not enough to show that it is one at most\.$/);
+  assert.match(first({ to_label: 0 }) ?? "", /That shows that it is 1 at most\.$/);
+  assert.match(first({ to_label: null }) ?? "", /not enough to show that it is 1 at most\.$/);
   assert.match(first({ missed: 2 }) ?? "", /2 were spam\. .* \(95 percent confidence\)\.$/);
   assert.equal(first({ inbox: 0 }), "None would have reached the Inbox.");
   assert.equal(
@@ -147,7 +147,7 @@ test("more labels are asked for unless more spam was missed than may be", () => 
     sentences({ inbox: 520, inbox_labeled: 52, to_label: 370, ...more })?.[0] ?? "";
   assert.match(missed({ missed: 0 }), /Label 370 more to show/);
   assert.match(missed({ missed: allowed }), /Label 370 more to show/);
-  assert.match(missed({ missed: allowed, to_label: 0 }), /That shows that it is one at most/);
+  assert.match(missed({ missed: allowed, to_label: 0 }), /That shows that it is 1 at most/);
   assert.match(missed({ missed: allowed, to_label: null }), /not enough to show/);
   assert.match(missed({ missed: allowed + 1 }), /\(95 percent confidence\)\.$/);
 });

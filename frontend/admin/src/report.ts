@@ -61,8 +61,8 @@ function missed(week: Week, allowed: number): string {
   const were = t("report.were", { count: week.missed });
   const some = t("report.week.some", { labeled, inbox, missed: were, most });
   if (week.missed > allowed) return some;
-  if (more === null) return `${some} ${t("report.week.never")}`;
-  return `${some} ${more === 0 ? t("report.week.enough") : t("report.week.more", { more })}`;
+  if (more === null) return `${some} ${t("report.week.never", { allowed })}`;
+  return `${some} ${more === 0 ? t("report.week.enough", { allowed }) : t("report.week.more", { more, allowed })}`;
 }
 
 /** What each layer did not evaluate in a week, and why. */

@@ -3,6 +3,7 @@ use tabellarius_types::limits::SPAM_EXAMPLES_PER_LABEL_MAX;
 use crate::statistics::tokens::Seen;
 
 use super::*;
+use crate::test_support::draws::Rng;
 
 /// The tokens `kinds` are, of a message whose author is proved or not.
 fn tokens(kinds: &[Kind], is_author_proved: bool) -> Tokens {
@@ -343,13 +344,8 @@ fn a_word_only_the_others_have_in_spam_is_not_named() {
 #[test]
 fn points_stay_in_their_bounds_whatever_was_learned() {
     let most = u32::try_from(SPAM_EXAMPLES_PER_LABEL_MAX).expect("small");
-    let mut state = 1_u64;
-    let mut below = move |bound: u32| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        u32::try_from(state >> 33).expect("31 bits") % bound
-    };
+    let mut draws = Rng(1);
+    let mut below = |bound: u32| u32::try_from(draws.below(bound.into())).expect("small");
     let kinds = [Kind::Word, Kind::Pair, Kind::AuthorDomain, Kind::Structure];
     let mut has_the_most_of_few = false;
     for case in 0..3_000 {

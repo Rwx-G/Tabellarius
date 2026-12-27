@@ -7,6 +7,7 @@ use tabellarius_types::actor::{Actor, Origin, Principal};
 use crate::Score;
 use crate::statistics::tokens::tests::{sign, tokens_with};
 use crate::statistics::{Supplement, judge};
+use crate::test_support::draws::Rng;
 use crate::test_support::{AT, Site};
 use crate::{AuthorProof, Facts};
 
@@ -148,24 +149,12 @@ pub(in crate::statistics) async fn await_builder(site: &Site) {
     site.store().tamper(NAME(), sql).await.expect("run");
 }
 
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        (self.0 >> 33) % bound
-    }
-}
-
 /// Trainings, repeated, undone and past what is kept: the counts are those of a
 /// model, and those of a builder that starts again.
 #[tokio::test]
 async fn the_counts_are_always_the_sum_of_the_examples() {
     let site = site("model").await;
-    let mut random = Random(4_11);
+    let mut random = Rng(4_11);
     let mut model: BTreeMap<u64, Example> = BTreeMap::new();
     let (mut has_evicted, mut has_upgraded) = (false, false);
     for round in 0..90 {

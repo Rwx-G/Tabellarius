@@ -16,6 +16,9 @@ pub const HOUR_MS: i64 = 60 * 60 * 1_000;
 /// A day in milliseconds.
 pub const DAY_MS: i64 = 24 * HOUR_MS;
 
+/// A week in milliseconds.
+pub const WEEK_MS: i64 = 7 * DAY_MS;
+
 /// `duration` in the unit of stored times, or the longest there is.
 ///
 /// ```

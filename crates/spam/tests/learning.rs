@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use support::{CLIENT, DAY, Examples, Judged, PROVED, Rng, Site, account, id};
+use support::{CLIENT, DAY, Examples, Judged, PROVED, Rng, Site, account, id, one};
 use tabellarius_spam::learning::{Counted, Forget, LearningError, SPAM_LEARNER, Votes};
 use tabellarius_spam::statistics::{AccountStatistics, Label, Source};
 use tabellarius_spam::{
@@ -35,13 +35,6 @@ use tabellarius_types::limits::{
 };
 
 const USER: fn() -> AccountId = || account(1);
-
-/// A message the User is done with, and what became of it.
-async fn one(site: &Site, judged: &Judged) -> MessageId {
-    let from = "sender@example.net";
-    site.deliver(USER(), from, "cheap watches today", Some(judged))
-        .await
-}
 
 async fn label(site: &Site, message: MessageId) -> Option<String> {
     site.learn().await;
@@ -80,14 +73,14 @@ async fn each_kind_of_client_says_what_the_table_says() {
         };
 
         // MOVE.
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         site.move_to(user, message, "inbox", "junk").await;
         assert_eq!(label(&site, message).await, is("spam"));
         site.move_to(user, message, "junk", "inbox").await;
         assert_eq!(label(&site, message).await, is("wanted"));
 
         // COPY, then the original goes in two steps.
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         site.copy_to(user, message, "inbox", "junk").await;
         turn().await;
         site.mark(user, message, "inbox", true).await;
@@ -104,7 +97,7 @@ async fn each_kind_of_client_says_what_the_table_says() {
         assert_eq!(label(&site, message).await, is("wanted"));
 
         // The original stays marked, and Junk is emptied: still spam.
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         site.copy_to(user, message, "inbox", "junk").await;
         site.mark(user, message, "inbox", true).await;
         turn().await;
@@ -116,7 +109,7 @@ async fn each_kind_of_client_says_what_the_table_says() {
         site.mark(user, message, "inbox", false).await;
         assert_eq!(label(&site, message).await, None);
         for by_copy in [false, true] {
-            let message = one(&site, &Judged::inbox()).await;
+            let message = one(&site, USER(), &Judged::inbox()).await;
             if by_copy {
                 site.copy_to(user, message, "inbox", "archive").await;
                 site.mark(user, message, "archive", true).await;
@@ -134,7 +127,7 @@ async fn each_kind_of_client_says_what_the_table_says() {
         }
 
         // The undo of Thunderbird.
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         site.copy_to(user, message, "inbox", "junk").await;
         site.mark(user, message, "inbox", true).await;
         turn().await;
@@ -148,7 +141,7 @@ async fn each_kind_of_client_says_what_the_table_says() {
         for (from, to, said) in ways {
             for is_new_first in [false, true] {
                 for judged in [Judged::inbox(), Judged::junk(7)] {
-                    let message = one(&site, &judged).await;
+                    let message = one(&site, USER(), &judged).await;
                     let there = if judged.decision == Decision::Junk {
                         "junk"
                     } else {
@@ -185,7 +178,7 @@ async fn each_kind_of_client_says_what_the_table_says() {
 
         // Out of Trash again: what was spam is wanted, whoever had called it so.
         for (judged, expected) in [(Judged::inbox(), None), (Judged::junk(7), is("wanted"))] {
-            let message = one(&site, &judged).await;
+            let message = one(&site, USER(), &judged).await;
             let there = match expected {
                 None => "inbox",
                 Some(_) => "junk",
@@ -207,7 +200,7 @@ async fn each_kind_of_client_says_what_the_table_says() {
             assert_eq!(label(&site, message).await, expected);
         }
         for (judged, expected) in [(Judged::inbox(), is("spam")), (Judged::junk(7), None)] {
-            let message = one(&site, &judged).await;
+            let message = one(&site, USER(), &judged).await;
             if judged.decision == Decision::Inbox {
                 site.move_to(user, message, "inbox", "junk").await;
             }
@@ -217,7 +210,7 @@ async fn each_kind_of_client_says_what_the_table_says() {
         }
 
         // In, out, in.
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         for (from, to) in [("inbox", "junk"), ("junk", "inbox"), ("inbox", "junk")] {
             site.move_to(user, message, from, to).await;
             turn().await;
@@ -226,12 +219,12 @@ async fn each_kind_of_client_says_what_the_table_says() {
 
         // From Junk to Trash or below it.
         for trash in ["trash", "Trash/old"] {
-            let message = one(&site, &Judged::junk(7)).await;
+            let message = one(&site, USER(), &Judged::junk(7)).await;
             site.move_to(user, message, "junk", trash).await;
             assert_eq!(label(&site, message).await, None);
         }
         // Junk is emptied.
-        let message = one(&site, &Judged::junk(7)).await;
+        let message = one(&site, USER(), &Judged::junk(7)).await;
         site.mark(user, message, "junk", true).await;
         site.expunge(user, message, "junk").await;
         assert_eq!(label(&site, message).await, None);
@@ -244,13 +237,13 @@ async fn each_kind_of_client_says_what_the_table_says() {
 async fn a_move_says_what_it_said_when_it_was_made() {
     let site = Site::open("renamed", 1).await;
     let user = USER();
-    let message = one(&site, &Judged::junk(7)).await;
+    let message = one(&site, USER(), &Judged::junk(7)).await;
     site.move_to(user, message, "junk", "Projects").await;
     let projects = site.mailbox(user, "Projects").await;
     let name = MailboxName::parse("Junk E-mail").expect("a name");
     site.act(user, MailboxOp::rename_mailbox(projects, name))
         .await;
-    let other = one(&site, &Judged::junk(7)).await;
+    let other = one(&site, USER(), &Judged::junk(7)).await;
     let spam = site.mailbox(user, "Spam").await;
     let name = MailboxName::parse("Friends").expect("a name");
     site.move_to(user, other, "junk", "Spam").await;
@@ -277,7 +270,7 @@ async fn only_the_user_teaches() {
         site.mailbox(user, "junk").await,
     );
     for origin in Origin::ALL {
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         let uid = site.uid(user, inbox, message).await;
         site.act_as(
             user,
@@ -297,7 +290,7 @@ async fn only_the_user_teaches() {
 #[tokio::test]
 async fn a_keyword_is_counted_and_teaches_nothing() {
     let site = Site::open("keywords", 1).await;
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.keywords(USER(), message, "inbox", &[Keyword::JUNK])
         .await;
     site.keywords(USER(), message, "inbox", &[Keyword::NOT_JUNK])
@@ -733,7 +726,7 @@ async fn one_mistake_replaces_half_of_what_is_learned_at_most() {
 async fn a_message_destroyed_before_its_turn_is_not_learned() {
     let site = Site::open("gone", 1).await;
     let user = USER();
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     site.move_to(user, message, "junk", "trash").await;
     site.mark(user, message, "trash", true).await;
@@ -743,7 +736,7 @@ async fn a_message_destroyed_before_its_turn_is_not_learned() {
     assert_eq!(site.count(Counted::GoneBefore), 1);
 
     // One that is spam, then wanted and gone, is no longer spam.
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     assert_eq!(label(&site, message).await, is("spam"));
     site.move_to(user, message, "junk", "inbox").await;
@@ -761,7 +754,7 @@ async fn only_the_half_that_is_missing_is_done_again() {
     const FORGOTTEN: &str = "DELETE FROM store_consumer_watermarks WHERE consumer = 'spam-learner'";
     let site = Site::open("halves", 1).await;
     let user = USER();
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     site.learn().await;
     let learned = Counted::Learned(Label::Spam, Source::User);
@@ -1109,12 +1102,12 @@ async fn reading_counts_for_who_sorts_their_mail() {
         let site = Site::open("sorts", 1).await;
         let user = USER();
         if let Some(days) = sorted_days_ago {
-            let message = one(&site, &Judged::inbox()).await;
+            let message = one(&site, USER(), &Judged::inbox()).await;
             site.move_to(user, message, "inbox", "junk").await;
             site.learn().await;
             site.let_pass(days).await;
         }
-        let read = one(&site, &Judged::inbox()).await;
+        let read = one(&site, USER(), &Judged::inbox()).await;
         site.keywords(user, read, "inbox", &[Keyword::SEEN]).await;
         site.let_pass(SPAM_LEFT_AFTER_DAYS + 1).await;
         site.learn_from(user, true).await.expect("passed");
@@ -1228,9 +1221,9 @@ async fn obvious_spam_left_in_junk_is_learned_and_says_nothing_to_others() {
 async fn no_day_is_lost_and_none_is_looked_at_twice() {
     let mut site = Site::open("days", 1).await;
     let user = USER();
-    let before = one(&site, &Judged::junk(12)).await;
+    let before = one(&site, USER(), &Judged::junk(12)).await;
     site.let_pass(2).await;
-    let first = one(&site, &Judged::junk(12)).await;
+    let first = one(&site, USER(), &Judged::junk(12)).await;
     // The day of `before` is past what the first pass looks at.
     site.let_pass(SPAM_LEFT_AFTER_DAYS + SPAM_FIRST_PASS_DAYS)
         .await;
@@ -1262,10 +1255,10 @@ async fn an_account_forgets_for_good() {
     let site = Site::open("forgets", 2).await;
     let user = USER();
     site.learn_from(user, true).await.expect("passed");
-    let obvious = one(&site, &Judged::junk(12)).await;
-    let kept = one(&site, &Judged::inbox()).await;
+    let obvious = one(&site, USER(), &Judged::junk(12)).await;
+    let kept = one(&site, USER(), &Judged::inbox()).await;
     site.let_pass(SPAM_LEFT_AFTER_DAYS + 1).await;
-    let moved = one(&site, &Judged::inbox()).await;
+    let moved = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, moved, "inbox", "junk").await;
     site.learn_from(user, true).await.expect("passed");
     let others = site
@@ -1291,7 +1284,7 @@ async fn an_account_forgets_for_good() {
     );
 
     // Said, and not learned yet.
-    let unread = one(&site, &Judged::inbox()).await;
+    let unread = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, unread, "inbox", "junk").await;
     site.keywords(user, kept, "inbox", &[Keyword::ANSWERED])
         .await;
@@ -1464,7 +1457,7 @@ async fn a_clock_that_was_ahead_stops_nothing() {
     site.learn_from(user, true).await.expect("passed");
     let right = site.now();
     site.clock.set(right + 3_650 * DAY);
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(user, message, "inbox", "junk").await;
     site.learn_from(user, true).await.expect("passed");
     site.clock.set(right);
@@ -1618,7 +1611,7 @@ async fn a_turn_takes_so_many_messages_at_most() {
 #[tokio::test]
 async fn a_word_that_is_read_late_is_no_vote() {
     let site = Site::open("late", 1).await;
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(USER(), message, "inbox", "junk").await;
     let retention = i64::try_from(SPAM_VOTES_RETENTION.as_millis()).expect("small");
     site.elapse(retention + 1).await;
@@ -1709,7 +1702,7 @@ async fn what_came_before_an_account_forgot_is_not_learned() {
             forgotten.expect("done");
             site.elapse(1).await;
         }
-        let message = one(&site, &Judged::inbox()).await;
+        let message = one(&site, USER(), &Judged::inbox()).await;
         site.keywords(user, message, "inbox", &[Keyword::ANSWERED])
             .await;
         kept.push(id(message));
@@ -1768,7 +1761,7 @@ async fn what_nobody_said_has_its_bounds() {
 
     let mut spam = Vec::new();
     for _ in 0..SPAM_SAME_AUTHOR_EXAMPLES_MAX + 2 {
-        spam.push(one(&site, &Judged::junk(12)).await);
+        spam.push(one(&site, USER(), &Judged::junk(12)).await);
     }
     let mut read = Vec::new();
     for day in 0..SPAM_READ_EXAMPLES_MAX / per_day + 1 {
@@ -1801,7 +1794,7 @@ async fn what_nobody_said_has_its_bounds() {
 #[tokio::test]
 async fn without_memory_the_account_waits() {
     let site = Site::open("memory", 1).await;
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(USER(), message, "inbox", "junk").await;
     site.memory.is_short.store(true, Ordering::Relaxed);
     tokio::time::pause();
@@ -1817,7 +1810,7 @@ async fn without_memory_the_account_waits() {
 async fn a_learner_that_is_behind_raises_an_alert() {
     const PAST: u64 = 20;
     let site = Site::open("behind", 1).await;
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     site.learn().await;
     for _ in 0..PAST {
         site.move_to(USER(), message, "inbox", "junk").await;
@@ -1884,7 +1877,7 @@ async fn the_learner_takes_each_account_in_its_turn() {
     assert_eq!(of_the_users(&site).await.len(), 1);
     let old = site.now();
     site.elapse(retention / 2).await;
-    let message = one(&site, &Judged::inbox()).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
     let learner = site.learner();
     // The fourth is gone.
     let third_is_open = AtomicBool::new(false);

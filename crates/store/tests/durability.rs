@@ -63,7 +63,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use tabellarius_crypto::{BlobId, MasterKeys};
+use tabellarius_crypto::{BlobError, BlobId, MasterKeys};
 use tabellarius_store::test_families::{
     Beta, BetaOp, GlobalNotes, Note, NoteFanOut, QueueNotes, ZETA_SAMPLES, Zeta,
 };
@@ -885,9 +885,10 @@ async fn write_to_the_sample(
         print_line(CHILD_SHADOW_ENDED);
         return Ok(());
     }
+    // Nothing is opened to read no byte.
     let content = Content {
         seed: rng.next(),
-        length: rng.below(MAX_BLOB_BYTES + 1),
+        length: 1 + rng.below(MAX_BLOB_BYTES),
     };
     let blob = store.write_shadow_blob(content.reader()).await?.id;
     let sql = format!("INSERT INTO {ZETA_SAMPLES} (blob) VALUES (?1)");
@@ -896,14 +897,28 @@ async fn write_to_the_sample(
     write.await?;
     // The grace of this child is short enough for its collection to take the
     // blob before the row is there: such a write is not acknowledged.
-    match store.open_shadow_blob(blob, io::sink()).await {
-        Ok(_) => acks.record(&format!("s {blob}")),
-        Err(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            print_line(CHILD_RETRIED);
-        }
+    match read_shadow_blob(store, blob, content.length).await {
+        Ok(()) => acks.record(&format!("s {blob} {}", content.length)),
+        Err(StoreError::Blob {
+            source: BlobError::Io(source),
+            ..
+        }) if source.kind() == io::ErrorKind::NotFound => print_line(CHILD_RETRIED),
         Err(error) => return Err(error),
     }
     Ok(())
+}
+
+/// Reads the blob `id` of the sample to its end, which each of its chunks
+/// authenticates on the way.
+async fn read_shadow_blob(store: &Store, id: BlobId, length: u64) -> Result<(), StoreError> {
+    let read = store.look_at_shadow_blob(id, length, (), |bytes, ()| {
+        let mut position = 0;
+        while position < bytes.size() {
+            position += bytes.at(position)?.len() as u64;
+        }
+        Ok(())
+    });
+    read.await
 }
 
 // The parent
@@ -1217,8 +1232,8 @@ enum Expected {
 struct ShadowSeen {
     /// Whether it is on; `None` when a beginning or an end may have committed.
     on: Option<bool>,
-    /// The blobs of the sample, when it is on.
-    blobs: BTreeSet<String>,
+    /// The blobs of the sample with their lengths, when it is on.
+    blobs: BTreeMap<String, u64>,
     /// The note of an end that began and was not acknowledged.
     ending: Option<String>,
     /// The notes of those that ended.
@@ -1240,8 +1255,9 @@ impl ShadowSeen {
                 self.on = Some(true);
                 self.ending = None;
             }
-            ["s", blob] => {
-                self.blobs.insert(blob.to_owned());
+            ["s", blob, length] => {
+                let length = length.parse().expect("a length");
+                self.blobs.insert(blob.to_owned(), length);
             }
             ["?e", note] => {
                 self.on = None;
@@ -1722,7 +1738,7 @@ impl Subject {
             format!("SELECT blob FROM {ZETA_SAMPLES}"),
         );
         assert!(
-            seen.blobs.is_subset(&named),
+            seen.blobs.keys().all(|blob| named.contains(blob)),
             "run {run}: the sample lost a row"
         );
         for _ in 0..2 {
@@ -1732,11 +1748,11 @@ impl Subject {
                 .block_on(store.collect_blobs_for_tests(name, Duration::ZERO, Duration::ZERO))
                 .unwrap_or_else(|error| panic!("run {run}: collecting {name}: {error}"));
         }
-        for blob in &seen.blobs {
+        for (blob, length) in &seen.blobs {
             let id: BlobId = blob.parse().expect("a blob id");
             fixture
                 .runtime
-                .block_on(store.open_shadow_blob(id, io::sink()))
+                .block_on(read_shadow_blob(store, id, *length))
                 .unwrap_or_else(|error| panic!("run {run}: {blob} does not open: {error}"));
         }
         for file in files_under(&directory.join("blobs")) {

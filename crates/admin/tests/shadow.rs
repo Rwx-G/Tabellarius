@@ -18,7 +18,9 @@ use tabellarius_admin::{
 };
 use tabellarius_config::{Handle, Setting, SettingsBuilder, TextBounds};
 use tabellarius_spam::ServerFindings;
-use tabellarius_spam::shadow::{self, Judged, Label, Missed, MissedCopies, keep, label};
+use tabellarius_spam::shadow::{
+    self, Judged, Kept, Label, Missed, MissedCopies, Relabel, Unlabeled, keep, label_all,
+};
 use tabellarius_store::{DatabaseName, MessageFields, MessageMetadata, Store};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::limits::{SHADOW_LIFE, SHADOW_SILENCE_ALERT};
@@ -111,7 +113,8 @@ impl Api {
         *self.read.lock().expect("held") = source;
     }
 
-    async fn keep(&self, client: Option<IpAddr>) {
+    /// Gives its id in the sample.
+    async fn keep(&self, client: Option<IpAddr>) -> i64 {
         let copy = Judged {
             at_unix_ms: self.clock.now_unix_ms(),
             size: TEXT.len() as u64,
@@ -125,7 +128,10 @@ impl Api {
             said: &MessageMetadata::fit(MessageFields::default()),
         };
         let kept = keep(&self.store, copy, Cursor::new(TEXT)).await;
-        kept.expect("counted");
+        match kept.expect("counted") {
+            Kept::InTheSample(id) => id,
+            Kept::Not(why) => panic!("{why:?}"),
+        }
     }
 
     async fn ask(&self, method: Method, body: &Value) -> (StatusCode, String) {
@@ -214,12 +220,14 @@ async fn the_end_empties_the_setting_and_is_audited_with_it() {
     assert_eq!(api.audited().await, []);
 
     api.begin().await;
-    api.keep(Some(LIVE)).await;
-    let first = tabellarius_spam::shadow::sample(&api.store, false, false, None).await;
-    let first = first.expect("read")[0].id;
-    label(&api.store, first, Some(Label::Spam))
-        .await
-        .expect("labeled");
+    let first = api.keep(Some(LIVE)).await;
+    let labels = vec![Relabel {
+        id: first,
+        before: None,
+        label: Some(Label::Spam),
+    }];
+    let not = label_all(&api.store, labels).await.expect("labeled");
+    assert_eq!(not, Unlabeled::default());
     let (status, text) = api.ask(Method::DELETE, &json!({ "reason": "done" })).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let ended: ShadowEnd = serde_json::from_str(&text).expect("an end");

@@ -53,6 +53,17 @@ impl Stage {
         self.set(ShadowSettings::KEY, &live).await;
     }
 
+    /// The messages of the sample that are caught, or the rest.
+    async fn sampled(&self, is_caught: bool) -> Vec<i64> {
+        let read = self.store.read(DatabaseName::Shadow, move |connection| {
+            connection
+                .prepare("SELECT id FROM spam_shadow_messages WHERE is_caught = ?1")?
+                .query_map([is_caught], |row| row.get(0))?
+                .collect()
+        });
+        read.await.expect("read")
+    }
+
     /// A session of the live server, which speaks for `client`.
     async fn relayed(&self, smtp: &Smtp, client: Option<Ipv4Addr>) -> (Peer, JoinHandle<()>) {
         let live = self.inbound.trusted_relays().peer(LIVE.into());
@@ -370,10 +381,8 @@ async fn a_copy_is_judged_as_the_mail_it_is_of() {
         .relay(&smtp, Some(NAMELESS), &copies, FROM_ELSEWHERE)
         .await;
     assert_starts(&reply, "250 2.0.0 Copy ");
-    let sample = shadow::sample(&stage.store, false, false, None)
-        .await
-        .expect("read");
-    let copy = shadow::message(&stage.store, sample[0].id)
+    let sample = stage.sampled(false).await;
+    let copy = shadow::message(&stage.store, sample[0])
         .await
         .expect("read")
         .expect("there");
@@ -482,9 +491,10 @@ async fn a_copy_through_every_layer_leaves_no_trace() {
     assert_eq!(changed(&rows, &stage.rows().await), BTreeSet::new());
     assert_eq!(stage.counts_of_mail(), metrics);
 
-    let sample = shadow::sample(&stage.store, true, false, None).await;
-    for sampled in sample.expect("read") {
-        let copy = shadow::message(&stage.store, sampled.id).await;
+    let sample = stage.sampled(true).await;
+    assert!(!sample.is_empty());
+    for sampled in sample {
+        let copy = shadow::message(&stage.store, sampled).await;
         let copy = copy.expect("read").expect("there").verdict;
         let [here, elsewhere] = &copy.expect("of this build").verdicts[..] else {
             panic!("one for the account, one for the others");
@@ -562,11 +572,10 @@ async fn a_copy_makes_nobody_somebody_who_wrote() {
     let mail = stage.verdict_at("Inbox", 1).await;
     let told = mail.facts.warnings();
     assert!(told.contains(&Warning::FirstFromTheAddress), "{told:?}");
-    let sample = shadow::sample(&stage.store, false, true, None).await;
-    let sample = sample.expect("read");
+    let sample = stage.sampled(false).await;
     assert_eq!(sample.len(), 2);
     for sampled in sample {
-        let copy = shadow::message(&stage.store, sampled.id).await;
+        let copy = shadow::message(&stage.store, sampled).await;
         let copy = copy.expect("read").expect("there").verdict;
         let judged = &copy.expect("of this build").verdicts[0].record;
         assert_eq!(judged.facts, mail.facts);
@@ -618,19 +627,15 @@ async fn a_copy_is_judged_by_what_was_learned_and_teaches_nothing() {
         assert_starts(&reply, "250 2.0.0 Copy ");
     };
     copy().await;
-    for sampled in shadow::sample(&stage.store, true, false, None)
-        .await
-        .expect("read")
-    {
-        let copy = shadow::message(&stage.store, sampled.id).await;
-        let copy = copy.expect("read").expect("there").verdict;
-        let verdicts = copy.expect("of this build").verdicts;
-        let of_the_other = verdicts.iter().find(|verdict| {
-            verdict.record.signals == of_the_mail.signals
-                && verdict.record.layers == of_the_mail.layers
-        });
-        assert!(of_the_other.is_some(), "a copy is judged as the mail is");
-    }
+    let sample = stage.sampled(false).await;
+    assert_eq!(sample.len(), 1);
+    let kept = shadow::message(&stage.store, sample[0]).await;
+    let kept = kept.expect("read").expect("there").verdict;
+    let verdicts = kept.expect("of this build").verdicts;
+    let of_the_other = verdicts.iter().find(|verdict| {
+        verdict.record.signals == of_the_mail.signals && verdict.record.layers == of_the_mail.layers
+    });
+    assert!(of_the_other.is_some(), "a copy is judged as the mail is");
     stage.later(DAY * u32::try_from(old).expect("days")).await;
     stage.learn_as_each_day().await;
     let (rows, metrics) = (stage.rows().await, stage.counts_of_mail());
