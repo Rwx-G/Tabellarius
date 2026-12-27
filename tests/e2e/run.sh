@@ -56,8 +56,9 @@
 #           `tabellarius admin shadow label` prints, label by the keyboard alone
 #           and take it back, and show the report that the command prints; nothing
 #           is asked of any other host. WebKit comes behind a proxy with a
-#           certificate too. The pictures of the views, light and dark, wide and
-#           narrow, are put in target/labeling. Starts no other service.
+#           certificate too. axe finds nothing against WCAG 2.2 at A and AA. The
+#           pictures of the views, light and dark, wide and narrow, are put in
+#           target/labeling. Starts no other service.
 #   host    docs/operations/interim-host.md, followed with the commands it
 #           gives on a host that runs systemd: the Master key, the checks of
 #           the host, which first do not pass, the service under its unit,

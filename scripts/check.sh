@@ -72,10 +72,10 @@
 # committed Cargo.lock, does the same for the fuzz crate against
 # fuzz/Cargo.lock, which every tier derives from Cargo.lock (see
 # derive_fuzz_lock below), checks the types, the tests, the advisories and the
-# licenses of the pages of frontend/, runs typos over the tree and a short smoke of
-# every fuzz target, then lints the workflows with zizmor and actionlint. It
-# starts with the tests of the Python scripts, in a container without a
-# network: those of scripts/vendor_password_list.py must never reach the
+# licenses of the pages of frontend/, clicks in them in a browser, runs typos
+# over the tree and a short smoke of every fuzz target, then lints the
+# workflows with zizmor and actionlint. It starts with the tests of the Python
+# scripts, in a container without a network: those of scripts/vendor_password_list.py must never reach the
 # service it downloads from.
 # Build output, the crate registry and the cargo-deny advisory database
 # live in the tabellarius-target, tabellarius-cargo-registry and
@@ -396,6 +396,27 @@ fuzz_targets() {
   "
 }
 
+# Clicks in the pages of frontend/, built as they are shipped, in the Chromium of
+# the image of the e2e harness: no package of frontend/ has a page to click in. The
+# packages come from the CI image, which has pnpm. A copy that is cut short is none
+# that tar takes.
+test_pages_in_browser() {
+  BROWSER_DIR=$(cd "$HERE/tests/e2e/browser" && (pwd -W 2>/dev/null || pwd))
+  docker build --platform linux/amd64 -t "$BROWSER_IMAGE" "$BROWSER_DIR"
+  in_ci_image '
+    {
+      copy_frontend /tmp/pages
+      pnpm --dir /tmp/pages/frontend --filter @tabellarius/admin run build
+    } >&2
+    tar -cf - -C /tmp/pages/frontend .
+  ' | docker run --rm --interactive --platform linux/amd64 --network none --shm-size=1g \
+    "$BROWSER_IMAGE" sh -euc '
+      mkdir /tmp/pages
+      tar -xf - -C /tmp/pages
+      cd /tmp/pages
+      node node_modules/vitest/vitest.mjs run'
+}
+
 pr_tier() {
   in_ci_image 'python3 -B -m unittest discover -s scripts/tests' --network none
   # The workspace tests read fuzz/Cargo.lock and run cargo deny on the fuzz
@@ -425,11 +446,13 @@ pr_tier() {
     pnpm --dir /tmp/pages/frontend --filter @tabellarius/admin run build
     diff dist/pages-licenses.md /tmp/pages/frontend/admin/dist/licenses.md
   '
+  test_pages_in_browser
   fuzz_targets PR_FUZZ_SECONDS "$PR_FUZZ_SECONDS"
   docker run --rm -v "$ROOT:/work:ro" -w /work "$ZIZMOR" --offline .github
   docker run --rm -v "$ROOT:/work:ro" -w /work "$ACTIONLINT"
 }
 
+BROWSER_IMAGE=tabellarius-browser:local
 LEARNER_SEEDS=${TABELLARIUS_LEARNER_SEEDS:-400}
 
 case $TIER in

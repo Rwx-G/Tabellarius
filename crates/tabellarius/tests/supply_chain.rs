@@ -2840,7 +2840,8 @@ fn the_frontend_is_built_with_the_versions_of_the_spine() {
 
 /// The browsers of the image are those of one version of the library, which
 /// finds no other. They come from two registries, so an update of one alone has
-/// to wait for the other.
+/// to wait for the other. axe-core is the one package beside it, under a license that
+/// the owner accepted for a tool.
 #[test]
 fn the_browsers_of_the_e2e_image_are_those_of_the_library() {
     let lock = root_file("tests/e2e/browser/package-lock.json");
@@ -2860,7 +2861,11 @@ fn the_browsers_of_the_e2e_image_are_those_of_the_library() {
             integrity.is_some_and(|digest| digest.starts_with("sha512-")),
             "{name} is not pinned by its digest"
         );
-        assert_eq!(package["license"], "Apache-2.0", "{name}");
+        let license = match name.as_str() {
+            "node_modules/axe-core" => "MPL-2.0",
+            _ => "Apache-2.0",
+        };
+        assert_eq!(package["license"], license, "{name}");
     }
 }
 

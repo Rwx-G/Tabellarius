@@ -519,6 +519,7 @@ Verified current on 2026-12-06: `extract-versions.md`, plus the live registry ch
 | @sveltejs/vite-plugin-svelte | 7.3.3 |
 | svelte-check | 4.7.9 |
 | vite | 8.4.1 |
+| vitest | 5.1.2 |
 | typescript (`svelte-check` and `typescript-eslint` accept up to 6.x; re-checked at the first frontend story) | 6.0.3 |
 | cargo-deny | 0.22.3 |
 | cargo-audit | 0.23.0 |

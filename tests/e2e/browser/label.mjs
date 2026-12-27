@@ -1,11 +1,13 @@
 // Labels the sample of the Shadow mode in three browsers, by the keyboard alone,
 // through the ssh command that the server prints, then behind a proxy with a
-// certificate, and takes a picture of each view.
+// certificate, takes a picture of each view and has axe look for what keeps
+// somebody from using it.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { chromium, firefox, webkit } from "playwright";
 import { startTheWorld } from "./network.mjs";
@@ -18,7 +20,17 @@ const PROXY_PORT = 8443;
 /** How many messages are labelled, and taken back: what an undo reaches. */
 const LABELS = 20;
 const PICTURES = "/tmp/pictures";
-const SETTINGS = { ignoreHTTPSErrors: true, locale: "en-GB", timezoneId: "UTC" };
+const SETTINGS = {
+  ignoreHTTPSErrors: true,
+  locale: "en-GB",
+  // Else a colour is looked at on its way to another one.
+  reducedMotion: "reduce",
+  timezoneId: "UTC",
+};
+const THEMES = ["light", "dark"];
+const AXE = readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
+/** What WCAG 2.2 asks for at A and AA, by the names axe has for it. */
+const WCAG = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22a", "wcag22aa"];
 
 const site = async (path) => {
   const answer = await fetch(`http://${SITE}:8080/${path}`);
@@ -74,6 +86,41 @@ async function goTo(page, view) {
 
 const progressOf = (page) => page.locator("header .progress p").innerText();
 const said = (page, text) => page.getByRole("status").filter({ hasText: text }).waitFor();
+
+/** What axe found: all of it is said at the end, for one run to tell everything. */
+const barriers = [];
+
+/** Has axe look for what is against WCAG 2.2 AA in what is on the screen. */
+async function checkAccess(engine, page, what) {
+  // The policy of the page lets no script in, and says nothing of this one.
+  await page.evaluate(AXE);
+  const { failed, passed } = await page.evaluate(async (values) => {
+    const { violations, passes } = await window.axe.run(document, {
+      runOnly: { type: "tag", values },
+      // It is of WCAG 2.2, and off unless it is named.
+      rules: { "target-size": { enabled: true } },
+      // What is inside of the frame is of whoever wrote the message.
+      iframes: false,
+    });
+    const failed = violations.flatMap(({ id, nodes }) =>
+      nodes.map(({ target, failureSummary }) => `${id}: ${target}: ${failureSummary}`),
+    );
+    return { failed, passed: passes.map(({ id }) => id) };
+  }, WCAG);
+  barriers.push(...failed.map((one) => `${engine}: ${what}: ${one}`));
+  for (const rule of ["color-contrast", "target-size"]) {
+    assert(passed.includes(rule), `${engine}: ${what}: axe did not look at ${rule}`);
+  }
+}
+
+/** Looks at what is on the screen in each theme, and takes a picture of the light one. */
+async function look(engine, page, name) {
+  for (const colorScheme of THEMES.toReversed()) {
+    await page.emulateMedia({ colorScheme });
+    await checkAccess(engine, page, `${name}, ${colorScheme}`);
+  }
+  await page.screenshot({ path: `${PICTURES}/${engine}-${name}.png` });
+}
 
 /** What is on the screen when a message is: its heading, which has the focus. */
 async function message(page) {
@@ -175,12 +222,12 @@ async function loseLabels(engine, page) {
   // The first of the two may have come: no answer said that it did not.
   assert.match(door, /Perhaps not saved: 1 spam and 0 wanted\./);
   assert(!door.includes("Every label you gave is saved"), door);
-  await page.screenshot({ path: `${PICTURES}/${engine}-session-over.png` });
+  await look(engine, page, "session-over");
   await page.unroute(LABEL_REQUESTS);
   await page.getByRole("button", { name: "Try again" }).press("Enter");
   await message(page);
   assert.equal(await progressOf(page), "0 of 300 labelled, 0 of 50 spam");
-  await page.screenshot({ path: `${PICTURES}/${engine}-not-saved.png` });
+  await look(engine, page, "not-saved");
   const kept = await page.locator("iframe").getAttribute("src");
   await page.getByRole("button", { name: "Do it now" }).press("Enter");
   await page.getByText("1 of 300 labelled, 1 of 50 spam").waitFor();
@@ -214,7 +261,7 @@ async function loseLabels(engine, page) {
   await said(page, "The server is slow to answer.");
   await page.keyboard.press("w");
   await said(page, "That was not taken");
-  await page.screenshot({ path: `${PICTURES}/${engine}-slow.png` });
+  await look(engine, page, "slow");
   answers();
   await page.getByText("1 of 300 labelled, 1 of 50 spam").waitFor();
   await page.locator("[aria-busy=false] h2:focus").waitFor();
@@ -239,6 +286,19 @@ async function loseLabels(engine, page) {
   await message(page);
 }
 
+/** The page warns before the session ends. */
+async function showTheWarning(engine, page) {
+  const session = "**/shadow/session";
+  await page.route(session, (route) => route.fulfill({ json: { idle_left_ms: 60_000, left_ms: 600_000 } }));
+  await page.reload();
+  const dialog = page.getByRole("dialog", { name: "Your session ends soon" });
+  await dialog.waitFor();
+  await look(engine, page, "warning");
+  await page.unroute(session);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+}
+
 /** However long what a message says of itself is, its text is in sight. */
 async function showLongHeaders(engine, page) {
   await page.route("**/shadow/message", async (route) => {
@@ -260,7 +320,7 @@ async function showLongHeaders(engine, page) {
     assert(y + 40 < bar.y, `${engine}: the text is at ${y}, the buttons at ${bar.y}`);
     const reached = await page.locator("dd.capped[tabindex='0']").count();
     assert.equal(reached, 3, `${engine}: the keyboard scrolls the senders, recipients and files`);
-    await page.screenshot({ path: `${PICTURES}/${engine}-long-headers-${width}.png` });
+    await look(engine, page, `long-headers-${width}`);
   }
   await page.unroute("**/shadow/message");
   // On a page zoomed in, the bar takes nothing from the message.
@@ -269,7 +329,7 @@ async function showLongHeaders(engine, page) {
   await message(page);
   const { y } = await page.getByRole("group", { name: "Label this message" }).boundingBox();
   assert(y > 0, `${engine}: the buttons are at ${y}`);
-  await page.screenshot({ path: `${PICTURES}/${engine}-queue-zoomed.png` });
+  await look(engine, page, "queue-zoomed");
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.reload();
   await message(page);
@@ -296,6 +356,7 @@ async function openFromOutside(engine, context, link) {
   page.on("request", (request) => requests.push(new URL(request.url()).pathname));
   await page.goto(new URL("/shadow#/report", link).href);
   await page.getByRole("heading", { name: "Open the sample?" }).waitFor();
+  await look(engine, page, "from-outside");
   const views = requests.filter((path) => path.startsWith("/shadow/"));
   assert.deepEqual(views, [], `${engine}: something was asked`);
   await page.getByRole("button", { name: "Open it" }).press("Enter");
@@ -360,6 +421,7 @@ async function labelFromTheList(engine, page) {
   await page.getByRole("button", { name: /^Read the message: / }).first().press("Enter");
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
+  await look(engine, page, "list-message");
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
   // Ticks stay with their messages, wherever the page goes.
@@ -426,7 +488,7 @@ async function loseTheList(engine, page) {
   assert.equal(await again.count(), 0, `${engine}: one button`);
   for (const [width, height] of [[320, 640], [1280, 800]]) {
     await page.setViewportSize({ width, height });
-    await page.screenshot({ path: `${PICTURES}/${engine}-list-not-saved-${width}.png` });
+    await look(engine, page, `list-not-saved-${width}`);
   }
 
   // A label of another window stays, and its message is named.
@@ -444,7 +506,7 @@ async function loseTheList(engine, page) {
   assert((await others.innerText()).includes(subject), `${engine}: it is named`);
   for (const [width, height] of [[320, 640], [1280, 800]]) {
     await page.setViewportSize({ width, height });
-    await page.screenshot({ path: `${PICTURES}/${engine}-conflict-${width}.png` });
+    await look(engine, page, `conflict-${width}`);
   }
   await others.getByRole("button", { name: `Change to wanted: ${subject}` }).press("Enter");
   await said(page, "1 message labelled.");
@@ -467,9 +529,9 @@ async function checkWhatIsLeft(engine, page) {
 
 /** Takes a picture of each view, where nothing but a table scrolls sideways. */
 async function takePictures(engine, page, views, refused) {
-  for (const colorScheme of ["light", "dark"]) {
+  for (const colorScheme of THEMES) {
     for (const [width, height] of [[1280, 800], [320, 640]]) {
-      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await page.emulateMedia({ colorScheme });
       await page.setViewportSize({ width, height });
       for (const view of views) {
         await goTo(page, view);
@@ -488,6 +550,7 @@ async function takePictures(engine, page, views, refused) {
           return others.map(({ tagName, className }) => `${tagName}.${className}`);
         });
         assert.deepEqual(wide, [], `${engine}: ${view} at ${width} scrolls sideways`);
+        await checkAccess(engine, page, `${view} at ${width}, ${colorScheme}`);
         const path = `${PICTURES}/${engine}-${view}-${colorScheme}-${width}.png`;
         const { length } = refused;
         await page.screenshot({ path });
@@ -533,6 +596,7 @@ async function use(type, way, needsCookie) {
   if (isOpen) {
     await label(engine, page);
     await loseLabels(engine, page);
+    await showTheWarning(engine, page);
     await showLongHeaders(engine, page);
     checkTheWorld(engine);
     await loseTheContentHost(engine, page);
@@ -620,5 +684,6 @@ asked();
 await use(webkit, "behind a proxy", true);
 tunnel.kill();
 await site("done");
+assert.deepEqual(barriers, [], "axe finds something");
 console.log("ok: the sample was labelled in three browsers");
 process.exit(0);

@@ -155,4 +155,4 @@ context:
 - *The listener `admin`* does not stop the start when its port is taken. It is tried again, and no link is given until it is open.
 - *What hyper answers itself*, to a request it cannot read, has none of the headers and no body either.
 - *Node* is 26.15.1. The tests and scripts of the frontend are not type-checked: that needs `@types/node`.
-- *Not there yet:* vitest and axe-core, which wait for the owner, and with them the tests of what a click does in a component and the axe pass over each view. What the views share is tested on the runner of Node, compiled as for a server.
+- *vitest and axe-core* came after the rest, once the owner had accepted them. Vitest has no page to click in without another package, so its tests run in the Chromium of the e2e image, in the PR tier, on the pages as they are built. What the views share is still tested on the runner of Node, compiled as for a server. The axe pass is in `run.sh labeling`. The license of axe-core is checked by name on the lock file of the harness, and that of `lightningcss` by `scripts/check_npm_licenses.py`.

@@ -97,6 +97,7 @@ updates:
       - dependency-name: "svelte-check"
       - dependency-name: "typescript"
       - dependency-name: "vite"
+      - dependency-name: "vitest"
 
   - package-ecosystem: docker-compose
     directory: "/tests/e2e"
