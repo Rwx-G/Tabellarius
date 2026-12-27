@@ -514,6 +514,7 @@ impl Metrics {
                 }
                 learning::Counted::GoneBefore => because("gone_before"),
                 learning::Counted::OverTheBound => because("over_the_bound"),
+                learning::Counted::Unreadable => because("unreadable"),
                 learning::Counted::Keyword(label) => {
                     let label = ("label", label.as_str());
                     keywords.get_or_create(&[label]).inc_by(count);
@@ -604,6 +605,7 @@ mod tests {
             (learning::Counted::Learned(Label::Spam, Source::User), 2),
             (learning::Counted::GoneBefore, 3),
             (learning::Counted::OverTheBound, 4),
+            (learning::Counted::Unreadable, 6),
             (learning::Counted::Keyword(Label::Wanted), 5),
         ] {
             learning(what, count);
@@ -633,6 +635,7 @@ mod tests {
             "tabellarius_spam_learned_total{label=\"spam\",source=\"user\"} 2",
             "tabellarius_spam_not_learned_total{cause=\"gone_before\"} 3",
             "tabellarius_spam_not_learned_total{cause=\"over_the_bound\"} 4",
+            "tabellarius_spam_not_learned_total{cause=\"unreadable\"} 6",
             "tabellarius_spam_keywords_total{label=\"wanted\"} 5",
         ] {
             assert!(text.lines().any(|shown| shown == line), "{line}: {text}");

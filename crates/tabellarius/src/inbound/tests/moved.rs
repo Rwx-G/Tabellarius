@@ -36,6 +36,7 @@ impl Stage {
     pub(super) async fn learn_what_was_moved(&self) {
         let learner = self.learner();
         while learner.step(self.account, false).await.expect("learned") {}
+        learner.list_voted_texts().await.expect("listed");
     }
 
     /// Has the learner go through all the mail there is, as it does once a day, and then
@@ -45,6 +46,7 @@ impl Stage {
         for account in [self.account, self.other, self.account, self.other] {
             while learner.step(account, true).await.expect("learned") {}
         }
+        learner.list_voted_texts().await.expect("listed");
     }
 
     /// The label the account learned for each message, by its subject in lower case.

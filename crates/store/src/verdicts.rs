@@ -15,7 +15,7 @@ use crate::mail_reads::{MAILBOX, Mailbox, mailbox};
 use crate::mailbox::MailboxRole;
 use crate::mailbox_name::MailboxName;
 use crate::message::MessageDetails;
-use crate::whereabouts::{Kinds, PLACES, PlaceKind};
+use crate::whereabouts::{PLACES, PlaceKind};
 
 /// How a message whose verdict is looked for is named.
 #[derive(Clone, PartialEq, Eq)]
@@ -55,8 +55,8 @@ pub struct Place {
     pub role: Option<MailboxRole>,
     /// Its name.
     pub name: MailboxName,
-    /// Whether it is Trash or below it.
-    pub is_trash: bool,
+    /// What it is to who moves a message there.
+    pub kind: PlaceKind,
     /// Whether the message is marked `\Deleted` there.
     pub is_deleted: bool,
 }
@@ -123,11 +123,10 @@ fn copy_of(connection: &Connection, id: MessageId) -> rusqlite::Result<Option<Ju
     let places = places.query_map([number(id)], |row| {
         let role: Option<String> = row.get(1)?;
         let name: String = row.get(2)?;
-        let kind_beside = |trash: &str| Kinds::kind(trash, &name, role.as_deref());
         Ok(Place {
             mailbox: id_at(row, 0)?,
             role: role.as_deref().and_then(role_of),
-            is_trash: trash.as_deref().map(kind_beside) == Some(PlaceKind::Trash),
+            kind: PlaceKind::of(trash.as_deref(), &name, role.as_deref()),
             name: MailboxName::from_stored(name),
             is_deleted: row.get(3)?,
         })

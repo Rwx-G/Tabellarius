@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use tabellarius_pim::AddressKey;
 use tabellarius_store::{JudgedCopy, Received};
 use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::clock::{DAY_MS, milliseconds};
 use tabellarius_types::id::{AccountId, MessageId};
 use tabellarius_types::limits::{
     SPAM_ALONE_EXAMPLES_MAX, SPAM_ALONE_EXAMPLES_PER_DAY, SPAM_FIRST_PASS_DAYS,
@@ -20,9 +21,7 @@ use crate::statistics::examples::{Head, build_counts, counts_of, heads, last_jun
 use crate::statistics::{AuthorTokens, Counts, Label, Source, sign_with};
 
 use super::kept::{Act, act};
-use super::learner::{
-    DAY_MS, Learner, LearningError, Lesson, Now, Reading, Teach, parts_of, record_of,
-};
+use super::learner::{Learner, LearningError, Lesson, Now, Reading, Teach, parts_of, record_of};
 use super::obvious::is_obvious;
 use super::state::{RecordPass, progress};
 
@@ -251,7 +250,7 @@ impl<R: Reading> Learner<R> {
         known: &mut Known,
         teach: &mut Vec<(MessageId, Teach)>,
     ) -> Result<(), LearningError> {
-        let within = i64::try_from(SPAM_SORTED_WITHIN.as_millis()).unwrap_or(i64::MAX);
+        let within = milliseconds(SPAM_SORTED_WITHIN);
         let sorts = heads.values().any(|head| {
             head.source == Some(Source::User) && head.learned_at >= at_unix_ms - within
         });

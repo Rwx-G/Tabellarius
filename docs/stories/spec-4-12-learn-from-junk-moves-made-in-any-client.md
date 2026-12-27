@@ -211,6 +211,13 @@ Only ops with `origin = User` count, whatever the client.
 - *The clock:* the earlier of the clock and the mark of the store is the time for what is deleted and for the days of the pass, so a clock that was ahead stops nothing. A word has the date of its entry in the log, or one day after the mark when the clock was further ahead than that. So a clock that is behind loses no word. Which votes stay goes by the order of the log and by no date. A pass goes back 400 days at most.
 - *A closed account* keeps its votes, which are silent until it is open again (`SilenceVotes`).
 - *Forwarded mail:* the bound of ordinary signs counts the points of a proof that failed and that no policy judges. All of them together end at 5.99 points. Words that may decide stay outside. What it costs, measured on 2026-12-26 with the spam of the corpus as such mail, from five clients that no list names: 25 of 140 are in Junk, and 116 would be without it. The others have nothing that an honest letter could not have. What tells them apart is a list, a deceit, enough words of the spam the account knows, or two moves.
+- *What the security audit changed (2026-12-27):*
+  - Mail that was only kept is no vote on its text: whoever sends a letter could have found out by two copies to themselves whether it was kept. It still votes for its sender.
+  - An account that is suspended is silent as one that is closed, from the moment it is.
+  - A text that is taken off takes those near it with it at once. An account votes on the latest 256 texts.
+  - The list of texts is counted when votes changed, for a tenth of the time at most, and no longer after each account.
+  - The examples written for an account in a day are 2,000 at most.
+  - A message that cannot be read in 20 s teaches nothing and is not read again, and the learner goes on. When no thread is left, what is moved waits for the next start. Two such messages in one page of an account would take both threads after each start, so that page is given up. An account that cannot be read for a day has an alert.
 - *Turns:* a page ends with the op that reaches `SPAM_LEARNER_PAGE_MESSAGES` messages, and the others have their turn.
 
 ## Verification

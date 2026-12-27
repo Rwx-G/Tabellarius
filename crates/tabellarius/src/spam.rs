@@ -10,7 +10,7 @@ use tabellarius_delivery::{Delivery, Judgements, Refused};
 use tabellarius_directory::{AccountState, Directory};
 use tabellarius_sandbox::Sandbox;
 use tabellarius_smtp::RefusedRecipients;
-use tabellarius_spam::learning::Votes;
+use tabellarius_spam::learning::{Forget, Learner, LearningError, NotLearning, Reading, Votes};
 use tabellarius_spam::relationship::ServedNames;
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_spam::statistics::{AccountStatistics, forget_the_others, refresh_the_others};
@@ -22,6 +22,7 @@ use tabellarius_spam::{
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
+use tabellarius_types::actor::Actor;
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink, HeldEffect};
 use tabellarius_types::clock::DAY_MS;
@@ -32,7 +33,7 @@ use tabellarius_types::limits::{
     SPAM_SERVER_REFRESH_INTERVAL,
 };
 use tabellarius_types::peer::source_network;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::{sleep, timeout};
 
 use crate::logging::describe;
@@ -123,12 +124,12 @@ pub(crate) fn delivery(
     Ok(Delivery::with_filter(clock, filter, Arc::new(judgements)))
 }
 
-/// The accounts there are, each with whether it is open: one that is closed nobody
-/// uses, and its mail is to go.
+/// The accounts there are, each with whether it is open: one that is suspended or closed
+/// nobody uses, perhaps since somebody else did.
 pub(crate) fn accounts(directory: &Directory) -> Vec<(AccountId, bool)> {
     let snapshot = directory.snapshot();
     let accounts = snapshot.accounts().iter();
-    let accounts = accounts.map(|(&id, account)| (id, account.state() != AccountState::Closed));
+    let accounts = accounts.map(|(&id, account)| (id, account.state() == AccountState::Active));
     accounts.collect()
 }
 
@@ -139,9 +140,52 @@ pub(crate) fn teachers(directory: &Directory) -> Vec<AccountId> {
     open.map(|(id, _)| id).collect()
 }
 
+/// Has `learner` forget, whether or not anybody goes on waiting for it, and the averages
+/// of the accounts made again after that, which `forgot` tells of.
+pub(crate) async fn forget<R: Reading>(
+    learner: Arc<Learner<R>>,
+    forgot: Arc<Notify>,
+    (account, what, actor): (AccountId, Forget, Actor),
+) -> Result<u64, LearningError> {
+    let (answer, answered) = oneshot::channel();
+    tokio::spawn(async move {
+        let done = learner.forget(account, what, &actor).await;
+        // Some of it is gone even when not all is.
+        forgot.notify_one();
+        match answer.send(done) {
+            Ok(()) => {}
+            Err(Ok(messages)) => {
+                tracing::info!(%account, messages, "an account forgot what it was to, after the request for it was over");
+            }
+            Err(Err(error)) => {
+                tracing::error!(%account, "an account did not forget all it was to: {error}");
+            }
+        }
+    });
+    // It fails when the server stops.
+    answered.await.unwrap_or(Err(LearningError::Stopped))
+}
+
+/// Tells the learner, and those who read what the accounts learned together, that an
+/// account is closed or suspended: from then on it says nothing to the others.
+pub(crate) fn silence_the_stopped<R: Reading>(
+    directory: &Directory,
+    learner: &Arc<Learner<R>>,
+    forgot: &Arc<Notify>,
+) {
+    // The directory outlives neither.
+    let (learner, forgot) = (Arc::downgrade(learner), Arc::clone(forgot));
+    directory.on_stop(move |_| {
+        if let Some(learner) = learner.upgrade() {
+            learner.an_account_stopped();
+        }
+        forgot.notify_one();
+    });
+}
+
 /// Makes what the accounts learned together again, once a day and when
 /// `is_wanted` begins to say so, which `changes` tells of, and when an account
-/// `forgot` what it learned; empties it when `is_wanted` says no. It never ends.
+/// `forgot` what it learned or is no longer open; empties it when `is_wanted` says no. It never ends.
 pub(crate) async fn learn_together(
     store: Arc<Store>,
     clock: Arc<dyn Clock>,
@@ -192,10 +236,21 @@ pub(crate) async fn learn_together(
 /// Tells the operator of work on a message that never ends. It returns when the server
 /// has to start again, which gives it back its threads: once none is left for a layer
 /// that mail may not go without.
-pub(crate) async fn watch_layers(delivery: Arc<Delivery>, stops: Stops) {
+pub(crate) async fn watch_layers<R: Reading>(
+    delivery: Arc<Delivery>,
+    learner: Arc<Learner<R>>,
+    stops: Stops,
+) {
     loop {
         let threads: Vec<_> = delivery.threads_of_layers().collect();
-        tell_of_threads(&threads, &*stops.alerts);
+        let of_layers = threads.iter().map(|of| (of.layer, effect(of)));
+        let of_learner = learner.threads();
+        let told = effect(&of_learner).map(|effect| match effect {
+            HeldEffect::None => effect,
+            _ => HeldEffect::NothingLearned,
+        });
+        tell_of_threads(of_layers.chain([(of_learner.layer, told)]), &*stops.alerts);
+        tell_of_learning(learner.not_learning(), &*stops.alerts);
         stops.forget_the_old();
         let puts_off = |of: &LayerThreads| of.are_held && of.defers;
         if let Some(of) = threads.iter().find(|of| puts_off(of))
@@ -297,24 +352,45 @@ impl Stops {
     }
 }
 
-fn tell_of_threads(threads: &[LayerThreads], alerts: &dyn AlertSink) {
-    for of in threads {
-        let effect = match of {
-            LayerThreads {
-                are_held: true,
-                defers: true,
-                ..
-            } => HeldEffect::PutOff,
-            LayerThreads { are_held: true, .. } => HeldEffect::JudgedWithout,
-            LayerThreads { are_lost: true, .. } => HeldEffect::None,
+/// What becomes of the mail for the threads of a layer; none when it has them all.
+const fn effect(of: &LayerThreads) -> Option<HeldEffect> {
+    match of {
+        LayerThreads {
+            are_held: true,
+            defers: true,
+            ..
+        } => Some(HeldEffect::PutOff),
+        LayerThreads { are_held: true, .. } => Some(HeldEffect::JudgedWithout),
+        LayerThreads { are_lost: true, .. } => Some(HeldEffect::None),
+        _ => None,
+    }
+}
+
+fn tell_of_threads(
+    threads: impl IntoIterator<Item = (&'static str, Option<HeldEffect>)>,
+    alerts: &dyn AlertSink,
+) {
+    for (layer, effect) in threads {
+        match effect {
+            Some(effect) => alerts.raise(Alert::SpamLayerHeld { layer, effect }),
             // Also what a server before this one said, whose threads are gone.
-            _ => {
-                alerts.clear(&AlertKey::spam_layer(of.layer));
-                continue;
-            }
-        };
-        let layer = of.layer;
-        alerts.raise(Alert::SpamLayerHeld { layer, effect });
+            None => alerts.clear(&AlertKey::spam_layer(layer)),
+        }
+    }
+}
+
+/// Tells of the accounts that learn nothing, once that is known.
+fn tell_of_learning(known: Option<NotLearning>, alerts: &dyn AlertSink) {
+    match known {
+        None => {}
+        Some(NotLearning { accounts: 0, .. }) => alerts.clear(&AlertKey::spam_learning()),
+        Some(NotLearning {
+            accounts,
+            since_unix_ms,
+        }) => alerts.raise(Alert::SpamNotLearning {
+            accounts,
+            since_unix_ms,
+        }),
     }
 }
 
@@ -448,7 +524,7 @@ mod tests {
     };
     use tabellarius_store::test_families::create_test_account;
     use tabellarius_store::{Batch, DatabaseName};
-    use tabellarius_types::actor::{Actor, Origin, Principal};
+    use tabellarius_types::actor::{Origin, Principal};
     use tabellarius_types::alert::NoAlerts;
     use tabellarius_types::id::{AllocatedId, MessageId};
     use tabellarius_types::limits::{SPAM_SERVER_ACCOUNTS_MIN, SPAM_SERVER_EXAMPLES_MIN};
@@ -521,7 +597,7 @@ mod tests {
             of("texts", true, false, false),
             of("pictures", false, false, false),
         ];
-        tell_of_threads(&threads, &alerts);
+        tell_of_threads(threads.iter().map(|of| (of.layer, effect(of))), &alerts);
         let raised = [
             ("files", HeldEffect::PutOff),
             ("content", HeldEffect::JudgedWithout),
@@ -534,6 +610,73 @@ mod tests {
             assert!(told.contains(key.subject()) && told.contains("Restart the server"));
         }
         assert_eq!(alerts.cleared(), [AlertKey::spam_layer("pictures")]);
+    }
+
+    /// What is learned has an alert of its own, that stays while nothing is known.
+    #[test]
+    fn the_operator_is_told_that_accounts_learn_nothing() {
+        let alerts = tabellarius_types::alert::RecordingAlerts::default();
+        let known = |accounts| {
+            Some(NotLearning {
+                accounts,
+                since_unix_ms: 1_798_156_800_000,
+            })
+        };
+        tell_of_learning(None, &alerts);
+        assert!(alerts.raised().is_empty() && alerts.cleared().is_empty());
+        tell_of_learning(known(2), &alerts);
+        let [alert] = &alerts.raised()[..] else {
+            panic!("one alert");
+        };
+        assert_eq!(alert.key(), AlertKey::spam_learning());
+        assert!(alert.to_string().contains("2 when this was found"));
+        tell_of_learning(known(0), &alerts);
+        assert_eq!(alerts.cleared(), [AlertKey::spam_learning()]);
+    }
+
+    /// The memory of no message.
+    struct Unread;
+
+    impl Reading for Unread {
+        type Turn = ();
+
+        async fn turn(&self, _: usize) -> Option<()> {
+            None
+        }
+
+        fn lender(&self) -> Arc<dyn tabellarius_spam::Lender> {
+            unreachable!("no message has its turn")
+        }
+    }
+
+    /// Given a request that ends before the account forgot, then it forgets all the same
+    /// and the averages of the accounts are made again.
+    #[tokio::test]
+    async fn an_account_forgets_though_nobody_waits_for_it() {
+        let site = Site::open("forgets").await;
+        let account = AccountId::from_allocated(number(1));
+        learn(&site.store, account).await;
+        let learner = Learner::new(Arc::clone(&site.store), Unread, || 1, |_, _| ());
+        let (learner, forgot) = (Arc::new(learner), Arc::new(Notify::new()));
+        let actor = Actor::new(Principal::System);
+        let what = (account, Forget::Everything, actor);
+        let mut asked = Box::pin(forget(learner, Arc::clone(&forgot), what));
+        // The request is dropped as soon as it waits.
+        std::future::poll_fn(|context| {
+            assert!(asked.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(asked);
+        let done = timeout(Duration::from_secs(60), forgot.notified()).await;
+        done.expect("it goes on");
+        let left = site
+            .store
+            .read(DatabaseName::Account(account), |connection| {
+                let count = "SELECT count(*) FROM spam_examples";
+                connection.query_row(count, [], |row| row.get::<_, i64>(0))
+            });
+        assert_eq!(left.await.expect("read"), 0);
     }
 
     /// Not twice within a while, whatever the clock does, and only when somebody starts

@@ -9,7 +9,7 @@
 #[path = "draws.rs"]
 mod draws;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -48,10 +48,56 @@ pub fn account(number: u64) -> AccountId {
     AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"))
 }
 
+/// What goes wrong when a message is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Panics,
+    /// It does not hear that it is to stop, until [`Memory::ends`] says so.
+    NeverEnds,
+}
+
 /// Lends all that is asked for, or nothing.
 #[derive(Clone, Default)]
 pub struct Memory {
     pub is_short: Arc<AtomicBool>,
+    /// Those of the next messages, in the order they are read.
+    pub faults: Arc<Mutex<VecDeque<Fault>>>,
+    /// That of the message whose turn it is.
+    fault: Arc<Mutex<Option<Fault>>>,
+    /// How many readings do not end.
+    pub endless: Arc<AtomicUsize>,
+    pub ends: Arc<AtomicBool>,
+    /// How many messages have their turn.
+    pub turns: Arc<AtomicUsize>,
+}
+
+/// The turn of one message.
+pub struct Turn(Arc<AtomicUsize>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The memory for one message.
+struct Lent(Memory, Option<Fault>);
+
+impl Lender for Lent {
+    fn lend(&self, bytes: usize) -> Option<Borrowed> {
+        match self.1 {
+            None => {}
+            Some(Fault::Panics) => panic!("the fault of the test"),
+            Some(Fault::NeverEnds) => {
+                self.0.endless.fetch_add(1, Ordering::Relaxed);
+                while !self.0.ends.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.0.endless.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.0.lend(bytes)
+    }
 }
 
 impl Lender for Memory {
@@ -61,14 +107,18 @@ impl Lender for Memory {
 }
 
 impl Reading for Memory {
-    type Turn = ();
+    type Turn = Turn;
 
-    async fn turn(&self, _: usize) -> Option<()> {
-        Some(())
+    async fn turn(&self, _: usize) -> Option<Turn> {
+        let next = self.faults.lock().expect("faults").pop_front();
+        *self.fault.lock().expect("a fault") = next;
+        self.turns.fetch_add(1, Ordering::Relaxed);
+        Some(Turn(Arc::clone(&self.turns)))
     }
 
     fn lender(&self) -> Arc<dyn Lender> {
-        Arc::new(self.clone())
+        let fault = *self.fault.lock().expect("a fault");
+        Arc::new(Lent(self.clone(), fault))
     }
 }
 
@@ -327,7 +377,7 @@ impl Site {
     ) -> Result<(), LearningError> {
         let learner = self.learner();
         while learner.step(account, is_daily).await? {}
-        Ok(())
+        learner.list_voted_texts().await
     }
 
     pub async fn mailbox(&self, account: AccountId, name: &str) -> MailboxId {

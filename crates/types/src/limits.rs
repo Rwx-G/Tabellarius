@@ -3372,6 +3372,8 @@ pub const SPAM_SHORT_WORK_TIME: Duration = Duration::from_millis(100);
 
 const _: () = assert!(10 * SPAM_SHORT_WORK_TIME.as_millis() < SPAM_LAYER_TIME_MAX.as_millis());
 
+// The learner has no threads of its own here: it reads a message in one of the places of
+// the deliveries, and work of it that never ends keeps that place with its thread.
 const _: () = assert!(
     DELIVERIES_READ_AT_ONCE
         + INBOUND_ACCEPTED_AT_ONCE
@@ -3809,6 +3811,24 @@ pub const SPAM_LEARNER_MEMORY_WAIT: Duration = Duration::from_millis(500);
 /// See [`SPAM_LEARNER_MEMORY_WAIT`].
 pub const SPAM_LEARNER_MEMORY_TRIES: usize = 120;
 
+/// How long the learner reads one message, the wait for a thread not included. Past it
+/// the message teaches nothing. No sender waits for this, and a message costs some
+/// milliseconds. An initial value, not measured.
+pub const SPAM_LEARNER_READ_TIME: Duration = Duration::from_secs(20);
+
+/// The messages the learner remembers that it could not read. Each is 16 bytes and some,
+/// and one that is forgotten costs a thread more at worst.
+pub const SPAM_UNREADABLE_KEPT_MAX: usize = 1_024;
+
+/// How old something may be that the learner did not read of an account it cannot read,
+/// before that is an alert. It reads every account once a day.
+pub const SPAM_LEARNER_BEHIND_ALERT: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// The examples written for an account in one day by its moves: one that is taken back
+/// and moved again is written again, with all its tokens in the log. An initial value,
+/// not measured: it is for whoever moves the same messages all day.
+pub const SPAM_LEARNED_ANEW_PER_DAY_MAX: usize = 4 * SPAM_MOVED_EXAMPLES_PER_DAY;
+
 /// The messages of one label moved in one day that an account learns from, the
 /// latest ones: half of what it keeps, so that one mistake never replaces all of it.
 pub const SPAM_MOVED_EXAMPLES_PER_DAY: usize = 500;
@@ -3860,6 +3880,12 @@ const _: () = assert!(SPAM_JUNK_THRESHOLD_DEFAULT < SPAM_OBVIOUS_POINTS_MIN);
 
 /// The messages of an account that say what it thinks of their senders.
 pub const SPAM_VOTES_PER_ACCOUNT_MAX: usize = 2_000;
+
+/// Those among them, the latest, that say something of their text: so an account that
+/// moves texts to Junk alone has a quarter of the places at most.
+pub const SPAM_TEXT_VOTES_PER_ACCOUNT_MAX: usize = SPAM_VOTED_TEXTS_MAX / 4;
+
+const _: () = assert!(SPAM_TEXT_VOTES_PER_ACCOUNT_MAX < SPAM_VOTES_PER_ACCOUNT_MAX);
 
 /// Those of one address among them.
 pub const SPAM_VOTES_PER_SENDER_MAX: usize = 20;

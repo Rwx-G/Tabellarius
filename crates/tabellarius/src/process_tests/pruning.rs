@@ -2,11 +2,13 @@
 //! finds the accounts in its directory, one after the other.
 
 use tabellarius_directory::AccountChange;
+use tabellarius_spam::learning::Learner;
 use tabellarius_store::{MailboxFamily, MailboxName, MailboxOp, MailboxRole};
 use tabellarius_types::limits::MAINTENANCE_INTERVAL;
+use tokio::sync::Notify;
 
 use super::*;
-use crate::spam::teachers;
+use crate::spam::{silence_the_stopped, teachers};
 use crate::supervisor::account_after;
 
 const COUNT_CHANGES: &str = "SELECT count(*) FROM changelog";
@@ -67,9 +69,26 @@ fn the_server_prunes_the_old_changes_of_every_account_it_has() {
         assert_eq!(account_after(&directory, Some(first)), Some(second));
         assert_eq!(account_after(&directory, Some(second)), None);
         assert!(changes(&store, first).await > 0);
-        // A closed account keeps its turn, and teaches the filter of nobody else.
+        // A closed account keeps its turn, and teaches the filter of nobody else, nor
+        // does one that is suspended. Whoever has to know is told.
         assert_eq!(teachers(&directory), [first, second]);
+        let reading = Arc::new(Delivery::new(Arc::new(SystemClock)));
+        let learner = Learner::new(Arc::clone(&store), reading, || 1, |_, _| ());
+        let (learner, forgot) = (Arc::new(learner), Arc::new(Notify::new()));
+        silence_the_stopped(&directory, &learner, &forgot);
+        drop(learner);
         let actor = Actor::new(Principal::System);
+        for (change, open, is_told) in [
+            (AccountChange::Suspend, vec![first], true),
+            (AccountChange::Resume, vec![first, second], false),
+        ] {
+            let changed =
+                directory.change_account(&store, actor.clone(), 0, address("user02"), change);
+            changed.await.expect("changed");
+            assert_eq!(teachers(&directory), open);
+            let told = tokio::time::timeout(Duration::ZERO, forgot.notified()).await;
+            assert_eq!(told.is_ok(), is_told);
+        }
         let closed = AccountChange::Delete;
         let closed = directory.change_account(&store, actor, 0, address("user02"), closed);
         closed.await.expect("closed");

@@ -85,6 +85,7 @@ async fn learn(site: &Site) {
     let learner = site.learner();
     loop {
         if !learner.step(USER(), false).await.expect("learned") {
+            learner.list_voted_texts().await.expect("listed");
             tokio::task::yield_now().await;
         }
     }

@@ -14,6 +14,8 @@
 //! and what an account says gives others few points, never enough for Junk beside what
 //! honest mail has.
 
+mod anew;
+mod behind;
 #[cfg(test)]
 mod joined_tests;
 mod kept;
@@ -21,13 +23,18 @@ mod layer;
 mod learner;
 mod obvious;
 mod passing;
+mod reading;
+mod schedule;
 pub(crate) mod state;
+mod unreadable;
 pub(crate) mod voted;
 pub(crate) mod votes;
 pub(crate) mod word;
 
-use tabellarius_store::{Consumer, DatabaseKind};
+use tabellarius_store::{Consumer, DatabaseKind, LoggedOp};
+use tabellarius_types::limits::{SPAM_LEARNER_PAGE_BYTES, SPAM_LEARNER_PAGE_ENTRIES};
 
+pub use behind::NotLearning;
 pub use layer::Votes;
 pub(crate) use learner::Now;
 pub use learner::{Counted, Forget, Learner, LearningError, Reading};
@@ -39,3 +46,9 @@ pub const SPAM_LEARNER: Consumer = Consumer {
     source: DatabaseKind::Account,
     targets: &[DatabaseKind::Account, DatabaseKind::Global],
 };
+
+/// Whether there may be more of a log after the page `entries`.
+pub(crate) fn is_full(entries: &[LoggedOp]) -> bool {
+    let bytes: usize = entries.iter().map(|entry| entry.payload.len()).sum();
+    entries.len() >= SPAM_LEARNER_PAGE_ENTRIES || bytes >= SPAM_LEARNER_PAGE_BYTES
+}

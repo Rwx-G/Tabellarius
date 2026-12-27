@@ -430,6 +430,7 @@ impl Server {
             self.reputation.voters_min(),
             self.metrics.spam_learning(),
         ));
+        spam::silence_the_stopped(&directory, &learner, &forgot);
         let content = Content::new(
             Arc::clone(store),
             Arc::clone(&self.clock),
@@ -583,12 +584,7 @@ impl Server {
                 let (learner, forgot) = (Arc::clone(&learner), Arc::clone(&forgot));
                 Box::new(move |account, what, actor| {
                     let (learner, forgot) = (Arc::clone(&learner), Arc::clone(&forgot));
-                    Box::pin(async move {
-                        let done = learner.forget(account, what, &actor).await;
-                        // Some of it is gone even when not all is.
-                        forgot.notify_one();
-                        done
-                    })
+                    Box::pin(spam::forget(learner, forgot, (account, what, actor)))
                 })
             },
         });
@@ -662,6 +658,7 @@ impl Server {
             stop.child_token(),
             spam::watch_layers(
                 Arc::clone(&delivery),
+                Arc::clone(&learner),
                 spam::Stops {
                     store: Arc::clone(store),
                     alerts: Arc::clone(alerts),

@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tabellarius_store::{
-    Batch, DatabaseName, LoggedOp, MailboxFamily, MailboxOp, Move, PlaceKind, Store, StoreError,
+    Batch, DatabaseName, MailboxFamily, MailboxOp, Move, PlaceKind, Store, StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, MessageId};
 use tabellarius_types::limits::{
     SPAM_LEARNER_PAGE_BYTES, SPAM_LEARNER_PAGE_ENTRIES, SPAM_LEARNER_PAGE_MESSAGES,
@@ -16,11 +17,12 @@ use tokio::time::sleep;
 
 use super::{
     CountWeeks, Filed, Judged, Mistake, PruneMetric, Row, SPAM_METRIC, Said, SetMistakes, if_wrong,
-    side, stored,
+    side,
 };
 use crate::compute::now as instant;
 use crate::family::{SpamFamily, SpamOp};
-use crate::learning::{LearningError, Now};
+use crate::learning::votes::stored;
+use crate::learning::{LearningError, Now, is_full};
 use crate::record::VerdictRecord;
 
 /// The messages looked for at once.
@@ -51,12 +53,6 @@ fn destroyed(op: &MailboxOp) -> Vec<MessageId> {
     }
 }
 
-/// Whether there may be more of the log after `entries`.
-fn is_full(entries: &[LoggedOp], (most, bytes): (usize, usize)) -> bool {
-    let taken: usize = entries.iter().map(|entry| entry.payload.len()).sum();
-    entries.len() >= most || taken >= bytes
-}
-
 /// Counts what the next page of the log of `account` has, and says whether there is
 /// more. What was counted and its watermark are committed together, after the mistakes:
 /// after a stop these are set again to what they are. A page ends with the op that
@@ -68,15 +64,20 @@ pub(crate) async fn count(
     account: AccountId,
     now: Now,
 ) -> Result<bool, LearningError> {
-    const PAGE: (usize, usize) = (SPAM_LEARNER_PAGE_ENTRIES, SPAM_LEARNER_PAGE_BYTES);
     let name = DatabaseName::Account(account);
     let is_first = store.watermark(SPAM_METRIC.id, name, name).await?.is_none();
-    let entries = store.consumer_page(SPAM_METRIC.id, name, name, PAGE.0, PAGE.1);
+    let entries = store.consumer_page(
+        SPAM_METRIC.id,
+        name,
+        name,
+        SPAM_LEARNER_PAGE_ENTRIES,
+        SPAM_LEARNER_PAGE_BYTES,
+    );
     let entries = entries.await?;
     let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
         return Ok(false);
     };
-    let (mut read_to, mut is_more) = (last.seq, is_full(&entries, PAGE));
+    let (mut read_to, mut is_more) = (last.seq, is_full(&entries));
     let started = instant();
     let mut moved = BTreeMap::<MessageId, Said>::new();
     let mut weeks = BTreeMap::<Week, Filed>::new();
@@ -251,7 +252,7 @@ async fn rows_of(
 /// Has the figures of `account` go whose week is long over, by the time that is sure:
 /// a clock that is ahead takes none.
 pub(crate) async fn prune(store: &Store, account: AccountId, now: Now) -> Result<(), StoreError> {
-    let kept = i64::try_from(SPAM_METRIC_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    let kept = milliseconds(SPAM_METRIC_RETENTION);
     let op = PruneMetric::until(Week::of(now.sure.saturating_sub(kept)));
     if now.sure == i64::MIN {
         return Ok(());

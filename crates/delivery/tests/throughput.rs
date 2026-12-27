@@ -454,6 +454,7 @@ async fn move_and_learn(site: &Site, uids: Vec<u32>) -> Duration {
         },
     );
     while learner.step(account, false).await.expect("learned") {}
+    learner.list_voted_texts().await.expect("listed");
     let learned = learned.load(Ordering::Relaxed);
     assert_eq!(learned, SPAM_MOVED_EXAMPLES_PER_DAY as u64);
     SystemClock.monotonic() - begun

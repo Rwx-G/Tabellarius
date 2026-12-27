@@ -1,8 +1,13 @@
 //! The texts the accounts have on the list of the server by their votes.
 //!
 //! What is on the list is counted from the votes there are, never from what was on it:
-//! what was taken back leaves no trace. A turn counts for the texts it changed. At the
-//! start and once a day all are counted, so a stop in between loses nothing.
+//! what was taken back leaves no trace. A count is for the texts that changed since the
+//! last one. At the start and once a day all are counted, so a stop in between loses
+//! nothing.
+//!
+//! Only moves count. Whoever has two messages of a text of their own junked learns
+//! whether it is listed, and so whether somebody else is against that: a word they were
+//! to give, and no trace of what they only read and kept.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{Batch, DatabaseName, Store, StoreError, Tx, TxError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
-use tabellarius_types::id::AllocatedId;
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{
     SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_VOTED_TEXT_DOMAINS_MIN,
     SPAM_VOTED_TEXT_MESSAGES_MIN, SPAM_VOTED_TEXTS_MAX,
@@ -24,7 +29,7 @@ use crate::statistics::Label;
 use crate::texts::{ListedBy, REFUSED, TextHash};
 
 use super::learner::{Learner, LearningError, Reading};
-use super::votes::{SaidText, silent};
+use super::votes::{SaidText, silent, stored};
 
 /// The votes read at once.
 const PAGE: usize = 5_000;
@@ -67,6 +72,26 @@ impl ListVotedTexts {
     }
 }
 
+/// Takes the texts near `refused`, which the Operator took off, off the list as well.
+/// None is listed again while that one is remembered.
+pub(crate) fn remove_near(refused: TextHash, tx: &Tx<'_>) -> Result<(), TxError> {
+    let by = ListedBy::Users.as_str();
+    let listed: Vec<Vec<u8>> = tx.query_rows(
+        "SELECT hash FROM spam_texts WHERE listed_by = ?1",
+        [by],
+        |row| row.get(0),
+    )?;
+    let is_near =
+        |hash: &Vec<u8>| TextHash::try_from(hash.clone()).is_ok_and(|hash| hash.is_near(refused));
+    for hash in listed.into_iter().filter(is_near) {
+        tx.execute(
+            "DELETE FROM spam_texts WHERE hash = ?1 AND listed_by = ?2",
+            (hash, by),
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn golden_sample() -> Option<SpamOp> {
     let hash = |byte| TextHash::try_from(vec![byte; SPAM_TEXT_HASH_BYTES]).ok();
     Some(SpamOp::ListVotedTexts(ListVotedTexts {
@@ -81,8 +106,6 @@ struct Voted {
     text: SaidText,
     account: i64,
     label: Label,
-    /// Whether the User moved the message, and did not only keep it.
-    by_move: bool,
     at_unix_ms: i64,
 }
 
@@ -109,12 +132,12 @@ async fn page(
         while let Some(row) = rows.next()? {
             let (key, account, at_unix_ms): (_, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
             let label = Label::stored(&row.get::<_, String>(4)?);
-            let by_move = row.get(5)?;
-            votes.extend(SaidText::stored(&key).map(|text| Voted {
+            // One that was only kept was a vote once.
+            let text = SaidText::stored(&key).filter(|_| matches!(row.get(5), Ok(true)));
+            votes.extend(text.map(|text| Voted {
                 text,
                 account,
                 label,
-                by_move,
                 at_unix_ms,
             }));
             count += 1;
@@ -198,6 +221,11 @@ impl Changed {
         });
     }
 
+    /// Whether a text is to be counted for.
+    pub(super) fn is_due(&self) -> bool {
+        self.with(|due| !matches!(due, Due::Of(texts) if texts.is_empty()))
+    }
+
     /// Notes that any vote may have changed.
     pub(super) fn add_all(&self) {
         self.with(|due| *due = Due::All);
@@ -213,8 +241,6 @@ struct Support {
     accounts: BTreeSet<i64>,
     latest: i64,
     is_wanted: bool,
-    /// Those that only kept one.
-    kept_by: BTreeSet<i64>,
     /// Whether the Operator took one near it off the list.
     is_refused: bool,
 }
@@ -228,15 +254,13 @@ impl Support {
             accounts: BTreeSet::new(),
             latest: i64::MIN,
             is_wanted: false,
-            kept_by: BTreeSet::new(),
             is_refused: false,
         }
     }
 
     fn add(&mut self, vote: &Voted) {
         if vote.label == Label::Wanted {
-            self.is_wanted |= vote.by_move;
-            self.kept_by.insert(vote.account);
+            self.is_wanted = true;
             return;
         }
         self.spam += 1;
@@ -251,9 +275,7 @@ impl Support {
     }
 
     fn is_enough(&self, enough: usize) -> bool {
-        // What an account moved says more than what it kept.
         !self.is_wanted
-            && self.kept_by.is_subset(&self.accounts)
             && !self.is_refused
             && self.spam >= SPAM_VOTED_TEXT_MESSAGES_MIN
             && self.domains.len() >= SPAM_VOTED_TEXT_DOMAINS_MIN
@@ -338,23 +360,20 @@ impl<R: Reading> Learner<R> {
     /// Has the list have the texts the votes say, when they changed since it was last
     /// asked. Stops when an account is to forget, unless it is for that.
     pub(super) async fn list_texts(&self, is_to_forget: bool) -> Result<(), LearningError> {
-        let due = self.texts_changed.with(|due| due.clone());
-        if matches!(&due, Due::Of(texts) if texts.is_empty()) {
+        if !self.texts_changed.is_due() {
             return Ok(());
         }
+        let due = self.texts_changed.with(|due| due.clone());
         let go_on = || match is_to_forget {
             true => Ok(()),
             false => self.go_on(),
         };
         let now = self.now()?;
-        let retention = i64::try_from(SPAM_TEXT_RETENTION.as_millis()).unwrap_or(i64::MAX);
+        let retention = milliseconds(SPAM_TEXT_RETENTION);
         let enough = (self.voters_min)().max(1);
         let listed = listed(&self.store).await?;
         let silent = silent(&self.store).await?;
-        let silent = silent
-            .into_iter()
-            .map(|id| id.allocated().get().cast_signed());
-        let silent = silent.collect();
+        let silent = silent.into_iter().map(stored).collect();
         let of_the_users = listed.of_the_users.keys().copied();
         let texts: BTreeSet<_> = match &due {
             Due::Of(changed) => {
@@ -398,14 +417,41 @@ impl<R: Reading> Learner<R> {
             text.is_refused = listed.refused.iter().any(|it| it.is_near(text.hash));
         }
         let changes = changes(&listed, texts, enough, now.sure.saturating_sub(retention));
-        if !changes.listed.is_empty() || !changes.removed.is_empty() {
-            let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, now.latest);
-            batch.push::<SpamFamily>(SpamOp::ListVotedTexts(changes));
-            self.store.submit_aside(DatabaseName::Global, batch).await?;
-        }
+        self.change_the_list(&listed.refused, changes, now.latest)
+            .await?;
         // Nothing else changes a vote: it is the turn of this account.
         self.texts_changed
             .with(|due| *due = Due::Of(BTreeSet::new()));
+        Ok(())
+    }
+
+    /// Writes `changes`, which were counted when the Operator had `refused` these texts.
+    /// What is near one refused since leaves again: the removal of the Operator took off
+    /// only what was listed then.
+    async fn change_the_list(
+        &self,
+        refused: &[TextHash],
+        mut changes: ListVotedTexts,
+        now: i64,
+    ) -> Result<(), LearningError> {
+        while !changes.listed.is_empty() || !changes.removed.is_empty() {
+            let has_listed = !changes.listed.is_empty();
+            let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, now);
+            batch.push::<SpamFamily>(SpamOp::ListVotedTexts(changes));
+            self.store.submit_aside(DatabaseName::Global, batch).await?;
+            if !has_listed {
+                break;
+            }
+            let there = listed(&self.store).await?;
+            let since = there.refused.iter().filter(|text| !refused.contains(text));
+            let since: Vec<_> = since.collect();
+            let texts = there.of_the_users.into_keys();
+            let texts = texts.filter(|text| since.iter().any(|refused| refused.is_near(*text)));
+            changes = ListVotedTexts {
+                listed: Vec::new(),
+                removed: texts.collect(),
+            };
+        }
         Ok(())
     }
 }
@@ -415,9 +461,11 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use tabellarius_types::limits::{SPAM_VOTES_PER_ACCOUNT_MAX, SPAM_VOTES_PER_OP};
+    use tabellarius_types::limits::{SPAM_TEXT_VOTES_PER_ACCOUNT_MAX, SPAM_VOTES_PER_OP};
 
     use crate::compute::Lender;
+    use crate::family::RemoveSpamText;
+    use crate::learning::votes::Vote;
     use crate::learning::votes::tests::{record, voted_text};
     use crate::test_support::{AT, Site};
 
@@ -448,7 +496,6 @@ mod tests {
             text: vote.text.expect("a text"),
             account,
             label,
-            by_move: true,
             at_unix_ms,
         }
     }
@@ -477,15 +524,6 @@ mod tests {
             let wanted = voted(by, Wanted, near, "c.example", 3);
             assert!(!is_enough(&[one, other, wanted], 1));
         }
-        // One an account only kept says nothing beside what it moved.
-        let kept = |by| Voted {
-            by_move: false,
-            ..voted(by, Wanted, near, "c.example", 3)
-        };
-        for votes in [[one, other, kept(1)], [kept(1), one, other]] {
-            assert!(is_enough(&votes, 1));
-        }
-        assert!(!is_enough(&[one, other, kept(2)], 1));
         let far = [0x5a, 0x5a];
         let votes = [one, voted(1, Spam, far, "b.example", 2)];
         assert_eq!(is_enough(&votes, 1), hash(far).is_near(hash([0, 0])));
@@ -514,7 +552,7 @@ mod tests {
     #[tokio::test]
     async fn a_text_past_the_first_page_is_listed() {
         let site = Site::open("voted-pages").await;
-        let per_account = SPAM_VOTES_PER_ACCOUNT_MAX - 1;
+        let per_account = SPAM_TEXT_VOTES_PER_ACCOUNT_MAX;
         let accounts = PAGE / per_account + 1;
         for account in 1..=accounts {
             // The first bytes are those of a key, and so its place among the others.
@@ -528,8 +566,14 @@ mod tests {
         let last = TextHash::try_from(vec![0xff; SPAM_TEXT_HASH_BYTES]).expect("a hash");
         for (id, domain) in [(5_001, "a.example"), (5_002, "b.example")] {
             let vote = voted_text(id, Label::Spam, (last, domain), AT);
-            record(&site, 1, vec![vote]).await;
+            record(&site, accounts + 1, vec![vote]).await;
         }
+        // One that was only kept says nothing, as votes on texts once did.
+        let kept = Vote {
+            by_move: false,
+            ..voted_text(5_003, Label::Wanted, (last, "c.example"), AT)
+        };
+        record(&site, accounts + 2, vec![kept]).await;
         let (mut after, mut found) = (Some(Position::default()), Vec::new());
         while let Some(position) = after {
             let (votes, next) = page(site.store(), position, &BTreeSet::new())
@@ -545,6 +589,33 @@ mod tests {
         learner.list_texts(false).await.expect("listed");
         let listed = listed(site.store()).await.expect("read").of_the_users;
         assert_eq!(listed.into_keys().collect::<Vec<_>>(), [last]);
+    }
+
+    /// The Operator takes a text off after the count read the list, and before what it
+    /// found is written: the one near it is not listed for that.
+    #[tokio::test]
+    async fn a_text_that_is_taken_off_during_a_count_stays_off() {
+        let site = Site::open("texts-race").await;
+        let learner = Learner::new(Arc::clone(site.store()), Nothing, || 1, |_, _| ());
+        let commit = async |op| {
+            let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
+            batch.push::<SpamFamily>(op);
+            let committed = site.store().submit(DatabaseName::Global, batch).await;
+            committed.expect("committed");
+        };
+        let first = ListVotedTexts::listing(vec![(hash([0, 0]), AT)]);
+        commit(SpamOp::ListVotedTexts(first)).await;
+        let read = listed(site.store()).await.expect("read");
+        let found = ListVotedTexts::listing(vec![(hash([0, 1]), AT), (hash([0xff, 0xff]), AT)]);
+        commit(SpamOp::RemoveSpamText(RemoveSpamText {
+            hash: hash([0, 0]),
+        }))
+        .await;
+        let changed = learner.change_the_list(&read.refused, found, AT).await;
+        changed.expect("changed");
+        let there = listed(site.store()).await.expect("read").of_the_users;
+        let there: Vec<_> = there.into_keys().collect();
+        assert_eq!(there, [hash([0xff, 0xff])]);
     }
 
     /// The list has the latest that are enough, and nothing is written of the others.
@@ -598,8 +669,11 @@ mod tests {
         let changed = Changed::default();
         changed.add([hash([0, 1])]);
         assert_eq!(due(&changed), Due::All);
+        assert!(changed.is_due());
         changed.with(|due| *due = Due::Of(BTreeSet::new()));
+        assert!(!changed.is_due());
         changed.add([hash([0, 1])]);
+        assert!(changed.is_due());
         assert_eq!(due(&changed), Due::Of(BTreeSet::from([hash([0, 1])])));
         let of = |number: usize| hash(u16::try_from(number).expect("small").to_be_bytes());
         changed.add((0..=SPAM_VOTED_TEXTS_MAX).map(of));

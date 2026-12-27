@@ -856,10 +856,14 @@ impl OpFamily for SpamFamily {
                     "DELETE FROM spam_texts WHERE hash = ?1 AND listed_by = ?2",
                     (hash.as_bytes(), ListedBy::Operator.as_str()),
                 )?;
-                tx.execute(
+                let refused = tx.execute(
                     "UPDATE spam_texts SET listed_by = ?2 WHERE hash = ?1",
                     (hash.as_bytes(), REFUSED),
-                )?
+                )?;
+                if refused > 0 {
+                    voted::remove_near(*hash, tx)?;
+                }
+                refused
             }
             SpamOp::PruneSpamTexts(PruneSpamTexts {
                 added_before_unix_ms,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use support::{CLIENT, DAY, Examples, Judged, PROVED, Rng, Site, account, id, one};
+use support::{CLIENT, DAY, Examples, Fault, Judged, PROVED, Rng, Site, account, id, one};
 use tabellarius_spam::learning::{Counted, Forget, LearningError, SPAM_LEARNER, Votes};
 use tabellarius_spam::statistics::{AccountStatistics, Label, Source};
 use tabellarius_spam::{
@@ -27,11 +27,12 @@ use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, MailboxId, MessageId};
 use tabellarius_types::limits::{
     MAIL_OP_MESSAGES_MAX, SPAM_ALONE_EXAMPLES_MAX, SPAM_ALONE_EXAMPLES_PER_DAY,
-    SPAM_FIRST_PASS_DAYS, SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_KEPT_AFTER_DAYS,
-    SPAM_LEARNER_PAGE_MESSAGES, SPAM_LEFT_AFTER_DAYS, SPAM_MOVED_EXAMPLES_PER_DAY,
+    SPAM_FIRST_PASS_DAYS, SPAM_HELD_AFTER, SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_KEPT_AFTER_DAYS,
+    SPAM_LEARNED_ANEW_PER_DAY_MAX, SPAM_LEARNER_BEHIND_ALERT, SPAM_LEARNER_PAGE_MESSAGES,
+    SPAM_LEARNER_READ_TIME, SPAM_LEFT_AFTER_DAYS, SPAM_MOVED_EXAMPLES_PER_DAY,
     SPAM_READ_EXAMPLES_MAX, SPAM_SAME_AUTHOR_EXAMPLES_MAX, SPAM_SAME_DOMAIN_EXAMPLES_MAX,
-    SPAM_SORTED_WITHIN, SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_VOTERS_MIN_ORGANIZATION,
-    SPAM_VOTES_PER_SENDER_MAX, SPAM_VOTES_RETENTION,
+    SPAM_SORTED_WITHIN, SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXT_VOTES_PER_ACCOUNT_MAX,
+    SPAM_VOTERS_MIN_ORGANIZATION, SPAM_VOTES_PER_SENDER_MAX, SPAM_VOTES_RETENTION,
 };
 
 const USER: fn() -> AccountId = || account(1);
@@ -911,6 +912,74 @@ async fn the_users_leave_the_texts_of_the_operator_as_they_are() {
     assert_eq!(listed().await[&theirs], ListedBy::Operator);
 }
 
+/// Given texts near each other on the list, when the Operator takes one off, then the
+/// others are off at once, and one that is far stays.
+#[tokio::test]
+async fn the_texts_near_one_that_is_taken_off_go_with_it() {
+    let site = Site::open("texts-near", 1).await;
+    let near = |bit: u8| {
+        let mut hash = vec![0x5a; SPAM_TEXT_HASH_BYTES];
+        hash[SPAM_TEXT_HASH_BYTES - 1] ^= bit;
+        TextHash::try_from(hash).expect("a hash")
+    };
+    for text in [near(0), near(1), near(2), text_of(1)] {
+        for domain in ["a.example", "b.example"] {
+            let judged = Judged::inbox().text(text);
+            let from = format!("offers@{domain}");
+            let message = site.deliver(USER(), &from, "an offer", Some(&judged)).await;
+            site.move_to(USER(), message, "inbox", "junk").await;
+        }
+    }
+    site.learn().await;
+    assert_eq!(of_the_users(&site).await.len(), 4);
+    let mut batch = Batch::new(
+        Actor::new(Principal::LocalPeer { uid: 0 }),
+        Origin::Administrator,
+        site.now(),
+    );
+    batch.push::<SpamFamily>(SpamOp::RemoveSpamText(RemoveSpamText { hash: near(1) }));
+    let removed = site.store().submit(DatabaseName::Global, batch).await;
+    removed.expect("removed");
+    assert_eq!(of_the_users(&site).await, BTreeSet::from([text_of(1)]));
+    let judged = Judged::inbox().text(near(2));
+    let again = site
+        .deliver(USER(), "c@c.example", "an offer", Some(&judged))
+        .await;
+    site.move_to(USER(), again, "inbox", "junk").await;
+    site.learn().await;
+    assert_eq!(of_the_users(&site).await, BTreeSet::from([text_of(1)]));
+}
+
+/// Given somebody who answered a letter, when its sender has the same text junked from two
+/// domains, then the text is listed as if nobody had it: the sender learns nothing.
+#[tokio::test]
+async fn mail_that_was_only_kept_says_nothing_of_its_text() {
+    let site = Site::open("texts-kept", 2).await;
+    let (prober, reader) = (USER(), account(2));
+    let judged = Judged::inbox().text(text_of(0));
+    let letter = site
+        .deliver(reader, "prober@example.org", "a letter", Some(&judged))
+        .await;
+    site.keywords(reader, letter, "inbox", &[Keyword::ANSWERED])
+        .await;
+    site.let_pass(SPAM_KEPT_AFTER_DAYS + 2).await;
+    site.learn_from(reader, true).await.expect("learned");
+    assert_eq!(site.labels(reader).await[&id(letter)], "wanted");
+    let votes = site.votes().await;
+    assert!(votes.iter().any(|vote| vote.0 == 2), "{votes:?}");
+    assert!(votes.iter().all(|vote| vote.2 != "text"), "{votes:?}");
+    for domain in ["a.example", "b.example"] {
+        junk_text(&site, prober, domain, 0).await;
+    }
+    site.learn().await;
+    assert_eq!(of_the_users(&site).await, BTreeSet::from([text_of(0)]));
+    // What they say by a move counts.
+    site.move_to(reader, letter, "inbox", "junk").await;
+    site.move_to(reader, letter, "junk", "inbox").await;
+    site.learn().await;
+    assert!(of_the_users(&site).await.is_empty());
+}
+
 /// A text leaves the list when nobody called it spam for a while, though the votes on
 /// it are still there, and is not put back.
 #[tokio::test]
@@ -1607,6 +1676,298 @@ async fn a_turn_takes_so_many_messages_at_most() {
     assert_eq!(site.examples(user).await.len(), SPAM_MOVED_EXAMPLES_PER_DAY);
 }
 
+/// Has `time` pass at once for what is under way.
+async fn skip(time: Duration) {
+    // It has begun to wait.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+/// Lets the time of a message end once so many do not, then has the next one wait until
+/// that one is lost.
+async fn let_one_be_lost(site: &Site, endless: usize) {
+    until(async || site.memory.endless.load(Ordering::Relaxed) == endless).await;
+    skip(SPAM_LEARNER_READ_TIME).await;
+    until(async || site.memory.turns.load(Ordering::Relaxed) > endless).await;
+    skip(SPAM_HELD_AFTER).await;
+}
+
+/// Given a message whose reading panics or never ends, then it teaches nothing, all the
+/// others do, and it is not read again.
+#[tokio::test]
+async fn a_message_that_cannot_be_read_costs_itself_alone() {
+    for fault in [Fault::Panics, Fault::NeverEnds] {
+        let site = Site::open("fault", 2).await;
+        let (user, other) = (USER(), account(2));
+        for user in [user, user, user, other] {
+            let message = site
+                .deliver(user, "a@example.org", "an offer", Some(&Judged::inbox()))
+                .await;
+            site.move_to(user, message, "inbox", "junk").await;
+        }
+        site.memory.faults.lock().expect("faults").push_back(fault);
+        let learner = site.learner();
+        let learned = async {
+            assert!(!learner.step(user, false).await.expect("learned"));
+        };
+        let time = async {
+            if fault == Fault::NeverEnds {
+                let_one_be_lost(&site, 1).await;
+                // The learner rests as long as a page took.
+                until(async || site.labels(user).await.len() == 2).await;
+                skip(SPAM_LEARNER_READ_TIME + SPAM_HELD_AFTER).await;
+            }
+        };
+        tokio::join!(learned, time);
+        assert_eq!(site.count(Counted::Unreadable), 1, "{fault:?}");
+        assert_eq!(site.labels(user).await.len(), 2, "{fault:?}");
+        site.check_counts(user).await;
+        // Its sender has the vote all the same.
+        let of_user = site.votes().await.into_iter();
+        assert_eq!(
+            of_user
+                .filter(|vote| (vote.0, &*vote.2) == (1, "address"))
+                .count(),
+            3
+        );
+        let threads = learner.threads();
+        assert_eq!(threads.are_lost, fault == Fault::NeverEnds);
+        assert!(!threads.are_held);
+        assert!(!learner.step(user, false).await.expect("read"));
+        assert_eq!(site.count(Counted::Unreadable), 1, "it was read again");
+        learner.step(other, false).await.expect("learned");
+        assert_eq!(site.labels(other).await.len(), 1);
+        site.memory.ends.store(true, Ordering::Relaxed);
+        until(async || !learner.threads().are_lost).await;
+    }
+}
+
+/// Given messages that take every thread there is, then what comes with them is given up,
+/// so that no start reads them again, and the other accounts wait and lose nothing.
+#[tokio::test]
+async fn without_a_thread_the_other_accounts_wait() {
+    let site = Site::open("held", 2).await;
+    let (user, other) = (USER(), account(2));
+    for user in [user, user, user, other] {
+        let message = site
+            .deliver(user, "a@example.org", "an offer", Some(&Judged::inbox()))
+            .await;
+        site.move_to(user, message, "inbox", "junk").await;
+    }
+    let faults = [Fault::NeverEnds; 2];
+    site.memory.faults.lock().expect("faults").extend(faults);
+    let learner = site.learner();
+    let learned = async {
+        assert!(!learner.step(user, false).await.expect("learned"));
+    };
+    let time = async {
+        let_one_be_lost(&site, 1).await;
+        let_one_be_lost(&site, 2).await;
+        // The third is given up, and the learner rests as long as the page took.
+        until(async || site.memory.turns.load(Ordering::Relaxed) == 2).await;
+        skip(2 * (SPAM_LEARNER_READ_TIME + SPAM_HELD_AFTER)).await;
+    };
+    tokio::join!(learned, time);
+    assert_eq!(site.count(Counted::Unreadable), 3);
+    assert!(learner.threads().are_held);
+    let waits = learner.step(other, false).await;
+    assert!(matches!(waits, Err(LearningError::NoThread)), "{waits:?}");
+    site.memory.ends.store(true, Ordering::Relaxed);
+    until(async || !learner.threads().are_held).await;
+    assert!(!learner.step(other, false).await.expect("learned"));
+    assert_eq!(site.labels(other).await.len(), 1);
+    // Those of the first are behind it.
+    assert!(!learner.step(user, false).await.expect("read"));
+    assert!(site.labels(user).await.is_empty());
+}
+
+/// Given a message that never ends, when the learner leaves its page for another account
+/// that is to forget, then it does not read that one again, and learns the others.
+#[tokio::test]
+async fn what_cannot_be_read_is_not_read_again_when_its_page_is() {
+    let site = Site::open("page-again", 2).await;
+    let (user, other) = (USER(), account(2));
+    for user in [user, user, user, other] {
+        let message = site
+            .deliver(user, "a@example.org", "an offer", Some(&Judged::inbox()))
+            .await;
+        site.move_to(user, message, "inbox", "junk").await;
+    }
+    let faults = &site.memory.faults;
+    faults.lock().expect("faults").push_back(Fault::NeverEnds);
+    let learner = site.learner();
+    let actor = Actor::new(Principal::System);
+    let is_endless = async || site.memory.endless.load(Ordering::Relaxed) == 1;
+    let forgets = async {
+        until(is_endless).await;
+        let forgot = learner.forget(other, Forget::Everything, &actor).await;
+        forgot.expect("forgot");
+    };
+    let time = async {
+        until(is_endless).await;
+        skip(SPAM_LEARNER_READ_TIME).await;
+    };
+    let (left, (), ()) = tokio::join!(learner.step(user, false), forgets, time);
+    assert!(matches!(left, Err(LearningError::GivesWay)), "{left:?}");
+    skip(SPAM_HELD_AFTER).await;
+    assert!(!learner.step(user, false).await.expect("learned"));
+    assert_eq!(site.labels(user).await.len(), 2);
+    assert_eq!(site.count(Counted::Unreadable), 1);
+    // Its thread keeps the place of its message, so there are no more of them at work
+    // than there are places.
+    assert_eq!(site.memory.turns.load(Ordering::Relaxed), 1);
+    site.memory.ends.store(true, Ordering::Relaxed);
+    until(async || site.memory.turns.load(Ordering::Relaxed) == 0).await;
+}
+
+/// Given the last thread taken by one message of an account, then the others of its page
+/// wait for the next start, which reads them for the price of one thread.
+#[tokio::test]
+async fn what_came_with_the_last_message_waits_for_the_next_start() {
+    let mut site = Site::open("last-thread", 2).await;
+    let (first, user) = (USER(), account(2));
+    for user in [first, user, user, user] {
+        let message = site
+            .deliver(user, "a@example.org", "an offer", Some(&Judged::inbox()))
+            .await;
+        site.move_to(user, message, "inbox", "junk").await;
+    }
+    let faults = [Fault::NeverEnds; 2];
+    site.memory.faults.lock().expect("faults").extend(faults);
+    {
+        let learner = site.learner();
+        let time = async {
+            until(async || site.memory.endless.load(Ordering::Relaxed) == 1).await;
+            skip(SPAM_LEARNER_READ_TIME).await;
+            // The learner rests as long as it took.
+            until(async || site.count(Counted::Unreadable) == 1).await;
+            skip(SPAM_LEARNER_READ_TIME).await;
+        };
+        let (learned, ()) = tokio::join!(learner.step(first, false), time);
+        assert!(!learned.expect("read"));
+        skip(SPAM_HELD_AFTER).await;
+        let time = async {
+            until(async || site.memory.endless.load(Ordering::Relaxed) == 2).await;
+            skip(SPAM_LEARNER_READ_TIME).await;
+            until(async || site.memory.turns.load(Ordering::Relaxed) > 2).await;
+            skip(SPAM_HELD_AFTER).await;
+        };
+        let (left, ()) = tokio::join!(learner.step(user, false), time);
+        assert!(matches!(left, Err(LearningError::NoThread)), "{left:?}");
+        assert!(site.labels(user).await.is_empty());
+        let still = learner.step(user, false).await;
+        assert!(matches!(still, Err(LearningError::NoThread)), "{still:?}");
+        site.memory.ends.store(true, Ordering::Relaxed);
+        until(async || !learner.threads().are_lost).await;
+    }
+    site.start_again().await;
+    site.memory.ends.store(false, Ordering::Relaxed);
+    site.memory
+        .faults
+        .lock()
+        .expect("faults")
+        .push_back(Fault::NeverEnds);
+    let learner = site.learner();
+    let learned = async {
+        assert!(!learner.step(user, false).await.expect("learned"));
+    };
+    tokio::join!(learned, async {
+        let_one_be_lost(&site, 1).await;
+        until(async || site.labels(user).await.len() == 2).await;
+        skip(SPAM_LEARNER_READ_TIME + SPAM_HELD_AFTER).await;
+    });
+    assert_eq!(site.labels(user).await.len(), 2);
+    site.memory.ends.store(true, Ordering::Relaxed);
+}
+
+/// Whoever moves more at once than is written in a day keeps the examples of a day.
+#[tokio::test]
+async fn moves_that_are_not_learned_push_nothing_out() {
+    let site = Site::open("mass", 1).await;
+    let user = USER();
+    let (inbox, junk) = (
+        site.mailbox(user, "inbox").await,
+        site.mailbox(user, "junk").await,
+    );
+    let count = 5 * SPAM_LEARNER_PAGE_MESSAGES;
+    for number in 0..count {
+        let words = format!("offer number{number}");
+        site.deliver(user, "a@example.net", &words, Some(&Judged::inbox()))
+            .await;
+    }
+    let all: Vec<_> = (1..=u32::try_from(count).expect("small")).collect();
+    for ids in all.chunks(MAIL_OP_MESSAGES_MAX.min(SPAM_LEARNER_PAGE_MESSAGES)) {
+        site.act(user, MailboxOp::move_messages(inbox, junk, ids.to_vec()))
+            .await;
+    }
+    let learner = site.learner();
+    while learner.step(user, false).await.expect("learned") {}
+    assert_eq!(site.labels(user).await.len(), SPAM_MOVED_EXAMPLES_PER_DAY);
+    let learned = site.count(Counted::Learned(Label::Spam, Source::User));
+    assert_eq!(learned, SPAM_LEARNED_ANEW_PER_DAY_MAX as u64);
+}
+
+/// Whoever takes messages back and moves them again all day has so many written in a day.
+#[tokio::test]
+async fn what_is_written_for_an_account_in_a_day_is_bounded() {
+    let site = Site::open("anew", 1).await;
+    let user = USER();
+    let (inbox, junk) = (
+        site.mailbox(user, "inbox").await,
+        site.mailbox(user, "junk").await,
+    );
+    for number in 0..SPAM_MOVED_EXAMPLES_PER_DAY {
+        let words = format!("offer number{number}");
+        let judged = Judged::inbox();
+        site.deliver(user, "a@example.net", &words, Some(&judged))
+            .await;
+    }
+    let all: Vec<u32> = (1..=u32::try_from(SPAM_MOVED_EXAMPLES_PER_DAY).expect("small")).collect();
+    let marks = async |of, action| {
+        let change = FlagChange {
+            action,
+            keywords: [].into_iter().collect(),
+            deleted: true,
+        };
+        site.act(user, MailboxOp::change_flags(of, all.clone(), change))
+            .await;
+    };
+    site.act(user, MailboxOp::copy_messages(inbox, junk, all.clone()))
+        .await;
+    marks(inbox, FlagAction::Add).await;
+    let learner = site.learner();
+    let learn = async || {
+        while learner.step(user, false).await.expect("learned") {}
+        site.labels(user).await.len()
+    };
+    let learned = || site.count(Counted::Learned(Label::Spam, Source::User));
+    let mut cycles = 0;
+    while learn().await > 0 {
+        cycles += 1;
+        assert!(cycles < 10, "it has no end");
+        marks(inbox, FlagAction::Remove).await;
+        marks(junk, FlagAction::Add).await;
+        assert_eq!(learn().await, 0);
+        marks(junk, FlagAction::Remove).await;
+        marks(inbox, FlagAction::Add).await;
+    }
+    assert_eq!(learned(), SPAM_LEARNED_ANEW_PER_DAY_MAX as u64);
+    assert_eq!(
+        site.count(Counted::OverTheBound),
+        SPAM_MOVED_EXAMPLES_PER_DAY as u64
+    );
+    // The next day has its own.
+    site.let_pass(1).await;
+    marks(inbox, FlagAction::Remove).await;
+    marks(junk, FlagAction::Add).await;
+    learn().await;
+    marks(junk, FlagAction::Remove).await;
+    marks(inbox, FlagAction::Add).await;
+    assert_eq!(learn().await, SPAM_MOVED_EXAMPLES_PER_DAY);
+}
+
 /// What was said longer ago than votes are kept is learned, and is no vote.
 #[tokio::test]
 async fn a_word_that_is_read_late_is_no_vote() {
@@ -1656,6 +2017,7 @@ async fn a_text_leaves_the_list_when_one_near_it_changes() {
         for account in [user, other] {
             while learner.step(account, false).await.expect("learned") {}
         }
+        learner.list_voted_texts().await.expect("listed");
         of_the_users(&site).await
     };
     learn().await;
@@ -1790,6 +2152,32 @@ async fn what_nobody_said_has_its_bounds() {
     site.check_counts(user).await;
 }
 
+/// Has the clock go fast while `doing` goes on, but while a message is read: a paused
+/// clock knows nothing of the threads of the store, and would end the time of each.
+async fn in_haste<T>(site: &Site, doing: impl Future<Output = T>) -> T {
+    tokio::time::pause();
+    // While a task blocks, the clock does not go on by itself.
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    let blocks = tokio::task::spawn_blocking(move || ended.recv().is_err());
+    let hurries = async {
+        loop {
+            std::thread::sleep(Duration::from_millis(1));
+            match site.memory.turns.load(Ordering::Relaxed) {
+                0 => tokio::time::advance(Duration::from_secs(1)).await,
+                _ => tokio::task::yield_now().await,
+            }
+        }
+    };
+    let done = tokio::select! {
+        done = doing => done,
+        () = hurries => unreachable!("it never ends"),
+    };
+    drop(ends);
+    assert!(blocks.await.expect("it only waits"));
+    tokio::time::resume();
+    done
+}
+
 /// The deliveries have the memory first: the account waits, and loses nothing.
 #[tokio::test]
 async fn without_memory_the_account_waits() {
@@ -1797,11 +2185,12 @@ async fn without_memory_the_account_waits() {
     let message = one(&site, USER(), &Judged::inbox()).await;
     site.move_to(USER(), message, "inbox", "junk").await;
     site.memory.is_short.store(true, Ordering::Relaxed);
-    tokio::time::pause();
-    let refused = site.learn_from(USER(), false).await;
-    assert!(matches!(refused, Err(LearningError::NoMemory)));
+    let refused = in_haste(&site, site.learn_from(USER(), false)).await;
+    assert!(
+        matches!(refused, Err(LearningError::NoMemory)),
+        "{refused:?}"
+    );
     site.memory.is_short.store(false, Ordering::Relaxed);
-    tokio::time::resume();
     assert_eq!(label(&site, message).await, is("spam"));
 }
 
@@ -1906,4 +2295,172 @@ async fn the_learner_takes_each_account_in_its_turn() {
         () = learner.run(accounts) => unreachable!("the store is open"),
         () = followed => {}
     }
+}
+
+/// Given an account that is closed or suspended, then its votes count for nobody else at
+/// once, and not after the next round.
+#[tokio::test]
+async fn an_account_that_stops_is_silent_at_once() {
+    let site = Site::open("stops", 2).await;
+    for domain in ["a.example", "b.example"] {
+        junk_text(&site, account(2), domain, 0).await;
+    }
+    site.learn().await;
+    assert_eq!(of_the_users(&site).await.len(), 1);
+    let learner = site.learner();
+    let is_open = AtomicBool::new(true);
+    let accounts = || {
+        vec![
+            (USER(), true),
+            (account(2), is_open.load(Ordering::Relaxed)),
+        ]
+    };
+    let followed = async {
+        for open in [false, true] {
+            is_open.store(open, Ordering::Relaxed);
+            learner.an_account_stopped();
+            until(async || of_the_users(&site).await.is_empty() != open).await;
+        }
+        assert_eq!(site.votes().await.len(), 2);
+    };
+    let followed = tokio::time::timeout(Duration::from_secs(60), followed);
+    tokio::select! {
+        () = learner.run(accounts) => unreachable!("the store is open"),
+        done = followed => done.expect("before the first round"),
+    }
+}
+
+/// Given a store that fails when an account stops, then that account is silent a moment
+/// later, and not a day.
+#[tokio::test]
+async fn an_account_that_could_not_be_silenced_is_soon() {
+    stops_with_a_store_that_fails("stops-late", false).await;
+}
+
+/// Given an account that stopped while the server did not run, and a first round that
+/// fails, then that account is silent a moment later as well.
+#[tokio::test]
+async fn an_account_the_first_round_could_not_silence_is_soon() {
+    stops_with_a_store_that_fails("stops-before", true).await;
+}
+
+async fn stops_with_a_store_that_fails(name: &str, is_before_the_start: bool) {
+    let site = Site::open(name, 2).await;
+    for domain in ["a.example", "b.example"] {
+        junk_text(&site, account(2), domain, 0).await;
+    }
+    site.learn().await;
+    let learner = site.learner();
+    let is_open = AtomicBool::new(!is_before_the_start);
+    let accounts = || {
+        vec![
+            (USER(), true),
+            (account(2), is_open.load(Ordering::Relaxed)),
+        ]
+    };
+    let alter = async |change| {
+        let changed = site.store().tamper(DatabaseName::Global, change).await;
+        changed.expect("changed");
+    };
+    const AWAY: &str = "ALTER TABLE spam_silent_voters RENAME TO away";
+    if is_before_the_start {
+        alter(AWAY).await;
+    }
+    let followed = async {
+        // The next round is in a day.
+        until(async || learner.not_learning().is_some()).await;
+        if !is_before_the_start {
+            alter(AWAY).await;
+            is_open.store(false, Ordering::Relaxed);
+            learner.an_account_stopped();
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(of_the_users(&site).await.len(), 1);
+        alter("ALTER TABLE away RENAME TO spam_silent_voters").await;
+        let gone = until(async || of_the_users(&site).await.is_empty());
+        let gone = tokio::time::timeout(Duration::from_secs(12 * 60 * 60), gone).await;
+        gone.expect("before the next round");
+    };
+    let learned = async {
+        tokio::select! {
+            () = learner.run(accounts) => unreachable!("the store is open"),
+            () = followed => {}
+        }
+    };
+    in_haste(&site, learned).await;
+}
+
+/// Given a text on the list by the oldest votes of an account, when later ones push those
+/// out, then it leaves the list at the next count.
+#[tokio::test]
+async fn a_text_whose_votes_are_pushed_out_leaves_the_list() {
+    let site = Site::open("texts-cut", 1).await;
+    let text = |number: usize| {
+        let mut rng = Rng(number as u64);
+        let hash = (0..SPAM_TEXT_HASH_BYTES).map(|_| rng.below(256) as u8);
+        TextHash::try_from(hash.collect::<Vec<_>>()).expect("a hash")
+    };
+    let junk = async |from: &str, text| {
+        let judged = Judged::inbox().text(text);
+        let message = site.deliver(USER(), from, "an offer", Some(&judged)).await;
+        site.move_to(USER(), message, "inbox", "junk").await;
+    };
+    for domain in ["a.example", "b.example"] {
+        junk(&format!("offers@{domain}"), text_of(0)).await;
+    }
+    let learner = site.learner();
+    let learn = async || {
+        while learner.step(USER(), false).await.expect("learned") {}
+        learner.list_voted_texts().await.expect("listed");
+        of_the_users(&site).await
+    };
+    assert_eq!(learn().await, BTreeSet::from([text_of(0)]));
+    for number in 0..SPAM_TEXT_VOTES_PER_ACCOUNT_MAX {
+        junk(&format!("a@host{number}.example"), text(number + 1)).await;
+    }
+    assert_eq!(learn().await, BTreeSet::new());
+}
+
+/// Given an account that cannot be read, then that is told once something waits for a day
+/// there, however little it is, and no more once it is read.
+#[tokio::test]
+async fn an_account_that_learns_nothing_is_told_of_by_age() {
+    let site = Site::open("not-learning", 1).await;
+    let message = one(&site, USER(), &Judged::inbox()).await;
+    site.learn().await;
+    let moved_at = site.now();
+    site.move_to(USER(), message, "inbox", "junk").await;
+    site.memory.is_short.store(true, Ordering::Relaxed);
+    let learner = site.learner();
+    let followed = async {
+        until(async || learner.not_learning().is_some()).await;
+        assert_eq!(learner.not_learning().expect("known").accounts, 0);
+        let age = i64::try_from(SPAM_LEARNER_BEHIND_ALERT.as_millis()).expect("small");
+        site.elapse(age + 1_000).await;
+        until(async || {
+            learner
+                .not_learning()
+                .is_some_and(|told| told.accounts == 1)
+        })
+        .await;
+        assert_eq!(
+            learner.not_learning().expect("known").since_unix_ms,
+            moved_at
+        );
+        site.memory.is_short.store(false, Ordering::Relaxed);
+        until(async || {
+            learner
+                .not_learning()
+                .is_some_and(|told| told.accounts == 0)
+        })
+        .await;
+    };
+    let learned = async {
+        tokio::select! {
+            () = learner.run(|| vec![(USER(), true)]) => unreachable!("the store is open"),
+            () = followed => {}
+        }
+    };
+    in_haste(&site, learned).await;
+    assert_eq!(site.labels(USER()).await.len(), 1);
 }

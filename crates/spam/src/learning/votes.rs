@@ -10,7 +10,8 @@ use tabellarius_pim::AddressKey;
 use tabellarius_store::{DatabaseName, Store, StoreError, Tx, TxError};
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
-    SPAM_TEXT_HASH_BYTES, SPAM_VOTES_PER_ACCOUNT_MAX, SPAM_VOTES_PER_SENDER_MAX,
+    SPAM_TEXT_HASH_BYTES, SPAM_TEXT_VOTES_PER_ACCOUNT_MAX, SPAM_VOTES_PER_ACCOUNT_MAX,
+    SPAM_VOTES_PER_SENDER_MAX,
 };
 
 use crate::content::{is_mail_of_anybody, registered};
@@ -166,7 +167,7 @@ pub(crate) struct Vote {
     pub(crate) at_unix_ms: i64,
     /// Who sent it, when authentication proves that.
     pub(crate) sender: Option<Sender>,
-    /// What it says, when that is long enough to be known again.
+    /// What it says, when that is long enough to be known again and the User moved it.
     pub(crate) text: Option<SaidText>,
     /// Whether the User moved the message. One they only kept changes nothing of what
     /// they said of it.
@@ -180,6 +181,7 @@ pub(crate) struct Vote {
 /// [`SPAM_VOTES_PER_ACCOUNT_MAX`] messages of an account count, and
 /// [`SPAM_VOTES_PER_SENDER_MAX`] of one address: those the User moved before those they
 /// only kept, then those said last by the log of the account, whatever the clock said.
+/// The last [`SPAM_TEXT_VOTES_PER_ACCOUNT_MAX`] of them count for their texts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordVotes {
     account: AccountId,
@@ -207,7 +209,8 @@ pub struct PruneVotes {
     before: i64,
 }
 
-fn stored(id: impl AllocatedId) -> i64 {
+/// `id` as the tables have it.
+pub(crate) fn stored(id: impl AllocatedId) -> i64 {
     id.allocated().get().cast_signed()
 }
 
@@ -263,7 +266,16 @@ impl RecordVotes {
         remove(tx, account, leaving)?;
         let most = i64::try_from(SPAM_VOTES_PER_ACCOUNT_MAX).unwrap_or(i64::MAX);
         let leaving = tx.query_rows(OTHERS_OF_AN_ACCOUNT, (account, most), |row| row.get(0))?;
-        remove(tx, account, leaving)
+        remove(tx, account, leaving)?;
+        let most = i64::try_from(SPAM_TEXT_VOTES_PER_ACCOUNT_MAX).unwrap_or(i64::MAX);
+        let leaving = tx.query_rows(OTHER_TEXTS_OF_AN_ACCOUNT, (account, most), |row| {
+            row.get::<_, i64>(0)
+        })?;
+        let mut remove = tx.statement(REMOVE_TEXT)?;
+        for message in leaving {
+            remove.execute((account, message))?;
+        }
+        Ok(())
     }
 }
 
@@ -316,6 +328,11 @@ pub(crate) const OF_A_SENDER: &str = "SELECT by_move, said_seq, message_id FROM 
 pub(crate) const OTHERS_OF_AN_ACCOUNT: &str = "SELECT message_id FROM spam_votes
      WHERE account_id = ?1 GROUP BY by_move, said_seq, message_id
      ORDER BY by_move DESC, said_seq DESC, message_id DESC LIMIT -1 OFFSET ?2";
+pub(crate) const OTHER_TEXTS_OF_AN_ACCOUNT: &str = "SELECT message_id FROM spam_votes
+     WHERE account_id = ?1 AND kind = 'text'
+     ORDER BY by_move DESC, said_seq DESC, message_id DESC LIMIT -1 OFFSET ?2";
+const REMOVE_TEXT: &str =
+    "DELETE FROM spam_votes WHERE account_id = ?1 AND message_id = ?2 AND kind = 'text'";
 
 /// What the votes say of one sender to one account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -781,6 +798,32 @@ pub(super) mod tests {
         assert!(!known.contains_key(&message(2)));
     }
 
+    /// An account that junks one text after the other has its share of the list, and what
+    /// it says of their senders stays.
+    #[tokio::test]
+    async fn an_account_says_something_of_so_many_texts_at_most() {
+        let site = Site::open("text-share").await;
+        let more = 3;
+        let last = SPAM_TEXT_VOTES_PER_ACCOUNT_MAX + more;
+        let votes = (1..=last).map(|id| {
+            let mut hash = vec![0x5e; SPAM_TEXT_HASH_BYTES];
+            hash[..2].copy_from_slice(&u16::try_from(id).expect("small").to_be_bytes());
+            let hash = TextHash::try_from(hash).expect("a hash");
+            Vote {
+                sender: Some(sender(&format!("a@host{id}.example"))),
+                ..voted_text(id, Label::Spam, (hash, "shop.example"), AT)
+            }
+        });
+        for votes in votes.collect::<Vec<_>>().chunks(SPAM_VOTES_PER_OP) {
+            record(&site, 1, votes.to_vec()).await;
+        }
+        let known = voted(site.store(), account(1)).await.expect("read");
+        assert_eq!(known.len(), last);
+        let of_texts = known.iter().filter(|(_, known)| known.text.is_some());
+        let of_texts: Vec<_> = of_texts.map(|(message, _)| *message).collect();
+        assert_eq!(of_texts, (more + 1..=last).map(message).collect::<Vec<_>>());
+    }
+
     /// The last word is the one that comes last in the log, whatever the clock said and
     /// however often it was said, and its date is when it was said first.
     #[tokio::test]
@@ -860,13 +903,13 @@ pub(super) mod tests {
         assert_eq!(known, BTreeMap::from([(message(2), spam)]));
 
         let more = 5;
-        let votes = (3..=SPAM_VOTES_PER_ACCOUNT_MAX + more).map(|id| text(id, id as i64));
+        let votes = (3..=SPAM_TEXT_VOTES_PER_ACCOUNT_MAX + more).map(|id| text(id, id as i64));
         let votes: Vec<_> = votes.collect();
         for votes in votes.chunks(SPAM_VOTES_PER_OP) {
             record(&site, 1, votes.to_vec()).await;
         }
         let known = voted(site.store(), account(1)).await.expect("read");
-        assert_eq!(known.len(), SPAM_VOTES_PER_ACCOUNT_MAX);
+        assert_eq!(known.len(), SPAM_TEXT_VOTES_PER_ACCOUNT_MAX);
         assert_eq!(known.keys().next(), Some(&message(1 + more)));
     }
 
@@ -882,6 +925,7 @@ pub(super) mod tests {
                 IS_OLD,
                 OF_A_SENDER,
                 OTHERS_OF_AN_ACCOUNT,
+                OTHER_TEXTS_OF_AN_ACCOUNT,
                 super::super::voted::VOTED,
             ] {
                 let given = (1..=5).fold(sql.to_owned(), |sql, number| {

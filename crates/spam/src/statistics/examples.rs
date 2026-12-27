@@ -17,6 +17,7 @@ use tabellarius_types::limits::{
 };
 
 use crate::family::{RejectionLogError, SpamFamily, SpamOp};
+use crate::learning::votes::stored;
 
 use super::combine::{Counts, Learned};
 use super::tokens::{TOKEN_BYTES, Tokens};
@@ -239,10 +240,6 @@ impl fmt::Debug for RecordExample {
 }
 
 /// Allocated from SQLite's high-water mark, an `i64`.
-fn stored(id: MessageId) -> i64 {
-    id.allocated().get().cast_signed()
-}
-
 const COUNT: &str = "SELECT count(*) FROM spam_examples WHERE label = ?1";
 
 fn count(label: Label, prepare: &Prepare<'_>) -> Result<usize, RejectionLogError> {

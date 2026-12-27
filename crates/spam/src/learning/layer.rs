@@ -59,33 +59,30 @@ const fn agree(others: Others, enough: usize) -> bool {
     others.against >= enough && others.against > 2 * others.in_favor
 }
 
-/// The points of a text the Users have on the list: those of one of the Operator.
-const KNOWN_TEXT: i32 = 3;
-
 /// The messages of one address the User junks before the next ones go to Junk by that
 /// alone.
 const ENOUGH_MOVES: usize = 2;
 
 /// The signal of what the account itself said, when it is one but not enough alone.
-fn own_hint(said: Said) -> Option<(&'static str, i32)> {
+fn own_hint(said: Said) -> Option<(&'static str, Score)> {
     if said.own_of_the_address > 0 {
-        return Some(("own-vote-on-address", 3));
+        return Some(("own-vote-on-address", Score::points(3)));
     }
     if matches!(said.own_of_the_domain, (messages, addresses) if messages >= 3 && addresses >= 2) {
-        return Some(("own-votes-on-domain", 3));
+        return Some(("own-votes-on-domain", Score::points(3)));
     }
     None
 }
 
 /// The signal of what the others said, when it is one.
-fn of_others(said: Said, enough: usize, is_text_listed: bool) -> Option<(&'static str, i32)> {
+fn of_others(said: Said, enough: usize, is_text_listed: bool) -> Option<(&'static str, Score)> {
     if is_text_listed {
-        return Some(("votes-on-text", KNOWN_TEXT));
+        return Some(("votes-on-text", crate::texts::KNOWN_TEXT));
     }
     if agree(said.others_of_the_address, enough) {
-        return Some(("votes-on-address", 2));
+        return Some(("votes-on-address", Score::points(2)));
     }
-    agree(said.others_of_the_domain, enough).then_some(("votes-on-domain", 1))
+    agree(said.others_of_the_domain, enough).then_some(("votes-on-domain", Score::points(1)))
 }
 
 /// Gives back in `report` what the words took off, when the User junked
@@ -99,7 +96,7 @@ fn over_words(report: AccountReport, said: Said, taken_off: Score) -> AccountRep
 
 /// The report of the signal that gives the most points: [`ENOUGH_MOVES`] of the User, or
 /// a hint, which has what is `left` of the bound.
-fn judge(said: Said, of_others: Option<(&str, i32)>, left: Score) -> AccountReport {
+fn judge(said: Said, of_others: Option<(&str, Score)>, left: Score) -> AccountReport {
     let report = AccountReport::new();
     if said.own_of_the_address >= ENOUGH_MOVES {
         return report.signal("own-votes-on-address", Score::points(6), None);
@@ -107,7 +104,7 @@ fn judge(said: Said, of_others: Option<(&str, i32)>, left: Score) -> AccountRepo
     // Of two with as many points the last one is taken.
     let hints = [of_others, own_hint(said)].into_iter().flatten();
     match hints.max_by_key(|(_, points)| *points) {
-        Some((name, points)) => ordinary::within(report, left, (name, Score::points(points)), None),
+        Some((name, points)) => ordinary::within(report, left, (name, points), None),
         None => report,
     }
 }

@@ -323,12 +323,12 @@ fn judged_messages_are_read_by_when_they_came_and_where_they_are() {
         );
         let places: Vec<_> = places
             .iter()
-            .map(|it| (it.mailbox, it.role, it.is_trash, it.is_deleted))
+            .map(|it| (it.mailbox, it.role, it.kind, it.is_deleted))
             .collect();
         let expected = [
-            (inbox, Some(MailboxRole::Inbox), false, true),
-            (trash, Some(MailboxRole::Trash), true, false),
-            (below, None, true, false),
+            (inbox, Some(MailboxRole::Inbox), PlaceKind::Kept, true),
+            (trash, Some(MailboxRole::Trash), PlaceKind::Trash, false),
+            (below, None, PlaceKind::Trash, false),
         ];
         assert_eq!(places.len(), expected.len());
         assert!(expected.iter().all(|place| places.contains(place)));

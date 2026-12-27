@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 
 use tabellarius_store::{DatabaseName, MailboxFamily, MailboxName, Store, WhichMessage};
 use tabellarius_types::actor::Origin;
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, MessageId};
 use tabellarius_types::limits::{SPAM_MISTAKES_SHOWN_MAX, SPAM_MOVED_SOON};
 use tabellarius_types::week::Week;
@@ -73,7 +74,7 @@ pub async fn figures(
             week.inbox = row.get::<_, i64>(1)?.cast_unsigned();
             week.junk = row.get::<_, i64>(2)?.cast_unsigned();
         }
-        let soon = i64::try_from(SPAM_MOVED_SOON.as_millis()).unwrap_or(i64::MAX);
+        let soon = milliseconds(SPAM_MOVED_SOON);
         let mut select = read.prepare(
             "SELECT mistake, received_at, said_at FROM spam_mistakes
              WHERE received_at >= ?1 AND received_at < ?2",

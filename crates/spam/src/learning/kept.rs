@@ -3,8 +3,7 @@
 //! It is a pure rule over the state of the message, so that whoever reads it can
 //! tell what a message teaches. The bounds are those of its caller.
 
-use tabellarius_store::{JudgedCopy, Keyword, MailboxRole, Place};
-use tabellarius_types::junk::is_junk_name;
+use tabellarius_store::{JudgedCopy, Keyword, MailboxRole, Place, PlaceKind};
 
 use crate::decision::Decision;
 use crate::record::VerdictRecord;
@@ -24,7 +23,7 @@ pub(crate) enum Act {
 
 /// Whether the User made this Mailbox to keep mail in.
 fn is_of_the_user(place: &Place) -> bool {
-    place.role.is_none() && !place.is_trash && !is_junk_name(place.name.as_str())
+    place.role.is_none() && place.kind == PlaceKind::Kept
 }
 
 pub(super) fn has(copy: &JudgedCopy, keyword: &Keyword) -> bool {
@@ -40,7 +39,7 @@ pub(super) fn has(copy: &JudgedCopy, keyword: &Keyword) -> bool {
 /// Reading is a weak sign: it counts for a message that
 /// was far from Junk.
 pub(crate) fn act(copy: &JudgedCopy, record: &VerdictRecord) -> Option<Act> {
-    let is_discarded = |place: &Place| place.is_trash || place.role == Some(MailboxRole::Junk);
+    let is_discarded = |place: &Place| matches!(place.kind, PlaceKind::Trash | PlaceKind::Junk);
     if record.decision != Decision::Inbox
         || copy.places.iter().any(is_discarded)
         || has(copy, &Keyword::JUNK)
@@ -98,7 +97,11 @@ pub(super) mod tests {
             mailbox: MailboxId::from_allocated(NonZeroU64::new(number).expect("not zero")),
             role,
             name: MailboxName::parse(&format!("Mailbox {number}")).expect("a name"),
-            is_trash: role == Some(MailboxRole::Trash),
+            kind: match role {
+                Some(MailboxRole::Junk) => PlaceKind::Junk,
+                Some(MailboxRole::Trash) => PlaceKind::Trash,
+                _ => PlaceKind::Kept,
+            },
             is_deleted: false,
         });
         JudgedCopy {
@@ -176,7 +179,7 @@ pub(super) mod tests {
         assert_eq!(act(&copy_in(&[INBOX], &all), &judged), None);
         // One that clients made for spam.
         let mut in_spam = copy_in(&[None], &all[..1]);
-        in_spam.places[0].name = MailboxName::parse("Old/Junk E-mail").expect("a name");
+        in_spam.places[0].kind = PlaceKind::JunkByName;
         assert_eq!(act(&in_spam, &record(&[])), None);
     }
 

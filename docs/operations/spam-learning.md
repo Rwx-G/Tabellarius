@@ -16,7 +16,7 @@ The filter learns a few seconds after the last move, so a move made by mistake c
 
 What the User says by a move holds for that message for good. What the server finds out by itself later never replaces it.
 
-Whoever moves thousands of messages at once has the newest 500 of a day learned. The others count for nothing but the metrics.
+Whoever moves thousands of messages at once has the newest 500 of a day learned. The others count for nothing but the metrics. So do those past 2,000 a day of an account whose messages are moved back and forth.
 
 Two messages of one proved address in Junk, and none of them taken back, are enough: the next ones of that address go to Junk by themselves, however much their words are like wanted mail. One alone may be a mistake. It has 3 points at most, within the bound that all signs of honest mail share (below), so it sends nothing to Junk beside those alone. One message moved out ends it. The words take longer, some hundreds of messages, since a filter that judges by a few words judges badly.
 
@@ -45,7 +45,7 @@ Both have bounds for each day, account and author, and a move by the User has th
 
 A User who judges a sender whom authentication proves also casts a vote on the address, and on its domain unless anybody can have an address there. When enough other accounts agree, a message of that sender has 2 points more, or 1 for the domain. Enough is one other account on a `personal` server, two on an `organization` (the setting `server.install_type`).
 
-The text of the message counts too, whoever sent it, when it has 512 bytes or more. Once enough accounts moved messages with nearly the same text to Junk, two at least and from two domains, and nobody wants one, the text is on the list of the server: the next message like it has 3 points more. It leaves the list when somebody moves one back, or when nobody junks another for 90 days. `tabellarius admin spam texts list` shows it with `by Users`, and `tabellarius admin spam texts remove HASH` takes it off for as long as it would have been there, whatever the Users move then.
+The text of the message counts too, whoever sent it, when it has 512 bytes or more. Once enough accounts moved messages with nearly the same text to Junk, two at least and from two domains, and nobody moved one out of Junk, the text is on the list of the server: the next message like it has 3 points more. It leaves the list when somebody moves one back, or when nobody junks another for 90 days. `tabellarius admin spam texts list` shows it with `by Users`, and `tabellarius admin spam texts remove HASH` takes it off, with those near it, for as long as it would have been there, whatever the Users move then.
 
 The highest of these counts alone. It is a hint, which never refuses a message:
 
@@ -54,9 +54,9 @@ The highest of these counts alone. It is a hint, which never refuses a message:
 - They do send a message to Junk that has something else against it: a blocklist names its server or a link, a link is made to deceive, you listed its text, or enough pairs of its words are known from the spam of the account itself (`known-learned-spam`).
 - Two messages of one address that an account itself moved to Junk have all their points, for that account. One has what the other signs leave of the same bound, and so have three messages from two addresses of its domain.
 
-Votes are kept for 180 days, as keyed hashes of the sender and the fuzzy hash of the text, 20 for one sender and 2,000 for an account. Where there are more, those of mail that was only kept leave first, then the oldest moves. The votes of a closed account count for nobody, and count again once it is open.
+Votes are kept for 180 days, as keyed hashes of the sender and the fuzzy hash of the text, 20 for one sender and 2,000 for an account, of which the latest 256 say something of a text. Where there are more, those of mail that was only kept leave first, then the oldest moves. The votes of an account that is closed or suspended count for nobody else from that moment on, and what the accounts learned together is made again without it. They count again within a day once it is open. `forget`, below, has them go for good.
 
-No account is told who voted, nor against whom. Where few people have an account, they can tell: on a server with two accounts, a vote of another User is that of the other one. Set `server.install_type` to `organization` if that matters: one account alone then says nothing to another. What several accounts learned of words is in `spam.server_statistics`.
+No account is told who voted, nor against whom. Where few people have an account, they can tell: on a server with two accounts, a vote of another User is that of the other one. Mail that was only answered, filed or read says nothing of its text. It does speak for its sender, whose address the votes of others then do not count against: two people who act together can find out so whether somebody kept a letter of theirs. Set `server.install_type` to `organization` if that matters: one account alone then says nothing to another. What several accounts learned of words is in `spam.server_statistics`.
 
 ## When an account learned something wrong
 
@@ -70,7 +70,7 @@ tabellarius admin spam forget user01@example.org --obvious
 
 `forget` has the account start again: what it learned and its votes go, and what came or was moved until then is not learned again. It asks first, unless `--yes` is there, and is in the audit log. `--obvious` forgets only the obvious spam that nobody moved. Do it when a mail client moved good mail to Junk for days, or after somebody else had the password of the account.
 
-At once, no message is judged by what was forgotten any more: the texts its votes had listed leave the list, and what the accounts learned together is made again without it. What stays:
+Once the command says it is done, no message is judged by what was forgotten any more: the texts its votes had listed leave the list, and what the accounts learned together is made again without it. It waits for the message the filter is learning from. When the answer says that it took too long, the server goes on until it is done: ask again to hear that it is. What stays:
 
 - the address books. Whoever is no Known correspondent since one of their messages went to Junk is one again when the User writes to them or moves the message out;
 - the counts of the metrics, and how often the filter was wrong (below);
@@ -108,9 +108,13 @@ The figures are kept for 400 days, and go with the account. Moves made before th
 | Metric | What it counts |
 |---|---|
 | `tabellarius_spam_learned_total` | the messages learned, by `label` and by `source`: what said so |
-| `tabellarius_spam_not_learned_total` | the messages moved that were not learned, by `cause`: they were gone before (`gone_before`), or one day had more than an account learns (`over_the_bound`) |
+| `tabellarius_spam_not_learned_total` | the messages moved that were not learned, by `cause`: they were gone before (`gone_before`), one day had more than an account learns (`over_the_bound`), or a fault in the server kept it from reading them (`unreadable`) |
 | `tabellarius_spam_keywords_total` | the changes of `$Junk` and `$NotJunk`, by `label` |
 
-An alert `consumer-lag` that names `spam-learner` says that an account learns nothing any more: the log of the server says why.
+Three alerts are about it. In each case the log of the server says why:
 
-The numbers are in `crates/types/src/limits.rs`, under `SPAM_`.
+- `spam-learning`: for a day at least, the filter could read nothing of what is done in some accounts. It tries again every five minutes, and the alert ends once it can.
+- `spam-layer` that names the `learner`: work on a message never ends. The message teaches nothing and the others do. When no thread is left the filter learns nothing more until the server starts again: what is moved waits, and is learned then. Only what is read together with two such messages of one account is given up, about 1,000 moves at most (`unreadable`), or they would take every thread again after each start. Restart the server when it suits, and report it: it is a defect.
+- `consumer-lag` that names `spam-learner`: an account has 100,000 changes the filter did not read. It comes long after the first one.
+
+The numbers are in `crates/types/src/limits.rs`, under `SPAM_LEARNER_`, `SPAM_LEARNED_`, `SPAM_VOTES_`, `SPAM_TEXT_`, `SPAM_VOTED_`, `SPAM_KEPT_`, `SPAM_LEFT_`, `SPAM_ALONE_`, `SPAM_OBVIOUS_`, `SPAM_VOTERS_MIN_`, `SPAM_METRIC_` and `SPAM_MOVED_`.

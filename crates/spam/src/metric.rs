@@ -19,6 +19,7 @@ use tabellarius_types::week::Week;
 
 use crate::decision::Decision;
 use crate::family::SpamOp;
+use crate::learning::votes::stored;
 use crate::learning::word::{Word, word};
 use crate::record::VerdictRecord;
 use crate::standing::Standing;
@@ -251,10 +252,6 @@ pub struct CountWeeks {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruneMetric {
     before: i64,
-}
-
-fn stored(id: MessageId) -> i64 {
-    id.allocated().get().cast_signed()
 }
 
 impl SetMistakes {

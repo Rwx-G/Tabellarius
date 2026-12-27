@@ -178,6 +178,13 @@ pub enum Alert {
         /// When, UTC Unix milliseconds.
         at_unix_ms: i64,
     },
+    /// The spam filter learns nothing any more from what is done in some accounts.
+    SpamNotLearning {
+        /// How many.
+        accounts: usize,
+        /// When the oldest thing was done that it did not read, UTC Unix milliseconds.
+        since_unix_ms: i64,
+    },
 }
 
 /// What becomes of the messages that need a spam layer whose threads are lost.
@@ -189,6 +196,8 @@ pub enum HeldEffect {
     JudgedWithout,
     /// Their senders are told to come again later.
     PutOff,
+    /// They are judged as before: no message is read any more to learn from it.
+    NothingLearned,
 }
 
 /// The names of a certificate an alert gives one by one: the text of an
@@ -230,6 +239,7 @@ impl Alert {
             Alert::ShadowEndsSoon { .. } => AlertKey::shadow_end(),
             Alert::SpamLayerHeld { layer, .. } => AlertKey::spam_layer(layer),
             Alert::SpamRestart { at_unix_ms } => AlertKey::spam_restart(*at_unix_ms),
+            Alert::SpamNotLearning { .. } => AlertKey::spam_learning(),
         }
     }
 
@@ -254,7 +264,8 @@ impl Alert {
             | Alert::UnusableBlocklistCode { .. }
             | Alert::ShadowCopiesMissing { .. }
             | Alert::ShadowEndsSoon { .. }
-            | Alert::SpamRestart { .. } => false,
+            | Alert::SpamRestart { .. }
+            | Alert::SpamNotLearning { .. } => false,
         }
     }
 }
@@ -398,6 +409,9 @@ impl fmt::Display for Alert {
                     HeldEffect::PutOff => {
                         "no thread is left for the spam layer {}, for work on some messages does not end: mail is put off, and its senders try again. Restart the server now, if its service manager does not"
                     }
+                    HeldEffect::NothingLearned => {
+                        "no thread is left for the {} of the spam filter, for work on some messages does not end: mail is judged as before, and what is moved waits to be learned until the server starts again. Restart it when it suits"
+                    }
                 };
                 let told = effect.replace("{}", layer);
                 write!(formatter, "{told}, and report it: it is a defect")
@@ -406,6 +420,14 @@ impl fmt::Display for Alert {
                 formatter,
                 "the server stopped at {} to be started again, for no thread was left for a spam layer mail may not go without. Mail that came meanwhile comes again. That work on a message does not end is a defect: report it. If this comes back, mail is late until it is corrected",
                 Utc(*at_unix_ms)
+            ),
+            Alert::SpamNotLearning {
+                accounts,
+                since_unix_ms,
+            } => write!(
+                formatter,
+                "the spam filter learns nothing any more from some accounts, {accounts} when this was found, of what is done there since {} at the latest: the log of the server says why, every few minutes",
+                Utc(*since_unix_ms)
             ),
         }
     }
@@ -451,11 +473,13 @@ pub enum AlertKind {
     SpamLayer,
     /// [`Alert::SpamRestart`].
     SpamRestart,
+    /// [`Alert::SpamNotLearning`].
+    SpamLearning,
 }
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 16] = [
+    pub const ALL: [AlertKind; 17] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -472,6 +496,7 @@ impl AlertKind {
         AlertKind::ShadowEnd,
         AlertKind::SpamLayer,
         AlertKind::SpamRestart,
+        AlertKind::SpamLearning,
     ];
 
     /// The stored name, never changed once an alert may carry it.
@@ -493,6 +518,7 @@ impl AlertKind {
             AlertKind::ShadowEnd => "shadow-end",
             AlertKind::SpamLayer => "spam-layer",
             AlertKind::SpamRestart => "spam-restart",
+            AlertKind::SpamLearning => "spam-learning",
         }
     }
 
@@ -629,6 +655,11 @@ impl AlertKey {
     /// The key of [`Alert::SpamLayerHeld`] for `layer`.
     pub fn spam_layer(layer: &str) -> Self {
         Self::new(AlertKind::SpamLayer, layer)
+    }
+
+    /// The key of [`Alert::SpamNotLearning`].
+    pub fn spam_learning() -> Self {
+        Self::new(AlertKind::SpamLearning, "")
     }
 
     /// The key of [`Alert::SpamRestart`] at `at_unix_ms`; [`AlertKey::restarted_at`]

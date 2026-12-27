@@ -5,52 +5,52 @@
 //! watermark goes with the last batch of a page: after a stop the page is read again,
 //! and what was written of it changes nothing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tabellarius_pim::{AddressKey, PimFamily, PimOp};
 use tabellarius_store::{
-    Batch, ChangeFlags, CodecError, DatabaseName, Keyword, LoggedOp, MailboxFamily, MailboxOp, Seq,
-    Store, StoreError,
+    Batch, ChangeFlags, CodecError, DatabaseName, Keyword, MailboxFamily, MailboxOp, Seq, Store,
+    StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::clock::{DAY_MS, milliseconds};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, MessageId};
 use tabellarius_types::limits::{
-    SPAM_CONTENT_MAX_BYTES, SPAM_EXAMPLES_PER_BATCH, SPAM_LEARNER_DELAY, SPAM_LEARNER_MEMORY_TRIES,
-    SPAM_LEARNER_MEMORY_WAIT, SPAM_LEARNER_PAGE_BYTES, SPAM_LEARNER_PAGE_ENTRIES,
-    SPAM_LEARNER_PAGE_MESSAGES, SPAM_LEARNER_QUIET, SPAM_LEARNER_WAIT_MAX,
-    SPAM_MOVED_EXAMPLES_PER_DAY, SPAM_TEXT_SOURCE_MAX_BYTES, SPAM_VOTES_PER_OP,
-    SPAM_VOTES_RETENTION, spam_text_memory_bytes,
+    SPAM_EXAMPLES_PER_BATCH, SPAM_HELD_AFTER, SPAM_LEARNER_DELAY, SPAM_LEARNER_PAGE_BYTES,
+    SPAM_LEARNER_PAGE_ENTRIES, SPAM_LEARNER_PAGE_MESSAGES, SPAM_LEARNER_WAIT_MAX,
+    SPAM_MOVED_EXAMPLES_PER_DAY, SPAM_VOTES_PER_OP, SPAM_VOTES_RETENTION,
 };
-use tokio::sync::Mutex;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::sync::{Mutex, Notify};
+use tokio::time::{sleep, sleep_until};
 
 use crate::author::AuthorProof;
-use crate::compute::{Lender, now as instant};
-use crate::content::Content;
+use crate::compute::{AllJobs, LayerJobs, Lender, now as instant};
 use crate::decision::Decision;
-use crate::facts::Facts;
 use crate::family::{SpamFamily, SpamOp};
 use crate::metric;
 use crate::record::VerdictRecord;
 use crate::statistics::examples::{Head, heads, revise};
 use crate::statistics::{
-    Example, Label, Said, Source, Tokens, TrainingError, is_outdated, sign_with, signing,
+    Example, Label, Source, Tokens, TrainingError, is_outdated, sign_with, untrain,
 };
 
-use super::SPAM_LEARNER;
+use super::anew::Anew;
+use super::behind::Behind;
+use super::schedule::{Moved, Pace, Queue};
 use super::state::{Progress, StartOver, progress};
+use super::unreadable::Unreadable;
 use super::voted::Changed;
 use super::votes::{
     ForgetVotes, PruneVotes, RecordVotes, SaidText, Sender, SilenceVotes, Vote, silent, voted,
     voters,
 };
 use super::word::{Left, Word, Words, word};
-
-pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+use super::{SPAM_LEARNER, is_full};
 
 /// The time as the learner takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +93,7 @@ const TRIES: usize = 3;
 /// come first.
 pub trait Reading: Send + Sync + 'static {
     /// The memory of one message, given back when it is dropped.
-    type Turn: Send + 'static;
+    type Turn: Send + Sync + 'static;
 
     /// Waits until a message of `size` bytes may be read. `None` when the server
     /// stops.
@@ -124,6 +124,8 @@ pub enum Counted {
     GoneBefore,
     /// One day had more of one label than an account learns from.
     OverTheBound,
+    /// A message could not be read: its reading failed, or did not end in its time.
+    Unreadable,
     /// A client set the keyword that says a message is spam, or the one that says it
     /// is not. Neither teaches anything.
     Keyword(Label),
@@ -141,6 +143,9 @@ pub enum LearningError {
     /// The deliveries need the memory.
     #[error("there is no memory to read a message")]
     NoMemory,
+    /// Work on other messages never ends, and has every thread there is for this.
+    #[error("there is no thread to read a message")]
+    NoThread,
     /// An account is to forget, which comes first.
     #[error("an account is to forget first")]
     GivesWay,
@@ -197,7 +202,7 @@ pub(super) struct Lesson {
 /// `Debug` shows nothing of the accounts.
 pub struct Learner<R> {
     pub(super) store: Arc<Store>,
-    reading: R,
+    pub(super) reading: R,
     /// How many accounts must agree before a text is on the list.
     pub(super) voters_min: Box<dyn Fn() -> usize + Send + Sync>,
     /// What the list does not say yet.
@@ -208,6 +213,13 @@ pub struct Learner<R> {
     turn: Mutex<()>,
     /// How many wait for that turn to forget: somebody waits for the answer.
     forgetting: AtomicUsize,
+    /// The threads the messages are read on.
+    pub(super) jobs: LayerJobs,
+    pub(super) unreadable: Unreadable,
+    pub(super) behind: Behind,
+    anew: Anew,
+    /// Told when an account is closed or suspended.
+    stopped: Notify,
 }
 
 /// One that waits to forget, or does it.
@@ -232,37 +244,6 @@ impl<R> std::fmt::Debug for Learner<R> {
     }
 }
 
-/// An account that waits for its turn.
-#[derive(Clone, Copy, Debug)]
-struct Waiting {
-    account: AccountId,
-    /// Whether the mail nobody moved is to be looked at too.
-    is_daily: bool,
-}
-
-/// The accounts where something was moved, and since when.
-#[derive(Default)]
-struct Moved(BTreeMap<AccountId, (Instant, Instant)>);
-
-impl Moved {
-    fn note(&mut self, account: AccountId, now: Instant) {
-        self.0.entry(account).or_insert((now, now)).1 = now;
-    }
-
-    fn due((first, last): (Instant, Instant)) -> Instant {
-        (last + SPAM_LEARNER_QUIET).min(first + SPAM_LEARNER_WAIT_MAX)
-    }
-
-    fn next_due(&self) -> Option<Instant> {
-        self.0.values().copied().map(Self::due).min()
-    }
-
-    fn take_due(&mut self, now: Instant) -> Vec<AccountId> {
-        let due = self.0.extract_if(.., |_, since| Self::due(*since) <= now);
-        due.map(|(account, _)| account).collect()
-    }
-}
-
 /// The proof of the author of a message and what the layers told of it: nothing for
 /// one that was not judged.
 pub(super) fn record_of(verdict: Option<&[u8]>) -> Option<VerdictRecord> {
@@ -279,12 +260,6 @@ pub(super) fn parts_of(from: &str) -> Option<(AddressKey, DomainName)> {
 
 fn system() -> Actor {
     Actor::new(Principal::System)
-}
-
-/// Whether there may be more of the log after `entries`.
-fn is_full(entries: &[LoggedOp]) -> bool {
-    let bytes: usize = entries.iter().map(|entry| entry.payload.len()).sum();
-    entries.len() >= SPAM_LEARNER_PAGE_ENTRIES || bytes >= SPAM_LEARNER_PAGE_BYTES
 }
 
 /// A page of a log: what is left of what the User said in it.
@@ -314,21 +289,37 @@ impl<R: Reading> Learner<R> {
             counted: Box::new(counted),
             turn: Mutex::default(),
             forgetting: AtomicUsize::new(0),
+            jobs: AllJobs::new(SPAM_HELD_AFTER).of_one_layer(),
+            unreadable: Unreadable::default(),
+            behind: Behind::default(),
+            anew: Anew::default(),
+            stopped: Notify::new(),
         }
+    }
+
+    /// Has [`Learner::run`] look at once at which accounts are open.
+    pub fn an_account_stopped(&self) {
+        self.stopped.notify_one();
     }
 
     /// Learns until the store is closed: from an account once nobody moved anything
     /// there for a moment, and from every one once a day. `accounts` gives those
-    /// there are, and whether each is open: one that is not learns nothing more, and
-    /// its votes wait.
+    /// there are, and whether each is open. Of one that is not, what was moved before is
+    /// learned and nothing more, and its votes count for nobody else: at once when
+    /// [`Learner::an_account_stopped`] says so, and until the round after it is open
+    /// again.
     pub async fn run(&self, accounts: impl Fn() -> Vec<(AccountId, bool)>) {
         let mut moved = Moved::default();
-        let mut waiting: VecDeque<Waiting> = VecDeque::new();
+        let mut queue = Queue::default();
+        let mut texts = Pace::new(instant());
+        let mut has_begun_a_round = false;
         let mut next_round = instant() + SPAM_LEARNER_DELAY;
+        // When the accounts that are not open are silenced again, after that failed.
+        let mut silence_due = None;
         loop {
-            let due = moved
-                .next_due()
-                .map_or(next_round, |due| due.min(next_round));
+            let others = [moved.next_due(), texts.due(), silence_due];
+            let others = others.into_iter().flatten();
+            let due = others.fold(next_round, Ord::min);
             tokio::select! {
                 biased;
                 told = self.store.moved_accounts() => {
@@ -336,61 +327,100 @@ impl<R: Reading> Learner<R> {
                     let at = instant();
                     told.into_iter().for_each(|account| moved.note(account, at));
                 }
+                () = self.stopped.notified() => silence_due = Some(instant()),
                 // Whoever waits has their turn at once.
-                () = sleep_until(due), if waiting.is_empty() => {}
-                () = std::future::ready(()), if !waiting.is_empty() => {}
+                () = sleep_until(due), if queue.is_empty() => {}
+                () = std::future::ready(()), if !queue.is_empty() => {}
             }
             let at = instant();
+            if silence_due.is_some_and(|due| due <= at) {
+                silence_due = match self.silence(&accounts()).await {
+                    Ok(()) => None,
+                    Err(error) => {
+                        tracing::error!(
+                            "the votes of an account that is not open still count: {error}"
+                        );
+                        Some(at + SPAM_LEARNER_WAIT_MAX)
+                    }
+                };
+                texts.want();
+            }
             if next_round <= at {
                 next_round = at + ROUND;
+                has_begun_a_round = true;
                 let accounts = accounts();
                 if let Err(error) = self.tidy_votes(&accounts).await {
+                    // Those that are not open may be among them.
+                    silence_due = Some(at + SPAM_LEARNER_WAIT_MAX);
                     tracing::error!("old votes on senders are still there: {error}");
                 }
-                let daily = accounts.into_iter().map(|(account, is_open)| Waiting {
-                    account,
-                    is_daily: is_open,
-                });
-                waiting.extend(daily);
+                texts.want();
+                for account in accounts {
+                    queue.add_to_the_round(account);
+                }
             }
-            let due = moved.take_due(at).into_iter();
-            // Before those of the round, which nobody waits for.
-            due.for_each(|account| {
-                waiting.push_front(Waiting {
-                    account,
-                    is_daily: false,
-                });
-            });
-            let Some(next) = waiting.pop_front() else {
+            for account in moved.take_due(at) {
+                queue.add_moved(account);
+            }
+            if texts.due().is_some_and(|due| due <= at) {
+                let began = instant();
+                match self.list_voted_texts().await {
+                    Ok(()) => texts.counted(instant(), began.elapsed()),
+                    // They are counted once that is done.
+                    Err(LearningError::GivesWay) => {}
+                    Err(LearningError::Store(StoreError::Closed)) => return,
+                    Err(error) => {
+                        tracing::error!(
+                            "the texts the accounts called spam are not listed: {error}"
+                        );
+                        texts.put_off(at + SPAM_LEARNER_DELAY);
+                    }
+                }
+            }
+            let Some(next) = queue.next() else {
                 continue;
             };
             let account = next.account;
             match self.step(account, next.is_daily).await {
-                Ok(true) | Err(LearningError::GivesWay) => waiting.push_back(next),
-                Ok(false) => {}
+                Ok(true) | Err(LearningError::GivesWay) => queue.add(next),
+                Ok(false) => {
+                    self.behind.is_read(account);
+                    if self.texts_changed.is_due() {
+                        texts.want();
+                    }
+                }
                 Err(LearningError::Stopped | LearningError::Store(StoreError::Closed)) => return,
                 // It was deleted since.
-                Err(LearningError::Store(StoreError::UnknownAccount { .. })) => {}
+                Err(LearningError::Store(StoreError::UnknownAccount { .. })) => {
+                    self.behind.is_read(account);
+                }
                 Err(error) => {
                     tracing::error!(%account, "an account does not learn for now: {error}");
+                    self.note_failure(account).await;
                     // The next round looks at its days, and at what it says until then.
-                    let later = at + SPAM_LEARNER_DELAY;
-                    moved.0.insert(account, (later, later));
+                    moved.put_off(account, at + SPAM_LEARNER_DELAY);
                 }
+            }
+            if has_begun_a_round && queue.is_round_over() {
+                self.behind.has_looked();
             }
         }
     }
 
     /// Learns from a page of the log of `account`, or, once there is no more and when
-    /// `is_daily`, from a day of its mail. Says whether there is more to do. After the
-    /// last one the list of texts is what the votes say.
+    /// `is_daily`, from a day of its mail. Says whether there is more to do. What it said
+    /// of texts is on the list after [`Learner::list_voted_texts`].
     pub async fn step(&self, account: AccountId, is_daily: bool) -> Result<bool, LearningError> {
         let _turn = self.turn.lock().await;
-        let more = self.read_on(account, is_daily).await?;
-        if !more {
-            self.list_texts(false).await?;
-        }
-        Ok(more)
+        self.read_on(account, is_daily).await
+    }
+
+    /// Has the list of texts be what the votes say, when they changed since it was last
+    /// asked. It reads the votes of every account for that, whatever changed: a text is
+    /// near another by no order they could be found by.
+    pub async fn list_voted_texts(&self) -> Result<(), LearningError> {
+        let _turn = self.turn.lock().await;
+        self.list_texts(false).await
     }
 
     async fn read_on(&self, account: AccountId, is_daily: bool) -> Result<bool, LearningError> {
@@ -438,7 +468,10 @@ impl<R: Reading> Learner<R> {
             keywords: BTreeMap::new(),
         };
         let system = system();
+        // An op names as many messages as it likes, the same ones as the last.
+        let mut decisions = BTreeMap::new();
         for entry in &entries {
+            self.go_on()?;
             if entry.seq.get() <= progress.since_seq {
                 continue;
             }
@@ -458,7 +491,15 @@ impl<R: Reading> Learner<R> {
                         continue;
                     };
                     if word.depends_on_the_filter() {
-                        let decision = self.decision_on(account, moved.message).await?;
+                        let decision = match decisions.entry(moved.message) {
+                            Entry::Occupied(known) => *known.get(),
+                            Entry::Vacant(new) => {
+                                let started = instant();
+                                let decision = self.decision_on(account, moved.message).await?;
+                                sleep(started.elapsed()).await;
+                                *new.insert(decision)
+                            }
+                        };
                         word = word.given(decision);
                     }
                     page.words.add(moved.message, word, said);
@@ -577,6 +618,7 @@ impl<R: Reading> Learner<R> {
         let there = self.still_there(account, left).await?;
         let mut sorted = Sorted::default();
         let (mut gone, mut over) = (0, 0);
+        let mut anew = self.anew.left(account, self.now()?.latest);
         // The examples the User gives of a day, and those they gave.
         type Given<'l> = (i64, MessageId, Option<&'l Left>);
         let mut of_a_day: BTreeMap<(Label, i64), Vec<Given<'_>>> = BTreeMap::new();
@@ -584,6 +626,8 @@ impl<R: Reading> Learner<R> {
             let message = left.message;
             let head = heads.get(&message);
             match left.label {
+                // It takes the place of none that can be learned.
+                Some(_) if head.is_none() && self.unreadable.meets(account, message) => {}
                 Some(label) if there.contains(&message) => {
                     // The same word again changes nothing, its date included.
                     let known = head
@@ -611,17 +655,33 @@ impl<R: Reading> Learner<R> {
         }
         for ((label, _), mut given) in of_a_day {
             given.sort_unstable_by_key(|(at, message, _)| std::cmp::Reverse((*at, *message)));
-            for (place, (at_unix_ms, message, left)) in given.into_iter().enumerate() {
+            let mut places = 0;
+            for (at_unix_ms, message, left) in given {
                 let head = heads.get(&message);
                 let is_learned = head
                     .is_some_and(|head| head.label == label && head.source == Some(Source::User));
-                let what = if place < SPAM_MOVED_EXAMPLES_PER_DAY {
+                if head.is_none() && anew == 0 {
+                    // One that is not written takes no place, or those of before would
+                    // leave for nothing.
+                    over += u64::from(left.is_some());
+                    continue;
+                }
+                places += 1;
+                let what = if places <= SPAM_MOVED_EXAMPLES_PER_DAY {
                     let source = Source::User;
-                    (!is_learned).then_some(Teach::Learn {
+                    let learn = Teach::Learn {
                         label,
                         source,
                         at_unix_ms,
-                    })
+                    };
+                    match head {
+                        Some(_) => (!is_learned).then_some(learn),
+                        // Its tokens are written once more, however often they were.
+                        None => {
+                            anew -= 1;
+                            Some(learn)
+                        }
+                    }
                 } else {
                     over += u64::from(left.is_some());
                     let leaves = head.is_some_and(|head| is_learned || head.label != label);
@@ -744,6 +804,7 @@ impl<R: Reading> Learner<R> {
         let now = self.now()?.latest;
         let mut batch = Batch::new(actor, Origin::System, now);
         let mut learned = HashMap::new();
+        let mut anew = 0;
         let mut writes =
             lesson.read_to.is_some() || lesson.pass.is_some() || !lesson.ops.is_empty();
         if !lesson.teach.is_empty() {
@@ -764,14 +825,19 @@ impl<R: Reading> Learner<R> {
                 };
                 // One that gets another label keeps its tokens.
                 let tokens = match heads.contains_key(&message) {
-                    true => Some(Tokens::default()),
-                    false => self.tokens(account, message).await?,
+                    true => Ok(Tokens::default()),
+                    // It was counted when it was found.
+                    false if self.unreadable.meets(account, message) => continue,
+                    false => {
+                        anew += usize::from(source == Source::User);
+                        self.tokens(account, message).await?
+                    }
                 };
                 match tokens {
-                    Some(tokens) => {
+                    Ok(tokens) => {
                         examples.push(Example::new(message, label, source, at, &tokens));
                     }
-                    None => (self.counted)(Counted::GoneBefore, 1),
+                    Err(why) => (self.counted)(why, 1),
                 }
             }
             let training = revise(&self.store, account, examples, forgotten, now).await?;
@@ -795,49 +861,11 @@ impl<R: Reading> Learner<R> {
             batch.advance_watermark(SPAM_LEARNER.id, name, position);
         }
         self.store.submit_aside(name, batch).await?;
-        Ok(learned)
-    }
-
-    /// The tokens of `message`, or none when it is gone or its bytes are lost. They
-    /// are made of the message as it is stored, with what the layers told of it then.
-    async fn tokens(
-        &self,
-        account: AccountId,
-        message: MessageId,
-    ) -> Result<Option<Tokens>, LearningError> {
-        for _ in 0..SPAM_LEARNER_MEMORY_TRIES {
-            self.go_on()?;
-            let Some(copy) = self.store.judged_copy(account, message).await? else {
-                return Ok(None);
-            };
-            let size = usize::try_from(copy.size).unwrap_or(usize::MAX);
-            let turn = self.reading.turn(size).await;
-            let turn = turn.ok_or(LearningError::Stopped)?;
-            let bytes = Vec::with_capacity(size);
-            let opened = self.store.open_message_aside(account, message, bytes);
-            let bytes = match opened.await {
-                Ok(Some((_, bytes))) => bytes,
-                Ok(None) => return Ok(None),
-                Err(error) if error.is_blob_lost() => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let (facts, proof) = match record_of(copy.verdict.as_deref()) {
-                Some(record) => (record.facts, record.author_proof),
-                None => (Facts::new(), AuthorProof::Undetermined),
-            };
-            let (store, lender) = (Arc::downgrade(&self.store), self.reading.lender());
-            let made = self.store.run_blocking(move || {
-                // It goes on when nobody waits for it any more, with its turn.
-                let _turn = turn;
-                make_tokens(&bytes, &facts, proof, &*lender, &store)
-            });
-            if let Some(tokens) = made.await? {
-                return Ok(Some(tokens));
-            }
-            // With nothing held meanwhile, or two could wait for each other.
-            sleep(SPAM_LEARNER_MEMORY_WAIT).await;
+        self.anew.add(account, now, anew);
+        if lesson.read_to.is_some() || lesson.pass.is_some() {
+            self.unreadable.are_behind(account);
         }
-        Err(LearningError::NoMemory)
+        Ok(learned)
     }
 
     /// Whom a vote by `message` is on, and which text: nothing when it is gone, was not
@@ -884,6 +912,9 @@ impl<R: Reading> Learner<R> {
                 let of = match left.label {
                     Some(label) if left.at_unix_ms >= votes_since(now.sure) => {
                         let (sender, text) = self.voted_on(account, message).await?;
+                        // Whether a text is listed anybody can find out by a message of
+                        // their own, and what was only kept is nobody's business.
+                        let text = text.filter(|_| !left.is_kept);
                         let says_something = sender.is_some() || text.is_some();
                         says_something.then_some((label, sender, text))
                     }
@@ -899,8 +930,11 @@ impl<R: Reading> Learner<R> {
                         by_move: !left.is_kept,
                         seq: left.seq.get(),
                     }),
-                    // What was said before is no longer so.
-                    None if known.contains_key(&message) => taken_back[once].push(message),
+                    // What was said before is no longer so. Mail that was kept says
+                    // nothing against a move.
+                    None if !left.is_kept && known.contains_key(&message) => {
+                        taken_back[once].push(message);
+                    }
                     None => {}
                 }
             }
@@ -931,13 +965,26 @@ impl<R: Reading> Learner<R> {
             }
             batch
         };
-        for op in ops {
-            self.store.submit_aside(global, batch(vec![op])).await?;
-        }
-        let mut last = batch(last);
-        last.advance_watermark(SPAM_LEARNER.id, DatabaseName::Account(account), page.last);
-        self.store.submit_aside(global, last).await?;
-        Ok(page.is_full)
+        let told = async {
+            for op in ops {
+                self.store.submit_aside(global, batch(vec![op])).await?;
+            }
+            let mut last = batch(last);
+            last.advance_watermark(SPAM_LEARNER.id, DatabaseName::Account(account), page.last);
+            self.store.submit_aside(global, last).await?;
+            // The latest votes push older ones out, and what those said of texts.
+            let there = voted(&self.store, account).await?;
+            let texts = known.iter().filter_map(|(message, known)| {
+                let text = known.text?;
+                let is_there = there.get(message).is_some_and(|it| it.text == Some(text));
+                (!is_there).then_some(text)
+            });
+            self.texts_changed.add(texts);
+            Ok(page.is_full)
+        };
+        let told: Result<bool, LearningError> = told.await;
+        // What was written of it is not known.
+        told.inspect_err(|_| self.texts_changed.add_all())
     }
 
     /// See [`Now::of`].
@@ -946,37 +993,51 @@ impl<R: Reading> Learner<R> {
     }
 
     /// Has the votes go that are too old, and those of accounts that are gone, with the
-    /// texts nobody else has on the list. Those of one that is closed count for nobody
-    /// else until it is open again.
+    /// texts nobody else has on the list, and those of the others count as
+    /// [`Learner::silence`] says.
     async fn tidy_votes(&self, accounts: &[(AccountId, bool)]) -> Result<(), LearningError> {
         let _turn = self.turn.lock().await;
         let now = self.now()?;
         let before = votes_since(now.sure);
         let (voters, is_due) = voters(&self.store, before).await?;
         let silent = silent(&self.store).await?;
-        let accounts: BTreeMap<_, _> = accounts.iter().copied().collect();
-        let mut ops = Vec::new();
-        for account in voters.union(&silent).copied() {
-            let is_silent = silent.contains(&account);
-            match accounts.get(&account) {
-                None => ops.push(SpamOp::ForgetVotes(ForgetVotes::of(account))),
-                Some(is_open) if *is_open == is_silent => {
-                    ops.push(SpamOp::SilenceVotes(SilenceVotes::of(account, !is_open)));
-                }
-                Some(_) => {}
-            }
-        }
+        let there: BTreeSet<_> = accounts.iter().map(|(account, _)| *account).collect();
+        let gone = voters
+            .union(&silent)
+            .filter(|account| !there.contains(account));
+        let mut ops: Vec<_> = gone
+            .map(|account| SpamOp::ForgetVotes(ForgetVotes::of(*account)))
+            .collect();
+        ops.extend(silenced(accounts, &silent));
         if is_due {
             ops.push(SpamOp::PruneVotes(PruneVotes::before(before)));
         }
+        self.write_votes(ops, now).await?;
+        // Once a day in any case: a text leaves when what it had is old.
+        self.texts_changed.add_all();
+        Ok(())
+    }
+
+    /// Has the votes of the accounts that are not open count for nobody else, and those
+    /// of the open ones count again.
+    async fn silence(&self, accounts: &[(AccountId, bool)]) -> Result<(), LearningError> {
+        let _turn = self.turn.lock().await;
+        let silent = silent(&self.store).await?;
+        let ops: Vec<_> = silenced(accounts, &silent).collect();
+        if !ops.is_empty() {
+            self.write_votes(ops, self.now()?).await?;
+            self.texts_changed.add_all();
+        }
+        Ok(())
+    }
+
+    async fn write_votes(&self, ops: Vec<SpamOp>, now: Now) -> Result<(), LearningError> {
         for op in ops {
             let mut batch = Batch::new(system(), Origin::System, now.latest);
             batch.push::<SpamFamily>(op);
             self.store.submit_aside(DatabaseName::Global, batch).await?;
         }
-        // Once a day in any case: a text leaves when what it had is old.
-        self.texts_changed.add_all();
-        self.list_texts(false).await
+        Ok(())
     }
 
     /// Has `account` forget `what`, on the word of `actor`, and says how many examples
@@ -1007,13 +1068,11 @@ impl<R: Reading> Learner<R> {
         let leaving: Vec<_> = leaving.map(|(message, _)| message).collect();
         let mut forgotten = 0;
         for messages in leaving.chunks(SPAM_EXAMPLES_PER_BATCH) {
-            let messages: BTreeSet<_> = messages.iter().copied().collect();
-            let count = messages.len() as u64;
-            let training = revise(&self.store, account, Vec::new(), messages, now).await?;
+            let training = untrain(&self.store, account, messages.to_vec()).await?;
             let mut batch = batch();
             training.add_to(&mut batch);
             self.store.submit_aside(name, batch).await?;
-            forgotten += count;
+            forgotten += messages.len() as u64;
         }
         if what == Forget::Everything {
             let mut batch = batch();
@@ -1062,8 +1121,19 @@ impl Sorted {
 
 /// The moment from which on votes count.
 fn votes_since(now: i64) -> i64 {
-    let retention = i64::try_from(SPAM_VOTES_RETENTION.as_millis()).unwrap_or(i64::MAX);
-    now.saturating_sub(retention)
+    now.saturating_sub(milliseconds(SPAM_VOTES_RETENTION))
+}
+
+/// What has the votes of `accounts` count for the others when the account is open, and
+/// only then, given those that are `silent`.
+fn silenced(
+    accounts: &[(AccountId, bool)],
+    silent: &BTreeSet<AccountId>,
+) -> impl Iterator<Item = SpamOp> {
+    let changed = accounts
+        .iter()
+        .filter(|(account, is_open)| silent.contains(account) == *is_open);
+    changed.map(|(account, is_open)| SpamOp::SilenceVotes(SilenceVotes::of(*account, !is_open)))
 }
 
 /// What the keywords `flags` sets say of its messages.
@@ -1073,78 +1143,4 @@ fn keywords_added(flags: &ChangeFlags) -> impl Iterator<Item = Label> + '_ {
         keyword if *keyword == Keyword::NOT_JUNK => Some(Label::Wanted),
         _ => None,
     })
-}
-
-/// The tokens of the message of `bytes`, or none when there is not the memory now.
-fn make_tokens(
-    bytes: &[u8],
-    facts: &Facts,
-    proof: AuthorProof,
-    lender: &dyn Lender,
-    store: &Weak<Store>,
-) -> Option<Tokens> {
-    let message = tabellarius_mime::read(bytes);
-    let parts = tabellarius_mime::text_parts(&message);
-    let source = parts.iter().map(|text| message.parts[text.part].body.len());
-    let source = source.sum::<usize>().min(SPAM_TEXT_SOURCE_MAX_BYTES);
-    let _kept = lender.lend(SPAM_CONTENT_MAX_BYTES)?;
-    let content = {
-        let beside = spam_text_memory_bytes(source).saturating_sub(SPAM_CONTENT_MAX_BYTES);
-        let _beside = lender.lend(beside)?;
-        Content::of(&message, bytes)
-    };
-    let _words = lender.lend(Tokens::memory_to_make(&message, &content))?;
-    let said = Said {
-        message: &message,
-        bytes,
-        content: &content,
-        facts,
-        proof,
-    };
-    // Once the store is closed they are of no use, and nothing takes them.
-    let mut go_on = || store.strong_count() > 0;
-    Tokens::of(&said, &signing(store), &mut go_on)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use tabellarius_types::id::AllocatedId;
-
-    use super::*;
-
-    /// An account waits until nobody moves anything there, and not for ever.
-    #[tokio::test]
-    async fn an_account_has_its_turn_after_a_pause_or_a_while() {
-        let start = instant();
-        let account =
-            |number| AccountId::from_allocated(NonZeroU64::new(number).expect("not zero"));
-        let mut moved = Moved::default();
-        assert_eq!(moved.next_due(), None);
-        moved.note(account(1), start);
-        let later = start + SPAM_LEARNER_QUIET / 2;
-        moved.note(account(1), later);
-        assert_eq!(moved.next_due(), Some(later + SPAM_LEARNER_QUIET));
-        moved.note(account(2), later);
-        // Someone empties a folder one message after the other.
-        let mut now = later;
-        while now < start + SPAM_LEARNER_WAIT_MAX {
-            assert!(!moved.take_due(now).contains(&account(1)));
-            now += SPAM_LEARNER_QUIET / 2;
-            moved.note(account(1), now);
-        }
-        assert_eq!(moved.take_due(start + SPAM_LEARNER_WAIT_MAX), [account(1)]);
-        assert_eq!(moved.next_due(), None);
-    }
-
-    #[test]
-    fn an_author_is_an_address_at_a_domain() {
-        let (address, domain) = parts_of("Alice@EXAMPLE.org").expect("an author");
-        assert_eq!(domain.as_str(), "example.org");
-        assert_eq!(Some(address), AddressKey::of("alice@example.org"));
-        for text in ["alice", "alice@", "alice@localhost", "alice@[192.0.2.1]"] {
-            assert!(parts_of(text).is_none(), "{text}");
-        }
-    }
 }

@@ -29,6 +29,20 @@ pub enum PlaceKind {
     Kept,
 }
 
+impl PlaceKind {
+    /// That of the Mailbox `name` with this `role`, in an account whose Trash is `trash`.
+    pub(crate) fn of(trash: Option<&str>, name: &str, role: Option<&str>) -> Self {
+        match role {
+            Some(role) if role == MailboxRole::Junk.as_str() => Self::Junk,
+            Some(role) if role == MailboxRole::Trash.as_str() => Self::Trash,
+            Some(_) => Self::Kept,
+            None if trash.is_some_and(|trash| is_below(name, trash)) => Self::Trash,
+            None if is_junk_name(name) => Self::JunkByName,
+            None => Self::Kept,
+        }
+    }
+}
+
 /// Whether a message is in Mailboxes of a kind.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -83,20 +97,8 @@ impl<'p> Kinds<'p> {
         })
     }
 
-    /// What a Mailbox is by its name and its role, `trash` being the name of Trash.
-    pub(crate) fn kind(trash: &str, name: &str, role: Option<&str>) -> PlaceKind {
-        match role {
-            Some(role) if role == MailboxRole::Junk.as_str() => PlaceKind::Junk,
-            Some(role) if role == MailboxRole::Trash.as_str() => PlaceKind::Trash,
-            Some(_) => PlaceKind::Kept,
-            None if is_below(name, trash) => PlaceKind::Trash,
-            None if is_junk_name(name) => PlaceKind::JunkByName,
-            None => PlaceKind::Kept,
-        }
-    }
-
     pub(crate) fn of(&self, mailbox: &FoundMailbox) -> PlaceKind {
-        Self::kind(&self.trash, &mailbox.name, mailbox.role())
+        PlaceKind::of(Some(&self.trash), &mailbox.name, mailbox.role())
     }
 
     /// Where `message` is in the Mailboxes but `without`.
@@ -112,7 +114,7 @@ impl<'p> Kinds<'p> {
                 Entry::Occupied(known) => *known.get(),
                 Entry::Vacant(new) => {
                     let (role, name): (Option<String>, String) = (row.get(1)?, row.get(2)?);
-                    *new.insert(Self::kind(trash, &name, role.as_deref()))
+                    *new.insert(PlaceKind::of(Some(trash), &name, role.as_deref()))
                 }
             };
             Ok((mailbox, kind, row.get(3)?))
@@ -138,7 +140,7 @@ mod tests {
     #[test]
     fn a_mailbox_is_kept_unless_it_is_for_what_is_not() {
         let of = |name, role: Option<MailboxRole>| {
-            Kinds::kind("Trash", name, role.map(MailboxRole::as_str))
+            PlaceKind::of(Some("Trash"), name, role.map(MailboxRole::as_str))
         };
         for role in MailboxRole::ALL {
             let expected = match role {
