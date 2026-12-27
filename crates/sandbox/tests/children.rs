@@ -143,12 +143,16 @@ fn be_a_child(name: &str) -> ! {
     }
 }
 
+/// What the runtime that counts coverage sets by itself, in each process. That
+/// runtime also opens a file at the end of a process.
+const OF_THE_COVERAGE: &str = "__LLVM_PROFILE_RT_INIT_ONCE";
+
 fn has_nothing_of_the_server() -> bool {
     let entries = |path: &str| std::fs::read_dir(path).expect("a directory").count();
     // The fourth is the one the directory is read through.
     entries("/proc/self/fd") == 4
         && entries("/proc/self/task") == 1
-        && std::env::vars_os().next().is_none()
+        && std::env::vars_os().all(|(name, _)| name == OF_THE_COVERAGE)
         && std::env::current_dir().is_ok_and(|directory| directory.as_os_str() == "/")
 }
 
@@ -583,7 +587,9 @@ async fn a_child_ends_when_it_is_told_too_long_a_picture() {
         }
     };
     let status = timeout(SOON, ended).await.expect("an end");
-    assert_eq!(status.code(), Some(1));
+    if std::env::var_os(OF_THE_COVERAGE).is_none() {
+        assert_eq!(status.code(), Some(1));
+    }
 }
 
 fn send(socket: &mut UnixStream, picture: &[u8]) {
