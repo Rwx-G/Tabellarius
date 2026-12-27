@@ -461,10 +461,18 @@ fn stable(mut page: Tree, steps: &mut Steps<'_>) -> (String, bool) {
         }
         let mut written = String::new();
         write::inside(&page, Tree::top(), &mut written);
-        let read = Tree::read_again(&written);
+        if !steps.goes_on() {
+            break;
+        }
+        let Some(read) = Tree::read_again_while(&written, &mut || steps.goes_on()) else {
+            break;
+        };
         let Some(body) = of_the_page(&read, "body") else {
             break;
         };
+        if !steps.goes_on() {
+            break;
+        }
         if page.is_same(Tree::top(), &read, body) {
             return (written, is_whole);
         }
@@ -474,6 +482,7 @@ fn stable(mut page: Tree, steps: &mut Steps<'_>) -> (String, bool) {
         }
         let mut copy = Tree::new();
         copy_into(&mut copy, Tree::top(), &read, body, |id, name| {
+            steps.take(1);
             match (fate(name), read.data(id)) {
                 (Fate::Kept, Data::Element { attributes, .. }) => {
                     Copied::With(Arc::clone(attributes))
@@ -836,10 +845,31 @@ mod tests {
         assert_eq!(cells(HTML_DEPTH_MAX), (0, false));
     }
 
+    /// Reading again what was written is work as any other: it is stopped at each piece.
+    #[test]
+    fn a_page_that_is_read_again_can_be_stopped_while_it_is() {
+        let stopped_at = |last: usize| {
+            let (mut page, inner) = framed(Attributes::new());
+            page.append_text(inner, &"a".repeat(1024 * 1024));
+            let mut asked = 0;
+            let mut go_on = || {
+                asked += 1;
+                asked < last
+            };
+            let (_, is_whole) = stable(page, &mut Steps::new(usize::MAX, &mut go_on));
+            (asked, is_whole)
+        };
+        let (asked, is_whole) = stopped_at(usize::MAX);
+        assert!(is_whole && asked > 10, "{asked}");
+        for last in 1..=asked {
+            assert_eq!(stopped_at(last), (last, false));
+        }
+    }
+
     #[test]
     fn a_page_is_framed_when_all_of_it_is_in_the_body() {
         let page = |html: &str| {
-            let read = Tree::read_again(html);
+            let read = Tree::read_again_while(html, &mut || true).expect("not stopped");
             let body = of_the_page(&read, "body").expect("a body");
             let mut copy = Tree::new();
             copy_into(&mut copy, Tree::top(), &read, body, |id, _| {

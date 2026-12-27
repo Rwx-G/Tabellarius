@@ -336,17 +336,22 @@ impl<'x> Bodies<'x> {
 
     /// The same bytes as [`Bodies::decoded`], to read by pieces and from any
     /// place: a long file is never held whole. `goes_on` is asked at every few
-    /// kilobytes whether to go on.
+    /// kilobytes whether to go on, also while the encoded messages the file is in are
+    /// decoded.
     ///
     /// # Errors
     ///
-    /// Those of [`Bodies::raw`].
+    /// Those of [`Bodies::raw`], and [`BodyError::Stopped`] when `goes_on` says to stop
+    /// before the file is there.
     pub fn file<'a>(
         &'a mut self,
         part: usize,
         goes_on: &'a dyn Fn() -> bool,
     ) -> Result<FileReader<'a>, BodyError> {
         let part = self.part(part)?;
+        if !self.open_asking(part.source, &mut || goes_on())? {
+            return Err(BodyError::Stopped);
+        }
         let raw = self.range(part.source, &part.body)?;
         Ok(FileReader::new(raw, &part.encoding, goes_on))
     }
@@ -474,6 +479,8 @@ pub enum BodyError {
     NoSuchPart,
     /// Decoding it would pass the budget of the message.
     OverBudget,
+    /// Nobody waits for it any more.
+    Stopped,
 }
 
 impl fmt::Display for BodyError {
@@ -481,6 +488,7 @@ impl fmt::Display for BodyError {
         f.write_str(match self {
             Self::NoSuchPart => "the message has no such part",
             Self::OverBudget => "the message decodes to more than its size allows",
+            Self::Stopped => "nobody waits for the body",
         })
     }
 }
@@ -551,6 +559,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A file asks for itself, whoever forgot to open what it is in.
+    #[test]
+    fn a_file_in_an_encoded_message_can_be_stopped_while_that_is_decoded() {
+        let head = "Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\n";
+        // `Subject: x`, two ends of lines, and many times `ABC`.
+        let mail = format!("{head}U3ViamVjdDogeAoK{}", "QUJD".repeat(4 * PIECE_BYTES));
+        let message = crate::read(mail.as_bytes());
+        let asked = std::cell::Cell::new(0);
+        let goes_on = || {
+            asked.set(asked.get() + 1);
+            asked.get() < 3
+        };
+        let mut bodies = Bodies::new(&message, mail.as_bytes());
+        assert_eq!(bodies.file(1, &goes_on).err(), Some(BodyError::Stopped));
+        assert_eq!(asked.get(), 3);
+        assert!(bodies.file(1, &|| true).is_ok());
     }
 
     #[test]

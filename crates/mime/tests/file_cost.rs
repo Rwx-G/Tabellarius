@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use files::{Zipped, zip_body, zip_end, zipped};
 use looks::Looks;
 use memory::peak_of;
-use tabellarius_mime::{Bodies, Content, examine, read};
+use tabellarius_mime::{Bodies, Content, Source, examine, read};
 use tabellarius_types::limits::{ARCHIVE_ENTRIES_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES};
 
 /// The most all the files of one message may take, on a machine that does
@@ -38,7 +38,8 @@ const STRETCH: Duration = Duration::from_millis(10);
 /// machine does only adds to it.
 const RUNS: usize = 3;
 
-/// The most memory it may take beside the message, however large that is.
+/// The most memory it may take beside the message, however large that is, and beside the
+/// message in it that is encoded, which is held whole.
 const MEMORY: usize = 12 << 20;
 
 /// The bytes of a file that fills a message of the default size in base64.
@@ -246,7 +247,12 @@ fn measure(name: &str, mail: &[u8]) {
         if is_unread { "unread" } else { "read" },
     );
     assert!(time <= TIME, "{time:?}");
-    assert!(memory <= MEMORY, "{memory} bytes");
+    let holds = |part: &tabellarius_mime::Part| match part.source {
+        Source::Message => 0,
+        Source::DecodedBody(holder) => message.parts[holder].body.len() / 4 * 3,
+    };
+    let opened = message.parts.iter().map(holds).max().unwrap_or(0);
+    assert!(memory <= MEMORY + opened, "{memory} bytes");
     assert!(stretch <= STRETCH, "{stretch:?} without a look");
 }
 
@@ -261,6 +267,13 @@ fn in_parts() -> Vec<u8> {
     let part = format!("--b\n{}", encoded(&files::zip_of(&names)));
     let start = "Content-Type: multipart/mixed; boundary=b\n\n";
     (start.to_owned() + &part.repeat(PARTS)).into_bytes()
+}
+
+/// A file in a message that is in base64 itself.
+fn in_a_message() -> Vec<u8> {
+    let inner = encoded(&vec![b'x'; LARGEST / 78 * 57]);
+    let headers = "Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\n";
+    (headers.to_owned() + &shapes::base64(inner.as_bytes())).into_bytes()
 }
 
 /// Names the message a process started by the test reads, and where it is.
@@ -279,7 +292,10 @@ fn examining_costs_the_size_of_the_files() {
     let mut failures = Vec::new();
     let shapes = SHAPES.iter();
     let mails = shapes.map(|(name, shape)| (*name, encoded(&shape()).into_bytes()));
-    for (name, mail) in mails.chain([("1,000 parts, a zip in each", in_parts())]) {
+    for (name, mail) in mails.chain([
+        ("1,000 parts, a zip in each", in_parts()),
+        ("a file in a message in base64", in_a_message()),
+    ]) {
         fs::write(&path, mail).expect("the message is written");
         let output = Command::new(env::current_exe().expect("this test"))
             .args(["--ignored", "--exact", "--nocapture"])

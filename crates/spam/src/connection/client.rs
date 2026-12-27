@@ -20,7 +20,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 
 use super::dynamic::is_dynamic;
-use crate::compute::now;
+use crate::compute::{SidePanic, now};
 use crate::greylist::{Client, network};
 use crate::reputation::{Answer, Confidence, Reputation};
 
@@ -132,6 +132,7 @@ struct UnderWay {
     heard: watch::Receiver<Heard>,
     name: watch::Receiver<Option<ReverseName>>,
     tasks: Vec<AbortHandle>,
+    side_panic: SidePanic,
 }
 
 impl Drop for UnderWay {
@@ -190,7 +191,7 @@ impl ClientChecks {
     /// Asks about the client of `peer`, in tasks of its own. None when there is
     /// nothing to ask.
     pub fn begin(&self, peer: &Peer) -> Option<ClientCheck> {
-        self.begin_with(peer, Heard::default(), None)
+        self.begin_with(peer, Heard::default(), None, SidePanic::default())
     }
 
     /// As [`ClientChecks::begin`], for what `earlier`, a check of the same client,
@@ -200,7 +201,8 @@ impl ClientChecks {
         heard.answers.retain(|answer| !answer.opinion.is_passing());
         let name = earlier.0.name.borrow().clone();
         let name = name.filter(|name| *name != ReverseName::Unavailable);
-        self.begin_with(peer, heard, name)
+        // What failed in the earlier one is counted with this one.
+        self.begin_with(peer, heard, name, earlier.0.side_panic.clone())
     }
 
     /// Asks what is neither in `heard` nor in `name`.
@@ -209,6 +211,7 @@ impl ClientChecks {
         peer: &Peer,
         mut heard: Heard,
         name: Option<ReverseName>,
+        side_panic: SidePanic,
     ) -> Option<ClientCheck> {
         let (address, is_relayed) = self.judged(peer)?;
         let answered: Vec<_> = heard.answers.iter().map(|answer| answer.service).collect();
@@ -216,6 +219,7 @@ impl ClientChecks {
         heard.awaited.retain(|service| !answered.contains(service));
         let (tell, heard) = watch::channel(heard);
         let reputation = Arc::clone(&self.reputation);
+        let noted = side_panic.clone();
         let asked = tokio::spawn(async move {
             let told = |answer: Answer| {
                 tell.send_modify(|heard| {
@@ -226,8 +230,9 @@ impl ClientChecks {
                     heard.answers.push(answer);
                 });
             };
-            let asked = reputation.ask_about_client(address, &answered, told);
-            asked.await;
+            let asked = reputation.ask_about_client(address, &answered, &noted, told);
+            // Noted before `tell` leaves, which is when whoever waits goes on.
+            noted.clone().watch(asked).await;
         });
         let mut tasks = vec![asked.abort_handle()];
         let is_named = name.is_some();
@@ -235,12 +240,14 @@ impl ClientChecks {
         if !is_named {
             let resolver = Arc::clone(&self.resolver);
             let turns = Arc::clone(&self.turns);
+            let noted = side_panic.clone();
             let named = tokio::spawn(async move {
                 let look = async {
                     let until = now() + CLIENT_NAMES_TIME_MAX;
-                    reverse_name(resolver, address, until).await
+                    reverse_name(resolver, address, until, &noted).await
                 };
-                tell.send_replace(Some(turns.in_turn(address, look).await));
+                let named = turns.in_turn(address, look);
+                tell.send_replace(Some(noted.clone().watch(named).await));
             });
             tasks.push(named.abort_handle());
         }
@@ -250,6 +257,7 @@ impl ClientChecks {
             heard,
             name,
             tasks,
+            side_panic,
         })))
     }
 }
@@ -291,6 +299,7 @@ impl ClientCheck {
             heard,
             name,
             tasks: vec![asked.abort_handle()],
+            side_panic: SidePanic::default(),
         }))
     }
 
@@ -310,6 +319,7 @@ impl ClientCheck {
             heard,
             name,
             tasks: Vec::new(),
+            side_panic: SidePanic::default(),
         }))
     }
 }
@@ -361,6 +371,11 @@ impl ClientCheck {
         self.0.is_relayed
     }
 
+    /// Where a panic of its tasks is noted, for the layer of the client to count.
+    pub(crate) fn side_panic(&self) -> &SidePanic {
+        &self.0.side_panic
+    }
+
     /// The client as the greylist knows it, whose reverse zone says `name`.
     pub(crate) fn client(&self, name: &ReverseName) -> Client {
         Client::new(self.0.address, name)
@@ -400,6 +415,7 @@ pub(super) async fn reverse_name(
     resolver: Arc<dyn Resolver>,
     address: IpAddr,
     mut until: Instant,
+    side_panic: &SidePanic,
 ) -> ReverseName {
     let address = address.to_canonical();
     let zone = reverse_zone(address);
@@ -433,7 +449,8 @@ pub(super) async fn reverse_name(
     let mut asked = JoinSet::new();
     for (place, (_, name)) in names.iter().enumerate() {
         let (resolver, name) = (Arc::clone(&resolver), name.clone());
-        asked.spawn(async move { (place, leads_to(&*resolver, &name, address).await) });
+        let led = async move { (place, leads_to(&*resolver, &name, address).await) };
+        asked.spawn(side_panic.clone().watch(led));
     }
     let mut confirmed: Option<usize> = None;
     let mut awaited: BTreeSet<usize> = (0..names.len()).collect();

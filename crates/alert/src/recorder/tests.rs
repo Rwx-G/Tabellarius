@@ -375,6 +375,10 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
             layer: "files",
             effect: HeldEffect::PutOff,
         }),
+        AlertKind::SpamLayerPanics => Some(Alert::SpamLayerPanics {
+            layer: "files",
+            effect: tabellarius_types::alert::PanicEffect::PutOff,
+        }),
         AlertKind::SpamRestart => Some(Alert::SpamRestart {
             at_unix_ms: START_UNIX_MS,
         }),

@@ -10,7 +10,7 @@ use tabellarius_queue::InboundId;
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
 use tabellarius_search::{IndexedText, ReadingTurns, SearchMemory, carry};
 use tabellarius_spam::{
-    Account, Decision, Envelope, Filter, LayerFailure, LayerThreads, Lender, Mail, RefusalReason,
+    Account, Decision, Envelope, Filter, LayerFailure, LayerHealth, Lender, Mail, RefusalReason,
     Refusals, ServerFindings, Standing, learning,
 };
 use tabellarius_store::{
@@ -97,9 +97,10 @@ pub enum DeliveryError {
     #[error("the message was refused: {}", .0.reason.code())]
     Refused(Box<Refused>),
     /// The spam filter has its sender try again later. Nothing of it was
-    /// written.
+    /// written. It has the layers that had to judge it and did not: none when a layer
+    /// asks for it.
     #[error("the sender is to try again later")]
-    Deferred,
+    Deferred(Vec<LayerFailure>),
     /// The score sends it to Junk unless the account knows its author, who is
     /// proved, and the account could not say. Nothing of it was written.
     #[error("the account cannot say whether it knows the author")]
@@ -152,7 +153,7 @@ impl DeliveryError {
     pub fn is_temporary(&self) -> bool {
         match self {
             DeliveryError::Unreadable(_)
-            | DeliveryError::Deferred
+            | DeliveryError::Deferred(_)
             | DeliveryError::AuthorUntold
             | DeliveryError::GivenUp
             | DeliveryError::NotStored(_) => true,
@@ -521,9 +522,9 @@ impl Delivery {
         self.judged(store, &message, &accounts, refusals).await
     }
 
-    /// How it goes with the threads of each layer of the spam filter.
-    pub fn threads_of_layers(&self) -> impl Iterator<Item = LayerThreads> {
-        self.filter.threads()
+    /// How it goes with each layer of the spam filter.
+    pub fn health_of_layers(&self) -> impl Iterator<Item = LayerHealth> {
+        self.filter.health()
     }
 
     /// The spam filter.
@@ -572,7 +573,7 @@ impl Delivery {
             self.judgements.layer_failed(failure);
         }
         match verdict.refusal {
-            None if verdict.is_deferred => Err(DeliveryError::Deferred),
+            None if verdict.is_deferred => Err(DeliveryError::Deferred(verdict.unjudged_by)),
             None => Ok(verdict.findings),
             Some(reason) => Err(DeliveryError::Refused(Box::new(Refused {
                 reason,

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use tabellarius_types::id::AccountId;
@@ -65,11 +66,12 @@ pub trait ServerLayer: Send + Sync + 'static {
     /// How long it may take for one message, up to [`SPAM_LAYER_TIME_MAX`].
     const TIME: Duration = SPAM_LAYER_TIME_MAX;
 
-    /// Whether a message it is [late](Cause::Late) for, or has no [thread](Cause::Held)
-    /// for, is to come again and is not judged without it: for a layer whose absence is
-    /// worth something to who can cause it. Work that never ends puts off all the mail
-    /// there is once it has every thread, so the server has to start again then.
-    const DEFERS_WHEN_LATE: bool = false;
+    /// Whether a message it gives no report of is to come again, and is not judged
+    /// without it, whatever the [`Cause`]: for a layer whose absence is worth something to
+    /// who can cause it. A message its code fails on each time is given up by its sender
+    /// in the end. Work that never ends puts off all the mail there is once it has every
+    /// thread, so the server has to start again then.
+    const MUST_JUDGE: bool = false;
 
     /// What it finds in `mail`, once the rounds before found `earlier`. It
     /// never blocks its thread: work on the bytes goes through `compute`.
@@ -204,7 +206,7 @@ impl<P: Protection> AnyProtection for P {
 pub(crate) struct Placed<L: ?Sized> {
     pub(crate) name: &'static str,
     pub(crate) time: Duration,
-    pub(crate) defers_when_late: bool,
+    pub(crate) must_judge: bool,
     pub(crate) layer: Arc<L>,
     pub(crate) jobs: LayerJobs,
 }
@@ -214,7 +216,7 @@ impl<L: ?Sized> Clone for Placed<L> {
         Self {
             name: self.name,
             time: self.time,
-            defers_when_late: self.defers_when_late,
+            must_judge: self.must_judge,
             layer: Arc::clone(&self.layer),
             jobs: self.jobs.clone(),
         }
@@ -225,13 +227,15 @@ impl<L: ?Sized> Clone for Placed<L> {
 pub(crate) struct Protecting {
     pub(crate) name: &'static str,
     pub(crate) protection: Box<dyn AnyProtection>,
+    /// How often its code failed.
+    pub(crate) panics: AtomicU64,
 }
 
 /// What a layer is before the jobs of the filter are there.
 struct Added<L: ?Sized> {
     name: &'static str,
     time: Duration,
-    defers_when_late: bool,
+    must_judge: bool,
     layer: Arc<L>,
 }
 
@@ -240,7 +244,7 @@ impl<L: ?Sized> Added<L> {
         Placed {
             name: self.name,
             time: self.time.min(SPAM_LAYER_TIME_MAX),
-            defers_when_late: self.defers_when_late,
+            must_judge: self.must_judge,
             layer: self.layer,
             jobs: jobs.of_one_layer(),
         }
@@ -268,7 +272,7 @@ impl ServerRound {
         self.0.push(Added {
             name: L::NAME,
             time: L::TIME,
-            defers_when_late: L::DEFERS_WHEN_LATE,
+            must_judge: L::MUST_JUDGE,
             layer: Arc::new(layer),
         });
         self
@@ -292,7 +296,7 @@ impl AccountRound {
         self.0.push(Added {
             name: L::NAME,
             time: L::TIME,
-            defers_when_late: false,
+            must_judge: false,
             layer: Arc::new(layer),
         });
         self
@@ -362,6 +366,7 @@ impl Layers {
         self.protection = Some(Protecting {
             name: P::NAME,
             protection: Box::new(protection),
+            panics: AtomicU64::new(0),
         });
         self
     }

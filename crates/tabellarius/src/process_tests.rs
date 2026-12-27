@@ -4315,6 +4315,14 @@ fn a_panicking_handler_ends_its_connection_alone() {
     for field in ["conn_id=", "peer=peer-", "process_tests.rs"] {
         assert!(line.contains(field), "{line}");
     }
+    // The guide has the operator compare the places.
+    let guide = include_str!("../../../docs/operations/interim-host.md");
+    for (said, logged) in [
+        ("`internal failure: a panic`", "internal failure: a panic"),
+        ("the field `place`", "place="),
+    ] {
+        assert!(guide.contains(said) && line.contains(logged), "{line}");
+    }
 }
 
 // ---------------------------------------------------------------------------

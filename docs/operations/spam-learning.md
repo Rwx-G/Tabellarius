@@ -111,10 +111,11 @@ The figures are kept for 400 days, and go with the account. Moves made before th
 | `tabellarius_spam_not_learned_total` | the messages moved that were not learned, by `cause`: they were gone before (`gone_before`), one day had more than an account learns (`over_the_bound`), or a fault in the server kept it from reading them (`unreadable`) |
 | `tabellarius_spam_keywords_total` | the changes of `$Junk` and `$NotJunk`, by `label` |
 
-Three alerts are about it. In each case the log of the server says why:
+Four alerts are about it. In each case the log of the server says why:
 
 - `spam-learning`: for a day at least, the filter could read nothing of what is done in some accounts. It tries again every five minutes, and the alert ends once it can.
 - `spam-layer` that names the `learner`: work on a message never ends. The message teaches nothing and the others do. When no thread is left the filter learns nothing more until the server starts again: what is moved waits, and is learned then. Only what is read together with two such messages of one account is given up, about 1,000 moves at most (`unreadable`), or they would take every thread again after each start. Restart the server when it suits, and report it: it is a defect.
+- `spam-layer-panics` that names the `learner`: the filter fails on some messages, again and again. They teach nothing, and the others do. It is a defect: report it.
 - `consumer-lag` that names `spam-learner`: an account has 100,000 changes the filter did not read. It comes long after the first one.
 
 The numbers are in `crates/types/src/limits.rs`, under `SPAM_LEARNER_`, `SPAM_LEARNED_`, `SPAM_VOTES_`, `SPAM_TEXT_`, `SPAM_VOTED_`, `SPAM_KEPT_`, `SPAM_LEFT_`, `SPAM_ALONE_`, `SPAM_OBVIOUS_`, `SPAM_VOTERS_MIN_`, `SPAM_METRIC_` and `SPAM_MOVED_`.

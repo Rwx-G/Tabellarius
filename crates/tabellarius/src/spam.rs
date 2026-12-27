@@ -1,6 +1,7 @@
 //! The spam filter of the server: the layers it has, the thresholds it reads
 //! from the settings, what is counted of it, and the row of each refusal.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use tabellarius_spam::reputation::Reputation;
 use tabellarius_spam::statistics::{AccountStatistics, forget_the_others, refresh_the_others};
 use tabellarius_spam::{
     AccountRound, Connection, Decision, Files, Filter, Greylist, Greylisting, HardSignal,
-    InvalidLayers, KnownCorrespondents, LayerFailure, LayerThreads, Layers, MessageContent,
+    InvalidLayers, KnownCorrespondents, LayerFailure, LayerHealth, Layers, MessageContent,
     OrdinarySigns, Pictures, RefusalReason, Rejection, Relationship, SenderAuthentication,
     SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound, Texts, log_rejection,
 };
@@ -24,12 +25,12 @@ use tabellarius_store::Store;
 use tabellarius_types::Clock;
 use tabellarius_types::actor::Actor;
 use tabellarius_types::address_key::AddressKey;
-use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink, HeldEffect};
+use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink, HeldEffect, PanicEffect};
 use tabellarius_types::clock::DAY_MS;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX, SPAM_HELD_CHECK_INTERVAL,
-    SPAM_RESTART_INTERVAL, SPAM_RESTART_TOLD_FOR, SPAM_SERVER_REFRESH_DELAY,
+    GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX, SPAM_HELD_CHECK_INTERVAL, SPAM_PANICS_TOLD,
+    SPAM_PANICS_TOLD_FOR, SPAM_RESTART_INTERVAL, SPAM_RESTART_TOLD_FOR, SPAM_SERVER_REFRESH_DELAY,
     SPAM_SERVER_REFRESH_INTERVAL,
 };
 use tabellarius_types::peer::source_network;
@@ -233,7 +234,8 @@ pub(crate) async fn learn_together(
     }
 }
 
-/// Tells the operator of work on a message that never ends. It returns when the server
+/// Tells the operator of work on a message that never ends, and of a layer whose code
+/// fails again and again. It returns when the server
 /// has to start again, which gives it back its threads: once none is left for a layer
 /// that mail may not go without.
 pub(crate) async fn watch_layers<R: Reading>(
@@ -241,19 +243,24 @@ pub(crate) async fn watch_layers<R: Reading>(
     learner: Arc<Learner<R>>,
     stops: Stops,
 ) {
+    let mut panics = Panics::default();
     loop {
-        let threads: Vec<_> = delivery.threads_of_layers().collect();
-        let of_layers = threads.iter().map(|of| (of.layer, effect(of)));
-        let of_learner = learner.threads();
+        let layers: Vec<_> = delivery.health_of_layers().collect();
+        let of_layers = layers.iter().map(|of| (of.layer, effect(of)));
+        let of_learner = learner.health();
         let told = effect(&of_learner).map(|effect| match effect {
             HeldEffect::None => effect,
             _ => HeldEffect::NothingLearned,
         });
         tell_of_threads(of_layers.chain([(of_learner.layer, told)]), &*stops.alerts);
         tell_of_learning(learner.not_learning(), &*stops.alerts);
+        let runs_for = stops.clock.monotonic().saturating_sub(stops.started);
+        let of_layers = layers.iter().map(|of| (of, on_panic(of)));
+        let all = of_layers.chain([(&of_learner, PanicEffect::NotLearned)]);
+        panics.tell(all, runs_for, &*stops.alerts);
         stops.forget_the_old();
-        let puts_off = |of: &LayerThreads| of.are_held && of.defers;
-        if let Some(of) = threads.iter().find(|of| puts_off(of))
+        let puts_off = |of: &LayerHealth| of.are_held && of.defers;
+        if let Some(of) = layers.iter().find(|of| puts_off(of))
             && stops.may_stop()
         {
             match stops.note_one().await {
@@ -271,6 +278,58 @@ pub(crate) async fn watch_layers<R: Reading>(
             }
         }
         sleep(SPAM_HELD_CHECK_INTERVAL).await;
+    }
+}
+
+/// What becomes of the messages the code of a layer fails on.
+const fn on_panic(of: &LayerHealth) -> PanicEffect {
+    match of.defers {
+        true => PanicEffect::PutOff,
+        false => PanicEffect::JudgedWithout,
+    }
+}
+
+/// The failures of the code of each layer that are told of.
+#[derive(Default)]
+struct Panics(HashMap<&'static str, Panicked>);
+
+#[derive(Default)]
+struct Panicked {
+    /// How often it did since the server started.
+    count: u64,
+    /// Those of them that count together.
+    recent: u64,
+    /// When the last one was seen, or the start: an alert of the server before this one
+    /// stays open for as long.
+    last: Duration,
+}
+
+impl Panics {
+    /// `runs_for` is how long the server has run.
+    fn tell<'a>(
+        &mut self,
+        layers: impl IntoIterator<Item = (&'a LayerHealth, PanicEffect)>,
+        runs_for: Duration,
+        alerts: &dyn AlertSink,
+    ) {
+        for (of, effect) in layers {
+            let layer = of.layer;
+            let known = self.0.entry(layer).or_default();
+            if runs_for.saturating_sub(known.last) >= SPAM_PANICS_TOLD_FOR {
+                known.recent = 0;
+                alerts.clear(&AlertKey::spam_layer_panics(layer));
+            }
+            let more = of.panics - known.count;
+            if more == 0 {
+                continue;
+            }
+            known.count = of.panics;
+            known.recent += more;
+            known.last = runs_for;
+            if known.recent >= SPAM_PANICS_TOLD {
+                alerts.raise(Alert::SpamLayerPanics { layer, effect });
+            }
+        }
     }
 }
 
@@ -353,15 +412,15 @@ impl Stops {
 }
 
 /// What becomes of the mail for the threads of a layer; none when it has them all.
-const fn effect(of: &LayerThreads) -> Option<HeldEffect> {
+const fn effect(of: &LayerHealth) -> Option<HeldEffect> {
     match of {
-        LayerThreads {
+        LayerHealth {
             are_held: true,
             defers: true,
             ..
         } => Some(HeldEffect::PutOff),
-        LayerThreads { are_held: true, .. } => Some(HeldEffect::JudgedWithout),
-        LayerThreads { are_lost: true, .. } => Some(HeldEffect::None),
+        LayerHealth { are_held: true, .. } => Some(HeldEffect::JudgedWithout),
+        LayerHealth { are_lost: true, .. } => Some(HeldEffect::None),
         _ => None,
     }
 }
@@ -585,10 +644,11 @@ mod tests {
     #[test]
     fn the_operator_is_told_of_each_layer_without_a_thread() {
         let alerts = tabellarius_types::alert::RecordingAlerts::default();
-        let of = |layer, are_lost, are_held, defers| LayerThreads {
+        let of = |layer, are_lost, are_held, defers| LayerHealth {
             layer,
             are_lost,
             are_held,
+            panics: 0,
             defers,
         };
         let threads = [
@@ -677,6 +737,60 @@ mod tests {
                 connection.query_row(count, [], |row| row.get::<_, i64>(0))
             });
         assert_eq!(left.await.expect("read"), 0);
+    }
+
+    /// One alert once it repeats, for as long as it does and a while after, also when
+    /// the server started again meanwhile.
+    #[test]
+    fn the_operator_is_told_of_a_layer_that_fails_again() {
+        const A_MOMENT: Duration = Duration::from_secs(1);
+        let mut panics = Panics::default();
+        let key = AlertKey::spam_layer_panics("files");
+        // How often it failed, when, and whether that raises the alert or ends it.
+        for (count, at, is_raised, is_cleared) in [
+            (0, Duration::ZERO, false, false),
+            (0, SPAM_PANICS_TOLD_FOR - A_MOMENT, false, false),
+            (0, SPAM_PANICS_TOLD_FOR, false, true),
+            (SPAM_PANICS_TOLD - 1, SPAM_PANICS_TOLD_FOR, false, true),
+            // Too late to count with those before.
+            (SPAM_PANICS_TOLD, 2 * SPAM_PANICS_TOLD_FOR, false, true),
+            (
+                2 * SPAM_PANICS_TOLD - 1,
+                3 * SPAM_PANICS_TOLD_FOR - A_MOMENT,
+                true,
+                false,
+            ),
+            (
+                2 * SPAM_PANICS_TOLD - 1,
+                4 * SPAM_PANICS_TOLD_FOR - 2 * A_MOMENT,
+                false,
+                false,
+            ),
+            (
+                2 * SPAM_PANICS_TOLD - 1,
+                4 * SPAM_PANICS_TOLD_FOR - A_MOMENT,
+                false,
+                true,
+            ),
+        ] {
+            let alerts = tabellarius_types::alert::RecordingAlerts::default();
+            let of = LayerHealth {
+                layer: "files",
+                are_lost: false,
+                are_held: false,
+                panics: count,
+                defers: true,
+            };
+            panics.tell([(&of, on_panic(&of))], at, &alerts);
+            let raised = Alert::SpamLayerPanics {
+                layer: "files",
+                effect: PanicEffect::PutOff,
+            };
+            let raised = Vec::from_iter(is_raised.then_some(raised));
+            assert_eq!(alerts.raised(), raised, "{count} at {at:?}");
+            let cleared = Vec::from_iter(is_cleared.then(|| key.clone()));
+            assert_eq!(alerts.cleared(), cleared, "{count} at {at:?}");
+        }
     }
 
     /// Not twice within a while, whatever the clock does, and only when somebody starts

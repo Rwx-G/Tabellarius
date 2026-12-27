@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_mime::MethodResult;
+use tabellarius_store::StoreError;
 use tabellarius_types::limits::{
     SPAM_LAYER_NAME_MAX_BYTES, SPAM_SIGNAL_DETAIL_MAX_BYTES, SPAM_SIGNAL_NAME_MAX_BYTES,
     SPAM_SIGNALS_PER_LAYER_MAX,
@@ -56,6 +57,17 @@ causes! {
     Lost = "lost",
     /// It is one of an account, and the recipients lead to none here.
     NoAccount = "no-account",
+}
+
+/// Why a layer has no answer when the store gave it this error. Its code runs on a thread
+/// of the store: what fails there is a failure of its own, which the operator is told of.
+impl From<StoreError> for Cause {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::BlockingJobPanicked => Self::Panicked,
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 /// Something a layer found in a message.
@@ -508,6 +520,15 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_read_that_panics_is_no_store_that_cannot_be_read() {
+        assert_eq!(
+            Cause::from(StoreError::BlockingJobPanicked),
+            Cause::Panicked
+        );
+        assert_eq!(Cause::from(StoreError::Closed), Cause::Unavailable);
+    }
 
     #[test]
     fn the_most_the_layers_find_takes_what_is_counted_for_it() {

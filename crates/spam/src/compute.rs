@@ -11,12 +11,14 @@
 //! waited for it for long enough it counts as lost, and another job has its place:
 //! that is so for [`SPAM_THREADS_LOST_MAX`] of them, and the next ones keep theirs.
 
+use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use tabellarius_store::{Blocking, StoreError};
+use tabellarius_store::Blocking;
 use tabellarius_types::limits::{
     SPAM_COMPUTE_AT_ONCE, SPAM_LONG_COMPUTE_AT_ONCE, SPAM_SHORT_WORK_TIME, SPAM_THREADS_LOST_MAX,
 };
@@ -283,6 +285,7 @@ impl AllJobs {
             long: Lane::of_one_layer(&self.long),
             lost: Arc::clone(&self.lost),
             is_missed: Arc::default(),
+            panics: Arc::default(),
         }
     }
 }
@@ -295,6 +298,8 @@ pub(crate) struct LayerJobs {
     lost: Arc<LostThreads>,
     /// Whether a message was judged without the layer since a lane is held.
     is_missed: Arc<AtomicBool>,
+    /// How often the code of the layer failed.
+    panics: Arc<AtomicU64>,
 }
 
 impl LayerJobs {
@@ -307,6 +312,15 @@ impl LayerJobs {
     /// Notes that there was no thread for the layer, and never will be.
     pub(crate) fn are_missed(&self) {
         self.is_missed.store(true, Ordering::SeqCst);
+    }
+
+    /// Notes that the code of the layer failed, on a thread or off it.
+    pub(crate) fn panicked(&self) {
+        self.panics.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn panics(&self) -> u64 {
+        self.panics.load(Ordering::Relaxed)
     }
 
     /// Whether messages are judged without the layer, for work that never ends has every
@@ -507,6 +521,35 @@ impl Drop for AtWork<'_> {
     }
 }
 
+/// Whether a task that asks something for a layer panicked. The layer is judged by what it
+/// found all the same: whoever counts its failures takes this one from here.
+#[derive(Clone, Default)]
+pub(crate) struct SidePanic(Arc<AtomicBool>);
+
+impl SidePanic {
+    pub(crate) fn note(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether there was one since it was last asked.
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
+    }
+
+    /// Does `work`, whose panic is noted before anybody sees its task end.
+    pub(crate) async fn watch<T>(self, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        let watched = poll_fn(|context| {
+            let polled = catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(context)));
+            polled.unwrap_or_else(|panic| {
+                self.note();
+                resume_unwind(panic)
+            })
+        });
+        watched.await
+    }
+}
+
 /// Runs the work of one layer on the blocking pool, for one message.
 #[derive(Clone)]
 pub struct Compute {
@@ -515,6 +558,7 @@ pub struct Compute {
     jobs: LayerJobs,
     client: Client,
     question: Arc<Question>,
+    side_panic: SidePanic,
 }
 
 impl Compute {
@@ -548,7 +592,13 @@ impl Compute {
                 clocked: Mutex::new(clocked),
                 changed,
             }),
+            side_panic: SidePanic::default(),
         }
+    }
+
+    /// Where a panic of what the layer has done in other tasks is noted.
+    pub(crate) fn side_panic(&self) -> &SidePanic {
+        &self.side_panic
     }
 
     /// When the layer is given up, as things stand.
@@ -701,8 +751,7 @@ impl Compute {
         drop(waiting);
         match done {
             Ok(done) => Ok(done.ok()),
-            Err(StoreError::BlockingJobPanicked) => Err(Cause::Panicked),
-            Err(_) => Err(Cause::Unavailable),
+            Err(error) => Err(error.into()),
         }
     }
 }
@@ -718,14 +767,19 @@ mod tests {
     /// A job under way in the short lane, for a layer of its own.
     async fn job(all: &AllJobs) -> Arc<Job> {
         let of_layer = all.of_one_layer();
+        job_in(&of_layer, of_layer.short.clone()).await
+    }
+
+    /// One in this `lane` of a layer.
+    async fn job_in(of_layer: &LayerJobs, lane: Lane) -> Arc<Job> {
         let client = Client::default();
-        let own = of_layer.short.own.turn(client).await.expect("a turn");
-        let shared = of_layer.short.all.turn(client).await.expect("a turn");
+        let own = lane.own.turn(client).await.expect("a turn");
+        let shared = lane.all.turn(client).await.expect("a turn");
         Arc::new(Job {
             phase: Mutex::new(Phase::UnderWay),
             is_over: Arc::default(),
-            lane: of_layer.short.clone(),
-            lost: of_layer.lost,
+            lane,
+            lost: Arc::clone(&of_layer.lost),
             turns: Mutex::new(Some((own, shared))),
         })
     }
@@ -758,6 +812,56 @@ mod tests {
         jobs[0].ends();
         assert!(!all.short.are_held());
         assert!(all.short.turn(Client::default()).await.is_ok());
+    }
+
+    /// A layer whose own places are gone is held, whoever has the others. One that shares
+    /// a lane that is held is so only when a message was judged without it.
+    #[tokio::test(start_paused = true)]
+    async fn a_layer_is_held_by_its_own_work_or_when_it_is_missed() {
+        for in_the_long_lane in [false, true] {
+            let all = AllJobs::losing(0, HELD_AFTER);
+            let (layer, other) = (all.of_one_layer(), all.of_one_layer());
+            let lane = |of: &LayerJobs| match in_the_long_lane {
+                true => of.long.clone(),
+                false => of.short.clone(),
+            };
+            let own = job_in(&layer, lane(&layer)).await;
+            own.is_left_alone();
+            assert!(!layer.are_held());
+            tokio::time::advance(HELD_AFTER).await;
+            assert!(layer.are_held() && layer.never_end());
+            assert!(!other.are_held() && !other.never_end());
+            own.ends();
+            assert!(!layer.are_held() && !layer.never_end());
+        }
+        let (all, jobs, ..) = after_all_were_left(0).await;
+        let layer = all.of_one_layer();
+        assert!(all.short.are_held() && !layer.are_held());
+        layer.are_missed();
+        assert!(layer.are_held() && !layer.never_end());
+        for job in jobs {
+            job.ends();
+        }
+        // It is forgotten with that.
+        assert!(!layer.are_held() && !layer.is_missed.load(Ordering::SeqCst));
+    }
+
+    /// Work somebody waits for is never lost, nor more of it than may be.
+    #[tokio::test(start_paused = true)]
+    async fn only_work_left_alone_is_lost() {
+        for (most, is_left_alone, is_lost) in [(1, false, false), (0, true, false), (1, true, true)]
+        {
+            let all = AllJobs::losing(most, HELD_AFTER);
+            let job = job(&all).await;
+            if is_left_alone {
+                job.is_left_alone();
+            }
+            job.is_lost();
+            assert_eq!(*lock(&job.phase) == Phase::Lost, is_lost);
+            let count = usize::from(is_lost);
+            assert_eq!(all.lost.count.load(Ordering::SeqCst), count);
+            assert_eq!(lock(&job.turns).is_none(), is_lost);
+        }
     }
 
     /// The first one that counts as lost gives its place to who waits, at once, and only

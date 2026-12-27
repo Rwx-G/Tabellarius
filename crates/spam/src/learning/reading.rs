@@ -23,7 +23,7 @@ use crate::author::AuthorProof;
 use crate::compute::{Budget, Compute, Lender, Stopped, now as instant};
 use crate::content::Content;
 use crate::facts::Facts;
-use crate::filter::LayerThreads;
+use crate::filter::LayerHealth;
 use crate::findings::Cause;
 use crate::statistics::{Said, Tokens, signing};
 use crate::turns::Client;
@@ -42,13 +42,14 @@ const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(
 const THREADS: usize = SPAM_THREADS_LOST_MAX + 1;
 
 impl<R: Reading> Learner<R> {
-    /// How it goes with the threads the messages are read on. Once none is left the
+    /// How it goes with the messages it reads, and with their threads. Once none is left the
     /// accounts wait, until the server starts again.
-    pub fn threads(&self) -> LayerThreads {
-        LayerThreads {
+    pub fn health(&self) -> LayerHealth {
+        LayerHealth {
             layer: NAME,
             are_lost: self.jobs.never_end(),
             are_held: self.jobs.are_held(),
+            panics: self.jobs.panics(),
             defers: false,
         }
     }
@@ -96,6 +97,9 @@ impl<R: Reading> Learner<R> {
                 Ok(Some(tokens)) => return Ok(Ok(tokens)),
                 Ok(None) => {}
                 Err(cause @ (Cause::Late | Cause::Panicked)) => {
+                    if cause == Cause::Panicked {
+                        self.jobs.panicked();
+                    }
                     tracing::error!(%account, ?message, ?cause, "a message cannot be read to learn from it: it teaches nothing");
                     self.unreadable.add(account, message, cause == Cause::Late);
                     return Ok(Err(Counted::Unreadable));

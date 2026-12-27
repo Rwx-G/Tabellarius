@@ -43,6 +43,8 @@ struct Asker {
     asked: Mutex<Vec<[u8; 32]>>,
     /// Gives no answer.
     hangs: bool,
+    /// Its code fails.
+    breaks: bool,
     /// How often it was asked about a domain.
     domains: AtomicUsize,
 }
@@ -88,6 +90,7 @@ impl Ask for Asker {
                 }
                 Question::Address(_) => panic!("no layer here asks about an address"),
             };
+            assert!(!self.breaks, "made to panic");
             if self.hangs {
                 std::future::pending::<()>().await;
             }
@@ -1224,6 +1227,20 @@ async fn the_policy_does_not_wait_for_the_services() {
     let stage = setup.stage().await;
     let project = made::zip_of(&["index.js"]);
     assert_eq!(stage.points(&attached("a.zip", &project)).await, 6);
+}
+
+/// The message is judged by what the policy finds, and not put off: the operator is told.
+#[tokio::test]
+async fn a_lookup_that_panics_is_counted_once_and_puts_nothing_off() {
+    let mut setup = Setup::asking(&[], &[]);
+    setup.asker.breaks = true;
+    let stage = setup.stage().await;
+    let project = attached("a.zip", &made::zip_of(&["index.js"]));
+    let verdict = stage.judge(&project, Refusals::Made).await;
+    assert!(!verdict.is_deferred && verdict.unjudged_by.is_empty());
+    let health = stage.filter.health().next().expect("the layer");
+    assert_eq!((health.layer, health.panics), (Files::NAME, 1));
+    assert_eq!(stage.points(&project).await, 6);
 }
 
 /// A page with a text nobody sees and a link that shows another domain.

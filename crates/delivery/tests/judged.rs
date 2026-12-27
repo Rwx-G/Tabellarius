@@ -782,13 +782,16 @@ async fn a_deferred_message_leaves_nothing_behind_and_may_come_again() {
     let layers = Layers::none().then_server(scoring().with(Greylist));
     let site = Site::new("deferred", manual(), layers).await;
     let deferred = site.deliver(1).await.expect_err("deferred");
-    assert!(matches!(deferred, DeliveryError::Deferred), "{deferred:?}");
+    assert!(
+        matches!(&deferred, DeliveryError::Deferred(layers) if layers.is_empty()),
+        "{deferred:?}"
+    );
     assert!(deferred.is_temporary());
     let deferred = site.receive(1, 2, Box::new(|| true)).await;
     assert!(
         matches!(
             deferred,
-            Err(ReceiveError::NotDelivered(DeliveryError::Deferred))
+            Err(ReceiveError::NotDelivered(DeliveryError::Deferred(_)))
         ),
         "{deferred:?}"
     );

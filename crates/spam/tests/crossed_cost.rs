@@ -12,7 +12,7 @@ use std::env;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crossed::{Crossed, cost_of};
+use crossed::{Crossed, cost_of, cost_to_show};
 use memory::peak_of;
 use tabellarius_types::limits::spam_text_memory_bytes;
 
@@ -27,7 +27,7 @@ const SLACK: usize = 256 * 1024;
 /// more are tried.
 const SIZE: usize = 128 << 10;
 
-/// How long each of the three costs is looked for, unless [`SECONDS`] says otherwise.
+/// How long each of the costs is looked for, unless [`SECONDS`] says otherwise.
 const LOOKED_FOR: Duration = Duration::from_secs(60);
 const SECONDS: &str = "TABELLARIUS_CROSSED_SECONDS";
 
@@ -84,7 +84,7 @@ fn search() {
     type Measure = fn(&[u8]) -> f64;
     let milliseconds = |time: Duration| time.as_secs_f64() * 1e3;
     let most_of_memory = spam_text_memory_bytes(SIZE) + SLACK;
-    let measures: [(&str, Measure, f64); 3] = [
+    let measures: [(&str, Measure, f64); 4] = [
         (
             "ms in all",
             |mail| cost_of(mail).all.as_secs_f64() * 1e3,
@@ -93,6 +93,15 @@ fn search() {
         (
             "ms without a look",
             |mail| cost_of(mail).stretch.as_secs_f64() * 1e3,
+            milliseconds(STRETCH),
+        ),
+        (
+            "ms without a look, to show it",
+            |mail| {
+                let page = std::str::from_utf8(mail).expect("text");
+                let (_, page) = page.split_once("\r\n\r\n").expect("a header");
+                cost_to_show(page).stretch.as_secs_f64() * 1e3
+            },
             milliseconds(STRETCH),
         ),
         (

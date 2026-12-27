@@ -102,12 +102,12 @@ where
     Server(Box::new(judge), PhantomData)
 }
 
-/// One that is never evaluated, and has to be in time.
+/// One that is never evaluated, and has to be.
 struct Awaited(Cause);
 
 impl ServerLayer for Awaited {
     const NAME: &'static str = "awaited";
-    const DEFERS_WHEN_LATE: bool = true;
+    const MUST_JUDGE: bool = true;
 
     async fn judge(
         &self,
@@ -524,7 +524,7 @@ async fn work_that_never_stops_costs_its_layer_and_no_other() {
 
 /// The threads of `judge`, by layer: whether some are lost, whether none is left.
 fn threads(judge: &Judge) -> Vec<(bool, bool)> {
-    let threads = judge.filter.threads();
+    let threads = judge.filter.health();
     threads.map(|of| (of.are_lost, of.are_held)).collect()
 }
 
@@ -599,7 +599,7 @@ async fn the_threads_that_can_be_lost_are_counted() {
     // The operator is told of each of them, whoever holds the threads.
     let is_missed = |cause: &Option<&str>| *cause == held;
     let explained: Vec<_> = causes(&verdict.findings).iter().map(is_missed).collect();
-    let told: Vec<_> = judge.filter.threads().map(|of| of.are_held).collect();
+    let told: Vec<_> = judge.filter.health().map(|of| of.are_held).collect();
     assert_eq!(told, explained);
     // The store has its other threads.
     let other = judge.site.store().run_blocking(|| ());
@@ -618,6 +618,54 @@ async fn work_that_fails_is_a_panic_of_its_layer() {
     for _ in 0..3 {
         let verdict = timeout(SOON, judge.one()).await.expect("in time");
         assert_eq!(causes(&verdict.findings), [Some("panicked")]);
+    }
+}
+
+/// One that has to judge, and whose code fails: on a thread, or off it.
+struct Breaks {
+    on_a_thread: bool,
+}
+
+impl ServerLayer for Breaks {
+    const NAME: &'static str = "breaks";
+    const MUST_JUDGE: bool = true;
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &ServerFindings,
+        compute: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        assert!(self.on_a_thread, "on purpose");
+        let failed = compute.run(|_| -> Result<ServerReport, _> { panic!("on purpose") });
+        failed.await
+    }
+}
+
+/// Whoever finds what a reader fails on has nothing accepted with it. The operator can
+/// be told of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_a_layer_that_must_judge_fails_on_is_deferred() {
+    for on_a_thread in [true, false] {
+        let round = ServerRound::new()
+            .with(Breaks { on_a_thread })
+            .with(finds::<First>(points(0)));
+        let name = format!("breaks-{on_a_thread}");
+        let judge = Judge::with(&name, Layers::none().then_server(round)).await;
+        for count in 1..=2 {
+            let verdict = timeout(SOON, judge.one()).await.expect("in time");
+            assert_eq!(causes(&verdict.findings), [Some("panicked"), None]);
+            assert!(verdict.is_deferred && verdict.refusal.is_none());
+            assert_eq!(
+                verdict.unjudged_by,
+                [LayerFailure {
+                    layer: Breaks::NAME,
+                    cause: Cause::Panicked
+                }]
+            );
+            let panics: Vec<_> = judge.filter.health().map(|of| of.panics).collect();
+            assert_eq!(panics, [count, 0]);
+        }
     }
 }
 
@@ -802,6 +850,11 @@ async fn a_protection_that_panics_or_is_late_leaves_the_message_in_junk() {
         for failures in [verdict.failures, copy.failures] {
             assert_eq!(failures, [LayerFailure { layer, cause }]);
         }
+        // Once for the message, and twice for the copy, whose account is asked again.
+        let count = if panics { 3 } else { 0 };
+        let health = judge.filter.health();
+        let health: Vec<_> = health.map(|of| (of.layer, of.panics)).collect();
+        assert_eq!(health, [(First::NAME, 0), (layer, count)]);
     }
 }
 
@@ -1059,9 +1112,9 @@ async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused()
             assert!(copy.record.withheld_deferral && copy.record.withheld.is_none());
         }
     }
-    // A layer that has to judge defers what it has no time or no thread for, and
-    // nothing for any other cause. What it might have refused, it refuses whoever the
-    // author is: a proven friend is told to come again as well.
+    // A layer that has to judge defers what it does not, whatever the cause. What it
+    // might have refused, it might have whoever the author is: a proven friend is told to
+    // come again as well.
     for &cause in Cause::ALL {
         for (refusals, protects, proof) in [
             (Refusals::Made, false, ALIGNED),
@@ -1080,10 +1133,9 @@ async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused()
             );
             let judge = Judge::with(&name, layers).await;
             let verdict = judge.message(&[1], refusals).await;
-            let is_late = matches!(cause, Cause::Late | Cause::Held);
-            let expected = is_late && refusals == Refusals::Made;
+            let expected = refusals == Refusals::Made;
             assert_eq!(verdict.is_deferred, expected, "{name}");
-            let expected = is_late && refusals == Refusals::Withheld;
+            let expected = refusals == Refusals::Withheld;
             assert_eq!(verdict.findings.withheld_deferral(), expected, "{name}");
         }
     }
@@ -1635,7 +1687,7 @@ async fn work_left_behind_is_counted_at_once() {
                 verdict = judge.one() => Some(verdict),
                 () = ends => None,
             };
-            let is_held = judge.filter.threads().any(|layer| layer.are_held);
+            let is_held = judge.filter.health().any(|layer| layer.are_held);
             let causes = verdict.as_ref().map(|verdict| causes(&verdict.findings));
             let late = (!is_dropped).then(|| vec![Some("late")]);
             assert_eq!((causes, is_held), (late, true), "{name}");
@@ -1692,6 +1744,37 @@ async fn the_texts_of_a_message_are_read_once_for_all_its_layers() {
     assert_eq!(purse.available_permits(), memory);
 }
 
+/// How far the clock of [`SlowPurse`] goes at once.
+const TICK: Duration = Duration::from_millis(10);
+
+/// Memory to read a page with that is there only once the time of the work is over,
+/// however fast the machine is: at the end of the short lane, then at that of [`Quick`]
+/// in the long one, and at the end of the short lane for whoever comes next.
+struct SlowPurse {
+    purse: Purse,
+    ticks: Arc<AtomicUsize>,
+    readings: AtomicUsize,
+}
+
+impl Lender for SlowPurse {
+    fn lend(&self, bytes: usize) -> Option<Borrowed> {
+        // Asked for first, by each work that reads.
+        if bytes == SPAM_CONTENT_MAX_BYTES {
+            let time = match self.readings.fetch_add(1, Ordering::SeqCst) {
+                1 => Quick::TIME,
+                _ => SPAM_SHORT_WORK_TIME,
+            };
+            let ticks = || self.ticks.load(Ordering::SeqCst);
+            // The work is told a little after it began, and by a task.
+            let end = ticks() + (time.as_millis() / TICK.as_millis()) as usize + 5;
+            while ticks() < end {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        self.purse.lend(bytes)
+    }
+}
+
 /// A page nobody had the time for costs the message that time once: the other layers
 /// are late as well, at once, and nobody takes it for an empty one.
 #[tokio::test]
@@ -1702,18 +1785,22 @@ async fn a_page_there_was_no_time_for_is_not_read_again() {
         .then_server(ServerRound::new().with(reads_texts::<Second>(&given)))
         .then_server(ServerRound::new().with(reads_texts::<Third>(&given)));
     let mut judge = Judge::with("reads-too-long", layers).await;
-    let purse = Purse(Arc::new(tokio::sync::Semaphore::new(64 * 1024 * 1024)));
-    judge.filter = judge.filter.borrowing_from(Arc::new(purse));
-    // Seconds of a build that is not optimized, while the clock runs much faster.
-    let page = "<style>p{color:red}</style>".to_owned() + &"<p>a<b>b</b>".repeat(80_000);
-    let bytes = format!("Content-Type: text/html\r\n\r\n{page}").into_bytes();
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let lender = SlowPurse {
+        purse: Purse(Arc::new(tokio::sync::Semaphore::new(64 * 1024 * 1024))),
+        ticks: Arc::clone(&ticks),
+        readings: AtomicUsize::new(0),
+    };
+    judge.filter = judge.filter.borrowing_from(Arc::new(lender));
+    let bytes = b"Content-Type: text/html\r\n\r\n<p>a<b>b</b>".to_vec();
     let message = Arc::new(tabellarius_mime::read(&bytes));
     let mail = Arc::new(Mail::new(bytes, message, Arc::default()));
     by_hand(async {
         let began = now();
         let goes_by = async {
             loop {
-                pass(Duration::from_millis(10)).await;
+                pass(TICK).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
             }
         };
         let verdict = tokio::select! {

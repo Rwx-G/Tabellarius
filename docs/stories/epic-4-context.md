@@ -19,7 +19,7 @@ Inbound mail is checked, scored by layers that explain themselves, and filed or 
 - **No backscatter:** nothing is ever sent to the sender of external mail once it is accepted.
 - **`postmaster` and `abuse`** are exempt from content refusal, in a transaction of their own.
 - **Known correspondents** with aligned authentication are never refused nor filed to Junk, but for a hard signal.
-- **Failure:** a layer that panics, is late or cannot get its answer is not evaluated, counted, and never blocks the message.
+- **Failure:** a layer that panics, is late or cannot get its answer is not evaluated and counted, and the others judge the message. One that must judge it (`MUST_JUDGE`: files, authentication) has the message come again instead.
 - **Privacy:** only a digest or a queried name leaves the host, as the catalog of each service discloses. No address, subject or link in a metric; the peer in the rejection log is pseudonymized.
 - **Throughput:** 10 messages a second on 2 cores with the filter on. **Memory:** idle under 256 MB in all; every table, cache and pool has its row in `types::limits`.
 - **Untrusted bytes:** each parser has a fuzz target with seeds and limits from `types::limits`. `mime` stays pure.

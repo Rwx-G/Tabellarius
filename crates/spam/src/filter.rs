@@ -5,6 +5,7 @@ use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -58,6 +59,9 @@ pub struct MessageVerdict {
     pub is_deferred: bool,
     /// The layers that were not evaluated.
     pub failures: Vec<LayerFailure>,
+    /// Those of them that [must judge it](crate::ServerLayer::MUST_JUDGE): it is
+    /// deferred for any of them, unless it is refused or `refusals` are withheld.
+    pub unjudged_by: Vec<LayerFailure>,
 }
 
 /// What becomes of the copy of one account.
@@ -75,27 +79,30 @@ pub struct AccountVerdict {
     pub failures: Vec<LayerFailure>,
 }
 
-/// The threads of a layer. Work on a message that does not stop when it is told keeps
-/// its thread, and only a restart gives it back.
+/// What went wrong with a layer since the server started. Work on a message that does
+/// not stop when it is told keeps its thread, and only a restart gives it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LayerThreads {
+pub struct LayerHealth {
     /// The name of the layer.
     pub layer: &'static str,
     /// Whether work of it never ends. Another thread takes its place, for a few.
     pub are_lost: bool,
     /// Whether there is none left for it: messages are judged without it, or deferred
-    /// when it is one that [defers](crate::ServerLayer::DEFERS_WHEN_LATE).
+    /// when it is one that [must judge them](crate::ServerLayer::MUST_JUDGE).
     pub are_held: bool,
+    /// How often its code failed on a message or a copy.
+    pub panics: u64,
     /// Whether it is such a layer.
     pub defers: bool,
 }
 
-fn threads_of<L: ?Sized>(layer: &Placed<L>) -> LayerThreads {
-    LayerThreads {
+fn health_of<L: ?Sized>(layer: &Placed<L>) -> LayerHealth {
+    LayerHealth {
         layer: layer.name,
         are_lost: layer.jobs.never_end(),
         are_held: layer.jobs.are_held(),
-        defers: layer.defers_when_late,
+        panics: layer.jobs.panics(),
+        defers: layer.must_judge,
     }
 }
 
@@ -151,6 +158,7 @@ where
     let mut answers: Vec<_> = layers.iter().map(|_| Err(Cause::Late)).collect();
     let mut tasks = JoinSet::new();
     let mut asked = HashMap::new();
+    let mut side_panics = Vec::new();
     let changed = Arc::new(Notify::new());
     // The rest is for the rounds that follow.
     let began = now();
@@ -164,6 +172,7 @@ where
             (may_wait_until, end),
             Arc::clone(&changed),
         );
+        side_panics.push(compute.side_panic().clone());
         let task = tasks.spawn(judging(Arc::clone(&layer.layer), compute.clone()));
         asked.insert(
             task.id(),
@@ -195,9 +204,13 @@ where
             }
         }
     }
-    for (layer, answer) in layers.iter().zip(&answers) {
+    for ((layer, answer), side_panic) in layers.iter().zip(&answers).zip(&side_panics) {
         if matches!(answer, Err(Cause::Held)) {
             layer.jobs.are_missed();
+        }
+        // Once for a message, whatever failed.
+        if side_panic.take() || matches!(answer, Err(Cause::Panicked)) {
+            layer.jobs.panicked();
         }
     }
     answers
@@ -278,12 +291,21 @@ impl Filter {
         self
     }
 
-    /// How it goes with the threads of each layer.
-    pub fn threads(&self) -> impl Iterator<Item = LayerThreads> {
+    /// How it goes with each layer, and with the protection.
+    pub fn health(&self) -> impl Iterator<Item = LayerHealth> {
         let server = self.rounds.server.iter().flatten();
-        let server = server.map(threads_of);
+        let server = server.map(health_of);
         let account = self.rounds.account.iter().flatten();
-        server.chain(account.map(threads_of))
+        let protection = self.rounds.protection.iter();
+        // It has no thread to lose.
+        let protection = protection.map(|asked| LayerHealth {
+            layer: asked.name,
+            are_lost: false,
+            are_held: false,
+            panics: asked.panics.load(Ordering::Relaxed),
+            defers: false,
+        });
+        server.chain(account.map(health_of)).chain(protection)
     }
 
     fn means<'a>(&'a self, pool: &'a Blocking, mail: &Mail) -> Means<'a> {
@@ -304,8 +326,9 @@ impl Filter {
     /// little, and a forger the most. Nobody is asked when authentication says
     /// that the author is forged: a flood of such mail opens no account. A hard
     /// signal needs no question either. Nor does a message that a layer which
-    /// [must judge it](crate::ServerLayer::DEFERS_WHEN_LATE) had no time or no thread
-    /// for: that one might have refused it whoever the author is, and it is deferred.
+    /// [must judge it](crate::ServerLayer::MUST_JUDGE) did not, for want
+    /// of time or of a thread, or since its code failed: that one might have refused it
+    /// whoever the author is, and it is deferred.
     ///
     /// It takes [`SPAM_EVALUATION_TIME_MAX`] at most. Dropped, it leaves
     /// nothing behind but work that does not stop when it is told.
@@ -320,7 +343,7 @@ impl Filter {
         let means = self.means(pool, mail);
         let mut findings = Arc::new(ServerFindings::default());
         let mut failed = Vec::new();
-        let mut is_unjudged = false;
+        let mut unjudged_by = Vec::new();
         for layers in &self.rounds.server {
             let answers = ask(layers, &means, end, |layer, compute| {
                 let (mail, earlier) = (Arc::clone(mail), Arc::clone(&findings));
@@ -330,8 +353,12 @@ impl Filter {
             failed.extend(failures(layers, &answers));
             let together = Arc::make_mut(&mut findings);
             for (layer, answer) in layers.iter().zip(answers) {
-                let is_missing = matches!(answer, Err(Cause::Late | Cause::Held));
-                is_unjudged |= is_missing && layer.defers_when_late;
+                if let (true, Err(cause)) = (layer.must_judge, &answer) {
+                    unjudged_by.push(LayerFailure {
+                        layer: layer.name,
+                        cause: *cause,
+                    });
+                }
                 together.add(layer.name, answer);
             }
         }
@@ -355,6 +382,7 @@ impl Filter {
         } else {
             false
         };
+        let comes_again = !unjudged_by.is_empty() || is_deferred && !is_protected;
         let is_withheld = is_protected || refusals == Refusals::Withheld;
         if is_withheld {
             let together = Arc::make_mut(&mut findings);
@@ -363,16 +391,15 @@ impl Filter {
                 is_for_the_score,
                 is_protected,
             });
-            together.withheld_deferral =
-                found.is_none() && (is_unjudged || is_deferred && !is_protected);
+            together.withheld_deferral = found.is_none() && comes_again;
         }
         let refusal = found.filter(|_| !is_withheld);
-        let comes_again = is_unjudged || is_deferred && !is_protected;
         MessageVerdict {
             is_deferred: refusal.is_none() && refusals == Refusals::Made && comes_again,
             findings,
             refusal,
             failures: failed,
+            unjudged_by,
         }
     }
 
@@ -535,6 +562,9 @@ impl Filter {
         };
         let answer = asked.protection.standing(mail, account, findings);
         let answer = answer_in_time(answer, time, end).await;
+        if answer == Err(Cause::Panicked) {
+            asked.panics.fetch_add(1, Ordering::Relaxed);
+        }
         answer.map_err(|cause| LayerFailure {
             layer: asked.name,
             cause,

@@ -3358,7 +3358,15 @@ pub const SPAM_RESTART_TOLD_FOR: Duration = Duration::from_secs(DAY_SECONDS);
 
 const _: () = assert!(SPAM_RESTART_TOLD_FOR.as_secs() > SPAM_RESTART_INTERVAL.as_secs());
 
-/// How often it is looked for work of a spam layer that never ends.
+/// How often the code of a spam layer fails before the operator has an alert: a message
+/// put off for it comes again, so one that always fails is told of at its second try.
+pub const SPAM_PANICS_TOLD: u64 = 2;
+
+/// How long that alert stays open after the last time. Failures further apart are not
+/// counted together.
+pub const SPAM_PANICS_TOLD_FOR: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// How often it is looked for work of a spam layer that never ends, or that failed.
 pub const SPAM_HELD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The clients a lane of the spam filter knows the last turn of, and their networks.

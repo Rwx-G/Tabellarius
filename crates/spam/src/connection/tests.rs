@@ -24,6 +24,7 @@ use tokio::time::{sleep, timeout};
 
 use super::*;
 use crate::authentication::UNAUTHENTICATED;
+use crate::compute::SidePanic;
 use crate::decision::Thresholds;
 use crate::filter::{Filter, MessageVerdict, Refusals};
 use crate::greylist::Client;
@@ -85,6 +86,13 @@ pub(crate) enum Zone {
     Slow(Duration, Vec<&'static str>),
     Failure,
     Silence,
+    /// The code that asks fails.
+    Broken,
+}
+
+/// Has the code that asks a list fail.
+fn broken() -> (Duration, BlocklistAnswer) {
+    (Duration::MAX, BlocklistAnswer::NotListed)
 }
 
 impl World {
@@ -175,6 +183,7 @@ impl Ask for World {
             let name = service.name();
             self.asked.lock().expect("held").push((name, about));
             let says = self.lists.lock().expect("held").get(name).cloned();
+            assert!(says != Some(broken()), "made to panic");
             let (after, says) = says.unwrap_or((SOON, BlocklistAnswer::NotListed));
             // What a cache has is there at once.
             if !after.is_zero() {
@@ -195,6 +204,7 @@ impl Resolver for World {
             }
             let records: Vec<_> = match (zone, record_type) {
                 (Some(Zone::Failure), _) => return Found::Unavailable("a fault".to_owned()),
+                (Some(Zone::Broken), _) => panic!("made to panic"),
                 (Some(Zone::Silence), _) => std::future::pending().await,
                 (Some(Zone::Names(names)), RecordType::Ptr) => names
                     .into_iter()
@@ -505,7 +515,7 @@ async fn the_end_of_the_time_keeps_the_name_that_leads_back() {
     stage.world.at(names[1], Zone::Addresses(vec![CLIENT]));
     let resolver = Arc::clone(&stage.world) as Arc<dyn Resolver>;
     let until = now() + CLIENT_NAMES_BEFORE_WAIT / 2;
-    let found = client::reverse_name(resolver, address(CLIENT), until).await;
+    let found = client::reverse_name(resolver, address(CLIENT), until, &SidePanic::default()).await;
     assert_eq!((found, now()), (confirmed(names[1], false), until));
 }
 
@@ -859,6 +869,18 @@ async fn judged(
     talked_early: bool,
     recipients: usize,
 ) -> MessageVerdict {
+    let judged = judged_and_counted(stage, site, check, talked_early, recipients);
+    judged.await.0
+}
+
+/// The same, with how many panics of the layer were counted.
+async fn judged_and_counted(
+    stage: &Stage,
+    site: &Site,
+    check: Option<ClientCheck>,
+    talked_early: bool,
+    recipients: usize,
+) -> (MessageVerdict, u64) {
     let round = ServerRound::new().with(Connection::new(Arc::clone(&stage.reputation)));
     let layers = Layers::none().then_server(round);
     let filter = Filter::new(layers, Thresholds::default).expect("a filter");
@@ -885,7 +907,62 @@ async fn judged(
     };
     let verdict = judged_in_time(judge).await;
     assert_eq!(verdict.failures, []);
-    verdict
+    let health = filter.health().next().expect("the layer");
+    (verdict, health.panics)
+}
+
+/// The message is judged as when nobody answers, and one panic counts for one message.
+#[tokio::test]
+async fn a_task_that_panics_is_counted_for_the_layer() {
+    let site = Site::open("connection-broken").await;
+    tokio::time::pause();
+    let stage = Stage::new(InstallType::Personal).await;
+    let world = &stage.world;
+    let judge = async |check: &ClientCheck| {
+        let check = Some(check.clone());
+        let (verdict, panics) = judged_and_counted(&stage, &site, check, true, 1).await;
+        assert!(!verdict.is_deferred);
+        let signals = signals(&verdict)
+            .into_iter()
+            .map(|(name, ..)| name.to_owned());
+        (signals.collect::<Vec<_>>(), panics)
+    };
+    let reverse = "7.100.51.198.in-addr.arpa";
+
+    // The question about the address, then the one about a name of it.
+    for names in [None, Some("mail.example.com")] {
+        world.at(reverse, Zone::Broken);
+        if let Some(name) = names {
+            world.client_is(&[name]);
+            world.at(name, Zone::Broken);
+        }
+        let check = stage.check();
+        assert_eq!(judge(&check).await, (vec!["talks-early".to_owned()], 1));
+        // It has no part in the next message of the session.
+        assert_eq!(judge(&check).await.1, 0);
+    }
+
+    // A list about the client, whose panic is not lost when it is asked about again.
+    let (after, says) = broken();
+    world.at(reverse, Zone::Failure);
+    world.answer(ZEN, after, says);
+    let check = stage.check();
+    sleep(2 * SOON).await;
+    world.know_nothing_at_once();
+    let again = stage
+        .checks
+        .begin_again(&Peer::direct(address(CLIENT)), &check);
+    let again = again.expect("something to ask");
+    assert_eq!(judge(&again).await, (vec!["talks-early".to_owned()], 1));
+
+    // One about the domains of the message.
+    let (after, says) = broken();
+    world.answer("surbl", after, says);
+    assert_eq!(
+        judge(&stage.check()).await,
+        (vec!["talks-early".to_owned()], 1)
+    );
+    tokio::time::resume();
 }
 
 fn signals(verdict: &MessageVerdict) -> Vec<(&str, Score, Option<&str>)> {

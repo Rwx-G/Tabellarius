@@ -47,8 +47,8 @@
 //! its place. That is so for
 //! [`SPAM_THREADS_LOST_MAX`](tabellarius_types::limits::SPAM_THREADS_LOST_MAX) of them.
 //! Then the layers that need a thread are passed over until work ends, but for those a
-//! message may not be judged without ([`ServerLayer::DEFERS_WHEN_LATE`]): it is deferred.
-//! [`Filter::threads`] says how it stands, for whoever starts the server again.
+//! message may not be judged without ([`ServerLayer::MUST_JUDGE`]): it is deferred.
+//! [`Filter::health`] says how it stands, for whoever starts the server again.
 //!
 //! # The reputation services
 //!
@@ -144,7 +144,7 @@ pub use family::{
     AddSpamText, PruneSpamTexts, RejectionLogError, RemoveSpamText, SpamFamily, SpamOp,
 };
 pub use files::{DangerousFile, FileClass, FilePolicy, FileRule, Files, SCORED_INSTEAD};
-pub use filter::{AccountVerdict, Filter, LayerFailure, LayerThreads, MessageVerdict, Refusals};
+pub use filter::{AccountVerdict, Filter, LayerFailure, LayerHealth, MessageVerdict, Refusals};
 pub use findings::{
     AccountFindings, AccountReport, Cause, JudgedLayer, ServerFindings, ServerReport, Signal,
     Withheld,

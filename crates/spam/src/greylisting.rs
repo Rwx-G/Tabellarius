@@ -150,7 +150,7 @@ async fn attempt(
     let recipients = envelope.recipients.iter().map(String::as_str);
     let sender = envelope.sender.as_deref();
     let attempt = Attempt::new(&store, &check.client(&name), sender, recipients);
-    attempt.map(Some).map_err(|_| Cause::Unavailable)
+    Ok(Some(attempt?))
 }
 
 impl ServerLayer for Greylist {
@@ -176,7 +176,7 @@ impl ServerLayer for Greylist {
             let store = self.0.upgrade().ok_or(Cause::Unavailable)?;
             attempt.patience(&store, at_unix_ms)
         };
-        let patience = reading.await.map_err(|_| Cause::Unavailable)?;
+        let patience = reading.await?;
         // A message is judged once.
         let _ = session.greylisting.told.set(Told {
             attempt,

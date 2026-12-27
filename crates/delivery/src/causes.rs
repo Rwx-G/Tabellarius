@@ -182,7 +182,7 @@ impl Failure {
                 | DeliveryError::NoSuchAccount
                 | DeliveryError::AccountClosed
                 | DeliveryError::Refused(_)
-                | DeliveryError::Deferred
+                | DeliveryError::Deferred(_)
                 | DeliveryError::GivenUp,
             ) => Cause::Database.into(),
         }

@@ -82,10 +82,6 @@ impl Relationship {
     }
 }
 
-fn unavailable(_: StoreError) -> Cause {
-    Cause::Unavailable
-}
-
 /// One of the authors a message names.
 struct Asked {
     /// None for one no address book could have.
@@ -507,9 +503,7 @@ impl AccountLayer for Relationship {
         if let (true, [(asked, _)]) = (is_one, &read.authors[..])
             && let Some(address) = &asked.address
         {
-            history = author_history(&store, account, address)
-                .await
-                .map_err(unavailable)?;
+            history = author_history(&store, account, address).await?;
             if history.is_none() {
                 found.add(signs::AUTHORS_NOT_READ, None);
                 if read.mixes_scripts {
@@ -528,17 +522,17 @@ impl AccountLayer for Relationship {
         for (asked, compared) in read.authors {
             // The others of a message with several authors were not looked up yet.
             let address = asked.address.as_slice();
-            if !is_one && reads.knows_one_of(address).await.map_err(unavailable)? {
+            if !is_one && reads.knows_one_of(address).await? {
                 continue;
             }
             let added = reads.signs(&asked, compared, history, &mut found).await;
-            added.map_err(unavailable)?;
+            added?;
         }
         if found.is_empty() {
             return Ok(AccountReport::new());
         }
         let books = resembling(&store, account, None, read.links.domains()).await;
-        let books = books.map_err(unavailable)?.domains;
+        let books = books?.domains;
         read.links
             .signs(&all_together(read.of_links, books), &mut found);
         if read.mixes_scripts {

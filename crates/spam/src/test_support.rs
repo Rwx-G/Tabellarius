@@ -129,7 +129,7 @@ pub(crate) async fn is_put_off_while_there_is_no_thread(
         let pool = site.store().blocking();
         let judge_this = |mail| filter.judge_message(&pool, mail, &[], Refusals::Made);
         let judge = || judge_this(mail);
-        let is_held = || filter.threads().filter(|of| of.are_held).count();
+        let is_held = || filter.health().filter(|of| of.are_held).count();
         by_hand(async {
             let goes_by = async {
                 loop {
@@ -177,7 +177,7 @@ pub(crate) async fn is_put_off_while_there_is_no_thread(
             match failed.map(|failed| failed.cause) {
                 Some(cause) => {
                     assert_eq!((cause, verdict.is_deferred), (Cause::Held, true));
-                    let mut told = filter.threads();
+                    let mut told = filter.health();
                     assert!(told.any(|of| of.layer == name && of.are_held && of.defers));
                 }
                 // It needed no thread of the long lane.

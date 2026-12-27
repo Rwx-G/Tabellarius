@@ -94,7 +94,7 @@ impl Protection for KnownCorrespondents {
         };
         let store = self.0.upgrade().ok_or(Cause::Unavailable)?;
         let known = tabellarius_pim::is_known(&store, account, author).await;
-        Ok(if known.map_err(|_| Cause::Unavailable)? {
+        Ok(if known? {
             Standing::Known(of_the_server.author_proof())
         } else {
             Standing::NotKnown

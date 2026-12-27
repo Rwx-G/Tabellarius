@@ -209,7 +209,7 @@ impl ServerLayer for Connection {
         &self,
         mail: &Arc<Mail>,
         _earlier: &ServerFindings,
-        _compute: &Compute,
+        compute: &Compute,
     ) -> Result<ServerReport, Cause> {
         let envelope = mail.envelope();
         let Some(session) = &envelope.session else {
@@ -223,9 +223,15 @@ impl ServerLayer for Connection {
         };
         let of_client = async {
             let check = session.client_check.as_ref()?;
-            Some(tokio::join!(check.name(until), check.answers(until)))
+            let found = tokio::join!(check.name(until), check.answers(until));
+            if check.side_panic().take() {
+                compute.side_panic().note();
+            }
+            Some(found)
         };
-        let (said, of_client) = tokio::join!(self.reputation.ask_until(subjects, until), of_client);
+        let side_panic = compute.side_panic();
+        let of_domains = self.reputation.ask_until(subjects, Some(until), side_panic);
+        let (said, of_client) = tokio::join!(of_domains, of_client);
         let (name, of_address) = of_client.unzip();
         let of_domains = said.domains.each.into_iter();
         let evidence = Evidence {

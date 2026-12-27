@@ -6,8 +6,10 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-/// A budget that never ends, and knows how long it was not looked at.
+/// A budget that knows how long it was not looked at. It never ends for who asks
+/// [`Looks::go_on`].
 pub struct Looks {
+    start: Instant,
     last: Cell<Instant>,
     longest: Cell<Duration>,
 }
@@ -15,8 +17,10 @@ pub struct Looks {
 #[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
 impl Looks {
     pub fn new() -> Self {
+        let start = Instant::now();
         Self {
-            last: Cell::new(Instant::now()),
+            start,
+            last: Cell::new(start),
             longest: Cell::new(Duration::ZERO),
         }
     }
@@ -27,6 +31,12 @@ impl Looks {
         let stretch = self.last.get() - last;
         self.longest.set(self.longest.get().max(stretch));
         true
+    }
+
+    /// What work asks that may take `most`, counted from the start of the budget.
+    pub fn go_on_for(&self, most: Duration) -> bool {
+        self.go_on();
+        self.last.get() - self.start < most
     }
 
     /// The longest stretch of `work`, which asks the budget it is given, run again

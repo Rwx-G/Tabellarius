@@ -8,6 +8,8 @@
 //! the one with the most attributes counts. The true tags are among them. The
 //! count is then too high at worst, never too low.
 
+use crate::steps::Steps;
+
 /// Where in a tag a character is, as the tokenizer of the HTML standard has
 /// it (section 13.2.5).
 #[derive(Clone, Copy)]
@@ -63,13 +65,23 @@ const fn after(state: State, byte: u8) -> Option<(State, bool)> {
 }
 
 /// The start of `text` in which no tag has more than `most` attributes. A tag
-/// with more is not whole there, so the parser gives none.
-pub(super) fn bounded(text: &str, most: usize) -> &str {
+/// with more is not whole there, so the parser gives none. `None` once `go_on` says to
+/// stop.
+pub(super) fn bounded<'t>(
+    text: &'t str,
+    most: usize,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Option<&'t str> {
+    let mut steps = Steps::new(usize::MAX, go_on);
     let bytes = text.as_bytes();
     // For each state, the most attributes of a tag that may be in it.
     let mut counts: [Option<usize>; STATES.len()] = [None; STATES.len()];
     let mut at = 0;
     while at < bytes.len() {
+        steps.take(1);
+        if steps.is_stopped() {
+            return None;
+        }
         if counts.iter().all(Option::is_none) {
             let Some(next) = bytes[at..].iter().position(|&byte| byte == b'<') else {
                 break;
@@ -91,7 +103,7 @@ pub(super) fn bounded(text: &str, most: usize) -> &str {
             if let Some((state, is_new)) = after(state, byte) {
                 let count = count + usize::from(is_new);
                 if count > most {
-                    return &text[..text.floor_char_boundary(at)];
+                    return Some(&text[..text.floor_char_boundary(at)]);
                 }
                 let known = &mut next[state as usize];
                 *known = (*known).max(Some(count));
@@ -106,7 +118,7 @@ pub(super) fn bounded(text: &str, most: usize) -> &str {
         counts = next;
         at += 1;
     }
-    text
+    Some(text)
 }
 
 #[cfg(test)]
@@ -137,8 +149,20 @@ mod tests {
             ("<!-- <a b=\" --><a b c d>", "<!-- <a b=\" --><a b c "),
             ("<a title='<b x y z'>", "<a title='<b x y "),
         ] {
-            assert_eq!(bounded(text, 2), wanted, "{text}");
+            assert_eq!(bounded(text, 2, &mut || true), Some(wanted), "{text}");
         }
+    }
+
+    #[test]
+    fn a_long_text_can_be_stopped_while_it_is_looked_at() {
+        let text = "<a b c>".repeat(100_000);
+        let mut asked = 0;
+        let mut go_on = || {
+            asked += 1;
+            asked < 3
+        };
+        assert_eq!(bounded(&text, 2, &mut go_on), None);
+        assert_eq!(asked, 3);
     }
 
     /// The most attributes a tag has, those that repeat a name left out.
@@ -176,7 +200,7 @@ mod tests {
                 .map(|piece| format!("{piece}{}", names.next().expect("a number")))
                 .collect();
             let input = BufferQueue::default();
-            input.push_back(bounded(&text, 2).into());
+            input.push_back(bounded(&text, 2, &mut || true).expect("not stopped").into());
             let tokenizer = Tokenizer::new(Most(Cell::new(0)), TokenizerOpts::default());
             let _ = tokenizer.feed(&input);
             tokenizer.end();

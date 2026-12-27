@@ -16,6 +16,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::lookups::SpfLookups;
 use super::{Outcome, limits};
+use crate::findings::Cause;
 
 /// Starts the checks of senders.
 #[derive(Clone)]
@@ -269,14 +270,16 @@ impl SenderCheck {
         self.0.result.borrow().is_none()
     }
 
-    /// Its result, or a temporary error when there is none at `until`.
-    pub(super) async fn result(&self, until: Instant) -> SenderResult {
+    /// Its result, or a temporary error when there is none at `until`. It fails when its
+    /// code did.
+    pub(super) async fn result(&self, until: Instant) -> Result<SenderResult, Cause> {
         let mut result = self.0.result.clone();
         let found = timeout_at(until, result.wait_for(Option::is_some)).await;
         match found {
-            Ok(Ok(found)) => found.clone().unwrap_or_else(|| self.0.late.clone()),
-            // It took too long, or its code failed.
-            _ => self.0.late.clone(),
+            Ok(Ok(found)) => Ok(found.clone().unwrap_or_else(|| self.0.late.clone())),
+            // Whoever tells it left without a word.
+            Ok(Err(_)) => Err(Cause::Panicked),
+            Err(_) => Ok(self.0.late.clone()),
         }
     }
 }

@@ -172,6 +172,13 @@ pub enum Alert {
         /// What becomes of the messages that need the layer.
         effect: HeldEffect,
     },
+    /// The code of a spam layer fails on messages, again and again.
+    SpamLayerPanics {
+        /// The name of the layer.
+        layer: &'static str,
+        /// What becomes of these messages.
+        effect: PanicEffect,
+    },
     /// The server stops for its service manager to start it again, since no thread was
     /// left for a spam layer mail may not go without.
     SpamRestart {
@@ -198,6 +205,17 @@ pub enum HeldEffect {
     PutOff,
     /// They are judged as before: no message is read any more to learn from it.
     NothingLearned,
+}
+
+/// What becomes of the messages the code of a spam layer fails on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanicEffect {
+    /// They are judged without the layer, or by what it found all the same.
+    JudgedWithout,
+    /// The senders of those it cannot judge are told to come again later.
+    PutOff,
+    /// They are judged as before: nothing is learned from them.
+    NotLearned,
 }
 
 /// The names of a certificate an alert gives one by one: the text of an
@@ -238,6 +256,7 @@ impl Alert {
             Alert::ShadowCopiesMissing { .. } => AlertKey::shadow_copies(),
             Alert::ShadowEndsSoon { .. } => AlertKey::shadow_end(),
             Alert::SpamLayerHeld { layer, .. } => AlertKey::spam_layer(layer),
+            Alert::SpamLayerPanics { layer, .. } => AlertKey::spam_layer_panics(layer),
             Alert::SpamRestart { at_unix_ms } => AlertKey::spam_restart(*at_unix_ms),
             Alert::SpamNotLearning { .. } => AlertKey::spam_learning(),
         }
@@ -264,6 +283,7 @@ impl Alert {
             | Alert::UnusableBlocklistCode { .. }
             | Alert::ShadowCopiesMissing { .. }
             | Alert::ShadowEndsSoon { .. }
+            | Alert::SpamLayerPanics { .. }
             | Alert::SpamRestart { .. }
             | Alert::SpamNotLearning { .. } => false,
         }
@@ -416,6 +436,21 @@ impl fmt::Display for Alert {
                 let told = effect.replace("{}", layer);
                 write!(formatter, "{told}, and report it: it is a defect")
             }
+            Alert::SpamLayerPanics { layer, effect } => {
+                let effect = match effect {
+                    PanicEffect::PutOff => {
+                        "those it cannot judge are put off, and their senders give them up after some days, but for mail to postmaster and abuse, which is taken unjudged"
+                    }
+                    PanicEffect::JudgedWithout => {
+                        "they are judged without it, or by what it found all the same"
+                    }
+                    PanicEffect::NotLearned => "they are judged as before, and teach nothing",
+                };
+                write!(
+                    formatter,
+                    "the spam layer {layer} fails on some messages: {effect}. Other mail is judged as before. It is a defect: report it, with the place the log gives for the panic"
+                )
+            }
             Alert::SpamRestart { at_unix_ms } => write!(
                 formatter,
                 "the server stopped at {} to be started again, for no thread was left for a spam layer mail may not go without. Mail that came meanwhile comes again. That work on a message does not end is a defect: report it. If this comes back, mail is late until it is corrected",
@@ -471,6 +506,8 @@ pub enum AlertKind {
     ShadowEnd,
     /// [`Alert::SpamLayerHeld`].
     SpamLayer,
+    /// [`Alert::SpamLayerPanics`].
+    SpamLayerPanics,
     /// [`Alert::SpamRestart`].
     SpamRestart,
     /// [`Alert::SpamNotLearning`].
@@ -479,7 +516,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 17] = [
+    pub const ALL: [AlertKind; 18] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -495,6 +532,7 @@ impl AlertKind {
         AlertKind::ShadowCopies,
         AlertKind::ShadowEnd,
         AlertKind::SpamLayer,
+        AlertKind::SpamLayerPanics,
         AlertKind::SpamRestart,
         AlertKind::SpamLearning,
     ];
@@ -517,6 +555,7 @@ impl AlertKind {
             AlertKind::ShadowCopies => "shadow-copies",
             AlertKind::ShadowEnd => "shadow-end",
             AlertKind::SpamLayer => "spam-layer",
+            AlertKind::SpamLayerPanics => "spam-layer-panics",
             AlertKind::SpamRestart => "spam-restart",
             AlertKind::SpamLearning => "spam-learning",
         }
@@ -660,6 +699,11 @@ impl AlertKey {
     /// The key of [`Alert::SpamNotLearning`].
     pub fn spam_learning() -> Self {
         Self::new(AlertKind::SpamLearning, "")
+    }
+
+    /// The key of [`Alert::SpamLayerPanics`] for `layer`.
+    pub fn spam_layer_panics(layer: &str) -> Self {
+        Self::new(AlertKind::SpamLayerPanics, layer)
     }
 
     /// The key of [`Alert::SpamRestart`] at `at_unix_ms`; [`AlertKey::restarted_at`]
@@ -882,6 +926,29 @@ mod tests {
         let refused = alert(Some("too many queries")).to_string();
         assert!(refused.contains("refuses to answer this host (too many queries)"));
         assert!(!refused.contains("does not document"), "{refused}");
+    }
+
+    /// Only what is put off has an exception, and the text says it.
+    #[test]
+    fn the_alert_about_a_layer_that_fails_says_what_becomes_of_the_mail() {
+        let alert = |effect| {
+            let layer = "files";
+            Alert::SpamLayerPanics { layer, effect }.to_string()
+        };
+        let put_off = alert(PanicEffect::PutOff);
+        let exception = "but for mail to postmaster and abuse, which is taken unjudged";
+        assert!(
+            put_off.contains("those it cannot judge are put off"),
+            "{put_off}"
+        );
+        assert!(put_off.contains(exception), "{put_off}");
+        // It is stored whole.
+        assert!(put_off.len() <= crate::limits::ALERT_TEXT_MAX_BYTES);
+        for effect in [PanicEffect::JudgedWithout, PanicEffect::NotLearned] {
+            let judged = alert(effect);
+            assert!(judged.contains("they are judged"), "{judged}");
+            assert!(!judged.contains("put off"), "{judged}");
+        }
     }
 
     #[test]

@@ -1732,15 +1732,16 @@ async fn a_message_that_cannot_be_read_costs_itself_alone() {
                 .count(),
             3
         );
-        let threads = learner.threads();
+        let threads = learner.health();
         assert_eq!(threads.are_lost, fault == Fault::NeverEnds);
+        assert_eq!(threads.panics, u64::from(fault == Fault::Panics));
         assert!(!threads.are_held);
         assert!(!learner.step(user, false).await.expect("read"));
         assert_eq!(site.count(Counted::Unreadable), 1, "it was read again");
         learner.step(other, false).await.expect("learned");
         assert_eq!(site.labels(other).await.len(), 1);
         site.memory.ends.store(true, Ordering::Relaxed);
-        until(async || !learner.threads().are_lost).await;
+        until(async || !learner.health().are_lost).await;
     }
 }
 
@@ -1771,11 +1772,11 @@ async fn without_a_thread_the_other_accounts_wait() {
     };
     tokio::join!(learned, time);
     assert_eq!(site.count(Counted::Unreadable), 3);
-    assert!(learner.threads().are_held);
+    assert!(learner.health().are_held);
     let waits = learner.step(other, false).await;
     assert!(matches!(waits, Err(LearningError::NoThread)), "{waits:?}");
     site.memory.ends.store(true, Ordering::Relaxed);
-    until(async || !learner.threads().are_held).await;
+    until(async || !learner.health().are_held).await;
     assert!(!learner.step(other, false).await.expect("learned"));
     assert_eq!(site.labels(other).await.len(), 1);
     // Those of the first are behind it.
@@ -1860,7 +1861,7 @@ async fn what_came_with_the_last_message_waits_for_the_next_start() {
         let still = learner.step(user, false).await;
         assert!(matches!(still, Err(LearningError::NoThread)), "{still:?}");
         site.memory.ends.store(true, Ordering::Relaxed);
-        until(async || !learner.threads().are_lost).await;
+        until(async || !learner.health().are_lost).await;
     }
     site.start_again().await;
     site.memory.ends.store(false, Ordering::Relaxed);

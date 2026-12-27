@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_mime::{
-    Bodies, Content, Disposition, Examined, FileKind, Format, Message, Part, Source,
+    Bodies, BodyError, Content, Disposition, Examined, FileKind, Format, Message, Part, Source,
     TransferEncoding, examine, extension, extension_of_type,
 };
 use tokio::time::timeout;
@@ -113,10 +113,12 @@ impl Files {
             return (report, true);
         }
         let left = compute.until().saturating_duration_since(now());
-        let asked = self.services.ask(Subjects {
+        let subjects = Subjects {
             files: digests,
             ..Subjects::default()
-        });
+        };
+        let side_panic = compute.side_panic();
+        let asked = self.services.ask_until(subjects, None, side_panic);
         // What the policy found does not wait for them.
         let Ok(said) = timeout(left.saturating_sub(TIME_TO_ANSWER), asked).await else {
             return (report, true);
@@ -559,13 +561,13 @@ fn look_at_each(mail: &Mail, may_open: bool, budget: &Budget) -> Result<Looked, 
             continue;
         }
         let is_there = may_open || part.source == Source::Message;
-        if is_there {
-            bodies.open_while(place, &mut || goes_on()).ok_or(Stopped)?;
-        }
-        let file = is_there.then(|| bodies.file(place, &goes_on));
-        let Some(Ok(mut file)) = file else {
-            looked.against.extend(against(message, part, None));
-            continue;
+        let mut file = match is_there.then(|| bodies.file(place, &goes_on)) {
+            Some(Ok(file)) => file,
+            Some(Err(BodyError::Stopped)) => return Err(Stopped),
+            Some(Err(BodyError::NoSuchPart | BodyError::OverBudget)) | None => {
+                looked.against.extend(against(message, part, None));
+                continue;
+            }
         };
         let named = ends(part);
         let named: Vec<&str> = named
@@ -595,9 +597,10 @@ fn digests(mail: &Mail, parts: &[usize], budget: &Budget) -> Result<Vec<FileDige
     let mut digests = Vec::new();
     for &part in parts {
         budget.step()?;
-        bodies.open_while(part, &mut || goes_on()).ok_or(Stopped)?;
-        let Ok(mut file) = bodies.file(part, &goes_on) else {
-            continue;
+        let mut file = match bodies.file(part, &goes_on) {
+            Ok(file) => file,
+            Err(BodyError::Stopped) => return Err(Stopped),
+            Err(BodyError::NoSuchPart | BodyError::OverBudget) => continue,
         };
         let mut hasher = FileHasher::default();
         match file.each_piece(|piece| hasher.update(piece)) {
@@ -637,8 +640,8 @@ fn scored(report: ServerReport, against: &[DangerousFile]) -> ServerReport {
 impl ServerLayer for Files {
     const NAME: &'static str = "files";
 
-    /// Whoever makes it late would have a program taken.
-    const DEFERS_WHEN_LATE: bool = true;
+    /// Whoever makes it late, or fail, would have a program taken.
+    const MUST_JUDGE: bool = true;
 
     async fn judge(
         &self,

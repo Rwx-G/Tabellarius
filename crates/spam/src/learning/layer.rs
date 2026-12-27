@@ -138,12 +138,12 @@ impl AccountLayer for Votes {
             Some(sender) => said(&store, account.id, sender).await,
             None => Ok(Said::default()),
         };
-        let said = said.map_err(|_| Cause::Unavailable)?;
+        let said = said?;
         let listed = match text {
             Some(text) => nearest(&store, text, ListedBy::Users).await,
             None => Ok(None),
         };
-        let is_text_listed = listed.map_err(|_| Cause::Unavailable)?.is_some();
+        let is_text_listed = listed?.is_some();
         let of_others = of_others(said, (self.enough)(), is_text_listed);
         let report = judge(said, of_others, ordinary::left(of_the_server, earlier));
         let taken_off = AccountStatistics::taken_off_for_words(earlier);

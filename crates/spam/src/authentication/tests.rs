@@ -32,7 +32,7 @@ use super::*;
 use crate::author::{AlignedBy, AuthorProof};
 use crate::compute::{Borrowed, Lender, now};
 use crate::decision::{Decision, Thresholds};
-use crate::filter::{Filter, MessageVerdict, Refusals};
+use crate::filter::{Filter, LayerFailure, MessageVerdict, Refusals};
 use crate::layer::{Account, Layers, ServerRound};
 use crate::mail::{Envelope, Session};
 use crate::refusal::{HardSignal, RefusalReason};
@@ -58,6 +58,8 @@ fn key() -> Ed25519Key {
 struct Zone {
     texts: BTreeMap<String, String>,
     slow: HashMap<String, Duration>,
+    /// The name whose lookup panics.
+    failing: Option<&'static str>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -94,6 +96,7 @@ impl Resolver for Zone {
     fn resolve<'x>(&'x self, name: &'x str, record_type: RecordType) -> ResolverFuture<'x> {
         Box::pin(async move {
             let name = name.trim_end_matches('.');
+            assert_ne!(Some(name), self.failing, "on purpose");
             self.asked
                 .lock()
                 .expect("not poisoned")
@@ -969,12 +972,18 @@ async fn the_check_of_a_sender_goes_on_alone_and_stops_with_its_transaction() {
     let client = from_client(None).client;
     let begin = || checks(&zone).begin(&client, Some("x@example.com"), &name("mail.example.org"));
     let check = begin();
-    let result = check.result(sleep(SOON).deadline()).await;
+    let result = check
+        .result(sleep(SOON).deadline())
+        .await
+        .expect("no panic");
     assert_eq!(result.outcome, Outcome::Pass);
     assert_eq!(zone.asked(), ["example.com", "a.example.com"]);
 
     let check = begin();
-    let now = check.result(sleep(Duration::ZERO).deadline()).await;
+    let now = check
+        .result(sleep(Duration::ZERO).deadline())
+        .await
+        .expect("no panic");
     assert_eq!(now.outcome, Outcome::TempError);
     let other = check.clone();
     drop(check);
@@ -985,6 +994,36 @@ async fn the_check_of_a_sender_goes_on_alone_and_stops_with_its_transaction() {
     drop(begin());
     sleep(Duration::from_millis(250)).await;
     assert!(zone.asked().len() <= 5, "{:?}", zone.asked());
+}
+
+/// Code that fails for SPF, or for a key that is asked for ahead, is a failure of the
+/// layer: it is counted, and the message is put off.
+#[tokio::test]
+async fn a_lookup_that_panics_is_a_failure_of_the_layer() {
+    let mail = signed(&message("a@example.com"), "example.com", &["From"]);
+    for failing in ["example.com", "s._domainkey.example.com"] {
+        let zone = Zone {
+            failing: Some(failing),
+            ..Zone::default()
+        };
+        let judge = Judge::over(&format!("panics-{failing}"), zone, "").await;
+        let pool = judge.site.store().blocking();
+        let mail = Judge::mail(&mail, from_client(Some("x@example.com")));
+        for count in 1..=2 {
+            let judged = judge
+                .filter
+                .judge_message(&pool, &mail, &[], Refusals::Made);
+            let verdict = judged.await;
+            let failure = LayerFailure {
+                layer: SenderAuthentication::NAME,
+                cause: Cause::Panicked,
+            };
+            assert_eq!(verdict.unjudged_by, [failure], "{failing}");
+            assert!(verdict.is_deferred, "{failing}");
+            let panics: Vec<_> = judge.filter.health().map(|of| of.panics).collect();
+            assert_eq!(panics, [count], "{failing}");
+        }
+    }
 }
 
 /// Checks whose nameservers are silent keep nobody waiting for long, and one that
@@ -1007,7 +1046,10 @@ async fn a_silent_nameserver_leaves_its_turn_to_who_waits() {
     };
     // It has all its time when nobody waits.
     let check = begin("slow.example");
-    let result = check.result(sleep(SOON).deadline()).await;
+    let result = check
+        .result(sleep(SOON).deadline())
+        .await
+        .expect("no panic");
     assert_eq!(result.outcome, Outcome::Pass);
 
     let silent: Vec<_> = (0..SENDER_CHECKS_AT_ONCE)
@@ -1015,7 +1057,10 @@ async fn a_silent_nameserver_leaves_its_turn_to_who_waits() {
         .collect();
     for _ in 0..2 {
         let check = begin("example.com");
-        let result = check.result(sleep(SOON).deadline()).await;
+        let result = check
+            .result(sleep(SOON).deadline())
+            .await
+            .expect("no panic");
         assert_eq!(result.outcome, Outcome::Pass);
     }
     sleep(SENDER_CHECK_TURN_TIME).await;
@@ -1071,7 +1116,10 @@ async fn a_check_whose_records_take_too_much_is_a_permanent_error() {
     ] {
         let sender = format!("x@{domain}");
         let check = checks.begin(&client, Some(&sender), &name("mail.example.org"));
-        let result = check.result(sleep(SOON).deadline()).await;
+        let result = check
+            .result(sleep(SOON).deadline())
+            .await
+            .expect("no panic");
         assert_eq!(result.outcome, expected, "{domain}");
     }
 }
@@ -1105,7 +1153,10 @@ async fn a_check_has_the_records_of_spf_alone() {
             Arc::new(ManualClock::new(AT)),
         );
         let check = checks.begin(&client, Some("x@example.com"), &name("mail.example.org"));
-        let result = check.result(sleep(SOON).deadline()).await;
+        let result = check
+            .result(sleep(SOON).deadline())
+            .await
+            .expect("no panic");
         assert_eq!(result.outcome, expected, "{texts:?}");
     }
 }
@@ -1117,7 +1168,10 @@ async fn a_sender_without_a_domain_has_no_spf() {
     for sender in ["x", "x@", "x@[192.0.2.1]", "x@example.com."] {
         let client = from_client(None).client;
         let check = checks(&zone).begin(&client, Some(sender), &name("mail.example.org"));
-        let result = check.result(sleep(SOON).deadline()).await;
+        let result = check
+            .result(sleep(SOON).deadline())
+            .await
+            .expect("no panic");
         assert_eq!(
             (result.outcome, result.domain),
             (Outcome::None, None),

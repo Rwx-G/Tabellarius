@@ -107,7 +107,8 @@ fn check_labels(message: &Message, bytes: &[u8]) {
         let senders = (&message.from, &message.sender, &message.reply_to);
         let recipients = (&message.to, &message.cc, &message.bcc);
         let texts = (&message.subject, senders, recipients);
-        let shown = format!("{texts:?} {parts:#?}");
+        // A byte order mark says how a text is written, and is none of it.
+        let shown = format!("{texts:?} {parts:#?}").replace(r"\u{feff}", "");
         // A label in a text is another one there.
         let shown = with_unknown_labels(shown.as_bytes());
         String::from_utf8_lossy(&shown).into_owned()
@@ -127,7 +128,8 @@ fn labels(line: &[u8]) -> impl Iterator<Item = Range<usize>> {
 }
 
 /// Whether what looks like a label in `line` may be something else: a part
-/// of a text in base64, or of a boundary.
+/// of a text in base64, of a boundary, or of a value of RFC 2231, whose charset
+/// may read these bytes as other characters.
 fn may_be_no_label(line: &[u8]) -> bool {
     let is_base64 = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=');
     let is_boundary = line.trim_ascii_start().starts_with(b"--");
@@ -136,6 +138,7 @@ fn may_be_no_label(line: &[u8]) -> bool {
         is_boundary
             || line.get(label.end).is_some_and(is_base64)
             || before.last().is_some_and(u8::is_ascii_alphanumeric)
+            || (before.windows(2).any(|pair| pair == b"*=") && !before.ends_with(b"*="))
             || before.ends_with(b"?b?")
             || before.ends_with(b"?B?")
     })

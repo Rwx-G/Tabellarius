@@ -1,21 +1,25 @@
-//! A server whose spam filter never ends with some messages: a defect nobody knows.
+//! A server whose spam filter never ends with some messages, and fails on others: defects
+//! nobody knows.
 
 use tabellarius_spam::{Cause, Compute, Mail, ServerFindings, ServerLayer, ServerReport};
 use tabellarius_types::limits::{
-    SPAM_EVALUATION_TIME_MAX, SPAM_HELD_AFTER, SPAM_HELD_CHECK_INTERVAL, SPAM_THREADS_LOST_MAX,
+    SPAM_EVALUATION_TIME_MAX, SPAM_HELD_AFTER, SPAM_HELD_CHECK_INTERVAL, SPAM_PANICS_TOLD,
+    SPAM_THREADS_LOST_MAX,
 };
 
 use super::*;
 
 /// The subject of a message whose work never ends.
 const SUBJECT: &str = "endless";
+/// That of one the code of the layer fails on.
+const FAILS: &str = "fails";
 
 /// A layer mail may not go without, with a defect.
 pub(in crate::process_tests) struct Endless;
 
 impl ServerLayer for Endless {
     const NAME: &'static str = "endless";
-    const DEFERS_WHEN_LATE: bool = true;
+    const MUST_JUDGE: bool = true;
 
     async fn judge(
         &self,
@@ -25,7 +29,9 @@ impl ServerLayer for Endless {
     ) -> Result<ServerReport, Cause> {
         let mail = Arc::clone(mail);
         let read = compute.run(move |_| {
-            let is_endless = mail.message().subject == SUBJECT;
+            let subject = &mail.message().subject;
+            assert!(subject != FAILS, "on purpose");
+            let is_endless = subject == SUBJECT;
             if is_endless {
                 loop {
                     std::thread::park();
@@ -57,6 +63,7 @@ fn is_told(site: &Site, text: &str) -> bool {
     lines.windows(2).any(is_it)
 }
 
+/// A message the layer fails on is put off each time, and told of once that repeats.
 /// Work that never ends costs a thread, and the next one takes the last: then mail is
 /// put off, never accepted without the layer, and the server stops for its service
 /// manager to start it again, with an alert. Not once more so soon after: it stays, and
@@ -81,6 +88,15 @@ fn a_server_without_threads_stops_and_starts_with_them_again() {
         let mut server = start_child(&site, ENDLESS, None);
         server.wait_ready();
         assert_eq!(is_told(&site, "the server stopped at"), !is_first);
+        if is_first {
+            const TOLD: &str = "fails on some messages: those it cannot judge are put off";
+            for _ in 0..SPAM_PANICS_TOLD {
+                assert!(!is_told(&site, TOLD));
+                assert!(reply_to(FAILS, at).starts_with("451 "));
+            }
+            assert!(reply_to(HELLO, at).starts_with("250 "));
+            until("the failures are told of", &mut || is_told(&site, TOLD));
+        }
         for _ in 0..SPAM_THREADS_LOST_MAX {
             assert!(reply_to(SUBJECT, at).starts_with("451 "));
             until("mail is judged again", &mut || {

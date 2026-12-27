@@ -348,7 +348,7 @@ impl ServerLayer for Texts {
         let report = ServerReport::new().tell(Facts::new().of_text(hash));
         let store = self.0.upgrade().ok_or(Cause::Unavailable)?;
         let nearest = nearest(&store, hash, ListedBy::Operator).await;
-        Ok(match nearest.map_err(|_| Cause::Unavailable)? {
+        Ok(match nearest? {
             Some((listed, distance)) => {
                 let detail = format!("{distance} from {listed}");
                 report.signal(LISTED, KNOWN_TEXT, Some(&detail))

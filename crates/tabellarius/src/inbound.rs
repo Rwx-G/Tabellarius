@@ -45,7 +45,7 @@ use tabellarius_smtp::{
     Returned, Server, ShadowCopy, Site, TURNED_AWAY, serve,
 };
 use tabellarius_spam::shadow::Missed;
-use tabellarius_spam::{ClientCheck, ClientChecks, SenderCheck, SenderChecks};
+use tabellarius_spam::{ClientCheck, ClientChecks, LayerFailure, SenderCheck, SenderChecks};
 use tabellarius_store::{SpoolReader, Store};
 use tabellarius_tls::ServerTls;
 use tabellarius_types::host::DomainName;
@@ -306,7 +306,20 @@ impl Deliveries {
             // As it should be, and no row of the rejection log: a sender the
             // filter does not know yet comes back, and a flood of them would
             // take the place of the refusals.
-            Some(Err(ReceiveError::NotDelivered(DeliveryError::Deferred))) => {
+            Some(Err(ReceiveError::NotDelivered(DeliveryError::Deferred(layers)))) => {
+                if !layers.is_empty() {
+                    // Nothing else tells of it: the metrics have no message, and nothing of
+                    // it is kept.
+                    let layers = layers
+                        .iter()
+                        .map(|LayerFailure { layer, cause }| format!("{layer} ({})", cause.name()));
+                    let layers = layers.collect::<Vec<_>>().join(", ");
+                    tracing::warn!(
+                        id,
+                        layers,
+                        "a message is put off that a spam layer did not judge"
+                    );
+                }
                 self.rejections.metrics.count_deferral();
                 note_patience(false).await;
                 Outcome::Deferred
@@ -387,7 +400,7 @@ fn outcome_of(error: &ReceiveError) -> Outcome {
             // It was closed after the peer named it, or all of them were.
             DeliveryError::AccountClosed => Outcome::Refused,
             DeliveryError::Refused(refused) => rejected(refused),
-            DeliveryError::Deferred => Outcome::Deferred,
+            DeliveryError::Deferred(_) => Outcome::Deferred,
             // Too late, or the server stops: the sender tries again.
             DeliveryError::GivenUp => Outcome::Temporary,
             // Its account answers when the sender tries again.

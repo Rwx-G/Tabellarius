@@ -326,7 +326,7 @@ impl Site {
             .await
         {
             Ok(Receipt::Delivered(_)) => true,
-            Err(ReceiveError::NotDelivered(DeliveryError::Deferred)) => false,
+            Err(ReceiveError::NotDelivered(DeliveryError::Deferred(_))) => false,
             other => panic!("{other:?}"),
         }
     }

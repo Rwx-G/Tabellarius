@@ -30,6 +30,8 @@ struct Services {
     are_silent: AtomicBool,
     /// This one never does.
     silent: Option<&'static str>,
+    /// The code that asks this one fails.
+    broken: Option<&'static str>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -68,6 +70,7 @@ impl Ask for Services {
         Box::pin(async move {
             let asked = format!("{} {domain}", service.name());
             self.asked.lock().expect("held").push(asked);
+            assert!(self.broken != Some(service.name()), "made to panic");
             if self.are_silent.load(Ordering::Relaxed) || self.silent == Some(service.name()) {
                 std::future::pending::<()>().await;
             }
@@ -244,6 +247,23 @@ async fn the_worst_domain_counts_once_and_the_services_are_named() {
         ["one.example", "two.example"]
     );
     assert!(stage.judge(TEXT).await.signals().is_empty());
+}
+
+/// What the other service says counts, as when one gives no answer.
+#[tokio::test]
+async fn a_lookup_that_panics_is_counted_for_the_layer() {
+    let services = Services {
+        listed: vec![("spamhaus-dbl", "one.example")],
+        broken: Some("surbl"),
+        ..Services::default()
+    };
+    let stage = Stage::with("content-broken", services).await;
+    let findings = stage.judge(&to(&["one.example", "two.example"])).await;
+    let detail = "one.example: spamhaus-dbl";
+    assert_eq!(named(&findings)[0], ("link-listed", 400, Some(detail)));
+    assert_eq!(named(&findings)[1].2, Some("surbl"));
+    let panics: Vec<_> = stage.filter.health().map(|of| of.panics).collect();
+    assert_eq!(panics, [1]);
 }
 
 /// Each service has each name once, and nothing else of the message.

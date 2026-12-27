@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use tabellarius_store::{Store, StoreError, encode_payload};
+use tabellarius_store::{Store, encode_payload};
 use tabellarius_types::limits::{SPAM_EXAMPLES_ENOUGH, SPAM_TOKENS_KEPT_MESSAGES};
 use tokio::sync::OnceCell;
 
@@ -202,10 +202,6 @@ pub(crate) fn signing(store: &Weak<Store>) -> impl Fn(&[u8]) -> [u8; 32] + '_ {
     }
 }
 
-fn unavailable(_: StoreError) -> Cause {
-    Cause::Unavailable
-}
-
 /// What a verdict says of `judgement`, made with `examples` of the account.
 fn detail(judgement: &Judgement, probability: f64, examples: Counts) -> String {
     let mut detail = format!(
@@ -235,14 +231,14 @@ impl AccountLayer for AccountStatistics {
         // Those of an account that was there before them. It has none to build
         // them of, unless a later build changed how they are made.
         let built = build_counts(&store, account.id).await;
-        built.map_err(unavailable)?;
+        built?;
         let own = totals(&store, account.id).await;
-        let own = own.map_err(unavailable)?.ok_or(Cause::Unavailable)?;
+        let own = own?.ok_or(Cause::Unavailable)?;
         let is_enough = own.spam.min(own.wanted) >= SPAM_EXAMPLES_ENOUGH;
         let has = if is_enough || !(self.reads_the_others)() {
             Has::default()
         } else {
-            server::labels(&store).await.map_err(unavailable)?
+            server::labels(&store).await?
         };
         // Nothing can be compared with nothing.
         if (own.spam == 0 && !has.spam) || (own.wanted == 0 && !has.wanted) {
@@ -259,8 +255,8 @@ impl AccountLayer for AccountStatistics {
             server::supplement(&store, &tokens, has).await
         };
         let (known, others) = tokio::join!(learned(&store, account.id, &tokens), others);
-        let known = known.map_err(unavailable)?.ok_or(Cause::Unavailable)?;
-        let others = others.map_err(unavailable)?;
+        let known = known?.ok_or(Cause::Unavailable)?;
+        let others = others?;
         drop(store);
         let examples = known.examples;
         let judged = compute.run(move |_| Ok(judge(&tokens, &known, &others)));

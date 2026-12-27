@@ -29,7 +29,7 @@ context:
 - **Protection.** Before a refusal for the score alone, a `Protection` is asked for each account. One that protects, or cannot answer, has the message accepted; accounts without protection file it to Junk. It also caps a protected account below Junk. Hard signals pass over it.
 - **Decision,** one pure function: a withheld hard signal or "file to Junk" gives Junk; else protection gives the Inbox; else a withheld score refusal, or a score at or above the threshold, gives Junk.
 - **`postmaster` and `abuse`:** the first recipient taken sets the class of the transaction, by `Step::Reserved`. A recipient of the other class gets the `452 4.5.3` that exists. For the reserved class every refusal is withheld.
-- **Failure.** A layer that panics or is late is "not evaluated", with its cause, counted and never fatal. Each runs in a task of its own, aborted with the evaluation. The core holds no lock while a layer runs.
+- **Failure.** A layer that panics or is late is "not evaluated", with its cause, counted and never fatal; one that must judge defers the message (4.2). Each runs in a task of its own, aborted with the evaluation. The core holds no lock while a layer runs.
 - **Blocking threads.** A late `compute` ends at its next `step`. One that never calls it keeps its thread: that layer is then skipped until it ends, and at two such jobs in the process no `compute` starts. Their memory stays counted.
 - **Time:** 5 s for a layer at most, 10 s for an evaluation. No place among the readers is held meanwhile, only memory. A stop during an evaluation gives it up with `451`, nothing stored.
 - **Verdict record:** score, both thresholds, signals, layers not evaluated, decision, refusal withheld. At most 8 KiB: the signals with the least weight, whatever their sign, are cut first, those that decide alone last, and it says how many. No text of it in a log or a `Debug` form.
@@ -53,7 +53,7 @@ context:
 | Hard signal to `abuse@` | reserved class | Junk, reason kept as withheld | N/A |
 | `abuse@` then `user01@` | one transaction | second `RCPT` gets `452 4.5.3`, first goes on | sender sends again |
 | Layer panics or is late | others give 7 | Junk; layer not evaluated; counted | N/A |
-| Layer with `DEFERS_WHEN_LATE` is late (added by 4.2) | not refused, not protected | deferred; layer not evaluated; counted | N/A |
+| Layer with `MUST_JUDGE` gives no report (added by 4.2) | not refused | deferred; layer not evaluated; counted | N/A |
 | Rejection log full or failing | a refusal | still refused | error logged, counted by the store |
 | One client floods, another sender is refused once | the same hour | 20 rows of the first, the row of the second, one row that counts the rest | N/A |
 | Killed after the record | several accounts | copies use the server findings of the record | N/A |

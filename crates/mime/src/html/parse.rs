@@ -442,19 +442,19 @@ impl Tree {
         Self::read_while(text, &mut || true).unwrap_or_else(Self::new)
     }
 
-    /// The same, or `None` once `go_on` says to stop: it is asked at each piece.
+    /// The same, or `None` once `go_on` says to stop: it is asked as the text is looked at, and
+    /// at each piece.
     pub(crate) fn read_while(text: &str, go_on: &mut dyn FnMut() -> bool) -> Option<Self> {
         Self::read_within(OF_MESSAGE, text, go_on)
     }
 
     /// The same for a page this crate wrote.
-    pub(super) fn read_again(written: &str) -> Self {
-        // Nothing stops it.
-        Self::read_within(OF_WRITTEN, written, &mut || true).unwrap_or_else(Self::new)
+    pub(super) fn read_again_while(written: &str, go_on: &mut dyn FnMut() -> bool) -> Option<Self> {
+        Self::read_within(OF_WRITTEN, written, go_on)
     }
 
     fn read_within(limits: Limits, text: &str, go_on: &mut dyn FnMut() -> bool) -> Option<Self> {
-        let bounded = bounded(text, HTML_TAG_ATTRIBUTES_MAX);
+        let bounded = bounded(text, HTML_TAG_ATTRIBUTES_MAX, go_on)?;
         let tokenizer = Tokenizer::new(Gate::new(limits), TokenizerOpts::default());
         let input = BufferQueue::default();
         let mut rest = bounded;

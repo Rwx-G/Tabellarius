@@ -6,7 +6,9 @@
 use std::time::Duration;
 
 use looks::Looks;
+use tabellarius_mime::{BlockRemote, Html};
 use tabellarius_spam::content::Content;
+use tabellarius_types::limits::CONTENT_PAGE_CLEANED_IN;
 
 #[path = "../../../mime/tests/support/looks.rs"]
 mod looks;
@@ -254,7 +256,7 @@ impl std::fmt::Display for Crossed {
     }
 }
 
-/// What reading a message took of a processor in all, and the longest it went on without
+/// What work on a page took of a processor in all, and the longest it went on without
 /// asking whether to stop.
 #[derive(Debug, Clone, Copy)]
 pub struct Cost {
@@ -270,6 +272,21 @@ pub fn cost_of(mail: &[u8]) -> Cost {
     let read = Content::of_while(&message, mail, &mut || looks.go_on());
     let all = processor::processor_time() - start;
     assert!(read.is_some(), "nothing stops it");
+    Cost {
+        all,
+        stretch: looks.longest(),
+    }
+}
+
+/// What making `page` safe to show costs. As in the server, the time for it ends.
+pub fn cost_to_show(page: &str) -> Cost {
+    let looks = Looks::new();
+    let start = processor::processor_time();
+    let html = Html::read_while(page, &mut || looks.go_on()).expect("nothing stops it");
+    let _shown = html.clean_while(&mut BlockRemote, &mut || {
+        looks.go_on_for(CONTENT_PAGE_CLEANED_IN)
+    });
+    let all = processor::processor_time() - start;
     Cost {
         all,
         stretch: looks.longest(),

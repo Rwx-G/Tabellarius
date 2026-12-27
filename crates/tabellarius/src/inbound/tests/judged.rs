@@ -398,6 +398,70 @@ async fn a_message_that_is_deferred_is_to_come_again_and_is_no_refusal() {
     }
     let logged = captured.text();
     assert!(!logged.contains("ERROR"), "{logged}");
+    // It was judged.
+    assert!(!logged.contains(PUT_OFF), "{logged}");
+}
+
+/// What the log says of a message that a layer had to judge and did not.
+const PUT_OFF: &str = "a message is put off that a spam layer did not judge";
+
+/// Has to judge every message, and never does.
+struct Guarding<const PANICS: bool>;
+
+impl<const PANICS: bool> ServerLayer for Guarding<PANICS> {
+    const NAME: &'static str = if PANICS { "guards" } else { "waits" };
+    const TIME: Duration = Duration::from_millis(50);
+    const MUST_JUDGE: bool = true;
+
+    async fn judge(
+        &self,
+        _: &Arc<Mail>,
+        _: &ServerFindings,
+        _: &Compute,
+    ) -> Result<ServerReport, Cause> {
+        assert!(!PANICS, "on purpose");
+        std::future::pending().await
+    }
+}
+
+/// Nothing is kept of such a message. The operator finds whose it is by its id, which the
+/// line of its end has beside the peer.
+#[tokio::test]
+async fn the_log_names_a_message_that_is_put_off_unjudged() {
+    const GUIDE: &str = include_str!("../../../../../docs/operations/interim-host.md");
+    assert!(GUIDE.contains(&format!("`{PUT_OFF}`")));
+    let (captured, _guard) = capture();
+    for way in WAYS {
+        let round = ServerRound::new()
+            .with(Guarding::<true>)
+            .with(Guarding::<false>)
+            .with(Broken);
+        let stage = Stage::judged_by(Layers::none().then_server(round)).await;
+        let listening = Listening::start(stage.smtp(PATIENCE)).await;
+        let mut peer = Peer::ready_to_send(listening.at, way).await;
+        let read = captured.text().len();
+        let reply = peer.say(&whole(&text("points 1"))).await;
+        assert!(reply.starts_with("451 4.7.1 "), "{reply}");
+        let logged = captured.text().split_off(read);
+        let line = |what: &str| {
+            let mut lines = logged.lines().filter(|line| line.contains(what));
+            let line = lines.next().unwrap_or_else(|| panic!("{what}: {logged}"));
+            assert_eq!(lines.next(), None);
+            line
+        };
+        let id = |line: &str| {
+            let (_, id) = line.split_once(" id=").expect("an id");
+            id.split(' ').next().expect("a word").to_owned()
+        };
+        let put_off = line(PUT_OFF);
+        // The third one need not judge it.
+        let layers = "layers=\"guards (panicked), waits (late)\"";
+        assert!(put_off.contains(layers), "{put_off}");
+        assert_eq!(id(put_off), id(line("message refused")));
+        drop(peer);
+        listening.stop().await;
+        stage.close().await;
+    }
 }
 
 /// The rows of the hour before midnight are of one day, whenever they are

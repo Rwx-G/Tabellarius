@@ -103,8 +103,10 @@ impl ServerLayer for MessageContent {
                 domains: &names,
                 ..Subjects::default()
             };
-            let until = compute.until() - TIME_TO_ANSWER;
-            let about = self.reputation.ask_until(subjects, until).await.domains;
+            let until = Some(compute.until() - TIME_TO_ANSWER);
+            let side_panic = compute.side_panic();
+            let asked = self.reputation.ask_until(subjects, until, side_panic);
+            let about = asked.await.domains;
             let own = domains(mail);
             let is_own = |domain: &DomainName| {
                 let mut own = own.iter();

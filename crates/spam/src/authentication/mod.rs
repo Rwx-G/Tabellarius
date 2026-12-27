@@ -188,7 +188,7 @@ impl ServerLayer for SenderAuthentication {
     const NAME: &'static str = "authentication";
 
     /// A flood of costly messages would otherwise have a forged one accepted.
-    const DEFERS_WHEN_LATE: bool = true;
+    const MUST_JUDGE: bool = true;
 
     async fn judge(
         &self,
@@ -257,10 +257,15 @@ impl ServerLayer for SenderAuthentication {
                 dmarc(&online, domain, &SenderResult::none(), &[]).await;
             });
         }
-        let sender = sender_check.result(keys_until).await;
-        let all = async { while asked.join_next().await.is_some() {} };
+        let sender = sender_check.result(keys_until).await?;
+        let all = async {
+            while let Some(ended) = asked.join_next().await {
+                ended.map_err(|_| Cause::Panicked)?;
+            }
+            Ok::<_, Cause>(())
+        };
         // What is still asked for then is a temporary error.
-        let _ = timeout_at(keys_until, all).await;
+        timeout_at(keys_until, all).await.unwrap_or(Ok(()))?;
         let signed = {
             let read = Arc::clone(&read);
             let signed = compute.run(move |budget| read.verify(&offline, &known, budget));

@@ -30,9 +30,9 @@
 //!
 //! # What a caller need not know
 //!
-//! A layer gives all it wants to know of one message to [`Reputation::ask`], or to
-//! [`Reputation::ask_until`] when it has less time than a layer has. Everything is
-//! asked at the same time, and is over within that time.
+//! A layer gives all it wants to know of one message at once, with the time by which
+//! it has to know when that is less than a layer has. Everything is asked at the same
+//! time, and is over within that time.
 //! It leaves out what no service is to learn: an address that is not public,
 //! and the domains of this server. It writes each domain as each service holds
 //! it, and asks once about what comes several times.
@@ -79,7 +79,7 @@ use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::compute::now;
+use crate::compute::{SidePanic, now};
 
 /// What an [`Ask`] gives later.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -711,14 +711,8 @@ impl Reputation {
     /// together, that time once more for an address a service would refuse, and a
     /// caller that stops waiting ends the lookups.
     pub async fn ask(self: &Arc<Self>, subjects: Subjects<'_>) -> Said {
-        self.ask_about(subjects, None).await
-    }
-
-    /// The same, for who has no more time than `until`: a service that has said
-    /// nothing by then is [unavailable](Opinion::Unavailable), and the answers of
-    /// the others are not lost.
-    pub async fn ask_until(self: &Arc<Self>, subjects: Subjects<'_>, until: Instant) -> Said {
-        self.ask_about(subjects, Some(until)).await
+        let nobody_counts = SidePanic::default();
+        self.ask_until(subjects, None, &nobody_counts).await
     }
 
     /// The services a recipient of the client at `address` waits for: those that
@@ -743,6 +737,7 @@ impl Reputation {
         self: &Arc<Self>,
         address: IpAddr,
         answered: &[&'static Service],
+        side_panic: &SidePanic,
         mut heard: impl FnMut(Answer),
     ) {
         let mut lookups = self.no_lookups(None);
@@ -759,7 +754,7 @@ impl Reputation {
                 heard(Answer { service, opinion });
             }
         };
-        self.look_all_up(lookups, None, tell).await;
+        self.look_all_up(lookups, None, side_panic, tell).await;
     }
 
     fn no_lookups(&self, turn_wait: Option<Duration>) -> Lookups {
@@ -771,8 +766,15 @@ impl Reputation {
         }
     }
 
-    /// As [`Reputation::ask_until`], when there is such a time.
-    async fn ask_about(self: &Arc<Self>, subjects: Subjects<'_>, until: Option<Instant>) -> Said {
+    /// As [`Reputation::ask`], for who may have no more time than `until`: a service that has said
+    /// nothing by then is [unavailable](Opinion::Unavailable), and the answers of
+    /// the others are not lost. So is one whose lookup panics, which `side_panic` is told.
+    pub(crate) async fn ask_until(
+        self: &Arc<Self>,
+        subjects: Subjects<'_>,
+        until: Option<Instant>,
+        side_panic: &SidePanic,
+    ) -> Said {
         let mut lookups = self.no_lookups(Some(REPUTATION_TURN_WAIT_MAX));
         let address = subjects.address.map(|address| {
             let refused = (!self.may_ask_about(address)).then_some(NotAsked::NotPublic);
@@ -793,7 +795,9 @@ impl Reputation {
         });
         let files: Vec<_> = files.collect();
 
-        let opinions = self.look_all_up(lookups, until, |_, _| ()).await;
+        let opinions = self
+            .look_all_up(lookups, until, side_panic, |_, _| ())
+            .await;
         let told = |planned: Vec<Planned>| -> Vec<Answer> {
             planned
                 .into_iter()
@@ -860,6 +864,7 @@ impl Reputation {
         self: &Arc<Self>,
         lookups: Lookups,
         until: Option<Instant>,
+        side_panic: &SidePanic,
         mut heard: impl FnMut(usize, &Opinion),
     ) -> Vec<Opinion> {
         // What stands if a task panics, or is late.
@@ -868,11 +873,11 @@ impl Reputation {
         let turn_wait = lookups.turn_wait;
         for (place, (slot, kind, thing)) in lookups.things.into_iter().enumerate() {
             let (this, of_message) = (Arc::clone(self), Arc::clone(&lookups.turns[slot]));
-            under_way.spawn(async move {
+            under_way.spawn(side_panic.clone().watch(async move {
                 let slot = &this.slots[slot];
                 let opinion = this.look_up(slot, kind, &of_message, turn_wait, &thing);
                 (place, opinion.await)
-            });
+            }));
         }
         let gathered = async {
             while let Some(ended) = under_way.join_next().await {
