@@ -2647,6 +2647,30 @@ fn every_variable_of_the_tests_is_documented() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// The nightly job that fuzzes ends before its timeout, however many targets there are:
+/// two run at once, after a build.
+#[test]
+fn the_nightly_fuzzing_has_the_time_for_every_target() {
+    const BUILD_MINUTES: usize = 45;
+    let root = workspace_root();
+    let workflow = read(&root.join(".github/workflows/nightly.yml"));
+    let (_, job) = workflow.split_once("\n  fuzz:\n").expect("the job");
+    let number_after = |key: &str| -> usize {
+        let (_, value) = job.split_once(key).expect("the job has it");
+        let value = value.lines().next().expect("a value").trim();
+        value.trim_matches('"').parse().expect("a number")
+    };
+    let targets = std::fs::read_dir(root.join("fuzz/fuzz_targets"))
+        .expect("the targets")
+        .count();
+    let minutes = targets.div_ceil(2) * number_after("TABELLARIUS_FUZZ_SECONDS:").div_ceil(60);
+    let most = number_after("timeout-minutes:");
+    assert!(
+        minutes + BUILD_MINUTES <= most,
+        "{targets} targets take {minutes} minutes and the build, of {most}"
+    );
+}
+
 #[test]
 fn a_variable_is_read_documented_and_given_or_it_is_told() {
     const SCRIPT: &str = "SEEDS=${TABELLARIUS_SEEDS:-4}\nBUILD='env TABELLARIUS_AT=1 cargo'\n\

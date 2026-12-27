@@ -232,12 +232,13 @@ jobs:
   # Each target runs TABELLARIUS_FUZZ_SECONDS, two at once on the four
   # processors of a hosted runner, after a build of up to 20 minutes on a
   # cold cache; a crash fails the job once
-  # every target ran, and the failing inputs are kept as an artifact.
+  # every target ran, and the failing inputs are kept as an artifact. A test of
+  # the workspace has the timeout leave room for all the targets there are.
   fuzz:
     name: Fuzz every target
     if: github.repository == 'Rwx-G/Tabellarius'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 330
     permissions:
       contents: read
     steps:
