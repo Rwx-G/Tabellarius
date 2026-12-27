@@ -1112,14 +1112,12 @@ fn a_full_queue_makes_submitters_wait_without_failing_or_growing() {
             "the queue holds {} submissions",
             global.queue.queued()
         );
+        // The writer may take its first one only now, and leave a place for a moment.
         for _ in 0..100 {
             tokio::task::yield_now().await;
+            let queued = global.queue.queued();
+            assert!(queued <= depth, "the queue grew past its depth: {queued}");
         }
-        assert_eq!(
-            global.queue.queued(),
-            depth,
-            "the queue does not grow past its depth"
-        );
         assert!(
             submitters.iter().all(|submitter| !submitter.is_finished()),
             "a submitter of a full queue waits; it does not fail"
