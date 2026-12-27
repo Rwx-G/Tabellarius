@@ -227,6 +227,10 @@ services:
         CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
     init: true
     profiles: ["imaptest"]
+    # The site of the server is in memory: a commit that waits for no disk comes
+    # between two steps of another client far more often, whatever the machine.
+    tmpfs:
+      - /tmp
     volumes:
       - ./sut:/sut:ro
       - ./imaptest:/imaptest:ro
