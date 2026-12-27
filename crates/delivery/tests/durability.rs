@@ -67,10 +67,13 @@ use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, SystemClock};
 use tokio::sync::oneshot;
 
+#[path = "../../types/tests/support/cut_line.rs"]
+mod cut_line;
 #[path = "support/filter.rs"]
 mod filter;
 mod support;
 
+use cut_line::drop_cut_line;
 use filter::{goes_to_junk, sorting};
 use support::{Rng, add_account, change, check_mail, mailbox_of, start, start_with_index};
 
@@ -678,6 +681,8 @@ fn run_and_kill(root: &Path, held: Option<Held>, after: Duration) {
     assert!(started, "the child never said \"{awaited}\": {status}");
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
+    drop_cut_line(&acknowledgements(root));
+    drop_cut_line(&changes(root));
 }
 
 /// Every delivery a child began, with the message and the UID it was

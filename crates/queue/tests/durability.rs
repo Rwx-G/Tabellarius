@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../types/tests/support/cut_line.rs"]
+mod cut_line;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Write};
@@ -27,6 +30,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
+use cut_line::drop_cut_line;
 use tabellarius_queue::{
     DropReason, Envelope, Findings, InboundId, InboundMessage, InboundRecord, Outcome, QueueFamily,
     Recipient, RecordState, Target, accept, open_records, prune, read_body, record, set_outcomes,
@@ -419,16 +423,6 @@ fn run_and_kill(root: &Path, from: From, after: Duration) {
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
     drop_cut_line(&acknowledgements(root));
-}
-
-/// Drops the end of the last line when the kill cut it: it tells nothing, and
-/// the next child writes after it.
-fn drop_cut_line(path: &Path) {
-    let text = std::fs::read(path).expect("side channel");
-    let whole = text.iter().rposition(|&byte| byte == b'\n');
-    let file = OpenOptions::new().write(true).open(path).expect("opened");
-    file.set_len(whole.map_or(0, |end| end as u64 + 1))
-        .expect("cut");
 }
 
 #[test]

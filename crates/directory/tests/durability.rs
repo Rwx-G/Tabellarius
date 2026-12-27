@@ -14,6 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../types/tests/support/cut_line.rs"]
+mod cut_line;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::future::poll_fn;
@@ -28,6 +31,7 @@ use std::sync::mpsc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use cut_line::drop_cut_line;
 use tabellarius_audit::{AuditFamily, Verification};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily};
 use tabellarius_store::test_families::test_master_keys;
@@ -278,6 +282,7 @@ fn run_and_kill(root: &Path, from: From, after: Duration) {
     assert!(started, "the child never said \"{awaited}\": {status}");
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
+    drop_cut_line(&acknowledgements(root));
 }
 
 /// Every address a child asked for, with the id it was answered.

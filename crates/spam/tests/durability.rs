@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../types/tests/support/cut_line.rs"]
+mod cut_line;
 #[path = "support/draws.rs"]
 mod draws;
 
@@ -27,6 +29,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use cut_line::drop_cut_line;
 use draws::Rng;
 use tabellarius_pim::PimFamily;
 use tabellarius_spam::content::Content;
@@ -344,6 +347,7 @@ fn run_and_kill(root: &Path, from: From, after: Duration) {
     assert!(started, "the child never said \"{awaited}\": {status}");
     // A child that failed ended before the kill, and said why.
     assert_eq!(status.signal(), Some(9), "{status}");
+    drop_cut_line(&told(root));
 }
 
 /// What the tables of the account say.
