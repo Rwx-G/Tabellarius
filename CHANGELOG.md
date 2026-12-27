@@ -101,4 +101,5 @@ Author: Romain G.
 - A sign-in the server cannot judge is an error in the log once an hour, not each time.
 - `tabellarius admin alerts list` no longer says that an older alert is not shown when a new one is stored while it reads them.
 - A mail client that changes flags over IMAP (`STORE`) while another one removes the same message is told that it is gone, `NO [EXPUNGEISSUED]`. It could be answered `OK` without the flags it asked for, when the message left just after the change.
+- A power cut while a database is made, that of a new account for one, no longer leaves a file that the server cannot open: what is left of its first page is emptied, and the database is made again.
 - The maintenance no longer fails, nor makes a session fail, when every read connection of a database is in use: it waits for its turn, and it lists the blobs before it takes a connection.

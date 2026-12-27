@@ -22,7 +22,7 @@ use tabellarius_types::limits::{
     PAGE_KEY_ROTATION_SEALS, SNAPSHOT_READ_BLOCK_BYTES, SQLITE_PAGE_CACHE_BYTES_PER_CONNECTION,
     STOPPABLE_READ_STEPS, STORE_READ_POOL_CONNECTIONS, STORE_WRITE_CONNECTIONS,
 };
-use tabellarius_vfs::{EncryptedDatabase, OpenOptions, Retirement, VfsError};
+use tabellarius_vfs::{EncryptedDatabase, OpenOptions, PAGE_SIZE, Retirement, VfsError};
 use tokio::sync::Semaphore;
 
 use crate::blobs;
@@ -478,7 +478,8 @@ impl Database {
     /// is created empty (mode 0600) when missing, then read through a
     /// `vfs` inspection connection, which neither checkpoints a WAL left by
     /// a crash nor seals a page. A database that needs a newer reader, or
-    /// whose bookkeeping is damaged, is refused here.
+    /// whose bookkeeping is damaged, is refused here. What is left of one
+    /// whose first page was not written whole is emptied.
     ///
     /// A live generation without a `store_page_keys` row is accepted only
     /// when it is newer than a generation that has one: a rotation records
@@ -494,14 +495,16 @@ impl Database {
         user: u32,
     ) -> Result<Inspected, StoreError> {
         let path = data_directory.join(name.relative_path());
-        drop(tree::open_private_file(
-            on_pool,
-            &path,
-            user,
-            FileAccess::CreateOrOpen,
-        )?);
+        let file = tree::open_private_file(on_pool, &path, user, FileAccess::CreateOrOpen)?;
         let wal = wal_path(&path);
         let wal_existed = fs::symlink_metadata(&wal).is_ok();
+        // A database has its first page, synced, before it has a WAL: without
+        // both, the power failed while it was made, and it holds nothing yet.
+        let length = file.metadata().map_err(StoreError::io("inspect", &path))?;
+        if (1..PAGE_SIZE as u64).contains(&length.len()) && !wal_existed {
+            file.set_len(0).map_err(StoreError::io("empty", &path))?;
+        }
+        drop(file);
         let read = read_without_writing(on_pool, &path, name, keyring, registry);
         if !wal_existed {
             remove_empty_wal(on_pool, &wal)?;

@@ -115,20 +115,24 @@ impl Fixture {
         self.runtime.block_on(store.close()).expect("closed");
     }
 
+    /// This test binary running its test `name` alone, for [`child_setup`] to find the
+    /// data directory and KEK generation 1.
+    pub fn child_command(&self, name: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DATA, self.data())
+            .env(CHILD_CREDENTIALS, self.credentials(&[1]));
+        command
+    }
+
     /// Starts this test binary as a child process acting as `role` on the
     /// data directory with KEK generation 1, and waits for its report:
     /// what follows [`CHILD_REPORT`] on the first line holding it.
     pub fn child(&self, role: &str) -> (Child, String) {
-        let mut child = Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "child_process",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+        let mut child = self
+            .child_command("child_process")
             .env(CHILD_ROLE, role)
-            .env(CHILD_DATA, self.data())
-            .env(CHILD_CREDENTIALS, self.credentials(&[1]))
             .stdout(Stdio::piped())
             .spawn()
             .expect("child started");

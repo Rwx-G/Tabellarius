@@ -226,5 +226,5 @@ pub use database::{
     refuse_attaching_files,
 };
 pub use error::{PageFailure, RefusedFile, VfsError, take_page_failure};
-pub use layout::{FileRole, LayoutError};
+pub use layout::{FileRole, LayoutError, PAGE_SIZE};
 pub use torn_tail::OpenFailure;

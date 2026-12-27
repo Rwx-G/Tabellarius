@@ -86,6 +86,7 @@ Randomized tests print their seed when they fail and take it back from an enviro
   TABELLARIUS_DELIVERY_SEED=<seed> cargo test -p tabellarius-delivery --test deliver --locked any_bytes_delivered_are_read_back_and_their_row_is_small
   ```
 
+- **Torn beginnings** (`crates/store/tests/torn_beginning.rs`). A child makes a store, the database of an account and the sample of Shadow mode, and one of its writes to a database file or to a WAL is cut; the store then opens and goes on. Each write is cut in turn.
 - **Forced kills and power cuts** (`crates/store/tests/durability.rs`). Children run mixed writes, maintenance (key rotation, re-seal, retirement) and, one run in three, a torn page or WAL frame write injected through the `vfs` `fault-injection` feature (test-only, refused in the binary graph by the workspace policy); part of the nearly full runs use a real ext4 volume. Each run prints `seed <seed> (replay with TABELLARIUS_DURABILITY_SEED_OVERRIDE=<seed>)`. `scripts/check.sh` passes that variable into the container, so the same draws replay with:
 
   ```sh

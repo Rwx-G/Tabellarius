@@ -51,3 +51,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 [[test]]
 name = "durability"
 required-features = ["test-families"]
+
+[[test]]
+name = "torn_beginning"
+required-features = ["test-families"]
