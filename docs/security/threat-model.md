@@ -2,7 +2,7 @@
 
 Author: Romain G.
 
-This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`) and the running server, to which each heading after "What is not protected" belongs. Each protocol epic will add its own sections: JMAP and the web interfaces. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
+This document covers what exists today: the encrypted store of epic 1 (crates `crypto`, `vfs` and `store`) and the running server, to which each heading after "What is not protected" belongs. JMAP and the web interfaces that are not built yet add their sections with them. The crate documentation is the authority on the details. This page states the assets, the attackers considered, what is protected, and what is not.
 
 ## Assets
 

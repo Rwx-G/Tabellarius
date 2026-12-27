@@ -29,64 +29,64 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-06-2026 23:30
-last_updated: 12-24-2026 17:00
+last_updated: 12-27-2026 12:00
 project: Tabellarius
 project_key: NOKEY
 tracking_system: file-system
 story_location: docs/stories
 development_status:
-  epic-1: in-progress
-  1-1-scaffold-the-cargo-workspace-with-an-enforced-layer-allow-li: review
-  1-2-gate-dependencies-licenses-and-ci-tiers-with-recorded-proven: review
-  1-3-spike-s3-tls-build-and-post-quantum-interoperability: review
-  1-4-spike-s2-page-encryption: review
-  1-5-spike-s1-storage-bake-off-with-encryption-on: review
-  1-6-spike-s4-idle-memory-skeleton-and-budget-table: review
-  1-7-derive-every-working-key-from-a-kek-wrapped-dek-hierarchy: review
-  1-8-seal-blobs-and-encrypted-items-with-self-describing-headers: review
-  1-9-encrypt-every-database-page-in-the-vfs-crate: review
-  1-10-open-encrypted-stores-in-an-exclusively-locked-data-director: review
-  1-11-commit-typed-operations-through-one-writer-per-store: review
-  1-12-apply-multi-family-batches-with-derived-rows-atomically: review
-  1-13-register-the-lifecycle-of-every-table-file-kind-and-log-stre: review
-  1-14-retain-the-op-log-and-prove-replay-rebuilds-every-store: review
-  1-15-write-blobs-durably-before-the-commit-and-collect-them-safel: review
-  1-16-complete-cross-store-flows-through-registered-intents: review
-  1-17-spike-s5-imap-interoperability-on-shared-flags: review
-  1-18-spike-s6-mail-auth-and-mail-parser-checks: review
-  1-19-rotate-keys-and-maintain-the-store-without-an-operator: review
-  1-20-detect-stale-database-copies-and-close-the-durability-gaps: review
-  1-21-harden-ci-with-fuzzing-coverage-hygiene-and-dependency-updates: review
+  epic-1: done
+  1-1-scaffold-the-cargo-workspace-with-an-enforced-layer-allow-li: done
+  1-2-gate-dependencies-licenses-and-ci-tiers-with-recorded-proven: done
+  1-3-spike-s3-tls-build-and-post-quantum-interoperability: done
+  1-4-spike-s2-page-encryption: done
+  1-5-spike-s1-storage-bake-off-with-encryption-on: done
+  1-6-spike-s4-idle-memory-skeleton-and-budget-table: done
+  1-7-derive-every-working-key-from-a-kek-wrapped-dek-hierarchy: done
+  1-8-seal-blobs-and-encrypted-items-with-self-describing-headers: done
+  1-9-encrypt-every-database-page-in-the-vfs-crate: done
+  1-10-open-encrypted-stores-in-an-exclusively-locked-data-director: done
+  1-11-commit-typed-operations-through-one-writer-per-store: done
+  1-12-apply-multi-family-batches-with-derived-rows-atomically: done
+  1-13-register-the-lifecycle-of-every-table-file-kind-and-log-stre: done
+  1-14-retain-the-op-log-and-prove-replay-rebuilds-every-store: done
+  1-15-write-blobs-durably-before-the-commit-and-collect-them-safel: done
+  1-16-complete-cross-store-flows-through-registered-intents: done
+  1-17-spike-s5-imap-interoperability-on-shared-flags: done
+  1-18-spike-s6-mail-auth-and-mail-parser-checks: done
+  1-19-rotate-keys-and-maintain-the-store-without-an-operator: done
+  1-20-detect-stale-database-copies-and-close-the-durability-gaps: done
+  1-21-harden-ci-with-fuzzing-coverage-hygiene-and-dependency-updates: done
   epic-1-retrospective: optional
 
-  epic-2: in-progress
-  2-1-run-the-server-as-one-supervised-process-with-an-admin-socke: review
-  2-2-change-settings-from-the-cli-with-an-audit-trail: review
-  2-3-resolve-dns-through-one-dnssec-validating-resolver: review
-  2-4-add-verify-and-remove-hosted-domains-from-the-cli: review
-  2-5-manage-mailbox-accounts-from-the-cli: review
-  2-6-resolve-aliases-catch-all-and-plus-addresses: review
-  2-7-obtain-certificates-for-the-host-set-with-acme: review
-  2-8-renew-certificates-answer-dns-challenges-and-serve-the-mta-s: review
-  2-9-deliver-a-message-durably-into-one-account: review
-  2-10-accept-mail-on-port-25-and-acknowledge-it-only-once-stored: review
-  2-11-harden-port-25-starttls-strict-framing-and-connection-limits: review
-  2-12-fan-out-mail-for-several-accounts-from-one-durable-inbound-r: review
-  2-13-accept-mail-from-a-trusted-relay-with-the-original-client-da: review
-  2-14-run-an-interim-host: review
+  epic-2: done
+  2-1-run-the-server-as-one-supervised-process-with-an-admin-socke: done
+  2-2-change-settings-from-the-cli-with-an-audit-trail: done
+  2-3-resolve-dns-through-one-dnssec-validating-resolver: done
+  2-4-add-verify-and-remove-hosted-domains-from-the-cli: done
+  2-5-manage-mailbox-accounts-from-the-cli: done
+  2-6-resolve-aliases-catch-all-and-plus-addresses: done
+  2-7-obtain-certificates-for-the-host-set-with-acme: done
+  2-8-renew-certificates-answer-dns-challenges-and-serve-the-mta-s: done
+  2-9-deliver-a-message-durably-into-one-account: done
+  2-10-accept-mail-on-port-25-and-acknowledge-it-only-once-stored: done
+  2-11-harden-port-25-starttls-strict-framing-and-connection-limits: done
+  2-12-fan-out-mail-for-several-accounts-from-one-durable-inbound-r: done
+  2-13-accept-mail-from-a-trusted-relay-with-the-original-client-da: done
+  2-14-run-an-interim-host: done
   epic-2-retrospective: optional
 
-  epic-3: in-progress
-  3-1-sign-in-with-a-password-stored-as-an-argon2id-hash: review
-  3-3-create-scope-and-revoke-app-passwords: review
-  3-4-rate-limit-authentication-with-one-limiter-for-every-protoco: review
-  3-5-connect-over-imap-on-ports-993-and-143-and-sign-in: review
-  3-6-browse-mailboxes-and-read-messages-in-thunderbird: review
-  3-7-flag-copy-move-and-delete-messages-across-mailboxes: review
-  3-8-stay-in-sync-with-idle-condstore-and-qresync: review
-  3-9-search-mail-through-the-full-text-index: review
-  3-10-sort-and-thread-messages-and-pass-the-imap-conformance-gate: review
-  3-11-refuse-common-and-breached-passwords-from-an-embedded-list: review
+  epic-3: done
+  3-1-sign-in-with-a-password-stored-as-an-argon2id-hash: done
+  3-3-create-scope-and-revoke-app-passwords: done
+  3-4-rate-limit-authentication-with-one-limiter-for-every-protoco: done
+  3-5-connect-over-imap-on-ports-993-and-143-and-sign-in: done
+  3-6-browse-mailboxes-and-read-messages-in-thunderbird: done
+  3-7-flag-copy-move-and-delete-messages-across-mailboxes: done
+  3-8-stay-in-sync-with-idle-condstore-and-qresync: done
+  3-9-search-mail-through-the-full-text-index: done
+  3-10-sort-and-thread-messages-and-pass-the-imap-conformance-gate: done
+  3-11-refuse-common-and-breached-passwords-from-an-embedded-list: done
   epic-3-retrospective: optional
 
   epic-4: in-progress
@@ -101,11 +101,11 @@ development_status:
   4-9-run-image-perceptual-hashing-in-the-sandbox: done
   4-10-flag-first-contacts-display-name-impersonation-and-lookalike: done
   4-11-classify-with-per-account-statistics-and-a-server-wide-suppl: done
-  4-12-learn-from-junk-moves-made-in-any-client: review
-  4-13-compute-the-spam-metric-per-account-and-week: review
+  4-12-learn-from-junk-moves-made-in-any-client: done
+  4-13-compute-the-spam-metric-per-account-and-week: done
   4-14-serve-message-content-from-the-cookieless-content-origin: done
   4-15-run-shadow-mode-on-live-traffic-from-a-trusted-relay: done
-  4-16-label-the-shadow-sample-in-a-minimal-admin-view: review
+  4-16-label-the-shadow-sample-in-a-minimal-admin-view: done
   epic-4-retrospective: optional
 
   epic-5: backlog

@@ -518,7 +518,7 @@ postfix reload )
 - **It worked** when `tabellarius admin shadow status` counts more messages as the day goes on. This server raises an alert when no copy came for a day.
 - **To undo it**, [`stop`](#stop), or run `tables` again to copy your own mail alone, nowhere.
 
-## 7. Label the sample, and read the report
+## 8. Label the sample, and read the report
 
 The counts say what the filter would do. Only labels say whether it is right. They are given in a browser, on a page that the server serves on its own loopback address, without TLS: nothing of it can be reached from outside.
 

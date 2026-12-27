@@ -113,4 +113,4 @@ The figures are kept for 400 days, and go with the account. Moves made before th
 
 An alert `consumer-lag` that names `spam-learner` says that an account learns nothing any more: the log of the server says why.
 
-The numbers are in `crates/types/src/limits.rs`, under `SPAM_LEARNER_`, `SPAM_VOTES_`, `SPAM_VOTED_`, `SPAM_KEPT_`, `SPAM_LEFT_`, `SPAM_ALONE_`, `SPAM_METRIC_` and `SPAM_MOVED_SOON`.
+The numbers are in `crates/types/src/limits.rs`, under `SPAM_`.

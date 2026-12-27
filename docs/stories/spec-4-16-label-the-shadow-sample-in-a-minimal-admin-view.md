@@ -60,7 +60,7 @@ context:
 - Each ISO week: copies, messages in the sample, share of the Inbox and of the caught labelled, missed spam, false positives, those from Known correspondents, share not evaluated by layer with causes.
 - Missed spam is a plain count only when all is labelled. Otherwise it comes with the most there may be at 95 percent, by the hypergeometric law over the messages of the week, in a bound that holds at every look: whoever stops at the best moment is not told more than is so. A week with a message that was opened and has no label gives no numbers until it has one, in the view and in the command. A copy that is not in the sample counts as spam that may have been missed. When some are not in the sample, the week has as many messages as Inbox verdicts, never too few.
   - "All 520 messages that would have reached the Inbox are labelled. 1 was spam."
-  - "52 of 520 are labelled, and none was spam. Up to 28 may have been missed (95 percent confidence). Label 370 more to show that it is one at most."
+  - "52 of 520 are labelled, and none was spam. Up to 28 may have been missed (95 percent confidence). Label 370 more to show that it is 1 at most."
 - SM-3 is *shown*, *not met* or *not shown yet*, by condition: 14 days, 300 labels, 50 spam, one missed at most in every week, no Known correspondent caught, every caught message labelled.
 - "No message came from a Known correspondent: no account knows anybody before mail and contacts are imported. That none was caught proves nothing." SM-3 is not shown while this stands.
 - Always: "This is about mail the live server let in. What it refused during SMTP is not here." "N labels were given from the list, by sender, subject and first words." "N labels were changed after the filter's decision was seen."
