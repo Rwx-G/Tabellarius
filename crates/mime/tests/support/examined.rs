@@ -3,16 +3,35 @@
 
 #![allow(dead_code, reason = "each of those that include it uses a part of it")]
 
+use std::time::Duration;
+
 use tabellarius_mime::{Bodies, Examined, FileKind, examine, extension, read, saved_name};
 
+use looks::Looks;
+
 use super::files::{Zipped, zip, zipped};
+
+#[path = "looks.rs"]
+mod looks;
+
+/// The longest that reading may go on without asking whether to stop, in a build
+/// that is as slow as that of the fuzzers.
+const STRETCH: Duration = Duration::from_millis(50);
 
 /// `bytes` as the only part of a message.
 fn examined_in(mail: &[u8], expected: &[&str]) -> Examined {
     let message = read(mail);
-    let mut bodies = Bodies::new(&message, mail);
-    let mut file = bodies.file(0, &|| true).expect("one part");
-    examine(&mut file, expected).expect("never told to stop")
+    let (found, stretch) = Looks::stretch_of(STRETCH, |looks| {
+        let goes_on = || looks.go_on();
+        let mut bodies = Bodies::new(&message, mail);
+        let mut file = bodies.file(0, &goes_on).expect("one part");
+        examine(&mut file, expected).expect("never told to stop")
+    });
+    assert!(
+        stretch <= STRETCH,
+        "{stretch:?} without a look at the budget"
+    );
+    found
 }
 
 fn plain(bytes: &[u8], expected: &[&str]) -> Examined {

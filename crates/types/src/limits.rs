@@ -58,8 +58,9 @@ pub const RUNTIME_WORKER_THREADS_MAX: usize = 4;
 /// AD-1: threads of the one bounded blocking pool, where every SQLite,
 /// fsync and blob call runs. S4 kept the AD-1 value: idle blocking threads
 /// exit after Tokio's keep-alive, so the idle skeleton held none of them
-/// (only the main thread and the workers were alive).
-pub const STORE_BLOCKING_THREADS: usize = 16;
+/// (only the main thread and the workers were alive). Beside them it has those the spam
+/// layers may lose ([`SPAM_THREADS_LOST_MAX`]): the server works as before without them.
+pub const STORE_BLOCKING_THREADS: usize = 16 + SPAM_THREADS_LOST_MAX;
 
 /// Stack bytes one runtime thread touches. `RssAnon` counts only the
 /// touched pages of Tokio's default stack. A share, not measured by S4
@@ -465,8 +466,8 @@ pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none): whoever brings the
-/// first one measures it.
-pub const MOKA_CACHES_BYTES: u64 = 3 * MIB / 4;
+/// first one measures it. The stacks of [`SPAM_THREADS_LOST_MAX`] were taken from it.
+pub const MOKA_CACHES_BYTES: u64 = MIB / 4;
 
 /// What the resolver of `dns` keeps of the answers it got: the answers, and
 /// the signatures it verified for them (AD-29). A share, taken from
@@ -1083,6 +1084,12 @@ const _: () = assert!(
 /// [`STORE_BLOCKING_THREADS`] for as long as it takes. While a large message
 /// waits, there is one.
 pub const CONTENT_PAGES_AT_ONCE: usize = 2;
+
+/// How long the texts of one page may be cleaned for, all together. Those that are not
+/// done by then are shown without their style, and the page says that it is cut.
+pub const CONTENT_PAGE_CLEANED_IN: Duration = Duration::from_secs(2);
+
+const _: () = assert!(CONTENT_PAGE_CLEANED_IN.as_secs() < CONTENT_ANSWER_TIMEOUT.as_secs());
 
 /// The page of a message, as it is sent: a longer one is cut, and says so. The
 /// text it is made of has [`HTML_SOURCE_MAX_BYTES`].
@@ -2638,7 +2645,8 @@ pub const CSS_SHEETS_MAX_BYTES: usize = 512 * 1024;
 /// AD-15: the rules of the style sheets of one page.
 pub const CSS_RULES_MAX: usize = 10_000;
 
-/// AD-15: the selectors of those rules.
+/// AD-15: the selectors of those rules. A rule that others in it cut in pieces counts
+/// once for each: each has all its selectors.
 pub const CSS_SELECTORS_MAX: usize = 20_000;
 
 /// AD-15: the tokens of one value, of one list of selectors or of one list of
@@ -2648,6 +2656,23 @@ pub const CSS_SELECTORS_MAX: usize = 20_000;
 pub const CSS_TOKENS_MAX: usize = 50_000;
 
 const _: () = assert!(CSS_TOKENS_MAX > 2 * CSS_SELECTORS_MAX);
+
+/// AD-15: the bytes of the clean style sheet of one page, the addresses the caller gives
+/// not counted. What follows is left out. A rule in pieces is written once for each, so
+/// a sheet can be longer than it came.
+pub const CSS_WRITTEN_MAX_BYTES: usize = 4 * CSS_SHEETS_MAX_BYTES;
+
+/// AD-15: the values one animation may set, those that are the same counted once. The
+/// style of an element with one that sets more is not known. Each element may have as
+/// many animations as there are, so each costs what this allows.
+pub const CSS_ANIMATION_VALUES_MAX: usize = 64;
+
+/// AD-15: the animations one rule or one element may name, likewise.
+pub const CSS_ANIMATIONS_MAX: usize = 8;
+
+/// AD-15: the values one property of one element may have by the rules that depend on
+/// something else, likewise.
+pub const CSS_MAYBES_MAX: usize = 32;
 
 /// AD-15: the parts of one selector: names, classes and the like. The rule of
 /// a longer one is left out.
@@ -3297,14 +3322,48 @@ const _: () = assert!(
 );
 
 /// The threads of the store on which the spam layers read messages at once,
-/// one for each layer. Work that never stops keeps its thread, so it is also
-/// how many a filter can lose, with those of [`SPAM_LONG_COMPUTE_AT_ONCE`]. An
-/// initial value, not measured.
+/// one for each layer. An initial value, not measured.
 pub const SPAM_COMPUTE_AT_ONCE: usize = 2;
 
 /// The threads beside them for the work that takes longer than
 /// [`SPAM_SHORT_WORK_TIME`].
 pub const SPAM_LONG_COMPUTE_AT_ONCE: usize = 1;
+
+/// How long work of a spam layer that nobody waits for goes on before it counts as
+/// work that never ends: the messages that wait for its thread are late until then, and
+/// another thread takes its place from then on ([`SPAM_THREADS_LOST_MAX`]). A message
+/// costs its layer some milliseconds once nobody waits for it, on a machine that has
+/// nothing else to do.
+pub const SPAM_HELD_AFTER: Duration = Duration::from_secs(30);
+
+const _: () = assert!(
+    SPAM_EVALUATION_TIME_MAX.as_secs() < SPAM_HELD_AFTER.as_secs(),
+    "a message could be judged without a layer for one that came just before it"
+);
+
+/// The threads of the store that work of the spam layers which never ends may keep while
+/// others take their place. It keeps a processor busy as well, and the memory it
+/// borrowed. The next ones keep their place, and mail is late until the server starts
+/// again ([`SPAM_RESTART_INTERVAL`]). Each takes [`THREAD_STACK_TOUCHED_BYTES`] of
+/// [`PEAK_MEMORY_CEILING_BYTES`], which has no room for more.
+pub const SPAM_THREADS_LOST_MAX: usize = 1;
+
+/// How long the server lets pass between two times it stops for its service manager to
+/// start it again, once no thread is left for a layer that mail may not go without. Who
+/// sends what never ends has the server away for some seconds each time. An initial value.
+pub const SPAM_RESTART_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// How long the alert of such a stop stays open after it.
+pub const SPAM_RESTART_TOLD_FOR: Duration = Duration::from_secs(DAY_SECONDS);
+
+const _: () = assert!(SPAM_RESTART_TOLD_FOR.as_secs() > SPAM_RESTART_INTERVAL.as_secs());
+
+/// How often it is looked for work of a spam layer that never ends.
+pub const SPAM_HELD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The clients a lane of the spam filter knows the last turn of, and their networks.
+/// Who is forgotten counts as one that had none.
+pub const SPAM_TURNS_KEPT_MAX: usize = 4096;
 
 /// How long the work of a spam layer on one message may keep that of the next
 /// one waiting. Work that needs more stops then, and starts again where only its
@@ -3319,6 +3378,7 @@ const _: () = assert!(
         + SEARCHES_AT_ONCE
         + SPAM_COMPUTE_AT_ONCE
         + SPAM_LONG_COMPUTE_AT_ONCE
+        + SPAM_THREADS_LOST_MAX
         < STORE_BLOCKING_THREADS,
     "the spam layers leave no thread to the commits"
 );

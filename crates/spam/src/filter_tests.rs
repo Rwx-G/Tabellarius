@@ -17,7 +17,7 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::author::AlignedBy;
-use crate::compute::Borrowed;
+use crate::compute::{AllJobs, Borrowed};
 use crate::facts::Facts;
 use crate::findings::{AccountReport, ServerReport};
 use crate::layer::{AccountLayer, AccountRound, Protection, ServerLayer, ServerRound};
@@ -230,6 +230,22 @@ impl Judge {
         Self {
             site: Site::open(name).await,
             filter: filter(layers),
+        }
+    }
+
+    /// One for which work never ends once nobody waits for it, and that may lose no
+    /// thread.
+    async fn without_patience(name: &str, layers: Layers) -> Self {
+        Self::losing(0, name, layers).await
+    }
+
+    /// The same, which may lose this many threads.
+    async fn losing(most: usize, name: &str, layers: Layers) -> Self {
+        let jobs = AllJobs::losing(most, Duration::ZERO);
+        let filter = Filter::losing(jobs, layers, Thresholds::default);
+        Self {
+            site: Site::open(name).await,
+            filter: filter.expect("a filter"),
         }
     }
 
@@ -495,7 +511,7 @@ async fn work_that_never_stops_costs_its_layer_and_no_other() {
     let round = ServerRound::new()
         .with(server::<Hasty, _>(spinning.spins()))
         .with(server::<First, _>(reads));
-    let judge = Judge::with("spinning", Layers::none().then_server(round)).await;
+    let judge = Judge::without_patience("spinning", Layers::none().then_server(round)).await;
     let verdict = spinning.keeping(1, &judge, || judge.one()).await;
     assert_eq!(causes(&verdict.findings), [Some("late"), None]);
     for _ in 0..20 {
@@ -504,6 +520,55 @@ async fn work_that_never_stops_costs_its_layer_and_no_other() {
         assert_eq!(verdict.findings.score(), Score::points(2));
     }
     spinning.let_go(&judge).await;
+}
+
+/// The threads of `judge`, by layer: whether some are lost, whether none is left.
+fn threads(judge: &Judge) -> Vec<(bool, bool)> {
+    let threads = judge.filter.threads();
+    threads.map(|of| (of.are_lost, of.are_held)).collect()
+}
+
+/// Another job has the place of one that never ends, as often as threads may be lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_thread_is_made_up_for_until_there_are_too_many() {
+    let spinning = Spinning::default();
+    let is_costly = Arc::new(AtomicBool::new(true));
+    let (spins, costly) = (spinning.spins(), Arc::clone(&is_costly));
+    let hasty = server::<Hasty, _>(move |mail, found, compute| {
+        match costly.swap(false, Ordering::SeqCst) {
+            true => spins(mail, found, compute),
+            false => reads(mail, found, compute),
+        }
+    });
+    let round = ServerRound::new()
+        .with(hasty)
+        .with(server::<First, _>(reads));
+    let judge = Judge::losing(2, "lost", Layers::none().then_server(round)).await;
+    let one = async |lost: usize| loop {
+        is_costly.store(true, Ordering::SeqCst);
+        let verdict = timeout(SOON, judge.one()).await.expect("in time");
+        // One that had no thread in time took none.
+        if spinning.threads.load(Ordering::SeqCst) == lost {
+            return verdict;
+        }
+    };
+    for lost in 1..=2 {
+        assert_eq!(causes(&one(lost).await.findings), [Some("late"), None]);
+        for _ in 0..3 {
+            let verdict = timeout(SOON, judge.one()).await.expect("in time");
+            assert_eq!(causes(&verdict.findings), [None, None]);
+        }
+        assert_eq!(threads(&judge), [(true, false), (false, false)]);
+    }
+    // This one keeps its place.
+    assert_eq!(causes(&one(3).await.findings), [Some("late"), None]);
+    let verdict = timeout(SOON, judge.one()).await.expect("in time");
+    assert_eq!(causes(&verdict.findings), [Some("held"), None]);
+    assert_eq!(threads(&judge), [(true, true), (false, false)]);
+    // Work that ends gives back what it had.
+    spinning.let_go(&judge).await;
+    until(|| spinning.threads.load(Ordering::SeqCst) == 0).await;
+    until(|| threads(&judge) == [(false, false); 2]).await;
 }
 
 /// As many as may run at once: no other work starts, and the layers without any
@@ -519,7 +584,7 @@ async fn the_threads_that_can_be_lost_are_counted() {
         .with(finds::<Second>(points(7)));
     assert_eq!(SPAM_COMPUTE_AT_ONCE, 2, "one more layer has to spin here");
     let layers = Layers::none().then_server(round).then_server(next);
-    let judge = Judge::with("all-spinning", layers).await;
+    let judge = Judge::without_patience("all-spinning", layers).await;
     let verdict = spinning
         .keeping(SPAM_COMPUTE_AT_ONCE, &judge, || judge.one())
         .await;
@@ -531,6 +596,11 @@ async fn the_threads_that_can_be_lost_are_counted() {
     let verdict = judge.one().await;
     assert_eq!(causes(&verdict.findings), [held, held, held, None]);
     assert_eq!(verdict.findings.score(), Score::points(7));
+    // The operator is told of each of them, whoever holds the threads.
+    let is_missed = |cause: &Option<&str>| *cause == held;
+    let explained: Vec<_> = causes(&verdict.findings).iter().map(is_missed).collect();
+    let told: Vec<_> = judge.filter.threads().map(|of| of.are_held).collect();
+    assert_eq!(told, explained);
     // The store has its other threads.
     let other = judge.site.store().run_blocking(|| ());
     timeout(SOON, other).await.expect("a thread").expect("run");
@@ -989,8 +1059,9 @@ async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused()
             assert!(copy.record.withheld_deferral && copy.record.withheld.is_none());
         }
     }
-    // A layer that has to be in time defers what it is late for, and nothing
-    // for any other cause. It leaves the protection of a proven friend whole.
+    // A layer that has to judge defers what it has no time or no thread for, and
+    // nothing for any other cause. What it might have refused, it refuses whoever the
+    // author is: a proven friend is told to come again as well.
     for &cause in Cause::ALL {
         for (refusals, protects, proof) in [
             (Refusals::Made, false, ALIGNED),
@@ -1009,14 +1080,22 @@ async fn a_message_is_deferred_unless_it_is_refused_protected_or_never_refused()
             );
             let judge = Judge::with(&name, layers).await;
             let verdict = judge.message(&[1], refusals).await;
-            let is_late = cause == Cause::Late;
-            let is_lifted = protects && proof == ALIGNED;
-            let expected = is_late && refusals == Refusals::Made && !is_lifted;
+            let is_late = matches!(cause, Cause::Late | Cause::Held);
+            let expected = is_late && refusals == Refusals::Made;
             assert_eq!(verdict.is_deferred, expected, "{name}");
             let expected = is_late && refusals == Refusals::Withheld;
             assert_eq!(verdict.findings.withheld_deferral(), expected, "{name}");
         }
     }
+    // Also when their mail is spared a refusal for its score.
+    let spam = ServerReport::new().signal("points", Score::points(15), None);
+    let proves = finds::<First>(spam.author_proof(ALIGNED));
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(Awaited(Cause::Held)).with(proves))
+        .protected_by(Protects(Ok(vec![number(1)])));
+    let judge = Judge::with("awaited-spared", layers).await;
+    let verdict = judge.message(&[1], Refusals::Made).await;
+    assert!(verdict.refusal.is_none() && verdict.is_deferred);
 }
 
 #[tokio::test]
@@ -1429,7 +1508,7 @@ async fn slow_messages_cost_the_others_nothing() {
 async fn nobody_waits_for_a_layer_whose_work_does_not_stop() {
     let spinning = Spinning::default();
     let round = ServerRound::new().with(server::<Hasty, _>(spinning.spins()));
-    let judge = Judge::with("waiting-for-it", Layers::none().then_server(round)).await;
+    let judge = Judge::without_patience("waiting-for-it", Layers::none().then_server(round)).await;
     by_hand(async {
         let is_late = async {
             until(|| spinning.threads.load(Ordering::SeqCst) == 1).await;
@@ -1543,7 +1622,7 @@ async fn work_left_behind_is_counted_at_once() {
     for (name, is_dropped) in [("left-late", false), ("left-dropped", true)] {
         let spinning = Spinning::default();
         let round = ServerRound::new().with(server::<Hasty, _>(spinning.spins()));
-        let judge = Judge::with(name, Layers::none().then_server(round)).await;
+        let judge = Judge::without_patience(name, Layers::none().then_server(round)).await;
         by_hand(async {
             let ends = async {
                 until(|| spinning.threads.load(Ordering::SeqCst) == 1).await;
@@ -1556,7 +1635,7 @@ async fn work_left_behind_is_counted_at_once() {
                 verdict = judge.one() => Some(verdict),
                 () = ends => None,
             };
-            let is_held = judge.filter.rounds.server[0][0].jobs.is_held();
+            let is_held = judge.filter.threads().any(|layer| layer.are_held);
             let causes = verdict.as_ref().map(|verdict| causes(&verdict.findings));
             let late = (!is_dropped).then(|| vec![Some("late")]);
             assert_eq!((causes, is_held), (late, true), "{name}");
@@ -1611,6 +1690,43 @@ async fn the_texts_of_a_message_are_read_once_for_all_its_layers() {
     drop((given, mail));
     drop(judge);
     assert_eq!(purse.available_permits(), memory);
+}
+
+/// A page nobody had the time for costs the message that time once: the other layers
+/// are late as well, at once, and nobody takes it for an empty one.
+#[tokio::test]
+async fn a_page_there_was_no_time_for_is_not_read_again() {
+    let given = Arc::default();
+    let layers = Layers::none()
+        .then_server(ServerRound::new().with(reads_texts::<Quick>(&given)))
+        .then_server(ServerRound::new().with(reads_texts::<Second>(&given)))
+        .then_server(ServerRound::new().with(reads_texts::<Third>(&given)));
+    let mut judge = Judge::with("reads-too-long", layers).await;
+    let purse = Purse(Arc::new(tokio::sync::Semaphore::new(64 * 1024 * 1024)));
+    judge.filter = judge.filter.borrowing_from(Arc::new(purse));
+    // Seconds of a build that is not optimized, while the clock runs much faster.
+    let page = "<style>p{color:red}</style>".to_owned() + &"<p>a<b>b</b>".repeat(80_000);
+    let bytes = format!("Content-Type: text/html\r\n\r\n{page}").into_bytes();
+    let message = Arc::new(tabellarius_mime::read(&bytes));
+    let mail = Arc::new(Mail::new(bytes, message, Arc::default()));
+    by_hand(async {
+        let began = now();
+        let goes_by = async {
+            loop {
+                pass(Duration::from_millis(10)).await;
+            }
+        };
+        let verdict = tokio::select! {
+            verdict = judge.mail(&mail, &[1], Refusals::Made) => verdict,
+            () = goes_by => unreachable!("time never ends"),
+        };
+        let late = Some("late");
+        assert_eq!(causes(&verdict.findings), [late, late, late]);
+        // Each of the others may have begun before the first one saw that it was over.
+        assert!(now() - began < Quick::TIME + 3 * SPAM_SHORT_WORK_TIME);
+        assert!(mail.are_texts_given_up() && !mail.has_read_content());
+    })
+    .await;
 }
 
 /// Without memory for a page the layers go on, and it is tried again for the

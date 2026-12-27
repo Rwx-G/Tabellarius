@@ -4,20 +4,27 @@
 //! Work that goes on for long must not keep that of the next message waiting,
 //! and nobody can tell beforehand which will. So all work starts in a short
 //! lane, where it has [`SPAM_SHORT_WORK_TIME`]. What needs more starts again in
-//! the long one, with the other long work.
+//! the long one, with the other long work. In both, the clients whose messages
+//! are judged have their turns one after the other ([`crate::turns`]).
+//!
+//! Work that does not stop when it is told keeps its thread for ever. Once nobody
+//! waited for it for long enough it counts as lost, and another job has its place:
+//! that is so for [`SPAM_THREADS_LOST_MAX`] of them, and the next ones keep theirs.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tabellarius_store::{Blocking, StoreError};
 use tabellarius_types::limits::{
-    SPAM_COMPUTE_AT_ONCE, SPAM_LONG_COMPUTE_AT_ONCE, SPAM_SHORT_WORK_TIME,
+    SPAM_COMPUTE_AT_ONCE, SPAM_LONG_COMPUTE_AT_ONCE, SPAM_SHORT_WORK_TIME, SPAM_THREADS_LOST_MAX,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
-use tokio::time::{Instant, sleep};
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::findings::Cause;
+use crate::turns::{Client, Turn, Turns};
 
 /// The work has to stop: its time is over, or nobody waits for it any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -28,6 +35,11 @@ pub struct Stopped;
 /// from outside.
 pub struct Budget {
     is_over: Arc<AtomicBool>,
+    /// Whether work that stops is not started again for its layer.
+    is_last: bool,
+    /// How often it was asked.
+    #[cfg(test)]
+    pub(crate) asked: Arc<AtomicUsize>,
 }
 
 impl Budget {
@@ -36,12 +48,22 @@ impl Budget {
     pub(crate) fn that_is(is_over: bool) -> Self {
         Self {
             is_over: Arc::new(AtomicBool::new(is_over)),
+            is_last: true,
+            asked: Arc::default(),
         }
+    }
+
+    /// Whether the work has all the time there is for it, and is not started again
+    /// when it stops.
+    pub(crate) fn is_last(&self) -> bool {
+        self.is_last
     }
 
     /// Fails once the work has to stop. Every loop over a message calls it, once
     /// every few kilobytes at least: it costs one read of the memory.
     pub fn step(&self) -> Result<(), Stopped> {
+        #[cfg(test)]
+        self.asked.fetch_add(1, Ordering::Relaxed);
         if self.is_over.load(Ordering::Relaxed) {
             return Err(Stopped);
         }
@@ -87,7 +109,7 @@ impl Lender for NoMemory {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -95,36 +117,118 @@ pub(crate) fn now() -> Instant {
     sleep(Duration::ZERO).deadline()
 }
 
+/// The threads that work which never ends keeps, among all those of a filter.
+struct LostThreads {
+    count: AtomicUsize,
+    most: usize,
+}
+
+impl LostThreads {
+    /// Counts one more, unless there are as many as may be.
+    fn lose(&self) -> bool {
+        let more = |count| (count < self.most).then_some(count + 1);
+        let counted = self
+            .count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, more);
+        counted.is_ok()
+    }
+
+    fn is_found(&self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A job that goes on and that nobody waits for.
+struct LeftAlone {
+    since: Instant,
+    job: Weak<Job>,
+}
+
 /// The jobs of a lane: those of one layer, or those of all of them.
 struct Jobs {
-    turns: Arc<Semaphore>,
+    turns: Arc<Turns>,
     /// How many may run at once.
     at_once: usize,
-    /// How many go on though nobody waits for them.
-    left_alone: watch::Sender<usize>,
+    /// How long one goes on that nobody waits for before it counts as one that never
+    /// ends.
+    held_after: Duration,
+    /// Those that nobody waits for, but for the ones that are lost.
+    left_alone: watch::Sender<Vec<LeftAlone>>,
+    /// Those that are lost.
+    lost: AtomicUsize,
 }
 
 impl Jobs {
-    fn new(at_once: usize) -> Arc<Self> {
+    fn new(at_once: usize, held_after: Duration) -> Arc<Self> {
         Arc::new(Self {
-            turns: Arc::new(Semaphore::new(at_once)),
+            turns: Turns::new(at_once),
             at_once,
-            left_alone: watch::Sender::new(0),
+            held_after,
+            left_alone: watch::Sender::new(Vec::new()),
+            lost: AtomicUsize::new(0),
         })
     }
 
-    /// Whether work nobody waits for has every turn.
-    fn are_held(&self) -> bool {
-        *self.left_alone.borrow() >= self.at_once
+    /// Counts work that never ends as lost, as far as it may be: its place is free for
+    /// other work then.
+    fn take_places_back(&self) {
+        let now = now();
+        let overdue: Vec<_> = {
+            let left_alone = self.left_alone.borrow();
+            let overdue = left_alone.iter();
+            let overdue = overdue.filter(|alone| alone.since + self.held_after <= now);
+            overdue.filter_map(|alone| alone.job.upgrade()).collect()
+        };
+        for job in overdue {
+            job.is_lost();
+        }
     }
 
-    /// A turn, or none once work nobody waits for has every one.
-    async fn turn(&self) -> Result<OwnedSemaphorePermit, Cause> {
+    /// Whether work that never ends has every turn. Work that was left alone a moment
+    /// ago only is late: whoever sent it could have the others judged without a layer.
+    fn are_held(&self) -> bool {
+        self.take_places_back();
+        let now = now();
+        let left_alone = self.left_alone.borrow();
+        let overdue = left_alone.iter();
+        let overdue = overdue.filter(|alone| alone.since + self.held_after <= now);
+        overdue.count() >= self.at_once
+    }
+
+    /// Whether work never ends in this lane, wherever its place went.
+    fn never_end(&self) -> bool {
+        self.are_held() || self.lost.load(Ordering::SeqCst) > 0
+    }
+
+    /// A turn for `client`, or none once work that never ends has every one.
+    async fn turn(&self, client: Client) -> Result<Turn, Cause> {
         let mut left_alone = self.left_alone.subscribe();
-        tokio::select! {
-            biased;
-            _ = left_alone.wait_for(|count| *count >= self.at_once) => Err(Cause::Held),
-            turn = Arc::clone(&self.turns).acquire_owned() => turn.map_err(|_| Cause::Unavailable),
+        let mut turn = pin!(self.turns.turn(client));
+        loop {
+            left_alone.mark_unchanged();
+            if self.are_held() {
+                return Err(Cause::Held);
+            }
+            // When the next one counts as one that never ends.
+            let next = {
+                let now = now();
+                let left_alone = self.left_alone.borrow();
+                let ends = left_alone.iter().map(|alone| alone.since + self.held_after);
+                ends.filter(|end| *end > now).min()
+            };
+            let overdue = async {
+                match next {
+                    Some(next) => sleep_until(next).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = overdue => {}
+                turn = &mut turn => return Ok(turn),
+                // The jobs outlive this.
+                _ = left_alone.changed() => {}
+            }
         }
     }
 }
@@ -141,7 +245,7 @@ impl Lane {
     /// thread of the lane, and leaves the others theirs.
     fn of_one_layer(all: &Arc<Jobs>) -> Self {
         Self {
-            own: Jobs::new(1),
+            own: Jobs::new(1, all.held_after),
             all: Arc::clone(all),
         }
     }
@@ -151,13 +255,25 @@ impl Lane {
 pub(crate) struct AllJobs {
     short: Arc<Jobs>,
     long: Arc<Jobs>,
+    lost: Arc<LostThreads>,
 }
 
 impl AllJobs {
-    pub(crate) fn new() -> Self {
+    /// Work nobody waits for counts as work that never ends once that is so for
+    /// `held_after`.
+    pub(crate) fn new(held_after: Duration) -> Self {
+        Self::losing(SPAM_THREADS_LOST_MAX, held_after)
+    }
+
+    /// The same, of which `most` threads may be lost.
+    pub(crate) fn losing(most: usize, held_after: Duration) -> Self {
         Self {
-            short: Jobs::new(SPAM_COMPUTE_AT_ONCE),
-            long: Jobs::new(SPAM_LONG_COMPUTE_AT_ONCE),
+            short: Jobs::new(SPAM_COMPUTE_AT_ONCE, held_after),
+            long: Jobs::new(SPAM_LONG_COMPUTE_AT_ONCE, held_after),
+            lost: Arc::new(LostThreads {
+                count: AtomicUsize::new(0),
+                most,
+            }),
         }
     }
 
@@ -165,6 +281,8 @@ impl AllJobs {
         LayerJobs {
             short: Lane::of_one_layer(&self.short),
             long: Lane::of_one_layer(&self.long),
+            lost: Arc::clone(&self.lost),
+            is_missed: Arc::default(),
         }
     }
 }
@@ -174,20 +292,45 @@ impl AllJobs {
 pub(crate) struct LayerJobs {
     short: Lane,
     long: Lane,
+    lost: Arc<LostThreads>,
+    /// Whether a message was judged without the layer since a lane is held.
+    is_missed: Arc<AtomicBool>,
 }
 
 impl LayerJobs {
-    /// Whether work of the layer that did not even look at its budget goes on,
-    /// and nobody waits for it.
-    pub(crate) fn is_held(&self) -> bool {
-        self.short.own.are_held()
+    /// Whether work of the layer never ends, in either lane.
+    pub(crate) fn never_end(&self) -> bool {
+        let own = [&self.short.own, &self.long.own];
+        own.into_iter().any(|jobs| jobs.never_end())
+    }
+
+    /// Notes that there was no thread for the layer, and never will be.
+    pub(crate) fn are_missed(&self) {
+        self.is_missed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether messages are judged without the layer, for work that never ends has every
+    /// thread it could have: that of any layer. One that needs the long lane for a few
+    /// messages is missed for those.
+    pub(crate) fn are_held(&self) -> bool {
+        if self.short.own.are_held() || self.long.own.are_held() {
+            return true;
+        }
+        let is_held = self.short.all.are_held() || self.long.all.are_held();
+        if !is_held {
+            self.is_missed.store(false, Ordering::SeqCst);
+        }
+        is_held && self.is_missed.load(Ordering::SeqCst)
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     UnderWay,
+    /// Nobody waits for it.
     LeftAlone,
+    /// Its place is that of another one.
+    Lost,
     Ended,
 }
 
@@ -196,29 +339,76 @@ struct Job {
     phase: Mutex<Phase>,
     is_over: Arc<AtomicBool>,
     lane: Lane,
+    lost: Arc<LostThreads>,
+    /// Its place in each lane, until it has none any more.
+    turns: Mutex<Option<(Turn, Turn)>>,
 }
 
 impl Job {
-    /// Goes on to `next`, and counts the jobs nobody waits for.
-    fn pass(&self, next: Phase) {
+    /// Nobody waits for it any more.
+    fn is_left_alone(self: &Arc<Self>) {
         let mut phase = lock(&self.phase);
-        let counts = [&self.lane.own.left_alone, &self.lane.all.left_alone];
-        match (*phase, next) {
-            (Phase::UnderWay, Phase::LeftAlone) => {
-                self.is_over.store(true, Ordering::Relaxed);
-                for count in counts {
-                    count.send_modify(|count| *count += 1);
-                }
+        if *phase == Phase::UnderWay {
+            self.is_over.store(true, Ordering::Relaxed);
+            let since = now();
+            for jobs in self.lanes() {
+                let job = Arc::downgrade(self);
+                jobs.left_alone
+                    .send_modify(|left_alone| left_alone.push(LeftAlone { since, job }));
             }
-            (Phase::LeftAlone, Phase::Ended) => {
-                for count in counts {
-                    count.send_modify(|count| *count -= 1);
-                }
-            }
-            (Phase::Ended, _) => return,
-            _ => {}
+            *phase = Phase::LeftAlone;
         }
-        *phase = next;
+    }
+
+    /// It never ends. Its place goes to other work, if one more thread may be lost.
+    fn is_lost(&self) {
+        let mut phase = lock(&self.phase);
+        if *phase != Phase::LeftAlone || !self.lost.lose() {
+            return;
+        }
+        *phase = Phase::Lost;
+        for jobs in self.lanes() {
+            jobs.lost.fetch_add(1, Ordering::SeqCst);
+        }
+        self.counts_no_more();
+        drop(phase);
+        self.gives_its_place();
+    }
+
+    fn ends(&self) {
+        let mut phase = lock(&self.phase);
+        match *phase {
+            Phase::LeftAlone => self.counts_no_more(),
+            Phase::Lost => {
+                for jobs in self.lanes() {
+                    jobs.lost.fetch_sub(1, Ordering::SeqCst);
+                }
+                self.lost.is_found();
+            }
+            Phase::UnderWay | Phase::Ended => {}
+        }
+        *phase = Phase::Ended;
+        drop(phase);
+        // Once it is counted as ended.
+        self.gives_its_place();
+    }
+
+    fn lanes(&self) -> [&Jobs; 2] {
+        [&self.lane.own, &self.lane.all]
+    }
+
+    /// It is none of those that go on alone.
+    fn counts_no_more(&self) {
+        for jobs in self.lanes() {
+            jobs.left_alone.send_modify(|left_alone| {
+                left_alone.retain(|alone| !std::ptr::eq(alone.job.as_ptr(), self));
+            });
+        }
+    }
+
+    fn gives_its_place(&self) {
+        let turns = lock(&self.turns).take();
+        drop(turns);
     }
 }
 
@@ -227,7 +417,7 @@ struct Running(Arc<Job>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.pass(Phase::Ended);
+        self.0.ends();
     }
 }
 
@@ -236,7 +426,7 @@ struct Waiting(Arc<Job>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.pass(Phase::LeftAlone);
+        self.0.is_left_alone();
     }
 }
 
@@ -323,17 +513,18 @@ pub struct Compute {
     pool: Blocking,
     lender: Arc<dyn Lender>,
     jobs: LayerJobs,
+    client: Client,
     question: Arc<Question>,
 }
 
 impl Compute {
-    /// For a layer that has `time`, may wait for a thread until
+    /// For a layer that judges a message of `client`, has `time`, may wait for a thread until
     /// `may_wait_until` and ends at `end` at the latest. `changed` is told when
     /// that time stops or goes on.
     pub(crate) fn new(
         pool: Blocking,
         lender: Arc<dyn Lender>,
-        jobs: LayerJobs,
+        (jobs, client): (LayerJobs, Client),
         time: Duration,
         (may_wait_until, end): (Instant, Instant),
         changed: Arc<Notify>,
@@ -352,6 +543,7 @@ impl Compute {
             pool,
             lender,
             jobs,
+            client,
             question: Arc::new(Question {
                 clocked: Mutex::new(clocked),
                 changed,
@@ -375,7 +567,7 @@ impl Compute {
             std::mem::take(&mut clocked.jobs)
         };
         for job in jobs.iter().filter_map(Weak::upgrade) {
-            job.pass(Phase::LeftAlone);
+            job.is_left_alone();
         }
     }
 
@@ -452,12 +644,17 @@ impl Compute {
     {
         let waits = ForATurn::new(&self.question);
         // Its own turn first: one that waits here takes no turn of the others.
-        let turns = (lane.own.turn().await?, lane.all.turn().await?);
+        let turns = (
+            lane.own.turn(self.client).await?,
+            lane.all.turn(self.client).await?,
+        );
         let is_over = Arc::new(AtomicBool::new(false));
         let job = Arc::new(Job {
             phase: Mutex::new(Phase::UnderWay),
             is_over: Arc::clone(&is_over),
             lane: lane.clone(),
+            lost: Arc::clone(&self.jobs.lost),
+            turns: Mutex::new(Some(turns)),
         });
         let running = Running(Arc::clone(&job));
         {
@@ -472,6 +669,9 @@ impl Compute {
         let (begins, begun) = oneshot::channel();
         let budget = Budget {
             is_over: Arc::clone(&is_over),
+            is_last: most.is_none(),
+            #[cfg(test)]
+            asked: Arc::default(),
         };
         let done = self.pool.run(move || {
             // Nobody hears it when the layer was given up.
@@ -479,9 +679,7 @@ impl Compute {
             // It may have waited for a thread longer than its time.
             let done = budget.step().and_then(|()| work(&budget));
             drop(work);
-            // The turns go once the job is counted as ended.
             drop(running);
-            drop(turns);
             done
         });
         let timing = async {
@@ -506,5 +704,82 @@ impl Compute {
             Err(StoreError::BlockingJobPanicked) => Err(Cause::Panicked),
             Err(_) => Err(Cause::Unavailable),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use tokio::time::timeout;
+
+    const HELD_AFTER: Duration = Duration::from_secs(30);
+
+    /// A job under way in the short lane, for a layer of its own.
+    async fn job(all: &AllJobs) -> Arc<Job> {
+        let of_layer = all.of_one_layer();
+        let client = Client::default();
+        let own = of_layer.short.own.turn(client).await.expect("a turn");
+        let shared = of_layer.short.all.turn(client).await.expect("a turn");
+        Arc::new(Job {
+            phase: Mutex::new(Phase::UnderWay),
+            is_over: Arc::default(),
+            lane: of_layer.short.clone(),
+            lost: of_layer.lost,
+            turns: Mutex::new(Some((own, shared))),
+        })
+    }
+
+    /// Has every place of the short lane go to work that never ends, one of each layer
+    /// and ten seconds apart. Gives them, and what the next one gets, with the time.
+    async fn after_all_were_left(most: usize) -> (AllJobs, Vec<Arc<Job>>, Option<Cause>, Duration) {
+        let all = AllJobs::losing(most, HELD_AFTER);
+        let mut jobs = Vec::new();
+        for _ in 0..SPAM_COMPUTE_AT_ONCE {
+            jobs.push(job(&all).await);
+        }
+        let began = now();
+        for job in &jobs {
+            job.is_left_alone();
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let turn = timeout(10 * HELD_AFTER, all.short.turn(Client::default()));
+        let turn = turn.await.expect("it waits for ever");
+        (all, jobs, turn.err(), now() - began)
+    }
+
+    /// A lane is held once the last of its places is, not the first.
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_is_held_once_the_last_work_counts_as_endless() {
+        let (all, jobs, cause, after) = after_all_were_left(0).await;
+        assert_eq!(cause, Some(Cause::Held));
+        let last = Duration::from_secs(10 * (SPAM_COMPUTE_AT_ONCE as u64 - 1));
+        assert_eq!(after, last + HELD_AFTER);
+        jobs[0].ends();
+        assert!(!all.short.are_held());
+        assert!(all.short.turn(Client::default()).await.is_ok());
+    }
+
+    /// The first one that counts as lost gives its place to who waits, at once, and only
+    /// as many as may be.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_lost_job_gives_its_place() {
+        let (all, jobs, cause, after) = after_all_were_left(1).await;
+        assert_eq!((cause, after), (None, HELD_AFTER));
+        assert!(all.short.never_end() && !all.short.are_held());
+        tokio::time::advance(HELD_AFTER).await;
+        assert!(!all.short.are_held());
+        assert_eq!(all.lost.count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            all.short.left_alone.borrow().len(),
+            SPAM_COMPUTE_AT_ONCE - 1
+        );
+        for job in jobs {
+            job.ends();
+            // Once is enough.
+            job.ends();
+        }
+        assert!(!all.short.never_end());
+        assert_eq!(all.lost.count.load(Ordering::SeqCst), 0);
     }
 }

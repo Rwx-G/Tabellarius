@@ -121,7 +121,9 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
         | AlertKind::CertificateExpiry
         | AlertKind::DnsRecord
         | AlertKind::ShadowCopies
-        | AlertKind::ShadowEnd => true,
+        | AlertKind::ShadowEnd
+        | AlertKind::SpamLayer => true,
+        AlertKind::SpamRestart => key.restarted_at().is_some(),
     };
     Ok(checked.then_some(key))
 }

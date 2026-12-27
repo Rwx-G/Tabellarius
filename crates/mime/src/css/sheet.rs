@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tabellarius_types::limits::{CSS_RULES_MAX, CSS_SELECTORS_MAX, CSS_TOKENS_MAX};
 
 use super::media::{Condition, media};
-use super::selectors::{self, Selector};
+use super::selectors::{self, Selectors};
 use super::tokens::{Token, Tokens, trimmed};
 use super::values;
 
@@ -42,7 +42,7 @@ pub(crate) struct Rule<'x> {
     /// The place of its condition in [`Sheets::conditions`].
     pub(crate) condition: usize,
     /// Shared with the rules cut out of the same one.
-    pub(crate) selectors: Arc<Vec<Selector>>,
+    pub(crate) selectors: Arc<Selectors>,
     pub(crate) declarations: Vec<Declaration<'x>>,
 }
 
@@ -275,14 +275,22 @@ pub(crate) fn declarations(text: &str) -> Declarations<'_> {
 struct Block<'x> {
     condition: usize,
     /// Those of the rule the block is of, or is in.
-    selectors: Option<Arc<Vec<Selector>>>,
+    selectors: Option<Arc<Selectors>>,
     /// Its declarations since the last block in it.
     declarations: Vec<Declaration<'x>>,
+    /// Whether a rule was made of it before: a block in it cut it in pieces.
+    is_in_pieces: bool,
 }
 
 impl<'x> Sheets<'x> {
-    /// Adds the sheet `text`, whose `media` attribute is this one.
-    pub(crate) fn add(&mut self, text: &'x str, media_attribute: Option<&str>) {
+    /// Adds the sheet `text`, whose `media` attribute is this one. `None` once `go_on`
+    /// says to stop, which is asked at each rule and at each declaration.
+    pub(crate) fn add_while(
+        &mut self,
+        text: &'x str,
+        media_attribute: Option<&str>,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Option<()> {
         let sheet = match media_attribute {
             Some(attribute) => {
                 let tokens: Vec<_> = Tokens::new(attribute).take(CSS_TOKENS_MAX + 1).collect();
@@ -300,9 +308,13 @@ impl<'x> Sheets<'x> {
             condition: self.conditions.len() - 1,
             selectors: None,
             declarations: Vec::new(),
+            is_in_pieces: false,
         }];
         let mut reader = Reader::new(text);
         while !self.is_full() {
+            if !go_on() {
+                return None;
+            }
             let is_nested = open.len() > 1;
             let Some(block) = open.last_mut() else {
                 break;
@@ -323,12 +335,14 @@ impl<'x> Sheets<'x> {
                     let condition = block.condition;
                     let selectors = block.selectors.clone();
                     self.close(block);
-                    if let Some(condition) = self.at_rule(&mut reader, &name, condition, is_nested)
-                    {
+                    let condition =
+                        self.at_rule(&mut reader, &name, condition, is_nested, go_on)?;
+                    if let Some(condition) = condition {
                         open.push(Block {
                             condition,
                             selectors,
                             declarations: Vec::new(),
+                            is_in_pieces: false,
                         });
                     }
                 }
@@ -346,11 +360,19 @@ impl<'x> Sheets<'x> {
                         condition,
                         selectors: Some(Arc::new(selectors)),
                         declarations: Vec::new(),
+                        is_in_pieces: false,
                     });
                 }
             }
         }
         self.is_cut |= reader.is_cut;
+        Some(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add(&mut self, text: &'x str, media_attribute: Option<&str>) {
+        self.add_while(text, media_attribute, &mut || true)
+            .expect("nothing stops it");
     }
 
     /// Whether there is no room for one more rule or for its selectors.
@@ -373,32 +395,39 @@ impl<'x> Sheets<'x> {
                 selectors: Arc::clone(selectors),
                 declarations: std::mem::take(&mut block.declarations),
             });
+            if std::mem::replace(&mut block.is_in_pieces, true) {
+                self.selectors += selectors.len();
+            }
         }
     }
 
     /// Reads the at-rule `name` in a block of the condition `outer`. Gives the
-    /// condition of its own block when what is in that one is to be read.
+    /// condition of its own block when what is in that one is to be read, and nothing at
+    /// all once `go_on` said to stop.
     fn at_rule(
         &mut self,
         reader: &mut Reader<'x>,
         name: &str,
         outer: usize,
         is_nested: bool,
-    ) -> Option<usize> {
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Option<Option<usize>> {
         self.imports += usize::from(name == "import");
-        let prelude = reader.prelude(is_nested)?;
+        let Some(prelude) = reader.prelude(is_nested) else {
+            return Some(None);
+        };
         if is_in(KEYFRAMES, name) {
             let name = match prelude.as_deref().map(trimmed) {
                 Some([Token::Ident(name) | Token::Text(name)]) => name.clone().into_owned(),
                 _ => String::new(),
             };
-            let steps = self.steps(reader);
+            let steps = steps_of(reader, go_on)?;
             self.animations.push((name, steps));
-            return None;
+            return Some(None);
         }
         if !is_in(GROUPS, name) {
             reader.skip_block();
-            return None;
+            return Some(None);
         }
         let own = match prelude {
             Some(prelude) if name == "media" => media(&prelude),
@@ -406,35 +435,44 @@ impl<'x> Sheets<'x> {
         };
         let within = own.within(&self.conditions[outer]);
         self.conditions.push(within);
-        Some(self.conditions.len() - 1)
+        Some(Some(self.conditions.len() - 1))
     }
+}
 
-    /// The declarations of all the steps of an animation.
-    fn steps(&mut self, reader: &mut Reader<'x>) -> Vec<Declaration<'x>> {
-        let mut steps = Vec::new();
-        loop {
-            match top_item(reader, true) {
-                Item::Rule(_) => loop {
-                    match reader.item(true) {
-                        Item::Declaration(declaration) => steps.push(declaration),
-                        Item::Rule(_) => reader.skip_block(),
-                        Item::AtRule(_) => {
-                            if reader.prelude(true).is_some() {
-                                reader.skip_block();
-                            }
-                        }
-                        Item::Nothing => {}
-                        Item::End => break,
-                    }
-                },
-                Item::AtRule(_) => {
-                    if reader.prelude(true).is_some() {
-                        reader.skip_block();
-                    }
+/// The declarations of all the steps of an animation, `None` once `go_on` says to stop.
+fn steps_of<'x>(
+    reader: &mut Reader<'x>,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Option<Vec<Declaration<'x>>> {
+    let mut steps = Vec::new();
+    loop {
+        if !go_on() {
+            return None;
+        }
+        match top_item(reader, true) {
+            Item::Rule(_) => loop {
+                if !go_on() {
+                    return None;
                 }
-                Item::End => return steps,
-                Item::Declaration(_) | Item::Nothing => {}
+                match reader.item(true) {
+                    Item::Declaration(declaration) => steps.push(declaration),
+                    Item::Rule(_) => reader.skip_block(),
+                    Item::AtRule(_) => {
+                        if reader.prelude(true).is_some() {
+                            reader.skip_block();
+                        }
+                    }
+                    Item::Nothing => {}
+                    Item::End => break,
+                }
+            },
+            Item::AtRule(_) => {
+                if reader.prelude(true).is_some() {
+                    reader.skip_block();
+                }
             }
+            Item::End => return Some(steps),
+            Item::Declaration(_) | Item::Nothing => {}
         }
     }
 }
@@ -646,5 +684,11 @@ mod tests {
         );
         let many = format!("{}p{{width:1px}}", "p,".repeat(CSS_SELECTORS_MAX));
         assert_eq!(count(&many), (0, true));
+        // Each piece of a rule has all its selectors.
+        let list = "p,".repeat(CSS_SELECTORS_MAX / 10 - 1);
+        let in_pieces = |count| format!("{list}p{{{}}}", "top:0;@media print{}".repeat(count));
+        assert_eq!(count(&in_pieces(10)), (10, false));
+        assert!(count(&in_pieces(1_000)).0 <= 12);
+        assert!(count(&in_pieces(12)).1);
     }
 }

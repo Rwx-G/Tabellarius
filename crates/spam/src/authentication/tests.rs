@@ -37,7 +37,7 @@ use crate::layer::{Account, Layers, ServerRound};
 use crate::mail::{Envelope, Session};
 use crate::refusal::{HardSignal, RefusalReason};
 use crate::score::Score;
-use crate::test_support::{AT, Site, judged_in_time};
+use crate::test_support::{AT, Site, is_put_off_while_there_is_no_thread, judged_in_time};
 
 #[expect(dead_code, reason = "the measures of `mime` use the rest")]
 #[path = "../../../mime/tests/support/memory.rs"]
@@ -1852,4 +1852,22 @@ async fn a_chain_has_so_many_sets() {
         let is_told = signals(&verdict).contains(&"arc-ignored");
         assert_eq!(is_told, is_read, "{sets}");
     }
+}
+
+/// Whoever forges a sender may send others what keeps the threads.
+#[tokio::test]
+async fn a_forged_message_is_never_accepted_for_want_of_a_thread() {
+    let zone = Zone::default()
+        .dmarc("reject.example", "p=reject")
+        .signer("spammer.example");
+    let checks = checks(&Arc::new(zone));
+    let round = || {
+        let nobody = || TrustedForwarders::parse("").expect("a list");
+        ServerRound::new().with(SenderAuthentication::new(checks.clone(), nobody))
+    };
+    // Long enough to need the long lane while the clock runs.
+    let long = message("bank@reject.example") + &"A line of the body.\r\n".repeat(1_000_000);
+    let forged = signed(&long, "spammer.example", &["From"]);
+    let mail = Judge::mail(&forged, from_client(Some("a@spammer.example")));
+    is_put_off_while_there_is_no_thread(round, SenderAuthentication::NAME, &mail, None).await;
 }

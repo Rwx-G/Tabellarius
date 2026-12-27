@@ -417,6 +417,8 @@ impl Server {
             store,
             &directory,
         );
+        #[cfg(test)]
+        let layers = crate::process_tests::with_endless_work(layers);
         let delivery =
             spam::delivery(Arc::clone(&self.clock), layers, &self.spam, &self.metrics)
                 .map_err(|error| format!("cannot start the spam filter: {}", describe(&error)))?;
@@ -653,6 +655,20 @@ impl Server {
                 wanted,
                 settings.changes(),
                 forgot,
+            ),
+        ));
+        background.spawn(job(
+            "spam-layers",
+            stop.child_token(),
+            spam::watch_layers(
+                Arc::clone(&delivery),
+                spam::Stops {
+                    store: Arc::clone(store),
+                    alerts: Arc::clone(alerts),
+                    clock: Arc::clone(&self.clock),
+                    started: self.started,
+                    is_managed: std::env::var_os("NOTIFY_SOCKET").is_some(),
+                },
             ),
         ));
         background.spawn(job("shadow", stop.child_token(), {

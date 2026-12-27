@@ -29,7 +29,9 @@ use crate::refusal::RefusalReason;
 use crate::reputation::{
     self, Ask, BlocklistAnswer, Key, Pending, Question, Reputation, TestResult, Wanted,
 };
-use crate::test_support::{AT, Site, by_hand, judged_in_time, made};
+use crate::test_support::{
+    AT, Site, by_hand, is_put_off_while_there_is_no_thread, judged_in_time, made,
+};
 
 const SURE: &str = "spamhaus-hbl";
 const UNSURE: &str = "cymru-mhr";
@@ -141,6 +143,24 @@ struct Stage {
     purse: Arc<Purse>,
 }
 
+/// What asks `asker`, as `services` says.
+fn reputation(asker: &Arc<Asker>, services: Switch) -> Arc<Reputation> {
+    Arc::new(Reputation::new(reputation::Settings {
+        catalog: Service::CATALOG,
+        asks: Arc::clone(asker) as Arc<dyn Ask>,
+        wanted: Box::new(move |_| Wanted {
+            install_type: InstallType::Personal,
+            switch: services,
+            key: Some(Arc::new(AnyKey)),
+        }),
+        changes: watch::Sender::new(0).subscribe(),
+        alerts: Arc::new(Silent),
+        clock: Arc::new(ManualClock::new(AT)),
+        is_hosted: Box::new(|_| false),
+        counted: Box::new(|_, _| {}),
+    }))
+}
+
 struct Setup {
     policy: FilePolicy,
     services: Switch,
@@ -183,20 +203,7 @@ impl Setup {
     async fn stage(self) -> Stage {
         let asker = Arc::new(self.asker);
         let services = self.services;
-        let reputation = Arc::new(Reputation::new(reputation::Settings {
-            catalog: Service::CATALOG,
-            asks: Arc::clone(&asker) as Arc<dyn Ask>,
-            wanted: Box::new(move |_| Wanted {
-                install_type: InstallType::Personal,
-                switch: services,
-                key: Some(Arc::new(AnyKey)),
-            }),
-            changes: watch::Sender::new(0).subscribe(),
-            alerts: Arc::new(Silent),
-            clock: Arc::new(ManualClock::new(AT)),
-            is_hosted: Box::new(|_| false),
-            counted: Box::new(|_, _| {}),
-        }));
+        let reputation = reputation(&asker, services);
         if services == Switch::On {
             let running = tokio::spawn(Arc::clone(&reputation).run());
             while !reputation.tells_of_files() {
@@ -1350,6 +1357,27 @@ fn nothing_is_read_once_the_time_is_over() {
     assert!(digests(&mail, &[1], &is_over).is_err());
 }
 
+/// A file in a message attached in base64 has all of that message decoded first: that
+/// asks whether to go on as well.
+#[test]
+fn a_message_in_another_is_decoded_by_pieces() {
+    const LENGTH: usize = 4 << 20;
+    let inner = "Content-Type: multipart/mixed; boundary=b\n\n--b\n\n".to_owned()
+        + &"a line\n".repeat(LENGTH / 7)
+        + "--b\nContent-Type: application/pdf; name=a.pdf\n\n%PDF-1.7\n--b--\n";
+    let bytes = "Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\n".to_owned()
+        + &STANDARD.encode(inner);
+    let bytes = bytes.into_bytes();
+    let message = Arc::new(tabellarius_mime::read(&bytes));
+    let last = message.parts.len() - 1;
+    let mail = Mail::new(bytes, message, Arc::default());
+    let budget = Budget::that_is(false);
+    // The file itself is a few bytes.
+    assert_eq!(digests(&mail, &[last], &budget).expect("in time").len(), 1);
+    let asked = budget.asked.load(Ordering::Relaxed);
+    assert!(asked >= LENGTH / (16 << 10), "{asked}");
+}
+
 const GUIDE: &str = include_str!("../../../../docs/operations/attachments.md");
 
 /// The guide of the Operator has the policy as it is.
@@ -1543,4 +1571,25 @@ async fn the_layer_is_in_time_for_many_recipients_under_load() {
          {} threads of other work on {processors} processors: {longest:?} at most",
         2 * processors
     );
+}
+
+/// Whoever sends a program may send others what keeps the threads.
+#[tokio::test]
+async fn a_program_in_an_archive_is_never_accepted_for_want_of_a_thread() {
+    let reputation = reputation(&Arc::default(), Switch::Off);
+    let round = || {
+        let layer = Files::new(FilePolicy::default, Arc::clone(&reputation));
+        ServerRound::new().with(layer)
+    };
+    // Enough of them to need the long lane while the clock runs.
+    let names: Vec<_> = (0..5_000).map(|number| format!("{number}.txt")).collect();
+    let mut names: Vec<_> = names.iter().map(String::as_str).collect();
+    names.push("setup.exe");
+    let bytes = attached("files.zip", &made::zip_of(&names));
+    let message = Arc::new(tabellarius_mime::read(&bytes));
+    let mail = Arc::new(Mail::new(bytes, message, Arc::default()));
+    let bytes = attached("setup.exe", b"MZ");
+    let message = Arc::new(tabellarius_mime::read(&bytes));
+    let named = Arc::new(Mail::new(bytes, message, Arc::default()));
+    is_put_off_while_there_is_no_thread(round, Files::NAME, &mail, Some(&named)).await;
 }

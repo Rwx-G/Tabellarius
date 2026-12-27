@@ -81,7 +81,7 @@ fn a_message_is_explained_and_an_empty_rejection_log_says_so() {
 }
 
 /// The digits of base64 of `bytes`, on one line for each 57 of them.
-fn base64(bytes: &[u8]) -> String {
+pub(super) fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::new();
     for line in bytes.chunks(57) {

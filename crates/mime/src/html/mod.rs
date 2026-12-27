@@ -144,7 +144,26 @@ impl Html {
     /// names start with `HTML_` and `CSS_`. It takes any text.
     pub fn read(text: &str) -> Self {
         let read = start_of(text, HTML_SOURCE_MAX_BYTES);
-        let tree = Tree::read(read);
+        Self::of(text, read, Tree::read(read))
+    }
+
+    /// The same, or `None` once `go_on` answers that nobody waits for it. It is asked
+    /// every few kilobytes.
+    ///
+    /// ```
+    /// use tabellarius_mime::Html;
+    ///
+    /// assert!(Html::read_while("<p>See", &mut || true).is_some());
+    /// assert!(Html::read_while("<p>See", &mut || false).is_none());
+    /// ```
+    pub fn read_while(text: &str, go_on: &mut dyn FnMut() -> bool) -> Option<Self> {
+        let read = start_of(text, HTML_SOURCE_MAX_BYTES);
+        let tree = Tree::read_while(read, go_on)?;
+        Some(Self::of(text, read, tree))
+    }
+
+    /// The page `text`, of which `read` was read as `tree`.
+    fn of(text: &str, read: &str, tree: Tree) -> Self {
         let mut room = CSS_SHEETS_MAX_BYTES;
         let mut is_cut = read.len() < text.len() || tree.is_cut;
         let mut sheets = Vec::new();
@@ -167,12 +186,12 @@ impl Html {
         }
     }
 
-    fn sheets(&self) -> Sheets<'_> {
+    fn sheets(&self, go_on: &mut dyn FnMut() -> bool) -> Option<Sheets<'_>> {
         let mut sheets = Sheets::default();
         for (text, media) in &self.sheets {
-            sheets.add(text, media.as_deref());
+            sheets.add_while(text, media.as_deref(), go_on)?;
         }
-        sheets
+        Some(sheets)
     }
 
     /// The page without what could run, track its reader or show outside of
@@ -187,7 +206,34 @@ impl Html {
     /// id, language and style it has. Every id and name starts with
     /// `tabellarius-`. A second reading gives the same tree.
     pub fn clean(&self, rewriter: &mut dyn RewriteUrl) -> CleanHtml {
-        clean::clean(&self.tree, &self.sheets(), self.is_cut, rewriter)
+        self.clean_while(rewriter, &mut || true)
+    }
+
+    /// The same, with its text alone once `go_on` answers that it took long enough: it
+    /// says then that it is cut. It is asked at each rule, each declaration and each
+    /// attribute.
+    ///
+    /// ```
+    /// use tabellarius_mime::{BlockRemote, Html};
+    ///
+    /// let html = Html::read("<style>p{color:red}</style><p>See<script>run()");
+    /// let clean = html.clean_while(&mut BlockRemote, &mut || false);
+    /// assert!(clean.is_cut);
+    /// assert!(clean.html.ends_with("<main>See </main></div>"));
+    /// ```
+    pub fn clean_while(
+        &self,
+        rewriter: &mut dyn RewriteUrl,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> CleanHtml {
+        let mut is_over = false;
+        let mut go_on = || {
+            is_over = is_over || !go_on();
+            !is_over
+        };
+        // Without them the page is not what it was: see `clean::clean`, which asks again.
+        let sheets = self.sheets(&mut go_on).unwrap_or_default();
+        clean::clean(&self.tree, &sheets, self.is_cut, rewriter, &mut go_on)
     }
 
     /// The texts of the page, each as the page as it came would show it, with
@@ -210,8 +256,8 @@ impl Html {
     }
 
     /// Those texts, with the links and the pictures of the page. `None` once
-    /// `go_on` answers that nobody waits for them: it is asked at each element
-    /// and at each text.
+    /// `go_on` answers that nobody waits for them: it is asked at each rule of
+    /// its sheets, at each element and at each text.
     ///
     /// ```
     /// use tabellarius_mime::{Html, LinkTarget};
@@ -223,7 +269,7 @@ impl Html {
     /// assert_eq!((page.pictures[0].link, page.pictures[0].width), (Some(0), Some(600.0)));
     /// ```
     pub fn outline(&self, go_on: &mut dyn FnMut() -> bool) -> Option<Outline<'_>> {
-        let sheets = self.sheets();
+        let sheets = self.sheets(go_on)?;
         let found = StyledTexts {
             other_sheets: self.other_sheets + sheets.imports,
             is_cut: self.is_cut || sheets.is_cut,

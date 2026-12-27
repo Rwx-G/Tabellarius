@@ -8,10 +8,8 @@ use tabellarius_mime::FileKind;
 use tabellarius_spam::{FilePolicy, Files, ServerRound};
 
 use super::*;
+use crate::made;
 use crate::test_nameserver::{Nameserver, Reply};
-
-#[path = "../../../../mime/tests/support/files.rs"]
-mod made;
 
 fn with_file(name: &str, content: &str) -> String {
     format!(

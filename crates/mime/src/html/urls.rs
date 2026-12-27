@@ -222,7 +222,8 @@ impl LinkTarget {
 pub(super) struct Base {
     /// `http` or `https`.
     scheme: String,
-    /// The scheme, the user, the host and the port.
+    /// The scheme, the host and the port. The user a `<base>` may name leads
+    /// nowhere else, and is left out.
     origin: String,
     /// The path up to its last `/`, with it.
     folder: String,
@@ -233,6 +234,9 @@ pub(super) struct Base {
 /// No longer path of a [`Base`] is kept, in bytes: each link has a copy of it. Of
 /// a longer one the host counts alone.
 const BASE_PATH_MAX_BYTES: usize = 256;
+
+/// The same for its host and its port: no name a browser finds is longer.
+const BASE_HOST_MAX_BYTES: usize = 300;
 
 impl Base {
     /// That of a page with a `<base>` of this address, `None` when a browser reads
@@ -245,7 +249,11 @@ impl Base {
         let url = url.split('#').next()?;
         let (scheme, rest) = url.split_once("://")?;
         let end = rest.find(['/', '?']).unwrap_or(rest.len());
-        let (host, page) = rest.split_at(end);
+        let (authority, page) = rest.split_at(end);
+        let host = authority.rsplit('@').next()?;
+        if host.len() > BASE_HOST_MAX_BYTES {
+            return None;
+        }
         let page = Some(page).filter(|page| page.len() <= BASE_PATH_MAX_BYTES);
         let page = page.unwrap_or_default();
         let path = page.split('?').next().unwrap_or_default();
@@ -904,6 +912,14 @@ mod tests {
         ] {
             assert!(Base::of(text).is_none(), "{text}");
         }
+        // Each link would have a copy of it.
+        let long = "a".repeat(BASE_HOST_MAX_BYTES);
+        let base = Base::of(&format!("https://{long}@h.example/a/")).expect("a base");
+        assert_eq!(base.with("b").as_deref(), Some("https://h.example/a/b"));
+        assert!(
+            Base::of(&format!("https://h.example:{}1/", "0".repeat(300)))
+                .is_none_or(|base| base.origin.len() <= "https://".len() + BASE_HOST_MAX_BYTES)
+        );
         let longest = format!("/{}/", "a".repeat(BASE_PATH_MAX_BYTES - 2));
         let longer = format!("/a{longest}");
         for (path, kept) in [(&*longest, &*longest), (&*longer, "/")] {

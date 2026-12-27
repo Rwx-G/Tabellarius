@@ -95,6 +95,22 @@ pub fn zip_of(names: &[&str]) -> Vec<u8> {
     zip(&names.iter().map(|name| zipped(name)).collect::<Vec<_>>())
 }
 
+/// A zip of one file whose own header has this `name`, and to which each of the
+/// `count` entries of its directory points.
+pub fn zip_of_one_header(name: Vec<u8>, count: usize) -> Vec<u8> {
+    let file = Zipped {
+        name: Vec::new(),
+        local_name: name,
+        ..zipped("")
+    };
+    let (mut bytes, start) = zip_body(&[file]);
+    let entry = bytes.split_off(start);
+    bytes.extend(entry.repeat(count));
+    let end = zip_end(count, entry.len() * count, start, b"");
+    bytes.extend(end);
+    bytes
+}
+
 /// A document of today's Office with these files beside its own.
 pub fn office(names: &[&str]) -> Vec<u8> {
     zip_of(
@@ -166,6 +182,43 @@ pub fn rar4_block(kind: u8, flags: u16, fields: &[u8], data: &[u8]) -> Vec<u8> {
     .concat();
     let sum = crc32(&header).to_le_bytes();
     [&sum[..2], &header, data].concat()
+}
+
+/// A number as RAR 5 writes it: seven bits in each byte, the lowest first.
+fn rar5_number(mut number: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while number > 0x7f {
+        bytes.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    bytes.push(number as u8);
+    bytes
+}
+
+pub const RAR5_START: &[u8] = b"Rar!\x1a\x07\x01\x00";
+
+/// An empty file in a RAR of version 5.
+pub fn rar5_file(name: &[u8]) -> Vec<u8> {
+    rar5_header(&[&[2, 0, 0, 0, 0, 0, 0][..], &rar5_number(name.len()), name].concat())
+}
+
+/// The same with `records`, which say more of the file.
+pub fn rar5_with_records(records: &[u8]) -> Vec<u8> {
+    let length = rar5_number(records.len());
+    let about = [0, 0, 0, 0, 0, 1, b'a'];
+    rar5_header(&[&[2, 1][..], &length, &about, records].concat())
+}
+
+/// The same, whose records would start before its header.
+pub fn rar5_with_lost_records(name: &[u8]) -> Vec<u8> {
+    let extra = rar5_number(1 << 20);
+    let about = [&[0, 0, 0, 0, 0][..], &rar5_number(name.len()), name].concat();
+    rar5_header(&[&[2, 1][..], &extra, &about].concat())
+}
+
+fn rar5_header(fields: &[u8]) -> Vec<u8> {
+    let header = [&rar5_number(fields.len())[..], fields].concat();
+    [&crc32(&header).to_le_bytes()[..], &header].concat()
 }
 
 pub const RAR4_START: &[u8] = b"Rar!\x1a\x07\x00";

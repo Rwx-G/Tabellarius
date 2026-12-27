@@ -17,9 +17,9 @@ use tabellarius_types::host::HostSet;
 use tabellarius_types::id::{AllocatedId, MessageId};
 use tabellarius_types::limits::{
     CONTENT_ANSWER_TIMEOUT, CONTENT_FAULT_LOG_INTERVAL, CONTENT_FILE_BYTES,
-    CONTENT_FILE_START_BYTES, CONTENT_IMAGE_PIXELS_MAX, CONTENT_PAGE_IN_MEMORY_BYTES,
-    CONTENT_PAGE_READ_MIN, CONTENT_PIECE_BYTES, CONTENT_WAIT, IMAGE_HEADER_MAX_BYTES,
-    WEB_CONNECTION_LIFE, time_over_the_slowest_link,
+    CONTENT_FILE_START_BYTES, CONTENT_IMAGE_PIXELS_MAX, CONTENT_PAGE_CLEANED_IN,
+    CONTENT_PAGE_IN_MEMORY_BYTES, CONTENT_PAGE_READ_MIN, CONTENT_PIECE_BYTES, CONTENT_WAIT,
+    IMAGE_HEADER_MAX_BYTES, WEB_CONNECTION_LIFE, time_over_the_slowest_link,
 };
 use tabellarius_types::origin::WebOrigin;
 use tokio::time::timeout;
@@ -423,6 +423,7 @@ impl Inner {
         let signer = signer.map_err(|error| self.failed(object.message, &error))?;
         let id = object.message;
         let details = message.details;
+        let clock = Arc::clone(&self.clock);
         let made = look_at(
             &self.store,
             principal,
@@ -435,7 +436,9 @@ impl Inner {
                     details: &details,
                     expires_at,
                 };
-                let page = page::make(&subject, &signer, &mut Blob(bytes))?;
+                let ends_at = clock.monotonic() + CONTENT_PAGE_CLEANED_IN;
+                let mut is_in_time = || clock.monotonic() < ends_at;
+                let page = page::make(&subject, &signer, &mut Blob(bytes), &mut is_in_time)?;
                 Ok((page, making))
             },
         );

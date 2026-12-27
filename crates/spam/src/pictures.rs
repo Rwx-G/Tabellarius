@@ -230,6 +230,8 @@ fn decode(
     decoding: &mut Decoding,
     budget: &Budget,
 ) -> Result<bool, Stopped> {
+    let opened = bodies.open_while(index, &mut || budget.step().is_ok());
+    opened.ok_or(Stopped)?;
     while file.len() < most {
         budget.step()?;
         let Ok(mut body) = bodies.raw(index) else {

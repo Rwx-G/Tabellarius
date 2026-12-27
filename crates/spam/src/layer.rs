@@ -65,10 +65,10 @@ pub trait ServerLayer: Send + Sync + 'static {
     /// How long it may take for one message, up to [`SPAM_LAYER_TIME_MAX`].
     const TIME: Duration = SPAM_LAYER_TIME_MAX;
 
-    /// Whether a message it is [late](Cause::Late) for is to come again, and is
-    /// not judged without it: for a layer whose absence is worth something to
-    /// who can cause it. One that is [held](Cause::Held) defers nothing, or a
-    /// thread that never ends would put off all the mail there is.
+    /// Whether a message it is [late](Cause::Late) for, or has no [thread](Cause::Held)
+    /// for, is to come again and is not judged without it: for a layer whose absence is
+    /// worth something to who can cause it. Work that never ends puts off all the mail
+    /// there is once it has every thread, so the server has to start again then.
     const DEFERS_WHEN_LATE: bool = false;
 
     /// What it finds in `mail`, once the rounds before found `earlier`. It
@@ -376,7 +376,8 @@ impl Layers {
             .chain(account.map(|layer| layer.name))
     }
 
-    pub(crate) fn rounds(self) -> Result<Rounds, InvalidLayers> {
+    /// In the lanes of `jobs`.
+    pub(crate) fn rounds(self, jobs: &AllJobs) -> Result<Rounds, InvalidLayers> {
         let count = self.names().count();
         if count > SPAM_LAYERS_MAX {
             return Err(InvalidLayers::TooMany { count });
@@ -385,14 +386,13 @@ impl Layers {
         if let Some(name) = self.names().find(|name| !names.insert(*name)) {
             return Err(InvalidLayers::SameName { name });
         }
-        let jobs = AllJobs::new();
         let placed_server = |round: ServerRound| {
             let layers = round.0.into_iter();
-            layers.map(|layer| layer.placed(&jobs)).collect()
+            layers.map(|layer| layer.placed(jobs)).collect()
         };
         let placed_account = |round: AccountRound| {
             let layers = round.0.into_iter();
-            layers.map(|layer| layer.placed(&jobs)).collect()
+            layers.map(|layer| layer.placed(jobs)).collect()
         };
         Ok(Rounds {
             server: self.server.into_iter().map(placed_server).collect(),

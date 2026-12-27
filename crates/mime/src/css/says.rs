@@ -985,8 +985,12 @@ fn read(name: &str, properties: &[Property], value: &[Token<'_>]) -> Option<Read
         }
         Property::Mask if is_word("none") => is(Says::Flag(false)),
         Property::Mask => {
-            let has_image =
-                |layer: &[Token<'_>]| (0..layer.len()).any(|at| image(&layer[at..]).is_some());
+            // Of what stands in brackets a browser takes nothing.
+            let has_image = |layer: &[Token<'_>]| {
+                let places = std::iter::successors(Some(0), |&at| Some(past(layer, at)));
+                let mut places = places.take_while(|&at| at < layer.len());
+                places.any(|at| image(&layer[at..]).is_some())
+            };
             parted(value)
                 .into_iter()
                 .any(has_image)

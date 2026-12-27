@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../mime/tests/support/looks.rs"]
+mod looks;
 #[path = "../../mime/tests/support/memory.rs"]
 mod memory;
 #[path = "../../mime/tests/support/pages.rs"]
@@ -15,6 +17,7 @@ use std::env;
 use std::process::Command;
 use std::time::Duration;
 
+use looks::Looks;
 use memory::peak_of;
 use pages::{SHAPES, filled, numbered};
 use processor::processor_time;
@@ -26,6 +29,10 @@ use tabellarius_types::limits::{
 
 /// The most it may take of a processor.
 const TIME: Duration = Duration::from_secs(1);
+
+/// The longest that reading may go on without asking whether to stop. The parser of
+/// pages reads a tag at once, however long, and the decoder of a charset a page.
+const STRETCH: Duration = Duration::from_millis(50);
 
 /// How many times each message is measured: the shortest time counts, and the
 /// most memory.
@@ -76,6 +83,17 @@ const MESSAGES: &[Shape] = &[
         );
         let link = |at| format!("<a href=../{at}>a</a>");
         typed("html", &numbered(&start, size, link))
+    }),
+    ("links below a base with a long user", |size| {
+        let start = format!("<base href='http://{}@h.example/'>", "a".repeat(size / 2));
+        typed("html", &filled(&start, "<a href/>", size))
+    }),
+    ("links in a drawing below such a base", |size| {
+        let start = format!(
+            "<base href='http://{}@h.example/'><svg>",
+            "a".repeat(size / 2)
+        );
+        typed("html", &filled(&start, "<a href/>", size))
     }),
     ("forms and links in drawings", |size| {
         typed(
@@ -177,29 +195,37 @@ fn messages() -> impl Iterator<Item = (&'static str, Mail)> {
 
 /// Reads the message, prints its line of the table and checks its cost.
 fn measure(name: &str, mail: &Mail, size: usize) {
-    let mut time = Duration::ZERO;
+    let (mut time, mut without_a_look) = (Duration::ZERO, Duration::ZERO);
     let (mut most, mut kept) = (0, 0);
     for bytes in mail(size) {
         let message = tabellarius_mime::read(&bytes);
-        let mut shortest = Duration::MAX;
+        let (mut shortest, mut longest) = (Duration::MAX, Duration::MAX);
         for _ in 0..RUNS {
             let start = processor_time();
             let (content, peak) = peak_of(|| Content::of(&message, &bytes));
             shortest = shortest.min(processor_time() - start);
+            let looks = Looks::new();
+            let whole = Content::of_while(&message, &bytes, &mut || looks.go_on());
+            longest = longest.min(looks.longest());
+            assert!(whole.is_some());
             most = most.max(peak);
             kept = kept.max(content.memory());
         }
         time = time.max(shortest);
+        without_a_look = without_a_look.max(longest);
     }
     println!(
-        "\n| {name} | {} | {:.1} | {:.2} | {:.1} | {:.2} |",
+        "\n| {name} | {} | {:.1} | {:.1} | {:.2} | {:.1} | {:.2} |",
         size / 1024,
         time.as_secs_f64() * 1e3,
+        without_a_look.as_secs_f64() * 1e3,
         most as f64 / 1e6,
         most as f64 / size as f64,
         kept as f64 / 1e6,
     );
     assert!(time <= TIME, "{time:?}");
+    let is_soon = without_a_look <= STRETCH;
+    assert!(is_soon, "{without_a_look:?} without a look");
     assert!(most <= spam_text_memory_bytes(size) + SLACK, "{most} bytes");
     assert!(kept <= SPAM_CONTENT_MAX_BYTES, "{kept} bytes are kept");
 }
@@ -216,8 +242,8 @@ fn reading_the_texts_costs_no_more_than_is_borrowed() {
         let (name, mail) = all.find(|(name, _)| *name == wanted).expect("one of them");
         return measure(name, &mail, size.parse().expect("a size"));
     }
-    println!("| message | KiB | ms | memory, MB | per byte | kept, MB |");
-    println!("| --- | --- | --- | --- | --- | --- |");
+    println!("| message | KiB | ms | without a look, ms | memory, MB | per byte | kept, MB |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
     let mut failures = Vec::new();
     for (name, _) in messages() {
         for size in SIZES {

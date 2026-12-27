@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use super::reader::PIECE;
 use super::*;
@@ -9,9 +10,13 @@ use crate::message::TransferEncoding;
 
 #[path = "../../tests/support/files.rs"]
 mod files;
+#[path = "../../tests/support/looks.rs"]
+mod looks;
 #[expect(dead_code, reason = "the tests of the messages use the rest")]
 #[path = "../../tests/support/shapes.rs"]
 mod shapes;
+
+use looks::Looks;
 
 use files::{Zipped, zip, zip_body, zip_end, zip_of, zipped};
 
@@ -1019,6 +1024,15 @@ fn past_a_limit_a_directory_is_unread() {
     assert!(examine(&mut file, &["zip"]).expect("not stopped").is_unread);
 }
 
+/// The name that was read counts, whatever is wrong behind it.
+#[test]
+fn a_rar_5_whose_records_are_lost_keeps_its_name() {
+    let file = files::rar5_with_lost_records(b"setup.exe");
+    let found = examined(&[files::RAR5_START, &file].concat(), &["rar"]);
+    assert_eq!(names(&found), "exe");
+    assert!(found.is_unread);
+}
+
 /// Damaged in any way it is read without a panic, and the same whatever it is
 /// encoded in; told to stop at any time, it stops.
 #[test]
@@ -1062,4 +1076,194 @@ fn damaged_files_are_read_or_said_to_be_unread() {
         let mut file = FileReader::new(text.as_bytes(), &encoding, &goes_on);
         assert_eq!(examine(&mut file, expected), Err(Stopped));
     }
+}
+
+/// The formats, one after the other: one that is new has no place in it, and a file
+/// below, until it is written here.
+fn after(format: Format) -> Option<Format> {
+    Some(match format {
+        Format::Executable => Format::Installer,
+        Format::Installer => Format::WindowsShortcut,
+        Format::WindowsShortcut => Format::CompiledHelp,
+        Format::CompiledHelp => Format::Cabinet,
+        Format::Cabinet => Format::DiskImage,
+        Format::DiskImage => Format::Compound,
+        Format::Compound => Format::FlatDocument,
+        Format::FlatDocument => Format::Notebook,
+        Format::Notebook => Format::Html,
+        Format::Html => Format::Svg,
+        Format::Svg => Format::Rtf,
+        Format::Rtf => Format::Pdf,
+        Format::Pdf => Format::Zip,
+        Format::Zip => Format::Rar5,
+        Format::Rar5 => Format::Rar4,
+        Format::Rar4 => Format::Tar,
+        Format::Tar => Format::Gzip,
+        Format::Gzip => Format::Compressed,
+        Format::Compressed => Format::ClosedArchive,
+        Format::ClosedArchive => Format::Tnef,
+        Format::Tnef => Format::Picture,
+        Format::Picture => Format::Media,
+        Format::Media => return None,
+    })
+}
+
+/// Files of `format` that take the longest to read for their size.
+fn worst(format: Format) -> Vec<Vec<u8>> {
+    let large = |start: &[u8], piece: &[u8]| {
+        let mut file = start.to_vec();
+        file.extend(piece.repeat((4 << 20) / piece.len()));
+        vec![file]
+    };
+    let names = ["\0".repeat(1_000_000), "a/".repeat(500_000)];
+    match format {
+        Format::Executable => large(&files::program(), b"PK\x05\x06"),
+        Format::Installer => {
+            let class = *b"\x84\x10\x0c\0\0\0\0\0\xc0\0\0\0\0\0\0\x46";
+            large(&files::compound(&[("Root Entry", 5)], class), b"\0")
+        }
+        Format::WindowsShortcut => {
+            let start = b"\x4c\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46";
+            large(start, b"PK\x05\x06")
+        }
+        Format::CompiledHelp => large(b"ITSF", b"PK\x05\x06"),
+        Format::Cabinet => large(b"MSCF\0\0", b"PK\x05\x06"),
+        Format::DiskImage => large(b"conectix", b"PK\x05\x06"),
+        Format::Compound => {
+            let document = files::compound(files::OLD_DOCUMENT, [0; 16]);
+            large(&document, &document[1024..1152])
+        }
+        Format::FlatDocument => large(
+            b"<?xml version='1.0'?><office:document xmlns:office='x'>",
+            b"<a>",
+        ),
+        Format::Notebook => large(
+            b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d\xae\xb1\x53\x78\xd0\x29\x96\xd3",
+            b"PK\x05\x06",
+        ),
+        Format::Html => large(b"<html>", b"<a>"),
+        Format::Svg => [&b"<g>"[..], b" a='on' a=\"j\"", b"&#x6A;", b" onaaaaaaaaa"]
+            .iter()
+            .flat_map(|piece| large(b"<svg", piece))
+            .collect(),
+        Format::Rtf => large(b"{\\rtf1", b"\\obj"),
+        Format::Pdf => large(b"%PDF-1.7", b"content"),
+        Format::Zip => vec![
+            files::zip_of_one_header(vec![0; 65_000], 385),
+            files::zip_of_one_header(b"a\0".repeat(32_500), 385),
+            files::zip_of_one_header(vec![b'/'; 65_000], 385),
+        ],
+        Format::Rar5 => vec![
+            [files::RAR5_START, &files::rar5_file(&vec![0; 2_000_000])].concat(),
+            [
+                files::RAR5_START,
+                &files::rar5_file(&b"/".repeat(2_000_000)),
+            ]
+            .concat(),
+            [
+                files::RAR5_START,
+                &files::rar5_with_records(&[0; 2_000_000]),
+            ]
+            .concat(),
+        ],
+        Format::Rar4 => {
+            let names = [vec![0; 60_000], b"/".repeat(60_000)];
+            let files = names.map(|name| files::rar4_file(&name, 0, b""));
+            files.map(|file| files::rar4(&vec![file; 60])).to_vec()
+        }
+        Format::Tar => names
+            .iter()
+            .map(|name| files::tar_attributes(&[&format!("path={name}")]))
+            .chain([files::tar_attributes(&vec!["path=a.txt"; 40_000])])
+            .map(|attributes| [files::tar_file("a.txt", b""), attributes].concat())
+            .collect(),
+        Format::Gzip => vec![[&b"\x1f\x8b\x08\x08\0\0\0\0\0\0"[..], &[b'/'; 4 << 20]].concat()],
+        Format::Compressed => large(b"\xfd7zXZ\0", b"PK\x05\x06"),
+        Format::ClosedArchive => large(b"7z\xbc\xaf\x27\x1c", b"PK\x05\x06"),
+        Format::Tnef => names
+            .iter()
+            .map(|name| {
+                let title = files::tnef_attribute(0x0001_8010, name.as_bytes());
+                [&b"\x78\x9f\x3e\x22\0\0"[..], &title].concat()
+            })
+            .collect(),
+        Format::Picture => large(b"\x89PNG\r\n\x1a\n", b"PK\x05\x06"),
+        Format::Media => large(b"OggS", b"PK\x05\x06"),
+    }
+}
+
+/// Whatever a file is, its reader asks often whether to go on, and does nothing more
+/// once it is told to stop.
+#[test]
+fn no_reader_goes_on_for_long_without_asking() {
+    /// Of a build that is not optimized.
+    const STRETCH: Duration = Duration::from_millis(100);
+    let mut next = Some(Format::Executable);
+    while let Some(format) = next {
+        for (which, bytes) in worst(format).iter().enumerate() {
+            for expected in [&[][..], &["zip"], &["svg"]] {
+                let what = format!("{format:?} {which} {expected:?}");
+                let asked = Cell::new(0);
+                let (found, stretch) = Looks::stretch_of(STRETCH, |looks| {
+                    asked.set(0);
+                    let goes_on = || {
+                        asked.set(asked.get() + 1);
+                        looks.go_on()
+                    };
+                    let plain = TransferEncoding::Binary;
+                    let mut file = FileReader::new(bytes, &plain, &goes_on);
+                    examine(&mut file, expected).expect("not stopped")
+                });
+                assert_eq!(found.format, Some(format), "{what}");
+                assert!(stretch <= STRETCH, "{what}: {stretch:?}");
+                let count = asked.get();
+                for last in [0, 1, count / 2, count - 1].map(|last| last.min(count - 1)) {
+                    asked.set(0);
+                    let goes_on = || asked.replace(asked.get() + 1) < last;
+                    let plain = TransferEncoding::Binary;
+                    let mut file = FileReader::new(bytes, &plain, &goes_on);
+                    assert_eq!(examine(&mut file, expected), Err(Stopped), "{what}");
+                    assert_eq!(asked.get(), last + 1, "{what}: it went on");
+                }
+            }
+        }
+        next = after(format);
+    }
+}
+
+/// However few files say so many names, no more are taken than of the longest list.
+#[test]
+fn no_more_names_are_taken_than_an_archive_may_have_files() {
+    const NAMES: usize = 32_500;
+    let zip_with = |files: usize| {
+        let name = b"a\0".repeat(NAMES);
+        let file = |_| Zipped {
+            name: name.clone(),
+            local_name: name.clone(),
+            ..zipped("")
+        };
+        zip(&(0..files).map(file).collect::<Vec<_>>())
+    };
+    // Each has them twice.
+    let most = NAMES_MAX / (2 * (NAMES + 1));
+    assert!(!examined(&zip_with(most), &[]).is_unread);
+    assert!(examined(&zip_with(most + 1), &[]).is_unread);
+}
+
+/// The header before a file is read once, however many entries say it is theirs.
+#[test]
+fn a_header_many_entries_share_is_read_once() {
+    const NAMES: usize = 32_500;
+    let asked_for = |entries: usize| {
+        let zip = files::zip_of_one_header(b"a\0".repeat(NAMES), entries);
+        let asked = Cell::new(0);
+        let goes_on = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let mut file = FileReader::new(&zip, &TransferEncoding::Binary, &goes_on);
+        assert!(examine(&mut file, &[]).expect("not stopped").is_unread);
+        asked.get()
+    };
+    assert!(asked_for(50) - asked_for(2) < NAMES);
 }

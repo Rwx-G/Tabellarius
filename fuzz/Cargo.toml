@@ -394,6 +394,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "crossed_pages"
+path = "fuzz_targets/crossed_pages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "spam_tokens"
 path = "fuzz_targets/spam_tokens.rs"
 test = false

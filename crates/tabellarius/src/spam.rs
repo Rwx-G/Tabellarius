@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
+use tabellarius_alert::Alerts;
 use tabellarius_delivery::{Delivery, Judgements, Refused};
 use tabellarius_directory::{AccountState, Directory};
 use tabellarius_sandbox::Sandbox;
@@ -15,17 +16,19 @@ use tabellarius_spam::reputation::Reputation;
 use tabellarius_spam::statistics::{AccountStatistics, forget_the_others, refresh_the_others};
 use tabellarius_spam::{
     AccountRound, Connection, Decision, Files, Filter, Greylist, Greylisting, HardSignal,
-    InvalidLayers, KnownCorrespondents, LayerFailure, Layers, MessageContent, OrdinarySigns,
-    Pictures, RefusalReason, Rejection, Relationship, SenderAuthentication, SenderChecks,
-    ServerFindings, ServerLayer, ServerReport, ServerRound, Texts, log_rejection,
+    InvalidLayers, KnownCorrespondents, LayerFailure, LayerThreads, Layers, MessageContent,
+    OrdinarySigns, Pictures, RefusalReason, Rejection, Relationship, SenderAuthentication,
+    SenderChecks, ServerFindings, ServerLayer, ServerReport, ServerRound, Texts, log_rejection,
 };
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
 use tabellarius_types::address_key::AddressKey;
+use tabellarius_types::alert::{Alert, AlertKey, AlertKind, AlertSink, HeldEffect};
 use tabellarius_types::clock::DAY_MS;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX, SPAM_SERVER_REFRESH_DELAY,
+    GREYLIST_NOTE_TIME_MAX, REJECTION_LOG_TIME_MAX, SPAM_HELD_CHECK_INTERVAL,
+    SPAM_RESTART_INTERVAL, SPAM_RESTART_TOLD_FOR, SPAM_SERVER_REFRESH_DELAY,
     SPAM_SERVER_REFRESH_INTERVAL,
 };
 use tabellarius_types::peer::source_network;
@@ -186,6 +189,135 @@ pub(crate) async fn learn_together(
     }
 }
 
+/// Tells the operator of work on a message that never ends. It returns when the server
+/// has to start again, which gives it back its threads: once none is left for a layer
+/// that mail may not go without.
+pub(crate) async fn watch_layers(delivery: Arc<Delivery>, stops: Stops) {
+    loop {
+        let threads: Vec<_> = delivery.threads_of_layers().collect();
+        tell_of_threads(&threads, &*stops.alerts);
+        stops.forget_the_old();
+        let puts_off = |of: &LayerThreads| of.are_held && of.defers;
+        if let Some(of) = threads.iter().find(|of| puts_off(of))
+            && stops.may_stop()
+        {
+            match stops.note_one().await {
+                Ok(()) => {
+                    tracing::error!(
+                        layer = of.layer,
+                        "the server stops to be started again: no thread is left for a spam layer mail may not go without"
+                    );
+                    return;
+                }
+                // Without its time nothing bounds how often it stops.
+                Err(reason) => tracing::error!(
+                    "the server does not stop to be started again, though no thread is left for a spam layer: {reason}"
+                ),
+            }
+        }
+        sleep(SPAM_HELD_CHECK_INTERVAL).await;
+    }
+}
+
+/// When the server stops for its service manager to start it again. The alert that
+/// tells of a stop keeps its time.
+pub(crate) struct Stops {
+    pub(crate) store: Arc<Store>,
+    pub(crate) alerts: Arc<Alerts>,
+    pub(crate) clock: Arc<dyn Clock>,
+    /// When the server started, by that clock.
+    pub(crate) started: Duration,
+    /// Whether a service manager runs the server.
+    pub(crate) is_managed: bool,
+}
+
+impl Stops {
+    /// Those it is told of, with their time.
+    fn known(&self) -> impl Iterator<Item = (AlertKey, i64)> {
+        let known = self.alerts.open(AlertKind::SpamRestart).into_iter();
+        known.filter_map(|key| {
+            let at = key.restarted_at()?;
+            Some((key, at))
+        })
+    }
+
+    /// How long ago `at_unix_ms` was, at least: a clock that jumps ahead makes nothing
+    /// older.
+    fn since(&self, at_unix_ms: i64) -> Duration {
+        let now = self.store.prune_time_unix_ms().unwrap_or(at_unix_ms);
+        Duration::from_millis(u64::try_from(now.saturating_sub(at_unix_ms)).unwrap_or(0))
+    }
+
+    /// The alert of a stop is about the past: nothing ends it but time.
+    fn forget_the_old(&self) {
+        for (key, at) in self.known() {
+            if self.since(at) >= SPAM_RESTART_TOLD_FOR {
+                self.alerts.clear(&key);
+            }
+        }
+    }
+
+    /// Whether it may stop: not twice within [`SPAM_RESTART_INTERVAL`]. One that runs
+    /// for as long did not stop meanwhile, whatever became of the clock.
+    fn may_stop(&self) -> bool {
+        let runs_for = self.clock.monotonic().saturating_sub(self.started);
+        let is_long_ago = |(_, at)| self.since(at) >= SPAM_RESTART_INTERVAL;
+        self.is_managed && (runs_for >= SPAM_RESTART_INTERVAL || self.known().all(is_long_ago))
+    }
+
+    /// Has the store hold the time of a stop.
+    async fn note_one(&self) -> Result<(), String> {
+        let at_unix_ms = self.store.wall_time_unix_ms();
+        let at_unix_ms = at_unix_ms.map_err(|error| describe(&error))?;
+        let alert = Alert::SpamRestart { at_unix_ms };
+        let key = alert.key();
+        self.alerts.raise(alert);
+        let is_stored = async {
+            while !self.is_stored(&key).await? {
+                sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        };
+        let stored = timeout(SPAM_HELD_CHECK_INTERVAL, is_stored).await;
+        let stored = stored.unwrap_or_else(|_| Err("its time is not stored".to_owned()));
+        if stored.is_err() {
+            // There is no stop to tell of.
+            self.alerts.clear(&key);
+        }
+        stored
+    }
+
+    async fn is_stored(&self, key: &AlertKey) -> Result<bool, String> {
+        let listing = tabellarius_alert::list(&self.store).await;
+        let listing = listing.map_err(|error| describe(&error))?;
+        let (kind, subject) = (key.kind().as_str(), key.subject());
+        Ok(listing.alerts.iter().any(|alert| {
+            alert.cleared_at_unix_ms.is_none() && alert.kind == kind && alert.subject == subject
+        }))
+    }
+}
+
+fn tell_of_threads(threads: &[LayerThreads], alerts: &dyn AlertSink) {
+    for of in threads {
+        let effect = match of {
+            LayerThreads {
+                are_held: true,
+                defers: true,
+                ..
+            } => HeldEffect::PutOff,
+            LayerThreads { are_held: true, .. } => HeldEffect::JudgedWithout,
+            LayerThreads { are_lost: true, .. } => HeldEffect::None,
+            // Also what a server before this one said, whose threads are gone.
+            _ => {
+                alerts.clear(&AlertKey::spam_layer(of.layer));
+                continue;
+            }
+        };
+        let layer = of.layer;
+        alerts.raise(Alert::SpamLayerHeld { layer, effect });
+    }
+}
+
 /// Counts what the filter decides.
 struct Counted(Arc<Metrics>);
 
@@ -317,6 +449,7 @@ mod tests {
     use tabellarius_store::test_families::create_test_account;
     use tabellarius_store::{Batch, DatabaseName};
     use tabellarius_types::actor::{Actor, Origin, Principal};
+    use tabellarius_types::alert::NoAlerts;
     use tabellarius_types::id::{AllocatedId, MessageId};
     use tabellarius_types::limits::{SPAM_SERVER_ACCOUNTS_MIN, SPAM_SERVER_EXAMPLES_MIN};
 
@@ -371,6 +504,106 @@ mod tests {
             connection.query_row(count, [], |row| row.get::<_, i64>(0))
         });
         count.await.expect("read") > 0
+    }
+
+    #[test]
+    fn the_operator_is_told_of_each_layer_without_a_thread() {
+        let alerts = tabellarius_types::alert::RecordingAlerts::default();
+        let of = |layer, are_lost, are_held, defers| LayerThreads {
+            layer,
+            are_lost,
+            are_held,
+            defers,
+        };
+        let threads = [
+            of("files", true, true, true),
+            of("content", true, true, false),
+            of("texts", true, false, false),
+            of("pictures", false, false, false),
+        ];
+        tell_of_threads(&threads, &alerts);
+        let raised = [
+            ("files", HeldEffect::PutOff),
+            ("content", HeldEffect::JudgedWithout),
+            ("texts", HeldEffect::None),
+        ];
+        let raised = raised.map(|(layer, effect)| Alert::SpamLayerHeld { layer, effect });
+        assert_eq!(alerts.raised(), raised);
+        for alert in raised {
+            let (told, key) = (alert.to_string(), alert.key());
+            assert!(told.contains(key.subject()) && told.contains("Restart the server"));
+        }
+        assert_eq!(alerts.cleared(), [AlertKey::spam_layer("pictures")]);
+    }
+
+    /// Not twice within a while, whatever the clock does, and only when somebody starts
+    /// the server again. The store keeps the time, and the operator sees it for a day.
+    #[tokio::test]
+    async fn a_server_stops_to_be_started_again_once_in_a_while() {
+        const JUST_BEFORE: Duration = Duration::from_secs(1);
+        let site = Site::open("stops").await;
+        site.clock.set(1_798_156_800_000);
+        // As the server does each second.
+        let time_is_kept = async || {
+            site.store.maintain(&NoAlerts).await.expect("maintained");
+        };
+        time_is_kept().await;
+        let start = |is_managed| {
+            let (store, clock) = (Arc::clone(&site.store), Arc::clone(&site.clock));
+            async move {
+                let alerts = Alerts::load(&store, Arc::clone(&clock) as _).await;
+                Stops {
+                    alerts: Arc::new(alerts.expect("loaded")),
+                    started: clock.monotonic(),
+                    store,
+                    clock,
+                    is_managed,
+                }
+            }
+        };
+        assert!(!start(false).await.may_stop());
+        let first = start(true).await;
+        assert!(first.may_stop());
+        // Nobody stores the alert yet: there is no stop, and nothing says so.
+        tokio::time::pause();
+        assert!(first.note_one().await.is_err());
+        tokio::time::resume();
+        assert!(first.may_stop());
+        let recorder = Arc::clone(&first.alerts);
+        let recording = tokio::spawn({
+            let store = Arc::clone(&site.store);
+            async move { recorder.record(store).await }
+        });
+        first.note_one().await.expect("noted");
+        recording.abort();
+
+        // The next one knows of it.
+        let next = start(true).await;
+        assert_eq!(next.known().count(), 1);
+        assert!(!next.may_stop());
+        site.clock.elapse(SPAM_RESTART_INTERVAL - JUST_BEFORE);
+        time_is_kept().await;
+        assert!(!next.may_stop() && !start(true).await.may_stop());
+        // A clock that jumps ahead does not free it, nor does one set back forbid it.
+        let now = site.clock.now_unix_ms();
+        site.clock.set(now + 1_000 * i64::from(u32::MAX));
+        assert!(!start(true).await.may_stop());
+        site.clock.set(now - 1_000 * i64::from(u32::MAX));
+        assert!(!next.may_stop());
+        site.clock.elapse(JUST_BEFORE);
+        assert!(next.may_stop());
+        // The store records a time only once it is more than a second later.
+        site.clock.set(now + 2_000);
+        time_is_kept().await;
+        assert!(start(true).await.may_stop());
+
+        // It is told of for longer than that.
+        next.forget_the_old();
+        assert_eq!(next.known().count(), 1);
+        site.clock.elapse(SPAM_RESTART_TOLD_FOR);
+        time_is_kept().await;
+        next.forget_the_old();
+        assert_eq!(next.known().count(), 0);
     }
 
     /// Given enough accounts that learned, then what they learned together is there

@@ -11,11 +11,15 @@ pub(super) const START: &[u8] = b"\x78\x9f\x3e\x22";
 /// The longest name, and the longest list of properties, that are read.
 const TEXT_MAX: usize = 1024 * 1024;
 
-pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
+pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing<'_>) -> Result<(), End> {
     list_one(file, listing, false)
 }
 
-fn list_one(file: &mut FileReader<'_>, listing: &mut Listing, is_held: bool) -> Result<(), End> {
+fn list_one(
+    file: &mut FileReader<'_>,
+    listing: &mut Listing<'_>,
+    is_held: bool,
+) -> Result<(), End> {
     const HEADER: usize = 9;
     const TITLE: u32 = 0x0001_8010;
     const DATA: u32 = 0x0006_800f;
@@ -45,7 +49,7 @@ fn list_one(file: &mut FileReader<'_>, listing: &mut Listing, is_held: bool) -> 
             TITLE => {
                 let title = file.bytes(position, limit)?;
                 listing.count(title.len())?;
-                listing.name(&title);
+                listing.name(&title)?;
             }
             // The whole name, where the title has the short one of DOS.
             PROPERTIES => {
@@ -53,10 +57,13 @@ fn list_one(file: &mut FileReader<'_>, listing: &mut Listing, is_held: bool) -> 
                 listing.count(properties.len())?;
                 let mut held = Vec::new();
                 let read = names(&properties, listing, &mut held);
+                if matches!(read, Err(End::Stopped)) {
+                    return read;
+                }
                 for message in held {
                     list_held(file, message, listing, is_held)?;
                 }
-                read.ok_or(End::Unread)?;
+                read?;
             }
             DATA => {
                 let head = file.bytes(position, limit.min(4096))?;
@@ -87,7 +94,7 @@ fn list_one(file: &mut FileReader<'_>, listing: &mut Listing, is_held: bool) -> 
 fn list_held(
     file: &FileReader<'_>,
     message: &[u8],
-    listing: &mut Listing,
+    listing: &mut Listing<'_>,
     is_held: bool,
 ) -> Result<(), End> {
     let read = if is_held {
@@ -105,8 +112,12 @@ fn list_held(
 }
 
 /// Takes the names among the `properties` of a file, and adds the messages they
-/// hold to `held`; none when they do not read.
-fn names<'x>(properties: &'x [u8], listing: &mut Listing, held: &mut Vec<&'x [u8]>) -> Option<()> {
+/// hold to `held`.
+fn names<'x>(
+    properties: &'x [u8],
+    listing: &mut Listing<'_>,
+    held: &mut Vec<&'x [u8]>,
+) -> Result<(), End> {
     const OBJECT: u16 = 0x3701;
     const IS_OBJECT: u16 = 0x0d;
     const NAMED_FROM: u16 = 0x8000;
@@ -117,14 +128,17 @@ fn names<'x>(properties: &'x [u8], listing: &mut Listing, held: &mut Vec<&'x [u8
     const UNICODE: u16 = 0x1f;
     let mut rest = properties;
     let mut take = |length: usize| {
-        let (taken, after) = rest.split_at_checked(length)?;
+        let (taken, after) = rest.split_at_checked(length).ok_or(End::Unread)?;
         rest = after;
-        Some(taken)
+        Ok::<_, End>(taken)
     };
-    fn number(bytes: &[u8]) -> Option<usize> {
-        usize::try_from(u32::from_le_bytes(*bytes.first_chunk()?)).ok()
+    fn number(bytes: &[u8]) -> Result<usize, End> {
+        let number = bytes.first_chunk().ok_or(End::Unread)?;
+        usize::try_from(u32::from_le_bytes(*number)).map_err(|_| End::Unread)
     }
+    let padded = |length: usize| length.checked_next_multiple_of(4).ok_or(End::Unread);
     for _ in 0..number(take(4)?)? {
+        listing.step()?;
         let tag = take(4)?;
         let kind = u16::from_le_bytes([tag[0], tag[1]]);
         let id = u16::from_le_bytes([tag[2], tag[3]]);
@@ -135,7 +149,7 @@ fn names<'x>(properties: &'x [u8], listing: &mut Listing, held: &mut Vec<&'x [u8
                 take(4)?;
             } else {
                 let length = number(take(4)?)?;
-                take(length.checked_next_multiple_of(4)?)?;
+                take(padded(length)?)?;
             }
         }
         let fixed = match kind & !SEVERAL {
@@ -143,7 +157,7 @@ fn names<'x>(properties: &'x [u8], listing: &mut Listing, held: &mut Vec<&'x [u8
             0x05 | 0x06 | 0x07 | 0x14 | 0x40 => Some(8),
             0x48 => Some(16),
             0x0d | 0x1e | UNICODE | 0x102 => None,
-            _ => return None,
+            _ => return Err(End::Unread),
         };
         // One value of a fixed size has no count.
         let count = if kind & SEVERAL != 0 || fixed.is_none() {
@@ -152,11 +166,12 @@ fn names<'x>(properties: &'x [u8], listing: &mut Listing, held: &mut Vec<&'x [u8
             1
         };
         for _ in 0..count {
+            listing.step()?;
             let length = match fixed {
                 Some(length) => length,
                 None => number(take(4)?)?,
             };
-            let value = take(length.checked_next_multiple_of(4)?)?;
+            let value = take(padded(length)?)?;
             let value = &value[..length];
             if id == OBJECT && kind & !SEVERAL == IS_OBJECT {
                 // Its class, then a message in this format, or an object of
@@ -175,11 +190,11 @@ fn names<'x>(properties: &'x [u8], listing: &mut Listing, held: &mut Vec<&'x [u8
                 let name: String = char::decode_utf16(units)
                     .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
                     .collect();
-                listing.name(name.as_bytes());
+                listing.name(name.as_bytes())?;
             } else {
-                listing.name(value);
+                listing.name(value)?;
             }
         }
     }
-    Some(())
+    Ok(())
 }

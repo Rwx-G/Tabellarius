@@ -164,6 +164,31 @@ pub enum Alert {
         /// When, UTC Unix milliseconds.
         at_unix_ms: i64,
     },
+    /// Work of a spam layer goes on that does not stop when it is told, or no thread is
+    /// left for a layer because of such work.
+    SpamLayerHeld {
+        /// The name of the layer.
+        layer: &'static str,
+        /// What becomes of the messages that need the layer.
+        effect: HeldEffect,
+    },
+    /// The server stops for its service manager to start it again, since no thread was
+    /// left for a spam layer mail may not go without.
+    SpamRestart {
+        /// When, UTC Unix milliseconds.
+        at_unix_ms: i64,
+    },
+}
+
+/// What becomes of the messages that need a spam layer whose threads are lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldEffect {
+    /// Nothing: other threads took the place of those.
+    None,
+    /// They are judged without the layer.
+    JudgedWithout,
+    /// Their senders are told to come again later.
+    PutOff,
 }
 
 /// The names of a certificate an alert gives one by one: the text of an
@@ -203,6 +228,8 @@ impl Alert {
             } => AlertKey::dns_record(group, *since_unix_ms),
             Alert::ShadowCopiesMissing { .. } => AlertKey::shadow_copies(),
             Alert::ShadowEndsSoon { .. } => AlertKey::shadow_end(),
+            Alert::SpamLayerHeld { layer, .. } => AlertKey::spam_layer(layer),
+            Alert::SpamRestart { at_unix_ms } => AlertKey::spam_restart(*at_unix_ms),
         }
     }
 
@@ -215,7 +242,8 @@ impl Alert {
             Alert::IntentLeftOpen { .. }
             | Alert::CertificateExpiring { .. }
             | Alert::DnsRecordAwaited { .. }
-            | Alert::ReputationTestFailed { .. } => true,
+            | Alert::ReputationTestFailed { .. }
+            | Alert::SpamLayerHeld { .. } => true,
             Alert::OpLogGrowthWithoutSnapshot { .. }
             | Alert::ConsumerLagging { .. }
             | Alert::IntentsLeftOpen { .. }
@@ -225,7 +253,8 @@ impl Alert {
             | Alert::DnsValidationUnavailable { .. }
             | Alert::UnusableBlocklistCode { .. }
             | Alert::ShadowCopiesMissing { .. }
-            | Alert::ShadowEndsSoon { .. } => false,
+            | Alert::ShadowEndsSoon { .. }
+            | Alert::SpamRestart { .. } => false,
         }
     }
 }
@@ -358,6 +387,26 @@ impl fmt::Display for Alert {
                 "Shadow mode ends on {} and its sample is destroyed then, with its labels: label what is left before, or end it now with `tabellarius admin shadow end`",
                 Utc(*at_unix_ms)
             ),
+            Alert::SpamLayerHeld { layer, effect } => {
+                let effect = match effect {
+                    HeldEffect::None => {
+                        "work of the spam layer {} on a message does not end. It keeps a thread and a processor busy, and mail is judged as before. Restart the server when it suits"
+                    }
+                    HeldEffect::JudgedWithout => {
+                        "no thread is left for the spam layer {}, for work on some messages does not end: mail is judged without it. Restart the server now"
+                    }
+                    HeldEffect::PutOff => {
+                        "no thread is left for the spam layer {}, for work on some messages does not end: mail is put off, and its senders try again. Restart the server now, if its service manager does not"
+                    }
+                };
+                let told = effect.replace("{}", layer);
+                write!(formatter, "{told}, and report it: it is a defect")
+            }
+            Alert::SpamRestart { at_unix_ms } => write!(
+                formatter,
+                "the server stopped at {} to be started again, for no thread was left for a spam layer mail may not go without. Mail that came meanwhile comes again. That work on a message does not end is a defect: report it. If this comes back, mail is late until it is corrected",
+                Utc(*at_unix_ms)
+            ),
         }
     }
 }
@@ -398,11 +447,15 @@ pub enum AlertKind {
     ShadowCopies,
     /// [`Alert::ShadowEndsSoon`].
     ShadowEnd,
+    /// [`Alert::SpamLayerHeld`].
+    SpamLayer,
+    /// [`Alert::SpamRestart`].
+    SpamRestart,
 }
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 14] = [
+    pub const ALL: [AlertKind; 16] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -417,6 +470,8 @@ impl AlertKind {
         AlertKind::DnsRecord,
         AlertKind::ShadowCopies,
         AlertKind::ShadowEnd,
+        AlertKind::SpamLayer,
+        AlertKind::SpamRestart,
     ];
 
     /// The stored name, never changed once an alert may carry it.
@@ -436,6 +491,8 @@ impl AlertKind {
             AlertKind::DnsRecord => "dns-record",
             AlertKind::ShadowCopies => "shadow-copies",
             AlertKind::ShadowEnd => "shadow-end",
+            AlertKind::SpamLayer => "spam-layer",
+            AlertKind::SpamRestart => "spam-restart",
         }
     }
 
@@ -567,6 +624,32 @@ impl AlertKey {
     /// The end of the Shadow mode.
     pub fn shadow_end() -> Self {
         Self::new(AlertKind::ShadowEnd, "")
+    }
+
+    /// The key of [`Alert::SpamLayerHeld`] for `layer`.
+    pub fn spam_layer(layer: &str) -> Self {
+        Self::new(AlertKind::SpamLayer, layer)
+    }
+
+    /// The key of [`Alert::SpamRestart`] at `at_unix_ms`; [`AlertKey::restarted_at`]
+    /// reads it back.
+    pub fn spam_restart(at_unix_ms: i64) -> Self {
+        Self::new(AlertKind::SpamRestart, Utc(at_unix_ms).to_string())
+    }
+
+    /// When the server stopped that an [`AlertKind::SpamRestart`] key names, UTC Unix
+    /// milliseconds, to the second; `None` for any other key.
+    ///
+    /// ```
+    /// use tabellarius_types::alert::AlertKey;
+    ///
+    /// assert_eq!(AlertKey::spam_restart(1_798_156_800_000).restarted_at(), Some(1_798_156_800_000));
+    /// assert_eq!(AlertKey::spam_layer("files").restarted_at(), None);
+    /// ```
+    pub fn restarted_at(&self) -> Option<i64> {
+        let is_restart = self.kind == AlertKind::SpamRestart;
+        let at = is_restart.then(|| Utc::parse(&self.subject)).flatten()?;
+        Some(at.0)
     }
 
     /// The kind of condition.

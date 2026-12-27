@@ -54,6 +54,7 @@ use tabellarius_queue::{
     Envelope, Findings, InboundId, InboundMessage, Outcome, Recipient as EnvelopeRecipient,
     Target as InboundTarget,
 };
+use tabellarius_spam::{Layers, ServerRound};
 use tabellarius_store::test_families::{
     Alpha, AlphaOp, Beta, CrashWidget, CreateWidget, FlakyNotes, Gamma, NoteFanOut, RunStatement,
     Zeta, create_test_account, test_master_keys,
@@ -106,6 +107,8 @@ const CHILD_VARIABLE: &str = "TABELLARIUS_TEST_CHILD";
 /// The roles of [`child`]; `invalid <registry>` is one more.
 const BREAKABLE: &str = "breakable";
 const HELD_OPEN: &str = "held-open";
+/// Its spam filter never ends with some messages: [`inbound::endless`].
+const ENDLESS: &str = "endless";
 const EXTRA_SETTING: &str = "extra-setting";
 
 /// The name of the server in the bootstrap files of the tests.
@@ -427,6 +430,15 @@ fn child() {
         }
     };
     std::process::exit(i32::from(status));
+}
+
+/// `layers`, and in the [`child`] whose role is that, the one whose work never ends.
+pub(crate) fn with_endless_work(layers: Layers) -> Layers {
+    let role = std::env::var(CHILD_VARIABLE);
+    match role.is_ok_and(|role| role == ENDLESS) {
+        true => layers.then_server(ServerRound::new().with(inbound::endless::Endless)),
+        false => layers,
+    }
 }
 
 /// Holds the open of the store for as long as the process lives, and says

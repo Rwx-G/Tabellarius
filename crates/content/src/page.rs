@@ -97,11 +97,13 @@ pub(crate) fn memory_of(details: &MessageDetails) -> u64 {
 }
 
 /// Makes the page of `subject`, whose bytes are `bytes`, with the URLs
-/// `signer` signs for its pictures.
+/// `signer` signs for its pictures. Once `go_on` answers that it took long enough, what
+/// is not cleaned yet is shown as text alone.
 pub(crate) fn make<S: Stretches>(
     subject: &Subject<'_>,
     signer: &Signer,
     bytes: &mut S,
+    go_on: &mut dyn FnMut() -> bool,
 ) -> Result<Page, S::Error> {
     let parts = &subject.details.parts;
     let mut pictures = Pictures::of(subject, signer);
@@ -137,7 +139,7 @@ pub(crate) fn make<S: Stretches>(
         source -= read.bytes;
         is_cut |= read.is_cut;
         let piece = if part.media_subtype == "html" {
-            let clean = Html::read(&read.text).clean(&mut pictures);
+            let clean = Html::read(&read.text).clean_while(&mut pictures, go_on);
             is_cut |= clean.is_cut;
             clean.html
         } else {
@@ -347,6 +349,8 @@ mod tests {
     struct Written {
         bytes: Vec<u8>,
         details: MessageDetails,
+        /// Whether its texts may not be cleaned any more.
+        is_late: bool,
     }
 
     impl Written {
@@ -365,7 +369,12 @@ mod tests {
                 details: &self.details,
                 expires_at: EXPIRES_AT,
             };
-            let made = make(&subject, &Signer::of_the_tests(), &mut &self.bytes[..]);
+            let made = make(
+                &subject,
+                &Signer::of_the_tests(),
+                &mut &self.bytes[..],
+                &mut || !self.is_late,
+            );
             let page = made.expect("in memory");
             assert!(page.len() <= CONTENT_PAGE_MAX_BYTES);
             let page = page.pieces.concat();
@@ -444,6 +453,20 @@ mod tests {
         );
         assert!(page.contains("href=\"https://good.example/\""), "{page}");
         assert!(!page.contains(CUT));
+    }
+
+    /// The page is there, and says that it is not whole.
+    #[test]
+    fn a_page_that_takes_too_long_is_shown_as_its_text() {
+        let mut written = Written {
+            is_late: true,
+            ..Written::default()
+        };
+        let html = b"<style>b{color:red}</style><p style=color:red>See <b>this</b><script>x()";
+        written.add(part(None, "text/html"), html);
+        let page = written.page();
+        assert!(page.contains("<main>See this </main>"), "{page}");
+        assert!(page.ends_with(CUT) && !page.contains("red"), "{page}");
     }
 
     #[test]

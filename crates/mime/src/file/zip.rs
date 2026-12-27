@@ -66,7 +66,7 @@ pub(super) fn has_end_of_all(file: &mut FileReader<'_>) -> Result<bool, Unread> 
     Ok(candidates(file)?.iter().any(|end| end.is_exact))
 }
 
-pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
+pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing<'_>) -> Result<(), End> {
     let ends = candidates(file)?;
     let Some(last) = ends.last().map(|end| end.position) else {
         return files_from(file, 0, u64::MAX, listing);
@@ -102,7 +102,7 @@ fn files_from(
     file: &mut FileReader<'_>,
     mut position: u64,
     end: u64,
-    listing: &mut Listing,
+    listing: &mut Listing<'_>,
 ) -> Result<(), End> {
     listing.found.is_unread = true;
     while position < end
@@ -138,7 +138,11 @@ struct Place {
     end: u64,
 }
 
-fn place(file: &mut FileReader<'_>, position: u64, listing: &mut Listing) -> Result<Place, End> {
+fn place(
+    file: &mut FileReader<'_>,
+    position: u64,
+    listing: &mut Listing<'_>,
+) -> Result<Place, End> {
     let end: [u8; END_BYTES] = file.array(position)?.ok_or(End::Unread)?;
     let place = Place {
         entries: u16_at(&end, 10).into(),
@@ -185,7 +189,11 @@ fn place(file: &mut FileReader<'_>, position: u64, listing: &mut Listing) -> Res
 }
 
 /// Reads the directory whose end is at `position`, then the header of each file.
-fn directory(file: &mut FileReader<'_>, position: u64, listing: &mut Listing) -> Result<(), End> {
+fn directory(
+    file: &mut FileReader<'_>,
+    position: u64,
+    listing: &mut Listing<'_>,
+) -> Result<(), End> {
     let place = place(file, position, listing)?;
     if place.entries == 0 && place.size == 0 && place.end == 0 {
         // An empty archive is its end and nothing else.
@@ -241,7 +249,7 @@ fn entries(
     mut position: u64,
     end: u64,
     before: u64,
-    listing: &mut Listing,
+    listing: &mut Listing<'_>,
 ) -> Result<(Vec<Listed>, u64), End> {
     const ENTRY_BYTES: usize = 46;
     let mut files = Vec::new();
@@ -257,7 +265,7 @@ fn entries(
         let after = file.bytes(position + ENTRY_BYTES as u64, name_length + extra_length)?;
         listing.count(ENTRY_BYTES + after.len())?;
         let (name, extra) = after.split_at_checked(name_length).ok_or(End::Unread)?;
-        take_name(name, extra, listing);
+        take_name(name, extra, listing)?;
         let flags = u16_at(&entry, 8);
         listing.found.is_locked |= is_encrypted(flags);
         let (size, offset) = sizes(&entry, extra);
@@ -308,19 +316,20 @@ fn sizes(entry: &[u8], extra: &[u8]) -> (u64, u64) {
     (size, offset)
 }
 
-fn take_name(name: &[u8], extra: &[u8], listing: &mut Listing) {
+fn take_name(name: &[u8], extra: &[u8], listing: &mut Listing<'_>) -> Result<(), End> {
     /// The name again, in UTF-8, after a version and the sum of the other one.
     const UNICODE: u16 = 0x7075;
     let is_folder = |name: &[u8]| name.ends_with(b"/");
     if !is_folder(name) {
-        listing.name(name);
+        listing.name(name)?;
     }
     let others = extra_fields(extra).filter(|(id, _)| *id == UNICODE);
     for name in others.filter_map(|(_, field)| field.get(5..)) {
         if !is_folder(name) {
-            listing.name(name);
+            listing.name(name)?;
         }
     }
+    Ok(())
 }
 
 /// The header before a file.
@@ -337,7 +346,7 @@ impl Local {
     fn read(
         file: &mut FileReader<'_>,
         position: u64,
-        listing: &mut Listing,
+        listing: &mut Listing<'_>,
     ) -> Result<Option<Self>, End> {
         const BYTES: usize = 30;
         let Some(header) = file.array::<BYTES>(position)? else {
@@ -352,7 +361,7 @@ impl Local {
         let Some((name, extra)) = after.split_at_checked(lengths[0]) else {
             return Ok(None);
         };
-        take_name(name, extra, listing);
+        take_name(name, extra, listing)?;
         let flags = u16_at(&header, 6);
         listing.found.is_locked |= is_encrypted(flags);
         Ok(Some(Self {
@@ -370,12 +379,13 @@ fn each_file(
     file: &mut FileReader<'_>,
     mut files: Vec<Listed>,
     directory: u64,
-    listing: &mut Listing,
+    listing: &mut Listing<'_>,
 ) -> Result<(), End> {
     /// The longest sizes and sum that may stand after a file.
     const SIZES_MAX: u64 = 24;
     // In the order of the bytes, so that no piece is decoded twice.
     files.sort_unstable_by_key(|listed| listed.position);
+    let mut last = None;
     let mut end = 0;
     for (listed, next) in files.iter().zip(
         files
@@ -386,6 +396,11 @@ fn each_file(
     ) {
         if end == 0 && listed.position > 0 && is_at(file, 0, FILE)? {
             files_from(file, 0, listed.position, listing)?;
+        }
+        if last.replace(listed.position) == Some(listed.position) {
+            // Two entries are one file: what its header says was taken.
+            listing.found.is_unread = true;
+            continue;
         }
         let Some(local) = Local::read(file, listed.position, listing)? else {
             listing.found.is_unread = true;

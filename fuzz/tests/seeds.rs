@@ -127,6 +127,20 @@ fn write_seeds(target: &str, wanted: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
+/// Pages of every feature, some of each in one: of each half, three written often and
+/// one a few times.
+fn crossed_seeds() -> BTreeMap<String, Vec<u8>> {
+    named((0..80_u8).step_by(4).map(|first| {
+        let runs = (first..first + 4).zip([10, 3, 10, 6]);
+        // The first bit says that it is of the sheet.
+        let halves = runs.flat_map(|(feature, times)| [feature, 0x80 | times, feature, times]);
+        (
+            format!("features-{first:02}"),
+            std::iter::once(4).chain(halves).collect(),
+        )
+    }))
+}
+
 /// Seeds the code determines: written when asked, else compared.
 fn derived_seeds(target: &str, wanted: &BTreeMap<String, Vec<u8>>) {
     if writing(WRITE_DERIVED) {
@@ -1524,6 +1538,11 @@ fn archive_seeds() -> BTreeMap<String, Vec<u8>> {
         ),
         ("empty.zip", mime_files::zip(&[])),
         (
+            // Each entry names the one file, whose name is many.
+            "one-header.zip",
+            mime_files::zip_of_one_header(b"a\0".repeat(8_000), 100),
+        ),
+        (
             "two-names.zip",
             mime_files::zip(&[mime_files::Zipped {
                 local_name: b"setup.exe".to_vec(),
@@ -1899,6 +1918,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("html", &html_seeds());
     derived_seeds("message_content", &content_seeds());
     derived_seeds("links", &link_seeds());
+    derived_seeds("crossed_pages", &crossed_seeds());
     derived_seeds("spam_tokens", &content_seeds());
     derived_seeds("lookalike", &lookalike_seeds());
     derived_seeds("css", &css_seeds());

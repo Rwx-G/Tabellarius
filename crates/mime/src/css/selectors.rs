@@ -12,6 +12,7 @@ use super::tokens::{Token, parted, past, trimmed};
 use super::written;
 use crate::html::elements::{INNER, PLACE_PREFIX};
 use crate::html::tree::{Id, Tree};
+use crate::steps::Steps;
 
 /// The pseudo-classes that are kept and take no argument.
 const PSEUDO_CLASSES: &[(&str, PseudoClass)] = &[
@@ -127,7 +128,7 @@ impl Place {
         })
     }
 
-    fn holds(self, tree: &Tree, element: Id, steps: &mut usize, most: usize) -> Holds {
+    fn holds(self, tree: &Tree, element: Id, steps: &mut Steps<'_>) -> Holds {
         let name = tree.name(element);
         let mut place = 1_i64;
         let mut other = element;
@@ -136,7 +137,7 @@ impl Place {
             if self.step == 0 && place > i64::from(self.first) {
                 return Holds::No;
             }
-            if *steps >= most {
+            if steps.is_over() {
                 return Holds::Maybe;
             }
             let next = if self.from_the_end {
@@ -210,7 +211,7 @@ enum Part {
     /// `:not()`, and what an element must not be.
     Not(Vec<Compound>),
     /// `&`: what a rule around matches.
-    Around(Arc<Vec<Selector>>),
+    Around(Arc<Selectors>),
     /// A part of an element, not an element.
     PseudoElement,
     /// Well written, and not known here.
@@ -235,8 +236,25 @@ struct Compound {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Selector {
     compounds: Vec<Compound>,
-    /// How many rules it is in, one in the other.
+}
+
+/// The selectors of a rule, and what the rules in it ask of all of them: worked out
+/// once, for such a rule may have as many in it as there are selectors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Selectors {
+    all: Vec<Selector>,
+    /// The deepest of them.
     nesting: usize,
+    /// That of the strongest.
+    specificity: (u16, u16, u16),
+}
+
+impl std::ops::Deref for Selectors {
+    type Target = [Selector];
+
+    fn deref(&self) -> &[Selector] {
+        &self.all
+    }
 }
 
 /// What the element a selector matches has to have, to find the selectors
@@ -254,20 +272,28 @@ pub(crate) enum Key<'s> {
 /// one is in. `is_cut` is set for one that is too long.
 pub(crate) fn read(
     prelude: &[Token<'_>],
-    around: Option<&Arc<Vec<Selector>>>,
+    around: Option<&Arc<Selectors>>,
     is_cut: &mut bool,
-) -> Option<Vec<Selector>> {
+) -> Option<Selectors> {
+    let nesting = around.map_or(0, |around| 1 + around.nesting);
     let around = around.map(|around| {
-        if around.iter().any(|it| it.nesting >= NESTING_MAX) {
+        if nesting > NESTING_MAX {
             Part::Unknown
         } else {
             Part::Around(Arc::clone(around))
         }
     });
-    parted(prelude)
+    let all: Option<Vec<_>> = parted(prelude)
         .into_iter()
         .map(|tokens| one(tokens, around.as_ref(), is_cut))
-        .collect()
+        .collect();
+    let all = all?;
+    let specificity = all.iter().map(Selector::specificity).max();
+    Some(Selectors {
+        all,
+        nesting: nesting.min(NESTING_MAX),
+        specificity: specificity.unwrap_or_default(),
+    })
 }
 
 fn one(tokens: &[Token<'_>], around: Option<&Part>, is_cut: &mut bool) -> Option<Selector> {
@@ -282,11 +308,6 @@ fn one(tokens: &[Token<'_>], around: Option<&Part>, is_cut: &mut bool) -> Option
         });
     }
     let start = compounds.len();
-    let nesting = match around {
-        Some(Part::Around(around)) => 1 + around.iter().map(|it| it.nesting).max().unwrap_or(0),
-        Some(_) => NESTING_MAX,
-        None => 0,
-    };
     // Before the first compound nothing may join it to another.
     let mut joined = Some(Joined::Within);
     let mut is_explicit = false;
@@ -342,7 +363,7 @@ fn one(tokens: &[Token<'_>], around: Option<&Part>, is_cut: &mut bool) -> Option
         }
         at = next;
     }
-    (compounds.len() > start && !is_explicit).then_some(Selector { compounds, nesting })
+    (compounds.len() > start && !is_explicit).then_some(Selector { compounds })
 }
 
 /// The part at `at`, nothing for `*`, and the place after it. `is_first` says
@@ -460,7 +481,7 @@ fn function(name: &str, arguments: &[Token<'_>]) -> Option<Part> {
         return Some(Part::Unknown);
     }
     let mut others = Vec::new();
-    for mut selector in read(arguments, None, &mut false)? {
+    for mut selector in read(arguments, None, &mut false)?.all {
         match selector.compounds.pop() {
             Some(compound) if selector.compounds.is_empty() => others.push(compound),
             _ => return Some(Part::Unknown),
@@ -625,19 +646,19 @@ impl Part {
     }
 
     /// Each part takes a step, and one more for some bytes it looks at.
-    fn holds(&self, tree: &Tree, element: Id, steps: &mut usize, most: usize) -> Holds {
+    fn holds(&self, tree: &Tree, element: Id, steps: &mut Steps<'_>) -> Holds {
         let attribute = |name: &str| tree.attribute(element, name);
-        *steps += 1;
+        steps.take(1);
         match self {
             Self::Type(name) => certain(tree.name(element) == Some(name)),
             Self::Class(name) => {
                 let classes = attribute("class").unwrap_or_default();
-                *steps += classes.len() / BYTES_OF_A_STEP;
+                steps.take(classes.len() / BYTES_OF_A_STEP);
                 certain(classes.split_ascii_whitespace().any(|class| class == name))
             }
             Self::Id(name) => {
                 let id = attribute("id");
-                *steps += id.unwrap_or_default().len() / BYTES_OF_A_STEP;
+                steps.take(id.unwrap_or_default().len() / BYTES_OF_A_STEP);
                 certain(id == Some(name))
             }
             Self::Attribute {
@@ -649,7 +670,7 @@ impl Part {
                 let Some(actual) = attribute(named.name()) else {
                     return Holds::No;
                 };
-                *steps += actual.len() / BYTES_OF_A_STEP;
+                steps.take(actual.len() / BYTES_OF_A_STEP);
                 if *ignores_case {
                     certain(test.holds(&actual.to_ascii_lowercase(), value))
                 } else {
@@ -662,17 +683,17 @@ impl Part {
                     certain(tree.name(element) == Some("a") && attribute("href").is_some())
                 }
                 PseudoClass::Root => certain(tree.name(element) == Some("html")),
-                PseudoClass::Place(place) => place.holds(tree, element, steps, most),
+                PseudoClass::Place(place) => place.holds(tree, element, steps),
                 PseudoClass::Alone => certain(
                     tree.element_before(element, steps).is_none()
                         && tree.element_after(element, steps).is_none(),
                 ),
             },
-            Self::At(_, place) => place.holds(tree, element, steps, most),
+            Self::At(_, place) => place.holds(tree, element, steps),
             Self::Not(others) => {
                 let best = others
                     .iter()
-                    .map(|compound| compound.holds(tree, element, steps, most))
+                    .map(|compound| compound.holds(tree, element, steps))
                     .max();
                 match best {
                     Some(Holds::Yes) => Holds::No,
@@ -683,8 +704,8 @@ impl Part {
             Self::Around(selectors) => {
                 let mut best = Holds::No;
                 for selector in selectors.iter() {
-                    best = best.max(selector.holds(tree, element, steps, most));
-                    if best == Holds::Yes || *steps >= most {
+                    best = best.max(selector.holds(tree, element, steps));
+                    if best == Holds::Yes || steps.is_over() {
                         break;
                     }
                 }
@@ -705,10 +726,7 @@ impl Part {
                 let all = others.iter().map(Compound::specificity);
                 all.max().unwrap_or_default()
             }
-            Self::Around(selectors) => {
-                let all = selectors.iter().map(Selector::specificity);
-                all.max().unwrap_or_default()
-            }
+            Self::Around(selectors) => selectors.specificity,
             _ => (0, 1, 0),
         }
     }
@@ -753,10 +771,10 @@ impl Compound {
         }
     }
 
-    fn holds(&self, tree: &Tree, element: Id, steps: &mut usize, most: usize) -> Holds {
+    fn holds(&self, tree: &Tree, element: Id, steps: &mut Steps<'_>) -> Holds {
         let mut here = Holds::Yes;
         for part in &self.parts {
-            here = here.min(part.holds(tree, element, steps, most));
+            here = here.min(part.holds(tree, element, steps));
             if here == Holds::No {
                 break;
             }
@@ -924,38 +942,31 @@ impl Selector {
             .unwrap_or(Key::Any)
     }
 
-    /// Whether the selector matches `element`. Each comparison takes from
-    /// `steps` up to `most`; past it nothing is certain.
-    pub(crate) fn holds(&self, tree: &Tree, element: Id, steps: &mut usize, most: usize) -> Holds {
+    /// Whether the selector matches `element`. Each comparison takes from `steps`;
+    /// once those are over nothing is certain.
+    pub(crate) fn holds(&self, tree: &Tree, element: Id, steps: &mut Steps<'_>) -> Holds {
         self.compounds
             .len()
             .checked_sub(1)
             .map_or(Holds::No, |last| {
-                self.holds_up_to(last, tree, element, steps, most)
+                self.holds_up_to(last, tree, element, steps)
             })
     }
 
     /// The same for the start of the selector, up to the compound at `at`. It
     /// calls itself once for each compound on its left at most, and once more
     /// for each rule around.
-    fn holds_up_to(
-        &self,
-        at: usize,
-        tree: &Tree,
-        element: Id,
-        steps: &mut usize,
-        most: usize,
-    ) -> Holds {
-        *steps += 1;
+    fn holds_up_to(&self, at: usize, tree: &Tree, element: Id, steps: &mut Steps<'_>) -> Holds {
+        steps.take(1);
         let compound = &self.compounds[at];
-        let here = compound.holds(tree, element, steps, most);
+        let here = compound.holds(tree, element, steps);
         if here == Holds::No {
             return here;
         }
         let Some(left) = at.checked_sub(1) else {
             return here;
         };
-        let next = |id: Id, steps: &mut usize| match compound.joined {
+        let next = |id: Id, steps: &mut Steps<'_>| match compound.joined {
             Joined::Within | Joined::Child => tree.holder(id),
             Joined::Next | Joined::After => tree.element_before(id, steps),
         };
@@ -963,11 +974,11 @@ impl Selector {
         let mut best = Holds::No;
         let mut other = next(element, steps);
         while let Some(id) = other {
-            best = best.max(self.holds_up_to(left, tree, id, steps, most));
+            best = best.max(self.holds_up_to(left, tree, id, steps));
             if best == Holds::Yes || !goes_on {
                 break;
             }
-            if *steps >= most {
+            if steps.is_over() {
                 best = Holds::Maybe;
                 break;
             }
@@ -982,7 +993,7 @@ mod tests {
     use super::*;
     use crate::css::tokens::Tokens;
 
-    fn selectors(text: &str) -> Option<Vec<Selector>> {
+    fn selectors(text: &str) -> Option<Selectors> {
         read(&Tokens::new(text).collect::<Vec<_>>(), None, &mut false)
     }
 
@@ -1144,7 +1155,7 @@ mod tests {
         let mut found = (Vec::new(), Vec::new());
         for element in tree.elements() {
             let id = tree.attribute(element, "id").unwrap_or("-").to_owned();
-            match selector.holds(&tree, element, &mut 0, usize::MAX) {
+            match selector.holds(&tree, element, &mut Steps::new(usize::MAX, &mut || true)) {
                 Holds::Yes => found.0.push(id),
                 Holds::Maybe => found.1.push(id),
                 Holds::No => {}
@@ -1216,7 +1227,10 @@ mod tests {
             assert_eq!(read[0].within("m"), None, "{outer} {inner}");
             let found: Vec<_> = tree
                 .elements()
-                .filter(|&id| read[0].holds(&tree, id, &mut 0, usize::MAX) == Holds::Yes)
+                .filter(|&id| {
+                    read[0].holds(&tree, id, &mut Steps::new(usize::MAX, &mut || true))
+                        == Holds::Yes
+                })
                 .filter_map(|id| tree.attribute(id, "id"))
                 .collect();
             assert_eq!(found.join(" "), wanted, "{outer} {inner}");
@@ -1226,6 +1240,23 @@ mod tests {
         let tokens: Vec<_> = Tokens::new("& .x").collect();
         let nested = read(&tokens, Some(&around), &mut false).expect("a selector");
         assert_eq!(nested[0].specificity(), (1, 1, 0));
+    }
+
+    /// It is that of the strongest around, worked out once for each rule: again for each
+    /// selector in it, this never ends.
+    #[test]
+    fn the_strongest_around_counts_for_each_rule_in_others() {
+        let mut around: Option<Arc<Selectors>> = None;
+        for _ in 0..NESTING_MAX {
+            let list = "p,".repeat(200) + ".x";
+            let tokens: Vec<_> = Tokens::new(&list).collect();
+            let read = read(&tokens, around.as_ref(), &mut false).expect("selectors");
+            around = Some(Arc::new(read));
+        }
+        let deepest = around.expect("the last");
+        let depth = NESTING_MAX as u16;
+        assert_eq!(deepest[0].specificity(), (0, depth - 1, 1));
+        assert_eq!(deepest[200].specificity(), (0, depth, 0));
     }
 
     /// The selectors hold each other, so their number has an end.
@@ -1242,7 +1273,7 @@ mod tests {
             } else {
                 Holds::Maybe
             };
-            let holds = read[0].holds(&tree, paragraph, &mut 0, usize::MAX);
+            let holds = read[0].holds(&tree, paragraph, &mut Steps::new(usize::MAX, &mut || true));
             assert_eq!(holds, wanted, "{depth}");
             around = Arc::new(read);
         }
@@ -1377,9 +1408,10 @@ mod tests {
         let steps = |text: &str, value: &str| {
             let tree = Tree::read(&format!("<p class={value} id={value}>"));
             let paragraph = tree.elements().last().expect("the paragraph");
-            let mut steps = 0;
-            selectors(text).expect("a selector")[0].holds(&tree, paragraph, &mut steps, usize::MAX);
-            steps
+            let mut go_on = || true;
+            let mut steps = Steps::new(usize::MAX, &mut go_on);
+            selectors(text).expect("a selector")[0].holds(&tree, paragraph, &mut steps);
+            steps.taken()
         };
         for text in [".z", "#z", "[class=z]", "[id*=z i]"] {
             let more = steps(text, &long) - steps(text, "x");
@@ -1396,9 +1428,10 @@ mod tests {
             .elements()
             .find(|&id| tree.name(id) == Some("p"))
             .expect("the paragraph");
-        let mut steps = 0;
-        let holds = selector.holds(&tree, paragraph, &mut steps, 10_000);
+        let mut go_on = || true;
+        let mut steps = Steps::new(10_000, &mut go_on);
+        let holds = selector.holds(&tree, paragraph, &mut steps);
         assert_eq!(holds, Holds::Maybe);
-        assert!(steps < 10_100, "{steps}");
+        assert!(steps.taken() < 10_100, "{}", steps.taken());
     }
 }

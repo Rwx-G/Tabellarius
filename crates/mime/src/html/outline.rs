@@ -96,6 +96,7 @@ pub(super) struct Places {
     base: Option<Base>,
     addresses: usize,
     room: usize,
+    /// Whether one had no room: what follows is not looked at.
     pub(super) is_cut: bool,
 }
 
@@ -132,6 +133,9 @@ impl Places {
 
     /// The place of the link to `address`.
     pub(super) fn link(&mut self, address: &str, kind: LinkKind) -> Option<usize> {
+        if self.is_cut {
+            return None;
+        }
         let address = self.whole(address);
         self.take(&address)?;
         self.links.push(PageLink {
@@ -150,10 +154,39 @@ impl Places {
             // Its length says enough, and it is held once already.
             return PictureSource::Page(address.len());
         }
+        if self.is_cut {
+            return PictureSource::Unknown;
+        }
         let address = self.whole(address);
         match self.take(&address) {
             Some(()) => urls::picture(&address),
             None => PictureSource::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Once there is no room for an address, no other one is taken, however short:
+    /// what is told of a page is its start.
+    #[test]
+    fn nothing_is_taken_after_the_address_there_is_no_room_for() {
+        let long = format!(
+            "https://example.net/{}",
+            "a".repeat(HTML_ADDRESSES_MAX_BYTES)
+        );
+        const SHORT: &str = "https://example.org/";
+        let mut places = Places::of(None);
+        assert_eq!(places.link(SHORT, LinkKind::Around), Some(0));
+        assert!(matches!(
+            places.source(Some(SHORT)),
+            PictureSource::Remote(_)
+        ));
+        assert_eq!(places.link(&long, LinkKind::Around), None);
+        assert_eq!(places.link(SHORT, LinkKind::Around), None);
+        assert_eq!(places.source(Some(SHORT)), PictureSource::Unknown);
+        assert_eq!((places.links.len(), places.is_cut), (1, true));
     }
 }

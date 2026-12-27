@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use html5ever::{LocalName, local_name};
 use tabellarius_types::limits::{
-    HTML_ADDRESSES_MAX, HTML_ADDRESSES_MAX_BYTES, HTML_DEPTH_MAX, HTML_PASSES_MAX,
-    HTML_PASSES_MAX_BYTES,
+    CSS_WRITTEN_MAX_BYTES, HTML_ADDRESSES_MAX, HTML_ADDRESSES_MAX_BYTES, HTML_DEPTH_MAX,
+    HTML_PASSES_MAX, HTML_PASSES_MAX_BYTES,
 };
 
 use super::elements::{self, Fate, INNER, address, fate, kept};
@@ -18,6 +18,7 @@ use crate::css::colors::{self, Color};
 use crate::css::selectors::prefixed;
 use crate::css::sheet::{Declaration, Sheets, declarations};
 use crate::css::{values, written};
+use crate::steps::Steps;
 
 /// The class of the element a cleaned page is in.
 pub const CONTAINER_CLASS: &str = "tabellarius-message";
@@ -81,6 +82,8 @@ struct Addresses<'r> {
     root: Option<f32>,
     /// Whether a limit left an address or a style out.
     is_cut: bool,
+    /// Whether to go on: once not, nothing more is written, and the page is given up.
+    steps: Steps<'r>,
 }
 
 enum Answer {
@@ -137,6 +140,9 @@ impl Addresses<'_> {
     /// Writes `declaration`, one for the root of the page or for another
     /// element.
     fn write(&mut self, declaration: &Declaration<'_>, is_of_root: bool, out: &mut String) {
+        if !self.steps.goes_on() {
+            return;
+        }
         // There, the size of the text is no share of itself.
         let is_size = matches!(declaration.name, "font" | "font-size");
         let root = self.root.filter(|_| !(is_of_root && is_size));
@@ -159,6 +165,9 @@ impl Addresses<'_> {
     fn attributes(&mut self, tree: &Tree, id: Id, element: &str) -> Attributes {
         let mut attributes = Attributes::new();
         for (name, value) in tree.attributes(id) {
+            if !self.steps.goes_on() {
+                break;
+            }
             if let Some(usage) = address(element, name) {
                 if element == "img" {
                     // Below, with what else may be there.
@@ -345,11 +354,19 @@ fn sheet_of(
             continue;
         };
         for is_of_root in [true, false] {
+            if out.len() > CSS_WRITTEN_MAX_BYTES {
+                addresses.is_cut = true;
+                break;
+            }
+            if !addresses.steps.goes_on() {
+                return String::new();
+            }
             let selectors: Vec<String> = rule
                 .selectors
                 .iter()
                 .filter(|selector| selector.is_for_the_root() == is_of_root)
                 .filter_map(|selector| selector.within(CONTAINER_CLASS))
+                .take_while(|_| addresses.steps.goes_on())
                 .collect();
             if selectors.is_empty() {
                 continue;
@@ -435,10 +452,13 @@ fn is_framed(page: &Tree) -> bool {
 /// another, or an element out of a table. What it makes of the text is then
 /// taken as the page. It has no element and no attribute that the text does
 /// not have, so nothing is asked again of the caller.
-fn stable(mut page: Tree) -> (String, bool) {
+fn stable(mut page: Tree, steps: &mut Steps<'_>) -> (String, bool) {
     let mut bytes = 0;
     let mut is_whole = true;
     for _ in 0..HTML_PASSES_MAX {
+        if !steps.goes_on() {
+            break;
+        }
         let mut written = String::new();
         write::inside(&page, Tree::top(), &mut written);
         let read = Tree::read_again(&written);
@@ -476,14 +496,16 @@ pub(super) fn clean(
     sheets: &Sheets<'_>,
     is_cut: bool,
     rewriter: &mut dyn RewriteUrl,
+    go_on: &mut dyn FnMut() -> bool,
 ) -> CleanHtml {
     let mut addresses = Addresses {
         rewriter,
         left_out: ImagesLeftOut::default(),
         count: HTML_ADDRESSES_MAX,
         room: HTML_ADDRESSES_MAX_BYTES,
-        root: root_size(tree, sheets),
+        root: root_size(tree, sheets, go_on),
         is_cut: false,
+        steps: Steps::new(usize::MAX, go_on),
     };
     let body = of_the_page(tree, "body");
     let sheet = sheet_of(tree, body, sheets, &mut addresses);
@@ -496,14 +518,22 @@ pub(super) fn clean(
             tree,
             body,
             |id, name| match elements::fate(name) {
-                Fate::Kept => Copied::With(Arc::new(addresses.attributes(tree, id, name))),
-                Fate::Unwrapped => Copied::Unwrapped,
                 Fate::Removed => Copied::Removed,
+                // Of a page that is given up the text alone is shown.
+                Fate::Kept if addresses.steps.goes_on() => {
+                    Copied::With(Arc::new(addresses.attributes(tree, id, name)))
+                }
+                Fate::Kept | Fate::Unwrapped => Copied::Unwrapped,
             },
         );
     }
     let is_cut = is_cut || sheets.is_cut || page.is_cut || addresses.is_cut;
-    let (page, is_whole) = stable(page);
+    let (page, is_whole) = stable(page, &mut addresses.steps);
+    let sheet = if addresses.steps.is_stopped() {
+        String::new()
+    } else {
+        sheet
+    };
     let mut html = String::new();
     if !sheet.is_empty() {
         let _ = write!(html, "<style>{sheet}</style>");
@@ -535,6 +565,53 @@ mod tests {
             .and_then(|html| html.strip_suffix("</main></div>"))
             .unwrap_or_else(|| panic!("{html}"))
             .to_owned()
+    }
+
+    /// The sheet is the only thing that comes out longer than it is: a selector is
+    /// written again for each part of its rule.
+    #[test]
+    fn a_sheet_that_is_written_much_longer_is_cut() {
+        let long = "a".repeat(100_000);
+        for (parts, is_cut) in [(10, false), (100, true)] {
+            let rule = "color:red;@media print{}".repeat(parts);
+            let page = format!("<style>.{long}{{{rule}}}</style><p>See");
+            let clean = Html::read(&page).clean(&mut BlockRemote);
+            assert_eq!(clean.is_cut, is_cut, "{parts}");
+            // One rule may go past it.
+            assert!(
+                clean.html.len() < CSS_WRITTEN_MAX_BYTES + 2 * long.len(),
+                "{parts}"
+            );
+            assert!(clean.html.ends_with("See</p></main></div>"), "{parts}");
+        }
+    }
+
+    /// Wherever it is stopped the page says so, has its text, and nothing is asked again.
+    #[test]
+    fn a_page_that_is_stopped_anywhere_is_its_text() {
+        let page = "<style>p{color:red;margin:0}@keyframes a{to{color:red}}q,b{color:red}</style>\
+                    <p title=a style='color:red;animation:a'>See <a href=//a.example><b>this</b></a>";
+        let html = Html::read(page);
+        let mut count = 0;
+        let whole = html.clean_while(&mut BlockRemote, &mut || {
+            count += 1;
+            true
+        });
+        assert!(!whole.is_cut && count > 10);
+        for last in 0..count {
+            let mut asked = 0;
+            let clean = html.clean_while(&mut BlockRemote, &mut || {
+                asked += 1;
+                asked <= last
+            });
+            assert_eq!((clean.is_cut, asked), (true, last + 1));
+            assert!(
+                !clean.html.contains("<style>") && !clean.html.contains("<p"),
+                "{last}"
+            );
+            let words: Vec<_> = clean.html.split([' ', '<', '>']).collect();
+            assert!(words.contains(&"See") && words.contains(&"this"), "{last}");
+        }
     }
 
     #[test]
@@ -725,7 +802,7 @@ mod tests {
         let inner = element(&mut page, outer, "p", "b");
         page.append_text(inner, "x");
         assert_eq!(
-            stable(page),
+            stable(page, &mut Steps::new(usize::MAX, &mut || true)),
             (
                 format!("{START}<main><p class=\"a\"></p><p class=\"b\">x</p><p></p></main></div>"),
                 true
@@ -749,7 +826,7 @@ mod tests {
                 parent = id;
             }
             page.append_text(parent, "end");
-            let (html, is_whole) = stable(page);
+            let (html, is_whole) = stable(page, &mut Steps::new(usize::MAX, &mut || true));
             assert!(html.contains("end"), "{count}");
             (html.matches("<td>").count(), is_whole)
         };

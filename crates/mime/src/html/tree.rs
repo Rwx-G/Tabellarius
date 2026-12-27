@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use html5ever::LocalName;
 
+use crate::steps::Steps;
+
 /// The place of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Id(NonZeroU32);
@@ -307,12 +309,12 @@ impl Tree {
     fn element_beside(
         &self,
         id: Id,
-        steps: &mut usize,
+        steps: &mut Steps<'_>,
         beside: impl Fn(&Links) -> Option<Id>,
     ) -> Option<Id> {
         let mut other = beside(self.links(id));
         while let Some(id) = other {
-            *steps += 1;
+            steps.take(1);
             if matches!(self.data(id), Data::Element { .. }) {
                 break;
             }
@@ -322,11 +324,11 @@ impl Tree {
     }
 
     /// The element before this one in the same element.
-    pub(crate) fn element_before(&self, id: Id, steps: &mut usize) -> Option<Id> {
+    pub(crate) fn element_before(&self, id: Id, steps: &mut Steps<'_>) -> Option<Id> {
         self.element_beside(id, steps, |links| links.previous)
     }
 
-    pub(crate) fn element_after(&self, id: Id, steps: &mut usize) -> Option<Id> {
+    pub(crate) fn element_after(&self, id: Id, steps: &mut Steps<'_>) -> Option<Id> {
         self.element_beside(id, steps, |links| links.next)
     }
 

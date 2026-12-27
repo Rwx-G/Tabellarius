@@ -11,14 +11,14 @@ use std::time::Duration;
 use tabellarius_store::Blocking;
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
-    SPAM_EVALUATION_TIME_MAX, SPAM_LAYER_TIME_MAX, SPAM_STANDING_TIME,
+    SPAM_EVALUATION_TIME_MAX, SPAM_HELD_AFTER, SPAM_LAYER_TIME_MAX, SPAM_STANDING_TIME,
 };
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use crate::author::AuthorProof;
-use crate::compute::{Compute, Lender, NoMemory, now};
+use crate::compute::{AllJobs, Compute, Lender, NoMemory, now};
 use crate::decision::{Decision, Filing, Thresholds, filing, refusal};
 use crate::findings::{AccountFindings, Cause, ServerFindings, Withheld};
 use crate::layer::{Account, Answer, InvalidLayers, Layers, Placed, Rounds};
@@ -26,6 +26,7 @@ use crate::mail::Mail;
 use crate::record::VerdictRecord;
 use crate::refusal::RefusalReason;
 use crate::standing::Standing;
+use crate::turns::Client;
 
 /// Whether a message may be refused for what the filter finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,30 @@ pub struct AccountVerdict {
     pub failures: Vec<LayerFailure>,
 }
 
+/// The threads of a layer. Work on a message that does not stop when it is told keeps
+/// its thread, and only a restart gives it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerThreads {
+    /// The name of the layer.
+    pub layer: &'static str,
+    /// Whether work of it never ends. Another thread takes its place, for a few.
+    pub are_lost: bool,
+    /// Whether there is none left for it: messages are judged without it, or deferred
+    /// when it is one that [defers](crate::ServerLayer::DEFERS_WHEN_LATE).
+    pub are_held: bool,
+    /// Whether it is such a layer.
+    pub defers: bool,
+}
+
+fn threads_of<L: ?Sized>(layer: &Placed<L>) -> LayerThreads {
+    LayerThreads {
+        layer: layer.name,
+        are_lost: layer.jobs.never_end(),
+        are_held: layer.jobs.are_held(),
+        defers: layer.defers_when_late,
+    }
+}
+
 type ReadThresholds = Box<dyn Fn() -> Thresholds + Send + Sync>;
 
 /// The spam filter of the server: one, so that its bounds hold for all the
@@ -89,6 +114,8 @@ type Judging<T> = Pin<Box<dyn Future<Output = Result<T, Cause>> + Send>>;
 /// What the layers work with.
 struct Means<'a> {
     pool: &'a Blocking,
+    /// Who sent the message.
+    client: Client,
     lender: &'a Arc<dyn Lender>,
 }
 
@@ -129,14 +156,10 @@ where
     let began = now();
     let may_wait_until = began + end.saturating_duration_since(began) / 2;
     for (place, layer) in layers.iter().enumerate() {
-        if layer.jobs.is_held() {
-            answers[place] = Err(Cause::Held);
-            continue;
-        }
         let compute = Compute::new(
             means.pool.clone(),
             Arc::clone(means.lender),
-            layer.jobs.clone(),
+            (layer.jobs.clone(), means.client),
             layer.time,
             (may_wait_until, end),
             Arc::clone(&changed),
@@ -170,6 +193,11 @@ where
                 let now = now();
                 asked.retain(|_, layer| layer.compute.until() > now);
             }
+        }
+    }
+    for (layer, answer) in layers.iter().zip(&answers) {
+        if matches!(answer, Err(Cause::Held)) {
+            layer.jobs.are_missed();
         }
     }
     answers
@@ -212,8 +240,17 @@ impl Filter {
         layers: Layers,
         thresholds: impl Fn() -> Thresholds + Send + Sync + 'static,
     ) -> Result<Self, InvalidLayers> {
+        Self::losing(AllJobs::new(SPAM_HELD_AFTER), layers, thresholds)
+    }
+
+    /// The same, whose layers work in the lanes of `jobs`.
+    pub(crate) fn losing(
+        jobs: AllJobs,
+        layers: Layers,
+        thresholds: impl Fn() -> Thresholds + Send + Sync + 'static,
+    ) -> Result<Self, InvalidLayers> {
         Ok(Self {
-            rounds: layers.rounds()?,
+            rounds: layers.rounds(&jobs)?,
             thresholds: Box::new(thresholds),
             lender: Arc::new(NoMemory),
         })
@@ -241,9 +278,18 @@ impl Filter {
         self
     }
 
-    fn means<'a>(&'a self, pool: &'a Blocking) -> Means<'a> {
+    /// How it goes with the threads of each layer.
+    pub fn threads(&self) -> impl Iterator<Item = LayerThreads> {
+        let server = self.rounds.server.iter().flatten();
+        let server = server.map(threads_of);
+        let account = self.rounds.account.iter().flatten();
+        server.chain(account.map(threads_of))
+    }
+
+    fn means<'a>(&'a self, pool: &'a Blocking, mail: &Mail) -> Means<'a> {
         Means {
             pool,
+            client: Client::at(mail.envelope().client.address),
             lender: &self.lender,
         }
     }
@@ -251,14 +297,15 @@ impl Filter {
     /// What the server layers say of `mail`, which leads to `accounts`.
     ///
     /// Before the score alone refuses it, or a layer [defers](crate::ServerReport::defer)
-    /// it or is [late](crate::ServerLayer::DEFERS_WHEN_LATE) for it, the protection
-    /// is asked for each account, whether `refusals` are made or not: one that
+    /// it, the protection is asked for each account, whether `refusals` are made or not: one that
     /// knows the author, or an answer that does not come, has the message
     /// accepted. That is so for an author who is proved, and against the score
     /// for one nobody could judge too: to come again later costs a friend
     /// little, and a forger the most. Nobody is asked when authentication says
     /// that the author is forged: a flood of such mail opens no account. A hard
-    /// signal needs no question either.
+    /// signal needs no question either. Nor does a message that a layer which
+    /// [must judge it](crate::ServerLayer::DEFERS_WHEN_LATE) had no time or no thread
+    /// for: that one might have refused it whoever the author is, and it is deferred.
     ///
     /// It takes [`SPAM_EVALUATION_TIME_MAX`] at most. Dropped, it leaves
     /// nothing behind but work that does not stop when it is told.
@@ -270,9 +317,10 @@ impl Filter {
         refusals: Refusals,
     ) -> MessageVerdict {
         let end = sleep(SPAM_EVALUATION_TIME_MAX).deadline();
-        let means = self.means(pool);
+        let means = self.means(pool, mail);
         let mut findings = Arc::new(ServerFindings::default());
         let mut failed = Vec::new();
+        let mut is_unjudged = false;
         for layers in &self.rounds.server {
             let answers = ask(layers, &means, end, |layer, compute| {
                 let (mail, earlier) = (Arc::clone(mail), Arc::clone(&findings));
@@ -282,8 +330,8 @@ impl Filter {
             failed.extend(failures(layers, &answers));
             let together = Arc::make_mut(&mut findings);
             for (layer, answer) in layers.iter().zip(answers) {
-                let is_late = matches!(answer, Err(Cause::Late));
-                together.defers |= is_late && layer.defers_when_late;
+                let is_missing = matches!(answer, Err(Cause::Late | Cause::Held));
+                is_unjudged |= is_missing && layer.defers_when_late;
                 together.add(layer.name, answer);
             }
         }
@@ -315,12 +363,15 @@ impl Filter {
                 is_for_the_score,
                 is_protected,
             });
-            together.withheld_deferral = is_deferred && !is_protected;
+            together.withheld_deferral =
+                found.is_none() && (is_unjudged || is_deferred && !is_protected);
         }
+        let refusal = found.filter(|_| !is_withheld);
+        let comes_again = is_unjudged || is_deferred && !is_protected;
         MessageVerdict {
+            is_deferred: refusal.is_none() && refusals == Refusals::Made && comes_again,
             findings,
-            refusal: found.filter(|_| !is_withheld),
-            is_deferred: is_deferred && !is_withheld,
+            refusal,
             failures: failed,
         }
     }
@@ -360,7 +411,7 @@ impl Filter {
         account: &Account,
     ) -> AccountVerdict {
         let end = sleep(SPAM_EVALUATION_TIME_MAX).deadline();
-        let means = self.means(pool);
+        let means = self.means(pool, mail);
         let mut failed = Vec::new();
         let asked = |time| self.standing(mail, account.id, of_the_server, time, end);
         let mut standing = asked(SPAM_STANDING_TIME).await;

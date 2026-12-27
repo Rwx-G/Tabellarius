@@ -151,9 +151,18 @@ impl Content {
     /// assert_eq!(content.hidden.at_the_start, 12);
     /// ```
     pub fn of(message: &Message, bytes: &[u8]) -> Self {
-        let content = reading::read(message, bytes, SPAM_TEXT_SOURCE_MAX_BYTES, &mut || true);
-        // Nothing stopped it.
-        content.unwrap_or_default()
+        // Nothing stops it.
+        Self::of_while(message, bytes, &mut || true).unwrap_or_default()
+    }
+
+    /// The same, or `None` once `go_on` answers that nobody waits for it. No stretch
+    /// of the work is long without that question.
+    pub fn of_while(
+        message: &Message,
+        bytes: &[u8],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Option<Self> {
+        reading::read(message, bytes, SPAM_TEXT_SOURCE_MAX_BYTES, go_on)
     }
 
     /// The memory it takes, its own size included.
@@ -182,8 +191,15 @@ pub(crate) async fn read(mail: &Arc<Mail>, compute: &Compute) -> Result<Content,
     if source == 0 {
         return Ok(Content::default());
     }
+    if mail.are_texts_given_up() {
+        // Not even a turn is waited for.
+        return Err(Cause::Late);
+    }
     let (work, lender) = (Arc::clone(mail), compute.clone());
     let content = compute.run(move |budget| {
+        if work.are_texts_given_up() {
+            return Err(Stopped);
+        }
         // Borrowed here, on the thread: a message that waits for its turn holds
         // nothing, and few are read at once.
         let borrowed = extents(source).find_map(|extent| {
@@ -203,7 +219,12 @@ pub(crate) async fn read(mail: &Arc<Mail>, compute: &Compute) -> Result<Content,
         };
         let mut go_on = || budget.step().is_ok();
         let content = reading::read(work.message(), work.bytes(), extent, &mut go_on);
-        let mut content = content.ok_or(Stopped)?;
+        let Some(mut content) = content else {
+            if budget.is_last() {
+                work.give_texts_up();
+            }
+            return Err(Stopped);
+        };
         drop(beside);
         // Most messages keep far less than they may.
         content.held = Some(lender.borrow(content.memory()).unwrap_or(kept));

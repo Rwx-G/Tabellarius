@@ -10,8 +10,8 @@ use tabellarius_queue::InboundId;
 use tabellarius_queue::{DropReason, Outcome, QueueError, read_body};
 use tabellarius_search::{IndexedText, ReadingTurns, SearchMemory, carry};
 use tabellarius_spam::{
-    Account, Decision, Envelope, Filter, LayerFailure, Lender, Mail, RefusalReason, Refusals,
-    ServerFindings, Standing, learning,
+    Account, Decision, Envelope, Filter, LayerFailure, LayerThreads, Lender, Mail, RefusalReason,
+    Refusals, ServerFindings, Standing, learning,
 };
 use tabellarius_store::{
     AppendedMessage, Batch, BlobRefusal, DatabaseName, DeliveredMessage, MailboxFamily, MailboxOp,
@@ -519,6 +519,11 @@ impl Delivery {
         });
         let (message, (accounts, refusals)) = read.await?;
         self.judged(store, &message, &accounts, refusals).await
+    }
+
+    /// How it goes with the threads of each layer of the spam filter.
+    pub fn threads_of_layers(&self) -> impl Iterator<Item = LayerThreads> {
+        self.filter.threads()
     }
 
     /// The spam filter.

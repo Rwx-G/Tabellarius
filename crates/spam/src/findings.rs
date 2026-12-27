@@ -47,7 +47,7 @@ causes! {
     Panicked = "panicked",
     /// It took longer than it may.
     Late = "late",
-    /// Its work on an earlier message does not end.
+    /// Its work on an earlier message never ends.
     Held = "held",
     /// It says that it cannot tell now: what it asks does not answer.
     Unavailable = "unavailable",

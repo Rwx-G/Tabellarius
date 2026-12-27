@@ -8,7 +8,7 @@ use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::id::{AccountId, AllocatedId};
 use tabellarius_types::limits::{
-    SPAM_CONTENT_MAX_BYTES, SPAM_LAYER_TIME_MAX, spam_text_memory_bytes,
+    SPAM_CONTENT_MAX_BYTES, SPAM_HELD_AFTER, SPAM_LAYER_TIME_MAX, spam_text_memory_bytes,
 };
 use tokio::sync::watch;
 
@@ -18,6 +18,7 @@ use crate::reputation::{
     Answer, Ask, BlocklistAnswer, Confidence, Pending, Question, Settings, TestResult, Wanted,
 };
 use crate::test_support::{AT, Site, by_hand, judged_in_time};
+use crate::turns::Client;
 use crate::{Envelope, Filter, Layers, Refusals, ServerRound, Thresholds};
 
 /// What the services know, and what they were asked.
@@ -511,7 +512,10 @@ async fn time_is_kept_to_answer() {
         let compute = Compute::new(
             stage.site.store().blocking(),
             Arc::new(Purse(usize::MAX)),
-            AllJobs::new().of_one_layer(),
+            (
+                AllJobs::new(SPAM_HELD_AFTER).of_one_layer(),
+                Client::default(),
+            ),
             left,
             (end, end),
             Arc::default(),
@@ -585,4 +589,31 @@ fn a_service_nobody_had_the_time_to_ask_is_silent() {
         NotAsked::NotAName,
     ];
     assert_eq!(not_asked.map(of), [0; 4]);
+}
+
+/// Of a message whose texts nobody had the time for, it is known at once.
+#[tokio::test]
+async fn texts_that_are_given_up_wait_for_no_turn() {
+    let stage = Stage::with("content-given-up", Services::default()).await;
+    let end = now() + SPAM_LAYER_TIME_MAX;
+    let compute = Compute::new(
+        stage.site.store().blocking(),
+        Arc::new(Purse(usize::MAX)),
+        (
+            AllJobs::new(SPAM_HELD_AFTER).of_one_layer(),
+            Client::default(),
+        ),
+        SPAM_LAYER_TIME_MAX,
+        (end, end),
+        Arc::default(),
+    );
+    let mail = mail("<p>Hello</p>");
+    mail.give_texts_up();
+    tokio::select! {
+        biased;
+        read = crate::content::read(&mail, &compute) => {
+            assert_eq!(read.err(), Some(Cause::Late));
+        }
+        () = std::future::ready(()) => panic!("it waits"),
+    }
 }

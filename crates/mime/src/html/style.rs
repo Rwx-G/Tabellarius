@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tabellarius_types::limits::CSS_MATCH_STEPS_MAX;
+use tabellarius_types::limits::{
+    CSS_ANIMATION_VALUES_MAX, CSS_ANIMATIONS_MAX, CSS_MATCH_STEPS_MAX, CSS_MAYBES_MAX,
+};
 use tabellarius_types::text::shows_nothing;
 
 use super::elements::{
@@ -20,6 +22,7 @@ use crate::css::says::{
 };
 use crate::css::selectors::{Key, Selector};
 use crate::css::sheet::{Declaration, Sheets, declarations};
+use crate::steps::Steps;
 
 /// The size of a text no style speaks of, in pixels.
 const FONT_SIZE: f32 = 16.0;
@@ -446,69 +449,143 @@ struct Saying {
     is_animated: bool,
 }
 
-/// What the animations of a page set, by their names.
-struct Animations<'s>(BTreeMap<&'s str, Vec<(Property, Value)>>);
+/// What the steps of an animation set, in any order: which one it is at is not known.
+#[derive(Default)]
+struct Animation {
+    values: Vec<(Property, Value)>,
+    /// Whether it sets more than are kept.
+    is_cut: bool,
+}
+
+/// The animations of a page, by their names.
+struct Animations<'s>(BTreeMap<&'s str, Animation>);
 
 impl<'s> Animations<'s> {
-    fn of(sheets: &'s Sheets<'_>) -> Self {
-        let mut animations: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-        for (name, steps) in &sheets.animations {
+    fn of(sheets: &'s Sheets<'_>, steps: &mut Steps<'_>) -> Self {
+        let mut animations: BTreeMap<&str, Animation> = BTreeMap::new();
+        for (name, declarations) in &sheets.animations {
             // The last of a name is the one a browser takes. Which one of the
             // vendors is not told here, so all count.
-            let set = animations.entry(name).or_default();
-            for step in steps {
-                for said in says::says(step) {
-                    if set.last() != Some(&said) {
-                        set.push(said);
+            let animation = animations.entry(name).or_default();
+            for declaration in declarations {
+                if animation.is_cut || !steps.goes_on() {
+                    break;
+                }
+                for said in says::says(declaration) {
+                    if animation.values.contains(&said) {
+                        continue;
                     }
+                    if animation.values.len() == CSS_ANIMATION_VALUES_MAX {
+                        animation.is_cut = true;
+                        break;
+                    }
+                    animation.values.push(said);
                 }
             }
         }
         Self(animations)
     }
+}
 
-    /// Adds what `declaration` says to `sayings`. One that is weaker than what
-    /// it says of the same property goes.
-    fn add(&self, declaration: &Declaration<'_>, sayings: &mut Vec<Saying>) {
-        for (property, value) in says::says(declaration) {
-            let saying = Saying {
-                property,
-                value,
-                is_important: declaration.is_important,
-                is_animated: false,
-            };
-            let known = sayings.iter_mut().find(|known| {
-                known.property == property
-                    && known.is_important == saying.is_important
-                    && !known.is_animated
-            });
-            match known {
-                Some(known) => *known = saying,
-                None => sayings.push(saying),
-            }
-        }
-        for name in animations(declaration) {
-            for &(property, value) in self.0.get(name).into_iter().flatten() {
-                let saying = Saying {
-                    property,
-                    value,
-                    is_important: false,
-                    is_animated: true,
-                };
-                if !sayings.contains(&saying) {
-                    sayings.push(saying);
-                }
-            }
+/// What the declarations of a rule, or those of a `style` attribute, say together.
+struct Sayings<'a, 's> {
+    animations: &'a Animations<'s>,
+    said: Vec<Saying>,
+    /// The place of each property in `said`, counted from 1, without `!important` and
+    /// with it.
+    places: [[u8; Property::COUNT]; 2],
+    /// The animations named so far.
+    named: Vec<&'a str>,
+    /// Whether some of what they say is left out.
+    is_cut: bool,
+}
+
+const _: () = assert!(2 * Property::COUNT < u8::MAX as usize);
+
+impl<'a, 's> Sayings<'a, 's> {
+    fn new(animations: &'a Animations<'s>) -> Self {
+        Self {
+            animations,
+            said: Vec::new(),
+            places: [[0; Property::COUNT]; 2],
+            named: Vec::new(),
+            is_cut: false,
         }
     }
+
+    /// Adds what `declaration` says. What was said of the same property before, and as
+    /// strongly, goes.
+    fn add(&mut self, declaration: &Declaration<'_>) {
+        let is_important = declaration.is_important;
+        for (property, value) in says::says(declaration) {
+            let place = &mut self.places[usize::from(is_important)][property as usize];
+            if let Some(known) = place.checked_sub(1) {
+                self.said[usize::from(known)].value = value;
+                continue;
+            }
+            self.said.push(Saying {
+                property,
+                value,
+                is_important,
+                is_animated: false,
+            });
+            // The assertion above: it fits.
+            *place = self.said.len() as u8;
+        }
+        self.name(declaration);
+    }
+
+    /// Notes the animations `declaration` starts.
+    fn name(&mut self, declaration: &Declaration<'_>) {
+        for name in animations(declaration) {
+            if self.is_cut {
+                return;
+            }
+            let Some((name, animation)) = self.animations.0.get_key_value(name) else {
+                continue;
+            };
+            if self.named.contains(name) {
+                continue;
+            }
+            self.is_cut |= animation.is_cut || self.named.len() == CSS_ANIMATIONS_MAX;
+            self.named.push(name);
+        }
+    }
+
+    /// All of it.
+    fn all(mut self) -> Told {
+        for name in self.named.iter().take(CSS_ANIMATIONS_MAX) {
+            let animation = self.animations.0.get(name);
+            let values = animation.into_iter().flat_map(|it| &it.values);
+            self.said.extend(values.map(|&(property, value)| Saying {
+                property,
+                value,
+                is_important: false,
+                is_animated: true,
+            }));
+        }
+        Told {
+            says: self.said,
+            is_cut: self.is_cut,
+        }
+    }
+}
+
+/// All that [`Sayings`] say.
+struct Told {
+    says: Vec<Saying>,
+    /// Whether some was left out, which may be anything.
+    is_cut: bool,
 }
 
 /// What the declarations for one element say.
 struct Said {
     /// By property: the strongest that surely applies.
     surely: [Option<(Rank, Value)>; Property::COUNT],
-    /// By property: those that may apply.
+    /// By property: those that may apply, each value once.
     maybe: [Vec<(Rank, Value)>; Property::COUNT],
+    /// Whether more is said than is kept: what it says is not known.
+    is_cut: bool,
 }
 
 impl Said {
@@ -516,6 +593,7 @@ impl Said {
         Self {
             surely: [None; Property::COUNT],
             maybe: [const { Vec::new() }; Property::COUNT],
+            is_cut: false,
         }
     }
 
@@ -523,7 +601,17 @@ impl Said {
         let place = property as usize;
         match holds {
             Holds::No => {}
-            Holds::Maybe => self.maybe[place].push((rank, value)),
+            Holds::Maybe => {
+                let maybe = &mut self.maybe[place];
+                if let Some((known, _)) = maybe.iter_mut().find(|(_, other)| *other == value) {
+                    // The strongest that says it matters alone.
+                    *known = rank.max(*known);
+                } else if maybe.len() < CSS_MAYBES_MAX {
+                    maybe.push((rank, value));
+                } else {
+                    self.is_cut = true;
+                }
+            }
             Holds::Yes => {
                 if self.surely[place].is_none_or(|(known, _)| known <= rank) {
                     self.surely[place] = Some((rank, value));
@@ -532,7 +620,16 @@ impl Said {
         }
     }
 
-    fn say(&mut self, saying: &Saying, rank: Rank, holds: Holds) {
+    /// Adds what a rule of this `rank`, or an attribute, says. It takes from `steps`
+    /// what it costs.
+    fn take(&mut self, told: &Told, rank: Rank, holds: Holds, steps: &mut Steps<'_>) {
+        self.is_cut |= told.is_cut;
+        for saying in &told.says {
+            self.say(saying, rank, holds, steps);
+        }
+    }
+
+    fn say(&mut self, saying: &Saying, rank: Rank, holds: Holds, steps: &mut Steps<'_>) {
         let rank = Rank {
             is_important: saying.is_important,
             is_animated: saying.is_animated,
@@ -544,6 +641,7 @@ impl Said {
         } else {
             holds
         };
+        steps.take(1 + self.maybe[saying.property as usize].len() / VALUES_OF_A_STEP);
         self.add(saying.property, saying.value, rank, holds);
     }
 
@@ -587,6 +685,9 @@ impl Said {
     }
 }
 
+/// The values compared in the time of about one step.
+const VALUES_OF_A_STEP: usize = 8;
+
 /// A selector of a rule that says something of how a text shows.
 struct Entry<'s> {
     selector: &'s Selector,
@@ -596,39 +697,45 @@ struct Entry<'s> {
     rule: usize,
 }
 
-struct Rules<'s> {
+struct Rules<'s, 'g> {
     entries: Vec<Entry<'s>>,
     /// What each rule says.
-    says: Vec<Vec<Saying>>,
+    says: Vec<Told>,
     animations: Animations<'s>,
     /// The entries by what their last element needs.
     by_key: BTreeMap<Key<'s>, Vec<usize>>,
-    /// What was done so far: the parts of selectors looked at, and the values
-    /// taken.
-    steps: usize,
-    /// Whether a value of a `style` attribute was too long to be read.
+    /// The parts of selectors looked at, and the values taken.
+    steps: Steps<'g>,
+    /// Whether a limit left something out of what is said.
     is_cut: bool,
 }
 
-impl<'s> Rules<'s> {
-    fn of(sheets: &'s Sheets<'_>) -> Self {
+impl<'s, 'g> Rules<'s, 'g> {
+    /// Those of `sheets`. `go_on` is asked at each declaration of them, and from then
+    /// on wherever the work goes on: see [`Rules::is_stopped`].
+    fn of(sheets: &'s Sheets<'_>, go_on: &'g mut dyn FnMut() -> bool) -> Self {
+        let mut steps = Steps::new(CSS_MATCH_STEPS_MAX, go_on);
         let mut rules = Self {
             entries: Vec::new(),
             says: Vec::new(),
-            animations: Animations::of(sheets),
+            animations: Animations::of(sheets, &mut steps),
             by_key: BTreeMap::new(),
-            steps: 0,
+            steps,
             is_cut: false,
         };
         for rule in &sheets.rules {
             let holds = sheets.conditions[rule.condition].holds;
-            let mut says = Vec::new();
+            let mut says = Sayings::new(&rules.animations);
             if holds != Holds::No {
                 for declaration in &rule.declarations {
-                    rules.animations.add(declaration, &mut says);
+                    if !rules.steps.goes_on() {
+                        return rules;
+                    }
+                    says.add(declaration);
                 }
             }
-            if says.is_empty() {
+            let told = says.all();
+            if told.says.is_empty() && !told.is_cut {
                 continue;
             }
             for selector in rule.selectors.iter() {
@@ -645,19 +752,24 @@ impl<'s> Rules<'s> {
                     rule: rules.says.len(),
                 });
             }
-            rules.says.push(says);
+            rules.says.push(told);
         }
         rules
     }
 
     fn is_spent(&self) -> bool {
-        self.steps >= CSS_MATCH_STEPS_MAX
+        self.steps.is_over()
+    }
+
+    /// Whether nobody waits for what they say any more: it means nothing then.
+    fn is_stopped(&self) -> bool {
+        self.steps.is_stopped()
     }
 
     /// Adds what the rules say of `element`.
     fn add_to(&mut self, said: &mut Said, tree: &Tree, element: Id) {
         let classes = tree.attribute(element, "class").unwrap_or_default();
-        self.steps += classes.len() / 8;
+        self.steps.take(classes.len() / 8);
         let keys = classes
             .split_ascii_whitespace()
             .map(Key::Class)
@@ -665,14 +777,16 @@ impl<'s> Rules<'s> {
             .chain(tree.name(element).map(Key::Type))
             .chain([Key::Any]);
         for key in keys {
+            // To find it among them.
+            self.steps.take(STEPS_OF_A_KEY);
             for &place in self.by_key.get(&key).into_iter().flatten() {
-                if self.steps >= CSS_MATCH_STEPS_MAX {
+                if self.steps.is_over() || !self.steps.goes_on() {
                     return;
                 }
                 let entry = &self.entries[place];
                 let holds = entry
                     .selector
-                    .holds(tree, element, &mut self.steps, CSS_MATCH_STEPS_MAX)
+                    .holds(tree, element, &mut self.steps)
                     .min(entry.holds);
                 if holds == Holds::No {
                     continue;
@@ -684,11 +798,7 @@ impl<'s> Rules<'s> {
                     specificity: entry.specificity,
                     order: 1 + entry.rule,
                 };
-                let says = &self.says[entry.rule];
-                self.steps += says.len();
-                for saying in says {
-                    said.say(saying, rank, holds);
-                }
+                said.take(&self.says[entry.rule], rank, holds, &mut self.steps);
             }
         }
     }
@@ -699,19 +809,22 @@ impl<'s> Rules<'s> {
         add_hints(&mut said, tree, element, link);
         self.add_to(&mut said, tree, element);
         let style = tree.attribute(element, "style").unwrap_or_default();
-        let mut says = Vec::new();
+        let mut says = Sayings::new(&self.animations);
         let mut declarations = declarations(style);
         for declaration in declarations.by_ref() {
-            self.animations.add(&declaration, &mut says);
+            if !self.steps.goes_on() {
+                break;
+            }
+            says.add(&declaration);
         }
-        self.is_cut |= declarations.is_cut();
+        let mut told = says.all();
+        told.is_cut |= declarations.is_cut();
         let rank = Rank {
             is_in_attribute: true,
             ..HINT
         };
-        for saying in &says {
-            said.say(saying, rank, Holds::Yes);
-        }
+        said.take(&told, rank, Holds::Yes, &mut self.steps);
+        self.is_cut |= said.is_cut;
         said
     }
 
@@ -727,13 +840,16 @@ impl<'s> Rules<'s> {
     ) -> Around {
         let mut found = computed(said, around, root);
         hide_by_element(&mut found, tree, element, &mut self.steps);
-        if self.is_spent() {
+        if self.is_spent() || said.is_cut {
             // Any rule may say something else.
             found.style = uncertain(found.style);
         }
         found
     }
 }
+
+/// What it takes to look for one key among many, in steps.
+const STEPS_OF_A_KEY: usize = 8;
 
 /// Adds what the attributes of an old page say, and what a browser has for
 /// the element by itself.
@@ -801,7 +917,7 @@ fn add_hints(said: &mut Said, tree: &Tree, element: Id, link: Color) {
 }
 
 /// Tells what an element hides by itself, whatever its style.
-fn hide_by_element(found: &mut Around, tree: &Tree, element: Id, steps: &mut usize) {
+fn hide_by_element(found: &mut Around, tree: &Tree, element: Id, steps: &mut Steps<'_>) {
     match tree.name(element).unwrap_or_default() {
         "details" if tree.attribute(element, "open").is_none() => found.closed += 1,
         "summary" => {
@@ -1328,13 +1444,21 @@ fn stated_size(
     })
 }
 
-/// The size of the text of the page, in pixels, when a style surely sets it.
-pub(super) fn root_size(tree: &Tree, sheets: &Sheets<'_>) -> Option<f32> {
+/// The size of the text of the page, in pixels, when a style surely sets it. It is
+/// not known either once `go_on` says to stop.
+pub(super) fn root_size(
+    tree: &Tree,
+    sheets: &Sheets<'_>,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Option<f32> {
     let page = tree.elements().find(|&id| tree.name(id) == Some("html"))?;
-    let mut rules = Rules::of(sheets);
+    let mut rules = Rules::of(sheets, go_on);
     let around = Around::PAGE;
     let said = rules.said_of(tree, page, Color::LINK);
     let style = rules.style_by(&said, tree, page, &around, around.style.font_size);
+    if rules.is_stopped() {
+        return None;
+    }
     let size = style.style.font_size.value?;
     (size != FONT_SIZE).then_some(size)
 }
@@ -1360,8 +1484,11 @@ struct Open {
 
 /// The links in the element `id`, which is none of HTML: a reader follows those
 /// of an SVG, whose texts are not told.
-fn drawn_links(tree: &Tree, id: Id, places: &mut Places) {
+fn drawn_links(tree: &Tree, id: Id, places: &mut Places, steps: &mut Steps<'_>) -> Option<()> {
     for step in tree.walk(id) {
+        if !steps.goes_on() {
+            return None;
+        }
         let Step::Enter(id) = step else {
             continue;
         };
@@ -1372,9 +1499,12 @@ fn drawn_links(tree: &Tree, id: Id, places: &mut Places) {
             }
         }
     }
+    Some(())
 }
 
-/// What a page shows, `None` once `go_on` says to stop. It is asked at each node.
+/// What a page shows, `None` once `go_on` says to stop. It is asked at each
+/// declaration of the sheets, at each node, at each rule for it and at each
+/// declaration in it.
 /// `found` says what is known of the page, and has no text yet.
 pub(super) fn outline<'x>(
     tree: &'x Tree,
@@ -1383,7 +1513,7 @@ pub(super) fn outline<'x>(
     mut places: Places,
     go_on: &mut dyn FnMut() -> bool,
 ) -> Option<Outline<'x>> {
-    let mut rules = Rules::of(sheets);
+    let mut rules = Rules::of(sheets, go_on);
     let link = tree
         .elements()
         .find(|&id| tree.name(id) == Some("body"))
@@ -1396,7 +1526,7 @@ pub(super) fn outline<'x>(
     let mut open: Vec<Open> = Vec::new();
     let mut walk = tree.walk(Tree::top());
     while let Some(step) = walk.next() {
-        if !go_on() {
+        if !rules.steps.goes_on() {
             return None;
         }
         let around = open.last().map_or(&Around::PAGE, |open| &open.around);
@@ -1491,7 +1621,7 @@ pub(super) fn outline<'x>(
                     });
                 }
                 Data::Element { is_html: false, .. } => {
-                    drawn_links(tree, id, &mut places);
+                    drawn_links(tree, id, &mut places, &mut rules.steps)?;
                     walk.pass(id);
                 }
                 _ => walk.pass(id),
@@ -1503,6 +1633,9 @@ pub(super) fn outline<'x>(
                 }
             }
         }
+    }
+    if rules.is_stopped() {
+        return None;
     }
     found.is_cut |= rules.is_cut || rules.is_spent() || places.is_cut;
     Some(Outline {
@@ -1754,6 +1887,64 @@ mod tests {
         assert!(texts.is_cut);
         assert!(texts.texts[0].style.color.is_certain);
         assert!(!texts.texts.last().expect("a text").style.color.is_certain);
+    }
+
+    /// What one element may be given has an end, past which its style is not known: it
+    /// is not told as if what was left out did not matter.
+    #[test]
+    fn past_what_an_element_is_given_its_style_is_uncertain() {
+        let values = |count: usize| -> String {
+            let sides = ["left:", "top:", "text-indent:"].iter().cycle();
+            sides
+                .take(count)
+                .enumerate()
+                .map(|(at, side)| format!("{side}{at}px;"))
+                .collect()
+        };
+        let moving = |count: usize| {
+            let values = values(count);
+            format!("<style>@keyframes a{{to{{{values}}}}}</style><p style=animation:a>a")
+        };
+        let named = |count: usize| {
+            let names: Vec<_> = (0..count).map(|at| format!("a{at}")).collect();
+            let frames = names.iter().map(|name| {
+                // The same value, so that their number alone matters.
+                format!("@keyframes {name}{{to{{left:1px}}}}")
+            });
+            let frames: String = frames.collect();
+            let names = names.join(",");
+            format!("<style>{frames}</style><p style=animation:{names}>a")
+        };
+        let maybes = |count: usize| {
+            let rules = (0..count).map(|at| format!("@supports (a:b){{p{{left:{at}px}}}}"));
+            format!("<style>{}</style><p>a", rules.collect::<String>())
+        };
+        for (page, is_cut) in [
+            (moving(CSS_ANIMATION_VALUES_MAX), false),
+            (moving(CSS_ANIMATION_VALUES_MAX + 1), true),
+            (named(CSS_ANIMATIONS_MAX), false),
+            (named(CSS_ANIMATIONS_MAX + 1), true),
+            (maybes(CSS_MAYBES_MAX), false),
+            (maybes(CSS_MAYBES_MAX + 1), true),
+            // What is the same is there once.
+            (
+                moving(3).replace(":a>", &format!(":{}a>", "a,".repeat(100))),
+                false,
+            ),
+            (
+                moving(3).replace("to{", &format!("to{{{}", values(3).repeat(100))),
+                false,
+            ),
+        ] {
+            let html = Html::read(&page);
+            let texts = html.texts();
+            let color = &texts.texts[0].style.color;
+            assert_eq!(
+                (texts.is_cut, color.is_certain),
+                (is_cut, !is_cut),
+                "{page}"
+            );
+        }
     }
 
     const fn maybe<T>(value: T, otherwise: T) -> Shown<T> {
@@ -2167,13 +2358,14 @@ mod tests {
     fn each_value_of_a_rule_takes_a_step() {
         let steps = |declarations: &str| {
             let html = Html::read(&format!("<style>p{{{declarations}}}</style><p>a"));
-            let sheets = html.sheets();
-            let mut rules = Rules::of(&sheets);
+            let sheets = html.sheets(&mut || true).expect("nothing stops it");
+            let mut go_on = || true;
+            let mut rules = Rules::of(&sheets, &mut go_on);
             let paragraph = html.tree.elements().last().expect("the paragraph");
             let page = Around::PAGE;
             let said = rules.said_of(&html.tree, paragraph, Color::LINK);
             rules.style_by(&said, &html.tree, paragraph, &page, page.style.font_size);
-            rules.steps
+            rules.steps.taken()
         };
         assert_eq!(steps("color:red;opacity:0;width:0") - steps("color:red"), 2);
     }
@@ -2195,9 +2387,10 @@ mod tests {
             ),
         ] {
             let html = Html::read(&format!("<style>{sheet}</style>{elements}"));
-            let sheets = html.sheets();
-            let rules = Rules::of(&sheets);
-            assert!(rules.says.iter().all(|says| says.len() <= 3));
+            let sheets = html.sheets(&mut || true).expect("nothing stops it");
+            let mut go_on = || true;
+            let rules = Rules::of(&sheets, &mut go_on);
+            assert!(rules.says.iter().all(|told| told.says.len() <= 3));
             assert_eq!(html.texts().is_cut, is_cut);
         }
     }

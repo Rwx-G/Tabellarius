@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tabellarius_mime::Message;
 use tabellarius_types::host::DomainName;
@@ -92,6 +93,8 @@ pub struct Mail {
     message: Arc<Message>,
     envelope: Arc<Envelope>,
     content: OnceCell<Arc<Content>>,
+    /// Whether a layer had not the time to read its texts.
+    are_given_up: AtomicBool,
 }
 
 /// Why what was read of a message is not kept for the next layer.
@@ -116,6 +119,7 @@ impl Mail {
             message,
             envelope,
             content: OnceCell::new(),
+            are_given_up: AtomicBool::new(false),
         }
     }
 
@@ -137,7 +141,8 @@ impl Mail {
     /// # Errors
     ///
     /// Why the texts were not read: that of the work of this layer. The next
-    /// layer that asks tries again.
+    /// layer that asks tries again, unless one had all the time there is and
+    /// it was not enough: it is late for each of them then.
     pub async fn content(self: &Arc<Self>, compute: &Compute) -> Result<Arc<Content>, Cause> {
         let _waits = compute.waits();
         let read = self.content.get_or_try_init(|| async {
@@ -153,6 +158,15 @@ impl Mail {
             Err(NotKept::Nothing(content)) => Ok(content),
             Err(NotKept::Failed(cause)) => Err(cause),
         }
+    }
+
+    /// Reading its texts took longer than a layer has: no other one starts again.
+    pub(crate) fn give_texts_up(&self) {
+        self.are_given_up.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn are_texts_given_up(&self) -> bool {
+        self.are_given_up.load(Ordering::Relaxed)
     }
 
     /// The same, whose first `length` bytes are headers of ours and not what

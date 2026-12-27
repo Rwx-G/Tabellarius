@@ -64,6 +64,9 @@ mod dist_tests;
 #[cfg(test)]
 mod issuance_tests;
 #[cfg(test)]
+#[path = "../../mime/tests/support/files.rs"]
+mod made;
+#[cfg(test)]
 mod process_tests;
 #[cfg(test)]
 mod replay_tests;

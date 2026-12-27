@@ -1,7 +1,7 @@
 //! The entries of a RAR archive, whose headers stand one before each file. They
 //! are not compressed, and they may be encrypted: then nothing is named.
 
-use super::reader::FileReader;
+use super::reader::{FileReader, PIECE};
 use super::{End, Listing};
 
 pub(super) const START_5: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -42,7 +42,7 @@ impl<'x> Fields<'x> {
     }
 }
 
-pub(super) fn list_5(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
+pub(super) fn list_5(file: &mut FileReader<'_>, listing: &mut Listing<'_>) -> Result<(), End> {
     let mut position = START_5.len() as u64;
     loop {
         // The sum of the header, its length and as much as the length may take.
@@ -57,7 +57,7 @@ pub(super) fn list_5(file: &mut FileReader<'_>, listing: &mut Listing) -> Result
         let header = file.bytes(position + 4, (before - 4 + length) as usize)?;
         listing.count(header.len())?;
         // A tool that sees the damage goes on otherwise than this.
-        if crc32(&header) != sum {
+        if sum_of(&header, listing)? != sum {
             listing.found.is_unread = true;
         }
         position += before + length;
@@ -65,7 +65,16 @@ pub(super) fn list_5(file: &mut FileReader<'_>, listing: &mut Listing) -> Result
         if header.len() as u64 != length {
             return Err(End::Unread);
         }
-        match block_5(header, listing).ok_or(End::Unread)? {
+        let block = block_5(header).ok_or(End::Unread)?;
+        listing.found.is_locked |= block.is_locked;
+        if let Some(file) = block.file {
+            if !file.is_folder {
+                listing.name(file.name)?;
+            }
+            let records = file.records.ok_or(End::Unread)?;
+            listing.found.is_locked |= is_encrypted(records, listing)?;
+        }
+        match block.next {
             Next::After(data) => {
                 position = position.checked_add(data).ok_or(End::Unread)?;
                 if data > 0 && file.at(position - 1)?.is_empty() {
@@ -83,8 +92,24 @@ enum Next {
     End,
 }
 
+/// What the header of a block of version 5 says.
+struct Block<'x> {
+    next: Next,
+    /// The file it is of.
+    file: Option<File<'x>>,
+    /// Whether all that follows is encrypted, the names among it.
+    is_locked: bool,
+}
+
+struct File<'x> {
+    name: &'x [u8],
+    is_folder: bool,
+    /// What else is said of it; none when that is not where the header says.
+    records: Option<&'x [u8]>,
+}
+
 /// Reads the `header` of a block of version 5.
-fn block_5(header: &[u8], listing: &mut Listing) -> Option<Next> {
+fn block_5(header: &[u8]) -> Option<Block<'_>> {
     const FILE: u64 = 2;
     const ENCRYPTION: u64 = 4;
     const END: u64 = 5;
@@ -93,58 +118,62 @@ fn block_5(header: &[u8], listing: &mut Listing) -> Option<Next> {
     let flags = fields.number()?;
     let extra = if flags & 1 != 0 { fields.number()? } else { 0 };
     let data = if flags & 2 != 0 { fields.number()? } else { 0 };
-    match kind {
-        FILE => {
-            const IS_FOLDER: u64 = 1;
-            let about = fields.number()?;
-            fields.number()?; // The size of the file.
-            fields.number()?; // Its attributes.
-            if about & 2 != 0 {
-                fields.take(4)?;
-            }
-            if about & 4 != 0 {
-                fields.take(4)?;
-            }
-            fields.number()?; // How it is compressed.
-            fields.number()?; // The system it comes from.
-            let length = usize::try_from(fields.number()?).ok()?;
-            let name = fields.take(length)?;
-            if about & IS_FOLDER == 0 {
-                listing.name(name);
-            }
-            let start = header.len().checked_sub(usize::try_from(extra).ok()?)?;
-            listing.found.is_locked |= is_encrypted(header.get(start..)?);
+    let mut file = None;
+    if kind == FILE {
+        const IS_FOLDER: u64 = 1;
+        let about = fields.number()?;
+        fields.number()?; // The size of the file.
+        fields.number()?; // Its attributes.
+        if about & 2 != 0 {
+            fields.take(4)?;
         }
-        // All that follows is encrypted, the names among it.
-        ENCRYPTION => {
-            listing.found.is_locked = true;
-            return Some(Next::End);
+        if about & 4 != 0 {
+            fields.take(4)?;
         }
-        END => return Some(Next::End),
-        _ => {}
+        fields.number()?; // How it is compressed.
+        fields.number()?; // The system it comes from.
+        let length = usize::try_from(fields.number()?).ok()?;
+        let name = fields.take(length)?;
+        let extra = usize::try_from(extra).ok();
+        let start = extra.and_then(|extra| header.len().checked_sub(extra));
+        file = Some(File {
+            name,
+            is_folder: about & IS_FOLDER != 0,
+            records: start.and_then(|start| header.get(start..)),
+        });
     }
-    Some(Next::After(data))
+    let is_last = matches!(kind, ENCRYPTION | END);
+    Some(Block {
+        next: if is_last {
+            Next::End
+        } else {
+            Next::After(data)
+        },
+        file,
+        is_locked: kind == ENCRYPTION,
+    })
 }
 
 /// Whether one of the records of a file says that it is encrypted.
-fn is_encrypted(records: &[u8]) -> bool {
+fn is_encrypted(records: &[u8], listing: &Listing<'_>) -> Result<bool, End> {
     const ENCRYPTION: u64 = 1;
     let mut fields = Fields(records);
     while let Some(length) = fields.number() {
+        listing.step()?;
         let Some(record) = usize::try_from(length)
             .ok()
             .and_then(|length| fields.take(length))
         else {
-            return false;
+            return Ok(false);
         };
         if Fields(record).number() == Some(ENCRYPTION) {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
-pub(super) fn list_4(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
+pub(super) fn list_4(file: &mut FileReader<'_>, listing: &mut Listing<'_>) -> Result<(), End> {
     const HEADER: usize = 7;
     const ARCHIVE: u8 = 0x73;
     const FILE: u8 = 0x74;
@@ -185,7 +214,15 @@ pub(super) fn list_4(file: &mut FileReader<'_>, listing: &mut Listing) -> Result
                     return Ok(());
                 }
             }
-            FILE => data = file_4(&header[HEADER..], flags, listing).ok_or(End::Unread)?,
+            FILE => {
+                const ENCRYPTED: u16 = 0x04;
+                let (size, name) = file_4(&header[HEADER..], flags).ok_or(End::Unread)?;
+                data = size;
+                if let Some(name) = name {
+                    take_name_4(name, flags, listing)?;
+                }
+                listing.found.is_locked |= flags & ENCRYPTED != 0;
+            }
             END => return Ok(()),
             _ if flags & HAS_DATA != 0 => {
                 let size = Fields(&header[HEADER..]).u32().ok_or(End::Unread)?;
@@ -201,12 +238,11 @@ pub(super) fn list_4(file: &mut FileReader<'_>, listing: &mut Listing) -> Result
     }
 }
 
-/// Reads the header of a file of version 4, and gives the size of its data.
-fn file_4(header: &[u8], flags: u16, listing: &mut Listing) -> Option<u64> {
-    const ENCRYPTED: u16 = 0x04;
+/// Reads the header of a file of version 4: the size of its data, and its name
+/// unless it is a folder.
+fn file_4(header: &[u8], flags: u16) -> Option<(u64, Option<&[u8]>)> {
     const FOLDER: u16 = 0xe0;
     const LARGE: u16 = 0x100;
-    const UNICODE: u16 = 0x200;
     let mut fields = Fields(header);
     let mut size = u64::from(fields.u32()?);
     // The size of the file, its system, its sum, its time and its method.
@@ -218,19 +254,20 @@ fn file_4(header: &[u8], flags: u16, listing: &mut Listing) -> Option<u64> {
         fields.take(4)?;
     }
     let name = fields.take(length.into())?;
-    if flags & FOLDER != FOLDER {
-        // Both forms of it: tools take one or the other.
-        let end = name.iter().position(|&byte| byte == 0);
-        match end.filter(|_| flags & UNICODE != 0) {
-            Some(end) => {
-                listing.name(&name[..end]);
-                listing.name(wide_name(&name[..end], &name[end + 1..]).as_bytes());
-            }
-            None => listing.name(name),
+    Some((size, (flags & FOLDER != FOLDER).then_some(name)))
+}
+
+/// Takes both forms of a `name` of version 4: tools take one or the other.
+fn take_name_4(name: &[u8], flags: u16, listing: &mut Listing<'_>) -> Result<(), End> {
+    const UNICODE: u16 = 0x200;
+    let end = name.iter().position(|&byte| byte == 0);
+    match end.filter(|_| flags & UNICODE != 0) {
+        Some(end) => {
+            listing.name(&name[..end])?;
+            listing.name(wide_name(&name[..end], &name[end + 1..]).as_bytes())
         }
+        None => listing.name(name),
     }
-    listing.found.is_locked |= flags & ENCRYPTED != 0;
-    Some(size)
 }
 
 /// The name version 4 writes as its difference with a `narrow` one: two bits
@@ -274,7 +311,21 @@ fn wide_name(narrow: &[u8], encoded: &[u8]) -> String {
 }
 
 /// The sum both versions have of their headers (ISO 3309).
-pub(super) fn crc32(bytes: &[u8]) -> u32 {
+fn crc32(bytes: &[u8]) -> u32 {
+    !added(!0, bytes)
+}
+
+/// The same of a long header, unless the reading has to stop.
+fn sum_of(header: &[u8], listing: &Listing<'_>) -> Result<u32, End> {
+    let mut sum = !0;
+    for piece in header.chunks(PIECE) {
+        listing.step()?;
+        sum = added(sum, piece);
+    }
+    Ok(!sum)
+}
+
+fn added(sum: u32, bytes: &[u8]) -> u32 {
     static TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut at = 0;
@@ -290,7 +341,7 @@ pub(super) fn crc32(bytes: &[u8]) -> u32 {
         }
         table
     };
-    !bytes.iter().fold(!0, |sum: u32, &byte| {
+    bytes.iter().fold(sum, |sum, &byte| {
         (sum >> 8) ^ TABLE[usize::from(sum as u8 ^ byte)]
     })
 }

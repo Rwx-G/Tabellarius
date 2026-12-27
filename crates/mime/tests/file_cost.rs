@@ -7,6 +7,8 @@
 
 #[path = "support/files.rs"]
 mod files;
+#[path = "support/looks.rs"]
+mod looks;
 #[path = "support/memory.rs"]
 mod memory;
 #[expect(dead_code, reason = "the tests of the messages use the rest")]
@@ -19,6 +21,7 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
 use files::{Zipped, zip_body, zip_end, zipped};
+use looks::Looks;
 use memory::peak_of;
 use tabellarius_mime::{Bodies, Content, examine, read};
 use tabellarius_types::limits::{ARCHIVE_ENTRIES_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES};
@@ -26,6 +29,14 @@ use tabellarius_types::limits::{ARCHIVE_ENTRIES_MAX, MESSAGE_SIZE_MAX_DEFAULT_BY
 /// The most all the files of one message may take, on a machine that does
 /// nothing else.
 const TIME: Duration = Duration::from_secs(5);
+
+/// The longest that reading may go on without asking whether to stop, on such a
+/// machine: whoever waits for the next file waits for as long.
+const STRETCH: Duration = Duration::from_millis(10);
+
+/// How many times the longest stretch is measured. The least counts: what else the
+/// machine does only adds to it.
+const RUNS: usize = 3;
 
 /// The most memory it may take beside the message, however large that is.
 const MEMORY: usize = 12 << 20;
@@ -82,6 +93,72 @@ const SHAPES: &[Shape] = &[
     }),
     ("a zip with as many ends as fit", || scattered(1_000, 2_900)),
     ("a zip whose entries are one file", all_the_same),
+    ("a zip whose entries are one name of NULs", || {
+        files::zip_of_one_header(vec![0; 65_000], 385)
+    }),
+    ("a zip whose entries are one name of short names", || {
+        files::zip_of_one_header(b"a\0".repeat(32_500), 385)
+    }),
+    ("a tar of names of NULs", || {
+        let name = format!("path={}", "\0".repeat(1_000_000));
+        let one = files::tar_attributes(&[&name]);
+        filled(&files::tar_file("a.txt", b""), &one)
+    }),
+    ("a RAR 5 of names of NULs", || {
+        filled(files::RAR5_START, &files::rar5_file(&vec![0; 2_000_000]))
+    }),
+    ("a winmail.dat of names of NULs", || {
+        let title = files::tnef_attribute(0x0001_8010, &vec![0; 1 << 20]);
+        filled(b"\x78\x9f\x3e\x22\0\0", &title)
+    }),
+    ("a zip whose headers hold each other", || {
+        // Each header is in the name of the one before it.
+        let mut name = vec![b'/'; 65_000];
+        let file = |name: &[u8]| {
+            let file = Zipped {
+                local_name: name.to_vec(),
+                content: Vec::new(),
+                ..zipped("")
+            };
+            let (bytes, start) = zip_body(&[file]);
+            bytes.split_at(start).0[..30].to_vec()
+        };
+        let count = 380;
+        for at in (0..count).rev() {
+            let header = file(&name[..64_000]);
+            name[at * 40..at * 40 + 30].copy_from_slice(&header);
+        }
+        let header = file(&name);
+        let start = header.len() + name.len();
+        let (entry, at) = zip_body(&[zipped("")]);
+        let entry = &entry[at..];
+        let entries = (0..count).flat_map(|at| {
+            let place = u32::try_from(30 + at * 40).expect("a short file");
+            [&entry[..42], &place.to_le_bytes()].concat()
+        });
+        let entries: Vec<u8> = entries.collect();
+        let end = zip_end(count, entries.len(), start, b"");
+        [header, name, entries, end].concat()
+    }),
+    ("a tar of folders", || {
+        let name = format!("path={}", "a/".repeat(500_000));
+        let one = files::tar_attributes(&[&name]);
+        filled(&files::tar_file("a.txt", b""), &one)
+    }),
+    ("a RAR 5 of short records", || {
+        let file = files::rar5_with_records(&[0; 2_000_000]);
+        filled(files::RAR5_START, &file)
+    }),
+    ("a winmail.dat of long names", || {
+        let name = b"a\0".repeat(500_000);
+        let units = [&1_u32.to_le_bytes()[..], &[0x1f, 0, 0x07, 0x37, 1, 0, 0, 0]].concat();
+        let length = u32::try_from(name.len()).expect("a short name");
+        let list = [&units[..], &length.to_le_bytes(), &name].concat();
+        filled(
+            b"\x78\x9f\x3e\x22\0\0",
+            &files::tnef_attribute(0x0006_9005, &list),
+        )
+    }),
     ("a zip without a directory", || {
         let (bytes, start) = zip_body(&[zipped("a.txt")]);
         filled(b"", &bytes[..start])
@@ -139,28 +216,38 @@ const SHAPES: &[Shape] = &[
 #[expect(clippy::disallowed_methods, reason = "the time is what is measured")]
 fn measure(name: &str, mail: &[u8]) {
     let message = read(mail);
-    let ((time, is_unread), memory) = peak_of(|| {
+    let mut stretch = Duration::MAX;
+    let mut examined = || {
         let start = Instant::now();
+        let looks = Looks::new();
+        let goes_on = || looks.go_on();
         let mut is_unread = false;
         let parts = message.parts.iter().enumerate();
         let files = parts.filter(|(_, part)| part.content == Content::Leaf);
         for (part, _) in files {
             let mut bodies = Bodies::new(&message, mail);
-            let mut file = bodies.file(part, &|| true).expect("a part");
+            let mut file = bodies.file(part, &goes_on).expect("a part");
             let found = examine(&mut file, &["zip"]).expect("not stopped");
             is_unread |= found.is_unread;
         }
+        stretch = stretch.min(looks.longest());
         (start.elapsed(), is_unread)
-    });
+    };
+    let ((time, is_unread), memory) = peak_of(&mut examined);
+    for _ in 1..RUNS {
+        examined();
+    }
     println!(
-        "\n| {name} | {:.1} | {:.1} | {:.1} | {} |",
+        "\n| {name} | {:.1} | {:.1} | {:.1} | {:.1} | {} |",
         mail.len() as f64 / 1e6,
         time.as_secs_f64() * 1e3,
+        stretch.as_secs_f64() * 1e3,
         memory as f64 / 1e6,
         if is_unread { "unread" } else { "read" },
     );
     assert!(time <= TIME, "{time:?}");
     assert!(memory <= MEMORY, "{memory} bytes");
+    assert!(stretch <= STRETCH, "{stretch:?} without a look");
 }
 
 fn encoded(file: &[u8]) -> String {
@@ -187,8 +274,8 @@ fn examining_costs_the_size_of_the_files() {
         return measure(&name, &fs::read(path).expect("the message"));
     }
     let path = env::temp_dir().join(format!("tabellarius-file-cost-{}", process::id()));
-    println!("| file | message, MB | time, ms | memory, MB | whole |");
-    println!("| --- | --- | --- | --- | --- |");
+    println!("| file | message, MB | time, ms | without a look, ms | memory, MB | whole |");
+    println!("| --- | --- | --- | --- | --- | --- |");
     let mut failures = Vec::new();
     let shapes = SHAPES.iter();
     let mails = shapes.map(|(name, shape)| (*name, encoded(&shape()).into_bytes()));

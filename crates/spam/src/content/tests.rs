@@ -1,9 +1,18 @@
+use std::time::Duration;
+
 use tabellarius_types::limits::{
     SPAM_LINK_ADDRESS_MAX_BYTES, SPAM_LINK_TEXT_MAX_BYTES, SPAM_LINKS_MAX,
     SPAM_SHOWN_TEXT_MAX_BYTES, SPAM_TEXT_PASSED_MAX_BYTES,
 };
 
+use looks::Looks;
+
 use super::*;
+
+#[path = "../../../mime/tests/support/looks.rs"]
+mod looks;
+#[path = "../../../mime/tests/support/pages.rs"]
+mod pages;
 
 fn of(mail: &str) -> Content {
     let bytes = mail.replace('\n', "\r\n").into_bytes();
@@ -738,6 +747,71 @@ fn the_reading_ends_when_nobody_waits_for_it() {
         };
         assert!(reading::read(&message, &mail, mail.len(), &mut go_on).is_none());
         assert_eq!(left, 0, "it is asked no more");
+    }
+}
+
+/// Whatever a page is made of, and wherever that costs the most: in its tags, its
+/// sheets, the rules for each element, or its texts.
+#[test]
+fn no_page_is_read_for_long_without_asking() {
+    /// Of a build that is not optimized.
+    const STRETCH: Duration = Duration::from_millis(200);
+    for (name, shape) in pages::SHAPES {
+        let page = shape(32 << 10);
+        let mail = format!("Content-Type: text/html\r\n\r\n{page}").into_bytes();
+        let message = tabellarius_mime::read(&mail);
+        let (count, stretch) = Looks::stretch_of(STRETCH, |looks| {
+            let mut count = 0;
+            let mut go_on = || {
+                count += 1;
+                looks.go_on()
+            };
+            assert!(Content::of_while(&message, &mail, &mut go_on).is_some());
+            count
+        });
+        assert!(stretch <= STRETCH, "{name}: {stretch:?}");
+        for last in [0, 1, count / 2, count - 1] {
+            let mut asked = 0;
+            let mut go_on = || {
+                asked += 1;
+                asked <= last
+            };
+            assert!(Content::of_while(&message, &mail, &mut go_on).is_none());
+            assert_eq!(asked, last + 1, "{name}: it went on");
+        }
+    }
+}
+
+/// Each element, rule and declaration is a look, in whatever it is: a drawing, whose
+/// links are looked for apart, is no longer stretch than the page.
+#[test]
+fn every_walk_within_a_page_asks() {
+    const COUNT: usize = 500;
+    let looks = |page: &str| {
+        let mail = format!("Content-Type: text/html\r\n\r\n{page}").into_bytes();
+        let message = tabellarius_mime::read(&mail);
+        let mut count = 0;
+        let mut go_on = || {
+            count += 1;
+            true
+        };
+        assert!(Content::of_while(&message, &mail, &mut go_on).is_some());
+        count
+    };
+    for (start, piece, end) in [
+        ("", "<p>a", ""),
+        ("<table>", "<tr><td>a", "</table>"),
+        ("<svg>", "<a href=//a.example/>", "</svg>"),
+        ("<svg><g>", "<g></g>", "</g></svg>"),
+        ("<math>", "<mi>a</mi>", "</math>"),
+        ("<style>", "p{color:red}", "</style>a"),
+        ("<style>", "p{color:red}", "</style><p>a"),
+        ("<style>@media all{", "p{color:red}", "}</style>a"),
+        ("<p style='", "color:red;", "'>a"),
+    ] {
+        let page = |count| format!("{start}{}{end}", piece.repeat(count));
+        let more = looks(&page(COUNT)) - looks(&page(0));
+        assert!(more >= COUNT, "{more} looks at {COUNT} of {start}{piece}");
     }
 }
 

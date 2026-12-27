@@ -43,7 +43,7 @@ fn number(field: &[u8]) -> Option<u64> {
 }
 
 /// Damage is stepped over, as GNU tar does: it looks for the next header.
-pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(), End> {
+pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing<'_>) -> Result<(), End> {
     let mut position = 0;
     let mut is_after_zeros = false;
     // What the attributes before an entry say of its size.
@@ -84,11 +84,11 @@ pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(
                 let long = file.bytes(position, size as usize)?;
                 listing.count(long.len())?;
                 if block[156] == b'L' {
-                    listing.name(&text(&long));
+                    listing.name(&text(&long))?;
                 } else {
-                    let attributes = Attributes::of(&long);
+                    let attributes = Attributes::of(&long, listing)?;
                     for name in attributes.names {
-                        listing.name(name);
+                        listing.name(name)?;
                     }
                     listing.found.is_unread |= attributes.is_disputed;
                     // Those of all the entries that follow give no size that
@@ -118,7 +118,7 @@ pub(super) fn list(file: &mut FileReader<'_>, listing: &mut Listing) -> Result<(
                         name = [&folders[..], b"/", &name].concat();
                     }
                     listing.count(BLOCK)?;
-                    listing.name(&name);
+                    listing.name(&name)?;
                 }
             }
         }
@@ -145,14 +145,16 @@ struct Attributes<'x> {
 impl<'x> Attributes<'x> {
     /// Reads the records in `long`: the length of each, a blank, a name, `=`, a
     /// value and the end of a line.
-    fn of(long: &'x [u8]) -> Self {
+    fn of(long: &'x [u8], listing: &Listing<'_>) -> Result<Self, End> {
         let mut read = Self::default();
         let mut rest = long;
         while !rest.is_empty() {
+            listing.step()?;
             let Some((record, after)) = record(rest) else {
                 // Tools stop here, or go by the lines.
                 read.is_disputed = true;
                 for line in rest.split(|&byte| byte == b'\n') {
+                    listing.step()?;
                     let blank = line.iter().position(|&byte| byte == b' ');
                     read.take(&line[blank.map_or(0, |at| at + 1)..]);
                 }
@@ -161,7 +163,7 @@ impl<'x> Attributes<'x> {
             read.take(record);
             rest = after;
         }
-        read
+        Ok(read)
     }
 
     /// Takes a record without its length and the end of its line.

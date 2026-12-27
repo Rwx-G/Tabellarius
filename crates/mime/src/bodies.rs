@@ -16,6 +16,9 @@ use crate::kept::{self, Stops};
 use crate::message::{Message, Part, Source, TransferEncoding};
 use crate::transfer::Decoding;
 
+/// The decoded bytes between two questions whether to go on.
+const PIECE_BYTES: usize = 16 * 1024;
+
 /// The bytes that may still be decoded for one message.
 #[derive(Debug)]
 pub(crate) struct Budget {
@@ -58,6 +61,39 @@ impl Budget {
         self.left = self.left.checked_sub(decoded.len())?;
         self.spent += decoded.len();
         Some(decoded)
+    }
+
+    /// The same bytes, decoded by pieces. `None` once `go_on` says to stop, before one of
+    /// them.
+    fn decode_while(
+        &mut self,
+        encoding: &TransferEncoding,
+        raw: &[u8],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<u8>>, BodyError> {
+        let most = match encoding.decoder() {
+            Encoding::Base64 => 3 * raw.len().div_ceil(4),
+            Encoding::None | Encoding::QuotedPrintable => raw.len(),
+        };
+        let mut decoding = Decoding::of(encoding, 0..raw.len() as u64);
+        let mut decoded = Vec::with_capacity(most.min(self.left));
+        loop {
+            if !go_on() {
+                return Ok(None);
+            }
+            // One byte more tells that there is too much of it.
+            let room = (self.left - decoded.len()).saturating_add(1);
+            let Ok(read) = decoding.decode(&mut { raw }, room.min(PIECE_BYTES), &mut decoded);
+            if read == 0 {
+                break;
+            }
+            if decoded.len() > self.left {
+                return Err(BodyError::OverBudget);
+            }
+        }
+        self.left -= decoded.len();
+        self.spent += decoded.len();
+        Ok(Some(decoded))
     }
 }
 
@@ -252,7 +288,9 @@ impl<'x> Bodies<'x> {
         passed: usize,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Result<Option<PageStart>, BodyError> {
-        const PIECE_BYTES: usize = 16 * 1024;
+        if self.open_while(part, go_on).is_none() {
+            return Ok(None);
+        }
         let part = self.part(part)?;
         self.open(part.source)?;
         let mut body = in_source(self.bytes, &self.opened, part.source)
@@ -313,6 +351,33 @@ impl<'x> Bodies<'x> {
         Ok(FileReader::new(raw, &part.encoding, goes_on))
     }
 
+    /// Decodes the encoded messages the part at this place in [`Message::parts`] is in,
+    /// which the other calls do at once and may take long for. What cannot be decoded
+    /// is an error of theirs.
+    ///
+    /// `None` once `go_on`, which is asked every few kilobytes, answers that nobody
+    /// waits for it.
+    ///
+    /// ```
+    /// use tabellarius_mime::{Bodies, read};
+    ///
+    /// // `Subject: x`, two ends of lines and `Hello`.
+    /// let mail = b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\nU3ViamVjdDogeAoKSGVsbG8=";
+    /// let message = read(mail);
+    /// let mut bodies = Bodies::new(&message, mail);
+    /// assert_eq!(bodies.open_while(1, &mut || false), None);
+    /// assert_eq!(bodies.open_while(1, &mut || true), Some(()));
+    /// assert_eq!(bodies.raw(1)?, b"Hello");
+    /// # Ok::<(), tabellarius_mime::BodyError>(())
+    /// ```
+    pub fn open_while(&mut self, part: usize, go_on: &mut dyn FnMut() -> bool) -> Option<()> {
+        let source = self.message.parts.get(part).map(|part| part.source);
+        match source.map(|source| self.open_asking(source, go_on)) {
+            Some(Ok(false)) => None,
+            _ => Some(()),
+        }
+    }
+
     fn part(&self, part: usize) -> Result<&'x Part, BodyError> {
         self.message.parts.get(part).ok_or(BodyError::NoSuchPart)
     }
@@ -324,8 +389,17 @@ impl<'x> Bodies<'x> {
             .ok_or(BodyError::NoSuchPart)
     }
 
-    /// Decodes what `source` is made of, from the outside in.
-    fn open(&mut self, mut source: Source) -> Result<(), BodyError> {
+    fn open(&mut self, source: Source) -> Result<(), BodyError> {
+        self.open_asking(source, &mut || true).map(|_| ())
+    }
+
+    /// Decodes what `source` is made of, from the outside in. Says whether `go_on` let it
+    /// do so.
+    fn open_asking(
+        &mut self,
+        mut source: Source,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, BodyError> {
         let mut closed = Vec::new();
         while let Source::DecodedBody(holder) = source {
             if self.opened.contains_key(&holder) {
@@ -344,14 +418,13 @@ impl<'x> Bodies<'x> {
             let raw = in_source(self.bytes, &self.opened, part.source)
                 .and_then(|source| source.get(part.body.clone()))
                 .ok_or(BodyError::NoSuchPart)?;
-            let decoded = self
-                .budget
-                .decode(&part.encoding, raw)
-                .ok_or(BodyError::OverBudget)?
-                .into_owned();
+            let decoded = self.budget.decode_while(&part.encoding, raw, go_on)?;
+            let Some(decoded) = decoded else {
+                return Ok(false);
+            };
             self.opened.insert(holder, decoded);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -447,6 +520,36 @@ mod tests {
                 encoding.decoder(),
                 "{value:?}"
             );
+        }
+    }
+
+    #[test]
+    fn what_is_decoded_by_pieces_is_counted_and_refused_the_same() {
+        let long = "QUJD".repeat(PIECE_BYTES);
+        for (encoding, raw) in [
+            (TransferEncoding::Base64, long.as_str()),
+            (TransferEncoding::Base64, "QUJ\r\nD=="),
+            (TransferEncoding::QuotedPrintable, "=41 b=\r\n  \r\n"),
+            (TransferEncoding::QuotedPrintable, ""),
+        ] {
+            let whole = encoding.decoder().decode(raw.as_bytes()).into_owned();
+            for left in [0, whole.len().saturating_sub(1), whole.len(), usize::MAX] {
+                let budget = || Budget { left, spent: 0 };
+                let (mut at_once, mut by_pieces) = (budget(), budget());
+                let expected = at_once.decode(&encoding, raw.as_bytes());
+                let mut asked = 0;
+                let found = by_pieces.decode_while(&encoding, raw.as_bytes(), &mut || {
+                    asked += 1;
+                    true
+                });
+                let found = found.ok().flatten();
+                assert_eq!(found.as_deref(), expected.as_deref(), "{raw:.9} {left}");
+                let counts = |budget: &Budget| (budget.left, budget.spent);
+                assert_eq!(counts(&by_pieces), counts(&at_once), "{raw:.9} {left}");
+                if found.is_some() {
+                    assert!(asked > whole.len() / PIECE_BYTES, "{raw:.9}");
+                }
+            }
         }
     }
 

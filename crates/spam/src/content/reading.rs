@@ -132,7 +132,7 @@ pub(super) fn read(
             if start.is_cut {
                 end_a_cut_picture(&mut start.text);
             }
-            let html = Html::read(&start.text);
+            let html = Html::read_while(&start.text, go_on)?;
             let is_sheet_cut = start.is_sheet_cut;
             reading.content.unread.is_sheet_cut |= is_sheet_cut;
             drop(start);
@@ -544,14 +544,17 @@ impl<'m> Reading<'m> {
             } else {
                 self.content.unsaid += self.words.unseen(line);
             }
-            self.addresses(line, is_shown);
+            self.addresses(line, is_shown, go_on)?;
         }
         Some(())
     }
 
     /// Adds the addresses in `text`, of which a reader makes links.
-    fn addresses(&mut self, text: &str, is_seen: bool) {
+    fn addresses(&mut self, text: &str, is_seen: bool, go_on: GoOn<'_>) -> Option<()> {
         for (written, target) in links::addresses(text) {
+            if !go_on() {
+                return None;
+            }
             let mut start = Start::of_at_most(SPAM_LINK_TEXT_MAX_BYTES);
             start.add(written);
             self.links.push(Link {
@@ -563,6 +566,7 @@ impl<'m> Reading<'m> {
                 is_quoted: false,
             });
         }
+        Some(())
     }
 
     fn page(&mut self, page: Page<'_>, go_on: GoOn<'_>) -> Option<()> {
@@ -613,7 +617,7 @@ impl<'m> Reading<'m> {
                     link.part(gap.min(Gap::Space));
                     link.add(text.text);
                 }
-                None => self.addresses(text.text, is_shown),
+                None => self.addresses(text.text, is_shown, go_on)?,
             }
         }
         for (at, (text, sight)) in texts.texts.iter().zip(&sights).enumerate() {

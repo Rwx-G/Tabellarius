@@ -438,20 +438,30 @@ impl Tree {
     /// The tree a browser that runs no script makes of `text`, without its
     /// comments. A template holds what it holds as any element does.
     pub(crate) fn read(text: &str) -> Self {
-        Self::read_within(OF_MESSAGE, text)
+        // Nothing stops it.
+        Self::read_while(text, &mut || true).unwrap_or_else(Self::new)
+    }
+
+    /// The same, or `None` once `go_on` says to stop: it is asked at each piece.
+    pub(crate) fn read_while(text: &str, go_on: &mut dyn FnMut() -> bool) -> Option<Self> {
+        Self::read_within(OF_MESSAGE, text, go_on)
     }
 
     /// The same for a page this crate wrote.
     pub(super) fn read_again(written: &str) -> Self {
-        Self::read_within(OF_WRITTEN, written)
+        // Nothing stops it.
+        Self::read_within(OF_WRITTEN, written, &mut || true).unwrap_or_else(Self::new)
     }
 
-    fn read_within(limits: Limits, text: &str) -> Self {
+    fn read_within(limits: Limits, text: &str, go_on: &mut dyn FnMut() -> bool) -> Option<Self> {
         let bounded = bounded(text, HTML_TAG_ATTRIBUTES_MAX);
         let tokenizer = Tokenizer::new(Gate::new(limits), TokenizerOpts::default());
         let input = BufferQueue::default();
         let mut rest = bounded;
         while !rest.is_empty() && !tokenizer.sink.is_full.get() {
+            if !go_on() {
+                return None;
+            }
             // A piece holds one character at least.
             let (piece, others) = rest.split_at(rest.floor_char_boundary(PIECE_BYTES));
             rest = others;
@@ -465,7 +475,7 @@ impl Tree {
         let is_cut = gate.is_cut.get() || bounded.len() < text.len();
         let mut tree = gate.builder.sink.tree.into_inner();
         tree.is_cut |= is_cut;
-        tree
+        Some(tree)
     }
 }
 

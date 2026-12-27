@@ -119,6 +119,11 @@ impl<'x> FileReader<'x> {
         FileReader::new(raw, &TransferEncoding::Binary, self.goes_on)
     }
 
+    /// What says whether to go on.
+    pub(super) fn budget(&self) -> &'x dyn Fn() -> bool {
+        self.goes_on
+    }
+
     /// A file that is not encoded.
     #[cfg(test)]
     pub(crate) fn plain(raw: &'x [u8]) -> Self {
@@ -133,10 +138,11 @@ impl<'x> FileReader<'x> {
     /// [`Unread::Stopped`] when the reading was told to stop, and
     /// [`Unread::TooLong`] when it cost all it may.
     pub fn at(&mut self, position: u64) -> Result<&[u8], Unread> {
+        // Whatever is held already: who reads it again and again works too.
+        if !(self.goes_on)() {
+            return Err(Unread::Stopped);
+        }
         if self.is_plain {
-            if !(self.goes_on)() {
-                return Err(Unread::Stopped);
-            }
             return Ok(from(self.raw, position));
         }
         let number = usize::try_from(position / PIECE as u64).unwrap_or(usize::MAX);
@@ -318,6 +324,20 @@ mod tests {
         assert!((1..100).contains(&turns), "{turns}");
         let is_over = |read: Result<&[u8], Unread>| read == Err(Unread::TooLong);
         assert!(is_over(file.at(end)) || is_over(file.at(0)));
+    }
+
+    /// Also when all of it is held already.
+    #[test]
+    fn a_piece_that_is_held_is_not_given_once_it_has_to_stop() {
+        let is_over = Cell::new(false);
+        let goes_on = || !is_over.get();
+        for encoding in [TransferEncoding::Base64, TransferEncoding::Binary] {
+            is_over.set(false);
+            let mut file = FileReader::new(b"QUJD", &encoding, &goes_on);
+            assert!(!file.at(0).expect("read").is_empty());
+            is_over.set(true);
+            assert_eq!(file.at(0), Err(Unread::Stopped));
+        }
     }
 
     /// Also within one piece: what is no digit is passed over without end.

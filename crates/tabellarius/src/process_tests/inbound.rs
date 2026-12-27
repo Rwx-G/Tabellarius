@@ -34,6 +34,10 @@ mod memory;
 
 #[path = "inbound/arenas.rs"]
 mod arenas;
+#[path = "inbound/costly.rs"]
+mod costly;
+#[path = "inbound/endless.rs"]
+pub(super) mod endless;
 #[path = "inbound/kept.rs"]
 mod kept;
 #[path = "inbound/relayed.rs"]

@@ -49,7 +49,9 @@
 #   sh scripts/check.sh burst     the memory of the release binary under a
 #                                 burst of mail on port 25, against the
 #                                 ceiling of NFR-2, also when no nameserver
-#                                 answers, and whether messages are read
+#                                 answers, whether the costliest mail of
+#                                 one address keeps that of others waiting,
+#                                 and whether messages are read
 #                                 beside mail that keeps coming (the nightly
 #                                 workflow)
 #   sh scripts/check.sh sign-ins  what a flood of guesses leaves of the
@@ -190,6 +192,8 @@ MAIL_POWER_CUTS=received_mail_survives_power_cuts
 MAIL_BURST=a_burst_of_mail_stays_within_the_memory_ceiling
 MAIL_BURST_WITHOUT_DNS=a_burst_that_waits_for_a_silent_nameserver_stays_within_the_memory_ceiling
 CONTENT_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact content_tests'
+MAIL_COSTLY=costly_mail_of_one_address_keeps_no_mail_of_others_waiting
+MAIL_ENDLESS=a_server_without_threads_stops_and_starts_with_them_again
 READ_BESIDE_MAIL=what_is_read_is_served_whatever_mail_keeps_coming
 # The same for those that sign in to it.
 SIGN_IN_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::imap::limits'
@@ -523,7 +527,8 @@ case $TIER in
     ;;
   cost)
     in_ci_image '
-      for of in mime:cost mime:markup_cost mime:file_cost spam:content_cost; do
+      for of in mime:cost mime:markup_cost mime:file_cost spam:content_cost \
+        spam:crossed_cost; do
         test=${of#*:}
         cargo test -p tabellarius-${of%:*} --release --test $test --locked -- --ignored --nocapture \
           | tee /tmp/cost.log
@@ -589,6 +594,8 @@ case $TIER in
       export TABELLARIUS_SERVER_BINARY=/target/release/tabellarius
       run_tests_named $MAIL_BURST -- $MAIL_TEST::$MAIL_BURST
       run_tests_named $MAIL_BURST_WITHOUT_DNS -- $MAIL_TEST::$MAIL_BURST_WITHOUT_DNS
+      run_tests_named $MAIL_COSTLY -- $MAIL_TEST::costly::$MAIL_COSTLY
+      run_tests_named $MAIL_ENDLESS -- $MAIL_TEST::endless::$MAIL_ENDLESS
       run_tests_named $READ_BESIDE_MAIL -- $CONTENT_TEST::$READ_BESIDE_MAIL"
     ;;
   sign-ins)

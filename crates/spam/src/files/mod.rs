@@ -559,6 +559,9 @@ fn look_at_each(mail: &Mail, may_open: bool, budget: &Budget) -> Result<Looked, 
             continue;
         }
         let is_there = may_open || part.source == Source::Message;
+        if is_there {
+            bodies.open_while(place, &mut || goes_on()).ok_or(Stopped)?;
+        }
         let file = is_there.then(|| bodies.file(place, &goes_on));
         let Some(Ok(mut file)) = file else {
             looked.against.extend(against(message, part, None));
@@ -592,6 +595,7 @@ fn digests(mail: &Mail, parts: &[usize], budget: &Budget) -> Result<Vec<FileDige
     let mut digests = Vec::new();
     for &part in parts {
         budget.step()?;
+        bodies.open_while(part, &mut || goes_on()).ok_or(Stopped)?;
         let Ok(mut file) = bodies.file(part, &goes_on) else {
             continue;
         };

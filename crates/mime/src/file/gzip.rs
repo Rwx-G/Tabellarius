@@ -12,7 +12,7 @@ const NAME_MAX: usize = 4096;
 pub(super) fn list(
     file: &mut FileReader<'_>,
     expected: &[&str],
-    listing: &mut Listing,
+    listing: &mut Listing<'_>,
 ) -> Result<(), End> {
     const EXTRA: u8 = 4;
     const NAME: u8 = 8;
@@ -28,7 +28,7 @@ pub(super) fn list(
         let name = file.bytes(position, NAME_MAX)?;
         let end = name.iter().position(|&byte| byte == 0);
         let name = &name[..end.ok_or(End::Unread)?];
-        listing.name(name);
+        listing.name(name)?;
         if let Some(end) = known_extension(&String::from_utf8_lossy(name)) {
             let is_said = says_what_it_holds(&[expected, &[end]].concat());
             return if is_said { Ok(()) } else { Err(End::Unread) };

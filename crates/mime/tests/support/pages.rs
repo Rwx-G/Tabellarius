@@ -2,7 +2,7 @@
 //! filter.
 
 use tabellarius_types::limits::{
-    CSS_RULES_MAX, CSS_SHEETS_MAX_BYTES, HTML_OPEN_MAX, HTML_SOURCE_MAX_BYTES,
+    CSS_RULES_MAX, CSS_SELECTORS_MAX, CSS_SHEETS_MAX_BYTES, HTML_OPEN_MAX, HTML_SOURCE_MAX_BYTES,
     HTML_TAG_ATTRIBUTES_MAX,
 };
 
@@ -56,6 +56,10 @@ fn bold_under(rule: &str, size: usize) -> String {
     let sheet = filled("", rule, CSS_SHEETS_MAX_BYTES.min(size / 2));
     let start = format!("<style>{sheet}</style><p>{}", kept_bold(size));
     filled(&start, "<p>a", size)
+}
+
+fn color(at: usize) -> String {
+    format!("color:#{at:06x};")
 }
 
 fn attributes(count: usize) -> String {
@@ -296,6 +300,86 @@ pub const SHAPES: &[Shape] = &[
             )
         };
         styled(size, sheet, "<p>a")
+    }),
+    ("an animation of values that differ", |size| {
+        let sheet = |size: usize| {
+            let values = numbered("*{animation:a}@keyframes a{to{", size, color);
+            values + "}}"
+        };
+        styled(size, sheet, "<p>a")
+    }),
+    ("an animation named over and over in one element", |size| {
+        let values = numbered("<style>@keyframes a{to{", size / 2, color);
+        let start = format!("{values}}}}}</style><p style='animation:");
+        filled(&start, "a,", size - 3) + "'>a"
+    }),
+    ("an animation named over and over in many rules", |size| {
+        let sheet = |size: usize| {
+            let values = numbered("@keyframes a{to{", size / 2, color);
+            let rule = format!("p{{animation:{}}}", "a,".repeat(50));
+            filled(&format!("{values}}}}}"), &rule, size)
+        };
+        styled(size, sheet, "<p>a")
+    }),
+    (
+        "animations that differ, all named by each element",
+        |size| {
+            let animations = numbered("<style>", size / 4, |at| {
+                format!("@keyframes a{at}{{to{{color:#{at:06x}}}}}")
+            });
+            let named = numbered("", size / 4, |at| format!("a{at},"));
+            let start = format!("{animations}</style>");
+            filled(&start, &format!("<p style='animation:{named}'>a"), size)
+        },
+    ),
+    ("as many selectors as are read, with an animation", |size| {
+        let sheet = |size: usize| {
+            let values = numbered("@keyframes a{to{", size / 2, color);
+            let list = filled(
+                "",
+                "p,",
+                (2 * CSS_SELECTORS_MAX - 4).min((size / 2).saturating_sub(40)),
+            );
+            format!("{values}}}}}{list}p{{animation:a}}")
+        };
+        styled(size, sheet, "<p>a")
+    }),
+    ("lists of selectors in each other", |size| {
+        // Their number in all is within what is read, and each is for all around it.
+        let list = vec!["p"; 100.min(size / 64)].join(",") + "{";
+        let open = format!(
+            "<style>{}color:red{}</style>",
+            list.repeat(8),
+            "}".repeat(8)
+        );
+        filled(&open, "<p>a", size)
+    }),
+    ("half of the selectors in the other half", |size| {
+        let sheet = |size: usize| {
+            let list = "p,".repeat((CSS_SELECTORS_MAX / 2 - 1).min(size / 5));
+            format!("{list}p{{{list}p{{color:red}}}}")
+        };
+        styled(size, sheet, "<p>a")
+    }),
+    ("a list of selectors cut in many rules", |size| {
+        let sheet = |size: usize| {
+            let list = "p,".repeat((CSS_SELECTORS_MAX - 2).min(size / 4));
+            filled(&format!("{list}p{{"), "color:red;@media print{}", size)
+        };
+        styled(size, sheet, "<p>a")
+    }),
+    ("a long selector cut in many rules", |size| {
+        let sheet = |size: usize| {
+            let long = format!("[title={}]{{", "a".repeat(size / 2));
+            filled(&long, "color:red;@media print{}", size)
+        };
+        styled(size, sheet, "<p title=a>a")
+    }),
+    ("brackets where an image may be", |size| {
+        filled("<p style='mask:", "(", size - 3) + "'>a"
+    }),
+    ("gradients in each other where an image may be", |size| {
+        filled("<p style='mask:", "-webkit-gradient(", size - 3) + "'>a"
     }),
     ("rules of many classes for every element", |size| {
         let rule = format!("{}.z{{color:red}}", ".g".repeat(15));

@@ -124,11 +124,20 @@ pub struct Examined {
     pub is_project: bool,
 }
 
+/// The most names that are taken of one archive: four of each entry, for a zip has
+/// each twice, and twice in each place.
+const NAMES_MAX: usize = 4 * ARCHIVE_ENTRIES_MAX;
+
+/// The bytes of the longest name that is taken whole: as many as a zip may give one.
+/// No system has a file with a path as long.
+const NAME_MAX: usize = u16::MAX as usize;
+
 /// What an archive says it holds, as it is read.
-#[derive(Default)]
-struct Listing {
+struct Listing<'x> {
+    goes_on: &'x dyn Fn() -> bool,
     found: Examined,
     entries: usize,
+    names: usize,
     bytes: usize,
     /// Whether it has files where OpenDocument keeps macros.
     has_scripts: bool,
@@ -153,7 +162,31 @@ impl From<Unread> for End {
     }
 }
 
-impl Listing {
+impl<'x> Listing<'x> {
+    fn new(goes_on: &'x dyn Fn() -> bool) -> Self {
+        Self {
+            goes_on,
+            found: Examined::default(),
+            entries: 0,
+            names: 0,
+            bytes: 0,
+            has_scripts: false,
+            has_manifest: false,
+            has_content: false,
+            layout: layout::Layout::default(),
+        }
+    }
+
+    /// Fails once the reading has to stop. Whatever goes through the bytes of a name
+    /// or a header asks it, for these are held and the file is not asked.
+    fn step(&self) -> Result<(), End> {
+        if (self.goes_on)() {
+            Ok(())
+        } else {
+            Err(End::Stopped)
+        }
+    }
+
     /// Counts one entry, or one more name of an entry, of `bytes` bytes.
     fn count(&mut self, bytes: usize) -> Result<(), End> {
         self.entries += 1;
@@ -165,12 +198,20 @@ impl Listing {
         Ok(())
     }
 
-    /// Takes the `name` of a file it holds.
-    fn name(&mut self, name: &[u8]) {
+    /// Takes the `name` of a file it holds, and each name some tool may take for it.
+    fn name(&mut self, name: &[u8]) -> Result<(), End> {
         // Some tools end a name at a NUL.
         const LISTS: [&str; 2] = ["/script-lc.xml", "/script-lb.xml"];
         for name in name.split(|&byte| byte == 0) {
-            let name = String::from_utf8_lossy(name);
+            self.step()?;
+            self.names += 1;
+            if self.names > NAMES_MAX {
+                return Err(End::Unread);
+            }
+            // The end of a name says what the file is.
+            let rest = name.len().saturating_sub(NAME_MAX);
+            self.found.is_unread |= rest > 0;
+            let name = String::from_utf8_lossy(&name[rest..]);
             self.found.names.extend(held_extension(&name));
             self.found.names.extend(compressed_extension(&name));
             let lower = name.to_ascii_lowercase().replace('\\', "/");
@@ -193,6 +234,7 @@ impl Listing {
                 || lower.starts_with("xl/macrosheets/");
             self.found.is_office_zip |= lower == "[content_types].xml";
         }
+        Ok(())
     }
 }
 
@@ -220,7 +262,7 @@ impl Listing {
 pub fn examine(file: &mut FileReader<'_>, expected: &[&str]) -> Result<Examined, Stopped> {
     /// Those that may have macros, and no name of their own for it.
     const OPEN_DOCUMENTS: &[&str] = &["odt", "ott", "ods", "ots", "odp", "otp", "odg"];
-    let mut listing = Listing::default();
+    let mut listing = Listing::new(file.budget());
     match look(file, expected, &mut listing) {
         Ok(()) => {}
         Err(End::Unread) => listing.found.is_unread = true,
@@ -264,7 +306,7 @@ fn list(
     file: &mut FileReader<'_>,
     format: Format,
     expected: &[&str],
-    listing: &mut Listing,
+    listing: &mut Listing<'_>,
 ) -> Result<bool, Stopped> {
     let listed = match format {
         Format::Rar5 => rar::list_5(file, listing),
@@ -285,7 +327,11 @@ fn list(
     Ok(true)
 }
 
-fn look(file: &mut FileReader<'_>, expected: &[&str], listing: &mut Listing) -> Result<(), End> {
+fn look(
+    file: &mut FileReader<'_>,
+    expected: &[&str],
+    listing: &mut Listing<'_>,
+) -> Result<(), End> {
     /// Those of OpenDocument that are one text of XML.
     const FLAT_DOCUMENTS: &[&str] = &["fodt", "fods", "fodp", "fodg"];
     let is_archive = kinds_of(expected).any(|kind| kind == FileKind::Archive);

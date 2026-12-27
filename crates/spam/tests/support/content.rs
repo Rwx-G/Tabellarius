@@ -1,5 +1,8 @@
 //! What must hold of what is read of any message.
 
+use std::time::Duration;
+
+use looks::Looks;
 use tabellarius_mime::read;
 use tabellarius_spam::content::{Content, PictureFile, Place, Target};
 use tabellarius_spam::{AuthorProof, MessageContent, Score};
@@ -8,6 +11,13 @@ use tabellarius_types::limits::{
 };
 use tabellarius_types::text::shows_nothing;
 
+#[path = "../../../mime/tests/support/looks.rs"]
+mod looks;
+
+/// The longest that reading may go on without asking whether to stop, in a build
+/// that is as slow as that of the fuzzers.
+const STRETCH: Duration = Duration::from_millis(200);
+
 /// Reads the texts of the message `bytes` are.
 ///
 /// # Panics
@@ -15,7 +25,13 @@ use tabellarius_types::text::shows_nothing;
 /// When something does not hold.
 pub fn check(bytes: &[u8]) -> Content {
     let message = read(bytes);
-    let content = Content::of(&message, bytes);
+    let (content, stretch) = Looks::stretch_of(STRETCH, |looks| {
+        Content::of_while(&message, bytes, &mut || looks.go_on()).expect("never told to stop")
+    });
+    assert!(
+        stretch <= STRETCH,
+        "{stretch:?} without a look at the budget"
+    );
     assert!(content.memory() <= SPAM_CONTENT_MAX_BYTES);
     assert!(!content.unread.for_want_of_memory);
 

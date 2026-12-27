@@ -39,12 +39,16 @@
 //! own, under [`SPAM_LAYER_TIME_MAX`](tabellarius_types::limits::SPAM_LAYER_TIME_MAX)
 //! and what is left of
 //! [`SPAM_EVALUATION_TIME_MAX`](tabellarius_types::limits::SPAM_EVALUATION_TIME_MAX).
-//! Its own time does not go by while its work waits for a thread. Work that does
-//! not stop when it is told keeps its thread: its layer is passed over until it
-//! ends, and at most
-//! [`SPAM_COMPUTE_AT_ONCE`](tabellarius_types::limits::SPAM_COMPUTE_AT_ONCE) and
-//! [`SPAM_LONG_COMPUTE_AT_ONCE`](tabellarius_types::limits::SPAM_LONG_COMPUTE_AT_ONCE)
-//! threads can be lost so.
+//! Its own time does not go by while its work waits for a thread, and the clients
+//! whose messages wait for one have their turns one after the other. Work that does
+//! not stop when it is told keeps its thread: the messages that need it are late, and
+//! once that lasted for
+//! [`SPAM_HELD_AFTER`](tabellarius_types::limits::SPAM_HELD_AFTER) another thread takes
+//! its place. That is so for
+//! [`SPAM_THREADS_LOST_MAX`](tabellarius_types::limits::SPAM_THREADS_LOST_MAX) of them.
+//! Then the layers that need a thread are passed over until work ends, but for those a
+//! message may not be judged without ([`ServerLayer::DEFERS_WHEN_LATE`]): it is deferred.
+//! [`Filter::threads`] says how it stands, for whoever starts the server again.
 //!
 //! # The reputation services
 //!
@@ -124,6 +128,7 @@ pub mod statistics;
 #[cfg(test)]
 mod test_support;
 mod texts;
+mod turns;
 
 pub use authentication::{
     Authentication, SaidByAnother, SenderAuthentication, SenderCheck, SenderChecks,
@@ -139,7 +144,7 @@ pub use family::{
     AddSpamText, PruneSpamTexts, RejectionLogError, RemoveSpamText, SpamFamily, SpamOp,
 };
 pub use files::{DangerousFile, FileClass, FilePolicy, FileRule, Files, SCORED_INSTEAD};
-pub use filter::{AccountVerdict, Filter, LayerFailure, MessageVerdict, Refusals};
+pub use filter::{AccountVerdict, Filter, LayerFailure, LayerThreads, MessageVerdict, Refusals};
 pub use findings::{
     AccountFindings, AccountReport, Cause, JudgedLayer, ServerFindings, ServerReport, Signal,
     Withheld,
