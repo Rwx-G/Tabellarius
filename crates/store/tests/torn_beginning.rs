@@ -1,6 +1,8 @@
 //! A power cut in the middle of any write that makes a store, the database of an
 //! account or the sample of Shadow mode: the next start opens what is there.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::num::NonZeroU64;
