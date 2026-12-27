@@ -100,7 +100,7 @@ This document provides the complete epic and story breakdown for Tabellarius, de
 - **FR-74: Spam bootstrap from import `MVP-A`** The importer trains each Mailbox account's statistics from its Junk Mailbox (spam) and recent Inbox and Archive (not spam), and seeds Known correspondents from Sent.
 - **FR-75: Dry run and delta import `MVP-A`** The Operator can run the import as a dry run that writes a report without changing anything, and re-run it as many times as needed; each re-run imports only what changed.
 - **FR-76: Cutover window and rollback `MVP-A`** The Cutover follows a sequence in which no message is delivered on both servers, and it can be undone until SM-4 completes.
-- **FR-77: Cutover checklist `MVP-A`** The Admin console shows a Cutover checklist and its status: Preflight passed; directory and DKIM keys imported and SPF updated; Sending identities relaying through Tabellarius; client host names covered by certificates (FR-6); Shadow mode target met over at least two weeks (SM-3); dry-run import clean; off-host backup present and restore verified on a fresh host (SM-2); Modoboa relaying to Tabellarius; DNS records ready to switch.
+- **FR-77: Cutover checklist `MVP-A`** The Admin console shows a Cutover checklist and its status: Preflight passed; directory and DKIM keys imported and SPF updated; Sending identities relaying through Tabellarius; client host names covered by certificates (FR-6); no mail refused for its score in the first weeks (SM-3); dry-run import clean; off-host backup present and restore verified on a fresh host (SM-2); Modoboa relaying to Tabellarius; DNS records ready to switch.
 - **FR-78: JMAP server `MVP-B`** The system serves JMAP Core, Mail, Submission, VacationResponse, Quota, Sieve, Contacts, Blob, the masked-email extension, and push over EventSource and WebSocket, to the Webmail and to third-party JMAP clients.
 - **FR-79: Conversation view `MVP-B`** A User reads mail grouped into Conversations, and can Archive, delete, star, mark read or unread, move, and mark as spam or not spam (a Junk move) whole Conversations or single messages.
 - **FR-80: Search with operators `MVP-B`** A User can search with free text and the operators `from:`, `to:`, `cc:`, `bcc:`, `subject:`, `has:attachment`, `filename:`, `list:`, `header:`, `deliveredto:`, `rfc822msgid:`, `after:`, `before:`, `older_than:`, `newer_than:`, `larger:`, `smaller:`, `size:`, `in:`, `is:unread`, `is:read`, `is:starred`, quoted phrases, `-` exclusion, `AND`, `OR` and parentheses.
@@ -389,7 +389,7 @@ Quotas are enforced, accounts are deleted and destroyed cleanly, the audit log i
 
 The Operator installs a signed `.deb`, upgrades with a drain and a migration that the previous minor can still read, manages the configuration and the CLI, and watches health, metrics and notifications.
 **FRs covered:** FR-86, FR-87, FR-88, FR-89, FR-90
-**Estimate:** 1 to 1.5 weeks (8 stories)
+**Estimate:** 1 to 1.5 weeks (9 stories; story 13.9, added on 2026-12-27, is not in it)
 
 #### Epic 14: Run the Cutover
 
@@ -3617,10 +3617,6 @@ So that I can rehearse the Cutover until the import is clean.
 **When** the dry run completes
 **Then** its report is reviewed by the owner, which meets the "dry-run import completes" half of the week-16 checkpoint (PRD §12)
 
-**Given** accounts whose filter the bootstrap of Story 6.5 trained
-**When** the import is clean
-**Then** Shadow mode runs again on live traffic, with a new sample and a new report, since a filter that has learned judges otherwise than the one of epic 4 (decided by the owner, 2026-12-27)
-
 ## Epic 7: Install a healthy host
 
 An Operator installs the server through a guided setup, from the command line or a first-run page, with a host Preflight that blocks a broken host; gets the Master key as a systemd encrypted credential and proves the Recovery bundle works; publishes generated DNS records shown as a diff against what each Hosted domain already publishes; verifies them and the setup test message; and can run the web interfaces behind a reverse proxy. Daily DNS drift re-checks and their notifications are `MVP-A+` (FR-5, FR-90) and land in epic 15.
@@ -6167,7 +6163,7 @@ _Why it is here._ Until this story, pages and files are read on threads of the s
 
 ## Epic 14: Run the Cutover
 
-The owner moves their real domain from Modoboa within a bounded window: a Cutover checklist computed from the server's own evidence says when the gate holds (Preflight, imports, certificates, Shadow mode SM-3, restore drill SM-2, relay switch, DNS), the sequence never delivers a message on both servers, and a rollback path stays open until the post-Cutover spam measurement (SM-4) completes.
+The owner moves their real domain from Modoboa within a bounded window: a Cutover checklist computed from the server's own evidence says when the gate holds (Preflight, imports, certificates, no refusal for a score, restore drill SM-2, relay switch, DNS), the sequence never delivers a message on both servers, and a rollback path stays open until the post-Cutover spam measurement (SM-4) completes.
 
 **Estimate:** 0.5 week
 
@@ -6202,10 +6198,13 @@ So that I switch the MX records only when every gate condition holds, without tr
 **When** it is evaluated
 **Then** it passes only when every host of the host set (AD-16), including the additional client host names of each Hosted domain (FR-6), has a valid certificate that is not within 14 days of expiry
 
-**Given** the item "Shadow mode target met over at least two weeks"
-**When** it is evaluated from the Shadow mode report (FR-35)
-**Then** it passes only when the report covers at least 14 days, the labeled sample holds at least 300 messages including at least 50 spam, missed spam is at most one per week, and no Known correspondent mail is classified as spam (SM-3)
-**And** the report is of a Shadow mode run that began after the import bootstrap of Story 6.5 (from story 6.6)
+**Given** the item "no mail refused for its score"
+**When** it is evaluated
+**Then** it passes only when `spam.refusal_threshold` is at the highest value its bounds allow, so that in the first weeks mail the filter is wrong about is in Junk, where its User finds it; refusals for a hard signal go on (SM-3)
+
+**Given** a Shadow mode report (FR-35)
+**When** the checklist is shown
+**Then** it is there for information, with what it shows of SM-3 and what it does not show yet, and neither the report nor its absence fails the checklist: a server with little mail cannot gather 50 spam messages in the 90 days the mode lasts (decided by the owner, 2026-12-27)
 
 **Given** the item "dry-run import clean"
 **When** it is evaluated
@@ -6276,6 +6275,7 @@ So that no message is delivered on both servers and I can return to Modoboa with
 **When** the fourth is confirmed
 **Then** the window closes, SM-1 is recorded as met if no rollback export was used to restart Modoboa, `rollback-export` reports the window closed, and an alert raised through the `AlertSink` prompts the Administrator to remove Modoboa from the Trusted relay list
 **And** the alert stays until that entry is removed, and the removal is audited
+**And** it says that `spam.refusal_threshold` may go back to its default, which stays a decision of the Administrator
 
 ### Story 14.3: Follow the Cutover from the Admin console
 

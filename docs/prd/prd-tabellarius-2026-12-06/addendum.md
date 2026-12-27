@@ -73,7 +73,7 @@ FR-76 and FR-77 turn this sequence into requirements and a checklist.
 1. Preflight green on the target host (outbound port 25, forward-confirmed reverse DNS for every address, clean IPs, clock, validating resolver).
 2. Directory and DKIM keys imported with their selectors; SPF updated with the new addresses.
 3. Sending identities relay through Tabellarius (lowest-risk traffic, earliest real use).
-4. Shadow mode for at least two weeks on traffic copied from Modoboa's Postfix with the original envelope recipients; the sample is labeled; SM-3 met.
+4. The filter judges the author's own mail offline, and is set to refuse nothing for its score at first (SM-3). Optional since 2026-12-27: Shadow mode for at least two weeks on traffic copied from Modoboa's Postfix with the original envelope recipients, with a labeled sample.
 5. Dry-run import on a copy of the Modoboa server, then delta re-runs.
 6. Off-host backup taken and restored onto a fresh host (SM-2).
 7. Modoboa relays all inbound mail to Tabellarius; final delta import.

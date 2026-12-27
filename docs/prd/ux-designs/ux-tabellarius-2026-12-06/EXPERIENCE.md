@@ -473,8 +473,8 @@ Failure: he does not recognize the target. He chooses Remove; the rule stays ina
 ### UJ-2. Romain moves from Modoboa without his clients noticing (MVP-A)
 
 1. He imports the directory and DKIM keys from the CLI; the console Server section shows the import report with hash schemes.
-2. He turns on Shadow mode; the Overview card counts days and labeled messages against the SM-3 minimum (300 labeled including 50 spam, over at least two weeks).
-3. He labels the sample in the Spam section, each message in the sandboxed frame; the view says that opening a message is audited, and he can change a label until Shadow mode ends.
+2. He has the filter judge his own mail offline, and sets it to refuse nothing for its score at first. On a server with more mail he could turn on Shadow mode; the Overview card then counts days and labeled messages against the SM-3 minimum (300 labeled including 50 spam, over at least two weeks).
+3. With Shadow mode, he labels the sample in the Spam section, each message in the sandboxed frame; the view says that opening a message is audited, and he can change a label until Shadow mode ends.
 4. He reads the dry-run import report, verifies a restore on a second host, then follows the Cutover checklist: nine items, each with status, evidence and fix, CLI commands shown.
 5. **Climax:** after the MX switch, Thunderbird and the Gmail app keep working without a full resync.
 6. During the rollback window the Cutover view shows the switch date, each week's SM-4 result and the count of consecutive passing weeks; he confirms each weekly review (confirmation dialog, audited). When the window closes, an Overview card prompts him to remove Modoboa from the Trusted relay list, links to it, and disappears once he does.
