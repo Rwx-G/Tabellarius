@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,9 +117,11 @@ impl Drop for Site {
 impl Site {
     /// Whose children do `role`, and whose layer may borrow `memory`.
     async fn new(role: &str, memory: usize) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("tabellarius-pictures-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        // The store of the site before may be closing still in its own.
+        static NUMBER: AtomicUsize = AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("tabellarius-pictures-{}-{number}", std::process::id());
+        let root = std::env::temp_dir().join(name);
         std::fs::create_dir_all(root.join("data")).expect("created");
         let registry = Registry::builder()
             .family::<KeyringFamily>()
