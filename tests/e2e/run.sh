@@ -104,6 +104,12 @@ compose() {
   docker compose -f "$COMPOSE_FILE" "$@"
 }
 
+# Waits until the container of the service $1 ends. `compose wait` fails when
+# it ended before.
+wait_for() {
+  docker wait "$(compose ps --all --quiet "$1")"
+}
+
 teardown() {
   status=$?
   trap - EXIT INT TERM
@@ -132,7 +138,7 @@ if [ "$COMMAND" = browser ]; then
   compose --profile browser build
   compose up --detach --wait --wait-timeout 120 content-site
   compose run --rm browser
-  compose wait content-site
+  wait_for content-site
   compose logs --no-color content-site | grep -q 'test result: ok\. 1 passed' || {
     echo "FAIL: the site of the browsers failed or did not run" >&2
     exit 1
@@ -149,7 +155,7 @@ if [ "$COMMAND" = labeling ]; then
   docker cp "$LABELER:/tmp/pictures/." "$(cd "$ROOT/target/labeling" && (pwd -W 2>/dev/null || pwd))" ||
     echo "no picture was taken" >&2
   [ "$STATUS" = 0 ] || exit 1
-  compose wait labeling-site
+  wait_for labeling-site
   compose logs --no-color labeling-site | grep -q 'test result: ok\. 1 passed' || {
     echo "FAIL: the site of the labels failed or did not run" >&2
     exit 1
