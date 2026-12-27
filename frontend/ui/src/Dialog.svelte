@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { scrolls } from "./frame.ts";
 
   interface Props {
     /** Its title, which names it. */
@@ -30,7 +31,7 @@
 </script>
 
 <dialog bind:this={dialog} class:is-wide={isWide} aria-labelledby={id} {@attach open} {onclose}>
-  <h2 bind:this={heading} {id} tabindex="-1">{title}</h2>
+  <h2 bind:this={heading} {id} tabindex="-1" {@attach scrolls}>{title}</h2>
   <div class="body">{@render children()}</div>
   <div class="actions">{@render actions(close)}</div>
 </dialog>

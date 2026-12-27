@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { scrolls } from "@tabellarius/ui";
   import { onMount, tick } from "svelte";
   import { hashOf } from "../address.ts";
   import type { Label, Message } from "../api.ts";
@@ -105,7 +106,7 @@
 <div class="view" aria-busy={desk.isBusy}>
   <h1 class="visually-hidden" tabindex="-1">{t("view.queue")}</h1>
   {#if message}
-    <h2 bind:this={heading} tabindex="-1">{subjectOf(message)}</h2>
+    <h2 bind:this={heading} tabindex="-1" {@attach scrolls}>{subjectOf(message)}</h2>
     {#if message.label}
       <p><span class="pill is-info">{labelName(message.label)}</span></p>
     {/if}

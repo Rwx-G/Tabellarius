@@ -10,11 +10,19 @@ export const hasCome = (entries: readonly PerformanceEntry[]): boolean =>
 
 /** Lets the keyboard reach an element while it scrolls. Not every browser does. */
 export const scrolls = (element: HTMLElement): (() => void) => {
+  const own = element.getAttribute("tabindex");
   const look = () => {
     if (element.scrollHeight > element.clientHeight + 1) element.tabIndex = 0;
-    else element.removeAttribute("tabindex");
+    else if (own === null) element.removeAttribute("tabindex");
+    else element.setAttribute("tabindex", own);
   };
-  const watcher = new ResizeObserver(look);
-  watcher.observe(element);
-  return () => watcher.disconnect();
+  const size = new ResizeObserver(look);
+  size.observe(element);
+  // At its full height, it does not grow with its text.
+  const text = new MutationObserver(look);
+  text.observe(element, { characterData: true, childList: true, subtree: true });
+  return () => {
+    size.disconnect();
+    text.disconnect();
+  };
 };

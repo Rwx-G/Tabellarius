@@ -39,9 +39,10 @@ h3 {
   overflow-wrap: anywhere;
 }
 
-/* They take the focus from a script alone, which moves who reads there. */
+/* They take the focus from a script alone, which moves who reads there. One that
+   scrolls takes it from the keyboard too, and shows it. */
 h1:focus,
-h2:focus {
+h2[tabindex="-1"]:focus {
   outline: none;
 }
 
