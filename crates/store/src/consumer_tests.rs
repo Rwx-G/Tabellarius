@@ -322,6 +322,45 @@ fn a_page_of_the_log_is_bounded_by_its_bytes_and_goes_on() {
     fixture.close(store);
 }
 
+/// The first op past the watermark of which something is said ends the reading, however
+/// many of other families, or that say nothing, come before it.
+#[test]
+fn the_first_unread_op_of_a_family_is_found_behind_the_others() {
+    let fixture = Fixture::new("first-unread");
+    let store = fixture.open("store", &oplog_registry());
+    fixture.create_account(&store);
+    let first = |text: &'static str| {
+        let found = store.first_unread::<Beta, _>(
+            NOTE_COPIER.id,
+            account_database(),
+            QUEUE,
+            move |op, entry| match op {
+                BetaOp::KeepNote(kept) if kept.text.starts_with(text) => {
+                    Some((kept.text, entry.seq))
+                }
+                _ => None,
+            },
+        );
+        fixture.run(found).expect("read").map(|(text, _)| text)
+    };
+    assert_eq!(first(""), None);
+    keep_notes(&fixture, &store, &["one"]);
+    keep_notes(&fixture, &store, &["two", "two again"]);
+    assert_eq!(first("").as_deref(), Some("one"));
+    assert_eq!(first("two").as_deref(), Some("two"));
+    assert_eq!(first("three"), None);
+    let of_another =
+        store.first_unread::<Alpha, _>(NOTE_COPIER.id, account_database(), QUEUE, |_, entry| {
+            Some(entry.seq)
+        });
+    assert_eq!(fixture.run(of_another).expect("read"), None);
+    copy_notes(&fixture, &store, QUEUE, false).expect("copied");
+    assert_eq!(first("two"), None);
+    keep_notes(&fixture, &store, &["two at last"]);
+    assert_eq!(first("two").as_deref(), Some("two at last"));
+    fixture.close(store);
+}
+
 /// The reason [`GLOBAL_FEEDER`]'s batches carry, by which it knows the
 /// entries it produced.
 const FEEDER_REASON: &str = "global-feeder";

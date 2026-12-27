@@ -475,7 +475,7 @@ fn which(name: MessageName) -> Result<WhichMessage, Refused> {
 
 /// Records that `actor` is about to be shown `target`, or gives the answer that
 /// shows nothing.
-async fn record(
+pub(crate) async fn record(
     admin: &Admin,
     actor: Actor,
     action: Action,

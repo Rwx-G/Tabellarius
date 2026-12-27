@@ -28,6 +28,7 @@ use tabellarius_queue::QueueFamily;
 use tabellarius_search::SearchFamily;
 use tabellarius_spam::SpamFamily;
 use tabellarius_spam::learning::SPAM_LEARNER;
+use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_store::{
     IntentRegistry, IntentRegistryBuilder, IntentRegistryError, KeyringFamily, LifecycleError,
     LifecycleRegistry, LogStream, MailboxFamily, Registry, RegistryBuilder, RegistryError,
@@ -101,6 +102,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<SpamFamily>()
         .family::<PimFamily>()
         .consumer(SPAM_LEARNER)
+        .consumer(SPAM_METRIC)
 }
 
 /// Every op family of this build.

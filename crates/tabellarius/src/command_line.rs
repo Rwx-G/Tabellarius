@@ -12,6 +12,7 @@ use tabellarius_sandbox::Role;
 use tabellarius_spam::{RefusalReason, TextHash};
 use tabellarius_types::egress::reputation::{Provider, Service};
 use tabellarius_types::utc::Utc;
+use tabellarius_types::week::Week;
 
 use crate::admin_socket;
 use crate::bootstrap::DEFAULT_PATH;
@@ -611,6 +612,11 @@ pub(crate) enum SpamCommand {
     /// time. Past some refusals in an hour, for a network of clients or for
     /// all of them, the others are counted and not detailed.
     Rejections(RejectionOptions),
+    /// Show how often the filter was wrong, by account and week: the messages it put
+    /// in the Inbox that a User moved to Junk, and those it put in Junk that a User
+    /// took out. A message counts in the week it was received in, whenever it was
+    /// moved. The figures alone are not in the audit log.
+    Metric(MetricOptions),
     /// Read and change the list of texts that count as spam when a message says
     /// nearly the same.
     Texts {
@@ -694,6 +700,28 @@ pub(crate) enum ClockCommand {
         #[command(flatten)]
         reason: Reason,
     },
+}
+
+/// Which figures are shown.
+#[derive(Debug, Args)]
+pub(crate) struct MetricOptions {
+    /// The address of an account; every account without it.
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) address: Option<String>,
+    /// From this week on (ISO 8601, in UTC), such as `2026-W49`. Without it, eight
+    /// weeks are shown.
+    #[arg(long, value_name = "WEEK")]
+    pub(crate) from: Option<Week>,
+    /// Up to this week, which is the one under way when nothing is said.
+    #[arg(long, value_name = "WEEK")]
+    pub(crate) to: Option<Week>,
+    /// Also list the messages of the account the filter was wrong about, with where
+    /// they are now for `explain`. This goes to the audit log first.
+    #[arg(long, requires = "address")]
+    pub(crate) messages: bool,
+    /// Why the messages are listed, for the audit log.
+    #[arg(long, value_name = "TEXT", requires = "messages")]
+    pub(crate) reason: Option<String>,
 }
 
 /// Those that agree to every option are listed.
@@ -814,7 +842,7 @@ fn verify_statuses() -> String {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
-    use tabellarius_types::limits::SPAM_TEXT_RETENTION;
+    use tabellarius_types::limits::{SPAM_METRIC_WEEKS, SPAM_TEXT_RETENTION};
 
     use super::*;
 
@@ -979,6 +1007,40 @@ mod tests {
         assert_eq!(forget(&[]), (false, false));
         assert_eq!(forget(&["--obvious", "--yes"]), (true, true));
         assert!(parse(&["admin", "spam", "forget"]).is_err());
+    }
+
+    #[test]
+    fn the_metric_is_of_all_accounts_or_of_one_with_its_messages() {
+        let metric = |chosen: &[&str]| {
+            let line = [&["admin", "spam", "metric"], chosen].concat();
+            let Command::Admin(options) = parse(&line)? else {
+                panic!("not admin");
+            };
+            match options.command {
+                AdminCommand::Spam {
+                    command: SpamCommand::Metric(options),
+                } => Ok::<_, clap::Error>(options),
+                _ => panic!("not the metric"),
+            }
+        };
+        let all = metric(&["--from", "2026-W48", "--to", "2026-W53"]).expect("valid");
+        assert_eq!((all.address, all.messages), (None, false));
+        assert_eq!(all.from, "2026-W48".parse().ok());
+        assert_eq!(all.to, "2026-W53".parse().ok());
+        let one = metric(&["user01@example.org", "--messages", "--reason", "a ticket"]);
+        assert!(one.expect("valid").messages);
+        for wrong in [
+            &["--messages"][..],
+            &["user01@example.org", "--reason", "a ticket"],
+            &["--from", "2026-49"],
+            &["--to", "2025-W53"],
+        ] {
+            assert!(metric(wrong).is_err(), "{wrong:?}");
+        }
+        let help = parse(&["admin", "spam", "metric", "--help"]);
+        let help = help.expect_err("the help").to_string();
+        assert_eq!(SPAM_METRIC_WEEKS, 8, "the help says how many");
+        assert!(help.contains("eight weeks"), "{help}");
     }
 
     #[test]

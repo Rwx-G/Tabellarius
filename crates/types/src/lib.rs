@@ -24,5 +24,6 @@ pub mod registered;
 pub mod shadow;
 pub mod text;
 pub mod utc;
+pub mod week;
 
 pub use clock::{Clock, ManualClock, SystemClock};

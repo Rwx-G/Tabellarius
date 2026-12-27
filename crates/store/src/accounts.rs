@@ -337,18 +337,36 @@ impl Store {
     /// [`Store::maintain`] calls it. A database that fails to close
     /// cleanly is still closed, and reported with its account.
     pub async fn close_idle_accounts(&self) -> Result<ClosedAccounts, StoreError> {
+        let at = now(self.state()?.clock.as_ref());
+        self.close_unheld(move |_, database| database.idle_for(at) >= ACCOUNT_IDLE_CLOSE)
+            .await
+    }
+
+    /// Closes the database of `account` now, unless something holds it or waits for its
+    /// writer: whoever opened it for one look at many accounts gives its memory back so.
+    /// The next use opens it again. One that is not open is left as it is.
+    pub async fn close_account(&self, account: AccountId) -> Result<(), StoreError> {
+        let closed = self.close_unheld(move |open, _| open == account).await?;
+        let failed = closed.failed.into_iter().next();
+        failed.map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    /// Closes every account database that `is_due` and that nothing holds.
+    async fn close_unheld(
+        &self,
+        is_due: impl Fn(AccountId, &Database) -> bool + Send + 'static,
+    ) -> Result<ClosedAccounts, StoreError> {
         let state = Arc::clone(self.state()?);
         self.pool
             .run(move |on_pool| {
-                let at = now(state.clock.as_ref());
                 let idle: Vec<(AccountId, Arc<Database>, OwnedMutexGuard<()>)> = {
                     let mut accounts = lock(&state.accounts);
                     let candidates: Vec<AccountId> = accounts
                         .iter()
-                        .filter(|(_, open)| {
+                        .filter(|(account, open)| {
                             Arc::strong_count(&open.database) == 1
                                 && open.database.queue.idle()
-                                && open.database.idle_for(at) >= ACCOUNT_IDLE_CLOSE
+                                && is_due(**account, &open.database)
                         })
                         .map(|(&account, _)| account)
                         .collect();

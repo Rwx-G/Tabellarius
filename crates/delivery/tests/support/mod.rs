@@ -15,6 +15,7 @@ use tabellarius_queue::{Envelope, QueueFamily, Recipient};
 use tabellarius_search::{SearchFamily, carry};
 use tabellarius_spam::SpamFamily;
 use tabellarius_spam::learning::SPAM_LEARNER;
+use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
     Batch, DatabaseName, DerivedBuild, IntentRegistry, KeyringFamily, MailboxFamily, MailboxOp,
@@ -97,6 +98,7 @@ pub async fn start_with_index<Index: OpFamily>(
         .family::<PimFamily>()
         .family::<SpamFamily>()
         .consumer(SPAM_LEARNER)
+        .consumer(SPAM_METRIC)
         .build()
         .expect("registry");
     let intents = IntentRegistry::builder()

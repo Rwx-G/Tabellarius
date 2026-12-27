@@ -143,7 +143,7 @@ impl fmt::Display for Rfc3501 {
 
 /// The date `days` after 1970-01-01, in the Gregorian calendar. Years are
 /// counted from March, so that a leap day ends one.
-fn civil(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil(days: i64) -> (i64, i64, i64) {
     const DAYS_PER_ERA: i64 = 146_097;
     // Day 0 of an era is a March 1st of a year that 400 divides.
     let days = days + 719_468;

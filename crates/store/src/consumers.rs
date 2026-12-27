@@ -457,34 +457,83 @@ impl Store {
                 consumer: consumer.to_owned(),
             });
         }
-        let watermark = self.watermark(consumer, source, target).await?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let entries = self
-            .read_aside(source, move |connection| {
-                if let Some(floor) =
-                    behind_truncation(watermark, read_truncation_floor(connection)?)
-                {
-                    return Ok(Err(floor));
+        self.past_watermark(consumer, source, target, move |connection, after| {
+            let mut select = connection.prepare(&format!(
+                "SELECT {OPLOG_COLUMNS} FROM oplog
+                 WHERE seq > ?1 ORDER BY seq LIMIT ?2"
+            ))?;
+            let mut entries = Vec::new();
+            let mut taken = 0_usize;
+            for entry in select.query_map((after, limit), logged_op)? {
+                let entry = entry?;
+                taken = taken.saturating_add(entry.payload.len());
+                entries.push(entry);
+                if taken >= bytes {
+                    break;
                 }
-                let after = watermark.map(sql_position).transpose()?;
-                let mut select = connection.prepare(&format!(
-                    "SELECT {OPLOG_COLUMNS} FROM oplog
-                     WHERE ?1 IS NULL OR seq > ?1 ORDER BY seq LIMIT ?2"
-                ))?;
-                let mut entries = Vec::new();
-                let mut taken = 0_usize;
-                for entry in select.query_map((after, limit), logged_op)? {
-                    let entry = entry?;
-                    taken = taken.saturating_add(entry.payload.len());
-                    entries.push(entry);
-                    if taken >= bytes {
-                        break;
-                    }
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
+    /// What `find` says of the first op of family `F` of which it says something, among
+    /// those past the watermark `target` holds for `consumer`. One op is held at a time,
+    /// and those of other families are passed over. An op that cannot be decoded ends it
+    /// ([`StoreError::Codec`]).
+    pub async fn first_unread<F, T>(
+        &self,
+        consumer: &str,
+        source: DatabaseName,
+        target: DatabaseName,
+        find: impl Fn(F::Op, &LoggedOp) -> Option<T> + Send + 'static,
+    ) -> Result<Option<T>, StoreError>
+    where
+        F: OpFamily,
+        T: Send + 'static,
+    {
+        let found = self.past_watermark(consumer, source, target, move |connection, after| {
+            let mut select = connection.prepare(&format!(
+                "SELECT {OPLOG_COLUMNS} FROM oplog NOT INDEXED
+                 WHERE seq > ?1 AND family = ?2 ORDER BY seq"
+            ))?;
+            for entry in select.query_map((after, F::ID.code()), logged_op)? {
+                let entry = entry?;
+                match F::decode(entry.variant, entry.version, &entry.payload) {
+                    Ok(op) => match find(op, &entry) {
+                        None => {}
+                        found => return Ok(Ok(found)),
+                    },
+                    Err(error) => return Ok(Err(error)),
                 }
-                Ok(Ok(entries))
-            })
-            .await?;
-        entries.map_err(|floor| StoreError::HistoryTruncated {
+            }
+            Ok(Ok(None))
+        });
+        Ok(found.await??)
+    }
+
+    /// What `read` finds in the database `source`, given the position of the watermark
+    /// `target` holds for `consumer`, or -1 before the first, unless the log was
+    /// truncated past that.
+    async fn past_watermark<T: Send + 'static>(
+        &self,
+        consumer: &str,
+        source: DatabaseName,
+        target: DatabaseName,
+        read: impl FnOnce(&Connection, i64) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let watermark = self.watermark(consumer, source, target).await?;
+        let found = self.read_aside(source, move |connection| {
+            match behind_truncation(watermark, read_truncation_floor(connection)?) {
+                Some(floor) => Ok(Err(floor)),
+                None => {
+                    let after = watermark.map_or(Ok(-1), sql_position)?;
+                    read(connection, after).map(Ok)
+                }
+            }
+        });
+        found.await?.map_err(|floor| StoreError::HistoryTruncated {
             consumer: consumer.to_owned(),
             from: source,
             into: target,

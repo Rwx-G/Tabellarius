@@ -638,7 +638,16 @@ async fn a_copy_is_judged_by_what_was_learned_and_teaches_nothing() {
         .iter()
         .any(|line| line.starts_with("tabellarius_spam_learned_total{") && !line.ends_with(" 0"));
     assert!(learned, "the mail teaches: {metrics:?}");
-    for table in ["spam_examples", "spam_votes", "spam_texts", "spam_learning"] {
+    for table in [
+        "spam_examples",
+        "spam_votes",
+        "spam_texts",
+        "spam_learning",
+        "spam_mistakes",
+        "spam_judged",
+        "spam_weeks",
+        "spam_metric",
+    ] {
         let mut of_it = rows.iter().filter(|((_, name), _)| name == table);
         assert!(of_it.any(|(_, rows)| !rows.is_empty()), "{table} is empty");
     }

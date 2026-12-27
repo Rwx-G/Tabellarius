@@ -34,6 +34,7 @@ use crate::content::Content;
 use crate::decision::Decision;
 use crate::facts::Facts;
 use crate::family::{SpamFamily, SpamOp};
+use crate::metric;
 use crate::record::VerdictRecord;
 use crate::statistics::examples::{Head, heads, revise};
 use crate::statistics::{
@@ -53,13 +54,29 @@ pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// The time as the learner takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Now {
+pub(crate) struct Now {
     /// It is so late at least (UTC Unix milliseconds): what is old by it is old. The least
     /// number there is before the store first wrote down the time.
-    pub(super) sure: i64,
+    pub(crate) sure: i64,
     /// It is no later: nothing it writes is dated after it. It is no earlier than the
     /// store last wrote down either, whatever a clock that is behind says.
-    pub(super) latest: i64,
+    pub(crate) latest: i64,
+}
+
+impl Now {
+    /// The time of `store`, whatever a clock that was wrong left behind.
+    pub(crate) fn of(store: &Store) -> Result<Self, StoreError> {
+        let wall = store.wall_time_unix_ms()?;
+        let latest = match store.recorded_time_unix_ms()? {
+            // A new store, which is about to write down what time it is.
+            i64::MIN => wall,
+            recorded => wall.min(recorded.saturating_add(DAY_MS)),
+        };
+        Ok(Self {
+            sure: store.prune_time_unix_ms()?,
+            latest,
+        })
+    }
 }
 
 /// The days of a round: whatever a restart lost is found in the next one.
@@ -377,10 +394,14 @@ impl<R: Reading> Learner<R> {
     }
 
     async fn read_on(&self, account: AccountId, is_daily: bool) -> Result<bool, LearningError> {
-        let more = self.teach(account).await?;
+        // First: an account that cannot learn has its figures all the same.
+        let uncounted = metric::count(&self.store, account, self.now()?).await?;
+        let more = self.teach(account).await? || uncounted;
         if self.tell(account).await? || more {
             return Ok(true);
         }
+        // Whether the account is open or not: the figures go when they are old.
+        metric::prune(&self.store, account, self.now()?).await?;
         if !is_daily {
             return Ok(false);
         }
@@ -919,16 +940,9 @@ impl<R: Reading> Learner<R> {
         Ok(page.is_full)
     }
 
-    /// The time, whatever a clock that was wrong left behind.
+    /// See [`Now::of`].
     pub(super) fn now(&self) -> Result<Now, LearningError> {
-        let sure = self.store.prune_time_unix_ms()?;
-        let wall = self.store.wall_time_unix_ms()?;
-        let latest = match self.store.recorded_time_unix_ms()? {
-            // A new store, which is about to write down what time it is.
-            i64::MIN => wall,
-            recorded => wall.min(recorded.saturating_add(DAY_MS)),
-        };
-        Ok(Now { sure, latest })
+        Ok(Now::of(&self.store)?)
     }
 
     /// Has the votes go that are too old, and those of accounts that are gone, with the

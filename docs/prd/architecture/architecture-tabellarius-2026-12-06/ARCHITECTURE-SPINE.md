@@ -157,6 +157,7 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `account.db` | full-text index | `search` | derived |
 | `account.db` | the author of each message, by registered domain and address (`message_authors`): whether somebody wrote before (story 4.10) | `search` | derived |
 | `account.db` | the last day the learner looked at, and from where on it learns (`spam_learning`, one row) | `spam` | op-logged |
+| `account.db` | the messages the filter was wrong about (`spam_mistakes`, a row for each while the User does not take it back), how it judged each message there is (`spam_judged`), what it judged each week (`spam_weeks`) and since when that is counted (`spam_metric`, one row) | `spam` | op-logged |
 | `account.db` | how many examples of each label have a token (`spam_tokens`) | `spam` | derived |
 | `account.db` | the verdict of each message, as bytes only `spam` reads (`verdicts`) | `store` | op-logged |
 | `account.db` | the messages an account learned from, with their label, hashed tokens and hashes of pictures (`spam_examples`): so many of each label, and longer than the message | `spam` | op-logged |

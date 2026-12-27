@@ -17,6 +17,7 @@ use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
 use tabellarius_spam::learning::{Learner, Reading};
+use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_spam::reputation::{
     self, Ask, BlocklistAnswer, Pending, Question, Reputation, TestResult, Wanted,
 };
@@ -63,6 +64,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<SpamFamily>()
         .family::<Alpha>()
         .family::<Beta>()
+        .consumer(SPAM_METRIC)
         .build()
         .expect("registry");
     let intents = IntentRegistry::builder()

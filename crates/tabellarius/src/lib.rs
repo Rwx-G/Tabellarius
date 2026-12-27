@@ -51,6 +51,7 @@ mod settings;
 mod shadow;
 mod shadow_reports;
 mod spam;
+mod spam_metric;
 mod spam_reports;
 mod supervisor;
 mod watchdog;
@@ -77,8 +78,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use tabellarius_admin::{
     AccountChange, AuditVerification, ClockStatus, IssuedLink, MessageName, MessagePlace,
-    RejectionSearch, ShadowSample,
+    MetricQuery, MistakeQuery, RejectionSearch, ShadowSample,
 };
+use tabellarius_types::week::Week;
 
 use crate::admin_client::{AdminClient, ClientError, OneLine};
 use crate::command_line::{
@@ -326,6 +328,28 @@ fn administer_spam(server: &AdminClient, command: &SpamCommand) -> Result<(), Fa
                 after: options.after.clone(),
             })?;
             print(spam_reports::Rejections(&found))
+        }
+        SpamCommand::Metric(options) => {
+            let (from, to) = (options.from, options.to);
+            let from_unix_ms = from.map(Week::begins_at_unix_ms);
+            let to_unix_ms = to.map(Week::begins_at_unix_ms);
+            let found = server.spam_metric(MetricQuery {
+                account: options.address.clone(),
+                from_unix_ms,
+                to_unix_ms,
+                after: None,
+            })?;
+            print(spam_metric::Metric(&found))?;
+            if let Some(address) = options.address.as_ref().filter(|_| options.messages) {
+                let query = MistakeQuery {
+                    from_unix_ms: Some(found.weeks.first_unix_ms),
+                    to_unix_ms: Some(found.weeks.last_unix_ms),
+                    reason: options.reason.clone(),
+                };
+                let found = server.spam_mistakes(address, &query)?;
+                print(spam_metric::Mistakes(&found))?;
+            }
+            Ok(())
         }
         SpamCommand::Texts { command } => match command {
             SpamTextCommand::Add(OfText { hash, reason }) => {

@@ -319,6 +319,14 @@ impl DeliverMessage {
         prepared.map_or(&[], |prepared| &prepared.metadata.fields().details.from)
     }
 
+    /// When the server received the message (UTC Unix milliseconds) and the bytes of
+    /// its verdict, once the op is prepared; none when it was not judged.
+    pub fn verdict(&self) -> Option<(i64, &[u8])> {
+        let prepared = self.0.prepared().ok()?;
+        let Verdict(verdict) = prepared.verdict.as_ref()?;
+        Some((prepared.received_at_unix_ms, verdict))
+    }
+
     pub(crate) fn prepare(self, prepare: &mut Prepare<'_>) -> Result<Self, MailboxError> {
         let Asked {
             message,

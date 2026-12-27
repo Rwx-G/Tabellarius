@@ -18,7 +18,7 @@ What the User says by a move holds for that message for good. What the server fi
 
 Whoever moves thousands of messages at once has the newest 500 of a day learned. The others count for nothing but the metrics.
 
-Two messages of one proved address in Junk, and none of them taken back, are enough: the next ones of that address go to Junk by themselves, however much their words are like wanted mail. One alone is a strong sign, and no more than that: it may be a mistake. One message moved out ends it. The words take longer, some hundreds of messages, since a filter that judges by a few words judges badly.
+Two messages of one proved address in Junk, and none of them taken back, are enough: the next ones of that address go to Junk by themselves, however much their words are like wanted mail. One alone may be a mistake. It has 3 points at most, within the bound that all signs of honest mail share (below), so it sends nothing to Junk beside those alone. One message moved out ends it. The words take longer, some hundreds of messages, since a filter that judges by a few words judges badly.
 
 A sender the User knows, because they wrote to them, is no longer protected once one of their messages is moved to Junk. A forged message costs its victim nothing: it counts only when authentication proves who wrote it.
 
@@ -52,7 +52,7 @@ The highest of these counts alone. It is a hint, which never refuses a message:
 - People move newsletters to Junk that others like to read. So the votes of others count as one of the signs that honest mail has too, such as a server without a reverse name, a locked file or a missing link to unsubscribe. All of them together, with the words the account itself learned, have 4.49 points at most, and `ordinary-capped` takes away what is beyond. A missing proof of the author adds up to 1.5, which is still below Junk.
 - Mail that somebody forwards often fails SPF and DMARC. When the policy of the domain of its author asks for nothing (`p=none`), that has up to 3 points, and all these signs together have what is left below Junk: 5.99 points with the proof. A failure where the policy is `quarantine` or `reject` is no such doubt, and counts apart.
 - They do send a message to Junk that has something else against it: a blocklist names its server or a link, a link is made to deceive, you listed its text, or enough pairs of its words are known from the spam of the account itself (`known-learned-spam`).
-- What an account itself moved to Junk has all its points, for that account.
+- Two messages of one address that an account itself moved to Junk have all their points, for that account. One has what the other signs leave of the same bound, and so have three messages from two addresses of its domain.
 
 Votes are kept for 180 days, as keyed hashes of the sender and the fuzzy hash of the text, 20 for one sender and 2,000 for an account. Where there are more, those of mail that was only kept leave first, then the oldest moves. The votes of a closed account count for nobody, and count again once it is open.
 
@@ -73,8 +73,35 @@ tabellarius admin spam forget user01@example.org --obvious
 At once, no message is judged by what was forgotten any more: the texts its votes had listed leave the list, and what the accounts learned together is made again without it. What stays:
 
 - the address books. Whoever is no Known correspondent since one of their messages went to Junk is one again when the User writes to them or moves the message out;
-- the counts of the metrics;
+- the counts of the metrics, and how often the filter was wrong (below);
 - the changes themselves, in the log of the database: keyed hashes of the words, the links and the senders, and the fuzzy hash of the texts. They stay until the log is cut after the next backup that was verified, and in each backup until it is deleted. This version makes no backup by itself, so nothing cuts the log yet.
+
+## How often the filter is wrong
+
+```sh
+tabellarius admin spam metric
+tabellarius admin spam metric user01@example.org --from 2026-W45 --to 2026-W52
+tabellarius admin spam metric user01@example.org --messages --reason "asked by the user"
+```
+
+For each account and week it says how many messages the filter judged and put in Junk, and how many the User corrected:
+
+- **missed spam**: the filter put it in the Inbox, and the User has it in Junk;
+- **false positive**: the filter put it in Junk, and the User took it out to keep it. Those whose author was a Known correspondent are counted apart, too.
+
+A message counts once, in the week it was received in (ISO 8601, in UTC), whenever it was moved. So a past week can still change. Whoever takes a move back takes the mistake back. To delete a message corrects nothing, and a mistake stays when its message is deleted, however soon after the move. Refused mail is not here: see `tabellarius admin spam rejections`.
+
+Read the figures with what is said beside them:
+
+- **Nobody has moved a message**: the zero of an account that never sorts proves nothing.
+- **Not counted yet**: an account where nobody moves anything is counted once a day.
+- **Under way**, **not whole**: the week is not over, or the counting began in it.
+- **Moved within seconds**: when half of the missed messages at least were moved as soon as they came, a mail client with a filter of its own did it, more often than not. Its errors are in the figures and in what the account learned: turn that filter off.
+- The accounts have a sum and no rate together: one that never sorts would make it look good. The sum says how many accounts are missing from it because they cannot be read.
+
+`--messages` lists the messages, with where they are now for `explain`, and is in the audit log. The figures of Shadow mode count otherwise: a message counts once, however many accounts it is for, and a refusal that was held back is a false positive when it was honest mail.
+
+The figures are kept for 400 days, and go with the account. Moves made before the server was updated to this version are not in them.
 
 ## What to watch
 
@@ -86,4 +113,4 @@ At once, no message is judged by what was forgotten any more: the texts its vote
 
 An alert `consumer-lag` that names `spam-learner` says that an account learns nothing any more: the log of the server says why.
 
-The numbers are in `crates/types/src/limits.rs`, under `SPAM_LEARNER_`, `SPAM_VOTES_`, `SPAM_VOTED_`, `SPAM_KEPT_`, `SPAM_LEFT_` and `SPAM_ALONE_`.
+The numbers are in `crates/types/src/limits.rs`, under `SPAM_LEARNER_`, `SPAM_VOTES_`, `SPAM_VOTED_`, `SPAM_KEPT_`, `SPAM_LEFT_`, `SPAM_ALONE_`, `SPAM_METRIC_` and `SPAM_MOVED_SOON`.

@@ -1188,6 +1188,59 @@ impl Run<'_> {
         NonZeroU64::new(1 + self.generator.below(9)).expect("not zero")
     }
 
+    /// Has the first account count mail and mistakes, then makes an op of the variant
+    /// `name`.
+    async fn submit_metric(&mut self, name: &str) {
+        const WEEK: i64 = 7 * 24 * 60 * 60 * 1_000;
+        let mut at = || AT - i64::try_from(self.generator.below(4)).expect("small") * WEEK;
+        let (week, since, received, before) = (at(), at(), at(), at());
+        let last_word = (self.generator.below(3) > 0).then_some(since);
+        let mistake = ["MissedSpam", "FalsePositive", "KnownFalsePositive"];
+        let mistake = mistake[usize::try_from(self.generator.below(3)).expect("small")];
+        let messages = json!({ "messages": [
+            [MessageId::from_allocated(self.picked()), {
+                "mistake": mistake, "received_at_unix_ms": received, "said_at_unix_ms": AT,
+            }],
+            [MessageId::from_allocated(self.picked()), null],
+        ] });
+        // Each message is judged once.
+        let mut unused = || NonZeroU64::new(10 + self.generator.below(1 << 48));
+        let judged = [unused(), unused()].map(|id| id.expect("not zero"));
+        let judged = judged.map(MessageId::from_allocated);
+        let filed = json!({ "inbox": self.generator.below(9), "junk": self.generator.below(9) });
+        let weeks = json!({
+            "weeks": [[week, filed]],
+            "judged": judged.map(|message| {
+                json!([message, { "if_wrong": mistake, "received_at_unix_ms": received }])
+            }),
+            "gone": [],
+            "since_unix_ms": since, "last_word_at_unix_ms": last_word,
+        });
+        let destroyed = json!({
+            "weeks": [], "judged": [], "gone": [judged[0]], "since_unix_ms": since,
+            "last_word_at_unix_ms": null,
+        });
+        self.commit(DatabaseName::Account(account(HOME)), |_, batch| {
+            let destroyed = serde_json::from_value(destroyed).expect("a message");
+            let destroyed = SpamOp::CountWeeks(destroyed);
+            let mistakes = serde_json::from_value(messages).expect("mistakes");
+            let weeks = serde_json::from_value(weeks).expect("weeks");
+            let (mistakes, weeks) = (SpamOp::SetMistakes(mistakes), SpamOp::CountWeeks(weeks));
+            let ops = match name {
+                "SetMistakes" => vec![weeks, mistakes],
+                "CountWeeks" => vec![mistakes, weeks, destroyed],
+                _ => {
+                    let old = serde_json::from_value(json!({ "before": before }));
+                    vec![mistakes, weeks, SpamOp::PruneMetric(old.expect("a moment"))]
+                }
+            };
+            for op in ops {
+                batch.push::<SpamFamily>(op);
+            }
+        })
+        .await;
+    }
+
     /// Has the learner note in the first account how far it went.
     async fn submit_progress(&mut self, name: &str) {
         let day = self.generator.below(30_000);
@@ -1392,6 +1445,9 @@ impl Run<'_> {
                 self.submit_votes(name).await;
             }
             ("spam", "RecordPass" | "StartOver") => self.submit_progress(name).await,
+            ("spam", "SetMistakes" | "CountWeeks" | "PruneMetric") => {
+                self.submit_metric(name).await;
+            }
             ("alert", name) => {
                 self.commit(GLOBAL, |run, batch| {
                     let op = run.alert(name);

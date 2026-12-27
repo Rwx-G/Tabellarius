@@ -24,12 +24,13 @@ use tabellarius_admin::{
     DOMAINS_PATH, DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification,
     DomainView, HOST_NAMES_SEGMENT, IssuanceState, IssuedLink, KeyOutcome, LABELING_LINK_PATH,
     LabelingLinkMade, LabelingLinkRequest, Leading, LearningForgotten, LearningRemoval, Listed,
-    MTA_STS_MODE_SEGMENT, MessageName, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
-    PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued,
-    PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH,
-    REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal, ReputationKeyChange,
-    ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH,
-    SPAM_LEARNING_SEGMENT, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT,
+    MTA_STS_MODE_SEGMENT, MessageName, MetricPage, MetricQuery, MistakeList, MistakeQuery,
+    MtaStsModeChange, MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT,
+    POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen,
+    REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList,
+    RejectionSearch, Removal, ReputationKeyChange, ReputationKeyChanged, ReputationTest,
+    SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH, SPAM_LEARNING_SEGMENT, SPAM_METRIC_PATH,
+    SPAM_MISTAKES_SEGMENT, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT,
     STATUS_PATH, ServiceView, SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding,
     ShadowStatus, SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status,
     TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
@@ -458,6 +459,32 @@ impl AdminClient {
         };
         let path = format!("{}/{SPAM_LEARNING_SEGMENT}", account_path(address));
         self.send(Method::DELETE, &path, &removal)
+    }
+
+    /// How often the spam filter was wrong for every account `query` is about, page
+    /// after page.
+    pub(crate) fn spam_metric(&self, mut query: MetricQuery) -> Result<MetricPage, ClientError> {
+        let mut whole: MetricPage = self.send(Method::POST, SPAM_METRIC_PATH, &query)?;
+        while let Some(next) = whole.next.take() {
+            query.after = Some(next);
+            // The weeks of the first page, should one end meanwhile.
+            query.from_unix_ms = Some(whole.weeks.first_unix_ms);
+            query.to_unix_ms = Some(whole.weeks.last_unix_ms);
+            let page: MetricPage = self.send(Method::POST, SPAM_METRIC_PATH, &query)?;
+            whole.accounts.extend(page.accounts);
+            whole.next = page.next;
+        }
+        Ok(whole)
+    }
+
+    /// The messages of the account at `address` it was wrong about.
+    pub(crate) fn spam_mistakes(
+        &self,
+        address: &str,
+        query: &MistakeQuery,
+    ) -> Result<MistakeList, ClientError> {
+        let path = format!("{}/{SPAM_MISTAKES_SEGMENT}", account_path(address));
+        self.send(Method::POST, &path, query)
     }
 
     /// The refusals of the spam filter that `search` finds: the first page

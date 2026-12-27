@@ -15,6 +15,8 @@
 //! uses the room the other leaves. Two messages are not drawn: one that is too
 //! long, which never comes in, and one that is labeled, which never leaves.
 
+use tabellarius_types::week::Week;
+
 mod age;
 mod bound;
 mod keep;
@@ -54,9 +56,7 @@ pub(crate) const REPORTS: &str = "spam_shadow_reports";
 
 /// When the week of `at_unix_ms` began: its Monday, at midnight UTC.
 fn week_of(at_unix_ms: i64) -> i64 {
-    // The first day of 1970 was a Thursday.
-    let days = at_unix_ms.div_euclid(DAY_MS);
-    (days - (days + 3).rem_euclid(7)) * DAY_MS
+    Week::of(at_unix_ms).begins_at_unix_ms()
 }
 
 #[cfg(test)]

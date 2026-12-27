@@ -3810,6 +3810,36 @@ pub const SPAM_VOTES_RETENTION: Duration = Duration::from_secs(180 * 24 * 60 * 6
 /// The votes one op records or takes back.
 pub const SPAM_VOTES_PER_OP: usize = 500;
 
+/// How long an account has the mistakes of the filter, from the end of the week the
+/// message came in: a year and a month, so that a season is seen beside the same one
+/// before (NFR-23).
+pub const SPAM_METRIC_RETENTION: Duration = Duration::from_secs(400 * 24 * 60 * 60);
+
+/// The mistakes one op records or takes back.
+pub const SPAM_MISTAKES_PER_OP: usize = 500;
+
+/// The weeks one question about the mistakes is for: as many as there can be.
+pub const SPAM_METRIC_WEEKS_MAX: u32 =
+    (SPAM_METRIC_RETENTION.as_secs() / (7 * 24 * 60 * 60)) as u32 + 2;
+
+/// Those the answer has when nobody says which, the one under way among them.
+pub const SPAM_METRIC_WEEKS: u32 = 8;
+
+/// The accounts in one page of the answer. A page fits in [`ADMIN_REPLY_MAX_BYTES`]
+/// whatever the addresses and the figures, which the crate `admin` checks.
+pub const SPAM_METRIC_ACCOUNTS_PER_PAGE: usize = 50;
+
+/// The messages the filter was wrong about that are shown at once, the latest first.
+pub const SPAM_MISTAKES_SHOWN_MAX: usize = 100;
+
+/// Who moves a message to Junk within this of its reception may be the filter of a mail
+/// client: a person reads it first.
+pub const SPAM_MOVED_SOON: Duration = Duration::from_secs(30);
+
+/// How many messages have to be moved so soon, and half of all that were missed at
+/// least, before that is said.
+pub const SPAM_MOVED_SOON_MIN: u64 = 5;
+
 /// The other accounts that must be against a sender before the copy of one is told,
 /// on a server of a person and on that of an organization: one of those has others
 /// that nobody there chose.

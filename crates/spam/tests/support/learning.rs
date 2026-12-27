@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient};
 use tabellarius_spam::learning::{Counted, Learner, LearningError, Reading, SPAM_LEARNER};
+use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_spam::{
     AlignedBy, AuthorProof, Borrowed, Decision, Facts, JudgedLayer, Lender, Score, SpamFamily,
     Standing, TextHash, Thresholds, VerdictRecord,
@@ -163,6 +164,7 @@ pub fn registry() -> Registry {
         .family::<SpamFamily>()
         .family::<PimFamily>()
         .consumer(SPAM_LEARNER)
+        .consumer(SPAM_METRIC)
         .build()
         .expect("registry")
 }

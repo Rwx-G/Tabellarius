@@ -294,6 +294,34 @@ fn an_account_database_in_use_is_not_closed() {
     fixture.close(store);
 }
 
+/// Whoever opened one for a look closes it at once, but not under somebody's hands.
+#[test]
+fn an_account_database_is_closed_when_asked_unless_it_is_held() {
+    let fixture = Fixture::new("account-close-now");
+    let store = fixture.open();
+    let (id, other) = (account(3), account(4));
+    for id in [id, other] {
+        fixture.create_account(&store, id);
+        fixture.keep_note(&store, id, "kept");
+        store.wait_released(id);
+    }
+    let close = |id| {
+        let closed = fixture.runtime.block_on(store.close_account(id));
+        closed.expect("closed cleanly");
+    };
+    let state = store.state().expect("open");
+    let held = state.open_database(DatabaseName::Account(id));
+    close(id);
+    assert_eq!(store.open_accounts().expect("open"), [id, other]);
+    drop(held);
+    close(id);
+    assert_eq!(store.open_accounts().expect("open"), [other]);
+    close(id);
+    let count = "SELECT count(*) FROM beta_account_notes";
+    assert_eq!(fixture.count(&store, DatabaseName::Account(id), count), 1);
+    fixture.close(store);
+}
+
 #[test]
 fn an_account_database_is_sized_like_the_server_databases() {
     let fixture = Fixture::new("account-limits");

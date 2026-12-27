@@ -1,8 +1,9 @@
 //! The `spam` family. In `global.db`: the rejection log and the greylist, which no
 //! op writes, the list of texts, the reports of Shadow mode and what the accounts say of
 //! senders, which ops alone do, and what the accounts learned together. In each
-//! `account.db`: the examples of the account, with the counts of their tokens, and how
-//! far the learner went. In a database of its own: the sample of Shadow mode.
+//! `account.db`: the examples of the account, with the counts of their tokens, how
+//! far the learner went, and on which messages the filter was wrong. In a database of
+//! its own: the sample of Shadow mode.
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
@@ -16,8 +17,9 @@ use tabellarius_types::lifecycle::{
     ResidueBound, Retention,
 };
 use tabellarius_types::limits::{
-    GREYLIST_CLIENT_RETENTION, REJECTION_LOG_RETENTION, SPAM_SERVER_REFRESH_INTERVAL,
-    SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX, SPAM_VOTES_RETENTION,
+    GREYLIST_CLIENT_RETENTION, REJECTION_LOG_RETENTION, SPAM_METRIC_RETENTION,
+    SPAM_SERVER_REFRESH_INTERVAL, SPAM_TEXT_HASH_BYTES, SPAM_TEXT_RETENTION, SPAM_TEXTS_MAX,
+    SPAM_VOTES_RETENTION,
 };
 
 use crate::learning::state::{self, LEARNING, RecordPass, StartOver};
@@ -25,6 +27,7 @@ use crate::learning::voted::{self, ListVotedTexts};
 use crate::learning::votes::{
     self, ForgetVotes, PruneVotes, RecordVotes, SILENT, SilenceVotes, VOTES,
 };
+use crate::metric::{self, CountWeeks, JUDGED, METRIC, MISTAKES, PruneMetric, SetMistakes, WEEKS};
 use crate::shadow::{self, KeepReport};
 use crate::statistics::examples::{
     self, EXAMPLES, ForgetExamples, RecordExample, RelabelExamples, TOKENS,
@@ -75,6 +78,9 @@ mod number {
     pub(super) const RECORD_PASS: u16 = 11;
     pub(super) const START_OVER: u16 = 12;
     pub(super) const LIST_VOTED_TEXTS: u16 = 13;
+    pub(super) const SET_MISTAKES: u16 = 14;
+    pub(super) const COUNT_WEEKS: u16 = 15;
+    pub(super) const PRUNE_METRIC: u16 = 16;
     pub(super) const SILENCE_VOTES: u16 = 17;
 }
 
@@ -89,8 +95,8 @@ const fn of_examples(number: u16, name: &'static str, storage: StorageEffect) ->
     }
 }
 
-/// Of the votes of the accounts, or of how far the learner went in one: nothing is
-/// derived of these.
+/// Of the votes of the accounts, of how far the learner went in one, or of the
+/// mistakes of the filter there: nothing is derived of these.
 const fn of_the_learner(
     number: u16,
     name: &'static str,
@@ -174,6 +180,12 @@ pub enum SpamOp {
     StartOver(StartOver),
     /// The texts the accounts have on the list by their votes change.
     ListVotedTexts(ListVotedTexts),
+    /// What the User found the filter to have done wrong with some messages.
+    SetMistakes(SetMistakes),
+    /// What the filter judged of a page of the log of an account.
+    CountWeeks(CountWeeks),
+    /// The figures of long ago go.
+    PruneMetric(PruneMetric),
     /// The votes of an account count for nobody else, or do again.
     SilenceVotes(SilenceVotes),
 }
@@ -284,6 +296,24 @@ impl OpFamily for SpamFamily {
             DatabaseKind::Global,
             StorageEffect::Grows,
         ),
+        of_the_learner(
+            number::SET_MISTAKES,
+            "SetMistakes",
+            DatabaseKind::Account,
+            StorageEffect::Grows,
+        ),
+        of_the_learner(
+            number::COUNT_WEEKS,
+            "CountWeeks",
+            DatabaseKind::Account,
+            StorageEffect::Grows,
+        ),
+        of_the_learner(
+            number::PRUNE_METRIC,
+            "PruneMetric",
+            DatabaseKind::Account,
+            StorageEffect::DoesNotGrow,
+        ),
     ];
     // An example outlives its message, whose id nothing else ever has.
     // `recorded_seq` is the position of the op that recorded it or gave it its
@@ -375,6 +405,54 @@ impl OpFamily for SpamFamily {
             database: DatabaseKind::Global,
             schema: "CREATE TABLE spam_silent_voters (
                      account_id INTEGER PRIMARY KEY
+                 ) STRICT;",
+            keyed_hash: None,
+        },
+        Table {
+            name: MISTAKES,
+            database: DatabaseKind::Account,
+            schema: "CREATE TABLE spam_mistakes (
+                     message_id INTEGER PRIMARY KEY,
+                     mistake TEXT NOT NULL CHECK (mistake IN
+                         ('missed-spam', 'false-positive', 'known-false-positive')),
+                     received_at INTEGER NOT NULL,
+                     said_at INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE INDEX spam_mistakes_received_at ON spam_mistakes (received_at);",
+            keyed_hash: None,
+        },
+        // It does not name the row of the message: the op that destroys one is of the
+        // store, and this row waits for the learner.
+        Table {
+            name: JUDGED,
+            database: DatabaseKind::Account,
+            schema: "CREATE TABLE spam_judged (
+                     message_id INTEGER PRIMARY KEY,
+                     if_wrong TEXT NOT NULL CHECK (if_wrong IN
+                         ('missed-spam', 'false-positive', 'known-false-positive')),
+                     received_at INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE INDEX spam_judged_received_at ON spam_judged (received_at);",
+            keyed_hash: None,
+        },
+        Table {
+            name: WEEKS,
+            database: DatabaseKind::Account,
+            // `week` is when it began.
+            schema: "CREATE TABLE spam_weeks (
+                     week INTEGER PRIMARY KEY,
+                     inbox INTEGER NOT NULL,
+                     junk INTEGER NOT NULL
+                 ) STRICT;",
+            keyed_hash: None,
+        },
+        Table {
+            name: METRIC,
+            database: DatabaseKind::Account,
+            schema: "CREATE TABLE spam_metric (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     since INTEGER NOT NULL,
+                     last_word_at INTEGER
                  ) STRICT;",
             keyed_hash: None,
         },
@@ -624,6 +702,41 @@ impl OpFamily for SpamFamily {
                 bounded_by: &ResidueBound::REQUIRED,
             }),
         },
+        of_the_metric(
+            MISTAKES,
+            Retention::Fixed(SPAM_METRIC_RETENTION),
+            &[
+                DeletionHook::OwningOp,
+                DeletionHook::RetentionPrune,
+                DeletionHook::AccountDestruction,
+            ],
+            "the ops that recorded on which messages the User found the filter to be wrong",
+        ),
+        of_the_metric(
+            JUDGED,
+            Retention::Fixed(SPAM_METRIC_RETENTION),
+            &[
+                DeletionHook::OwningOp,
+                DeletionHook::RetentionPrune,
+                DeletionHook::AccountDestruction,
+            ],
+            "the ops that noted when each message came and how the filter judged it",
+        ),
+        of_the_metric(
+            WEEKS,
+            Retention::Fixed(SPAM_METRIC_RETENTION),
+            &[
+                DeletionHook::RetentionPrune,
+                DeletionHook::AccountDestruction,
+            ],
+            "the ops that counted how much mail an account received each week",
+        ),
+        of_the_metric(
+            METRIC,
+            Retention::WhileAccountExists,
+            &[DeletionHook::AccountDestruction],
+            "the ops that recorded when a User moved a message into or out of Junk",
+        ),
         of_the_server(SERVER_TOKENS, PersonalData::Content),
         of_the_server(SERVER_LABELS, PersonalData::None),
         TableLifecycle {
@@ -657,6 +770,9 @@ impl OpFamily for SpamFamily {
             SpamOp::RecordPass(_) => number::RECORD_PASS,
             SpamOp::StartOver(_) => number::START_OVER,
             SpamOp::ListVotedTexts(_) => number::LIST_VOTED_TEXTS,
+            SpamOp::SetMistakes(_) => number::SET_MISTAKES,
+            SpamOp::CountWeeks(_) => number::COUNT_WEEKS,
+            SpamOp::PruneMetric(_) => number::PRUNE_METRIC,
             SpamOp::SilenceVotes(_) => number::SILENCE_VOTES,
         }
     }
@@ -676,6 +792,9 @@ impl OpFamily for SpamFamily {
             SpamOp::RecordPass(payload) => encode_payload(payload),
             SpamOp::StartOver(payload) => encode_payload(payload),
             SpamOp::ListVotedTexts(payload) => encode_payload(payload),
+            SpamOp::SetMistakes(payload) => encode_payload(payload),
+            SpamOp::CountWeeks(payload) => encode_payload(payload),
+            SpamOp::PruneMetric(payload) => encode_payload(payload),
             SpamOp::SilenceVotes(payload) => encode_payload(payload),
         }
     }
@@ -697,6 +816,9 @@ impl OpFamily for SpamFamily {
             (number::RECORD_PASS, 1) => decode_payload(payload).map(SpamOp::RecordPass),
             (number::START_OVER, 1) => decode_payload(payload).map(SpamOp::StartOver),
             (number::LIST_VOTED_TEXTS, 1) => decode_payload(payload).map(SpamOp::ListVotedTexts),
+            (number::SET_MISTAKES, 1) => decode_payload(payload).map(SpamOp::SetMistakes),
+            (number::COUNT_WEEKS, 1) => decode_payload(payload).map(SpamOp::CountWeeks),
+            (number::PRUNE_METRIC, 1) => decode_payload(payload).map(SpamOp::PruneMetric),
             (number::SILENCE_VOTES, 1) => decode_payload(payload).map(SpamOp::SilenceVotes),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
@@ -755,6 +877,9 @@ impl OpFamily for SpamFamily {
             SpamOp::RecordPass(op) => return Ok(op.apply(tx)?),
             SpamOp::StartOver(op) => return op.apply(tx),
             SpamOp::ListVotedTexts(op) => return Ok(op.apply(tx)?),
+            SpamOp::SetMistakes(op) => return Ok(op.apply(tx)?),
+            SpamOp::CountWeeks(op) => return Ok(op.apply(tx)?),
+            SpamOp::PruneMetric(op) => return Ok(op.apply(tx)?),
             SpamOp::SilenceVotes(op) => return Ok(op.apply(tx)?),
         };
         Ok(())
@@ -782,7 +907,8 @@ impl OpFamily for SpamFamily {
         let of_the_learner = state::golden_samples();
         let samples = texts.chain([prune]).chain(of_examples).chain([report]);
         let samples = samples.chain(of_votes).chain(of_the_learner);
-        samples.chain(voted::golden_sample()).collect()
+        let samples = samples.chain(voted::golden_sample());
+        samples.chain(metric::golden_samples()).collect()
     }
 }
 
@@ -798,6 +924,29 @@ const fn of_the_server(table: &'static str, personal_data: PersonalData) -> Tabl
             deletion: &[DeletionHook::BuilderRebuild],
         },
         residue: None,
+    }
+}
+
+/// What a User did with their mail, by message or by week.
+const fn of_the_metric(
+    table: &'static str,
+    retention: Retention,
+    deletion: &'static [DeletionHook],
+    what: &'static str,
+) -> TableLifecycle {
+    TableLifecycle {
+        table,
+        database: DatabaseKind::Account,
+        class: LifecycleClass::OpLogged,
+        lifecycle: Lifecycle {
+            personal_data: PersonalData::Activity,
+            retention,
+            deletion,
+        },
+        residue: Some(OpLogResidue {
+            what,
+            bounded_by: &ResidueBound::REQUIRED,
+        }),
     }
 }
 

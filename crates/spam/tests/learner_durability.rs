@@ -5,8 +5,8 @@
 //! The loop starts this test binary as a child process, [`child_process`]. One task of
 //! it moves messages into Junk and out of it, as a User does; the learner of the
 //! server learns meanwhile, an op at a time or many. After each kill the parent has
-//! the learner go on to the end, and checks that the examples, the votes and the texts on
-//! the list are those of where each message was put last.
+//! the learner go on to the end, and checks that the examples, the votes, the texts on
+//! the list and the figures of the filter are those of where each message was put last.
 
 #![forbid(unsafe_code)]
 
@@ -21,12 +21,14 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use support::{Judged, Rng, Site, account, id};
+use support::{AT, Judged, Rng, Site, account, id};
 use tabellarius_spam::learning::SPAM_LEARNER;
+use tabellarius_spam::metric::{Mistakes, WeekFigures, figures};
 use tabellarius_spam::{TextHash, listed_texts};
 use tabellarius_store::{DatabaseName, MailboxOp};
 use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::SPAM_TEXT_HASH_BYTES;
+use tabellarius_types::week::Week;
 use tabellarius_types::{Clock, SystemClock};
 
 /// The directory of the files of a child process; unset in the parent.
@@ -221,6 +223,19 @@ fn what_was_moved_is_learned_whatever_kills_there_are() {
             let texts: BTreeSet<_> = texts.map(|text| text.hash).collect();
             assert_eq!(texts, to_be_listed(&said, &sent), "kill {kill}");
             listed += texts.len();
+            let weeks = Week::of(0)..=Week::of(AT);
+            let figures = figures(site.store(), USER(), weeks).await.expect("read");
+            let missed = said.values().filter(|label| *label == "spam").count();
+            let counted = WeekFigures {
+                inbox: MESSAGES,
+                junk: 0,
+                mistakes: Mistakes {
+                    missed_spam: missed as u64,
+                    ..Mistakes::default()
+                },
+            };
+            let expected = BTreeMap::from([(Week::of(AT), counted)]);
+            assert_eq!(figures.weeks, expected, "kill {kill}");
             let expected = said.into_iter().flat_map(|(message, label)| {
                 ["address", "domain", "text"].map(|kind| (message, kind.to_owned(), label.clone()))
             });

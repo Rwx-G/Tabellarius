@@ -109,6 +109,7 @@ mod greylisting;
 mod layer;
 pub mod learning;
 mod mail;
+pub mod metric;
 mod ordinary;
 mod pictures;
 mod record;

@@ -29,6 +29,7 @@ mod reputation;
 mod settings;
 mod shadow;
 mod spam;
+mod spam_metric;
 mod status;
 
 use std::pin::Pin;
@@ -102,6 +103,10 @@ pub use spam::{
     JudgedLayerView, LearningForgotten, LearningRemoval, MessageName, MessagePlace, MethodView,
     RejectionList, RejectionSearch, RejectionView, RejectionWhat, SignalView, SpamTextAddition,
     SpamTextList, SpamTextView, Verdict, VerdictList, VerdictQuery, VerdictView, WithheldRefusal,
+};
+pub use spam_metric::{
+    AccountMetric, MetricFigures, MetricPage, MetricQuery, MetricWeek, MistakeList, MistakeQuery,
+    MistakeView, WeekSpan,
 };
 pub use status::{DatabaseStatus, Status, WriterState};
 
@@ -183,6 +188,14 @@ pub const SPAM_VERDICTS_SEGMENT: &str = "spam-verdicts";
 /// The segment below an account with what the spam filter learned there, which a
 /// [`LearningRemoval`] deletes.
 pub const SPAM_LEARNING_SEGMENT: &str = "spam-learning";
+
+/// The segment below an account where a [`MistakeQuery`] is posted, which gives a
+/// [`MistakeList`].
+pub const SPAM_MISTAKES_SEGMENT: &str = "spam-mistakes";
+
+/// Where a [`MetricQuery`] is posted, under [`API_PREFIX`], which gives a
+/// [`MetricPage`].
+pub const SPAM_METRIC_PATH: &str = "/spam/metric";
 
 /// Where a [`RejectionSearch`] is posted, under [`API_PREFIX`], which gives a
 /// [`RejectionList`].
@@ -354,6 +367,11 @@ pub fn router(admin: Admin) -> Router {
             &format!("{account}/{SPAM_LEARNING_SEGMENT}"),
             delete(spam::forget),
         )
+        .route(
+            &format!("{account}/{SPAM_MISTAKES_SEGMENT}"),
+            post(spam_metric::list),
+        )
+        .route(SPAM_METRIC_PATH, post(spam_metric::metric))
         .route(SPAM_REJECTIONS_PATH, post(spam::rejections))
         .route(SPAM_TEXTS_PATH, get(spam::texts).post(spam::add_text))
         .route(

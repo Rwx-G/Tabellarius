@@ -21,6 +21,8 @@ use crate::message::MessageDetails;
 pub enum WhichMessage {
     /// By its `Message-ID`, without angle brackets. Several may have it.
     Identifier(String),
+    /// By what the store calls it.
+    Message(MessageId),
     /// By its place.
     Place {
         /// The Mailbox.
@@ -246,6 +248,11 @@ impl Store {
                     let most = i64::try_from(VERDICTS_SHOWN_MAX + 1).unwrap_or(i64::MAX);
                     let mut select = connection.prepare(&sql)?;
                     let rows = select.query_map((identifier, most), read)?;
+                    rows.collect::<Result<_, _>>()?
+                }
+                WhichMessage::Message(id) => {
+                    let mut select = connection.prepare(&format!("{FOUND} WHERE id = ?1"))?;
+                    let rows = select.query_map([number(*id)], read)?;
                     rows.collect::<Result<_, _>>()?
                 }
                 WhichMessage::Place { mailbox, uid } => {

@@ -24,11 +24,12 @@ mod passing;
 pub(crate) mod state;
 pub(crate) mod voted;
 pub(crate) mod votes;
-mod word;
+pub(crate) mod word;
 
 use tabellarius_store::{Consumer, DatabaseKind};
 
 pub use layer::Votes;
+pub(crate) use learner::Now;
 pub use learner::{Counted, Forget, Learner, LearningError, Reading};
 
 /// The consumer of the op logs of the accounts that learns. It passes over what it
