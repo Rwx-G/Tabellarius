@@ -1236,6 +1236,8 @@ struct ShadowSeen {
     blobs: BTreeMap<String, u64>,
     /// The note of an end that began and was not acknowledged.
     ending: Option<String>,
+    /// Whether a beginning, not acknowledged either, came after `ending`.
+    begun_since: bool,
     /// The notes of those that ended.
     ended: Vec<String>,
 }
@@ -1244,7 +1246,10 @@ impl ShadowSeen {
     fn see(&mut self, line: &str) {
         match line.split(' ').collect::<Vec<_>>()[..] {
             // One that is on stays so.
-            ["?b"] if self.on != Some(true) => self.on = None,
+            ["?b"] if self.on != Some(true) => {
+                self.on = None;
+                self.begun_since = true;
+            }
             ["?b"] => {}
             ["b", "new"] => {
                 self.on = Some(true);
@@ -1262,6 +1267,7 @@ impl ShadowSeen {
             ["?e", note] => {
                 self.on = None;
                 self.ending = Some(note.to_owned());
+                self.begun_since = false;
             }
             ["e", note] => {
                 self.on = Some(false);
@@ -1271,6 +1277,13 @@ impl ShadowSeen {
             }
             _ => panic!("side channel line {line:?}"),
         }
+    }
+
+    /// Whether the end that was not acknowledged may have left its note or not
+    /// (`has_note`), and the mode `on` or not. The key goes with the commit of the
+    /// note, and another beginning has another key.
+    fn may_end_so(&self, has_note: bool, on: bool) -> bool {
+        has_note != on || (has_note && self.begun_since)
     }
 }
 
@@ -1718,9 +1731,11 @@ impl Subject {
             assert!(notes.contains(note), "run {run}: the note {note} is lost");
         }
         if let Some(note) = &seen.ending {
-            // The key goes with the commit of the note.
             let ended = notes.contains(note);
-            assert!(ended != on, "run {run}: note {ended}, mode on {on}");
+            assert!(
+                seen.may_end_so(ended, on),
+                "run {run}: note {ended}, mode on {on}"
+            );
         }
         let directory = self.data.join("shadow");
         if !on {
@@ -1905,6 +1920,22 @@ struct Capped {
     runs: u64,
     /// The writes its children reported refused for lack of space.
     refusals: u64,
+}
+
+/// A kill after the commit of an end, then one after that of the next beginning, leave
+/// both without their line: the note is there, and the mode that is on is another.
+#[test]
+fn an_end_and_a_beginning_that_nobody_acknowledged_may_both_have_been() {
+    let may = |lines: &[&str]| {
+        let mut seen = ShadowSeen::default();
+        lines.iter().for_each(|line| seen.see(line));
+        [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(has_note, on)| seen.may_end_so(has_note, on))
+    };
+    assert_eq!(may(&["b new", "?e x"]), [false, true, true, false]);
+    assert_eq!(may(&["b new", "?e x", "?b"]), [false, true, true, true]);
+    let again = ["?e x", "?b", "b new", "?e y"];
+    assert_eq!(may(&again), [false, true, true, false]);
 }
 
 #[test]
