@@ -7,7 +7,7 @@
 # - what cannot be relayed now is tried again each second;
 # - it takes the messages with stray line ends and passes them on, for the
 #   server under test to judge.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN set -eu; \
     echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections; \

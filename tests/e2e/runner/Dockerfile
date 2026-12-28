@@ -1,7 +1,7 @@
 # Test runner of the e2e harness: the clients the harness commands need
 # (TLS over curl, DNS over dig, SMTP over bash's /dev/tcp) and the command
 # scripts of this directory.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN set -eu; \
     apt-get update; \
