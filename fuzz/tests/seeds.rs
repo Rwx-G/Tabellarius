@@ -76,7 +76,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
     IMAP_BAD_COMMANDS_MAX, IMAP_COMMAND_MAX_BYTES, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
-    MIME_PARTS_MAX, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
+    MIME_PARTS_MAX, PIM_ADDRESS_MAX_BYTES, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
 };
 use tabellarius_types::lookalike::{DomainKey, NameKey, ShownDomain, addresses_in, names_before};
 
@@ -132,10 +132,11 @@ fn write_seeds(target: &str, wanted: &BTreeMap<String, Vec<u8>>) {
 }
 
 /// Pages of every feature, some of each in one: of each half, three written often and
-/// one a few times.
+/// one a few times. And one the fuzzing found, whose stretch without a look is long.
 fn crossed_seeds() -> BTreeMap<String, Vec<u8>> {
+    const LONG_STRETCH: &[u8] = b"$\x96\0\0\0\0\x17\x06\x04<(\x96\0\0\0\0/";
     let features = u8::try_from(crossed::FEATURES).expect("a byte names each");
-    named((0..features).step_by(4).map(|first| {
+    let mut seeds = named((0..features).step_by(4).map(|first| {
         let runs = (first..first + 4).zip([10, 3, 10, 6]);
         // The first bit says that it is of the sheet.
         let halves = runs.flat_map(|(feature, times)| [feature, 0x80 | times, feature, times]);
@@ -143,7 +144,9 @@ fn crossed_seeds() -> BTreeMap<String, Vec<u8>> {
             format!("features-{first:02}"),
             std::iter::once(4).chain(halves).collect(),
         )
-    }))
+    }));
+    seeds.insert("long-stretch".to_owned(), LONG_STRETCH.to_vec());
+    seeds
 }
 
 /// Seeds the code determines: written when asked, else compared.
@@ -784,6 +787,7 @@ fn lookalike_seeds() -> BTreeMap<String, Vec<u8>> {
         ("hidden", "Mar\u{200b}ie Martin"),
         ("reversed", "\u{202e}nitraM eiraM"),
         ("brackets", "(Dr. Marie Martin)"),
+        ("accented-letter", "Marie Martin i\u{307}"),
     ] {
         assert_eq!(NameKey::of(shown).as_ref(), Some(&name), "{seed}");
         seeds.push((seed, format!("{shown}\nexample.org")));
@@ -825,6 +829,14 @@ fn lookalike_seeds() -> BTreeMap<String, Vec<u8>> {
     let found = names_before(&domain(middle)).last();
     assert_eq!(found, Some(domain("three.example")));
     seeds.push(("middle", format!("Ann\n{middle}\nexample.org")));
+    let radicals = "\u{2eae}\u{2eae}j\u{2eae}j\u{2eae}";
+    assert_eq!(NameKey::of(radicals), None);
+    seeds.push(("radicals", radicals.to_owned()));
+    // An address that is too long once its domain is in the form the DNS has.
+    let short = "@b\u{fc}cher.example";
+    let long = "a".repeat(PIM_ADDRESS_MAX_BYTES - short.len()) + short;
+    assert_eq!(addresses_in(&long).count(), 0);
+    seeds.push(("long-address", long));
     named(
         seeds
             .iter()
