@@ -46,7 +46,9 @@ impl AddressKey {
             return None;
         }
         let domain = DomainName::parse_typed(domain).ok()?;
-        Some(Self(format!("{local_part}@{domain}")))
+        // A domain in letters of its own is longer in the form the DNS has.
+        let key = format!("{local_part}@{domain}");
+        (key.len() <= PIM_ADDRESS_MAX_BYTES).then_some(Self(key))
     }
 
     /// The text of it, for a table of addresses.
@@ -115,6 +117,10 @@ mod tests {
     #[test]
     fn what_no_address_book_has_has_no_key() {
         let long = format!("{}@example.org", "a".repeat(PIM_ADDRESS_MAX_BYTES));
+        let domain = "@b\u{fc}cher.example";
+        let local_part = "a".repeat(PIM_ADDRESS_MAX_BYTES - domain.len());
+        let longer_in_the_dns = format!("{local_part}{domain}");
+        assert_eq!(longer_in_the_dns.len(), PIM_ADDRESS_MAX_BYTES);
         for address in [
             "",
             "alice",
@@ -127,6 +133,7 @@ mod tests {
             "alice@xn--a.example",
             "al\nice@example.org",
             &long,
+            &longer_in_the_dns,
         ] {
             assert_eq!(AddressKey::of(address), None, "{address}");
         }
