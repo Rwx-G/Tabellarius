@@ -157,6 +157,10 @@ fn a_name_too_many_share_has_no_key() {
         "Mr Smith",
         "Dr. Marie",
         "- -",
+        // Radicals, which are symbols of the Chinese script, and accents alone.
+        "\u{2eae}\u{2eae}j\u{2eae}j\u{2eae}",
+        "\u{301}\u{301} \u{301}\u{301}",
+        "Marie \u{301}\u{301}",
     ] {
         assert_eq!(NameKey::of(name), None, "{name}");
     }

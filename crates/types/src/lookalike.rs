@@ -395,7 +395,9 @@ impl NameKey {
             .iter()
             .flat_map(|text| text.split(|it: char| is_dense(it) || !is_in_a_word(it)));
         let words = words.filter(|word| word.chars().nth(1).is_some());
-        let mut words: Vec<String> = words.map(word_key).collect();
+        // Of accents alone, nothing is left.
+        let keys = |word| Some(word_key(word)).filter(|key| !key.is_empty());
+        let mut words: Vec<String> = words.filter_map(keys).collect();
         let is_a_title = |word: &String| OF_TITLES.contains(word);
         if words.iter().filter(|word| !is_a_title(word)).count() > 1 {
             words.retain(|word| !is_a_title(word));
@@ -403,7 +405,8 @@ impl NameKey {
         match words.len() {
             0 | 1 => {
                 let dense = composed.iter().flat_map(|text| text.chars());
-                if dense.filter(|&it| is_dense(it)).count() < 3 {
+                // A radical such as U+2EAE is of their script, and no letter.
+                if dense.filter(|&it| is_dense(it) && is_in_a_word(it)).count() < 3 {
                     return None;
                 }
                 let all = composed
@@ -411,7 +414,7 @@ impl NameKey {
                     .flat_map(|text| text.split(|it: char| !is_in_a_word(it)));
                 let all =
                     all.filter(|word| word.chars().nth(1).is_some() || word.contains(is_dense));
-                words = all.map(word_key).collect();
+                words = all.filter_map(keys).collect();
             }
             2 if words.iter().any(is_a_title) || OF_ARTICLES.contains(&words[0]) => return None,
             _ => {}
