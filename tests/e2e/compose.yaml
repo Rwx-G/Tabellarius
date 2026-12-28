@@ -88,7 +88,7 @@ services:
 
   # Validating resolver with the `test.` trust anchor.
   resolver:
-    image: klutchell/unbound:1.26.2@sha256:8443262fa41fd22c18c6d98c25b350076fec05eb57bd1583f0f3bb7098419e47
+    image: klutchell/unbound:v1.26.3@sha256:327a63933b64ec218b1e5908904ea84ba49995a04fff3b867f7c17e6bc754856
     volumes:
       - ./resolver:/etc/unbound/custom.conf.d:ro
       - anchors:/anchors:ro
