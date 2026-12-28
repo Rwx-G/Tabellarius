@@ -15,9 +15,12 @@ use libfuzzer_sys::fuzz_target;
 /// The size of the page.
 const SIZE: usize = 32 << 10;
 
-/// What it may take in a build that is as slow as this one.
+/// What it may take in this build, which takes some 16 times as long as a release for
+/// the longest stretch. That one has the bound of `crossed_cost.rs` so many times over: with
+/// half of it, a hosted runner that runs two targets at once measured pages again until
+/// the time of the input was over.
 const MOST: Duration = Duration::from_secs(4);
-const STRETCH: Duration = Duration::from_millis(400);
+const STRETCH: Duration = Duration::from_millis(16 * 50);
 
 fuzz_target!(|bytes: &[u8]| {
     let crossed = Crossed::of(bytes);
