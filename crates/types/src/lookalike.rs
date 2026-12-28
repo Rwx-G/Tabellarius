@@ -394,7 +394,9 @@ impl NameKey {
         let words = composed
             .iter()
             .flat_map(|text| text.split(|it: char| is_dense(it) || !is_in_a_word(it)));
-        let words = words.filter(|word| word.chars().nth(1).is_some());
+        // Some accents are one character with a small letter alone, or a capital alone.
+        let is_long = |word: &&str| word.chars().filter(|&it| !is_accent(it)).nth(1).is_some();
+        let words = words.filter(is_long);
         // Of accents alone, nothing is left.
         let keys = |word| Some(word_key(word)).filter(|key| !key.is_empty());
         let mut words: Vec<String> = words.filter_map(keys).collect();
@@ -412,8 +414,7 @@ impl NameKey {
                 let all = composed
                     .iter()
                     .flat_map(|text| text.split(|it: char| !is_in_a_word(it)));
-                let all =
-                    all.filter(|word| word.chars().nth(1).is_some() || word.contains(is_dense));
+                let all = all.filter(|word| is_long(word) || word.contains(is_dense));
                 words = all.filter_map(keys).collect();
             }
             2 if words.iter().any(is_a_title) || OF_ARTICLES.contains(&words[0]) => return None,

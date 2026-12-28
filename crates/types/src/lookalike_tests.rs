@@ -117,6 +117,15 @@ fn a_long_name_is_read_to_a_bound() {
     assert_eq!(addresses_in(&far).count(), 0);
 }
 
+/// An accent is one character with the small letter alone, or with the capital alone.
+#[test]
+fn a_letter_with_an_accent_is_one_letter_in_each_case() {
+    for letter in ["i\u{307}", "I\u{307}", "h\u{331}", "H\u{331}"] {
+        assert!(matches(&format!("{letter} Marie Martin"), "Marie Martin"));
+        assert_eq!(NameKey::of(&format!("Marie {letter}")), None, "{letter}");
+    }
+}
+
 #[test]
 fn another_name_is_another() {
     for other in [
