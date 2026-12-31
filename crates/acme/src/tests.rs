@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tabellarius_crypto::SigningKeyType;
-use tabellarius_dns::{PublishedText, ServerSays, ServerText};
+use tabellarius_dns::{LookupError, PublishedText, ServerSays, ServerText};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{
     Batch, DatabaseName, KeyringFamily, OpFamily, Registry, SequenceFamily, Store, StoreError,
@@ -42,8 +42,8 @@ use self::ca::{ALPN, Ca, HTTP, Refusal, Sends, contains, name, refusal};
 use crate::groups::GroupId;
 use crate::stored::HeldRow;
 use crate::{
-    AcmeFamily, AcmeOp, Challenge, DEFAULT_KEY_TYPE, Environment, GroupStatus, Issuance,
-    LookupError, Settings, State, Status, StoreCertificate, stored,
+    AcmeFamily, AcmeOp, Challenge, DEFAULT_KEY_TYPE, Environment, GroupStatus, Issuance, Settings,
+    State, Status, StoreCertificate, stored,
 };
 
 const AT: i64 = 1_796_515_200_000;

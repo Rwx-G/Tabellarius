@@ -106,6 +106,7 @@
 
 #![forbid(unsafe_code)]
 
+mod addresses;
 mod answer;
 mod authoritative;
 mod blocklist;
@@ -117,6 +118,7 @@ mod resolver;
 mod service;
 mod short;
 
+pub use addresses::LookupError;
 pub use answer::{Absence, Answer, Found};
 pub use authoritative::{PublishedText, ServerSays, ServerText};
 pub use blocklist::{Blocklist, BlocklistAnswer, TestResult, Unusable, self_test};

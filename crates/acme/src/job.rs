@@ -13,6 +13,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use tabellarius_crypto::KeyGeneration;
+use tabellarius_dns::LookupError;
 use tabellarius_store::{Store, StoreError};
 use tabellarius_tls::{Certificates, ClientTls, ServerTls};
 use tabellarius_types::Clock;
@@ -27,7 +28,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
-use crate::client::{CaClient, Lookup, LookupError};
+use crate::client::{CaClient, Lookup};
 use crate::dns01::Published;
 use crate::groups::{GroupId, groups};
 use crate::http01::HttpChallenges;
