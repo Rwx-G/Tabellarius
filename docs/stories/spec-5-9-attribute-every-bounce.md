@@ -35,7 +35,7 @@ context:
 - **After the message:** the first 256 KiB are read in memory, the rest is counted and dropped, nothing is stored. `250` follows the commit. Whatever could not be read or used gets `250` too, and is counted: nobody is ever answered.
 - **What counts.** A failure whose original or final recipient has the `AddressKey` of the record. The format of a table row (5.9a) needs the null sender as well; a standard report does not.
 - **State.** Only a `delivered` record becomes `bounced_async`, once. One that failed already stays as it is. One that still waits gets `451` after the message, never at RCPT: the receiver comes again once the attempt is recorded.
-- **What is kept:** codes, reporting and remote host, the answer within the limits of 5.9a, whether the final recipient is the one written to. Not that other address, nor anything of the returned message. It lives as long as the record.
+- **What is kept:** codes, reporting and remote host, the answer within the limits of 5.9a, whether the final recipient is the one written to. When it is not, the text of the answer is left out too, since servers repeat the address in it: the codes and the hosts stay. Not that other address, nor anything of the returned message. It lives as long as the record.
 - **Counts:** one metric with an outcome for each case, without identity, domain or address. Logs have the `DeliveryId`.
 
 **Never:**
@@ -54,7 +54,7 @@ context:
 | Replayed | token of one recipient, report on another | record unchanged, `250` | counted |
 | Twice | the same report again | one event | counted |
 | Several recipients | the report names ours among others | ours alone | N/A |
-| Forwarded | original recipient ours, final another | `bounced_async`, says "another address" | N/A |
+| Forwarded | original recipient ours, final another | `bounced_async`, says "another address", with codes and no text | N/A |
 | Delayed, relayed | valid token | unchanged, `250` | counted |
 | Out of office | valid token | unchanged, `250`, no reply | counted |
 | Early | the report comes before our commit | `451`, then attributed | N/A |
