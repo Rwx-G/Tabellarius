@@ -185,6 +185,12 @@ allocated_id! {
     ContactId
 }
 
+allocated_id! {
+    /// The id of a Sending identity. A name is free again after a deletion,
+    /// the id is not: what is kept of an identity names it by this id.
+    SendingIdentityId
+}
+
 /// Bytes of a 256-bit id: a [`QueueBlobId`] here, and the content-keyed
 /// blob id of `crypto`, which share one external form.
 pub const ID256_BYTES: usize = 32;
@@ -409,6 +415,7 @@ mod tests {
             same_form::<DomainId>(&text, value);
             same_form::<MailboxId>(&text, value);
             same_form::<MessageId>(&text, value);
+            same_form::<SendingIdentityId>(&text, value);
             same_form::<ThreadId>(&text, value);
         }
     }
