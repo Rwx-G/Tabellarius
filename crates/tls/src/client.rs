@@ -102,7 +102,10 @@ pub enum ConnectError {
     /// The host is not a name a certificate can have.
     #[error("the host is not a name")]
     NotAName,
-    /// The handshake failed.
+    /// The server showed a certificate that is refused, or none.
+    #[error("the certificate of the server is refused: {0}")]
+    Certificate(#[source] io::Error),
+    /// The handshake failed for another reason.
     #[error("the TLS handshake failed: {0}")]
     Handshake(#[source] io::Error),
 }
@@ -140,7 +143,18 @@ impl ClientTls {
         TlsConnector::from(Arc::new(config))
             .connect(host, stream)
             .await
-            .map_err(ConnectError::Handshake)
+            .map_err(refusal)
+    }
+}
+
+/// Why the handshake that ended with `error` failed.
+fn refusal(error: io::Error) -> ConnectError {
+    let of_rustls = error.get_ref().and_then(|inner| inner.downcast_ref());
+    match of_rustls {
+        Some(rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented) => {
+            ConnectError::Certificate(error)
+        }
+        _ => ConnectError::Handshake(error),
     }
 }
 

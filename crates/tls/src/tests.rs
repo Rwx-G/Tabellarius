@@ -1030,7 +1030,20 @@ async fn a_server_no_anchor_vouches_for_is_not_connected_to() {
         site.server.accept(far, Serves::Https),
         client.connect(&stranger, MAIL, near)
     );
-    assert!(matches!(connected, Err(ConnectError::Handshake(_))));
+    assert!(matches!(connected, Err(ConnectError::Certificate(_))));
+}
+
+#[tokio::test]
+async fn a_server_that_speaks_no_tls_is_not_taken_for_a_refused_certificate() {
+    let anchors = Authority::new().anchors().await;
+    for says in [&b"HTTP/1.1 400 Bad Request\r\n\r\n"[..], b""] {
+        let (near, mut far) = duplex(64 * 1024);
+        far.write_all(says).await.expect("room for it");
+        far.shutdown().await.expect("open");
+        let client = ClientTls::new(Policies::default().source(), clock());
+        let connected = client.connect(&anchors, MAIL, near).await;
+        assert!(matches!(connected, Err(ConnectError::Handshake(_))));
+    }
 }
 
 #[tokio::test]
