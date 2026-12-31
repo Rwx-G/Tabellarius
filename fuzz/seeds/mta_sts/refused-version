@@ -1,0 +1,5 @@
+version: STSv2
+mode: enforce
+mx: mx.example.org
+mx: *.example.net
+max_age: 604800
