@@ -16,12 +16,15 @@ use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::dnssec::Proof;
 use hickory_resolver::proto::dnssec::rdata::DNSSECRData;
+use hickory_resolver::proto::op::Query;
 use hickory_resolver::proto::rr::rdata::CNAME;
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::BinDecodable;
-use tabellarius_types::limits::{DNS_ALIASES_MAX, DNS_QUESTIONS_PER_LOOKUP_MAX};
+use tabellarius_types::limits::{
+    DNS_ALIASES_MAX, DNS_BOGUS_REMEMBERED, DNS_QUESTIONS_PER_LOOKUP_MAX,
+};
 
-use crate::answer::{Absence, Answer, Found, Reading, unlinked};
+use crate::answer::{Absence, Answer, Found, Reading, judged, unlinked};
 use crate::service::{Dns, Serving};
 
 /// Where an alias leads.
@@ -57,6 +60,13 @@ pub(crate) struct Inquiry<'a> {
     signers: BTreeSet<Name>,
     /// The shortest time a zone lets one of the absences received be kept.
     absent_for: Option<u32>,
+    /// The shortest time one of the records received may be kept, in seconds.
+    least_ttl: u32,
+    /// How long to remember the answer, when the resolver does not hold it.
+    pub(crate) settled_for: Option<Duration>,
+    /// The name the answer is about, once there is one: the one asked, or the
+    /// end of its aliases.
+    pub(crate) end: Name,
 }
 
 impl<'a> Inquiry<'a> {
@@ -69,6 +79,9 @@ impl<'a> Inquiry<'a> {
             linked: BTreeSet::new(),
             signers: BTreeSet::new(),
             absent_for: None,
+            least_ttl: u32::MAX,
+            settled_for: None,
+            end: Name::root(),
         }
     }
 
@@ -100,7 +113,9 @@ impl<'a> Inquiry<'a> {
         for _ in 0..=DNS_ALIASES_MAX {
             let result = self.ask(&name, record_type).await?;
             let reading = Reading::new(&name, record_type, &result)?;
-            if let Reading::Found { found, secure } = reading {
+            self.end.clone_from(&name);
+            if let Reading::Found { found, secure, end } = reading {
+                self.end = end;
                 return Ok(Answer::found(found, all_secure && secure));
             }
             match (self.alias(&name).await?, reading) {
@@ -121,10 +136,36 @@ impl<'a> Inquiry<'a> {
                     return Ok(Answer::found(Found::Absent(absence), all_secure && secure));
                 }
                 (Place::Nothing { .. }, Reading::Unlinked) => return Err(unlinked()),
+                (_, Reading::Broken) => return self.settle(&name, record_type, all_secure).await,
                 _ => return Ok(Answer::Bogus),
             }
         }
         Err("the chain of aliases is too long".to_owned())
+    }
+
+    /// The answer about `name`, where no alias explains why its signatures do
+    /// not hold: the resolver says no more, so the response itself is looked at.
+    async fn settle(
+        &mut self,
+        name: &Name,
+        record_type: RecordType,
+        all_secure: bool,
+    ) -> Result<Answer, String> {
+        self.spend()?;
+        let (response, is_refused) = self.serving.validated(name, record_type).await?;
+        let Some(Reading::Found { found, secure, end }) =
+            judged(name, record_type, &response, is_refused)
+        else {
+            return Ok(Answer::Bogus);
+        };
+        self.note(response.all_sections());
+        let question = Query::query(name.clone(), record_type);
+        let held = Ok(Lookup::new_with_max_ttl(question, response.answers));
+        self.dns.count(self.serving, name, record_type, &held);
+        let time = Duration::from_secs(self.least_ttl.into());
+        self.settled_for = Some(time.min(DNS_BOGUS_REMEMBERED));
+        self.end = end;
+        Ok(Answer::found(found, all_secure && secure))
     }
 
     /// The alias at `name`: its own, or the one a DNAME record above gives
@@ -132,7 +173,7 @@ impl<'a> Inquiry<'a> {
     async fn alias(&mut self, name: &Name) -> Result<Place, String> {
         let result = self.ask(name, RecordType::CNAME).await?;
         match Reading::new(name, RecordType::CNAME, &result)? {
-            Reading::Found { found, secure } => match found {
+            Reading::Found { found, secure, .. } => match found {
                 Found::Records(records) => match records.as_slice() {
                     [RData::CNAME(target)] => Ok(Place::Alias(Alias {
                         target: target.0.clone(),
@@ -299,12 +340,18 @@ impl<'a> Inquiry<'a> {
         let answered = result
             .iter()
             .flat_map(|lookup| lookup.message().all_sections());
-        for record in answered.chain(absent.unwrap_or_default()) {
+        self.note(answered.chain(absent.unwrap_or_default()));
+        Ok(result)
+    }
+
+    /// Notes who signed `records`, and how long they may be kept.
+    fn note<'r>(&mut self, records: impl Iterator<Item = &'r Record>) {
+        for record in records {
+            self.least_ttl = self.least_ttl.min(record.ttl);
             if let RData::DNSSEC(DNSSECRData::RRSIG(rrsig)) = &record.data {
                 self.signers.insert(rrsig.input().signer_name.clone());
             }
         }
-        Ok(result)
     }
 
     fn spend(&mut self) -> Result<(), String> {

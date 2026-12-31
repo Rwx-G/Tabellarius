@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-use support::{LINKS, Mode, Nameserver};
+use support::{LINKS, Mode, Nameserver, SHORT_TTL};
 use tabellarius_dns::{
     Absence, Answer, Blocklist, BlocklistAnswer, Dns, Found, RData, RecordType, Unusable,
     Validation, rdata,
@@ -789,5 +789,65 @@ async fn a_failed_check_is_followed_by_another_sooner_than_one_that_passed() {
     tokio::select! {
         () = dns.watch() => panic!("it watches for as long as it is polled"),
         () = seen => {}
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_answers_for_the_names_that_do_not_exist_alone() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    for (name, expected) in [
+        ("b.wild.test", Answer::Secure(address(40))),
+        ("a.b.wild.test", Answer::Secure(address(40))),
+        // The wildcard by its own name, and one that another stands for.
+        ("*.wild.test", Answer::Secure(address(40))),
+        ("*.b.wild.test", Answer::Secure(address(40))),
+        // A closer name exists, so it stands for nothing below that one.
+        ("a.foo.wild.test", Answer::Bogus),
+        ("*.foo.wild.test", Answer::Bogus),
+        ("www.alias.wild.test", Answer::Secure(address(41))),
+        ("www.any.hashed.test", Answer::Secure(address(7))),
+        // An unsigned delegation may be there.
+        ("www.any.optout.test", Answer::Insecure(address(7))),
+        ("www.any.costly.test", Answer::Insecure(address(7))),
+    ] {
+        assert_eq!(addresses_of(&dns, name).await, expected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_alias_answered_alone_needs_its_proof_too() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    server.set(Mode::LinkByLink);
+    for (name, expected) in [
+        ("a.b.far.wild.test", Answer::Secure(address(1))),
+        ("a.foo.far.wild.test", Answer::Bogus),
+    ] {
+        assert_eq!(addresses_of(&dns, name).await, expected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_the_resolver_refuses_is_remembered_as_long_as_it_may_be() {
+    let server = Nameserver::start().await;
+    let (dns, _, clock) = server.resolver();
+    dns.check().await;
+    let short = Duration::from_secs(SHORT_TTL.into());
+    for (name, last, time) in [
+        ("www.fleeting.wild.test", 43, short),
+        ("www.alias.wild.test", 41, DNS_BOGUS_REMEMBERED),
+    ] {
+        let expected = Answer::Secure(address(last));
+        assert_eq!(addresses_of(&dns, name).await, expected);
+        let queries = server.queries();
+        clock.elapse(time - Duration::from_millis(1));
+        assert_eq!(addresses_of(&dns, name).await, expected);
+        assert_eq!(server.queries(), queries, "{name} is remembered");
+        clock.elapse(Duration::from_millis(1));
+        assert_eq!(addresses_of(&dns, name).await, expected);
+        assert!(server.queries() > queries, "{name} is asked again");
     }
 }

@@ -6,6 +6,7 @@
 //! in the zones of the end-to-end harness. `hashed.test.`, `optout.test.` and
 //! `costly.test.` prove absences with NSEC3 records, the second with the
 //! opt-out flag, the third with more iterations than a resolver believes.
+//! `dane.test.` holds TLSA records, and `wild.test.` wildcards.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -21,7 +22,7 @@ use hickory_resolver::proto::dnssec::{
     Algorithm, DigestType, DnssecSigner, Nsec3HashAlgorithm, PublicKeyBuf, SigningKey, TBS,
 };
 use hickory_resolver::proto::op::{Message, ResponseCode};
-use hickory_resolver::proto::rr::rdata::{A, CNAME, MX, NS, NULL, PTR, SOA, TXT};
+use hickory_resolver::proto::rr::rdata::{A, CNAME, MX, NS, NULL, PTR, SOA, TLSA, TXT};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
 use tabellarius_dns::{Dns, Settings, TrustAnchor};
@@ -33,6 +34,10 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 const TTL: u32 = 300;
+
+/// Its records may be kept for [`SHORT_TTL`] seconds only.
+const FLEETING: &str = "*.fleeting.wild.test.";
+pub const SHORT_TTL: u32 = 5;
 
 /// The signature of its records is no longer current.
 const EXPIRED: &str = "expired.test.";
@@ -99,6 +104,8 @@ struct Zone {
     /// key, which the zone publishes too, and worth nothing.
     with_rsa: bool,
     records: BTreeMap<Name, BTreeMap<RecordType, Vec<RData>>>,
+    /// A delegation, without a DS record, to nameservers that nobody reaches.
+    unserved: Option<Name>,
 }
 
 fn new_signer(apex: &Name) -> DnssecSigner {
@@ -157,6 +164,7 @@ impl Zone {
             denial: Denial::Nsec,
             with_rsa: false,
             records: BTreeMap::new(),
+            unserved: None,
         };
         let soa = SOA::new(name("ns.test."), name("admin.test."), 1, 60, 60, 60, 60);
         zone.add(&apex, RData::SOA(soa));
@@ -219,9 +227,14 @@ impl Zone {
 
     /// The records of `data` at `owner`, with their signature.
     fn signed(&self, owner: &Name, data: &[RData]) -> Vec<Record> {
+        let ttl = if *owner == name(FLEETING) {
+            SHORT_TTL
+        } else {
+            TTL
+        };
         let mut records: Vec<Record> = data
             .iter()
-            .map(|data| Record::from_rdata(owner.clone(), TTL, data.clone()))
+            .map(|data| Record::from_rdata(owner.clone(), ttl, data.clone()))
             .collect();
         let signer = match &self.key_signer {
             Some(signer) if data[0].record_type() == RecordType::DNSKEY => Some(signer),
@@ -240,7 +253,7 @@ impl Zone {
             type_covered: data[0].record_type(),
             algorithm: signer.key().algorithm(),
             num_labels: owner.num_labels(),
-            original_ttl: TTL,
+            original_ttl: ttl,
             sig_expiration: SerialNumber::new(expiration),
             sig_inception: SerialNumber::new(now - 3_600),
             key_tag: signer.calculate_key_tag().expect("a tag"),
@@ -251,7 +264,7 @@ impl Zone {
         let signature = signer.sign(&tbs).expect("signed");
         let rrsig = |input, signature| {
             let rrsig = RRSIG::from_sig(input, signature);
-            Record::from_rdata(owner.clone(), TTL, RData::DNSSEC(DNSSECRData::RRSIG(rrsig)))
+            Record::from_rdata(owner.clone(), ttl, RData::DNSSEC(DNSSECRData::RRSIG(rrsig)))
         };
         if self.with_rsa {
             let mut input = input.clone();
@@ -316,6 +329,17 @@ impl Zone {
         self.signed(&at, &[RData::DNSSEC(DNSSECRData::NSEC3(nsec3))])
     }
 
+    /// The record that tells whether `owner` exists.
+    fn denied(&self, owner: &Name) -> Vec<Record> {
+        match self.denial {
+            Denial::Nsec => self.nsec(owner),
+            Denial::Nsec3 {
+                opt_out,
+                iterations,
+            } => self.nsec3(owner, opt_out, iterations),
+        }
+    }
+
     /// The proof that `owner` does not exist or lacks a type. The names of
     /// the zones with NSEC3 records are one label below the apex.
     fn proof(&self, owner: &Name) -> Vec<Record> {
@@ -330,13 +354,7 @@ impl Zone {
         };
         let mut proof: Vec<Record> = Vec::new();
         for owner in owners {
-            let records = match self.denial {
-                Denial::Nsec => self.nsec(owner),
-                Denial::Nsec3 {
-                    opt_out,
-                    iterations,
-                } => self.nsec3(owner, opt_out, iterations),
-            };
+            let records = self.denied(owner);
             if !proof.iter().any(|record| record.name == records[0].name) {
                 proof.extend(records);
             }
@@ -347,6 +365,18 @@ impl Zone {
     /// Adds what this zone says about the `wanted` records of `owner`;
     /// returns the target when that is an alias.
     fn answer(&self, owner: &Name, wanted: RecordType, response: &mut Message) -> Option<Name> {
+        if let Some(cut) = &self.unserved
+            && cut.zone_of(owner)
+            && wanted != RecordType::DS
+        {
+            // A referral, as an authoritative nameserver gives.
+            let servers = &self.records[cut][&RecordType::NS];
+            for server in servers {
+                response.add_authority(Record::from_rdata(cut.clone(), TTL, server.clone()));
+            }
+            response.add_authorities(self.proof(cut));
+            return None;
+        }
         if let Some(types) = self.records.get(owner) {
             if let Some(data) = types.get(&wanted) {
                 response.add_answers(self.signed(owner, data));
@@ -357,6 +387,23 @@ impl Zone {
             {
                 response.add_answers(self.signed(owner, std::slice::from_ref(alias)));
                 return Some(target.0.clone());
+            }
+        }
+        if !self.records.contains_key(owner)
+            && let Some((wildcard, next_closer)) = self.wildcard(owner)
+        {
+            let types = &self.records[&wildcard];
+            let data = types.get(&wanted).or(types.get(&RecordType::CNAME));
+            if let Some(data) = data {
+                for mut record in self.signed(&wildcard, data) {
+                    record.name = owner.clone();
+                    response.add_answer(record);
+                }
+                response.add_authorities(self.denied(&next_closer));
+                return match &data[0] {
+                    RData::CNAME(target) if wanted != RecordType::CNAME => Some(target.0.clone()),
+                    _ => None,
+                };
             }
         }
         if let Some((moved, target, data)) = self.moved(owner) {
@@ -376,6 +423,19 @@ impl Zone {
         }
         response.add_authorities(self.proof(owner));
         None
+    }
+
+    /// The closest wildcard above `owner`, and the name below it that should not
+    /// exist. Unlike an honest nameserver, this one does not care if it does.
+    fn wildcard(&self, owner: &Name) -> Option<(Name, Name)> {
+        let labels = owner.iter().count();
+        (usize::from(self.apex.num_labels())..labels)
+            .rev()
+            .find_map(|above| {
+                let wildcard = owner.trim_to(above).prepend_label("*").expect("a name");
+                let is_there = self.records.contains_key(&wildcard);
+                is_there.then(|| (wildcard, owner.trim_to(above + 1)))
+            })
     }
 
     /// The DNAME record above `owner`, with its owner and target.
@@ -861,6 +921,80 @@ fn hashed_zone(apex: &str, opt_out: bool, iterations: u16) -> Zone {
         &name(&format!("nowhere.{apex}")),
         alias(&format!("absent.{apex}")),
     );
+    zone.address(&format!("*.any.{apex}"), [192, 0, 2, 7]);
+    zone
+}
+
+/// The one TLSA record of `owner` on port 25, told from the others by
+/// `number`.
+pub fn tlsa(number: u8) -> TLSA {
+    TLSA::new(3.into(), 1.into(), 1.into(), vec![number; 32])
+}
+
+/// Hosts with TLSA records, or with none where one would look for them.
+fn wild_zone() -> Zone {
+    let mut zone = Zone::new("wild.test.", true);
+    for (owner, last) in [
+        ("*.wild.test.", 40),
+        ("foo.wild.test.", 41),
+        ("z.wild.test.", 42),
+        (FLEETING, 43),
+        ("foo.far.wild.test.", 44),
+    ] {
+        zone.address(owner, [192, 0, 2, last]);
+    }
+    for (owner, target) in [
+        ("*.alias.wild.test.", "foo.wild.test."),
+        ("*.far.wild.test.", "secure.test."),
+    ] {
+        zone.add(&name(owner), alias(target));
+    }
+    zone
+}
+
+fn dane_zone() -> Zone {
+    let mut zone = Zone::new("dane.test.", true);
+    for (host, last) in [("mx", 30), ("bare", 31), ("shared", 32), ("leased", 33)] {
+        zone.address(&format!("{host}.dane.test."), [192, 0, 2, last]);
+    }
+    for (host, last) in [("broken", 34), ("lost", 35), ("any", 36)] {
+        zone.address(&format!("{host}.dane.test."), [192, 0, 2, last]);
+    }
+    for (from, to) in [
+        ("both", "mx.dane.test."),
+        ("own", "bare.dane.test."),
+        ("far", "middle.dane.test."),
+        ("middle", "bare.dane.test."),
+        ("away", "www.insecure.test."),
+        ("back", "back.insecure.test."),
+        ("gone", "absent.insecure.test."),
+        ("unproven", "absent.costly.test."),
+        ("_25._tcp.shared", "tlsa.dane.test."),
+        ("_25._tcp.leased", "tlsa.insecure.test."),
+        ("_25._tcp.broken", "www.bogus.test."),
+    ] {
+        zone.add(&name(&format!("{from}.dane.test.")), alias(to));
+    }
+    for (owner, number) in [
+        ("_25._tcp.mx", 1),
+        ("_25._tcp.both", 2),
+        ("_25._tcp.own", 3),
+        ("_25._tcp.middle", 4),
+        ("_25._tcp.away", 5),
+        ("_25._tcp.back", 6),
+        ("tlsa", 7),
+        ("_465._tcp.mx", 8),
+        ("_25._tcp.gone", 10),
+        ("*._tcp.any", 11),
+    ] {
+        zone.add(
+            &name(&format!("{owner}.dane.test.")),
+            RData::TLSA(tlsa(number)),
+        );
+    }
+    let cut = name("_tcp.lost.dane.test.");
+    zone.add(&cut, RData::NS(NS(name("nobody.dane.test."))));
+    zone.unserved = Some(cut);
     zone
 }
 
@@ -950,5 +1084,14 @@ fn zones() -> Vec<Zone> {
     for zone in [&hashed, &opt_out, &costly] {
         apex.delegate(zone);
     }
-    vec![root, apex, insecure, bogus, hashed, opt_out, costly]
+    let dane = dane_zone();
+    apex.delegate(&dane);
+    let wild = wild_zone();
+    apex.delegate(&wild);
+    insecure.add(&name("back.insecure.test."), alias("mx.dane.test."));
+    insecure.add(&name("_25._tcp.www.insecure.test."), RData::TLSA(tlsa(9)));
+    insecure.add(&name("tlsa.insecure.test."), RData::TLSA(tlsa(9)));
+    vec![
+        root, apex, insecure, bogus, hashed, opt_out, costly, dane, wild,
+    ]
 }

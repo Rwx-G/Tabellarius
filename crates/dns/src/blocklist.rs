@@ -276,8 +276,8 @@ impl Dns {
         asked: &Name,
         serving: &Arc<Serving>,
     ) -> (BlocklistAnswer, Option<Duration>) {
-        let (answer, absent_for) = self.ask_with_time(serving, asked, RecordType::A).await;
-        (read(list, answer), absent_for)
+        let asked = self.ask_fully(serving, asked, RecordType::A).await;
+        (read(list, asked.answer), asked.absent_for)
     }
 
     fn unusable_code(&self, list: String, code: Ipv4Addr, refusal: Option<&'static str>) {

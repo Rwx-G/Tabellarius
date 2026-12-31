@@ -9,6 +9,7 @@ use std::time::Duration;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::NetError;
+use hickory_resolver::proto::op::{Message, Query};
 use hickory_resolver::proto::rr::{Name, RecordType};
 use tabellarius_types::Clock;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
@@ -21,7 +22,7 @@ use tokio::sync::watch;
 use crate::answer::{Absence, Answer, Found};
 use crate::cache::{Absent, Usage};
 use crate::inquiry::Inquiry;
-use crate::resolver::{Host, ShortResolver, TrustAnchor, build};
+use crate::resolver::{Host, ShortResolver, TrustAnchor, build, validated};
 
 /// What a [`Dns`] is made of.
 pub struct Settings {
@@ -100,9 +101,29 @@ pub(crate) struct Serving {
     anchor: Option<TrustAnchor>,
     resolver: ShortResolver,
     pub(crate) usage: Usage,
-    /// The questions found to have no valid answer, each with that answer and
-    /// when it was found. Every one is counted by `usage`, which bounds them.
-    refuted: Mutex<HashMap<(Name, RecordType), (Answer, Duration)>>,
+    /// The questions whose answer the resolver does not hold: those found to
+    /// have no valid one, and those with one that it refuses. Every one is
+    /// counted by `usage`, which bounds them.
+    settled: Mutex<HashMap<(Name, RecordType), Settled>>,
+}
+
+/// What came of a question that the resolver had no valid answer to.
+struct Settled {
+    answer: Answer,
+    /// The name it is about.
+    end: Name,
+    /// Until when it is remembered.
+    until: Duration,
+}
+
+/// What came of a question.
+pub(crate) struct Asked {
+    pub(crate) answer: Answer,
+    /// How long an absence may be kept, when its zone says it.
+    pub(crate) absent_for: Option<Duration>,
+    /// The name an answer with a [`Found`] is about: the one asked, or the end
+    /// of its aliases.
+    pub(crate) end: Name,
 }
 
 impl Serving {
@@ -120,7 +141,7 @@ impl Serving {
             options,
             anchor,
             usage: Usage::new(budget),
-            refuted: Mutex::new(HashMap::new()),
+            settled: Mutex::new(HashMap::new()),
         })
     }
 
@@ -153,15 +174,29 @@ impl Serving {
         self.resolver.lookup(name.clone(), record_type).await
     }
 
+    /// The response to a question, asked for again past the caches, and whether
+    /// the validator refuses it. The error says why there is none.
+    pub(crate) async fn validated(
+        &self,
+        name: &Name,
+        record_type: RecordType,
+    ) -> Result<(Message, bool), String> {
+        let anchor = self.anchor.as_ref().ok_or("nothing is validated")?;
+        let question = Query::query(name.clone(), record_type);
+        validated(self.config.clone(), self.options.clone(), anchor, question)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Empties what it can of its caches: a lookup whose nameserver is silent has
     /// it live on, and each of many could keep another one.
     fn forget(&self) {
         self.resolver.clear_cache();
-        self.refuted().clear();
+        self.settled().clear();
     }
 
-    fn refuted(&self) -> MutexGuard<'_, HashMap<(Name, RecordType), (Answer, Duration)>> {
-        self.refuted.lock().unwrap_or_else(PoisonError::into_inner)
+    fn settled(&self) -> MutexGuard<'_, HashMap<(Name, RecordType), Settled>> {
+        self.settled.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -344,9 +379,22 @@ impl Dns {
     }
 
     pub(crate) async fn lookup_name(&self, name: &Name, record_type: RecordType) -> Answer {
+        self.lookup_to_end(name, record_type).await.0
+    }
+
+    /// The `record_type` records of `name`, and the name they are about when
+    /// there is an answer: `name`, or the end of its aliases.
+    pub(crate) async fn lookup_to_end(
+        &self,
+        name: &Name,
+        record_type: RecordType,
+    ) -> (Answer, Name) {
         match self.with_room(name, record_type) {
-            Ok(serving) => self.ask(&serving, name, record_type).await,
-            Err(reason) => Answer::unavailable(reason),
+            Ok(serving) => {
+                let asked = self.ask_fully(&serving, name, record_type).await;
+                (asked.answer, asked.end)
+            }
+            Err(reason) => (Answer::unavailable(reason), name.clone()),
         }
     }
 
@@ -437,23 +485,23 @@ impl Dns {
 
     /// The answer of `serving`, which counted the question.
     async fn ask(&self, serving: &Arc<Serving>, name: &Name, record_type: RecordType) -> Answer {
-        self.ask_with_time(serving, name, record_type).await.0
+        self.ask_fully(serving, name, record_type).await.answer
     }
 
-    /// The answer of `serving`, which counted the question, and how long an
-    /// absence may be kept when its zone says it.
-    pub(crate) async fn ask_with_time(
+    /// As [`Dns::ask`], with all that is known of the answer.
+    pub(crate) async fn ask_fully(
         &self,
         serving: &Arc<Serving>,
         name: &Name,
         record_type: RecordType,
-    ) -> (Answer, Option<Duration>) {
+    ) -> Asked {
         let mut inquiry = Inquiry::new(self, serving, self.trust_anchor.zone());
         let found = self.find(&mut inquiry, name, record_type);
         let answer = tokio::time::timeout(DNS_LOOKUP_DEADLINE, found)
             .await
             .unwrap_or_else(|_| Answer::unavailable("no answer in time"));
         let absent_for = inquiry.absent_for();
+        let end = inquiry.end.clone();
         if matches!(answer, Answer::Secure(_) | Answer::Insecure(_)) {
             // What it cannot count in time has its flat charge.
             let _ = tokio::time::timeout(DNS_KEY_COUNT_DEADLINE, inquiry.count_keys()).await;
@@ -465,11 +513,16 @@ impl Dns {
             }
             answer => answer,
         };
-        (answer, absent_for)
+        Asked {
+            answer,
+            absent_for,
+            end,
+        }
     }
 
     /// The answer to `inquiry` about the `record_type` records of `name`. A
-    /// bogus one is checked before it is said, and then remembered.
+    /// bogus one is checked before it is said. What the resolver does not hold is
+    /// remembered here.
     async fn find(
         &self,
         inquiry: &mut Inquiry<'_>,
@@ -478,20 +531,29 @@ impl Dns {
     ) -> Answer {
         let serving = inquiry.serving();
         let question = (name.clone(), record_type);
-        if let Some((answer, since)) = serving.refuted().get(&question)
-            && self.clock.monotonic().saturating_sub(*since) < DNS_BOGUS_REMEMBERED
+        if let Some(settled) = serving.settled().get(&question)
+            && self.clock.monotonic() < settled.until
         {
-            return answer.clone();
+            inquiry.end.clone_from(&settled.end);
+            return settled.answer.clone();
         }
-        let answer = match inquiry.answer(name, record_type).await {
-            Ok(Answer::Bogus) => self.confirm(inquiry, name, record_type).await,
-            Ok(answer) => return answer,
-            Err(reason) => Err(reason),
-        }
-        .unwrap_or_else(Answer::unavailable);
-        if answer == Answer::Bogus || inquiry.is_exhausted() {
-            let found = (answer.clone(), self.clock.monotonic());
-            serving.refuted().insert(question, found);
+        let (answer, is_first) = match inquiry.answer(name, record_type).await {
+            Ok(Answer::Bogus) => (self.confirm(inquiry, name, record_type).await, false),
+            Ok(answer) => (Ok(answer), true),
+            Err(reason) => (Err(reason), false),
+        };
+        let answer = answer.unwrap_or_else(Answer::unavailable);
+        let is_costly = answer == Answer::Bogus || !is_first && inquiry.is_exhausted();
+        let time = inquiry
+            .settled_for
+            .or(is_costly.then_some(DNS_BOGUS_REMEMBERED));
+        if let Some(time) = time {
+            let settled = Settled {
+                answer: answer.clone(),
+                end: inquiry.end.clone(),
+                until: self.clock.monotonic().saturating_add(time),
+            };
+            serving.settled().insert(question, settled);
         }
         answer
     }
@@ -511,9 +573,11 @@ impl Dns {
             .fresh(serving.anchor.clone())
             .map_err(|error| error.to_string())?;
         let again = Arc::new(again);
-        Inquiry::new(self, &again, self.trust_anchor.zone())
-            .answer(name, record_type)
-            .await
+        let mut second = Inquiry::new(self, &again, self.trust_anchor.zone());
+        let answer = second.answer(name, record_type).await;
+        inquiry.end = second.end;
+        inquiry.settled_for = second.settled_for;
+        answer
     }
 
     /// The resolver in service, with the question counted: replaced first by
@@ -798,10 +862,14 @@ mod tests {
         let full = serving(None);
         dns.state().serving = Some(Arc::clone(&full));
         let question = (complete("example.com").expect("a name"), RecordType::A);
-        let refuted = (Answer::Bogus, Duration::ZERO);
-        full.refuted().insert(question, refuted);
+        let settled = Settled {
+            answer: Answer::Bogus,
+            end: question.0.clone(),
+            until: Duration::MAX,
+        };
+        full.settled().insert(question, settled);
         dns.replace(&full);
         assert!(!dns.is_serving(&full));
-        assert!(full.refuted().is_empty());
+        assert!(full.settled().is_empty());
     }
 }

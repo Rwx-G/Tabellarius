@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tabellarius_dns::{
-    Absence, Answer, BlocklistAnswer, Dns, Found, Question, RData, RecordType, Settings,
-    TestResult, TrustAnchor, Validation, rdata,
+    Absence, Answer, BlocklistAnswer, Dane, Dns, Found, Question, RData, RecordType, Settings,
+    TestResult, TlsaRecords, TrustAnchor, Undecided, Validation, rdata,
 };
 use tabellarius_types::SystemClock;
 use tabellarius_types::alert::{Alert, RecordingAlerts};
@@ -54,6 +54,25 @@ async fn the_signed_zones_are_told_apart() {
         let answer = dns.lookup(name, RecordType::A).await;
         println!("{name}: {answer:?}");
         assert_eq!(answer, expected, "{name}");
+    }
+
+    let records = Dane::Applies(TlsaRecords {
+        base: "dane-host.test".to_owned(),
+        records: vec![rdata::TLSA::new(3.into(), 1.into(), 1.into(), vec![1; 32])],
+    });
+    for (host, expected) in [
+        ("dane.test", Ok(records.clone())),
+        ("dane-host.test", Ok(records)),
+        ("secure.test", Ok(Dane::DoesNotApply)),
+        ("www.insecure.test", Ok(Dane::DoesNotApply)),
+        ("dane-bogus.test", Err(Undecided::Bogus)),
+        ("www.bogus.test", Err(Undecided::Bogus)),
+        // Asked directly, Knot refers to others, which proves nothing.
+        ("dane-lost.test", Err(Undecided::Bogus)),
+    ] {
+        let found = dns.dane(host, 25).await;
+        println!("{host}: {found:?}");
+        assert_eq!(found, expected, "{host}");
     }
 }
 
