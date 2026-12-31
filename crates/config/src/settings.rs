@@ -176,6 +176,16 @@ pub enum SetError {
         /// Why.
         refusal: Refusal,
     },
+    /// Something else the server holds is against the value.
+    #[error("the setting {key} cannot be {value}: {reason}")]
+    Against {
+        /// The key.
+        key: &'static str,
+        /// The value.
+        value: Value,
+        /// What.
+        reason: String,
+    },
     /// The secret cannot be this text, which is not repeated.
     #[error("{key}: {allowed}")]
     SecretRefused {
@@ -287,6 +297,15 @@ impl Settings {
             .collect()
     }
 
+    /// Why the value stored for the setting `key` is not in use, when this
+    /// build refused it at the start and nobody has set another since.
+    pub fn refused(&self, key: &str) -> Option<Refusal> {
+        match &lock(&self.state.stored).get(key)?.source {
+            Source::DefaultForRefused(refusal) => Some(refusal.clone()),
+            Source::Default | Source::Stored => None,
+        }
+    }
+
     /// Stores the value `text` writes for the setting `key`, on behalf of
     /// `actor`, an Administrator or a local command, at `at_unix_ms` (UTC
     /// Unix milliseconds). The value and its audit entry commit together;
@@ -304,6 +323,22 @@ impl Settings {
         key: &str,
         text: &str,
     ) -> Result<Outcome, SetError> {
+        self.set_unless(store, actor, at_unix_ms, key, text, || None)
+            .await
+    }
+
+    /// As [`Settings::set`], unless `refusal` says why the value cannot be
+    /// taken. It is asked while no other setting changes, so what it reads of
+    /// them is true until the value is in use.
+    pub async fn set_unless(
+        &self,
+        store: &Arc<Store>,
+        actor: Actor,
+        at_unix_ms: i64,
+        key: &str,
+        text: &str,
+        refusal: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> Result<Outcome, SetError> {
         let Some((&key, slot)) = self.state.registry.slots.get_key_value(key) else {
             return Err(SetError::UnknownKey {
                 key: key.to_owned(),
@@ -318,8 +353,14 @@ impl Settings {
 
         let state = Arc::clone(&self.state);
         let store = Arc::clone(store);
-        self.to_its_end(async move { state.change(&store, actor, at_unix_ms, key, value).await })
-            .await
+        self.to_its_end(async move {
+            let _turn = state.turn.lock().await;
+            if let Some(reason) = refusal() {
+                return Err(SetError::Against { key, value, reason });
+            }
+            state.change(&store, actor, at_unix_ms, key, value).await
+        })
+        .await
     }
 
     /// Runs `work`, whose settings nobody changes meanwhile: what it reads of
@@ -552,6 +593,7 @@ impl State {
         Ok(was_stored)
     }
 
+    /// Stores the value `new` of the setting `key`. The caller holds the turn.
     async fn change(
         &self,
         store: &Store,
@@ -560,7 +602,6 @@ impl State {
         key: &'static str,
         new: Value,
     ) -> Result<Outcome, SetError> {
-        let _turn = self.turn.lock().await;
         let (old, ops) = match self.planned(key, &new)? {
             Planned::Nothing { at_next_start } => {
                 return Ok(Outcome::Unchanged {
