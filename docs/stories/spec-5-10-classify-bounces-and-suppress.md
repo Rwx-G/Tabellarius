@@ -1,0 +1,117 @@
+---
+title: 'Story 5.10: Classify bounces and keep a Suppression list for each identity'
+type: 'feature'
+created: '2026-12-31'
+status: 'ready-for-dev'
+baseline_commit: 'c4bf4a1e'
+route: 'dispatch'
+review_loop_iteration: 0
+context:
+  - '{project-root}/docs/stories/epic-5-context.md'
+  - '{project-root}/docs/stories/spec-5-1-manage-sending-identities.md'
+  - '{project-root}/docs/stories/spec-5-2-queue-outbound-mail-durably.md'
+  - '{project-root}/docs/stories/spec-5-4b-deliver-queued-mail-to-remote-servers.md'
+  - '{project-root}/docs/stories/spec-5-9-attribute-every-bounce.md'
+  - '{project-root}/.claude/rules/derived-not-transcribed.md'
+---
+
+<frozen-after-approval reason="human-owned intent - do not modify unless human renegotiates">
+
+## Intent
+
+**Problem:** An application that keeps writing to dead addresses ruins the reputation of the server, and one that drops an address after a policy refusal loses a good recipient.
+
+**Approach:** One table of codes gives each permanent failure a class. An invalid address goes on the Suppression list of the identity, a policy refusal alerts, anything else only fails. The criteria of story 5.10 in `docs/prd/epics.md` all apply; the decisions below complete them.
+
+## Boundaries & Constraints
+
+**Always:**
+- **Table of classes,** a constant of `queue`, which owns the answers; `identity` owns the lists and gets a cause, never a code to judge. Each row has its class and source: the IANA registry of enhanced status codes, RFC 3463, RFC 7504, RFC 7505.
+  - *Invalid address:* 5.1.1, 5.1.3, 5.1.6, 5.1.10, 5.2.1; the basic code 556 without an enhanced one.
+  - *Policy:* all of 5.7; 5.1.7 and 5.1.8, which are about the sender; any 5xx without an enhanced code before `RCPT`.
+  - *Other:* all the rest, 5.1.2, 5.2.2, 5.4 and a bare 550 included.
+- **Which code counts.** The basic code says whether a reply is permanent: `450 5.1.1` is not, and only fails if the message expires on it. An expiry never suppresses; it is a policy failure when its last answer was, 4.7 included. An enhanced code counts when its class agrees with it, and then wins over the basic one. In a report, `Status` counts, unless it is only `x.0.0` and an `smtp` diagnostic has a better one.
+- **Table of known answers,** a second constant of `queue`, which 5.11 completes: receiver (suffixes of host names, matched on whole labels), code, words the text must hold, cause, URL of the source, day it was read. This story brings the table, its matching and the rows whose cause is a rate: Gmail says 5.2.1 of a disabled account and of one that gets mail too fast. An answer with such a row is *other*. The host is the one the attempt spoke to; for a report, the one it names.
+- **Text can only prevent** a suppression, never cause one, nor an alert.
+- **Invalid only if ours.** It suppresses when the answer is to `RCPT` or to the message, or comes from a report whose final recipient is the one written to. A null MX found by our own lookup is 5.1.10.
+- **Entry:** identity, `AddressKey`, recipient as given, cause, `DeliveryId`, codes, answer (cut as in 5.9a), time. A tag counts: `a+x@` and `a@` are two. The first entry stays: a second bounce changes neither its answer nor its expiry. It is written in the commit that ends the recipient or records the bounce.
+- **Period** of an entry made by a bounce. An audited setting, 1 to 730 days, 180 by default, for all identities. Expiry is the time of the entry plus the setting in force, so a change moves every expiry. Past it an entry counts for nothing, pruned or not; the prune is an op with an absolute cutoff.
+- **Submission.** Looked up at RCPT after the check of the sender and before the limits, by an indexed read: `550 5.7.1`, with the cause and the date of the expiry. It counts in no limit, nor among the refusals that close a session. The others proceed.
+- **Its record.** What was refused is written once, when the transaction ends: with the message if one was accepted, else in a record without message. Without message, one record an hour for each identity and recipient; the metric counts all. Such a record is pruned as the others, from its own time.
+- **Mail already queued** is looked at again before each attempt: a suppressed recipient ends as `suppressed`, without a connection.
+- **Policy alert,** one for each identity, open while one of its messages failed for policy in the last 24 hours. A check every 5 minutes raises, updates and clears it from the Delivery history, so a restart changes nothing. It gives the number, three domains at most and the last code: no address, no text of the receiver.
+- **Deletion of an identity** starts an intent in its batch, whose follow-up in `queue.db` removes the list. Changing nothing when done again, it does not expire. An entry is added under the turn deletions take, so none appears after.
+- **Administrator.** `admin sending-identity suppression list <identity>`, in pages, with a part of an address to search; `suppression remove <identity> <recipient>`. A removal is recorded in the audit log before it takes effect, by identity and the `DeliveryId` that made the entry, never the address.
+
+**Never:**
+- An entry added by hand, imported or shared between identities; suppression for Users.
+- A suspension of an identity for its bounces (epic 8); causes other than a rate, and sentences (5.11); the cause "unsubscribed", which never expires (5.12).
+- An alert for each message or domain; the list held whole in memory.
+
+## I/O & Edge-Case Matrix
+
+| Scenario | Input / State | Expected Output / Behavior | Error Handling |
+|----------|--------------|---------------------------|----------------|
+| Dead address | `550 5.1.1` at RCPT, or in a report | failed, suppressed | N/A |
+| Rate | Gmail, `550 5.2.1` with the words of a rate | failed | N/A |
+| Not a rate | the same words from another host; Gmail, 5.2.1 with other words | failed, suppressed | N/A |
+| Policy | `550 5.7.26` after the message | failed, alert | N/A |
+| Unclear | `550` without a code; 5.2.2; 5.1.2 | failed | N/A |
+| Disagreement | `450 5.1.1`; `550 4.2.1` | retried; failed, class other | N/A |
+| Forwarded | 5.1.1 about another final recipient | failed, not suppressed | N/A |
+| Generic report | `Status: 5.0.0`, diagnostic `550 5.1.1` | suppressed | N/A |
+| Submission | one suppressed of three, in another case | `550` for it, two leave, `suppressed` recorded | N/A |
+| All suppressed | then `DATA` | refused, records without message | N/A |
+| Fifty suppressed | in one transaction | the session stays open | N/A |
+| Removed | then submitted again | accepted | a new bounce adds it again |
+| Not listed | `remove` | nothing changes | says so |
+| Period shortened | 180 to 30 days | older entries count no more | N/A |
+| Identity deleted | then its name is created again | empty list | N/A |
+
+</frozen-after-approval>
+
+## Code Map
+
+- `crates/identity` ops, turn and snapshot of 5.1; `crates/queue` `Outbound::finish`, `AttemptResult`, `delivery_records` of 5.2, bounce op of 5.9
+- `crates/smtp` submission session of 5.3, worker of 5.4; `session.rs` `refuse_recipient`, `RefusedForAList` (told once, when the transaction ends)
+- `crates/types/src/`: `intent.rs` `RANGES`, `alert.rs`, `address_key.rs`, `limits.rs` `SUPPRESSION_LIST_RETENTION`, `lifecycle.rs`
+- `crates/store` `IntentHandler`; `crates/directory` the flow of a new account, as the model; `crates/audit` `record`, for what is no op of `global.db`
+- `crates/admin/src/page.rs`; `crates/tabellarius/src/maintenance.rs`, `settings.rs`, `registry.rs`, `replay_tests.rs`
+
+## Tasks & Acceptance
+
+**Execution:**
+- [ ] `crates/types` -- range and kind of the intent, alert and key, limits, lifecycle event
+- [ ] `crates/identity` -- Suppression lists: ops, table with its cause, lookup, prune; intent
+- [ ] `crates/queue` -- both tables and the classification, a pure function; event and result `suppressed`, records without message and their prune; ops of `identity` in the commits of `finish` and of a bounce
+- [ ] `crates/smtp` -- submission, worker, bounce path
+- [ ] `crates/admin`, `crates/tabellarius` -- routes, commands, setting, check of the alert, wiring
+- [ ] `docs/operations/bounces.md` -- what each class does, with the table of classes; a test compares it with the constant
+- [ ] tests -- each row of the matrix; every row of both tables iterated, at each stage; kill between the deletion and its follow-up; replay, fixtures, fuzz seeds; e2e smoke: a dead address, then its refusal
+- [ ] `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-4 and AD-27
+
+**Acceptance Criteria:**
+- Given each code of the IANA registry kept as a fixture, when it is classified, then it suppresses only if a row says so
+- Given any host and any text, when they are added to an answer, then none that did not suppress does
+- Given a kill at any point around a failure, when the server starts again, then the recipient is failed and suppressed, or neither
+- Given 100,000 entries, when a recipient is submitted, then the lookup uses the index
+
+## Implementation Notes
+
+## Spec Change Log
+
+## Review Triage Log
+
+## Design Notes
+
+- **Needs of 5.2 and 5.4b:** `delivery_records.message` may be null; an index by status and time; the event has the codes and the command they answer, and the one before an expiry has the last answer. `finish` classifies by itself, so its signature stays. Story 5.4b makes every refusal before `MAIL` temporary, so a blocked server shows as an expiry.
+- **Why 5.1.2 does not suppress.** Nobody receives mail for a domain that is gone, so it costs no reputation, while a domain that lapsed for a day would be shut out for 180.
+- **Why a bare 550 does not.** RFC 5321 uses it for a missing mailbox and for policy alike. The price: some large receivers name no code, and their dead addresses keep failing. The history shows them.
+- **For 5.12:** "unsubscribed" is another cause of the same list. It replaces a bounce and has no expiry, so the expiry is computed for the cause of a bounce alone.
+
+## Verification
+
+**Commands:**
+- `sh scripts/check.sh pr` -- expected: exit 0
+- `sh scripts/check.sh kills`, `audit`, `fuzz` -- expected: exit 0
+- `sh tests/e2e/run.sh smoke` -- expected: exit 0

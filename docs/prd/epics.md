@@ -73,9 +73,9 @@ This document provides the complete epic and story breakdown for Tabellarius, de
 - **FR-47: Identity management `MVP-A`** The Administrator can create, suspend and delete Sending identities, each with one or more credentials, allowed sender addresses or patterns within Hosted domains, an optional source IP allowlist, and a type (Transactional identity or List identity).
 - **FR-48: Identity rate limits `MVP-A`** Each Sending identity has limits per minute, per hour and per day and a maximum number of recipients per message, within the server-wide ceiling of FR-39.
 - **FR-49: Bounce attribution `MVP-A`** The system attributes every bounce of a Sending identity's message to that message and recipient, and discards forged bounces.
-- **FR-50: Bounce classification and Suppression list `MVP-A`** Only answers that say the recipient address is invalid (enhanced status codes 5.1.1, 5.1.10, 5.2.1 and the others in a documented table) add the recipient to the Sending identity's Suppression list. Policy and reputation refusals mark the attempt failed and alert the Administrator without suppressing.
+- **FR-50: Bounce classification and Suppression list `MVP-A`** Only answers that say the recipient address is invalid (enhanced status codes 5.1.1, 5.1.10, 5.2.1 and the others in a documented table) add the recipient to the Sending identity's Suppression list, unless a documented answer says that the code is about a rate. Policy and reputation refusals mark the attempt failed and alert the Administrator without suppressing.
 - **FR-51: Delivery history search `MVP-A`** The Administrator can search the Delivery history of any Sending identity by recipient, time and status, and open a Delivery record.
-- **FR-52: List identities `MVP-A`** For a List identity, the system adds one-click unsubscribe headers covered by the DKIM signature, serves the unsubscribe endpoint, honors unsubscribes immediately, and adds unsubscribed recipients to the Suppression list.
+- **FR-52: List identities `MVP-A`** For a List identity, the system adds one-click unsubscribe headers covered by the DKIM signature, serves the unsubscribe endpoint, honors unsubscribes immediately, and adds unsubscribed recipients to the Suppression list, where they do not expire.
 - **FR-53: IMAP access `MVP-A`** Users access their mail over IMAP on implicit-TLS port 993 and on port 143 with mandatory STARTTLS (FR-25), with IMAP4rev1 and IMAP4rev2 and the extensions modern clients rely on: IDLE, CONDSTORE, QRESYNC, MOVE, UIDPLUS, SPECIAL-USE, LIST-EXTENDED, LIST-STATUS, ESEARCH, LITERAL+, NAMESPACE, ID, ENABLE, QUOTA, SORT and THREAD.
 - **FR-54: Multi-Mailbox membership `MVP-A`** A message can belong to several Mailboxes. Copying adds a membership, moving changes it, and expunging removes one membership.
 - **FR-55: Standard keywords and Mailbox roles `MVP-A`** The system uses the registered names for keywords and Mailbox attributes (RFC 9979: `$muted`, `$canunsubscribe`, `$unsubscribed`, `$new`, `$memo` and others; `Scheduled`, `Snoozed`, `Memos`) and the standard roles Inbox, Junk, Sent, Drafts, Trash and Archive.
@@ -149,7 +149,7 @@ This document provides the complete epic and story breakdown for Tabellarius, de
 - **NFR-20: Fail closed.** No configuration, including an invalid or partial one, results in an open relay, unauthenticated access or plaintext authentication.
 - **NFR-21: Least privilege.** The process never runs as root after binding its ports, runs under a hardened service unit, and offers no setting that executes commands.
 - **NFR-22: Third parties.** No mail content, address book or metadata is sent to a third party. The only outside contacts are listed in the Admin console with what each discloses: DNS reputation queries, content digests to shared hash services (FR-36), the ACME certificate authority, DNS provider APIs (opt-in), MTA-STS policy fetches, unsubscribe requests and image fetches made on a User's action, Administrator-configured webhooks, outbound DMARC and TLS-RPT aggregate reports (FR-44), which the Administrator can turn off, and outbound mail delivery itself. No cloud AI, ever.
-- **NFR-23: Retention.** Every store of personal data declares its retention and its deletion path. Defaults: Delivery history 30 days; change log and deletion records 30 days; authentication and security events 6 months with IP addresses pseudonymized after 30 days; rejection log 30 days; sender reputation 180 days; Suppression list entries 180 days; Shadow mode sample until Shadow mode ends; pending Activation links until used or expired, then purged; backups 14 daily copies; mail, calendars and contacts until the User deletes them; per-account spam statistics while the account exists; the Spam metric 400 days.
+- **NFR-23: Retention.** Every store of personal data declares its retention and its deletion path. Defaults: Delivery history 30 days; change log and deletion records 30 days; authentication and security events 6 months with IP addresses pseudonymized after 30 days; rejection log 30 days; sender reputation 180 days; Suppression list entries made by a bounce 180 days, those made by an unsubscribe until an Administrator removes them or the identity is deleted; recipients of a List identity 180 days after its last message to them; Shadow mode sample until Shadow mode ends; pending Activation links until used or expired, then purged; backups 14 daily copies; mail, calendars and contacts until the User deletes them; per-account spam statistics while the account exists; the Spam metric 400 days.
 - **NFR-24: Logs.** Logs are structured, carry no message content and no full addresses at the default level, carry pseudonymized client identifiers, and go to the system journal with a retention the package sets to match NFR-23.
 - **NFR-25: Audit log.** Administrator actions, setting changes, Administrator access to mail content and account security events (FR-21) are written to an append-only audit log viewable in the Admin console. It is tamper-evident through a hash chain with periodic signed checkpoints, so segments past retention can be pruned or pseudonymized without breaking verification. Each checkpoint is also sent to the webhook or external notification address (FR-90), outside the host; without either, the Admin console warns that checkpoints are not anchored off the host. Tamper evidence does not resist root on the host, and the documentation says so. `[ASSUMPTION: hash chain as in Lorica]`
 - **NFR-26: Metrics.** Queue sizes, delivery outcomes, spam verdicts, the Spam metric (`MVP-A+`), authentication failures, connection limits, resource use and internal failures are exported as Prometheus metrics.
@@ -3071,11 +3071,17 @@ So that it sends mail the way any SMTP client does and cannot impersonate other 
 
 **Given** a message with no `From` header or several
 **When** it is submitted
-**Then** it is refused with a clear reason; a message missing `Date` or `Message-ID` gets them added; the `Bcc` header is removed; line endings are normalized to CRLF; the submitting client's IP is not written in the outgoing headers
+**Then** it is refused with a clear reason; a message missing `Date` or `Message-ID` gets them added; the `Bcc` header is removed; the submitting client's IP is not written in the outgoing headers
+**And** a bare CR or LF is refused and closes the session, as on port 25 (FR-25), so only CRLF line endings leave (decision of 2026-12-31: refused, not converted)
+
+**Given** outbound mail that is off (story 5.4)
+**When** a Sending identity submits to a recipient outside the Hosted domains
+**Then** that recipient gets a temporary refusal, since mail accepted then could only expire
 
 **Given** a Sending identity at 30 recipients in the current minute
 **When** it submits one more recipient, or a message with more recipients than its per-message maximum
 **Then** the submission is refused with a temporary error naming the limit; limits count recipients and use the journal counters of `queue.db`, so a restart does not reset them
+**And** a message with more recipients than a minute, an hour or a day allows can never pass, so it is refused for good, naming the limit
 **And** no suspension results from limits alone; suspension follows FR-39 in epic 8
 
 **Given** the NFR-2 inbound burst and sign-in flood on 2 cores
@@ -3093,6 +3099,7 @@ I want queued mail delivered to each recipient's MX with retries, recording ever
 So that my mail arrives and every attempt can be traced.
 
 **Covers:** FR-41 (retries, opportunistic TLS, source address per family, IPv6 excluded while its reverse DNS fails, TLS outcome per attempt), FR-51 (attempt data recorded), NFR-14, NFR-18, NFR-26 (queue sizes, delivery outcomes), AD-10, AD-13, AD-29, AD-30
+**Built in two parts:** 5.4a (outbound stays off until the Preflight passed or its failures were overridden; the watch of the IPv6 reverse DNS), 5.4b (the worker)
 
 **Acceptance Criteria:**
 
@@ -3102,7 +3109,7 @@ So that my mail arrives and every attempt can be traced.
 
 **Given** an attempt
 **When** it ends
-**Then** an `attempt` journal row records the MX host, its address, the source address used, the TLS version and group, the policy used (none in this story), and the remote reply; the Delivery record gets `delivered` (with the remote queue id when given), `deferred`, `bounced_sync` or, at expiry, `expired`
+**Then** an `attempt` journal row for each recipient, try and address tried records the MX host, its address, the source address used, the TLS version and group, the policy used (none in this story), and the remote reply; the Delivery record gets `delivered` (with the remote queue id when given), `deferred`, `bounced_sync` or, at expiry, `expired`
 
 **Given** an opportunistic destination that offers no STARTTLS, or offers only TLS 1.0 or 1.1
 **When** it is delivered
@@ -3131,6 +3138,7 @@ I want every outgoing message of a Hosted domain signed with an Ed25519 and a 20
 So that receivers authenticate my mail and DMARC aligns.
 
 **Covers:** FR-40 (signing, rotation from the CLI and admin API, imported-key flags; the console control is FR-68 in epic 11), CR-5, NFR-17, AD-9, AD-10, AD-13
+**Built in two parts:** 5.5a (the keys, their records, rotation and import), 5.5b (the signature at release)
 
 **Acceptance Criteria:**
 
@@ -3149,7 +3157,7 @@ So that receivers authenticate my mail and DMARC aligns.
 
 **Given** a DKIM key handed in by an importer with its selector
 **When** `identity` validates it
-**Then** its selector is kept; an RSA key shorter than 2048 bits is flagged with a rotation prompt and one shorter than 1,024 bits is flagged as rejected by Gmail; epic 6 calls this function
+**Then** its selector is kept; an RSA key shorter than 2048 bits is reported with its size and not kept, since the cryptographic library cannot sign with it, and the report asks for new keys and says of one shorter than 1,024 bits that Gmail rejects it (decision of 2026-12-31); epic 6 calls this function
 
 **Given** mail from a domain without keys
 **When** it is released
@@ -3162,6 +3170,7 @@ I want delivery to honor a receiver's MTA-STS policy, fetched safely,
 So that my mail is never sent in plaintext or to an impostor when the receiver requires TLS.
 
 **Covers:** FR-41 (MTA-STS `enforce`, `testing` does not block, never plaintext or below TLS 1.2 under policy), NFR-18, NFR-19, NFR-22, CR-1, CR-3 (signed DNS zone for MTA-STS), AD-10, AD-14
+**Built in two parts:** 5.6a (the `fetch` crate and the policies), 5.6b (their enforcement in the worker)
 
 **Acceptance Criteria:**
 
@@ -3197,6 +3206,7 @@ I want delivery to use DANE whenever the receiver publishes DNSSEC-validated TLS
 So that my mail reaches the right server even against a forged certificate.
 
 **Covers:** FR-41 (DANE first, never plaintext or below TLS 1.2 under DANE), FR-7 (DANE disabled with an alert when validation is unavailable), NFR-18, CR-1, CR-3, AD-10, AD-29
+**Built in two parts:** 5.7a (TLSA lookup and certificate check), 5.7b (DANE in the worker)
 
 **Acceptance Criteria:**
 
@@ -3238,7 +3248,8 @@ So that my mail is protected against future decryption without losing deliverabi
 
 **Given** an opportunistic destination (no DANE, no MTA-STS `enforce`, no TLS requirement on the message) whose TLS handshake fails after the classical retry, including one that offers only TLS 1.0 or 1.1
 **When** it is retried
-**Then** one plaintext retry is made, recorded in the Delivery history and remembered like the classical fallback, and TLS 1.0 and 1.1 are never negotiated (NFR-18)
+**Then** one plaintext retry is made and recorded in the Delivery history, and TLS 1.0 and 1.1 are never negotiated (NFR-18)
+**And** it is remembered like the classical fallback only when the peer refused the protocol version; after any other failure the next attempt begins with TLS again, so a handshake that somebody disturbs once does not expose a week of mail (decision of 2026-12-31)
 **And** it never happens under DANE, MTA-STS `enforce` or a TLS requirement, verified by tests for each case
 
 **Given** groups and cipher suites
@@ -3256,6 +3267,7 @@ I want every bounce of my identity's mail matched to the exact message and recip
 So that the Delivery history is truthful and nobody can poison it.
 
 **Covers:** FR-49 (both bullets), NFR-17 (DSN parser fuzz target), CR-1 (RFC 3464), AD-13
+**Built in two parts:** 5.9a (tokens and the reader of reports), 5.9b (keys, return path, the path on port 25 and the Delivery history)
 
 **Acceptance Criteria:**
 
@@ -3293,24 +3305,25 @@ So that my application stops mailing dead addresses without losing good recipien
 **Acceptance Criteria:**
 
 **Given** a documented table of enhanced status codes
-**When** a bounce or synchronous refusal carries 5.1.1, 5.1.10, 5.2.1 or another code the table marks as an invalid address
+**When** a bounce or synchronous refusal carries 5.1.1, 5.1.10, 5.2.1 or another code the table marks as an invalid address, and no row of the decode table of story 5.11 (receiver and words) says that the answer is about a rate, as Gmail's 5.2.1 may be
 **Then** the recipient is added to the Sending identity's Suppression list (`identity`-owned, op-logged, in `queue.db`) with the answer that created it
+**And** the words of an answer can only prevent a suppression, never cause one (decision of 2026-12-31)
 
 **Given** a policy or reputation refusal
 **When** it is classified
 **Then** the attempt is marked failed, the recipient is not suppressed, and an alert is raised through the `AlertSink` for the Administrator
 
-**Given** a Suppression list entry
+**Given** a Suppression list entry made by a bounce
 **When** its configurable period passes [ASSUMPTION: 180 days by default]
 **Then** it is removed by a prune op with an absolute cutoff (NFR-23)
 
 **Given** the Administrator
 **When** they list, search or remove entries from the CLI
-**Then** they see each entry's recipient, cause, creating answer and expiry, removal is audited, and a removed recipient can be submitted to again
+**Then** they see each entry's recipient, cause, creating answer and expiry if it has one, removal is audited, and a removed recipient can be submitted to again
 
 **Given** a submission from a Sending identity to a recipient on its Suppression list
 **When** RCPT is received
-**Then** that recipient is refused with a permanent error naming the suppression, the other recipients proceed, and a `suppressed` Delivery record event records the reason, its cause and its expiry
+**Then** that recipient is refused with a permanent error naming the suppression, the other recipients proceed, and a `suppressed` Delivery record event records the reason, its cause and its expiry if it has one
 
 ### Story 5.11: Search the Delivery history and read a decoded Delivery record
 
@@ -3329,7 +3342,7 @@ So that I can tell why an automated message never arrived.
 **Given** one Delivery record
 **When** it is opened
 **Then** it shows each event and attempt with the receiving host, the source address, the TLS version and group, the policy used (DANE, MTA-STS or none), any classical or plaintext fallback, and the remote answer
-**And** whether the recipient is on the Suppression list, which answer put it there, when the entry expires and how to remove it (UJ-4 edge case)
+**And** whether the recipient is on the Suppression list, which answer or unsubscribe put it there, when the entry expires if it does, and how to remove it (UJ-4 edge case)
 
 **Given** remote answers from Gmail and Microsoft with common codes (rate limiting, policy blocks, unauthenticated sender, TLS required)
 **When** a record is shown
@@ -3353,11 +3366,12 @@ So that my newsletters meet the bulk-sender rules of large receivers.
 **Given** a message from a List identity
 **When** it is released
 **Then** `List-Unsubscribe` (an HTTPS URL on the Web host and a `mailto:` address) and `List-Unsubscribe-Post: List-Unsubscribe=One-Click` are added, both covered by the DKIM signature of Story 5.5, with a token signed per message and recipient under a versioned `identity` key
-**And** a Transactional identity's mail gets no such headers
+**And** they replace those the application wrote itself, while a Transactional identity's mail gets no such headers
 
 **Given** an RFC 8058 one-click POST to the endpoint on the Web host with a valid token
 **When** it is received
 **Then** the recipient is added to that identity's Suppression list at once and the Delivery history records the unsubscribe; a repeated request is idempotent
+**And** the entry does not expire: the application has to ask the person anew, and an Administrator then removes it (decision of 2026-12-31)
 **And** an altered token, or one for another recipient, changes nothing
 
 **Given** the AD-31 state-change guard requires a custom header and a matching `Origin`
@@ -3413,7 +3427,7 @@ So that each User only has to choose a new password and DNS keeps its DKIM selec
 
 **Given** a domain with DKIM enabled in Modoboa
 **When** it is imported
-**Then** its private key and selector go through the `identity` key validation of epic 5, the selector is kept, and keys shorter than 2048 bits, and those shorter than 1024 bits, get their FR-40 flags in the report
+**Then** its private key and selector go through the `identity` key validation of epic 5, and the selector is kept; an RSA key shorter than 2048 bits is not imported, and the report names it with its size, says of one shorter than 1024 bits that Gmail rejects it, and asks for new keys whose records are published before the Cutover (FR-40)
 
 **Given** Hosted domains need `postmaster` and `abuse` routing (FR-9)
 **When** the source has no Alias for them
@@ -4045,8 +4059,8 @@ So that my mail leaves through my own server under addresses I am allowed to use
 
 **Given** an accepted message without `Date` or `Message-ID`
 **When** it is processed
-**Then** the missing header is added (`Message-ID` with the Send-as domain `[ASSUMPTION]`), the `Bcc` header is removed, line endings are normalized to CRLF so no bare CR or LF leaves the server, and the submitting client's IP address appears in no outgoing header `[ASSUMPTION: the Received header added names the submission host without the client address]`
-**And** a PR-tier test feeds a `BDAT` body with bare LF and bare CR and checks the queued body is CRLF-only
+**Then** the missing header is added (`Message-ID` with the Send-as domain `[ASSUMPTION]`), the `Bcc` header is removed, and the submitting client's IP address appears in no outgoing header `[ASSUMPTION: the Received header added names the submission host without the client address]`
+**And** a bare CR or LF is refused, as for Sending identities (story 5.3): a PR-tier test feeds a `BDAT` body with each and checks that nothing is queued
 
 **Given** an accepted message with local and external recipients
 **When** it is committed
@@ -5302,7 +5316,7 @@ So that I can answer "why did this mail not arrive" in a few clicks.
 **Given** the Delivery history screen of an identity
 **When** an Administrator searches by recipient, time and status and opens a Delivery record
 **Then** the record shows each attempt with the receiving host, source address, TLS details, policy used and the decoded remote answer (FR-51)
-**And** for a suppressed recipient it shows the answer that created the entry and its expiry
+**And** for a suppressed recipient it shows the answer or unsubscribe that created the entry and its expiry if it has one
 
 **Given** the Suppression list screen
 **When** an Administrator searches and removes an entry
@@ -5315,7 +5329,7 @@ So that I can answer "why did this mail not arrive" in a few clicks.
 
 **Given** the DKIM keys screen
 **When** an Administrator rotates a domain's keys
-**Then** the new selectors and their DNS records are shown, and imported RSA keys under 2048 bits carry the rotation prompt and those under 1024 bits the Gmail rejection flag (FR-40)
+**Then** the new selectors and their DNS records are shown, and a domain whose imported RSA key was too short to be kept is shown without an RSA key, with the action that creates one (FR-40)
 
 **Given** the rejection log screen
 **When** an Administrator searches it by time, sender, recipient or reason

@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-06-2026 23:30
-last_updated: 12-27-2026 12:00
+last_updated: 12-31-2026 21:20
 project: Tabellarius
 project_key: NOKEY
 tracking_system: file-system
@@ -108,19 +108,19 @@ development_status:
   4-16-label-the-shadow-sample-in-a-minimal-admin-view: done
   epic-4-retrospective: optional
 
-  epic-5: backlog
-  5-1-manage-sending-identities-and-their-credentials: backlog
-  5-2-queue-outbound-mail-durably-through-delivery-submit: backlog
-  5-3-accept-submissions-from-sending-identities-on-ports-465-and: backlog
-  5-4-deliver-queued-mail-to-remote-servers-with-retries: backlog
-  5-5-sign-outgoing-mail-with-ed25519-and-rsa-dkim-keys: backlog
-  5-6-enforce-mta-sts-through-the-one-fetcher: backlog
-  5-7-authenticate-receivers-with-dane: backlog
-  5-8-offer-post-quantum-tls-with-a-classical-fallback-and-an-oppo: backlog
-  5-9-attribute-every-bounce-to-its-message-and-recipient: backlog
-  5-10-classify-bounces-and-keep-a-suppression-list-per-identity: backlog
-  5-11-search-the-delivery-history-and-read-a-decoded-delivery-reco: backlog
-  5-12-add-one-click-unsubscribe-for-list-identities: backlog
+  epic-5: in-progress
+  5-1-manage-sending-identities-and-their-credentials: in-progress
+  5-2-queue-outbound-mail-durably-through-delivery-submit: in-progress
+  5-3-accept-submissions-from-sending-identities-on-ports-465-and: ready-for-dev
+  5-4-deliver-queued-mail-to-remote-servers-with-retries: in-progress
+  5-5-sign-outgoing-mail-with-ed25519-and-rsa-dkim-keys: ready-for-dev
+  5-6-enforce-mta-sts-through-the-one-fetcher: in-progress
+  5-7-authenticate-receivers-with-dane: in-progress
+  5-8-offer-post-quantum-tls-with-a-classical-fallback-and-an-oppo: ready-for-dev
+  5-9-attribute-every-bounce-to-its-message-and-recipient: in-progress
+  5-10-classify-bounces-and-keep-a-suppression-list-per-identity: ready-for-dev
+  5-11-search-the-delivery-history-and-read-a-decoded-delivery-reco: ready-for-dev
+  5-12-add-one-click-unsubscribe-for-list-identities: ready-for-dev
   epic-5-retrospective: optional
 
   epic-6: backlog

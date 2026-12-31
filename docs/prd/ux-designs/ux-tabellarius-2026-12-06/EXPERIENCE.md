@@ -241,7 +241,7 @@ Levels and fix actions are [ASSUMPTION] where the source does not set them.
 | Free-space reserve reached: inbound mail and uploads refused temporarily (FR-64) | Failing | Free space or grow the volume |
 | Clock drift (FR-2, FR-90) | Failing | Fix time synchronization; re-run the check |
 | DANE disabled, no DNSSEC-validating resolver (FR-7) | Warning | Configure a validating resolver |
-| Imported DKIM key shorter than 2048 bits; under 1024 bits it is rejected by Gmail (FR-40) | Warning; Failing under 1024 bits | Rotate the key |
+| Hosted domain without an RSA DKIM key, because the imported one was shorter than 2048 bits and not kept (FR-40) | Warning | Create the missing key and publish its record |
 | Master key rotation not complete until a new Recovery bundle is verified (FR-3) | Warning | CLI-equivalent hint for bundle export and `tabellarius keys verify-recovery` |
 | Overridden Preflight check (FR-2) | Warning | Re-run the check |
 | Audit checkpoints not anchored off the host (NFR-25) | Warning | Add a webhook or an external notification address |
@@ -498,7 +498,7 @@ Steps 1 to 4 are drawn in [key-console-overview](mockups/key-console-overview.ht
 3. He opens the Delivery record from the row link; focus moves to the drawer title.
 4. **Climax:** the record shows each attempt, receiving server, source address, TLS details and the policy used (DANE, MTA-STS or none), and the answer in plain language: "Gmail rate-limited this sender. Retry scheduled at 14:05.", then the final delivery.
 
-Failure: the address bounced before. The record says it is on the Suppression list, which answer put it there, when it expires, and offers Remove.
+Failure: the address bounced before. The record says it is on the Suppression list, which answer or unsubscribe put it there, when it expires if it does, and offers Remove.
 
 ### UJ-5. Romain gives a shop its own address, then kills it (MVP-A+)
 
