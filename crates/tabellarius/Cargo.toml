@@ -58,6 +58,8 @@ zeroize.workspace = true
 [dev-dependencies]
 base64.workspace = true
 rcgen.workspace = true
+# Reads the MTA-STS policy the server publishes.
+tabellarius-fetch.workspace = true
 # What the tests of the IMAP server share reads messages.
 tabellarius-mime.workspace = true
 # The clients of the tests have addresses that are not public.

@@ -2266,6 +2266,7 @@ dependencies = [
  "tabellarius-directory",
  "tabellarius-dns",
  "tabellarius-dnscheck",
+ "tabellarius-fetch",
  "tabellarius-http",
  "tabellarius-imap",
  "tabellarius-mime",
@@ -2474,6 +2475,20 @@ name = "tabellarius-dnscheck"
 version = "0.1.0"
 dependencies = [
  "tabellarius-dns",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "tabellarius-fetch"
+version = "0.1.0"
+dependencies = [
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "tabellarius-dns",
+ "tabellarius-tls",
  "tabellarius-types",
  "thiserror",
  "tokio",

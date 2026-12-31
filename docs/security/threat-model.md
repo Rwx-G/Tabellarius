@@ -240,6 +240,17 @@ Not protected:
 - A peer with many addresses can take every connection, or fill the share of the spool, and take each again when it ends. Mail then waits at its senders.
 - A sender that leaves before the answer, since a commit may take longer than the ten minutes it waits, or whose connection breaks then, does not know that its message was stored and sends it again: the User has it twice.
 
+## Requests to URLs from outside
+
+The attacker publishes a URL, the DNS of its host and what it answers, or is on the path to it. The one client for such URLs is `crates/fetch`; so far it only reads MTA-STS policies, and nothing calls it before mail goes out.
+
+- **No way inside.** A request goes to port 443 of a named host, over TLS. The name is resolved once, every address is checked, and one that is refused refuses them all: private, loopback, link-local and reserved ones, IPv4 addresses written as IPv6 or carried in it, and the metadata services of the clouds, on public addresses too. Only a checked address can be dialed, so a DNS that answers something else a moment later changes nothing. A redirect is checked as a first URL is. No setting lets an address through.
+- **Little to send, little to take.** A request has no cookie, no `Referer` and no version of the server. The time of all redirects together, the header, the body, all the bytes of an answer, the addresses dialed for one host and the requests at once are bounded (`FETCH*` in `crates/types/src/limits.rs`).
+- **A policy in force is not talked away.** Whoever is on the path can hide the DNS record, cut the connection or show another certificate. None of it ends a policy that was fetched: it is applied until it expires, and only a valid one, over a verified connection, takes its place. It is fetched again at half of its time at the latest, so that one cut fetch does not end it. One that cannot be read from where it is kept is an error, not the absence of a policy, and neither is a fault of this server, as a missing file of certification authorities.
+- **What is disclosed.** The host `mta-sts.` of a domain learns that this server has mail for it, and its address. No policy is refreshed for a domain nobody writes to.
+
+Not protected: the first mail to a domain, when the record is hidden from the start and its zone is not signed; nothing tells then that there is a policy. An address that is public by its number and leads inside by the routes of the host, or a NAT64 prefix of the network of the host itself: the server cannot know them.
+
 ## Mail clients
 
 The attackers are anyone on the Internet who reaches ports 993 and 143, whoever reads or writes on the path of a client, and a User who tries to take more than their share.
@@ -507,6 +518,7 @@ Not protected:
 - `crates/auth/src/lib.rs`: what a sign-in, a link and the journal promise. `crates/auth/src/limiter.rs`: what is counted, and what is forgotten.
 - `crates/mime/src/html/`, `crates/mime/src/css/`: what is kept of a page, and how.
 - `crates/dns/src/lib.rs`: what each kind of answer means.
+- `crates/fetch/src/lib.rs`: where a request goes, and when a policy is fetched again.
 - `crates/smtp/src/lib.rs`: what ends a session, what a reply promises, what is logged.
 - `crates/sandbox/src/confinement.rs`: the steps of the confinement and the calls that are left.
 - `crates/tls/src/lib.rs`: the policy, how a certificate is chosen, outgoing connections.

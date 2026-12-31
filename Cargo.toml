@@ -112,6 +112,7 @@ tabellarius-delivery = { path = "crates/delivery" }
 tabellarius-directory = { path = "crates/directory" }
 tabellarius-dns = { path = "crates/dns" }
 tabellarius-dnscheck = { path = "crates/dnscheck" }
+tabellarius-fetch = { path = "crates/fetch" }
 tabellarius-http = { path = "crates/http" }
 tabellarius-imap = { path = "crates/imap" }
 tabellarius-mime = { path = "crates/mime" }
@@ -200,6 +201,9 @@ overflow-checks = true
 overflow-checks = true
 
 [profile.release.package.tabellarius-content]
+overflow-checks = true
+
+[profile.release.package.tabellarius-fetch]
 overflow-checks = true
 
 [profile.release.package.tabellarius-imap]
