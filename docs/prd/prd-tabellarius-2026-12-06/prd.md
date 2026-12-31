@@ -77,7 +77,7 @@ All journeys use the author, Romain, as protagonist except UJ-8. They are derive
   - **Path:** in the Admin console he opens the forge's Sending identity, filters the Delivery history by recipient, and opens the Delivery record.
   - **Climax:** the record shows the attempt, the receiving server, the source address used, the TLS details and the remote answer decoded in plain language ("Gmail rate-limited this sender, retry scheduled at 14:05"), then the final delivery.
   - **Resolution:** he knows whether to wait, fix DNS, or tell the user to check spam.
-  - **Edge case:** the address had bounced before; the record says whether the recipient is on the Suppression list, which answer put it there, when the entry expires, and how to remove it.
+  - **Edge case:** the address had bounced before; the record says whether the recipient is on the Suppression list, which answer or unsubscribe put it there, when the entry expires if it does, and how to remove it.
 
 - **UJ-5. Romain gives a shop its own address, then kills it.** `MVP-A+`
   - **Entry state:** Romain is signed in to the Account portal.
@@ -497,7 +497,7 @@ Users and Sending identities submit mail on implicit-TLS port 465 and on port 58
 
 - The envelope sender and the `From` address must be a Send-as address of the authenticated User, or a configured sender of the Sending identity.
 - Malformed messages (no or several `From` headers) are refused with a clear reason; missing `Date` and `Message-ID` are added.
-- The `Bcc` header is removed; outgoing data is normalized to CRLF line endings, so the server never sends a bare CR or LF.
+- The `Bcc` header is removed; a submission with a bare CR or LF is refused (FR-25), so the server never sends one.
 - The submitting client's IP address is removed from the outgoing headers by default.
 
 #### FR-39: Outbound abuse control `MVP-A`
@@ -514,7 +514,7 @@ The system limits outbound mail per Mailbox account and for the whole server, an
 
 The system signs outgoing mail of every Hosted domain with an Ed25519 key and a 2048-bit RSA key, and the Administrator can rotate keys from the Admin console.
 
-- Keys imported from Modoboa keep their selectors, so DNS does not change at Cutover; imported RSA keys shorter than 2048 bits are flagged with a rotation prompt, and keys shorter than 1024 bits are flagged as rejected by Gmail.
+- Keys imported from Modoboa keep their selectors, so DNS does not change at Cutover; imported RSA keys shorter than 2048 bits are reported and not kept, since the cryptographic library cannot sign with them, and the report asks for new keys; it says of keys shorter than 1024 bits that Gmail rejects them.
 
 #### FR-41: Delivery and transport security `MVP-A`
 
@@ -584,9 +584,9 @@ The system attributes every bounce of a Sending identity's message to that messa
 
 #### FR-50: Bounce classification and Suppression list `MVP-A`
 
-Only answers that say the recipient address is invalid (enhanced status codes 5.1.1, 5.1.10, 5.2.1 and the others in a documented table) add the recipient to the Sending identity's Suppression list. Policy and reputation refusals mark the attempt failed and alert the Administrator without suppressing.
+Only answers that say the recipient address is invalid (enhanced status codes 5.1.1, 5.1.10, 5.2.1 and the others in a documented table) add the recipient to the Sending identity's Suppression list, unless a documented answer says that the code is about a rate. Policy and reputation refusals mark the attempt failed and alert the Administrator without suppressing.
 
-- Each Suppression list entry records the answer that created it and expires after a configurable period. `[ASSUMPTION: 180 days]`
+- Each Suppression list entry made by a bounce records the answer that created it and expires after a configurable period. `[ASSUMPTION: 180 days]` One made by an unsubscribe does not expire (FR-52).
 - The Administrator can view, search and remove entries. A submission to a suppressed recipient is refused with the reason recorded in the Delivery history.
 
 #### FR-51: Delivery history search `MVP-A`
@@ -602,6 +602,8 @@ For a List identity, the system adds one-click unsubscribe headers covered by th
 
 - The endpoint is served on the Web host from MVP-A, before the Webmail exists.
 - Unsubscribe tokens are signed per message and recipient, so a third party cannot unsubscribe someone else; repeated requests are idempotent.
+- An unsubscribe does not expire: the application has to ask the person anew, and an Administrator then removes the entry.
+- The headers replace those the application wrote itself.
 - `mailto:` unsubscribe requests are honored the same way.
 - Complaint rates and unsubscribe links in the message body remain the sending application's responsibility (CR-5).
 
@@ -972,7 +974,7 @@ Measured on the reference load unless stated: 50 Mailbox accounts of 10,000 to 5
 ### 5.4 Privacy
 
 - **NFR-22: Third parties.** No mail content, address book or metadata is sent to a third party. The only outside contacts are listed in the Admin console with what each discloses: DNS reputation queries, content digests to shared hash services (FR-36), the ACME certificate authority, DNS provider APIs (opt-in), MTA-STS policy fetches, unsubscribe requests and image fetches made on a User's action, Administrator-configured webhooks, outbound DMARC and TLS-RPT aggregate reports (FR-44), which the Administrator can turn off, and outbound mail delivery itself. No cloud AI, ever.
-- **NFR-23: Retention.** Every store of personal data declares its retention and its deletion path. Defaults: Delivery history 30 days; change log and deletion records 30 days; authentication and security events 6 months with IP addresses pseudonymized after 30 days; rejection log 30 days; sender reputation 180 days, counted from the vote of each account; Suppression list entries 180 days; Shadow mode sample until Shadow mode ends; pending Activation links until used or expired, then purged; backups 14 daily copies; mail, calendars and contacts until the User deletes them; per-account spam statistics while the account exists; the Spam metric 400 days.
+- **NFR-23: Retention.** Every store of personal data declares its retention and its deletion path. Defaults: Delivery history 30 days; change log and deletion records 30 days; authentication and security events 6 months with IP addresses pseudonymized after 30 days; rejection log 30 days; sender reputation 180 days, counted from the vote of each account; Suppression list entries made by a bounce 180 days, those made by an unsubscribe until an Administrator removes them or the identity is deleted; recipients of a List identity 180 days after its last message to them; Shadow mode sample until Shadow mode ends; pending Activation links until used or expired, then purged; backups 14 daily copies; mail, calendars and contacts until the User deletes them; per-account spam statistics while the account exists; the Spam metric 400 days.
 - **NFR-24: Logs.** Logs are structured, carry no message content and no full addresses at the default level, carry pseudonymized client identifiers, and go to the system journal with a retention the package sets to match NFR-23.
 
 ### 5.5 Observability and audit
@@ -1168,7 +1170,7 @@ The brief's risks stand (ActiveSync patents and client churn, upstream relicensi
 - FR-39 - limits in recipients: Mailbox account 30 per minute, 300 per hour, 1,000 per day, 100 per message; server ceiling 2,000 per hour; 500 per day during the first 14 days; suspension after 5 messages at the reject threshold or 50 refused submissions within an hour.
 - FR-41 - post-quantum fallback remembered 7 days per destination.
 - FR-48 - Sending identity limits in recipients: 30 per minute, 300 per hour, 1,000 per day, 50 per message.
-- FR-50 - Suppression list entries expire after 180 days.
+- FR-50 - Suppression list entries made by a bounce expire after 180 days.
 - FR-51 - Delivery history retention configurable up to 90 days.
 - FR-53 - new mail visible in the Gmail app within 1 minute.
 - FR-56 - iOS profile download link valid 10 minutes.

@@ -8,10 +8,14 @@ The owner's applications send through Sending identities, with credentials, allo
 
 ## Order
 
-1. 5.1 (Sending identities, crate `identity`) and 5.2 (`delivery::submit`, outbound queue), in parallel once one commit gives `types` the id of a Sending identity and its op family. The crate `fetch` and the parser of policies, first half of 5.6, need no story.
-2. 5.3 (submission, after 5.1 and 5.2), 5.4 (outbound worker, after 5.2) and the DKIM keys of 5.5 (after 5.1), in parallel. The signature of 5.5 waits for the release step of 5.4.
-3. Two lanes. Transport: 5.6 (MTA-STS), 5.7 (DANE), 5.8 (post-quantum and fallbacks), one after the other: all change the policy choice of the worker and the TLS client, and 5.8 proves that nothing falls back under the two others. Bounces: 5.9 (attribution, after 5.4 and 5.5), then 5.10 (classification and suppression, after 5.3 too).
-4. 5.11 (search and decoded record, after 5.8 and 5.10) and 5.12 (one-click unsubscribe, after 5.5, 5.9 and 5.10), in parallel.
+Stories 5.4, 5.5, 5.6, 5.7 and 5.9 are built in two parts, a and b; the specs of 5.7b and 5.9b have no letter in their file names.
+
+1. No worker needed, in parallel: 5.1 (Sending identities), 5.2 (queue; after the one commit of 5.1 that gives `types` the id and the op family), 5.4a (outbound gate), 5.6a (`fetch` and policies), 5.7a (TLSA), 5.9a (tokens and reports). 5.6a and 5.7a both change `ClientTls`: the second to land follows the first.
+2. In parallel: 5.3 (submission, after 5.1, 5.2 and 5.4a), 5.4b (worker, after 5.2 and 5.4a), 5.5a (DKIM keys, after 5.1).
+3. Two lanes, each in its order:
+   - Transport: 5.6b, 5.7b, 5.8. All change the transport decision, and 5.8 proves that nothing falls back under the two others.
+   - Release and bounces: 5.5b (after 5.5a), 5.9b, 5.10 (after 5.3 too). The first two change the release step.
+4. In parallel: 5.11 (after 5.8 and 5.10; its catalog in a first commit that 5.12 uses) and 5.12 (after 5.5b, 5.9b and 5.10).
 
 ## What is there to extend
 
@@ -26,30 +30,25 @@ The owner's applications send through Sending identities, with credentials, allo
 ## Requirements & Constraints
 
 - **No lost mail:** body and entry are durable before `250`, and a kill neither loses nor queues a message twice. Retries at 5, 15 and 30 minutes, 1 hour, then every 2 hours, for 5 days unless the identity says otherwise.
-- **No open relay:** no `AUTH` before TLS, envelope sender and `From` among the allowed senders, a listener that is badly configured does not open.
-- **Limits** count recipients, survive a restart, refuse temporarily and never suspend. A submission is answered within 1 second under the inbound burst.
+- **No open relay:** no `AUTH` before TLS, envelope sender and `From` among the allowed senders, a listener that is badly configured does not open. While outbound is off, a remote recipient gets a temporary refusal.
+- **Limits** count recipients, survive a restart, refuse temporarily and never suspend; a message that can never pass is refused for good. A submission is answered within 1 second under the inbound burst.
 - **Never below a policy:** under DANE, MTA-STS `enforce` or a TLS requirement, no plaintext and nothing under TLS 1.2. TLS 1.0 and 1.1 are never negotiated. Every downgrade is in the Delivery history.
-- **Bounces:** a forged one changes nothing and is counted. Only answers about an invalid address suppress; a policy refusal alerts. Nobody is sent a report for the mail of an identity.
-- **Privacy:** no full address in logs or metrics; every contact with the outside, delivery included, has its egress entry. Delivery history 30 days (90 at most), suppressions 180.
+- **Bounces:** a forged one changes nothing and is counted. Only answers about an invalid address suppress, and words can prevent that but never cause it; a policy refusal alerts. Nobody is sent a report for the mail of an identity.
+- **Privacy:** no full address in logs or metrics; every contact with the outside, delivery included, has its egress entry. The subject is not stored. Delivery history 30 days (90 at most), suppressions by a bounce 180; an unsubscribe does not expire.
 - **Untrusted bytes:** replies, reports, policies and tokens have limits in `types::limits`; the report and policy parsers get fuzz targets. Every pool and cache has its row in the memory budget.
 
 ## Technical Decisions
 
-- **Ownership:** `identity` owns identities, DKIM keys and token key rings (`global.db`) and the Suppression lists (`queue.db`); `queue` owns entries and Delivery records (op-logged), attempts, fallback memory and counters (journal). `auth` alone writes credentials. What touches both databases is an intent, never one batch.
-- **Release:** the worker in `smtp` builds the outgoing form at release: return path, List headers, then both DKIM signatures, last. Return path and unsubscribe token are of one recipient, so identity mail goes out as one transaction and List mail as one signed copy for each recipient.
+- **Ownership:** `identity` owns identities, DKIM keys and token key rings (`global.db`), the Suppression lists and the known recipients of List mail (`queue.db`); `queue` owns entries, Delivery records and their events (op-logged), attempts, kept policies, fallback memory and counters (journal). `auth` alone writes credentials. What touches both databases is an intent, never one batch.
+- **Answers:** `queue` holds what is known of remote answers: the table of classes and the table of known answers of a receiver. 5.10 brings both, with the rows about a rate; 5.11 adds the other rows and their sentences. No other crate has a copy.
+- **Attempts:** one journal row for each `DeliveryId`, try and number within the try, with a versioned `detail` that 5.6b, 5.7b and 5.8 extend. It lives as long as its record.
+- **`store` alters no table,** so each has its columns and indexes from the start, and a versioned `detail` for what comes later.
+- **Release:** the worker in `smtp` builds the outgoing form at each attempt: return path, List headers, then both DKIM signatures, last. Return path and unsubscribe token are of one recipient, so identity mail goes out as one transaction and one signed copy for each recipient.
 - **RCPT on port 25:** a structurally valid token is looked at before recipient resolution; the rest resolves as before. It fits the 64 bytes of a local part.
-- **Policy choice:** DANE, then MTA-STS `enforce`, then opportunistic. Only `Secure` answers count for DANE. The classical retry is for failures a list of groups can cure; a refusal of the protocol version goes straight to the plaintext retry, where that is allowed (spike S3).
+- **Policy choice:** DANE, then MTA-STS `enforce`, then opportunistic. Only `Secure` answers count for DANE; a TLSA lookup that fails while validation works defers. Without a policy, neither the certificate nor the signature of the handshake is checked.
+- **Fallbacks:** the classical retry is for failures a list of groups can cure; a refusal of the protocol version goes straight to the plaintext retry, where that is allowed (spike S3), and is the only failure after which plaintext is remembered.
 - **Edges:** `queue` never calls `delivery`; `http` has no edge to `queue`, `smtp` none to `dnscheck`: the binary injects both. A new edge changes `layers.toml` and the spine together.
 - **Administrator actions** are CLI commands through handlers of `admin`, audited, which the console of epic 11 reuses.
-
-## To settle in the stories
-
-- 5.1: the login of a Sending identity; its queue expiry, missing from its attributes. Removing its Suppression list waits for 5.10, dropping its late bounces for 5.9.
-- 5.4: outbound stays off until the Preflight passed or its failure was overridden on record; no story of the epic says so.
-- 5.5: which crate signs: the fork `mail-auth-tab` is open to `dns` and `spam` alone.
-- 5.7: a TLSA lookup that fails while validation works must defer the mail, or whoever blocks the answer turns DANE off.
-- 5.10: the record of a recipient refused at RCPT, before there is a message.
-- 5.12: how long unsubscribe tokens and their keys live, since Delivery records are pruned; the shared catalog, which Rust cannot read before 11.1.
 
 ## Left to later epics
 
