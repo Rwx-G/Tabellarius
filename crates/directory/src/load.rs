@@ -7,10 +7,10 @@ use tabellarius_types::address::{Address, InvalidAddress};
 use tabellarius_types::host::{DomainName, InvalidDomainName};
 use tabellarius_types::id::{AccountId, AliasId};
 use tabellarius_types::limits::ACCOUNT_QUOTA_MAX_BYTES;
+use tabellarius_types::mta_sts::MtaStsMode;
 
 use crate::accounts::account_id;
 use crate::aliases::alias_id;
-use crate::mta_sts::MtaStsMode;
 use crate::snapshot::{Account, Alias, Contents, Domains, MtaStsModes, is_reserved};
 
 /// The directory cannot be loaded, so the server must not start.

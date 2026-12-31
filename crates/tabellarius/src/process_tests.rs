@@ -50,7 +50,7 @@ use tabellarius_alert::Alerts;
 use tabellarius_config::{Range, SetError, Setting, Settings, Value};
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
 use tabellarius_delivery::{Delivery, FanOut, IncomingMessage, Recipient, ReturnPath};
-use tabellarius_directory::{Directory, MtaStsMode};
+use tabellarius_directory::Directory;
 use tabellarius_queue::{
     Envelope, Findings, InboundId, InboundMessage, Outcome, Recipient as EnvelopeRecipient,
     Target as InboundTarget,
@@ -79,6 +79,7 @@ use tabellarius_types::limits::{
     SMTP_MESSAGE_SIZE_MIN_BYTES, STARTUP_DEADLINE, WEB_CONNECTIONS_PER_ADDRESS_MAX,
     WEB_IDLE_TIMEOUT,
 };
+use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

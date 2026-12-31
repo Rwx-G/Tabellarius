@@ -7,9 +7,9 @@ use std::sync::Arc;
 use tabellarius_types::address::{Address, split_tag, unquoted};
 use tabellarius_types::host::{DomainName, HostSet, InvalidDomainName};
 use tabellarius_types::id::{AccountId, AliasId};
+use tabellarius_types::mta_sts::MtaStsMode;
 
 use crate::accounts::AccountState;
-use crate::mta_sts::MtaStsMode;
 
 /// The local parts every Hosted domain has, which nobody can take away
 /// (RFC 5321, section 4.5.1; RFC 2142).

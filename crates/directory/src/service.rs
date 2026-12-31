@@ -12,6 +12,7 @@ use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostRole, HostSet};
 use tabellarius_types::id::{AccountId, AliasId};
+use tabellarius_types::mta_sts::MtaStsMode;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -19,7 +20,6 @@ use crate::account_store::{CreateAccountStore, NewAccountStore, intent_id};
 use crate::accounts::{self, AccountChange, AccountState, Asked, Next};
 use crate::aliases::{self, AliasChange};
 use crate::load::{self, LoadError};
-use crate::mta_sts::MtaStsMode;
 use crate::ops::{Change, DirectoryError, DirectoryFamily, DirectoryOp, Refusal, Rules, UsageHook};
 use crate::snapshot::{Account, Contents, Domains, Snapshot};
 
