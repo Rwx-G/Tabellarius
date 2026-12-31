@@ -62,7 +62,7 @@ pub(crate) struct OpenShadow {
 pub(crate) struct ShadowSlot {
     open: Mutex<Option<OpenShadow>>,
     /// Held by each write, and alone by a beginning and an end.
-    uses: Arc<RwLock<()>>,
+    pub(crate) uses: Arc<RwLock<()>>,
     /// Held while the sample is opened or taken away.
     opening: Arc<AsyncMutex<()>>,
     /// The database of the mode that ended last, while something reads it.

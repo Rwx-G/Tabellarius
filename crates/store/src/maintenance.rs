@@ -426,34 +426,16 @@ impl Store {
             }
             Err(error) => report.fail(MaintenanceStep::JournalCommit, None, error),
         }
-        let databases = state.databases();
+        let databases = state.mail_databases();
         for database in &databases {
-            let job = Arc::clone(&state);
-            let subject = Arc::clone(database);
-            let recorded = self
-                .pool
-                .run(move |on_pool| {
-                    freshness::record_progress(
-                        on_pool,
-                        &job,
-                        &subject,
-                        freshness::Recording::WhenDue,
-                    )
-                })
-                .await;
-            if let Err(error) = recorded {
-                report.fail(
-                    MaintenanceStep::FreshnessRecord,
-                    Some(database.name()),
-                    error,
-                );
-            }
-            report.freshness_records_failed += database.freshness.take_failed_records();
+            self.maintain_freshness(&state, database, &mut report).await;
         }
         for database in &databases {
             self.maintain_rows(&state, database, alerts, &settings, &mut report)
                 .await;
         }
+        self.maintain_sample(&state, alerts, &settings, &mut report)
+            .await;
         self.maintain_server_keys(&state, &settings, &mut report)
             .await;
         for database in &databases {
@@ -480,6 +462,54 @@ impl Store {
         Ok(report)
     }
 
+    /// The steps of the sample of Shadow mode, when it is open. Nothing holds it
+    /// during those of the others, which may take long: a mode that begins waits
+    /// until nobody has the sample of the one before. The end of the mode waits for
+    /// these.
+    async fn maintain_sample(
+        &self,
+        state: &Arc<OpenState>,
+        alerts: &dyn AlertSink,
+        settings: &MaintenanceSettings,
+        report: &mut MaintenanceReport,
+    ) {
+        if self.shadow_mark().is_none() {
+            return;
+        }
+        // It may have ended since.
+        let Ok((_in_use, open)) = self.use_shadow().await else {
+            return;
+        };
+        self.maintain_freshness(state, &open.database, report).await;
+        self.maintain_rows(state, &open.database, alerts, settings, report)
+            .await;
+    }
+
+    /// Records how far `database` is, when that is due.
+    async fn maintain_freshness(
+        &self,
+        state: &Arc<OpenState>,
+        database: &Arc<Database>,
+        report: &mut MaintenanceReport,
+    ) {
+        let job = Arc::clone(state);
+        let subject = Arc::clone(database);
+        let recorded = self
+            .pool
+            .run(move |on_pool| {
+                freshness::record_progress(on_pool, &job, &subject, freshness::Recording::WhenDue)
+            })
+            .await;
+        if let Err(error) = recorded {
+            report.fail(
+                MaintenanceStep::FreshnessRecord,
+                Some(database.name()),
+                error,
+            );
+        }
+        report.freshness_records_failed += database.freshness.take_failed_records();
+    }
+
     /// Retention, pruning and blob collection on `database`.
     async fn maintain_rows(
         &self,
@@ -490,14 +520,6 @@ impl Store {
         report: &mut MaintenanceReport,
     ) {
         let name = database.name();
-        // The end of the mode waits for it, or it finds the mode ended.
-        let _in_use = match name {
-            DatabaseName::Shadow => match self.use_shadow().await {
-                Ok((in_use, open)) if Arc::ptr_eq(&open.database, database) => Some(in_use),
-                _ => return,
-            },
-            _ => None,
-        };
         #[cfg(any(test, feature = "test-families"))]
         let thresholds = *lock(&state.alert_thresholds);
         #[cfg(not(any(test, feature = "test-families")))]
