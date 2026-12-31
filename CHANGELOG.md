@@ -98,6 +98,7 @@ Author: Romain G.
 ### Fixed
 
 - A change of a domain, an account or an Alias whose commit fails without telling whether it is stored is answered so, and no longer "not changed". An account it suspends or closes is stopped at once, until the next start tells.
+- The help of `tabellarius admin account`, `account app-password`, `alias` and `spam` says again what goes to the audit log, and that `spam rejections` lists what agrees to every option.
 - A stop no longer runs into its deadline when many accounts are open: their databases close at once instead of one after the other, and a mail client or a server that does not close its connection holds it up for a quarter of a second at the most.
 - A fault of the server that makes TLS handshakes fail on port 25 or on an `https` listener, such as a TLS setting it cannot use, is an error in the log once an hour for each kind, not at every handshake, so whoever connects again and again cannot fill the log with it. The metrics count every one.
 - Hashing passwords uses the same memory again and again. The allocator kept much of what each hash gave back, and a minute of failed sign-ins could leave the server with 740 MB.
