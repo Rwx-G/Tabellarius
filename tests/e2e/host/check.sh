@@ -373,8 +373,12 @@ DOMAINS=$(tabellarius admin domain list)
 ACCOUNTS=$(tabellarius admin account list)
 [[ $ACCOUNTS == *user@example.com* ]] || fail "the account is not listed"
 KEYS_DIGEST=$(sha256sum "$DATA/server.keys")
+sending() { tabellarius admin config get outbound.sending; }
+SENDING=$(sending)
+[ "$SENDING" = off ] || fail "mail may leave a new server: $SENDING"
 
 same_data() {
+  [ "$(sending)" = "$SENDING" ] || fail "another state of outbound mail $1"
   [ "$(tabellarius admin domain list)" = "$DOMAINS" ] || fail "other domains $1"
   [ "$(tabellarius admin account list)" = "$ACCOUNTS" ] || fail "other accounts $1"
   [ "$(tabellarius admin alias show team@example.com)" = "$ALIAS" ] || fail "another Alias $1"
@@ -493,6 +497,23 @@ run tabellarius preflight || fail "the checks do not pass beside the server"
 [ "$(shown MainPID)" = "$PID" ] || fail "the checks stopped the server"
 same_data "after the checks"
 ok "the checks run beside the server and change nothing"
+
+# No zone of the harness can pass the check of DNSSEC of the binary.
+AUDITED=$(tabellarius admin audit verify)
+refused tabellarius admin outbound enable
+says "pass     outgoing port 25 over IPv4: "
+says "--override dnssec"
+same_data "after mail was not let out"
+[ "$(tabellarius admin audit verify)" = "$AUDITED" ] || fail "a refusal is in the audit log"
+run tabellarius admin outbound enable --override dnssec --reason "no signed zone" \
+  || fail "mail is not let out"
+says "mail may leave the server"
+SENDING=$(sending)
+[ "$SENDING" = "on overriding dnssec" ] || fail "the override is not kept: $SENDING"
+[ "$(tabellarius admin audit verify)" != "$AUDITED" ] || fail "nothing in the audit log"
+run tabellarius admin outbound status || fail "no state of outbound mail"
+says "overridden     dnssec"
+ok "mail may leave once the checks pass or are overridden, which the audit log has"
 
 # --- The life of the service --------------------------------------------------
 

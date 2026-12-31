@@ -1,18 +1,23 @@
 #!/bin/sh
 # Stands before /usr/bin/tabellarius in the PATH of the host of the harness,
 # so that the commands of the procedure run there as they are written. Every
-# command goes to the real binary unchanged, but `preflight`:
+# command goes to the real binary unchanged, but `preflight` and `admin outbound
+# enable`, which make checks:
 #
 # - The clock is that of the machine under all its containers. The answer of
 #   the kernel is replaced by the one /run/harness/clock names.
 # - The binary trusts the keys of the root zone alone, and no zone of the
 #   harness is signed under them: validation is unavailable here, whatever
-#   the host. A report in which that alone did not pass counts as one that
-#   passed. The check itself is shown to pass by signed-zone-dnscheck.
+#   the host. A report of `preflight` in which that alone did not pass counts
+#   as one that passed. The check itself is shown to pass by
+#   signed-zone-dnscheck. What lets mail leave is told to override it.
 set -eu
 
 REAL=/usr/bin/tabellarius
-[ "${1:-}" = preflight ] || exec "$REAL" "$@"
+case "$*" in
+  preflight | 'preflight '* | 'admin outbound enable'*) ;;
+  *) exec "$REAL" "$@" ;;
+esac
 
 # struct timex: 24 bytes, then maxerror, 16 s once nothing keeps the clock.
 LEADING=000000000000000000000000000000000000000000000000
@@ -32,6 +37,7 @@ grep -q 'clock_adjtime(.*INJECTED' /run/harness/strace || {
   echo "FAIL: the clock was not asked for the way the harness answers" >&2
   exit 99
 }
+[ "$1" = preflight ] || exit "$STATUS"
 # The checks with a fix are those that did not pass.
 UNFIT=$(grep -B 1 '^ *fix: ' /run/harness/report | grep -v -e '^ *fix: ' -e '^--$' || true)
 case $STATUS:$UNFIT in
