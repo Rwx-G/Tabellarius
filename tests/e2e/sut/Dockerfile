@@ -82,7 +82,7 @@ FROM scratch AS mail-reader
 COPY --from=build-mail /usr/local/bin/tabellarius-tests /
 COPY tests/e2e/host/read-mail.sh /
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS host
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS host
 # The sysctls a container could set are those of the machine under it.
 RUN set -eu; \
     apt-get update; \
@@ -100,7 +100,7 @@ STOPSIGNAL SIGRTMIN+3
 # credentials.
 CMD ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && mount --make-rshared / && exec /lib/systemd/systemd"]
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS shadow
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS shadow
 RUN set -eu; \
     echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections; \
     echo "postfix postfix/mailname string live.test" | debconf-set-selections; \
@@ -116,7 +116,7 @@ ENV MALLOC_ARENA_MAX=2
 # what is fetched: the archive of Dovecot is the one whose SHA-256 was written
 # down on 2026-12-20, and imaptest, which has no archive whose bytes last, is
 # the commit of its tag 2.4.5.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build-imaptest
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build-imaptest
 ARG DOVECOT_VERSION=2.4.5
 ARG DOVECOT_SHA256=868c2686a61b5f8e00a3e4721789b1ab46e6528fd773a5fbed07a6ecba7731e6
 ARG IMAPTEST_COMMIT=bc2301917a0d7d0acd2e6557dc191988a05e81ba
@@ -145,7 +145,7 @@ RUN set -eu; \
     mkdir /out; \
     cp -r src/imaptest src/tests /out/
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS imaptest
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS imaptest
 RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl libpcre2-32-0 \
