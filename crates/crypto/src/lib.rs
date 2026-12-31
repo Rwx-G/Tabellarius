@@ -202,6 +202,11 @@
 //! source publishes. [`BreachedPasswordHash`] computes it for a lookup in
 //! that list and offers nothing else: SHA-1 has no other use here.
 //!
+//! # Public digests
+//!
+//! [`sha256`] and [`sha512`] hash what is public, such as the certificate a
+//! server shows. Nothing secret goes through them.
+//!
 //! # No asymmetric wrapping
 //!
 //! This crate offers no asymmetric key-wrapping API: every stored key is
@@ -243,6 +248,7 @@ mod blob;
 mod blob_id;
 mod breached;
 mod closed;
+mod digest;
 mod error;
 mod file_digest;
 mod handle;
@@ -265,6 +271,7 @@ pub use blob::{
 };
 pub use blob_id::{BLOB_ID_LEN, BlobId};
 pub use breached::BreachedPasswordHash;
+pub use digest::{sha256, sha512};
 pub use error::{
     BlobError, BlobIdError, CredentialError, CryptoError, IntegrityError, InvalidCredentialName,
     MalformedLine,
