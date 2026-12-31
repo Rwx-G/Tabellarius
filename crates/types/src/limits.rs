@@ -761,6 +761,32 @@ pub const AUTHENTICATION_RESULTS_MAX: usize = 64;
 /// The properties read of one of them. See [`AUTHENTICATION_RESULTS_MAX`].
 pub const AUTHENTICATION_PROPERTIES_MAX: usize = 16;
 
+/// The bytes read of a message that may be a delivery report. What it says
+/// comes first: past it is the message it returns, which nobody reads. An
+/// initial value.
+pub const DELIVERY_REPORT_SOURCE_MAX_BYTES: usize = 256 * 1024;
+
+/// The bytes read of the part of a report that programs read, decoded: some
+/// 600 for each of [`DELIVERY_REPORT_RECIPIENTS_MAX`].
+pub const DELIVERY_STATUS_MAX_BYTES: usize = 64 * 1024;
+
+/// The recipients read of one delivery report: as many as one message of this
+/// server has ([`SMTP_RECIPIENTS_MAX`]).
+pub const DELIVERY_REPORT_RECIPIENTS_MAX: usize = SMTP_RECIPIENTS_MAX;
+
+/// The longest answer of a server kept of a report, in bytes: some lines of a
+/// reply, one after the other. A longer one is cut. An initial value.
+pub const DELIVERY_REPORT_ANSWER_MAX_BYTES: usize = 1024;
+
+/// The longest name of a server kept of a report, in bytes, what a name of the
+/// DNS takes at most. A longer one is left out: cut, it could be another one.
+pub const DELIVERY_REPORT_HOST_MAX_BYTES: usize = 255;
+
+const _: () = assert!(
+    DELIVERY_STATUS_MAX_BYTES < DELIVERY_REPORT_SOURCE_MAX_BYTES
+        && DELIVERY_REPORT_ANSWER_MAX_BYTES < DELIVERY_STATUS_MAX_BYTES
+);
+
 /// The client host names of one Hosted domain (FR-6). Each is one more name
 /// to certify and to look up when the domain is verified. An initial value:
 /// a few per protocol.

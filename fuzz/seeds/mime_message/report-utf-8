@@ -1,0 +1,40 @@
+Return-Path: <>
+From: Mail Delivery System <mailer-daemon@example.org>
+To: shop@example.org
+Subject: Undelivered mail
+Message-ID: <utf8@mx.example.org>
+Date: Thu, 31 Dec 2026 10:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/report; report-type=global-delivery-status; boundary=utf8
+
+--utf8
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+La boîte de andré@example.org est pleine.
+
+--utf8
+Content-Type: message/global-delivery-status
+Content-Transfer-Encoding: 8bit
+
+Reporting-MTA: dns; mx.example.org
+
+Original-Recipient: utf-8; andr\x{E9}@example.org
+Final-Recipient: utf-8; andré@example.org
+Action: failed
+Status: 5.2.2
+Diagnostic-Code: smtp; 552 5.2.2 Boîte pleine
+
+--utf8
+Content-Type: message/global
+Content-Transfer-Encoding: 8bit
+
+Return-Path: <b+aeaacaaaaaaaaaaafjn676wni2llyuhtzksvovqu5vzq@example.org>
+From: Shop <shop@example.org>
+To: user@example.org
+Subject: The copy that comes back
+Message-ID: <copy@example.org>
+
+The text of the copy.
+
+--utf8--
