@@ -15,7 +15,7 @@ use hyper::http::HeaderValue;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use instant_acme::{BodyWrapper, BytesResponse, HttpClient};
-use tabellarius_dns::{Answer, Dns, Found, RData, RecordType};
+use tabellarius_dns::{Dns, LookupError};
 use tabellarius_tls::{ClientTls, ConnectError, TrustAnchors, TrustAnchorsError};
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
@@ -37,68 +37,15 @@ const PROBLEM: &str = "application/problem+json";
 
 type Resolving = Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, LookupError>> + Send>>;
 
-/// Why a host has no address to go to.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LookupError {
-    /// The DNS says that it has none.
-    #[error("it has no address in the DNS")]
-    Absent,
-    /// The DNS says nothing of it now, for the reason held.
-    #[error("{0}")]
-    NoAnswer(String),
-}
-
 /// Finds the addresses of a host, never none.
 pub type Lookup = Arc<dyn Fn(DomainName) -> Resolving + Send + Sync>;
 
-/// The addresses `dns` finds, those of IPv4 first.
+/// The addresses `dns` finds.
 pub fn addresses_through(dns: Arc<Dns>) -> Lookup {
     Arc::new(move |name| {
         let dns = Arc::clone(&dns);
-        Box::pin(async move {
-            let (v4, v6) = tokio::join!(
-                dns.lookup(name.as_str(), RecordType::A),
-                dns.lookup(name.as_str(), RecordType::AAAA),
-            );
-            addresses_of([v4, v6])
-        })
+        Box::pin(async move { dns.addresses(&name).await })
     })
-}
-
-/// The addresses of `answers`, in their order. One family without an answer
-/// does not cost the other its addresses, but none is only said absent when
-/// both answered.
-fn addresses_of(answers: [Answer; 2]) -> Result<Vec<IpAddr>, LookupError> {
-    let mut addresses = Vec::new();
-    let mut error = LookupError::Absent;
-    for answer in answers {
-        match answer {
-            Answer::Secure(Found::Records(records)) | Answer::Insecure(Found::Records(records)) => {
-                addresses.extend(records.iter().filter_map(address));
-            }
-            Answer::Secure(Found::Absent(_)) | Answer::Insecure(Found::Absent(_)) => {}
-            Answer::Bogus => {
-                let reason = "its signatures in the DNS do not hold";
-                error = LookupError::NoAnswer(reason.to_owned());
-            }
-            Answer::Unavailable { reason } => {
-                error = LookupError::NoAnswer(format!("the DNS gives no answer: {reason}"));
-            }
-        }
-    }
-    if addresses.is_empty() {
-        Err(error)
-    } else {
-        Ok(addresses)
-    }
-}
-
-fn address(record: &RData) -> Option<IpAddr> {
-    match record {
-        RData::A(address) => Some(address.0.into()),
-        RData::AAAA(address) => Some(address.0.into()),
-        _ => None,
-    }
 }
 
 /// Why a request got no answer to go by.
@@ -284,7 +231,7 @@ impl Inner {
             .map_err(|source| RequestError::Tls { host, source })?;
         #[expect(
             clippy::disallowed_methods,
-            reason = "the one HTTP client of the server, to the destination Egress::ACME_CA (AD-14)"
+            reason = "the client of the certification authority, Egress::ACME_CA; URLs from outside go through fetch (AD-14)"
         )]
         let handshake = hyper::client::conn::http1::Builder::new()
             .max_buf_size(ACME_REPLY_HEADER_MAX_BYTES)
@@ -424,40 +371,7 @@ async fn collect(mut body: Incoming) -> Result<Bytes, RequestError> {
 
 #[cfg(test)]
 mod tests {
-    use tabellarius_dns::{Absence, rdata};
-
     use super::*;
-
-    #[test]
-    fn the_addresses_are_those_of_every_family_that_answered() {
-        let (v4, v6) = ([192, 0, 2, 10], [0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
-        let a = || Answer::Insecure(Found::Records(vec![RData::A(rdata::A(v4.into()))]));
-        let aaaa = || Answer::Secure(Found::Records(vec![RData::AAAA(rdata::AAAA(v6.into()))]));
-        let absent = || Answer::Insecure(Found::Absent(Absence::Records));
-        let unavailable = || Answer::Unavailable {
-            reason: "timed out".to_owned(),
-        };
-        let (v4, v6) = (IpAddr::from(v4), IpAddr::from(v6));
-        let silent = |reason: &str| Err(LookupError::NoAnswer(reason.to_owned()));
-        let (bogus, late) = (
-            "its signatures in the DNS do not hold",
-            "the DNS gives no answer: timed out",
-        );
-        for (answers, expected) in [
-            ([a(), aaaa()], Ok(vec![v4, v6])),
-            ([absent(), aaaa()], Ok(vec![v6])),
-            ([a(), absent()], Ok(vec![v4])),
-            ([absent(), absent()], Err(LookupError::Absent)),
-            // One family is enough, and none is not proven without both.
-            ([unavailable(), aaaa()], Ok(vec![v6])),
-            ([a(), Answer::Bogus], Ok(vec![v4])),
-            ([absent(), unavailable()], silent(late)),
-            ([Answer::Bogus, absent()], silent(bogus)),
-            ([unavailable(), unavailable()], silent(late)),
-        ] {
-            assert_eq!(addresses_of(answers.clone()), expected, "{answers:?}");
-        }
-    }
 
     #[test]
     fn an_extension_of_a_directory_is_not_read() {

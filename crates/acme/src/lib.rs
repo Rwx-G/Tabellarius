@@ -131,7 +131,7 @@ mod stored;
 #[cfg(test)]
 mod tests;
 
-pub use client::{Lookup, LookupError, addresses_through};
+pub use client::{Lookup, addresses_through};
 pub use dns01::{Published, published_through};
 pub use groups::{InvalidPosition, Position};
 pub use http01::{HttpAnswer, HttpChallenges};
