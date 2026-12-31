@@ -2,7 +2,7 @@
 title: 'Story 5.4a: Keep outbound mail off until the Preflight passed'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: 'done'
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -25,12 +25,12 @@ context:
 
 **Always:**
 - **State.** The setting `outbound.sending`: `off`, the default; `on`; or `on` with the checks that failed and were overridden, by name. It weakens security, so its audit entry is marked. Any other value reads as `off`. A restart keeps it.
-- **Turning on.** `tabellarius admin outbound enable` runs the checks of `tabellarius preflight` in its own process, prints them, and sends the verdicts with the source addresses it checked. The server decides, not the command: it refuses when a check failed or could not be made, unless `--override CHECK` names that check. It refuses an override of a check that did not fail, a report that lacks a check, and one about sources that changed since.
+- **Turning on.** `tabellarius admin outbound enable` runs the checks of `tabellarius preflight` in its own process, prints them, and sends the verdicts with the source addresses it checked. The server decides, not the command: it refuses when a check failed or could not be made, unless `--override CHECK` names that check. It refuses an override of a check that did not fail, a report that lacks a check, one about another mail host, and one about sources that changed since. It refuses, whatever is overridden, when the host has no route over IPv4 and IPv6 is left out.
 - **Names of checks** are stable, one for each kind and family (`port-25-ipv4`), and come from one list in `dnscheck`.
-- **IPv6.** A failed reverse DNS of an IPv6 address needs no override and none lifts it: the watch below keeps IPv6 out.
+- **IPv6.** A failed reverse DNS of an IPv6 address needs no override and none lifts it: the watch below keeps IPv6 out. Such a report takes the address back before mail may leave.
 - **Turning off.** `outbound disable`, or `settings set outbound.sending off`. No other value goes through `settings set`.
-- **Sources.** `outbound.source_ipv4` and `outbound.source_ipv6`: empty, the default, leaves the choice to the host. Refused: an address of the other family, or loopback, unspecified, multicast, link-local or IPv4-mapped; for IPv6, any address `reach::unreachable` names. A private IPv4 is allowed, behind address translation. Neither changes while sending is on: the refusal says to turn it off, change, and enable again.
-- **IPv6 watch.** At the start, then every hour, the server looks up the reverse DNS of its IPv6 source: the one set, or the one the route gives. `Passed` or `Warning`: IPv6 may be used, from that very address. `Failed`: it may not. Without an answer: the state stays, asked again after 5 minutes; before any answer, and without a route, it may not. Each change is one log line.
+- **Sources.** `outbound.source_ipv4` and `outbound.source_ipv6`: empty, the default, leaves the choice to the host. Refused: an address of the other family, or loopback, unspecified, multicast, link-local or IPv4-mapped; for IPv6, any address `reach::unreachable` names. A private IPv4 is allowed, behind address translation. Neither changes while sending is on: the refusal says to turn it off, change, and enable again. A stored one that is refused at the start makes sending count as off, and the status says why.
+- **IPv6 watch.** At the start, then every hour, and at once after each `enable`, the server looks up the reverse DNS of its IPv6 source: the one set, or the one the route gives. `Passed` or `Warning`: IPv6 may be used, from that very address. `Failed`: it may not. Without an answer: the state stays, asked again after 5 minutes; before any answer, and without a route, it may not. Each change is one log line.
 - **Handles.** The state and the IPv6 address allowed are live handles the binary gives out; `smtp` gets no edge to `dnscheck`.
 - **Status.** `outbound status`: the state, what was overridden, both sources, whether IPv6 is used and why not, the time of the last look.
 
@@ -67,13 +67,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- limits: interval of the watch, pause after no answer
-- [ ] `crates/dnscheck` -- names of the checks; the decision on a report and its overrides, a pure function; the reverse DNS check public, with its deadline; the watch and its handle
-- [ ] `crates/admin` -- routes `outbound`: status, enable, disable
-- [ ] `crates/tabellarius` -- settings with their refusals, `admin outbound status|enable|disable` with the options of `preflight`, wiring of the watch
-- [ ] tests -- each row of the matrix; every check iterated: failed, not made, overridden; the watch on a paused clock
-- [ ] `tests/e2e/host` -- enable refused, overridden, seen in the audit log, still on after a restart
-- [ ] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-13 and Deployment
+- [x] `crates/types` -- limits: interval of the watch, pause after no answer
+- [x] `crates/dnscheck` -- names of the checks; the decision on a report and its overrides, a pure function; the reverse DNS check public, with its deadline; the watch and its handle
+- [x] `crates/admin` -- routes `outbound`: status, enable, disable
+- [x] `crates/tabellarius` -- settings with their refusals, `admin outbound status|enable|disable` with the options of `preflight`, wiring of the watch
+- [x] tests -- each row of the matrix; every check iterated: failed, not made, overridden; the watch on a paused clock
+- [x] `tests/e2e/host` -- enable refused, overridden, seen in the audit log, still on after a restart
+- [x] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-13 and Deployment
 
 **Acceptance Criteria:**
 - Given any report a client of the admin socket can send, when a check in it failed and is not overridden, then sending stays as it was
@@ -82,9 +82,49 @@ context:
 
 ## Implementation Notes
 
+**Choices**
+
+- `dnscheck::outbound` has the names, the state, the decision and the watch. A report gives one finding under each name, the worst: a host with two IPv4 addresses has one `reverse-dns-ipv4`.
+- A check left out because the host is fit without it (no route over a family, no blocklist named) does not hold mail back, as in `tabellarius preflight`. One that could not be made does.
+- The reverse DNS of IPv6 that could not be made is treated as one that failed: IPv6 is left out, nothing to override.
+- The address that is set takes the place of that of the route in the checks, and the probes of port 25 leave from it: a network may let one address out and not another.
+- The server compares the sources as the settings hold them. An address the route chooses is not compared, since it may change at any time.
+- The refusals of settings are now asked for in the turn of the change (`Settings::set_unless`), for all of them: a source set while `enable` is judged would otherwise get past both. The route compares the sources in the same turn.
+- The watch looks again at once when the set address changes, and never uses for one address what it found of another. Without a route it looks again after 5 minutes, since nothing is sent for it.
+- The watch tells its changes to the binary, which logs them: `dnscheck` needs no logging dependency.
+- An IPv4 broadcast address is refused as a source too.
+
+**Limits**
+
+- A value cut to another valid one (`on overriding a,b` to `on overriding a`) reads as `on`: nothing tells it from a real one. Anything else that is damaged reads as `off`.
+- The address the route chooses for IPv6 may change between two looks, with privacy addresses for instance. Story 5.4b binds to the address the handle gives, so nothing leaves from another; `outbound.source_ipv6` settles it.
+- An IPv6 route that comes after `enable` is used once its reverse DNS is right, though port 25 and the blocklists were never checked over IPv6. The operations page says to run `enable` again.
+- Without a route in either family, `port-25-ipv4` could not be made and can be overridden: sending is then on, and nothing leaves until a route comes.
+- The harness signs no zone under the root keys, so `host` shows `enable` with `dnssec` overridden, never a clean pass. The tests of `admin` and `dnscheck` show that.
+
 ## Spec Change Log
 
+Frozen lines, approved with the review of 2026-12-31:
+
+- **Turning on**: a report about another mail host is refused, and so is one after which no family is left for mail.
+- **IPv6**: a report in which its reverse DNS did not pass takes the address back before mail may leave.
+- **Sources**: a stored address that is refused at the start makes sending count as off.
+- **IPv6 watch**: it looks again at once after each `enable`.
+
 ## Review Triage Log
+
+Independent review of 2026-12-31.
+
+| Finding | What | Verdict | Severity | What was done |
+| --- | --- | --- | --- | --- |
+| 1 | `enable` says IPv6 is left out, and the watch allows it for up to an hour | patch | high | the report withdraws the address in the turn of the change, before the state is stored; a look under way does not give it back; each `enable` has the watch look again |
+| 2 | with a source set, the watch never asks whether there is a route | patch | medium | the route is asked first, then the set address is preferred |
+| 3 | without a route over IPv4 and with IPv6 left out, sending turns on and nothing can leave | patch | medium | `NoFamilyLeft`, which no override lifts |
+| 4 | a stored source that is refused at the start reads as none, so mail leaves from an address nobody checked | patch | medium | sending counts as off, the status says why, and no value is taken until sending is turned off |
+| 5 | a source the host does not have is blamed on the hosting provider | patch | low | a variant of its own, whose fix names the setting |
+| 6 | the report does not say which mail host it is about | patch | medium | it does, and the server compares it |
+| 7 | an IPv6 route that comes after `enable` was not checked for port 25 nor the lists | document | low | in the limits and in the operations page |
+| 8 | the interval of the watch is transcribed | patch | low | the text of the command is made from the constant; the egress registry says "at intervals" |
 
 ## Design Notes
 
