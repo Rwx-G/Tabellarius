@@ -2670,6 +2670,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "tabellarius-crypto",
+ "tabellarius-dns",
  "tabellarius-types",
  "thiserror",
  "tokio",

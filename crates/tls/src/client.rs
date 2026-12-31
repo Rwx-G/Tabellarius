@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, ConfigBuilder, RootCertStore, SupportedProtocolVersion, WantsVerifier};
 use tabellarius_types::Clock;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
@@ -115,8 +115,8 @@ pub type ClientStream<S> = tokio_rustls::client::TlsStream<S>;
 
 /// Makes the TLS connections of the server to others.
 pub struct ClientTls {
-    policy: PolicySource,
-    clock: Arc<dyn Clock>,
+    pub(crate) policy: PolicySource,
+    pub(crate) clock: Arc<dyn Clock>,
 }
 
 impl ClientTls {
@@ -139,7 +139,9 @@ impl ClientTls {
     {
         let host = ServerName::try_from(host.to_owned()).map_err(|_| ConnectError::NotAName)?;
         let policy = Policy::read(&(self.policy)())?;
-        let config = configuration(&policy, &self.clock, anchors)?;
+        let config = configuration(&policy, policy.versions(), &self.clock)?
+            .with_root_certificates(Arc::clone(&anchors.0))
+            .with_no_client_auth();
         TlsConnector::from(Arc::new(config))
             .connect(host, stream)
             .await
@@ -148,7 +150,7 @@ impl ClientTls {
 }
 
 /// Why the handshake that ended with `error` failed.
-fn refusal(error: io::Error) -> ConnectError {
+pub(crate) fn refusal(error: io::Error) -> ConnectError {
     let of_rustls = error.get_ref().and_then(|inner| inner.downcast_ref());
     match of_rustls {
         Some(rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented) => {
@@ -162,15 +164,13 @@ fn refusal(error: io::Error) -> ConnectError {
     clippy::disallowed_methods,
     reason = "the one place that builds client configurations (AD-10)"
 )]
-fn configuration(
+pub(crate) fn configuration(
     policy: &Policy,
+    versions: &[&'static SupportedProtocolVersion],
     clock: &Arc<dyn Clock>,
-    anchors: &TrustAnchors,
-) -> Result<ClientConfig, InvalidPolicy> {
+) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, InvalidPolicy> {
     let time = Arc::new(ClockTime(Arc::clone(clock)));
-    Ok(ClientConfig::builder_with_details(policy.provider(), time)
-        .with_protocol_versions(policy.versions())
-        .map_err(InvalidPolicy::Refused)?
-        .with_root_certificates(Arc::clone(&anchors.0))
-        .with_no_client_auth())
+    ClientConfig::builder_with_details(policy.provider(), time)
+        .with_protocol_versions(versions)
+        .map_err(InvalidPolicy::Refused)
 }

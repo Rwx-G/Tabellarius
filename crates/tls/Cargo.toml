@@ -18,6 +18,8 @@ test-verifier = []
 arc-swap.workspace = true
 rustls.workspace = true
 tabellarius-crypto.workspace = true
+# The TLSA records of a host.
+tabellarius-dns.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "time"] }
