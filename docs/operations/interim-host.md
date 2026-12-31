@@ -128,6 +128,20 @@ The journal says why it ends.
 
 Shortly after each start it also says `the pictures of messages are looked at in a confined process`. An error that `the sandbox does not start` in its place gives the reason: most often a unit older than the binary. When it says that a child was not ready in time, the host or its disk was too slow for several seconds, and the next picture is tried again. The server receives and serves mail all the same, but knows nothing of the pictures in it.
 
+### Mail that leaves
+
+Nothing may leave a new server, nor one that was upgraded to this version. This version does not send mail yet: what follows prepares the host for the one that does.
+
+`tabellarius admin outbound enable --reason "..."` makes the checks of `tabellarius preflight` again, shows them, and turns outbound mail on when they pass. It takes the same options: give it the `--address` and `--blocklist` you gave above. It is run as root or as the service user.
+
+- **A check that did not pass** keeps mail in. The command names it, with what to do. When you know better, `--override port-25-ipv4` lets mail leave all the same, once per check: the setting and the audit log keep the names. Run the command again once the cause is gone, and no override is left. An override of a check that passed is refused.
+- **The reverse DNS of the IPv6 address** is the exception: mail leaves over IPv4 alone while it is wrong, and nothing overrides it. The server looks at it when it starts and every hour, five minutes later when the DNS does not answer, and at each `enable`, and uses IPv6 from the next look once it is right. When the host has no route over IPv4 either, `enable` is refused, as nothing could leave. The journal has a line for each change.
+- **A host with several addresses**: `tabellarius admin config set outbound.source_ipv4 192.0.2.25` says which one mail leaves from, and `outbound.source_ipv6` does the same for IPv6. Set the second one too where the host changes its IPv6 address by itself, as its reverse DNS cannot follow. The checks are about these addresses, so neither changes while outbound mail is on: turn it off, change it, turn it on. An address the server refuses when it starts keeps mail in until that is done, and the status says so.
+- **A host that gets a route over IPv6 later**: run `enable` again. The server finds the new address and uses it once its reverse DNS is right, but port 25 and the blocklists were not checked over IPv6.
+- `tabellarius admin outbound status` shows whether mail may leave, what was overridden, the addresses, and why IPv6 is not used. `tabellarius admin outbound disable --reason "..."` turns it off at once.
+
+The server does not make the checks again by itself, and does not stop because one of them would fail later: run `tabellarius preflight` when mail is refused elsewhere.
+
 ### A clock that was wrong
 
 The server records the latest time it saw, and does not follow a clock that jumps ahead: the log says so, and for each hour it keeps its new time the store follows it by a day. A clock that was ahead for that long, or when the server started, leaves a later time in the store after it was set right, and until the clock gets there again, nothing is deleted for its age. `tabellarius admin clock status` shows both. Once the clock is right, `tabellarius admin clock reset --reason "the host started with a wrong date"` sets the store back to it. The command asks first, and the change goes to the audit log. It is refused while the clock itself is further ahead than time can have passed. What the server dated meanwhile, a deletion or a sign-in for instance, keeps its date. Work between two databases that a crash cut while the clock was ahead may be done once more for as long: do not set the clock ahead again.

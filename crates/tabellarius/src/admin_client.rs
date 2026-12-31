@@ -25,15 +25,17 @@ use tabellarius_admin::{
     DomainView, HOST_NAMES_SEGMENT, IssuanceState, IssuedLink, KeyOutcome, LABELING_LINK_PATH,
     LabelingLinkMade, LabelingLinkRequest, Leading, LearningForgotten, LearningRemoval, Listed,
     MTA_STS_MODE_SEGMENT, MessageName, MetricPage, MetricQuery, MistakeList, MistakeQuery,
-    MtaStsModeChange, MtaStsModeSet, NameAddition, NameView, PASSWORD_RESET_SEGMENT,
-    POSTMASTER_SEGMENT, PasswordReset, PasswordResetIssued, PostmasterChoice, PostmasterChosen,
-    REPUTATION_KEYS_PATH, REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList,
-    RejectionSearch, Removal, ReputationKeyChange, ReputationKeyChanged, ReputationTest,
-    SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH, SPAM_LEARNING_SEGMENT, SPAM_METRIC_PATH,
-    SPAM_MISTAKES_SEGMENT, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT,
-    STATUS_PATH, ServiceView, SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding,
-    ShadowStatus, SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status,
-    TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
+    MtaStsModeChange, MtaStsModeSet, NameAddition, NameView, OUTBOUND_DISABLE_PATH,
+    OUTBOUND_ENABLE_PATH, OUTBOUND_PATH, OutboundDisabled, OutboundDisabling, OutboundEnabled,
+    OutboundEnabling, OutboundStatus, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset,
+    PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH,
+    REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal,
+    ReputationKeyChange, ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH,
+    SHADOW_REPORT_PATH, SPAM_LEARNING_SEGMENT, SPAM_METRIC_PATH, SPAM_MISTAKES_SEGMENT,
+    SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView,
+    SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding, ShadowStatus,
+    SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status, TARGETS_SEGMENT, UseView,
+    VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
 };
 use tabellarius_spam::TextHash;
 use tabellarius_types::address::Address;
@@ -570,6 +572,30 @@ impl AdminClient {
             reason: reason.map(str::to_owned),
         };
         self.send(Method::POST, CLOCK_PATH, &reset)
+    }
+
+    /// Whether mail may leave the server.
+    pub(crate) fn outbound(&self) -> Result<OutboundStatus, ClientError> {
+        self.call(Method::GET, OUTBOUND_PATH, Bytes::new())
+    }
+
+    /// Lets mail leave after the checks `enabling` tells of.
+    pub(crate) fn enable_outbound(
+        &self,
+        enabling: &OutboundEnabling,
+    ) -> Result<OutboundEnabled, ClientError> {
+        self.send(Method::POST, OUTBOUND_ENABLE_PATH, enabling)
+    }
+
+    /// Lets no mail leave any more, for `reason`.
+    pub(crate) fn disable_outbound(
+        &self,
+        reason: Option<&str>,
+    ) -> Result<OutboundDisabled, ClientError> {
+        let disabling = OutboundDisabling {
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, OUTBOUND_DISABLE_PATH, &disabling)
     }
 
     /// Makes `change` to the account at `address` for `reason`.

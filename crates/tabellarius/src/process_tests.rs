@@ -13,6 +13,7 @@ mod harness;
 mod imap;
 pub(crate) mod inbound;
 mod labeling;
+mod outbound;
 mod pruning;
 mod reputation;
 mod sandbox;

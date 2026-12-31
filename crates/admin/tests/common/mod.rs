@@ -10,12 +10,13 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
-use tabellarius_admin::{API_PREFIX, Admin, Labeling, ShadowSource};
+use tabellarius_admin::{API_PREFIX, Admin, Labeling, Outbound, ShadowSource};
 use tabellarius_alert::AlertFamily;
 use tabellarius_audit::AuditFamily;
 use tabellarius_auth::{Auth, AuthFamily, BreachedPasswords};
 use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
+use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch, Sending};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
 use tabellarius_spam::learning::{Learner, Reading};
 use tabellarius_spam::metric::SPAM_METRIC;
@@ -105,8 +106,8 @@ pub async fn directory(usage: Vec<UsageHook>, store: &Store) -> Arc<Directory> {
 }
 
 /// What the API acts on: `store`, with the settings `settings` registers as
-/// it holds them, no use of a Hosted domain, a DNS that is [`Down`] and no
-/// certificate.
+/// it holds them, no use of a Hosted domain, a DNS that is [`Down`], no
+/// certificate and no mail that may leave.
 pub async fn admin(
     settings: SettingsBuilder,
     store: &Arc<Store>,
@@ -133,7 +134,7 @@ pub async fn admin(
         auth: Arc::new(auth.expect("a key")),
         directory,
         verifier: Verifier::new(|| Arc::new(Down)),
-        clock,
+        clock: clock.clone(),
         started: Duration::ZERO,
         version: "1.2.3",
         certificates: Default::default(),
@@ -141,6 +142,20 @@ pub async fn admin(
         reputation_services: Box::new(|_| Vec::new()),
         reputation: reputation(),
         setting_refusal: Box::new(|_, _| None),
+        outbound: Outbound {
+            key: "test.outbound",
+            sending: Box::new(|| Sending::Off),
+            sources: Box::new(Default::default),
+            source_trouble: Box::new(|| None),
+            ipv6: Arc::new(Ipv6Watch::new(Ipv6Site {
+                mail_host: DomainName::parse("mail.example.com").expect("a name"),
+                set: Box::new(|| None),
+                route: Box::new(|| None),
+                begin: Box::new(|| Arc::new(Down)),
+                clock,
+                changed: Box::new(|_| ()),
+            })),
+        },
         shadow: ShadowSource {
             key: "test.shadow",
             read: Box::new(|| None),

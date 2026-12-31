@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::Router;
 use rustix::fs::Mode;
 use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, published_through};
-use tabellarius_admin::{Admin, Labeling, ShadowSource, ViewAddress};
+use tabellarius_admin::{Admin, Labeling, Outbound, ShadowSource, ViewAddress};
 use tabellarius_alert::Alerts;
 use tabellarius_auth::{Auth, BreachedPasswords};
 use tabellarius_config::{Ignored, Settings, SettingsRegistry};
@@ -34,7 +34,8 @@ use tabellarius_crypto::MasterKeys;
 use tabellarius_delivery::Reception;
 use tabellarius_directory::Directory;
 use tabellarius_dns::{Dns, TrustAnchor};
-use tabellarius_dnscheck::Verifier;
+use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
+use tabellarius_dnscheck::{Lookup, Verifier};
 use tabellarius_http::SecureWeb;
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_spam::learning::Learner;
@@ -69,9 +70,9 @@ use crate::metrics::Metrics;
 use crate::pseudonyms::Pseudonyms;
 use crate::registry::Registries;
 use crate::settings::{
-    AcmeSettings, AuthLimitsSettings, ContentSettings, MtaStsSettings, ReputationSettings,
-    Sections, ServerSettings, ShadowSettings, SmtpInboundSettings, SpamSettings, TlsSettings,
-    content_host_refusal, shadow_source_refusal,
+    AcmeSettings, AuthLimitsSettings, ContentSettings, MtaStsSettings, OutboundSettings,
+    ReputationSettings, Sections, ServerSettings, ShadowSettings, SmtpInboundSettings,
+    SpamSettings, TlsSettings, content_host_refusal, shadow_source_refusal,
 };
 use crate::shadow::{Shadow, Turns, Writing};
 use crate::spam::{self, RejectionLog};
@@ -140,6 +141,7 @@ pub(crate) fn serve(
                 acme,
                 mta_sts,
                 smtp_inbound,
+                outbound,
                 spam,
                 auth_limits,
                 reputation,
@@ -152,6 +154,7 @@ pub(crate) fn serve(
         acme,
         mta_sts,
         smtp_inbound,
+        outbound,
         spam,
         auth_limits,
         reputation,
@@ -221,6 +224,7 @@ struct Server {
     acme: AcmeSettings,
     mta_sts: MtaStsSettings,
     smtp_inbound: SmtpInboundSettings,
+    outbound: OutboundSettings,
     spam: SpamSettings,
     auth_limits: AuthLimitsSettings,
     reputation: ReputationSettings,
@@ -554,6 +558,9 @@ impl Server {
         let reputation = self.reputation.clone();
         let names = directory.hosts();
         let (relays, copies) = (self.smtp_inbound.clone(), shadow.source.clone());
+        let ipv6 = Arc::new(self.ipv6_watch(&dns));
+        let [sending, sources, gate] = [(); 3].map(|()| self.outbound.clone());
+        let [of_sending, of_sources, of_gate] = [(); 3].map(|()| Arc::clone(&settings));
         let api = tabellarius_admin::router(Admin {
             store: Arc::clone(store),
             settings: Arc::clone(&settings),
@@ -570,7 +577,15 @@ impl Server {
             setting_refusal: Box::new(move |key, value| {
                 content_host_refusal(key, value, &names.borrow())
                     .or_else(|| shadow_source_refusal(key, value, &relays.trusted_relays()))
+                    .or_else(|| gate.refusal(&of_gate, key, value))
             }),
+            outbound: Outbound {
+                key: OutboundSettings::KEY,
+                sending: Box::new(move || sending.sending(&of_sending)),
+                sources: Box::new(move || sources.sources()),
+                source_trouble: Box::new(move || OutboundSettings::source_trouble(&of_sources)),
+                ipv6: Arc::clone(&ipv6),
+            },
             shadow: ShadowSource {
                 key: ShadowSettings::KEY,
                 read: Box::new(move || {
@@ -622,6 +637,11 @@ impl Server {
         let (counting, counted_in) = (Arc::clone(&auth), Arc::clone(store));
         background.spawn(job("sign-ins", stop.child_token(), async move {
             counting.run(&counted_in).await;
+        }));
+        let (asked, changes) = (Arc::clone(&dns), settings.changes());
+        background.spawn(job("outbound-ipv6", stop.child_token(), async move {
+            asked.first_check().await;
+            ipv6.run(changes).await;
         }));
         background.spawn(job("dns", stop.child_token(), async move {
             dns.watch().await;
@@ -701,6 +721,22 @@ impl Server {
             listeners: serving,
             background,
             refused_listeners,
+        })
+    }
+
+    /// Whether mail may leave over IPv6, found out through `dns`.
+    fn ipv6_watch(&self, dns: &Arc<Dns>) -> Ipv6Watch {
+        let (outbound, dns) = (self.outbound.clone(), Arc::clone(dns));
+        Ipv6Watch::new(Ipv6Site {
+            mail_host: self.bootstrap.hosts.mail_host().clone(),
+            set: Box::new(move || outbound.source_ipv6()),
+            route: Box::new(Ipv6Site::route_of_the_host),
+            begin: Box::new(move || Arc::new(dns.with_own_caches()) as Arc<dyn Lookup>),
+            clock: Arc::clone(&self.clock),
+            changed: Box::new(|ipv6| match &ipv6.allowed {
+                Ok(address) => tracing::info!(%address, "mail may leave over IPv6"),
+                Err(why) => tracing::warn!("no mail leaves over IPv6: {why}"),
+            }),
         })
     }
 

@@ -22,6 +22,7 @@ mod clock;
 mod domains;
 mod failure;
 mod labeling;
+mod outbound;
 mod page;
 mod pages;
 mod principal;
@@ -87,6 +88,10 @@ pub use labeling::{
     Labels, MESSAGE_GONE, MODE_ENDED, MessageView, NOT_LABELED, NextView, PROBLEM_CODE,
     ProgressView, Redemption, RowView, SampleId, SessionView, Tunnel, ViewAddress, WeekLeftView,
     WeekView, WeeksView, WhichSampled, WhichWeek, any_user_can_take,
+};
+pub use outbound::{
+    CheckResult, Ipv6View, Outbound, OutboundCheck, OutboundDisabled, OutboundDisabling,
+    OutboundEnabled, OutboundEnabling, OutboundSources, OutboundStatus,
 };
 pub use pages::LABELING_PAGES;
 pub use principal::{LocalPeer, for_local_peer};
@@ -243,6 +248,17 @@ pub const REPUTATION_SERVICES_PATH: &str = "/reputation/services";
 /// [`ServiceView`]s of the services that were tested.
 pub const REPUTATION_TESTS_PATH: &str = "/reputation/tests";
 
+/// The path of the [`OutboundStatus`], under [`API_PREFIX`].
+pub const OUTBOUND_PATH: &str = "/outbound";
+
+/// Where an [`OutboundEnabling`] is posted, under [`API_PREFIX`], which gives
+/// an [`OutboundEnabled`].
+pub const OUTBOUND_ENABLE_PATH: &str = "/outbound/enable";
+
+/// Where an [`OutboundDisabling`] is posted, under [`API_PREFIX`], which gives
+/// an [`OutboundDisabled`].
+pub const OUTBOUND_DISABLE_PATH: &str = "/outbound/disable";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
@@ -273,6 +289,8 @@ pub struct Admin {
     /// Says why a setting cannot have a value now, by its key, when what else
     /// the server holds is against it.
     pub setting_refusal: SettingRefusal,
+    /// Whether mail may leave, and from where.
+    pub outbound: Outbound,
     /// Where the copies of the Shadow mode come from.
     pub shadow: ShadowSource,
     /// Where its sample is labeled.
@@ -381,6 +399,9 @@ pub fn router(admin: Admin) -> Router {
         .route(SHADOW_PATH, get(shadow::status).delete(shadow::end))
         .route(SHADOW_REPORT_PATH, post(shadow::report))
         .route(LABELING_LINK_PATH, post(labeling::make_link))
+        .route(OUTBOUND_PATH, get(outbound::status))
+        .route(OUTBOUND_ENABLE_PATH, post(outbound::enable))
+        .route(OUTBOUND_DISABLE_PATH, post(outbound::disable))
         .route(CLOCK_PATH, get(clock::status).post(clock::reset))
         .route(ACTIVATION_PATH, post(activation::activate))
         .route(

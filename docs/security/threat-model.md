@@ -90,11 +90,13 @@ Not protected: root on the running host, who can have systemd decrypt the creden
 
 ## Checks of a host
 
-`tabellarius preflight` runs before the server and beside it. The attacker controls the answers it gets: a nameserver, a mail server it probes, a blocklist.
+`tabellarius preflight` runs before the server and beside it, and `tabellarius admin outbound enable` makes the same checks before mail may leave. The attacker controls the answers it gets: a nameserver, a mail server it probes, a blocklist.
 
 - **What is disclosed.** The nameservers of the host see the names asked: those of a few large mail providers, the reverse names of the addresses of the host, and those of the blocklists the Operator names, whose operators learn the address asked about. The mail servers of those providers see a connection that says nothing but `QUIT`. The egress registry (`crates/types/src/egress.rs`) lists both.
 - **Bounds.** Each probe has a deadline and a cap on what it reads, and one deadline holds for all the checks together. What a stranger wrote is shown without its control characters.
-- **What a wrong answer can do.** Make a check pass or fail. The checks advise the Operator: nothing in the server relies on them. They look at what the host needs to send mail, not at whether it is reached from outside.
+- **What a wrong answer can do.** Make a check pass or fail. A wrong pass lets the Operator turn outbound mail on for a host whose mail others may refuse; a wrong failure keeps it off until the Operator overrides it. Neither opens the server to anybody. The checks look at what the host needs to send mail, not at whether it is reached from outside.
+- **Who decides.** The command makes the checks, since the unit forbids the server to read the state of the clock, and the server never probes port 25 by itself. The server judges the report, and refuses one about another mail host or other addresses. Whoever may use the administration socket could override every check, so a false report gains nothing. The state is the setting `outbound.sending`: no other command turns it on, each change is in the audit log as one that weakens security, and a value the server does not know lets nothing leave.
+- **IPv6.** The server looks up the reverse DNS of its own IPv6 address every hour. Who controls these answers can keep mail to IPv4, or have it leave from an address that receivers judge badly. No answer changes nothing, and a Preflight that finds the reverse DNS wrong takes the address back at once.
 
 ## Administration socket
 
