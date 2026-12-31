@@ -55,6 +55,10 @@ pub enum ChangeError {
     /// The change was not committed.
     #[error("the change was not stored: {0}")]
     Store(#[source] StoreError),
+    /// The commit failed when the change may be stored: the next start tells.
+    /// The accounts it stops are stopped until then.
+    #[error("it is not known whether the change was stored: {0}")]
+    Unknown(#[source] Box<StoreError>),
     /// The creation of the store of an account has no id to go by.
     #[error("the creation of the store of the account cannot be recorded: {0}")]
     Intent(#[from] IntentIdError),
@@ -86,6 +90,15 @@ impl From<StoreError> for ChangeError {
             return ChangeError::Refused(refusal.clone());
         }
         ChangeError::Store(error)
+    }
+}
+
+/// Why a batch that failed with `error` changed nothing, if it did not.
+fn uncommitted(error: StoreError) -> ChangeError {
+    if error.nothing_persists() {
+        error.into()
+    } else {
+        ChangeError::Unknown(error.into())
     }
 }
 
@@ -533,14 +546,10 @@ impl State {
     }
 
     fn tell_of_stops(&self, before: &Snapshot, after: &Snapshot) {
-        let is_active = |account: &Account| account.state() == AccountState::Active;
-        let stopped = before.accounts().iter().filter(|(id, account)| {
-            is_active(account) && !after.account(**id).is_some_and(is_active)
-        });
         let on_stop = self.on_stop.read().unwrap_or_else(PoisonError::into_inner);
-        for (id, _) in stopped {
+        for id in stopped(before, after) {
             for told in on_stop.iter() {
-                told(*id);
+                told(id);
             }
         }
     }
@@ -586,8 +595,9 @@ impl State {
     }
 
     /// Commits `changes`, decided on `before`, the snapshot in use, and
-    /// publishes the one after them, which it gives. The caller holds the
-    /// turn.
+    /// publishes the one after them, which it gives. It does so too when it is
+    /// not known whether they are stored and they stop an account: nobody goes
+    /// on in one that may be closed. The caller holds the turn.
     async fn commit(
         &self,
         store: &Store,
@@ -597,8 +607,15 @@ impl State {
         changes: Vec<Change>,
     ) -> Result<Arc<Snapshot>, ChangeError> {
         let (after, batch) = self.planned(before, actor, at_unix_ms, changes)?;
-        store.submit(DatabaseName::Global, batch).await?;
-        Ok(self.publish(after))
+        match store.submit(DatabaseName::Global, batch).await {
+            Ok(_) => Ok(self.publish(after)),
+            Err(error) => {
+                if !error.nothing_persists() && stopped(before, &after).next().is_some() {
+                    self.publish(after);
+                }
+                Err(uncommitted(error))
+            }
+        }
     }
 
     async fn change(
@@ -658,7 +675,8 @@ impl State {
         };
         let started = store
             .start_intent::<CreateAccountStore>(intent.clone(), &flow, batch)
-            .await?;
+            .await
+            .map_err(uncommitted)?;
         if let IntentStart::Existing(_) = started {
             return Err(ChangeError::StoreAskedBefore);
         }
@@ -690,6 +708,18 @@ impl State {
             store_ready,
         })
     }
+}
+
+/// The accounts that are active in `before` and not in `after`.
+fn stopped<'a>(before: &'a Snapshot, after: &'a Snapshot) -> impl Iterator<Item = AccountId> + 'a {
+    let is_active = |account: &Account| account.state() == AccountState::Active;
+    before
+        .accounts()
+        .iter()
+        .filter(move |(id, account)| {
+            is_active(account) && !after.account(**id).is_some_and(is_active)
+        })
+        .map(|(id, _)| *id)
 }
 
 /// The id of the account whose primary address is `address`.

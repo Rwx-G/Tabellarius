@@ -1060,7 +1060,7 @@ async fn a_request_that_is_refused_says_why_and_changes_nothing() {
     let (code, _, answer) = call(peer.clone(), sent).await;
     assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
     let answer = String::from_utf8(answer).expect("text");
-    assert!(answer.contains("not changed"), "{answer}");
+    assert!(answer.contains("not known whether"), "{answer}");
 }
 
 #[tokio::test]

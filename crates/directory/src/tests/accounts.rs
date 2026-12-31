@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use tabellarius_store::{MailboxRole, OpFailure};
+use tabellarius_store::{MailboxRole, OpFailure, WalSync};
 use tabellarius_types::address::InvalidAddress;
 use tabellarius_types::alert::RecordingAlerts;
 use tabellarius_types::id::{AccountId, AllocatedId};
@@ -1046,6 +1046,51 @@ async fn an_account_that_stops_being_active_is_told_once() {
         let told = std::mem::take(&mut *told.lock().expect("sound"));
         let expected: Vec<_> = state.map(|state| (account, state)).into_iter().collect();
         assert_eq!(told, expected, "{made:?}");
+    }
+}
+
+/// The commit fails at its last sync, so the next start may find it. Nobody
+/// goes on until then in an account that may be stopped, and nothing else is
+/// taken for done.
+#[tokio::test]
+async fn an_account_that_may_be_stopped_is_until_the_next_start() {
+    use AccountChange::{Delete, SetQuota, Suspend};
+    for (index, (asked, state)) in [
+        (Suspend, Some(AccountState::Suspended)),
+        (Delete, Some(AccountState::Closed)),
+        (SetQuota(Some(42)), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let site = Site::new(&format!("account-unknown-{index}"));
+        let (store, directory) = with_domains(&site, &["example.org"]).await;
+        let one = "user01@example.org";
+        let account = created(&directory, &store, one).await;
+        let before = directory.snapshot();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        directory.on_stop({
+            let told = Arc::clone(&told);
+            move |id| told.lock().expect("sound").push(id)
+        });
+        store.fail_wal_sync(GLOBAL, WalSync::File).expect("open");
+        let error = change(&directory, &store, one, asked.clone())
+            .await
+            .expect_err("the sync failed");
+        assert!(
+            matches!(&error, ChangeError::Unknown(error)
+                if matches!(**error, StoreError::CommitUnknown { .. })),
+            "{asked:?}: {error:?}"
+        );
+        let told = std::mem::take(&mut *told.lock().expect("sound"));
+        let after = directory.snapshot();
+        if let Some(state) = state {
+            assert_eq!(told, [account], "{asked:?}");
+            assert_eq!(after.account(account).expect("there").state(), state);
+        } else {
+            assert_eq!(told, [], "{asked:?}");
+            assert!(Arc::ptr_eq(&before, &after), "{asked:?}");
+        }
     }
 }
 
