@@ -1,0 +1,26 @@
+[package]
+name = "tabellarius-fetch"
+description = "The one client of Tabellarius for URLs from outside, and the MTA-STS policies of other domains"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# `server`: without it, an error does not say that a header is too long.
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util.workspace = true
+tabellarius-dns.workspace = true
+tabellarius-tls.workspace = true
+tabellarius-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+
+[dev-dependencies]
+# The web servers of the tests and their certificates.
+rcgen.workspace = true
+tabellarius-tls = { workspace = true, features = ["test-verifier"] }
+tokio = { workspace = true, features = ["io-util", "rt", "test-util"] }

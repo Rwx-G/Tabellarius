@@ -461,13 +461,14 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 /// The process without sessions or accounts: runtime, listeners, TLS
 /// configuration, and what the skeleton lacks (logging, metrics registry,
 /// settings handles, directory and spam tables). S4 measured the skeleton
-/// at 0.4 MiB; the rest is a share for the real binary.
-pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB;
+/// at 0.4 MiB; the rest is a share for the real binary, of which [`FETCHES_BYTES`]
+/// were taken.
+pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB - FETCHES_BYTES;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none): whoever brings the
 /// first one measures it. The stacks of [`SPAM_THREADS_LOST_MAX`] were taken from it.
-pub const MOKA_CACHES_BYTES: u64 = MIB / 4;
+pub const MOKA_CACHES_BYTES: u64 = MIB / 4 - MTA_STS_FAILURES_BYTES;
 
 /// What the resolver of `dns` keeps of the answers it got: the answers, and
 /// the signatures it verified for them (AD-29). A share, taken from
@@ -1351,6 +1352,78 @@ pub const MTA_STS_MAX_AGE_DEFAULT: Duration = Duration::from_secs(7 * DAY_SECOND
 
 /// The longest a policy may be kept (RFC 8461, section 3.2).
 pub const MTA_STS_MAX_AGE_MAX: Duration = Duration::from_secs(31_557_600);
+
+/// The shortest a policy fetched from another server is applied, whatever it
+/// says: one kept for no time at all would be fetched for each message.
+pub const MTA_STS_KEPT_MIN: Duration = Duration::from_secs(5 * 60);
+
+/// How old a policy may get before a message has it fetched again, though its
+/// record names the same one. One that is valid for less than twice as long is
+/// fetched again at half of its time, so that one failed fetch does not end it.
+pub const MTA_STS_REFRESH_INTERVAL: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// How long a policy that could not be had is not asked for again.
+pub const MTA_STS_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// The domains whose policy could not be had that are remembered at once. An
+/// initial value: past it the oldest is forgotten, and asked again early.
+pub const MTA_STS_FAILURES_MAX: usize = 128;
+
+/// What is told and remembered of one of them, in characters: a certificate
+/// is quoted there, which whoever shows it chose.
+pub const MTA_STS_FAILURE_MAX_CHARS: usize = 200;
+
+/// What they take, all together: the name of a domain, a reason whose
+/// characters have up to four bytes, and the entry itself. A share, taken from
+/// [`MOKA_CACHES_BYTES`].
+pub const MTA_STS_FAILURES_BYTES: u64 = MTA_STS_FAILURES_MAX as u64
+    * (DOMAIN_NAME_MAX_BYTES + 4 * MTA_STS_FAILURE_MAX_CHARS + 256) as u64;
+
+/// How long one request to a URL from outside may take, from the first lookup
+/// to the last byte, its redirects included (AD-14).
+pub const FETCH_TIME_MAX: Duration = Duration::from_secs(60);
+
+/// How long one address of a host may take to answer.
+pub const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The body of what a URL from outside answers.
+pub const FETCH_BODY_MAX_BYTES: usize = 64 * KIB as usize;
+
+/// The header of it.
+pub const FETCH_HEADER_MAX_BYTES: usize = 16 * KIB as usize;
+
+/// What is read of one answer, all in all: also the heads that announce
+/// another one, and what frames the chunks of the body.
+pub const FETCH_ANSWER_MAX_BYTES: usize =
+    FETCH_HEADER_MAX_BYTES + FETCH_BODY_MAX_BYTES + 16 * KIB as usize;
+
+/// The addresses of a host that are dialed, the first ones of both families in
+/// turn, once all of them were checked: whoever has the name chooses how many there are, and each
+/// may be somebody else's. An initial value.
+pub const FETCH_ADDRESSES_MAX: usize = 4;
+
+const _: () = assert!(
+    FETCH_ADDRESSES_MAX as u64 * FETCH_CONNECT_TIMEOUT.as_secs() < FETCH_TIME_MAX.as_secs(),
+    "a host whose first addresses are silent would never answer in time"
+);
+
+/// The requests to URLs from outside under way at once; the others wait, and
+/// their time begins with their turn. An initial value.
+pub const FETCHES_AT_ONCE: usize = 8;
+
+/// The certification authorities the requests under way share, with the file
+/// they are read from. An estimate: a system has some 150, in 220 KB.
+pub const FETCH_ANCHORS_BYTES: u64 = 512 * KIB;
+
+/// What the requests hold together: each a TLS session, a header and a body.
+pub const FETCHES_BYTES: u64 = FETCH_ANCHORS_BYTES
+    + FETCHES_AT_ONCE as u64
+        * (TLS_SESSION_IDLE_BYTES
+            + 2 * TLS_RECORD_BUFFER_BYTES
+            + (FETCH_HEADER_MAX_BYTES + FETCH_BODY_MAX_BYTES) as u64);
+
+/// The redirects followed for one request. An initial value.
+pub const FETCH_REDIRECTS_MAX: usize = 5;
 
 /// How long `tabellarius preflight` takes at most, whatever does not answer:
 /// a check still open then is one that could not be made. It leaves room for
@@ -4449,6 +4522,8 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         "answers of reputation services",
         DNS_LISTS_CACHE_BYTES + DNS_ABSENT_FROM_LISTS_BYTES,
     ),
+    line("MTA-STS policies not had", MTA_STS_FAILURES_BYTES),
+    line("requests to URLs from outside", FETCHES_BYTES),
     line("in-flight message bytes", IN_FLIGHT_BYTES),
     BudgetLine {
         component: "sandbox children",

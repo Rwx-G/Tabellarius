@@ -52,6 +52,15 @@ impl Egress {
         discloses: "the contact address, and the names of the server, which the certification authority also publishes in the public logs of certificates",
     };
 
+    /// The web hosts `fetch` reads the policies of MTA-STS from.
+    pub const MTA_STS_POLICY: Egress = Egress {
+        name: "mta-sts-policy",
+        owner: "fetch",
+        destination: "the web host mta-sts. of a domain that mail goes to, when the DNS has an MTA-STS record for it",
+        when: "with a message for that domain, when its policy is not known, changed, expired or due to be fetched again",
+        discloses: "that this server has mail for the domain",
+    };
+
     /// The mail servers the Preflight connects to on port 25.
     pub const PREFLIGHT_PORT_25: Egress = Egress {
         name: "preflight-port-25",
@@ -66,6 +75,7 @@ impl Egress {
         Egress::DNS,
         Egress::DNS_AUTHORITATIVE,
         Egress::ACME_CA,
+        Egress::MTA_STS_POLICY,
         Egress::PREFLIGHT_PORT_25,
     ];
 
