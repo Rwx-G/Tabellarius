@@ -39,6 +39,7 @@ context:
 - **What counts.** `DATA`, or the first chunk, looks and takes nothing. `Submissions::submit` takes the places when it asks whether it may store, gives them back if nothing was stored, and keeps them when it cannot know. It takes no mail of an identity without them. A refused message counts nothing.
 - **End of the grant.** No command starts any more: `421`, and a message still coming in is given up. One handed over gets its answer.
 - **Bounds**, in `types::limits`: 64 connections, 20 per address or network; not signed in, 32 and 10; 20 sessions per identity; 1 minute to sign in, 5 failed sign-ins; otherwise those of port 25. Each has its event.
+- **Successful sign-ins of an identity** are limited apart from those of an account (300, then one a second, for a login and network): an application may open one connection per message, and is held by its own limits, not by that one. The bound is derived from the largest rate an identity can have, or the documentation says what it allows.
 - **Memory.** The peak of NFR-2 has under 1 MB left: the largest value of `smtp.inbound.max_message_size` goes from 150 to 140 MB, which frees 30 MB for these sessions, the headers read at once and the turns of 5.2. The counts have a line in `MEMORY_BUDGET`.
 - **Logs and metrics.** One line for each message, with the id of the identity; no address or name. Refusals are counted by reason and limit.
 
