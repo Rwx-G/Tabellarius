@@ -148,14 +148,14 @@ pub(crate) async fn change(
         Ok(actor) => actor,
         Err(detail) => return problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&detail)),
     };
-    if let Some(refusal) = (admin.setting_refusal)(&key, &value) {
-        let detail = format!("the setting {key} cannot be {value}: {refusal}");
-        return problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&detail));
-    }
     let at_unix_ms = admin.clock.now_unix_ms();
+    let refusal = {
+        let (admin, key, value) = (Arc::clone(&admin), key.clone(), value.clone());
+        move || (admin.setting_refusal)(&key, &value)
+    };
     match admin
         .settings
-        .set(&admin.store, actor, at_unix_ms, &key, &value)
+        .set_unless(&admin.store, actor, at_unix_ms, &key, &value, refusal)
         .await
     {
         Ok(Outcome::Unchanged {
@@ -185,7 +185,7 @@ pub(crate) async fn change(
 pub(crate) fn not_changed(error: &SetError, what: &str) -> Response {
     match error {
         SetError::UnknownKey { .. } => problem(StatusCode::NOT_FOUND, Some(&error.to_string())),
-        SetError::Refused { .. } | SetError::SecretRefused { .. } => {
+        SetError::Refused { .. } | SetError::Against { .. } | SetError::SecretRefused { .. } => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, Some(&error.to_string()))
         }
         SetError::Store(error) => store_failure(error, what),
@@ -199,7 +199,7 @@ pub(crate) fn not_changed(error: &SetError, what: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use axum::body::to_bytes;
-    use tabellarius_config::{Kind, Refusal};
+    use tabellarius_config::{Kind, Refusal, Value};
     use tabellarius_store::StoreError;
 
     use super::*;
@@ -223,6 +223,15 @@ mod tests {
                 SetError::Refused { key, refusal },
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "soon",
+            ),
+            (
+                SetError::Against {
+                    key,
+                    value: Value::Integer(7),
+                    reason: "it is taken".to_owned(),
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "a.key cannot be 7: it is taken",
             ),
             (
                 SetError::Store(StoreError::Closed),

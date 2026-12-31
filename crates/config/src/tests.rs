@@ -225,6 +225,35 @@ async fn log_length(store: &Store) -> usize {
     store.recorded_oplog(GLOBAL).await.expect("read").len()
 }
 
+/// What a refusal reads of another setting is what holds once the value is in
+/// use: a change under way comes first.
+#[tokio::test]
+async fn a_refusal_is_asked_for_once_no_other_setting_changes() {
+    let site = Site::new("refusal");
+    let (store, settings, handles) = site.start().await;
+    let turn = settings.turn().await;
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
+    let refusal = move || {
+        asked.send(()).expect("waited for");
+        Some("it is taken".to_owned())
+    };
+    let setting = settings.set_unless(&store, peer(), AT, WAIT.key, "3s", refusal);
+    let mut setting = Box::pin(setting);
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut setting);
+    assert!(early.await.is_err(), "it waits for its turn");
+    let mut was_asked = was_asked;
+    assert!(was_asked.try_recv().is_err(), "asked too early");
+    drop(turn);
+    let refused = setting.await.expect_err("refused");
+    was_asked.await.expect("asked");
+    assert!(matches!(refused, SetError::Against { .. }), "{refused}");
+    let told = format!("the setting {} cannot be 3s: it is taken", WAIT.key);
+    assert_eq!(refused.to_string(), told);
+    assert_eq!(handles.wait.get(), WAIT.default);
+    assert_eq!(audited(&store).await, []);
+    stop(store, settings).await;
+}
+
 #[tokio::test]
 async fn a_change_is_stored_audited_and_in_use_at_once() {
     let site = Site::new("change");
