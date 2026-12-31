@@ -1,0 +1,34 @@
+Return-path: <>
+X-Failed-Recipients: user@example.org,
+  other@example.org
+Auto-Submitted: auto-replied
+From: Mail Delivery System <Mailer-Daemon@mx.example.org>
+To: shop@example.org
+Subject: Mail delivery failed: returning message to sender
+Message-Id: <E1abcde-000002-AB@mx.example.org>
+Date: Thu, 31 Dec 2026 10:00:00 +0000
+
+This message was created automatically by mail delivery software.
+
+A message that you sent could not be delivered to one or more of its
+recipients. This is a permanent error. The following address(es) failed:
+
+  user@example.org
+    (generated from alias@example.org)
+    SMTP error from remote mail server after RCPT TO:<user@example.org>:
+    host mail.example.org [192.0.2.10]: 550 5.1.1 User unknown
+  other@example.org
+    Unrouteable address
+
+------ This is a copy of the message, including all the headers. ------
+
+Return-Path: <b+aeaacaaaaaaaaaaafjn676wni2llyuhtzksvovqu5vzq@example.org>
+From: Shop <shop@example.org>
+To: user@example.org
+Subject: The copy that comes back
+Message-ID: <copy@example.org>
+
+The text of the copy.
+
+  copied@example.org
+    Not a failure: this is in the copy.

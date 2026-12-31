@@ -413,3 +413,17 @@ path = "fuzz_targets/lookalike.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bounce_token"
+path = "fuzz_targets/bounce_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "delivery_report"
+path = "fuzz_targets/delivery_report.rs"
+test = false
+doc = false
+bench = false

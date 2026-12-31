@@ -1,0 +1,49 @@
+Return-path: <>
+Received: from Debian-exim by mx.example.org with local (Exim 4.96)
+	id 1abcde-000001-AB; Thu, 31 Dec 2026 10:00:00 +0000
+X-Failed-Recipients: user@example.org
+Auto-Submitted: auto-replied
+From: Mail Delivery System <Mailer-Daemon@mx.example.org>
+To: shop@example.org
+Content-Type: multipart/report; report-type=delivery-status; boundary=1798711200-eximdsn-1
+MIME-Version: 1.0
+Subject: Mail delivery failed: returning message to sender
+Message-Id: <E1abcde-000001-AB@mx.example.org>
+Date: Thu, 31 Dec 2026 10:00:00 +0000
+
+--1798711200-eximdsn-1
+Content-type: text/plain; charset=us-ascii
+
+This message was created automatically by mail delivery software.
+
+A message that you sent could not be delivered to one or more of its
+recipients. This is a permanent error. The following address(es) failed:
+
+  user@example.org
+    host mail.example.org [192.0.2.10]
+    SMTP error from remote mail server after RCPT TO:<user@example.org>:
+    550 5.7.1 Refused
+
+--1798711200-eximdsn-1
+Content-type: message/delivery-status
+
+Reporting-MTA: dns; mx.example.org
+
+Action: failed
+Final-Recipient: rfc822;user@example.org
+Status: 5.0.0
+Remote-MTA: dns; mail.example.org
+Diagnostic-Code: smtp; 550 5.7.1 Refused
+
+--1798711200-eximdsn-1
+Content-type: message/rfc822
+
+Return-Path: <b+aeaacaaaaaaaaaaafjn676wni2llyuhtzksvovqu5vzq@example.org>
+From: Shop <shop@example.org>
+To: user@example.org
+Subject: The copy that comes back
+Message-ID: <copy@example.org>
+
+The text of the copy.
+
+--1798711200-eximdsn-1--
