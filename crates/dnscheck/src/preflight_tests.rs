@@ -18,32 +18,33 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::time::{Instant, sleep};
 
 use crate::Answering;
+use crate::outbound::CheckName;
 use crate::preflight::{
     Eventually, Family, Host, NamedBlocklist, Network, PROVIDERS, Report, Resolver, Sender,
-    Subject, Verdict, run_on,
+    Sources, Subject, Verdict, run_on,
 };
 
-const MAIL_HOST: &str = "mail.example.com";
+pub(crate) const MAIL_HOST: &str = "mail.example.com";
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 25);
 const REVERSE: &str = "25.2.0.192.in-addr.arpa";
 const LIST: &str = "bl.example.org";
-const PUBLIC_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x25);
-const REVERSE_IPV6: &str =
+pub(crate) const PUBLIC_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x25);
+pub(crate) const REVERSE_IPV6: &str =
     "5.2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
 
 /// The answers of the DNS. A question without one is about an absent name.
 #[derive(Clone)]
-struct Zone {
+pub(crate) struct Zone {
     validation: Validation,
     answers: Vec<(String, RecordType, Answer)>,
-    asked: Arc<Mutex<Vec<String>>>,
+    pub(crate) asked: Arc<Mutex<Vec<String>>>,
     /// How long each lookup takes.
-    delay: Duration,
+    pub(crate) delay: Duration,
 }
 
 impl Zone {
     /// Nothing but what the reverse DNS of [`PUBLIC`] needs.
-    fn right() -> Self {
+    pub(crate) fn right() -> Self {
         Self {
             validation: Validation::Available,
             answers: Vec::new(),
@@ -54,7 +55,7 @@ impl Zone {
         .with(MAIL_HOST, RecordType::A, a(PUBLIC))
     }
 
-    fn with(mut self, name: &str, record_type: RecordType, answer: Answer) -> Self {
+    pub(crate) fn with(mut self, name: &str, record_type: RecordType, answer: Answer) -> Self {
         self.answers
             .retain(|(of, of_type, _)| of != name || *of_type != record_type);
         self.answers.push((name.to_owned(), record_type, answer));
@@ -127,11 +128,17 @@ impl Resolver for Zone {
     }
 }
 
-fn absent() -> Answer {
+impl crate::Lookup for Zone {
+    fn lookup<'a>(&'a self, name: &'a str, record_type: RecordType) -> Answering<'a> {
+        Resolver::lookup(self, name, record_type)
+    }
+}
+
+pub(crate) fn absent() -> Answer {
     Answer::Insecure(Found::Absent(Absence::Name))
 }
 
-fn unavailable() -> Answer {
+pub(crate) fn unavailable() -> Answer {
     Answer::Unavailable {
         reason: "no answer in time".to_owned(),
     }
@@ -141,11 +148,11 @@ fn a(address: Ipv4Addr) -> Answer {
     Answer::Insecure(Found::Records(vec![RData::A(rdata::A(address))]))
 }
 
-fn aaaa(address: Ipv6Addr) -> Answer {
+pub(crate) fn aaaa(address: Ipv6Addr) -> Answer {
     Answer::Insecure(Found::Records(vec![RData::AAAA(rdata::AAAA(address))]))
 }
 
-fn ptr(names: &[&str]) -> Answer {
+pub(crate) fn ptr(names: &[&str]) -> Answer {
     let records = names
         .iter()
         .map(|name| RData::PTR(rdata::PTR(format!("{name}.").parse().expect("a name"))))
@@ -169,6 +176,7 @@ fn host() -> Host {
     Host {
         mail_host: DomainName::parse(MAIL_HOST).expect("a name"),
         addresses: vec![PUBLIC.into()],
+        sources: Sources::default(),
         blocklists: Vec::new(),
         clock_is_synchronized: Ok(true),
     }
@@ -876,6 +884,100 @@ async fn a_host_behind_address_translation_is_asked_for_its_public_address() {
         panic!("{ipv6:?}")
     };
     assert!(reason.contains("no route over IPv6"), "{reason}");
+}
+
+/// Mail leaves from the one that is set and from no other.
+#[tokio::test]
+async fn an_address_that_is_set_is_checked_in_the_place_of_that_of_the_route() {
+    let set = Ipv4Addr::new(192, 0, 2, 26);
+    let host = Host {
+        addresses: Vec::new(),
+        sources: Sources {
+            ipv4: Some(set),
+            ipv6: Some(PUBLIC_IPV6),
+        },
+        ..host()
+    };
+    let report = checked(Zone::right(), host.clone(), ipv4_alone(25)).await;
+    for address in [IpAddr::from(set), PUBLIC_IPV6.into()] {
+        let subject = Subject::ReverseDns(Sender::Address(address));
+        failure(verdict(&report, &subject));
+    }
+    let of_the_route = Subject::ReverseDns(Sender::Address(PUBLIC.into()));
+    let mut checks = report.checks.iter();
+    assert!(checks.all(|check| check.subject != of_the_route));
+
+    // A private one has a public one, which has to be named.
+    let private = Host {
+        addresses: vec![PUBLIC.into()],
+        sources: Sources {
+            ipv4: Some(Ipv4Addr::new(10, 0, 0, 10)),
+            ipv6: None,
+        },
+        ..host
+    };
+    let report = checked(Zone::right(), private, ipv4_alone(25)).await;
+    let passed = verdict(&report, &of_the_route);
+    assert!(matches!(passed, Verdict::Passed { .. }), "{passed:?}");
+}
+
+/// The server refuses a report that lacks one.
+#[tokio::test]
+async fn a_report_has_a_finding_under_each_name_whatever_the_host() {
+    let none = Network {
+        smtp_port: 25,
+        source_towards: |_| None,
+    };
+    let list: NamedBlocklist = LIST.parse().expect("a list");
+    for network in [none, ipv4_alone(25)] {
+        for addresses in [vec![], vec![PUBLIC.into(), PUBLIC_IPV6.into()]] {
+            for blocklists in [vec![], vec![list.clone()]] {
+                let host = Host {
+                    addresses: addresses.clone(),
+                    blocklists,
+                    ..host()
+                };
+                let findings = checked(Zone::right(), host, network).await.findings();
+                let names: Vec<CheckName> = findings.iter().map(|(name, _)| *name).collect();
+                assert_eq!(names, CheckName::ALL);
+            }
+        }
+    }
+}
+
+/// The network of the host may let one of its addresses out and not another.
+#[tokio::test]
+async fn port_25_is_tried_from_the_address_that_is_set() {
+    let set = Ipv4Addr::new(127, 0, 26, 1);
+    let listener = TcpListener::bind((server_address(0), 0))
+        .await
+        .expect("bound");
+    let port = listener.local_addr().expect("bound").port();
+    let seen = tokio::spawn(async move {
+        let (mut stream, from) = listener.accept().await.expect("accepted");
+        stream.write_all(HELLO.as_bytes()).await.expect("sent");
+        from.ip()
+    });
+    let zone = Zone::right().with_provider(0, server_address(0));
+    let from = |ipv4| Host {
+        sources: Sources {
+            ipv4: Some(ipv4),
+            ipv6: None,
+        },
+        ..host()
+    };
+    let port_25 = Subject::OutboundPort25(Family::Ipv4);
+    let report = checked(zone.clone(), from(set), ipv4_alone(port)).await;
+    let tried = verdict(&report, &port_25);
+    assert!(matches!(tried, Verdict::Warning { .. }), "{tried:?}");
+    assert_eq!(seen.await.expect("seen"), IpAddr::from(set));
+
+    // Not one of this host.
+    let report = checked(zone, from(PUBLIC), ipv4_alone(port)).await;
+    let (found, fix) = failure(verdict(&report, &port_25));
+    assert!(found.contains("cannot send from 192.0.2.25"), "{found}");
+    assert!(fix.contains(Sources::setting(Family::Ipv4)), "{fix}");
+    assert!(!fix.contains("provider"), "{fix}");
 }
 
 /// Naming the address that is in order does not hide the one mail leaves

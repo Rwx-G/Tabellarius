@@ -12,8 +12,8 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::{
-    Bounded, Check, Family, Network, Resolver, Subject, Verdict, all_at_once, no_route, unanswered,
-    unusable,
+    Bounded, Check, Family, Network, Resolver, Sources, Subject, Verdict, all_at_once, no_route,
+    unanswered, unusable,
 };
 use crate::report::{addresses, listed, records};
 
@@ -32,19 +32,23 @@ enum Tried {
     Silent(String),
     /// The host has no route to it.
     NoRoute,
+    /// The host does not let a connection leave from the address that is set,
+    /// for this reason.
+    NoSource(String),
     /// The DNS holds no address of the family for its mail, for this reason.
     NoAddress(String),
     /// The DNS did not tell where it is.
     Unanswered(String),
 }
 
-pub(super) async fn check(resolver: Arc<Bounded>, network: Network) -> Vec<Check> {
+/// The probes leave from the addresses `set`, as the mail will.
+pub(super) async fn check(resolver: Arc<Bounded>, network: Network, set: Sources) -> Vec<Check> {
     let mut checks = all_at_once(Family::ALL.map(|family| {
         let resolver = Arc::clone(&resolver);
         async move {
             Check {
                 subject: Subject::OutboundPort25(family),
-                verdict: check_family(&resolver, family, network).await,
+                verdict: check_family(&resolver, family, network, set.of(family)).await,
             }
         }
     }))
@@ -66,7 +70,12 @@ pub(super) async fn check(resolver: Arc<Bounded>, network: Network) -> Vec<Check
     checks
 }
 
-async fn check_family(resolver: &Arc<Bounded>, family: Family, network: Network) -> Verdict {
+async fn check_family(
+    resolver: &Arc<Bounded>,
+    family: Family,
+    network: Network,
+    from: Option<IpAddr>,
+) -> Verdict {
     // Before the DNS is asked: one that is silent about a family the host
     // does not have is no fault of the host.
     if (network.source_towards)(family.anywhere()).is_none() {
@@ -74,7 +83,7 @@ async fn check_family(resolver: &Arc<Bounded>, family: Family, network: Network)
     }
     let tried = all_at_once(PROVIDERS.iter().map(|provider| {
         let resolver = Arc::clone(resolver);
-        async move { try_provider(&resolver, provider, family, network).await }
+        async move { try_provider(&resolver, provider, family, network, from).await }
     }))
     .await;
     verdict(family, PROVIDERS.iter().copied().zip(tried))
@@ -90,6 +99,7 @@ fn verdict<'a>(family: Family, tried: impl Iterator<Item = (&'a str, Tried)>) ->
     let mut contacted = false;
     let (mut unanswered_by_dns, mut without_address) = (false, false);
     let mut without_route = false;
+    let mut without_source = None;
     let (mut turned_away, mut put_off) = (false, false);
     for (provider, tried) in tried {
         match tried {
@@ -113,6 +123,8 @@ fn verdict<'a>(family: Family, tried: impl Iterator<Item = (&'a str, Tried)>) ->
                 without_route = true;
                 missed.push(format!("{provider}: no route to it"));
             }
+            // The same for each of them.
+            Tried::NoSource(reason) => without_source = Some(reason),
             // Not every provider takes mail over IPv6; each does over IPv4.
             Tried::NoAddress(_) if family == Family::Ipv6 => {}
             Tried::NoAddress(reason) => {
@@ -124,6 +136,15 @@ fn verdict<'a>(family: Family, tried: impl Iterator<Item = (&'a str, Tried)>) ->
                 missed.push(format!("{provider}: {reason}"));
             }
         }
+    }
+    if let Some(reason) = without_source {
+        let setting = Sources::setting(family);
+        return Verdict::Failed {
+            found: reason,
+            fix: format!(
+                "give `{setting}` an address of this host, or nothing to let the host choose: `tabellarius admin config set {setting} ADDRESS`"
+            ),
+        };
     }
     if greeted.is_empty() && !contacted {
         return if unanswered_by_dns {
@@ -179,6 +200,7 @@ async fn try_provider(
     provider: &str,
     family: Family,
     network: Network,
+    from: Option<IpAddr>,
 ) -> Tried {
     let answer = resolver.lookup(provider, RecordType::MX).await;
     if let Some(reason) = unusable(&answer) {
@@ -208,17 +230,22 @@ async fn try_provider(
     if (network.source_towards)(address).is_none() {
         return Tried::NoRoute;
     }
-    probe(SocketAddr::new(address, network.smtp_port), resolver.end).await
+    let address = SocketAddr::new(address, network.smtp_port);
+    probe(address, from, resolver.end).await
 }
 
-/// Connects to `address`, reads the greeting and says goodbye, all before
-/// `end`.
-async fn probe(address: SocketAddr, end: Instant) -> Tried {
+/// Connects to `address`, from `from` when it is set, reads the greeting and
+/// says goodbye, all before `end`.
+async fn probe(address: SocketAddr, from: Option<IpAddr>, end: Instant) -> Tried {
     let in_time = || sleep(PREFLIGHT_PROBE_DEADLINE).deadline().min(end);
     let given = in_time();
+    let socket = match socket_from(address, from) {
+        Ok(socket) => socket,
+        Err(tried) => return tried,
+    };
     let mut connection = None;
     let greeting = async {
-        let stream = connection.insert(connect(address).await?);
+        let stream = connection.insert(socket.connect(address).await?);
         read_greeting(stream).await
     };
     let tried = match timeout_at(given, greeting).await {
@@ -245,12 +272,19 @@ async fn probe(address: SocketAddr, end: Instant) -> Tried {
     tried
 }
 
-async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
+/// A socket to reach `address`, bound to `from` when it is set.
+fn socket_from(address: SocketAddr, from: Option<IpAddr>) -> Result<TcpSocket, Tried> {
     let socket = match address.ip() {
         IpAddr::V4(_) => TcpSocket::new_v4(),
         IpAddr::V6(_) => TcpSocket::new_v6(),
-    }?;
-    socket.connect(address).await
+    };
+    let socket = socket.map_err(|error| Tried::Silent(error.to_string()))?;
+    if let Some(from) = from {
+        socket
+            .bind(SocketAddr::new(from, 0))
+            .map_err(|error| Tried::NoSource(format!("cannot send from {from}: {error}")))?;
+    }
+    Ok(socket)
 }
 
 /// The code of the greeting, once its last line came (RFC 5321, section

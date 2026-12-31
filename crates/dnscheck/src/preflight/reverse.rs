@@ -9,7 +9,8 @@ use tabellarius_dns::{Answer, RData, RecordType};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::PREFLIGHT_PTR_NAMES_MAX;
 
-use super::{Bounded, Family, Resolver, Verdict, all_at_once, reversed, unanswered};
+use super::{Family, Verdict, all_at_once, reversed, unanswered};
+use crate::Lookup;
 use crate::report::{addresses, records, shown};
 
 /// The name the DNS holds about `address`.
@@ -32,12 +33,16 @@ enum Forward {
     Unanswered(String),
 }
 
-async fn follow(resolver: Arc<Bounded>, name: String, address: IpAddr) -> (String, Forward) {
+async fn follow<L: Lookup + ?Sized>(
+    dns: Arc<L>,
+    name: String,
+    address: IpAddr,
+) -> (String, Forward) {
     if DomainName::parse(&name).is_err() {
         return (name, Forward::NoHostName);
     }
     let record_type = Family::of(address).record_type();
-    let forward = match resolver.lookup(&name, record_type).await {
+    let forward = match dns.lookup(&name, record_type).await {
         Answer::Bogus => Forward::Bogus,
         Answer::Unavailable { reason } => Forward::Unanswered(reason),
         answer if addresses(&answer).any(|found| found == address) => Forward::Back,
@@ -46,8 +51,8 @@ async fn follow(resolver: Arc<Bounded>, name: String, address: IpAddr) -> (Strin
     (name, forward)
 }
 
-pub(super) async fn check(
-    resolver: &Arc<Bounded>,
+pub(super) async fn check<L: Lookup + ?Sized + 'static>(
+    dns: &Arc<L>,
     address: IpAddr,
     mail_host: &DomainName,
 ) -> Verdict {
@@ -57,9 +62,7 @@ pub(super) async fn check(
             "ask the hosting provider to set the reverse DNS (PTR record) of {address} to {mail_host}, and publish `{mail_host}. {record_type} {address}`"
         )
     };
-    let answer = resolver
-        .lookup(&reverse_name(address), RecordType::PTR)
-        .await;
+    let answer = dns.lookup(&reverse_name(address), RecordType::PTR).await;
     match &answer {
         Answer::Bogus => {
             return Verdict::Failed {
@@ -92,7 +95,7 @@ pub(super) async fn check(
     names.truncate(PREFLIGHT_PTR_NAMES_MAX);
     let followed = names
         .into_iter()
-        .map(|name| follow(Arc::clone(resolver), name, address));
+        .map(|name| follow(Arc::clone(dns), name, address));
 
     let mut back = Vec::new();
     let mut elsewhere = Vec::new();

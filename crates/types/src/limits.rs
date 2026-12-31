@@ -1374,6 +1374,21 @@ pub const PREFLIGHT_PTR_NAMES_MAX: usize = 10;
 /// The addresses, and the blocklists, one `tabellarius preflight` takes.
 pub const PREFLIGHT_OPTIONS_MAX: usize = 16;
 
+/// How often the server looks up the reverse DNS of the IPv6 address it sends
+/// mail from (FR-41). Receivers refuse mail over IPv6 without it, so a provider
+/// that drops the record costs an hour of such refusals at most. An initial
+/// value, not measured.
+pub const OUTBOUND_IPV6_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// [`OUTBOUND_IPV6_CHECK_INTERVAL`] after a look that told nothing: the DNS did
+/// not answer, or the host has no address yet.
+pub const OUTBOUND_IPV6_CHECK_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+const _: () = assert!(
+    PREFLIGHT_DEADLINE.as_secs() < OUTBOUND_IPV6_CHECK_RETRY_INTERVAL.as_secs()
+        && OUTBOUND_IPV6_CHECK_RETRY_INTERVAL.as_secs() < OUTBOUND_IPV6_CHECK_INTERVAL.as_secs()
+);
+
 /// How long `tabellarius keys init` waits for one run of `systemd-creds`,
 /// which may have a slow TPM2 at work. An initial value, not measured.
 pub const SYSTEMD_CREDS_DEADLINE: Duration = Duration::from_secs(60);

@@ -1,6 +1,7 @@
 //! `tabellarius preflight`: whether this host is fit to send mail (FR-2). It
 //! reads the bootstrap file alone, opens no store and changes
 //! nothing, so it runs before the first start as well as beside the server.
+//! `tabellarius admin outbound enable` makes the same checks.
 //! The checks are those of [`tabellarius_dnscheck::preflight`].
 
 use std::fmt;
@@ -8,7 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tabellarius_dns::{Dns, Settings, TrustAnchor};
-use tabellarius_dnscheck::preflight::{Check, Host, Report, Sender, Subject, Verdict, run};
+use tabellarius_dnscheck::preflight::{
+    Check, Host, Report, Sender, Sources, Subject, Verdict, run,
+};
 use tabellarius_types::SystemClock;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::limits::{PREFLIGHT_DEADLINE, PREFLIGHT_OPTIONS_MAX};
@@ -22,9 +25,18 @@ fn clock_is_synchronized() -> Result<bool, String> {
     tabellarius_vfs::system_clock_is_synchronized().map_err(|error| error.to_string())
 }
 
-/// Runs the checks `options` describe with the nameservers of `resolv_conf`,
-/// and prints what they found.
+/// Runs `tabellarius preflight`.
 pub(crate) fn check_host(options: &PreflightOptions, resolv_conf: &Path) -> Result<(), Failed> {
+    conclude(&examine(options, Sources::default(), resolv_conf)?)
+}
+
+/// Runs the checks `options` describe with the nameservers of `resolv_conf`,
+/// for mail that leaves from `sources`, and prints what they found.
+pub(crate) fn examine(
+    options: &PreflightOptions,
+    sources: Sources,
+    resolv_conf: &Path,
+) -> Result<Report, Failed> {
     let failure = |problem: String| Failed {
         status: exit_status::FAILURE,
         problem,
@@ -43,6 +55,7 @@ pub(crate) fn check_host(options: &PreflightOptions, resolv_conf: &Path) -> Resu
     let host = Host {
         mail_host: bootstrap.hosts.mail_host().clone(),
         addresses: options.addresses.clone(),
+        sources,
         blocklists: options.blocklists.clone(),
         clock_is_synchronized: clock_is_synchronized(),
     };
@@ -63,7 +76,7 @@ pub(crate) fn check_host(options: &PreflightOptions, resolv_conf: &Path) -> Resu
         .map_err(|error| failure(format!("cannot start: {error}")))?
         .block_on(run(Arc::new(dns), host));
     print(Shown(&report))?;
-    conclude(&report)
+    Ok(report)
 }
 
 /// What the command ends with, once `report` is shown.
@@ -140,9 +153,14 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use tabellarius_dnscheck::preflight::{Family, NamedBlocklist};
+    use tabellarius_types::host::DomainName;
 
     use super::*;
     use crate::status_of;
+
+    fn mail_host() -> DomainName {
+        DomainName::parse("mail.example.org").expect("a name")
+    }
 
     /// A report of one check of each of `verdicts`.
     fn report(verdicts: &[Verdict]) -> Report {
@@ -151,6 +169,7 @@ mod tests {
             verdict: verdict.clone(),
         });
         Report {
+            mail_host: mail_host(),
             checks: checks.collect(),
         }
     }
@@ -188,6 +207,7 @@ mod tests {
         let check = |subject, verdict| Check { subject, verdict };
         let list: NamedBlocklist = "bl.example.org".parse().expect("a list");
         let report = Report {
+            mail_host: mail_host(),
             checks: vec![
                 check(
                     Subject::Clock,

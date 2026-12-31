@@ -40,9 +40,9 @@ use tabellarius_types::egress::reputation::{
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::PREFLIGHT_DEADLINE;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::Answering;
+use crate::{Answering, Lookup};
 use tabellarius_types::reach::unreachable;
 
 use crate::report::listed;
@@ -92,11 +92,58 @@ pub struct Host {
     /// Its public addresses, as far as the Operator named them. The one its
     /// routes give in each family is checked beside them when it is public.
     pub addresses: Vec<IpAddr>,
+    /// The addresses it is told to send from, each in the place of the one
+    /// the routes give.
+    pub sources: Sources,
     /// The blocklists to ask.
     pub blocklists: Vec<NamedBlocklist>,
     /// Whether the kernel holds the clock synchronized, or why it does not
     /// tell.
     pub clock_is_synchronized: Result<bool, String>,
+}
+
+/// The addresses mail leaves from, in each family that has one set. The routes
+/// of the host give the others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sources {
+    /// Over IPv4.
+    pub ipv4: Option<Ipv4Addr>,
+    /// Over IPv6.
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl Sources {
+    /// Whether mail can leave from `address`, the text of a setting. A private
+    /// one can: address translation gives it a public one.
+    pub fn allows_ipv4(address: Ipv4Addr) -> bool {
+        !(address.is_loopback()
+            || address.is_unspecified()
+            || address.is_multicast()
+            || address.is_link_local()
+            || address.is_broadcast())
+    }
+
+    /// Whether mail can leave from `address`: nothing translates an address of
+    /// IPv6 that nobody outside reaches.
+    pub fn allows_ipv6(address: Ipv6Addr) -> bool {
+        unreachable(address.into()).is_none()
+    }
+
+    /// The key of the setting that holds that of `family`.
+    pub const fn setting(family: Family) -> &'static str {
+        match family {
+            Family::Ipv4 => "outbound.source_ipv4",
+            Family::Ipv6 => "outbound.source_ipv6",
+        }
+    }
+
+    /// That of `family`.
+    fn of(self, family: Family) -> Option<IpAddr> {
+        match family {
+            Family::Ipv4 => self.ipv4.map(IpAddr::from),
+            Family::Ipv6 => self.ipv6.map(IpAddr::from),
+        }
+    }
 }
 
 /// A blocklist the Operator named, with the codes its operator documents.
@@ -248,6 +295,8 @@ impl fmt::Display for Family {
 /// What the checks found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
+    /// The mail host it is about, whose name the reverse DNS has to lead to.
+    pub mail_host: DomainName,
     /// Each check, in the order of [`Subject`].
     pub checks: Vec<Check>,
 }
@@ -311,6 +360,16 @@ pub enum Sender {
     Address(IpAddr),
     /// The address of this family, which is not known.
     Unknown(Family),
+}
+
+impl Sender {
+    /// The family of the address.
+    pub(crate) fn family(&self) -> Family {
+        match self {
+            Sender::Address(address) => Family::of(*address),
+            Sender::Unknown(family) => *family,
+        }
+    }
 }
 
 impl fmt::Display for Sender {
@@ -411,6 +470,12 @@ impl Resolver for Bounded {
     }
 }
 
+impl Lookup for Bounded {
+    fn lookup<'a>(&'a self, name: &'a str, record_type: RecordType) -> Answering<'a> {
+        Resolver::lookup(self, name, record_type)
+    }
+}
+
 /// What each of `tasks` gives, in their order. It panics when one does: a
 /// report without that check could pass.
 async fn all_at_once<T: Send + 'static>(
@@ -435,7 +500,7 @@ pub(crate) struct Network {
 }
 
 impl Network {
-    const REAL: Self = Self {
+    pub(crate) const REAL: Self = Self {
         smtp_port: 25,
         source_towards: |address| source_towards(address).ok(),
     };
@@ -503,12 +568,13 @@ fn no_route(family: Family) -> Verdict {
     }
 }
 
-/// The addresses the host sends from in `family`: those `named`, and the one
-/// its default route gives. That one is left out when it is not public and
-/// another is named, which stands for it.
-fn sources(family: Family, named: &[IpAddr], network: Network) -> Vec<Source> {
+/// The addresses `host` sends from in `family`: those that are named, and the
+/// one that is set, or else the one its default route gives. That one is left
+/// out when it is not public and another is named, which stands for it.
+fn sources(family: Family, host: &Host, network: Network) -> Vec<Source> {
     let mut sources: Vec<Source> = Vec::new();
-    let of_family = named
+    let of_family = host
+        .addresses
         .iter()
         .filter(|address| Family::of(**address) == family);
     for source in of_family.map(|address| Source::of(*address)) {
@@ -516,7 +582,8 @@ fn sources(family: Family, named: &[IpAddr], network: Network) -> Vec<Source> {
             sources.push(source);
         }
     }
-    let found = (network.source_towards)(family.anywhere());
+    let set = host.sources.of(family);
+    let found = set.or_else(|| (network.source_towards)(family.anywhere()));
     let found = found.map_or(Source::NoRoute(family), Source::of);
     let is_known = matches!(found, Source::Public(_)) && !sources.contains(&found);
     if sources.is_empty() || is_known {
@@ -528,6 +595,18 @@ fn sources(family: Family, named: &[IpAddr], network: Network) -> Vec<Source> {
 /// Checks `host`, asking `resolver`, within [`PREFLIGHT_DEADLINE`].
 pub async fn run(resolver: Arc<dyn Resolver>, host: Host) -> Report {
     run_on(resolver, host, Network::REAL).await
+}
+
+/// What [`run`] finds of the reverse DNS of `address`, asked alone, within
+/// [`PREFLIGHT_DEADLINE`] too.
+pub async fn reverse_dns(
+    dns: &Arc<dyn Lookup>,
+    address: IpAddr,
+    mail_host: &DomainName,
+) -> Verdict {
+    let checked = timeout(PREFLIGHT_DEADLINE, reverse::check(dns, address, mail_host));
+    let checked = checked.await;
+    checked.unwrap_or_else(|_| unanswered(Bounded::too_late()))
 }
 
 pub(crate) async fn run_on(resolver: Arc<dyn Resolver>, host: Host, network: Network) -> Report {
@@ -548,9 +627,13 @@ pub(crate) async fn run_on(resolver: Arc<dyn Resolver>, host: Host, network: Net
         },
     ];
 
-    let sources = Family::ALL.map(|family| (family, sources(family, &host.addresses, network)));
+    let sources = Family::ALL.map(|family| (family, sources(family, &host, network)));
     let mut running: Vec<Eventually<'static, Vec<Check>>> = Vec::new();
-    running.push(Box::pin(port25::check(Arc::clone(&resolver), network)));
+    running.push(Box::pin(port25::check(
+        Arc::clone(&resolver),
+        network,
+        host.sources,
+    )));
     for &source in sources.iter().flat_map(|(_, sources)| sources) {
         let (resolver, mail_host) = (Arc::clone(&resolver), host.mail_host.clone());
         running.push(Box::pin(async move {
@@ -584,7 +667,10 @@ pub(crate) async fn run_on(resolver: Arc<dyn Resolver>, host: Host, network: Net
         }
     }
     checks.extend(all_at_once(running).await.into_iter().flatten());
-    Report { checks }
+    Report {
+        mail_host: host.mail_host,
+        checks,
+    }
 }
 
 fn dnssec(validation: Validation) -> Verdict {
