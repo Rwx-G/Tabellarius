@@ -176,6 +176,7 @@ The attacker is on the path to the nameservers of the host, or runs one of them,
   - the validation code of `hickory-resolver`, which has had bypass advisories; `cargo audit` runs daily.
 - **What an attacker on the path can do.** Withhold answers, or spoil them so that they become `Bogus` or `Unavailable`; both carry no record. A forged answer for a name under a signed zone does not become `Secure`, nor `Insecure` while validation works: a missing DS record needs a signed proof. An absence whose proof rests on an NSEC3 record with opt-out is `Insecure`, since an unsigned delegation may hide there.
 - **When validation does not work.** Some nameservers drop the signatures. The self-check, which needs a signed record and a signed proof of absence, then finds out, an alert opens, nothing is `Secure` and DANE stays disabled. Lookups go on without validation, so an answer that would have been `Bogus` comes back as `Insecure`: `Insecure` is never evidence of authenticity. The nameservers can bring this state about at will, and only the alert tells.
+- **DANE.** Whether it applies to a host, and with which TLSA records, rests on `Secure` answers alone. A question without an answer, or with signatures that do not hold, is an error and never the absence of records: whoever blocks an answer does not turn DANE off for a host that is known to be signed. The records of an unsigned host are not asked for. A server is then believed for a match with a record and nothing else: no public authority makes up for a mismatch, and the handshake has to be signed with the key of the certificate, which is public by itself. Whoever controls a signed zone, or one above it, vouches for any certificate they like there. Nothing calls this before mail goes out over DANE.
 - **What is disclosed.** The nameservers of the host see every name asked. The self-check asks about the root zone only. The reputation services that are on are asked about their test entries at the start and every hour (`docs/operations/reputation-services.md`). There is no fallback to a public resolver. The authoritative nameservers of a zone are asked directly in one case, whether the DNS record of a certificate is published, for the names an administrator put in `acme.dns_names` only; whoever controls the zone of such a name chooses the addresses those questions go to, on port 53, and learns nothing but the name of the record and the address of the server.
 - **Bounds.** Lookups have a deadline, a number of questions and of aliases, and the caches a budget (`crates/types/src/limits.rs`). A name whose signatures do not hold costs the most work, so its verdict is remembered for a minute. The library's own messages quote answers from outside, so they reach the log at the `debug` level and below only. Text from outside is printed on a terminal with its control characters escaped.
 
@@ -517,11 +518,11 @@ Not protected:
 - `crates/vfs/src/lib.rs`: page and WAL sealing, "What is not protected".
 - `crates/auth/src/lib.rs`: what a sign-in, a link and the journal promise. `crates/auth/src/limiter.rs`: what is counted, and what is forgotten.
 - `crates/mime/src/html/`, `crates/mime/src/css/`: what is kept of a page, and how.
-- `crates/dns/src/lib.rs`: what each kind of answer means.
 - `crates/fetch/src/lib.rs`: where a request goes, and when a policy is fetched again.
+- `crates/dns/src/lib.rs`: what each kind of answer means. `crates/dns/src/dane.rs`: when DANE applies to a host.
 - `crates/smtp/src/lib.rs`: what ends a session, what a reply promises, what is logged.
 - `crates/sandbox/src/confinement.rs`: the steps of the confinement and the calls that are left.
-- `crates/tls/src/lib.rs`: the policy, how a certificate is chosen, outgoing connections.
+- `crates/tls/src/lib.rs`: the policy, how a certificate is chosen, outgoing connections. `crates/tls/src/dane.rs`: what a TLSA record vouches for, and the limits.
 - `crates/tabellarius/src/inbound.rs`: the time limit of a delivery, and what a stop does with those under way.
 - `crates/acme/src/lib.rs`: how certificates are asked for and what is kept.
 - `crates/store/src/lib.rs`: stale copies, restore epoch contract, blob collection, intents, maintenance and wall-clock handling.
