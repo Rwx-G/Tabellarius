@@ -46,14 +46,14 @@ const WARM_MAX: Duration = Duration::from_millis(200);
 
 /// What the machine `docs/testing.md` names takes in an account that is in use,
 /// where nothing waits for a disk: the 99th percentile of the searches, and the
-/// median of each sort and of the Conversations. The tier allows
-/// [`MACHINE_ROOM`] times as much.
+/// median of each sort and of the Conversations. The tier allows as much
+/// [`with_room`].
 const SEARCH_IN_USE: Duration = Duration::from_millis(70);
 const INDEX_IN_USE: Duration = Duration::from_millis(12);
 const KEY_IN_USE: Duration = Duration::from_millis(80);
 const KEYS_IN_USE: Duration = Duration::from_millis(100);
 const THREADS_IN_USE: Duration = Duration::from_millis(80);
-const _: () = assert!(SEARCH_IN_USE.as_millis() * MACHINE_ROOM as u128 <= WARM_MAX.as_millis());
+const _: () = assert!(with_room(SEARCH_IN_USE).as_millis() <= WARM_MAX.as_millis());
 
 /// Of the first one after an hour, when the account is closed and the system
 /// may have dropped its pages.
@@ -63,16 +63,20 @@ const _: () = assert!(SEARCH_IN_USE.as_millis() * MACHINE_ROOM as u128 <= WARM_M
 /// sum is printed, and is within this on the machine `docs/testing.md` names.
 /// It does not fail the tier, for each has a limit of its own. What is read is
 /// the same on any machine, so that one is tight: [`SEARCH_DISK_MAX`] and those
-/// beside it. What the disk leaves of this is for the processor, with
-/// [`MACHINE_ROOM`].
+/// beside it. What the disk leaves of this is for the processor,
+/// [`with_room`].
 const COLD_MAX: Duration = Duration::from_millis(500);
 /// How many times longer the processor may take than on the machine of the
-/// measures: a hosted runner is taken to have two thirds of its speed. With more
-/// room, something that takes three times as long would pass there.
-const MACHINE_ROOM: u32 = 2;
+/// measures, in hundredths: of eight nights, the slowest hosted runner took 2.05
+/// times as long, and the fastest 1.15. Something that takes three times as long
+/// still fails on each.
+const MACHINE_ROOM: u32 = 250;
+const fn with_room(there: Duration) -> Duration {
+    Duration::from_millis(there.as_millis() as u64 * MACHINE_ROOM as u64 / 100)
+}
 /// The time itself says as much of the machine as of the search: how fast its
 /// disk is, and who else uses it. The 99th percentile has to be within so many
-/// times [`COLD_MAX`], and the median within [`MACHINE_ROOM`] of it.
+/// times [`COLD_MAX`], and the median within it [`with_room`].
 const COLD_ROOM: u32 = 4;
 
 /// The time the disk below takes for the search with the most to read.
@@ -434,7 +438,7 @@ fn limits_of(ordered: &Ordered) -> (Duration, Duration) {
 /// Holds what was `measured` in an account in use to what it takes `there`, on
 /// the machine of the measures.
 fn check_in_use(what: &str, measured: Duration, there: Duration) {
-    let room = there * MACHINE_ROOM;
+    let room = with_room(there);
     assert!(
         measured <= room,
         "{what} is slower: {measured:?} of {room:?}"
@@ -447,7 +451,7 @@ fn check_first(what: &str, disk: Duration, disk_max: Duration, processor: Durati
     let both = disk + processor;
     println!("latency: the first time, {what}: {both:?} of {COLD_MAX:?} with the disk");
     assert!(disk <= disk_max, "{what} reads more: {disk:?}");
-    let room = COLD_MAX.saturating_sub(disk) * MACHINE_ROOM;
+    let room = with_room(COLD_MAX.saturating_sub(disk));
     assert!(processor <= room, "{what}: {processor:?} of {room:?}");
 }
 
@@ -730,7 +734,7 @@ async fn a_search_of_a_large_account_is_quick_enough() {
     assert!(works[0].1.waits > 0, "no read was seen");
     // They are of all kinds, so it is the slowest ones that count.
     check_first("a search", works[0].0, SEARCH_DISK_MAX, opened.at(99));
-    let median_max = COLD_MAX * MACHINE_ROOM;
+    let median_max = with_room(COLD_MAX);
     assert!(cold.at(50) <= median_max, "{:?}", cold.at(50));
     assert!(cold.at(99) <= COLD_ROOM * COLD_MAX, "{:?}", cold.at(99));
 }
