@@ -161,6 +161,19 @@ The server records the latest time it saw, and does not follow a clock that jump
 
 The password is stored as an argon2id hash, in the encrypted database. The attempts to sign in are kept six months, with the address they came from for 30 days; those that succeed from one network share a line for each hour.
 
+### Applications that send
+
+An application, a shop or a list for instance, gets a Sending identity in the place of an account: a name it signs in with, the addresses it may send as, and credentials that open the submission of mail and nothing else. This version has no listener for submission yet: identities can be prepared, and nothing signs in with them.
+
+`tabellarius admin sending-identity create shop --type transactional --sender "shop@example.org"` creates one. The name and the type never change, and the audit log keeps the name after a deletion: name no person in it.
+
+- `--sender` is given once for each address. One `*` before the `@` stands for any characters: `*@example.org` is every address of the domain, and of none below it. The domain is one of the server, and is not removed as long as an identity sends as it.
+- `--source 192.0.2.0/24` has it sign in from there alone. Without a source it signs in from everywhere, so give one when the application has a fixed address.
+- `--per-minute`, `--per-hour`, `--per-day` and `--per-message` limit its recipients, and `--queue-expiry` says after how many seconds mail that cannot be delivered is given up. `show` tells them all. The command says so when a message may have more recipients than the identity may send to in some time.
+- `tabellarius admin sending-identity change shop` replaces what is given, a list as a whole; `--any-source` takes the sources away. A change of the sources ends its sessions.
+- `tabellarius admin sending-identity credential create shop --label "web01"` shows a secret, this once. To replace one without a stop, create another, give it to the application, then `credential revoke` the first. `credential list` shows when each was last used. A use is on record for six months, as sign-ins are: `no use on record` is said of a credential that was not used since, and of one that never was.
+- `suspend` stops an identity at once and keeps its credentials for `resume`; `delete` takes them with it.
+
 ### Mail clients
 
 A client connects to the mail host on port 993 with TLS, or on port 143 with `STARTTLS`, and signs in with the whole address of the account and its password. `autoconfig` does not serve these settings yet.

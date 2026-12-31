@@ -25,9 +25,10 @@ app_password() {
   admin account app-password create "$1" --label "$2" --scope imap
 }
 
-# The id and the secret in the answer $1.
+# The id and the secret in the answer $1, of an App password or of a credential.
 id_of() {
-  printf '%s\n' "$1" | sed -n '1s/^App password \([^ ]*\) of .*/\1/p' | grep . \
+  printf '%s\n' "$1" | sed -n -e '1s/^App password \([^ ]*\) of .*/\1/p' \
+    -e '1s/^credential \([^ ]*\) of .*/\1/p' | grep . \
     || fail "no id was shown"
 }
 secret_of() {
