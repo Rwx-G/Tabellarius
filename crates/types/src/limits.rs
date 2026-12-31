@@ -127,6 +127,69 @@ pub const APP_PASSWORD_LABEL_MAX_CODE_POINTS: usize = 64;
 /// An initial value, not measured.
 pub const APP_PASSWORD_USE_WRITTEN_EVERY: Duration = Duration::from_secs(5 * 60);
 
+/// The Sending identities of a server. An initial value: one for each
+/// application, not for each customer of one.
+pub const SENDING_IDENTITIES_MAX: usize = 128;
+
+/// The longest name of a Sending identity, in characters.
+pub const SENDING_IDENTITY_NAME_MAX_LEN: usize = 64;
+
+/// The addresses and patterns one Sending identity may send as.
+pub const SENDING_IDENTITY_SENDERS_MAX: usize = 32;
+
+/// The networks one Sending identity may sign in from.
+pub const SENDING_IDENTITY_SOURCES_MAX: usize = 32;
+
+/// The credentials one Sending identity may have: one for each host of its
+/// application, and some more while they are replaced.
+pub const SENDING_CREDENTIALS_PER_IDENTITY_MAX: usize = 8;
+
+/// The recipients a Sending identity may write to in a minute, an hour and a
+/// day until somebody says otherwise (FR-48).
+pub const SENDING_RECIPIENTS_PER_MINUTE_DEFAULT: u32 = 30;
+/// See [`SENDING_RECIPIENTS_PER_MINUTE_DEFAULT`].
+pub const SENDING_RECIPIENTS_PER_HOUR_DEFAULT: u32 = 300;
+/// See [`SENDING_RECIPIENTS_PER_MINUTE_DEFAULT`].
+pub const SENDING_RECIPIENTS_PER_DAY_DEFAULT: u32 = 1000;
+
+/// The most any of them can be: no Sending identity is without a limit.
+pub const SENDING_RECIPIENTS_RATE_MAX: u32 = 100_000;
+
+/// The recipients of one message of a Sending identity, by default (FR-48).
+pub const SENDING_RECIPIENTS_PER_MESSAGE_DEFAULT: u32 = 50;
+
+/// The most they can be: what one transaction takes.
+pub const SENDING_RECIPIENTS_PER_MESSAGE_MAX: u32 = SMTP_RECIPIENTS_MAX as u32;
+
+/// How long mail of a Sending identity waits in the queue before it is given
+/// up, by default (FR-41).
+pub const SENDING_QUEUE_EXPIRY_DEFAULT: Duration = Duration::from_secs(5 * DAY_SECONDS);
+/// The shortest that can be.
+pub const SENDING_QUEUE_EXPIRY_MIN: Duration = Duration::from_secs(60 * 60);
+/// The longest that can be.
+pub const SENDING_QUEUE_EXPIRY_MAX: Duration = Duration::from_secs(7 * DAY_SECONDS);
+
+/// The rows the right secrets of one Sending identity take in the journal in
+/// an hour before those of another network share the last one of their
+/// credential, protocol and outcome. An initial value, not measured.
+pub const SENDING_SIGN_IN_ROWS_PER_HOUR: usize = 64;
+
+/// The refusals of right secrets of Sending identities that wait in memory for
+/// the next rows of the journal, those from one network of one credential
+/// together; past it those of another network share one, and what has none is
+/// among the failed sign-ins alone. An initial value, not measured.
+pub const SENDING_REFUSALS_PER_INTERVAL: usize = 32;
+
+/// The memory they take at most, an upper estimate that `auth` holds its
+/// entries to. No line of [`MEMORY_BUDGET`], as that of
+/// [`SIGN_IN_FAILURE_COUNTS_BYTES`].
+pub const SENDING_REFUSALS_BYTES: usize = 8 * 1024;
+
+/// The Sending identities in memory, each with every sender and source it may
+/// have, and one of them twice while it is changed: `identity` holds its types
+/// to it. Taken from [`PROCESS_BASELINE_BYTES`].
+pub const SENDING_IDENTITIES_BYTES: u64 = 7 * MIB / 4;
+
 /// What the grant of one open session takes: the handle of the session, its
 /// entry among the grants and the password hash the entry may hold, which
 /// `auth` holds its types to. An upper estimate.
@@ -191,6 +254,15 @@ const _: () = assert!(
         + REFERENCE_ACCOUNTS * SIGN_IN_SUCCESS_ROWS_PER_HOUR as u64
         <= 60 * 60 / MAINTENANCE_INTERVAL.as_secs() * SIGN_IN_EVENTS_PER_PRUNE as u64,
     "sign-ins are written faster than they are pruned"
+);
+
+// Those of the Sending identities have a prune of their own. One past its rows
+// has another for each credential and each thing that can come of it: as many
+// again at most, which `auth` checks.
+const _: () = assert!(
+    2 * (SENDING_IDENTITIES_MAX * SENDING_SIGN_IN_ROWS_PER_HOUR) as u64
+        <= 60 * 60 / MAINTENANCE_INTERVAL.as_secs() * SIGN_IN_EVENTS_PER_PRUNE as u64,
+    "the sign-ins of Sending identities are written faster than they are pruned"
 );
 
 /// FR-17: bytes of one entry of the embedded list of breached passwords,
@@ -461,9 +533,9 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 /// The process without sessions or accounts: runtime, listeners, TLS
 /// configuration, and what the skeleton lacks (logging, metrics registry,
 /// settings handles, directory and spam tables). S4 measured the skeleton
-/// at 0.4 MiB; the rest is a share for the real binary, of which [`FETCHES_BYTES`]
-/// were taken.
-pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB - FETCHES_BYTES;
+/// at 0.4 MiB; the rest is a share for the real binary, less what
+/// [`FETCHES_BYTES`] and [`SENDING_IDENTITIES_BYTES`] took of it.
+pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB - FETCHES_BYTES - SENDING_IDENTITIES_BYTES;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none): whoever brings the
@@ -4489,6 +4561,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         REFERENCE_SESSIONS * SIGN_IN_GRANT_BYTES,
     ),
     line("limiter of the sign-ins", SIGN_IN_LIMITER_BYTES as u64),
+    line("Sending identities", SENDING_IDENTITIES_BYTES),
     line("certificates in use", CERTIFICATES_BYTES),
     line(
         "selected mailboxes",

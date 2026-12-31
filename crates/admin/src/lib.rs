@@ -27,6 +27,7 @@ mod page;
 mod pages;
 mod principal;
 mod reputation;
+mod sending_identities;
 mod settings;
 mod shadow;
 mod spam;
@@ -45,6 +46,7 @@ use tabellarius_config::Settings;
 use tabellarius_directory::Directory;
 use tabellarius_dnscheck::Verifier;
 use tabellarius_http::problem;
+use tabellarius_identity::Identities;
 use tabellarius_spam::learning::{Forget, LearningError};
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_store::Store;
@@ -98,6 +100,12 @@ pub use principal::{LocalPeer, for_local_peer};
 pub use reputation::{
     KeyOutcome, KindView, ReputationKeyChange, ReputationKeyChanged, ReputationTest,
     ServiceStanding, ServiceView, StandingView, UseView,
+};
+pub use sending_identities::{
+    SendingCredentialAddition, SendingCredentialCreated, SendingCredentialList,
+    SendingCredentialRevoked, SendingCredentialView, SendingIdentityAddition,
+    SendingIdentityChange, SendingIdentityChangeRequest, SendingIdentityChanged,
+    SendingIdentityDeleted, SendingIdentitySummary, SendingIdentityView,
 };
 pub use settings::{SettingChange, SettingChanged, SettingSource, SettingView};
 pub use shadow::{
@@ -174,7 +182,8 @@ pub const TARGETS_SEGMENT: &str = "targets";
 /// segment below, its primary address, with its [`AccountView`].
 pub const ACCOUNTS_PATH: &str = "/accounts";
 
-/// The segment below an account where an [`AccountChangeRequest`] is posted.
+/// The segment below an account where an [`AccountChangeRequest`] is posted, and
+/// below a Sending identity for a [`SendingIdentityChangeRequest`].
 pub const CHANGES_SEGMENT: &str = "changes";
 
 /// The segment below an account where a [`PasswordReset`] is posted.
@@ -184,6 +193,17 @@ pub const PASSWORD_RESET_SEGMENT: &str = "password-reset";
 /// [`AppPasswordAddition`] is posted. Each is one segment below, its id, which
 /// a [`Removal`] deletes.
 pub const APP_PASSWORDS_SEGMENT: &str = "app-passwords";
+
+/// The path of the list of [`SendingIdentitySummary`]s, under [`API_PREFIX`],
+/// where a [`SendingIdentityAddition`] is posted. A Sending identity is one
+/// segment below, its name, with its [`SendingIdentityView`], which a
+/// [`Removal`] deletes.
+pub const SENDING_IDENTITIES_PATH: &str = "/sending-identities";
+
+/// The segment below a Sending identity with its [`SendingCredentialList`],
+/// where a [`SendingCredentialAddition`] is posted. Each is one segment below,
+/// its id, which a [`Removal`] deletes.
+pub const SENDING_SECRETS_SEGMENT: &str = "credentials";
 
 /// The segment below an account where a [`VerdictQuery`] is posted, which gives
 /// a [`VerdictList`]. What it looks for is in the body, not in a path that a
@@ -267,7 +287,9 @@ pub struct Admin {
     pub settings: Arc<Settings>,
     /// The Hosted domains and the accounts `store` holds.
     pub directory: Arc<Directory>,
-    /// The credentials of these accounts.
+    /// The Sending identities `store` holds.
+    pub identities: Arc<Identities>,
+    /// The credentials of these accounts and identities.
     pub auth: Arc<Auth>,
     /// Verifies the DNS records of a Hosted domain.
     pub verifier: Verifier,
@@ -320,6 +342,8 @@ pub fn router(admin: Admin) -> Router {
     let host_names = format!("{domain}/{HOST_NAMES_SEGMENT}");
     let account = format!("{ACCOUNTS_PATH}/{{address}}");
     let app_passwords = format!("{account}/{APP_PASSWORDS_SEGMENT}");
+    let identity = format!("{SENDING_IDENTITIES_PATH}/{{name}}");
+    let credentials = format!("{identity}/{SENDING_SECRETS_SEGMENT}");
     let alias = format!("{ALIASES_PATH}/{{address}}");
     let targets = format!("{alias}/{TARGETS_SEGMENT}");
     let api = Router::new()
@@ -376,6 +400,26 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{app_passwords}/{{id}}"),
             delete(app_passwords::revoke),
+        )
+        .route(
+            SENDING_IDENTITIES_PATH,
+            get(sending_identities::list).post(sending_identities::create),
+        )
+        .route(
+            &identity,
+            get(sending_identities::show).delete(sending_identities::delete),
+        )
+        .route(
+            &format!("{identity}/{CHANGES_SEGMENT}"),
+            post(sending_identities::change),
+        )
+        .route(
+            &credentials,
+            get(sending_identities::credentials).post(sending_identities::create_credential),
+        )
+        .route(
+            &format!("{credentials}/{{id}}"),
+            delete(sending_identities::revoke_credential),
         )
         .route(
             &format!("{account}/{SPAM_VERDICTS_SEGMENT}"),

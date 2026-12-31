@@ -33,6 +33,7 @@ use tabellarius_types::limits::{
 };
 use zeroize::Zeroizing;
 
+use crate::grant::HolderId;
 use crate::ops::number;
 
 /// How many attempts something has.
@@ -78,7 +79,7 @@ const SUCCESSES: Rate = Rate {
     interval: SIGN_IN_SUCCESSES_INTERVAL,
 };
 
-/// The rate of those of one account, from everywhere.
+/// The rate of those of one account, or one Sending identity, from everywhere.
 const ACCOUNT_SUCCESSES: Rate = Rate {
     burst: SIGN_IN_ACCOUNT_SUCCESSES_BURST,
     interval: SIGN_IN_ACCOUNT_SUCCESSES_INTERVAL,
@@ -305,6 +306,7 @@ enum KeyOf {
     Account,
     Successes,
     AccountSuccesses,
+    IdentitySuccesses,
     WrongPassword,
     KnownAccount,
     KnownSource,
@@ -427,12 +429,17 @@ impl Limiter {
         }
     }
 
-    /// Counts a sign-in of `who` to `account` that succeeds, from where it is
-    /// known from now on; or says how long to wait when there were too many.
-    /// That there were for the account shows here alone, to somebody who has
-    /// its password: [`Limiter::charge`] would tell others that there is one.
-    pub(crate) fn succeed(&self, who: Who, account: AccountId) -> Result<(), Limited> {
-        let of_account = self.key_of(KeyOf::AccountSuccesses, &[&number(account).to_be_bytes()]);
+    /// Counts a sign-in of `who` as `holder` that succeeds, an account being
+    /// known from there from now on; or says how long to wait when there were
+    /// too many. That there were for the holder shows here alone, to somebody
+    /// who has its password: [`Limiter::charge`] would tell others that there is
+    /// one.
+    pub(crate) fn succeed(&self, who: Who, holder: HolderId) -> Result<(), Limited> {
+        let (of, holder_number) = match holder {
+            HolderId::Account(account) => (KeyOf::AccountSuccesses, number(account)),
+            HolderId::SendingIdentity(identity) => (KeyOf::IdentitySuccesses, number(identity)),
+        };
+        let of_holder = self.key_of(of, &[&holder_number.to_be_bytes()]);
         let mut tables = self.lock();
         let now = self.now();
         let successes = who.account.map(|(_, successes)| successes);
@@ -441,7 +448,7 @@ impl Limiter {
             .max(
                 tables
                     .account_successes
-                    .wait(of_account, ACCOUNT_SUCCESSES, now),
+                    .wait(of_holder, ACCOUNT_SUCCESSES, now),
             );
         if let Some(wait) = wait {
             let by = LimitedBy::Successes;
@@ -452,9 +459,13 @@ impl Limiter {
         }
         tables
             .account_successes
-            .charge(of_account, ACCOUNT_SUCCESSES, now);
-        let known = self.known_source(number(account), who.network);
-        tables.see(known, now);
+            .charge(of_holder, ACCOUNT_SUCCESSES, now);
+        // Nothing keeps the right secret of an identity waiting that a known
+        // source would be spared.
+        if let HolderId::Account(account) = holder {
+            let known = self.known_source(number(account), who.network);
+            tables.see(known, now);
+        }
         Ok(())
     }
 

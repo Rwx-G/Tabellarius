@@ -30,10 +30,14 @@ use tabellarius_admin::{
     OutboundEnabling, OutboundStatus, PASSWORD_RESET_SEGMENT, POSTMASTER_SEGMENT, PasswordReset,
     PasswordResetIssued, PostmasterChoice, PostmasterChosen, REPUTATION_KEYS_PATH,
     REPUTATION_SERVICES_PATH, REPUTATION_TESTS_PATH, RejectionList, RejectionSearch, Removal,
-    ReputationKeyChange, ReputationKeyChanged, ReputationTest, SETTINGS_PATH, SHADOW_PATH,
-    SHADOW_REPORT_PATH, SPAM_LEARNING_SEGMENT, SPAM_METRIC_PATH, SPAM_MISTAKES_SEGMENT,
-    SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH, SPAM_VERDICTS_SEGMENT, STATUS_PATH, ServiceView,
-    SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding, ShadowStatus,
+    ReputationKeyChange, ReputationKeyChanged, ReputationTest, SENDING_IDENTITIES_PATH,
+    SENDING_SECRETS_SEGMENT, SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH, SPAM_LEARNING_SEGMENT,
+    SPAM_METRIC_PATH, SPAM_MISTAKES_SEGMENT, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH,
+    SPAM_VERDICTS_SEGMENT, STATUS_PATH, SendingCredentialAddition, SendingCredentialCreated,
+    SendingCredentialList, SendingCredentialRevoked, SendingCredentialView,
+    SendingIdentityAddition, SendingIdentityChange, SendingIdentityChangeRequest,
+    SendingIdentityChanged, SendingIdentityDeleted, SendingIdentitySummary, SendingIdentityView,
+    ServiceView, SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding, ShadowStatus,
     SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status, TARGETS_SEGMENT, UseView,
     VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
 };
@@ -377,6 +381,82 @@ impl AdminClient {
         reason: Option<&str>,
     ) -> Result<AppPasswordRevoked, ClientError> {
         let path = format!("{}/{}", app_passwords_path(address), path_segment(id));
+        self.remove(&path, reason)
+    }
+
+    /// Creates the Sending identity `addition` asks for.
+    pub(crate) fn create_sending_identity(
+        &self,
+        addition: &SendingIdentityAddition,
+    ) -> Result<SendingIdentityView, ClientError> {
+        self.send(Method::POST, SENDING_IDENTITIES_PATH, addition)
+    }
+
+    /// The Sending identities.
+    pub(crate) fn sending_identities(&self) -> Result<Vec<SendingIdentitySummary>, ClientError> {
+        self.call(Method::GET, SENDING_IDENTITIES_PATH, Bytes::new())
+    }
+
+    /// The Sending identity `name`.
+    pub(crate) fn sending_identity(&self, name: &str) -> Result<SendingIdentityView, ClientError> {
+        self.call(Method::GET, &sending_identity_path(name), Bytes::new())
+    }
+
+    /// Makes `change` to the Sending identity `name`, for `reason`.
+    pub(crate) fn change_sending_identity(
+        &self,
+        name: &str,
+        change: SendingIdentityChange,
+        reason: Option<&str>,
+    ) -> Result<SendingIdentityChanged, ClientError> {
+        let request = SendingIdentityChangeRequest {
+            change,
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{CHANGES_SEGMENT}", sending_identity_path(name));
+        self.send(Method::POST, &path, &request)
+    }
+
+    /// Deletes the Sending identity `name` for `reason`.
+    pub(crate) fn delete_sending_identity(
+        &self,
+        name: &str,
+        reason: Option<&str>,
+    ) -> Result<SendingIdentityDeleted, ClientError> {
+        self.remove(&sending_identity_path(name), reason)
+    }
+
+    /// Creates a credential of the Sending identity `name` that `label` names,
+    /// for `reason`.
+    pub(crate) fn create_sending_credential(
+        &self,
+        name: &str,
+        label: &str,
+        reason: Option<&str>,
+    ) -> Result<SendingCredentialCreated, ClientError> {
+        let addition = SendingCredentialAddition {
+            label: label.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, &sending_secrets_path(name), &addition)
+    }
+
+    /// The credentials of the Sending identity `name`.
+    pub(crate) fn sending_credentials(
+        &self,
+        name: &str,
+    ) -> Result<SendingCredentialList, ClientError> {
+        self.call(Method::GET, &sending_secrets_path(name), Bytes::new())
+    }
+
+    /// Revokes the credential `id` of the Sending identity `name` for `reason`.
+    pub(crate) fn revoke_sending_credential(
+        &self,
+        name: &str,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<SendingCredentialRevoked, ClientError> {
+        let path = format!("{}/{}", sending_secrets_path(name), path_segment(id));
         self.remove(&path, reason)
     }
 
@@ -753,6 +833,16 @@ fn account_path(address: &str) -> String {
 /// The path of the App passwords of the account at `address`.
 fn app_passwords_path(address: &str) -> String {
     format!("{}/{APP_PASSWORDS_SEGMENT}", account_path(address))
+}
+
+/// The path of the Sending identity `name`.
+fn sending_identity_path(name: &str) -> String {
+    format!("{SENDING_IDENTITIES_PATH}/{}", path_segment(name))
+}
+
+/// The path of the credentials of the Sending identity `name`.
+fn sending_secrets_path(name: &str) -> String {
+    format!("{}/{SENDING_SECRETS_SEGMENT}", sending_identity_path(name))
 }
 
 /// The path of the Alias at `address`.
@@ -1159,6 +1249,126 @@ impl fmt::Display for AppPasswords<'_> {
                     write!(formatter, "last used {at} through {protocol}")?;
                 }
                 None => write!(formatter, "never used")?,
+            }
+            writeln!(formatter, "  {label}")?;
+        }
+        Ok(())
+    }
+}
+
+fn sending_state(is_suspended: bool) -> &'static str {
+    if is_suspended { "suspended" } else { "active" }
+}
+
+/// The Sending identities as the command lists them, a line each.
+pub(crate) struct SendingIdentities<'a>(pub(crate) &'a [SendingIdentitySummary]);
+
+impl fmt::Display for SendingIdentities<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return writeln!(formatter, "the server has no Sending identities");
+        }
+        for identity in self.0 {
+            let SendingIdentitySummary {
+                id,
+                name,
+                kind,
+                suspended,
+                senders,
+                sources,
+            } = identity;
+            let state = sending_state(*suspended);
+            write!(formatter, "{id}  {state}  {kind}  {name}, ")?;
+            write!(formatter, "senders: {senders}, sources: ")?;
+            match sources {
+                0 => writeln!(formatter, "any")?,
+                sources => writeln!(formatter, "{sources}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A Sending identity as the command shows it.
+pub(crate) struct SendingIdentityReport<'a>(pub(crate) &'a SendingIdentityView);
+
+impl fmt::Display for SendingIdentityReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SendingIdentityView {
+            name,
+            kind,
+            suspended,
+            senders,
+            sources,
+            limits,
+            created_at_unix_ms,
+        } = self.0;
+        writeln!(formatter, "name     {name}")?;
+        writeln!(formatter, "type     {kind}")?;
+        writeln!(formatter, "state    {}", sending_state(*suspended))?;
+        writeln!(formatter, "created  {}", Utc(*created_at_unix_ms))?;
+        for sender in senders {
+            writeln!(formatter, "sender   {}", Mailbox(sender))?;
+        }
+        if sources.is_empty() {
+            writeln!(formatter, "source   any address")?;
+        }
+        for source in sources {
+            writeln!(formatter, "source   {source}")?;
+        }
+        writeln!(formatter, "limits   {limits}")
+    }
+}
+
+/// A credential as the command that created it prints it, its secret on a line
+/// of its own.
+pub(crate) struct NewSendingCredential<'a>(pub(crate) &'a SendingCredentialCreated);
+
+impl fmt::Display for NewSendingCredential<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SendingCredentialCreated {
+            identity,
+            id,
+            label,
+            secret,
+        } = self.0;
+        writeln!(
+            formatter,
+            "credential {id} of Sending identity {identity} created: {label}"
+        )?;
+        writeln!(
+            formatter,
+            "The login is {identity}. The secret, shown this once:"
+        )?;
+        writeln!(formatter, "{}", secret.expose())
+    }
+}
+
+/// The credentials of a Sending identity as the command shows them: the label
+/// comes last, since it may hold anything.
+pub(crate) struct SendingCredentials<'a>(pub(crate) &'a SendingCredentialList);
+
+impl fmt::Display for SendingCredentials<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SendingCredentialList {
+            identity,
+            credentials,
+        } = self.0;
+        if credentials.is_empty() {
+            return writeln!(formatter, "Sending identity {identity} has no credentials");
+        }
+        for credential in credentials {
+            let SendingCredentialView {
+                id,
+                label,
+                created_at_unix_ms,
+                last_use_unix_ms,
+            } = credential;
+            write!(formatter, "{id}  created {}, ", Utc(*created_at_unix_ms))?;
+            match last_use_unix_ms {
+                Some(at) => write!(formatter, "last used {}", Utc(*at))?,
+                // It may have been used before the journal begins.
+                None => write!(formatter, "no use on record")?,
             }
             writeln!(formatter, "  {label}")?;
         }
@@ -1734,6 +1944,8 @@ mod tests {
         LeadingAlias, NameLeftOut, SettingSource,
     };
 
+    use tabellarius_types::sending::SendingLimits;
+
     use super::*;
 
     #[test]
@@ -2034,6 +2246,94 @@ mod tests {
         assert_eq!(left(0), "");
         assert!(left(1).starts_with("it keeps 1 App password, which works whatever"));
         assert!(left(2).starts_with("it keeps 2 App passwords, which work whatever"));
+    }
+
+    #[test]
+    fn sending_identities_are_listed_and_shown() {
+        let summary = |suspended, sources| SendingIdentitySummary {
+            id: "an-id".to_owned(),
+            name: "shop".to_owned(),
+            kind: "transactional".to_owned(),
+            suspended,
+            senders: 2,
+            sources,
+        };
+        assert_eq!(
+            SendingIdentities(&[summary(false, 0), summary(true, 3)]).to_string(),
+            "an-id  active  transactional  shop, senders: 2, sources: any\n\
+             an-id  suspended  transactional  shop, senders: 2, sources: 3\n"
+        );
+        assert_eq!(
+            SendingIdentities(&[]).to_string(),
+            "the server has no Sending identities\n"
+        );
+        let mut view = SendingIdentityView {
+            name: "shop".to_owned(),
+            kind: "transactional".to_owned(),
+            suspended: false,
+            senders: vec![AddressView {
+                address: "*@xn--bcher-kva.example".to_owned(),
+                unicode: Some("*@b\u{fc}cher.example".to_owned()),
+            }],
+            sources: Vec::new(),
+            limits: SendingLimits {
+                per_minute: 1,
+                per_hour: 2,
+                per_day: 3,
+                per_message: 4,
+                queue_expiry_seconds: 3600,
+            },
+            created_at_unix_ms: 1_796_515_200_000,
+        };
+        let shown = |view: &_| SendingIdentityReport(view).to_string();
+        assert_eq!(
+            shown(&view),
+            "name     shop\n\
+             type     transactional\n\
+             state    active\n\
+             created  2026-12-06 00:00:00 UTC\n\
+             sender   *@xn--bcher-kva.example (*@b\u{fc}cher.example)\n\
+             source   any address\n\
+             limits   1/minute, 2/hour, 3/day, 4/message, 3600 s in the queue\n"
+        );
+        view.sources = vec!["192.0.2.1".to_owned(), "2001:db8::/32".to_owned()];
+        assert!(shown(&view).contains("\nsource   192.0.2.1\nsource   2001:db8::/32\n"));
+    }
+
+    #[test]
+    fn sending_credentials_are_listed_and_the_secret_is_shown_once() {
+        let created = SendingCredentialCreated {
+            identity: "shop".to_owned(),
+            id: "an-id".to_owned(),
+            label: "web01".to_owned(),
+            secret: "a secret".to_owned().into(),
+        };
+        assert_eq!(
+            NewSendingCredential(&created).to_string(),
+            "credential an-id of Sending identity shop created: web01\n\
+             The login is shop. The secret, shown this once:\n\
+             a secret\n"
+        );
+        let view = |last_use_unix_ms| SendingCredentialView {
+            id: "an-id".to_owned(),
+            label: "web01".to_owned(),
+            created_at_unix_ms: 1_796_515_200_000,
+            last_use_unix_ms,
+        };
+        let mut list = SendingCredentialList {
+            identity: "shop".to_owned(),
+            credentials: vec![view(None), view(Some(1_796_515_260_000))],
+        };
+        assert_eq!(
+            SendingCredentials(&list).to_string(),
+            "an-id  created 2026-12-06 00:00:00 UTC, no use on record  web01\n\
+             an-id  created 2026-12-06 00:00:00 UTC, last used 2026-12-06 00:01:00 UTC  web01\n"
+        );
+        list.credentials.clear();
+        assert_eq!(
+            SendingCredentials(&list).to_string(),
+            "Sending identity shop has no credentials\n"
+        );
     }
 
     #[test]

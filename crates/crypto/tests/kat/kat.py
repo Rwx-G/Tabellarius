@@ -40,6 +40,7 @@ LABELS = [
     "tabellarius audit pseudonym v1",
     "tabellarius activation link v1",
     "tabellarius app password v1",
+    "tabellarius sending credential v1",
     "tabellarius greylist v1",
     "tabellarius bounce token v1",
 ]

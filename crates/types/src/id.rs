@@ -197,6 +197,11 @@ allocated_id! {
     DeliveryId
 }
 
+allocated_id! {
+    /// The id of a credential of a Sending identity.
+    SendingCredentialId
+}
+
 /// Bytes of a 256-bit id: a [`QueueBlobId`] here, and the content-keyed
 /// blob id of `crypto`, which share one external form.
 pub const ID256_BYTES: usize = 32;
@@ -465,6 +470,7 @@ mod tests {
             same_form::<DomainId>(&text, value);
             same_form::<MailboxId>(&text, value);
             same_form::<MessageId>(&text, value);
+            same_form::<SendingCredentialId>(&text, value);
             same_form::<SendingIdentityId>(&text, value);
             same_form::<ThreadId>(&text, value);
         }

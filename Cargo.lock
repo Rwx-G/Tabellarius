@@ -2268,6 +2268,7 @@ dependencies = [
  "tabellarius-dnscheck",
  "tabellarius-fetch",
  "tabellarius-http",
+ "tabellarius-identity",
  "tabellarius-imap",
  "tabellarius-mime",
  "tabellarius-pim",
@@ -2327,6 +2328,7 @@ dependencies = [
  "tabellarius-directory",
  "tabellarius-dnscheck",
  "tabellarius-http",
+ "tabellarius-identity",
  "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-types",
@@ -2509,6 +2511,20 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
+]
+
+[[package]]
+name = "tabellarius-identity"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabellarius-audit",
+ "tabellarius-auth",
+ "tabellarius-directory",
+ "tabellarius-store",
+ "tabellarius-types",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

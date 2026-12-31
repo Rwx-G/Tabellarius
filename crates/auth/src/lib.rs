@@ -19,6 +19,10 @@
 //! in without a hash. When it is none that works there, it goes on as a wrong
 //! password does.
 //!
+//! A login without `@` is the name of a Sending identity, which no account can
+//! have. Its credentials are such secrets too, and nothing else signs it in:
+//! what does not is refused as for a name nobody has.
+//!
 //! A sign-in gives a [`Grant`], which ends when what it rests on is taken back:
 //! whoever serves the session closes it then.
 //!
@@ -65,11 +69,12 @@ mod limiter;
 mod link;
 mod ops;
 mod password;
+mod secret;
+mod sending;
 #[cfg(test)]
 mod tests;
 
 use std::net::IpAddr;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,7 +89,7 @@ use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal as ActingPrincipal};
 use tabellarius_types::address::Address;
 use tabellarius_types::clock::milliseconds;
-use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::id::{AccountId, SendingIdentityId};
 use tabellarius_types::limits::{
     SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER, SECURITY_EVENTS_RETENTION,
 };
@@ -93,13 +98,12 @@ use tokio::sync::Notify;
 
 pub use crate::accounts::{Accounts, OnStop, Principal, Protocol};
 pub use crate::app_password::{
-    AppPassword, CreateAppPasswordError, LabelRule, LastUse, NewAppPassword,
-    RevokeAppPasswordError, Scopes,
+    AppPassword, CreateAppPasswordError, LastUse, NewAppPassword, RevokeAppPasswordError, Scopes,
 };
 pub use crate::breached::{BreachedPasswords, InvalidBreachedPasswords};
 use crate::changes::Changes;
 pub use crate::grant::Grant;
-use crate::grant::{Basis, Grants};
+use crate::grant::{Basis, Grants, HolderId};
 use crate::hashing::Hashing;
 pub use crate::hashing::Unavailable;
 use crate::journal::{Failures, Pseudonyms};
@@ -108,30 +112,58 @@ use crate::limiter::{Limited, Limiter, Who, WrongPassword};
 pub use crate::limiter::{LimitedBy, Limits, Rate};
 pub use crate::link::{ActivationLink, LinkRecord};
 pub use crate::ops::{
-    AuthError, AuthFamily, AuthOp, CreateAppPassword, IssueActivationLink, PrincipalType,
-    PruneActivationLinks, RedeemActivationLink, RehashAppPassword, ReplacePasswordHash,
-    RevokeAppPassword, RevokePassword, SecondFactorKind, StoreSecondFactor,
+    AuthError, AuthFamily, AuthOp, CreateAppPassword, CreateSendingCredential, IssueActivationLink,
+    PrincipalType, PruneActivationLinks, RedeemActivationLink, RehashAppPassword,
+    RehashSendingCredential, ReplacePasswordHash, RevokeAppPassword, RevokePassword,
+    RevokeSendingCredential, RevokeSendingCredentials, SecondFactorKind, StoreSecondFactor,
 };
-use crate::ops::{issued_by, number};
+use crate::ops::{SENDING_SIGN_INS, SIGN_INS, id_of, issued_by, number};
 use crate::password::{AccountWords, Normalized};
 pub use crate::password::{BrokenRules, Password, PasswordRule};
+pub use crate::secret::{LabelRule, NewSecret};
+use crate::sending::Refusals;
+pub use crate::sending::{
+    Admission, CreateSendingCredentialError, OnIdentityStop, RevokeSendingCredentialError,
+    SendingCredential, SendingIdentities,
+};
 
 /// What somebody signs in with.
 #[derive(Debug)]
 pub struct Credential<'a> {
-    /// The address, as it was typed.
+    /// The address, or the name of a Sending identity, as it was typed.
     pub login: &'a str,
-    /// The password, or an App password.
+    /// The password, an App password, or the secret of a Sending identity.
     pub password: Password,
+}
+
+/// Whom a session is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// An account.
+    Account {
+        /// Its id.
+        account: AccountId,
+        /// Its type.
+        principal: PrincipalType,
+    },
+    /// A Sending identity, which has no account.
+    SendingIdentity(SendingIdentityId),
+}
+
+impl From<Principal> for Holder {
+    fn from(principal: Principal) -> Self {
+        Self::Account {
+            account: principal.account,
+            principal: principal.principal,
+        }
+    }
 }
 
 /// Who signed in.
 #[derive(Debug)]
 pub struct Authenticated {
-    /// The account.
-    pub account: AccountId,
-    /// Its type.
-    pub principal: PrincipalType,
+    /// Who it is.
+    pub holder: Holder,
     /// What the session goes on by: it is to be closed once this ends.
     pub grant: Grant,
 }
@@ -294,10 +326,13 @@ type OnFailure = Box<dyn Fn(Protocol, Option<LimitedBy>) + Send + Sync>;
 /// then: whoever closes the store waits with [`Auth::finish`] first.
 pub struct Auth {
     accounts: Arc<dyn Accounts>,
+    identities: Arc<dyn SendingIdentities>,
     breached: BreachedPasswords<'static>,
     limiter: Limiter,
     hashing: Hashing,
     failures: Failures,
+    /// The right secrets of Sending identities that were refused.
+    refusals: Refusals,
     /// Told when there is a failure to write.
     failed: Notify,
     on_failure: OnFailure,
@@ -306,8 +341,8 @@ pub struct Auth {
     grants: Grants,
     /// The changes under way that end sessions, or number something.
     changes: Changes,
-    /// Held from the reading of the id of the next App password to the commit
-    /// that takes it.
+    /// Held from the reading of the id of the next secret to the commit that
+    /// takes it.
     numbering: Arc<tokio::sync::Mutex<()>>,
     /// The redemptions and new hashes that were handed to the writer.
     #[cfg(test)]
@@ -355,12 +390,14 @@ fn client_of(peer: &Peer) -> IpAddr {
 }
 
 impl Auth {
-    /// Signs in the accounts of `accounts`, lets nobody choose a password of
-    /// `breached`, and calls `on_failure` for each sign-in that fails, one
-    /// that was limited included, with what limited it. `limits` is asked at
-    /// each sign-in, so a change holds at once.
+    /// Signs in the accounts of `accounts` and the Sending identities of
+    /// `identities`, lets nobody choose a password of `breached`, and calls
+    /// `on_failure` for each sign-in that fails, one that was limited
+    /// included, with what limited it. `limits` is asked at each sign-in, so a
+    /// change holds at once.
     pub fn new(
         accounts: Arc<dyn Accounts>,
+        identities: Arc<dyn SendingIdentities>,
         breached: BreachedPasswords<'static>,
         clock: Arc<dyn Clock>,
         limits: impl Fn() -> Limits + Send + Sync + 'static,
@@ -369,12 +406,18 @@ impl Auth {
         let grants = Grants::default();
         let of_stopped = grants.clone();
         accounts.on_stop(Box::new(move |account| of_stopped.end_account(account)));
+        let of_stopped = grants.clone();
+        identities.on_stop(Box::new(move |identity| {
+            of_stopped.end_sending_identity(identity);
+        }));
         Ok(Self {
             accounts,
+            identities,
             breached,
             limiter: Limiter::new(clock, Box::new(limits))?,
             hashing: Hashing::new(),
             failures: Failures::default(),
+            refusals: Refusals::default(),
             failed: Notify::new(),
             on_failure: Box::new(on_failure),
             pseudonyms: Pseudonyms::default(),
@@ -429,10 +472,15 @@ impl Auth {
             limited: None,
         };
         let password = credential.password;
-        let by_app_password = self
-            .check_app_password(store, principal, &password, protocol, who)
-            .await;
-        let outcome = match by_app_password.transpose() {
+        let by_secret = if credential.login.contains('@') {
+            self.check_app_password(store, principal, &password, protocol, who)
+                .await
+        } else {
+            let identity = self.identities.named(credential.login);
+            self.check_sending_credential(store, identity, &password, protocol, client, who)
+                .await
+        };
+        let outcome = match by_secret.transpose() {
             Some(answer) => answer,
             None => {
                 self.check_limited(store, principal, password, protocol, who)
@@ -452,8 +500,13 @@ impl Auth {
             outcome,
             Err(SignInError::Refused | SignInError::Limited { .. })
         );
-        if let Ok(signed_in) = &outcome {
-            let row = journal::success(signed_in.account, protocol, client, attempt.at_unix_ms);
+        // A Sending identity has a journal of its own.
+        if let Ok(Authenticated {
+            holder: Holder::Account { account, .. },
+            ..
+        }) = &outcome
+        {
+            let row = journal::success(*account, protocol, client, attempt.at_unix_ms);
             if let Err(error) = store.journal(DatabaseName::Global, row).await {
                 tracing::error!("a sign-in is not in the journal: {error}");
             }
@@ -478,7 +531,9 @@ impl Auth {
                 self.limiter.give_back(charge);
                 // Those checked at once may be a few too many. To limit one now
                 // would tell that its password is right.
-                let _ = self.limiter.succeed(who, signed_in.account);
+                if let Some(account) = account {
+                    let _ = self.limiter.succeed(who, HolderId::Account(account));
+                }
                 Ok(signed_in)
             }
             Err(Failed::Wrong(wrong)) => {
@@ -548,7 +603,8 @@ impl Auth {
                 .zip(good.as_deref())
                 .map(|(permitted, hash)| {
                     let basis = Basis::Password(hash.into());
-                    self.grants.open(permitted.account, basis)
+                    let holder = HolderId::Account(permitted.account);
+                    self.grants.open(holder, basis)
                 });
             // Read again for whoever is refused too, so that all wait as long.
             let (stored, second_factor) = stored_credentials(store, account).await?;
@@ -563,8 +619,7 @@ impl Auth {
                 .of(permitted.account)
                 .filter(|principal| principal.may_sign_in(protocol, second_factor))
                 .map(|principal| Authenticated {
-                    account: principal.account,
-                    principal: principal.principal,
+                    holder: principal.into(),
                     grant,
                 })
                 .ok_or(Failed::Late);
@@ -831,7 +886,7 @@ impl Auth {
         Ok(found.and_then(|(account, generation, hash)| {
             let account = self
                 .accounts
-                .of(account_id(account)?)
+                .of(id_of(account)?)
                 .filter(|found| found.state == AccountState::Active && found.principal == surface)?
                 .account;
             Some(Redeemable {
@@ -863,10 +918,14 @@ impl Auth {
     /// commits them when it closes at the latest: for the end of the server,
     /// once nobody signs in any more.
     pub async fn flush(&self, store: &Store) -> Result<(), StoreError> {
-        match self.failures.take() {
-            Some(rows) => store.journal(DatabaseName::Global, rows).await,
-            None => Ok(()),
+        let mut written = Ok(());
+        for rows in [self.failures.take(), self.refusals.take()]
+            .into_iter()
+            .flatten()
+        {
+            written = written.and(store.journal(DatabaseName::Global, rows).await);
         }
+        written
     }
 
     /// Deletes the links that expired or were issued while the clock was
@@ -901,12 +960,14 @@ impl Auth {
             store.submit(DatabaseName::Global, batch).await?;
         }
         let before = |age: Duration| now_unix_ms.saturating_sub(milliseconds(age));
-        for rows in [
-            journal::delete(before(SECURITY_EVENTS_RETENTION)),
-            self.pseudonyms
-                .replace(before(SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER)),
-        ] {
-            store.journal(DatabaseName::Global, rows).await?;
+        for table in [SIGN_INS, SENDING_SIGN_INS] {
+            for rows in [
+                journal::delete(table, before(SECURITY_EVENTS_RETENTION)),
+                self.pseudonyms
+                    .replace(table, before(SECURITY_EVENTS_IP_PSEUDONYMIZED_AFTER)),
+            ] {
+                store.journal(DatabaseName::Global, rows).await?;
+            }
         }
         app_password::forget_uses(store).await
     }
@@ -927,9 +988,4 @@ async fn stored_credentials(
             )
         })
         .await
-}
-
-/// The account a row names.
-fn account_id(number: i64) -> Option<AccountId> {
-    NonZeroU64::new(u64::try_from(number).ok()?).map(AccountId::from_allocated)
 }

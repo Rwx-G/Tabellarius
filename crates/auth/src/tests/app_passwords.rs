@@ -1,5 +1,7 @@
 //! App passwords, and what ends a session.
 
+use std::num::NonZeroU64;
+
 use tabellarius_crypto::AppPasswordSecret;
 use tabellarius_types::id::AppPasswordId;
 use tabellarius_types::limits::{APP_PASSWORD_USE_WRITTEN_EVERY, APP_PASSWORDS_PER_ACCOUNT_MAX};
@@ -79,8 +81,7 @@ async fn an_app_password_signs_in_with_every_turn_taken() {
         ] {
             let signed_in = site.sign_in(&auth, &store, USER, &typed, *protocol).await;
             let signed_in = signed_in.expect("no hash is waited for");
-            assert_eq!(signed_in.account, id(1));
-            assert_eq!(signed_in.principal, PrincipalType::User);
+            assert_eq!(signed_in.holder, the_user());
             assert!(!signed_in.grant.is_ended());
         }
     }
@@ -658,7 +659,7 @@ struct Devices;
 impl KeyedLookupCase for Devices {
     const DATABASE: DatabaseName = GLOBAL;
     const LABEL: CredentialLabel = CredentialLabel::AppPassword;
-    const SCOPE: &'static [u8] = &app_password::hash_scope(1);
+    const SCOPE: &'static [u8] = &secret::hash_scope(1);
     const FIND_BOUNDED: &'static str =
         "SELECT count(*) FROM auth_app_passwords WHERE key_generation = ?1 AND hash = ?2";
     const FIND_PERMANENT: &'static str = GammaTokens::FIND_PERMANENT;

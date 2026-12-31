@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tabellarius_auth::{Auth, Authenticated, Password, SignInError, TlsProof};
+use tabellarius_auth::{Auth, Authenticated, Holder, Password, SignInError, TlsProof};
 use tabellarius_delivery::Delivery;
 use tabellarius_directory::Directory;
 use tabellarius_imap::{
@@ -147,11 +147,19 @@ impl SignIn for StoredCredentials {
                 self.auth
                     .authenticate(&self.store, presented, protocol, &peer, &self.over_tls);
             match asked.await {
-                Ok(Authenticated { account, grant, .. }) => Ok(SignedIn {
+                Ok(Authenticated {
+                    holder: Holder::Account { account, .. },
+                    grant,
+                }) => Ok(SignedIn {
                     account,
                     until: Box::pin(async move { grant.ended().await }),
                 }),
-                Err(SignInError::Refused) => Err(SignInFailure::Refused),
+                // Nothing but an account has a mailbox.
+                Ok(Authenticated {
+                    holder: Holder::SendingIdentity(_),
+                    ..
+                })
+                | Err(SignInError::Refused) => Err(SignInFailure::Refused),
                 Err(SignInError::Limited { wait }) => Err(SignInFailure::Limited { wait }),
                 Err(SignInError::Unavailable(error)) => {
                     if self.faults.is_to_log() {

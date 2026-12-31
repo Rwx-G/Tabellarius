@@ -159,6 +159,16 @@ pub fn split_tag(local_part: &str) -> Option<(&str, &str)> {
 }
 
 fn check_local_part(text: &str) -> Result<(), InvalidAddress> {
+    check_dot_string(text)?;
+    if text.bytes().any(|byte| byte == TAG_SEPARATOR) {
+        return Err(InvalidAddress::Tag);
+    }
+    Ok(())
+}
+
+/// Refuses a local part that is no dot-string of ASCII, the separator of
+/// plus-addresses being a character as another.
+pub(crate) fn check_dot_string(text: &str) -> Result<(), InvalidAddress> {
     if text.is_empty() || text.len() > LOCAL_PART_MAX_LEN {
         return Err(InvalidAddress::LocalPartLength);
     }
@@ -166,9 +176,6 @@ fn check_local_part(text: &str) -> Result<(), InvalidAddress> {
         |byte: u8| byte == b'.' || byte.is_ascii_alphanumeric() || ATOM_MARKS.contains(&byte);
     if !text.bytes().all(allowed) {
         return Err(InvalidAddress::LocalPartCharacter);
-    }
-    if text.bytes().any(|byte| byte == TAG_SEPARATOR) {
-        return Err(InvalidAddress::Tag);
     }
     if text.split('.').any(str::is_empty) {
         return Err(InvalidAddress::LocalPartDots);

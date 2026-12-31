@@ -23,6 +23,7 @@ pub mod origin;
 pub mod peer;
 pub mod reach;
 pub mod registered;
+pub mod sending;
 pub mod shadow;
 pub mod text;
 pub mod utc;

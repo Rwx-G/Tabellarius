@@ -43,6 +43,7 @@ mod certificate;
 
 mod app_passwords;
 mod limits;
+mod sending;
 
 const GLOBAL: DatabaseName = DatabaseName::Global;
 const AT: i64 = 1_796_515_200_000;
@@ -119,6 +120,14 @@ pub(crate) fn breached() -> BreachedPasswords<'static> {
     BreachedPasswords::from_bytes(list).expect("a list")
 }
 
+/// Who signs in at [`USER`].
+fn the_user() -> Holder {
+    Holder::Account {
+        account: id(1),
+        principal: PrincipalType::User,
+    }
+}
+
 fn id(number: u64) -> AccountId {
     AccountId::from_allocated(number.try_into().expect("not 0"))
 }
@@ -127,6 +136,7 @@ pub(crate) struct Site {
     root: PathBuf,
     clock: Arc<ManualClock>,
     roster: Arc<Roster>,
+    applications: Arc<sending::Applications>,
     failures: Arc<AtomicUsize>,
     /// What limited the sign-ins that were, one after the other.
     limited: Arc<Mutex<Vec<LimitedBy>>>,
@@ -176,6 +186,7 @@ impl Site {
             root,
             clock: Arc::new(ManualClock::new(AT)),
             roster: Arc::new(roster),
+            applications: Arc::default(),
             failures: Arc::default(),
             limited: Arc::default(),
             limits: Arc::new(Mutex::new(hardly_any())),
@@ -230,6 +241,7 @@ impl Site {
         let limits = Arc::clone(&self.limits);
         let auth = Auth::new(
             accounts,
+            self.applications.clone(),
             breached(),
             self.clock.clone(),
             move || *limits.lock().expect("sound"),
@@ -280,8 +292,7 @@ impl Site {
             .await
         {
             Ok(signed_in) => {
-                assert_eq!(signed_in.account, id(1));
-                assert_eq!(signed_in.principal, PrincipalType::User);
+                assert_eq!(signed_in.holder, the_user());
                 true
             }
             Err(SignInError::Refused) => false,
@@ -513,7 +524,7 @@ async fn a_password_signs_in_in_either_form_of_its_accents() {
     // A domain is typed in any case.
     let shouted = "user01@EXAMPLE.org";
     let signed_in = site.sign_in(&auth, &store, shouted, composed, Protocol::Imap);
-    assert_eq!(signed_in.await.expect("signed in").account, id(1));
+    assert_eq!(signed_in.await.expect("signed in").holder, the_user());
 }
 
 #[tokio::test]

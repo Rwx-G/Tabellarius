@@ -787,11 +787,11 @@ fn every_label_derives_a_deterministic_and_distinct_key() {
 fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
     const EVERY_DEK: &[KeyKind] = &[KeyKind::ServerDek, KeyKind::AccountDek, KeyKind::ShadowDek];
     const SERVER_DEK: &[KeyKind] = &[KeyKind::ServerDek];
-    let seal_table: [(SealLabel, &[KeyKind], bool); 2] = [
+    let seal_table: [(SealLabel, &[KeyKind], bool); SealLabel::ALL.len()] = [
         (SealLabel::PageEncryption, EVERY_DEK, true),
         (SealLabel::BlobSealing, EVERY_DEK, true),
     ];
-    let mac_table: [(MacLabel, &[KeyKind], bool); 10] = [
+    let mac_table: [(MacLabel, &[KeyKind], bool); MacLabel::ALL.len()] = [
         (MacLabel::WalFrameMask, EVERY_DEK, true),
         (MacLabel::AuditMac, SERVER_DEK, false),
         (MacLabel::ServerTokenKey, SERVER_DEK, false),
@@ -800,6 +800,7 @@ fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
         (MacLabel::AuditPseudonym, SERVER_DEK, false),
         (MacLabel::ActivationLink, SERVER_DEK, true),
         (MacLabel::AppPassword, SERVER_DEK, true),
+        (MacLabel::SendingCredential, SERVER_DEK, true),
         (MacLabel::Greylist, SERVER_DEK, false),
         (MacLabel::BounceToken, SERVER_DEK, true),
     ];
@@ -966,6 +967,9 @@ fn expected_working_key(rule: LabelRule) -> &'static str {
         }
         "tabellarius app password v1" => {
             "335730edcf95c0b9996612c7672dafd144f34aaab4174dc7113714a8fb020257"
+        }
+        "tabellarius sending credential v1" => {
+            "149d841a2f5f03134c7467dfc0bd3ec034f1a44d1d70a80e81089119624ec682"
         }
         "tabellarius greylist v1" => {
             "e479cecdb7a83d9cd3c78b85c8141ced753a0a25ce878704c1703c84ec105f10"

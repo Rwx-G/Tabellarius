@@ -12,6 +12,7 @@ use tabellarius_sandbox::Role;
 use tabellarius_spam::{RefusalReason, TextHash};
 use tabellarius_types::egress::reputation::{Provider, Service};
 use tabellarius_types::mta_sts::MtaStsMode;
+use tabellarius_types::sending::SendingIdentityType;
 use tabellarius_types::utc::Utc;
 use tabellarius_types::week::Week;
 
@@ -197,6 +198,14 @@ pub(crate) enum AdminCommand {
     Alias {
         #[command(subcommand)]
         command: AliasCommand,
+    },
+    /// Read and change the Sending identities: applications that send without
+    /// an account.
+    ///
+    /// Every change goes to the audit log with the name of the identity.
+    SendingIdentity {
+        #[command(subcommand)]
+        command: SendingIdentityCommand,
     },
     /// Show why the spam filter did what it did, change the texts it knows again, or
     /// have it forget.
@@ -434,6 +443,155 @@ pub(crate) enum HostNameCommand {
         host_name: String,
         #[command(flatten)]
         reason: Reason,
+    },
+}
+
+/// The Sending identity a change is about, and why it is made.
+#[derive(Debug, Args)]
+pub(crate) struct OfSendingIdentity {
+    /// The name of the identity.
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) name: String,
+    #[command(flatten)]
+    pub(crate) reason: Reason,
+}
+
+/// How much a Sending identity sends.
+#[derive(Debug, Args)]
+pub(crate) struct SendingLimitOptions {
+    /// The most recipients in a minute.
+    #[arg(long, value_name = "RECIPIENTS")]
+    pub(crate) per_minute: Option<u32>,
+    /// The most recipients in an hour.
+    #[arg(long, value_name = "RECIPIENTS")]
+    pub(crate) per_hour: Option<u32>,
+    /// The most recipients in a day.
+    #[arg(long, value_name = "RECIPIENTS")]
+    pub(crate) per_day: Option<u32>,
+    /// The most recipients of one message.
+    #[arg(long, value_name = "RECIPIENTS")]
+    pub(crate) per_message: Option<u32>,
+    /// How long mail that is not delivered is tried again before it is given
+    /// up, in seconds.
+    #[arg(long, value_name = "SECONDS")]
+    pub(crate) queue_expiry: Option<u32>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SendingIdentityCommand {
+    /// Create a Sending identity. It signs in once it has a credential, to
+    /// send and for nothing else.
+    ///
+    /// Its name is what it signs in with, and never changes: ASCII letters,
+    /// digits, `-`, `_` and `.`, with a letter or a digit at both ends. The
+    /// name stays in the audit log once the identity is deleted: name no person
+    /// in it.
+    Create {
+        #[command(flatten)]
+        identity: OfSendingIdentity,
+        /// What it sends, which never changes.
+        #[arg(long = "type", value_name = "TYPE", value_parser = PossibleValuesParser::new(SendingIdentityType::ALL.map(SendingIdentityType::name)))]
+        kind: String,
+        /// An address it may send as, in a domain of the server, given once
+        /// for each. One `*` before the `@` stands for any characters.
+        #[arg(
+            long = "sender",
+            value_name = "ADDRESS",
+            required = true,
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        senders: Vec<String>,
+        /// An address or a network it signs in from, such as 192.0.2.0/24,
+        /// given once for each [default: every address].
+        #[arg(
+            long = "source",
+            value_name = "NETWORK",
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        sources: Vec<String>,
+        #[command(flatten)]
+        limits: SendingLimitOptions,
+    },
+    /// List the Sending identities: their id, their state, their type and
+    /// their name.
+    List,
+    /// Show a Sending identity.
+    Show {
+        /// The name of the identity.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        name: String,
+    },
+    /// Replace what is given of a Sending identity. When its sources change,
+    /// its sessions end.
+    Change {
+        #[command(flatten)]
+        identity: OfSendingIdentity,
+        /// An address it may send as from now on, given once for each: they
+        /// take the place of all it had.
+        #[arg(
+            long = "sender",
+            value_name = "ADDRESS",
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        senders: Vec<String>,
+        /// An address or a network it signs in from from now on, given once
+        /// for each: they take the place of all it had.
+        #[arg(
+            long = "source",
+            value_name = "NETWORK",
+            value_parser = NonEmptyStringValueParser::new()
+        )]
+        sources: Vec<String>,
+        /// Have it sign in from every address.
+        #[arg(long, conflicts_with = "sources")]
+        any_source: bool,
+        #[command(flatten)]
+        limits: SendingLimitOptions,
+    },
+    /// Suspend a Sending identity: it signs in nowhere, its sessions end, and
+    /// it keeps its credentials.
+    Suspend(OfSendingIdentity),
+    /// Have a suspended Sending identity sign in again.
+    Resume(OfSendingIdentity),
+    /// Delete a Sending identity with its credentials. Its sessions end, and
+    /// its name is free.
+    Delete(OfSendingIdentity),
+    /// Create, list and revoke the credentials of a Sending identity.
+    ///
+    /// Every change goes to the audit log, which names the credential by its id
+    /// and never has its label.
+    Credential {
+        #[command(subcommand)]
+        command: SendingCredentialCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SendingCredentialCommand {
+    /// Create a credential. The answer has its secret, which is shown this
+    /// once. To replace one, create another, then revoke the first.
+    Create {
+        #[command(flatten)]
+        identity: OfSendingIdentity,
+        /// What tells it from the others, such as the host that has it.
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+        label: String,
+    },
+    /// List the credentials of a Sending identity with their last use. No
+    /// secret is shown.
+    List {
+        /// The name of the identity.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        name: String,
+    },
+    /// Revoke a credential: nothing signs in with it any more, and the
+    /// sessions it opened end.
+    Revoke {
+        #[command(flatten)]
+        identity: OfSendingIdentity,
+        /// Its id, as `list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        id: String,
     },
 }
 
@@ -1395,6 +1553,136 @@ mod tests {
             assert_eq!(changed(line), (given.clone(), None), "{line:?}");
             let line = [line, &["--reason", "a test"]].concat();
             assert_eq!(changed(&line), (given, Some("a test".to_owned())));
+        }
+    }
+
+    #[test]
+    fn a_sending_identity_is_changed_with_a_reason() {
+        let changed = |line: &[&str]| -> (Vec<String>, Option<String>) {
+            let Ok(Command::Admin(AdminOptions {
+                command: AdminCommand::SendingIdentity { command },
+                ..
+            })) = parse(&[&["admin", "sending-identity"], line].concat())
+            else {
+                panic!("{line:?} is not about a Sending identity");
+            };
+            let (identity, more) = match command {
+                SendingIdentityCommand::Create {
+                    identity,
+                    kind,
+                    senders,
+                    sources,
+                    limits,
+                } => {
+                    let limits = limits.per_minute.map(|limit| limit.to_string());
+                    let more = [vec![kind], senders, sources].concat();
+                    (identity, more.into_iter().chain(limits).collect())
+                }
+                SendingIdentityCommand::Change {
+                    identity,
+                    senders,
+                    sources,
+                    any_source,
+                    limits,
+                } => {
+                    let limits = limits.queue_expiry.map(|limit| limit.to_string());
+                    let any = any_source.then(|| "any".to_owned());
+                    let more = [senders, sources].concat().into_iter();
+                    (identity, more.chain(any).chain(limits).collect())
+                }
+                SendingIdentityCommand::Suspend(identity)
+                | SendingIdentityCommand::Resume(identity)
+                | SendingIdentityCommand::Delete(identity) => (identity, Vec::new()),
+                SendingIdentityCommand::Credential {
+                    command:
+                        SendingCredentialCommand::Create {
+                            identity,
+                            label: more,
+                        }
+                        | SendingCredentialCommand::Revoke { identity, id: more },
+                } => (identity, vec![more]),
+                other => panic!("{other:?} changes nothing"),
+            };
+            let given = std::iter::once(identity.name).chain(more);
+            (given.collect(), identity.reason.text)
+        };
+        let (sender, source) = ("a@a.example", "192.0.2.1");
+        for (line, more) in [
+            (
+                &["create", "shop", "--type", "list", "--sender", sender][..],
+                &["list", sender][..],
+            ),
+            (
+                &[
+                    "create",
+                    "shop",
+                    "--type",
+                    "transactional",
+                    "--sender",
+                    sender,
+                    "--sender",
+                    "*@a.example",
+                    "--source",
+                    source,
+                    "--per-minute",
+                    "7",
+                ],
+                &["transactional", sender, "*@a.example", source, "7"],
+            ),
+            (
+                &["change", "shop", "--sender", sender, "--any-source"],
+                &[sender, "any"],
+            ),
+            (
+                &[
+                    "change",
+                    "shop",
+                    "--source",
+                    source,
+                    "--queue-expiry",
+                    "3600",
+                ],
+                &[source, "3600"],
+            ),
+            (&["suspend", "shop"], &[]),
+            (&["resume", "shop"], &[]),
+            (&["delete", "shop"], &[]),
+            (
+                &["credential", "create", "shop", "--label", "web01"],
+                &["web01"],
+            ),
+            (&["credential", "revoke", "shop", "an-id"], &["an-id"]),
+        ] {
+            let given: Vec<String> = std::iter::once(&"shop")
+                .chain(more)
+                .map(|&text| text.to_owned())
+                .collect();
+            assert_eq!(changed(line), (given.clone(), None), "{line:?}");
+            let line = [line, &["--reason", "a test"]].concat();
+            assert_eq!(changed(&line), (given, Some("a test".to_owned())));
+        }
+        let start = ["admin", "sending-identity"];
+        for line in [
+            &["create", "shop", "--type", "list"][..],
+            &["create", "shop", "--sender", sender],
+            &["create", "shop", "--type", "bulk", "--sender", sender],
+            &["change", "shop", "--source", source, "--any-source"],
+        ] {
+            assert!(parse(&[&start, line].concat()).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_help_says_what_the_name_of_a_sending_identity_is_and_where_it_stays() {
+        for (command, says) in [
+            (&["create"][..], "signs in with, and never changes"),
+            (&["create"], "`-`, `_` and `.`"),
+            (&["create"], "stays in the audit log"),
+            (&["credential"], "never has its label"),
+            (&[], "with the name of the identity"),
+        ] {
+            let help = help(&[&["admin", "sending-identity"], command].concat());
+            assert!(help.contains(says), "{help}");
         }
     }
 

@@ -77,6 +77,10 @@
 //! addresses. The operation log keeps the id and the address until it is
 //! truncated, and nothing truncates it yet.
 //!
+//! A Sending identity is an application and no person: an entry names it by
+//! its id and its name, which stay in the log once it is deleted. What it may
+//! send as and from where are told by their numbers alone.
+//!
 //! No MAC covers those tables: whoever can write `global.db` can have an
 //! entry point to another account, address or Alias, and [`verify`] does not
 //! see it.
@@ -96,7 +100,10 @@ use std::fmt;
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address::Address;
-use tabellarius_types::id::{AccountId, AliasId, AppPasswordId};
+use tabellarius_types::id::{
+    AccountId, AliasId, AppPasswordId, SendingCredentialId, SendingIdentityId,
+};
+use tabellarius_types::sending::{SendingIdentityName, SendingIdentityType, SendingLimits};
 
 pub use family::{
     AuditError, AuditFamily, AuditOp, DeleteAliasPseudonym, DeletePseudonym, RecordEntry,
@@ -125,6 +132,37 @@ pub struct AppPasswordNamed {
 impl fmt::Display for AppPasswordNamed {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.id, self.scopes.join(", "))
+    }
+}
+
+/// What an entry tells of a Sending identity: how many senders and sources it
+/// has, and none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendingIdentityDescribed {
+    /// Its type.
+    pub kind: SendingIdentityType,
+    /// How many addresses and patterns it may send as.
+    pub senders: usize,
+    /// How many networks it may sign in from; 0 for all there are.
+    pub sources: usize,
+    /// Its limits.
+    pub limits: SendingLimits,
+}
+
+impl fmt::Display for SendingIdentityDescribed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            kind,
+            senders,
+            sources,
+            limits,
+        } = self;
+        write!(formatter, "{kind}, senders: {senders}, sources: ")?;
+        match sources {
+            0 => write!(formatter, "any")?,
+            _ => write!(formatter, "{sources}")?,
+        }
+        write!(formatter, ", {limits}")
     }
 }
 
@@ -308,6 +346,39 @@ pub enum Action {
         /// Whether only what it learned from obvious spam was.
         only_obvious: bool,
     },
+    /// A Sending identity was created.
+    SendingIdentityCreate {
+        /// What it is.
+        new: SendingIdentityDescribed,
+    },
+    /// The senders, the sources or the limits of a Sending identity were
+    /// replaced. Without a source any more, it signs in from everywhere.
+    SendingIdentityChange {
+        /// What it was.
+        old: SendingIdentityDescribed,
+        /// What it is.
+        new: SendingIdentityDescribed,
+    },
+    /// A Sending identity was suspended.
+    SendingIdentitySuspend,
+    /// A suspended Sending identity was resumed.
+    SendingIdentityResume,
+    /// A Sending identity was deleted, all its credentials with it.
+    SendingIdentityDelete {
+        /// What it was.
+        old: SendingIdentityDescribed,
+    },
+    /// A credential was created for a Sending identity. The entry holds neither
+    /// its label nor its secret.
+    SendingCredentialCreate {
+        /// Which one.
+        credential: SendingCredentialId,
+    },
+    /// A credential of a Sending identity was revoked.
+    SendingCredentialRevoke {
+        /// Which one.
+        credential: SendingCredentialId,
+    },
 }
 
 impl Action {
@@ -352,6 +423,13 @@ impl Action {
             Action::ShadowSampleRead { .. } => "shadow.sample.read",
             Action::ClockReset { .. } => "clock.reset",
             Action::SpamLearningForget { .. } => "spam.learning.forget",
+            Action::SendingIdentityCreate { .. } => "sending_identity.create",
+            Action::SendingIdentityChange { .. } => "sending_identity.change",
+            Action::SendingIdentitySuspend => "sending_identity.suspend",
+            Action::SendingIdentityResume => "sending_identity.resume",
+            Action::SendingIdentityDelete { .. } => "sending_identity.delete",
+            Action::SendingCredentialCreate { .. } => "sending_identity.credential.create",
+            Action::SendingCredentialRevoke { .. } => "sending_identity.credential.revoke",
         }
     }
 }
@@ -375,6 +453,13 @@ pub enum Target {
     ShadowSample,
     /// The time the store has recorded.
     Clock,
+    /// A Sending identity.
+    SendingIdentity {
+        /// Its id, never given to another.
+        id: SendingIdentityId,
+        /// Its name, which another may have later.
+        name: SendingIdentityName,
+    },
 }
 
 /// The op recording that `action` was done to `target`, for a batch of

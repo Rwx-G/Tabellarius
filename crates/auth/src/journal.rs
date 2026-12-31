@@ -22,8 +22,8 @@ use tabellarius_types::limits::{
 };
 use tabellarius_types::peer;
 
-use crate::ops::{SIGN_INS, number};
-use crate::{AuthError, AuthFamily, Protocol, account_id};
+use crate::ops::{SIGN_INS, id_of, number};
+use crate::{AuthError, AuthFamily, Protocol};
 
 /// The bytes of a MAC a pseudonym shows: enough to tell the peers of a day
 /// apart.
@@ -59,7 +59,7 @@ pub(crate) struct Failures {
     written: Arc<Mutex<Option<(i64, u32)>>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -243,7 +243,7 @@ pub(crate) async fn known_sources(
                 && let Some(row) = rows.next()?
             {
                 let (account, peer): (i64, String) = (row.get(0)?, row.get(1)?);
-                let found = account_id(account).zip(peer.parse().ok());
+                let found = id_of(account).zip(peer.parse().ok());
                 let Some((account, peer)) = found else {
                     continue;
                 };
@@ -310,38 +310,42 @@ impl Pseudonyms {
         Ok(format!("peer-{shown}"))
     }
 
-    /// Puts a pseudonym in the place of the address of the rows from before
-    /// `before_unix_ms`, the oldest first, as many as one prune does.
-    pub(crate) fn replace(&self, before_unix_ms: i64) -> JournalRows {
+    /// Puts a pseudonym in the place of the address of the rows of `table`
+    /// from before `before_unix_ms`, the oldest first, as many as one prune
+    /// does.
+    pub(crate) fn replace(&self, table: &'static str, before_unix_ms: i64) -> JournalRows {
         let pseudonyms = self.clone();
-        JournalRows::new::<AuthFamily>(SIGN_INS, move |tx| {
+        JournalRows::new::<AuthFamily>(table, move |tx| {
+            let select = format!(
+                "SELECT id, at, peer FROM {table}
+                 WHERE peer IS NOT NULL AND at <= ?1 ORDER BY at LIMIT 1"
+            );
+            let replace =
+                format!("UPDATE {table} SET peer = NULL, peer_pseudonym = ?2 WHERE id = ?1");
             for _ in 0..SIGN_IN_EVENTS_PER_PRUNE {
-                let next: Option<(i64, i64, String)> = tx.query_optional(
-                    "SELECT id, at, peer FROM auth_sign_ins
-                     WHERE peer IS NOT NULL AND at <= ?1 ORDER BY at LIMIT 1",
-                    [before_unix_ms],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?;
+                let next: Option<(i64, i64, String)> =
+                    tx.query_optional(&select, [before_unix_ms], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?;
                 let Some((id, at_unix_ms, peer)) = next else {
                     break;
                 };
-                tx.execute(
-                    "UPDATE auth_sign_ins SET peer = NULL, peer_pseudonym = ?2 WHERE id = ?1",
-                    (id, pseudonyms.of(&peer, at_unix_ms)?),
-                )?;
+                tx.execute(&replace, (id, pseudonyms.of(&peer, at_unix_ms)?))?;
             }
             Ok(())
         })
     }
 }
 
-/// Deletes the rows from before `before_unix_ms`, the oldest first, as many as
-/// one prune does.
-pub(crate) fn delete(before_unix_ms: i64) -> JournalRows {
-    JournalRows::new::<AuthFamily>(SIGN_INS, move |tx| {
+/// Deletes the rows of `table` from before `before_unix_ms`, the oldest first,
+/// as many as one prune does.
+pub(crate) fn delete(table: &'static str, before_unix_ms: i64) -> JournalRows {
+    JournalRows::new::<AuthFamily>(table, move |tx| {
         tx.execute(
-            "DELETE FROM auth_sign_ins WHERE id IN (
-                 SELECT id FROM auth_sign_ins WHERE at <= ?1 ORDER BY at LIMIT ?2)",
+            &format!(
+                "DELETE FROM {table} WHERE id IN (
+                     SELECT id FROM {table} WHERE at <= ?1 ORDER BY at LIMIT ?2)"
+            ),
             (before_unix_ms, SIGN_IN_EVENTS_PER_PRUNE),
         )?;
         Ok(())

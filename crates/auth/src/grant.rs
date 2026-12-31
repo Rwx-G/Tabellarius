@@ -11,16 +11,25 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tabellarius_types::id::{AccountId, AppPasswordId};
+use tabellarius_types::id::{AccountId, AppPasswordId, SendingCredentialId, SendingIdentityId};
 use tabellarius_types::limits::SIGN_IN_GRANT_BYTES;
 use tokio::sync::Notify;
 
-/// What a session rests on, beside its account.
+/// Whom a session is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum HolderId {
+    Account(AccountId),
+    SendingIdentity(SendingIdentityId),
+}
+
+/// What a session rests on, beside its holder.
 pub(crate) enum Basis {
     /// The password of the account, by the hash it was verified against.
     Password(Box<str>),
     /// An App password.
     AppPassword(AppPasswordId),
+    /// A credential of a Sending identity.
+    SendingCredential(SendingCredentialId),
 }
 
 /// Whether a grant ended, and who waits for that.
@@ -42,9 +51,9 @@ struct Open {
     end: Arc<End>,
 }
 
-/// An account and the number of a grant, which puts the grants of an account
-/// side by side.
-type Key = (AccountId, u64);
+/// A holder and the number of a grant, which puts the grants of a holder side
+/// by side.
+type Key = (HolderId, u64);
 
 #[derive(Default)]
 struct Opened {
@@ -82,11 +91,11 @@ impl Grants {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Opens a grant of `account` that rests on `basis`.
-    pub(crate) fn open(&self, account: AccountId, basis: Basis) -> Grant {
+    /// Opens a grant of `holder` that rests on `basis`.
+    pub(crate) fn open(&self, holder: HolderId, basis: Basis) -> Grant {
         let end = Arc::<End>::default();
         let mut opened = self.lock();
-        let key = (account, opened.next);
+        let key = (holder, opened.next);
         opened.next += 1;
         let open = Open {
             basis,
@@ -100,12 +109,12 @@ impl Grants {
         }
     }
 
-    /// Ends each grant of `account` that `ends` picks by its number and what
-    /// it rests on.
-    fn end(&self, account: AccountId, ends: impl Fn(u64, &Basis) -> bool) {
+    /// Ends each grant of `holder` that `ends` picks by its number and what it
+    /// rests on.
+    fn end(&self, holder: HolderId, ends: impl Fn(u64, &Basis) -> bool) {
         let opened = self.lock();
-        let of_account = (account, 0)..=(account, u64::MAX);
-        for ((_, number), open) in opened.grants.range(of_account) {
+        let of_holder = (holder, 0)..=(holder, u64::MAX);
+        for ((_, number), open) in opened.grants.range(of_holder) {
             if ends(*number, &open.basis) {
                 open.end.tell();
             }
@@ -114,13 +123,30 @@ impl Grants {
 
     /// Ends every grant of `account`.
     pub(crate) fn end_account(&self, account: AccountId) {
-        self.end(account, |_, _| true);
+        self.end(HolderId::Account(account), |_, _| true);
+    }
+
+    /// Ends every grant of `identity`.
+    pub(crate) fn end_sending_identity(&self, identity: SendingIdentityId) {
+        self.end(HolderId::SendingIdentity(identity), |_, _| true);
+    }
+
+    /// Ends the grants that rest on the credential `id` of `identity`.
+    pub(crate) fn end_sending_credential(
+        &self,
+        identity: SendingIdentityId,
+        id: SendingCredentialId,
+    ) {
+        self.end(
+            HolderId::SendingIdentity(identity),
+            |_, basis| matches!(basis, Basis::SendingCredential(of) if *of == id),
+        );
     }
 
     /// Ends the grants that rest on the App password `id` of `account`.
     pub(crate) fn end_app_password(&self, account: AccountId, id: AppPasswordId) {
         self.end(
-            account,
+            HolderId::Account(account),
             |_, basis| matches!(basis, Basis::AppPassword(of) if *of == id),
         );
     }
@@ -135,7 +161,7 @@ impl Grants {
     /// after `mark`: a grant from after it may rest on a password that is
     /// newer still.
     pub(crate) fn end_passwords(&self, account: AccountId, mark: Mark, current: Option<&str>) {
-        self.end(account, |number, basis| {
+        self.end(HolderId::Account(account), |number, basis| {
             number < mark.0 && matches!(basis, Basis::Password(hash) if Some(&**hash) != current)
         });
     }
@@ -148,10 +174,10 @@ impl Grants {
 }
 
 /// The right to go on that a sign-in gives: whoever serves the session holds
-/// it, and closes the session once it ends. It ends when the App password or
-/// the password it was opened with is taken back, or when the account is no
-/// longer active, and never begins again. Another hash of the same password
-/// ends nothing.
+/// it, and closes the session once it ends. It ends when the credential it was
+/// opened with is taken back, when the account or the Sending identity is no
+/// longer active, or when the sources of the identity change, and never begins
+/// again. Another hash of the same password ends nothing.
 ///
 /// Dropping it is how the end of the session is told.
 pub struct Grant {
@@ -223,6 +249,10 @@ mod tests {
         AccountId::from_allocated(number.try_into().expect("not 0"))
     }
 
+    fn of(number: u64) -> HolderId {
+        HolderId::Account(account(number))
+    }
+
     fn app_password(number: u64) -> Basis {
         Basis::AppPassword(app_password_id(number))
     }
@@ -243,12 +273,12 @@ mod tests {
     fn an_end_reaches_what_it_is_about_and_nothing_else() {
         let grants = Grants::default();
         let open = [
-            grants.open(account(1), app_password(1)),
-            grants.open(account(1), app_password(2)),
-            grants.open(account(1), password("first")),
-            grants.open(account(1), password("second")),
-            grants.open(account(2), app_password(3)),
-            grants.open(account(2), password("first")),
+            grants.open(of(1), app_password(1)),
+            grants.open(of(1), app_password(2)),
+            grants.open(of(1), password("first")),
+            grants.open(of(1), password("second")),
+            grants.open(of(2), app_password(3)),
+            grants.open(of(2), password("first")),
         ];
         // The id is another account's: it is none of this one's.
         grants.end_app_password(account(1), app_password_id(3));
@@ -264,15 +294,45 @@ mod tests {
         assert_eq!(grants.count(), 0, "a session that ends leaves nothing");
     }
 
+    /// An account and a Sending identity with one number are two holders.
+    #[test]
+    fn an_end_stays_among_the_holders_of_its_kind() {
+        let one = std::num::NonZeroU64::MIN;
+        let identity = SendingIdentityId::from_allocated(one);
+        let credential = SendingCredentialId::from_allocated(one);
+        let grants = Grants::default();
+        let open = |basis| grants.open(HolderId::SendingIdentity(identity), basis);
+        let of_identity = [
+            open(Basis::SendingCredential(credential)),
+            open(Basis::SendingCredential(
+                SendingCredentialId::from_allocated(one.saturating_add(1)),
+            )),
+        ];
+        let of_account = [grants.open(of(1), app_password(1))];
+        grants.end_account(account(1));
+        assert_eq!(
+            (ended(&of_account), ended(&of_identity)),
+            ([true], [false; 2])
+        );
+        let of_account = [grants.open(of(1), app_password(1))];
+        grants.end_sending_credential(identity, credential);
+        assert_eq!(ended(&of_identity), [true, false]);
+        grants.end_sending_identity(identity);
+        assert_eq!(
+            (ended(&of_account), ended(&of_identity)),
+            ([false], [true; 2])
+        );
+    }
+
     /// The password changed twice: the end of the first change is told late,
     /// when a session of the second password is open.
     #[test]
     fn a_change_of_password_told_late_ends_no_newer_session() {
         let grants = Grants::default();
-        let old = grants.open(account(1), password("first"));
+        let old = grants.open(of(1), password("first"));
         let mark = grants.mark();
         let current = "second";
-        let newer = grants.open(account(1), password("third"));
+        let newer = grants.open(of(1), password("third"));
         grants.end_passwords(account(1), mark, Some(current));
         assert!(old.is_ended());
         assert!(!newer.is_ended());
@@ -281,7 +341,7 @@ mod tests {
     #[test]
     fn who_waits_is_told_and_who_asks_later_is_answered_at_once() {
         let grants = Grants::default();
-        let grant = grants.open(account(1), app_password(1));
+        let grant = grants.open(of(1), app_password(1));
         let mut context = Context::from_waker(Waker::noop());
         {
             // A session loop that was woken by something else.

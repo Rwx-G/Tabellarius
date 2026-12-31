@@ -83,6 +83,10 @@
 10 auth 7 CreateAppPassword grows
 10 auth 8 RevokeAppPassword does-not-grow
 10 auth 9 RehashAppPassword grows
+10 auth 10 CreateSendingCredential grows
+10 auth 11 RevokeSendingCredential does-not-grow
+10 auth 12 RehashSendingCredential grows
+10 auth 13 RevokeSendingCredentials does-not-grow
 12 spam 1 AddSpamText grows
 12 spam 2 RemoveSpamText does-not-grow
 12 spam 3 PruneSpamTexts does-not-grow
@@ -103,3 +107,8 @@
 13 pim 1 RecordRecipients grows
 13 pim 2 DemoteAddress grows
 13 pim 3 RestoreAddress grows
+14 identity 1 CreateSendingIdentity grows
+14 identity 2 ChangeSendingIdentity grows
+14 identity 3 SuspendSendingIdentity does-not-grow
+14 identity 4 ResumeSendingIdentity does-not-grow
+14 identity 5 DeleteSendingIdentity does-not-grow

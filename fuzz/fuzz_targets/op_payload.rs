@@ -12,6 +12,7 @@ use tabellarius_auth::AuthFamily;
 use tabellarius_config::SettingsFamily;
 use tabellarius_directory::DirectoryFamily;
 use tabellarius_fuzz::{PayloadFamily, PayloadInput};
+use tabellarius_identity::IdentityFamily;
 use tabellarius_pim::PimFamily;
 use tabellarius_queue::QueueFamily;
 use tabellarius_spam::SpamFamily;
@@ -49,5 +50,6 @@ fuzz_target!(|input: PayloadInput<'_>| {
         PayloadFamily::Auth => round_trip::<AuthFamily>(&input),
         PayloadFamily::Pim => round_trip::<PimFamily>(&input),
         PayloadFamily::Spam => round_trip::<SpamFamily>(&input),
+        PayloadFamily::Identity => round_trip::<IdentityFamily>(&input),
     }
 });

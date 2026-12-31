@@ -18,6 +18,7 @@ use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch, Sending};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
+use tabellarius_identity::{Identities, IdentityFamily, uses_of_domain};
 use tabellarius_spam::learning::{Learner, Reading};
 use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_spam::reputation::{
@@ -66,6 +67,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
         .family::<AuthFamily>()
+        .family::<IdentityFamily>()
         .family::<SpamFamily>()
         .family::<Alpha>()
         .family::<Beta>()
@@ -106,8 +108,8 @@ pub async fn directory(usage: Vec<UsageHook>, store: &Store) -> Arc<Directory> {
 }
 
 /// What the API acts on: `store`, with the settings `settings` registers as
-/// it holds them, no use of a Hosted domain, a DNS that is [`Down`], no
-/// certificate and no mail that may leave.
+/// it holds them, a DNS that is [`Down`], no certificate and no mail that
+/// may leave.
 pub async fn admin(
     settings: SettingsBuilder,
     store: &Arc<Store>,
@@ -115,12 +117,14 @@ pub async fn admin(
 ) -> Admin {
     let registry = settings.build().expect("valid");
     let (settings, _) = Settings::load(registry, store).await.expect("loaded");
-    let directory = directory(Vec::new(), store).await;
+    let directory = directory(vec![uses_of_domain], store).await;
+    let identities = Arc::new(Identities::load(store).await.expect("loaded"));
     let list = include_bytes!("../../../../tests/fixtures/password-list/list.bin");
     let breached = BreachedPasswords::from_bytes(list).expect("a list");
     let limits = tabellarius_auth::Limits::default;
     let auth = Auth::new(
         directory.clone(),
+        identities.clone(),
         breached,
         clock.clone(),
         limits,
@@ -133,6 +137,7 @@ pub async fn admin(
         settings: Arc::new(settings),
         auth: Arc::new(auth.expect("a key")),
         directory,
+        identities,
         verifier: Verifier::new(|| Arc::new(Down)),
         clock: clock.clone(),
         started: Duration::ZERO,

@@ -25,9 +25,10 @@ use tabellarius_acme::{
 use tabellarius_alert::{AlertFamily, AlertOp, ClearAlert, PruneAlerts, RaiseAlert, RewordAlert};
 use tabellarius_audit::{Action, AuditFamily, OwnedAddress, Target};
 use tabellarius_auth::{
-    AuthFamily, AuthOp, CreateAppPassword, IssueActivationLink, PrincipalType, Protocol,
-    PruneActivationLinks, RedeemActivationLink, RehashAppPassword, ReplacePasswordHash,
-    RevokeAppPassword, RevokePassword, Scopes, SecondFactorKind, StoreSecondFactor,
+    AuthFamily, AuthOp, CreateAppPassword, CreateSendingCredential, IssueActivationLink,
+    PrincipalType, Protocol, PruneActivationLinks, RedeemActivationLink, RehashAppPassword,
+    RehashSendingCredential, ReplacePasswordHash, RevokeAppPassword, RevokePassword,
+    RevokeSendingCredential, RevokeSendingCredentials, Scopes, SecondFactorKind, StoreSecondFactor,
 };
 use tabellarius_config::{Secret, Settings};
 use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
@@ -36,6 +37,7 @@ use tabellarius_delivery::{
     ReceivedMail, Reception, Recipient, ReturnPath,
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, Snapshot};
+use tabellarius_identity::{Identities, LimitsAsked, NewIdentity, Replacement};
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
     DropReason, Envelope, Findings, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
@@ -61,12 +63,18 @@ use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId, MessageId};
+use tabellarius_types::id::{
+    AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId, MessageId, SendingCredentialId,
+    SendingIdentityId,
+};
 use tabellarius_types::limits::{
     CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::sending::{
+    AllowedSender, SendingIdentityName, SendingIdentityType, SourceNetwork,
+};
 use tabellarius_types::{Clock, ManualClock};
 
 use crate::registry::{assemble, intents, lifecycle};
@@ -206,6 +214,7 @@ struct Run<'a> {
     store: Arc<Store>,
     settings: Settings,
     directory: Arc<Directory>,
+    identities: Arc<Identities>,
     /// The newest DEK generation of each account from [`FIRST_KEYS_ONLY`]
     /// but those a retirement was recorded of, whose database no longer
     /// opens.
@@ -213,6 +222,8 @@ struct Run<'a> {
     next_account: &'a mut u64,
     /// The id of the App password created last.
     last_app_password: &'a mut u64,
+    /// The id of the credential of a Sending identity created last.
+    last_sending_credential: &'a mut u64,
 }
 
 impl Run<'_> {
@@ -439,6 +450,44 @@ impl Run<'_> {
                 };
                 std::iter::once(create).chain(then).collect()
             }
+            "CreateSendingCredential"
+            | "RevokeSendingCredential"
+            | "RehashSendingCredential"
+            | "RevokeSendingCredentials" => {
+                *self.last_sending_credential += 1;
+                let id = NonZeroU64::new(*self.last_sending_credential).expect("not zero");
+                let id = SendingCredentialId::from_allocated(id);
+                let identity = SendingIdentityId::from_allocated(account.allocated());
+                let create = AuthOp::CreateSendingCredential(CreateSendingCredential {
+                    id,
+                    identity,
+                    generation,
+                    hash,
+                    label: format!("host {}", self.generator.below(9)),
+                    created_at_unix_ms: AT + lifetime,
+                });
+                let then = match name {
+                    "RevokeSendingCredential" => {
+                        let revoke = RevokeSendingCredential { id, identity };
+                        Some(AuthOp::RevokeSendingCredential(revoke))
+                    }
+                    "RehashSendingCredential" => {
+                        hash.reverse();
+                        Some(AuthOp::RehashSendingCredential(RehashSendingCredential {
+                            id,
+                            identity,
+                            generation,
+                            hash,
+                        }))
+                    }
+                    "RevokeSendingCredentials" => {
+                        let revoke = RevokeSendingCredentials { identity };
+                        Some(AuthOp::RevokeSendingCredentials(revoke))
+                    }
+                    _ => None,
+                };
+                std::iter::once(create).chain(then).collect()
+            }
             _ => panic!("no generator for {name} of auth: add one here with the variant"),
         }
     }
@@ -467,6 +516,65 @@ impl Run<'_> {
             .await
             .expect("added");
         domain
+    }
+
+    /// Creates a Sending identity that sends as a new domain, then does to it
+    /// what the variant `name` is of.
+    async fn submit_identity(&mut self, name: &str) {
+        let domain = self.new_domain().await;
+        let sender =
+            |text: &str| AllowedSender::parse_typed(&format!("{text}@{domain}")).expect("a sender");
+        let source = |text: &str| SourceNetwork::parse_typed(text).expect("a source");
+        let identity = format!("shop-{:x}", self.generator.next());
+        let identity = SendingIdentityName::parse_typed(&identity).expect("a name");
+        let kind = SendingIdentityType::ALL[usize::from(self.generator.below(2) == 0)];
+        let limits = LimitsAsked {
+            per_day: Some(1 + u32::try_from(self.generator.below(1000)).expect("small")),
+            ..LimitsAsked::default()
+        };
+        let sources = match self.generator.below(2) {
+            0 => BTreeSet::new(),
+            _ => ["192.0.2.1", "2001:db8::/32"].map(source).into(),
+        };
+        let new = NewIdentity {
+            name: identity.clone(),
+            kind,
+            senders: ["shop", "news-*"].map(sender).into(),
+            sources,
+            limits,
+        };
+        let (actor, then) = (self.actor(), self.actor());
+        let (identities, store) = (&self.identities, &self.store);
+        let created = identities.create(store, actor, AT, new).await;
+        created.expect("created");
+        if name == "ResumeSendingIdentity" {
+            let by = Actor::new(Principal::System);
+            let suspended = identities.suspend(store, by, AT, identity.clone()).await;
+            suspended.expect("suspended");
+        }
+        let done = match name {
+            "CreateSendingIdentity" => return,
+            "ChangeSendingIdentity" => {
+                let to = Replacement {
+                    senders: Some([sender("*")].into()),
+                    sources: Some([source("192.0.2.0/24")].into()),
+                    limits: LimitsAsked::default(),
+                };
+                let changed = identities.change(store, then, AT, identity, to).await;
+                changed.map(drop)
+            }
+            "SuspendSendingIdentity" => {
+                let suspended = identities.suspend(store, then, AT, identity).await;
+                suspended.map(drop)
+            }
+            "ResumeSendingIdentity" => {
+                let resumed = identities.resume(store, then, AT, identity).await;
+                resumed.map(drop)
+            }
+            "DeleteSendingIdentity" => identities.delete(store, then, AT, identity).await,
+            _ => panic!("no generator for {name} of identity: add one here with the variant"),
+        };
+        done.expect("done");
     }
 
     /// Adds a Hosted domain with a client host name and returns both.
@@ -1479,6 +1587,7 @@ impl Run<'_> {
                 })
                 .await;
             }
+            ("identity", name) => self.submit_identity(name).await,
             _ => panic!("no generator for {name} of {family}: add one here with the variant"),
         }
     }
@@ -1533,7 +1642,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     let variants = variants();
     let data = scratch.join("original");
     let (mut accounts, mut next_account) = (BTreeMap::new(), FIRST_KEYS_ONLY);
-    let mut last_app_password = 0;
+    let (mut last_app_password, mut last_sending_credential) = (0, 0);
     let store = Arc::new(open(&data, master_keys(scratch, 1)).await);
     let directory = load_directory(&store).await;
     let domain = DomainName::parse("example.org").expect("a name");
@@ -1559,14 +1668,17 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         .await
         .expect("loaded");
     let directory = Arc::new(load_directory(&store).await);
+    let identities = Identities::load(&store).await.expect("loaded");
     let mut run = Run {
         generator,
         store: Arc::clone(&store),
         settings: loaded,
         directory,
+        identities: Arc::new(identities),
         accounts: &mut accounts,
         next_account: &mut next_account,
         last_app_password: &mut last_app_password,
+        last_sending_credential: &mut last_sending_credential,
     };
     for (family, name) in &variants {
         run.submit(family, name).await;
@@ -1578,7 +1690,9 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     }
     run.settings.finish().await;
     run.directory.finish().await;
+    run.identities.finish().await;
     let snapshot = run.directory.snapshot();
+    let identities = run.identities.snapshot();
     drop(run);
 
     let replayed = open(&scratch.join("replayed"), master_keys(scratch, 2)).await;
@@ -1593,6 +1707,8 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     // A row an op leaves behind can be in both dumps and still stop a start.
     let directory = load_directory(&replayed).await;
     assert_same(&directory.snapshot(), &snapshot);
+    let again = Identities::load(&replayed).await.expect("loaded");
+    assert_eq!(again.snapshot(), identities);
     let store = Arc::into_inner(store).expect("the last holder");
     store.close().await.expect("closed");
     replayed.close().await.expect("closed");

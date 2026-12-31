@@ -23,6 +23,7 @@ use tabellarius_auth::AuthFamily;
 use tabellarius_config::{SettingsFamily, SettingsRegistryError};
 use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, DirectoryFamily};
+use tabellarius_identity::IdentityFamily;
 use tabellarius_pim::PimFamily;
 use tabellarius_queue::QueueFamily;
 use tabellarius_search::SearchFamily;
@@ -99,6 +100,7 @@ pub(crate) fn families(builder: RegistryBuilder) -> RegistryBuilder {
         .family::<SearchFamily>()
         .family::<QueueFamily>()
         .family::<AuthFamily>()
+        .family::<IdentityFamily>()
         .family::<SpamFamily>()
         .family::<PimFamily>()
         .consumer(SPAM_LEARNER)

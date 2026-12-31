@@ -81,6 +81,11 @@ pub enum LifecycleEvent {
     AliasDeleted,
     /// An App password is revoked.
     AppPasswordRevoked,
+    /// An Administrator deletes the Sending identity.
+    SendingIdentityDeleted,
+    /// A credential of a Sending identity is revoked, by itself or with the
+    /// identity.
+    SendingCredentialRevoked,
     /// The last account of an inbound record has its outcome, and
     /// [`INBOUND_RECORD_RETENTION`](crate::limits::INBOUND_RECORD_RETENTION)
     /// passes (AD-8). The envelope and the body go at once.
